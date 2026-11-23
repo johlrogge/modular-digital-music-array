@@ -130,7 +130,8 @@ export function viewBandcamp(root) {
       type: "text",
       autocomplete: "username",
       spellcheck: "false",
-      pattern: "[A-Za-z0-9_\\-]*",
+      required: "",
+      pattern: "[A-Za-z0-9_\\-]+",
       title: "Letters, digits, _ and - only",
     });
     username.addEventListener("input", () => (username.dataset.touched = "1"));

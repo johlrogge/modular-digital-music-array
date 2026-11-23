@@ -241,17 +241,76 @@ fn read_bandcamp_username(conf_path: &std::path::Path) -> String {
         .unwrap_or_default()
 }
 
-/// Write `contents` to `path` with mode 0600 (owner read/write only).
+/// Mode for credentials (cookies): owner read/write only.
+const PRIVATE_FILE_MODE: u32 = 0o600;
+
+/// Mode for `bandcamp.conf`: world-readable (the bandcamp service reads it).
+const CONF_FILE_MODE: u32 = 0o644;
+
+/// Write `contents` to `path` atomically with permission bits `mode`.
 ///
-/// Cookies are credentials, so they must never be group- or world-readable.
-/// The write itself is atomic (see `private_file`); this wraps it in
-/// `spawn_blocking`.
-async fn write_private_file_async(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
+/// Temp file + rename in the same directory (see `private_file`), so only
+/// directory write permission is needed, not write access to an existing,
+/// differently-owned file (#136). Wrapped in `spawn_blocking`.
+async fn write_file_atomic_async(
+    path: &std::path::Path,
+    contents: &[u8],
+    mode: u32,
+) -> std::io::Result<()> {
     let path = path.to_path_buf();
     let contents = contents.to_vec();
-    tokio::task::spawn_blocking(move || private_file::write_private_file(&path, &contents))
+    tokio::task::spawn_blocking(move || private_file::write_file_atomic(&path, &contents, mode))
         .await
         .map_err(std::io::Error::other)?
+}
+
+/// Why a Bandcamp username was rejected.
+#[derive(Debug, PartialEq, Eq)]
+enum UsernameError {
+    Empty,
+    InvalidChars,
+}
+
+impl std::fmt::Display for UsernameError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => f.write_str("Username is required"),
+            Self::InvalidChars => {
+                f.write_str("Username may only contain letters, numbers, hyphens, and underscores")
+            }
+        }
+    }
+}
+
+/// A non-empty Bandcamp username restricted to `[A-Za-z0-9_-]`, safe to embed
+/// in the shell-sourced conf file.
+#[derive(Debug, PartialEq, Eq)]
+struct BandcampUsername(String);
+
+impl std::str::FromStr for BandcampUsername {
+    type Err = UsernameError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s.is_empty() {
+            return Err(UsernameError::Empty);
+        }
+        if !s
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err(UsernameError::InvalidChars);
+        }
+        Ok(Self(s.to_string()))
+    }
+}
+
+/// Persist the Bandcamp username to the conf file.
+async fn save_bandcamp_conf(
+    path: &std::path::Path,
+    username: &BandcampUsername,
+) -> std::io::Result<()> {
+    let conf_content = format!("MDMA_BANDCAMP_USERNAME=\"{}\"\n", username.0);
+    write_file_atomic_async(path, conf_content.as_bytes(), CONF_FILE_MODE).await
 }
 
 /// Check whether the cookies file parses successfully
@@ -705,6 +764,18 @@ async fn bandcamp_configure(
             .into_response();
     }
 
+    // Validate username before anything is written to disk
+    let username_val = match username.unwrap_or_default().parse::<BandcampUsername>() {
+        Ok(u) => u,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": e.to_string()})),
+            )
+                .into_response()
+        }
+    };
+
     // Ensure parent dirs exist
     if let Some(parent) = state.bandcamp_cookies_path.parent() {
         if let Err(e) = tokio::fs::create_dir_all(parent).await {
@@ -726,9 +797,14 @@ async fn bandcamp_configure(
     }
 
     // Save cookies file
-    if let Err(e) =
-        write_private_file_async(&state.bandcamp_cookies_path, cookies_str.as_bytes()).await
+    if let Err(e) = write_file_atomic_async(
+        &state.bandcamp_cookies_path,
+        cookies_str.as_bytes(),
+        PRIVATE_FILE_MODE,
+    )
+    .await
     {
+        tracing::error!(path = %state.bandcamp_cookies_path.display(), error = %e, "Failed to save Bandcamp cookies");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"error": format!("Failed to save cookies: {}", e)})),
@@ -736,20 +812,9 @@ async fn bandcamp_configure(
             .into_response();
     }
 
-    // Validate and save conf file
-    let username_val = username.unwrap_or_default();
-    if !username_val
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "Username may only contain letters, numbers, hyphens, and underscores"})),
-        )
-            .into_response();
-    }
-    let conf_content = format!("MDMA_BANDCAMP_USERNAME=\"{}\"\n", username_val);
-    if let Err(e) = tokio::fs::write(&state.bandcamp_conf_path, conf_content.as_bytes()).await {
+    // Save conf file
+    if let Err(e) = save_bandcamp_conf(&state.bandcamp_conf_path, &username_val).await {
+        tracing::error!(path = %state.bandcamp_conf_path.display(), error = %e, "Failed to save Bandcamp config");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"error": format!("Failed to save config: {}", e)})),
@@ -1780,27 +1845,54 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn write_private_file_creates_owner_only_file() {
+    async fn write_file_atomic_async_creates_owner_only_file() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cookies.json");
-        write_private_file_async(&path, b"[]").await.unwrap();
+        write_file_atomic_async(&path, b"[]", PRIVATE_FILE_MODE)
+            .await
+            .unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         assert_eq!(std::fs::read(&path).unwrap(), b"[]");
     }
 
     #[tokio::test]
-    async fn write_private_file_overwrite_tightens_existing_mode() {
+    async fn write_file_atomic_async_overwrite_tightens_existing_mode() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cookies.json");
         std::fs::write(&path, "old").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        write_private_file_async(&path, b"new").await.unwrap();
+        write_file_atomic_async(&path, b"new", PRIVATE_FILE_MODE)
+            .await
+            .unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
+    }
+
+    /// #136: the conf is root-owned and not writable by the console user; it must
+    /// be replaced via temp+rename (directory permission only), not truncated in place.
+    /// Only reproduces #136 when run as non-root (root ignores the 0o444 mode).
+    #[tokio::test]
+    async fn save_bandcamp_conf_replaces_read_only_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bandcamp.conf");
+        std::fs::write(&path, "MDMA_BANDCAMP_USERNAME=\"\"\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        save_bandcamp_conf(&path, &"johlyroger".parse().unwrap())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "MDMA_BANDCAMP_USERNAME=\"johlyroger\"\n"
+        );
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
     }
 
     #[test]
@@ -1910,9 +2002,7 @@ mod tests {
     // ── Username validation ───────────────────────────────────────────────────
 
     fn is_valid_username(username: &str) -> bool {
-        username
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        username.parse::<BandcampUsername>().is_ok()
     }
 
     #[test]
@@ -1946,10 +2036,9 @@ mod tests {
 
     #[test]
     fn username_rejects_empty_string() {
-        // An empty username is technically valid per the char check (vacuously true),
-        // but the actual handler accepts empty as "no username configured".
-        // This test documents the current behaviour of the pure char predicate.
-        assert!(is_valid_username(""));
+        // An empty MDMA_BANDCAMP_USERNAME makes the bandcamp run script exit 1
+        // on every start, so saving it is refused.
+        assert_eq!("".parse::<BandcampUsername>(), Err(UsernameError::Empty));
     }
 
     // ── Cover art content type ─────────────────────────────────────────────
