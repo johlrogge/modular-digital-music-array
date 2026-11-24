@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted, 2026-11-20 (Joakim decided). Not yet implemented.
+Accepted, 2026-11-20 (Joakim decided). Implemented on develop (merged 2026-11-21, 3e260579); validated on hardware, see Phase 9 results.
 
 - **Builds on:** ADR-003 (ContentHash entity key), ADR-004 (redeploy together), ADR-010 (AudioHash), ADR-012 (PcmHash), ADR-013 (duplicate merges).
 - **Related:** ADR-034 (POPM rating stays in the `aiff` block until mapped), ADR-036 (waveforms).
@@ -135,3 +135,21 @@ Accepted, 2026-11-20 (Joakim decided). Not yet implemented.
 
    **Done (2026-11-21):** `AudioFormat::is_ingestible` is true for AIFF (`.aiff`/`.aif`, any case). `AudioFormat` now owns the extension list (`extensions`, `ingestible_extensions`), and `inbox_utils` derives everything from it (its `INGEST_EXTENSIONS`, `AUDIO_EXTENSIONS` and `NON_INGESTIBLE_ERROR` are gone; the policy lives in a small dependency-free `audio_format` component that `library_ingestion` re-exports and `inbox-utils` depends on, so clients don't pull in the ingestion pipeline). Upload type detection is typed (`inbox_utils::Upload { Zip, Audio(AudioFormat) }`) through the one container sniffer, `audio_format::sniff`, which `audio_hash` also uses; this adds M4A uploads. The console serves the upload `accept` list in `GET /api/inbox` (`accept`), so `addmusic.js` no longer lists extensions. The phase-6 bridge (`ConversionConfig::accepting_aiff`, `InboxFile::validate_accepting`, the AIFF filter in startup recovery) is removed: there is one validation path. Tests: an AIFF ingested through the default config ends as a FLAC blob with `EncodedFrom`, `PcmHash` and the FLAC's format fact; ZIP extraction takes AIFF.
 9. **On a Pi:** time real AIFFs, both Bandcamp and Beatport, and record the results here.
+
+## Phase 9 results (2026-11-24, stage2)
+
+- **Setup:** Raspberry Pi 5 (stage2, NVMe), develop build 3e260579, flac 1.5.0. Six AIFF files uploaded through the console:
+  - 3 from Beatport (`ENCODEDBY=Beatport`, PNG covers): Jon.K, Ghost Rider, Alexskyspirit;
+  - 3 from Bandcamp `aiff-lossless` downloads: Semodi, Wax Assassin, ØSC.
+- **Conversion:** all 6 converted to verified FLAC (no refusals, no AIFF blobs). Jobs ran serially, about 8–14 s per file. Compression ratios (FLAC/AIFF) were 0.56–0.73.
+- **Fidelity:** tags and embedded pictures survived, the `EncodedFrom` fact is present, and the staging directory was left clean.
+- **Dedup path:** the 3 Bandcamp AIFFs also existed as Bandcamp FLACs from a full collection sync.
+  - AudioHash differed (different encoders). PcmHash matched exactly for all 3 pairs after `mdma library identity backfill --pcm` (801/801 tracks).
+  - `mdma library dedup` listed them as "needs confirmation: a copy has no item id" (decision 9).
+  - Merged with `mdma library dedup merge <bandcamp> <converted>`, the Bandcamp copy as winner. The winners now carry Source=bandcamp, ItemId, PcmHash and EncodedFrom. The converted blobs went to the archive (3 files, 158 MB).
+- **Open question (no decision):** the scan's default winner is the newest `added_at`, which is the converted copy, not the copy with an ItemId. Whether the default should prefer the copy with an ItemId is undecided.
+- **Problems found, filed as issues:**
+  - #139: console upload has a whole-batch 500 MiB limit and hangs silently; Bandcamp files show in the inbox; ingest-all races.
+  - #136: `bandcamp.conf` was root-owned (fixed on develop).
+  - #140: Bandcamp sync counters are wrong, and the collection is fetched 3 times.
+- **Not covered:** AIFF-C prevalence (see Consequences) was not measured by this test; no refusal case occurred.
