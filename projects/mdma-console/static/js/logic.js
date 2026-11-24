@@ -62,6 +62,9 @@ export function speakerRows(outputs, config) {
   return (Array.isArray(outputs) ? outputs : []).map((s) => ({ name: s.name, label: s.description || s.name, current: cur !== null && s.name === cur }));
 }
 
+/** The children worth rendering: everything but null, undefined and false (0 and "" stay). */
+export const shown = (kids) => (kids || []).filter((c) => c != null && c !== false);
+
 /** "1 song", "2 songs": a count with its word, plural by adding an s. */
 export const plural = (n, w) => n + " " + w + (n === 1 ? "" : "s");
 

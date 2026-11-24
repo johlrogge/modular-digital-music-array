@@ -3,7 +3,7 @@
 // `restoreBinned`). Restore answers 409 when the name is taken: the row then asks "Restore as…"
 // with an input where the user types a name (core.js askName; the console never suggests one).
 // Purge and Empty bin cannot be undone, so they confirm.
-import { h, icon, route, api, enc, plural, toast, confirmDlg, loadPlaylists, askName, ApiError } from "./core.js";
+import { fill, h, icon, route, api, enc, plural, toast, confirmDlg, loadPlaylists, askName, ApiError } from "./core.js";
 import { pageHead, LIBRARY_LINK } from "./collections.js";
 import { emptyNote } from "./lists.js";
 
@@ -62,7 +62,7 @@ function viewBin(root) {
       confirmDlg("Empty the bin?", text, "Empty bin", emptyIt);
     };
     const empty = h("button", { class: "btn danger", onclick: onEmpty }, [icon("trash", "sm"), "Empty bin"]);
-    head.replaceChildren(count, entries.length ? empty : null);
+    fill(head, count, entries.length ? empty : null);
     if (entries.length) body.replaceChildren(h("div", { class: "list" }, entries.map(row)));
     else body.replaceChildren(emptyNote("The bin is empty", "Playlists you delete wait here until you purge them."));
     if (refocus) heading.focus();

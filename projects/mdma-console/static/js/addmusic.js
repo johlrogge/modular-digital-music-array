@@ -1,5 +1,5 @@
 // Settings > Add music: upload tracks to the inbox and ingest what waits there.
-import { api, h, icon, plural, toast } from "./core.js";
+import { api, fill, h, icon, plural, toast } from "./core.js";
 import { SETTINGS_LINK, pageHead } from "./collections.js";
 import { emptyNote, failReason, failedNote } from "./lists.js";
 import { doneRows, fileNote, inboxFiles, ingestSummary, isConverting, uploadRows } from "./logic.js";
@@ -69,7 +69,8 @@ export function viewAddMusic(root) {
     ingest.disabled = !files.length || ingest.hasAttribute("aria-busy"); // a poll must not undo the in-flight guard
     const row = (icn, name, note) => h("div", { role: "listitem" }, [h("span", { class: "ico" }, [icon(icn)]), h("span", { class: "ttl" }, [name, note ? h("small", { text: note }) : null])]);
     const list = (label, rows) => h("div", { class: "list", role: "list", "aria-label": label }, rows);
-    inbox.replaceChildren(
+    fill(
+      inbox,
       files.length ? list("Inbox", files.slice(0, MAX_ROWS).map((f) => row(f.state === "failed" ? "close" : "upload", f.path, fileNote(f)))) : emptyNote("The inbox is empty", "Uploaded files wait here until they are ingested."),
       files.length > MAX_ROWS ? h("div", { class: "sub", text: "and " + (files.length - MAX_ROWS) + " more" }) : null,
       done.length ? h("div", { class: "sub", text: "Recently ingested" }) : null,

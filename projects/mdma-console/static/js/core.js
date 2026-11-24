@@ -26,7 +26,7 @@
 // Non-2xx rejects with ApiError (status 0 means the network failed, 409 means busy or stale).
 // Every /api/queue/* mutation returns the resulting { queue: [hash] }; pass it to applyQueue().
 
-import { LIKED, markLabel, plural, trackTitle } from "./logic.js";
+import { LIKED, markLabel, plural, shown, trackTitle } from "./logic.js";
 
 /* ============================================================ store + events */
 
@@ -81,11 +81,17 @@ export function h(tag, attrs, kids) {
       else e.setAttribute(k, v);
     }
   }
-  for (const c of kids || []) {
-    if (c == null || c === false) continue;
-    e.appendChild(c instanceof Node ? c : document.createTextNode(String(c)));
-  }
+  for (const c of shown(kids)) e.appendChild(c instanceof Node ? c : document.createTextNode(String(c)));
   return e;
+}
+
+/**
+ * Replace el's children with kids, skipping null, undefined and false like `h` does. Use it instead
+ * of el.replaceChildren(...) when a child can be absent: the DOM would render those as "null".
+ */
+export function fill(el, ...kids) {
+  el.replaceChildren(...shown(kids));
+  return el;
 }
 
 const SVG = "http://www.w3.org/2000/svg";

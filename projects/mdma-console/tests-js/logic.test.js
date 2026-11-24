@@ -1,9 +1,14 @@
 // Run with `deno test projects/mdma-console/tests-js/`. Kept out of static/, which is all served.
-import { barTarget, appendOps, editOutcome, insertedCount, addedAndSkipped, speakerRows, metaLine, bandcampSummary, restartPhase, RESTART_TIMEOUT_MS, uploadRows, ingestSummary, inboxFiles, isConverting, fileNote, doneRows, plural, packageRows, updatesSummary, consoleLast } from "../static/js/logic.js";
+import { barTarget, appendOps, editOutcome, insertedCount, addedAndSkipped, speakerRows, metaLine, bandcampSummary, restartPhase, RESTART_TIMEOUT_MS, uploadRows, ingestSummary, inboxFiles, isConverting, fileNote, doneRows, plural, packageRows, updatesSummary, consoleLast, shown } from "../static/js/logic.js";
 
 function eq(actual, expected) {
   if (actual !== expected) throw new Error("expected " + expected + ", got " + actual);
 }
+
+Deno.test("shown: null, undefined and false are dropped; 0 and the empty string stay", () => {
+  eq(JSON.stringify(shown(["a", null, undefined, false, 0, "", "b"])), JSON.stringify(["a", 0, "", "b"]));
+  eq(shown(undefined).length, 0);
+});
 
 Deno.test("package rows: a null update stays null, only the console is self, and it comes last", () => {
   const rows = packageRows([{ name: "mdma-console", version: "1", update_version: "2" }, { name: "mdma-library", version: "1", update_version: null }]);
