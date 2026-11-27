@@ -637,6 +637,40 @@ pub enum IngestSource {
 }
 
 // ============================================================================
+// Layers
+// ============================================================================
+
+/// A layer of the library (ADR-038): each has its own fact log. Closed on
+/// purpose: a new layer is a code change everywhere that matches on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LayerName {
+    /// What the user owns (the default layer).
+    Library,
+    /// Ephemeral items of services such as yt-dlp.
+    Explore,
+    /// Mixes and their tracklists.
+    Mixes,
+}
+
+impl LayerName {
+    /// The name as written on the wire and in the log directory.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            LayerName::Library => "library",
+            LayerName::Explore => "explore",
+            LayerName::Mixes => "mixes",
+        }
+    }
+}
+
+impl fmt::Display for LayerName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+// ============================================================================
 // User Source
 // ============================================================================
 
@@ -1677,6 +1711,20 @@ mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
     use rstest::rstest;
+
+    #[test]
+    fn layer_names_are_lowercase_on_the_wire() {
+        for (layer, wire) in [
+            (LayerName::Library, "\"library\""),
+            (LayerName::Explore, "\"explore\""),
+            (LayerName::Mixes, "\"mixes\""),
+        ] {
+            assert_eq!(serde_json::to_string(&layer).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<LayerName>(wire).unwrap(), layer);
+            assert_eq!(format!("\"{layer}\""), wire);
+        }
+        assert!(serde_json::from_str::<LayerName>("\"other\"").is_err());
+    }
 
     #[test]
     fn beat_grid_info_gives_the_grid_with_the_same_anchor_tempo_and_bar() {

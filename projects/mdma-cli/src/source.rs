@@ -49,10 +49,10 @@ fn sources_in(dir: &std::path::Path, typed: &str) -> Vec<hicli::Candidate> {
 }
 
 impl FromStr for SourceArg {
-    type Err = Infallible;
+    type Err = <mdma_client::SourceName as FromStr>::Err;
 
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
-        Ok(Self(mdma_client::SourceName::new(s)))
+        s.parse().map(Self)
     }
 }
 
@@ -782,7 +782,7 @@ mod tests {
     fn source_positional_arg_parsers_read_one_word() {
         assert_eq!(
             run_arg::<SourceArg>(&["bandcamp"]),
-            Ok(SourceArg(mdma_client::SourceName::new("bandcamp")))
+            Ok(SourceArg(mdma_client::SourceName::new("bandcamp").unwrap()))
         );
         assert_eq!(
             run_arg::<DownloadArg>(&["d-1"]),

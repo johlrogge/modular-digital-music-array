@@ -968,7 +968,7 @@ mod tests {
     fn source_gateway(answer: SourceResponse) -> FakeGateway {
         FakeGateway::start(move |req| match req {
             GatewayRequest::Source { .. } => GatewayResponse::Source {
-                name: SourceName::new("bandcamp"),
+                name: SourceName::new("bandcamp").unwrap(),
                 response: answer.clone(),
             },
             other => GatewayResponse::Error {
@@ -1224,14 +1224,14 @@ mod tests {
                 request: SourceRequest::ListPlaylists,
                 ..
             } => GatewayResponse::Source {
-                name: SourceName::new("bandcamp"),
+                name: SourceName::new("bandcamp").unwrap(),
                 response: SourceResponse::Playlists(playlists.clone()),
             },
             GatewayRequest::Source {
                 request: SourceRequest::ListPlaylistLinks,
                 ..
             } => GatewayResponse::Source {
-                name: SourceName::new("bandcamp"),
+                name: SourceName::new("bandcamp").unwrap(),
                 response: SourceResponse::PlaylistLinks(links.clone()),
             },
             other => GatewayResponse::Error {

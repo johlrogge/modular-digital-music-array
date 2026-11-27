@@ -730,6 +730,14 @@ impl BandcampService {
             SourceRequest::UnlinkPlaylist { local } => {
                 self.update_links(move |links| links.unlink(&local)).await
             }
+
+            // Answered in S2 of ADR-038 §6.5; until then the gateway lists
+            // bandcamp as undescribed.
+            request @ (SourceRequest::Describe
+            | SourceRequest::GetConfig
+            | SourceRequest::SetConfig { .. }) => {
+                SourceResponse::Error(SourceError::unsupported(format!("{:?}", request.kind())))
+            }
         }
     }
 
