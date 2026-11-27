@@ -1,27 +1,20 @@
 #!/bin/sh
 exec 2>&1
 
-CONF=/etc/mdma/bandcamp.conf
-if [ ! -f "$CONF" ]; then
-    echo "ERROR: config file $CONF not found"
-    exit 1
-fi
-
-. "$CONF"
-
-if [ -z "$MDMA_BANDCAMP_USERNAME" ]; then
-    echo "ERROR: MDMA_BANDCAMP_USERNAME is not set in $CONF"
-    exit 1
-fi
-
+# The service reads /etc/mdma/bandcamp.conf (the username) and the cookie file
+# itself, and starts unconfigured when they are missing: it is configured
+# through SetConfig (ADR-038 §6.5), with no restart.
+# SetConfig replaces the conf and the cookies as the 'mdma' user, which takes
+# a group-writable directory (as the console's run script makes it).
+install -d -o root -g mdma -m 2775 /etc/mdma
 mkdir -p /run/mdma/sources /var/lib/mdma
 chown mdma:mdma /run/mdma/sources /var/lib/mdma 2>/dev/null || true
 export RUST_LOG=info
 exec chpst -u mdma /usr/bin/mdma-bandcamp \
+    --conf /etc/mdma/bandcamp.conf \
     --cookies /etc/mdma/bandcamp-cookies.json \
     --downloads-dir /music/downloads \
     --inbox-dir /music/inbox \
     --cache /var/lib/mdma/bandcamp.cache \
     --socket ipc:///run/mdma/sources/bandcamp.sock \
-    --library-socket ipc:///run/mdma/library.sock \
-    --username "$MDMA_BANDCAMP_USERNAME"
+    --library-socket ipc:///run/mdma/library.sock

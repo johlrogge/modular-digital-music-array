@@ -100,6 +100,8 @@ Proposed, 2026-11-27 (Joakim decided the direction).
    - The gateway is already generic. It discovers sockets (`projects/mdma-gateway/src/main.rs:451`, `list_sources`) and pings them for `ListSources` (`:658`). It parses `SourceRequest` as a typed value (`components/gateway_protocol/src/lib.rs:39-42`), so a new request needs a gateway upgrade first.
    - The protocol has Bandcamp-shaped parts. `SourceRequest` is the union of what Bandcamp does (`components/source_protocol/src/lib.rs:44-134`), and `BandcampPlaylistId` lives in the shared crate (`:507`).
    - The library has no runtime dependency on Bandcamp, only vocabulary in the owned facts: `MusicValue::BandcampUrl` (`components/music_facts/src/value.rs:265`) and the opaque `bandcamp.*` service keys (ADR-035).
+   - `void-packages/srcpkgs/mdma-bandcamp/files/rootfs/etc/mdma/bandcamp.conf.example` used to ship a real username, and INSTALL and the beacon's `seed_bandcamp_config` copy it onto every install. It now ships an empty username.
+   - The mdma-bandcamp runit `run` script used to source the conf as root and exit when it was missing. Now the service reads the conf itself (`--conf`) and starts unconfigured.
 2. **Describe.** `SourceRequest::Describe` is answered with `SourceResponse::Description(SourceDescription)`:
    - `name: SourceName` (validated newtype in `playback_primitives`), `version`, `proto: u32`;
    - `capabilities: BTreeSet<Capability>`;
@@ -118,9 +120,20 @@ Proposed, 2026-11-27 (Joakim decided the direction).
    - `ConfigKey` is a validated newtype (`[a-z0-9_]+`).
    - `ConfigFieldKind` is `Text | Secret | File` with a `#[serde(other)] Unknown` fallback. The console renders `Unknown` as an unsupported field.
    - `ConfigValue::{Text, Secret, File}`. `File` is bytes encoded as a JSON array of numbers. Changing that encoding later is a protocol break.
-   - `Secret` and `File` values are redacted in `Debug` and never logged.
-   - `GetConfig` answers `ConfigFieldState::{Text(value), Set, Unset}`, so it never returns a secret or a file.
-   - The source enforces a size cap on values.
+   - `Secret` and `File` values are redacted in `Debug` and never logged. Sources must not log request payloads; they log the request kind and config keys only, so redaction doesn't depend on which value variant a client sent.
+   - `GetConfig` answers `ConfigFieldState::{Text(value), Set, Unset}`, so it never returns a secret or a file. It has a `#[serde(other)] Unknown` fallback, so a later state such as `Invalid { message }` (present but expired, never echoing content) can be added without breaking older consoles.
+   - Describe is static and has no "configured" flag. The console derives it: a source is configured when every `required` field in its `ConfigPage` reads as `Text(_)` or `Set` in `GetConfig`.
+   - `SetConfig` semantics:
+     - It is a merge: keys not in the request keep their stored value. Proto 1 cannot clear a value.
+     - The whole request is validated before anything is written.
+     - Each key is stored atomically, but not across keys. A storage failure is `Internal` and may leave earlier keys stored.
+     - It is idempotent, and clients retry the whole request.
+     - Required fields are not enforced on the merged result.
+   - Size cap: `source_protocol::MAX_CONFIG_VALUE_BYTES` (64 KiB) is the protocol cap. Sources enforce it, and the console checks file size before uploading.
+     - It limits disk use, not request memory, which is bounded by NNG's receive limit (1 MiB default).
+     - `File` is JSON-encoded at up to about 4 bytes per byte, so the cap must stay well under that limit.
+     - A per-field `max_bytes` is added only when a source needs a different limit.
+   - Permissions: `/etc/mdma` is `root:mdma 2775` and group-writable. The planned model is a config directory owned by the service (`mdma:mdma 0700`), with `/etc/mdma` returned to `root:root 0755`. Tracked in #142.
 3. **The gateway aggregates.** `GatewayRequest::DescribeSources` asks every socket in parallel. It replaces the ping as the liveness check, so there is one round trip and one code path. The answer is `SourceEntries { entries: [SourceEntry] }`, a struct variant because `GatewayResponse` is internally tagged. `SourceEntry::{Described(SourceDescription), Undescribed { name, cause }}`, with `UndescribedCause::{Unsupported, TimedOut, Unreachable, Failed}`.
    - Each source is probed in parallel with a 2s timeout. Ping and describe share one probe path.
    - A source that answers `Unsupported` or does not answer in time is `Undescribed`.

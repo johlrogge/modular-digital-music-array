@@ -470,13 +470,57 @@ impl fmt::Debug for ConfigValue {
 
 /// What `GetConfig` says about one field. Only text is shown; a secret or a
 /// file is reported as set or not.
+///
+/// Deserializing is lenient: a state this build does not know, with or without
+/// data, becomes `Unknown`, so one new state cannot make a whole `GetConfig`
+/// reply unreadable. A malformed known state (say `text` without data) also
+/// becomes `Unknown`; that is acceptable for state that is only displayed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
+#[serde(from = "WireState")]
 pub enum ConfigFieldState {
     Text(String),
     Set,
     Unset,
+    /// A state this build does not know, from a newer source.
+    Unknown,
 }
+
+/// The states this build knows, as they are on the wire.
+#[derive(Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+enum KnownState {
+    Text(String),
+    Set,
+    Unset,
+}
+
+/// What `ConfigFieldState` is read as: a known state, or anything else.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum WireState {
+    Known(KnownState),
+    Other(serde::de::IgnoredAny),
+}
+
+impl From<WireState> for ConfigFieldState {
+    fn from(wire: WireState) -> Self {
+        match wire {
+            WireState::Known(KnownState::Text(text)) => ConfigFieldState::Text(text),
+            WireState::Known(KnownState::Set) => ConfigFieldState::Set,
+            WireState::Known(KnownState::Unset) => ConfigFieldState::Unset,
+            WireState::Other(_) => ConfigFieldState::Unknown,
+        }
+    }
+}
+
+/// The most bytes a source should accept for one config value.
+///
+/// It limits disk use, not request memory: the transport's receive limit does
+/// that. A `File` is JSON-encoded as an array of numbers, up to about 4 bytes
+/// per byte of file, so this cap must stay well under NNG's 1 MiB default
+/// receive size.
+pub const MAX_CONFIG_VALUE_BYTES: usize = 64 * 1024;
 
 /// The current config of a source, by field.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -583,6 +627,8 @@ pub enum SourceResponse {
 /// Authentication state of a source service.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum AuthStatus {
+    /// The source has locally usable credentials. They are not checked
+    /// against the upstream service.
     Authenticated,
     NotAuthenticated,
 }
@@ -1828,6 +1874,47 @@ mod tests {
         assert_eq!(parsed.writes, LayerName::Explore);
         assert_eq!(parsed.config, None);
         assert!(Capability::Unknown.requests().is_empty());
+    }
+
+    #[test]
+    fn an_unknown_field_state_deserializes_to_unknown() {
+        for json in [
+            r#"{"type":"hologram"}"#,
+            r#"{"type":"invalid","data":{"message":"x"}}"#,
+            r#"{"type":"text"}"#,
+        ] {
+            let state: ConfigFieldState = serde_json::from_str(json).unwrap();
+            assert_eq!(state, ConfigFieldState::Unknown, "{json}");
+        }
+        for (state, wire) in [
+            (ConfigFieldState::Set, r#"{"type":"set"}"#),
+            (ConfigFieldState::Unset, r#"{"type":"unset"}"#),
+            (
+                ConfigFieldState::Text("a".into()),
+                r#"{"type":"text","data":"a"}"#,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&state).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_str::<ConfigFieldState>(wire).unwrap(),
+                state
+            );
+        }
+        let config: SourceConfig = serde_json::from_str(
+            r#"{"values":{"username":{"type":"text","data":"a"},
+                "cookies":{"type":"invalid","data":{"message":"x"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.values.get(&ConfigKey::new("cookies").unwrap()),
+            Some(&ConfigFieldState::Unknown)
+        );
+        assert_eq!(
+            config.values.get(&ConfigKey::new("username").unwrap()),
+            Some(&ConfigFieldState::Text("a".to_string()))
+        );
+        let text: ConfigFieldState = serde_json::from_str(r#"{"type":"text","data":"a"}"#).unwrap();
+        assert_eq!(text, ConfigFieldState::Text("a".to_string()));
     }
 
     #[test]

@@ -3,6 +3,7 @@ use color_eyre::Result;
 
 mod cache;
 mod check_updates;
+mod config;
 mod ipc;
 mod job;
 mod playlist_links;
@@ -21,6 +22,11 @@ struct Args {
     /// Path to cookies file
     #[arg(long, default_value = "/etc/mdma/bandcamp-cookies.json")]
     cookies: std::path::PathBuf,
+
+    /// Path to the conf file with the Bandcamp username. Need not exist: the
+    /// service starts unconfigured and is configured through SetConfig.
+    #[arg(long, default_value = "/etc/mdma/bandcamp.conf")]
+    conf: std::path::PathBuf,
 
     /// Path to downloads staging directory
     #[arg(long, default_value = "/music/downloads")]
@@ -45,10 +51,6 @@ struct Args {
     /// Audio format to download
     #[arg(long, default_value = "flac")]
     format: String,
-
-    /// Bandcamp username (used for collection sync)
-    #[arg(long, env = "MDMA_BANDCAMP_USERNAME")]
-    username: Option<String>,
 }
 
 fn parse_format(s: &str) -> bandcamp_api::AudioFormat {
@@ -82,6 +84,7 @@ async fn main() -> Result<()> {
     let args = Args::parse();
 
     tracing::info!(
+        conf = %args.conf.display(),
         cookies = %args.cookies.display(),
         downloads_dir = %args.downloads_dir.display(),
         inbox_dir = %args.inbox_dir.display(),
@@ -89,7 +92,6 @@ async fn main() -> Result<()> {
         socket = %args.socket,
         library_socket = %args.library_socket,
         format = %args.format,
-        username = ?args.username,
         "Starting MDMA Bandcamp service"
     );
 
@@ -102,20 +104,20 @@ async fn main() -> Result<()> {
         std::fs::create_dir_all(parent)?;
     }
 
-    // Missing/invalid cookies are not fatal: BandcampService::new logs a single
-    // warning and the service stays up in the NotConfigured state. The console's
-    // cookie upload restarts this service, and cookies are re-read on demand.
+    // A missing conf, username or cookies are not fatal: BandcampService::new
+    // logs a warning and the service stays up in the not-configured state.
+    // SetConfig configures it in process, with no restart.
     let format = parse_format(&args.format);
 
     // Initialize service
     let bandcamp_service = service::BandcampService::new(
         args.cookies,
+        args.conf,
         args.downloads_dir,
         args.inbox_dir,
         args.cache,
         format,
         args.library_socket,
-        args.username,
     )?;
 
     let service = std::sync::Arc::new(bandcamp_service);
