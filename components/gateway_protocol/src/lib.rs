@@ -8,7 +8,8 @@ use admin_ipc_protocol::{AdminRequest, AdminResponse};
 use library_ipc_protocol::{LibraryRequest, LibraryResponse};
 use media_protocol::{Command, Response};
 use serde::{Deserialize, Serialize};
-use source_protocol::{SourceRequest, SourceResponse};
+use source_protocol::{SourceDescription, SourceRequest, SourceResponse};
+use std::fmt;
 
 // ============================================================================
 // SourceName re-export
@@ -44,6 +45,15 @@ pub enum GatewayRequest {
     /// List available music sources (handled by gateway itself).
     #[serde(rename = "list_sources")]
     ListSources,
+
+    /// Describe every source with a socket (handled by gateway itself): asks
+    /// each one `SourceRequest::Describe`, in parallel (ADR-038 §6.5.3).
+    /// Answer with `GatewayResponse::SourceEntries`.
+    ///
+    /// Gateways before this one answer `Invalid request` (see
+    /// [`is_unsupported_request`]).
+    #[serde(rename = "describe_sources")]
+    DescribeSources,
 
     /// Route to the ACID fact store service.
     #[serde(rename = "acid")]
@@ -103,6 +113,58 @@ pub struct NodeIdentity {
 }
 
 // ============================================================================
+// Source descriptions
+// ============================================================================
+
+/// One source with a socket, as `DescribeSources` found it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum SourceEntry {
+    /// The source answered `Describe`.
+    Described(SourceDescription),
+    /// The socket exists but the source could not be described. Present but
+    /// unavailable: the console shows the cause.
+    Undescribed {
+        name: SourceName,
+        cause: UndescribedCause,
+    },
+}
+
+impl SourceEntry {
+    pub fn name(&self) -> &SourceName {
+        match self {
+            SourceEntry::Described(description) => &description.name,
+            SourceEntry::Undescribed { name, .. } => name,
+        }
+    }
+}
+
+/// Why a source with a socket could not be described.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum UndescribedCause {
+    /// It answered `Unsupported`: a source that predates Describe.
+    Unsupported,
+    /// It did not answer in time.
+    TimedOut,
+    /// The request could not be delivered (a stale socket, a refused connection).
+    Unreachable { message: String },
+    /// It answered, but with an error, something unexpected or something unreadable.
+    Failed { message: String },
+}
+
+impl fmt::Display for UndescribedCause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            UndescribedCause::Unsupported => f.write_str("does not support Describe"),
+            UndescribedCause::TimedOut => f.write_str("did not answer in time"),
+            UndescribedCause::Unreachable { message } => write!(f, "unreachable: {message}"),
+            UndescribedCause::Failed { message } => f.write_str(message),
+        }
+    }
+}
+
+// ============================================================================
 // Response Envelope
 // ============================================================================
 
@@ -128,6 +190,15 @@ pub enum GatewayResponse {
     /// List of available source names.
     #[serde(rename = "sources")]
     Sources { names: Vec<SourceName> },
+
+    /// Answer to `DescribeSources`: one entry per source socket.
+    #[serde(rename = "source_entries")]
+    SourceEntries { entries: Vec<SourceEntry> },
+
+    /// A request named a source that has no socket: it is not installed (or
+    /// has stopped). Answered at once, never after a timeout.
+    #[serde(rename = "source_not_installed")]
+    SourceNotInstalled { name: SourceName },
 
     /// Response from the ACID fact store service.
     #[serde(rename = "acid")]
@@ -206,7 +277,7 @@ mod tests {
 
     #[test]
     fn source_name_newtype_roundtrip() {
-        let name = SourceName::new("bandcamp");
+        let name = SourceName::new("bandcamp").unwrap();
         let json = serde_json::to_string(&name).unwrap();
         assert_eq!(json, "\"bandcamp\"");
         let parsed: SourceName = serde_json::from_str(&json).unwrap();
@@ -218,7 +289,7 @@ mod tests {
     #[test]
     fn source_request_roundtrip() {
         let req = GatewayRequest::Source {
-            name: SourceName::new("bandcamp"),
+            name: SourceName::new("bandcamp").unwrap(),
             request: SourceRequest::Sync,
         };
         let json = serde_json::to_string(&req).unwrap();
@@ -227,7 +298,7 @@ mod tests {
         let parsed: GatewayRequest = serde_json::from_str(&json).unwrap();
         match parsed {
             GatewayRequest::Source { name, request } => {
-                assert_eq!(name, SourceName::new("bandcamp"));
+                assert_eq!(name, SourceName::new("bandcamp").unwrap());
                 assert!(matches!(request, SourceRequest::Sync));
             }
             _ => panic!("wrong variant"),
@@ -240,6 +311,80 @@ mod tests {
         let json = serde_json::to_string(&req).unwrap();
         let parsed: GatewayRequest = serde_json::from_str(&json).unwrap();
         assert!(matches!(parsed, GatewayRequest::ListSources));
+    }
+
+    #[test]
+    fn describe_sources_roundtrip() {
+        let json = serde_json::to_string(&GatewayRequest::DescribeSources).unwrap();
+        assert_eq!(json, "{\"service\":\"describe_sources\"}");
+        let parsed: GatewayRequest = serde_json::from_str(&json).unwrap();
+        assert!(matches!(parsed, GatewayRequest::DescribeSources));
+    }
+
+    #[test]
+    fn source_entries_roundtrip() {
+        use source_protocol::{Capability, LayerName};
+        let described = SourceEntry::Described(SourceDescription {
+            name: SourceName::new("bandcamp").unwrap(),
+            version: "1".to_string(),
+            proto: 1,
+            capabilities: [Capability::Purchases].into(),
+            writes: LayerName::Library,
+            config: None,
+        });
+        let entries = vec![
+            described,
+            SourceEntry::Undescribed {
+                name: SourceName::new("old").unwrap(),
+                cause: UndescribedCause::Unsupported,
+            },
+            SourceEntry::Undescribed {
+                name: SourceName::new("slow").unwrap(),
+                cause: UndescribedCause::TimedOut,
+            },
+            SourceEntry::Undescribed {
+                name: SourceName::new("odd").unwrap(),
+                cause: UndescribedCause::Failed {
+                    message: "boom".to_string(),
+                },
+            },
+            SourceEntry::Undescribed {
+                name: SourceName::new("stale").unwrap(),
+                cause: UndescribedCause::Unreachable {
+                    message: "send failed".to_string(),
+                },
+            },
+        ];
+        let resp = GatewayResponse::SourceEntries {
+            entries: entries.clone(),
+        };
+        let json = serde_json::to_string(&resp).unwrap();
+        match serde_json::from_str::<GatewayResponse>(&json).unwrap() {
+            GatewayResponse::SourceEntries { entries: parsed } => assert_eq!(parsed, entries),
+            _ => panic!("wrong variant"),
+        }
+        assert!(json.contains("\"type\":\"undescribed\""), "got: {json}");
+        assert!(json.contains("\"type\":\"timed_out\""), "got: {json}");
+        assert_eq!(entries[1].name(), &SourceName::new("old").unwrap());
+        assert_eq!(
+            UndescribedCause::TimedOut.to_string(),
+            "did not answer in time"
+        );
+    }
+
+    #[test]
+    fn source_not_installed_roundtrip() {
+        let resp = GatewayResponse::SourceNotInstalled {
+            name: SourceName::new("ytdlp").unwrap(),
+        };
+        let json = serde_json::to_string(&resp).unwrap();
+        assert!(json.contains("\"service\":\"source_not_installed\""));
+        match serde_json::from_str::<GatewayResponse>(&json).unwrap() {
+            GatewayResponse::SourceNotInstalled { name } => {
+                assert_eq!(name, SourceName::new("ytdlp").unwrap())
+            }
+            _ => panic!("wrong variant"),
+        }
     }
 
     #[test]
@@ -325,7 +470,10 @@ mod tests {
     #[test]
     fn sources_response_roundtrip() {
         let resp = GatewayResponse::Sources {
-            names: vec![SourceName::new("bandcamp"), SourceName::new("beatport")],
+            names: vec![
+                SourceName::new("bandcamp").unwrap(),
+                SourceName::new("beatport").unwrap(),
+            ],
         };
         let json = serde_json::to_string(&resp).unwrap();
         let parsed: GatewayResponse = serde_json::from_str(&json).unwrap();
@@ -333,7 +481,10 @@ mod tests {
             GatewayResponse::Sources { names } => {
                 assert_eq!(
                     names,
-                    vec![SourceName::new("bandcamp"), SourceName::new("beatport")]
+                    vec![
+                        SourceName::new("bandcamp").unwrap(),
+                        SourceName::new("beatport").unwrap()
+                    ]
                 );
             }
             _ => panic!("wrong variant"),

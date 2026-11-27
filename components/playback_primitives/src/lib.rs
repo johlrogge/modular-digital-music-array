@@ -134,17 +134,45 @@ impl Db for Volume {
     }
 }
 
-/// Identifies a named audio source (e.g. "audio", "bandcamp").
+/// Longest source name accepted.
+const SOURCE_NAME_MAX_LEN: usize = 64;
+
+/// Why a string is not a source name.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum SourceNameError {
+    #[error("source name is empty")]
+    Empty,
+    #[error("source name {0:?} is longer than {SOURCE_NAME_MAX_LEN} characters")]
+    TooLong(String),
+    #[error("source name {0:?} must be lowercase letters, digits, '-' and '_'")]
+    InvalidChar(String),
+}
+
+/// Names a source: a playback source (e.g. "audio") or a music source service
+/// (e.g. "bandcamp"). It is also the name of the service's socket file, so it is
+/// limited to lowercase ASCII letters, digits, '-' and '_' (never a path).
 ///
-/// This is a newtype around `String` to prevent confusion with other string fields
-/// and to centralise the canonical "audio" default.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
+/// A parsed newtype: `new`, `FromStr` and deserialization all validate.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct SourceName(String);
 
 impl SourceName {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self(name.into())
+    pub fn new(name: impl Into<String>) -> Result<Self, SourceNameError> {
+        let name = name.into();
+        if name.is_empty() {
+            return Err(SourceNameError::Empty);
+        }
+        if name.len() > SOURCE_NAME_MAX_LEN {
+            return Err(SourceNameError::TooLong(name));
+        }
+        if !name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+        {
+            return Err(SourceNameError::InvalidChar(name));
+        }
+        Ok(Self(name))
     }
 
     /// Returns the canonical audio source name.
@@ -154,6 +182,22 @@ impl SourceName {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+impl TryFrom<String> for SourceName {
+    type Error = SourceNameError;
+
+    fn try_from(name: String) -> Result<Self, Self::Error> {
+        Self::new(name)
+    }
+}
+
+impl std::str::FromStr for SourceName {
+    type Err = SourceNameError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::new(s)
     }
 }
 
@@ -322,14 +366,30 @@ mod tests {
 
         #[test]
         fn new_constructor_wraps_string() {
-            let s = SourceName::new("bandcamp");
+            let s = SourceName::new("bandcamp").unwrap();
             assert_eq!(s.as_str(), "bandcamp");
         }
 
         #[test]
         fn display_shows_inner_string() {
-            let s = SourceName::new("beatport");
+            let s = SourceName::new("beatport").unwrap();
             assert_eq!(s.to_string(), "beatport");
+        }
+
+        #[test]
+        fn names_that_are_not_socket_file_names_are_rejected() {
+            for ok in ["audio", "yt-dlp", "my_source2"] {
+                assert!(SourceName::new(ok).is_ok(), "{ok}");
+            }
+            for bad in ["", "Bandcamp", "a b", "a/b", "..", "a.b", "a\0b"] {
+                assert!(SourceName::new(bad).is_err(), "{bad:?} accepted");
+            }
+            assert!(matches!(
+                SourceName::new("x".repeat(65)),
+                Err(SourceNameError::TooLong(_))
+            ));
+            assert!("bandcamp".parse::<SourceName>().is_ok());
+            assert!(serde_json::from_str::<SourceName>("\"../x\"").is_err());
         }
 
         #[test]
@@ -343,7 +403,7 @@ mod tests {
 
         #[test]
         fn from_source_name_into_string() {
-            let s = SourceName::new("audio");
+            let s = SourceName::new("audio").unwrap();
             let st: String = s.into();
             assert_eq!(st, "audio");
         }

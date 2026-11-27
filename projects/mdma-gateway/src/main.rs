@@ -1,7 +1,10 @@
 use acid_protocol::{AcidRequest, AcidResponse};
 use clap::Parser;
 use color_eyre::Result;
-use gateway_protocol::{GatewayRequest, GatewayResponse, NodeIdentity, SourceName, IDENTITY_PROTO};
+use gateway_protocol::{
+    GatewayRequest, GatewayResponse, NodeIdentity, SourceEntry, SourceName, UndescribedCause,
+    IDENTITY_PROTO,
+};
 use nng::options::Options;
 use serde::{de::DeserializeOwned, Serialize};
 // Polylith: explicitly names the `service` base crate selected for this binary.
@@ -10,7 +13,7 @@ use serde::{de::DeserializeOwned, Serialize};
 // is the project convention for documenting which base backs this project.
 #[allow(clippy::single_component_path_imports)]
 use service;
-use source_protocol::{SourceRequest, SourceResponse};
+use source_protocol::{SourceError, SourceRequest, SourceResponse};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
@@ -89,9 +92,15 @@ const BACKEND_SEND_TIMEOUT: Duration = Duration::from_secs(1);
 /// accepts its reply cannot hold a worker.
 const FRONTEND_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How long `ListSources` waits for a source to answer a ping. Short, so a hung
-/// source cannot stall the listing for its full 60s request timeout.
-const SOURCE_PING_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long `ListSources` (a ping) and `DescribeSources` wait for a source to
+/// answer. Short, so a hung source cannot stall the answer for its full 60s
+/// request timeout.
+///
+/// Budget: the worst case is a send that fails (up to `BACKEND_SEND_TIMEOUT`),
+/// then the one retry on a fresh socket: its send wait plus this reply wait. That
+/// is 1s + 1s + 2s = 4s, under the clients' 5s request timeout (see
+/// `probe_fits_the_client_timeout`).
+const SOURCE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Stack size of a worker thread: they only parse JSON and block on NNG.
 const WORKER_STACK_SIZE: usize = 256 * 1024;
@@ -414,29 +423,26 @@ where
 /// Connections to source services, made on demand and shared by all workers.
 type SourceCache = Mutex<HashMap<String, Arc<BackendSlot>>>;
 
-/// Get or create the connection slot of a source service.
+/// Get or create the connection slot of a source service. `None`: no socket, so
+/// the source is not installed (or has stopped). A `SourceName` cannot name a path
+/// outside the sources directory.
 fn get_or_connect_source(
     sources_dir: &Path,
-    name: &str,
+    name: &SourceName,
     cache: &SourceCache,
-) -> Result<Arc<BackendSlot>, String> {
-    // Validate source name (prevent path traversal)
-    if name.contains('/') || name.contains("..") || name.contains('\0') {
-        return Err(format!("invalid source name: {}", name));
-    }
-
+) -> Option<Arc<BackendSlot>> {
     // The lock is held only for the lookup/insert, never while talking to a source.
     let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
 
     // A source whose socket file is gone has stopped: evict its slot.
     let socket_path = sources_dir.join(format!("{}.sock", name));
     if !socket_path.exists() {
-        cache.remove(name);
-        return Err(format!("source '{}' not found", name));
+        cache.remove(name.as_str());
+        return None;
     }
 
-    if let Some(slot) = cache.get(name) {
-        return Ok(Arc::clone(slot));
+    if let Some(slot) = cache.get(name.as_str()) {
+        return Some(Arc::clone(slot));
     }
 
     let slot = Arc::new(BackendSlot::source(format!(
@@ -444,27 +450,105 @@ fn get_or_connect_source(
         socket_path.display()
     )));
     cache.insert(name.to_string(), Arc::clone(&slot));
-    Ok(slot)
+    Some(slot)
 }
 
-/// Scan the sources directory for available source sockets.
-fn list_sources(sources_dir: &Path) -> Vec<String> {
+/// Scan the sources directory for available source sockets, by name. A socket
+/// file whose name is not a valid source name is not a source.
+fn list_sources(sources_dir: &Path) -> Vec<SourceName> {
     let entries = match std::fs::read_dir(sources_dir) {
         Ok(entries) => entries,
         Err(_) => return vec![],
     };
 
-    entries
+    let mut names: Vec<SourceName> = entries
         .filter_map(|entry| {
             let entry = entry.ok()?;
             let path = entry.path();
             if path.extension()?.to_str()? == "sock" {
-                path.file_stem()?.to_str().map(|s| s.to_string())
+                SourceName::new(path.file_stem()?.to_str()?).ok()
             } else {
                 None
             }
         })
-        .collect()
+        .collect();
+    names.sort();
+    names
+}
+
+/// How asking one source one question ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Probe {
+    /// The socket is gone: not installed, or it stopped meanwhile.
+    NotInstalled,
+    /// The source answered with these bytes.
+    Reply(Vec<u8>),
+    /// It did not answer within the probe timeout.
+    TimedOut,
+    /// The request could not be delivered, or the connection broke.
+    Unreachable(String),
+}
+
+/// Run `f` for each name on its own thread, all at once. `None`: the thread could
+/// not be started or panicked, so there is no answer for that name.
+fn fan_out<T: Send>(names: &[SourceName], f: impl Fn(&SourceName) -> T + Sync) -> Vec<Option<T>> {
+    std::thread::scope(|scope| {
+        let f = &f;
+        let started: Vec<_> = names
+            .iter()
+            .map(|name| {
+                std::thread::Builder::new()
+                    .stack_size(WORKER_STACK_SIZE)
+                    .spawn_scoped(scope, move || f(name))
+                    .ok()
+            })
+            .collect();
+        started
+            .into_iter()
+            .map(|thread| thread.and_then(|thread| thread.join().ok()))
+            .collect()
+    })
+}
+
+/// A source's entry for a probe of `Describe`. `None` for a source whose socket
+/// vanished since the scan: it is gone, not unavailable.
+fn entry_from_probe(name: &SourceName, probe: Probe) -> Option<SourceEntry> {
+    let undescribed = |cause| SourceEntry::Undescribed {
+        name: name.clone(),
+        cause,
+    };
+    match probe {
+        Probe::NotInstalled => None,
+        Probe::Reply(reply) => Some(entry_from_describe_reply(name, &reply)),
+        Probe::TimedOut => Some(undescribed(UndescribedCause::TimedOut)),
+        Probe::Unreachable(message) => Some(undescribed(UndescribedCause::Unreachable { message })),
+    }
+}
+
+/// Read a source's reply to `Describe` as its entry. `name` is the socket name,
+/// the one requests are routed by, so a source that describes itself under
+/// another name is not trusted.
+fn entry_from_describe_reply(name: &SourceName, reply: &[u8]) -> SourceEntry {
+    let undescribed = |cause| SourceEntry::Undescribed {
+        name: name.clone(),
+        cause,
+    };
+    let failed = |message: String| undescribed(UndescribedCause::Failed { message });
+    match serde_json::from_slice::<SourceResponse>(reply) {
+        Ok(SourceResponse::Description(description)) if description.name == *name => {
+            SourceEntry::Described(description)
+        }
+        Ok(SourceResponse::Description(description)) => failed(format!(
+            "described itself as '{}', not '{}'",
+            description.name, name
+        )),
+        Ok(SourceResponse::Error(SourceError::Unsupported { .. })) => {
+            undescribed(UndescribedCause::Unsupported)
+        }
+        Ok(SourceResponse::Error(e)) => failed(e.to_string()),
+        Ok(_) => failed("unexpected reply to Describe".to_string()),
+        Err(e) => failed(format!("unparseable reply to Describe: {e}")),
+    }
 }
 
 /// Spawn a background thread that subscribes to an IPC Pub0 source and
@@ -595,15 +679,36 @@ struct Gateway {
 }
 
 impl Gateway {
-    /// Whether the named source answers a ping within `SOURCE_PING_TIMEOUT`.
-    fn source_answers_ping(&self, name: &str) -> bool {
-        let Ok(slot) = get_or_connect_source(&self.sources_dir, name, &self.source_cache) else {
-            return false;
+    /// Ask the named source `request`, waiting at most `SOURCE_PROBE_TIMEOUT` for
+    /// the reply. The one short, bounded question to a source, for liveness
+    /// (`ListSources`) and for `DescribeSources`.
+    fn probe_source(&self, name: &SourceName, request: &SourceRequest) -> Probe {
+        let Some(slot) = get_or_connect_source(&self.sources_dir, name, &self.source_cache) else {
+            return Probe::NotInstalled;
         };
-        let ping_bytes = serde_json::to_vec(&SourceRequest::Ping)
-            .expect("SourceRequest::Ping serialization must not fail");
-        slot.exchange_within(&ping_bytes, SOURCE_PING_TIMEOUT)
-            .is_ok()
+        let bytes = serde_json::to_vec(request)
+            .expect("request serialization must not fail for well-formed protocol types");
+        match slot.exchange_within(&bytes, SOURCE_PROBE_TIMEOUT) {
+            Ok(reply) => Probe::Reply(reply),
+            Err(ForwardError::Recv(nng::Error::TimedOut)) => Probe::TimedOut,
+            Err(e) => Probe::Unreachable(e.to_string()),
+        }
+    }
+
+    /// Ask every source with a socket `request`, all at once, ordered by name.
+    fn probe_sources(&self, request: &SourceRequest) -> Vec<(SourceName, Probe)> {
+        let names = list_sources(&self.sources_dir);
+        let probes = fan_out(&names, |name| self.probe_source(name, request));
+        names
+            .into_iter()
+            .zip(probes)
+            .map(|(name, probe)| {
+                let probe = probe.unwrap_or_else(|| {
+                    Probe::Unreachable("the probe did not complete".to_string())
+                });
+                (name, probe)
+            })
+            .collect()
     }
 
     /// Answer one request envelope. Blocks while waiting for the backend, so it
@@ -628,16 +733,24 @@ impl Gateway {
             }
 
             GatewayRequest::Source { name, request } => {
-                match get_or_connect_source(&self.sources_dir, name.as_str(), &self.source_cache) {
-                    Ok(slot) => {
+                match get_or_connect_source(&self.sources_dir, &name, &self.source_cache) {
+                    Some(slot) => {
                         let svc = format!("source '{}'", name);
                         forward_via::<_, SourceResponse>(&slot, &request, &svc, |response| {
                             GatewayResponse::Source { name, response }
                         })
                     }
-                    Err(e) => GatewayResponse::Error { message: e },
+                    None => GatewayResponse::SourceNotInstalled { name },
                 }
             }
+
+            GatewayRequest::DescribeSources => GatewayResponse::SourceEntries {
+                entries: self
+                    .probe_sources(&SourceRequest::Describe)
+                    .into_iter()
+                    .filter_map(|(name, probe)| entry_from_probe(&name, probe))
+                    .collect(),
+            },
 
             GatewayRequest::Acid { request } => guard_acid(&request, |req| {
                 forward_via(&self.acid, req, "acid", |response| GatewayResponse::Acid {
@@ -656,28 +769,14 @@ impl Gateway {
             },
 
             GatewayRequest::ListSources => {
-                // Handle ListSources with optional liveness check
-                let raw_names = list_sources(&self.sources_dir);
-                let mut source_names: Vec<SourceName> =
-                    raw_names.into_iter().map(SourceName::new).collect();
-
                 // Ping all sources at once, briefly, and keep those that answer.
-                let alive: Vec<bool> = std::thread::scope(|scope| {
-                    let pings: Vec<_> = source_names
-                        .iter()
-                        .map(|name| scope.spawn(|| self.source_answers_ping(name.as_str())))
-                        .collect();
-                    pings
-                        .into_iter()
-                        .map(|ping| ping.join().unwrap_or(false))
-                        .collect()
-                });
-                let mut alive = alive.into_iter();
-                source_names.retain(|_| alive.next().unwrap_or(false));
-
-                GatewayResponse::Sources {
-                    names: source_names,
-                }
+                let names = self
+                    .probe_sources(&SourceRequest::Ping)
+                    .into_iter()
+                    .filter(|(_, probe)| matches!(probe, Probe::Reply(_)))
+                    .map(|(name, _)| name)
+                    .collect();
+                GatewayResponse::Sources { names }
             }
         }
     }
@@ -777,6 +876,7 @@ fn guard_acid(
 mod tests {
     use super::*;
     use acid_protocol::FactEntry;
+    use source_protocol::{Capability, LayerName, SourceDescription, DESCRIBE_PROTO};
 
     fn fact() -> FactEntry {
         FactEntry {
@@ -1006,6 +1106,18 @@ mod tests {
     /// A fake source answering every request with `Pong` once `gate` lets it,
     /// serving up to `slots` requests at once.
     fn spawn_fake_source(sources_dir: &Path, name: &str, gate: &Arc<Gate>, slots: usize) {
+        let pong = serde_json::to_vec(&SourceResponse::Pong).unwrap();
+        spawn_fake_source_replying(sources_dir, name, gate, slots, pong);
+    }
+
+    /// Like [`spawn_fake_source`], answering every request with the bytes `reply`.
+    fn spawn_fake_source_replying(
+        sources_dir: &Path,
+        name: &str,
+        gate: &Arc<Gate>,
+        slots: usize,
+        reply: Vec<u8>,
+    ) {
         let socket = nng::Socket::new(nng::Protocol::Rep0).unwrap();
         let slots: Vec<_> = (0..slots)
             .map(|_| BlockingContext::new(&socket).unwrap())
@@ -1020,12 +1132,12 @@ mod tests {
             // Keep the socket alive as long as any slot thread runs.
             let socket = socket.clone();
             let gate = Arc::clone(gate);
+            let reply = reply.clone();
             std::thread::spawn(move || {
                 let _socket = socket;
                 while io.recv(None).is_ok() {
                     gate.hold_request();
-                    let pong = serde_json::to_vec(&SourceResponse::Pong).unwrap();
-                    let _ = io.send(nng::Message::from(&pong[..]), None);
+                    let _ = io.send(nng::Message::from(&reply[..]), None);
                 }
             });
         }
@@ -1092,7 +1204,7 @@ mod tests {
     /// Ping source `name` through the gateway; returns the name the reply is for.
     fn ping_source(address: &str, name: &str) -> String {
         let request = GatewayRequest::Source {
-            name: SourceName::new(name.to_string()),
+            name: SourceName::new(name).unwrap(),
             request: SourceRequest::Ping,
         };
         match ask(address, &request) {
@@ -1254,13 +1366,229 @@ mod tests {
         let dir = temp_dir("evict");
         std::fs::write(dir.join("gone.sock"), b"").unwrap();
         let cache: SourceCache = Mutex::new(HashMap::new());
-        get_or_connect_source(&dir, "gone", &cache).unwrap();
+        let gone = SourceName::new("gone").unwrap();
+        assert!(get_or_connect_source(&dir, &gone, &cache).is_some());
         assert!(cache.lock().unwrap().contains_key("gone"));
 
         std::fs::remove_file(dir.join("gone.sock")).unwrap();
-        let err = get_or_connect_source(&dir, "gone", &cache).err().unwrap();
-        assert_eq!(err, "source 'gone' not found");
+        assert!(get_or_connect_source(&dir, &gone, &cache).is_none());
         assert!(cache.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn list_sources_names_valid_sockets_in_order_and_skips_other_files() {
+        let dir = temp_dir("list-names");
+        for file in ["b.sock", "a.sock", "Bad Name.sock", "notes.txt"] {
+            std::fs::write(dir.join(file), b"").unwrap();
+        }
+        let names: Vec<_> = list_sources(&dir).iter().map(|n| n.to_string()).collect();
+        assert_eq!(names, ["a", "b"]);
+    }
+
+    #[test]
+    fn fan_out_answers_every_name_in_order() {
+        let names: Vec<_> = ["a", "b", "c"]
+            .into_iter()
+            .map(|n| SourceName::new(n).unwrap())
+            .collect();
+        let answers = fan_out(&names, |name| name.to_string().repeat(2));
+        assert_eq!(
+            answers,
+            [
+                Some("aa".to_string()),
+                Some("bb".to_string()),
+                Some("cc".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn probe_fits_the_client_timeout() {
+        // A failed send, then the retry's send and the reply wait.
+        let worst = BACKEND_SEND_TIMEOUT * 2 + SOURCE_PROBE_TIMEOUT;
+        assert!(worst < Duration::from_secs(5), "{worst:?}");
+    }
+
+    #[test]
+    fn a_probe_becomes_its_describe_entry() {
+        let name = SourceName::new("src").unwrap();
+        // The socket vanished since the scan: gone, not unavailable.
+        assert_eq!(entry_from_probe(&name, Probe::NotInstalled), None);
+        let timed_out = entry_from_probe(&name, Probe::TimedOut).unwrap();
+        assert_eq!(cause_of(&timed_out), &UndescribedCause::TimedOut);
+        let unreachable =
+            entry_from_probe(&name, Probe::Unreachable("send failed".into())).unwrap();
+        assert_eq!(
+            cause_of(&unreachable),
+            &UndescribedCause::Unreachable {
+                message: "send failed".to_string()
+            }
+        );
+        let described = entry_from_probe(&name, Probe::Reply(describe_reply("src"))).unwrap();
+        assert!(matches!(described, SourceEntry::Described(_)));
+    }
+
+    /// A socket file nobody listens on: the request cannot be delivered.
+    #[test]
+    fn a_stale_socket_is_unreachable_not_failed() {
+        let _deadline = Deadline::start();
+        let dir = temp_dir("stale");
+        std::fs::write(dir.join("stale.sock"), b"").unwrap();
+        let address = start_gateway(&dir);
+        match ask(&address, &GatewayRequest::DescribeSources) {
+            GatewayResponse::SourceEntries { entries } => {
+                assert_eq!(entries.len(), 1);
+                assert!(
+                    matches!(cause_of(&entries[0]), UndescribedCause::Unreachable { .. }),
+                    "{entries:?}"
+                );
+            }
+            other => panic!("unexpected reply: {other:?}"),
+        }
+    }
+
+    /// A request to a source with no socket is answered at once with a typed
+    /// answer, not after a timeout.
+    #[test]
+    fn a_request_to_a_source_without_a_socket_is_answered_not_installed_at_once() {
+        let _deadline = Deadline::start();
+        let dir = temp_dir("not-installed");
+        let address = start_gateway(&dir);
+
+        let started = std::time::Instant::now();
+        let reply = ask(
+            &address,
+            &GatewayRequest::Source {
+                name: SourceName::new("ytdlp").unwrap(),
+                request: SourceRequest::Describe,
+            },
+        );
+        match reply {
+            GatewayResponse::SourceNotInstalled { name } => assert_eq!(name.as_str(), "ytdlp"),
+            other => panic!("unexpected reply: {other:?}"),
+        }
+        assert!(started.elapsed() < BACKEND_SEND_TIMEOUT);
+    }
+
+    fn describe_reply(name: &str) -> Vec<u8> {
+        serde_json::to_vec(&SourceResponse::Description(SourceDescription {
+            name: SourceName::new(name).unwrap(),
+            version: "1.0.0".to_string(),
+            proto: DESCRIBE_PROTO,
+            capabilities: [Capability::Purchases].into(),
+            writes: LayerName::Library,
+            config: None,
+        }))
+        .unwrap()
+    }
+
+    fn cause_of(entry: &SourceEntry) -> &UndescribedCause {
+        match entry {
+            SourceEntry::Undescribed { cause, .. } => cause,
+            other => panic!("expected undescribed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_describe_reply_becomes_the_entry_of_its_source() {
+        let name = SourceName::new("good").unwrap();
+        match entry_from_describe_reply(&name, &describe_reply("good")) {
+            SourceEntry::Described(d) => assert_eq!(d.name, name),
+            other => panic!("unexpected entry: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unsupported_is_how_an_old_source_answers_describe() {
+        // What mdma-bandcamp before Describe replies to a request it cannot parse.
+        let old = serde_json::to_vec(&SourceResponse::Error(SourceError::unsupported(
+            "unparseable request: unknown variant `Describe`",
+        )))
+        .unwrap();
+        let entry = entry_from_describe_reply(&SourceName::new("old").unwrap(), &old);
+        assert_eq!(cause_of(&entry), &UndescribedCause::Unsupported);
+    }
+
+    #[test]
+    fn other_replies_to_describe_are_undescribed_with_a_message() {
+        let name = SourceName::new("odd").unwrap();
+        let other_error = serde_json::to_vec(&SourceResponse::Error(SourceError::Internal {
+            message: "disk on fire".to_string(),
+        }))
+        .unwrap();
+        let pong = serde_json::to_vec(&SourceResponse::Pong).unwrap();
+        for (reply, expected) in [
+            (other_error, "internal error: disk on fire"),
+            (pong, "unexpected reply to Describe"),
+            (
+                describe_reply("liar"),
+                "described itself as 'liar', not 'odd'",
+            ),
+        ] {
+            let entry = entry_from_describe_reply(&name, &reply);
+            assert_eq!(
+                cause_of(&entry),
+                &UndescribedCause::Failed {
+                    message: expected.to_string()
+                }
+            );
+        }
+        let entry = entry_from_describe_reply(&name, b"not json");
+        assert!(matches!(
+            cause_of(&entry),
+            UndescribedCause::Failed { message } if message.starts_with("unparseable reply")
+        ));
+    }
+
+    /// Every socket is asked at the same time, each within its own timeout, and
+    /// the answers come back ordered by name.
+    #[test]
+    fn describe_sources_asks_all_sockets_in_parallel_and_times_out_the_hung_ones() {
+        let _deadline = Deadline::start();
+        let dir = temp_dir("describe");
+        let open = Gate::new(true);
+        let hung_gate = Gate::new(false);
+        spawn_fake_source_replying(&dir, "good", &open, 1, describe_reply("good"));
+        let old =
+            serde_json::to_vec(&SourceResponse::Error(SourceError::unsupported("x"))).unwrap();
+        spawn_fake_source_replying(&dir, "old", &open, 1, old);
+        spawn_fake_source_replying(&dir, "garbled", &open, 1, b"not json".to_vec());
+        spawn_fake_source_replying(&dir, "hung1", &hung_gate, 1, describe_reply("hung1"));
+        spawn_fake_source_replying(&dir, "hung2", &hung_gate, 1, describe_reply("hung2"));
+        let address = start_gateway(&dir);
+
+        let started = std::time::Instant::now();
+        let reply = ask(&address, &GatewayRequest::DescribeSources);
+        let elapsed = started.elapsed();
+        hung_gate.open();
+
+        let GatewayResponse::SourceEntries { entries } = reply else {
+            panic!("unexpected reply: {reply:?}");
+        };
+        let names: Vec<_> = entries.iter().map(|e| e.name().as_str()).collect();
+        assert_eq!(names, ["garbled", "good", "hung1", "hung2", "old"]);
+        assert!(matches!(
+            cause_of(&entries[0]),
+            UndescribedCause::Failed { .. }
+        ));
+        assert!(matches!(entries[1], SourceEntry::Described(_)));
+        assert_eq!(cause_of(&entries[2]), &UndescribedCause::TimedOut);
+        assert_eq!(cause_of(&entries[3]), &UndescribedCause::TimedOut);
+        assert_eq!(cause_of(&entries[4]), &UndescribedCause::Unsupported);
+        // Two hung sources one after the other would take twice the timeout.
+        assert!(elapsed >= SOURCE_PROBE_TIMEOUT, "{elapsed:?}");
+        assert!(elapsed < SOURCE_PROBE_TIMEOUT * 2, "{elapsed:?}");
+    }
+
+    #[test]
+    fn describe_sources_without_any_socket_is_an_empty_list() {
+        let _deadline = Deadline::start();
+        let dir = temp_dir("describe-none");
+        let address = start_gateway(&dir);
+        match ask(&address, &GatewayRequest::DescribeSources) {
+            GatewayResponse::SourceEntries { entries } => assert!(entries.is_empty()),
+            other => panic!("unexpected reply: {other:?}"),
+        }
     }
 
     /// Regression guard for a clean restart between requests. It is not the proof

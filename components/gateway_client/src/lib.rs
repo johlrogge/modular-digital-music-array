@@ -41,6 +41,21 @@ fn identity_from_response(response: GatewayResponse) -> Result<NodeIdentity, Ide
     }
 }
 
+/// Map a gateway response to a source request's result. A source without a
+/// socket is `ClientError::SourceNotInstalled`, not a generic service error.
+fn source_response_from(response: GatewayResponse) -> Result<SourceResponse, ClientError> {
+    match response {
+        GatewayResponse::Source { response, .. } => Ok(response),
+        GatewayResponse::SourceNotInstalled { name } => {
+            Err(ClientError::SourceNotInstalled(name.to_string()))
+        }
+        GatewayResponse::Error { message } => Err(ClientError::Service(message)),
+        _ => Err(ClientError::Service(
+            "Unexpected response type for source request".to_string(),
+        )),
+    }
+}
+
 /// Client for connecting to the API gateway. A clone shares the socket.
 #[derive(Clone)]
 pub struct GatewayClient {
@@ -130,17 +145,13 @@ impl GatewayClient {
         name: &str,
         req: &SourceRequest,
     ) -> Result<SourceResponse, ClientError> {
+        let name = SourceName::new(name)
+            .map_err(|e| ClientError::Service(format!("invalid source name: {e}")))?;
         let envelope = GatewayRequest::Source {
-            name: SourceName::new(name),
+            name,
             request: req.clone(),
         };
-        match self.request(&envelope)? {
-            GatewayResponse::Source { response, .. } => Ok(response),
-            GatewayResponse::Error { message } => Err(ClientError::Service(message)),
-            _ => Err(ClientError::Service(
-                "Unexpected response type for source request".to_string(),
-            )),
-        }
+        source_response_from(self.request(&envelope)?)
     }
 
     // =========================================================================
@@ -246,6 +257,44 @@ mod tests {
         assert!(matches!(
             identity_from_response(response),
             Err(IdentifyError::Client(ClientError::Service(_)))
+        ));
+    }
+
+    #[test]
+    fn a_source_response_is_returned() {
+        let response = GatewayResponse::Source {
+            name: SourceName::new("bandcamp").unwrap(),
+            response: SourceResponse::Pong,
+        };
+        assert!(matches!(
+            source_response_from(response),
+            Ok(SourceResponse::Pong)
+        ));
+    }
+
+    #[test]
+    fn a_missing_source_is_typed_not_a_generic_error() {
+        let response = GatewayResponse::SourceNotInstalled {
+            name: SourceName::new("ytdlp").unwrap(),
+        };
+        match source_response_from(response) {
+            Err(ClientError::SourceNotInstalled(name)) => assert_eq!(name, "ytdlp"),
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn source_gateway_errors_and_stray_responses_are_service_errors() {
+        let error = GatewayResponse::Error {
+            message: "invalid source name: x".to_string(),
+        };
+        assert!(matches!(
+            source_response_from(error),
+            Err(ClientError::Service(m)) if m == "invalid source name: x"
+        ));
+        assert!(matches!(
+            source_response_from(GatewayResponse::Sources { names: vec![] }),
+            Err(ClientError::Service(_))
         ));
     }
 

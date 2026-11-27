@@ -153,6 +153,8 @@ pub fn gateway_failure_status(error: &gateway_client::ClientError) -> StatusCode
     use gateway_client::ClientError as E;
     match error {
         E::Service(_) | E::Refused(_) => StatusCode::BAD_GATEWAY,
+        // The route exists; the source it fronts does not (ADR-038 §6.3).
+        E::SourceNotInstalled(_) => StatusCode::NOT_FOUND,
         E::Connection(_) | E::Nng(_) | E::Serialization(_) => StatusCode::SERVICE_UNAVAILABLE,
     }
 }

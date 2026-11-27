@@ -76,7 +76,7 @@ Proposed, 2026-11-27 (Joakim decided the direction).
 3. **Graceful degradation, no silent fallback** (ADR-001, ADR-022 §6).
    - Library: an absent layer is left out of `compose`. An unavailable layer is left out and reported in `GET /api/layers` and in the CLI and TUI source note ("explore layer unavailable: <cause>"). Owned reads never fail because of another layer.
    - Console: `GET /api/layers` returns each layer's presence, retention and service presence. Navigation, filters and row badges follow that answer. Routes of an absent service answer a typed "<service> is not installed" error, never a timeout. It joins in the source descriptions from §6.5.3.
-   - Gateway: a request to a source with no socket gets a typed "source not installed" answer at once.
+   - Gateway: a request to a source with no socket gets a typed "source not installed" answer at once: `GatewayResponse::SourceNotInstalled { name }`.
 4. **What making mdma-bandcamp optional takes** (not done by this ADR; it is a follow-up task).
    - Provisioning: split `TARGET_PACKAGES` into core and optional, select the optional ones in the beacon UI, and run `seed_bandcamp_config` only when mdma-bandcamp is selected (today it fails provisioning without the package).
    - Packaging: add a REMOVE script that removes `/var/service/mdma-bandcamp` when not upgrading, and leave `/etc/mdma/bandcamp.conf` and the cookies in place.
@@ -101,20 +101,33 @@ Proposed, 2026-11-27 (Joakim decided the direction).
    - The protocol has Bandcamp-shaped parts. `SourceRequest` is the union of what Bandcamp does (`components/source_protocol/src/lib.rs:44-134`), and `BandcampPlaylistId` lives in the shared crate (`:507`).
    - The library has no runtime dependency on Bandcamp, only vocabulary in the owned facts: `MusicValue::BandcampUrl` (`components/music_facts/src/value.rs:265`) and the opaque `bandcamp.*` service keys (ADR-035).
 2. **Describe.** `SourceRequest::Describe` is answered with `SourceResponse::Description(SourceDescription)`:
-   - `name: SourceName`, `version`, `proto: u32`;
+   - `name: SourceName` (validated newtype in `playback_primitives`), `version`, `proto: u32`;
    - `capabilities: BTreeSet<Capability>`;
    - `writes: LayerName`;
    - `config: Option<ConfigPage>`.
 
    `Capability` is a closed enum with a `#[serde(other)] Unknown`, so a newer source cannot break an older console. Each capability maps to the set of `SourceRequest` variants it allows. `Capability::requests()` in `source_protocol` is the only definition of that mapping. A request outside the source's capabilities is answered with the existing `Unsupported`.
-   - `Purchases`: `Sync`, `ListDownloads`, `CancelDownload`, `PauseAll`, `ResumeAll`, `ResyncItem`, `CheckItem`, `CheckUpdates`.
-   - `PlaylistImport`: `ListPlaylists`, `GetPlaylist`, `ImportPlaylist`.
-   - `PlaylistSync`: `LinkPlaylist`, `UnlinkPlaylist`, `SyncPlaylist`, `ListPlaylistLinks`.
+   - `Purchases`: `Sync`, `ListDownloads`, `CancelDownload`, `PauseAll`, `ResumeAll`, `ResyncItem`, `CheckItem`, `CheckUpdates`, `GetCheckStatus`.
+   - `PlaylistImport`: `ListPlaylists`, `GetPlaylist`, `ImportPlaylist`, `GetImportStatus`.
+   - `PlaylistSync`: `LinkPlaylist`, `UnlinkPlaylist`, `SyncPlaylist`, `ListPlaylistLinks`, `GetPlaylistSyncStatus`.
    - `Config`: `GetConfig`, `SetConfig { values }`. The source validates, stores and reloads its own config. The console then needs neither `bandcamp-api` nor `sv restart`.
    - `Resolve`, `Search`, `Fetch`: the variant names are reserved here. Their requests are defined by the explore fetch/playback follow-up ADR.
+   - Core requests (`Ping`, `GetStatus`, `Describe`) are always allowed and belong to no capability. `SourceStatus` is Bandcamp-shaped today and must be generalised before a second source answers it; otherwise `GetStatus` moves under `Purchases`.
 
-   `ConfigPage { title, fields: [ConfigField { key, label, kind: Text | Secret | File, required }] }` describes a form, nothing more. Secrets are never echoed back by `GetConfig`.
-3. **The gateway aggregates.** `GatewayRequest::DescribeSources` asks every socket in parallel. It replaces the ping as the liveness check, so there is one round trip and one code path. The answer is `SourceEntries([SourceEntry])`, with `SourceEntry::{Described(SourceDescription), Undescribed { name, cause }}`. A source that answers `Unsupported` or does not answer in time is `Undescribed`. `ListSources` stays as it is for old clients. The console's `GET /api/sources` passes the list through. `GET /api/layers` (§6.3) joins it by `writes`.
+   `ConfigPage { title, fields: [ConfigField { key, label, kind: ConfigFieldKind, required }] }` describes a form, nothing more.
+   - `ConfigKey` is a validated newtype (`[a-z0-9_]+`).
+   - `ConfigFieldKind` is `Text | Secret | File` with a `#[serde(other)] Unknown` fallback. The console renders `Unknown` as an unsupported field.
+   - `ConfigValue::{Text, Secret, File}`. `File` is bytes encoded as a JSON array of numbers. Changing that encoding later is a protocol break.
+   - `Secret` and `File` values are redacted in `Debug` and never logged.
+   - `GetConfig` answers `ConfigFieldState::{Text(value), Set, Unset}`, so it never returns a secret or a file.
+   - The source enforces a size cap on values.
+3. **The gateway aggregates.** `GatewayRequest::DescribeSources` asks every socket in parallel. It replaces the ping as the liveness check, so there is one round trip and one code path. The answer is `SourceEntries { entries: [SourceEntry] }`, a struct variant because `GatewayResponse` is internally tagged. `SourceEntry::{Described(SourceDescription), Undescribed { name, cause }}`, with `UndescribedCause::{Unsupported, TimedOut, Unreachable, Failed}`.
+   - Each source is probed in parallel with a 2s timeout. Ping and describe share one probe path.
+   - A source that answers `Unsupported` or does not answer in time is `Undescribed`.
+   - A socket that disappears mid-scan is left out (absent), not reported as `Undescribed`.
+   - A hung source adds up to the timeout to every `DescribeSources`, so the console must not call it on every page load.
+
+   `ListSources` stays as it is for old clients. The console's `GET /api/sources` passes the list through. `GET /api/layers` (§6.3) joins it by `writes`.
 4. **Presence and capability are separate facts.**
    - No socket: the source is absent and its UI is hidden.
    - A socket but `Undescribed`: the source is present but unavailable, and the console shows its cause.
@@ -135,6 +148,10 @@ Proposed, 2026-11-27 (Joakim decided the direction).
 
    There is no separate gateway route for mixes.
 8. **Deployment.** mdma-gateway is upgraded before or with any source that answers Describe, and before the console that sends `DescribeSources`. An old gateway answers `Invalid request`, and the console treats that as "every source `Undescribed`". It never falls back to hardcoded Bandcamp.
+   - `GatewayResponse` has no unknown-variant fallback, so clients older than this change can't parse `SourceNotInstalled`. It's cosmetic: they only hit it for a non-existent source name.
+   - The gateway parses Describe replies typed, so `Capability::Unknown` is lossy. A new capability needs a gateway upgrade as well as a console upgrade, or a later change to relay the Description raw.
+   - `LayerName` is deliberately closed: a source that writes a layer this build doesn't know is `Undescribed`.
+   - **Wire casing:** new protocol types use snake_case, matching the gateway envelope.
 
 ### 7. Deployment
 
