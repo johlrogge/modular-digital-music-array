@@ -649,8 +649,8 @@ pub enum LayerName {
     Library,
     /// Ephemeral items of services such as yt-dlp.
     Explore,
-    /// Mixes and their tracklists.
-    Mixes,
+    /// Recordings and their tracklists.
+    Recordings,
 }
 
 impl LayerName {
@@ -659,7 +659,7 @@ impl LayerName {
         match self {
             LayerName::Library => "library",
             LayerName::Explore => "explore",
-            LayerName::Mixes => "mixes",
+            LayerName::Recordings => "recordings",
         }
     }
 }
@@ -1717,7 +1717,7 @@ mod tests {
         for (layer, wire) in [
             (LayerName::Library, "\"library\""),
             (LayerName::Explore, "\"explore\""),
-            (LayerName::Mixes, "\"mixes\""),
+            (LayerName::Recordings, "\"recordings\""),
         ] {
             assert_eq!(serde_json::to_string(&layer).unwrap(), wire);
             assert_eq!(serde_json::from_str::<LayerName>(wire).unwrap(), layer);

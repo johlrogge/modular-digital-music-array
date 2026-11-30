@@ -234,11 +234,21 @@ fn status_lines(
         .filter_map(|c| serde_json::to_value(c).ok())
         .filter_map(|v| v.as_str().map(str::to_string))
         .collect();
+    let writes = if description.writes.is_empty() {
+        "nothing".to_string()
+    } else {
+        description
+            .writes
+            .iter()
+            .map(|layer| layer.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     let mut lines = vec![
         format!("Source: {} v{}", description.name, description.version),
         "=".repeat(40),
         format!("Capabilities:      {}", capabilities.join(", ")),
-        format!("Writes:            {}", description.writes),
+        format!("Writes:            {}", writes),
     ];
     if let Some(config) = config {
         let missing: Vec<&str> = description
@@ -970,7 +980,7 @@ mod tests {
             version: "1.2".to_string(),
             proto: source_protocol::DESCRIBE_PROTO,
             capabilities: capabilities.iter().copied().collect(),
-            writes: source_protocol::LayerName::Library,
+            writes: [source_protocol::LayerName::Library].into(),
             config: Some(ConfigPage {
                 title: "Bandcamp".to_string(),
                 fields: vec![field("username", "Username"), field("cookies", "Cookies")],
@@ -1006,6 +1016,23 @@ mod tests {
                 "Missing:           Cookies",
             ]
         );
+    }
+
+    #[test]
+    fn status_lists_written_layers_or_nothing() {
+        use source_protocol::LayerName;
+        let mut description = described(&[]);
+        for (writes, expected) in [
+            (vec![], "Writes:            nothing"),
+            (
+                vec![LayerName::Library, LayerName::Recordings],
+                "Writes:            library, recordings",
+            ),
+        ] {
+            description.writes = writes.into_iter().collect();
+            let lines = status_lines(&description, None, None);
+            assert!(lines.contains(&expected.to_string()), "{lines:?}");
+        }
     }
 
     #[test]

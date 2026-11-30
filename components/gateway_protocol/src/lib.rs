@@ -379,7 +379,7 @@ mod tests {
             version: "1".to_string(),
             proto: 1,
             capabilities: [Capability::Purchases].into(),
-            writes: LayerName::Library,
+            writes: [LayerName::Library].into(),
             config: None,
         });
         let entries = vec![

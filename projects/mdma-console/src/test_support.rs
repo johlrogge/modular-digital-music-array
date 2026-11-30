@@ -195,7 +195,7 @@ pub fn bandcamp_description() -> SourceDescription {
             Capability::Config,
         ]
         .into(),
-        writes: LayerName::Library,
+        writes: [LayerName::Library].into(),
         config: Some(ConfigPage {
             title: "Bandcamp".to_string(),
             fields: vec![

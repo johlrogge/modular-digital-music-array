@@ -58,7 +58,7 @@ pub fn description() -> SourceDescription {
             Capability::PlaylistSync,
             Capability::Config,
         ]),
-        writes: LayerName::Library,
+        writes: BTreeSet::from([LayerName::Library]),
         config: Some(config_page()),
     }
 }
@@ -309,7 +309,7 @@ mod tests {
         assert_eq!(d.name.as_str(), "bandcamp");
         assert_eq!(d.version, env!("CARGO_PKG_VERSION"));
         assert_eq!(d.proto, DESCRIBE_PROTO);
-        assert_eq!(d.writes, LayerName::Library);
+        assert_eq!(d.writes, BTreeSet::from([LayerName::Library]));
         assert_eq!(
             d.capabilities,
             BTreeSet::from([

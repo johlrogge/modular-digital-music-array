@@ -356,8 +356,8 @@ pub struct SourceDescription {
     /// Version of this payload (`DESCRIBE_PROTO`).
     pub proto: u32,
     pub capabilities: BTreeSet<Capability>,
-    /// The layer the source writes its facts to.
-    pub writes: LayerName,
+    /// The layers the source writes its facts to; may be empty.
+    pub writes: BTreeSet<LayerName>,
     /// The form for the source's config; `None` when it has none.
     pub config: Option<ConfigPage>,
 }
@@ -1088,7 +1088,7 @@ mod tests {
             version: "1".into(),
             proto: DESCRIBE_PROTO,
             capabilities: [Capability::Config].into(),
-            writes: LayerName::Library,
+            writes: [LayerName::Library].into(),
             config: None,
         };
         for kind in RequestKind::ALL {
@@ -1209,7 +1209,7 @@ mod tests {
             version: "1".into(),
             proto: DESCRIBE_PROTO,
             capabilities: capabilities.iter().copied().collect(),
-            writes: LayerName::Library,
+            writes: [LayerName::Library].into(),
             config: None,
         };
         assert!(described(&[Capability::Purchases]).allows(&SourceRequest::GetQueueStatus));
@@ -1847,7 +1847,7 @@ mod tests {
             version: "0.30.0".to_string(),
             proto: DESCRIBE_PROTO,
             capabilities: BTreeSet::from([Capability::Purchases, Capability::Config]),
-            writes: LayerName::Library,
+            writes: [LayerName::Library].into(),
             config: Some(ConfigPage {
                 title: "Bandcamp".to_string(),
                 fields: vec![
@@ -1980,7 +1980,7 @@ mod tests {
     fn description_roundtrips_and_names_capabilities_on_the_wire() {
         let description = sample_description();
         let json = serde_json::to_string(&description).unwrap();
-        assert!(json.contains("\"writes\":\"library\""), "got: {json}");
+        assert!(json.contains("\"writes\":[\"library\"]"), "got: {json}");
         assert!(json.contains("\"capabilities\":[\"purchases\",\"config\"]"));
         assert!(json.contains("\"kind\":\"text\""), "got: {json}");
         let parsed: SourceDescription = serde_json::from_str(&json).unwrap();
@@ -1988,15 +1988,33 @@ mod tests {
     }
 
     #[test]
+    fn writes_roundtrips_empty_and_with_two_layers() {
+        let mut description = sample_description();
+        for (writes, wire) in [
+            (BTreeSet::new(), "\"writes\":[]"),
+            (
+                BTreeSet::from([LayerName::Recordings, LayerName::Library]),
+                "\"writes\":[\"library\",\"recordings\"]",
+            ),
+        ] {
+            description.writes = writes;
+            let json = serde_json::to_string(&description).unwrap();
+            assert!(json.contains(wire), "got: {json}");
+            let parsed: SourceDescription = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed, description);
+        }
+    }
+
+    #[test]
     fn an_unknown_capability_deserializes_to_unknown() {
         let json = r#"{"name":"x","version":"1","proto":1,
-            "capabilities":["purchases","teleport"],"writes":"explore","config":null}"#;
+            "capabilities":["purchases","teleport"],"writes":["explore"],"config":null}"#;
         let parsed: SourceDescription = serde_json::from_str(json).unwrap();
         assert_eq!(
             parsed.capabilities,
             BTreeSet::from([Capability::Purchases, Capability::Unknown])
         );
-        assert_eq!(parsed.writes, LayerName::Explore);
+        assert_eq!(parsed.writes, BTreeSet::from([LayerName::Explore]));
         assert_eq!(parsed.config, None);
         assert!(Capability::Unknown.requests().is_empty());
     }

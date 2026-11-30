@@ -1476,7 +1476,7 @@ mod tests {
             version: "1.0.0".to_string(),
             proto: DESCRIBE_PROTO,
             capabilities: [Capability::Purchases].into(),
-            writes: LayerName::Library,
+            writes: [LayerName::Library].into(),
             config: None,
         }))
         .unwrap()
