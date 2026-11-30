@@ -12,6 +12,7 @@
 // Rust (text search included: the browser never matches text); this file only sorts, pages and groups.
 
 import { bpmText, plural } from "./format.js";
+import { classify, reason } from "./errors.js";
 
 const collator = new Intl.Collator(undefined, { sensitivity: "base", numeric: true });
 
@@ -114,6 +115,12 @@ export function bandcampSummary(s) {
     paused: !!s.paused,
     pauseLabel: s.paused ? "Resume downloads" : "Pause downloads",
   };
+}
+
+/** The line that says how Bandcamp is: the status's words, "not running" when the source is unavailable (503), else why the status failed (`error`). */
+export function bandcampLine(status, error) {
+  if (!error) return bandcampSummary(status).auth;
+  return classify(error) === "unavailable" ? bandcampSummary(null).auth : reason(error);
 }
 
 /** The package that is this console: updating it restarts the page's own server. */

@@ -11,6 +11,8 @@
 // "sort"; typing only calls the bar's onChange.
 import { $, $$, h, icon, store, api, emit, on, openMenu, toast, keyText, renderRoute } from "./core.js";
 import { filterGroups, isNarrowedBy, LIKED, markLabel, RANGES, rangeOn } from "./logic.js";
+import { failure, reason } from "./errors.js";
+import { lifetime } from "./poll.js";
 
 /** Key of the Library view's narrowing state. */
 export const LIBRARY_KEY = "lib";
@@ -531,8 +533,8 @@ function narrowBar(o) {
 
 /* ============================================================ narrowed view */
 
-/** What a view shows in place of rows when the server did not answer. */
-export const SEARCH_FAILED_NOTE = ["Search unavailable", "The library didn't answer. Try again in a moment."];
+/** What a view shows in place of rows when the search failed with `error` (the `error` of a { kind: "failed" } state). */
+export const searchFailedNote = (error) => ["Search unavailable", reason(error) + " Try again in a moment."];
 /** What a view shows in place of rows when the filters leave nothing. */
 export const FILTERS_EMPTY_NOTE = ["Nothing matches these filters", "Try a wider tempo range or turn on keys that mix well."];
 
@@ -550,12 +552,12 @@ export const FILTERS_EMPTY_NOTE = ["Nothing matches these filters", "Try a wider
  * filters (null when nothing is narrowed). o.render(state, ctx): draw the rows, where `state` is
  *   { kind: "all" }               nothing is narrowed: show everything;
  *   { kind: "matched", data }     the server's answer, as fetch parsed it;
- *   { kind: "failed" }            the server did not answer.
+ *   { kind: "failed", error }     the search failed, and why.
  * and ctx is { keep, text, f, narrowed, nFilters }: the state the answer belongs to, taken before
  * the request went out.
  *
  * Failure policy: on { kind: "failed" } the view must show no rows (never the unfiltered ones)
- * and say the search failed (SEARCH_FAILED_NOTE is the standard wording). The controller toasts
+ * and say the search failed (searchFailedNote is the standard wording). The controller toasts
  * once per query state. A reply that is no longer the latest, or arrives after dispose(), is
  * dropped.
  *
@@ -570,7 +572,7 @@ export function narrowedView(o) {
   const el = h("div");
   const val = (v) => (typeof v === "function" ? v() : v);
   const next = latest();
-  let alive = true;
+  const life = lifetime();
   let barEl = null;
   let toastedFor = null; // the query state whose failure was already toasted
 
@@ -588,7 +590,7 @@ export function narrowedView(o) {
   }
 
   async function run({ bar = false, keep = false } = {}) {
-    if (!alive) return;
+    if (life.gone) return;
     const fresh = next();
     if (bar || !barEl) {
       if (barEl) barEl.dispose();
@@ -611,14 +613,14 @@ export function narrowedView(o) {
       const data = await o.fetch(text, f);
       state = data === null || data === undefined ? { kind: "all" } : { kind: "matched", data };
     } catch (e) {
-      state = { kind: "failed" };
+      state = { kind: "failed", error: e };
     }
-    if (!alive || !fresh()) return;
+    if (life.gone || !fresh()) return;
     if (state.kind === "failed") {
       const qs = matchQuery(f, text);
       if (toastedFor !== qs) {
         toastedFor = qs; // once per query state, not on every re-render
-        toast("Couldn't search");
+        toast(failure("search", state.error));
       }
     } else {
       toastedFor = null;
@@ -626,17 +628,9 @@ export function narrowedView(o) {
     o.render(state, ctx);
   }
 
-  const offs = [on("filters", (key) => key === o.key && refresh({ bar: true }))];
-  if (o.sort) offs.push(on("sort", () => refresh({ bar: true })));
+  life.onEnd(on("filters", (key) => key === o.key && refresh({ bar: true })));
+  if (o.sort) life.onEnd(on("sort", () => refresh({ bar: true })));
+  life.onEnd(() => barEl && barEl.dispose());
 
-  return {
-    el,
-    refresh,
-    focus: () => barEl && barEl.focusInput(),
-    dispose() {
-      alive = false;
-      for (const off of offs) off();
-      if (barEl) barEl.dispose();
-    },
-  };
+  return { el, refresh, focus: () => barEl && barEl.focusInput(), dispose: life.end };
 }

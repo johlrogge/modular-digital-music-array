@@ -6,7 +6,7 @@ import { greeting } from "./format.js";
 import { art } from "./art.js";
 import { groupAlbums, groupArtists, sortTracks, collate, visiblePlaylists, LIKED, markLabel } from "./logic.js";
 import { topbar, pagedList, thead, bulkBar, emptyNote, albumCard, artistCard, playlistCard, playlistTile, recentAlbums, narrowedTracks } from "./lists.js";
-import { narrowedView, matchLibrary, filterCount, setSort, LIBRARY_KEY, SEARCH_FAILED_NOTE, FILTERS_EMPTY_NOTE } from "./narrow.js";
+import { narrowedView, matchLibrary, filterCount, setSort, LIBRARY_KEY, searchFailedNote, FILTERS_EMPTY_NOTE } from "./narrow.js";
 import { backLink, NONE } from "./collections.js";
 import { askNewPlaylist } from "./playlist.js";
 
@@ -132,7 +132,7 @@ function viewLibrary(root, params, query) {
     region.appendChild(box);
 
     if (failed) {
-      box.appendChild(emptyNote(...SEARCH_FAILED_NOTE));
+      box.appendChild(emptyNote(...searchFailedNote(state.error)));
     } else if (!store.order.length) {
       box.appendChild(emptyNote("No music yet", "Your library is empty or still loading."));
     } else if (!counts[tab]) {

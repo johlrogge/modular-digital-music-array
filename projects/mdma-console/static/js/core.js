@@ -30,6 +30,7 @@
 import { LIKED, markLabel, shown, trackTitle } from "./logic.js";
 import { paddedCount, plural } from "./format.js";
 import { match, parseHash } from "./routeMatch.js";
+import { failure, isConflict, isDown, nodeSaid, nodeWords, reason } from "./errors.js";
 
 /* ============================================================ store + events */
 
@@ -434,7 +435,7 @@ const reported = new Set();
 
 function loadFailed(kind, label, e) {
   // No answer or a broken server means offline; a 4xx (e.g. route not there yet) is not.
-  if (e instanceof ApiError && (e.status === 0 || e.status >= 500)) setOffline(true);
+  if (isDown(e)) setOffline(true);
   if (!reported.has(kind)) {
     reported.add(kind);
     toast("Couldn't load " + label);
@@ -583,10 +584,6 @@ export function onView(evt, fn) {
   return off;
 }
 
-export function currentRoute() {
-  return currentView;
-}
-
 function teardown() {
   for (const off of viewOffs) off();
   viewOffs = [];
@@ -680,18 +677,18 @@ async function queueCall(path, body, stale = "Up next changed, try again") {
     if (b && Array.isArray(b.queue)) applyQueue(b.queue);
     const queued = b && b.queued > 0 ? b.queued : 0;
     if (b && b.stage === "start") {
-      toast("Queued, but couldn't start: " + (e.message || "error"));
+      toast("Queued, but couldn't start: " + reason(e));
       refreshPlayer();
-    } else if (e instanceof ApiError && e.status === 409 && e.message === "busy" && queued) {
+    } else if (isConflict(e) && nodeSaid(e) === "busy" && queued) {
       toast("Queued " + queued + "; something else started playing");
       refreshPlayer();
-    } else if (e instanceof ApiError && e.status === 409 && e.message === "busy") {
+    } else if (isConflict(e) && nodeSaid(e) === "busy") {
       toast("Something is already playing. Use Queue next or Queue last.");
       refreshPlayer();
-    } else if (e instanceof ApiError && e.status === 409) {
+    } else if (isConflict(e)) {
       toast(stale);
     } else {
-      toast("Couldn't change Up next: " + (e.message || "error"));
+      toast(failure("change Up next", e));
       refreshPlayer();
     }
     return null;
@@ -788,7 +785,7 @@ async function markCall(action, hash, mark) {
   try {
     body = await api("/api/marks", { body: { action, hashes: [hash], mark } });
   } catch (e) {
-    toast("Couldn't change the mark: " + (e.message || "error"));
+    toast(failure("change the mark", e));
     return null;
   }
   settled(body);
@@ -842,7 +839,7 @@ async function energyCall(hashes, level) {
   try {
     body = await api("/api/energy", { body: { hashes, level } });
   } catch (e) {
-    toast("Couldn't set the energy: " + (e.message || "error"));
+    toast(failure("set the energy", e));
     return null;
   }
   settled(body);
@@ -899,7 +896,7 @@ async function playerAction(path, body, what) {
     applyPlayer(await api(path, { method: "POST", body }));
     return true;
   } catch (e) {
-    toast(e instanceof ApiError && e.status === 409 ? e.message : "Couldn't " + what + (e.message ? ": " + e.message : ""));
+    toast(isConflict(e) ? nodeWords(e) : failure(what, e));
     return false;
   } finally {
     transportBusy = false;

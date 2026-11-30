@@ -3,10 +3,12 @@
 // `restoreBinned`). Restore answers 409 when the name is taken: the row then asks "Restore as…"
 // with an input where the user types a name (core.js askName; the console never suggests one).
 // Purge and Empty bin cannot be undone, so they confirm.
-import { fill, h, icon, kicker, route, api, enc, plural, toast, confirmDlg, loadPlaylists, askName, ApiError } from "./core.js";
+import { fill, h, icon, kicker, route, api, enc, plural, toast, confirmDlg, loadPlaylists, askName } from "./core.js";
+import { failure, isConflict, isGone } from "./errors.js";
+import { lifetime } from "./poll.js";
 import { ago } from "./format.js";
-import { pageHead, LIBRARY_LINK } from "./collections.js";
-import { emptyNote } from "./lists.js";
+import { pageHead } from "./collections.js";
+import { emptyNote, failedNote } from "./lists.js";
 
 /** The sentence for a restore whose name is taken, said once for every place that asks for another name. */
 const taken = (name) => "There is already a playlist called “" + name + "”. Type another name.";
@@ -22,14 +24,13 @@ export async function restoreBinned(id, as) {
     await loadPlaylists();
     return done;
   } catch (e) {
-    if (e instanceof ApiError && e.status === 409) return { taken: true };
-    const gone = e instanceof ApiError && e.status === 404;
-    toast(gone ? "That playlist is no longer in the bin" : "Couldn't restore: " + e.message);
+    if (isConflict(e)) return { taken: true };
+    toast(failure("restore", e, { 404: "That playlist is no longer in the bin" }));
   }
 }
 
 function viewBin(root) {
-  let gone = false;
+  const life = lifetime();
   const heading = pageHead(root, { href: "#/library/playlists", text: "Library" }, "Bin").querySelector("h1");
   const head = h("div", { class: "section-head", style: "margin-top:var(--s-3)" });
   const body = h("div");
@@ -41,13 +42,13 @@ function viewBin(root) {
     try {
       entries = await api("/api/bin");
     } catch (e) {
-      if (!gone) {
+      if (!life.gone) {
         head.replaceChildren();
-        body.replaceChildren(emptyNote("Couldn't load the bin", "Open it again in a moment. ", LIBRARY_LINK));
+        body.replaceChildren(...failedNote("Couldn't load the bin", e, () => draw(false)));
       }
       return;
     }
-    if (gone) return;
+    if (life.gone) return;
     const count = h("h2", {}, ["Playlists ", kicker(entries.length)]);
     const onEmpty = () => {
       const text = "This permanently deletes " + plural(entries.length, "playlist") + ". It can't be undone.";
@@ -65,7 +66,7 @@ function viewBin(root) {
       await api("/api/bin", { method: "DELETE" });
       toast("Bin emptied");
     } catch (e) {
-      toast("Couldn't empty the bin: " + e.message);
+      toast(failure("empty the bin", e));
     }
     draw(true);
   }
@@ -101,7 +102,7 @@ function viewBin(root) {
         try {
           await api("/api/bin/" + enc(e.id), { method: "DELETE" });
         } catch (err) {
-          if (!(err instanceof ApiError && err.status === 404)) toast("Couldn't purge: " + err.message);
+          if (!isGone(err)) toast(failure("purge", err));
         }
         draw(true);
       });
@@ -114,9 +115,7 @@ function viewBin(root) {
   }
 
   draw(false);
-  return () => {
-    gone = true;
-  };
+  return life.end;
 }
 
 /** Register the bin's view. app.js calls it. */
