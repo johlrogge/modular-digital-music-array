@@ -6,14 +6,15 @@ Proposed, 2026-11-27 (Joakim decided the direction).
 
 - **Amends:** ADR-001 (one writer, many logs), ADR-021 (one replica per log), ADR-030 (§1, §6, §7 per layer), ADR-035 §4.1 (sorting is per log; a layer is never inferred from an entity).
 - **Builds on:** ADR-004 (one fold), ADR-018/ADR-020 (source identity), ADR-022 (build-time client facts), ADR-035 (services write facts through the library).
-- **Follow-ups (not decided here, open questions for Joakim):** promotion on purchase; explore playlists; the explore fetch cache and playback; the mixes pipeline.
+- **Follow-ups (not decided here, open questions for Joakim):** promotion on purchase; explore playlists; the explore fetch cache and playback; the recordings pipeline (formerly "mixes", ADR-039).
+- **Amended by ADR-039 (proposed):** §1.1, §2, §3.1, §3.2, §3.4, §6.2, §6.5.2, §6.5.3, §6.5.7, §6.5.8 and open question 4. The "mixes" layer is renamed "recordings".
 
 ## Context
 
-- Joakim wants material the user does not own in the library: explore (yt-dlp backed, ships to beta testers) and mixes (recorded or imported sets).
+- Joakim wants material the user does not own in the library: explore (yt-dlp backed, ships to beta testers) and recordings (recorded sets and other own recordings; ADR-039, formerly "mixes").
 - Today every fact lives in one log, `/metadata/facts.jsonl`, written only by ACID (ADR-001). Clients replicate it whole (ADR-021) and fold it locally (ADR-030).
 - An entity counts as live as soon as it has any provenance (ADR-035 Context). Any non-owned fact folded by the owned fold becomes a ghost track.
-- Explore material is ephemeral: it is compacted or dropped. The owned log is append-only and backed up. Mixes are permanent but are not owned tracks.
+- Explore material is ephemeral: it is compacted or dropped. The owned log is append-only and backed up. Recordings are permanent but are not owned tracks.
 - Explore must be optional, and in future so must Bandcamp. Today the console, the provisioning and the packaging assume Bandcamp (§6.5.1).
 
 ## Decision
@@ -23,7 +24,7 @@ Proposed, 2026-11-27 (Joakim decided the direction).
 1. **Layout.**
    - `library`: `/metadata/facts.jsonl` with `facts.epoch` (unchanged, the owned layer).
    - `explore`: `/metadata/layers/explore/facts.jsonl` with its own `facts.epoch`.
-   - `mixes`: `/metadata/layers/mixes/facts.jsonl` with its own `facts.epoch`.
+   - `recordings`: `/metadata/layers/recordings/facts.jsonl` with its own `facts.epoch`. (Amended by ADR-039 §4.1: was `mixes`.)
 2. **One ACID process, named logs.** `AcidRequest::{WriteFacts, RetractFacts, ReadStream, ReadEntity}` gain `log: LogName`. It defaults to `library` through serde and is skipped when serialised as `library`, so every existing client and line is unchanged. `StreamChunk` and `StreamDiverged` name their log.
    - `LogName` is a validated newtype (`[a-z0-9-]+`) in `acid_protocol`. ACID stays schemaless: it maps a name to a path and knows nothing about layers.
    - **A log exists if its directory exists.** `library` always exists. For any other name, ACID creates the file and epoch on the first write into an existing `layers/<name>/` directory. A write to a log with no directory is `UnknownLog`. A read of one is `LogAbsent { log }`, which is distinct from an empty log.
@@ -32,25 +33,25 @@ Proposed, 2026-11-27 (Joakim decided the direction).
 
 ### 2. Layer is data
 
-- `LayerName` is a closed enum `Library | Explore | Mixes` in `library_ipc_protocol`. Each value maps to exactly one `LogName`. An unknown name on the wire is an error, never a default.
+- `LayerName` is a closed enum `Library | Explore | Recordings` in `library_ipc_protocol` (amended by ADR-039 §4.1: was `Mixes`). Each value maps to exactly one `LogName`. An unknown name on the wire is an error, never a default.
 - `Layer { name: LayerName, retention: Retention }`, with `Retention::{Permanent, Ephemeral { policy: RetentionPolicy }}`.
-  - `library` and `mixes` are `Permanent`. Their logs are never compacted or rewritten.
+  - `library` and `recordings` are `Permanent`. Their logs are never compacted or rewritten.
   - `explore` is `Ephemeral`. Its log may be compacted, which means a rewrite with a new epoch done with ACID stopped (ADR-017 §6.9 discipline). The shape of `RetentionPolicy` is decided by the explore follow-up ADR.
 - A layer is not a polylith interface and not a trait. The layer set is data in code: what differs per layer is the entity key and the fold's value type (§3), not swappable behaviour.
 
 ### 3. Each layer is folded separately
 
-1. `library_projection`'s fold becomes generic over the entity key: `Projection<K>`, with `K = ContentHash` for owned and mixes and `K = ExploreRef` for explore.
+1. `library_projection`'s fold becomes generic over the entity key: `Projection<K>`, with `K = ContentHash` for owned, `K = ExploreRef` for explore, and `RecordingsProjection` (keyed by `RecordingId`, see below) for recordings.
    - `ExploreRef` is a parsed newtype (a provider and a provider id, both domain types, never `ExploreRef(String)`). Its entity string is `explore:<provider>:<id>`. The exact shape belongs to the explore follow-up ADR.
-   - Mixes are keyed by `ContentHash` of the mix file but folded from the mixes log only, so a mix never appears as an owned track.
-2. **Composition is one pure function** in `library_projection`: `compose(&LayerViews) -> Vec<CatalogRow>`, with `CatalogRow::{Owned(TrackInfo), Explore(ExploreInfo), Mix(MixInfo)}`, sorted by `sort_catalog` (ADR-030 §1.2) per row kind. `library_service`, `library_service_stub` and `client_facts_replica` all call it. Nobody else composes.
+   - The recordings log has two kinds of entity: takes (`ContentHash` of a stored file) and recordings (`RecordingId`, `recording:<uuid>`). User-facing facts attach to the `RecordingId`. The recordings fold is a dedicated `RecordingsProjection`, keyed by `RecordingId` with a take table, and produces `CatalogRow::Recording(RecordingInfo)`. Entities are sorted per ADR-035 §4.1 within the log. It is folded from the recordings log only, so a recording or a take never appears as an owned track. (Amended by ADR-039 §6; it said mixes are keyed by the `ContentHash` of the mix file.)
+2. **Composition is one pure function** in `library_projection`: `compose(&LayerViews) -> Vec<CatalogRow>`, with `CatalogRow::{Owned(TrackInfo), Explore(ExploreInfo), Recording(RecordingInfo)}`, sorted by `sort_catalog` (ADR-030 §1.2) per row kind. `library_service`, `library_service_stub` and `client_facts_replica` all call it. Nobody else composes.
    - `TrackInfo` gains no `layer` field. Owned-only reads (search, list, marked, the TUI browser) keep returning `TrackInfo`. Layered reads return `CatalogRow`.
 3. **Layer state is typed:** `LayerView::{Absent, Present(Projection<K>), Unavailable(Cause)}`. `Absent` (no log) is normal and silent. `Unavailable` (the log exists but cannot be read) is shown with its cause (§6.3). Neither one affects another layer.
-4. **Invariant (property test).** For any owned log L and any explore and mixes logs, each of which may be absent, empty, arbitrary or unreadable: the owned rows of `compose` equal `project(L)`, byte for byte as JSON. This is a `proptest` in `library_projection`. ADR-030 §7's equivalence test is run per layer.
+4. **Invariant (property test).** For any owned log L and any explore and recordings logs, each of which may be absent, empty, arbitrary or unreadable: the owned rows of `compose` equal `project(L)`, byte for byte as JSON. This is a `proptest` in `library_projection`. ADR-030 §7's equivalence test is run per layer.
 
 ### 4. Links go one way
 
-- Ephemeral layers may state facts whose value names an owned `ContentHash` (for example "same as" or "promoted to"). The owned layer never names an `ExploreRef` or a mix.
+- Ephemeral layers may state facts whose value names an owned `ContentHash` (for example "same as" or "promoted to"). The owned layer never names an `ExploreRef` or a recording.
 - The types enforce it. The owned fold's `MusicValue` has no variant that carries an `ExploreRef`, and `compose` resolves links only from ephemeral to owned. A link to an owned hash that does not exist is dropped in the view and never creates an owned row.
 
 ### 5. Services write into their layer through the library
@@ -72,7 +73,7 @@ Proposed, 2026-11-27 (Joakim decided the direction).
      - `depends="yt-dlp ffmpeg mdma-acid>=<v> mdma-library>=<v>"`, where `<v>` is the release that ships this ADR. The version pins are mandatory: an older ACID ignores the unknown `log` field and would write explore facts into the owned log.
      - Its INSTALL creates `/metadata/layers/explore/` (chowned `mdma`) and enables its runit service.
      - Its REMOVE (not on upgrade) removes `/var/service/mdma-ytdlp`. It keeps the layer directory: dropping explore data is a deliberate, confirmed purge action in the console, never a side effect of removal.
-   - The `mixes` directory is created by whichever package ships the mixes pipeline (follow-up ADR).
+   - The `recordings` directory is created by the INSTALL of `mdma-usb` (ADR-039 §1.1).
 3. **Graceful degradation, no silent fallback** (ADR-001, ADR-022 §6).
    - Library: an absent layer is left out of `compose`. An unavailable layer is left out and reported in `GET /api/layers` and in the CLI and TUI source note ("explore layer unavailable: <cause>"). Owned reads never fail because of another layer.
    - Console: `GET /api/layers` returns each layer's presence, retention and service presence. Navigation, filters and row badges follow that answer. Routes of an absent service answer a typed "<service> is not installed" error, never a timeout. It joins in the source descriptions from §6.5.3.
@@ -105,7 +106,7 @@ Proposed, 2026-11-27 (Joakim decided the direction).
 2. **Describe.** `SourceRequest::Describe` is answered with `SourceResponse::Description(SourceDescription)`:
    - `name: SourceName` (validated newtype in `playback_primitives`), `version`, `proto: u32`;
    - `capabilities: BTreeSet<Capability>`;
-   - `writes: LayerName`;
+   - `writes: BTreeSet<LayerName>`, a JSON array that may be empty (amended by ADR-039 §4.2: a source with several roles writes several layers);
    - `config: Option<ConfigPage>`.
 
    `Capability` is a closed enum with a `#[serde(other)] Unknown`, so a newer source cannot break an older console. Each capability maps to the set of `SourceRequest` variants it allows. `Capability::requests()` in `source_protocol` is the only definition of that mapping. A request outside the source's capabilities is answered with the existing `Unsupported`.
@@ -113,6 +114,8 @@ Proposed, 2026-11-27 (Joakim decided the direction).
    - `PlaylistImport`: `ListPlaylists`, `GetPlaylist`, `ImportPlaylist`, `GetImportStatus`.
    - `PlaylistSync`: `LinkPlaylist`, `UnlinkPlaylist`, `SyncPlaylist`, `ListPlaylistLinks`, `GetPlaylistSyncStatus`.
    - `Config`: `GetConfig`, `SetConfig { values }`. The source validates, stores and reloads its own config. The console then needs neither `bandcamp-api` nor `sv restart`.
+   - `Devices`: `SourceRequest::Devices(DevicesRequest)` (list, register, rebind, forget, make distinct, eject, status). `DevicesRequest` lives in `usb_protocol` (ADR-039 §4.3).
+   - `Recordings`: `SourceRequest::Recordings(RecordingsRequest)`, the whole recordings family of ADR-039. `RecordingsRequest` lives in `recordings_protocol`.
    - `Resolve`, `Search`, `Fetch`: the variant names are reserved here. Their requests are defined by the explore fetch/playback follow-up ADR.
    - Core requests (`Ping`, `Describe`) are always allowed and belong to no capability. `GetStatus`, `SourceStatus` and `AuthStatus` are removed (#146).
      - A source's identity comes from Describe.
@@ -151,7 +154,7 @@ Proposed, 2026-11-27 (Joakim decided the direction).
    - The entries are cached for 5 s. `?fresh=1` bypasses the cache.
    - A guarded lookup that misses, or finds the source undescribed, refreshes at most about once per second, single-flight.
 
-   `GET /api/layers` (§6.3) joins it by `writes`.
+   `GET /api/layers` (§6.3) joins a layer to every described source whose `writes` contains it (amended by ADR-039 §4.2).
 4. **Presence and capability are separate facts.**
    - No socket: the source is absent and its UI is hidden.
    - A socket but `Undescribed`: the source is present but unavailable, and the console shows its cause.
@@ -178,15 +181,15 @@ Proposed, 2026-11-27 (Joakim decided the direction).
    - Its features are hidden.
    - An ephemeral layer it writes becomes read-only: rows are shown, badged "<source> not installed", and their actions are disabled.
    - The facts it wrote to the owned log (`ItemId`, `BandcampUrl`, ADR-035 `bandcamp.*` keys) stay untouched and harmless. The library never interprets service keys. A linked playlist simply shows no sync control while no source has `PlaylistSync`.
-7. **Mixes is not a source.** Describe covers anything with a socket in `/run/mdma/sources/`. Layers are described by the library, from its `LayerView`s (§3.3), and the console joins the two.
-   - If the mixes pipeline (follow-up ADR) runs as a service with a socket, it is a source that writes `mixes`, with its own capabilities. Describe covers it unchanged.
-   - If it runs as ingest inside the library, it appears through `/api/layers` only.
+7. **USB roles run in one source service** (resolved by ADR-039 §1). Describe covers anything with a socket in `/run/mdma/sources/`. Layers are described by the library, from its `LayerView`s (§3.3), and the console joins the two.
+   - `mdma-usb` (source `usb`) writes `{recordings}` with `Devices` and `Recordings`. Later roles add capabilities and layers (`library` for stick import).
+   - Clients find a role's source by capability, not by name.
 
-   There is no separate gateway route for mixes.
+   There is no separate gateway route for USB or recordings.
 8. **Deployment.** mdma-gateway is upgraded before or with any source that answers Describe, and before the console that sends `DescribeSources`. An old gateway answers `Invalid request`, and the console treats that as "every source `Undescribed`". It never falls back to hardcoded Bandcamp.
    - `GatewayResponse` has no unknown-variant fallback, so clients older than this change can't parse `SourceNotInstalled`. It's cosmetic: they only hit it for a non-existent source name.
-   - The gateway parses every `SourceResponse` typed, so `Capability::Unknown` is lossy and any change to a source's payload (such as #146's `GetQueueStatus`) needs a gateway upgrade deployed together with the sources and the console, until replies are relayed raw.
-   - `LayerName` is deliberately closed: a source that writes a layer this build doesn't know is `Undescribed`.
+   - The gateway parses every `SourceResponse` typed, so `Capability::Unknown` is lossy and any change to a source's payload (such as #146's `GetQueueStatus`) needs a gateway upgrade deployed together with the sources and the console, until replies are relayed raw. Relaying raw is a scheduled prerequisite for the recordings protocol (ADR-039 §14, slice G0).
+   - `LayerName` is deliberately closed: a source whose `writes` contains a layer this build doesn't know is `Undescribed`.
    - **Wire casing:** new protocol types use snake_case, matching the gateway envelope.
 
 ### 7. Deployment
@@ -234,4 +237,4 @@ Proposed, 2026-11-27 (Joakim decided the direction).
 1. Promotion on purchase: how an explore item is linked to the owned track it becomes, and what happens to its explore facts.
 2. Explore playlists: whether a playlist may mix owned and explore entries, and in which layer its facts live.
 3. Fetch cache and playback: where fetched audio lives, how it is evicted (`RetentionPolicy`), and how playback addresses an `ExploreRef` (ADR-026 assumes canonical content hashes only).
-4. The mixes pipeline: ingest, which package creates `layers/mixes/`, and how tracklists link to owned tracks.
+4. The recordings pipeline (formerly "mixes"): ingest, which package creates `layers/recordings/`, and how tracklists link to owned tracks. Answered by ADR-039 (proposed).

@@ -1,0 +1,431 @@
+# ADR-039: USB sources and recordings
+
+## Status
+
+Proposed, 2026-11-30 (architect draft, revised the same day to Joakim's reframing from "own mixes" to USB sources and recordings). Points marked **Decided** are Joakim's; the rest are proposed.
+
+- **Builds on:** ADR-038 (layers with their own logs; sources announce themselves), ADR-019 (USB stick sync: narrow mount API §8, playback must not suffer §9, guest sticks §11), ADR-033 (bin model), ADR-035 (service-owned facts, entity sorting), ADR-037 (verified lossless storage, crash order), ADR-012 (PcmHash), ADR-020 (source identity).
+- **Amends:** ADR-038 §1.1, §2, §3.1, §3.2, §6.2, §6.5.2, §6.5.3, §6.5.7, §6.5.8; ADR-019 §1, §2, §4, §6, §8, §9, §11; ADR-026 §2 and §3 (each amendment is marked in its ADR).
+- **Depends on:** ADR-038 §1–3 (named logs, layer writes, per-layer fold), none of it implemented yet. §13 orders that work into the slices.
+
+## Context
+
+- Joakim records DJ sets on a Tascam DR-40X. He wants them in MDMA: imported automatically, listened to, joined, binned, given metadata and cover art, played on the Pi, normalized and exported.
+- **Reframing (Joakim, 2026-11-30):**
+  - The material is *recordings*, which can be anything; a DJ set is one kind.
+  - The service is the start of a general *USB source*. The user registers each device as what it is a source of:
+    - recordings (the Tascam);
+    - a player to sync music to and from (the car stick, ADR-019);
+    - a temporary source to play from (ADR-019 §11);
+    - a source to import from;
+    - and so on.
+  - Unknown devices are never acted on. They are only offered for registration.
+- **Hardware, measured on stage2:**
+  - In storage mode the recorder shows up as USB `058f:6335` (a generic Alcor reader), with USB serial `058F63356336` (the vendor and product ID plus "36", so generic too), exFAT, label `DR-40X`, and filesystem UUID `0123-4567`. That UUID is a constant the recorder writes when it formats a card, so every card it formats shares it.
+  - Files are `MUSIC/YYMMDD_NNNN.wav`. NNNN is a global sequence that never resets; the date is the recording date.
+  - The audio is 24-bit/96 kHz stereo PCM.
+  - A recording is split at about 2,146,404,140 B (about 62 min). The continuation takes the next sequence number, with no suffix.
+  - The card measured holds 141 WAVs (77 GB) and reads at about 10 MB/s, so a full first import takes about 2 h.
+  - A power-only cable triggered PBTN shutdowns (#145). Prod runs on 900 mA PoE.
+  - A continuation file is named with the date it was created, so a recording that crosses midnight continues under the next day's date.
+- **Today:**
+  - mdma-admin has no mount API, and mdma-usb does not exist.
+  - ADR-038 §1–3 is not implemented.
+  - `LayerName::{Library, Explore, Mixes}` and `SourceDescription::writes: LayerName` are on develop (pushed), but in no release.
+  - mdma-audio resolves paths only through `get_track(hash).blob_path`, which covers owned tracks only.
+  - NNG messages are capped at about 1 MiB and are JSON, so bytes cost up to 4× their size.
+  - The gateway parses `SourceResponse` typed (ADR-038 §6.5.8).
+- **Joakim's decisions:**
+  - normalize is applied at playback and at export, and originals are never modified. The default is peak −3 dBFS, set per node. The method (peak in dBFS, or loudness in LUFS with a true-peak ceiling) can be chosen at export and at playback;
+  - CLI export honours `--format`;
+  - import copies new takes automatically on plug-in, gated on #145;
+  - clearing the card is a separate action the user confirms;
+  - cover art is uploaded first; an SVG template renderer comes later;
+  - recordings get their own console section, and everything can also be done from the CLI, with the complexity in the backend;
+  - the bin matters;
+  - a manual join keeps the absorbed recording as `JoinedInto` and can be undone by unjoin;
+  - one shared Bin view lists playlists and recordings;
+  - a device is identified by the marker file `/.mdma/device.json` written at registration, superseding ADR-019 §2's filesystem UUID identity (confirmed 2026-11-30);
+  - guest sticks get session bindings and are forgotten after unplug; nothing is written to the medium, the registry or facts (confirmed 2026-11-30).
+
+## Decision
+
+### 1. mdma-usb: one source service, roles as components
+
+1. **Package and service.** `mdma-usb` is one project and one optional xbps package (ADR-038 §6.2):
+   - socket `/run/mdma/sources/usb.sock`, source name `usb`, source identity `mdma-usb` (ADR-020);
+   - `depends` pins on `mdma-acid` and `mdma-library` at the version that ships ADR-038 §1;
+   - INSTALL creates `/metadata/layers/recordings/` and `/metadata/usb/` (both owned by `mdma`), and `/music/recordings/`. REMOVE deletes none of them: recordings are permanent, and the registry is user data.
+2. **What the service owns:**
+   - Generic:
+     - detection;
+     - device identity;
+     - the device registry;
+     - the mount lifecycle and eject;
+     - one job worker at `nice 19` with ionice idle, shared by every role, so an import and a sync never compete for the bus (ADR-019 §9).
+   - Recordings role:
+     - the take store and the render cache;
+     - every write to the `recordings` layer.
+3. **Polylith layout.**
+
+   | Generic (any role) | Recordings role |
+   |---|---|
+   | `removable_media`: `/sys/block` diff, events | `recordings_protocol`: `RecordingsRequest`, `RecordingId`, `layout` |
+   | `usb_protocol`: `DevicesRequest`, `DeviceId`, `DeviceFingerprint`, `Role`, `DeviceState` | `recorder_import`: recorder profiles, `group_chains`, import planner, card clear eligibility |
+   | `device_registry`: registry model and store, marker read/write, pure `identify(registry, attached) -> DeviceState` | `recording_render`: decode, concatenate, gain, R128, encode (no USB code) |
+   | admin mount API (`admin_ipc_protocol`) | `Gain` in `playback_primitives` |
+
+   - The project composes them.
+   - `Role` is a closed enum dispatched by `match` in the project; there is no `RoleHandler` trait. Roles differ in interface and behaviour; they are not build-time swaps of one interface.
+4. **Optionality is per package.** Recordings is not its own package. If per-role installs are wanted later, that is a second project composing a subset of the role components: its Describe lacks that capability, and the two packages `conflicts` each other. It is never a second service sharing devices. The recordings domain components (`recordings_protocol`, `recording_render`, the store) contain no USB code. If recordings get a non-USB origin (browser upload, a network recorder), they move into a `mdma-recordings` project without a rewrite.
+5. **mdma-usb is the only writer of the `recordings` layer today.** Writes go through the library with `layer: Recordings` (ADR-038 §5), under `mdma-usb`'s identity.
+   - Edits (join, metadata, gain, bin) are `Recordings` requests to mdma-usb, which checks the invariants and writes the facts.
+   - Without the service the layer is read-only: rows are shown and actions are disabled (ADR-038 §6.5.6).
+6. **Reads.**
+   - Recording reads never go to the service. Lists, details and play resolution come from the folded recordings log, through the library and replicas (ADR-038 §5).
+   - Device reads do go to the service: device state is live and exists only on the node.
+
+### 2. Devices: detection, identity, registration (generic)
+
+1. **Detection.**
+   - A pure diff of `/sys/block` snapshots gives `Inserted`, `Removed` and `MediumChanged`, and a 2 s poll loop runs it. No privilege and no libudev (as ADR-019 §6).
+   - A change triggers one `ListRemovable` call.
+   - `medium_present` counts as insertion: the Alcor reader can appear with no medium.
+2. **Identity is a marker on the medium. Decided** (2026-11-30; supersedes ADR-019 §2's filesystem UUID identity).
+   - `DeviceId` is a UUID newtype in `usb_protocol`. It is written at registration to `/.mdma/device.json`: `{"version":1,"device_id":"<uuid>"}`.
+   - Nothing else on the medium identifies it:
+     - labels collide by design (`DR-40X`, `USB`);
+     - the recorder writes the same filesystem UUID to every card it formats (`0123-4567`);
+     - the USB serial is generic (`058F63356336`) and names the reader, not the medium.
+   - `DeviceFingerprint { usb_id, usb_serial, fs, fs_uuid, label, size }` is for display and suggestions only, never identity.
+   - ADR-019's manifest already lives in `/.mdma/`.
+3. **Identify: one path for every inserted medium.**
+   - mdma-usb mounts the medium read-only, reads the marker, looks it up in the registry, then unmounts unless a role action starts. Reading the marker is not acting: the mount is read-only and `noexec`, and nothing is copied.
+   - The result is one `DeviceState`:
+     - `Registered(Registration)`: the role's insertion action runs (§8.1, gated as in §3.4);
+     - `Unregistered { marker: Option<DeviceId>, suggestion: Option<RoleSuggestion> }`: offered for registration only;
+     - `Conflict { id }`: two attached media carry the same id, and neither is acted on;
+     - `Unreadable { cause }`.
+   - Built-in recorder profiles (DR-40X: label `DR-40X`, `MUSIC/YYMMDD_NNNN.wav`) produce only a suggestion.
+4. **Registration** is a user action: the console Devices section, or `mdma usb register <device> --role recordings [--profile dr-40x] [--name <name>]`.
+   - `<device>` is a kernel name or a label. A label must match exactly one attached unregistered medium (the ADR-019 §2 rule).
+   - The sequence:
+     1. Check the fingerprint is unchanged since listing.
+     2. If the medium has no marker: mount `ReadWrite`, write the marker atomically (tmp, fsync, rename, fsync the directory), unmount.
+     3. Write the registry.
+     4. Run the role's insertion action.
+   - A medium that already carries a marker is adopted: its id is kept and nothing is written. That covers a crash between steps 2 and 3, a second node, and a re-registration after `Forget`.
+   - `Rebind { device, id }` binds a reformatted medium (marker gone) to an existing registration by writing that id back.
+   - `Forget { id }` removes the registration and leaves the marker. MDMA writes nothing to unregistered media.
+   - `MakeDistinct { device }` writes a fresh id to one of two `dd` clones. The volume serial is never rewritten.
+   - Media that cannot be written (lock switch) cannot be registered; session bindings (§12) still work.
+5. **The registry is settings, not facts.**
+   - It lives in `/metadata/usb/registry.json` (`mdma:mdma 0700`), versioned and written atomically. mdma-usb is the only writer, and it is edited only through `Devices` requests.
+   - `Registration { id: DeviceId, name, role: Role, registered_at, last_label }`.
+   - `Role` is a closed enum: `Recordings { profile: RecorderProfile }` now; `PlayerSync { profile: SyncProfile }` and `ImportSource` later (§12).
+   - Why not facts: a registration is one node's device configuration (ADR-019 §1). ADR-035 service facts attach to library subjects whose lifecycle the library owns. Devices have no library lifecycle, and replicas have no use for them.
+   - What happened on a device is facts in the role's layer, keyed by `DeviceId` (§6.1).
+6. **Claiming is the registry.** One service and one lookup: there are no per-service claim rules. The recorder profile never acts on its own.
+7. **Clones** (ADR-019 §2, carried over to `DeviceId`):
+   - inserted one at a time, two media with one id are the same device;
+   - attached together, they are `Conflict`.
+
+### 3. Mounting and power (generalises ADR-019 §8, §9)
+
+1. **Admin API, built now with the recordings role as its first user:**
+   - `AdminRequest::ListRemovable` answers `[RemovableDevice { device, usb_id, usb_serial, fs: Vfat | Exfat, uuid, label, size, medium_present, mounted: Option<MountState> }]`;
+   - `Mount { device, mode: ReadOnly | ReadWrite }` answers `Mounted { path }`. It is idempotent for the same mode, and the mode changes only after an `Unmount`;
+   - `Unmount { device }` flushes and unmounts.
+
+   mdma-admin checks every device itself (USB bus in sysfs, vfat or exfat, medium present).
+2. **The mount point is `/run/mdma/usb/<kernel device>`** (for example `sda1`), mounted `nosuid,nodev,noexec` and readable by group `mdma`. It is not keyed by UUID: two DR-40X cards attached at once share one.
+3. **Read-only by default.** `ReadWrite` is used only for:
+   - the registration marker (§2.4);
+   - the recordings card clear (§8.4);
+   - later, stick sync writes (ADR-019 §4).
+
+   Each sequence unmounts when it ends.
+4. **Power (#145).** Auto-import makes plugging in the normal interaction, so automatic import is gated on two things:
+   - #145's root cause being understood;
+   - a measured plug-in and import run on the prod power setup (900 mA PoE), with the kernel log checked for undervoltage.
+
+   Until then, import starts on a CLI or console trigger. **Decided:** auto-copy on plug-in, gated on #145.
+
+### 4. Describe and layers
+
+1. **The layer is `recordings`.** `LayerName::Mixes` becomes `LayerName::Recordings`, wire `"recordings"`, log `/metadata/layers/recordings/facts.jsonl`. It is `Permanent`.
+   - Rename it now (slice P0). It is on the pushed develop but in no release; no node has the directory and nothing writes it.
+   - The name says what the material is (own recordings, not owned commercial music), not which device produced it.
+2. **`SourceDescription::writes` becomes `BTreeSet<LayerName>`** (a JSON array, which may be empty):
+   - mdma-bandcamp writes `{library}`;
+   - mdma-ytdlp writes `{explore}`;
+   - mdma-usb writes `{recordings}`, plus `library` once the import role ships (its ingests carry `mdma-usb` as the writer).
+
+   `GET /api/layers` joins a layer to every described source whose `writes` contains it. This is also unreleased, so it changes with P0.
+3. **Capabilities.**
+   - `Devices` covers `SourceRequest::Devices(usb_protocol::DevicesRequest)`: `ListDevices`, `Register`, `Rebind`, `Forget`, `MakeDistinct`, `Eject`, `GetDeviceStatus`.
+   - `Recordings` covers `SourceRequest::Recordings(recordings_protocol::RecordingsRequest)`.
+   - Later roles add `PlayerSync`, `GuestPlay` and `Import`.
+   - Describe is static: it states which roles the build contains, not which devices are bound.
+4. **Clients address capabilities, not source names** (ADR-038 §6.5.5). The CLI and the console pick the source whose Describe has `Recordings`.
+
+### 5. Recordings role: storage
+
+1. **Takes are stored as verified FLAC** (ADR-037 precedent).
+   - `lossless_encoder` is generalised from AIFF to WAV, keeping one acceptance rule:
+     - `flac -8 --keep-foreign-metadata --verify`;
+     - PcmHash(WAV) equals PcmHash(FLAC);
+     - `flac -d --keep-foreign-metadata` rebuilds the WAV byte for byte.
+   - A WAV that fails is stored unchanged as a WAV take. That is safe, because a DR-40X file is always under 4 GB.
+   - `bext`, `iXML` and any other RIFF chunk survive inside the FLAC.
+2. **Content-addressed store:**
+   - `/music/recordings/takes/<hex>.flac` (or `.wav`);
+   - `/music/recordings/staging/`;
+   - `/music/recordings/cache/`.
+
+   It sits outside `/music/blobs` and `/music/inbox`, so no library sweep sees it. `recordings_protocol::layout` is the one definition of these paths.
+3. **Crash order** (as ADR-037 §7):
+   1. copy from the medium to staging, hashing on the fly;
+   2. encode and verify;
+   3. rename into `takes/`;
+   4. write the facts;
+   5. remove the staged WAV.
+
+   A startup sweep cleans up staging and never promotes a leftover.
+4. **Renders are derived.**
+   - Export renders and listen proxies are written to `cache/<render-key>.<ext>`. The render key is the hash of (ordered take hashes, computed `Gain`, format and parameters). Two normalize choices that give the same gain share a render.
+   - They are never facts. There is no size cap, because the node has 2 TB.
+   - Eviction:
+     - an export render is deleted a set time after its last download (proposed: 7 days);
+     - a listen proxy is deleted when a new key supersedes it;
+     - a render whose parts changed is never served again and is deleted by the same sweep.
+   - A render is refused with a typed error when free space would drop below the §5.5 margin.
+5. **Space.** Before an import, check free space for the planned takes (WAV size × 0.75) plus one staged WAV, with a margin. If there isn't enough, the import is refused with a typed error; it is never partly run.
+
+### 6. Recordings role: identity
+
+1. **A take** is one stored file, and its entity is its `ContentHash`. Its facts are:
+   - `EncodedFrom` (the WAV's hash) and `PcmHash`;
+   - `RecordedAt`, from `bext` if present, otherwise from the file-name date plus the mtime minus the duration;
+   - `OriginalName` and `SourceDevice(DeviceId)`;
+   - the stream properties and the duration;
+   - the import record: size, mtime, and the SHA-256 of the first and last MiB.
+2. **A recording** is a `RecordingId` (UUID) with the entity `recording:<uuid>`. It is the subject of every user-facing fact:
+   - `RecordingParts([ContentHash])`: the ordered takes, latest wins;
+   - title, artist, date, cover (the `ContentHash` of an image in the take store), tracklist (R6+);
+   - `Measurements { parts_key, sample_peak_dbfs, true_peak_dbtp, integrated_lufs }`, measured over the concatenated parts. `parts_key` is the hash of the parts list, so measurements taken before a join or unjoin are recognisably stale, and the analysis job re-runs;
+   - bin state.
+
+   No gain is stored (§7.3). A DJ mix is a recording with a tracklist; there is no separate type and no kind enum until a feature needs one.
+
+3. **A join writes no bytes. Decided:** the absorbed recording is kept as `JoinedInto` and can be undone by unjoin. Joining B into A is one commit:
+   - `RecordingParts(A) := A ++ B`;
+   - `JoinedInto(B) := A`.
+
+   A keeps its id and metadata. B's metadata stays on B and comes back with an unjoin. A field missing on A is filled from B only on request. Playback and renders treat the parts as one sample-continuous stream.
+
+   An unjoin restores `RecordingParts(A)` without B's takes and retracts `JoinedInto(B)`. Both recordings' measurements become stale and are re-measured.
+4. **Split chains are grouped at import.** Takes that the pure `group_chains(&RecorderProfile, &[CardFile]) -> Vec<Chain>` recognises become one recording with N parts. The rules:
+   - a part is at the profile's split size;
+   - the next sequence number follows;
+   - the stream format is equal;
+   - the mtime gap equals the next part's duration within a tolerance;
+   - the date is the same, or the next day's. **Measured:** the DR-40X names a continuation with its creation date, so a part started after midnight carries the next date. A gap of more than one day is never a chain.
+
+   If `bext` `TimeReference` is present, it is used for exact continuity. The grouping is property-tested. A manual join covers the cases it misses.
+5. **Entity sorting** follows ADR-035 §4.1 within the recordings log: `recording:` lines are recording facts and `sha256:` lines are take facts. A take never becomes an owned track (ADR-038 §3.1).
+
+### 7. Audio processing
+
+1. **`recording_render`** is pure Rust except for the encoders:
+   - decode (the existing `audio_decoder`);
+   - sample-exact concatenation across parts;
+   - gain;
+   - EBU R128 integrated loudness and true-peak analysis (`ebur128`);
+   - output to WAV or RF64 (written in Rust), FLAC (the `flac` CLI fed on stdin), or lossy formats (ffmpeg).
+
+   `audio_transcoder` is unchanged.
+2. **Gain** is a `Gain` newtype in dB, in `playback_primitives`, next to `Volume`.
+   - It is computed by one function, `normalize_gain(&Measurements, Normalize) -> Gain`, which the engine path (mdma-audio) and `recording_render` share.
+   - `Gain::linear()` is the one conversion to a factor.
+   - Requantisation to 24 or 16 bits uses TPDF dither whenever gain is not 0 dB.
+3. **Normalize. Decided:** applied at playback and at export, with the method selectable at both, and a per-node default of peak −3 dBFS.
+   - `Normalize::{None, Peak { target: Dbfs }, Loudness { target: Lufs, ceiling: Dbtp }}`, with validated newtypes.
+     - `None` gives 0 dB, for bit-exact lossless export. (Proposed; Joakim named only peak and loudness.)
+     - `Peak` gives `target − sample_peak`.
+     - `Loudness` gives `min(target − integrated, ceiling − true_peak)`, so it never clips. Proposed defaults when loudness is chosen without values: −14 LUFS, −1 dBTP ceiling.
+   - Analysis writes only measurements (§6.2). No gain is stored, so changing a method or a default never rewrites facts.
+   - **Node default.**
+     - It lives in `/metadata/settings/normalize.json` (`mdma:mdma 0640`, written atomically).
+     - mdma-usb is its only writer, through its `Config` capability (`normalize_method`, `normalize_target`, `normalize_ceiling`).
+     - mdma-usb and mdma-audio read it, so playback resolves it while mdma-usb is down.
+     - An absent file means the built-in default `Peak { target: −3 dBFS }`. That is the normal state before anyone sets it, not a failure.
+   - **Choice per use.**
+     - Export: `--normalize none|peak[:<dBFS>]|lufs[:<LUFS>[:<dBTP>]]`, defaulting to the node default. The CLI, `StartRender` and the console export dialog carry an `Option<Normalize>`.
+     - Playback: a playback setting, `PlaybackNormalize::{NodeDefault, Explicit(Normalize)}`, held by playback and passed to mdma-audio with each preload.
+4. **Verification.**
+   - Takes: the §5.1 acceptance.
+   - Lossless renders: the PcmHash of the PCM fed to the encoder must equal the PcmHash of the written file.
+   - A render with `Normalize::None` (0 dB) proves the concatenation is lossless with respect to the takes.
+
+### 8. Recordings lifecycle
+
+1. **Detect (R1).** When a medium registered as `Recordings` is inserted, mdma-usb lists it with the registration's profile, groups chains, and marks each file new or known. A file is known when (`DeviceId`, name, size, mtime) matches a take's import record. It then emits `RecordingsEvent::DeviceReady { device, pending }`.
+2. **Import (R2).**
+   - It copies new takes only, oldest sequence first, one file at a time. It can be paused and resumed, and it continues where it stopped after an unplug.
+   - A take whose WAV hash is already some take's `EncodedFrom` is discarded after hashing.
+   - Progress is reported through events and `GetImportStatus`.
+3. **Unmount.** When the import ends, the medium is unmounted and the console shows "safe to remove".
+4. **Clear card (R4).** **Decided:** a separate request, confirmed by the user, never automatic. A file is eligible only when all of these hold:
+   - it is a WAV in the profile's directory;
+   - its (`DeviceId`, name, size, mtime) matches an imported take;
+   - the take's blob exists and passed verification;
+   - its first and last MiB still match the import record.
+
+   The sequence: remount `ReadWrite`, unlink eligible files only, flush, unmount. It never formats and never touches other files, including `/.mdma/`. The answer lists what was cleared and what was skipped, with reasons.
+
+### 9. Large bytes bypass NNG
+
+1. **No audio bytes travel over NNG.** The console is the node's HTTP byte server:
+   - `GET /api/recordings/{id}/listen` serves the proxy;
+   - `GET /api/recordings/{id}/parts/{n}` serves an original take;
+   - `GET /api/recordings/{id}/renders/{key}` serves a finished render.
+
+   All three support `Range`, with `Content-Length` and `ETag` set to the content or render key. Files are opened read-only, from paths that come only from `recordings_protocol::layout`. The console also hosts uploads (cover art), and the request carries only the stored hash.
+2. **Browser listening** uses one CBR MP3 proxy per recording, covering all parts in one file:
+   - seeking is native, by byte range, and there is no gap at part boundaries;
+   - gain is the node default's (§7.3), because browser listening is playback. Proxies are not rendered per method: comparing methods is not what the proxy is for, and one proxy per method multiplies the renders;
+   - the key holds the computed gain, so a change of node default, a join or an unjoin gives a new key;
+   - it is rendered as a cached job after import, join, unjoin or a change of default. Until it exists, the route answers 409 with the job status.
+3. **Downloads.**
+   - Takes are served as stored.
+   - Exports are render jobs (`StartRender { recording, format, split, normalize: Option<Normalize> }`), downloaded when done, so a multi-GB download has a length and can be resumed.
+4. **CLI.** `mdma recordings export --format <f> [--normalize <method>]` asks the `Recordings` source for the render over the gateway. It then downloads from the node's console route, resuming if interrupted, and verifies the ETag.
+5. **Formats and the 4 GB limit** (**Decided**: `--format`, honoured literally).
+   - `--format` is `flac` (the default), `wav`, `rf64`, `aiff` or `mp3`.
+   - The output size is known before rendering.
+   - `wav` or `aiff` over 4 GiB is refused before any work, with a message naming `rf64`, `flac` and `--split`.
+   - `--split <part|duration>` writes several files.
+
+### 10. Playback on the Pi
+
+1. Playback queues `PlayRef::{Owned(CanonicalHash), Recording(RecordingId)}` (the ADR-026 amendment). Explore and session devices (§12) add variants later.
+2. **mdma-audio resolves a `PlayRef` into `[PlayPart { path, gain }]`:**
+   - `Owned` goes through `get_track` as today, with gain 0;
+   - `Recording` goes through the library's layered `ResolveRecording(RecordingId)`, which answers the parts' stored paths and the `Measurements` from the recordings fold, so it works while mdma-usb is down. mdma-audio computes the gain with `normalize_gain` from the preload's `PlaybackNormalize`. `NodeDefault` is read from `/metadata/settings/normalize.json` (§7.3).
+   - If the measurements are missing or stale, gain is 0 dB and the console shows "not yet analysed". The ADR does not guess a gain.
+
+   Parts are preloaded back to back, so playback is gapless.
+3. **The engine applies gain per item:** `preload_track(path, gain)`, before the master `Volume`. Output is bit-perfect only at 0 dB (`Normalize::None`, or a measurement that already meets the target).
+4. **Play facts follow the layer.** A play of a recording is written to the recordings log, never the owned log (ADR-038 §4).
+
+### 11. Bin
+
+1. **The model is ADR-033's:** delete bins at once with an Undo toast; Restore; Purge and Empty confirm. **Decided:** the bin matters.
+2. **Storage is facts, not file location.**
+   - `Binned` and `Restored` are written on `recording:<uuid>`, latest wins. The fold hides binned recordings from lists.
+   - Purge writes `Purged`, deletes cached renders, and deletes take blobs that no non-purged recording references.
+   - The log is never rewritten.
+3. **Decided: one shared Bin view** lists binned playlists and binned recordings, with a kind badge. There are two backends.
+4. Card clear and bin are unrelated.
+
+### 12. Other roles (planned shape, not in the first slice)
+
+1. **PlayerSync** (ADR-019): the stick profile becomes the role's configuration in the registry, and the sync state stays in the stick's manifest. It writes no facts.
+2. **ImportSource:** new audio on a registered medium is offered, or later auto-copied, to `/music/inbox/usb/<device-id>/` (ADR-019 §7). The ingest names `mdma-usb` as the writer, so `writes` gains `library`.
+3. **Session bindings. Decided** (2026-11-30): guest sticks are forgotten after unplug. Session bindings cover temporary use without registration: guest play (ADR-019 §11) and import once.
+   - `Binding::{Registered(Registration), Session(SessionRole)}`. `SessionRole` holds only read-only roles, so a session binding cannot write by construction.
+   - It lasts one insertion and is held in memory. Nothing goes to the medium, the registry or facts.
+   - A guest medium's listing is served live by mdma-usb. That is an exception to ADR-038 §5, justified because the content exists only while it is inserted.
+   - Its playback variant and whether its plays are recorded are decided with that role.
+
+### 13. Order of work
+
+- **P0:** `LayerName::Mixes` → `Recordings`; `writes: BTreeSet<LayerName>`. Gateway, console, bandcamp and CLI change together (unreleased).
+- **G0:** the gateway relays source traffic raw (§14).
+- **L1:** ADR-038 §1 (`LogName`, per-log locks and epochs) and §5 (library writes with `layer`).
+- **U1:** `removable_media`, the admin mount API, `ListDevices` with identify (no registry yet, so every device is `Unregistered`). It runs in parallel with L1 and G0.
+- **R1:** recorder profile, listing and `group_chains` over an attached device (pure, read-only), shown as suggestion detail. In parallel.
+- **U2:** registration: marker, registry, `Register`, `Rebind`, `Forget`, `MakeDistinct`, `Eject`, the console Devices section and `mdma usb …`. First measure that the DR-40X tolerates `/.mdma/` (open question 1).
+- **R2:** import, writing take and recording facts from the first day. Needs L1, U2 and R1. Auto-start is gated on #145 (§3.4).
+- **L2:** the recordings fold, `ResolveRecording`, `CatalogRow::Recording`, replicas.
+- **R3:** listening (proxy) and download. Needs L2.
+- **R4:** bin and card clear.
+- **R5:** join.
+- **R6–R10:** metadata, cover upload, Pi playback (§10, with `PlaybackNormalize`), normalize (§7.3: measurements, `normalize_gain`, the node default file and the `Config` fields), export (§9.5, `--format` and `--normalize`).
+- **Later roles:** PlayerSync (ADR-019 phases on top of U1/U2), ImportSource, session bindings.
+
+Persisted recordings state is facts, never files-as-state: a sidecar or a private JSON would be a second state model and a migration, the problem ADR-035 removed. The registry (§2.5) is configuration, not recordings state.
+
+### 14. The gateway relays source traffic raw
+
+Before `RecordingsRequest` grows:
+- the gateway parses only the routing envelope (the source name) and forwards request and reply bytes unchanged;
+- `SourceNotInstalled` and transport failures stay gateway answers;
+- clients parse replies.
+
+New source request types then need no gateway deploy, and `Capability::Unknown` stops losing information.
+
+## Why
+
+- **One USB service** gives the device lifecycle one owner (identity, registry, mount state, eject). Roles stay composable components, and a build's capabilities follow from its components.
+- **Recordings components free of USB code** keep "USB" as transport and "recordings" as domain, so a non-USB origin later is a project change, not a rewrite.
+- **A marker as identity** is the only option that stays unique for recorder-formatted cards. It costs one write the user has already confirmed.
+- **Registry as settings** keeps device configuration out of the permanent logs and replicas, while what happened on a device stays in facts.
+- **One logical recording with N takes** keeps the originals as the single verified copy, makes metadata survive joins, and confines the 4 GB limit to explicit export formats.
+- **FLAC takes** save about 25–40 % of the NVMe and can rebuild the WAV byte for byte (same proof as ADR-037).
+- **HTTP Range for bytes** avoids JSON-encoding gigabytes through a 1 MiB cap and gives resumable downloads.
+- **Measurements as facts and one gain function** make "normalized at playback and at export, method selectable" one rule. A new method or default never rewrites a fact, and a render key built from the computed gain shares renders between equivalent choices.
+
+## Alternatives considered
+
+- **A detection and registration service plus one service per role.** Rejected: mounts would be handed over by IPC, every role service would repeat the registry lookup, and two processes could race for one device.
+- **A separate `mdma-recordings` service now, fed by mdma-usb.** Deferred: it splits recorder knowledge (chain grouping, clear eligibility) across a hand-off protocol with one origin today. The components are kept free of USB code so this can be done later.
+- **One described source per role** (several sockets per process). Rejected: the registry and mount state are shared, and a device's role can change without changing which socket answers.
+- **Identity by filesystem UUID** (ADR-019 §2 as written). Rejected: the DR-40X writes `0123-4567` to every card it formats.
+- **Identity by USB serial.** Rejected: generic on the Alcor reader, and it names the reader, not the medium.
+- **Identity by fingerprint** (label + UUID + size). Rejected as identity, because two cards from one recorder match. It stays the fallback only if the recorder rejects `/.mdma/` (open question 1).
+- **Registrations as facts.** Rejected: device configuration of one node, with no library lifecycle and no use on replicas (ADR-019 §1).
+- **Registering guest sticks.** Rejected: it writes to someone else's medium. Session bindings cover it.
+- **Keeping the `mixes` layer name.** Rejected: a DJ mix is one kind of recording, and the rename is free before release.
+- **Ingest inside mdma-library.** Rejected: hardware, multi-hour jobs and ffmpeg in the core service, and the layer would no longer be optional.
+- **A join rewrites a concatenated file keyed by ContentHash.** Rejected: identity changes on every join, a 6 GB intermediate is created, and WAV's 4 GB limit leaks into storage.
+- **Store the original WAVs.** Rejected: FLAC rebuilds them byte for byte.
+- **A udev notifier.** Rejected for now: a shipped privileged hook, when the poll costs one directory read every 2 s.
+- **Chunked bytes over NNG, or a local stream socket.** Rejected: JSON overhead and CPU on the Pi; a local socket doesn't reach the laptop.
+- **Browser playback of parts as separate files.** Rejected: gaps, a JS seek bar, and 96/24 FLAC is too heavy for Wi-Fi.
+- **WAV export silently becomes RF64.** Rejected: `--format` is honoured literally.
+- **The bin as file location.** Rejected: a recording is facts plus shared blobs.
+- **A stored gain per recording** (the earlier `RecordingGain` fact). Rejected: the method is chosen per use, so a stored gain would be wrong for every other method.
+- **One listen proxy per normalize method.** Rejected: more renders and storage for a browser preview. The proxy follows the node default.
+- **The node default in mdma-usb's private config only.** Rejected: mdma-audio must resolve it while mdma-usb is down.
+- **A size cap on the render cache.** Rejected for now: 2 TB of NVMe. Time-based eviction of exports plus a free-space guard is enough.
+
+## Consequences
+
+- **New code:**
+  - project `mdma-usb` and its srcpkg;
+  - components `removable_media`, `usb_protocol`, `device_registry`, `recordings_protocol`, `recorder_import`, `recording_render`;
+  - `Gain` in `playback_primitives`;
+  - the admin mount API;
+  - `lossless_encoder` generalised to WAV;
+  - console Devices and Recordings sections, `/api/sources/{name}/...` routes and the §9.1 byte routes;
+  - CLI `mdma usb …` and `mdma recordings …`, plus an HTTP download client.
+- `mdma-usb` depends on `flac>=1.4`, `ffmpeg`, and pinned `mdma-acid` and `mdma-library`.
+- P0 changes `LayerName` and `SourceDescription` on develop: gateway, console, bandcamp and CLI change and deploy together.
+- Playback, mdma-audio, the library, the gateway and the console change together for `PlayRef` (§10).
+- Every registered medium carries `/.mdma/device.json`.
+- First import of the measured card: about 2 h of reads and about 45–55 GB of NVMe.
+- `lossless_encoder` depends on `library_ingestion` for tag facts, so mdma-usb pulls that crate in. Splitting out `tag_facts` is optional follow-up work.
+- `/metadata/settings/normalize.json` is shared node configuration: mdma-usb writes it, and mdma-usb and mdma-audio read it.
+- Playback gains a `PlaybackNormalize` setting, passed to mdma-audio with each preload.
+
+## Open questions
+
+1. Measure that the DR-40X tolerates `/.mdma/` before U2 (records, plays back, does not complain or delete it on file operations), on stage2. Fallback: fingerprint identity for recorder profiles, refusing two attached media with one fingerprint.
+2. Does the DR-40X write `bext` (BWF mode)? Measure in R1. It improves `RecordedAt` and chain detection.
+3. Promotion into the owned library (deferred): proposed as a later one-way `PromotedTo(ContentHash)` fact (ADR-038 §4), with the render ingested through the inbox.
+4. The proxy's format and bitrate (CBR MP3 320 proposed), and how long a re-render takes on the Pi.
+5. How long a downloaded export is kept before eviction (7 days proposed).
+6. The loudness method's defaults when chosen without values (−14 LUFS, −1 dBTP proposed), and whether `Normalize::None` is wanted.
+7. The registry file's format and versioning; whether `RecorderProfile` stays a built-in closed list.
