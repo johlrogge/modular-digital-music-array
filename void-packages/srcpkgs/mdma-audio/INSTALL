@@ -30,6 +30,10 @@ post)
         echo "pipewire service enabled"
     fi
 
+    # Pick up the rates drop-in shipped in /usr/share/pipewire/pipewire.conf.d/
+    # (restarts PipeWire only when needed, never from a chroot).
+    /usr/libexec/mdma/apply-pipewire-rates
+
     # Set ownership
     chown -R mdma:mdma /run/mdma 2>/dev/null || true
 

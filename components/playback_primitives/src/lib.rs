@@ -11,12 +11,30 @@ pub struct AudioSinkInfo {
     pub max_sample_rate: Option<u32>,
 }
 
+/// How a track's source rate reaches the output stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RateConversion {
+    /// The sink supports the source rate: samples pass through untouched.
+    BitPerfect,
+    /// The engine resamples from the source rate to the stream rate (Hz).
+    Resampled { from: u32, to: u32 },
+    /// The sink's rates are unknown: the source rate is used as is.
+    Unchecked,
+}
+
 /// The currently active audio output configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioOutputConfig {
     pub device_name: Option<String>,
+    /// The rate (Hz) the output stream runs at now; `None` while there is no
+    /// output.
     pub sample_rate: Option<u32>,
     pub channels: Option<u32>,
+    /// How the audible track reaches `sample_rate`; `None` if nothing is
+    /// loaded (or the source predates this field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversion: Option<RateConversion>,
 }
 
 /// Whether the audio output is actually pulling samples. Reported alongside
@@ -280,6 +298,33 @@ mod tests {
         assert_eq!(p.as_millis(), 90_000);
         assert_eq!(PositionMs::from(5), PositionMs::new(5));
         assert!(PositionMs::START < p);
+    }
+
+    #[test]
+    fn an_output_config_from_an_older_source_has_no_conversion() {
+        let old = r#"{"device_name":"dac","sample_rate":44100,"channels":null}"#;
+        let config: AudioOutputConfig = serde_json::from_str(old).unwrap();
+        assert_eq!(config.conversion, None);
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(!json.contains("conversion"));
+    }
+
+    #[test]
+    fn a_resampling_conversion_round_trips() {
+        let config = AudioOutputConfig {
+            device_name: None,
+            sample_rate: Some(48_000),
+            channels: None,
+            conversion: Some(RateConversion::Resampled {
+                from: 44_100,
+                to: 48_000,
+            }),
+        };
+        let json = serde_json::to_string(&config).unwrap();
+        assert_eq!(
+            serde_json::from_str::<AudioOutputConfig>(&json).unwrap(),
+            config
+        );
     }
 
     #[test]

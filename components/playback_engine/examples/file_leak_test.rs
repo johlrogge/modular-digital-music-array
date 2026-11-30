@@ -1,6 +1,7 @@
 // Enhanced examples/file_leak_test.rs
 use playback_engine::{AudioSource, Source, Track};
 use ringbuf::HeapRb;
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -21,7 +22,7 @@ fn main() {
         let buffer = HeapRb::new(8 * 1024);
         let (prod, _cons) = buffer.split();
         let source = AudioSource::new(&path).expect("Failed to create source");
-        let source_rate = source.sample_rate();
+        let source_rate = NonZeroU32::new(source.sample_rate()).expect("a sample rate");
         let mut track =
             Track::new(source, prod, source_rate, source_rate).expect("Failed to create track");
 

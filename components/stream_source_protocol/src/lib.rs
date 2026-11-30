@@ -429,6 +429,7 @@ mod tests {
                 device_name: Some("alsa_output.usb-1".to_string()),
                 sample_rate: Some(44100),
                 channels: Some(2),
+                conversion: None,
             },
         };
         let json = serde_json::to_string(&resp).unwrap();

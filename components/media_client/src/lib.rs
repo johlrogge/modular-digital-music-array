@@ -4,8 +4,8 @@
 //! Used by mdma-cli.
 
 pub use media_protocol::{
-    AudioOutputConfig, AudioSinkInfo, Command, ContentHash, Deck, Held, PreviewStatus, Response,
-    ResponseData, SourceName, Transport, TransportStatus,
+    AudioOutputConfig, AudioSinkInfo, Command, ContentHash, Deck, Held, PreviewStatus,
+    RateConversion, Response, ResponseData, SourceName, Transport, TransportStatus,
 };
 pub use playback_primitives::{PositionMs, Volume};
 

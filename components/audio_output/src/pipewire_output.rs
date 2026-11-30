@@ -59,9 +59,73 @@ impl std::fmt::Debug for StartError {
     }
 }
 
-/// Frames of scratch space preallocated for the RT callback. Larger than any
-/// quantum PipeWire normally negotiates, so the steady state never allocates.
-const SCRATCH_FRAMES: usize = 8192;
+/// Frames of scratch space for the RT callback at 48 kHz or below. A quantum
+/// is a fixed time, so the frame count scales with the stream rate.
+const SCRATCH_FRAMES_AT_48K: usize = 8192;
+
+/// Frames of scratch space to preallocate for a stream at `rate`: larger than
+/// any quantum PipeWire normally negotiates, so the callback never allocates.
+fn scratch_frames(rate: u32) -> usize {
+    SCRATCH_FRAMES_AT_48K * rate.div_ceil(48_000) as usize
+}
+
+/// Frames to fill in a callback, never more than the scratch buffer holds.
+fn clamp_to_scratch(frames: usize, scratch_frames: usize) -> usize {
+    frames.min(scratch_frames)
+}
+
+/// Things the RT callback counts instead of logging (logging may allocate or
+/// block). [`PipewireOutput`] reports them off the RT thread.
+#[derive(Debug, Default)]
+struct RtEvents {
+    /// Callbacks clamped to the scratch buffer.
+    clamps: AtomicU64,
+    /// Callbacks that PipeWire gave no buffer to.
+    missing_buffers: AtomicU64,
+    /// Mid-stream underruns the monitor judged worth reporting.
+    underruns: AtomicU64,
+}
+
+/// A reading of [`RtEvents`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct RtEventCounts {
+    clamps: u64,
+    missing_buffers: u64,
+    underruns: u64,
+}
+
+impl RtEventCounts {
+    fn is_empty(self) -> bool {
+        self == Self::default()
+    }
+}
+
+impl RtEvents {
+    /// What was counted since the last call; the counters start over.
+    fn take(&self) -> RtEventCounts {
+        RtEventCounts {
+            clamps: self.clamps.swap(0, Ordering::Relaxed),
+            missing_buffers: self.missing_buffers.swap(0, Ordering::Relaxed),
+            underruns: self.underruns.swap(0, Ordering::Relaxed),
+        }
+    }
+}
+
+/// Properties of the output stream. Always sets `node.rate` so the graph runs
+/// at the stream's rate instead of resampling; targets `device` when given.
+fn stream_properties(rate: u32, device: Option<&str>) -> Vec<(&'static str, String)> {
+    let mut props = vec![
+        (*pw::keys::MEDIA_TYPE, "Audio".to_owned()),
+        (*pw::keys::MEDIA_ROLE, "Music".to_owned()),
+        (*pw::keys::MEDIA_CATEGORY, "Playback".to_owned()),
+        (*pw::keys::AUDIO_CHANNELS, DEFAULT_CHANNELS.to_string()),
+        (*pw::keys::NODE_RATE, format!("1/{rate}")),
+    ];
+    if let Some(name) = device {
+        props.push(("target.object", name.to_owned()));
+    }
+    props
+}
 
 /// Consecutive fully silent callbacks required before the output is
 /// considered drained.
@@ -401,6 +465,8 @@ pub struct PipewireOutput {
     monitor: Arc<PlayoutMonitor>,
     /// Where the PipeWire thread's [`ConsumerHome`] guard sends the consumer.
     home_rx: mpsc::Receiver<HeapConsumer<f32>>,
+    /// What the RT callback counted; logged on flush and when the output closes.
+    rt_events: Arc<RtEvents>,
 }
 
 impl PipewireOutput {
@@ -426,6 +492,8 @@ impl PipewireOutput {
         let (cmd_sender, cmd_receiver) = pw::channel::channel::<StreamCommand>();
         let monitor = Arc::new(PlayoutMonitor::new());
         let monitor_for_cb = monitor.clone();
+        let rt_events = Arc::new(RtEvents::default());
+        let rt_events_for_cb = rt_events.clone();
         let (home_tx, home_rx) = mpsc::sync_channel::<HeapConsumer<f32>>(1);
 
         // Clone target_device into an owned String so it can move into the thread.
@@ -470,8 +538,10 @@ impl PipewireOutput {
                 shared: OutputShared,
                 /// Gain used by the previous callback (ramp start).
                 prev_gain: f32,
-                /// Preallocated read buffer; grown only if a larger quantum arrives.
+                /// Read buffer allocated once at stream creation, never resized.
                 scratch: Vec<f32>,
+                /// Clamps, missing buffers and underruns, counted not logged.
+                rt_events: Arc<RtEvents>,
             }
 
             let user_data = UserData {
@@ -479,33 +549,19 @@ impl PipewireOutput {
                 monitor: monitor_for_cb,
                 prev_gain: f32::from_bits(shared.gain.load(Ordering::Acquire)),
                 shared,
-                scratch: vec![0.0f32; SCRATCH_FRAMES * DEFAULT_CHANNELS as usize],
+                scratch: vec![0.0f32; scratch_frames(sample_rate) * DEFAULT_CHANNELS as usize],
+                rt_events: rt_events_for_cb,
             };
 
-            let stream = if let Some(ref name) = target_device {
-                Rc::new(pw::stream::Stream::new(
-                    &core,
-                    "mdma-audio-output",
-                    properties! {
-                        *pw::keys::MEDIA_TYPE => "Audio",
-                        *pw::keys::MEDIA_ROLE => "Music",
-                        *pw::keys::MEDIA_CATEGORY => "Playback",
-                        *pw::keys::AUDIO_CHANNELS => "2",
-                        "target.object" => name.as_str(),
-                    },
-                )?)
-            } else {
-                Rc::new(pw::stream::Stream::new(
-                    &core,
-                    "mdma-audio-output",
-                    properties! {
-                        *pw::keys::MEDIA_TYPE => "Audio",
-                        *pw::keys::MEDIA_ROLE => "Music",
-                        *pw::keys::MEDIA_CATEGORY => "Playback",
-                        *pw::keys::AUDIO_CHANNELS => "2",
-                    },
-                )?)
-            };
+            let mut stream_props = pw::properties::Properties::new();
+            for (key, value) in stream_properties(sample_rate, target_device.as_deref()) {
+                stream_props.insert(key, value);
+            }
+            let stream = Rc::new(pw::stream::Stream::new(
+                &core,
+                "mdma-audio-output",
+                stream_props,
+            )?);
 
             // Held alive until the mainloop exits; dropping it would detach the process callback.
             let listener = stream
@@ -522,7 +578,13 @@ impl PipewireOutput {
                     }
                 })
                 .process(|stream, user_data| match stream.dequeue_buffer() {
-                    None => tracing::warn!("No buffer received"),
+                    None => {
+                        // Counted, not logged: this is the RT thread.
+                        user_data
+                            .rt_events
+                            .missing_buffers
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                     Some(mut buffer) => {
                         let buffer_requested = buffer.requested();
                         let datas = buffer.datas_mut();
@@ -531,17 +593,18 @@ impl PipewireOutput {
 
                         let requested_frames = buffer_requested;
                         let n_frames = if let Some(slice) = data.data() {
-                            let n_frames = frames_to_fill(requested_frames, slice.len() / stride);
+                            let wanted = frames_to_fill(requested_frames, slice.len() / stride);
+                            // Never grow or log here: clamp and count; the
+                            // count is logged off the RT thread (see `Drop`).
+                            let n_frames = clamp_to_scratch(
+                                wanted,
+                                user_data.scratch.len() / DEFAULT_CHANNELS as usize,
+                            );
+                            if n_frames < wanted {
+                                user_data.rt_events.clamps.fetch_add(1, Ordering::Relaxed);
+                            }
 
                             let requested = n_frames * DEFAULT_CHANNELS as usize;
-                            if user_data.scratch.len() < requested {
-                                warn!(
-                                    requested,
-                                    capacity = user_data.scratch.len(),
-                                    "pw quantum larger than scratch buffer; growing (allocates in RT callback)"
-                                );
-                                user_data.scratch.resize(requested, 0.0);
-                            }
                             let f32_buffer = &mut user_data.scratch[..requested];
 
                             // Services any pending flush, pops, and records on the
@@ -586,17 +649,13 @@ impl PipewireOutput {
                                     ..
                                 }
                             ) {
-                                // Describes the earlier starved callback, which is
-                                // only recognised as an underrun now that audio
-                                // has resumed.
-                                let underrun = user_data.monitor.last_underrun();
-                                warn!(
-                                    samples_provided = underrun.samples_provided,
-                                    silence_samples =
-                                        underrun.samples_requested - underrun.samples_provided,
-                                    underrun_streak = underrun.streak,
-                                    "pw underrun: ring buffer starved"
-                                );
+                                // The monitor keeps the details of the earlier
+                                // starved callback; the count is logged off the
+                                // RT thread (see `report_rt_events`).
+                                user_data
+                                    .rt_events
+                                    .underruns
+                                    .fetch_add(1, Ordering::Relaxed);
                             }
 
                             n_frames
@@ -751,7 +810,28 @@ impl PipewireOutput {
             command_sender: cmd_sender,
             monitor,
             home_rx,
+            rt_events,
         })
+    }
+
+    /// Log what the RT callback counted since the last report. Called off the
+    /// RT thread: on every flush (each skip or load) and when the output closes.
+    fn report_rt_events(&self) {
+        let counts = self.rt_events.take();
+        if counts.is_empty() {
+            return;
+        }
+        let last = self.monitor.last_underrun();
+        warn!(
+            clamps = counts.clamps,
+            missing_buffers = counts.missing_buffers,
+            underruns = counts.underruns,
+            last_underrun_samples_provided = last.samples_provided,
+            last_underrun_samples_requested = last.samples_requested,
+            last_underrun_streak = last.streak,
+            "pw callback problems since the last report (clamped to the scratch \
+             buffer, no buffer received, ring buffer starved)"
+        );
     }
 
     /// True when the output has played everything it was given: the last
@@ -789,6 +869,7 @@ impl PipewireOutput {
     /// for another reason we time out, log a warning, and abandon the request
     /// (leaving it pending would discard audio produced *after* this flush).
     pub fn flush(&self) {
+        self.report_rt_events();
         let generation = self.monitor.request_flush();
 
         let deadline = Instant::now() + FLUSH_TIMEOUT;
@@ -889,6 +970,7 @@ impl Drop for PipewireOutput {
             let _ = self.command_sender.send(StreamCommand::Shutdown);
             let _ = handle.join();
         }
+        self.report_rt_events();
     }
 }
 
@@ -1394,6 +1476,61 @@ mod tests {
         let paused = AtomicBool::new(true);
         render_unity(&mut c, &mut out, &m, &paused);
         assert!(!m.record(4, 4), "flushed partial fill must not be reported");
+    }
+
+    fn prop<'a>(props: &'a [(&'static str, String)], key: &str) -> Option<&'a str> {
+        props
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn stream_properties_with_device_sets_node_rate_and_target() {
+        let props = stream_properties(44_100, Some("dev"));
+        assert_eq!(prop(&props, "node.rate"), Some("1/44100"));
+        assert_eq!(prop(&props, "target.object"), Some("dev"));
+        assert_eq!(prop(&props, "media.type"), Some("Audio"));
+        assert_eq!(prop(&props, "audio.channels"), Some("2"));
+    }
+
+    #[test]
+    fn stream_properties_without_device_has_no_target() {
+        let props = stream_properties(96_000, None);
+        assert_eq!(prop(&props, "node.rate"), Some("1/96000"));
+        assert_eq!(prop(&props, "target.object"), None);
+    }
+
+    #[test]
+    fn scratch_scales_with_rate() {
+        assert_eq!(scratch_frames(44_100), 8192);
+        assert_eq!(scratch_frames(48_000), 8192);
+        assert_eq!(scratch_frames(96_000), 16_384);
+        assert_eq!(scratch_frames(768_000), 131_072);
+    }
+
+    #[test]
+    fn rt_events_are_counted_then_start_over_when_taken() {
+        let events = RtEvents::default();
+        assert!(events.take().is_empty());
+        events.clamps.fetch_add(2, Ordering::Relaxed);
+        events.missing_buffers.fetch_add(1, Ordering::Relaxed);
+        events.underruns.fetch_add(3, Ordering::Relaxed);
+        assert_eq!(
+            events.take(),
+            RtEventCounts {
+                clamps: 2,
+                missing_buffers: 1,
+                underruns: 3
+            }
+        );
+        assert!(events.take().is_empty(), "taking starts the count over");
+    }
+
+    #[test]
+    fn clamp_to_scratch_never_exceeds_capacity() {
+        assert_eq!(clamp_to_scratch(100, 8192), 100);
+        assert_eq!(clamp_to_scratch(9000, 8192), 8192);
     }
 
     #[test]

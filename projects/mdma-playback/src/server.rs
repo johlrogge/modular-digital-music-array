@@ -669,9 +669,15 @@ impl Server {
             Command::SetAudioOutput { device_name } => {
                 info!("Setting audio output to {:?}", device_name);
                 match self.audio.lock().await.set_output(device_name) {
-                    Ok(config) => Response::Ok {
-                        data: Some(ResponseData::AudioOutput(config)),
-                    },
+                    Ok(config) => {
+                        // The source restarted the track on the new output,
+                        // which dropped its preload: tell the poll loop, after
+                        // the source's acknowledgement, as `seek` does.
+                        self.seek_epoch.bump();
+                        Response::Ok {
+                            data: Some(ResponseData::AudioOutput(config)),
+                        }
+                    }
                     Err(e) => Response::Err {
                         message: e.to_string(),
                     },
@@ -2711,6 +2717,60 @@ mod tests {
             0,
             "the source kept its preload, so the loop keeps its belief"
         );
+    }
+
+    fn set_output_to(device_name: &str) -> Command {
+        Command::SetAudioOutput {
+            device_name: device_name.to_string(),
+        }
+    }
+
+    /// A source that accepts everything but answers `SetOutput` with `reply`.
+    fn source_answering_set_output(
+        reply: StreamResponse,
+    ) -> impl Fn(&StreamCommand) -> StreamResponse + Send + 'static {
+        move |command| match command {
+            StreamCommand::SetOutput { .. } => reply.clone(),
+            other => source_playing_a(other),
+        }
+    }
+
+    fn output_config(device: &str) -> playback_primitives::AudioOutputConfig {
+        playback_primitives::AudioOutputConfig {
+            device_name: Some(device.to_string()),
+            sample_rate: Some(96_000),
+            channels: None,
+            conversion: None,
+        }
+    }
+
+    /// Switching output restarts the track in the source, which drops its
+    /// preload: the poll loop must be told, as after a seek.
+    #[tokio::test]
+    async fn switching_output_tells_the_poll_loop_the_preload_is_gone() {
+        let harness = make_harness(source_answering_set_output(StreamResponse::Output {
+            config: output_config("dac"),
+        }));
+        start(&harness.server, "a").await;
+        assert_eq!(harness.server.seek_epoch.current(), 0);
+
+        let response = harness.server.handle_command(set_output_to("dac")).await;
+
+        assert!(matches!(response, Response::Ok { .. }), "{response:?}");
+        assert_eq!(harness.server.seek_epoch.current(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_refused_output_switch_keeps_the_poll_loops_belief() {
+        let harness = make_harness(source_answering_set_output(StreamResponse::Error {
+            message: "Audio device not found: dac".to_string(),
+        }));
+        start(&harness.server, "a").await;
+
+        let response = harness.server.handle_command(set_output_to("dac")).await;
+
+        assert!(matches!(response, Response::Err { .. }), "{response:?}");
+        assert_eq!(harness.server.seek_epoch.current(), 0);
     }
 
     #[tokio::test]

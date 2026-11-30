@@ -899,7 +899,7 @@ deploy-playback host=env_var_or_default("PI_HOST", "mdma-johlyroger.local"): pla
 # Deploy audio source to Pi
 [group('dev')]
 deploy-audio host=env_var_or_default("PI_HOST", "mdma-johlyroger.local"): audio-cross
-    @just _deploy-svc mdma-audio mdma-audio {{host}}
+    @just _deploy-svc mdma-audio mdma-audio {{host}} "void-packages/srcpkgs/mdma-audio/files/rootfs/usr/share/pipewire/pipewire.conf.d/10-mdma-rates.conf" "void-packages/srcpkgs/mdma-audio/files/rootfs/usr/libexec/mdma/apply-pipewire-rates"
 
 # Cross-compile gateway for aarch64 (dev profile workspace)
 [group('build')]

@@ -581,6 +581,7 @@ mod tests {
             device_name: Some("alsa_output.pci-0000_00_1f.3.analog-stereo".to_string()),
             sample_rate: Some(44100),
             channels: None,
+            conversion: None,
         };
         let data = ResponseData::AudioOutput(config);
         let json = serde_json::to_string(&data).unwrap();
@@ -598,6 +599,7 @@ mod tests {
             device_name: None,
             sample_rate: Some(48000),
             channels: None,
+            conversion: None,
         };
         let data2 = ResponseData::AudioOutput(none_config);
         let json2 = serde_json::to_string(&data2).unwrap();

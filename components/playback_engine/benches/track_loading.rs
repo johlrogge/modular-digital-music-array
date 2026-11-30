@@ -3,6 +3,7 @@ use playback_engine::AudioSource;
 use playback_engine::Source;
 use playback_engine::Track;
 use ringbuf::HeapRb;
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -26,7 +27,7 @@ fn bench_track_loading(c: &mut Criterion) {
                 let (prod, _cons) = buffer.split();
                 // Create a AudioSource
                 let source = AudioSource::new(&path).expect("Could not create source");
-                let source_rate = source.sample_rate();
+                let source_rate = NonZeroU32::new(source.sample_rate()).expect("a sample rate");
 
                 // Create a Track with the source (no resampling in benchmarks)
                 let track = Track::new(source, prod, source_rate, source_rate)
@@ -53,7 +54,7 @@ fn bench_time_to_playable(c: &mut Criterion) {
         // Print metrics once before benchmarking
         let start = Instant::now();
         let source = AudioSource::new(&path).unwrap();
-        let rate = source.sample_rate();
+        let rate = NonZeroU32::new(source.sample_rate()).expect("a sample rate");
         let mut track = Track::new(source, prod, rate, rate).expect("Failed to create track");
         let load_time = start.elapsed();
 
@@ -84,7 +85,7 @@ fn bench_time_to_playable(c: &mut Criterion) {
                 let (prod, _cons) = buffer.split();
                 // Load track
                 let source = AudioSource::new(&path).unwrap();
-                let rate = source.sample_rate();
+                let rate = NonZeroU32::new(source.sample_rate()).expect("a sample rate");
                 let mut track =
                     Track::new(source, prod, rate, rate).expect("Failed to create track");
 
