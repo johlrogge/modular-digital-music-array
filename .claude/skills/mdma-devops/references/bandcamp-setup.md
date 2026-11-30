@@ -30,13 +30,13 @@ Make sure the exported file contains at minimum the `identity` cookie for `bandc
 
 ## Preferred Method: Upload via Web Console
 
-1. Open `http://mdma-909.local` in your browser.
-2. Navigate to the **Bandcamp Configuration** section.
+1. Open `http://mdma-johlyroger.local` (prod) or `http://mdma-stage2.local` (test) in your browser.
+2. Navigate to **Settings > Bandcamp**.
 3. Click **Choose File** (or similar) and select your exported cookie file (`.json` or `.txt`).
 4. Enter your Bandcamp username (default: `johlyroger`).
-5. Click **Configure**.
+5. Click **Save**.
 
-The console validates and installs the cookie file automatically.
+The console sends the settings to the source via `SetConfig`. The source validates and installs them (cookie file at `/etc/mdma/bandcamp-cookies.json`, mode 0600, owned by mdma) and applies them without a restart. The upload is rejected if the `identity` cookie is missing ("log in to bandcamp.com and export the cookies again").
 
 ## Manual Alternative: SCP to Pi
 
@@ -44,31 +44,37 @@ If the web console is unavailable, copy the cookie file directly:
 
 ```bash
 # Copy cookie file to Pi
-scp -4 -i ~/.ssh/mdma_pi cookies.json admin@mdma-909.local:/tmp/
+scp -4 -i ~/.ssh/mdma_pi cookies.json admin@mdma-johlyroger.local:/tmp/
 
 # Move to config location
-ssh -4 -i ~/.ssh/mdma_pi admin@mdma-909.local \
+ssh -4 -i ~/.ssh/mdma_pi admin@mdma-johlyroger.local \
   sudo mv /tmp/cookies.json /etc/mdma/bandcamp-cookies.json
+ssh -4 -i ~/.ssh/mdma_pi admin@mdma-johlyroger.local \
+  sudo chown mdma:mdma /etc/mdma/bandcamp-cookies.json
+ssh -4 -i ~/.ssh/mdma_pi admin@mdma-johlyroger.local \
+  sudo chmod 600 /etc/mdma/bandcamp-cookies.json
 ```
 
-For a Netscape `.txt` file, substitute `bandcamp-cookies.json` with `bandcamp-cookies.txt` as appropriate for your setup.
+For the test unit, use `mdma-stage2.local`.
+
+The format is detected from the file content, so a Netscape `.txt` export also works when installed at the same fixed path `/etc/mdma/bandcamp-cookies.json`. Do not rename it to `.txt`.
 
 ## Configure Username Manually
 
 Edit the Bandcamp configuration file on the Pi:
 
 ```bash
-ssh -4 -i ~/.ssh/mdma_pi admin@mdma-909.local
+ssh -4 -i ~/.ssh/mdma_pi admin@mdma-johlyroger.local
 sudo nano /etc/mdma/bandcamp.conf
 ```
 
-Set or update the `username` field:
+Set or update the username:
 
 ```
-username=johlyroger
+MDMA_BANDCAMP_USERNAME="johlyroger"
 ```
 
-Save and exit. Restart the Bandcamp source service if needed:
+Save and exit. mdma-bandcamp reads this file via `--conf` at start, and starts unconfigured until the username and cookies are both present. Restart the Bandcamp source service to pick up a manual edit (not needed when saving from the console):
 
 ```bash
 sudo sv restart mdma-bandcamp
@@ -76,27 +82,27 @@ sudo sv restart mdma-bandcamp
 
 ## Verify Configuration
 
-Check that the Bandcamp source is running and authenticated:
+Check that the Bandcamp source is running and configured:
 
 ```bash
 mdma source bandcamp status
 ```
 
-Expected output shows the source as `running` with a valid session.
+Expected output includes `Configured:        yes`. If it says `Configured:        no`, the `Missing:` line names the settings still to give (the username or the cookies).
 
 ## Troubleshooting
 
 ### Expired cookies
 
-**Symptom:** Authentication errors or "403 Forbidden" when accessing purchases.
+**Symptom:** Authentication errors or "403 Forbidden" when accessing purchases. Uploading a file whose `identity` cookie has expired is rejected by the console with a message saying it expired. Other expired cookies are skipped. `mdma source bandcamp status` shows `Missing: Cookie file` when no valid cookie file is installed.
 
-**Fix:** Re-export cookies from your browser (you must be logged in at the time of export) and re-upload via the web console or SCP method above. Cookies typically expire after 30-90 days or when you log out.
+**Fix:** Log in to bandcamp.com, export the cookies again, and Save in Settings > Bandcamp (or use the SCP method above). Cookies typically expire after 30-90 days or when you log out.
 
 ### Missing identity cookie
 
-**Symptom:** Source starts but cannot access your collection. Logs show "missing identity" or similar.
+**Symptom:** The console upload is rejected because the file has no `identity` cookie ("log in to bandcamp.com and export the cookies again"). `mdma source bandcamp status` shows `Missing: Cookie file`.
 
-**Fix:** Ensure the exported cookie file contains the `identity` cookie for `bandcamp.com`. In Cookie Quick Manager, verify this cookie is present before exporting. In the Netscape format, look for a line containing `identity` under `.bandcamp.com`.
+**Fix:** Ensure the exported cookie file contains the `identity` cookie for `bandcamp.com`. In Cookie Quick Manager, verify this cookie is present before exporting. In the Netscape format, look for a line containing `identity` under `.bandcamp.com`. Then export again and Save.
 
 ### Wrong domain
 

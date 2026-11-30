@@ -115,7 +115,7 @@ The sync report has no field of its own for this: the extras count in `added`.
 
 ## Amendment 2026-11-18: links carry the playlist id
 
-A link also keeps the Bandcamp playlist's id (`bandcamp_id`, optional so older link files still load). The console joins the fan's playlist listing to the links on it, not on the URL, which has several spellings (slug, with or without the user, with a query). The listing's `id` and a fetched playlist's `id` are the same number. A link without an id, made before this, gets it at its next link or sync and joins nothing until then.
+A link also keeps the Bandcamp playlist's id. `bandcamp_id` is now only the private field in mdma-bandcamp's link file (optional so older link files still load). On the wire, `PlaylistLinkInfo` carries `source_id`, an opaque string, and the console joins it to the listing's `id` by equality (#146). The console joins the fan's playlist listing to the links on it, not on the URL, which has several spellings (slug, with or without the user, with a query). The listing's `id` and a fetched playlist's `id` are the same number. A link without an id, made before this, gets it at its next link or sync and joins nothing until then.
 
 ## Amendment 2026-11-19 (interim): orphan links are pruned on read; linking starts fresh
 

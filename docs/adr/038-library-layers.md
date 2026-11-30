@@ -89,16 +89,16 @@ Proposed, 2026-11-27 (Joakim decided the direction).
 1. **Today's coupling to Bandcamp** (as of f501e890).
    - Provisioning installs mdma-bandcamp unconditionally (`projects/mdma-beacon/src/provisioning/stage5_configure.rs:594-603`, `TARGET_PACKAGES`). It fails when the package is missing (`seed_bandcamp_config`, `:123`, `:1309-1325`). `void-packages/srcpkgs/mdma-bandcamp/` has no REMOVE script. There is no meta-package: no other template depends on mdma-bandcamp. Build and ops lists name it: `scripts/ci/build-all.sh:89`, `justfile:414`, `devenv.nix:488`.
    - The console:
-     - links `bandcamp-api` at compile time (`projects/mdma-console/Cargo.toml:29`);
+     - linked `bandcamp-api` at compile time (`projects/mdma-console/Cargo.toml:29`). Resolved (#146): the console no longer links it;
      - takes Bandcamp-specific arguments and state (`src/main.rs:64-82`, `:98-129`);
-     - parses the cookies and conf itself (`:167-320`, `:711-831`);
+     - parsed the cookies and conf itself (`:167-320`, `:711-831`). Resolved (#146): the legacy Bandcamp status is built from `GetConfig` plus `QueueStatus`;
      - restarts the service with `sv restart mdma-bandcamp` (`:827`);
      - hardcodes routes: `/bandcamp/*` at `src/main.rs:1300-1308` and `/api/bandcamp/*` at `src/api/mod.rs:52-56`;
      - hardcodes playlist link and sync (`src/api/playlists.rs:197-445`).
 
      The front end hardcodes Bandcamp too: `static/js/bandcamp.js`, `playlist.js`, `settings.js`, `logic.js:106` (`bandcampSummary`). `about.js:19` calls `/bandcamp/status` unconditionally.
    - The gateway is already generic. It discovers sockets (`projects/mdma-gateway/src/main.rs:451`, `list_sources`) and pings them for `ListSources` (`:658`). It parses `SourceRequest` as a typed value (`components/gateway_protocol/src/lib.rs:39-42`), so a new request needs a gateway upgrade first.
-   - The protocol has Bandcamp-shaped parts. `SourceRequest` is the union of what Bandcamp does (`components/source_protocol/src/lib.rs:44-134`), and `BandcampPlaylistId` lives in the shared crate (`:507`).
+   - The protocol has Bandcamp-shaped parts. `SourceRequest` is the union of what Bandcamp does (`components/source_protocol/src/lib.rs:44-134`), and `BandcampPlaylistId` lived in the shared crate (`:507`). Resolved (#146): it lives in mdma-bandcamp, and links carry an opaque `source_id`.
    - The library has no runtime dependency on Bandcamp, only vocabulary in the owned facts: `MusicValue::BandcampUrl` (`components/music_facts/src/value.rs:265`) and the opaque `bandcamp.*` service keys (ADR-035).
    - `void-packages/srcpkgs/mdma-bandcamp/files/rootfs/etc/mdma/bandcamp.conf.example` used to ship a real username, and INSTALL and the beacon's `seed_bandcamp_config` copy it onto every install. It now ships an empty username.
    - The mdma-bandcamp runit `run` script used to source the conf as root and exit when it was missing. Now the service reads the conf itself (`--conf`) and starts unconfigured.
@@ -109,12 +109,16 @@ Proposed, 2026-11-27 (Joakim decided the direction).
    - `config: Option<ConfigPage>`.
 
    `Capability` is a closed enum with a `#[serde(other)] Unknown`, so a newer source cannot break an older console. Each capability maps to the set of `SourceRequest` variants it allows. `Capability::requests()` in `source_protocol` is the only definition of that mapping. A request outside the source's capabilities is answered with the existing `Unsupported`.
-   - `Purchases`: `Sync`, `ListDownloads`, `CancelDownload`, `PauseAll`, `ResumeAll`, `ResyncItem`, `CheckItem`, `CheckUpdates`, `GetCheckStatus`.
+   - `Purchases`: `GetQueueStatus` (answers `QueueStatus { active, queued, completed, failed, state }`), `Sync`, `ListDownloads`, `CancelDownload`, `PauseAll`, `ResumeAll`, `ResyncItem`, `CheckItem`, `CheckUpdates`, `GetCheckStatus`.
    - `PlaylistImport`: `ListPlaylists`, `GetPlaylist`, `ImportPlaylist`, `GetImportStatus`.
    - `PlaylistSync`: `LinkPlaylist`, `UnlinkPlaylist`, `SyncPlaylist`, `ListPlaylistLinks`, `GetPlaylistSyncStatus`.
    - `Config`: `GetConfig`, `SetConfig { values }`. The source validates, stores and reloads its own config. The console then needs neither `bandcamp-api` nor `sv restart`.
    - `Resolve`, `Search`, `Fetch`: the variant names are reserved here. Their requests are defined by the explore fetch/playback follow-up ADR.
-   - Core requests (`Ping`, `GetStatus`, `Describe`) are always allowed and belong to no capability. `SourceStatus` is Bandcamp-shaped today and must be generalised before a second source answers it; otherwise `GetStatus` moves under `Purchases`. `/api/sources/:name/status` exposes it raw, as provisional. It must be generalised before S3b, tracked in #146.
+   - Core requests (`Ping`, `Describe`) are always allowed and belong to no capability. `GetStatus`, `SourceStatus` and `AuthStatus` are removed (#146).
+     - A source's identity comes from Describe.
+     - Whether it is configured comes from `ConfigPage::missing`.
+     - There is no core status. A future health request is added as a new core request.
+     - `ConfigPage::missing` is the only definition of "configured": the required fields whose state is not `Text` or `Set`. Unset, Unknown and absent all count as missing.
 
    `ConfigPage { title, fields: [ConfigField { key, label, kind: ConfigFieldKind, required }] }` describes a form, nothing more.
    - `ConfigKey` is a validated newtype (`[a-z0-9_]+`).
@@ -122,7 +126,7 @@ Proposed, 2026-11-27 (Joakim decided the direction).
    - `ConfigValue::{Text, Secret, File}`. `File` is bytes encoded as a JSON array of numbers. Changing that encoding later is a protocol break.
    - `Secret` and `File` values are redacted in `Debug` and never logged. Sources must not log request payloads; they log the request kind and config keys only, so redaction doesn't depend on which value variant a client sent.
    - `GetConfig` answers `ConfigFieldState::{Text(value), Set, Unset}`, so it never returns a secret or a file. It has a `#[serde(other)] Unknown` fallback, so a later state such as `Invalid { message }` (present but expired, never echoing content) can be added without breaking older consoles.
-   - Describe is static and has no "configured" flag. The console derives it: a source is configured when every `required` field in its `ConfigPage` reads as `Text(_)` or `Set` in `GetConfig`.
+   - Describe is static and has no "configured" flag. The console derives it with `ConfigPage::missing`: a source is configured when no `required` field is missing (see above).
    - `SetConfig` semantics:
      - It is a merge: keys not in the request keep their stored value. Proto 1 cannot clear a value.
      - The whole request is validated before anything is written.
@@ -164,9 +168,11 @@ Proposed, 2026-11-27 (Joakim decided the direction).
      - 503: source undescribed (body `{error, cause}`) or gateway unreachable.
      - 403: capability not allowed (body includes `capability`). Chosen over 405, because 405 means wrong verb and needs an Allow header.
      - 413 and 422: config PUT (§6.5.2).
+     - `/api/sources/:name/queue` replaces `/status`. A source without `Purchases` gets 403 there.
+     - Config GET carries `missing: [key]`.
      - Source refusals map through the console's source failure classifier.
      - 502: wrong answer type.
-     - Transition: the legacy `/bandcamp/*` and `/api/bandcamp/*` routes stay as thin wrappers over the generic handlers for `--source-name` until S3b.
+     - Transition: the legacy `/bandcamp/*` and `/api/bandcamp/*` routes (including `/bandcamp/status`) stay as thin wrappers over the generic handlers for `--source-name` until S3b. The generic route for status is `/api/sources/:name/queue`.
      - Purchases requests with no UI consumer (check-updates, cancel, resync, check-item, `GetCheckStatus`, `GetPlaylist`) deliberately have no HTTP route.
 6. **Degradation when a source is missing.**
    - Its features are hidden.
@@ -179,7 +185,7 @@ Proposed, 2026-11-27 (Joakim decided the direction).
    There is no separate gateway route for mixes.
 8. **Deployment.** mdma-gateway is upgraded before or with any source that answers Describe, and before the console that sends `DescribeSources`. An old gateway answers `Invalid request`, and the console treats that as "every source `Undescribed`". It never falls back to hardcoded Bandcamp.
    - `GatewayResponse` has no unknown-variant fallback, so clients older than this change can't parse `SourceNotInstalled`. It's cosmetic: they only hit it for a non-existent source name.
-   - The gateway parses Describe replies typed, so `Capability::Unknown` is lossy. A new capability needs a gateway upgrade as well as a console upgrade, or a later change to relay the Description raw.
+   - The gateway parses every `SourceResponse` typed, so `Capability::Unknown` is lossy and any change to a source's payload (such as #146's `GetQueueStatus`) needs a gateway upgrade deployed together with the sources and the console, until replies are relayed raw.
    - `LayerName` is deliberately closed: a source that writes a layer this build doesn't know is `Undescribed`.
    - **Wire casing:** new protocol types use snake_case, matching the gateway envelope.
 
