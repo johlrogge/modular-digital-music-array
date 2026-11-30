@@ -8,6 +8,7 @@ use admin_ipc_protocol::{AdminRequest, AdminResponse};
 use library_ipc_protocol::{LibraryRequest, LibraryResponse};
 use media_protocol::{Command, Response};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use source_protocol::{SourceDescription, SourceRequest, SourceResponse};
 use std::fmt;
 
@@ -35,12 +36,11 @@ pub enum GatewayRequest {
     #[serde(rename = "playback")]
     Playback { request: Command },
 
-    /// Route to a named music source.
+    /// Route to a named music source. The gateway reads only `name`: `request` is
+    /// a source request as JSON, relayed to the source as it is (ADR-039 §14).
+    /// Build one with [`GatewayRequest::source`].
     #[serde(rename = "source")]
-    Source {
-        name: SourceName,
-        request: SourceRequest,
-    },
+    Source { name: SourceName, request: Value },
 
     /// List available music sources (handled by gateway itself).
     #[serde(rename = "list_sources")]
@@ -74,11 +74,38 @@ pub enum GatewayRequest {
     Identify,
 }
 
+impl GatewayRequest {
+    /// A request to the source `name`: `request` as the JSON the gateway relays.
+    pub fn source(name: SourceName, request: &SourceRequest) -> Self {
+        GatewayRequest::Source {
+            name,
+            request: serde_json::to_value(request)
+                .expect("request serialization must not fail for well-formed protocol types"),
+        }
+    }
+}
+
 /// Prefix of the error message a gateway sends when it cannot parse a request envelope.
 /// Frozen: gateways up to 0.29.0 emit it literally, and clients match on it.
 pub const INVALID_REQUEST_PREFIX: &str = "Invalid request:";
 
 impl GatewayResponse {
+    /// The answer of the source `name` with a typed `response`, as the gateway relays it.
+    pub fn source(name: SourceName, response: &SourceResponse) -> Self {
+        GatewayResponse::Source {
+            name,
+            response: serde_json::to_value(response)
+                .expect("response serialization must not fail for well-formed protocol types"),
+        }
+    }
+
+    /// An answer to `DescribeSources` from typed entries.
+    pub fn source_entries(entries: Vec<SourceEntry>) -> Self {
+        GatewayResponse::SourceEntries {
+            entries: entries.into_iter().map(Into::into).collect(),
+        }
+    }
+
     /// The error a gateway answers when it cannot parse a request envelope.
     pub fn invalid_request(e: impl std::fmt::Display) -> Self {
         GatewayResponse::Error {
@@ -116,12 +143,15 @@ pub struct NodeIdentity {
 // Source descriptions
 // ============================================================================
 
-/// One source with a socket, as `DescribeSources` found it.
+/// One source with a socket, as `DescribeSources` found it. `D` is the description:
+/// a client reads it as a [`SourceDescription`] of its own build (the default), the
+/// gateway relays it as JSON ([`RawSourceEntry`]) so a capability it does not know
+/// still reaches the client (ADR-039 §14).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
-pub enum SourceEntry {
+pub enum SourceEntry<D = SourceDescription> {
     /// The source answered `Describe`.
-    Described(SourceDescription),
+    Described(D),
     /// The socket exists but the source could not be described. Present but
     /// unavailable: the console shows the cause.
     Undescribed {
@@ -130,11 +160,55 @@ pub enum SourceEntry {
     },
 }
 
+impl<D> SourceEntry<D> {
+    /// A source that could not be described, for `cause`.
+    pub fn undescribed(name: SourceName, cause: UndescribedCause) -> Self {
+        SourceEntry::Undescribed { name, cause }
+    }
+}
+
 impl SourceEntry {
     pub fn name(&self) -> &SourceName {
         match self {
             SourceEntry::Described(description) => &description.name,
             SourceEntry::Undescribed { name, .. } => name,
+        }
+    }
+}
+
+/// A [`SourceEntry`] as the gateway sends it: the description is the source's own JSON.
+pub type RawSourceEntry = SourceEntry<Value>;
+
+impl From<SourceEntry> for RawSourceEntry {
+    fn from(entry: SourceEntry) -> Self {
+        match entry {
+            SourceEntry::Described(description) => SourceEntry::Described(
+                serde_json::to_value(description).expect("description serialization must not fail"),
+            ),
+            SourceEntry::Undescribed { name, cause } => SourceEntry::Undescribed { name, cause },
+        }
+    }
+}
+
+impl RawSourceEntry {
+    /// Read the entry as this build understands it. A description this build cannot
+    /// read (a newer, incompatible shape) makes the source `Undescribed` with the
+    /// reason; one that does not even carry a name cannot be keyed, so it is `None`.
+    pub fn read(self) -> Option<SourceEntry> {
+        match self {
+            SourceEntry::Undescribed { name, cause } => Some(SourceEntry::undescribed(name, cause)),
+            SourceEntry::Described(value) => match SourceDescription::deserialize(&value) {
+                Ok(description) => Some(SourceEntry::Described(description)),
+                Err(e) => {
+                    let name = SourceName::new(value.get("name")?.as_str()?).ok()?;
+                    Some(SourceEntry::undescribed(
+                        name,
+                        UndescribedCause::Failed {
+                            message: format!("unreadable description: {e}"),
+                        },
+                    ))
+                }
+            },
         }
     }
 }
@@ -230,20 +304,20 @@ pub enum GatewayResponse {
     #[serde(rename = "playback")]
     Playback { response: Response },
 
-    /// Response from a music source.
+    /// Response from a music source: the source's reply as JSON, relayed as it
+    /// came (ADR-039 §14). Build one with [`GatewayResponse::source`]; a client
+    /// reads it as a `SourceResponse` of its own build.
     #[serde(rename = "source")]
-    Source {
-        name: SourceName,
-        response: SourceResponse,
-    },
+    Source { name: SourceName, response: Value },
 
     /// List of available source names.
     #[serde(rename = "sources")]
     Sources { names: Vec<SourceName> },
 
-    /// Answer to `DescribeSources`: one entry per source socket.
+    /// Answer to `DescribeSources`: one entry per source socket. Descriptions
+    /// are the sources' own JSON; see [`RawSourceEntry::read`].
     #[serde(rename = "source_entries")]
-    SourceEntries { entries: Vec<SourceEntry> },
+    SourceEntries { entries: Vec<RawSourceEntry> },
 
     /// A request named a source that has no socket: it is not installed (or
     /// has stopped). Answered at once, never after a timeout.
@@ -338,10 +412,8 @@ mod tests {
 
     #[test]
     fn source_request_roundtrip() {
-        let req = GatewayRequest::Source {
-            name: SourceName::new("bandcamp").unwrap(),
-            request: SourceRequest::Sync,
-        };
+        let req =
+            GatewayRequest::source(SourceName::new("bandcamp").unwrap(), &SourceRequest::Sync);
         let json = serde_json::to_string(&req).unwrap();
         assert!(json.contains("\"service\":\"source\""));
         assert!(json.contains("\"name\":\"bandcamp\""));
@@ -349,10 +421,41 @@ mod tests {
         match parsed {
             GatewayRequest::Source { name, request } => {
                 assert_eq!(name, SourceName::new("bandcamp").unwrap());
+                let request: SourceRequest = serde_json::from_value(request).unwrap();
                 assert!(matches!(request, SourceRequest::Sync));
             }
             _ => panic!("wrong variant"),
         }
+    }
+
+    /// The wire shape of a source request and reply is the typed one, unchanged
+    /// by the move to raw relay: old clients and gateways still understand it.
+    #[test]
+    fn source_envelope_wire_shape_is_the_typed_one() {
+        let req = GatewayRequest::source(SourceName::new("b").unwrap(), &SourceRequest::Ping);
+        assert_eq!(
+            serde_json::to_string(&req).unwrap(),
+            r#"{"service":"source","name":"b","request":{"type":"Ping"}}"#
+        );
+        let resp = GatewayResponse::source(SourceName::new("b").unwrap(), &SourceResponse::Pong);
+        assert_eq!(
+            serde_json::to_string(&resp).unwrap(),
+            r#"{"service":"source","name":"b","response":{"type":"Pong"}}"#
+        );
+    }
+
+    #[test]
+    fn an_unreadable_description_is_undescribed_and_a_nameless_one_is_dropped() {
+        use serde_json::json;
+        let bad = RawSourceEntry::Described(json!({"name": "usb", "proto": "not a number"}));
+        match bad.read() {
+            Some(SourceEntry::Undescribed {
+                name,
+                cause: UndescribedCause::Failed { .. },
+            }) => assert_eq!(name.as_str(), "usb"),
+            other => panic!("unexpected: {other:?}"),
+        }
+        assert_eq!(RawSourceEntry::Described(json!({})).read(), None);
     }
 
     #[test]
@@ -405,20 +508,52 @@ mod tests {
                 },
             },
         ];
-        let resp = GatewayResponse::SourceEntries {
-            entries: entries.clone(),
-        };
+        let resp = GatewayResponse::source_entries(entries.clone());
         let json = serde_json::to_string(&resp).unwrap();
         match serde_json::from_str::<GatewayResponse>(&json).unwrap() {
-            GatewayResponse::SourceEntries { entries: parsed } => assert_eq!(parsed, entries),
+            GatewayResponse::SourceEntries { entries: parsed } => {
+                let read: Vec<_> = parsed
+                    .into_iter()
+                    .filter_map(RawSourceEntry::read)
+                    .collect();
+                assert_eq!(read, entries)
+            }
             _ => panic!("wrong variant"),
         }
         assert!(json.contains("\"type\":\"undescribed\""), "got: {json}");
         assert!(json.contains("\"type\":\"timed_out\""), "got: {json}");
-        assert_eq!(entries[1].name(), &SourceName::new("old").unwrap());
+    }
+
+    #[test]
+    fn an_entry_is_named_by_its_description_or_by_itself_when_undescribed() {
+        let undescribed = SourceEntry::undescribed(
+            SourceName::new("old").unwrap(),
+            UndescribedCause::Unsupported,
+        );
+        assert_eq!(undescribed.name(), &SourceName::new("old").unwrap());
+        let described = SourceEntry::Described(SourceDescription {
+            name: SourceName::new("bandcamp").unwrap(),
+            version: "1".to_string(),
+            proto: 1,
+            capabilities: Default::default(),
+            writes: Default::default(),
+            config: None,
+        });
+        assert_eq!(described.name(), &SourceName::new("bandcamp").unwrap());
+    }
+
+    #[test]
+    fn an_undescribed_cause_says_so_in_words() {
         assert_eq!(
             UndescribedCause::TimedOut.to_string(),
             "did not answer in time"
+        );
+        assert_eq!(
+            UndescribedCause::Unreachable {
+                message: "send failed".to_string()
+            }
+            .to_string(),
+            "unreachable: send failed"
         );
     }
 
@@ -444,7 +579,7 @@ mod tests {
             match serde_json::from_str::<GatewayResponse>(&json).unwrap() {
                 GatewayResponse::SourceEntries { entries } => assert_eq!(
                     entries,
-                    vec![SourceEntry::Undescribed {
+                    vec![RawSourceEntry::Undescribed {
                         name: SourceName::new("x").unwrap(),
                         cause: UndescribedCause::Unknown,
                     }],

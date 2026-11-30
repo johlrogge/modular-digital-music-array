@@ -2,18 +2,18 @@ use acid_protocol::{AcidRequest, AcidResponse};
 use clap::Parser;
 use color_eyre::Result;
 use gateway_protocol::{
-    GatewayRequest, GatewayResponse, NodeIdentity, SourceEntry, SourceName, UndescribedCause,
+    GatewayRequest, GatewayResponse, NodeIdentity, RawSourceEntry, SourceName, UndescribedCause,
     IDENTITY_PROTO,
 };
 use nng::options::Options;
-use serde::{de::DeserializeOwned, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 // Polylith: explicitly names the `service` base crate selected for this binary.
 // In Rust 2018+ the `service::` path prefix already works without this statement,
 // but the bare `use` makes the polylith base selection visible at a glance and
 // is the project convention for documenting which base backs this project.
 #[allow(clippy::single_component_path_imports)]
 use service;
-use source_protocol::{SourceError, SourceRequest, SourceResponse};
+use source_protocol::{SourceError, SourceRequest};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
@@ -512,11 +512,8 @@ fn fan_out<T: Send>(names: &[SourceName], f: impl Fn(&SourceName) -> T + Sync) -
 
 /// A source's entry for a probe of `Describe`. `None` for a source whose socket
 /// vanished since the scan: it is gone, not unavailable.
-fn entry_from_probe(name: &SourceName, probe: Probe) -> Option<SourceEntry> {
-    let undescribed = |cause| SourceEntry::Undescribed {
-        name: name.clone(),
-        cause,
-    };
+fn entry_from_probe(name: &SourceName, probe: Probe) -> Option<RawSourceEntry> {
+    let undescribed = |cause| RawSourceEntry::undescribed(name.clone(), cause);
     match probe {
         Probe::NotInstalled => None,
         Probe::Reply(reply) => Some(entry_from_describe_reply(name, &reply)),
@@ -525,28 +522,44 @@ fn entry_from_probe(name: &SourceName, probe: Probe) -> Option<SourceEntry> {
     }
 }
 
+/// What the gateway reads of a source's reply to `Describe`: that it is a
+/// description, and under which name. The description itself stays the source's own
+/// JSON, so a capability this build does not know still reaches the client
+/// (ADR-039 §14). Any other reply is only classified.
+#[derive(Deserialize)]
+#[serde(tag = "type", content = "data")]
+enum DescribeReply {
+    Description(serde_json::Value),
+    Error(serde_json::Value),
+    #[serde(other)]
+    Other,
+}
+
 /// Read a source's reply to `Describe` as its entry. `name` is the socket name,
 /// the one requests are routed by, so a source that describes itself under
 /// another name is not trusted.
-fn entry_from_describe_reply(name: &SourceName, reply: &[u8]) -> SourceEntry {
-    let undescribed = |cause| SourceEntry::Undescribed {
-        name: name.clone(),
-        cause,
-    };
+fn entry_from_describe_reply(name: &SourceName, reply: &[u8]) -> RawSourceEntry {
+    let undescribed = |cause| RawSourceEntry::undescribed(name.clone(), cause);
     let failed = |message: String| undescribed(UndescribedCause::Failed { message });
-    match serde_json::from_slice::<SourceResponse>(reply) {
-        Ok(SourceResponse::Description(description)) if description.name == *name => {
-            SourceEntry::Described(description)
+    match serde_json::from_slice::<DescribeReply>(reply) {
+        Ok(DescribeReply::Description(description)) => {
+            match description.get("name").and_then(|n| n.as_str()) {
+                Some(described_as) if described_as == name.as_str() => {
+                    RawSourceEntry::Described(description)
+                }
+                Some(described_as) => failed(format!(
+                    "described itself as '{described_as}', not '{name}'"
+                )),
+                None => failed("described itself without a name".to_string()),
+            }
         }
-        Ok(SourceResponse::Description(description)) => failed(format!(
-            "described itself as '{}', not '{}'",
-            description.name, name
-        )),
-        Ok(SourceResponse::Error(SourceError::Unsupported { .. })) => {
-            undescribed(UndescribedCause::Unsupported)
-        }
-        Ok(SourceResponse::Error(e)) => failed(e.to_string()),
-        Ok(_) => failed("unexpected reply to Describe".to_string()),
+        Ok(DescribeReply::Error(error)) => match SourceError::deserialize(&error) {
+            Ok(SourceError::Unsupported { .. }) => undescribed(UndescribedCause::Unsupported),
+            Ok(known) => failed(known.to_string()),
+            // A newer source's error: the cause is its text, not "unparseable".
+            Err(_) => failed(error.to_string()),
+        },
+        Ok(DescribeReply::Other) => failed("unexpected reply to Describe".to_string()),
         Err(e) => failed(format!("unparseable reply to Describe: {e}")),
     }
 }
@@ -732,11 +745,12 @@ impl Gateway {
                 })
             }
 
+            // The payload and the reply are relayed as JSON, never read (ADR-039 §14).
             GatewayRequest::Source { name, request } => {
                 match get_or_connect_source(&self.sources_dir, &name, &self.source_cache) {
                     Some(slot) => {
                         let svc = format!("source '{}'", name);
-                        forward_via::<_, SourceResponse>(&slot, &request, &svc, |response| {
+                        forward_via::<_, serde_json::Value>(&slot, &request, &svc, |response| {
                             GatewayResponse::Source { name, response }
                         })
                     }
@@ -876,7 +890,10 @@ fn guard_acid(
 mod tests {
     use super::*;
     use acid_protocol::FactEntry;
-    use source_protocol::{Capability, LayerName, SourceDescription, DESCRIBE_PROTO};
+    use gateway_protocol::SourceEntry;
+    use source_protocol::{
+        Capability, LayerName, SourceDescription, SourceResponse, DESCRIBE_PROTO,
+    };
 
     fn fact() -> FactEntry {
         FactEntry {
@@ -1203,15 +1220,13 @@ mod tests {
 
     /// Ping source `name` through the gateway; returns the name the reply is for.
     fn ping_source(address: &str, name: &str) -> String {
-        let request = GatewayRequest::Source {
-            name: SourceName::new(name).unwrap(),
-            request: SourceRequest::Ping,
-        };
+        let request = GatewayRequest::source(SourceName::new(name).unwrap(), &SourceRequest::Ping);
         match ask(address, &request) {
-            GatewayResponse::Source {
-                name,
-                response: SourceResponse::Pong,
-            } => name.as_str().to_string(),
+            GatewayResponse::Source { name, response }
+                if response == serde_json::to_value(SourceResponse::Pong).unwrap() =>
+            {
+                name.as_str().to_string()
+            }
             other => panic!("unexpected reply: {other:?}"),
         }
     }
@@ -1447,6 +1462,115 @@ mod tests {
         }
     }
 
+    /// Send raw `bytes` as one request through the gateway; returns the raw reply.
+    fn ask_bytes(address: &str, bytes: &[u8]) -> Vec<u8> {
+        let client = nng::Socket::new(nng::Protocol::Req0).unwrap();
+        client
+            .set_opt::<nng::options::RecvTimeout>(Some(TEST_DEADLINE / 2))
+            .unwrap();
+        client.dial(address).unwrap();
+        client
+            .send(nng::Message::from(bytes))
+            .map_err(|(_, e)| e)
+            .unwrap();
+        client.recv().unwrap().as_slice().to_vec()
+    }
+
+    /// A source that records the bytes of each request and answers with `reply`.
+    fn spawn_recording_source(
+        sources_dir: &Path,
+        name: &str,
+        reply: Vec<u8>,
+    ) -> mpsc::Receiver<Vec<u8>> {
+        let socket = nng::Socket::new(nng::Protocol::Rep0).unwrap();
+        socket
+            .listen(&format!(
+                "ipc://{}",
+                sources_dir.join(format!("{name}.sock")).display()
+            ))
+            .unwrap();
+        let (seen, requests) = mpsc::channel();
+        std::thread::spawn(move || {
+            while let Ok(msg) = socket.recv() {
+                let _ = seen.send(msg.as_slice().to_vec());
+                let _ = socket.send(nng::Message::from(&reply[..]));
+            }
+        });
+        requests
+    }
+
+    fn json(bytes: &[u8]) -> serde_json::Value {
+        serde_json::from_slice(bytes).unwrap()
+    }
+
+    /// ADR-039 §14: the gateway does not understand source payloads. A request
+    /// this build's `SourceRequest` does not know reaches the source as sent, and
+    /// the source's reply (a shape this build does not know either) comes back as is.
+    #[test]
+    fn an_unknown_source_request_and_its_reply_are_relayed_unchanged() {
+        let _deadline = Deadline::start();
+        let dir = temp_dir("relay-raw");
+        let reply = br#"{"type":"Recordings","data":{"future":[1,2.5,{"x":null}]}}"#.to_vec();
+        let requests = spawn_recording_source(&dir, "usb", reply.clone());
+        let address = start_gateway(&dir);
+
+        let request = r#"{"type":"QuantumFlux","filter":{"device":"d1","limit":3}}"#;
+        let envelope = format!(r#"{{"service":"source","name":"usb","request":{request}}}"#);
+        let answer = json(&ask_bytes(&address, envelope.as_bytes()));
+
+        let relayed = requests
+            .recv_timeout(Duration::from_secs(1))
+            .expect("relayed");
+        assert_eq!(json(&relayed), json(request.as_bytes()));
+        assert_eq!(answer["service"], "source");
+        assert_eq!(answer["name"], "usb");
+        assert_eq!(answer["response"], json(&reply));
+    }
+
+    /// A newer source's capability reaches the client: the gateway does not
+    /// read the description (it would turn the capability into `Unknown`).
+    #[test]
+    fn a_description_with_an_unknown_capability_survives_the_gateway() {
+        let _deadline = Deadline::start();
+        let dir = temp_dir("describe-future");
+        let description = serde_json::json!({
+            "name": "usb",
+            "version": "9.9.9",
+            "proto": 99,
+            "capabilities": ["purchases", "hologram"],
+            "writes": ["library"],
+            "future_field": {"a": 1}
+        });
+        let reply =
+            serde_json::to_vec(&serde_json::json!({"type": "Description", "data": description}))
+                .unwrap();
+        let _requests = spawn_recording_source(&dir, "usb", reply);
+        let address = start_gateway(&dir);
+
+        let answer = json(&ask_bytes(&address, br#"{"service":"describe_sources"}"#));
+        let entry = &answer["entries"][0];
+        assert_eq!(entry["type"], "described");
+        assert_eq!(entry["data"], description);
+    }
+
+    /// An invalid source name is the gateway's own answer; the source is not asked.
+    #[test]
+    fn an_invalid_source_name_is_an_invalid_request() {
+        let _deadline = Deadline::start();
+        let dir = temp_dir("bad-name");
+        let address = start_gateway(&dir);
+        let envelope = br#"{"service":"source","name":"../etc","request":{"type":"Ping"}}"#;
+        match serde_json::from_slice::<GatewayResponse>(&ask_bytes(&address, envelope)).unwrap() {
+            GatewayResponse::Error { message } => {
+                assert!(
+                    gateway_protocol::is_unsupported_request(&message),
+                    "{message}"
+                )
+            }
+            other => panic!("unexpected reply: {other:?}"),
+        }
+    }
+
     /// A request to a source with no socket is answered at once with a typed
     /// answer, not after a timeout.
     #[test]
@@ -1458,10 +1582,7 @@ mod tests {
         let started = std::time::Instant::now();
         let reply = ask(
             &address,
-            &GatewayRequest::Source {
-                name: SourceName::new("ytdlp").unwrap(),
-                request: SourceRequest::Describe,
-            },
+            &GatewayRequest::source(SourceName::new("ytdlp").unwrap(), &SourceRequest::Describe),
         );
         match reply {
             GatewayResponse::SourceNotInstalled { name } => assert_eq!(name.as_str(), "ytdlp"),
@@ -1482,7 +1603,7 @@ mod tests {
         .unwrap()
     }
 
-    fn cause_of(entry: &SourceEntry) -> &UndescribedCause {
+    fn cause_of<D: std::fmt::Debug>(entry: &SourceEntry<D>) -> &UndescribedCause {
         match entry {
             SourceEntry::Undescribed { cause, .. } => cause,
             other => panic!("expected undescribed, got {other:?}"),
@@ -1493,7 +1614,7 @@ mod tests {
     fn a_describe_reply_becomes_the_entry_of_its_source() {
         let name = SourceName::new("good").unwrap();
         match entry_from_describe_reply(&name, &describe_reply("good")) {
-            SourceEntry::Described(d) => assert_eq!(d.name, name),
+            SourceEntry::Described(d) => assert_eq!(d["name"], "good"),
             other => panic!("unexpected entry: {other:?}"),
         }
     }
@@ -1540,6 +1661,38 @@ mod tests {
         ));
     }
 
+    /// A newer source's error this build does not know is still an answer: the
+    /// source is undescribed with the error as the cause, not "unparseable".
+    #[test]
+    fn an_unknown_error_variant_in_a_describe_reply_is_failed_with_its_text() {
+        let name = SourceName::new("usb").unwrap();
+        let reply = br#"{"type":"Error","data":{"DeviceGone":{"device":"d1"}}}"#;
+        let entry = entry_from_describe_reply(&name, reply);
+        match cause_of(&entry) {
+            UndescribedCause::Failed { message } => {
+                assert!(message.contains("DeviceGone"), "{message}");
+                assert!(!message.contains("unparseable"), "{message}");
+            }
+            other => panic!("unexpected cause: {other:?}"),
+        }
+    }
+
+    /// A known error reads as its message.
+    #[test]
+    fn a_known_error_in_a_describe_reply_reads_as_its_message() {
+        let name = SourceName::new("usb").unwrap();
+        let reply = serde_json::to_vec(&SourceResponse::Error(SourceError::Internal {
+            message: "disk on fire".to_string(),
+        }))
+        .unwrap();
+        assert_eq!(
+            cause_of(&entry_from_describe_reply(&name, &reply)),
+            &UndescribedCause::Failed {
+                message: "internal error: disk on fire".to_string()
+            }
+        );
+    }
+
     /// Every socket is asked at the same time, each within its own timeout, and
     /// the answers come back ordered by name.
     #[test]
@@ -1565,6 +1718,10 @@ mod tests {
         let GatewayResponse::SourceEntries { entries } = reply else {
             panic!("unexpected reply: {reply:?}");
         };
+        let entries: Vec<_> = entries
+            .into_iter()
+            .filter_map(RawSourceEntry::read)
+            .collect();
         let names: Vec<_> = entries.iter().map(|e| e.name().as_str()).collect();
         assert_eq!(names, ["garbled", "good", "hung1", "hung2", "old"]);
         assert!(matches!(

@@ -213,15 +213,12 @@ where
     F: FnMut(&SourceRequest) -> SourceResponse + Send + 'static,
 {
     FakeGateway::start(move |req| match req {
-        GatewayRequest::DescribeSources => GatewayResponse::SourceEntries {
-            entries: entries.clone(),
-        },
+        GatewayRequest::DescribeSources => GatewayResponse::source_entries(entries.clone()),
         GatewayRequest::Source { name, request } => {
             if entries.iter().any(|e| e.name() == name) {
-                GatewayResponse::Source {
-                    name: name.clone(),
-                    response: answer(request),
-                }
+                let request = serde_json::from_value(request.clone())
+                    .expect("the console sends a request the fake source can read");
+                GatewayResponse::source(name.clone(), &answer(&request))
             } else {
                 GatewayResponse::SourceNotInstalled { name: name.clone() }
             }
@@ -360,7 +357,11 @@ impl FakeGateway {
         self.requests()
             .into_iter()
             .filter_map(|r| match r {
-                GatewayRequest::Source { name, request } => Some((name, request)),
+                GatewayRequest::Source { name, request } => Some((
+                    name,
+                    serde_json::from_value(request)
+                        .expect("the console sends a request the fake source can read"),
+                )),
                 _ => None,
             })
             .collect()

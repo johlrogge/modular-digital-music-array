@@ -1403,18 +1403,15 @@ mod tests {
         let gw = FakeGateway::start(move |req| match req {
             GatewayRequest::DescribeSources => {
                 calls += 1;
-                GatewayResponse::SourceEntries {
-                    entries: if calls == 1 {
-                        vec![]
-                    } else {
-                        vec![described()]
-                    },
-                }
+                GatewayResponse::source_entries(if calls == 1 {
+                    vec![]
+                } else {
+                    vec![described()]
+                })
             }
-            GatewayRequest::Source { name, .. } => GatewayResponse::Source {
-                name: name.clone(),
-                response: SourceResponse::Paused,
-            },
+            GatewayRequest::Source { name, .. } => {
+                GatewayResponse::source(name.clone(), &SourceResponse::Paused)
+            }
             other => GatewayResponse::Error {
                 message: format!("unexpected {other:?}"),
             },
@@ -1446,18 +1443,15 @@ mod tests {
         let gw = FakeGateway::start(move |req| match req {
             GatewayRequest::DescribeSources => {
                 calls += 1;
-                GatewayResponse::SourceEntries {
-                    entries: if calls == 1 {
-                        vec![]
-                    } else {
-                        vec![described()]
-                    },
-                }
+                GatewayResponse::source_entries(if calls == 1 {
+                    vec![]
+                } else {
+                    vec![described()]
+                })
             }
-            GatewayRequest::Source { name, .. } => GatewayResponse::Source {
-                name: name.clone(),
-                response: SourceResponse::Paused,
-            },
+            GatewayRequest::Source { name, .. } => {
+                GatewayResponse::source(name.clone(), &SourceResponse::Paused)
+            }
             other => GatewayResponse::Error {
                 message: format!("unexpected {other:?}"),
             },
@@ -1529,9 +1523,7 @@ mod tests {
     #[tokio::test]
     async fn a_source_that_vanishes_after_being_described_is_404() {
         let gw = FakeGateway::start(|req| match req {
-            GatewayRequest::DescribeSources => GatewayResponse::SourceEntries {
-                entries: vec![described()],
-            },
+            GatewayRequest::DescribeSources => GatewayResponse::source_entries(vec![described()]),
             GatewayRequest::Source { name, .. } => {
                 GatewayResponse::SourceNotInstalled { name: name.clone() }
             }

@@ -6,8 +6,8 @@
 pub use acid_protocol::{AcidRequest, AcidResponse};
 pub use admin_ipc_protocol::{AdminRequest, AdminResponse};
 pub use gateway_protocol::{
-    is_unsupported_request, GatewayRequest, GatewayResponse, NodeIdentity, SourceEntry, SourceName,
-    UndescribedCause,
+    is_unsupported_request, GatewayRequest, GatewayResponse, NodeIdentity, RawSourceEntry,
+    SourceEntry, SourceName, UndescribedCause,
 };
 pub use library_ipc_protocol::{LibraryRequest, LibraryResponse};
 pub use media_protocol::{Command, Response};
@@ -56,9 +56,13 @@ pub enum SourceRequestError {
 
 /// Map a gateway response to a source request's result. A source without a
 /// socket is `SourceRequestError::NotInstalled`, not a generic service error.
+///
+/// The gateway relays the source's reply as it came; this client reads it as a
+/// `SourceResponse` of its own build.
 fn source_response_from(response: GatewayResponse) -> Result<SourceResponse, SourceRequestError> {
     match response {
-        GatewayResponse::Source { response, .. } => Ok(response),
+        GatewayResponse::Source { response, .. } => serde_json::from_value(response)
+            .map_err(|e| SourceRequestError::Client(ClientError::from(e))),
         GatewayResponse::SourceNotInstalled { name } => Err(SourceRequestError::NotInstalled(name)),
         GatewayResponse::Error { message } => Err(ClientError::Service(message).into()),
         _ => Err(
@@ -80,7 +84,12 @@ enum Described {
 /// understand the request is `GatewayTooOld`; a transport failure is an error.
 fn described_from(reply: Result<GatewayResponse, ClientError>) -> Result<Described, ClientError> {
     match reply {
-        Ok(GatewayResponse::SourceEntries { entries }) => Ok(Described::Entries(entries)),
+        Ok(GatewayResponse::SourceEntries { entries }) => Ok(Described::Entries(
+            entries
+                .into_iter()
+                .filter_map(RawSourceEntry::read)
+                .collect(),
+        )),
         Ok(GatewayResponse::Error { message }) if is_unsupported_request(&message) => {
             Ok(Described::GatewayTooOld)
         }
@@ -194,10 +203,7 @@ impl GatewayClient {
         name: &SourceName,
         req: &SourceRequest,
     ) -> Result<SourceResponse, SourceRequestError> {
-        let envelope = GatewayRequest::Source {
-            name: name.clone(),
-            request: req.clone(),
-        };
+        let envelope = GatewayRequest::source(name.clone(), req);
         source_response_from(self.request(&envelope)?)
     }
 
@@ -322,10 +328,8 @@ mod tests {
 
     #[test]
     fn a_source_response_is_returned() {
-        let response = GatewayResponse::Source {
-            name: SourceName::new("bandcamp").unwrap(),
-            response: SourceResponse::Pong,
-        };
+        let response =
+            GatewayResponse::source(SourceName::new("bandcamp").unwrap(), &SourceResponse::Pong);
         assert!(matches!(
             source_response_from(response),
             Ok(SourceResponse::Pong)
@@ -359,10 +363,43 @@ mod tests {
             name: name("slow"),
             cause: UndescribedCause::TimedOut,
         }];
-        let reply = Ok(GatewayResponse::SourceEntries {
-            entries: entries.clone(),
-        });
+        let reply = Ok(GatewayResponse::source_entries(entries.clone()));
         assert_eq!(described_from(reply).unwrap(), Described::Entries(entries));
+    }
+
+    /// The gateway relays a description as the source sent it; this client reads it
+    /// with its own `SourceDescription`, where an unknown capability is `Unknown`.
+    #[test]
+    fn a_newer_capability_is_read_as_unknown_by_the_client_not_lost_by_the_gateway() {
+        use source_protocol::Capability;
+        let json = r#"{"service":"source_entries","entries":[{"type":"described","data":
+            {"name":"usb","version":"2","proto":9,"capabilities":["purchases","hologram"],
+             "writes":["library"]}}]}"#;
+        let reply = serde_json::from_str::<GatewayResponse>(json).map_err(ClientError::from);
+        match described_from(reply).unwrap() {
+            Described::Entries(entries) => match &entries[..] {
+                [SourceEntry::Described(d)] => {
+                    assert_eq!(d.name, name("usb"));
+                    assert!(d.capabilities.contains(&Capability::Purchases));
+                    assert!(d.capabilities.contains(&Capability::Unknown));
+                }
+                other => panic!("unexpected: {other:?}"),
+            },
+            Described::GatewayTooOld => panic!("not an old gateway"),
+        }
+    }
+
+    /// A reply this client cannot read as its own `SourceResponse` is an error, not a guess.
+    #[test]
+    fn a_source_reply_this_build_does_not_know_is_a_client_error() {
+        let response = GatewayResponse::Source {
+            name: name("usb"),
+            response: serde_json::json!({"type": "FromTheFuture"}),
+        };
+        assert!(matches!(
+            source_response_from(response),
+            Err(SourceRequestError::Client(ClientError::Serialization(_)))
+        ));
     }
 
     #[test]
