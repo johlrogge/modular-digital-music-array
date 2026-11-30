@@ -12,6 +12,7 @@
   packages = with pkgs; [
     git
     just
+    deno              # console JS tests (projects/mdma-console/tests-js), run in CI
 
     # Rust build dependencies (bindgen)
     clang

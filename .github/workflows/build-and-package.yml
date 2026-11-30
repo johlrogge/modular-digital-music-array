@@ -233,6 +233,9 @@ jobs:
       # intentionally absent from the CI shell (see devenv.nix isCI gate).
       run: devenv shell -- cargo polylith cargo --profile dev test --workspace --exclude dj-workspace --exclude bevy-app
 
+    - name: Console JS tests
+      run: devenv shell -- just console-js-test
+
     - name: BDD integration tests
       timeout-minutes: 30
       run: devenv shell -- just bdd

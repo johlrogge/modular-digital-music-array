@@ -32,6 +32,11 @@ bdd:
     cargo polylith cargo --profile dev build -q --bin mdma
     cargo polylith cargo --profile dev test -p mdma-bdd --test cucumber -- -vv
 
+# Run the console's JS unit tests (deno)
+[group('test')]
+console-js-test:
+    deno test projects/mdma-console/tests-js/
+
 # Cross-compile a standard MDMA binary for aarch64
 [group('build')]
 cross bin label=bin:
@@ -271,6 +276,7 @@ ci-simulate:
     echo ""
     just ci-pipeline
     just ci-test-beacon
+    just console-js-test
     just pkg-verify-static
     just pkg-build-all
     just pkg-verify --require-all
