@@ -738,8 +738,8 @@ mod tests {
     // ---- Bandcamp link and sync (ADR-032) ----
 
     use source_protocol::{
-        BandcampPlaylistId, ImportSyncProgress, PendingPlaylistTrack, PlaylistLinkInfo,
-        PlaylistSyncJobStatus, PlaylistSyncPhase, PlaylistSyncReport, PlaylistUndo, SourceError,
+        ImportSyncProgress, PendingPlaylistTrack, PlaylistLinkInfo, PlaylistSyncJobStatus,
+        PlaylistSyncPhase, PlaylistSyncReport, PlaylistUndo, SourceError, SourcePlaylistId,
     };
 
     fn local(name: &str) -> library_ipc_client::PlaylistName {
@@ -756,7 +756,7 @@ mod tests {
                 artist: "Band".into(),
             }],
             last_synced: Some(1234),
-            bandcamp_id: Some(BandcampPlaylistId::new(9)),
+            source_id: Some(SourcePlaylistId::new("9")),
         }
     }
 
@@ -968,7 +968,7 @@ mod tests {
     fn summary(slug: &str, title: &str, private: bool) -> source_protocol::SourcePlaylistSummary {
         source_protocol::SourcePlaylistSummary {
             // The listing's id is the playlist's number; the tests use the slug as it.
-            id: slug.to_string(),
+            id: SourcePlaylistId::new(slug),
             title: title.into(),
             url: format!("https://bandcamp.com/me/playlist/{slug}"),
             slug: slug.into(),
@@ -1064,7 +1064,7 @@ mod tests {
     #[tokio::test]
     async fn a_link_with_the_same_url_but_another_id_does_not_join() {
         let mut link = link_info();
-        link.bandcamp_id = Some(BandcampPlaylistId::new(10));
+        link.source_id = Some(SourcePlaylistId::new("10"));
         let gw = picker_gateway(vec![summary("9", "November", false)], vec![link]);
         let res = get(test_app_with(gw.addr()), "/api/bandcamp/playlists").await;
         assert_eq!(body_json(res).await[0]["linked_to"], Value::Null);
@@ -1073,7 +1073,7 @@ mod tests {
     #[tokio::test]
     async fn a_link_that_has_no_id_yet_joins_nothing() {
         let mut link = link_info();
-        link.bandcamp_id = None;
+        link.source_id = None;
         let gw = picker_gateway(vec![summary("9", "November", false)], vec![link]);
         let res = get(test_app_with(gw.addr()), "/api/bandcamp/playlists").await;
         assert_eq!(body_json(res).await[0]["linked_to"], Value::Null);

@@ -37,6 +37,25 @@ impl fmt::Display for DownloadId {
     }
 }
 
+/// A source's own id for one of its playlists.
+///
+/// Deliberately a String: the source owns the id's meaning (a number, a
+/// slug, anything). Consumers only compare ids for equality; the newtype
+/// stops them from joining a URL or slug in its place by mistake.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SourcePlaylistId(String);
+
+impl SourcePlaylistId {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 // ============================================================================
 // Request Types
 // ============================================================================
@@ -702,7 +721,7 @@ impl std::fmt::Display for DownloadState {
 /// Summary of a playlist on a source.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SourcePlaylistSummary {
-    pub id: String,
+    pub id: SourcePlaylistId,
     pub title: String,
     pub url: String,
     pub slug: String,
@@ -713,7 +732,7 @@ pub struct SourcePlaylistSummary {
 /// A full playlist from a source, tracks in source order.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SourcePlaylist {
-    pub id: String,
+    pub id: SourcePlaylistId,
     pub title: String,
     pub url: String,
     pub total_count: u32,
@@ -903,37 +922,11 @@ pub struct PlaylistLinkInfo {
     pub pending: Vec<PendingPlaylistTrack>,
     /// Unix seconds of the last completed sync; `None` before the first.
     pub last_synced: Option<u64>,
-    /// The Bandcamp playlist's stable id, which a listing carries as the
+    /// The source playlist's stable id, which a listing carries as the
     /// summary's `id` whatever spelling the URL has. `None` for a link made
     /// before ids were kept, until its next link or sync.
     #[serde(default)]
-    pub bandcamp_id: Option<BandcampPlaylistId>,
-}
-
-/// A Bandcamp playlist by its id: `PlaylistSummary.id` of the fan's listing
-/// and `Playlist.id` of a fetched playlist are the same number.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct BandcampPlaylistId(u64);
-
-impl BandcampPlaylistId {
-    pub fn new(id: u64) -> Self {
-        Self(id)
-    }
-}
-
-impl std::str::FromStr for BandcampPlaylistId {
-    type Err = std::num::ParseIntError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        s.parse().map(Self)
-    }
-}
-
-impl fmt::Display for BandcampPlaylistId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.0, f)
-    }
+    pub source_id: Option<SourcePlaylistId>,
 }
 
 /// What it takes to undo a sync with `PlaylistRevert` (ADR-027).
@@ -1353,7 +1346,7 @@ mod tests {
 
     fn sample_playlist() -> SourcePlaylist {
         SourcePlaylist {
-            id: "pl1".to_string(),
+            id: SourcePlaylistId::new("pl1"),
             title: "Friday Set".to_string(),
             url: "https://bandcamp.com/u/x/playlists/friday".to_string(),
             total_count: 2,
@@ -1403,7 +1396,7 @@ mod tests {
     #[test]
     fn response_playlists_roundtrip() {
         let summary = SourcePlaylistSummary {
-            id: "pl1".to_string(),
+            id: SourcePlaylistId::new("pl1"),
             title: "Friday Set".to_string(),
             url: "https://example/friday".to_string(),
             slug: "friday".to_string(),
@@ -1604,12 +1597,15 @@ mod tests {
     fn a_link_without_an_id_still_parses() {
         let old = r#"{"local":"friday","source":"s","pending":[],"last_synced":null}"#;
         let info: PlaylistLinkInfo = serde_json::from_str(old).unwrap();
-        assert_eq!(info.bandcamp_id, None);
-        assert_eq!(
-            "982341".parse::<BandcampPlaylistId>().unwrap().to_string(),
-            "982341"
-        );
-        assert!("pl1".parse::<BandcampPlaylistId>().is_err());
+        assert_eq!(info.source_id, None);
+    }
+
+    #[test]
+    fn a_source_playlist_id_is_a_bare_string_on_the_wire() {
+        let id = SourcePlaylistId::new("PLx9");
+        assert_eq!(serde_json::to_string(&id).unwrap(), "\"PLx9\"");
+        let parsed: SourcePlaylistId = serde_json::from_str("\"PLx9\"").unwrap();
+        assert_eq!(parsed.as_str(), "PLx9");
     }
 
     #[test]
@@ -1764,7 +1760,7 @@ mod tests {
                 artist: "N".to_string(),
             }],
             last_synced: Some(1_700_000_000),
-            bandcamp_id: Some(BandcampPlaylistId::new(982341)),
+            source_id: Some(SourcePlaylistId::new("982341")),
         };
         let report = PlaylistSyncReport {
             local,

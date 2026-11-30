@@ -44,10 +44,10 @@ use gateway_client::{GatewayClient, SourceEntry, SourceName, SourceRequest, Sour
 use playlist_import::default_import_name;
 use serde::{Deserialize, Serialize};
 use source_protocol::{
-    BandcampPlaylistId, Capability, ConfigFieldKind, ConfigKey, ConfigPage, ConfigValue,
-    DownloadState, ImportJobStatus, ImportPhase, ImportResult, PlaylistLinkInfo,
-    PlaylistSyncJobStatus, PlaylistSyncPhase, RequestKind, SourceDescription,
-    SourcePlaylistSummary, MAX_CONFIG_VALUE_BYTES,
+    Capability, ConfigFieldKind, ConfigKey, ConfigPage, ConfigValue, DownloadState,
+    ImportJobStatus, ImportPhase, ImportResult, PlaylistLinkInfo, PlaylistSyncJobStatus,
+    PlaylistSyncPhase, RequestKind, SourceDescription, SourcePlaylistSummary,
+    MAX_CONFIG_VALUE_BYTES,
 };
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -730,16 +730,15 @@ pub async fn playlists(State(state): State<Arc<AppState>>, Path(name): Path<Stri
 }
 
 /// The local playlist `summary` is linked to, by the playlist's id (never its URL, which has
-/// several spellings). Bandcamp-shaped: the id is a `BandcampPlaylistId`, so a summary whose id is
-/// not a number joins nothing, and neither does a link without an id (made before ids were kept).
+/// several spellings). The id is opaque: equality only. A link without an id (made before ids
+/// were kept) joins nothing.
 fn linked_to<'a>(
     summary: &SourcePlaylistSummary,
     links: &'a [PlaylistLinkInfo],
 ) -> Option<&'a str> {
-    let id = summary.id.parse::<BandcampPlaylistId>().ok()?;
     links
         .iter()
-        .find(|link| link.bandcamp_id == Some(id))
+        .find(|link| link.source_id.as_ref() == Some(&summary.id))
         .map(|link| link.local.as_str())
 }
 
@@ -1048,7 +1047,9 @@ mod tests {
     use gateway_client::{GatewayRequest, GatewayResponse, UndescribedCause};
     use pretty_assertions::assert_eq;
     use serde_json::{json, Value};
-    use source_protocol::{ConfigFieldState, SourceConfig, SourceError, SourceStatus};
+    use source_protocol::{
+        ConfigFieldState, SourceConfig, SourceError, SourcePlaylistId, SourceStatus,
+    };
 
     fn described() -> SourceEntry {
         SourceEntry::Described(bandcamp_description())
@@ -1730,7 +1731,7 @@ mod tests {
             |request| match request {
                 SourceRequest::ListPlaylists => {
                     SourceResponse::Playlists(vec![source_protocol::SourcePlaylistSummary {
-                        id: "9".into(),
+                        id: source_protocol::SourcePlaylistId::new("9"),
                         title: "November".into(),
                         url: "https://tunes.example/p/9".into(),
                         slug: "november".into(),
@@ -1867,7 +1868,7 @@ mod tests {
 
     fn summary(id: &str) -> SourcePlaylistSummary {
         SourcePlaylistSummary {
-            id: id.into(),
+            id: SourcePlaylistId::new(id),
             title: "t".into(),
             url: "https://x/9".into(),
             slug: "t".into(),
@@ -1876,22 +1877,27 @@ mod tests {
         }
     }
 
-    fn link_to(local: &str, id: Option<u64>) -> PlaylistLinkInfo {
+    fn link_to(local: &str, id: Option<&str>) -> PlaylistLinkInfo {
         PlaylistLinkInfo {
             local: library_ipc_client::PlaylistName::new(local).unwrap(),
             source: "s".into(),
             pending: vec![],
             last_synced: None,
-            bandcamp_id: id.map(BandcampPlaylistId::new),
+            source_id: id.map(SourcePlaylistId::new),
         }
     }
 
     #[test]
-    fn a_playlist_joins_the_link_with_its_numeric_id_and_nothing_else() {
-        let links = [link_to("one", Some(9)), link_to("two", None)];
+    fn a_playlist_joins_the_link_with_its_opaque_id_and_nothing_else() {
+        let links = [
+            link_to("one", Some("9")),
+            link_to("three", Some("PLx9")),
+            link_to("two", None),
+        ];
         assert_eq!(linked_to(&summary("9"), &links), Some("one"));
+        assert_eq!(linked_to(&summary("PLx9"), &links), Some("three"));
         assert_eq!(linked_to(&summary("10"), &links), None);
-        // An id that is not a number never joins, not even a link that has no id.
+        // An id no link has joins nothing, not even a link that has no id.
         assert_eq!(linked_to(&summary("my-slug"), &links), None);
         assert_eq!(linked_to(&summary(""), &links), None);
         assert_eq!(linked_to(&summary("9"), &[]), None);

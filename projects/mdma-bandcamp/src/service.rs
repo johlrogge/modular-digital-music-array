@@ -29,7 +29,7 @@ use playlist_import::{
 use source_protocol::{
     CheckJobStatus, CheckPhase, ImportJobStatus, ImportPhase, ImportResult, ImportSyncProgress,
     ImportWritten, PlaylistLinkInfo, PlaylistSyncJobStatus, PlaylistSyncPhase, PlaylistSyncReport,
-    SourceDescription, SyncWaitEnd,
+    SourceDescription, SourcePlaylistId, SyncWaitEnd,
 };
 use source_protocol::{ConfigKey, ConfigValue};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -425,7 +425,7 @@ pub(crate) fn check_outcome(live: Option<usize>, stored: usize) -> Result<(usize
 /// Pure mapping: bandcamp_api playlist summary -> wire type.
 fn to_source_playlist_summary(summary: bandcamp_api::PlaylistSummary) -> SourcePlaylistSummary {
     SourcePlaylistSummary {
-        id: summary.id.to_string(),
+        id: SourcePlaylistId::new(summary.id.to_string()),
         title: summary.title,
         url: summary.url,
         slug: summary.slug,
@@ -437,7 +437,7 @@ fn to_source_playlist_summary(summary: bandcamp_api::PlaylistSummary) -> SourceP
 /// Pure mapping: bandcamp_api playlist -> wire type (positions preserved).
 fn to_source_playlist(playlist: bandcamp_api::Playlist) -> SourcePlaylist {
     SourcePlaylist {
-        id: playlist.id.to_string(),
+        id: SourcePlaylistId::new(playlist.id.to_string()),
         title: playlist.title,
         url: playlist.url,
         total_count: playlist.total_count,
@@ -881,7 +881,7 @@ impl BandcampService {
         source: &str,
     ) -> Result<PlaylistLinkInfo, SourceError> {
         let fetched = self.fetch_playlist(source).await?;
-        let id = fetched.id.parse().ok();
+        let id = fetched.id.as_str().parse().ok();
         let socket = self.library_socket.clone();
         let (store, lock) = (self.links.clone(), Arc::clone(&self.link_lock));
         tokio::task::spawn_blocking(move || -> Result<PlaylistLinkInfo, PlaylistSyncError> {
@@ -1000,7 +1000,7 @@ impl BandcampService {
         on_phase: impl Fn(PlaylistSyncPhase),
         on_progress: impl Fn(ImportSyncProgress),
     ) -> Result<PlaylistSyncReport, SourceError> {
-        let playlist_id = fetched.id.parse().ok();
+        let playlist_id = fetched.id.as_str().parse().ok();
         let tracks: Arc<[SourcePlaylistTrack]> = fetched.tracks.into();
         let outcomes = self
             .resolve_outcomes(
@@ -2471,7 +2471,7 @@ mod tests {
             is_private: true,
         };
         let mapped = to_source_playlist_summary(summary);
-        assert_eq!(mapped.id, "42");
+        assert_eq!(mapped.id, SourcePlaylistId::new("42"));
         assert_eq!(mapped.title, "Night drive");
         assert_eq!(mapped.slug, "night-drive");
         assert_eq!(mapped.track_count, 7);
@@ -2512,7 +2512,7 @@ mod tests {
             ],
         };
         let mapped = to_source_playlist(playlist);
-        assert_eq!(mapped.id, "9");
+        assert_eq!(mapped.id, SourcePlaylistId::new("9"));
         assert_eq!(mapped.total_count, 2);
         assert_eq!(mapped.tracks.len(), 2);
         assert_eq!(mapped.tracks[0].position, 1);
@@ -3719,7 +3719,7 @@ mod tests {
 
         fn source_playlist(tracks: Vec<SourcePlaylistTrack>) -> SourcePlaylist {
             SourcePlaylist {
-                id: "1".to_string(),
+                id: SourcePlaylistId::new("1"),
                 title: "My Set".to_string(),
                 url: "https://bandcamp.com/someone/playlist/my-set".to_string(),
                 total_count: tracks.len() as u32,
@@ -3967,10 +3967,7 @@ mod tests {
                     assert_eq!(links[0].pending[0].source_track_id, "2");
                     assert!(links[0].last_synced.is_some());
                     // The link was made without an id: the sync fills it in.
-                    assert_eq!(
-                        links[0].bandcamp_id,
-                        Some(source_protocol::BandcampPlaylistId::new(1))
-                    );
+                    assert_eq!(links[0].source_id, Some(SourcePlaylistId::new("1")));
                 }
                 other => panic!("expected PlaylistLinks, got {other:?}"),
             }
