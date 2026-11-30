@@ -1,0 +1,52 @@
+# ADR-040: Console front end: JS views, Rust view models on the server, WASM deferred
+
+## Status
+
+Accepted, 2026-11-30 (Joakim).
+
+- **Builds on:** ADR-030 (single fold), ADR-038 §6.5, ADR-016, ADR-027, ADR-036, ADR-039.
+
+## Context
+
+- The console (`projects/mdma-console`) has about 6,100 lines of vanilla ES-module JS with no build step, and only 35 Deno tests (`logic.js`).
+- An audit found about 330 untested decision points. Most are UI orchestration (pollers, failure wording, menus, 409 handling), not domain logic. Every module does DOM work on import, so nothing but `logic.js` is testable.
+- A WASM assessment found the browser re-implements little Rust: the server already does matching, key notation, key-reach membership, queue CAS and the idle guard. The real overlaps are:
+  - `keyReach` writes the `library_search` key grammar (narrow.js:138);
+  - the added-date filter computes dates from the browser clock (narrow.js:166-169);
+  - sorting uses `Intl.Collator` (accent-insensitive, natural numbers) in logic.js:14/168, while `library_projection::sort_catalog` (read.rs:227) uses `to_lowercase`, so the console and CLI sort differently;
+  - `groupAlbums`/`groupArtists` aggregate in the browser (logic.js:205-241), which breaks ADR-030's single fold;
+  - queue reorder ops mirror the server;
+  - the Bandcamp config form is hand-built.
+
+## Decision
+
+1. **The front end stays vanilla JS with no build step.** Domain logic and view models are computed in Rust on the server and sent as JSON; JS renders them thinly.
+   - The shared view logic lives in native components, so the console API and mdma-tui can both use them.
+   - **S3b:** the source status and config form are server-side view models built from `SourceDescription` + `ConfigPage::missing`.
+   - Album and artist grouping move to `library_projection` (single fold, ADR-030).
+   - Added-date filters are sent as relative expressions and resolved on the server by `date_expression`.
+2. **One string sort order for the console and CLI:** accent-insensitive with natural-number ordering, as the console does today. It is implemented once in Rust (`library_projection`), and the console uses the server's order. Decided: one order; the console's semantics (to confirm).
+3. **Drift tests.** Where JS must still write server grammar (`keyReach`), a shared golden fixture is checked by both a Rust test and a Deno test. JSON shapes the JS reads are pinned by Rust tests.
+4. **JS testability.**
+   - Every module exports `init()`, called by app.js, so importing a module never touches the DOM.
+   - UI orchestration moves into pure, tested JS modules: errors, poll, menus, outcomes, history, clock/playerView, routeMatch, playerDiff.
+   - The JS query, grouping and config-form models are **not** built; they move to the server.
+   - Playwright smoke tests come later (separate decision).
+5. **WASM is deferred.** Revisit it when logic must run in the browser:
+   - offline playlist edits (ADR-016 and ADR-027 CAS ops client-side);
+   - the beatgrid/waveform editor (ADR-036), with per-frame work over waveform data.
+
+   A one-day probe is defined for that time: compile `library_search` parse + `sort_catalog` to wasm32 via wasm-bindgen and wasm-opt, then measure gzipped size, instantiate time on a throttled phone, and a 10k-track sort including marshalling against JS. Kill it if it is over ~100 KB gzipped or more than 2× slower.
+
+## Alternatives considered
+
+- **A full Rust UI framework (Leptos/Dioxus):** rewrites about 6,100 lines; stalls S3b, ADR-039 Devices/Recordings and explore; bigger bundle and slower iteration; no gain for big lists or the position display. Rejected.
+- **Specific pure cores compiled to WASM:** per-comparison JS/WASM boundary cost, marshalling large catalogues, a third home for logic, and Rust sorting without ICU4X loses locale collation. Deferred.
+- **Pure JS with JS models for query, grouping and config form:** duplicates server logic and breaks the single fold. Rejected for those parts.
+
+## Consequences
+
+- The console API gains view-model endpoints, e.g. album/artist groups, the source form and status, and date-filter resolution.
+- `sort_catalog` changes collation, so CLI sort order changes.
+- No new toolchain is needed now.
+- This builds on and references ADR-030, ADR-038 §6.5, ADR-016, ADR-027, ADR-036 and ADR-039.
