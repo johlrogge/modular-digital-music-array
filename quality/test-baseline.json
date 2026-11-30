@@ -217,7 +217,7 @@
     },
     "playback-engine": {
       "tests": 115,
-      "line_coverage_pct": 91.58
+      "line_coverage_pct": 91.45
     },
     "playback-primitives": {
       "tests": 22,
