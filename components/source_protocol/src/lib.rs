@@ -1,8 +1,8 @@
 //! Unified Source Protocol
 //!
 //! All music sources (Bandcamp, Beatport, etc.) implement this protocol.
-//! Authentication and configuration are internal concerns — the source
-//! service reads its own config files.
+//! Authentication is an internal concern of each source. Its configuration
+//! goes through `GetConfig` and `SetConfig`, described by its `ConfigPage`.
 
 pub use library_ipc_protocol::LayerName;
 use library_ipc_protocol::{PlaylistName, PlaylistVersion, StoredPlaylist};
@@ -67,8 +67,8 @@ pub enum SourceRequest {
     /// Check if service is alive.
     Ping,
 
-    /// Get service status.
-    GetStatus,
+    /// Get the download queue's status. Needs `Capability::Purchases`.
+    GetQueueStatus,
 
     /// Start syncing the user's collection. Source handles auth internally.
     Sync,
@@ -180,7 +180,7 @@ pub enum SourceRequest {
 pub enum RequestKind {
     Describe,
     Ping,
-    GetStatus,
+    GetQueueStatus,
     Sync,
     ListDownloads,
     CancelDownload,
@@ -208,7 +208,7 @@ impl RequestKind {
     pub const ALL: [RequestKind; 23] = [
         RequestKind::Describe,
         RequestKind::Ping,
-        RequestKind::GetStatus,
+        RequestKind::GetQueueStatus,
         RequestKind::Sync,
         RequestKind::ListDownloads,
         RequestKind::CancelDownload,
@@ -234,10 +234,7 @@ impl RequestKind {
     /// Requests every source answers whatever its capabilities: describing and
     /// liveness. They belong to no capability.
     pub fn is_core(self) -> bool {
-        matches!(
-            self,
-            RequestKind::Describe | RequestKind::Ping | RequestKind::GetStatus
-        )
+        matches!(self, RequestKind::Describe | RequestKind::Ping)
     }
 }
 
@@ -247,7 +244,7 @@ impl SourceRequest {
         match self {
             SourceRequest::Describe => RequestKind::Describe,
             SourceRequest::Ping => RequestKind::Ping,
-            SourceRequest::GetStatus => RequestKind::GetStatus,
+            SourceRequest::GetQueueStatus => RequestKind::GetQueueStatus,
             SourceRequest::Sync => RequestKind::Sync,
             SourceRequest::ListDownloads => RequestKind::ListDownloads,
             SourceRequest::CancelDownload { .. } => RequestKind::CancelDownload,
@@ -319,6 +316,7 @@ impl Capability {
     pub fn requests(self) -> &'static [RequestKind] {
         match self {
             Capability::Purchases => &[
+                RequestKind::GetQueueStatus,
                 RequestKind::Sync,
                 RequestKind::ListDownloads,
                 RequestKind::CancelDownload,
@@ -377,6 +375,16 @@ impl SourceDescription {
                 .capabilities
                 .iter()
                 .any(|capability| capability.requests().contains(&kind))
+    }
+
+    /// The required config fields `config` has no value for: `ConfigPage::missing` of the
+    /// source's page, and nothing for a source with no page. Every client asks this, so a
+    /// source is configured the same way everywhere: `missing(config).is_empty()`.
+    pub fn missing(&self, config: &SourceConfig) -> Vec<&ConfigField> {
+        self.config
+            .as_ref()
+            .map(|page| page.missing(config))
+            .unwrap_or_default()
     }
 }
 
@@ -583,8 +591,8 @@ pub enum SourceResponse {
     /// Pong response to Ping.
     Pong,
 
-    /// Service status.
-    Status(SourceStatus),
+    /// The download queue (answer to `GetQueueStatus`).
+    QueueStatus(QueueStatus),
 
     /// Sync started.
     SyncStarted {
@@ -668,34 +676,21 @@ pub enum SourceResponse {
 // Data Types
 // ============================================================================
 
-/// Authentication state of a source service.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub enum AuthStatus {
-    /// The source has locally usable credentials. They are not checked
-    /// against the upstream service.
-    Authenticated,
-    NotAuthenticated,
-}
-
 /// Queue state of a source service.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum QueueState {
     Active,
     Paused,
 }
 
-/// Service status information.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SourceStatus {
-    pub name: String,
-    pub version: String,
-    pub auth: AuthStatus,
-    pub downloads_active: usize,
-    pub downloads_queued: usize,
-    pub downloads_completed: usize,
-    pub downloads_failed: usize,
-    pub uptime_seconds: u64,
-    pub queue: QueueState,
+/// The download queue of a source with the `Purchases` capability.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueStatus {
+    pub active: usize,
+    pub queued: usize,
+    pub completed: usize,
+    pub failed: usize,
+    pub state: QueueState,
 }
 
 /// Download status for a single item.
@@ -1186,24 +1181,40 @@ mod tests {
     }
 
     #[test]
-    fn source_status_roundtrip() {
-        let status = SourceStatus {
-            name: "bandcamp".to_string(),
-            version: "0.1.0".to_string(),
-            auth: AuthStatus::Authenticated,
-            downloads_active: 1,
-            downloads_queued: 5,
-            downloads_completed: 10,
-            downloads_failed: 2,
-            uptime_seconds: 3600,
-            queue: QueueState::Active,
+    fn queue_status_roundtrip() {
+        let status = QueueStatus {
+            active: 1,
+            queued: 5,
+            completed: 10,
+            failed: 2,
+            state: QueueState::Paused,
         };
 
-        let json = serde_json::to_string(&status).unwrap();
-        let parsed: SourceStatus = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed.name, "bandcamp");
-        assert_eq!(parsed.version, "0.1.0");
-        assert_eq!(parsed.auth, AuthStatus::Authenticated);
+        let json = serde_json::to_string(&SourceResponse::QueueStatus(status.clone())).unwrap();
+        match serde_json::from_str::<SourceResponse>(&json).unwrap() {
+            SourceResponse::QueueStatus(parsed) => assert_eq!(parsed, status),
+            other => panic!("wrong variant: {other:?}"),
+        }
+        let req = serde_json::to_string(&SourceRequest::GetQueueStatus).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<SourceRequest>(&req).unwrap(),
+            SourceRequest::GetQueueStatus
+        ));
+    }
+
+    #[test]
+    fn the_queue_status_is_a_purchases_request() {
+        let described = |capabilities: &[Capability]| SourceDescription {
+            name: SourceName::new("x").unwrap(),
+            version: "1".into(),
+            proto: DESCRIBE_PROTO,
+            capabilities: capabilities.iter().copied().collect(),
+            writes: LayerName::Library,
+            config: None,
+        };
+        assert!(described(&[Capability::Purchases]).allows(&SourceRequest::GetQueueStatus));
+        assert!(!described(&[Capability::Config]).allows(&SourceRequest::GetQueueStatus));
+        assert!(!described(&[]).allows(&SourceRequest::GetQueueStatus));
     }
 
     #[test]
@@ -1884,6 +1895,21 @@ mod tests {
     }
 
     #[test]
+    fn a_source_with_no_config_page_has_nothing_missing() {
+        let mut description = sample_description();
+        let config = SourceConfig {
+            values: BTreeMap::new(),
+        };
+        assert_eq!(
+            description.missing(&config).len(),
+            1,
+            "username is required"
+        );
+        description.config = None;
+        assert!(description.missing(&config).is_empty());
+    }
+
+    #[test]
     fn a_required_field_with_text_or_set_is_not_missing() {
         let text = Some(ConfigFieldState::Text("x".into()));
         assert!(missing_keys(text, None).is_empty());
@@ -2094,7 +2120,7 @@ mod tests {
         match kind {
             Describe => 0,
             Ping => 1,
-            GetStatus => 2,
+            GetQueueStatus => 2,
             Sync => 3,
             ListDownloads => 4,
             CancelDownload => 5,
@@ -2176,7 +2202,7 @@ mod tests {
         let requests = [
             SourceRequest::Describe,
             SourceRequest::Ping,
-            SourceRequest::GetStatus,
+            SourceRequest::GetQueueStatus,
             SourceRequest::Sync,
             SourceRequest::ListDownloads,
             SourceRequest::CancelDownload {

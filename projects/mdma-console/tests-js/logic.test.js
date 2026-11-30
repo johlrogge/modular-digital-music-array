@@ -75,6 +75,8 @@ Deno.test("bandcamp: invalid cookies are reported, connected or not", () => {
   eq(bandcampSummary({ connected: false, cookies_valid: false }).cookies, "Cookie file expired or invalid");
   eq(bandcampSummary({ connected: true, authenticated: true, cookies_valid: true }).cookies, "");
   eq(bandcampSummary({ connected: true, authenticated: true }).cookies, "");
+  // Unknown (the console could not reach the source) is not "expired".
+  eq(bandcampSummary({ connected: false, cookies_valid: null }).cookies, "");
   eq(bandcampSummary(null).cookies, "");
 });
 

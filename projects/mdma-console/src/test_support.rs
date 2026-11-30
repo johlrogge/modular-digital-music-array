@@ -34,8 +34,6 @@ pub fn test_state(gateway_addr: &str) -> Arc<AppState> {
         SourceName::new("bandcamp").unwrap(),
         tx,
         std::path::PathBuf::from("/nonexistent"),
-        std::path::PathBuf::from("/nonexistent/cookies"),
-        std::path::PathBuf::from("/nonexistent/conf"),
     );
     state.sources =
         crate::api::sources::SourcesCache::with_miss_refresh_after(TEST_MISS_REFRESH_AFTER);

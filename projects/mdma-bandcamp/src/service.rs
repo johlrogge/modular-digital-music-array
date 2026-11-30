@@ -7,9 +7,8 @@ use crate::cache::DownloadCache;
 use crate::check_updates::{check_item, failure_reason, with_rate_limit_retry};
 use crate::config::{config_keys, ConfigFiles};
 use crate::ipc::{
-    parse_request, DownloadId, DownloadState, DownloadStatus, IpcServer, SourceError,
+    parse_request, DownloadId, DownloadState, DownloadStatus, IpcServer, QueueStatus, SourceError,
     SourcePlaylist, SourcePlaylistSummary, SourcePlaylistTrack, SourceRequest, SourceResponse,
-    SourceStatus,
 };
 use crate::job::{spawn_guarded, JobSlot};
 use crate::playlist_links::{LinkStore, PlaylistLink, PlaylistLinks};
@@ -199,8 +198,6 @@ pub struct BandcampService {
     downloads_completed: AtomicUsize,
     /// Failed downloads count
     downloads_failed: AtomicUsize,
-    /// Service start time
-    start_time: Instant,
     /// Whether downloads are paused
     paused: AtomicBool,
     /// Audio format to download
@@ -568,7 +565,6 @@ impl BandcampService {
             active_downloads: Mutex::new(HashMap::new()),
             downloads_completed: AtomicUsize::new(0),
             downloads_failed: AtomicUsize::new(0),
-            start_time: Instant::now(),
             paused: AtomicBool::new(false),
             format,
             library_socket,
@@ -579,11 +575,6 @@ impl BandcampService {
             links,
             link_lock: Arc::new(Mutex::new(())),
         })
-    }
-
-    /// Current cookie state, re-read from disk.
-    pub fn cookie_state(&self) -> CookieState {
-        self.load_jar().into()
     }
 
     /// The single cookie-loading primitive: silent, re-reads the file each call.
@@ -617,12 +608,6 @@ impl BandcampService {
                 message: "Bandcamp not configured: no username, set it in the Bandcamp settings."
                     .to_string(),
             })
-    }
-
-    /// Whether the service has what it needs to talk to Bandcamp: usable
-    /// cookies and a username.
-    fn is_configured(&self) -> bool {
-        self.cookie_state() == CookieState::Configured && self.username.lock().is_some()
     }
 
     /// `GetConfig`: the username as text, the cookies as set or not.
@@ -720,28 +705,17 @@ impl BandcampService {
 
             SourceRequest::SetConfig { values } => self.set_config(values).await,
 
-            SourceRequest::GetStatus => {
-                let status = SourceStatus {
-                    name: self.description.name.as_str().to_string(),
-                    version: self.description.version.clone(),
-                    auth: if self.is_configured() {
-                        source_protocol::AuthStatus::Authenticated
-                    } else {
-                        source_protocol::AuthStatus::NotAuthenticated
-                    },
-                    downloads_active: self.active_downloads.lock().len(),
-                    downloads_queued: self.download_queue.lock().len(),
-                    downloads_completed: self.downloads_completed.load(Ordering::Relaxed),
-                    downloads_failed: self.downloads_failed.load(Ordering::Relaxed),
-                    uptime_seconds: self.start_time.elapsed().as_secs(),
-                    queue: if self.paused.load(Ordering::Relaxed) {
-                        source_protocol::QueueState::Paused
-                    } else {
-                        source_protocol::QueueState::Active
-                    },
-                };
-                SourceResponse::Status(status)
-            }
+            SourceRequest::GetQueueStatus => SourceResponse::QueueStatus(QueueStatus {
+                active: self.active_downloads.lock().len(),
+                queued: self.download_queue.lock().len(),
+                completed: self.downloads_completed.load(Ordering::Relaxed),
+                failed: self.downloads_failed.load(Ordering::Relaxed),
+                state: if self.paused.load(Ordering::Relaxed) {
+                    source_protocol::QueueState::Paused
+                } else {
+                    source_protocol::QueueState::Active
+                },
+            }),
 
             SourceRequest::Sync => self.handle_sync().await,
 
@@ -3156,8 +3130,8 @@ mod tests {
     }
 
     /// Regression guard for #70: a missing cookie file must not make startup fail.
-    #[test]
-    fn new_succeeds_without_cookie_file() {
+    #[tokio::test]
+    async fn new_succeeds_without_cookie_file() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("missing.json");
         let result = BandcampService::new(
@@ -3169,23 +3143,17 @@ mod tests {
             AudioFormat::Flac,
             "ipc:///nonexistent/library.sock".to_string(),
         );
-        let service = result.expect("missing cookie file must not fail startup");
-        assert!(matches!(
-            service.cookie_state(),
-            CookieState::NotConfigured { .. }
-        ));
+        let service = Arc::new(result.expect("missing cookie file must not fail startup"));
+        assert!(missing_of(&service).await.contains(&"cookies".to_string()));
     }
 
-    #[test]
-    fn startup_with_invalid_cookie_file_is_not_configured() {
+    #[tokio::test]
+    async fn startup_with_invalid_cookie_file_is_not_configured() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cookies.json");
         std::fs::write(&path, "not json").unwrap();
         let service = make_service(dir.path(), path);
-        assert!(matches!(
-            service.cookie_state(),
-            CookieState::NotConfigured { .. }
-        ));
+        assert!(missing_of(&service).await.contains(&"cookies".to_string()));
     }
 
     #[rstest::rstest]
@@ -3204,15 +3172,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn status_without_cookies_reports_not_authenticated() {
+    async fn queue_status_counts_the_queue_and_is_active_until_paused() {
         let dir = tempfile::tempdir().unwrap();
         let service = make_service(dir.path(), dir.path().join("missing.json"));
-        match service.handle_request(SourceRequest::GetStatus).await {
-            SourceResponse::Status(status) => {
-                assert_eq!(status.auth, source_protocol::AuthStatus::NotAuthenticated);
-            }
-            other => panic!("expected Status, got {other:?}"),
-        }
+        let queue = |response| match response {
+            SourceResponse::QueueStatus(status) => status,
+            other => panic!("expected QueueStatus, got {other:?}"),
+        };
+        let status = queue(service.handle_request(SourceRequest::GetQueueStatus).await);
+        assert_eq!(
+            (
+                status.active,
+                status.queued,
+                status.completed,
+                status.failed
+            ),
+            (0, 0, 0, 0)
+        );
+        assert_eq!(status.state, source_protocol::QueueState::Active);
+
+        service.handle_request(SourceRequest::PauseAll).await;
+        let status = queue(service.handle_request(SourceRequest::GetQueueStatus).await);
+        assert_eq!(status.state, source_protocol::QueueState::Paused);
     }
 
     #[tokio::test]
@@ -3220,20 +3201,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cookies.json");
         let service = make_service(dir.path(), path.clone());
-        assert!(matches!(
-            service.cookie_state(),
-            CookieState::NotConfigured { .. }
-        ));
+        assert_eq!(missing_of(&service).await, ["cookies"]);
 
         std::fs::write(&path, VALID_COOKIES).unwrap();
 
-        assert_eq!(service.cookie_state(), CookieState::Configured);
-        match service.handle_request(SourceRequest::GetStatus).await {
-            SourceResponse::Status(status) => {
-                assert_eq!(status.auth, source_protocol::AuthStatus::Authenticated);
-            }
-            other => panic!("expected Status, got {other:?}"),
-        }
+        // `make_service` has a username, so the cookies were all that was missing.
+        assert!(missing_of(&service).await.is_empty());
     }
 
     // =========================================================================
@@ -3267,10 +3240,20 @@ mod tests {
         }
     }
 
-    async fn auth_of(service: &Arc<BandcampService>) -> source_protocol::AuthStatus {
-        match service.handle_request(SourceRequest::GetStatus).await {
-            SourceResponse::Status(status) => status.auth,
-            other => panic!("expected Status, got {other:?}"),
+    /// The keys of the required fields with no value: "configured" is this being empty
+    /// (`GetConfig` plus `ConfigPage::missing`).
+    async fn missing_of(service: &Arc<BandcampService>) -> Vec<String> {
+        match service.handle_request(SourceRequest::GetConfig).await {
+            SourceResponse::Config(config) => service
+                .description
+                .config
+                .as_ref()
+                .expect("bandcamp has a config page")
+                .missing(&config)
+                .iter()
+                .map(|field| field.key.to_string())
+                .collect(),
+            other => panic!("expected Config, got {other:?}"),
         }
     }
 
@@ -3317,10 +3300,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let service = make_unconfigured(dir.path());
 
-        assert_eq!(
-            auth_of(&service).await,
-            source_protocol::AuthStatus::NotAuthenticated
-        );
+        assert_eq!(missing_of(&service).await, ["username", "cookies"]);
         for request in [
             SourceRequest::ListPlaylists,
             SourceRequest::Sync,
@@ -3381,10 +3361,7 @@ mod tests {
 
         assert_eq!(service.require_username().unwrap().as_str(), "johlyroger");
         assert!(service.client().is_ok());
-        assert_eq!(
-            auth_of(&service).await,
-            source_protocol::AuthStatus::Authenticated
-        );
+        assert!(missing_of(&service).await.is_empty());
         match service.handle_request(SourceRequest::GetConfig).await {
             SourceResponse::Config(config) => {
                 let state = |k: &str| {
@@ -3458,10 +3435,7 @@ mod tests {
             );
         }
         assert!(!dir.path().join("cookies.json").exists());
-        assert!(matches!(
-            service.cookie_state(),
-            CookieState::NotConfigured { .. }
-        ));
+        assert!(missing_of(&service).await.contains(&"cookies".to_string()));
     }
 
     #[tokio::test]
@@ -3490,9 +3464,9 @@ mod tests {
         assert_eq!(service.require_username().unwrap().as_str(), "johlyroger");
     }
 
-    /// A file saved before `identity` was required: status must not claim a login.
+    /// A file saved before `identity` was required: the cookies read as missing.
     #[tokio::test]
-    async fn cookies_without_identity_are_not_authenticated() {
+    async fn cookies_without_identity_are_missing() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("cookies.json"), NO_IDENTITY).unwrap();
         std::fs::write(
@@ -3502,36 +3476,24 @@ mod tests {
         .unwrap();
         let service = make_unconfigured(dir.path());
 
-        assert!(matches!(
-            service.cookie_state(),
-            CookieState::NotConfigured { .. }
-        ));
-        assert_eq!(
-            auth_of(&service).await,
-            source_protocol::AuthStatus::NotAuthenticated
-        );
+        assert_eq!(missing_of(&service).await, ["cookies"]);
     }
 
     /// Cookies alone are not enough to be configured.
     #[tokio::test]
-    async fn valid_cookies_without_a_username_are_not_authenticated() {
+    async fn valid_cookies_without_a_username_leave_the_username_missing() {
         let dir = tempfile::tempdir().unwrap();
         let cookies = dir.path().join("cookies.json");
         std::fs::write(&cookies, VALID_COOKIES).unwrap();
         let service = make_unconfigured(dir.path());
 
-        assert_eq!(service.cookie_state(), CookieState::Configured);
-        assert_eq!(
-            auth_of(&service).await,
-            source_protocol::AuthStatus::NotAuthenticated
-        );
+        assert_eq!(missing_of(&service).await, ["username"]);
     }
 
     // =========================================================================
     // Integration test: work-identity dedup via IPC stub
     // =========================================================================
 
-    #[cfg(test)]
     mod integration {
         use super::*;
         use library_service_stub::service::{run_ipc_server, LibraryService};

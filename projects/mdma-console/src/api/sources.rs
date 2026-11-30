@@ -46,8 +46,8 @@ use serde::{Deserialize, Serialize};
 use source_protocol::{
     Capability, ConfigFieldKind, ConfigKey, ConfigPage, ConfigValue, DownloadState,
     ImportJobStatus, ImportPhase, ImportResult, PlaylistLinkInfo, PlaylistSyncJobStatus,
-    PlaylistSyncPhase, RequestKind, SourceDescription, SourcePlaylistSummary,
-    MAX_CONFIG_VALUE_BYTES,
+    PlaylistSyncPhase, QueueStatus, RequestKind, SourceConfig, SourceDescription,
+    SourcePlaylistSummary, MAX_CONFIG_VALUE_BYTES,
 };
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -158,10 +158,52 @@ impl Found {
     }
 }
 
+/// Why a source could not be looked up or asked, until the HTTP edge turns it into a response.
+#[derive(Debug)]
+pub enum Lookup {
+    /// The gateway cannot be reached (503 "Gateway not available").
+    Unavailable,
+    /// Any other failure, as the reply to send (404, 503 `{error, cause}`, 403, 502, ...).
+    Refused(Reply),
+}
+
+impl From<Reply> for Lookup {
+    fn from(reply: Reply) -> Self {
+        Lookup::Refused(reply)
+    }
+}
+
+impl From<Lookup> for Response {
+    fn from(lookup: Lookup) -> Self {
+        reply_response(match lookup {
+            Lookup::Unavailable => super::gateway_unavailable(),
+            Lookup::Refused(reply) => reply,
+        })
+    }
+}
+
+/// Run `f` against a fresh gateway connection, on a blocking thread. [`Lookup::Unavailable`] when
+/// the gateway cannot be reached.
+async fn with_gateway<T, F>(state: &Arc<AppState>, f: F) -> Result<T, Lookup>
+where
+    T: Send + 'static,
+    F: FnOnce(&GatewayClient) -> T + Send + 'static,
+{
+    let state = Arc::clone(state);
+    match tokio::task::spawn_blocking(move || state.gateway_client().map(|client| f(&client))).await
+    {
+        Ok(Some(value)) => Ok(value),
+        Ok(None) => Err(Lookup::Unavailable),
+        Err(e) => Err(Lookup::Refused(error_reply(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            e.to_string(),
+        ))),
+    }
+}
+
 /// The entries of `DescribeSources`: the cached ones unless `fresh`, else asked of the gateway
-/// (and cached). A gateway that cannot be reached or that fails is the response to send.
-#[allow(clippy::result_large_err)]
-async fn describe(state: &Arc<AppState>, fresh: bool) -> Result<Found, Response> {
+/// (and cached). A gateway that cannot be reached or that fails is why not.
+async fn describe(state: &Arc<AppState>, fresh: bool) -> Result<Found, Lookup> {
     if !fresh {
         if let Some((fetched_at, entries)) = state.sources.get() {
             return Ok(Found {
@@ -175,14 +217,13 @@ async fn describe(state: &Arc<AppState>, fresh: bool) -> Result<Found, Response>
 
 /// Ask the gateway to describe the sources and cache the answer. A refresh that began while
 /// another was in flight takes that one's outcome, a failure too, instead of asking again.
-#[allow(clippy::result_large_err)]
-async fn refresh(state: &Arc<AppState>) -> Result<Found, Response> {
+async fn refresh(state: &Arc<AppState>) -> Result<Found, Lookup> {
     let wanted_at = Instant::now();
     let _flight = state.sources.flight.lock().await;
     let attempt = match state.sources.last_attempt() {
         Some((at, attempt)) if at >= wanted_at => (at, attempt),
         _ => {
-            let attempt: Attempt = gw(state, |client| client.describe_sources())
+            let attempt: Attempt = with_gateway(state, |client| client.describe_sources())
                 .await?
                 .map_err(|e| error_reply(gateway_failure_status(&e), e.to_string()));
             (state.sources.record(&attempt), attempt)
@@ -193,7 +234,7 @@ async fn refresh(state: &Arc<AppState>) -> Result<Found, Response> {
             entries,
             fetched_at,
         }),
-        (_, Err(reply)) => Err(reply_response(reply)),
+        (_, Err(reply)) => Err(Lookup::Refused(reply)),
     }
 }
 
@@ -205,27 +246,26 @@ fn not_installed(name: &SourceName) -> Reply {
     )
 }
 
-/// The description of `name`, or the response that says why there is none: 404 for a source with
-/// no socket, 503 `{error, cause}` for one that could not be described.
-#[allow(clippy::result_large_err)]
+/// The description of `name`, or why there is none: 404 for a source with no socket, 503
+/// `{error, cause}` for one that could not be described.
 async fn describe_source(
     state: &Arc<AppState>,
     name: &SourceName,
-) -> Result<SourceDescription, Response> {
+) -> Result<SourceDescription, Lookup> {
     let mut found = describe(state, false).await?;
     if !found.describes(name) && found.fetched_at.elapsed() >= state.sources.miss_refresh_after {
         found = refresh(state).await?;
     }
     match found.entries.into_iter().find(|e| e.name() == name) {
         Some(SourceEntry::Described(description)) => Ok(description),
-        Some(SourceEntry::Undescribed { cause, .. }) => Err(reply_response((
+        Some(SourceEntry::Undescribed { cause, .. }) => Err(Lookup::Refused((
             StatusCode::SERVICE_UNAVAILABLE,
             serde_json::json!({
                 "error": format!("source '{name}' is unavailable: {cause}"),
                 "cause": cause,
             }),
         ))),
-        None => Err(reply_response(not_installed(name))),
+        None => Err(Lookup::Refused(not_installed(name))),
     }
 }
 
@@ -237,12 +277,11 @@ fn capability_for(kind: RequestKind) -> Option<Capability> {
 }
 
 /// 403 `{error, request, capability}` unless the source's capabilities allow requests of `kind`.
-#[allow(clippy::result_large_err)]
 fn require(
     description: &SourceDescription,
     name: &SourceName,
     kind: RequestKind,
-) -> Result<(), Response> {
+) -> Result<(), Reply> {
     if description.allows_kind(kind) {
         return Ok(());
     }
@@ -252,7 +291,7 @@ fn require(
         .as_ref()
         .and_then(|c| c.as_str())
         .map_or(String::new(), |c| format!(" (capability '{c}')"));
-    Err(reply_response((
+    Err((
         StatusCode::FORBIDDEN,
         serde_json::json!({
             "error": format!(
@@ -262,20 +301,28 @@ fn require(
             "request": request,
             "capability": capability,
         }),
-    )))
+    ))
 }
 
-/// The description of `name` if it allows requests of `kind`: the guard of every route. Otherwise
-/// the response that says why not (404, 503 or 403).
+/// The description of `name` if it allows requests of `kind`, or why not (404, 503 or 403).
+async fn lookup(
+    state: &Arc<AppState>,
+    name: &SourceName,
+    kind: RequestKind,
+) -> Result<SourceDescription, Lookup> {
+    let description = describe_source(state, name).await?;
+    require(&description, name, kind)?;
+    Ok(description)
+}
+
+/// [`lookup`] as the guard of every route: the response that says why not.
 #[allow(clippy::result_large_err)]
 async fn guarded(
     state: &Arc<AppState>,
     name: &SourceName,
     kind: RequestKind,
 ) -> Result<SourceDescription, Response> {
-    let description = describe_source(state, name).await?;
-    require(&description, name, kind)?;
-    Ok(description)
+    lookup(state, name, kind).await.map_err(Response::from)
 }
 
 /// The path segment that names the console's own source (`--source-name`), for the legacy routes
@@ -390,25 +437,80 @@ pub async fn list(
 ) -> Response {
     match describe(&state, params.wants_fresh()).await {
         Ok(found) => Json(found.entries).into_response(),
-        Err(response) => response,
+        Err(lookup) => lookup.into(),
     }
 }
 
 // ---- purchases ----
 
-fn status_answer(answer: SourceResponse) -> Option<Reply> {
+/// The queue in the answer to `GetQueueStatus`.
+fn as_queue(answer: SourceResponse) -> Option<QueueStatus> {
     match answer {
-        SourceResponse::Status(status) => Some(json_reply(StatusCode::OK, &status)),
+        SourceResponse::QueueStatus(queue) => Some(queue),
         _ => None,
     }
 }
 
-/// `GET /api/sources/:name/status`: the source's status, as it is.
-pub async fn status(State(state): State<Arc<AppState>>, Path(name): Path<String>) -> Response {
+/// The config in the answer to `GetConfig`.
+fn as_config(answer: SourceResponse) -> Option<SourceConfig> {
+    match answer {
+        SourceResponse::Config(config) => Some(config),
+        _ => None,
+    }
+}
+
+fn queue_answer(answer: SourceResponse) -> Option<Reply> {
+    as_queue(answer).map(|queue| json_reply(StatusCode::OK, &queue))
+}
+
+/// `GET /api/sources/:name/queue`: the source's download queue as `GetQueueStatus` says it:
+/// `{active, queued, completed, failed, state}`. 403 for a source without `Purchases`.
+pub async fn queue(State(state): State<Arc<AppState>>, Path(name): Path<String>) -> Response {
     named(&name, |name| {
-        call(&state, name, SourceRequest::GetStatus, status_answer)
+        call(&state, name, SourceRequest::GetQueueStatus, queue_answer)
     })
     .await
+}
+
+/// A source's queue and config as the legacy `/bandcamp/status` view needs them.
+pub struct QueueAndConfig {
+    pub queue: QueueStatus,
+    pub config: SourceConfig,
+    /// The keys of the required fields with no value (`SourceDescription::missing`): the source
+    /// is configured when there are none.
+    pub missing: Vec<ConfigKey>,
+}
+
+/// The keys of the required fields of `description` that `config` has no value for.
+fn missing_keys(description: &SourceDescription, config: &SourceConfig) -> Vec<ConfigKey> {
+    description
+        .missing(config)
+        .into_iter()
+        .map(|field| field.key.clone())
+        .collect()
+}
+
+/// The queue and the config of `name` (`GetQueueStatus` and `GetConfig`, one gateway connection)
+/// for a source that has both `Purchases` and `Config`. Otherwise why not: [`Lookup::Unavailable`]
+/// for a gateway that cannot be reached, else the reply (404, 503, 403 or the source's failure).
+pub async fn queue_and_config(
+    state: &Arc<AppState>,
+    name: SourceName,
+) -> Result<QueueAndConfig, Lookup> {
+    let description = lookup(state, &name, RequestKind::GetQueueStatus).await?;
+    require(&description, &name, RequestKind::GetConfig)?;
+    with_gateway(state, move |client| {
+        let queue = ask_source(client, &name, &SourceRequest::GetQueueStatus, as_queue)?;
+        let config = ask_source(client, &name, &SourceRequest::GetConfig, as_config)?;
+        let missing = missing_keys(&description, &config);
+        Ok(QueueAndConfig {
+            queue,
+            config,
+            missing,
+        })
+    })
+    .await?
+    .map_err(Lookup::Refused)
 }
 
 fn sync_answer(answer: SourceResponse) -> Option<Reply> {
@@ -513,7 +615,7 @@ pub async fn resume(State(state): State<Arc<AppState>>, Path(name): Path<String>
 /// `GET /api/sources/:name/config`: the source's config as `GetConfig` says it:
 /// `{values: {key: {type: "text", data} | {type: "set"} | {type: "unset"}}, missing: [key]}`.
 /// Secrets and files are never in it. `missing` is the keys of the required fields of the
-/// source's `ConfigPage` that have no value (`ConfigPage::missing`, the one definition of
+/// source's `ConfigPage` that have no value (`SourceDescription::missing`, the one definition of
 /// "configured"); empty when the source has no `ConfigPage`.
 pub async fn get_config(State(state): State<Arc<AppState>>, Path(name): Path<String>) -> Response {
     named(&name, |name| async move {
@@ -523,21 +625,14 @@ pub async fn get_config(State(state): State<Arc<AppState>>, Path(name): Path<Str
         };
         respond(
             gw(&state, move |client| {
-                ask_source(client, &name, &SourceRequest::GetConfig, |a| match a {
-                    SourceResponse::Config(config) => Some(config),
-                    _ => None,
-                })
-                .map(|config| {
-                    let missing: Vec<&ConfigKey> = description
-                        .config
-                        .as_ref()
-                        .map(|page| page.missing(&config).into_iter().map(|f| &f.key).collect())
-                        .unwrap_or_default();
-                    let mut body = serde_json::to_value(&config).unwrap_or_default();
-                    body["missing"] = serde_json::json!(missing);
-                    (StatusCode::OK, body)
-                })
-                .unwrap_or_else(|reply| reply)
+                ask_source(client, &name, &SourceRequest::GetConfig, as_config)
+                    .map(|config| {
+                        let missing = missing_keys(&description, &config);
+                        let mut body = serde_json::to_value(&config).unwrap_or_default();
+                        body["missing"] = serde_json::json!(missing);
+                        (StatusCode::OK, body)
+                    })
+                    .unwrap_or_else(|reply| reply)
             })
             .await,
         )
@@ -1065,9 +1160,7 @@ mod tests {
     use gateway_client::{GatewayRequest, GatewayResponse, UndescribedCause};
     use pretty_assertions::assert_eq;
     use serde_json::{json, Value};
-    use source_protocol::{
-        ConfigFieldState, SourceConfig, SourceError, SourcePlaylistId, SourceStatus,
-    };
+    use source_protocol::{ConfigFieldState, SourceError, SourcePlaylistId};
 
     fn described() -> SourceEntry {
         SourceEntry::Described(bandcamp_description())
@@ -1166,7 +1259,7 @@ mod tests {
             ])
         );
         // And nothing can be done to such a source.
-        let res = get(test_app_with(gw.addr()), "/api/sources/bandcamp/status").await;
+        let res = get(test_app_with(gw.addr()), "/api/sources/bandcamp/queue").await;
         assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
             body_json(res).await["cause"],
@@ -1195,7 +1288,7 @@ mod tests {
     async fn a_name_no_source_can_have_is_400_and_the_gateway_is_not_asked() {
         let gw = bandcamp_gateway(SourceResponse::Pong);
         for path in [
-            "/api/sources/Bad%20Name/status",
+            "/api/sources/Bad%20Name/queue",
             "/api/sources/..%2Fx/config",
             "/api/sources/%20/links",
         ] {
@@ -1209,7 +1302,7 @@ mod tests {
     #[tokio::test]
     async fn a_source_with_no_socket_is_404() {
         let gw = sources_gateway(vec![], |_| SourceResponse::Pong);
-        let res = get(test_app_with(gw.addr()), "/api/sources/ytdlp/status").await;
+        let res = get(test_app_with(gw.addr()), "/api/sources/ytdlp/queue").await;
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
         assert_eq!(error_of(res).await, "source 'ytdlp' is not installed");
         assert!(gw.source_requests().is_empty());
@@ -1221,7 +1314,7 @@ mod tests {
             vec![undescribed("slow", UndescribedCause::TimedOut)],
             |_| SourceResponse::Pong,
         );
-        let res = get(test_app_with(gw.addr()), "/api/sources/slow/status").await;
+        let res = get(test_app_with(gw.addr()), "/api/sources/slow/queue").await;
         assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
         let body = body_json(res).await;
         assert_eq!(body["cause"], json!({"type": "timed_out"}));
@@ -1264,10 +1357,12 @@ mod tests {
         let body = body_json(res).await;
         assert_eq!(body["request"], "list_playlist_links");
         assert_eq!(body["capability"], "playlist_sync");
-        // What it can do is allowed: Config, and the core status.
-        let res = get(app.clone(), "/api/sources/search/config").await;
-        assert_ne!(res.status(), StatusCode::FORBIDDEN);
-        let res = get(app, "/api/sources/search/status").await;
+        // The queue is a Purchases request: a source without it gets 403.
+        let res = get(app.clone(), "/api/sources/search/queue").await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        assert_eq!(body_json(res).await["request"], "get_queue_status");
+        // What it can do is allowed: Config.
+        let res = get(app, "/api/sources/search/config").await;
         assert_ne!(res.status(), StatusCode::FORBIDDEN);
     }
 
@@ -1399,20 +1494,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_source_status_is_passed_through() {
-        let status = SourceStatus {
-            name: "bandcamp".into(),
-            version: "1".into(),
-            auth: source_protocol::AuthStatus::Authenticated,
-            downloads_active: 1,
-            downloads_queued: 2,
-            downloads_completed: 3,
-            downloads_failed: 4,
-            uptime_seconds: 5,
-            queue: source_protocol::QueueState::Active,
+    async fn the_queue_status_is_passed_through() {
+        let status = QueueStatus {
+            active: 1,
+            queued: 2,
+            completed: 3,
+            failed: 4,
+            state: source_protocol::QueueState::Active,
         };
-        let gw = bandcamp_gateway(SourceResponse::Status(status.clone()));
-        let res = get(test_app_with(gw.addr()), "/api/sources/bandcamp/status").await;
+        let gw = bandcamp_gateway(SourceResponse::QueueStatus(status.clone()));
+        let res = get(test_app_with(gw.addr()), "/api/sources/bandcamp/queue").await;
         assert_eq!(res.status(), StatusCode::OK);
         assert_eq!(body_json(res).await, serde_json::to_value(&status).unwrap());
     }

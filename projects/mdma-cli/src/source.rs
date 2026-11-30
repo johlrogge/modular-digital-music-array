@@ -10,7 +10,8 @@ use color_eyre::Result;
 use hicli::{Arg, Success};
 use mdma_client::{SourceClient, SourceName, SourceRequestError};
 use source_protocol::{
-    CheckPhase, ItemCheckOutcome, ItemCheckResult, SourceError, SourceRequest, SourceResponse,
+    CheckPhase, ItemCheckOutcome, ItemCheckResult, QueueState, QueueStatus, RequestKind,
+    SourceConfig, SourceDescription, SourceError, SourceRequest, SourceResponse,
 };
 use std::convert::Infallible;
 use std::str::FromStr;
@@ -211,43 +212,103 @@ pub(crate) fn sync(source: SourceArg, ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
-/// Show source status
+fn yes_no(yes: bool) -> &'static str {
+    if yes {
+        "yes"
+    } else {
+        "no"
+    }
+}
+
+/// The lines of `status`: what the source describes itself as, whether its config page has
+/// everything it requires (`ConfigPage::missing`, the one definition of "configured"; only for a
+/// source with `config`), and its download queue (only for a source with `queue`).
+fn status_lines(
+    description: &SourceDescription,
+    config: Option<&SourceConfig>,
+    queue: Option<&QueueStatus>,
+) -> Vec<String> {
+    let capabilities: Vec<String> = description
+        .capabilities
+        .iter()
+        .filter_map(|c| serde_json::to_value(c).ok())
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    let mut lines = vec![
+        format!("Source: {} v{}", description.name, description.version),
+        "=".repeat(40),
+        format!("Capabilities:      {}", capabilities.join(", ")),
+        format!("Writes:            {}", description.writes),
+    ];
+    if let Some(config) = config {
+        let missing: Vec<&str> = description
+            .missing(config)
+            .into_iter()
+            .map(|field| field.label.as_str())
+            .collect();
+        lines.push(format!("Configured:        {}", yes_no(missing.is_empty())));
+        if !missing.is_empty() {
+            lines.push(format!("Missing:           {}", missing.join(", ")));
+        }
+    }
+    if let Some(queue) = queue {
+        lines.push(format!("Downloads active:  {}", queue.active));
+        lines.push(format!("Downloads queued:  {}", queue.queued));
+        lines.push(format!("Downloads done:    {}", queue.completed));
+        lines.push(format!("Downloads failed:  {}", queue.failed));
+        lines.push(format!(
+            "Paused:            {}",
+            yes_no(queue.state == QueueState::Paused)
+        ));
+    }
+    lines
+}
+
+/// Show what the source is, whether it is configured, and its download queue
+///
+/// The config and queue lines are for sources that have them.
 #[hicli::command(curried)]
 pub(crate) fn status(source: SourceArg, ctx: &Ctx) -> Result<()> {
     let name = source.name();
     let source = ctx.node().source(name.as_str(), None)?;
-    let status = source_call(
+    let description = source_call(
         &source,
         name,
-        &SourceRequest::GetStatus,
+        &SourceRequest::Describe,
         |response| match response {
-            SourceResponse::Status(status) => Some(status),
+            SourceResponse::Description(description) => Some(description),
             _ => None,
         },
     )?;
-    println!("Source: {} v{}", status.name, status.version);
-    println!("{}", "=".repeat(40));
-    println!(
-        "Authenticated:     {}",
-        if status.auth == source_protocol::AuthStatus::Authenticated {
-            "yes"
-        } else {
-            "no"
-        }
-    );
-    println!("Downloads active:  {}", status.downloads_active);
-    println!("Downloads queued:  {}", status.downloads_queued);
-    println!("Downloads done:    {}", status.downloads_completed);
-    println!("Downloads failed:  {}", status.downloads_failed);
-    println!("Uptime:            {} seconds", status.uptime_seconds);
-    println!(
-        "Paused:            {}",
-        if status.queue == source_protocol::QueueState::Paused {
-            "yes"
-        } else {
-            "no"
-        }
-    );
+    let config = if description.allows_kind(RequestKind::GetConfig) {
+        Some(source_call(
+            &source,
+            name,
+            &SourceRequest::GetConfig,
+            |response| match response {
+                SourceResponse::Config(config) => Some(config),
+                _ => None,
+            },
+        )?)
+    } else {
+        None
+    };
+    let queue = if description.allows_kind(RequestKind::GetQueueStatus) {
+        Some(source_call(
+            &source,
+            name,
+            &SourceRequest::GetQueueStatus,
+            |response| match response {
+                SourceResponse::QueueStatus(queue) => Some(queue),
+                _ => None,
+            },
+        )?)
+    } else {
+        None
+    };
+    for line in status_lines(&description, config.as_ref(), queue.as_ref()) {
+        println!("{line}");
+    }
     Ok(())
 }
 
@@ -893,6 +954,101 @@ mod tests {
                 ItemCheckOutcome::UpToDate { track_count: 1 }
             )),
             "p3 ok"
+        );
+    }
+
+    fn described(capabilities: &[source_protocol::Capability]) -> SourceDescription {
+        use source_protocol::{ConfigField, ConfigFieldKind, ConfigKey, ConfigPage};
+        let field = |key: &str, label: &str| ConfigField {
+            key: ConfigKey::new(key).unwrap(),
+            label: label.to_string(),
+            kind: ConfigFieldKind::Text,
+            required: true,
+        };
+        SourceDescription {
+            name: SourceName::new("bandcamp").unwrap(),
+            version: "1.2".to_string(),
+            proto: source_protocol::DESCRIBE_PROTO,
+            capabilities: capabilities.iter().copied().collect(),
+            writes: source_protocol::LayerName::Library,
+            config: Some(ConfigPage {
+                title: "Bandcamp".to_string(),
+                fields: vec![field("username", "Username"), field("cookies", "Cookies")],
+            }),
+        }
+    }
+
+    fn config_with(username: source_protocol::ConfigFieldState) -> SourceConfig {
+        use source_protocol::{ConfigFieldState, ConfigKey};
+        SourceConfig {
+            values: [
+                (ConfigKey::new("username").unwrap(), username),
+                (ConfigKey::new("cookies").unwrap(), ConfigFieldState::Unset),
+            ]
+            .into(),
+        }
+    }
+
+    #[test]
+    fn status_says_what_the_source_is_and_what_is_missing() {
+        use source_protocol::{Capability, ConfigFieldState};
+        let description = described(&[Capability::Purchases, Capability::Config]);
+        let config = config_with(ConfigFieldState::Text("me".into()));
+        let lines = status_lines(&description, Some(&config), None);
+        assert_eq!(
+            lines,
+            [
+                "Source: bandcamp v1.2",
+                "========================================",
+                "Capabilities:      purchases, config",
+                "Writes:            library",
+                "Configured:        no",
+                "Missing:           Cookies",
+            ]
+        );
+    }
+
+    #[test]
+    fn status_says_configured_when_nothing_is_missing() {
+        use source_protocol::{Capability, ConfigFieldState, ConfigKey};
+        let description = described(&[Capability::Config]);
+        let mut config = config_with(ConfigFieldState::Text("me".into()));
+        config
+            .values
+            .insert(ConfigKey::new("cookies").unwrap(), ConfigFieldState::Set);
+        let lines = status_lines(&description, Some(&config), None);
+        assert!(
+            lines.contains(&"Configured:        yes".to_string()),
+            "{lines:?}"
+        );
+        assert!(!lines.iter().any(|l| l.starts_with("Missing")), "{lines:?}");
+    }
+
+    #[test]
+    fn status_shows_the_queue_only_when_given_one() {
+        use source_protocol::Capability;
+        let description = described(&[Capability::Purchases]);
+        let without = status_lines(&description, None, None);
+        assert!(!without.iter().any(|l| l.starts_with("Configured")));
+        assert!(!without.iter().any(|l| l.starts_with("Downloads")));
+
+        let queue = QueueStatus {
+            active: 1,
+            queued: 2,
+            completed: 3,
+            failed: 4,
+            state: QueueState::Paused,
+        };
+        let lines = status_lines(&description, None, Some(&queue));
+        assert_eq!(
+            lines[4..],
+            [
+                "Downloads active:  1",
+                "Downloads queued:  2",
+                "Downloads done:    3",
+                "Downloads failed:  4",
+                "Paused:            yes",
+            ]
         );
     }
 
