@@ -11,23 +11,42 @@ line coverage at a known commit, plus the number of console JS tests.
   number, ratchet the baseline upward in the same change.
 - New crates must be added to the baseline (a missing entry fails the check).
 - Coverage tolerates `COVERAGE_TOLERANCE_PCT` (0.1 points, a named constant in
-  `scripts/ci/test-baseline.ts`) to absorb rounding noise.
+  `scripts/ci/baseline-merge.ts`) to absorb rounding noise.
 
 `line_coverage_pct: null` means coverage has not been measured for that crate
-yet. The check then compares test counts only. The first update run on a machine
-with `cargo-llvm-cov` fills the numbers in.
+yet. The check then compares test counts only. It stays null until an
+`update --coverage-from` with CI's file covers the crate.
 
 ## Commands
 
 ```
-just test-baseline-check                                  # fail on any regression
-just test-baseline-update                                 # ratchet upward, refuse decreases
+just test-baseline-check                                  # fail on any regression; writes target/test-baseline-measured.json
+just test-baseline-update                                 # ratchet test counts upward, refuse decreases, leave coverage alone
+just test-baseline-update --coverage-from <file>          # also take coverage from CI's measured file
+just test-baseline-update --coverage-from <file> --allow-local-coverage  # accept a file not measured in CI (needs --coverage-from)
 just test-baseline-update --allow-decrease "<reason>"     # deliberate decrease, reason is logged
 ```
 
-Both re-measure through the polylith dev profile: the whole test suite runs
+Coverage baselines come only from CI, never from a local run: coverage depends
+on timing and environment, so a laptop value can be higher than CI's and turn
+CI red. To raise them, download the `test-baseline-measured` artifact from the
+CI run on develop (`gh run download <id> -n test-baseline-measured -D target/ci-baseline/`; a
+separate directory, so a local check cannot overwrite it), then
+`just test-baseline-update --coverage-from target/ci-baseline/test-baseline-measured.json`.
+The file records `ci`, `tests_failed`, `coverage_available` and its `commit`;
+update refuses a file that was not measured in CI (`--allow-local-coverage`
+overrides only that), had failing tests, lacked coverage, or whose commit is not
+an ancestor of HEAD (a different commit only warns).
+Coverage is taken as-is from that file, not max(old, new), so CI's own timing
+noise does not ratchet upward. The drift: each deliberate update may lower
+coverage by up to 0.1 without `--allow-decrease`, so review the diff. A crate
+missing from the file keeps its old coverage; a new crate gets `null` until a
+file covers it.
+
+`check` re-measures through the polylith dev profile: the whole test suite runs
 once, instrumented by `cargo-llvm-cov` (show-env flow, separate target dir
 `target/llvm-cov-target`), which yields both the test counts and the coverage.
+`update` only runs the tests, uninstrumented, for the counts.
 The laptop-only GUI crates `dj-workspace` and `bevy-app` are in the dev
 profile but excluded (`EXCLUDED_CRATES` in the script), since CI cannot build
 them. Without `cargo-llvm-cov` the script fails when `CI` is set and only

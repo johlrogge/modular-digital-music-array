@@ -260,7 +260,8 @@ in
     command = "bb";
     args = [ "${inputs.metadev}/tools/just/server.bb"
              "--allow" "build" "watch" "bdd" "console-js-test"
-             "test-baseline-check" "test-baseline-update" ];
+             "test-baseline-check" "test-baseline-update"
+             "test-baseline-script-test" ];
   };
 
   claude.code.mcpServers.just-ci = {

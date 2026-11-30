@@ -216,6 +216,9 @@ jobs:
     - name: Setup cross-compilation sysroot
       run: devenv shell -- ./scripts/ci/setup-cross-sysroot.sh
 
+    - name: Test baseline script tests
+      run: devenv shell -- just test-baseline-script-test
+
     - uses: actions/cache@v4
       with:
         path: |
@@ -236,6 +239,15 @@ jobs:
       # crates (dj-workspace, bevy-app; EXCLUDED_CRATES), whose Vulkan/Wayland/libudev
       # deps are absent from the CI shell (see devenv.nix isCI gate).
       run: devenv shell -- just test-baseline-check
+
+    - name: Upload measured test baseline
+      # Coverage baselines come only from here: see quality/README.md.
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: test-baseline-measured
+        path: target/test-baseline-measured.json
+        if-no-files-found: warn
 
     - name: BDD integration tests
       timeout-minutes: 30

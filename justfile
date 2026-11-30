@@ -42,7 +42,13 @@ console-js-test:
 test-baseline-check:
     deno run --allow-run --allow-read --allow-write --allow-env scripts/ci/test-baseline.ts check
 
-# Ratchet quality/test-baseline.json upward; a decrease needs --allow-decrease "<reason>"
+# Run the Deno tests for the baseline script's merge logic
+[group('test')]
+test-baseline-script-test:
+    deno test scripts/ci/
+
+# Ratchet quality/test-baseline.json upward; coverage only via --coverage-from <CI file>;
+# a decrease needs --allow-decrease "<reason>"
 [group('test')]
 [positional-arguments]
 test-baseline-update *args:
@@ -288,6 +294,7 @@ ci-simulate:
     just ci-pipeline
     just ci-test-beacon
     just console-js-test
+    just test-baseline-script-test
     just pkg-verify-static
     just pkg-build-all
     just pkg-verify --require-all

@@ -3,7 +3,12 @@
 //
 // Usage (via just; see quality/README.md):
 //   deno run --allow-run --allow-read --allow-write --allow-env scripts/ci/test-baseline.ts check
-//   deno run --allow-run --allow-read --allow-write --allow-env scripts/ci/test-baseline.ts update [--allow-decrease "<reason>"]
+//   deno run --allow-run --allow-read --allow-write --allow-env scripts/ci/test-baseline.ts update [--coverage-from <file>] [--allow-decrease "<reason>"]
+//
+// Coverage baselines come only from CI's measurement: `check` writes
+// target/test-baseline-measured.json (uploaded as a CI artifact), and
+// `update --coverage-from <that file>` takes coverage from it. Without the flag,
+// update leaves coverage alone and skips the instrumented run.
 //
 // Uses only tools already in the CI devenv shell (deno, cargo, git, sh), plus
 // cargo-llvm-cov for coverage. The tests run once, instrumented (show-env flow),
@@ -12,25 +17,12 @@
 // CI is set; locally it warns and checks test counts only (crates with a numeric
 // baseline coverage then fail with a clear message).
 
-// Coverage may drop by this many percentage points without failing (rounding noise).
-const COVERAGE_TOLERANCE_PCT = 0.1;
+import { type Baseline, compare, type Crate, mergeBaseline } from "./baseline-merge.ts";
 
 const BASELINE_PATH = "quality/test-baseline.json";
+const MEASURED_PATH = "target/test-baseline-measured.json";
 const CONSOLE_JS_DIR = "projects/mdma-console/tests-js/";
 const PROFILE = ["polylith", "cargo", "--profile", "dev"];
-
-interface Crate {
-  tests: number;
-  line_coverage_pct: number | null;
-}
-
-interface Baseline {
-  measured_at: string;
-  commit: string;
-  console_js_tests: number;
-  crates: Record<string, Crate>;
-  allowed_decreases?: { date: string; commit: string; reason: string }[];
-}
 
 interface Measurement {
   crates: Record<string, Crate>;
@@ -215,7 +207,11 @@ async function measureConsoleJs(): Promise<number> {
   return Number(m[1]);
 }
 
-async function measure(): Promise<Measurement> {
+async function measure(wantCoverage: boolean): Promise<Measurement> {
+  if (!wantCoverage) {
+    const { crates, testsFailed } = await measureTests(false);
+    return { crates, console_js_tests: await measureConsoleJs(), coverage_available: false, tests_failed: testsFailed };
+  }
   const coverage_available = await llvmCovAvailable();
   if (!coverage_available) {
     if (IN_CI) {
@@ -229,6 +225,16 @@ async function measure(): Promise<Measurement> {
   if (coverage_available) await measureCoverage(crates, pkgDirs);
   const console_js_tests = await measureConsoleJs();
   return { crates, console_js_tests, coverage_available, tests_failed: testsFailed };
+}
+
+// Full HEAD hash; fails clearly when git cannot produce one.
+async function headCommit(): Promise<string> {
+  const r = await sh("git rev-parse HEAD");
+  const h = r.stdout.trim();
+  if (r.code !== 0 || !/^[0-9a-f]{40}$/.test(h)) {
+    throw new Error(`git rev-parse HEAD failed (exit ${r.code}): ${r.stderr.trim()}`);
+  }
+  return h;
 }
 
 async function loadBaseline(): Promise<Baseline> {
@@ -249,28 +255,41 @@ function regressions(base: Baseline, m: Measurement): string[] {
   }
   for (const [name, b] of Object.entries(base.crates)) {
     const cur = m.crates[name];
-    if (!cur) {
-      bad.push(`${name}: in the baseline but no longer in the workspace (just test-baseline-update --allow-decrease "<reason>")`);
-      continue;
-    }
-    if (cur.tests < b.tests) bad.push(`${name}: tests ${cur.tests} < baseline ${b.tests}`);
-    if (b.line_coverage_pct !== null) {
-      if (!m.coverage_available || cur.line_coverage_pct === null) {
-        bad.push(`${name}: baseline has coverage ${b.line_coverage_pct}% but cargo-llvm-cov is not available`);
-      } else if (cur.line_coverage_pct < b.line_coverage_pct - COVERAGE_TOLERANCE_PCT) {
-        bad.push(`${name}: coverage ${cur.line_coverage_pct}% < baseline ${b.line_coverage_pct}% (tolerance ${COVERAGE_TOLERANCE_PCT})`);
-      }
+    if (cur && b.line_coverage_pct !== null && (!m.coverage_available || cur.line_coverage_pct === null)) {
+      bad.push(`${name}: baseline has coverage ${b.line_coverage_pct}% but cargo-llvm-cov is not available`);
     }
   }
-  if (m.console_js_tests < base.console_js_tests) {
-    bad.push(`console_js_tests: ${m.console_js_tests} < baseline ${base.console_js_tests}`);
-  }
-  return bad;
+  return [...bad, ...compare(base, m, m.coverage_available)];
 }
 
 async function check() {
+  // target/ is restored from actions/cache: never let an old file pass as this run's.
+  try {
+    await Deno.remove(MEASURED_PATH);
+  } catch (e) {
+    if (!(e instanceof Deno.errors.NotFound)) throw e;
+  }
   const base = await loadBaseline();
-  const m = await measure();
+  const m = await measure(true);
+  // Written before comparing so CI can upload it even when the check fails.
+  // This is the only source of coverage for `update --coverage-from`.
+  const commit = await headCommit();
+  await Deno.mkdir("target", { recursive: true });
+  await Deno.writeTextFile(
+    MEASURED_PATH,
+    JSON.stringify(
+      {
+        commit,
+        ci: IN_CI,
+        tests_failed: m.tests_failed,
+        coverage_available: m.coverage_available,
+        console_js_tests: m.console_js_tests,
+        crates: m.crates,
+      },
+      null,
+      2,
+    ) + "\n",
+  );
   const bad = regressions(base, m);
   if (m.tests_failed) bad.unshift("cargo test failed; fix the failing tests first");
   if (bad.length > 0) {
@@ -281,39 +300,63 @@ async function check() {
   console.log(`Test baseline check passed (${Object.keys(m.crates).length} crates, ${m.console_js_tests} console JS tests).`);
 }
 
-async function update(allowDecrease: string | null) {
+// Test counts ratchet from the local measurement; coverage only ever comes from
+// CI's measured file (--coverage-from), so the slow instrumented run is skipped.
+async function loadCoverageFile(
+  file: string,
+  allowLocal: boolean,
+): Promise<Record<string, { line_coverage_pct: number | null }>> {
+  let j;
+  try {
+    j = JSON.parse(await Deno.readTextFile(file));
+  } catch (e) {
+    throw new Error(`cannot read coverage file ${file}: ${e}`);
+  }
+  if (!j.crates) throw new Error(`${file} has no "crates" map`);
+  const refuse: string[] = [];
+  if (j.ci !== true && !allowLocal) {
+    refuse.push("it was not measured in CI (ci is not true); --allow-local-coverage overrides this");
+  }
+  if (j.tests_failed === true) refuse.push("its measurement had failing tests");
+  if (j.coverage_available !== true) refuse.push("coverage was not available when it was measured");
+  const head = await headCommit();
+  if (typeof j.commit !== "string" || !/^[0-9a-f]{40}$/.test(j.commit)) {
+    refuse.push("its commit is missing or not a full 40-hex hash");
+  } else {
+    console.log(`Coverage file commit: ${j.commit.slice(0, 8)}; HEAD: ${head.slice(0, 8)}`);
+    const anc = await sh(`git merge-base --is-ancestor '${j.commit}' HEAD`);
+    if (anc.code !== 0) refuse.push(`its commit ${j.commit} is not an ancestor of HEAD (or unknown here)`);
+    else if (j.commit !== head) {
+      console.warn(`warning: coverage was measured at ${j.commit.slice(0, 8)}, HEAD is ${head.slice(0, 8)}`);
+    }
+  }
+  if (refuse.length > 0) throw new Error(`Refusing ${file}:\n  - ` + refuse.join("\n  - "));
+  return j.crates;
+}
+
+async function update(allowDecrease: string | null, coverageFile: string | null, allowLocal: boolean) {
   const base = await loadBaseline().catch(() => null);
-  const m = await measure();
+  const coverageFrom = coverageFile !== null ? await loadCoverageFile(coverageFile, allowLocal) : null;
+  const m = await measure(false);
   if (m.tests_failed) throw new Error("cargo test failed; fix the failing tests first");
-  const bad = base ? regressions(base, m) : [];
-  const decreases = bad.filter((b) => !b.includes("new crate missing"));
+  const merged = mergeBaseline(base, m.crates, m.console_js_tests, coverageFrom, allowDecrease !== null);
+  const decreases = merged.decreases;
   if (decreases.length > 0 && allowDecrease === null) {
     console.error("Refusing to lower the baseline:");
     for (const b of decreases) console.error("  - " + b);
     console.error('Pass --allow-decrease "<reason>" if the decrease is deliberate.');
     Deno.exit(1);
   }
-  const crates: Record<string, Crate> = {};
-  for (const name of Object.keys(m.crates).sort()) {
-    const cur = m.crates[name];
-    const old = base?.crates[name];
-    const keep = allowDecrease === null && old;
-    crates[name] = {
-      tests: keep ? Math.max(old.tests, cur.tests) : cur.tests,
-      line_coverage_pct: ratchetCoverage(old?.line_coverage_pct ?? null, cur.line_coverage_pct, !!keep),
-    };
-  }
+  const crates = merged.crates;
   const commit = (await sh("git rev-parse --short HEAD")).stdout.trim();
   const date = new Date().toISOString().slice(0, 10);
   const next: Baseline = {
     measured_at: date,
     commit,
-    console_js_tests: allowDecrease === null && base
-      ? Math.max(base.console_js_tests, m.console_js_tests)
-      : m.console_js_tests,
+    console_js_tests: merged.console_js_tests,
     crates,
   };
-  const history = base?.allowed_decreases ?? [];
+  const history = [...(base?.allowed_decreases ?? [])];
   if (allowDecrease !== null && decreases.length > 0) {
     history.push({ date, commit, reason: allowDecrease });
   }
@@ -322,19 +365,23 @@ async function update(allowDecrease: string | null) {
   console.log(`Wrote ${BASELINE_PATH} (${Object.keys(crates).length} crates).`);
 }
 
-// With a ratchet: never below the old value, and noise within the tolerance
-// keeps the old value. Without (allowed decrease): the measurement.
-function ratchetCoverage(old: number | null, cur: number | null, ratchet: boolean): number | null {
-  if (cur === null) return ratchet ? old : null;
-  if (!ratchet || old === null) return cur;
-  return cur > old ? cur : old;
-}
-
 const [mode, ...rest] = Deno.args;
 try {
   if (mode === "check") {
     await check();
   } else if (mode === "update") {
+    let coverageFile: string | null = null;
+    const c = rest.indexOf("--coverage-from");
+    if (c >= 0) {
+      coverageFile = rest[c + 1] ?? "";
+      if (coverageFile === "" || coverageFile.startsWith("--")) {
+        throw new Error("--coverage-from needs a file: --coverage-from target/ci-baseline/test-baseline-measured.json");
+      }
+    }
+    const allowLocal = rest.includes("--allow-local-coverage");
+    if (allowLocal && coverageFile === null) {
+      throw new Error("--allow-local-coverage only makes sense together with --coverage-from <file>");
+    }
     let reason: string | null = null;
     const i = rest.indexOf("--allow-decrease");
     if (i >= 0) {
@@ -343,9 +390,11 @@ try {
         throw new Error('--allow-decrease needs a reason: --allow-decrease "<why>"');
       }
     }
-    await update(reason);
+    await update(reason, coverageFile, allowLocal);
   } else {
-    throw new Error("usage: test-baseline.ts check | update [--allow-decrease \"<reason>\"]");
+    throw new Error(
+      "usage: test-baseline.ts check | update [--coverage-from <file> [--allow-local-coverage]] [--allow-decrease \"<reason>\"]",
+    );
   }
 } catch (e) {
   console.error(e instanceof Error ? e.message : String(e));
