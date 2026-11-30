@@ -25,7 +25,14 @@ Accepted, 2026-11-30 (Joakim).
    - **S3b:** the source status and config form are server-side view models built from `SourceDescription` + `ConfigPage::missing`.
    - Album and artist grouping move to `library_projection` (single fold, ADR-030).
    - Added-date filters are sent as relative expressions and resolved on the server by `date_expression`.
-2. **One string sort order for the console and CLI:** accent-insensitive with natural-number ordering, as the console does today. It is implemented once in Rust (`library_projection`), and the console uses the server's order. Decided: one order; the console's semantics (to confirm).
+2. **One string sort order for the console and CLI, decided (2026-11-30):**
+   - Swedish collation: Å, Ä, Ö sort after Z.
+   - Case- and accent-insensitive otherwise, so "É" sorts with "E".
+   - Natural-number ordering: "Track 2" before "Track 10".
+   - A fixed locale, never the browser's or host's default. The current console uses `Intl.Collator(undefined, …)`, whose order varies with the browser locale.
+   - Implemented once in Rust (`library_projection`). The console uses the server's order.
+   - The Deno tests in `tests-js/logic.test.js` pin the accent and natural-number semantics as the spec. Å/Ä/Ö cases are added when the Rust implementation lands.
+   - **Grouping stays exact-string, decided:** album and artist grouping does not merge "Café"/"Cafe"/"cafe". This is pinned by the existing tests, and the server-side grouping keeps it.
 3. **Drift tests.** Where JS must still write server grammar (`keyReach`), a shared golden fixture is checked by both a Rust test and a Deno test. JSON shapes the JS reads are pinned by Rust tests.
 4. **JS testability.**
    - Every module exports `init()`, called by app.js, so importing a module never touches the DOM.
