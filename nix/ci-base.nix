@@ -13,7 +13,6 @@
     git
     just
     deno              # console JS tests (projects/mdma-console/tests-js), run in CI
-    cargo-llvm-cov    # coverage for the test baseline (scripts/ci/test-baseline.ts); needs llvm-tools below
 
     # Rust build dependencies (bindgen)
     clang
@@ -28,6 +27,10 @@
     ffmpeg            # audio_decoder's build.rs generates FLAC test fixtures with it
     flac              # lossless-encoder (ADR-037) shells out to it; its tests need 1.4 or newer
   ] ++ lib.optionals pkgs.stdenv.isLinux [
+    # Coverage for the test baseline (scripts/ci/test-baseline.ts); needs llvm-tools
+    # below. Linux only: marked broken in nixpkgs on darwin, and the baseline step
+    # runs only in the Linux CI job.
+    cargo-llvm-cov
     alsa-lib
     pipewire          # link-time dep; pulls ffmpeg transitively — accepted
     xbps              # Void Linux package tools (xbps-create, xbps-rindex)
