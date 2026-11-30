@@ -1,8 +1,8 @@
 //! Unified Source Protocol
 //!
 //! All music sources (Bandcamp, Beatport, etc.) implement this protocol.
-//! Authentication and configuration are internal concerns — the source
-//! service reads its own config files.
+//! Authentication is an internal concern of each source. Its configuration
+//! goes through `GetConfig` and `SetConfig`, described by its `ConfigPage`.
 
 pub use library_ipc_protocol::LayerName;
 use library_ipc_protocol::{PlaylistName, PlaylistVersion, StoredPlaylist};
@@ -37,6 +37,25 @@ impl fmt::Display for DownloadId {
     }
 }
 
+/// A source's own id for one of its playlists.
+///
+/// Deliberately a String: the source owns the id's meaning (a number, a
+/// slug, anything). Consumers only compare ids for equality; the newtype
+/// stops them from joining a URL or slug in its place by mistake.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SourcePlaylistId(String);
+
+impl SourcePlaylistId {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 // ============================================================================
 // Request Types
 // ============================================================================
@@ -48,8 +67,8 @@ pub enum SourceRequest {
     /// Check if service is alive.
     Ping,
 
-    /// Get service status.
-    GetStatus,
+    /// Get the download queue's status. Needs `Capability::Purchases`.
+    GetQueueStatus,
 
     /// Start syncing the user's collection. Source handles auth internally.
     Sync,
@@ -161,7 +180,7 @@ pub enum SourceRequest {
 pub enum RequestKind {
     Describe,
     Ping,
-    GetStatus,
+    GetQueueStatus,
     Sync,
     ListDownloads,
     CancelDownload,
@@ -189,7 +208,7 @@ impl RequestKind {
     pub const ALL: [RequestKind; 23] = [
         RequestKind::Describe,
         RequestKind::Ping,
-        RequestKind::GetStatus,
+        RequestKind::GetQueueStatus,
         RequestKind::Sync,
         RequestKind::ListDownloads,
         RequestKind::CancelDownload,
@@ -215,10 +234,7 @@ impl RequestKind {
     /// Requests every source answers whatever its capabilities: describing and
     /// liveness. They belong to no capability.
     pub fn is_core(self) -> bool {
-        matches!(
-            self,
-            RequestKind::Describe | RequestKind::Ping | RequestKind::GetStatus
-        )
+        matches!(self, RequestKind::Describe | RequestKind::Ping)
     }
 }
 
@@ -228,7 +244,7 @@ impl SourceRequest {
         match self {
             SourceRequest::Describe => RequestKind::Describe,
             SourceRequest::Ping => RequestKind::Ping,
-            SourceRequest::GetStatus => RequestKind::GetStatus,
+            SourceRequest::GetQueueStatus => RequestKind::GetQueueStatus,
             SourceRequest::Sync => RequestKind::Sync,
             SourceRequest::ListDownloads => RequestKind::ListDownloads,
             SourceRequest::CancelDownload { .. } => RequestKind::CancelDownload,
@@ -300,6 +316,7 @@ impl Capability {
     pub fn requests(self) -> &'static [RequestKind] {
         match self {
             Capability::Purchases => &[
+                RequestKind::GetQueueStatus,
                 RequestKind::Sync,
                 RequestKind::ListDownloads,
                 RequestKind::CancelDownload,
@@ -359,6 +376,16 @@ impl SourceDescription {
                 .iter()
                 .any(|capability| capability.requests().contains(&kind))
     }
+
+    /// The required config fields `config` has no value for: `ConfigPage::missing` of the
+    /// source's page, and nothing for a source with no page. Every client asks this, so a
+    /// source is configured the same way everywhere: `missing(config).is_empty()`.
+    pub fn missing(&self, config: &SourceConfig) -> Vec<&ConfigField> {
+        self.config
+            .as_ref()
+            .map(|page| page.missing(config))
+            .unwrap_or_default()
+    }
 }
 
 /// A config form: what to ask for, nothing more.
@@ -366,6 +393,27 @@ impl SourceDescription {
 pub struct ConfigPage {
     pub title: String,
     pub fields: Vec<ConfigField>,
+}
+
+impl ConfigPage {
+    /// The required fields `config` does not have a value for, in page order.
+    ///
+    /// This is the only definition of "configured": a source is configured
+    /// when `missing()` is empty. A required field is missing unless its state
+    /// is `Text(_)` or `Set`; `Unset`, `Unknown` and a key absent from
+    /// `config.values` all count as missing. Optional fields never are.
+    pub fn missing(&self, config: &SourceConfig) -> Vec<&ConfigField> {
+        self.fields
+            .iter()
+            .filter(|field| {
+                field.required
+                    && !matches!(
+                        config.values.get(&field.key),
+                        Some(ConfigFieldState::Text(_) | ConfigFieldState::Set)
+                    )
+            })
+            .collect()
+    }
 }
 
 /// One field of a config form.
@@ -543,8 +591,8 @@ pub enum SourceResponse {
     /// Pong response to Ping.
     Pong,
 
-    /// Service status.
-    Status(SourceStatus),
+    /// The download queue (answer to `GetQueueStatus`).
+    QueueStatus(QueueStatus),
 
     /// Sync started.
     SyncStarted {
@@ -628,34 +676,21 @@ pub enum SourceResponse {
 // Data Types
 // ============================================================================
 
-/// Authentication state of a source service.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub enum AuthStatus {
-    /// The source has locally usable credentials. They are not checked
-    /// against the upstream service.
-    Authenticated,
-    NotAuthenticated,
-}
-
 /// Queue state of a source service.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum QueueState {
     Active,
     Paused,
 }
 
-/// Service status information.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SourceStatus {
-    pub name: String,
-    pub version: String,
-    pub auth: AuthStatus,
-    pub downloads_active: usize,
-    pub downloads_queued: usize,
-    pub downloads_completed: usize,
-    pub downloads_failed: usize,
-    pub uptime_seconds: u64,
-    pub queue: QueueState,
+/// The download queue of a source with the `Purchases` capability.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueStatus {
+    pub active: usize,
+    pub queued: usize,
+    pub completed: usize,
+    pub failed: usize,
+    pub state: QueueState,
 }
 
 /// Download status for a single item.
@@ -702,7 +737,7 @@ impl std::fmt::Display for DownloadState {
 /// Summary of a playlist on a source.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SourcePlaylistSummary {
-    pub id: String,
+    pub id: SourcePlaylistId,
     pub title: String,
     pub url: String,
     pub slug: String,
@@ -713,7 +748,7 @@ pub struct SourcePlaylistSummary {
 /// A full playlist from a source, tracks in source order.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SourcePlaylist {
-    pub id: String,
+    pub id: SourcePlaylistId,
     pub title: String,
     pub url: String,
     pub total_count: u32,
@@ -903,37 +938,11 @@ pub struct PlaylistLinkInfo {
     pub pending: Vec<PendingPlaylistTrack>,
     /// Unix seconds of the last completed sync; `None` before the first.
     pub last_synced: Option<u64>,
-    /// The Bandcamp playlist's stable id, which a listing carries as the
+    /// The source playlist's stable id, which a listing carries as the
     /// summary's `id` whatever spelling the URL has. `None` for a link made
     /// before ids were kept, until its next link or sync.
     #[serde(default)]
-    pub bandcamp_id: Option<BandcampPlaylistId>,
-}
-
-/// A Bandcamp playlist by its id: `PlaylistSummary.id` of the fan's listing
-/// and `Playlist.id` of a fetched playlist are the same number.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct BandcampPlaylistId(u64);
-
-impl BandcampPlaylistId {
-    pub fn new(id: u64) -> Self {
-        Self(id)
-    }
-}
-
-impl std::str::FromStr for BandcampPlaylistId {
-    type Err = std::num::ParseIntError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        s.parse().map(Self)
-    }
-}
-
-impl fmt::Display for BandcampPlaylistId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.0, f)
-    }
+    pub source_id: Option<SourcePlaylistId>,
 }
 
 /// What it takes to undo a sync with `PlaylistRevert` (ADR-027).
@@ -1172,24 +1181,40 @@ mod tests {
     }
 
     #[test]
-    fn source_status_roundtrip() {
-        let status = SourceStatus {
-            name: "bandcamp".to_string(),
-            version: "0.1.0".to_string(),
-            auth: AuthStatus::Authenticated,
-            downloads_active: 1,
-            downloads_queued: 5,
-            downloads_completed: 10,
-            downloads_failed: 2,
-            uptime_seconds: 3600,
-            queue: QueueState::Active,
+    fn queue_status_roundtrip() {
+        let status = QueueStatus {
+            active: 1,
+            queued: 5,
+            completed: 10,
+            failed: 2,
+            state: QueueState::Paused,
         };
 
-        let json = serde_json::to_string(&status).unwrap();
-        let parsed: SourceStatus = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed.name, "bandcamp");
-        assert_eq!(parsed.version, "0.1.0");
-        assert_eq!(parsed.auth, AuthStatus::Authenticated);
+        let json = serde_json::to_string(&SourceResponse::QueueStatus(status.clone())).unwrap();
+        match serde_json::from_str::<SourceResponse>(&json).unwrap() {
+            SourceResponse::QueueStatus(parsed) => assert_eq!(parsed, status),
+            other => panic!("wrong variant: {other:?}"),
+        }
+        let req = serde_json::to_string(&SourceRequest::GetQueueStatus).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<SourceRequest>(&req).unwrap(),
+            SourceRequest::GetQueueStatus
+        ));
+    }
+
+    #[test]
+    fn the_queue_status_is_a_purchases_request() {
+        let described = |capabilities: &[Capability]| SourceDescription {
+            name: SourceName::new("x").unwrap(),
+            version: "1".into(),
+            proto: DESCRIBE_PROTO,
+            capabilities: capabilities.iter().copied().collect(),
+            writes: LayerName::Library,
+            config: None,
+        };
+        assert!(described(&[Capability::Purchases]).allows(&SourceRequest::GetQueueStatus));
+        assert!(!described(&[Capability::Config]).allows(&SourceRequest::GetQueueStatus));
+        assert!(!described(&[]).allows(&SourceRequest::GetQueueStatus));
     }
 
     #[test]
@@ -1353,7 +1378,7 @@ mod tests {
 
     fn sample_playlist() -> SourcePlaylist {
         SourcePlaylist {
-            id: "pl1".to_string(),
+            id: SourcePlaylistId::new("pl1"),
             title: "Friday Set".to_string(),
             url: "https://bandcamp.com/u/x/playlists/friday".to_string(),
             total_count: 2,
@@ -1403,7 +1428,7 @@ mod tests {
     #[test]
     fn response_playlists_roundtrip() {
         let summary = SourcePlaylistSummary {
-            id: "pl1".to_string(),
+            id: SourcePlaylistId::new("pl1"),
             title: "Friday Set".to_string(),
             url: "https://example/friday".to_string(),
             slug: "friday".to_string(),
@@ -1604,12 +1629,15 @@ mod tests {
     fn a_link_without_an_id_still_parses() {
         let old = r#"{"local":"friday","source":"s","pending":[],"last_synced":null}"#;
         let info: PlaylistLinkInfo = serde_json::from_str(old).unwrap();
-        assert_eq!(info.bandcamp_id, None);
-        assert_eq!(
-            "982341".parse::<BandcampPlaylistId>().unwrap().to_string(),
-            "982341"
-        );
-        assert!("pl1".parse::<BandcampPlaylistId>().is_err());
+        assert_eq!(info.source_id, None);
+    }
+
+    #[test]
+    fn a_source_playlist_id_is_a_bare_string_on_the_wire() {
+        let id = SourcePlaylistId::new("PLx9");
+        assert_eq!(serde_json::to_string(&id).unwrap(), "\"PLx9\"");
+        let parsed: SourcePlaylistId = serde_json::from_str("\"PLx9\"").unwrap();
+        assert_eq!(parsed.as_str(), "PLx9");
     }
 
     #[test]
@@ -1764,7 +1792,7 @@ mod tests {
                 artist: "N".to_string(),
             }],
             last_synced: Some(1_700_000_000),
-            bandcamp_id: Some(BandcampPlaylistId::new(982341)),
+            source_id: Some(SourcePlaylistId::new("982341")),
         };
         let report = PlaylistSyncReport {
             local,
@@ -1838,6 +1866,69 @@ mod tests {
                 ],
             }),
         }
+    }
+
+    /// A page of a required `req` and an optional `opt`, given `req`'s state
+    /// (`None` leaves the key out of the values) and `opt` as `Unset`.
+    fn missing_keys(req: Option<ConfigFieldState>, opt: Option<ConfigFieldState>) -> Vec<String> {
+        let field = |key: &str, required| ConfigField {
+            key: ConfigKey::new(key).unwrap(),
+            label: key.to_string(),
+            kind: ConfigFieldKind::Text,
+            required,
+        };
+        let page = ConfigPage {
+            title: "t".to_string(),
+            fields: vec![field("req", true), field("opt", false)],
+        };
+        let mut values = BTreeMap::new();
+        if let Some(state) = req {
+            values.insert(ConfigKey::new("req").unwrap(), state);
+        }
+        if let Some(state) = opt {
+            values.insert(ConfigKey::new("opt").unwrap(), state);
+        }
+        page.missing(&SourceConfig { values })
+            .iter()
+            .map(|f| f.key.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn a_source_with_no_config_page_has_nothing_missing() {
+        let mut description = sample_description();
+        let config = SourceConfig {
+            values: BTreeMap::new(),
+        };
+        assert_eq!(
+            description.missing(&config).len(),
+            1,
+            "username is required"
+        );
+        description.config = None;
+        assert!(description.missing(&config).is_empty());
+    }
+
+    #[test]
+    fn a_required_field_with_text_or_set_is_not_missing() {
+        let text = Some(ConfigFieldState::Text("x".into()));
+        assert!(missing_keys(text, None).is_empty());
+        assert!(missing_keys(Some(ConfigFieldState::Set), None).is_empty());
+    }
+
+    #[test]
+    fn a_required_field_unset_unknown_or_absent_is_missing() {
+        assert_eq!(missing_keys(Some(ConfigFieldState::Unset), None), ["req"]);
+        assert_eq!(missing_keys(Some(ConfigFieldState::Unknown), None), ["req"]);
+        assert_eq!(missing_keys(None, None), ["req"]);
+    }
+
+    #[test]
+    fn an_optional_field_is_never_missing() {
+        let set = Some(ConfigFieldState::Set);
+        assert!(missing_keys(set.clone(), Some(ConfigFieldState::Unset)).is_empty());
+        assert!(missing_keys(set.clone(), Some(ConfigFieldState::Unknown)).is_empty());
+        assert!(missing_keys(set, None).is_empty());
     }
 
     #[test]
@@ -2029,7 +2120,7 @@ mod tests {
         match kind {
             Describe => 0,
             Ping => 1,
-            GetStatus => 2,
+            GetQueueStatus => 2,
             Sync => 3,
             ListDownloads => 4,
             CancelDownload => 5,
@@ -2111,7 +2202,7 @@ mod tests {
         let requests = [
             SourceRequest::Describe,
             SourceRequest::Ping,
-            SourceRequest::GetStatus,
+            SourceRequest::GetQueueStatus,
             SourceRequest::Sync,
             SourceRequest::ListDownloads,
             SourceRequest::CancelDownload {

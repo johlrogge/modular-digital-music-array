@@ -53,7 +53,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         // Generic source routes (ADR-038 §6.5), guarded by the source's description. The
         // `/api/bandcamp/...` routes below and `/bandcamp/...` call into the same handlers.
         .route("/api/sources", get(sources::list))
-        .route("/api/sources/:name/status", get(sources::status))
+        .route("/api/sources/:name/queue", get(sources::queue))
         .route("/api/sources/:name/sync", post(sources::sync))
         .route("/api/sources/:name/downloads", get(sources::downloads))
         .route("/api/sources/:name/pause", post(sources::pause))

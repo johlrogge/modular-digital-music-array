@@ -6255,7 +6255,6 @@ dependencies = [
  "audio-metadata",
  "audio-transcoder",
  "axum",
- "bandcamp-api",
  "clap",
  "color-eyre",
  "event-protocol",
