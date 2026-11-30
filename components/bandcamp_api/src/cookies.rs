@@ -11,7 +11,8 @@ use std::path::Path;
 use std::sync::Arc;
 use thiserror::Error;
 
-/// Required cookie names for Bandcamp authentication
+/// Cookies without which Bandcamp does not treat the session as logged in.
+/// The one definition: validation and expiry both use it.
 const REQUIRED_COOKIES: &[&str] = &["identity"];
 
 /// Cookie data from JSON format (Cookie Quick Manager)
@@ -171,7 +172,7 @@ fn parse_json_cookies(content: &str) -> Result<Vec<(String, String, String)>, Ba
 
 /// The expiry rule of both formats. `expiry_secs` is Unix seconds, 0 or less
 /// for a cookie that does not expire. Returns whether to keep the cookie. An
-/// expired `identity` cookie is an error, since nothing works without it; any
+/// expired required cookie is an error, since nothing works without it; any
 /// other expired cookie is skipped.
 fn is_live(name: &str, expiry_secs: i64) -> Result<bool, BandcampError> {
     if expiry_secs <= 0 {
@@ -184,7 +185,7 @@ fn is_live(name: &str, expiry_secs: i64) -> Result<bool, BandcampError> {
     if expiry_secs >= now {
         return Ok(true);
     }
-    if name == "identity" {
+    if REQUIRED_COOKIES.contains(&name) {
         return Err(BandcampError::CookiesExpired {
             cookie: name.to_string(),
             expired_ago_secs: (now - expiry_secs) as u64,
@@ -261,17 +262,18 @@ fn build_cookie_jar(cookies: &ValidCookies) -> Jar {
 fn validate_cookies(cookies: &[(String, String, String)]) -> Result<(), BandcampError> {
     let cookie_names: Vec<&str> = cookies.iter().map(|(name, _, _)| name.as_str()).collect();
 
-    for required in REQUIRED_COOKIES {
-        if !cookie_names.contains(required) {
-            tracing::warn!("Missing cookie: {}", required);
-            // Don't fail here - cookies might still work
-        }
-    }
-
     if cookies.is_empty() {
         return Err(BandcampError::InvalidCookieFormat(
             "No cookies found".to_string(),
         ));
+    }
+
+    for required in REQUIRED_COOKIES {
+        if !cookie_names.contains(required) {
+            return Err(BandcampError::MissingCookie {
+                name: (*required).to_string(),
+            });
+        }
     }
 
     Ok(())
@@ -358,13 +360,31 @@ mod tests {
         assert_eq!(kind(&[0xff, 0xfe]), "not utf-8");
         assert_eq!(kind(b"[]"), "invalid");
         assert_eq!(kind(other_domain.as_bytes()), "invalid");
+        assert_eq!(kind(NO_IDENTITY.as_bytes()), "invalid");
+    }
+
+    /// A bandcamp.com export with cookies, but not the one that logs in.
+    const NO_IDENTITY: &str = r#"[{"name":"js_id","value":"v","domain":".bandcamp.com"}]"#;
+
+    #[test]
+    fn missing_identity_is_a_missing_cookie_error_with_a_hint() {
+        let err = parse_cookies(NO_IDENTITY)
+            .and_then(|c| validate_cookies(&c))
+            .unwrap_err();
+        assert!(
+            matches!(&err, BandcampError::MissingCookie { name } if name == "identity"),
+            "got {err:?}"
+        );
+        let shown = BandcampError::from(ValidCookies::parse(NO_IDENTITY.as_bytes()).unwrap_err())
+            .to_string();
+        assert!(shown.contains("log in to bandcamp.com"), "{shown}");
     }
 
     #[test]
     fn load_cookies_and_valid_cookies_agree() {
         let dir = std::env::temp_dir().join(format!("bandcamp-cookies-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        for content in [GOOD, "[]", "not json", ""] {
+        for content in [GOOD, NO_IDENTITY, "[]", "not json", ""] {
             let path = dir.join("cookies.json");
             std::fs::write(&path, content).unwrap();
             assert_eq!(

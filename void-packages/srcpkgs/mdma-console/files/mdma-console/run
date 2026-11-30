@@ -8,12 +8,6 @@ export RUST_LOG=info
 # before chpst drops privs) is reliable and idempotent.
 /usr/sbin/setcap 'cap_net_bind_service=+ep' /usr/bin/mdma-console
 
-# The console writes Bandcamp cookies to /etc/mdma as the 'mdma' user: the
-# directory must be group-writable by mdma. The cookie file is always written
-# by mdma with mode 0600, so this script never chowns or chmods a file in that
-# directory (as root, that would follow a symlink an mdma user swapped in).
-install -d -o root -g mdma -m 2775 /etc/mdma
-
 exec chpst -u mdma /usr/bin/mdma-console \
     --port 80 \
     --gateway tcp://127.0.0.1:5555 \

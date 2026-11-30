@@ -230,6 +230,50 @@ mod tests {
     const VALID_COOKIES: &str =
         r#"[{"name":"identity","value":"abc123","domain":".bandcamp.com"}]"#;
 
+    const NO_IDENTITY: &str = r#"[{"name":"js_id","value":"v","domain":".bandcamp.com"}]"#;
+
+    #[test]
+    fn identity_less_cookies_are_rejected_and_the_files_stay_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = files(dir.path());
+        files
+            .apply(&values([
+                username("before"),
+                cookies(VALID_COOKIES.as_bytes()),
+            ]))
+            .unwrap();
+        let conf_before = std::fs::read(&files.conf).unwrap();
+        let cookies_before = std::fs::read(&files.cookies).unwrap();
+
+        let err = files
+            .apply(&values([
+                username("after"),
+                cookies(NO_IDENTITY.as_bytes()),
+            ]))
+            .unwrap_err();
+
+        let SourceError::InvalidRequest { message } = SourceError::from(err) else {
+            panic!("expected InvalidRequest");
+        };
+        assert!(message.contains("identity"), "{message}");
+        assert_eq!(std::fs::read(&files.conf).unwrap(), conf_before);
+        assert_eq!(std::fs::read(&files.cookies).unwrap(), cookies_before);
+    }
+
+    #[test]
+    fn get_config_reports_an_identity_less_file_as_unset() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = files(dir.path());
+        std::fs::write(&files.cookies, NO_IDENTITY).unwrap();
+
+        let config = files.current(None);
+
+        assert_eq!(
+            config.values.get(&key(FIELD_COOKIES)),
+            Some(&ConfigFieldState::Unset)
+        );
+    }
+
     fn files(dir: &std::path::Path) -> ConfigFiles {
         ConfigFiles {
             conf: dir.join("bandcamp.conf"),
@@ -374,6 +418,8 @@ mod tests {
             // service could not load either, so SetConfig must refuse them.
             values([cookies(b"[]")]),
             values([cookies(other_domain.as_bytes())]),
+            // Bandcamp cookies, but not the login: every request would fail.
+            values([cookies(NO_IDENTITY.as_bytes())]),
             values([(FIELD_USERNAME, ConfigValue::Secret("x".to_string()))]),
             values([(FIELD_COOKIES, ConfigValue::Text("x".to_string()))]),
             values([("other", ConfigValue::Text("x".to_string()))]),

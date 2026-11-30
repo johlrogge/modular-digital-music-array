@@ -2683,6 +2683,9 @@ mod tests {
     const VALID_COOKIES: &str =
         r#"[{"name":"identity","value":"abc123","domain":".bandcamp.com"}]"#;
 
+    /// A bandcamp.com export with cookies, but not the login.
+    const NO_IDENTITY: &str = r#"[{"name":"js_id","value":"v","domain":".bandcamp.com"}]"#;
+
     fn make_service(dir: &std::path::Path, cookies: PathBuf) -> Arc<BandcampService> {
         make_service_with_library(dir, cookies, "ipc:///nonexistent/library.sock")
     }
@@ -3439,7 +3442,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let service = make_unconfigured(dir.path());
         let other_domain = r#"[{"name":"identity","value":"x","domain":".example.com"}]"#;
-        for bad in ["[]", other_domain] {
+        for bad in ["[]", other_domain, NO_IDENTITY] {
             let response = service
                 .handle_request(set_config([(
                     "cookies",
@@ -3485,6 +3488,28 @@ mod tests {
             "got {saved:?}"
         );
         assert_eq!(service.require_username().unwrap().as_str(), "johlyroger");
+    }
+
+    /// A file saved before `identity` was required: status must not claim a login.
+    #[tokio::test]
+    async fn cookies_without_identity_are_not_authenticated() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("cookies.json"), NO_IDENTITY).unwrap();
+        std::fs::write(
+            dir.path().join("bandcamp.conf"),
+            "MDMA_BANDCAMP_USERNAME=\"johlyroger\"\n",
+        )
+        .unwrap();
+        let service = make_unconfigured(dir.path());
+
+        assert!(matches!(
+            service.cookie_state(),
+            CookieState::NotConfigured { .. }
+        ));
+        assert_eq!(
+            auth_of(&service).await,
+            source_protocol::AuthStatus::NotAuthenticated
+        );
     }
 
     /// Cookies alone are not enough to be configured.

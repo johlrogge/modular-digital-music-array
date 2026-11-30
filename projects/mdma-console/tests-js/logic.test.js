@@ -1,5 +1,5 @@
 // Run with `deno test projects/mdma-console/tests-js/`. Kept out of static/, which is all served.
-import { barTarget, appendOps, editOutcome, insertedCount, addedAndSkipped, speakerRows, metaLine, bandcampSummary, restartPhase, RESTART_TIMEOUT_MS, uploadRows, ingestSummary, inboxFiles, isConverting, fileNote, doneRows, plural, packageRows, updatesSummary, consoleLast, shown } from "../static/js/logic.js";
+import { barTarget, appendOps, editOutcome, insertedCount, addedAndSkipped, speakerRows, metaLine, bandcampSummary,uploadRows, ingestSummary, inboxFiles, isConverting, fileNote, doneRows, plural, packageRows, updatesSummary, consoleLast, shown } from "../static/js/logic.js";
 
 function eq(actual, expected) {
   if (actual !== expected) throw new Error("expected " + expected + ", got " + actual);
@@ -76,14 +76,6 @@ Deno.test("bandcamp: invalid cookies are reported, connected or not", () => {
   eq(bandcampSummary({ connected: true, authenticated: true, cookies_valid: true }).cookies, "");
   eq(bandcampSummary({ connected: true, authenticated: true }).cookies, "");
   eq(bandcampSummary(null).cookies, "");
-});
-
-Deno.test("restart: waits, comes back, or gives up after the timeout", () => {
-  eq(restartPhase(1000, 1000, false), "waiting");
-  eq(restartPhase(1000, 1000 + RESTART_TIMEOUT_MS - 1, false), "waiting");
-  eq(restartPhase(1000, 1000 + RESTART_TIMEOUT_MS, false), "gave-up");
-  eq(restartPhase(1000, 1000, true), "back");
-  eq(restartPhase(1000, 1000 + RESTART_TIMEOUT_MS * 2, true), "back");
 });
 
 Deno.test("meta line: album, BPM, key and duration joined", () => {

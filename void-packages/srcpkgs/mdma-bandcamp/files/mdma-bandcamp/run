@@ -5,7 +5,7 @@ exec 2>&1
 # itself, and starts unconfigured when they are missing: it is configured
 # through SetConfig (ADR-038 §6.5), with no restart.
 # SetConfig replaces the conf and the cookies as the 'mdma' user, which takes
-# a group-writable directory (as the console's run script makes it).
+# a group-writable directory: this script creates /etc/mdma that way.
 install -d -o root -g mdma -m 2775 /etc/mdma
 mkdir -p /run/mdma/sources /var/lib/mdma
 chown mdma:mdma /run/mdma/sources /var/lib/mdma 2>/dev/null || true

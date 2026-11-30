@@ -135,17 +135,6 @@ export function updatesSummary(rows) {
   return n ? plural(n, "update") + " available" : "No updates found. Check for newer versions.";
 }
 
-export const RESTART_TIMEOUT_MS = 30000;
-
-/**
- * Where a wait for the Bandcamp service to restart stands: "back" once it answers connected, "gave-up"
- * when RESTART_TIMEOUT_MS has passed since `since` (ms), else "waiting".
- */
-export function restartPhase(since, now, connected) {
-  if (connected) return "back";
-  return now - since >= RESTART_TIMEOUT_MS ? "gave-up" : "waiting";
-}
-
 /**
  * True when something is loaded but the audio output is not there or not pulling samples.
  * Idle shows nothing: "absent" is normal before the first load.

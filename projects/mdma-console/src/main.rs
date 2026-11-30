@@ -224,18 +224,8 @@ impl BandcampView {
     }
 }
 
-// The Bandcamp conf and cookie files are read, validated and written by
-// `bandcamp_api::config`, the one implementation the Bandcamp service also
-// uses for SetConfig (ADR-038 §6.5). S3 removes this handling from the console.
-
-/// Run a blocking config-file write off the async runtime.
-async fn blocking_write(
-    write: impl FnOnce() -> std::io::Result<()> + Send + 'static,
-) -> std::io::Result<()> {
-    tokio::task::spawn_blocking(write)
-        .await
-        .map_err(std::io::Error::other)?
-}
+// The console only reads the Bandcamp conf and cookie files, for the status view; the
+// Bandcamp service writes them, on SetConfig (ADR-038 §6.5).
 
 // =============================================================================
 // Handlers
@@ -683,77 +673,81 @@ async fn bandcamp_configure(
         }
     }
 
-    // Validate cookie content: the same check the Bandcamp service applies
-    let cookies =
-        match bandcamp_api::ValidCookies::parse(cookies_content.unwrap_or_default().as_bytes()) {
-            Ok(cookies) => cookies,
-            Err(bandcamp_api::CookieError::Empty) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({"error": "cookies field is required"})),
-                )
-                    .into_response()
-            }
-            Err(e) => {
-                return (
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    Json(serde_json::json!({"error": e.to_string()})),
-                )
-                    .into_response()
-            }
-        };
-
-    // Validate username before anything is written to disk
-    let username_val = match username
-        .unwrap_or_default()
-        .parse::<bandcamp_api::config::BandcampUsername>()
-    {
-        Ok(u) => u,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": e.to_string()})),
-            )
-                .into_response()
-        }
+    let values = match config_values(cookies_content.as_deref(), username.as_deref()) {
+        Ok(values) => values,
+        Err(reply) => return api::reply_response(reply),
     };
 
-    // Save cookies file (creates the config dir)
-    let cookies_path = state.bandcamp_cookies_path.clone();
-    if let Err(e) =
-        blocking_write(move || bandcamp_api::config::save_cookies(&cookies_path, &cookies)).await
-    {
-        tracing::error!(path = %state.bandcamp_cookies_path.display(), error = %e, "Failed to save Bandcamp cookies");
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": format!("Failed to save cookies: {}", e)})),
-        )
-            .into_response();
+    // The source validates, stores and applies the values itself (SetConfig); a field
+    // that was not sent keeps its saved value.
+    let Some(client) = state.gateway_client() else {
+        return api::reply_response(api::gateway_unavailable());
+    };
+    api::reply_response(set_config_reply(
+        client.source_request(&state.source_name, &SourceRequest::SetConfig { values }),
+    ))
+}
+
+/// The `SetConfig` values for the fields the form gave, checked the way the Bandcamp
+/// service checks them so a bad value is refused here with a clear 4xx. An empty field
+/// is not given. The error is the reply to send.
+fn config_values(
+    cookies: Option<&str>,
+    username: Option<&str>,
+) -> Result<
+    std::collections::BTreeMap<source_protocol::ConfigKey, source_protocol::ConfigValue>,
+    api::Reply,
+> {
+    use source_protocol::{ConfigKey, ConfigValue};
+    let key = |name: &str| ConfigKey::new(name).expect("a fixed, valid key");
+    let mut values = std::collections::BTreeMap::new();
+
+    match bandcamp_api::ValidCookies::parse(cookies.unwrap_or_default().as_bytes()) {
+        Ok(cookies) => {
+            values.insert(
+                key("cookies"),
+                ConfigValue::File(cookies.as_bytes().to_vec()),
+            );
+        }
+        Err(bandcamp_api::CookieError::Empty) => {}
+        Err(e) => {
+            return Err(api::error_reply(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                e.to_string(),
+            ))
+        }
     }
 
-    // Save conf file
-    let conf_path = state.bandcamp_conf_path.clone();
-    if let Err(e) =
-        blocking_write(move || bandcamp_api::config::save_conf(&conf_path, &username_val)).await
-    {
-        tracing::error!(path = %state.bandcamp_conf_path.display(), error = %e, "Failed to save Bandcamp config");
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": format!("Failed to save config: {}", e)})),
-        )
-            .into_response();
+    let username = username.unwrap_or_default();
+    if !username.is_empty() {
+        let username = username
+            .parse::<bandcamp_api::config::BandcampUsername>()
+            .map_err(|e| api::error_reply(StatusCode::BAD_REQUEST, e.to_string()))?;
+        values.insert(
+            key("username"),
+            ConfigValue::Text(username.as_str().to_string()),
+        );
     }
 
-    // Restart bandcamp service (best-effort)
-    let restart_result = tokio::process::Command::new("sv")
-        .args(["restart", "mdma-bandcamp"])
-        .status()
-        .await;
-    if let Err(e) = restart_result {
-        tracing::warn!(error = %e, "Failed to restart mdma-bandcamp service");
+    if values.is_empty() {
+        return Err(api::error_reply(
+            StatusCode::BAD_REQUEST,
+            "give a cookie file, a username, or both",
+        ));
     }
+    Ok(values)
+}
 
-    Json(serde_json::json!({"success": true})).into_response()
+/// What the source's answer to `SetConfig` means for the page.
+fn set_config_reply(answer: Result<SourceResponse, gateway_client::ClientError>) -> api::Reply {
+    match answer {
+        Ok(SourceResponse::ConfigSaved) => (StatusCode::OK, serde_json::json!({"success": true})),
+        Ok(SourceResponse::Error(e)) => {
+            api::error_reply(api::source_failure_status(&e), e.to_string())
+        }
+        Ok(_) => api::error_reply(StatusCode::BAD_GATEWAY, "Unexpected response from source"),
+        Err(e) => api::error_reply(api::gateway_failure_status(&e), e.to_string()),
+    }
 }
 
 // =============================================================================
@@ -1649,11 +1643,23 @@ mod tests {
 
     /// POST a multipart form with one text field to `/bandcamp/configure`.
     async fn post_configure_field(name: &str, value: &str) -> axum::response::Response {
+        post_configure(crate::test_support::test_app(), &[(name, value)]).await
+    }
+
+    /// POST a multipart form of text fields to `/bandcamp/configure` on `app`.
+    async fn post_configure(
+        app: axum::Router,
+        fields: &[(&str, &str)],
+    ) -> axum::response::Response {
         use tower::ServiceExt;
         let boundary = "XBOUNDARYX";
-        let body = format!(
-            "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n--{boundary}--\r\n"
-        );
+        let mut body = String::new();
+        for (name, value) in fields {
+            body.push_str(&format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+            ));
+        }
+        body.push_str(&format!("--{boundary}--\r\n"));
         let request = axum::http::Request::post("/bandcamp/configure")
             .header(
                 "content-type",
@@ -1661,14 +1667,108 @@ mod tests {
             )
             .body(axum::body::Body::from(body))
             .unwrap();
-        crate::test_support::test_app()
-            .oneshot(request)
+        app.oneshot(request).await.unwrap()
+    }
+
+    const COOKIES: &str = r#"[{"name":"identity","value":"abc","domain":".bandcamp.com"}]"#;
+    /// A bandcamp.com export with cookies, but not the login.
+    const NO_IDENTITY: &str = r#"[{"name":"js_id","value":"v","domain":".bandcamp.com"}]"#;
+
+    /// A gateway whose Bandcamp source answers every request with `response`.
+    fn source_answering(response: SourceResponse) -> crate::test_support::FakeGateway {
+        use gateway_client::GatewayResponse;
+        crate::test_support::FakeGateway::start(move |_| GatewayResponse::Source {
+            name: source_protocol::SourceName::new("bandcamp").unwrap(),
+            response: response.clone(),
+        })
+    }
+
+    /// The `SetConfig` values the gateway was sent, keys as text.
+    fn sent_values(gw: &crate::test_support::FakeGateway) -> Vec<Vec<String>> {
+        gw.requests()
+            .into_iter()
+            .map(|r| match r {
+                gateway_client::GatewayRequest::Source {
+                    request: SourceRequest::SetConfig { values },
+                    ..
+                } => values.keys().map(|k| k.as_str().to_string()).collect(),
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn bandcamp_configure_sends_set_config_and_reports_saved() {
+        let gw = source_answering(SourceResponse::ConfigSaved);
+        let app = crate::test_support::test_app_with(gw.addr());
+        let response =
+            post_configure(app, &[("cookies", COOKIES), ("username", "johlyroger")]).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(sent_values(&gw), vec![vec!["cookies", "username"]]);
+    }
+
+    #[tokio::test]
+    async fn bandcamp_configure_sends_only_the_fields_given() {
+        let gw = source_answering(SourceResponse::ConfigSaved);
+        let app = crate::test_support::test_app_with(gw.addr());
+        let response = post_configure(app, &[("cookies", ""), ("username", "johlyroger")]).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(sent_values(&gw), vec![vec!["username"]]);
+    }
+
+    #[tokio::test]
+    async fn bandcamp_configure_with_no_fields_is_refused_without_asking_the_source() {
+        let gw = source_answering(SourceResponse::ConfigSaved);
+        let app = crate::test_support::test_app_with(gw.addr());
+        let response = post_configure(app, &[("username", "")]).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(gw.requests().is_empty());
+    }
+
+    #[test]
+    fn set_config_replies_map_to_statuses() {
+        use source_protocol::SourceError;
+        let status = |answer| set_config_reply(answer).0;
+        assert_eq!(status(Ok(SourceResponse::ConfigSaved)), StatusCode::OK);
+        assert_eq!(
+            status(Ok(SourceResponse::Error(SourceError::InvalidRequest {
+                message: "bad".into()
+            }))),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            status(Ok(SourceResponse::Error(SourceError::Internal {
+                message: "disk".into()
+            }))),
+            StatusCode::BAD_GATEWAY
+        );
+        assert_eq!(status(Ok(SourceResponse::Pong)), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            status(Err(gateway_client::ClientError::SourceNotInstalled(
+                "bandcamp".into()
+            ))),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn bandcamp_configure_maps_a_source_refusal_to_422_with_its_message() {
+        let gw = source_answering(SourceResponse::Error(
+            source_protocol::SourceError::InvalidRequest {
+                message: "nope".into(),
+            },
+        ));
+        let app = crate::test_support::test_app_with(gw.addr());
+        let response = post_configure(app, &[("username", "johlyroger")]).await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
             .await
-            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8(body.to_vec()).unwrap().contains("nope"));
     }
 
     /// ADR-038 §6.5.2: an upload over the cap is refused before anything else
-    /// (the test state's paths do not exist, so a write would fail differently).
+    /// (the request never reaches the gateway, which is dead in this test).
     #[tokio::test]
     async fn bandcamp_configure_rejects_a_value_over_the_cap() {
         let over = "a".repeat(source_protocol::MAX_CONFIG_VALUE_BYTES + 1);
@@ -1683,6 +1783,18 @@ mod tests {
         let at_cap = "a".repeat(source_protocol::MAX_CONFIG_VALUE_BYTES);
         let response = post_configure_field("cookies", &at_cap).await;
         assert_ne!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn bandcamp_configure_rejects_cookies_without_identity() {
+        let response = post_configure_field("cookies", NO_IDENTITY).await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(body.contains("identity"), "{body}");
+        assert!(body.contains("log in to bandcamp.com"), "{body}");
     }
 
     #[test]
