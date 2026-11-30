@@ -45,6 +45,10 @@ Accepted, 2026-11-30 (Joakim).
 
    A one-day probe is defined for that time: compile `library_search` parse + `sort_catalog` to wasm32 via wasm-bindgen and wasm-opt, then measure gzipped size, instantiate time on a throttled phone, and a 10k-track sort including marshalling against JS. Kill it if it is over ~100 KB gzipped or more than 2× slower.
 
+## Step plan
+
+- Step 1b (errors.js, poll.js) raised the gzipped JS budget (`JS_BUDGET_GZ`) from 89 to 92 KiB on purpose: each extracted module pays its own gzip and import cost, and the budget is re-baselined per step.
+
 ## Alternatives considered
 
 - **A full Rust UI framework (Leptos/Dioxus):** rewrites about 6,100 lines; stalls S3b, ADR-039 Devices/Recordings and explore; bigger bundle and slower iteration; no gain for big lists or the position display. Rejected.

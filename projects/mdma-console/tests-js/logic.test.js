@@ -1,5 +1,5 @@
 // Run with `deno test projects/mdma-console/tests-js/`. Kept out of static/, which is all served.
-import { barTarget, appendOps, editOutcome, insertedCount, addedAndSkipped, speakerRows, metaLine, bandcampSummary,uploadRows, ingestSummary, inboxFiles, isConverting, fileNote, doneRows, packageRows, updatesSummary, consoleLast, shown } from "../static/js/logic.js";
+import { barTarget, appendOps, editOutcome, insertedCount, addedAndSkipped, speakerRows, metaLine, bandcampSummary, bandcampLine, uploadRows, ingestSummary, inboxFiles, isConverting, fileNote, doneRows, packageRows, updatesSummary, consoleLast, shown } from "../static/js/logic.js";
 import { trackComparator, sortTracks, albumOrder, groupAlbums, groupArtists, visiblePlaylists, removeAt, moveToNext, reorder, filterGroups, isNarrowedBy, rangeOn, RANGES, playlistRows, albumCovers, outputDown, isIdle, trackTitle, markLabel, fnv, initials, placeholderTrack, coverOf } from "../static/js/logic.js";
 
 function eq(actual, expected) {
@@ -79,6 +79,22 @@ Deno.test("bandcamp: invalid cookies are reported, connected or not", () => {
   // Unknown (the console could not reach the source) is not "expired".
   eq(bandcampSummary({ connected: false, cookies_valid: null }).cookies, "");
   eq(bandcampSummary(null).cookies, "");
+});
+
+Deno.test("bandcamp line: the status's own words when the status came", () => {
+  eq(bandcampLine({ connected: true, authenticated: true }, null), "Signed in");
+  eq(bandcampLine({ connected: true, authenticated: false }, null), "Not signed in");
+  eq(bandcampLine({ connected: false }, null), "Bandcamp is not running");
+});
+
+Deno.test("bandcamp line: an unavailable source is not running", () => {
+  eq(bandcampLine(null, { status: 503, body: null, message: "HTTP 503" }), "Bandcamp is not running");
+});
+
+Deno.test("bandcamp line: any other failure says why, as every view does", () => {
+  eq(bandcampLine(null, { status: 0, body: { error: "offline" }, message: "offline" }), "The node did not answer.");
+  eq(bandcampLine(null, { status: 500, body: null, message: "HTTP 500" }), "The node hit a problem. Try again in a moment.");
+  eq(bandcampLine(null, { status: 404, body: null, message: "HTTP 404" }), "That is no longer there.");
 });
 
 Deno.test("meta line: album, BPM, key and duration joined", () => {

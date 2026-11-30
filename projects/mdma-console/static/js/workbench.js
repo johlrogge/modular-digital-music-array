@@ -26,6 +26,8 @@ import { $, $$, h, icon, route, store, playlistHref, plural, toast, catalogue, l
 import { trackTitle, appendOps, editOutcome, insertedCount, addedAndSkipped } from "./logic.js";
 import { narrowedTracks, emptyNote, dragList, STEP } from "./lists.js";
 import { NO_MUSIC, NONE, backLink } from "./collections.js";
+import { conflictCurrent, failure } from "./errors.js";
+import { lifetime } from "./poll.js";
 import { load, notes, rowsOf, PLAYLIST_ROW } from "./playlist.js";
 import { timeline } from "./timeline.js";
 
@@ -70,7 +72,7 @@ function viewWorkbench(root, params) {
   const wb = h("div", { class: "wb", "data-show": "lib", "aria-busy": "false" });
   let snap = null; // { version, entries }: the last answer of the server
   let busy = false;
-  let gone = false;
+  const life = lifetime();
   let libPane = null;
   let plPane = null;
   const drag = dragList(); // the playlist rows' drag scope
@@ -121,7 +123,7 @@ function viewWorkbench(root, params) {
   async function show(next, at = focusedAt()) {
     snap = next;
     loadPlaylists(); // the Library's playlist cards show the new count
-    if (gone) return; // an answer that arrives after leaving the page draws nothing
+    if (life.gone) return; // an answer that arrives after leaving the page draws nothing
     drag.clear(); // the rows are drawn anew: a drag that began on an old one is over
     await plPane.refresh({ keep: true });
     if (at !== null) focusRow(at);
@@ -144,12 +146,13 @@ function viewWorkbench(root, params) {
       try {
         res = await call(snap.version);
       } catch (e) {
-        if (e.status === 409 && e.body && e.body.current) {
+        const current = conflictCurrent(e);
+        if (current) {
           undo.length = redo.length = 0;
-          await show(e.body.current);
+          await show(current);
           toast("This playlist changed elsewhere", retry, "Try again");
         } else {
-          toast("Couldn't change the playlist: " + e.message);
+          toast(failure("change the playlist", e));
         }
         return null;
       }
@@ -320,20 +323,18 @@ function viewWorkbench(root, params) {
   const body = h("div", {}, [emptyNote(...notes(name).loading())]);
   root.appendChild(body);
   load(name).then((state) => {
-    if (gone) return;
+    if (life.gone) return;
     body.innerHTML = "";
     if (state.status !== "ready") {
-      body.appendChild(emptyNote(...notes(name)[state.status]()));
+      body.appendChild(emptyNote(...notes(name, state)[state.status]()));
       return;
     }
     snap = state;
     for (const part of build()) body.appendChild(part);
   });
 
-  return () => {
-    gone = true;
-    for (const pane of [libPane, plPane]) if (pane) pane.dispose();
-  };
+  life.onEnd(() => [libPane, plPane].forEach((pane) => pane && pane.dispose()));
+  return life.end;
 }
 
 /** Register the workbench. app.js calls it. */

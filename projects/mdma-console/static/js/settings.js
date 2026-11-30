@@ -2,6 +2,8 @@
 import { KEY_NOTATIONS, api, getKeyNotation, h, icon, route, setKeyNotation, toast } from "./core.js";
 import { SETTINGS_LINK, pageHead } from "./collections.js";
 import { emptyNote, failedNote, topbar } from "./lists.js";
+import { failure } from "./errors.js";
+import { lifetime } from "./poll.js";
 import { speakerRows } from "./logic.js";
 import { viewAbout } from "./about.js";
 import { viewAddMusic } from "./addmusic.js";
@@ -62,7 +64,7 @@ function viewSpeakers(root) {
   pageHead(root, SETTINGS_LINK, "Speakers");
   const body = h("div", { class: "section" });
   root.appendChild(h("div", { class: "settings-wrap" }, [body]));
-  let gone = false;
+  const life = lifetime();
 
   async function load() {
     body.replaceChildren(h("div", { class: "empty", text: "Loading…" }));
@@ -71,10 +73,10 @@ function viewSpeakers(root) {
       const [outputs, config] = await Promise.all([api("/player/audio-outputs"), api("/player/audio-output")]);
       rows = speakerRows(outputs, config);
     } catch (e) {
-      if (!gone) body.replaceChildren(...failedNote("Couldn't load speakers", e, load));
+      if (!life.gone) body.replaceChildren(...failedNote("Couldn't load speakers", e, load));
       return;
     }
-    if (gone) return;
+    if (life.gone) return;
     if (!rows.length) return body.replaceChildren(emptyNote("No speakers found", "The node reports no audio output devices."));
     const list = h(
       "div",
@@ -98,7 +100,7 @@ function viewSpeakers(root) {
     try {
       await api("/player/audio-output", { body: { device_name: r.name } });
     } catch (e) {
-      toast("Couldn't switch to " + r.label + ": " + e.message);
+      toast(failure("switch to " + r.label, e));
       return;
     } finally {
       list.removeAttribute("aria-busy");
@@ -114,9 +116,7 @@ function viewSpeakers(root) {
   }
 
   load();
-  return () => {
-    gone = true;
-  };
+  return life.end;
 }
 
 function viewKeyNotation(root) {

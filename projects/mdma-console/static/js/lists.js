@@ -3,11 +3,12 @@
 // playback route. A plain tap on a row or card opens a menu or a page and NEVER plays; the one
 // exception is a preview row (opts.preview, the playlist workbench), which can always go Back.
 // Play now is offered only when logic.isIdle(store.player) (paused counts as playing).
-import { $$, typing, h, icon, store, actions, setOf, enc, plural, openMenu, on, onView, playlistHref, marksOf, macroForKey, keyText, api, toast, loadPlaylists, editPlaylist, revertPlaylist, ApiError } from "./core.js";
+import { $$, typing, h, icon, store, actions, setOf, enc, plural, openMenu, on, onView, playlistHref, marksOf, macroForKey, keyText, api, toast, loadPlaylists, editPlaylist, revertPlaylist } from "./core.js";
+import { conflictCurrent, failure, reason } from "./errors.js";
 import { art } from "./art.js";
 import { bpmText, fmt, fmtTotal, songCounts } from "./format.js";
 import { isIdle, groupAlbums, trackTitle, sortTracks, placeholderTrack, albumCovers, coverOf, LIKED, markLabel, appendOps, editOutcome, addedAndSkipped } from "./logic.js";
-import { narrowedView, matchSet, setSort, SEARCH_FAILED_NOTE, FILTERS_EMPTY_NOTE } from "./narrow.js";
+import { narrowedView, matchSet, setSort, searchFailedNote, FILTERS_EMPTY_NOTE } from "./narrow.js";
 
 const PAGE = 60;
 const SWIPE_THRESHOLD = 96;
@@ -166,8 +167,9 @@ async function appendTo(name, hashes, duplicates) {
     try {
       return await editPlaylist(name, snap.version, appendOps(snap, hashes, duplicates));
     } catch (e) {
-      if (e.status !== 409 || !e.body || !e.body.current || attempt >= ADD_ATTEMPTS) throw e;
-      snap = e.body.current;
+      const current = conflictCurrent(e);
+      if (!current || attempt >= ADD_ATTEMPTS) throw e;
+      snap = current;
     }
   }
 }
@@ -184,7 +186,7 @@ export async function addToPlaylist(name, hashes, duplicates = "Skip", before = 
   try {
     res = await appendTo(name, hashes, duplicates);
   } catch (e) {
-    toast(e.status === 409 ? "“" + name + "” changed elsewhere. Try again." : "Couldn't add to “" + name + "”: " + e.message);
+    toast(failure("add to “" + name + "”", e, { 409: "“" + name + "” changed elsewhere. Try again." }));
     return;
   }
   loadPlaylists();
@@ -198,7 +200,7 @@ export async function addToPlaylist(name, hashes, duplicates = "Skip", before = 
         loadPlaylists();
         toast("Removed from " + name);
       } catch (e) {
-        toast(e.status === 409 ? "“" + name + "” changed since; can't undo" : "Couldn't undo");
+        toast(failure("undo", e, { 409: "“" + name + "” changed since; can't undo" }));
       }
     },
   ];
@@ -581,11 +583,8 @@ export function emptyNote(title, text, link) {
   return h("div", { class: "empty" }, [h("b", { text: title }), text, link ? h("a", { class: "link", href: link.href, text: link.text }) : null]);
 }
 
-/** Why a request failed, in words for the user. */
-export const failReason = (e) => (e instanceof ApiError && e.status === 0 ? "The node did not answer." : e.message);
-
 /** The nodes of a failed load: the note and a "Try again" that calls `retry`. */
-export const failedNote = (title, e, retry) => [emptyNote(title, failReason(e)), h("button", { class: "link", text: "Try again", onclick: retry })];
+export const failedNote = (title, e, retry) => [emptyNote(title, reason(e)), h("button", { class: "link", text: "Try again", onclick: retry })];
 
 /* ============================================================ keyboard row navigation */
 
@@ -763,7 +762,7 @@ export function narrowedTracks(o) {
       list = null;
       region.innerHTML = "";
       if (failed) {
-        region.appendChild(emptyNote(...SEARCH_FAILED_NOTE));
+        region.appendChild(emptyNote(...searchFailedNote(state.error)));
       } else if (!rows.length) {
         region.appendChild(emptyNote(...(nFilters ? FILTERS_EMPTY_NOTE : o.empty.none)));
       } else {

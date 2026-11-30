@@ -7,7 +7,8 @@
 import { isIdle, outputDown, trackTitle, metaLine, LIKED, markLabel } from "./logic.js";
 import { artBg, setArt, setCover } from "./art.js";
 import { fmt } from "./format.js";
-import { $, $$, ApiError, actions, api, enc, h, icon, macroForKey, keyText, marksOf, on, openMenu, refreshPlayer, store, toast, typing } from "./core.js";
+import { failure, isConflict, nodeSaid } from "./errors.js";
+import { $, $$, actions, api, enc, h, icon, macroForKey, keyText, marksOf, on, openMenu, refreshPlayer, store, toast, typing } from "./core.js";
 
 const DESKTOP = 1024; // px, matches the CSS breakpoint
 
@@ -247,8 +248,8 @@ export async function transport(fn) {
   try {
     applied = (await fn()) === true;
   } catch (e) {
-    const served = e instanceof ApiError && e.body && e.body.error;
-    toast(served && served !== "busy" ? served : e instanceof ApiError && e.status === 409 ? "The player is busy" : "Couldn't reach the player");
+    const served = nodeSaid(e);
+    toast(isConflict(e) && served && served !== "busy" ? served : failure("skip", e, { 409: "The player is busy" }));
   } finally {
     busy = false;
     if (!applied) refreshPlayer();

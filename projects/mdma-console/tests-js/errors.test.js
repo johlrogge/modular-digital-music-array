@@ -1,0 +1,113 @@
+// How a failed request is told: one class per kind of failure, one wording per class.
+import { classify, conflictCurrent, failure, isConflict, isDown, isGone, isNetwork, nodeSaid, nodeWords, reason } from "../static/js/errors.js";
+
+function same(actual, expected) {
+  const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
+  if (a !== e) throw new Error("expected " + e + ", got " + a);
+}
+
+// What core.js ApiError looks like: a status (0: the network failed) and the parsed body, if any.
+const err = (status, error) => ({ status, body: error === undefined ? null : { error }, message: error || "HTTP " + status });
+
+Deno.test("classify: status 0 is the network", () => {
+  same(classify(err(0, "offline")), "network");
+});
+
+Deno.test("classify: 404 and 410 are gone", () => {
+  same([classify(err(404)), classify(err(410))], ["gone", "gone"]);
+});
+
+Deno.test("classify: 409 is a conflict", () => {
+  same(classify(err(409)), "conflict");
+});
+
+Deno.test("classify: 400 and 403 are refused", () => {
+  same([classify(err(400)), classify(err(403))], ["refused", "refused"]);
+});
+
+Deno.test("classify: 503 is unavailable", () => {
+  same(classify(err(503)), "unavailable");
+});
+
+Deno.test("classify: any other 5xx is a server failure", () => {
+  same([500, 502, 504, 599].map((s) => classify(err(s))), ["server", "server", "server", "server"]);
+});
+
+Deno.test("classify: any other status, no status and no error are other", () => {
+  same([401, 422, 429, 301].map((s) => classify(err(s))), ["other", "other", "other", "other"]);
+  same([classify(new Error("boom")), classify(null), classify(undefined), classify("x"), classify({ status: "404" })], ["other", "other", "other", "other", "other"]);
+});
+
+Deno.test("the predicates ask the class", () => {
+  same([isNetwork(err(0)), isNetwork(err(500))], [true, false]);
+  same([isGone(err(404)), isGone(err(409))], [true, false]);
+  same([isConflict(err(409)), isConflict(err(404)), isConflict(null)], [true, false, false]);
+});
+
+Deno.test("isDown: no answer, unavailable or a broken server, and no 4xx", () => {
+  same([0, 500, 503, 502].map((s) => isDown(err(s))), [true, true, true, true]);
+  same([400, 404, 409, 422].map((s) => isDown(err(s))), [false, false, false, false]);
+  same(isDown(new Error("boom")), false);
+});
+
+Deno.test("nodeSaid: the node's own sentence, or null", () => {
+  same(nodeSaid(err(400, "name taken")), "name taken");
+  same([nodeSaid(err(400)), nodeSaid(err(400, "")), nodeSaid({ status: 400, body: { error: 5 } }), nodeSaid(null), nodeSaid(new Error("x"))], [null, null, null, null, null]);
+});
+
+Deno.test("reason: each class has its one wording", () => {
+  same(reason(err(0, "offline")), "The node did not answer.");
+  same(reason(err(404, "no such track")), "That is no longer there.");
+  same(reason(err(409, "stale")), "That changed elsewhere. Try again.");
+  same(reason(err(503, "down")), "The node can't do that right now. Try again in a moment.");
+});
+
+Deno.test("reason: a refusal, a server failure and anything else say what the node said", () => {
+  same(reason(err(400, "name taken")), "name taken");
+  same(reason(err(403, "not allowed")), "not allowed");
+  same(reason(err(500, "disk full")), "disk full");
+  same(reason(err(422, "bad address")), "bad address");
+  same(reason(new Error("boom")), "boom");
+});
+
+Deno.test("reason: without the node's words a refusal, a server failure and anything else have a wording of their own", () => {
+  same(reason(err(400)), "The node refused that.");
+  same(reason(err(500)), "The node hit a problem. Try again in a moment.");
+  same(reason(err(422)), "HTTP 422");
+  same([reason(null), reason(undefined), reason({})], ["Something went wrong.", "Something went wrong.", "Something went wrong."]);
+});
+
+Deno.test("failure: Couldn't, what it was, and why", () => {
+  same(failure("sync", err(0, "offline")), "Couldn't sync: The node did not answer.");
+  same(failure("save", err(400, "bad name")), "Couldn't save: bad name");
+});
+
+Deno.test("failure: a sentence of the call's own for a status wins, any other status says why", () => {
+  const own = { 409: "Taken.", 503: "Bandcamp is down." };
+  same(failure("link", err(409), own), "Taken.");
+  same(failure("link", err(503), own), "Bandcamp is down.");
+  same(failure("link", err(404), own), "Couldn't link: That is no longer there.");
+  same(failure("link", new Error("boom"), own), "Couldn't link: boom");
+});
+
+Deno.test("failure: no error at all still says something", () => {
+  same(failure("save", null, { 409: "Taken." }), "Couldn't save: Something went wrong.");
+  same(failure("save", undefined), "Couldn't save: Something went wrong.");
+});
+
+Deno.test("nodeWords: what the node said, else the wording of the class", () => {
+  same(nodeWords(err(400, "name taken")), "name taken");
+  same(nodeWords(err(409, "busy")), "busy");
+  same(nodeWords(err(0, "offline")), "The node did not answer."); // "offline" is the client's, not the node's
+  same(nodeWords(err(409)), "That changed elsewhere. Try again.");
+  same(nodeWords(null), "Something went wrong.");
+});
+
+Deno.test("conflictCurrent: the playlist a 409 carries, null for anything else", () => {
+  const current = { version: "v2", entries: [] };
+  same(conflictCurrent({ status: 409, body: { current } }), current);
+  same(conflictCurrent({ status: 409, body: { error: "busy" } }), null);
+  same(conflictCurrent({ status: 409, body: null }), null);
+  same(conflictCurrent({ status: 404, body: { current } }), null);
+  same(conflictCurrent(null), null);
+});
