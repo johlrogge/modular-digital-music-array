@@ -190,13 +190,6 @@ export function albumOrder(a, b) {
   );
 }
 
-/** One slice of a paged list: items [page*size, (page+1)*size) plus whether more remain. */
-export function pageSlice(items, page, size) {
-  const start = Math.max(0, page) * size;
-  const end = Math.min(items.length, start + size);
-  return { items: items.slice(start, end), shown: end, total: items.length, more: end < items.length };
-}
-
 /**
  * Group tracks into albums by album name (same-named albums by different artists merge, like
  * the old server route). Tracks are in album order; the cover is the first track in that order
