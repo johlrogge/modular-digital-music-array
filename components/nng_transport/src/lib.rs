@@ -450,11 +450,6 @@ pub enum NngClientError {
     /// to `Service`: a gateway that did not understand it, or an answer of the wrong kind.
     #[error("service error: {0}")]
     Refused(String),
-
-    /// The gateway has no socket for the named source: it is not installed (or has
-    /// stopped). Typed, so a caller can tell "absent" from "broken".
-    #[error("source '{0}' is not installed")]
-    SourceNotInstalled(String),
 }
 
 impl NngClientError {
@@ -479,9 +474,7 @@ impl NngClientError {
             NngClientError::Connection(_)
             | NngClientError::Serialization(_)
             | NngClientError::Service(_)
-            | NngClientError::Refused(_)
-            // The node answered: it is the source that is absent.
-            | NngClientError::SourceNotInstalled(_) => false,
+            | NngClientError::Refused(_) => false,
         }
     }
 }

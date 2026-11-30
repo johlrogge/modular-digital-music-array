@@ -156,7 +156,8 @@ pub enum SourceRequest {
 ///
 /// One per `SourceRequest` variant (`SourceRequest::kind` is exhaustive), so
 /// adding a request cannot skip the capability question.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RequestKind {
     Describe,
     Ping,
@@ -284,8 +285,8 @@ pub enum Capability {
 }
 
 impl Capability {
-    /// Every capability.
-    pub const ALL: [Capability; 8] = [
+    /// Every capability this build knows. Not `Unknown`: that is what a build does not know.
+    pub const ALL: [Capability; 7] = [
         Capability::Purchases,
         Capability::PlaylistImport,
         Capability::PlaylistSync,
@@ -293,7 +294,6 @@ impl Capability {
         Capability::Resolve,
         Capability::Search,
         Capability::Fetch,
-        Capability::Unknown,
     ];
 
     /// The requests this capability allows. The only definition of that mapping.
@@ -348,7 +348,11 @@ pub struct SourceDescription {
 impl SourceDescription {
     /// Whether the source's capabilities allow `request`.
     pub fn allows(&self, request: &SourceRequest) -> bool {
-        let kind = request.kind();
+        self.allows_kind(request.kind())
+    }
+
+    /// Whether the source's capabilities allow requests of `kind`.
+    pub fn allows_kind(&self, kind: RequestKind) -> bool {
         kind.is_core()
             || self
                 .capabilities
@@ -1067,6 +1071,36 @@ impl SourceError {
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn allows_kind_is_what_allows_asks() {
+        let description = SourceDescription {
+            name: SourceName::new("x").unwrap(),
+            version: "1".into(),
+            proto: DESCRIBE_PROTO,
+            capabilities: [Capability::Config].into(),
+            writes: LayerName::Library,
+            config: None,
+        };
+        for kind in RequestKind::ALL {
+            let expected = kind.is_core() || Capability::Config.requests().contains(&kind);
+            assert_eq!(description.allows_kind(kind), expected, "{kind:?}");
+        }
+        assert!(description.allows(&SourceRequest::GetConfig));
+        assert!(!description.allows(&SourceRequest::Sync));
+    }
+
+    #[test]
+    fn request_kinds_are_snake_case_names() {
+        assert_eq!(
+            serde_json::to_value(RequestKind::ListPlaylistLinks).unwrap(),
+            serde_json::json!("list_playlist_links")
+        );
+        assert_eq!(
+            serde_json::to_value(RequestKind::Sync).unwrap(),
+            serde_json::json!("sync")
+        );
+    }
 
     #[test]
     fn request_ping_roundtrip() {
@@ -2054,10 +2088,12 @@ mod tests {
             | Capability::Config
             | Capability::Resolve
             | Capability::Search
-            | Capability::Fetch
-            | Capability::Unknown => 1,
+            | Capability::Fetch => 1,
+            // Not listed: it stands for what this build does not know.
+            Capability::Unknown => 0,
         };
-        assert_eq!(Capability::ALL.iter().map(|c| count(*c)).sum::<usize>(), 8);
+        assert_eq!(Capability::ALL.iter().map(|c| count(*c)).sum::<usize>(), 7);
+        assert!(!Capability::ALL.contains(&Capability::Unknown));
         let distinct: BTreeSet<_> = Capability::ALL.iter().collect();
         assert_eq!(distinct.len(), Capability::ALL.len());
     }

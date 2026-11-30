@@ -142,6 +142,7 @@ impl SourceEntry {
 /// Why a source with a socket could not be described.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
+#[serde(from = "WireCause")]
 pub enum UndescribedCause {
     /// It answered `Unsupported`: a source that predates Describe.
     Unsupported,
@@ -151,6 +152,51 @@ pub enum UndescribedCause {
     Unreachable { message: String },
     /// It answered, but with an error, something unexpected or something unreadable.
     Failed { message: String },
+    /// Said by a client, never by a gateway: the gateway predates
+    /// `DescribeSources`, so nothing could be asked (ADR-038 §6.5.8).
+    GatewayTooOld,
+    /// A cause this build does not know, from a newer gateway (with or without data), or a known
+    /// one that is malformed: the source is still undescribed, and a client must not read the
+    /// unknown as "the gateway is too old".
+    Unknown,
+}
+
+/// The causes this build knows, as they are on the wire.
+#[derive(Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+enum KnownCause {
+    Unsupported,
+    TimedOut,
+    Unreachable { message: String },
+    Failed { message: String },
+    GatewayTooOld,
+}
+
+/// What `UndescribedCause` is read as: a known cause, or anything else. (`#[serde(other)]` cannot
+/// take a cause that carries data.) A malformed known cause (say `failed` without its message)
+/// also reads as `Unknown`, like `ConfigFieldState`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum WireCause {
+    Known(KnownCause),
+    Other(serde::de::IgnoredAny),
+}
+
+impl From<WireCause> for UndescribedCause {
+    fn from(wire: WireCause) -> Self {
+        match wire {
+            WireCause::Known(KnownCause::Unsupported) => UndescribedCause::Unsupported,
+            WireCause::Known(KnownCause::TimedOut) => UndescribedCause::TimedOut,
+            WireCause::Known(KnownCause::Unreachable { message }) => {
+                UndescribedCause::Unreachable { message }
+            }
+            WireCause::Known(KnownCause::Failed { message }) => {
+                UndescribedCause::Failed { message }
+            }
+            WireCause::Known(KnownCause::GatewayTooOld) => UndescribedCause::GatewayTooOld,
+            WireCause::Other(_) => UndescribedCause::Unknown,
+        }
+    }
 }
 
 impl fmt::Display for UndescribedCause {
@@ -160,6 +206,10 @@ impl fmt::Display for UndescribedCause {
             UndescribedCause::TimedOut => f.write_str("did not answer in time"),
             UndescribedCause::Unreachable { message } => write!(f, "unreachable: {message}"),
             UndescribedCause::Failed { message } => f.write_str(message),
+            UndescribedCause::GatewayTooOld => {
+                f.write_str("the gateway is too old to describe sources")
+            }
+            UndescribedCause::Unknown => f.write_str("could not be described (unknown cause)"),
         }
     }
 }
@@ -370,6 +420,39 @@ mod tests {
             UndescribedCause::TimedOut.to_string(),
             "did not answer in time"
         );
+    }
+
+    #[test]
+    fn gateway_too_old_is_snake_case_on_the_wire() {
+        let json = serde_json::to_string(&UndescribedCause::GatewayTooOld).unwrap();
+        assert_eq!(json, "{\"type\":\"gateway_too_old\"}");
+        let parsed: UndescribedCause = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, UndescribedCause::GatewayTooOld);
+    }
+
+    /// A cause from a newer gateway, with or without data, is `Unknown`: the whole answer still
+    /// parses, so a client does not mistake it for a gateway that cannot describe at all.
+    #[test]
+    fn an_unknown_cause_is_read_as_unknown() {
+        for cause in [
+            r#"{"type":"quarantined"}"#,
+            r#"{"type":"quarantined","data":{"until":5}}"#,
+        ] {
+            let json = format!(
+                r#"{{"service":"source_entries","entries":[{{"type":"undescribed","data":{{"name":"x","cause":{cause}}}}}]}}"#
+            );
+            match serde_json::from_str::<GatewayResponse>(&json).unwrap() {
+                GatewayResponse::SourceEntries { entries } => assert_eq!(
+                    entries,
+                    vec![SourceEntry::Undescribed {
+                        name: SourceName::new("x").unwrap(),
+                        cause: UndescribedCause::Unknown,
+                    }],
+                    "{cause}"
+                ),
+                _ => panic!("wrong variant"),
+            }
+        }
     }
 
     #[test]
