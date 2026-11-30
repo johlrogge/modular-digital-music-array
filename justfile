@@ -37,6 +37,17 @@ bdd:
 console-js-test:
     deno test projects/mdma-console/tests-js/
 
+# Fail if any crate's test count or line coverage dropped below quality/test-baseline.json
+[group('test')]
+test-baseline-check:
+    deno run --allow-run --allow-read --allow-write --allow-env scripts/ci/test-baseline.ts check
+
+# Ratchet quality/test-baseline.json upward; a decrease needs --allow-decrease "<reason>"
+[group('test')]
+[positional-arguments]
+test-baseline-update *args:
+    deno run --allow-run --allow-read --allow-write --allow-env scripts/ci/test-baseline.ts update "$@"
+
 # Cross-compile a standard MDMA binary for aarch64
 [group('build')]
 cross bin label=bin:

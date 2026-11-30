@@ -13,6 +13,7 @@
     git
     just
     deno              # console JS tests (projects/mdma-console/tests-js), run in CI
+    cargo-llvm-cov    # coverage for the test baseline (scripts/ci/test-baseline.ts); needs llvm-tools below
 
     # Rust build dependencies (bindgen)
     clang
@@ -36,6 +37,10 @@
   languages.rust = {
     enable = true;
     channel = "stable";
+    # Overriding components replaces devenv's default list, so the defaults
+    # (rustc cargo clippy rustfmt rust-analyzer) are restated; llvm-tools-preview
+    # gives cargo-llvm-cov its llvm-cov/llvm-profdata inside the toolchain sysroot.
+    components = [ "rustc" "cargo" "clippy" "rustfmt" "rust-analyzer" "llvm-tools-preview" ];
     targets = lib.optionals pkgs.stdenv.isLinux [ "aarch64-unknown-linux-gnu" ];
   };
 

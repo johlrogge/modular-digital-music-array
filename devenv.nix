@@ -259,7 +259,8 @@ in
     type = "stdio";
     command = "bb";
     args = [ "${inputs.metadev}/tools/just/server.bb"
-             "--allow" "build" "watch" "bdd" "console-js-test" ];
+             "--allow" "build" "watch" "bdd" "console-js-test"
+             "test-baseline-check" "test-baseline-update" ];
   };
 
   claude.code.mcpServers.just-ci = {
