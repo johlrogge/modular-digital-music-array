@@ -56,10 +56,14 @@ fn write_fact(acid_client: &AcidClient, hash: &CanonicalHash, value: MusicValue)
 }
 
 /// Serializable form of a queue entry for persistence.
+///
+/// `source` is read as a plain string and parsed per entry in `restore_queue`:
+/// `SourceName` validates on deserialize, so as a field it would make one bad
+/// entry fail the whole file. The wire form is the same either way.
 #[derive(Serialize, Deserialize)]
 struct PersistEntry {
     hash: String,
-    source: SourceName,
+    source: String,
 }
 
 pub struct Server {
@@ -233,16 +237,26 @@ fn restore_queue(
         }
     };
 
+    // An entry with a source that is not a valid name is dropped, like a hash
+    // that cannot be resolved; the rest of the queue restores.
+    let mut dropped = 0usize;
     let entries: Vec<_> = entries
         .into_iter()
-        .map(|e| {
-            let hash = ContentHash::new(e.hash);
-            (CanonicalHash::try_from(hash).map_err(|n| n.0), e.source)
+        .filter_map(|e| match SourceName::new(e.source) {
+            Ok(source) => {
+                let hash = ContentHash::new(e.hash);
+                Some((CanonicalHash::try_from(hash).map_err(|n| n.0), source))
+            }
+            Err(error) => {
+                dropped += 1;
+                warn!(hash = %e.hash, %error, "Dropping persisted queue entry with an invalid source");
+                None
+            }
         })
         .collect();
     // Resolving loses nothing; only a later persist does. So a failed copy is
     // a warning, and the restore goes on as usual.
-    if entries.iter().any(|(hash, _)| hash.is_err()) {
+    if dropped > 0 || entries.iter().any(|(hash, _)| hash.is_err()) {
         if let Err(e) = keep_original(&data, &rejected) {
             warn!("Failed to keep the original queue file at {rejected:?}: {e}");
         }
@@ -252,7 +266,6 @@ fn restore_queue(
     // Set once the library has not answered in time, so that each remaining
     // prefix does not cost another request timeout.
     let mut unreachable = false;
-    let mut dropped = 0usize;
     let mut queue = VecDeque::new();
     for (hash, source) in entries {
         let hash = match hash {
@@ -869,7 +882,7 @@ fn persist_queue_to_file(queue_file: &Path, queue: &VecDeque<QueueEntry>) {
         .iter()
         .map(|e| PersistEntry {
             hash: e.hash.as_str().to_owned(),
-            source: e.source.clone(),
+            source: e.source.as_str().to_owned(),
         })
         .collect();
 
@@ -1908,7 +1921,7 @@ mod tests {
             .iter()
             .map(|hash| PersistEntry {
                 hash: (*hash).to_string(),
-                source: SourceName::audio(),
+                source: SourceName::audio().as_str().to_owned(),
             })
             .collect();
         serde_json::to_vec(&entries).unwrap()
@@ -1987,6 +2000,55 @@ mod tests {
             vec![canonical("d1"), canonical("cccccccccccc")]
         );
         assert_eq!(std::fs::read(rejected_path(&file)).unwrap(), data);
+    }
+
+    /// Written as text, not through `PersistEntry`, so a change of the wire
+    /// format breaks it.
+    #[test]
+    fn restore_queue_reads_literal_json() {
+        let data = format!(
+            r#"[{{"hash":"{}","source":"audio"}},{{"hash":"{}","source":"bandcamp"}}]"#,
+            expanded("a1"),
+            expanded("b2")
+        );
+        let (queue, file, _dir) = restore_from(data.as_bytes(), &knows_all, &quick_retry());
+        assert_eq!(
+            queue
+                .iter()
+                .map(|e| (e.hash.clone(), e.source.as_str().to_string()))
+                .collect::<Vec<_>>(),
+            vec![
+                (canonical("a1"), "audio".to_string()),
+                (canonical("b2"), "bandcamp".to_string()),
+            ]
+        );
+        assert!(!rejected_path(&file).exists());
+    }
+
+    #[test]
+    fn restore_queue_drops_entries_with_an_invalid_source_and_keeps_the_rest() {
+        let data = format!(
+            r#"[{{"hash":"{a}","source":"audio"}},
+                {{"hash":"{b}","source":"Not A Source!"}},
+                {{"hash":"{c}","source":""}},
+                {{"hash":"{d}","source":"audio"}}]"#,
+            a = expanded("a1"),
+            b = expanded("b2"),
+            c = expanded("c3"),
+            d = expanded("d4"),
+        );
+        let (queue, file, _dir) = restore_from(data.as_bytes(), &knows_all, &quick_retry());
+        assert_eq!(
+            restored_hashes(&queue),
+            vec![canonical("a1"), canonical("d4")]
+        );
+        // The file is not rejected as corrupt: it is still there, and its
+        // original is kept because entries were dropped.
+        assert!(file.exists());
+        assert_eq!(
+            std::fs::read(rejected_path(&file)).unwrap(),
+            data.as_bytes()
+        );
     }
 
     #[test]

@@ -224,101 +224,17 @@ impl BandcampView {
     }
 }
 
-/// Read bandcamp username from conf file (format: MDMA_BANDCAMP_USERNAME="value")
-fn read_bandcamp_username(conf_path: &std::path::Path) -> String {
-    std::fs::read_to_string(conf_path)
-        .unwrap_or_default()
-        .lines()
-        .find_map(|line| {
-            let line = line.trim();
-            if let Some(rest) = line.strip_prefix("MDMA_BANDCAMP_USERNAME=") {
-                let val = rest.trim_matches('"');
-                Some(val.to_string())
-            } else {
-                None
-            }
-        })
-        .unwrap_or_default()
-}
+// The Bandcamp conf and cookie files are read, validated and written by
+// `bandcamp_api::config`, the one implementation the Bandcamp service also
+// uses for SetConfig (ADR-038 §6.5). S3 removes this handling from the console.
 
-/// Mode for credentials (cookies): owner read/write only.
-const PRIVATE_FILE_MODE: u32 = 0o600;
-
-/// Mode for `bandcamp.conf`: world-readable (the bandcamp service reads it).
-const CONF_FILE_MODE: u32 = 0o644;
-
-/// Write `contents` to `path` atomically with permission bits `mode`.
-///
-/// Temp file + rename in the same directory (see `private_file`), so only
-/// directory write permission is needed, not write access to an existing,
-/// differently-owned file (#136). Wrapped in `spawn_blocking`.
-async fn write_file_atomic_async(
-    path: &std::path::Path,
-    contents: &[u8],
-    mode: u32,
+/// Run a blocking config-file write off the async runtime.
+async fn blocking_write(
+    write: impl FnOnce() -> std::io::Result<()> + Send + 'static,
 ) -> std::io::Result<()> {
-    let path = path.to_path_buf();
-    let contents = contents.to_vec();
-    tokio::task::spawn_blocking(move || private_file::write_file_atomic(&path, &contents, mode))
+    tokio::task::spawn_blocking(write)
         .await
         .map_err(std::io::Error::other)?
-}
-
-/// Why a Bandcamp username was rejected.
-#[derive(Debug, PartialEq, Eq)]
-enum UsernameError {
-    Empty,
-    InvalidChars,
-}
-
-impl std::fmt::Display for UsernameError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Empty => f.write_str("Username is required"),
-            Self::InvalidChars => {
-                f.write_str("Username may only contain letters, numbers, hyphens, and underscores")
-            }
-        }
-    }
-}
-
-/// A non-empty Bandcamp username restricted to `[A-Za-z0-9_-]`, safe to embed
-/// in the shell-sourced conf file.
-#[derive(Debug, PartialEq, Eq)]
-struct BandcampUsername(String);
-
-impl std::str::FromStr for BandcampUsername {
-    type Err = UsernameError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if s.is_empty() {
-            return Err(UsernameError::Empty);
-        }
-        if !s
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        {
-            return Err(UsernameError::InvalidChars);
-        }
-        Ok(Self(s.to_string()))
-    }
-}
-
-/// Persist the Bandcamp username to the conf file.
-async fn save_bandcamp_conf(
-    path: &std::path::Path,
-    username: &BandcampUsername,
-) -> std::io::Result<()> {
-    let conf_content = format!("MDMA_BANDCAMP_USERNAME=\"{}\"\n", username.0);
-    write_file_atomic_async(path, conf_content.as_bytes(), CONF_FILE_MODE).await
-}
-
-/// Check whether the cookies file parses successfully
-fn check_cookies_valid(cookies_path: &std::path::Path) -> bool {
-    match std::fs::read_to_string(cookies_path) {
-        Ok(content) => bandcamp_api::parse_cookies(&content).is_ok(),
-        Err(_) => false,
-    }
 }
 
 // =============================================================================
@@ -567,8 +483,10 @@ fn source_request_or_error(
 // =============================================================================
 
 async fn bandcamp_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let configured_username = read_bandcamp_username(&state.bandcamp_conf_path);
-    let cookies_valid = check_cookies_valid(&state.bandcamp_cookies_path);
+    let configured_username = bandcamp_api::config::read_username(&state.bandcamp_conf_path)
+        .map(|u| u.to_string())
+        .unwrap_or_default();
+    let cookies_valid = bandcamp_api::config::cookies_valid(&state.bandcamp_cookies_path);
     match state.gateway_client() {
         Some(client) => {
             match client.source_request(&state.source_name, &SourceRequest::GetStatus) {
@@ -708,6 +626,21 @@ async fn bandcamp_resume(State(state): State<Arc<AppState>>) -> impl IntoRespons
     }
 }
 
+/// The answer to an upload field over the config value cap (ADR-038 §6.5.2),
+/// sent before anything is validated or written.
+fn config_value_too_large(field: &str, len: usize) -> axum::response::Response {
+    (
+        StatusCode::PAYLOAD_TOO_LARGE,
+        Json(serde_json::json!({
+            "error": format!(
+                "{field} is too large: {len} bytes, at most {}",
+                source_protocol::MAX_CONFIG_VALUE_BYTES
+            )
+        })),
+    )
+        .into_response()
+}
+
 async fn bandcamp_configure(
     State(state): State<Arc<AppState>>,
     mut multipart: Multipart,
@@ -718,6 +651,9 @@ async fn bandcamp_configure(
     while let Ok(Some(field)) = multipart.next_field().await {
         match field.name() {
             Some("cookies") => match field.text().await {
+                Ok(text) if text.len() > source_protocol::MAX_CONFIG_VALUE_BYTES => {
+                    return config_value_too_large("cookies", text.len())
+                }
                 Ok(text) => cookies_content = Some(text),
                 Err(e) => {
                     return (
@@ -728,6 +664,9 @@ async fn bandcamp_configure(
                 }
             },
             Some("username") => match field.text().await {
+                Ok(text) if text.len() > source_protocol::MAX_CONFIG_VALUE_BYTES => {
+                    return config_value_too_large("username", text.len())
+                }
                 Ok(text) => username = Some(text.trim().to_string()),
                 Err(e) => {
                     return (
@@ -744,28 +683,31 @@ async fn bandcamp_configure(
         }
     }
 
-    // Validate cookie content
-    let cookies_str = match cookies_content {
-        Some(ref c) if !c.trim().is_empty() => c.as_str(),
-        _ => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": "cookies field is required"})),
-            )
-                .into_response()
-        }
-    };
-
-    if let Err(e) = bandcamp_api::parse_cookies(cookies_str) {
-        return (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(serde_json::json!({"error": format!("Invalid cookie file: {}", e)})),
-        )
-            .into_response();
-    }
+    // Validate cookie content: the same check the Bandcamp service applies
+    let cookies =
+        match bandcamp_api::ValidCookies::parse(cookies_content.unwrap_or_default().as_bytes()) {
+            Ok(cookies) => cookies,
+            Err(bandcamp_api::CookieError::Empty) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"error": "cookies field is required"})),
+                )
+                    .into_response()
+            }
+            Err(e) => {
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(serde_json::json!({"error": e.to_string()})),
+                )
+                    .into_response()
+            }
+        };
 
     // Validate username before anything is written to disk
-    let username_val = match username.unwrap_or_default().parse::<BandcampUsername>() {
+    let username_val = match username
+        .unwrap_or_default()
+        .parse::<bandcamp_api::config::BandcampUsername>()
+    {
         Ok(u) => u,
         Err(e) => {
             return (
@@ -776,33 +718,10 @@ async fn bandcamp_configure(
         }
     };
 
-    // Ensure parent dirs exist
-    if let Some(parent) = state.bandcamp_cookies_path.parent() {
-        if let Err(e) = tokio::fs::create_dir_all(parent).await {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": format!("Cannot create config dir: {}", e)})),
-            )
-                .into_response();
-        }
-    }
-    if let Some(parent) = state.bandcamp_conf_path.parent() {
-        if let Err(e) = tokio::fs::create_dir_all(parent).await {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": format!("Cannot create config dir: {}", e)})),
-            )
-                .into_response();
-        }
-    }
-
-    // Save cookies file
-    if let Err(e) = write_file_atomic_async(
-        &state.bandcamp_cookies_path,
-        cookies_str.as_bytes(),
-        PRIVATE_FILE_MODE,
-    )
-    .await
+    // Save cookies file (creates the config dir)
+    let cookies_path = state.bandcamp_cookies_path.clone();
+    if let Err(e) =
+        blocking_write(move || bandcamp_api::config::save_cookies(&cookies_path, &cookies)).await
     {
         tracing::error!(path = %state.bandcamp_cookies_path.display(), error = %e, "Failed to save Bandcamp cookies");
         return (
@@ -813,7 +732,10 @@ async fn bandcamp_configure(
     }
 
     // Save conf file
-    if let Err(e) = save_bandcamp_conf(&state.bandcamp_conf_path, &username_val).await {
+    let conf_path = state.bandcamp_conf_path.clone();
+    if let Err(e) =
+        blocking_write(move || bandcamp_api::config::save_conf(&conf_path, &username_val)).await
+    {
         tracing::error!(path = %state.bandcamp_conf_path.display(), error = %e, "Failed to save Bandcamp config");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1725,6 +1647,44 @@ mod tests {
     use pretty_assertions::assert_eq;
     use source_protocol::{AuthStatus, QueueState, SourceResponse, SourceStatus};
 
+    /// POST a multipart form with one text field to `/bandcamp/configure`.
+    async fn post_configure_field(name: &str, value: &str) -> axum::response::Response {
+        use tower::ServiceExt;
+        let boundary = "XBOUNDARYX";
+        let body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n--{boundary}--\r\n"
+        );
+        let request = axum::http::Request::post("/bandcamp/configure")
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(axum::body::Body::from(body))
+            .unwrap();
+        crate::test_support::test_app()
+            .oneshot(request)
+            .await
+            .unwrap()
+    }
+
+    /// ADR-038 §6.5.2: an upload over the cap is refused before anything else
+    /// (the test state's paths do not exist, so a write would fail differently).
+    #[tokio::test]
+    async fn bandcamp_configure_rejects_a_value_over_the_cap() {
+        let over = "a".repeat(source_protocol::MAX_CONFIG_VALUE_BYTES + 1);
+        for field in ["cookies", "username"] {
+            let response = post_configure_field(field, &over).await;
+            assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE, "{field}");
+        }
+    }
+
+    #[tokio::test]
+    async fn bandcamp_configure_at_the_cap_gets_past_the_size_check() {
+        let at_cap = "a".repeat(source_protocol::MAX_CONFIG_VALUE_BYTES);
+        let response = post_configure_field("cookies", &at_cap).await;
+        assert_ne!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
     #[test]
     fn library_failures_are_classified_by_one_policy() {
         use library_ipc_client::{ClientError, ProtocolError};
@@ -1818,87 +1778,6 @@ mod tests {
         let view = BandcampView::from_source_response(None, "johlyroger".to_string(), true);
         assert_eq!(view.configured_username, "johlyroger");
         assert!(view.cookies_valid);
-    }
-
-    #[test]
-    fn read_bandcamp_username_parses_conf() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("bandcamp.conf");
-        std::fs::write(&path, "MDMA_BANDCAMP_USERNAME=\"testuser\"\n").unwrap();
-        assert_eq!(read_bandcamp_username(&path), "testuser");
-    }
-
-    #[test]
-    fn read_bandcamp_username_missing_file_returns_empty() {
-        let path = std::path::PathBuf::from("/nonexistent/bandcamp.conf");
-        assert_eq!(read_bandcamp_username(&path), "");
-    }
-
-    #[test]
-    fn check_cookies_valid_with_valid_json() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("cookies.json");
-        // Minimal valid JSON cookie
-        let content = r#"[{"name":"identity","value":"abc123","domain":".bandcamp.com"}]"#;
-        std::fs::write(&path, content).unwrap();
-        assert!(check_cookies_valid(&path));
-    }
-
-    #[tokio::test]
-    async fn write_file_atomic_async_creates_owner_only_file() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("cookies.json");
-        write_file_atomic_async(&path, b"[]", PRIVATE_FILE_MODE)
-            .await
-            .unwrap();
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
-        assert_eq!(std::fs::read(&path).unwrap(), b"[]");
-    }
-
-    #[tokio::test]
-    async fn write_file_atomic_async_overwrite_tightens_existing_mode() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("cookies.json");
-        std::fs::write(&path, "old").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        write_file_atomic_async(&path, b"new", PRIVATE_FILE_MODE)
-            .await
-            .unwrap();
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
-        assert_eq!(std::fs::read(&path).unwrap(), b"new");
-    }
-
-    /// #136: the conf is root-owned and not writable by the console user; it must
-    /// be replaced via temp+rename (directory permission only), not truncated in place.
-    /// Only reproduces #136 when run as non-root (root ignores the 0o444 mode).
-    #[tokio::test]
-    async fn save_bandcamp_conf_replaces_read_only_file() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("bandcamp.conf");
-        std::fs::write(&path, "MDMA_BANDCAMP_USERNAME=\"\"\n").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
-
-        save_bandcamp_conf(&path, &"johlyroger".parse().unwrap())
-            .await
-            .unwrap();
-
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "MDMA_BANDCAMP_USERNAME=\"johlyroger\"\n"
-        );
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o644);
-    }
-
-    #[test]
-    fn check_cookies_valid_with_missing_file() {
-        let path = std::path::PathBuf::from("/nonexistent/cookies.json");
-        assert!(!check_cookies_valid(&path));
     }
 
     #[test]
@@ -1997,48 +1876,6 @@ mod tests {
     #[test]
     fn blob_extension_missing() {
         assert_eq!(blob_extension("blobs/ab/noext"), None);
-    }
-
-    // ── Username validation ───────────────────────────────────────────────────
-
-    fn is_valid_username(username: &str) -> bool {
-        username.parse::<BandcampUsername>().is_ok()
-    }
-
-    #[test]
-    fn username_valid_alphanumeric_hyphen_underscore() {
-        assert!(is_valid_username("johlyroger"));
-        assert!(is_valid_username("john-doe"));
-        assert!(is_valid_username("john_doe"));
-        assert!(is_valid_username("User123"));
-        assert!(is_valid_username("a-b_c-1"));
-    }
-
-    #[test]
-    fn username_rejects_shell_metacharacters() {
-        // Each of these would allow shell injection if embedded in the conf file
-        let bad_inputs = [
-            "user;rm -rf /",
-            "user$(whoami)",
-            "user`id`",
-            "user|cat /etc/passwd",
-            "user&&evil",
-            "user\nMDMA_OTHER=injected",
-            "user\"extra",
-            "user'quoted",
-            "user space",
-            "user!bang",
-        ];
-        for bad in &bad_inputs {
-            assert!(!is_valid_username(bad), "Expected '{}' to be rejected", bad);
-        }
-    }
-
-    #[test]
-    fn username_rejects_empty_string() {
-        // An empty MDMA_BANDCAMP_USERNAME makes the bandcamp run script exit 1
-        // on every start, so saving it is refused.
-        assert_eq!("".parse::<BandcampUsername>(), Err(UsernameError::Empty));
     }
 
     // ── Cover art content type ─────────────────────────────────────────────
