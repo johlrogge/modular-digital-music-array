@@ -510,19 +510,37 @@ pub async fn resume(State(state): State<Arc<AppState>>, Path(name): Path<String>
 
 // ---- config ----
 
-fn config_answer(answer: SourceResponse) -> Option<Reply> {
-    match answer {
-        SourceResponse::Config(config) => Some(json_reply(StatusCode::OK, &config)),
-        _ => None,
-    }
-}
-
-/// `GET /api/sources/:name/config`: the source's config as `GetConfig` says it, as it is:
-/// `{values: {key: {type: "text", data} | {type: "set"} | {type: "unset"}}}`. Secrets and files
-/// are never in it.
+/// `GET /api/sources/:name/config`: the source's config as `GetConfig` says it:
+/// `{values: {key: {type: "text", data} | {type: "set"} | {type: "unset"}}, missing: [key]}`.
+/// Secrets and files are never in it. `missing` is the keys of the required fields of the
+/// source's `ConfigPage` that have no value (`ConfigPage::missing`, the one definition of
+/// "configured"); empty when the source has no `ConfigPage`.
 pub async fn get_config(State(state): State<Arc<AppState>>, Path(name): Path<String>) -> Response {
-    named(&name, |name| {
-        call(&state, name, SourceRequest::GetConfig, config_answer)
+    named(&name, |name| async move {
+        let description = match guarded(&state, &name, RequestKind::GetConfig).await {
+            Ok(description) => description,
+            Err(response) => return response,
+        };
+        respond(
+            gw(&state, move |client| {
+                ask_source(client, &name, &SourceRequest::GetConfig, |a| match a {
+                    SourceResponse::Config(config) => Some(config),
+                    _ => None,
+                })
+                .map(|config| {
+                    let missing: Vec<&ConfigKey> = description
+                        .config
+                        .as_ref()
+                        .map(|page| page.missing(&config).into_iter().map(|f| &f.key).collect())
+                        .unwrap_or_default();
+                    let mut body = serde_json::to_value(&config).unwrap_or_default();
+                    body["missing"] = serde_json::json!(missing);
+                    (StatusCode::OK, body)
+                })
+                .unwrap_or_else(|reply| reply)
+            })
+            .await,
+        )
     })
     .await
 }
@@ -1493,8 +1511,37 @@ mod tests {
             json!({"values": {
                 "cookies": {"type": "set"},
                 "username": {"type": "text", "data": "johlyroger"},
-            }})
+            }, "missing": []})
         );
+    }
+
+    #[tokio::test]
+    async fn a_required_field_without_a_value_is_listed_as_missing() {
+        let config = SourceConfig {
+            values: [
+                (
+                    ConfigKey::new("username").unwrap(),
+                    ConfigFieldState::Text("johlyroger".into()),
+                ),
+                (ConfigKey::new("cookies").unwrap(), ConfigFieldState::Unset),
+            ]
+            .into(),
+        };
+        let gw = bandcamp_gateway(SourceResponse::Config(config));
+        let res = get(test_app_with(gw.addr()), "/api/sources/bandcamp/config").await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(body_json(res).await["missing"], json!(["cookies"]));
+
+        // A source with no config page has nothing missing.
+        let mut description = bandcamp_description();
+        description.config = None;
+        let gw = sources_gateway(vec![SourceEntry::Described(description)], |_| {
+            SourceResponse::Config(SourceConfig {
+                values: Default::default(),
+            })
+        });
+        let res = get(test_app_with(gw.addr()), "/api/sources/bandcamp/config").await;
+        assert_eq!(body_json(res).await["missing"], json!([]));
     }
 
     #[tokio::test]

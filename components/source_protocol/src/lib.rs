@@ -387,6 +387,27 @@ pub struct ConfigPage {
     pub fields: Vec<ConfigField>,
 }
 
+impl ConfigPage {
+    /// The required fields `config` does not have a value for, in page order.
+    ///
+    /// This is the only definition of "configured": a source is configured
+    /// when `missing()` is empty. A required field is missing unless its state
+    /// is `Text(_)` or `Set`; `Unset`, `Unknown` and a key absent from
+    /// `config.values` all count as missing. Optional fields never are.
+    pub fn missing(&self, config: &SourceConfig) -> Vec<&ConfigField> {
+        self.fields
+            .iter()
+            .filter(|field| {
+                field.required
+                    && !matches!(
+                        config.values.get(&field.key),
+                        Some(ConfigFieldState::Text(_) | ConfigFieldState::Set)
+                    )
+            })
+            .collect()
+    }
+}
+
 /// One field of a config form.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigField {
@@ -1834,6 +1855,54 @@ mod tests {
                 ],
             }),
         }
+    }
+
+    /// A page of a required `req` and an optional `opt`, given `req`'s state
+    /// (`None` leaves the key out of the values) and `opt` as `Unset`.
+    fn missing_keys(req: Option<ConfigFieldState>, opt: Option<ConfigFieldState>) -> Vec<String> {
+        let field = |key: &str, required| ConfigField {
+            key: ConfigKey::new(key).unwrap(),
+            label: key.to_string(),
+            kind: ConfigFieldKind::Text,
+            required,
+        };
+        let page = ConfigPage {
+            title: "t".to_string(),
+            fields: vec![field("req", true), field("opt", false)],
+        };
+        let mut values = BTreeMap::new();
+        if let Some(state) = req {
+            values.insert(ConfigKey::new("req").unwrap(), state);
+        }
+        if let Some(state) = opt {
+            values.insert(ConfigKey::new("opt").unwrap(), state);
+        }
+        page.missing(&SourceConfig { values })
+            .iter()
+            .map(|f| f.key.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn a_required_field_with_text_or_set_is_not_missing() {
+        let text = Some(ConfigFieldState::Text("x".into()));
+        assert!(missing_keys(text, None).is_empty());
+        assert!(missing_keys(Some(ConfigFieldState::Set), None).is_empty());
+    }
+
+    #[test]
+    fn a_required_field_unset_unknown_or_absent_is_missing() {
+        assert_eq!(missing_keys(Some(ConfigFieldState::Unset), None), ["req"]);
+        assert_eq!(missing_keys(Some(ConfigFieldState::Unknown), None), ["req"]);
+        assert_eq!(missing_keys(None, None), ["req"]);
+    }
+
+    #[test]
+    fn an_optional_field_is_never_missing() {
+        let set = Some(ConfigFieldState::Set);
+        assert!(missing_keys(set.clone(), Some(ConfigFieldState::Unset)).is_empty());
+        assert!(missing_keys(set.clone(), Some(ConfigFieldState::Unknown)).is_empty());
+        assert!(missing_keys(set, None).is_empty());
     }
 
     #[test]
