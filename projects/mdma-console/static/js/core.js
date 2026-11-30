@@ -1,6 +1,7 @@
 // Core: store, events, DOM helpers, toast/confirm, API client, sync, hash router, queue actions.
 // Feature modules (player, queue, lists, narrow, views, collections, settings) only use what is
-// exported here; each registers its own routes when imported.
+// exported here; each registers its own routes in its init(), which app.js calls. Importing a
+// module does nothing (no DOM, fetch, storage, timers, subscriptions or routes).
 //
 // ============================================================ events
 // on(evt, fn) / emit(evt, detail). Exactly when each one fires:
@@ -26,7 +27,9 @@
 // Non-2xx rejects with ApiError (status 0 means the network failed, 409 means busy or stale).
 // Every /api/queue/* mutation returns the resulting { queue: [hash] }; pass it to applyQueue().
 
-import { LIKED, markLabel, plural, shown, trackTitle } from "./logic.js";
+import { LIKED, markLabel, shown, trackTitle } from "./logic.js";
+import { paddedCount, plural } from "./format.js";
+import { match, parseHash } from "./routeMatch.js";
 
 /* ============================================================ store + events */
 
@@ -114,18 +117,8 @@ export function typing(a = document.activeElement) {
   return !!a && (/^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) || !!a.closest("#menu,#fsheet,#confirm"));
 }
 
-/* ============================================================ formatting */
-
-export function fmt(secs) {
-  const s = Math.max(0, Math.round(secs));
-  return Math.floor(s / 60) + ":" + ("0" + (s % 60)).slice(-2);
-}
-
-export function fmtTotal(tracks) {
-  const s = tracks.reduce((a, t) => a + (t.duration_secs || 0), 0);
-  const m = Math.round(s / 60);
-  return m >= 60 ? Math.floor(m / 60) + " h " + (m % 60) + " min" : m + " min";
-}
+/** A section heading's count: <span class="kicker">07</span>. */
+export const kicker = (n) => h("span", { class: "kicker", text: paddedCount(n) });
 
 /* ------------------------------------------------------------ key notation */
 
@@ -148,7 +141,7 @@ function readKeyNotation() {
   }
 }
 
-let keyNotation = readKeyNotation();
+let keyNotation = DEFAULT_KEY_NOTATION; // read from localStorage by init()
 
 export const getKeyNotation = () => keyNotation;
 
@@ -167,7 +160,7 @@ export function setKeyNotation(n) {
 /** A track's key ({ musical, camelot, open_key } or null) in the chosen notation; "" when it has none. */
 export const keyText = (k) => (k && k[keyNotation]) || "";
 
-export { plural }; // defined in logic.js; the other modules keep importing it via core.js
+export { plural }; // defined in format.js; the other modules keep importing it via core.js
 export const enc = (s) => encodeURIComponent(s);
 /** The address of playlist `name`'s page, or of its sub page (`sub`: "edit"). */
 export const playlistHref = (name, sub) => "#/playlist/" + enc(name) + (sub ? "/" + sub : "");
@@ -347,29 +340,38 @@ export function closeMenu() {
   if (fn) fn();
 }
 
-document.addEventListener(
-  "click",
-  (e) => {
-    if (menuIsOpen() && !e.target.closest("#menu")) closeMenu();
-  },
-  true,
-);
-$("#menu-scrim").addEventListener("click", closeMenu);
+/* ============================================================ init */
 
-// Esc closes the topmost core overlay (menu, then confirm) and goes no further, so the player
-// or sheet behind it stays. Capture phase: it runs before every other Esc handler.
-document.addEventListener(
-  "keydown",
-  (e) => {
-    if (e.key !== "Escape") return;
-    const cf = $("#confirm");
-    if (menuIsOpen()) closeMenu();
-    else if (cf.classList.contains("open")) cf.classList.remove("open");
-    else return;
-    e.stopPropagation();
-  },
-  true,
-);
+/**
+ * Read the key notation and wire the menu and confirm overlays to the page. app.js calls it first,
+ * before every feature module's init(): its capture handlers must be the first ones registered.
+ */
+export function init() {
+  keyNotation = readKeyNotation();
+  document.addEventListener(
+    "click",
+    (e) => {
+      if (menuIsOpen() && !e.target.closest("#menu")) closeMenu();
+    },
+    true,
+  );
+  $("#menu-scrim").addEventListener("click", closeMenu);
+
+  // Esc closes the topmost core overlay (menu, then confirm) and goes no further, so the player
+  // or sheet behind it stays. Capture phase: it runs before every other Esc handler.
+  document.addEventListener(
+    "keydown",
+    (e) => {
+      if (e.key !== "Escape") return;
+      const cf = $("#confirm");
+      if (menuIsOpen()) closeMenu();
+      else if (cf.classList.contains("open")) cf.classList.remove("open");
+      else return;
+      e.stopPropagation();
+    },
+    true,
+  );
+}
 
 /* ============================================================ API client */
 
@@ -581,43 +583,6 @@ export function onView(evt, fn) {
   return off;
 }
 
-function match(r, parts) {
-  const params = {};
-  for (let i = 0; i < r.segs.length; i++) {
-    const s = r.segs[i];
-    const optional = s.endsWith("?");
-    const name = s.replace(/^:/, "").replace(/\?$/, "");
-    if (parts[i] === undefined || parts[i] === "") {
-      if (s.startsWith(":") && optional) continue;
-      return null;
-    }
-    if (s.startsWith(":")) params[name] = parts[i];
-    else if (s !== parts[i]) return null;
-  }
-  return parts.length > r.segs.length ? null : params;
-}
-
-const decode = (s) => {
-  try {
-    return decodeURIComponent(s);
-  } catch (e) {
-    return s;
-  }
-};
-
-/** Split a location hash into path parts and query. "#/library/tracks?focus&q=a%20b" -> parts + query. */
-export function parseHash(hash) {
-  const raw = (hash || "#/home").replace(/^#\/?/, "");
-  const [path, qs] = raw.split("?");
-  const parts = path.split("/").map(decode);
-  const query = {};
-  for (const kv of (qs || "").split("&").filter(Boolean)) {
-    const [k, v] = kv.split("=");
-    query[decode(k)] = v === undefined ? true : decode(v);
-  }
-  return { parts, query };
-}
-
 export function currentRoute() {
   return currentView;
 }
@@ -641,7 +606,7 @@ export function renderRoute() {
   const { parts, query } = parseHash(location.hash);
   let hit = null;
   for (const r of routes) {
-    const params = match(r, parts);
+    const params = match(r.segs, parts);
     if (params) {
       hit = { r, params };
       break;
@@ -997,6 +962,13 @@ export const actions = {
    */
   seek: (body) => playerAction("/api/seek", body, "seek"),
 };
+
+/** How many event subscriptions and routes exist, and whether a fallback is set: for tests that importing registers nothing. */
+export function registrations() {
+  let n = 0;
+  for (const set of listeners.values()) n += set.size;
+  return { listeners: n, routes: routes.length, fallback: notFound !== null };
+}
 
 /** Read build facts the server put on #app. */
 export function appInfo() {

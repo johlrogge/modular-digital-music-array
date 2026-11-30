@@ -10,7 +10,7 @@
 // toast offers Undo, and a menu next to it unlinks; an unlinked one offers "Link to Bandcamp…".
 import { h, icon, route, store, api, enc, plural, playlistHref, toast, loadPlaylists, ofPlaylist, setOf, askName, askText, openMenu, closeMenu, revertPlaylist } from "./core.js";
 import { playlistRows, albumCovers } from "./logic.js";
-import { songCounts } from "./lists.js";
+import { phaseText, reportText, songCounts } from "./format.js";
 import { restoreBinned } from "./bin.js";
 import { collectionPage, missing, LIBRARY_LINK, NO_MUSIC, NONE } from "./collections.js";
 
@@ -81,7 +81,6 @@ async function binPlaylist(name, version) {
 // they undo in their cleanup; the done and failed toasts are the follower's, and fire once.
 const POLL_MS = 1500;
 const LOST_AFTER = 4;
-const PHASES = { fetching: "Fetching", matching: "Matching", syncing: "Downloading", rematching: "Matching", merging: "Merging" };
 const playlistPath = (name, sub) => "/api/playlists/" + enc(name) + "/" + sub;
 const SYNC_JOB = "/api/bandcamp/playlist-sync";
 const BANDCAMP_LIST = "/api/bandcamp/playlists";
@@ -114,11 +113,7 @@ async function loadLink(name) {
   }
 }
 
-const phaseText = (job) => (PHASES[job.phase] || "Syncing") + (job.downloads && job.downloads.queued ? " " + job.downloads.completed + "/" + job.downloads.queued : "");
 const finished = (job) => job.phase === "done" || job.phase === "failed";
-
-/** The toast text of a done sync's `report`: "Synced from Bandcamp: +3 −1 ↕2, 2 pending". */
-const reportText = (r) => "Synced from Bandcamp: +" + r.added + " −" + r.removed + " ↕" + r.moved + (r.pending ? ", " + r.pending + " pending" : "");
 
 /** Undo a sync: revert the playlist to its `undo.previous` if it is still at `undo.version` (the library refuses to overwrite a later edit). */
 async function undoSync(name, undo) {
@@ -518,4 +513,7 @@ function viewPlaylist(root, params) {
   };
 }
 
-route("playlist/:name", viewPlaylist, { nav: "library" });
+/** Register the playlist page. app.js calls it. */
+export function init() {
+  route("playlist/:name", viewPlaylist, { nav: "library" });
+}

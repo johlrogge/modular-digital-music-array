@@ -7,7 +7,8 @@
 // Step size n (1, 4, 8, 16 or 32 beats, default 8) is a per-device preference, kept in localStorage
 // like the theme. While previewing and no text field has the focus: Left / Right step n beats,
 // Shift+Left / Shift+Right go to the previous / next bar start (logic.js barTarget), [ and ] cycle n, 1..8 jump to hot cue n (hot cues count from the pad: pad 1 is index 0).
-import { $, $$, actions, api, enc, fmt, h, on, plural, store, toast, typing } from "./core.js";
+import { $, $$, actions, api, enc, h, on, plural, store, toast, typing } from "./core.js";
+import { fmt } from "./format.js";
 import { barTarget } from "./logic.js";
 import { onProgress, position, seekAt, transport } from "./player.js";
 
@@ -25,7 +26,7 @@ function readStep() {
   }
 }
 
-let step = readStep();
+let step = DEFAULT_STEP; // read from localStorage by init()
 
 function setStep(n) {
   step = n;
@@ -67,13 +68,6 @@ function timelineOf(hash) {
   return timelines.get(hash);
 }
 
-on("player", () => {
-  if (!store.player.preview) {
-    timelines.clear(); // cues may have changed by the next preview
-    focused = null; // a preview started elsewhere (CLI, TUI) must not pull the focus
-  }
-});
-
 // Every seek names the track the timeline is of (`hash`): one sent as the preview ends is refused
 // by the node instead of moving the track that comes back.
 const beats = (hash, dir) => transport(() => actions.seek({ by_beats: dir * step, hash }));
@@ -91,16 +85,6 @@ function controlKey(b) {
   for (const k of ["beats", "n", "pin"]) if (b.dataset[k] !== undefined) return "[data-" + k + '="' + b.dataset[k] + '"]';
   return null;
 }
-
-document.addEventListener("focusin", (e) => {
-  focused = controlKey(e.target);
-});
-document.addEventListener("focusout", (e) => {
-  // Focus that leaves for the page is let go; a control that was removed by a redraw is kept.
-  setTimeout(() => {
-    if (e.target.isConnected) focused = controlKey(document.activeElement);
-  });
-});
 
 /** Draw the timeline of `data` (of the track `hash`) into `el`, and keep its playhead on the local clock while `el` is on the page. */
 function draw(el, data, hash) {
@@ -166,30 +150,54 @@ export function timeline(li, t) {
   );
 }
 
-document.addEventListener("keydown", (e) => {
-  if (!store.player.preview || e.ctrlKey || e.metaKey || e.altKey) return;
-  if (typing()) return;
-  const tl = $(".tl");
-  if (!tl || !tl._data) return;
-  const arrow = e.key === "ArrowLeft" || e.key === "ArrowRight";
-  if (e.shiftKey && !arrow) return;
-  if (arrow) {
-    e.preventDefault();
-    const dir = e.key === "ArrowLeft" ? -1 : 1;
-    if (!tl._data.grid) {
-      if (!e.repeat) toast(NO_GRID);
-    } else if (e.shiftKey) {
-      const to = barTarget(tl._data.grid.bars_ms, position().pos, dir);
-      if (to !== null) seekMs(tl._hash, to);
-    } else beats(tl._hash, dir);
-  } else if (e.key === "[" || e.key === "]") {
-    e.preventDefault();
-    if (!e.repeat) cycle(e.key === "[" ? -1 : 1);
-  } else if (/^[1-8]$/.test(e.key)) {
-    e.preventDefault();
-    if (e.repeat) return;
-    const cue = tl._data.cues.find((c) => c.kind === "hot" && c.index === Number(e.key) - 1);
-    if (cue) jump(tl._hash, cue);
-    else toast("No hot cue " + e.key);
-  }
-});
+/**
+ * Read the step size, forget the timelines when a preview ends, remember the focused control
+ * across redraws and wire the preview keys. app.js calls it.
+ */
+export function init() {
+  step = readStep();
+  on("player", () => {
+    if (!store.player.preview) {
+      timelines.clear(); // cues may have changed by the next preview
+      focused = null; // a preview started elsewhere (CLI, TUI) must not pull the focus
+    }
+  });
+
+  document.addEventListener("focusin", (e) => {
+    focused = controlKey(e.target);
+  });
+  document.addEventListener("focusout", (e) => {
+    // Focus that leaves for the page is let go; a control that was removed by a redraw is kept.
+    setTimeout(() => {
+      if (e.target.isConnected) focused = controlKey(document.activeElement);
+    });
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (!store.player.preview || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (typing()) return;
+    const tl = $(".tl");
+    if (!tl || !tl._data) return;
+    const arrow = e.key === "ArrowLeft" || e.key === "ArrowRight";
+    if (e.shiftKey && !arrow) return;
+    if (arrow) {
+      e.preventDefault();
+      const dir = e.key === "ArrowLeft" ? -1 : 1;
+      if (!tl._data.grid) {
+        if (!e.repeat) toast(NO_GRID);
+      } else if (e.shiftKey) {
+        const to = barTarget(tl._data.grid.bars_ms, position().pos, dir);
+        if (to !== null) seekMs(tl._hash, to);
+      } else beats(tl._hash, dir);
+    } else if (e.key === "[" || e.key === "]") {
+      e.preventDefault();
+      if (!e.repeat) cycle(e.key === "[" ? -1 : 1);
+    } else if (/^[1-8]$/.test(e.key)) {
+      e.preventDefault();
+      if (e.repeat) return;
+      const cue = tl._data.cues.find((c) => c.kind === "hot" && c.index === Number(e.key) - 1);
+      if (cue) jump(tl._hash, cue);
+      else toast("No hot cue " + e.key);
+    }
+  });
+}

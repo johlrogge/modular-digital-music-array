@@ -198,12 +198,15 @@ function viewIndex(root) {
   }
 }
 
-route(
-  "settings/:page?",
-  (root, params) => {
-    const page = pageOf(params.page);
-    // Not `?.view(root) ?? viewIndex(root)`: a view that returns nothing would draw the index as well.
-    return page ? page.view(root) : viewIndex(root);
-  },
-  { nav: "settings" },
-);
+/** Register the settings pages. app.js calls it. */
+export function init() {
+  route(
+    "settings/:page?",
+    (root, params) => {
+      const page = pageOf(params.page);
+      // Not `?.view(root) ?? viewIndex(root)`: a view that returns nothing would draw the index as well.
+      return page ? page.view(root) : viewIndex(root);
+    },
+    { nav: "settings" },
+  );
+}

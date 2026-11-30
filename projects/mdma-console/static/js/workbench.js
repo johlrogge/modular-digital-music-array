@@ -336,4 +336,7 @@ function viewWorkbench(root, params) {
   };
 }
 
-route("playlist/:name/edit", viewWorkbench, { nav: "library" });
+/** Register the workbench. app.js calls it. */
+export function init() {
+  route("playlist/:name/edit", viewWorkbench, { nav: "library" });
+}

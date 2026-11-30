@@ -1,17 +1,38 @@
-// Entry point. Importing a feature module registers its routes; this file only wires them up.
+// Entry point. Importing a module does nothing; its init() wires the page, subscribes to the store
+// and registers its routes. This file only calls them.
 // It must not grow per-feature code: each phase edits its own module, not this one.
-import { startRouter, loadCatalogue, loadPlaylists, loadMarksConfig, refreshPlayer, startSync } from "./core.js";
-import "./player.js";
-import "./queue.js";
-import "./lists.js";
-import "./narrow.js";
-import "./views.js";
-import "./rail.js";
-import "./collections.js";
-import "./playlist.js";
-import "./bin.js";
-import "./workbench.js";
-import "./settings.js";
+//
+// The init() calls run in the order the modules used to run their wiring when imported (the ES
+// module evaluation order: dependencies first). Keep it: listeners for the same event fire in the
+// order they were added (core's capture handlers first, then the player's keys before the rows',
+// the narrowing cache before the views'), and the first route that matches wins.
+import { init as initCore, startRouter, loadCatalogue, loadPlaylists, loadMarksConfig, refreshPlayer, startSync } from "./core.js";
+import { init as initPlayer } from "./player.js";
+import { init as initNarrow } from "./narrow.js";
+import { init as initLists } from "./lists.js";
+import { init as initQueue } from "./queue.js";
+import { init as initCollections } from "./collections.js";
+import { init as initBin } from "./bin.js";
+import { init as initPlaylist } from "./playlist.js";
+import { init as initViews } from "./views.js";
+import { init as initRail } from "./rail.js";
+import { init as initTimeline } from "./timeline.js";
+import { init as initWorkbench } from "./workbench.js";
+import { init as initSettings } from "./settings.js";
+
+initCore();
+initPlayer();
+initNarrow();
+initLists();
+initQueue();
+initCollections();
+initBin();
+initPlaylist();
+initViews();
+initRail();
+initTimeline();
+initWorkbench();
+initSettings();
 
 startRouter();
 refreshPlayer();

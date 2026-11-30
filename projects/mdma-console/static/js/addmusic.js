@@ -1,5 +1,5 @@
 // Settings > Add music: upload tracks to the inbox and ingest what waits there.
-import { api, fill, h, icon, plural, toast } from "./core.js";
+import { api, fill, h, icon, kicker, plural, toast } from "./core.js";
 import { SETTINGS_LINK, pageHead } from "./collections.js";
 import { emptyNote, failReason, failedNote } from "./lists.js";
 import { doneRows, fileNote, inboxFiles, ingestSummary, isConverting, uploadRows } from "./logic.js";
@@ -19,7 +19,7 @@ export function viewAddMusic(root) {
     h("label", { class: "field", for: "add-music-files" }, ["Upload music files or a ZIP", input]),
     results,
   ]);
-  const heading = (count) => head.replaceChildren(h("h2", {}, ["Inbox", count == null ? null : " ", count == null ? null : h("span", { class: "kicker", text: String(count).padStart(2, "0") })]));
+  const heading = (count) => head.replaceChildren(h("h2", {}, ["Inbox", count == null ? null : " ", count == null ? null : kicker(count)]));
   heading(null);
   // The button stays outside the list a poll redraws, so it keeps its focus.
   root.appendChild(h("div", { class: "settings-wrap" }, [uploadBox, h("div", { class: "section" }, [head, inbox, h("div", { class: "btn-row", style: "margin-top:var(--s-4)" }, [ingest])])]));

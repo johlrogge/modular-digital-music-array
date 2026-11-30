@@ -1,7 +1,7 @@
 {
   "measured_at": "2026-11-30",
-  "commit": "5529f241",
-  "console_js_tests": 88,
+  "commit": "1a871571",
+  "console_js_tests": 136,
   "crates": {
     "acid-client": {
       "tests": 12,
@@ -172,8 +172,8 @@
       "line_coverage_pct": 80.19
     },
     "mdma-console": {
-      "tests": 351,
-      "line_coverage_pct": 90.48
+      "tests": 352,
+      "line_coverage_pct": 90.49
     },
     "mdma-gateway": {
       "tests": 34,

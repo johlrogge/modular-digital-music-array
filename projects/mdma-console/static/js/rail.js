@@ -1,7 +1,8 @@
 // The desktop rail's Playlists list and its "New playlist" button. The list is drawn from
 // store.playlists and again on every "playlists" and "tracks" event (covers need the catalogue);
 // each entry links to the playlist page. The address only moves the current marker.
-import { $, $$, on, store, parseHash } from "./core.js";
+import { $, $$, on, store } from "./core.js";
+import { parseHash } from "./routeMatch.js";
 import { collate } from "./logic.js";
 import { playlistTile } from "./lists.js";
 import { askNewPlaylist } from "./playlist.js";
@@ -29,9 +30,12 @@ function drawRail() {
   markCurrent();
 }
 
-const opener = $("#rail-new");
-if (opener) opener.addEventListener("click", () => askNewPlaylist($("#rail-new-ask"), opener));
-on("playlists", drawRail);
-on("tracks", drawRail);
-window.addEventListener("hashchange", markCurrent);
-drawRail();
+/** Wire New playlist, keep the list drawn and the current entry marked, and draw once. app.js calls it. */
+export function init() {
+  const opener = $("#rail-new");
+  if (opener) opener.addEventListener("click", () => askNewPlaylist($("#rail-new-ask"), opener));
+  on("playlists", drawRail);
+  on("tracks", drawRail);
+  window.addEventListener("hashchange", markCurrent);
+  drawRail();
+}

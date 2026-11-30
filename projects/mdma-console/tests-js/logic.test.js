@@ -1,5 +1,5 @@
 // Run with `deno test projects/mdma-console/tests-js/`. Kept out of static/, which is all served.
-import { barTarget, appendOps, editOutcome, insertedCount, addedAndSkipped, speakerRows, metaLine, bandcampSummary,uploadRows, ingestSummary, inboxFiles, isConverting, fileNote, doneRows, plural, packageRows, updatesSummary, consoleLast, shown } from "../static/js/logic.js";
+import { barTarget, appendOps, editOutcome, insertedCount, addedAndSkipped, speakerRows, metaLine, bandcampSummary,uploadRows, ingestSummary, inboxFiles, isConverting, fileNote, doneRows, packageRows, updatesSummary, consoleLast, shown } from "../static/js/logic.js";
 import { trackComparator, sortTracks, albumOrder, groupAlbums, groupArtists, visiblePlaylists, removeAt, moveToNext, reorder, filterGroups, isNarrowedBy, rangeOn, RANGES, playlistRows, albumCovers, outputDown, isIdle, trackTitle, markLabel, fnv, initials, placeholderTrack, coverOf } from "../static/js/logic.js";
 
 function eq(actual, expected) {
@@ -100,12 +100,6 @@ Deno.test("upload rows: a file is ok unless it carries an error", () => {
 Deno.test("upload rows: anything but a files list is no rows", () => {
   eq(uploadRows(null).length, 0);
   eq(uploadRows({}).length, 0);
-});
-
-Deno.test("plural: adds an s unless the count is one", () => {
-  eq(plural(1, "song"), "1 song");
-  eq(plural(0, "song"), "0 songs");
-  eq(plural(2, "song"), "2 songs");
 });
 
 Deno.test("ingest summary: counts ingested and failed, plural-aware", () => {

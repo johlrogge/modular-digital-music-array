@@ -6,7 +6,8 @@
 // be queued twice). Nothing here touches playback.
 import { moveToNext, removeAt, reorder, isIdle, trackTitle } from "./logic.js";
 import { art } from "./art.js";
-import { $, $$, actions, confirmDlg, enc, fmt, h, icon, on, onView, openMenu, plural, route, store } from "./core.js";
+import { $, $$, actions, confirmDlg, enc, h, icon, on, onView, openMenu, plural, route, store } from "./core.js";
+import { subOf } from "./format.js";
 import { swipe, dragList } from "./lists.js";
 import { narrowedView, matchSet, clearNarrowing } from "./narrow.js";
 
@@ -16,7 +17,6 @@ const KEY = "queue"; // the Up next view's key in store.nb
 
 const meta = (hash) => store.tracks.get(hash) || null;
 const titleOf = trackTitle;
-const subOf = (t) => (t ? [t.artist, t.duration_secs ? fmt(t.duration_secs) : null].filter(Boolean).join(" · ") : "");
 
 function edit(snap, next, label) {
   return actions.editQueue(snap, next, label);
@@ -136,52 +136,55 @@ function renderPanels() {
   for (const box of $$("[data-queue]")) renderRows(box, { showNow: false });
 }
 
-document.addEventListener("click", (e) => {
-  const c = e.target.closest("[data-clear]");
-  if (!c) return;
-  e.stopPropagation();
-  clearQueue();
-});
+/** Wire Clear, keep the counts and the Up next panels drawn, and register the Up next view. app.js calls it. */
+export function init() {
+  document.addEventListener("click", (e) => {
+    const c = e.target.closest("[data-clear]");
+    if (!c) return;
+    e.stopPropagation();
+    clearQueue();
+  });
 
-on("queue", () => {
+  on("queue", () => {
+    updateCounts();
+    renderPanels();
+  });
+  on("player", renderPanels);
+  on("tracks", renderPanels);
   updateCounts();
   renderPanels();
-});
-on("player", renderPanels);
-on("tracks", renderPanels);
-updateCounts();
-renderPanels();
 
-/* ------------------------------------------------------------ the view */
+  /* ------------------------------------------------------------ the view */
 
-route(
-  "queue",
-  (root) => {
-    const clear = h("button", { class: "btn ghost", onclick: clearQueue }, [icon("trash", "sm"), "Clear"]);
-    root.appendChild(h("div", { class: "topbar" }, [h("h1", { text: "Up next" }), clear]));
-    const box = h("div", { class: "qview" });
-    const onClear = () => clearNarrowing(KEY);
-    // The controller owns the bar, the stale guard and the failure policy, and rebuilds the bar
-    // (badge, chips, text) when this view's filters change or Clear is pressed.
-    const view = narrowedView({
-      key: KEY,
-      placeholder: "Filter Up next",
-      fetch: matchSet,
-      render: (state) => {
-        const failed = state.kind === "failed";
-        // On failure show no rows (an empty set), never the unfiltered list.
-        const set = failed ? new Set() : state.kind === "matched" ? state.data : null;
-        renderRows(box, { showNow: true, narrow: { set, failed, onClear } });
-      },
-    });
-    root.appendChild(view.el);
-    root.appendChild(box);
-    view.refresh({ bar: true });
-    // Queue, player and catalogue changes keep the bar (and its typing) as it is.
-    onView("queue", () => view.refresh());
-    onView("player", () => view.refresh());
-    onView("tracks", () => view.refresh());
-    return view.dispose;
-  },
-  { nav: "queue" },
-);
+  route(
+    "queue",
+    (root) => {
+      const clear = h("button", { class: "btn ghost", onclick: clearQueue }, [icon("trash", "sm"), "Clear"]);
+      root.appendChild(h("div", { class: "topbar" }, [h("h1", { text: "Up next" }), clear]));
+      const box = h("div", { class: "qview" });
+      const onClear = () => clearNarrowing(KEY);
+      // The controller owns the bar, the stale guard and the failure policy, and rebuilds the bar
+      // (badge, chips, text) when this view's filters change or Clear is pressed.
+      const view = narrowedView({
+        key: KEY,
+        placeholder: "Filter Up next",
+        fetch: matchSet,
+        render: (state) => {
+          const failed = state.kind === "failed";
+          // On failure show no rows (an empty set), never the unfiltered list.
+          const set = failed ? new Set() : state.kind === "matched" ? state.data : null;
+          renderRows(box, { showNow: true, narrow: { set, failed, onClear } });
+        },
+      });
+      root.appendChild(view.el);
+      root.appendChild(box);
+      view.refresh({ bar: true });
+      // Queue, player and catalogue changes keep the bar (and its typing) as it is.
+      onView("queue", () => view.refresh());
+      onView("player", () => view.refresh());
+      onView("tracks", () => view.refresh());
+      return view.dispose;
+    },
+    { nav: "queue" },
+  );
+}

@@ -11,6 +11,8 @@
 // Anything that decides what is heard (idle guard, filter semantics, queue CAS) is enforced in
 // Rust (text search included: the browser never matches text); this file only sorts, pages and groups.
 
+import { bpmText, plural } from "./format.js";
+
 const collator = new Intl.Collator(undefined, { sensitivity: "base", numeric: true });
 
 /** The one string ordering used everywhere: case/accent-insensitive, numbers in natural order. */
@@ -50,7 +52,7 @@ export function isIdle(player) {
  */
 export function metaLine(track, keyLabel, durationText) {
   if (!track) return "";
-  return [track.album, track.bpm == null ? null : Math.round(track.bpm) + " BPM", keyLabel, durationText].filter(Boolean).join(" · ");
+  return [track.album, bpmText(track, " BPM"), keyLabel, durationText].filter(Boolean).join(" · ");
 }
 
 /**
@@ -64,9 +66,6 @@ export function speakerRows(outputs, config) {
 
 /** The children worth rendering: everything but null, undefined and false (0 and "" stay). */
 export const shown = (kids) => (kids || []).filter((c) => c != null && c !== false);
-
-/** "1 song", "2 songs": a count with its word, plural by adding an s. */
-export const plural = (n, w) => n + " " + w + (n === 1 ? "" : "s");
 
 /** Rows for the upload result list from POST /upload ({ files: [{ file, success?, error? }] }): [{ name, ok, text }]. */
 export function uploadRows(data) {

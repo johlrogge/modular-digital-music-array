@@ -3,18 +3,10 @@
 // `restoreBinned`). Restore answers 409 when the name is taken: the row then asks "Restore as…"
 // with an input where the user types a name (core.js askName; the console never suggests one).
 // Purge and Empty bin cannot be undone, so they confirm.
-import { fill, h, icon, route, api, enc, plural, toast, confirmDlg, loadPlaylists, askName, ApiError } from "./core.js";
+import { fill, h, icon, kicker, route, api, enc, plural, toast, confirmDlg, loadPlaylists, askName, ApiError } from "./core.js";
+import { ago } from "./format.js";
 import { pageHead, LIBRARY_LINK } from "./collections.js";
 import { emptyNote } from "./lists.js";
-
-/** "just now", "5 min ago", "3 h ago", "2 days ago", from a time in ms since the epoch. */
-function ago(ms, now = Date.now()) {
-  const min = Math.floor(Math.max(0, now - ms) / 60000);
-  if (min < 1) return "just now";
-  if (min < 60) return min + " min ago";
-  if (min < 1440) return Math.floor(min / 60) + " h ago";
-  return plural(Math.floor(min / 1440), "day") + " ago";
-}
 
 /** The sentence for a restore whose name is taken, said once for every place that asks for another name. */
 const taken = (name) => "There is already a playlist called “" + name + "”. Type another name.";
@@ -56,7 +48,7 @@ function viewBin(root) {
       return;
     }
     if (gone) return;
-    const count = h("h2", {}, ["Playlists ", h("span", { class: "kicker", text: String(entries.length).padStart(2, "0") })]);
+    const count = h("h2", {}, ["Playlists ", kicker(entries.length)]);
     const onEmpty = () => {
       const text = "This permanently deletes " + plural(entries.length, "playlist") + ". It can't be undone.";
       confirmDlg("Empty the bin?", text, "Empty bin", emptyIt);
@@ -127,4 +119,7 @@ function viewBin(root) {
   };
 }
 
-route("bin", viewBin, { nav: "bin" });
+/** Register the bin's view. app.js calls it. */
+export function init() {
+  route("bin", viewBin, { nav: "bin" });
+}

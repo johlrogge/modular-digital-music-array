@@ -59,9 +59,6 @@ function persist() {
   }
 }
 
-restore();
-persist(); // writes the migrated Library filters under the new key
-
 /* ============================================================ filters model */
 
 export const ADDED = [
@@ -118,7 +115,6 @@ function loadReach(query) {
     () => reachMarks.delete(query), // no highlight; asked again at the next paint
   );
 }
-loadKeys(); // early, so the chips and the active key chip have them by the time they draw
 
 const BPM_PRESETS = [
   ["Slow", "60", "100"],
@@ -188,15 +184,6 @@ const LIBRARY_MATCH = {
 
 const CACHE_MAX = 32;
 const cache = new Map(); // "path?qs" -> Promise<parsed answer>
-// These listeners are registered when this module loads, before any view subscribes, and emit()
-// calls listeners in registration order: so the cache is already cleared when a view's own
-// "tracks" / "playlists" handler refreshes and asks again.
-on("tracks", () => cache.clear()); // the catalogue changed: ask again
-on("marks", () => cache.clear()); // a mark facet's answer is stale once a mark changed
-on("playlists", () => {
-  // The library answers carry playlist names, so they are stale; plain track answers stay.
-  for (const url of [...cache.keys()]) if (url.startsWith(LIBRARY_MATCH.path)) cache.delete(url);
-});
 
 function lookup(endpoint, qs) {
   const url = endpoint.path + "?" + qs;
@@ -402,35 +389,55 @@ function paintFilters() {
   }
 }
 
-// A range with a cap (energy: 1 to 10) keeps what is typed inside its scale.
-for (const { lo, hi, cap } of RANGES) {
-  for (const field of [lo, hi]) {
-    $("#f-" + field).addEventListener("input", (e) => {
-      const n = e.target.value.replace(/\D/g, "");
-      draft[field] = cap ? (+n ? String(Math.min(cap, n)) : "") : n;
-      paintFilters();
-    });
+/* ============================================================ init */
+
+/**
+ * Restore the session's narrowing state, ask for the keys, subscribe the match cache and wire the
+ * filter sheet. app.js calls it.
+ */
+export function init() {
+  restore();
+  persist(); // writes the migrated Library filters under the new key
+  loadKeys(); // early, so the chips and the active key chip have them by the time they draw
+  // The cache listeners are registered by init(), before any view subscribes, and emit() calls
+  // listeners in registration order: so the cache is already cleared when a view's own
+  // "tracks" / "playlists" handler refreshes and asks again.
+  on("tracks", () => cache.clear()); // the catalogue changed: ask again
+  on("marks", () => cache.clear()); // a mark facet's answer is stale once a mark changed
+  on("playlists", () => {
+    // The library answers carry playlist names, so they are stale; plain track answers stay.
+    for (const url of [...cache.keys()]) if (url.startsWith(LIBRARY_MATCH.path)) cache.delete(url);
+  });
+  // A range with a cap (energy: 1 to 10) keeps what is typed inside its scale.
+  for (const { lo, hi, cap } of RANGES) {
+    for (const field of [lo, hi]) {
+      $("#f-" + field).addEventListener("input", (e) => {
+        const n = e.target.value.replace(/\D/g, "");
+        draft[field] = cap ? (+n ? String(Math.min(cap, n)) : "") : n;
+        paintFilters();
+      });
+    }
   }
+  $("#f-jump").addEventListener("change", (e) => {
+    draft.jump = e.target.checked;
+    paintFilters();
+  });
+  $("#f-scrim").addEventListener("click", closeFilters);
+  $("[data-close-filters]").addEventListener("click", closeFilters);
+  $("#f-reset").addEventListener("click", () => {
+    draft = emptyFilters();
+    paintFilters();
+  });
+  $("#f-apply").addEventListener("click", () => {
+    store.f[sheetKey] = draft;
+    persist();
+    closeFilters();
+    emit("filters", sheetKey);
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") closeFilters();
+  });
 }
-$("#f-jump").addEventListener("change", (e) => {
-  draft.jump = e.target.checked;
-  paintFilters();
-});
-$("#f-scrim").addEventListener("click", closeFilters);
-$("[data-close-filters]").addEventListener("click", closeFilters);
-$("#f-reset").addEventListener("click", () => {
-  draft = emptyFilters();
-  paintFilters();
-});
-$("#f-apply").addEventListener("click", () => {
-  store.f[sheetKey] = draft;
-  persist();
-  closeFilters();
-  emit("filters", sheetKey);
-});
-document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") closeFilters();
-});
 
 /* ============================================================ the bar */
 
