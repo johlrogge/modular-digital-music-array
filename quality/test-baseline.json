@@ -1,7 +1,8 @@
 {
   "measured_at": "2026-12-01",
-  "commit": "a88715a1",
-  "console_js_tests": 194,
+  "commit": "8bbaa06f",
+  "coverage_commit": "8bbaa06f",
+  "console_js_tests": 196,
   "crates": {
     "acid-client": {
       "tests": 12,
@@ -41,7 +42,7 @@
     },
     "audio-output": {
       "tests": 71,
-      "line_coverage_pct": 77.76
+      "line_coverage_pct": 79.92
     },
     "audio-resampler": {
       "tests": 3,
@@ -56,8 +57,8 @@
       "line_coverage_pct": 100
     },
     "bandcamp-api": {
-      "tests": 61,
-      "line_coverage_pct": 67.29
+      "tests": 62,
+      "line_coverage_pct": 67.5
     },
     "bdd-runner": {
       "tests": 0,
@@ -117,7 +118,7 @@
     },
     "library-ipc-protocol": {
       "tests": 134,
-      "line_coverage_pct": 97.02
+      "line_coverage_pct": 97.2
     },
     "library-projection": {
       "tests": 90,
@@ -128,12 +129,12 @@
       "line_coverage_pct": 95.66
     },
     "library-service": {
-      "tests": 383,
-      "line_coverage_pct": 95.56
+      "tests": 391,
+      "line_coverage_pct": 95.81
     },
     "library-service-stub": {
       "tests": 71,
-      "line_coverage_pct": 88.6
+      "line_coverage_pct": 88.88
     },
     "lossless-encoder": {
       "tests": 52,
@@ -149,11 +150,11 @@
     },
     "mdma-audio": {
       "tests": 29,
-      "line_coverage_pct": 80.03
+      "line_coverage_pct": 80.66
     },
     "mdma-bandcamp": {
-      "tests": 178,
-      "line_coverage_pct": 86.46
+      "tests": 179,
+      "line_coverage_pct": 86.53
     },
     "mdma-bdd": {
       "tests": 0,
@@ -161,19 +162,19 @@
     },
     "mdma-beacon": {
       "tests": 397,
-      "line_coverage_pct": 63.03
+      "line_coverage_pct": 63.02
     },
     "mdma-cli": {
       "tests": 562,
-      "line_coverage_pct": 77.27
+      "line_coverage_pct": 77.37
     },
     "mdma-client": {
       "tests": 120,
-      "line_coverage_pct": 80.19
+      "line_coverage_pct": 81.47
     },
     "mdma-console": {
-      "tests": 352,
-      "line_coverage_pct": 90.71
+      "tests": 361,
+      "line_coverage_pct": 91.09
     },
     "mdma-gateway": {
       "tests": 34,
@@ -185,7 +186,7 @@
     },
     "mdma-playback": {
       "tests": 162,
-      "line_coverage_pct": 92.75
+      "line_coverage_pct": 92.22
     },
     "mdma-tui": {
       "tests": 248,
@@ -216,8 +217,8 @@
       "line_coverage_pct": 94.06
     },
     "playback-engine": {
-      "tests": 115,
-      "line_coverage_pct": 91.49
+      "tests": 130,
+      "line_coverage_pct": 94.85
     },
     "playback-primitives": {
       "tests": 22,
@@ -294,6 +295,12 @@
       "date": "2026-12-01",
       "commit": "a88715a1",
       "reason": "mdma-cli 77.37 was a laptop measurement; CI value is the reference"
+    },
+    {
+      "date": "2026-12-01",
+      "commit": "8bbaa06f",
+      "coverage_commit": "8bbaa06f",
+      "reason": "baseline came from stale-cache measurements; first clean deterministic CI measurement"
     }
   ]
 }
