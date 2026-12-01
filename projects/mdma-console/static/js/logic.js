@@ -129,17 +129,16 @@ export function bandcampLine(status, error) {
   return classify(error) === "unavailable" ? bandcampSummary(null).auth : reason(error);
 }
 
-/** The package that is this console: updating it restarts the page's own server. */
-const SELF_PACKAGE = "mdma-console";
+/** Rows for the Updates page from GET /api/packages: [{ name, version, update }]. */
+export const packageRows = (list) => (Array.isArray(list) ? list : []).map((p) => ({ name: p.name, version: p.version, update: p.update_version || null }));
 
-/** Rows for the Updates page from GET /api/packages: [{ name, version, update, self }], the console last (updating it restarts the server). */
-export function packageRows(list) {
-  const rows = (Array.isArray(list) ? list : []).map((p) => ({ name: p.name, version: p.version, update: p.update_version || null, self: p.name === SELF_PACKAGE }));
-  return [...rows.filter((r) => !r.self), ...rows.filter((r) => r.self)];
+/** How an update stands (from GET /api/update-status): null while it goes on, "" when done, else why it failed. */
+export function updateProgress(pending, rows, last) {
+  if (!last || last.state === "running") return null;
+  if (last.state === "failed") return last.code == null ? "interrupted (reboot or crash)" : "xbps-install failed with exit code " + last.code;
+  const left = pending.filter((p) => rows.some((r) => r.name === p.name && r.version === p.version));
+  return left.length ? "the update finished, but " + left.map((p) => p.name).join(", ") + " did not change" : "";
 }
-
-/** Whether the console has an update while other packages do too: those should go first. */
-export const consoleLast = (rows) => rows.some((r) => r.self && r.update) && rows.some((r) => !r.self && r.update);
 
 /** One line over the package rows: how many updates wait. */
 export function updatesSummary(rows) {

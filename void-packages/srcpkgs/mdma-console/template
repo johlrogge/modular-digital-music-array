@@ -1,10 +1,14 @@
 # Package metadata for mdma-console (not an xbps-src build template; see
 # void-packages/srcpkgs/beacon/template for the contract).
+#
+# files/rootfs ships the console's privileged path: /usr/libexec/mdma/mdma-pkg (root, 0755, the
+# only thing the console runs through sudo) and /etc/sudoers.d/mdma-console (root:root 0440).
+# INSTALL creates /var/log/mdma-update and removes the sudoers drop-in if visudo rejects it.
 pkgname=mdma-console
 version=0.43.0
 revision=1
 archs="aarch64"
-depends="ffmpeg"
+depends="ffmpeg sudo"
 short_desc="MDMA web console"
 maintainer="Joakim Ohlrogge <joakim.ohlrogge@agical.se>"
 license="MIT"

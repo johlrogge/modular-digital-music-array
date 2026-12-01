@@ -126,6 +126,12 @@ pub async fn packages(State(state): State<Arc<AppState>>) -> Response {
     Json(package_views(&state).await).into_response()
 }
 
+/// `GET /api/update-status`: how the last update-all stands, `{state: running|ok|failed, code,
+/// log_tail}`, or null when none has run. Read from the helper's files, without sudo.
+pub async fn update_status() -> Response {
+    Json(crate::packages::last_update().await).into_response()
+}
+
 /// The cached installed packages, each with the update the last check found for it.
 async fn package_views(state: &AppState) -> Vec<PackageView> {
     let installed = state.packages.lock().await;
@@ -354,14 +360,14 @@ mod tests {
         *state.packages.lock().await = packages
             .into_iter()
             .map(|(name, version)| crate::packages::InstalledPackage {
-                name: name.into(),
+                name: crate::types::PackageName::new(name).unwrap(),
                 version: version.into(),
             })
             .collect();
         *state.updates.lock().await = updates
             .into_iter()
             .map(|(name, current, new)| crate::packages::AvailableUpdate {
-                name: name.into(),
+                name: crate::types::PackageName::new(name).unwrap(),
                 current_version: current.into(),
                 new_version: new.into(),
             })
@@ -386,22 +392,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn updating_one_package_keeps_the_other_pending_updates() {
+    async fn an_update_that_was_installed_since_is_no_longer_pending() {
         let state = state_with(
-            vec![("mdma-console", "1"), ("mdma-library", "1")],
+            vec![("mdma-console", "2"), ("mdma-library", "1")],
             vec![("mdma-console", "1", "2"), ("mdma-library", "1", "2")],
-        )
-        .await;
-        crate::forget_update(
-            &state,
-            &crate::types::PackageName::new("mdma-library").unwrap(),
         )
         .await;
         assert_eq!(
             serde_json::to_value(super::package_views(&state).await).unwrap(),
             json!([
-                {"name": "mdma-console", "version": "1", "update_version": "2"},
-                {"name": "mdma-library", "version": "1", "update_version": null},
+                {"name": "mdma-console", "version": "2", "update_version": null},
+                {"name": "mdma-library", "version": "1", "update_version": "2"},
             ])
         );
     }

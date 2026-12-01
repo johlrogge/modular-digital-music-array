@@ -275,7 +275,8 @@ in
              "pkg-build-all" "pkg-beacon" "pkg-library" "pkg-console"
              "pkg-playback" "pkg-gateway" "pkg-bandcamp" "pkg-audio" "pkg-acid"
              "pkg-cli" "pkg-tui" "pkg-repository"
-             "pkg-serve" "pkg-version" "pkg-bump-revision" "pkg-clean" ];
+             "pkg-serve" "pkg-version" "pkg-bump-revision" "pkg-clean"
+             "pkg-verify-static" ];
   };
 
   claude.code.mcpServers.just-deploy = {

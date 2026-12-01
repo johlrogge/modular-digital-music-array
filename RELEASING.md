@@ -172,13 +172,41 @@ recipes, the dev loop; release packages never do.)
 
 Deploy through the console, in this order:
 
-1. Check for updates (`POST /check-updates`: `xbps-install -S`, then `-Sun`, filtered to
-   `mdma-*` and `beacon`).
-2. Update each `mdma-*` package (`POST /update/<package>`: `xbps-install -uy <package>`,
-   then `sv restart` of the service with the same name). The console does not restart
-   anything else, and a failed restart is only logged, so the response is still 200.
-3. Update `mdma-console` last. It restarts itself, so the request never answers; the page
-   expects the dropped connection, waits for `/health` and reloads.
+1. Check for updates (`POST /check-updates`: sync the index, then list the updates, filtered
+   to `mdma-*` and `beacon`). A failed sync or listing is an error on the page (and a 500
+   `{"error": ...}` on the route), never "no updates".
+2. Update all (`POST /update-all`, the page's "Update all" button; it takes no input). The
+   helper lists the installed `mdma-*` packages and `beacon` itself, updates `xbps` first
+   (Void requires it), then updates all of them in one transaction (ADR-004: the MDMA
+   packages are deployed together). The answer (202) only says the update started: it runs
+   detached, and the page polls `/api/packages` and `/api/update-status` until the status
+   says how it went. A second request while one runs is refused ("an update is already
+   running").
+3. There is no per-package update and no "console last". The console restarts in the middle
+   of the transaction (its INSTALL restarts it); the update survives that (own session, log
+   file), and the page reloads when the status says `ok` and every version changed. The
+   console never restarts a service itself: each package's INSTALL script restarts its own
+   service on upgrade, and that is the only restart.
+
+How it is privileged: the console runs as `mdma` and calls only
+`sudo -n /usr/libexec/mdma/mdma-pkg <sync|list-updates|update-all>`, none of which takes
+input from the caller. The helper and the sudoers drop-in `/etc/sudoers.d/mdma-console`
+(0440) ship in the mdma-console package, so a plain package install sets everything up.
+
+How a failure shows: the helper writes `/var/log/mdma-update/all.status` (`running`, then the
+exit code) and `/var/log/mdma-update/all.log`; the console reads both without sudo and
+`GET /api/update-status` returns `{state: running|ok|failed, code, log_tail}`. On `failed`
+the page shows the error with the exit code and the log tail; `ok` with an unchanged version
+is an error too. `running` with the helper's lock free (`/run/mdma-pkg.lock`) reads as
+`failed`, "interrupted (reboot or crash)". The page keeps waiting while the console answers
+(15 minutes at most), gives up after 180 s of silence, and names the log path. Opening the
+page during an update resumes the wait; after a failed one it shows the error.
+
+**One-time bootstrap.** A Pi on 0.43.0 or older runs a console that cannot update itself (no
+sudo, no helper). Install the released mdma-console package from the official repo with
+`xbps-install` (as admin) to get the first fixed console; record it as a workaround on
+issues #154 and #155, because the old console can't update itself. Never copy binaries or
+files by hand. After that, the Updates page works.
 
 Joakim can click it. Otherwise **devops** triggers the same routes on the Pi against
 `localhost` (console listens on port 80, no base path; python3 `urllib`, there is no curl on
@@ -186,22 +214,22 @@ the Pi):
 
 ```
 python3 -c "import urllib.request as u; print(u.urlopen(u.Request('http://localhost/check-updates', method='POST')).status)"
-python3 -c "import urllib.request as u; print(u.urlopen(u.Request('http://localhost/update/mdma-library', method='POST')).status)"
+python3 -c "import urllib.request as u; print(u.urlopen(u.Request('http://localhost/update-all', method='POST')).status)"
 ```
 
-`GET /api/packages` lists installed versions and pending updates. The page reports results
-as a toast per action ("Updated <pkg>" or the failure) and a summary line ("N updates
-available").
+`GET /api/packages` lists installed versions and pending updates; `GET /api/update-status`
+the last update. The page shows a summary line ("N updates available") and the error with
+the log tail when an update fails.
 
-Services that restart: the console restarts the service named like the package, so
-`mdma-library`, `mdma-audio`, `mdma-playback`, `mdma-gateway`, `mdma-bandcamp`,
-`mdma-console`, `mdma-acid`, `mdma-admin` (and `beacon`) are all covered; there is no
-dependency ordering, so update them one after another. `mdma-klog` ships inside
-`mdma-admin` and is never restarted on upgrade, by design.
+Services that restart: each package's INSTALL script restarts the service named like the
+package, so `mdma-library`, `mdma-audio`, `mdma-playback`, `mdma-gateway`, `mdma-bandcamp`,
+`mdma-console`, `mdma-acid`, `mdma-admin` (and `beacon`) are all covered, all in the one
+transaction. `mdma-klog` ships inside `mdma-admin` and is never restarted on upgrade, by
+design.
 
 Breaking-protocol releases (major bump, or an upgrade note in the changelog) need all
 `mdma-*` packages updated together before judging health; mixed versions fail until the
-last package is in.
+last package is in. Update all does exactly that.
 
 **Verify over SSH, read-only** (`mcp__ssh__ssh_run`, host `pi` for prod, stage2 host for
 stage2):
@@ -213,12 +241,13 @@ sudo sv status /var/service/mdma-*
 
 Then read the service logs (read-only) for errors after the restart.
 
-**Known open questions to check on the first rehearsal** (watch for these; Joakim files issues):
+**Check on the first rehearsal with the fixed console** (watch for these; Joakim files issues):
 
-- (a) The console runs as the unprivileged `mdma` user (`chpst -u mdma`) and calls
-  `xbps-install` and `sv` without sudo. Updates may fail with permission errors.
-- (b) Each package's INSTALL script restarts its own service. For `mdma-console` that kills
-  the console in the middle of `xbps-install`.
+- (a) Check for updates reports a real list or a real error, not "No updates were found",
+  with the helper working through sudo (#154).
+- (b) Update all completes although the console's INSTALL restarts it mid-update, and the
+  page reloads on its own (#155).
+- (c) Util-linux `flock` and `setsid` exist on the node (the helper refuses without them).
 
 **If the official path is broken, or rough:** stop, report, and file an issue. A failure or
 rough edge in the official path is a finding, not something to paper over. Manual
