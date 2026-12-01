@@ -381,11 +381,17 @@ fn an_aiff_in_the_inbox_at_startup_is_deduped_before_any_encode() {
     let again = rig.put("a.aiff", &bytes);
     let restarted = service_over(rig.music.path(), &rig.addrs, broken_flac());
     wait_for("the duplicate to be removed", || !again.exists());
-    // Nothing is held; at most the outcome of the clean-up itself is remembered.
-    assert!(restarted
-        .conversion_status()
-        .iter()
-        .all(|c| matches!(c.state, ConversionState::Done { .. })));
+    // The file goes while its job is still the one in hand, a moment before the
+    // worker records the outcome. Shutting down waits for the job in hand (it was
+    // taken: the file is gone), so the status is read once the job has ended.
+    restarted.shutdown_conversions();
+    // Nothing is held; the outcome of the clean-up itself is remembered.
+    let states = restarted.conversion_status();
+    assert_eq!(states.len(), 1, "{states:?}");
+    assert!(
+        matches!(states[0].state, ConversionState::Done { .. }),
+        "{states:?}"
+    );
 }
 
 // --- refusal and environment -------------------------------------------------
