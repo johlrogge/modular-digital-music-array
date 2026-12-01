@@ -72,6 +72,15 @@ data_file_mode() {
     if [[ -x "$1" ]]; then echo 755; else echo 644; fi
 }
 
+# rootfs_file_mode REL SRC -> mode of a rootfs overlay file: 440 for etc/sudoers.d/* (sudo refuses
+# a drop-in that is writable or world-readable), else data_file_mode of the source.
+rootfs_file_mode() {
+    case "$1" in
+        etc/sudoers.d/*) echo 440 ;;
+        *) data_file_mode "$2" ;;
+    esac
+}
+
 # cargo_toml_for PKGNAME -> path of the crate manifest that owns the version.
 cargo_toml_for() {
     local name="$1" cand

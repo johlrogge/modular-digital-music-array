@@ -6,6 +6,23 @@ post)
     # Create log directory for svlogd
     mkdir -p /var/log/mdma-console
 
+    # Status and log of the detached update-all started through mdma-pkg: root-owned, readable
+    # by the console
+    install -d -o root -g root -m 0755 /var/log/mdma-update
+
+    # The sudoers drop-in must be root:root 0440 and valid: a broken file in /etc/sudoers.d
+    # breaks sudo for every user, so a file visudo rejects is removed rather than left behind.
+    # (visudo comes with the sudo package this one depends on.)
+    SUDOERS=/etc/sudoers.d/mdma-console
+    chown root:root "$SUDOERS"
+    chmod 0440 "$SUDOERS"
+    if ! visudo -cf "$SUDOERS" >/dev/null 2>&1; then
+        rm -f "$SUDOERS"
+        echo "mdma-console: $SUDOERS did not pass visudo and was removed" >&2
+    fi
+    chown root:root /usr/libexec/mdma/mdma-pkg
+    chmod 0755 /usr/libexec/mdma/mdma-pkg
+
     # CAP_NET_BIND_SERVICE is applied in the runit run script (before chpst drops
     # privileges to the 'mdma' user). No capability work needed here.
 

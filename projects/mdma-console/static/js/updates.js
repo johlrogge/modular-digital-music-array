@@ -1,35 +1,38 @@
-// Settings > Updates: the packages on this node, a check for newer versions and one Update per package.
+// Settings > Updates: the packages on this node, a check for newer versions and one Update all.
 import { api, confirmDlg, h, toast } from "./core.js";
 import { SETTINGS_LINK, pageHead } from "./collections.js";
 import { emptyNote, failedNote } from "./lists.js";
-import { failure, isNetwork } from "./errors.js";
+import { failure } from "./errors.js";
 import { createPoller, lifetime } from "./poll.js";
-import { consoleLast, packageRows, updatesSummary } from "./logic.js";
+import { packageRows, updateProgress, updatesSummary } from "./logic.js";
 
-const HEALTH_POLL_MS = 1500;
-const HEALTH_GIVE_UP_MS = 60000;
+const UPDATE_POLL_MS = 1500;
+const UPDATE_SILENT_MS = 180000;
+const UPDATE_GIVE_UP_MS = 900000;
+const UPDATE_LOG = "/var/log/mdma-update/all.log";
 
 export function viewUpdates(root) {
   pageHead(root, SETTINGS_LINK, "Updates");
   const summary = h("div", { class: "sub", role: "status", "aria-live": "polite", tabindex: "-1" });
   const table = h("div");
+  const problem = h("pre", { class: "sub", role: "alert" });
   const check = h("button", { class: "btn", type: "button", text: "Check for updates", onclick: () => checkNow() });
-  root.appendChild(h("div", { class: "settings-wrap" }, [h("div", { class: "section" }, [summary, table, h("div", { class: "btn-row", style: "margin-top:var(--s-4)" }, [check])])]));
+  const all = h("button", { class: "btn primary", type: "button", text: "Update all", hidden: "", onclick: () => updateAll() });
+  root.appendChild(h("div", { class: "settings-wrap" }, [h("div", { class: "section" }, [summary, table, problem, h("div", { class: "btn-row", style: "margin-top:var(--s-4)" }, [check, all])])]));
   const life = lifetime();
   let busy = false;
   let loads = 0;
+  let rows = [];
 
   // One action at a time: every button is held while one runs, so nothing is sent twice.
   function hold(on) {
     busy = on;
     root.querySelector(".settings-wrap").toggleAttribute("aria-busy", on);
-    check.disabled = on;
-    table.querySelectorAll("button").forEach((b) => (b.disabled = on));
+    check.disabled = all.disabled = on;
   }
 
   async function load(hadFocus = false) {
     const mine = ++loads;
-    let rows;
     try {
       rows = packageRows(await api("/api/packages"));
     } catch (e) {
@@ -41,6 +44,7 @@ export function viewUpdates(root) {
     }
     if (life.gone || mine !== loads) return;
     summary.textContent = updatesSummary(rows);
+    all.hidden = !rows.some((r) => r.update);
     hadFocus = hadFocus || table.contains(document.activeElement); // the button that was pressed is about to go
     if (!rows.length) table.replaceChildren(emptyNote("No MDMA packages installed", "Nothing on this node can be updated."));
     else {
@@ -51,11 +55,9 @@ export function viewUpdates(root) {
           rows.map((r) =>
             h("div", { role: "listitem" }, [
               h("span", { class: "ttl" }, [r.name, h("small", { text: r.update ? r.version + " → " + r.update : r.version, "aria-label": r.update ? r.version + ", update to " + r.update : null })]),
-              r.update ? h("button", { class: "btn primary", type: "button", disabled: busy ? "" : null, "aria-label": "Update " + r.name, text: "Update", onclick: () => update(r) }) : null,
             ]),
           ),
         ),
-        consoleLast(rows) ? h("div", { class: "sub", text: "Update the console last." }) : null,
       );
     }
     if (hadFocus) summary.focus();
@@ -75,55 +77,66 @@ export function viewUpdates(root) {
     if (!life.gone) load(hadFocus);
   }
 
-  function update(r) {
+  function updateAll() {
     if (busy) return;
-    if (!r.self) return run(r);
-    confirmDlg("Update the console?", "This page will reload when the update is done. It may be unavailable for a moment.", "Update", () => run(r));
+    confirmDlg("Update all?", "All MDMA packages update together. The console restarts, so this page reloads when done.", "Update all", run);
   }
 
-  async function run(r) {
+  async function run() {
     if (busy) return;
-    const hadFocus = table.contains(document.activeElement);
     hold(true);
-    let reload = false;
+    problem.textContent = "";
     try {
-      await api("/update/" + encodeURIComponent(r.name), { method: "POST" });
-      // Updating the console restarts the very server that answers, with no graceful shutdown (runsv
-      // kills the handler), so a successful restart never answers. A 2xx for the console therefore
-      // means it did not restart: waiting for it to come back would reload the old version.
-      toast(r.self ? "Installed " + r.name + ", but the console didn't restart. Restart the node to finish." : "Updated " + r.name);
+      await api("/update-all", { method: "POST" });
     } catch (e) {
-      // The dropped connection is what a restarting console looks like: not a failure.
-      if (r.self && isNetwork(e)) reload = true;
-      else toast(failure("update " + r.name, e));
+      toast(failure("update", e));
+      hold(false);
+      if (!life.gone) load();
+      return;
     }
-    if (reload) return reloadWhenBack();
-    hold(false);
-    if (!life.gone) load(hadFocus);
+    waitFor(rows.filter((r) => r.update));
   }
 
-  // Wait for the restarted console to answer, then load the page again (new assets and all). A failed
-  // ask means it is still down: ask again, for HEALTH_GIVE_UP_MS.
-  function reloadWhenBack() {
-    summary.textContent = "Restarting the console…";
+  const fail = (said, tail = []) => (problem.textContent = ["Couldn't update: " + said, ...tail].join("\n"));
+
+  // Poll until the status says how it went; the asks fail while the console restarts.
+  function waitFor(pending) {
+    hold(true);
+    summary.textContent = "Updating…";
+    const start = Date.now();
+    let heard = start;
+    const end = (said, tail) => {
+      poller.stop();
+      hold(false);
+      fail(said, tail);
+      load();
+    };
+    const late = (answered) => {
+      const now = Date.now();
+      if (answered) heard = now;
+      if (now - heard > UPDATE_SILENT_MS || now - start > UPDATE_GIVE_UP_MS) end("taking too long, see " + UPDATE_LOG);
+    };
     const poller = createPoller({
-      fetch: () => api("/health"),
-      onResult: () => {
-        location.reload();
+      fetch: async () => [await api("/api/packages"), await api("/api/update-status")],
+      onResult: ([list, last]) => {
+        const said = updateProgress(pending, packageRows(list), last);
+        if (said === null) return void late(true);
+        if (said) end(said, last.log_tail);
+        else location.reload();
         return false;
       },
-      onGiveUp: () => {
-        hold(false);
-        toast("The console didn't come back. Check the node.");
-        load();
-      },
-      intervalMs: HEALTH_POLL_MS,
-      maxFails: Math.ceil(HEALTH_GIVE_UP_MS / HEALTH_POLL_MS),
+      onError: () => late(false),
+      intervalMs: UPDATE_POLL_MS,
     });
     life.onEnd(poller.stop);
     poller.start();
   }
 
-  load();
+  load()
+    .then(() => api("/api/update-status"))
+    .then((last) => {
+      if (last && last.state === "running") waitFor(rows.filter((r) => r.update));
+      else if (last && last.state === "failed") fail(updateProgress([], rows, last), last.log_tail);
+    }, () => {});
   return life.end;
 }

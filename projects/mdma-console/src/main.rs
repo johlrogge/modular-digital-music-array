@@ -5,7 +5,7 @@ use axum::{
     extract::{DefaultBodyLimit, Multipart, Path, Query, State},
     http::StatusCode,
     response::sse::{Event, KeepAlive, Sse},
-    response::{Html, IntoResponse, Json, Redirect},
+    response::{Html, IntoResponse, Json, Redirect, Response},
     routing::{get, post},
     Router,
 };
@@ -31,7 +31,6 @@ mod test_support;
 mod types;
 
 use packages::{AvailableUpdate, InstalledPackage};
-use types::PackageName;
 
 // =============================================================================
 // CLI
@@ -140,10 +139,14 @@ struct PackageView {
 }
 
 impl PackageView {
+    /// An update only counts when it is a different version from the installed one: a cached
+    /// update that has been installed since is no update.
     fn from_installed(pkg: &InstalledPackage, updates: &[AvailableUpdate]) -> Self {
-        let update = updates.iter().find(|u| u.name == pkg.name);
+        let update = updates
+            .iter()
+            .find(|u| u.name == pkg.name && u.new_version != pkg.version);
         Self {
-            name: pkg.name.clone(),
+            name: pkg.name.to_string(),
             version: pkg.version.clone(),
             update_version: update.map(|u| u.new_version.clone()),
         }
@@ -218,70 +221,43 @@ async fn health() -> &'static str {
     "ok"
 }
 
-async fn check_updates(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+/// `POST /check-updates`: sync the index and list the updates. A failure is a 500 `{"error": ...}`
+/// with what the helper said; it is never answered as "no updates".
+async fn check_updates(State(state): State<Arc<AppState>>) -> Response {
     match packages::check_updates().await {
         Ok(updates) => {
             let count = updates.len();
             *state.updates.lock().await = updates;
             tracing::info!(count, "Checked for updates");
-            StatusCode::OK
+            StatusCode::OK.into_response()
         }
         Err(e) => {
             tracing::error!(error = %e, "Failed to check updates");
-            StatusCode::INTERNAL_SERVER_ERROR
+            api::fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
         }
     }
 }
 
-/// `POST /update/:name`: install the package, then restart its service.
+/// `POST /update-all`: start updating every installed MDMA package in one transaction and answer
+/// 202 at once. It takes no input: the helper lists the packages itself (ADR-004: the MDMA
+/// packages are deployed together).
 ///
-/// Self-restart contract: updating `mdma-console` restarts this very process. There is no graceful
-/// shutdown and runsv kills it, so the handler can never answer; a client sees the connection drop.
-/// A 200 for `mdma-console` therefore means the restart did not happen (or failed, which is only
-/// logged), and the new version is installed but not running.
-async fn update_package(
-    State(state): State<Arc<AppState>>,
-    Path(name): Path<String>,
-) -> impl IntoResponse {
-    // Validate package name
-    let pkg = match PackageName::new(&name) {
-        Ok(p) => p,
+/// The update runs detached from this process (see `packages::update_all`) and each package's
+/// INSTALL script restarts its service, so updating `mdma-console` restarts this very process
+/// after the answer. The client polls `/api/packages` and `/api/update-status` to see it finish.
+/// A second request while one runs is refused with the reason.
+async fn update_all() -> Response {
+    match packages::update_all().await {
+        Ok(()) => StatusCode::ACCEPTED.into_response(),
         Err(e) => {
-            tracing::warn!(name = %name, error = %e, "Invalid package name");
-            return (StatusCode::BAD_REQUEST, format!("Invalid package: {}", e)).into_response();
-        }
-    };
-
-    // Update the package
-    if let Err(e) = packages::update_package(&pkg).await {
-        tracing::error!(package = %pkg, error = %e, "Failed to update package");
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Update failed: {}", e),
-        )
-            .into_response();
-    }
-
-    // Try to restart the corresponding service
-    if let Some(svc) = packages::package_to_service(&pkg) {
-        if let Err(e) = packages::restart_service(&svc).await {
-            tracing::warn!(service = %svc, error = %e, "Failed to restart service");
-            // Don't fail - package update succeeded
+            if matches!(e, packages::PackageError::UpdateRunning) {
+                tracing::warn!("Update refused: one is already running");
+            } else {
+                tracing::error!(error = %e, "Failed to start the update");
+            }
+            api::fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
         }
     }
-
-    forget_update(&state, &pkg).await;
-
-    StatusCode::OK.into_response()
-}
-
-/// Drop `pkg` from the cached pending updates; the other packages' updates stay pending.
-async fn forget_update(state: &AppState, pkg: &PackageName) {
-    state
-        .updates
-        .lock()
-        .await
-        .retain(|u| u.name != pkg.as_str());
 }
 
 async fn upload_file(
@@ -859,10 +835,20 @@ async fn main() -> Result<()> {
     ));
     spawn_event_bridge(args.event_socket, event_tx);
 
-    // Initial package list load
-    if let Ok(pkgs) = packages::list_installed().await {
-        *state.packages.lock().await = pkgs;
-    }
+    // Initial package list and pending updates, in the background so the server comes up at once
+    // even while xbps holds the package database lock in the middle of a transaction. The pending
+    // updates come from the local index, not from memory: after the console updated itself (and
+    // restarted) the other packages' updates are still pending.
+    let startup = state.clone();
+    tokio::spawn(async move {
+        if let Ok(pkgs) = packages::list_installed().await {
+            *startup.packages.lock().await = pkgs;
+        }
+        match packages::list_updates().await {
+            Ok(updates) => *startup.updates.lock().await = updates,
+            Err(e) => tracing::warn!(error = %e, "Failed to list pending updates"),
+        }
+    });
 
     let app = app(state);
 
@@ -895,7 +881,7 @@ fn app(state: Arc<AppState>) -> Router {
         .route("/classic", get(|| async { Redirect::permanent("/") }))
         .route("/health", get(health))
         .route("/check-updates", post(check_updates))
-        .route("/update/:name", post(update_package))
+        .route("/update-all", post(update_all))
         .route("/ingest-all", post(api::inbox::ingest_all))
         .route(
             "/upload",
@@ -1700,10 +1686,14 @@ mod tests {
         assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
     }
 
+    fn name(n: &str) -> crate::types::PackageName {
+        crate::types::PackageName::new(n).unwrap()
+    }
+
     #[test]
     fn package_view_without_update() {
         let pkg = InstalledPackage {
-            name: "mdma-console".to_string(),
+            name: name("mdma-console"),
             version: "0.1.0".to_string(),
         };
         let view = PackageView::from_installed(&pkg, &[]);
@@ -1715,16 +1705,31 @@ mod tests {
     #[test]
     fn package_view_with_update() {
         let pkg = InstalledPackage {
-            name: "mdma-console".to_string(),
+            name: name("mdma-console"),
             version: "0.1.0".to_string(),
         };
         let updates = vec![AvailableUpdate {
-            name: "mdma-console".to_string(),
+            name: name("mdma-console"),
             current_version: "0.1.0".to_string(),
             new_version: "0.2.0".to_string(),
         }];
         let view = PackageView::from_installed(&pkg, &updates);
         assert_eq!(view.update_version, Some("0.2.0".to_string()));
+    }
+
+    #[test]
+    fn package_view_an_update_to_the_installed_version_is_no_update() {
+        let pkg = InstalledPackage {
+            name: name("mdma-console"),
+            version: "0.2.0".to_string(),
+        };
+        let updates = vec![AvailableUpdate {
+            name: name("mdma-console"),
+            current_version: "0.1.0".to_string(),
+            new_version: "0.2.0".to_string(),
+        }];
+        let view = PackageView::from_installed(&pkg, &updates);
+        assert_eq!(view.update_version, None);
     }
 
     // ── Export helpers ────────────────────────────────────────────────────────

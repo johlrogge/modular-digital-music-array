@@ -894,6 +894,6 @@ For alternative configurations, adapt accordingly.
 **Package Repository:**
 - Hosted on GitHub Pages
 - URL: `https://johlrogge.github.io/modular-digital-music-array/aarch64`
-- Units update through the console Updates page (manual `xbps-install -Su` is a fallback, see Official Tools First)
+- Units update through the console Updates page (manual `xbps-install -Su` is a fallback, see Official Tools First). The page has one "Update all" button (all MDMA packages in one transaction, no per-package update); the console runs only `sudo -n /usr/libexec/mdma/mdma-pkg sync|list-updates|update-all`; status and log in `/var/log/mdma-update/all.status` and `all.log`. A Pi on 0.43.0 or older needs the first fixed mdma-console installed once with `xbps-install` from the official repo (as admin), recorded as a workaround: the old console can't update itself (see references/packages.md)
 
 **Current Status:** Beacon builds and deploys successfully, golden image workflow under development.

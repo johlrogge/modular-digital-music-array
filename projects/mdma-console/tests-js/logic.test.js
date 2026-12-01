@@ -1,6 +1,8 @@
 // Run with `deno test projects/mdma-console/tests-js/`. Kept out of static/, which is all served.
-import { barTarget, appendOps, editOutcome, insertedCount, addedAndSkipped, speakerRows, metaLine, bandcampSummary, bandcampLine, uploadRows, ingestSummary, inboxFiles, isConverting, fileNote, canActOn, ingestedOne, doneRows, packageRows, updatesSummary, consoleLast, shown } from "../static/js/logic.js";
+import { barTarget, appendOps, editOutcome, insertedCount, addedAndSkipped, speakerRows, metaLine, bandcampSummary, bandcampLine, uploadRows, ingestSummary, inboxFiles, isConverting, fileNote, canActOn, ingestedOne, doneRows, packageRows, updatesSummary, updateProgress, shown } from "../static/js/logic.js";
 import { trackComparator, sortTracks, albumOrder, groupAlbums, groupArtists, visiblePlaylists, removeAt, moveToNext, reorder, filterGroups, isNarrowedBy, rangeOn, RANGES, playlistRows, albumCovers, outputDown, isIdle, trackTitle, markLabel, fnv, initials, placeholderTrack, coverOf } from "../static/js/logic.js";
+
+import { fill } from "../static/js/core.js";
 
 function eq(actual, expected) {
   if (actual !== expected) throw new Error("expected " + expected + ", got " + actual);
@@ -11,16 +13,37 @@ Deno.test("shown: null, undefined and false are dropped; 0 and the empty string 
   eq(shown(undefined).length, 0);
 });
 
-Deno.test("package rows: a null update stays null, only the console is self, and it comes last", () => {
-  const rows = packageRows([{ name: "mdma-console", version: "1", update_version: "2" }, { name: "mdma-library", version: "1", update_version: null }]);
-  eq(JSON.stringify(rows), JSON.stringify([{ name: "mdma-library", version: "1", update: null, self: false }, { name: "mdma-console", version: "1", update: "2", self: true }]));
+Deno.test("fill: an absent child is skipped, not rendered as the text \"null\" (the Updates page hint)", () => {
+  let got;
+  fill({ replaceChildren: (...kids) => (got = kids) }, "list", null, undefined, false);
+  eq(JSON.stringify(got), JSON.stringify(["list"]));
 });
 
-Deno.test("console last: only a console update next to other updates asks for the hint", () => {
-  const row = (name, update_version) => ({ name, version: "1", update_version });
-  eq(consoleLast(packageRows([row("mdma-console", "2"), row("mdma-library", "2")])), true);
-  eq(consoleLast(packageRows([row("mdma-console", "2"), row("mdma-library", null)])), false);
-  eq(consoleLast(packageRows([row("mdma-console", null), row("mdma-library", "2")])), false);
+Deno.test("package rows: a null update stays null, and the order is the node's", () => {
+  const rows = packageRows([{ name: "mdma-console", version: "1", update_version: "2" }, { name: "mdma-library", version: "1", update_version: null }]);
+  eq(JSON.stringify(rows), JSON.stringify([{ name: "mdma-console", version: "1", update: "2" }, { name: "mdma-library", version: "1", update: null }]));
+});
+
+Deno.test("update progress: nothing yet, or running, goes on waiting (null)", () => {
+  const pending = [{ name: "a", version: "1", update: "2" }];
+  eq(updateProgress(pending, [{ name: "a", version: "1" }], null), null);
+  eq(updateProgress(pending, [{ name: "a", version: "1" }], { state: "running", code: null }), null);
+});
+
+Deno.test("update progress: a failed update says it failed, with the exit code, or that it was interrupted", () => {
+  eq(updateProgress([], [], { state: "failed", code: 1 }), "xbps-install failed with exit code 1");
+  eq(updateProgress([], [], { state: "failed", code: null }), "interrupted (reboot or crash)");
+});
+
+Deno.test("update progress: ok with every pending package off its old version is done (empty string)", () => {
+  const pending = [{ name: "a", version: "1", update: "2" }, { name: "b", version: "1", update: "3" }];
+  eq(updateProgress(pending, [{ name: "a", version: "2" }, { name: "b", version: "3" }], { state: "ok", code: 0 }), "");
+  eq(updateProgress([], [], { state: "ok", code: 0 }), "");
+});
+
+Deno.test("update progress: ok but a version unchanged is an error naming the package", () => {
+  const pending = [{ name: "a", version: "1", update: "2" }, { name: "b", version: "1", update: "3" }];
+  eq(updateProgress(pending, [{ name: "a", version: "2" }, { name: "b", version: "1" }], { state: "ok", code: 0 }), "the update finished, but b did not change");
 });
 
 Deno.test("package rows: anything but a list is no packages", () => {

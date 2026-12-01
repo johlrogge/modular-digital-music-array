@@ -289,11 +289,27 @@ rehearsal of the release process; a failure or rough edge in the official path i
 Through the console (Settings > Updates), or the same routes on the node (port 80, no base
 path; python3 `urllib`, no curl on the Pi):
 
-- `POST /check-updates`: `xbps-install -S`, then `-Sun`, filtered to `mdma-*` and `beacon`.
-- `POST /update/<package>`: `xbps-install -uy <package>`, then `sv restart` of the service
-  with the same name. Update `mdma-console` last (it restarts itself; the page waits for
-  `/health` and reloads).
+- `POST /check-updates`: sync, then list updates, filtered to `mdma-*` and `beacon`. A failed
+  sync or listing is a 500 `{"error": ...}`, never "no updates".
+- `POST /update-all`: no input. The helper lists the installed `mdma-*` packages and
+  `beacon`, updates `xbps` first, then all of them in one transaction (ADR-004). Answers 202
+  once started; it runs detached (own session). A second request while one runs is refused
+  ("an update is already running", helper exit 3). Each package's INSTALL script restarts its
+  own service; the console does not. There is no per-package update and no "console last":
+  the console restarts mid-transaction, and the page polls until the status says how it went.
 - `GET /api/packages`: installed versions and pending updates.
+- `GET /api/update-status`: `{state: running|ok|failed, code, log_tail}` of the last update,
+  from `/var/log/mdma-update/all.status` (`running`, then the exit code) and `all.log`.
+
+Privilege: the console (user `mdma`) runs only
+`sudo -n /usr/libexec/mdma/mdma-pkg sync|list-updates|update-all`, none taking input from the
+caller. The helper and `/etc/sudoers.d/mdma-console` (0440) ship in the mdma-console package;
+nothing is set up by hand.
+
+One-time bootstrap: a Pi on 0.43.0 or older cannot update its console through the page (no
+sudo, no helper). Install the released mdma-console from the official repo with `xbps-install`
+(as admin), recorded as a workaround because the old console can't update itself. Never copy
+binaries or files by hand.
 
 Breaking-protocol releases need all `mdma-*` packages updated together before judging health.
 develop builds go to stage2 via the `just deploy-*` recipes (the dev loop), not this path.
