@@ -76,6 +76,11 @@ impl InternalDownloadState {
         matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
     }
 
+    /// Whether the download has not ended yet.
+    fn is_in_flight(&self) -> bool {
+        !self.is_terminal()
+    }
+
     fn to_protocol(&self, error: &Option<String>) -> DownloadState {
         match self {
             InternalDownloadState::Queued => DownloadState::Queued,
@@ -192,7 +197,9 @@ pub struct BandcampService {
     cache: Mutex<DownloadCache>,
     /// Download queue
     download_queue: Mutex<VecDeque<QueuedDownload>>,
-    /// Active downloads
+    /// Downloads started this run, by id. Finished entries stay so
+    /// wait/list/cancel can read their final state; filter with
+    /// `is_in_flight` for in-flight.
     active_downloads: Mutex<HashMap<String, QueuedDownload>>,
     /// Completed downloads count
     downloads_completed: AtomicUsize,
@@ -589,7 +596,7 @@ impl BandcampService {
     fn client(&self) -> Result<BandcampClient, SourceError> {
         match self.load_jar() {
             Ok(jar) => {
-                tracing::info!(path = %self.config_files.cookies.display(), "Loaded cookies");
+                tracing::debug!(path = %self.config_files.cookies.display(), "Loaded cookies");
                 Ok(BandcampClient::new(jar))
             }
             Err(e) => {
@@ -706,7 +713,14 @@ impl BandcampService {
             SourceRequest::SetConfig { values } => self.set_config(values).await,
 
             SourceRequest::GetQueueStatus => SourceResponse::QueueStatus(QueueStatus {
-                active: self.active_downloads.lock().len(),
+                // Finished entries stay in the map for their final state to be
+                // read, so only the ones still in flight count.
+                active: self
+                    .active_downloads
+                    .lock()
+                    .values()
+                    .filter(|dl| dl.state.is_in_flight())
+                    .count(),
                 queued: self.download_queue.lock().len(),
                 completed: self.downloads_completed.load(Ordering::Relaxed),
                 failed: self.downloads_failed.load(Ordering::Relaxed),
@@ -1473,7 +1487,7 @@ impl BandcampService {
         for item in items {
             let id = item.id.as_str().to_string();
             let in_flight = queue.iter().any(|dl| dl.item.id.as_str() == id)
-                || active.get(&id).is_some_and(|dl| !dl.state.is_terminal());
+                || active.get(&id).is_some_and(|dl| dl.state.is_in_flight());
             wanted_ids.push(id.clone());
             if in_flight {
                 continue;
@@ -1878,7 +1892,7 @@ impl BandcampService {
         if let Some(mut dl) = queued {
             dl.state = InternalDownloadState::Cancelled;
             active.insert(id.to_string(), dl);
-        } else if let Some(dl) = active.get_mut(id).filter(|dl| !dl.state.is_terminal()) {
+        } else if let Some(dl) = active.get_mut(id).filter(|dl| dl.state.is_in_flight()) {
             dl.state = InternalDownloadState::Cancelled;
         }
     }
@@ -2664,6 +2678,13 @@ mod tests {
         make_service_with_library(dir, cookies, "ipc:///nonexistent/library.sock")
     }
 
+    async fn queue_status(service: &Arc<BandcampService>) -> QueueStatus {
+        match service.handle_request(SourceRequest::GetQueueStatus).await {
+            SourceResponse::QueueStatus(status) => status,
+            other => panic!("expected QueueStatus, got {other:?}"),
+        }
+    }
+
     fn make_service_with_library(
         dir: &std::path::Path,
         cookies: PathBuf,
@@ -3175,11 +3196,7 @@ mod tests {
     async fn queue_status_counts_the_queue_and_is_active_until_paused() {
         let dir = tempfile::tempdir().unwrap();
         let service = make_service(dir.path(), dir.path().join("missing.json"));
-        let queue = |response| match response {
-            SourceResponse::QueueStatus(status) => status,
-            other => panic!("expected QueueStatus, got {other:?}"),
-        };
-        let status = queue(service.handle_request(SourceRequest::GetQueueStatus).await);
+        let status = queue_status(&service).await;
         assert_eq!(
             (
                 status.active,
@@ -3192,8 +3209,30 @@ mod tests {
         assert_eq!(status.state, source_protocol::QueueState::Active);
 
         service.handle_request(SourceRequest::PauseAll).await;
-        let status = queue(service.handle_request(SourceRequest::GetQueueStatus).await);
+        let status = queue_status(&service).await;
         assert_eq!(status.state, source_protocol::QueueState::Paused);
+    }
+
+    #[tokio::test]
+    async fn queue_status_active_counts_only_downloads_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = make_service(dir.path(), dir.path().join("missing.json"));
+        for (id, state) in [
+            ("d", InternalDownloadState::Downloading),
+            ("c", InternalDownloadState::Completed),
+            ("f", InternalDownloadState::Failed),
+            ("x", InternalDownloadState::Cancelled),
+        ] {
+            service
+                .active_downloads
+                .lock()
+                .insert(id.to_string(), queued_download(id, state));
+        }
+        service.downloads_completed.store(1, Ordering::Relaxed);
+        service.downloads_failed.store(1, Ordering::Relaxed);
+
+        let status = queue_status(&service).await;
+        assert_eq!((status.active, status.completed, status.failed), (1, 1, 1));
     }
 
     #[tokio::test]

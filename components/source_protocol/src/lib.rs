@@ -686,10 +686,18 @@ pub enum QueueState {
 /// The download queue of a source with the `Purchases` capability.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueStatus {
+    /// Downloads in flight: started and not yet finished.
     pub active: usize,
+    /// Downloads waiting for their turn.
     pub queued: usize,
+    /// Downloads that finished successfully since the service started.
+    /// Cancelled downloads count in neither this nor `failed`.
     pub completed: usize,
+    /// Downloads that failed since the service started.
     pub failed: usize,
+    /// Whether queued downloads are started (`Active`) or held (`Paused`).
+    /// Pausing does not stop new items being queued or a running download
+    /// finishing. Says nothing about whether anything is running; see `active`.
     pub state: QueueState,
 }
 
