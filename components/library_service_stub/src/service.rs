@@ -753,8 +753,11 @@ impl LibraryService {
 /// This is a free function in `pub mod service` so the harness can call
 /// `library_service::service::run_ipc_server(...)` identically to the real crate.
 pub fn run_ipc_server(svc: Arc<LibraryService>, address: &str) -> Result<(), ServiceError> {
-    let server = IpcServer::bind(address)?;
+    serve(svc, &IpcServer::bind(address)?)
+}
 
+/// Serve requests on an already bound `server` until the socket closes.
+fn serve(svc: Arc<LibraryService>, server: &IpcServer) -> Result<(), ServiceError> {
     loop {
         match server.recv_raw() {
             Ok(msg) => {
@@ -899,28 +902,14 @@ mod tests {
             std::process::id()
         );
         let svc = empty_service();
-        let server_address = address.clone();
-        let server = std::thread::spawn(move || run_ipc_server(svc, &server_address));
+        // Bind before spawning, so the dial below cannot race the server thread.
+        let bound = IpcServer::bind(&address).expect("bind the stub server");
+        std::thread::spawn(move || serve(svc, &bound));
 
         let req = nng::Socket::new(nng::Protocol::Req0).expect("req socket");
         req.set_opt::<RecvTimeout>(Some(std::time::Duration::from_secs(2)))
             .expect("timeout");
-        // The server thread binds asynchronously; retry the dial briefly.
-        let mut dialed = false;
-        for _ in 0..50 {
-            if req.dial(&address).is_ok() {
-                dialed = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        if !dialed {
-            if server.is_finished() {
-                let outcome = server.join().expect("server thread panicked");
-                panic!("stub server exited before it could be dialed: {outcome:?}");
-            }
-            panic!("could not dial the stub server");
-        }
+        req.dial(&address).expect("dial the bound stub server");
 
         match exchange(&req, b"not json") {
             LibraryResponse::Error(ProtocolError::InvalidRequest { .. }) => {}

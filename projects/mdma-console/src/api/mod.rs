@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 pub mod bin;
 pub mod energy;
+pub mod inbox;
 pub mod library;
 pub mod marks;
 pub mod player;
@@ -91,7 +92,10 @@ pub fn routes() -> Router<Arc<AppState>> {
         )
         .route("/api/playlists/:name/sync", post(playlists::sync))
         .route("/api/inbox", get(system::inbox))
+        .route("/api/inbox/delete", post(inbox::delete))
+        .route("/api/inbox/ingest", post(inbox::ingest))
         .route("/api/packages", get(system::packages))
+        .route("/api/update-status", get(system::update_status))
         .route("/api/bin", get(bin::list).delete(bin::empty))
         .route("/api/bin/:id", delete(bin::purge))
         .route("/api/bin/:id/restore", post(bin::restore))

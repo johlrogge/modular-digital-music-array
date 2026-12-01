@@ -20,7 +20,8 @@
 #   - revision == template revision, short_desc == template short_desc
 #   - usr/bin/<pkgname> is an executable aarch64 ELF (every binary is named like its package)
 #   - run, log/run, finish, check, control/* are 0755; other files (and rootfs
-#     files) are 0755 iff the source has the x-bit, else 0644
+#     files) are 0755 iff the source has the x-bit, else 0644; etc/sudoers.d/* is 0440
+#     (and must pass visudo -cf where visudo exists); mdma-pkg refuses bad arguments (exit 2)
 #   - the same checks run on build/repository/aarch64/ (the published artifact)
 #   - nothing else is in the package: every file is the binary (usr/bin/<pkgname>),
 #     xbps metadata (props.plist, files.plist), INSTALL/REMOVE, files/<d>/**
@@ -172,6 +173,37 @@ static_check() {
             sh -n "$dir/$hook" 2>/dev/null || fail "$hook has a shell syntax error"
         fi
     done
+
+    # sudoers drop-ins: a broken one breaks sudo for every user, so they must parse (visudo from the
+    # sudo package; skipped, loudly, where it is not installed)
+    if [[ -d "$dir/files/rootfs/etc/sudoers.d" ]]; then
+        while IFS= read -r -d '' d; do
+            if command -v visudo >/dev/null 2>&1; then
+                visudo -cf "$dir/files/rootfs/etc/sudoers.d/$d" >/dev/null 2>&1 || fail "etc/sudoers.d/$d does not pass visudo -cf"
+            else
+                note "visudo not found: etc/sudoers.d/$d not syntax-checked"
+            fi
+        done < <(cd "$dir/files/rootfs/etc/sudoers.d" && find . -type f -printf '%P\0')
+    fi
+
+    # mdma-pkg (the console's privileged helper) refuses bad arguments before it runs anything
+    d="$dir/files/rootfs/usr/libexec/mdma/mdma-pkg"
+    if [[ -f "$d" ]]; then
+        sh -n "$d" 2>/dev/null || fail "mdma-pkg has a shell syntax error"
+        local args rc
+        # Only sync, list-updates and update-all exist, and none takes an argument: the old
+        # per-package update and restart are refused too.
+        for args in "" "bogus" "restart mdma-console" "sync extra" "list-updates extra" \
+            "update-all extra" "update-all mdma-console" "update-all;id" "update-all -- x" \
+            "update" "update x" "update mdma-console" "update vim" "update mdma-a;id" \
+            "update mdma-\$(id)" "update mdma-a/b" "update mdma-a mdma-b"; do
+            # Word-split on purpose: each case is a literal argument list.
+            # shellcheck disable=SC2086
+            rc=0
+            (set -f; sh "$d" $args >/dev/null 2>&1) || rc=$?
+            [[ $rc -eq 2 ]] || fail "mdma-pkg '$args' exited $rc, expected the refusal 2"
+        done
+    fi
 
     # version: template == Cargo.toml
     if cargo_toml="$(cargo_toml_for "$name")"; then
@@ -328,8 +360,30 @@ package_check() {
             fi
             cmp -s "$dir/files/rootfs/$rel" "$x/$rel" || fail "rootfs file $rel differs from srcpkg"
             mode="$(stat -c %a "$x/$rel")"
-            exp="$(data_file_mode "$dir/files/rootfs/$rel")"
+            exp="$(rootfs_file_mode "$rel" "$dir/files/rootfs/$rel")"
             [[ "$mode" = "$exp" ]] || fail "$rel mode is $mode, expected $exp"
+        done < <(cd "$dir/files/rootfs" && find . -type f -printf '%P\0')
+    fi
+
+    # Every entry is owned by root (xbps-create forces it) and every directory is 0755: read from
+    # the archive listing (GNU tar, numeric owners), because extracting as a normal user cannot
+    # show ownership. Every rootfs file must show up in the listing, so an empty or odd listing
+    # cannot pass.
+    local listing perm owner path
+    local -A listed=()
+    listing="$(tar --numeric-owner -tvf "$pkg")" || { fail "cannot list $pkg"; return; }
+    while read -r perm owner _ _ _ path; do
+        [[ -n "$path" ]] || continue
+        path="${path#./}"
+        listed["${path%/}"]=1
+        [[ "$owner" = 0/0 ]] || fail "$path is owned by $owner in the package, expected root (0/0)"
+        if [[ "$perm" = d* && "$perm" != drwxr-xr-x ]]; then
+            fail "directory $path is $perm in the package, expected drwxr-xr-x"
+        fi
+    done <<<"$listing"
+    if [[ -d "$dir/files/rootfs" ]]; then
+        while IFS= read -r -d '' rel; do
+            [[ -n "${listed[$rel]:-}" ]] || fail "rootfs file $rel is not in the archive listing"
         done < <(cd "$dir/files/rootfs" && find . -type f -printf '%P\0')
     fi
 }
@@ -382,6 +436,8 @@ verify_dir() {
 }
 
 if (( STATIC_ONLY == 0 )); then
+    # The ownership checks read the archive listing with GNU tar's --numeric-owner.
+    tar --version | grep -q 'GNU tar' || fail "needs GNU tar (the package listing is parsed)"
     WORK="$(mktemp -d)"
     trap 'rm -rf "$WORK"' EXIT
     verify_dir "$PACKAGES_DIR"

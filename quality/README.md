@@ -13,6 +13,10 @@ line coverage at a known commit, plus the number of console JS tests.
 - Coverage tolerates `COVERAGE_TOLERANCE_PCT` (0.1 points, a named constant in
   `scripts/ci/baseline-merge.ts`) to absorb rounding noise.
 
+`commit` is the HEAD the test counts were measured at. `coverage_commit` is the
+commit CI measured the coverage at (set by `update --coverage-from`, carried over
+otherwise; optional, and also recorded in `allowed_decreases` entries).
+
 `line_coverage_pct: null` means coverage has not been measured for that crate
 yet. The check then compares test counts only. It stays null until an
 `update --coverage-from` with CI's file covers the crate.
@@ -20,12 +24,16 @@ yet. The check then compares test counts only. It stays null until an
 ## Commands
 
 ```
-just test-baseline-check                                  # fail on any regression; writes target/test-baseline-measured.json
+just test-baseline-check                                  # fail on count regressions (coverage too in CI); writes target/test-baseline-measured.json
 just test-baseline-update                                 # ratchet test counts upward, refuse decreases, leave coverage alone
 just test-baseline-update --coverage-from <file>          # also take coverage from CI's measured file
 just test-baseline-update --coverage-from <file> --allow-local-coverage  # accept a file not measured in CI (needs --coverage-from)
 just test-baseline-update --allow-decrease "<reason>"     # deliberate decrease, reason is logged
 ```
+
+Outside CI, `test-baseline-check` only warns about coverage below the baseline
+(including cargo-llvm-cov being unavailable); it fails on test counts, the console
+JS count and crates gone. In CI (`CI` set) coverage findings fail as well.
 
 Coverage baselines come only from CI, never from a local run: coverage depends
 on timing and environment, so a laptop value can be higher than CI's and turn
@@ -47,6 +55,8 @@ file covers it.
 once, instrumented by `cargo-llvm-cov` (show-env flow, separate target dir
 `target/llvm-cov-target`), which yields both the test counts and the coverage.
 `update` only runs the tests, uninstrumented, for the counts.
+Each measurement starts from an empty coverage build dir (deleted first; slower, but deterministic, and it fails if stale `.profraw` remain).
+CI does not cache `target/llvm-cov-target`, so stale coverage artifacts are never restored.
 The laptop-only GUI crates `dj-workspace` and `bevy-app` are in the dev
 profile but excluded (`EXCLUDED_CRATES` in the script), since CI cannot build
 them. Without `cargo-llvm-cov` the script fails when `CI` is set and only

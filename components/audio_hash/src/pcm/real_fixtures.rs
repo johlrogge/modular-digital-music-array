@@ -233,7 +233,12 @@ fn symphonia_decodes_to_the_same_pcm_hash() {
 // --- mutation of real LPC streams ---
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(300))]
+    // A fixed seed: every run explores the same cases, so coverage is repeatable.
+    #![proptest_config(ProptestConfig {
+        cases: 300,
+        rng_seed: proptest::test_runner::RngSeed::Fixed(0x4d44_4d41),
+        ..ProptestConfig::default()
+    })]
 
     #[test]
     fn mutated_real_flac_never_panics_the_decoder(

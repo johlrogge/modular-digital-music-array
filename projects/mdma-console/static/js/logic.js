@@ -68,12 +68,12 @@ export function speakerRows(outputs, config) {
 /** The children worth rendering: everything but null, undefined and false (0 and "" stay). */
 export const shown = (kids) => (kids || []).filter((c) => c != null && c !== false);
 
-/** Rows for the upload result list from POST /upload ({ files: [{ file, success?, error? }] }): [{ name, ok, text }]. */
+/** Rows for the upload results of POST /upload: [{ name, ok, text }]. */
 export function uploadRows(data) {
   return (data && Array.isArray(data.files) ? data.files : []).map((f) => ({ name: f.file, ok: !f.error, text: f.error || "Added to the inbox" }));
 }
 
-/** One line for POST /ingest-all's answer ([{ path, success, pending, message }]); a pending file is still converting. */
+/** One line for POST /ingest-all's answer; a pending file is still converting. */
 export function ingestSummary(results) {
   const all = Array.isArray(results) ? results : [];
   if (!all.length) return "Nothing to ingest";
@@ -82,7 +82,7 @@ export function ingestSummary(results) {
   return "Ingested " + plural(all.length - failed - converting, "file") + (converting ? ", converting " + converting : "") + (failed ? ", " + failed + " failed" : "");
 }
 
-/** The files of GET /api/inbox ({ files: [{ path, state, attempt?, error? }], done: [{ path, warnings }] }). */
+/** The files of GET /api/inbox. */
 export const inboxFiles = (data) => (data && Array.isArray(data.files) ? data.files : []);
 
 /** True while a file is queued, converting or retrying: the page polls only then. */
@@ -94,7 +94,13 @@ export function fileNote(f) {
   return notes[f.state] || "";
 }
 
-/** Rows for the recently converted files of GET /api/inbox: [{ name, text }], the warnings if there are any. */
+/** Whether a row offers Ingest and Remove: not while the converter holds the file. */
+export const canActOn = (f) => ["idle", "failed"].includes(f.state);
+
+/** One line for an ingested file: the library's words when it said more than success. */
+export const ingestedOne = (r) => (r.pending ? "Converting " + r.path + " to FLAC" : r.message && r.message !== "File ingested successfully" ? r.message : "Ingested " + r.path);
+
+/** Rows for the recently converted files: [{ name, text }]. */
 export function doneRows(data) {
   return (data && Array.isArray(data.done) ? data.done : []).map((d) => ({ name: d.path, text: (d.warnings || []).join("; ") || "Added to the library" }));
 }
@@ -117,23 +123,22 @@ export function bandcampSummary(s) {
   };
 }
 
-/** The line that says how Bandcamp is: the status's words, "not running" when the source is unavailable (503), else why the status failed (`error`). */
+/** The line that says how Bandcamp is: the status's words, "not running" on a 503, else why the status failed. */
 export function bandcampLine(status, error) {
   if (!error) return bandcampSummary(status).auth;
   return classify(error) === "unavailable" ? bandcampSummary(null).auth : reason(error);
 }
 
-/** The package that is this console: updating it restarts the page's own server. */
-const SELF_PACKAGE = "mdma-console";
+/** Rows for the Updates page from GET /api/packages: [{ name, version, update }]. */
+export const packageRows = (list) => (Array.isArray(list) ? list : []).map((p) => ({ name: p.name, version: p.version, update: p.update_version || null }));
 
-/** Rows for the Updates page from GET /api/packages ([{ name, version, update_version }]): [{ name, version, update, self }], the console last (updating it restarts the page's server). */
-export function packageRows(list) {
-  const rows = (Array.isArray(list) ? list : []).map((p) => ({ name: p.name, version: p.version, update: p.update_version || null, self: p.name === SELF_PACKAGE }));
-  return [...rows.filter((r) => !r.self), ...rows.filter((r) => r.self)];
+/** How an update stands (from GET /api/update-status): null while it goes on, "" when done, else why it failed. */
+export function updateProgress(pending, rows, last) {
+  if (!last || last.state === "running") return null;
+  if (last.state === "failed") return last.code == null ? "interrupted (reboot or crash)" : "xbps-install failed with exit code " + last.code;
+  const left = pending.filter((p) => rows.some((r) => r.name === p.name && r.version === p.version));
+  return left.length ? "the update finished, but " + left.map((p) => p.name).join(", ") + " did not change" : "";
 }
-
-/** Whether the console has an update while other packages do too: those should go first. */
-export const consoleLast = (rows) => rows.some((r) => r.self && r.update) && rows.some((r) => !r.self && r.update);
 
 /** One line over the package rows: how many updates wait. */
 export function updatesSummary(rows) {
@@ -310,10 +315,10 @@ export function albumCovers(tracks, max = MOSAIC) {
   return out;
 }
 
-/** The ops that append `hashes` to the playlist `snap` ({ entries }); `duplicates` is "Skip" or "Keep". The workbench and the track menu's "Add to playlist" send this. */
+/** The ops that append `hashes` to the playlist `snap` ({ entries }); `duplicates` is "Skip" or "Keep". */
 export const appendOps = (snap, hashes, duplicates) => [{ op: "Insert", at: snap.entries.length, hashes, duplicates }];
 
-/** What an edit's answer `res` did: `wrote` (the server gives a `previous` only when it wrote) and `skipped`, the hashes it left out as duplicates. */
+/** What an edit's answer `res` did: `wrote` (it has a `previous`) and `skipped`, the duplicate hashes it left out. */
 export const editOutcome = (res) => ({ wrote: res.previous != null, skipped: res.skipped.map((s) => s.hash) });
 
 /** How many tracks the Insert ops `ops` ask to add. */

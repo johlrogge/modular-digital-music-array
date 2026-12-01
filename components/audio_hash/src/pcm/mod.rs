@@ -1371,7 +1371,12 @@ mod tests {
     use proptest::prelude::*;
 
     proptest! {
-        #![proptest_config(ProptestConfig::with_cases(256))]
+        // A fixed seed: every run explores the same cases, so coverage is repeatable.
+        #![proptest_config(ProptestConfig {
+            cases: 256,
+            rng_seed: proptest::test_runner::RngSeed::Fixed(0x4d44_4d41),
+            ..ProptestConfig::default()
+        })]
 
         #[test]
         fn mutated_valid_files_never_panic(

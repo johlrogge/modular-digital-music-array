@@ -381,11 +381,17 @@ fn an_aiff_in_the_inbox_at_startup_is_deduped_before_any_encode() {
     let again = rig.put("a.aiff", &bytes);
     let restarted = service_over(rig.music.path(), &rig.addrs, broken_flac());
     wait_for("the duplicate to be removed", || !again.exists());
-    // Nothing is held; at most the outcome of the clean-up itself is remembered.
-    assert!(restarted
-        .conversion_status()
-        .iter()
-        .all(|c| matches!(c.state, ConversionState::Done { .. })));
+    // The file goes while its job is still the one in hand, a moment before the
+    // worker records the outcome. Shutting down waits for the job in hand (it was
+    // taken: the file is gone), so the status is read once the job has ended.
+    restarted.shutdown_conversions();
+    // Nothing is held; the outcome of the clean-up itself is remembered.
+    let states = restarted.conversion_status();
+    assert_eq!(states.len(), 1, "{states:?}");
+    assert!(
+        matches!(states[0].state, ConversionState::Done { .. }),
+        "{states:?}"
+    );
 }
 
 // --- refusal and environment -------------------------------------------------
@@ -975,6 +981,143 @@ fn a_duplicate_job_stamps_its_tags_with_its_writer() {
         facts_of(&track, |v| matches!(v, MusicValue::Title(_))).any(|(_, s)| s.same_source(&other)),
         "the title is also stated by the job's writer"
     );
+}
+
+// --- deleting from the inbox -------------------------------------------------------
+
+impl Rig {
+    fn delete(&self, name: &str) -> IngestResult {
+        match self
+            .service
+            .handle_request(LibraryRequest::DeleteInboxFile {
+                path: InboxPath::new(name).unwrap(),
+            }) {
+            LibraryResponse::IngestResult(result) => result,
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+fn refusal(result: IngestResult) -> String {
+    match result {
+        IngestResult::Failure { message } => message,
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn deleting_an_inbox_file_removes_it() {
+    let rig = Rig::new(config());
+    let file = rig.put("song.mp3", b"mp3");
+    assert!(matches!(
+        rig.delete("song.mp3"),
+        IngestResult::Success { .. }
+    ));
+    assert!(!file.exists());
+}
+
+#[test]
+fn deleting_a_missing_inbox_file_fails() {
+    let rig = Rig::new(config());
+    std::fs::create_dir_all(rig.inbox()).unwrap();
+    let message = refusal(rig.delete("nope.mp3"));
+    assert!(message.contains("not found"), "{message}");
+}
+
+#[test]
+fn deleting_refuses_a_subpath() {
+    let rig = Rig::new(config());
+    std::fs::create_dir_all(rig.inbox().join("sub")).unwrap();
+    let inner = rig.inbox().join("sub").join("a.mp3");
+    std::fs::write(&inner, b"mp3").unwrap();
+    let message = refusal(rig.delete("sub/a.mp3"));
+    assert!(message.contains("top level"), "{message}");
+    assert!(inner.exists());
+}
+
+#[test]
+fn deleting_refuses_a_directory() {
+    let rig = Rig::new(config());
+    let dir = rig.inbox().join("folder");
+    std::fs::create_dir_all(&dir).unwrap();
+    let message = refusal(rig.delete("folder"));
+    assert!(message.contains("regular file"), "{message}");
+    assert!(dir.is_dir());
+}
+
+#[test]
+fn deleting_refuses_a_symlink_and_leaves_its_target() {
+    let rig = Rig::new(config());
+    let outside = rig.music.path().join("outside.mp3");
+    std::fs::write(&outside, b"mp3").unwrap();
+    std::fs::create_dir_all(rig.inbox()).unwrap();
+    let link = rig.inbox().join("link.mp3");
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    let message = refusal(rig.delete("link.mp3"));
+    assert!(message.contains("regular file"), "{message}");
+    assert!(link.symlink_metadata().is_ok());
+    assert!(outside.exists());
+}
+
+#[test]
+fn deleting_refuses_a_file_waiting_to_convert_or_retrying() {
+    let slow = RetryPolicy {
+        max_attempts: 5,
+        base_delay: Duration::from_secs(3600),
+        max_delay: Duration::from_secs(3600),
+    };
+    let rig = Rig::new(broken_flac().with_retry(slow));
+    let retrying = rig.put("r.aiff", &AiffBuilder::new().frames(2_000).build());
+    rig.ingest("r.aiff");
+    wait_for("the job to wait for its retry", || {
+        matches!(
+            rig.conversions().as_slice(),
+            [(_, ConversionState::Retrying { .. })]
+        )
+    });
+    let message = refusal(rig.delete("r.aiff"));
+    assert!(message.contains("converting"), "{message}");
+    assert!(retrying.exists());
+
+    // Queued: the worker is stopped, so the job is never taken.
+    rig.service.shutdown_conversions();
+    let queued = rig.put("q.aiff", &AiffBuilder::new().frames(2_100).build());
+    rig.ingest("q.aiff");
+    let message = refusal(rig.delete("q.aiff"));
+    assert!(message.contains("converting"), "{message}");
+    assert!(queued.exists());
+}
+
+#[test]
+fn deleting_a_file_the_conversion_gave_up_on_is_allowed() {
+    let rig = Rig::new(broken_flac());
+    let file = rig.put("e.aiff", &AiffBuilder::new().frames(3_000).build());
+    rig.ingest("e.aiff");
+    wait_for("the job to give up", || {
+        matches!(
+            rig.conversions().as_slice(),
+            [(_, ConversionState::Failed { .. })]
+        )
+    });
+    assert_eq!(job_files(rig.music.path()).len(), 1, "the job's sidecar");
+    assert!(matches!(rig.delete("e.aiff"), IngestResult::Success { .. }));
+    assert!(!file.exists());
+    // A new file of the same name must not inherit the old job's writer and facts.
+    assert_eq!(job_files(rig.music.path()), Vec::<String>::new());
+}
+
+#[test]
+fn a_symlink_in_the_inbox_is_not_listed() {
+    let rig = Rig::new(config());
+    rig.put("real.mp3", b"mp3");
+    std::os::unix::fs::symlink(rig.inbox().join("real.mp3"), rig.inbox().join("link.mp3")).unwrap();
+    let listed: Vec<String> = rig
+        .service
+        .get_inbox_queue()
+        .iter()
+        .map(|p| p.as_str().to_string())
+        .collect();
+    assert_eq!(listed, ["real.mp3"]);
 }
 
 // --- startup ---------------------------------------------------------------------

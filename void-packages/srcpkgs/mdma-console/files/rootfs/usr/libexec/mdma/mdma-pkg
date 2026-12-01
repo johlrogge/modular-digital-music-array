@@ -1,0 +1,145 @@
+#!/bin/sh
+# The one privileged path of the MDMA console (mdma-console package, root:root 0755).
+#
+# The console runs as the unprivileged 'mdma' user. /etc/sudoers.d/mdma-console lets it run this
+# script, and only this script, as root without a password:
+#
+#   sudo -n /usr/libexec/mdma/mdma-pkg <subcommand>
+#
+# Subcommands (anything else is refused, exit 2):
+#   sync            xbps-install -S        refresh the package index
+#   list-updates    xbps-install -un       dry run; exit 17 means nothing to do
+#   update-all      update every installed MDMA package in one transaction, detached; returns at
+#                   once. Exit 3: an update is already running.
+#
+# No subcommand takes input from the caller. update-all lists the installed packages itself
+# (xbps-query -l, names matching mdma-[a-z0-9-]+ or exactly 'beacon'); nothing the caller sends
+# reaches a shell. The MDMA packages are deployed together (ADR-004), so there is no per-package
+# update.
+#
+# Restarts: there is no restart subcommand. Each package's INSTALL script restarts its own
+# service on upgrade, and that is the only restart.
+#
+# update-all must survive the console being restarted halfway (updating mdma-console does exactly
+# that), so xbps-install runs in its own session with its output in a log file, not in a pipe
+# back to the console, where a broken pipe would kill it. State, readable without sudo:
+#   /var/log/mdma-update/all.log      what xbps-install said
+#   /var/log/mdma-update/all.status   "running", then the exit code once it ended
+
+set -eu
+LC_ALL=C
+export LC_ALL
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+umask 022
+
+LOG_DIR=/var/log/mdma-update
+LOG=$LOG_DIR/all.log
+STATUS=$LOG_DIR/all.status
+LOCK=/run/mdma-pkg.lock
+
+refuse() {
+    echo "mdma-pkg: $*" >&2
+    exit 2
+}
+
+# mdma-[a-z0-9-]+ or beacon
+valid_package() {
+    case "$1" in
+        beacon) return 0 ;;
+        mdma-*) ;;
+        *) return 1 ;;
+    esac
+    rest=${1#mdma-}
+    [ -n "$rest" ] || return 1
+    case "$rest" in
+        *[!a-z0-9-]*) return 1 ;;
+    esac
+    return 0
+}
+
+# The installed MDMA packages, one per line: name-version -> name, valid names only.
+installed_packages() {
+    list=$(xbps-query -l) || refuse "xbps-query -l failed"
+    echo "$list" | while read -r state nv _; do
+        [ "$state" = ii ] || continue
+        name=${nv%-[0-9]*}
+        if valid_package "$name"; then
+            echo "$name"
+        fi
+    done
+}
+
+[ "$#" -ge 1 ] || refuse "usage: mdma-pkg sync | list-updates | update-all"
+cmd=$1
+case "$cmd" in
+    sync | list-updates | update-all) ;;
+    *) refuse "unknown subcommand: $cmd" ;;
+esac
+[ "$#" -eq 1 ] || refuse "$cmd takes no arguments"
+
+case "$cmd" in
+    sync)
+        exec xbps-install -S
+        ;;
+    list-updates)
+        exec xbps-install -un
+        ;;
+    update-all)
+        command -v setsid >/dev/null 2>&1 || refuse "setsid not found"
+        command -v flock >/dev/null 2>&1 || refuse "flock not found"
+
+        # One update at a time. The lock is held on fd 9, which the detached update inherits, so
+        # it stays held until the update ends. Any process the update starts that outlives it
+        # (a service an INSTALL script launched, say) inherits fd 9 as well and keeps the lock
+        # until it exits, so a later update is then refused: the console reads that as running.
+        exec 9>"$LOCK"
+        if ! flock -n 9; then
+            echo "mdma-pkg: an update is already running" >&2
+            exit 3
+        fi
+
+        pkgs=$(installed_packages)
+        [ -n "$pkgs" ] || refuse "no MDMA packages installed"
+
+        # A fresh, root-owned directory and fresh files: noclobber means a symlink left at either
+        # path is never written through.
+        install -d -o root -g root -m 0755 "$LOG_DIR"
+        rm -f "$LOG" "$STATUS" "$STATUS.tmp"
+        set -C
+        echo running >"$STATUS"
+        : >"$LOG"
+
+        # All values are positional arguments of the detached shell, never interpolated into its
+        # script. The index is synced without -y, so a new repository key is never accepted
+        # unattended (stdin is /dev/null). xbps must be up to date before it can update anything
+        # else (Void refuses otherwise), so it goes first; exit 17 is "nothing to do". The status
+        # file is written whole and moved into place.
+        # shellcheck disable=SC2086
+        setsid sh -c '
+            status=$1
+            log=$2
+            shift 2
+            xbps-install -S </dev/null
+            rc=$?
+            if [ "$rc" -eq 0 ]; then
+                xbps-install -uy xbps
+                rc=$?
+                [ "$rc" -eq 17 ] && rc=0
+            fi
+            if [ "$rc" -eq 0 ]; then
+                xbps-install -uy "$@"
+                rc=$?
+                [ "$rc" -eq 17 ] && rc=0
+            fi
+            echo "xbps-install finished with exit code $rc"
+            rm -f "$status.tmp"
+            set -C
+            echo "$rc" >"$status.tmp" && mv -f "$status.tmp" "$status"
+        ' mdma-pkg-update "$STATUS" "$LOG" $pkgs </dev/null >>"$LOG" 2>&1 &
+        echo "update started, log: $LOG"
+        ;;
+    *)
+        refuse "unknown subcommand: $cmd"
+        ;;
+esac

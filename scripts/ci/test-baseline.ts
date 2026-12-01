@@ -17,7 +17,14 @@
 // CI is set; locally it warns and checks test counts only (crates with a numeric
 // baseline coverage then fail with a clear message).
 
-import { type Baseline, compare, type Crate, mergeBaseline } from "./baseline-merge.ts";
+import {
+  type Baseline,
+  compare,
+  type Crate,
+  type Findings,
+  mergeBaseline,
+  nextCoverageCommit,
+} from "./baseline-merge.ts";
 
 const BASELINE_PATH = "quality/test-baseline.json";
 const MEASURED_PATH = "target/test-baseline-measured.json";
@@ -103,10 +110,24 @@ async function measureTests(withCoverage: boolean) {
 
   const prefix = withCoverage ? covPrefix() : "";
   if (withCoverage) {
-    const clean = await sh(`export CARGO_TARGET_DIR='${COV_TARGET_DIR}' && ` + cargo("llvm-cov clean --workspace"));
-    if (clean.code !== 0) {
-      console.error(clean.stderr);
-      throw new Error("cargo llvm-cov clean failed");
+    // Brute force: llvm-cov clean / cargo clean -p miss stale test binaries under the
+    // polylith-generated manifest, and llvm-cov then maps fresh profraw to stale objects.
+    await Deno.remove(COV_TARGET_DIR, { recursive: true }).catch((e) => {
+      if (!(e instanceof Deno.errors.NotFound)) throw e;
+    });
+    const stale: string[] = [];
+    try {
+      for await (const e of Deno.readDir(COV_TARGET_DIR)) {
+        if (e.isFile && e.name.endsWith(".profraw")) stale.push(e.name);
+      }
+    } catch (e) {
+      if (!(e instanceof Deno.errors.NotFound)) throw e;
+    }
+    if (stale.length > 0) {
+      throw new Error(
+        `removing the coverage dir left ${stale.length} .profraw file(s) in ${COV_TARGET_DIR}; ` +
+          "coverage would merge stale data and not be deterministic",
+      );
     }
   }
 
@@ -245,21 +266,24 @@ async function loadBaseline(): Promise<Baseline> {
   }
 }
 
-// Every way the measurement falls below the baseline, as human-readable lines.
-function regressions(base: Baseline, m: Measurement): string[] {
-  const bad: string[] = [];
+// Every way the measurement falls below the baseline, as human-readable lines,
+// split into count findings (always fatal) and coverage findings (fatal only in CI).
+function regressions(base: Baseline, m: Measurement): Findings {
+  const counts: string[] = [];
+  const coverage: string[] = [];
   for (const name of Object.keys(m.crates)) {
     if (!(name in base.crates)) {
-      bad.push(`${name}: new crate missing from ${BASELINE_PATH}; add it with: just test-baseline-update`);
+      counts.push(`${name}: new crate missing from ${BASELINE_PATH}; add it with: just test-baseline-update`);
     }
   }
   for (const [name, b] of Object.entries(base.crates)) {
     const cur = m.crates[name];
     if (cur && b.line_coverage_pct !== null && (!m.coverage_available || cur.line_coverage_pct === null)) {
-      bad.push(`${name}: baseline has coverage ${b.line_coverage_pct}% but cargo-llvm-cov is not available`);
+      coverage.push(`${name}: baseline has coverage ${b.line_coverage_pct}% but cargo-llvm-cov is not available`);
     }
   }
-  return [...bad, ...compare(base, m, m.coverage_available)];
+  const found = compare(base, m, m.coverage_available);
+  return { counts: [...counts, ...found.counts], coverage: [...coverage, ...found.coverage] };
 }
 
 async function check() {
@@ -290,7 +314,13 @@ async function check() {
       2,
     ) + "\n",
   );
-  const bad = regressions(base, m);
+  const found = regressions(base, m);
+  // CI's measurement is the reference for coverage; laptop numbers differ slightly.
+  const bad = IN_CI ? [...found.counts, ...found.coverage] : [...found.counts];
+  if (!IN_CI && found.coverage.length > 0) {
+    console.warn("Coverage below CI baseline (warning only outside CI; CI is the reference):");
+    for (const w of found.coverage) console.warn("  - " + w);
+  }
   if (m.tests_failed) bad.unshift("cargo test failed; fix the failing tests first");
   if (bad.length > 0) {
     console.error("Test baseline check FAILED:");
@@ -305,7 +335,7 @@ async function check() {
 async function loadCoverageFile(
   file: string,
   allowLocal: boolean,
-): Promise<Record<string, { line_coverage_pct: number | null }>> {
+): Promise<{ crates: Record<string, { line_coverage_pct: number | null }>; commit: string }> {
   let j;
   try {
     j = JSON.parse(await Deno.readTextFile(file));
@@ -331,15 +361,15 @@ async function loadCoverageFile(
     }
   }
   if (refuse.length > 0) throw new Error(`Refusing ${file}:\n  - ` + refuse.join("\n  - "));
-  return j.crates;
+  return { crates: j.crates, commit: j.commit };
 }
 
 async function update(allowDecrease: string | null, coverageFile: string | null, allowLocal: boolean) {
   const base = await loadBaseline().catch(() => null);
-  const coverageFrom = coverageFile !== null ? await loadCoverageFile(coverageFile, allowLocal) : null;
+  const coverage = coverageFile !== null ? await loadCoverageFile(coverageFile, allowLocal) : null;
   const m = await measure(false);
   if (m.tests_failed) throw new Error("cargo test failed; fix the failing tests first");
-  const merged = mergeBaseline(base, m.crates, m.console_js_tests, coverageFrom, allowDecrease !== null);
+  const merged = mergeBaseline(base, m.crates, m.console_js_tests, coverage?.crates ?? null, allowDecrease !== null);
   const decreases = merged.decreases;
   if (decreases.length > 0 && allowDecrease === null) {
     console.error("Refusing to lower the baseline:");
@@ -350,15 +380,22 @@ async function update(allowDecrease: string | null, coverageFile: string | null,
   const crates = merged.crates;
   const commit = (await sh("git rev-parse --short HEAD")).stdout.trim();
   const date = new Date().toISOString().slice(0, 10);
+  const coverageCommit = nextCoverageCommit(base, coverage?.commit ?? null);
   const next: Baseline = {
     measured_at: date,
     commit,
+    ...(coverageCommit !== undefined ? { coverage_commit: coverageCommit } : {}),
     console_js_tests: merged.console_js_tests,
     crates,
   };
   const history = [...(base?.allowed_decreases ?? [])];
   if (allowDecrease !== null && decreases.length > 0) {
-    history.push({ date, commit, reason: allowDecrease });
+    history.push({
+      date,
+      commit,
+      ...(coverage ? { coverage_commit: coverageCommit } : {}),
+      reason: allowDecrease,
+    });
   }
   if (history.length > 0) next.allowed_decreases = history;
   await Deno.writeTextFile(BASELINE_PATH, JSON.stringify(next, null, 2) + "\n");

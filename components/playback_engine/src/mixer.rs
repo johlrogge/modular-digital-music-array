@@ -24,6 +24,10 @@ pub struct Promotion {
     pub promoted_id: u64,
 }
 
+/// The promotion record was being written during a read; read it again.
+#[derive(Debug, PartialEq, Eq)]
+struct MidWrite;
+
 /// One coherent-enough read of the mixer's published state; see
 /// [`MixerStatus::snapshot`] for exactly what that guarantees.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,24 +117,40 @@ impl MixerStatus {
     /// inside it). Only for non-real-time readers (the engine / server
     /// thread): never call this from the output callback.
     pub fn last_promotion(&self) -> Option<Promotion> {
+        self.last_promotion_retrying(std::hint::spin_loop)
+    }
+
+    /// [`last_promotion`](Self::last_promotion), calling `wait` before each re-read.
+    fn last_promotion_retrying(&self, mut wait: impl FnMut()) -> Option<Promotion> {
         loop {
-            let s1 = self.promo_seq.load(Ordering::Acquire);
-            if s1 == 0 {
-                return None;
+            match self.read_promotion() {
+                Ok(promotion) => return promotion,
+                Err(MidWrite) => wait(),
             }
-            if s1 % 2 == 1 {
-                std::hint::spin_loop();
-                continue;
-            }
-            let boundary_sample = self.promo_boundary.load(Ordering::Relaxed);
-            let promoted_id = self.promo_id.load(Ordering::Relaxed);
-            fence(Ordering::Acquire);
-            if self.promo_seq.load(Ordering::Relaxed) == s1 {
-                return Some(Promotion {
-                    boundary_sample,
-                    promoted_id,
-                });
-            }
+        }
+    }
+
+    /// One read attempt of the seqlock: `Err` when the writer was (or became)
+    /// active, so the pair read may be torn and must be read again.
+    fn read_promotion(&self) -> Result<Option<Promotion>, MidWrite> {
+        let s1 = self.promo_seq.load(Ordering::Acquire);
+        if s1 == 0 {
+            return Ok(None);
+        }
+        if s1 % 2 == 1 {
+            return Err(MidWrite);
+        }
+        let boundary_sample = self.promo_boundary.load(Ordering::Relaxed);
+        let promoted_id = self.promo_id.load(Ordering::Relaxed);
+        fence(Ordering::Acquire);
+        let s2 = self.promo_seq.load(Ordering::Relaxed);
+        if s2 == s1 {
+            Ok(Some(Promotion {
+                boundary_sample,
+                promoted_id,
+            }))
+        } else {
+            Err(MidWrite)
         }
     }
 
@@ -329,6 +349,32 @@ mod tests {
             },
             producer,
         )
+    }
+
+    #[test]
+    fn a_promotion_read_during_a_write_is_read_again_once_the_write_ends() {
+        let status = MixerStatus::default();
+        // A write in progress: the sequence is odd.
+        status.promo_seq.store(1, Ordering::Release);
+        assert_eq!(status.read_promotion(), Err(MidWrite));
+
+        // The writer finishes while the reader waits to retry.
+        let mut waits = 0;
+        let promotion = status.last_promotion_retrying(|| {
+            waits += 1;
+            status.promo_boundary.store(42, Ordering::Relaxed);
+            status.promo_id.store(7, Ordering::Relaxed);
+            status.promo_seq.store(2, Ordering::Release);
+        });
+        assert_eq!(waits, 1);
+        assert_eq!(
+            promotion,
+            Some(Promotion {
+                boundary_sample: 42,
+                promoted_id: 7
+            })
+        );
+        assert_eq!(status.last_promotion(), promotion);
     }
 
     fn drain(c: &mut HeapConsumer<f32>) -> Vec<f32> {

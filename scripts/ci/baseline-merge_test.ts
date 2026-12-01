@@ -1,4 +1,4 @@
-import { type Baseline, compare, mergeBaseline } from "./baseline-merge.ts";
+import { type Baseline, compare, mergeBaseline, nextCoverageCommit } from "./baseline-merge.ts";
 
 // No external assert dependency: the CI shell may be offline.
 function assertEquals(actual: unknown, expected: unknown) {
@@ -17,6 +17,14 @@ const base: Baseline = {
   },
 };
 const tests = { a: { tests: 12 }, b: { tests: 5 } };
+
+Deno.test("coverage_commit comes from the file (shortened), else carries over, else absent", () => {
+  const full = "f20843aa" + "0".repeat(32);
+  assertEquals(nextCoverageCommit(base, full), "f20843aa");
+  assertEquals(nextCoverageCommit({ ...base, coverage_commit: "1234abcd" }, null), "1234abcd");
+  assertEquals(nextCoverageCommit(base, null), undefined);
+  assertEquals(nextCoverageCommit(null, null), undefined);
+});
 
 Deno.test("coverage is taken from the file as-is, even below the old value within tolerance", () => {
   const m = mergeBaseline(base, tests, 35, { a: { line_coverage_pct: 89.95 } }, false);
@@ -72,31 +80,47 @@ const cur = (a: number, cov: number | null, js = 35) => ({
   console_js_tests: js,
 });
 
+const clean = { counts: [], coverage: [] };
+
 Deno.test("compare: equal or better is clean", () => {
-  assertEquals(compare(base, cur(10, 90), true), []);
-  assertEquals(compare(base, cur(11, 90.05), true), []);
+  assertEquals(compare(base, cur(10, 90), true), clean);
+  assertEquals(compare(base, cur(11, 90.05), true), clean);
 });
 
-Deno.test("compare: test count drop", () => {
-  assertEquals(compare(base, cur(9, 90), true).length, 1);
+Deno.test("compare: test count drop is a count finding", () => {
+  const f = compare(base, cur(9, 90), true);
+  assertEquals(f.counts.length, 1);
+  assertEquals(f.coverage, []);
 });
 
-Deno.test("compare: coverage drop beyond tolerance only", () => {
-  assertEquals(compare(base, cur(10, 89.95), true), []);
-  assertEquals(compare(base, cur(10, 89.8), true).length, 1);
+Deno.test("compare: coverage drop beyond tolerance is a coverage finding", () => {
+  assertEquals(compare(base, cur(10, 89.95), true), clean);
+  const f = compare(base, cur(10, 89.8), true);
+  assertEquals(f.counts, []);
+  assertEquals(f.coverage.length, 1);
 });
 
 Deno.test("compare: coverage ignored when unavailable or unmeasured", () => {
-  assertEquals(compare(base, cur(10, 50), false), []);
-  assertEquals(compare(base, cur(10, null), true), []);
+  assertEquals(compare(base, cur(10, 50), false), clean);
+  assertEquals(compare(base, cur(10, null), true), clean);
 });
 
-Deno.test("compare: crate gone", () => {
+Deno.test("compare: crate gone is a count finding", () => {
   const c = cur(10, 90);
   delete (c.crates as Record<string, unknown>).b;
-  assertEquals(compare(base, c, true).length, 1);
+  const f = compare(base, c, true);
+  assertEquals(f.counts.length, 1);
+  assertEquals(f.coverage, []);
 });
 
-Deno.test("compare: console JS count drop", () => {
-  assertEquals(compare(base, cur(10, 90, 34), true).length, 1);
+Deno.test("compare: console JS count drop is a count finding", () => {
+  const f = compare(base, cur(10, 90, 34), true);
+  assertEquals(f.counts.length, 1);
+  assertEquals(f.coverage, []);
+});
+
+Deno.test("compare: count and coverage findings are reported together", () => {
+  const f = compare(base, cur(9, 80), true);
+  assertEquals(f.counts.length, 1);
+  assertEquals(f.coverage.length, 1);
 });

@@ -598,15 +598,17 @@ mod tests {
     }
 
     /// Consume samples as the output would until `Loaded` satisfies `done`;
-    /// returns that `Loaded`. Fails after 5 s.
+    /// returns that `Loaded`. The engine is driven by hand (nothing runs in the
+    /// background), so this counts pulls instead of waiting.
     fn pull_until_loaded(
         server: &mut Server,
         what: &str,
         done: impl Fn(&StreamTrackInfo) -> bool,
     ) -> StreamTrackInfo {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            server.engine.pull_for_test(2_048);
+        for _ in 0..playback_engine::PULL_LIMIT {
+            server
+                .engine
+                .pull_for_test(playback_engine::PULL_BLOCK_SAMPLES);
             let StreamResponse::Loaded {
                 info: Some(info), ..
             } = server.handle_loaded()
@@ -616,12 +618,8 @@ mod tests {
             if done(&info) {
                 return info;
             }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "timed out waiting for {what}; Loaded: {info:?}"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(1));
         }
+        panic!("never reached {what}");
     }
 
     /// A seek while playing must leave the track playing: position moves on

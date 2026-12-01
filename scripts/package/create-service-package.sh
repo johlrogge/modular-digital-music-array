@@ -112,9 +112,9 @@ ROOTFS="$SRCPKG/files/rootfs"
 if [[ -d "$ROOTFS" ]]; then
     echo "  -> Copying rootfs overlay..."
     cp -a "$ROOTFS/." "$PACKAGE_DIR/"
-    # Normalised: 755 if the source has the user x-bit, else 644.
+    # Normalised: 755 if the source has the user x-bit, else 644 (440 for sudoers drop-ins).
     while IFS= read -r -d '' rel; do
-        chmod "$(data_file_mode "$ROOTFS/$rel")" "$PACKAGE_DIR/$rel"
+        chmod "$(rootfs_file_mode "$rel" "$ROOTFS/$rel")" "$PACKAGE_DIR/$rel"
     done < <(cd "$ROOTFS" && find . -type f -printf '%P\0')
 fi
 
@@ -147,6 +147,10 @@ while read -r name; do
         fi
     done < <(cd "$dest" && find . -type f -printf '%P\0')
 done < <(srcpkg_service_dirs "$SRCPKG")
+
+# Every directory in the package is 0755, whatever the umask or the source checkout had (xbps
+# applies the recorded mode to a directory the package creates, e.g. /etc/sudoers.d).
+find "$PACKAGE_DIR" -type d -exec chmod 755 {} +
 
 # ---------------------------------------------------------------------------
 # INSTALL / REMOVE (verbatim)

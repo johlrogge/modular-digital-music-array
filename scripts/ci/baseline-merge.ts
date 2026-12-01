@@ -12,9 +12,20 @@ export interface Crate {
 export interface Baseline {
   measured_at: string;
   commit: string;
+  // Short commit CI measured the coverage at; absent until a --coverage-from update.
+  coverage_commit?: string;
   console_js_tests: number;
   crates: Record<string, Crate>;
-  allowed_decreases?: { date: string; commit: string; reason: string }[];
+  allowed_decreases?: { date: string; commit: string; coverage_commit?: string; reason: string }[];
+}
+
+// The coverage commit for the next baseline: the (short) one from the coverage
+// file when given, otherwise carried over from the old baseline (may be absent).
+export function nextCoverageCommit(
+  base: Baseline | null,
+  coverageCommit: string | null,
+): string | undefined {
+  return coverageCommit !== null ? coverageCommit.slice(0, 8) : base?.coverage_commit;
 }
 
 export interface Merged {
@@ -24,35 +35,44 @@ export interface Merged {
   decreases: string[];
 }
 
+export interface Findings {
+  // Crates gone, test counts and the console JS count below the baseline.
+  counts: string[];
+  // Coverage below the baseline beyond the tolerance.
+  coverage: string[];
+}
+
 // The four rules shared by `check` and `update`: every way `current` falls below
-// `base`, human-readable. Coverage is only compared when coverageAvailable and both
+// `base`, human-readable, split into count and coverage findings so callers can
+// treat them differently. Coverage is only compared when coverageAvailable and both
 // values are known; reporting a missing coverage measurement is the caller's job.
 export function compare(
   base: Baseline,
   current: { crates: Record<string, Crate>; console_js_tests: number },
   coverageAvailable: boolean,
-): string[] {
-  const bad: string[] = [];
+): Findings {
+  const counts: string[] = [];
+  const coverage: string[] = [];
   for (const [name, b] of Object.entries(base.crates)) {
     const cur = current.crates[name];
     if (!cur) {
-      bad.push(`${name}: in the baseline but no longer in the workspace (just test-baseline-update --allow-decrease "<reason>")`);
+      counts.push(`${name}: in the baseline but no longer in the workspace (just test-baseline-update --allow-decrease "<reason>")`);
       continue;
     }
-    if (cur.tests < b.tests) bad.push(`${name}: tests ${cur.tests} < baseline ${b.tests}`);
+    if (cur.tests < b.tests) counts.push(`${name}: tests ${cur.tests} < baseline ${b.tests}`);
     if (
       coverageAvailable && b.line_coverage_pct !== null && cur.line_coverage_pct !== null &&
       cur.line_coverage_pct < b.line_coverage_pct - COVERAGE_TOLERANCE_PCT
     ) {
-      bad.push(
+      coverage.push(
         `${name}: coverage ${cur.line_coverage_pct}% < baseline ${b.line_coverage_pct}% (tolerance ${COVERAGE_TOLERANCE_PCT})`,
       );
     }
   }
   if (current.console_js_tests < base.console_js_tests) {
-    bad.push(`console_js_tests: ${current.console_js_tests} < baseline ${base.console_js_tests}`);
+    counts.push(`console_js_tests: ${current.console_js_tests} < baseline ${base.console_js_tests}`);
   }
-  return bad;
+  return { counts, coverage };
 }
 
 // Merge a local measurement (test counts, console JS count) with coverage taken
@@ -84,9 +104,10 @@ export function mergeBaseline(
       line_coverage_pct: ci ?? old?.line_coverage_pct ?? null,
     };
   }
-  const decreases = base
+  const found = base
     ? compare(base, { crates: current, console_js_tests: consoleJsTests }, coverageFrom !== null)
-    : [];
+    : { counts: [], coverage: [] };
+  const decreases = [...found.counts, ...found.coverage];
   return {
     crates,
     console_js_tests: base && !allowDecrease

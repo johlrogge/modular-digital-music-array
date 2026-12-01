@@ -2536,7 +2536,8 @@ impl LibraryService {
                 entries
                     .filter_map(|e| e.ok())
                     .map(|e| e.path())
-                    .filter(|p| p.is_file())
+                    // Regular files only: a symlink is not one (delete refuses it too).
+                    .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file()))
                     .filter(|p| {
                         // Exclude AppleDouble sidecar files created by macOS Finder/SMB.
                         // These are named ._<filename> and contain HFS+ metadata, not audio.
@@ -2804,23 +2805,42 @@ impl LibraryService {
 
     /// Delete a file from the inbox without ingesting
     fn delete_inbox_file(&self, inbox_path: &InboxPath) -> IngestResult {
+        let name = inbox_path.as_str();
+        let failure = |message: String| IngestResult::Failure { message };
+
+        // Only the files the inbox queue lists: top level, no subpaths.
+        if name.contains('/') {
+            return failure(format!("Only top level inbox files can be deleted: {name}"));
+        }
         let path = self.resolve_inbox_path(inbox_path);
 
-        if !path.exists() {
-            return IngestResult::Failure {
-                message: format!("File not found: {}", inbox_path.as_str()),
-            };
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return failure(format!("File not found: {name}"));
+            }
+            Err(e) => return failure(format!("Failed to delete: {e}")),
+        };
+        if !metadata.file_type().is_file() {
+            return failure(format!("Not a regular file: {name}"));
+        }
+        if self.conversions.holds(&path) {
+            return failure(format!(
+                "Cannot delete {name} while it is waiting to be converted or converting"
+            ));
         }
 
         match std::fs::remove_file(&path) {
-            Ok(()) => IngestResult::Success {
-                hash: None,
-                message: format!("Deleted: {}", inbox_path.as_str()),
-                warnings: Vec::new(),
-            },
-            Err(e) => IngestResult::Failure {
-                message: format!("Failed to delete: {}", e),
-            },
+            Ok(()) => {
+                // A job context left behind would give a new file of this name the old writer and facts.
+                self.remove_job_context(&path);
+                IngestResult::Success {
+                    hash: None,
+                    message: format!("Deleted: {name}"),
+                    warnings: Vec::new(),
+                }
+            }
+            Err(e) => failure(format!("Failed to delete: {e}")),
         }
     }
 
