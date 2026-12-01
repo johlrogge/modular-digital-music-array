@@ -8,9 +8,10 @@ use crate::source::import::{finish_import, follow_import_job, is_terminal_phase}
 use color_eyre::eyre::eyre;
 use color_eyre::Result;
 use hicli::{Arg, Success};
-use mdma_client::SourceClient;
+use mdma_client::{SourceClient, SourceName, SourceRequestError};
 use source_protocol::{
-    CheckPhase, ItemCheckOutcome, ItemCheckResult, SourceError, SourceRequest, SourceResponse,
+    CheckPhase, ItemCheckOutcome, ItemCheckResult, QueueState, QueueStatus, RequestKind,
+    SourceConfig, SourceDescription, SourceError, SourceRequest, SourceResponse,
 };
 use std::convert::Infallible;
 use std::str::FromStr;
@@ -49,16 +50,16 @@ fn sources_in(dir: &std::path::Path, typed: &str) -> Vec<hicli::Candidate> {
 }
 
 impl FromStr for SourceArg {
-    type Err = Infallible;
+    type Err = <mdma_client::SourceName as FromStr>::Err;
 
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
-        Ok(Self(mdma_client::SourceName::new(s)))
+        s.parse().map(Self)
     }
 }
 
 impl SourceArg {
-    pub(crate) fn as_str(&self) -> &str {
-        self.0.as_str()
+    pub(crate) fn name(&self) -> &mdma_client::SourceName {
+        &self.0
     }
 }
 
@@ -134,7 +135,7 @@ pub(crate) fn list(ctx: &Ctx) -> Result<()> {
 /// [`interpret_source`]; error responses are reported as they are.
 fn source_call<T>(
     source: &SourceClient,
-    name: &str,
+    name: &SourceName,
     request: &SourceRequest,
     accept: impl FnOnce(SourceResponse) -> Option<T>,
 ) -> Result<T> {
@@ -142,14 +143,30 @@ fn source_call<T>(
 }
 
 /// Like [`source_call`], with `on_error` deciding how an error response is reported.
+/// A source that is not installed reads "source 'x' is not installed"
+/// (`SourceRequestError::NotInstalled`), whichever command asked.
 fn source_call_with<T>(
     source: &SourceClient,
-    name: &str,
+    name: &SourceName,
     request: &SourceRequest,
     on_error: impl FnOnce(SourceError) -> color_eyre::Report,
     accept: impl FnOnce(SourceResponse) -> Option<T>,
 ) -> Result<T> {
-    interpret_source(name, source.request(name, request), on_error, accept)
+    interpret_reply(name, source.request(name, request), on_error, accept)
+}
+
+/// [`interpret_source`] for the reply of `SourceClient::request`, except that a source that is
+/// not installed is reported as exactly that, not as a failed request.
+fn interpret_reply<T>(
+    name: &SourceName,
+    reply: Result<SourceResponse, SourceRequestError>,
+    on_error: impl FnOnce(SourceError) -> color_eyre::Report,
+    accept: impl FnOnce(SourceResponse) -> Option<T>,
+) -> Result<T> {
+    match reply {
+        Err(e @ SourceRequestError::NotInstalled(_)) => Err(display_error(e)),
+        reply => interpret_source(name.as_str(), reply, on_error, accept),
+    }
 }
 
 /// The failure for an item the source does not have.
@@ -172,8 +189,10 @@ fn item_error(source: &str, err: SourceError) -> color_eyre::Report {
 /// Sync the source (download new items)
 #[hicli::command(curried)]
 pub(crate) fn sync(source: SourceArg, ctx: &Ctx) -> Result<()> {
-    let name = source.as_str();
-    let source = ctx.node().source(name, Some(SOURCE_LONG_OP_TIMEOUT))?;
+    let name = source.name();
+    let source = ctx
+        .node()
+        .source(name.as_str(), Some(SOURCE_LONG_OP_TIMEOUT))?;
     println!("Syncing {}...", name);
     let (total_items, new_items) =
         source_call(
@@ -193,51 +212,121 @@ pub(crate) fn sync(source: SourceArg, ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
-/// Show source status
+fn yes_no(yes: bool) -> &'static str {
+    if yes {
+        "yes"
+    } else {
+        "no"
+    }
+}
+
+/// The lines of `status`: what the source describes itself as, whether its config page has
+/// everything it requires (`ConfigPage::missing`, the one definition of "configured"; only for a
+/// source with `config`), and its download queue (only for a source with `queue`).
+fn status_lines(
+    description: &SourceDescription,
+    config: Option<&SourceConfig>,
+    queue: Option<&QueueStatus>,
+) -> Vec<String> {
+    let capabilities: Vec<String> = description
+        .capabilities
+        .iter()
+        .filter_map(|c| serde_json::to_value(c).ok())
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    let writes = if description.writes.is_empty() {
+        "nothing".to_string()
+    } else {
+        description
+            .writes
+            .iter()
+            .map(|layer| layer.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut lines = vec![
+        format!("Source: {} v{}", description.name, description.version),
+        "=".repeat(40),
+        format!("Capabilities:      {}", capabilities.join(", ")),
+        format!("Writes:            {}", writes),
+    ];
+    if let Some(config) = config {
+        let missing: Vec<&str> = description
+            .missing(config)
+            .into_iter()
+            .map(|field| field.label.as_str())
+            .collect();
+        lines.push(format!("Configured:        {}", yes_no(missing.is_empty())));
+        if !missing.is_empty() {
+            lines.push(format!("Missing:           {}", missing.join(", ")));
+        }
+    }
+    if let Some(queue) = queue {
+        lines.push(format!("Downloads active:  {}", queue.active));
+        lines.push(format!("Downloads queued:  {}", queue.queued));
+        lines.push(format!("Downloads done:    {}", queue.completed));
+        lines.push(format!("Downloads failed:  {}", queue.failed));
+        lines.push(format!(
+            "Paused:            {}",
+            yes_no(queue.state == QueueState::Paused)
+        ));
+    }
+    lines
+}
+
+/// Show what the source is, whether it is configured, and its download queue
+///
+/// The config and queue lines are for sources that have them.
 #[hicli::command(curried)]
 pub(crate) fn status(source: SourceArg, ctx: &Ctx) -> Result<()> {
-    let name = source.as_str();
-    let source = ctx.node().source(name, None)?;
-    let status = source_call(
+    let name = source.name();
+    let source = ctx.node().source(name.as_str(), None)?;
+    let description = source_call(
         &source,
         name,
-        &SourceRequest::GetStatus,
+        &SourceRequest::Describe,
         |response| match response {
-            SourceResponse::Status(status) => Some(status),
+            SourceResponse::Description(description) => Some(description),
             _ => None,
         },
     )?;
-    println!("Source: {} v{}", status.name, status.version);
-    println!("{}", "=".repeat(40));
-    println!(
-        "Authenticated:     {}",
-        if status.auth == source_protocol::AuthStatus::Authenticated {
-            "yes"
-        } else {
-            "no"
-        }
-    );
-    println!("Downloads active:  {}", status.downloads_active);
-    println!("Downloads queued:  {}", status.downloads_queued);
-    println!("Downloads done:    {}", status.downloads_completed);
-    println!("Downloads failed:  {}", status.downloads_failed);
-    println!("Uptime:            {} seconds", status.uptime_seconds);
-    println!(
-        "Paused:            {}",
-        if status.queue == source_protocol::QueueState::Paused {
-            "yes"
-        } else {
-            "no"
-        }
-    );
+    let config = if description.allows_kind(RequestKind::GetConfig) {
+        Some(source_call(
+            &source,
+            name,
+            &SourceRequest::GetConfig,
+            |response| match response {
+                SourceResponse::Config(config) => Some(config),
+                _ => None,
+            },
+        )?)
+    } else {
+        None
+    };
+    let queue = if description.allows_kind(RequestKind::GetQueueStatus) {
+        Some(source_call(
+            &source,
+            name,
+            &SourceRequest::GetQueueStatus,
+            |response| match response {
+                SourceResponse::QueueStatus(queue) => Some(queue),
+                _ => None,
+            },
+        )?)
+    } else {
+        None
+    };
+    for line in status_lines(&description, config.as_ref(), queue.as_ref()) {
+        println!("{line}");
+    }
     Ok(())
 }
 
 /// List downloads for the source
 #[hicli::command(curried)]
 pub(crate) fn downloads(source: SourceArg, ctx: &Ctx) -> Result<()> {
-    let name = source.as_str();
-    let source = ctx.node().source(name, None)?;
+    let name = source.name();
+    let source = ctx.node().source(name.as_str(), None)?;
     let downloads =
         source_call(
             &source,
@@ -286,8 +375,8 @@ pub(crate) fn downloads(source: SourceArg, ctx: &Ctx) -> Result<()> {
 #[hicli::command(curried)]
 pub(crate) fn cancel(source: SourceArg, id: DownloadArg, ctx: &Ctx) -> Result<()> {
     let DownloadArg(id) = id;
-    let name = source.as_str();
-    let source = ctx.node().source(name, None)?;
+    let name = source.name();
+    let source = ctx.node().source(name.as_str(), None)?;
     let request = SourceRequest::CancelDownload { id: id.clone() };
     source_call(&source, name, &request, |response| match response {
         SourceResponse::Cancelled { .. } => Some(()),
@@ -300,8 +389,8 @@ pub(crate) fn cancel(source: SourceArg, id: DownloadArg, ctx: &Ctx) -> Result<()
 /// Pause all downloads for the source
 #[hicli::command(curried)]
 pub(crate) fn pause(source: SourceArg, ctx: &Ctx) -> Result<()> {
-    let name = source.as_str();
-    let source = ctx.node().source(name, None)?;
+    let name = source.name();
+    let source = ctx.node().source(name.as_str(), None)?;
     source_call(
         &source,
         name,
@@ -318,8 +407,8 @@ pub(crate) fn pause(source: SourceArg, ctx: &Ctx) -> Result<()> {
 /// Resume downloads for the source
 #[hicli::command(curried)]
 pub(crate) fn resume(source: SourceArg, ctx: &Ctx) -> Result<()> {
-    let name = source.as_str();
-    let source = ctx.node().source(name, None)?;
+    let name = source.name();
+    let source = ctx.node().source(name.as_str(), None)?;
     source_call(
         &source,
         name,
@@ -337,15 +426,17 @@ pub(crate) fn resume(source: SourceArg, ctx: &Ctx) -> Result<()> {
 #[hicli::command(curried)]
 pub(crate) fn resync(source: SourceArg, identifier: ItemIdArg, ctx: &Ctx) -> Result<()> {
     let ItemIdArg(identifier) = identifier;
-    let name = source.as_str();
-    let source = ctx.node().source(name, Some(SOURCE_LONG_OP_TIMEOUT))?;
+    let name = source.name();
+    let source = ctx
+        .node()
+        .source(name.as_str(), Some(SOURCE_LONG_OP_TIMEOUT))?;
     println!("Requesting resync of {} from {}...", identifier, name);
     let request = SourceRequest::ResyncItem { identifier };
     let (identifier, tracks_queued) = source_call_with(
         &source,
         name,
         &request,
-        |e| item_error(name, e),
+        |e| item_error(name.as_str(), e),
         |response| match response {
             SourceResponse::ResyncQueued {
                 identifier,
@@ -365,14 +456,16 @@ pub(crate) fn resync(source: SourceArg, identifier: ItemIdArg, ctx: &Ctx) -> Res
 #[hicli::command(curried)]
 pub(crate) fn check_item(source: SourceArg, identifier: ItemIdArg, ctx: &Ctx) -> Result<()> {
     let ItemIdArg(identifier) = identifier;
-    let name = source.as_str();
-    let source = ctx.node().source(name, Some(SOURCE_LONG_OP_TIMEOUT))?;
+    let name = source.name();
+    let source = ctx
+        .node()
+        .source(name.as_str(), Some(SOURCE_LONG_OP_TIMEOUT))?;
     let request = SourceRequest::CheckItem { identifier };
     let (identifier, live_track_count, stored_track_count, stale) = source_call_with(
         &source,
         name,
         &request,
-        |e| item_error(name, e),
+        |e| item_error(name.as_str(), e),
         |response| match response {
             SourceResponse::ItemChecked {
                 identifier,
@@ -443,10 +536,10 @@ impl CheckTally {
 /// * `apply` - Resync the stale items found
 #[hicli::command(curried)]
 pub(crate) fn check_updates(source: SourceArg, apply: Apply, ctx: &Ctx) -> Result<()> {
-    let name = source.as_str();
+    let name = source.name();
     let apply = apply.0;
     // Start and polls are short requests: the default timeout is enough.
-    let source = ctx.node().source(name, None)?;
+    let source = ctx.node().source(name.as_str(), None)?;
     // Fetch all ItemId values from the library for this source.
     // We use GetFactValues("ItemId") — returns all ItemId values the library knows about.
     let library = ctx.node().library()?;
@@ -570,7 +663,9 @@ pub(crate) fn check_updates(source: SourceArg, apply: Apply, ctx: &Ctx) -> Resul
 
     if apply {
         // A resync fetches the whole upstream collection before it answers.
-        let source = ctx.node().source(name, Some(SOURCE_LONG_OP_TIMEOUT))?;
+        let source = ctx
+            .node()
+            .source(name.as_str(), Some(SOURCE_LONG_OP_TIMEOUT))?;
         for id in &stale_ids {
             match source.request(
                 name,
@@ -595,7 +690,7 @@ pub(crate) fn check_updates(source: SourceArg, apply: Apply, ctx: &Ctx) -> Resul
     } else {
         println!("Run with --apply to resync stale items, or resync individually with:");
         for id in &stale_ids {
-            println!("  {}", resync_command(name, id));
+            println!("  {}", resync_command(name.as_str(), id));
         }
     }
 
@@ -620,13 +715,15 @@ fn playlist_source_error(source: &str, feature: &str, err: &SourceError) -> colo
 /// Only for sources that support playlists.
 #[hicli::command(curried)]
 pub(crate) fn playlists(source: SourceArg, ctx: &Ctx) -> Result<()> {
-    let name = source.as_str();
-    let source = ctx.node().source(name, Some(SOURCE_LISTING_TIMEOUT))?;
+    let name = source.name();
+    let source = ctx
+        .node()
+        .source(name.as_str(), Some(SOURCE_LISTING_TIMEOUT))?;
     let playlists = source_call_with(
         &source,
         name,
         &SourceRequest::ListPlaylists,
-        |e| playlist_source_error(name, "playlists", &e),
+        |e| playlist_source_error(name.as_str(), "playlists", &e),
         |response| match response {
             SourceResponse::Playlists(playlists) => Some(playlists),
             _ => None,
@@ -694,8 +791,8 @@ pub(crate) fn import_playlist(
     args: ImportPlaylistArgs,
     ctx: &Ctx,
 ) -> Result<Success> {
-    let name = source.as_str();
-    let source = ctx.node().source(name, None)?;
+    let name = source.name();
+    let source = ctx.node().source(name.as_str(), None)?;
     let ImportPlaylistArgs {
         name: ImportName(playlist_name),
         dry_run: DryRun(dry_run),
@@ -724,9 +821,9 @@ pub(crate) fn import_playlist(
             // The running job may be a different playlist or a dry run, so
             // following it would report someone else's result as ours.
             SourceError::ImportInProgress { job_id } => {
-                eyre!("{}", import_not_started_message(name, job_id))
+                eyre!("{}", import_not_started_message(name.as_str(), job_id))
             }
-            e => playlist_source_error(name, "playlist import", &e),
+            e => playlist_source_error(name.as_str(), "playlist import", &e),
         },
         |response| match response {
             SourceResponse::ImportStarted { job_id } => Some(job_id),
@@ -736,7 +833,10 @@ pub(crate) fn import_playlist(
     println!("Import started (job {})", job_id);
 
     if no_wait {
-        println!("Check progress with '{}'", import_status_command(name));
+        println!(
+            "Check progress with '{}'",
+            import_status_command(name.as_str())
+        );
         return Ok(Success::OK);
     }
     follow_import_job(&source, name, job_id)
@@ -747,13 +847,13 @@ pub(crate) fn import_playlist(
 /// Only for sources that support playlists.
 #[hicli::command(curried)]
 pub(crate) fn import_status(source: SourceArg, ctx: &Ctx) -> Result<Success> {
-    let name = source.as_str();
-    let source = ctx.node().source(name, None)?;
+    let name = source.name();
+    let source = ctx.node().source(name.as_str(), None)?;
     let status = source_call_with(
         &source,
         name,
         &SourceRequest::GetImportStatus,
-        |e| playlist_source_error(name, "playlist import", &e),
+        |e| playlist_source_error(name.as_str(), "playlist import", &e),
         |response| match response {
             SourceResponse::ImportStatus(status) => Some(status),
             _ => None,
@@ -782,7 +882,7 @@ mod tests {
     fn source_positional_arg_parsers_read_one_word() {
         assert_eq!(
             run_arg::<SourceArg>(&["bandcamp"]),
-            Ok(SourceArg(mdma_client::SourceName::new("bandcamp")))
+            Ok(SourceArg(mdma_client::SourceName::new("bandcamp").unwrap()))
         );
         assert_eq!(
             run_arg::<DownloadArg>(&["d-1"]),
@@ -867,6 +967,118 @@ mod tests {
         );
     }
 
+    fn described(capabilities: &[source_protocol::Capability]) -> SourceDescription {
+        use source_protocol::{ConfigField, ConfigFieldKind, ConfigKey, ConfigPage};
+        let field = |key: &str, label: &str| ConfigField {
+            key: ConfigKey::new(key).unwrap(),
+            label: label.to_string(),
+            kind: ConfigFieldKind::Text,
+            required: true,
+        };
+        SourceDescription {
+            name: SourceName::new("bandcamp").unwrap(),
+            version: "1.2".to_string(),
+            proto: source_protocol::DESCRIBE_PROTO,
+            capabilities: capabilities.iter().copied().collect(),
+            writes: [source_protocol::LayerName::Library].into(),
+            config: Some(ConfigPage {
+                title: "Bandcamp".to_string(),
+                fields: vec![field("username", "Username"), field("cookies", "Cookies")],
+            }),
+        }
+    }
+
+    fn config_with(username: source_protocol::ConfigFieldState) -> SourceConfig {
+        use source_protocol::{ConfigFieldState, ConfigKey};
+        SourceConfig {
+            values: [
+                (ConfigKey::new("username").unwrap(), username),
+                (ConfigKey::new("cookies").unwrap(), ConfigFieldState::Unset),
+            ]
+            .into(),
+        }
+    }
+
+    #[test]
+    fn status_says_what_the_source_is_and_what_is_missing() {
+        use source_protocol::{Capability, ConfigFieldState};
+        let description = described(&[Capability::Purchases, Capability::Config]);
+        let config = config_with(ConfigFieldState::Text("me".into()));
+        let lines = status_lines(&description, Some(&config), None);
+        assert_eq!(
+            lines,
+            [
+                "Source: bandcamp v1.2",
+                "========================================",
+                "Capabilities:      purchases, config",
+                "Writes:            library",
+                "Configured:        no",
+                "Missing:           Cookies",
+            ]
+        );
+    }
+
+    #[test]
+    fn status_lists_written_layers_or_nothing() {
+        use source_protocol::LayerName;
+        let mut description = described(&[]);
+        for (writes, expected) in [
+            (vec![], "Writes:            nothing"),
+            (
+                vec![LayerName::Library, LayerName::Recordings],
+                "Writes:            library, recordings",
+            ),
+        ] {
+            description.writes = writes.into_iter().collect();
+            let lines = status_lines(&description, None, None);
+            assert!(lines.contains(&expected.to_string()), "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn status_says_configured_when_nothing_is_missing() {
+        use source_protocol::{Capability, ConfigFieldState, ConfigKey};
+        let description = described(&[Capability::Config]);
+        let mut config = config_with(ConfigFieldState::Text("me".into()));
+        config
+            .values
+            .insert(ConfigKey::new("cookies").unwrap(), ConfigFieldState::Set);
+        let lines = status_lines(&description, Some(&config), None);
+        assert!(
+            lines.contains(&"Configured:        yes".to_string()),
+            "{lines:?}"
+        );
+        assert!(!lines.iter().any(|l| l.starts_with("Missing")), "{lines:?}");
+    }
+
+    #[test]
+    fn status_shows_the_queue_only_when_given_one() {
+        use source_protocol::Capability;
+        let description = described(&[Capability::Purchases]);
+        let without = status_lines(&description, None, None);
+        assert!(!without.iter().any(|l| l.starts_with("Configured")));
+        assert!(!without.iter().any(|l| l.starts_with("Downloads")));
+
+        let queue = QueueStatus {
+            active: 1,
+            queued: 2,
+            completed: 3,
+            failed: 4,
+            state: QueueState::Paused,
+        };
+        let lines = status_lines(&description, None, Some(&queue));
+        assert_eq!(
+            lines[4..],
+            [
+                "Downloads active:  1",
+                "Downloads queued:  2",
+                "Downloads done:    3",
+                "Downloads failed:  4",
+                "Paused:            yes",
+            ]
+        );
+    }
+
     #[test]
     fn check_updates_words_its_own_apply_help() {
         let help = help(&["source", "bandcamp", "check-updates", "--help"]);
@@ -879,7 +1091,7 @@ mod tests {
     #[test]
     fn source_value_args_parse_any_text() {
         assert_eq!(
-            "bandcamp".parse::<SourceArg>().unwrap().as_str(),
+            "bandcamp".parse::<SourceArg>().unwrap().name().as_str(),
             "bandcamp"
         );
         assert_eq!(
@@ -1090,6 +1302,31 @@ mod tests {
     // ── source error messages ───────────────────────────────────────────────────
 
     use crate::test_support::failure_text;
+
+    fn reply_failure(reply: Result<SourceResponse, SourceRequestError>) -> String {
+        let name = mdma_client::SourceName::new("ytdlp").unwrap();
+        failure_text::<()>(interpret_reply(&name, reply, display_error, |_| None))
+    }
+
+    #[test]
+    fn a_source_that_is_not_installed_is_reported_as_exactly_that() {
+        let missing =
+            SourceRequestError::NotInstalled(mdma_client::SourceName::new("ytdlp").unwrap());
+        assert_eq!(
+            reply_failure(Err(missing)),
+            "source 'ytdlp' is not installed"
+        );
+    }
+
+    #[test]
+    fn another_failed_request_still_says_the_request_failed() {
+        let broken =
+            SourceRequestError::Client(nng_transport::NngClientError::Service("boom".into()));
+        assert_eq!(
+            reply_failure(Err(broken)),
+            "Request to source 'ytdlp' failed: service error: boom"
+        );
+    }
 
     #[test]
     fn an_item_not_found_error_names_the_item_and_source() {

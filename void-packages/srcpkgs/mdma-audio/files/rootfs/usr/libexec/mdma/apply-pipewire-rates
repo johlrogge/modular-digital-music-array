@@ -1,0 +1,38 @@
+#!/bin/sh
+# Make the system PipeWire pick up the rates drop-in shipped by mdma-audio.
+# Runs as root, from the package's INSTALL script and from the dev deploy.
+#
+# The rates drop-in ships in /usr/share/pipewire/pipewire.conf.d/. Remove the
+# old 4-rate copy a previous deploy left in /etc, which would override it.
+# PipeWire is restarted only when it has to pick up a different config: the
+# /etc copy was just removed, or the shipped drop-in is not the one the last
+# restart used (no stamp: a fresh install). Not on every upgrade, and never
+# from a chroot (beacon provisioning installs with 'xbps-install -r'; a check
+# of / against PID 1's root tells the two apart, and a missing /proc counts as
+# a chroot).
+RATES_CONF=/usr/share/pipewire/pipewire.conf.d/10-mdma-rates.conf
+RATES_STAMP=/var/lib/mdma/pipewire-rates.cksum
+NEED_RESTART=no
+if [ -e /etc/pipewire/pipewire.conf.d/10-mdma-rates.conf ]; then
+    rm -f /etc/pipewire/pipewire.conf.d/10-mdma-rates.conf
+    NEED_RESTART=yes
+fi
+RATES_SUM=$(cksum < "$RATES_CONF" 2>/dev/null)
+if [ "$RATES_SUM" != "$(cat "$RATES_STAMP" 2>/dev/null)" ]; then
+    NEED_RESTART=yes
+fi
+mkdir -p /var/lib/mdma
+echo "$RATES_SUM" > "$RATES_STAMP"
+if [ "$NEED_RESTART" = yes ] && [ / -ef /proc/1/root/ ]; then
+    # Only the system-wide instance (user _pipewire) is signalled, never a
+    # user's own PipeWire. WirePlumber is a child of PipeWire (context.exec
+    # drop-in), not a runit service of its own. Kill PipeWire directly; runit
+    # restarts it ('sv restart pipewire' can fail on stale runit state).
+    PIPEWIRE_PID=$(pgrep -x -u _pipewire pipewire | head -1)
+    if [ -n "$PIPEWIRE_PID" ]; then
+        kill -TERM "$PIPEWIRE_PID" 2>/dev/null || true
+        sleep 3
+    else
+        sv restart pipewire 2>/dev/null || true
+    fi
+fi

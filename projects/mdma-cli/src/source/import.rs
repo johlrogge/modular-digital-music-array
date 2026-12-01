@@ -2,7 +2,7 @@ use crate::output::{lost_contact, success_unless};
 use crate::source::import_status_command;
 use color_eyre::Result;
 use hicli::Success;
-use mdma_client::SourceClient;
+use mdma_client::{SourceClient, SourceName};
 use playlist_import::format_import_status;
 use source_protocol::{
     ImportJobStatus, ImportPhase, ImportSyncProgress, SourceRequest, SourceResponse,
@@ -135,7 +135,11 @@ pub(crate) fn finish_import(status: &ImportJobStatus) -> Success {
 }
 
 /// Poll the server until `job_id` finishes, then print its report.
-pub(crate) fn follow_import_job(source: &SourceClient, name: &str, job_id: u64) -> Result<Success> {
+pub(crate) fn follow_import_job(
+    source: &SourceClient,
+    name: &SourceName,
+    job_id: u64,
+) -> Result<Success> {
     let mut poller = ImportPoller::new(job_id);
     let mut last_error: Option<String> = None;
     loop {
@@ -161,7 +165,13 @@ pub(crate) fn follow_import_job(source: &SourceClient, name: &str, job_id: u64) 
         match step.flow {
             PollFlow::Continue => std::thread::sleep(IMPORT_POLL_INTERVAL),
             PollFlow::Finished(status) => return Ok(finish_import(&status)),
-            PollFlow::GiveUp => return Err(lost_import_job(name, job_id, last_error.as_deref())),
+            PollFlow::GiveUp => {
+                return Err(lost_import_job(
+                    name.as_str(),
+                    job_id,
+                    last_error.as_deref(),
+                ))
+            }
         }
     }
 }

@@ -1,11 +1,14 @@
 //! Unified Source Protocol
 //!
 //! All music sources (Bandcamp, Beatport, etc.) implement this protocol.
-//! Authentication and configuration are internal concerns — the source
-//! service reads its own config files.
+//! Authentication is an internal concern of each source. Its configuration
+//! goes through `GetConfig` and `SetConfig`, described by its `ConfigPage`.
 
+pub use library_ipc_protocol::LayerName;
 use library_ipc_protocol::{PlaylistName, PlaylistVersion, StoredPlaylist};
+pub use playback_primitives::SourceName;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use thiserror::Error;
 
@@ -34,6 +37,25 @@ impl fmt::Display for DownloadId {
     }
 }
 
+/// A source's own id for one of its playlists.
+///
+/// Deliberately a String: the source owns the id's meaning (a number, a
+/// slug, anything). Consumers only compare ids for equality; the newtype
+/// stops them from joining a URL or slug in its place by mistake.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SourcePlaylistId(String);
+
+impl SourcePlaylistId {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 // ============================================================================
 // Request Types
 // ============================================================================
@@ -45,8 +67,8 @@ pub enum SourceRequest {
     /// Check if service is alive.
     Ping,
 
-    /// Get service status.
-    GetStatus,
+    /// Get the download queue's status. Needs `Capability::Purchases`.
+    GetQueueStatus,
 
     /// Start syncing the user's collection. Source handles auth internally.
     Sync,
@@ -131,6 +153,431 @@ pub enum SourceRequest {
     /// List the playlist links with their pending items.
     /// Answer with `SourceResponse::PlaylistLinks`.
     ListPlaylistLinks,
+
+    /// Ask what this source is and can do (ADR-038 §6.5). Always allowed.
+    /// Answer with `SourceResponse::Description`. A source that predates it
+    /// answers `SourceError::Unsupported`.
+    Describe,
+
+    /// Get the current config. Secrets and files are never echoed back.
+    /// Answer with `SourceResponse::Config`.
+    GetConfig,
+
+    /// Store new config values. The source validates, stores and reloads its
+    /// own config. Answer with `SourceResponse::ConfigSaved`, or
+    /// `SourceError::InvalidRequest` naming what is wrong with the values.
+    SetConfig {
+        values: BTreeMap<ConfigKey, ConfigValue>,
+    },
+}
+
+/// What a `SourceRequest` is, without its arguments.
+///
+/// One per `SourceRequest` variant (`SourceRequest::kind` is exhaustive), so
+/// adding a request cannot skip the capability question.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestKind {
+    Describe,
+    Ping,
+    GetQueueStatus,
+    Sync,
+    ListDownloads,
+    CancelDownload,
+    PauseAll,
+    ResumeAll,
+    ResyncItem,
+    CheckItem,
+    CheckUpdates,
+    GetCheckStatus,
+    ListPlaylists,
+    GetPlaylist,
+    ImportPlaylist,
+    GetImportStatus,
+    LinkPlaylist,
+    UnlinkPlaylist,
+    SyncPlaylist,
+    GetPlaylistSyncStatus,
+    ListPlaylistLinks,
+    GetConfig,
+    SetConfig,
+}
+
+impl RequestKind {
+    /// Every kind, in declaration order.
+    pub const ALL: [RequestKind; 23] = [
+        RequestKind::Describe,
+        RequestKind::Ping,
+        RequestKind::GetQueueStatus,
+        RequestKind::Sync,
+        RequestKind::ListDownloads,
+        RequestKind::CancelDownload,
+        RequestKind::PauseAll,
+        RequestKind::ResumeAll,
+        RequestKind::ResyncItem,
+        RequestKind::CheckItem,
+        RequestKind::CheckUpdates,
+        RequestKind::GetCheckStatus,
+        RequestKind::ListPlaylists,
+        RequestKind::GetPlaylist,
+        RequestKind::ImportPlaylist,
+        RequestKind::GetImportStatus,
+        RequestKind::LinkPlaylist,
+        RequestKind::UnlinkPlaylist,
+        RequestKind::SyncPlaylist,
+        RequestKind::GetPlaylistSyncStatus,
+        RequestKind::ListPlaylistLinks,
+        RequestKind::GetConfig,
+        RequestKind::SetConfig,
+    ];
+
+    /// Requests every source answers whatever its capabilities: describing and
+    /// liveness. They belong to no capability.
+    pub fn is_core(self) -> bool {
+        matches!(self, RequestKind::Describe | RequestKind::Ping)
+    }
+}
+
+impl SourceRequest {
+    /// The kind of this request.
+    pub fn kind(&self) -> RequestKind {
+        match self {
+            SourceRequest::Describe => RequestKind::Describe,
+            SourceRequest::Ping => RequestKind::Ping,
+            SourceRequest::GetQueueStatus => RequestKind::GetQueueStatus,
+            SourceRequest::Sync => RequestKind::Sync,
+            SourceRequest::ListDownloads => RequestKind::ListDownloads,
+            SourceRequest::CancelDownload { .. } => RequestKind::CancelDownload,
+            SourceRequest::PauseAll => RequestKind::PauseAll,
+            SourceRequest::ResumeAll => RequestKind::ResumeAll,
+            SourceRequest::ResyncItem { .. } => RequestKind::ResyncItem,
+            SourceRequest::CheckItem { .. } => RequestKind::CheckItem,
+            SourceRequest::CheckUpdates { .. } => RequestKind::CheckUpdates,
+            SourceRequest::GetCheckStatus => RequestKind::GetCheckStatus,
+            SourceRequest::ListPlaylists => RequestKind::ListPlaylists,
+            SourceRequest::GetPlaylist { .. } => RequestKind::GetPlaylist,
+            SourceRequest::ImportPlaylist { .. } => RequestKind::ImportPlaylist,
+            SourceRequest::GetImportStatus => RequestKind::GetImportStatus,
+            SourceRequest::LinkPlaylist { .. } => RequestKind::LinkPlaylist,
+            SourceRequest::UnlinkPlaylist { .. } => RequestKind::UnlinkPlaylist,
+            SourceRequest::SyncPlaylist { .. } => RequestKind::SyncPlaylist,
+            SourceRequest::GetPlaylistSyncStatus => RequestKind::GetPlaylistSyncStatus,
+            SourceRequest::ListPlaylistLinks => RequestKind::ListPlaylistLinks,
+            SourceRequest::GetConfig => RequestKind::GetConfig,
+            SourceRequest::SetConfig { .. } => RequestKind::SetConfig,
+        }
+    }
+}
+
+// ============================================================================
+// Describe (ADR-038 §6.5)
+// ============================================================================
+
+/// Current version of the description payload.
+pub const DESCRIBE_PROTO: u32 = 1;
+
+/// What a source can do. Closed, but a capability this build does not know
+/// deserializes to `Unknown`, so a newer source cannot break an older client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Capability {
+    /// Collection sync and downloads.
+    Purchases,
+    /// Importing the source's playlists.
+    PlaylistImport,
+    /// Linking and syncing playlists with the source.
+    PlaylistSync,
+    /// A config page (`GetConfig`, `SetConfig`).
+    Config,
+    /// Reserved: requests defined by the explore fetch/playback ADR.
+    Resolve,
+    /// Reserved, as `Resolve`.
+    Search,
+    /// Reserved, as `Resolve`.
+    Fetch,
+    /// A capability this build does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+impl Capability {
+    /// Every capability this build knows. Not `Unknown`: that is what a build does not know.
+    pub const ALL: [Capability; 7] = [
+        Capability::Purchases,
+        Capability::PlaylistImport,
+        Capability::PlaylistSync,
+        Capability::Config,
+        Capability::Resolve,
+        Capability::Search,
+        Capability::Fetch,
+    ];
+
+    /// The requests this capability allows. The only definition of that mapping.
+    pub fn requests(self) -> &'static [RequestKind] {
+        match self {
+            Capability::Purchases => &[
+                RequestKind::GetQueueStatus,
+                RequestKind::Sync,
+                RequestKind::ListDownloads,
+                RequestKind::CancelDownload,
+                RequestKind::PauseAll,
+                RequestKind::ResumeAll,
+                RequestKind::ResyncItem,
+                RequestKind::CheckItem,
+                RequestKind::CheckUpdates,
+                RequestKind::GetCheckStatus,
+            ],
+            Capability::PlaylistImport => &[
+                RequestKind::ListPlaylists,
+                RequestKind::GetPlaylist,
+                RequestKind::ImportPlaylist,
+                RequestKind::GetImportStatus,
+            ],
+            Capability::PlaylistSync => &[
+                RequestKind::LinkPlaylist,
+                RequestKind::UnlinkPlaylist,
+                RequestKind::SyncPlaylist,
+                RequestKind::GetPlaylistSyncStatus,
+                RequestKind::ListPlaylistLinks,
+            ],
+            Capability::Config => &[RequestKind::GetConfig, RequestKind::SetConfig],
+            // Their requests are defined by a follow-up ADR.
+            Capability::Resolve | Capability::Search | Capability::Fetch => &[],
+            Capability::Unknown => &[],
+        }
+    }
+}
+
+/// What a source answers to `Describe`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceDescription {
+    pub name: SourceName,
+    pub version: String,
+    /// Version of this payload (`DESCRIBE_PROTO`).
+    pub proto: u32,
+    pub capabilities: BTreeSet<Capability>,
+    /// The layers the source writes its facts to; may be empty.
+    pub writes: BTreeSet<LayerName>,
+    /// The form for the source's config; `None` when it has none.
+    pub config: Option<ConfigPage>,
+}
+
+impl SourceDescription {
+    /// Whether the source's capabilities allow `request`.
+    pub fn allows(&self, request: &SourceRequest) -> bool {
+        self.allows_kind(request.kind())
+    }
+
+    /// Whether the source's capabilities allow requests of `kind`.
+    pub fn allows_kind(&self, kind: RequestKind) -> bool {
+        kind.is_core()
+            || self
+                .capabilities
+                .iter()
+                .any(|capability| capability.requests().contains(&kind))
+    }
+
+    /// The required config fields `config` has no value for: `ConfigPage::missing` of the
+    /// source's page, and nothing for a source with no page. Every client asks this, so a
+    /// source is configured the same way everywhere: `missing(config).is_empty()`.
+    pub fn missing(&self, config: &SourceConfig) -> Vec<&ConfigField> {
+        self.config
+            .as_ref()
+            .map(|page| page.missing(config))
+            .unwrap_or_default()
+    }
+}
+
+/// A config form: what to ask for, nothing more.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigPage {
+    pub title: String,
+    pub fields: Vec<ConfigField>,
+}
+
+impl ConfigPage {
+    /// The required fields `config` does not have a value for, in page order.
+    ///
+    /// This is the only definition of "configured": a source is configured
+    /// when `missing()` is empty. A required field is missing unless its state
+    /// is `Text(_)` or `Set`; `Unset`, `Unknown` and a key absent from
+    /// `config.values` all count as missing. Optional fields never are.
+    pub fn missing(&self, config: &SourceConfig) -> Vec<&ConfigField> {
+        self.fields
+            .iter()
+            .filter(|field| {
+                field.required
+                    && !matches!(
+                        config.values.get(&field.key),
+                        Some(ConfigFieldState::Text(_) | ConfigFieldState::Set)
+                    )
+            })
+            .collect()
+    }
+}
+
+/// One field of a config form.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigField {
+    pub key: ConfigKey,
+    pub label: String,
+    pub kind: ConfigFieldKind,
+    pub required: bool,
+}
+
+/// What a config field holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigFieldKind {
+    /// Plain text, shown back by `GetConfig`.
+    Text,
+    /// Text that is never shown back.
+    Secret,
+    /// An uploaded file that is never shown back.
+    File,
+    /// A kind this build does not know; a client cannot render it.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Why a string is not a config key.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ConfigKeyError {
+    #[error("config key is empty")]
+    Empty,
+    #[error("config key {0:?} must be lowercase letters, digits and underscores")]
+    InvalidChar(String),
+}
+
+/// Names a config field: lowercase ASCII letters, digits and underscores.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct ConfigKey(String);
+
+impl ConfigKey {
+    pub fn new(key: impl Into<String>) -> Result<Self, ConfigKeyError> {
+        let key = key.into();
+        if key.is_empty() {
+            return Err(ConfigKeyError::Empty);
+        }
+        if !key
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        {
+            return Err(ConfigKeyError::InvalidChar(key));
+        }
+        Ok(Self(key))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for ConfigKey {
+    type Error = ConfigKeyError;
+
+    fn try_from(key: String) -> Result<Self, Self::Error> {
+        Self::new(key)
+    }
+}
+
+impl From<ConfigKey> for String {
+    fn from(key: ConfigKey) -> Self {
+        key.0
+    }
+}
+
+impl fmt::Display for ConfigKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// A value sent with `SetConfig`. One variant per `ConfigFieldKind`.
+///
+/// `Debug` is written by hand: a secret or a file must never reach a log, and
+/// services log their requests.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum ConfigValue {
+    /// The value of a `Text` field.
+    Text(String),
+    /// The value of a `Secret` field.
+    Secret(String),
+    /// The bytes of a `File` field. JSON numbers, which is fine for the small
+    /// files a config takes (cookies, tokens).
+    File(Vec<u8>),
+}
+
+impl fmt::Debug for ConfigValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ConfigValue::Text(text) => f.debug_tuple("Text").field(text).finish(),
+            ConfigValue::Secret(_) => f.write_str("Secret(<redacted>)"),
+            ConfigValue::File(bytes) => write!(f, "File(<{} bytes>)", bytes.len()),
+        }
+    }
+}
+
+/// What `GetConfig` says about one field. Only text is shown; a secret or a
+/// file is reported as set or not.
+///
+/// Deserializing is lenient: a state this build does not know, with or without
+/// data, becomes `Unknown`, so one new state cannot make a whole `GetConfig`
+/// reply unreadable. A malformed known state (say `text` without data) also
+/// becomes `Unknown`; that is acceptable for state that is only displayed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+#[serde(from = "WireState")]
+pub enum ConfigFieldState {
+    Text(String),
+    Set,
+    Unset,
+    /// A state this build does not know, from a newer source.
+    Unknown,
+}
+
+/// The states this build knows, as they are on the wire.
+#[derive(Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+enum KnownState {
+    Text(String),
+    Set,
+    Unset,
+}
+
+/// What `ConfigFieldState` is read as: a known state, or anything else.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum WireState {
+    Known(KnownState),
+    Other(serde::de::IgnoredAny),
+}
+
+impl From<WireState> for ConfigFieldState {
+    fn from(wire: WireState) -> Self {
+        match wire {
+            WireState::Known(KnownState::Text(text)) => ConfigFieldState::Text(text),
+            WireState::Known(KnownState::Set) => ConfigFieldState::Set,
+            WireState::Known(KnownState::Unset) => ConfigFieldState::Unset,
+            WireState::Other(_) => ConfigFieldState::Unknown,
+        }
+    }
+}
+
+/// The most bytes a source should accept for one config value.
+///
+/// It limits disk use, not request memory: the transport's receive limit does
+/// that. A `File` is JSON-encoded as an array of numbers, up to about 4 bytes
+/// per byte of file, so this cap must stay well under NNG's 1 MiB default
+/// receive size.
+pub const MAX_CONFIG_VALUE_BYTES: usize = 64 * 1024;
+
+/// The current config of a source, by field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceConfig {
+    pub values: BTreeMap<ConfigKey, ConfigFieldState>,
 }
 
 // ============================================================================
@@ -144,8 +591,8 @@ pub enum SourceResponse {
     /// Pong response to Ping.
     Pong,
 
-    /// Service status.
-    Status(SourceStatus),
+    /// The download queue (answer to `GetQueueStatus`).
+    QueueStatus(QueueStatus),
 
     /// Sync started.
     SyncStarted {
@@ -212,6 +659,15 @@ pub enum SourceResponse {
     /// Result of an unlink: whether a link was dropped.
     PlaylistLinkUpdated { changed: bool },
 
+    /// Result of a Describe request.
+    Description(SourceDescription),
+
+    /// Result of a GetConfig request.
+    Config(SourceConfig),
+
+    /// The config was stored.
+    ConfigSaved,
+
     /// Error response.
     Error(SourceError),
 }
@@ -220,32 +676,21 @@ pub enum SourceResponse {
 // Data Types
 // ============================================================================
 
-/// Authentication state of a source service.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub enum AuthStatus {
-    Authenticated,
-    NotAuthenticated,
-}
-
 /// Queue state of a source service.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum QueueState {
     Active,
     Paused,
 }
 
-/// Service status information.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SourceStatus {
-    pub name: String,
-    pub version: String,
-    pub auth: AuthStatus,
-    pub downloads_active: usize,
-    pub downloads_queued: usize,
-    pub downloads_completed: usize,
-    pub downloads_failed: usize,
-    pub uptime_seconds: u64,
-    pub queue: QueueState,
+/// The download queue of a source with the `Purchases` capability.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueStatus {
+    pub active: usize,
+    pub queued: usize,
+    pub completed: usize,
+    pub failed: usize,
+    pub state: QueueState,
 }
 
 /// Download status for a single item.
@@ -292,7 +737,7 @@ impl std::fmt::Display for DownloadState {
 /// Summary of a playlist on a source.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SourcePlaylistSummary {
-    pub id: String,
+    pub id: SourcePlaylistId,
     pub title: String,
     pub url: String,
     pub slug: String,
@@ -303,7 +748,7 @@ pub struct SourcePlaylistSummary {
 /// A full playlist from a source, tracks in source order.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SourcePlaylist {
-    pub id: String,
+    pub id: SourcePlaylistId,
     pub title: String,
     pub url: String,
     pub total_count: u32,
@@ -493,37 +938,11 @@ pub struct PlaylistLinkInfo {
     pub pending: Vec<PendingPlaylistTrack>,
     /// Unix seconds of the last completed sync; `None` before the first.
     pub last_synced: Option<u64>,
-    /// The Bandcamp playlist's stable id, which a listing carries as the
+    /// The source playlist's stable id, which a listing carries as the
     /// summary's `id` whatever spelling the URL has. `None` for a link made
     /// before ids were kept, until its next link or sync.
     #[serde(default)]
-    pub bandcamp_id: Option<BandcampPlaylistId>,
-}
-
-/// A Bandcamp playlist by its id: `PlaylistSummary.id` of the fan's listing
-/// and `Playlist.id` of a fetched playlist are the same number.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct BandcampPlaylistId(u64);
-
-impl BandcampPlaylistId {
-    pub fn new(id: u64) -> Self {
-        Self(id)
-    }
-}
-
-impl std::str::FromStr for BandcampPlaylistId {
-    type Err = std::num::ParseIntError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        s.parse().map(Self)
-    }
-}
-
-impl fmt::Display for BandcampPlaylistId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.0, f)
-    }
+    pub source_id: Option<SourcePlaylistId>,
 }
 
 /// What it takes to undo a sync with `PlaylistRevert` (ADR-027).
@@ -663,6 +1082,36 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     #[test]
+    fn allows_kind_is_what_allows_asks() {
+        let description = SourceDescription {
+            name: SourceName::new("x").unwrap(),
+            version: "1".into(),
+            proto: DESCRIBE_PROTO,
+            capabilities: [Capability::Config].into(),
+            writes: [LayerName::Library].into(),
+            config: None,
+        };
+        for kind in RequestKind::ALL {
+            let expected = kind.is_core() || Capability::Config.requests().contains(&kind);
+            assert_eq!(description.allows_kind(kind), expected, "{kind:?}");
+        }
+        assert!(description.allows(&SourceRequest::GetConfig));
+        assert!(!description.allows(&SourceRequest::Sync));
+    }
+
+    #[test]
+    fn request_kinds_are_snake_case_names() {
+        assert_eq!(
+            serde_json::to_value(RequestKind::ListPlaylistLinks).unwrap(),
+            serde_json::json!("list_playlist_links")
+        );
+        assert_eq!(
+            serde_json::to_value(RequestKind::Sync).unwrap(),
+            serde_json::json!("sync")
+        );
+    }
+
+    #[test]
     fn request_ping_roundtrip() {
         let req = SourceRequest::Ping;
         let json = serde_json::to_string(&req).unwrap();
@@ -732,24 +1181,40 @@ mod tests {
     }
 
     #[test]
-    fn source_status_roundtrip() {
-        let status = SourceStatus {
-            name: "bandcamp".to_string(),
-            version: "0.1.0".to_string(),
-            auth: AuthStatus::Authenticated,
-            downloads_active: 1,
-            downloads_queued: 5,
-            downloads_completed: 10,
-            downloads_failed: 2,
-            uptime_seconds: 3600,
-            queue: QueueState::Active,
+    fn queue_status_roundtrip() {
+        let status = QueueStatus {
+            active: 1,
+            queued: 5,
+            completed: 10,
+            failed: 2,
+            state: QueueState::Paused,
         };
 
-        let json = serde_json::to_string(&status).unwrap();
-        let parsed: SourceStatus = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed.name, "bandcamp");
-        assert_eq!(parsed.version, "0.1.0");
-        assert_eq!(parsed.auth, AuthStatus::Authenticated);
+        let json = serde_json::to_string(&SourceResponse::QueueStatus(status.clone())).unwrap();
+        match serde_json::from_str::<SourceResponse>(&json).unwrap() {
+            SourceResponse::QueueStatus(parsed) => assert_eq!(parsed, status),
+            other => panic!("wrong variant: {other:?}"),
+        }
+        let req = serde_json::to_string(&SourceRequest::GetQueueStatus).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<SourceRequest>(&req).unwrap(),
+            SourceRequest::GetQueueStatus
+        ));
+    }
+
+    #[test]
+    fn the_queue_status_is_a_purchases_request() {
+        let described = |capabilities: &[Capability]| SourceDescription {
+            name: SourceName::new("x").unwrap(),
+            version: "1".into(),
+            proto: DESCRIBE_PROTO,
+            capabilities: capabilities.iter().copied().collect(),
+            writes: [LayerName::Library].into(),
+            config: None,
+        };
+        assert!(described(&[Capability::Purchases]).allows(&SourceRequest::GetQueueStatus));
+        assert!(!described(&[Capability::Config]).allows(&SourceRequest::GetQueueStatus));
+        assert!(!described(&[]).allows(&SourceRequest::GetQueueStatus));
     }
 
     #[test]
@@ -913,7 +1378,7 @@ mod tests {
 
     fn sample_playlist() -> SourcePlaylist {
         SourcePlaylist {
-            id: "pl1".to_string(),
+            id: SourcePlaylistId::new("pl1"),
             title: "Friday Set".to_string(),
             url: "https://bandcamp.com/u/x/playlists/friday".to_string(),
             total_count: 2,
@@ -963,7 +1428,7 @@ mod tests {
     #[test]
     fn response_playlists_roundtrip() {
         let summary = SourcePlaylistSummary {
-            id: "pl1".to_string(),
+            id: SourcePlaylistId::new("pl1"),
             title: "Friday Set".to_string(),
             url: "https://example/friday".to_string(),
             slug: "friday".to_string(),
@@ -1164,12 +1629,15 @@ mod tests {
     fn a_link_without_an_id_still_parses() {
         let old = r#"{"local":"friday","source":"s","pending":[],"last_synced":null}"#;
         let info: PlaylistLinkInfo = serde_json::from_str(old).unwrap();
-        assert_eq!(info.bandcamp_id, None);
-        assert_eq!(
-            "982341".parse::<BandcampPlaylistId>().unwrap().to_string(),
-            "982341"
-        );
-        assert!("pl1".parse::<BandcampPlaylistId>().is_err());
+        assert_eq!(info.source_id, None);
+    }
+
+    #[test]
+    fn a_source_playlist_id_is_a_bare_string_on_the_wire() {
+        let id = SourcePlaylistId::new("PLx9");
+        assert_eq!(serde_json::to_string(&id).unwrap(), "\"PLx9\"");
+        let parsed: SourcePlaylistId = serde_json::from_str("\"PLx9\"").unwrap();
+        assert_eq!(parsed.as_str(), "PLx9");
     }
 
     #[test]
@@ -1324,7 +1792,7 @@ mod tests {
                 artist: "N".to_string(),
             }],
             last_synced: Some(1_700_000_000),
-            bandcamp_id: Some(BandcampPlaylistId::new(982341)),
+            source_id: Some(SourcePlaylistId::new("982341")),
         };
         let report = PlaylistSyncReport {
             local,
@@ -1371,6 +1839,443 @@ mod tests {
             let parsed: SourceResponse = serde_json::from_str(&json).unwrap();
             assert_eq!(format!("{parsed:?}"), format!("{resp:?}"));
         }
+    }
+
+    fn sample_description() -> SourceDescription {
+        SourceDescription {
+            name: SourceName::new("bandcamp").unwrap(),
+            version: "0.30.0".to_string(),
+            proto: DESCRIBE_PROTO,
+            capabilities: BTreeSet::from([Capability::Purchases, Capability::Config]),
+            writes: [LayerName::Library].into(),
+            config: Some(ConfigPage {
+                title: "Bandcamp".to_string(),
+                fields: vec![
+                    ConfigField {
+                        key: ConfigKey::new("username").unwrap(),
+                        label: "Username".to_string(),
+                        kind: ConfigFieldKind::Text,
+                        required: true,
+                    },
+                    ConfigField {
+                        key: ConfigKey::new("cookies").unwrap(),
+                        label: "Cookies".to_string(),
+                        kind: ConfigFieldKind::File,
+                        required: false,
+                    },
+                ],
+            }),
+        }
+    }
+
+    /// A page of a required `req` and an optional `opt`, given `req`'s state
+    /// (`None` leaves the key out of the values) and `opt` as `Unset`.
+    fn missing_keys(req: Option<ConfigFieldState>, opt: Option<ConfigFieldState>) -> Vec<String> {
+        let field = |key: &str, required| ConfigField {
+            key: ConfigKey::new(key).unwrap(),
+            label: key.to_string(),
+            kind: ConfigFieldKind::Text,
+            required,
+        };
+        let page = ConfigPage {
+            title: "t".to_string(),
+            fields: vec![field("req", true), field("opt", false)],
+        };
+        let mut values = BTreeMap::new();
+        if let Some(state) = req {
+            values.insert(ConfigKey::new("req").unwrap(), state);
+        }
+        if let Some(state) = opt {
+            values.insert(ConfigKey::new("opt").unwrap(), state);
+        }
+        page.missing(&SourceConfig { values })
+            .iter()
+            .map(|f| f.key.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn a_source_with_no_config_page_has_nothing_missing() {
+        let mut description = sample_description();
+        let config = SourceConfig {
+            values: BTreeMap::new(),
+        };
+        assert_eq!(
+            description.missing(&config).len(),
+            1,
+            "username is required"
+        );
+        description.config = None;
+        assert!(description.missing(&config).is_empty());
+    }
+
+    #[test]
+    fn a_required_field_with_text_or_set_is_not_missing() {
+        let text = Some(ConfigFieldState::Text("x".into()));
+        assert!(missing_keys(text, None).is_empty());
+        assert!(missing_keys(Some(ConfigFieldState::Set), None).is_empty());
+    }
+
+    #[test]
+    fn a_required_field_unset_unknown_or_absent_is_missing() {
+        assert_eq!(missing_keys(Some(ConfigFieldState::Unset), None), ["req"]);
+        assert_eq!(missing_keys(Some(ConfigFieldState::Unknown), None), ["req"]);
+        assert_eq!(missing_keys(None, None), ["req"]);
+    }
+
+    #[test]
+    fn an_optional_field_is_never_missing() {
+        let set = Some(ConfigFieldState::Set);
+        assert!(missing_keys(set.clone(), Some(ConfigFieldState::Unset)).is_empty());
+        assert!(missing_keys(set.clone(), Some(ConfigFieldState::Unknown)).is_empty());
+        assert!(missing_keys(set, None).is_empty());
+    }
+
+    #[test]
+    fn describe_requests_and_responses_roundtrip() {
+        let values = BTreeMap::from([
+            (
+                ConfigKey::new("username").unwrap(),
+                ConfigValue::Text("johlyroger".to_string()),
+            ),
+            (
+                ConfigKey::new("cookies").unwrap(),
+                ConfigValue::File(vec![0, 1, 255]),
+            ),
+        ]);
+        for req in [
+            SourceRequest::Describe,
+            SourceRequest::GetConfig,
+            SourceRequest::SetConfig {
+                values: values.clone(),
+            },
+        ] {
+            let json = serde_json::to_string(&req).unwrap();
+            let parsed: SourceRequest = serde_json::from_str(&json).unwrap();
+            assert_eq!(format!("{parsed:?}"), format!("{req:?}"));
+        }
+
+        let state = SourceConfig {
+            values: BTreeMap::from([
+                (
+                    ConfigKey::new("username").unwrap(),
+                    ConfigFieldState::Text("johlyroger".to_string()),
+                ),
+                (ConfigKey::new("cookies").unwrap(), ConfigFieldState::Set),
+                (ConfigKey::new("token").unwrap(), ConfigFieldState::Unset),
+            ]),
+        };
+        for resp in [
+            SourceResponse::Description(sample_description()),
+            SourceResponse::Config(state),
+            SourceResponse::ConfigSaved,
+        ] {
+            let json = serde_json::to_string(&resp).unwrap();
+            let parsed: SourceResponse = serde_json::from_str(&json).unwrap();
+            assert_eq!(format!("{parsed:?}"), format!("{resp:?}"));
+        }
+    }
+
+    #[test]
+    fn description_roundtrips_and_names_capabilities_on_the_wire() {
+        let description = sample_description();
+        let json = serde_json::to_string(&description).unwrap();
+        assert!(json.contains("\"writes\":[\"library\"]"), "got: {json}");
+        assert!(json.contains("\"capabilities\":[\"purchases\",\"config\"]"));
+        assert!(json.contains("\"kind\":\"text\""), "got: {json}");
+        let parsed: SourceDescription = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, description);
+    }
+
+    #[test]
+    fn writes_roundtrips_empty_and_with_two_layers() {
+        let mut description = sample_description();
+        for (writes, wire) in [
+            (BTreeSet::new(), "\"writes\":[]"),
+            (
+                BTreeSet::from([LayerName::Recordings, LayerName::Library]),
+                "\"writes\":[\"library\",\"recordings\"]",
+            ),
+        ] {
+            description.writes = writes;
+            let json = serde_json::to_string(&description).unwrap();
+            assert!(json.contains(wire), "got: {json}");
+            let parsed: SourceDescription = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed, description);
+        }
+    }
+
+    #[test]
+    fn an_unknown_capability_deserializes_to_unknown() {
+        let json = r#"{"name":"x","version":"1","proto":1,
+            "capabilities":["purchases","teleport"],"writes":["explore"],"config":null}"#;
+        let parsed: SourceDescription = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            parsed.capabilities,
+            BTreeSet::from([Capability::Purchases, Capability::Unknown])
+        );
+        assert_eq!(parsed.writes, BTreeSet::from([LayerName::Explore]));
+        assert_eq!(parsed.config, None);
+        assert!(Capability::Unknown.requests().is_empty());
+    }
+
+    #[test]
+    fn an_unknown_field_state_deserializes_to_unknown() {
+        for json in [
+            r#"{"type":"hologram"}"#,
+            r#"{"type":"invalid","data":{"message":"x"}}"#,
+            r#"{"type":"text"}"#,
+        ] {
+            let state: ConfigFieldState = serde_json::from_str(json).unwrap();
+            assert_eq!(state, ConfigFieldState::Unknown, "{json}");
+        }
+        for (state, wire) in [
+            (ConfigFieldState::Set, r#"{"type":"set"}"#),
+            (ConfigFieldState::Unset, r#"{"type":"unset"}"#),
+            (
+                ConfigFieldState::Text("a".into()),
+                r#"{"type":"text","data":"a"}"#,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&state).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_str::<ConfigFieldState>(wire).unwrap(),
+                state
+            );
+        }
+        let config: SourceConfig = serde_json::from_str(
+            r#"{"values":{"username":{"type":"text","data":"a"},
+                "cookies":{"type":"invalid","data":{"message":"x"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.values.get(&ConfigKey::new("cookies").unwrap()),
+            Some(&ConfigFieldState::Unknown)
+        );
+        assert_eq!(
+            config.values.get(&ConfigKey::new("username").unwrap()),
+            Some(&ConfigFieldState::Text("a".to_string()))
+        );
+        let text: ConfigFieldState = serde_json::from_str(r#"{"type":"text","data":"a"}"#).unwrap();
+        assert_eq!(text, ConfigFieldState::Text("a".to_string()));
+    }
+
+    #[test]
+    fn an_unknown_field_kind_deserializes_to_unknown() {
+        let json = r#"{"key":"x","label":"X","kind":"hologram","required":false}"#;
+        let field: ConfigField = serde_json::from_str(json).unwrap();
+        assert_eq!(field.kind, ConfigFieldKind::Unknown);
+        for (kind, wire) in [
+            (ConfigFieldKind::Text, "\"text\""),
+            (ConfigFieldKind::Secret, "\"secret\""),
+            (ConfigFieldKind::File, "\"file\""),
+        ] {
+            assert_eq!(serde_json::to_string(&kind).unwrap(), wire);
+        }
+    }
+
+    #[test]
+    fn debug_of_a_set_config_request_leaks_no_secret_or_file() {
+        let request = SourceRequest::SetConfig {
+            values: BTreeMap::from([
+                (
+                    ConfigKey::new("password").unwrap(),
+                    ConfigValue::Secret("hunter2-needle".to_string()),
+                ),
+                (
+                    ConfigKey::new("cookies").unwrap(),
+                    ConfigValue::File(b"sessionid=needle".to_vec()),
+                ),
+                (
+                    ConfigKey::new("username").unwrap(),
+                    ConfigValue::Text("johlyroger".to_string()),
+                ),
+            ]),
+        };
+        let shown = format!("{request:?}");
+        assert!(!shown.contains("needle"), "{shown}");
+        assert!(!shown.contains("115"), "file bytes leaked: {shown}");
+        assert!(shown.contains("<redacted>") && shown.contains("<16 bytes>"));
+        assert!(shown.contains("johlyroger"));
+        // Redacting only affects Debug: the wire still carries the value.
+        assert!(serde_json::to_string(&request)
+            .unwrap()
+            .contains("hunter2-needle"));
+    }
+
+    #[test]
+    fn config_keys_are_validated() {
+        assert!(ConfigKey::new("username").is_ok());
+        assert!(ConfigKey::new("cookie_file2").is_ok());
+        for bad in ["", "Has Space", "UPPER", "a/b", "../x"] {
+            assert!(ConfigKey::new(bad).is_err(), "{bad:?} accepted");
+        }
+        assert!(serde_json::from_str::<ConfigKey>("\"a b\"").is_err());
+        assert_eq!(
+            serde_json::to_string(&ConfigKey::new("user").unwrap()).unwrap(),
+            "\"user\""
+        );
+    }
+
+    #[test]
+    fn capabilities_allow_exactly_their_requests() {
+        let description = SourceDescription {
+            capabilities: BTreeSet::from([Capability::PlaylistImport]),
+            ..sample_description()
+        };
+        assert!(description.allows(&SourceRequest::Describe));
+        assert!(description.allows(&SourceRequest::Ping));
+        assert!(description.allows(&SourceRequest::ListPlaylists));
+        assert!(!description.allows(&SourceRequest::Sync));
+        assert!(!description.allows(&SourceRequest::GetConfig));
+    }
+
+    /// Position of each kind in `RequestKind::ALL`. Exhaustive on purpose: a new
+    /// kind does not compile until it is placed here, and then it must be in
+    /// `ALL` too.
+    fn position(kind: RequestKind) -> usize {
+        use RequestKind::*;
+        match kind {
+            Describe => 0,
+            Ping => 1,
+            GetQueueStatus => 2,
+            Sync => 3,
+            ListDownloads => 4,
+            CancelDownload => 5,
+            PauseAll => 6,
+            ResumeAll => 7,
+            ResyncItem => 8,
+            CheckItem => 9,
+            CheckUpdates => 10,
+            GetCheckStatus => 11,
+            ListPlaylists => 12,
+            GetPlaylist => 13,
+            ImportPlaylist => 14,
+            GetImportStatus => 15,
+            LinkPlaylist => 16,
+            UnlinkPlaylist => 17,
+            SyncPlaylist => 18,
+            GetPlaylistSyncStatus => 19,
+            ListPlaylistLinks => 20,
+            GetConfig => 21,
+            SetConfig => 22,
+        }
+    }
+
+    #[test]
+    fn every_kind_is_listed_once_in_all() {
+        for (i, kind) in RequestKind::ALL.iter().enumerate() {
+            assert_eq!(position(*kind), i, "{kind:?} is out of place in ALL");
+        }
+        let highest = RequestKind::ALL.iter().map(|k| position(*k)).max().unwrap();
+        assert_eq!(RequestKind::ALL.len(), highest + 1);
+    }
+
+    #[test]
+    fn every_request_kind_but_the_core_ones_belongs_to_exactly_one_capability() {
+        for kind in RequestKind::ALL {
+            let owners: Vec<_> = Capability::ALL
+                .iter()
+                .filter(|c| c.requests().contains(&kind))
+                .collect();
+            if kind.is_core() {
+                assert!(owners.is_empty(), "core {kind:?} is also in {owners:?}");
+            } else {
+                assert_eq!(owners.len(), 1, "{kind:?} is in {owners:?}");
+            }
+        }
+        assert!(RequestKind::Describe.is_core());
+    }
+
+    #[test]
+    fn capability_all_lists_every_capability() {
+        // Exhaustive: a new capability does not compile until it is counted here.
+        let count = |c: Capability| match c {
+            Capability::Purchases
+            | Capability::PlaylistImport
+            | Capability::PlaylistSync
+            | Capability::Config
+            | Capability::Resolve
+            | Capability::Search
+            | Capability::Fetch => 1,
+            // Not listed: it stands for what this build does not know.
+            Capability::Unknown => 0,
+        };
+        assert_eq!(Capability::ALL.iter().map(|c| count(*c)).sum::<usize>(), 7);
+        assert!(!Capability::ALL.contains(&Capability::Unknown));
+        let distinct: BTreeSet<_> = Capability::ALL.iter().collect();
+        assert_eq!(distinct.len(), Capability::ALL.len());
+    }
+
+    #[test]
+    fn reserved_capabilities_allow_nothing_yet() {
+        for c in [Capability::Resolve, Capability::Search, Capability::Fetch] {
+            assert!(c.requests().is_empty(), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn every_request_maps_to_its_kind() {
+        let local = || PlaylistName::new("friday").unwrap();
+        let requests = [
+            SourceRequest::Describe,
+            SourceRequest::Ping,
+            SourceRequest::GetQueueStatus,
+            SourceRequest::Sync,
+            SourceRequest::ListDownloads,
+            SourceRequest::CancelDownload {
+                id: DownloadId::new("d"),
+            },
+            SourceRequest::PauseAll,
+            SourceRequest::ResumeAll,
+            SourceRequest::ResyncItem {
+                identifier: "i".to_string(),
+            },
+            SourceRequest::CheckItem {
+                identifier: "i".to_string(),
+            },
+            SourceRequest::CheckUpdates { item_ids: vec![] },
+            SourceRequest::GetCheckStatus,
+            SourceRequest::ListPlaylists,
+            SourceRequest::GetPlaylist {
+                playlist: "p".to_string(),
+            },
+            SourceRequest::ImportPlaylist {
+                playlist: "p".to_string(),
+                name: None,
+                dry_run: false,
+            },
+            SourceRequest::GetImportStatus,
+            SourceRequest::LinkPlaylist {
+                local: local(),
+                source: "s".to_string(),
+            },
+            SourceRequest::UnlinkPlaylist { local: local() },
+            SourceRequest::SyncPlaylist { local: local() },
+            SourceRequest::GetPlaylistSyncStatus,
+            SourceRequest::ListPlaylistLinks,
+            SourceRequest::GetConfig,
+            SourceRequest::SetConfig {
+                values: BTreeMap::new(),
+            },
+        ];
+        // The variant name is the Debug text up to its first non-letter.
+        let variant_name = |request: &SourceRequest| {
+            format!("{request:?}")
+                .chars()
+                .take_while(|c| c.is_alphanumeric())
+                .collect::<String>()
+        };
+        for request in &requests {
+            assert_eq!(
+                format!("{:?}", request.kind()),
+                variant_name(request),
+                "kind() mislabels {request:?}"
+            );
+        }
+        // One sample per kind: the list above cannot lag behind `RequestKind`.
+        let kinds: BTreeSet<_> = requests.iter().map(|r| position(r.kind())).collect();
+        assert_eq!(kinds.len(), RequestKind::ALL.len());
     }
 
     #[test]

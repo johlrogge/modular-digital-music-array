@@ -11,27 +11,19 @@
 //!   There is no fallback to PlaylistReplace: an old node answers 502.
 
 use super::library::{playlist_name, ApiSnapshot};
-use super::{
-    error_reply, fail, forward, gateway_failure_status, gw, lib, library_failed, respond,
-    source_failure_status, Interpret, Reply,
-};
+use super::sources::{self, console_source, LinkRequest};
+use super::{fail, forward, lib, library_failed, respond, Interpret, Reply};
 use crate::AppState;
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
     response::{Json, Response},
 };
-use gateway_client::{
-    GatewayClient, LibraryRequest, LibraryResponse, SourceRequest, SourceResponse,
-};
+use gateway_client::{LibraryRequest, LibraryResponse};
 use library_ipc_client::{
     EditOp, EditOutcome, PlaylistName, PlaylistSnapshot, PlaylistVersion, StoredPlaylist,
 };
-use playlist_import::default_import_name;
 use serde::Deserialize;
-use source_protocol::{
-    BandcampPlaylistId, PlaylistLinkInfo, PlaylistSyncJobStatus, PlaylistSyncPhase,
-};
 use std::sync::Arc;
 
 /// 409 `{current}`: the version was stale and nothing was written.
@@ -194,269 +186,62 @@ pub async fn create(
     )
 }
 
-// ---- Bandcamp link and sync (ADR-032 §4.4, §8) ----
+// ---- Bandcamp link and sync (ADR-032 §4.4, §8): the legacy routes ----
 //
-// The console forwards to the source (`state.source_name`) and answers with what it answered:
-//
-// - 200: linked (the link) or listed; the sync's status, whatever its phase (`{phase: "none"}`
-//   before the first job); 202: a sync job started (`{job_id}`);
-// - 401: the source is not authenticated; 409: a sync (or another job) is running, or the
-//   playlist is not linked; 422: a source playlist the source cannot use; 429: rate limited;
-//   every status by `source_failure_status`, the one policy of source refusals;
-// - 400: a name no playlist can have (`playlist_name`; the source is not asked);
-// - 502: the source failed or answered something else; 503: the gateway cannot be reached
-//   (`gateway_failure_status`).
-// The two reads are `/api/bandcamp/...`: nothing static sits under `/api/playlists/` (see
-// `routes()`).
+// The old routes are the generic source routes (`sources.rs`, which has the statuses) for the
+// source the console was started with (`--source-name`): each calls the generic handler. The two
+// reads are `/api/bandcamp/...`: nothing static sits under `/api/playlists/` (see `routes()`).
+// S3b of ADR-038 §6.5 moves the front end to `/api/sources/:name/...` and deletes these.
 
-/// How the source's answer becomes a reply: `None` for an answer that is not the one asked for.
-type SourceInterpret = fn(SourceResponse) -> Option<Reply>;
-
-/// Send `request` to the source over one gateway connection and answer as `interpret` reads its
-/// answer.
-async fn source_call(
-    state: &Arc<AppState>,
-    request: SourceRequest,
-    interpret: SourceInterpret,
-) -> Response {
-    let source = state.source_name.clone();
-    respond(
-        gw(state, move |client| {
-            ask_source(client, &source, &request, interpret).unwrap_or_else(|reply| reply)
-        })
-        .await,
-    )
-}
-
-/// One request to the source: what `read` makes of its answer, or the reply that says why there is
-/// none (a refusal by `source_failure_status`, a gateway failure by `gateway_failure_status`, 502
-/// for an answer that is not the one asked for).
-fn ask_source<T>(
-    client: &GatewayClient,
-    source: &str,
-    request: &SourceRequest,
-    read: impl FnOnce(SourceResponse) -> Option<T>,
-) -> Result<T, Reply> {
-    match client.source_request(source, request) {
-        Ok(SourceResponse::Error(e)) => Err(error_reply(source_failure_status(&e), e.to_string())),
-        Ok(answer) => read(answer)
-            .ok_or_else(|| error_reply(StatusCode::BAD_GATEWAY, "Unexpected response from source")),
-        Err(e) => Err(error_reply(gateway_failure_status(&e), e.to_string())),
-    }
-}
-
-/// `GET /api/bandcamp/playlists`: the fan's Bandcamp playlists, for the pickers: `[{source, title,
-/// name, track_count, visibility, linked_to}]`. `source` is the playlist's address, what `link`
-/// takes; `name` is the local playlist name the import job proposes for it (the one naming rule,
-/// `default_import_name`); `linked_to` is the local playlist it is linked to (from the source's
-/// links: the one record of links), null when it is not linked. A link is joined to a playlist by
-/// the playlist's id, never by URL, which has several spellings; a link made before ids were kept
-/// joins nothing until its next link or sync.
+/// `GET /api/bandcamp/playlists`: `GET /api/sources/:name/playlists`.
 pub async fn bandcamp_playlists(State(state): State<Arc<AppState>>) -> Response {
-    let source = state.source_name.clone();
-    respond(
-        gw(&state, move |client| {
-            let listed = ask_source(
-                client,
-                &source,
-                &SourceRequest::ListPlaylists,
-                |a| match a {
-                    SourceResponse::Playlists(p) => Some(p),
-                    _ => None,
-                },
-            )?;
-            let links = ask_source(
-                client,
-                &source,
-                &SourceRequest::ListPlaylistLinks,
-                |a| match a {
-                    SourceResponse::PlaylistLinks(l) => Some(l),
-                    _ => None,
-                },
-            )?;
-            let body: Vec<_> = listed
-                .iter()
-                .map(|p| {
-                    let id = p.id.parse::<BandcampPlaylistId>().ok();
-                    let linked_to =
-                        id.and_then(|id| links.iter().find(|l| l.bandcamp_id == Some(id)));
-                    serde_json::json!({
-                        "source": p.url,
-                        "title": p.title,
-                        "name": default_import_name(&p.title, &p.url),
-                        "track_count": p.track_count,
-                        "visibility": if p.is_private { "private" } else { "public" },
-                        "linked_to": linked_to.map(|l| l.local.as_str()),
-                    })
-                })
-                .collect();
-            Ok::<Reply, Reply>((StatusCode::OK, serde_json::Value::Array(body)))
-        })
-        .await
-        .map(|reply| reply.unwrap_or_else(|reply| reply)),
-    )
+    let name = console_source(&state);
+    sources::playlists(State(state), name).await
 }
 
-fn link_json(link: &PlaylistLinkInfo) -> serde_json::Value {
-    serde_json::json!({
-        "local": link.local.as_str(),
-        "source": link.source,
-        "last_synced": link.last_synced,
-        "pending": link.pending,
-    })
-}
-
-fn linked(answer: SourceResponse) -> Option<Reply> {
-    match answer {
-        SourceResponse::PlaylistLinked(link) => Some((StatusCode::OK, link_json(&link))),
-        _ => None,
-    }
-}
-
-fn listed_links(answer: SourceResponse) -> Option<Reply> {
-    match answer {
-        SourceResponse::PlaylistLinks(links) => {
-            let body: Vec<_> = links.iter().map(link_json).collect();
-            Some((StatusCode::OK, serde_json::Value::Array(body)))
-        }
-        _ => None,
-    }
-}
-
-fn sync_started(answer: SourceResponse) -> Option<Reply> {
-    match answer {
-        SourceResponse::PlaylistSyncStarted { job_id } => Some((
-            StatusCode::ACCEPTED,
-            serde_json::json!({ "job_id": job_id }),
-        )),
-        _ => None,
-    }
-}
-
-/// A job as the browser polls it: `{job_id, local, phase, downloads}`, plus `report` when done
-/// (counts and `undo`, which is `null` when the sync wrote nothing) or `message` when failed.
-fn job_json(job: &PlaylistSyncJobStatus) -> serde_json::Value {
-    let phase = match &job.phase {
-        PlaylistSyncPhase::Fetching => "fetching",
-        PlaylistSyncPhase::Matching => "matching",
-        PlaylistSyncPhase::Syncing => "syncing",
-        PlaylistSyncPhase::Rematching => "rematching",
-        PlaylistSyncPhase::Merging => "merging",
-        PlaylistSyncPhase::Done(_) => "done",
-        PlaylistSyncPhase::Failed { .. } => "failed",
-    };
-    let mut body = serde_json::json!({
-        "job_id": job.job_id,
-        "local": job.local.as_str(),
-        "phase": phase,
-        "downloads": job.sync,
-    });
-    match &job.phase {
-        PlaylistSyncPhase::Done(report) => {
-            body["report"] = serde_json::json!({
-                "added": report.added,
-                "removed": report.removed,
-                "moved": report.moved,
-                "pending": report.pending,
-                "undo": report.undo,
-            });
-        }
-        PlaylistSyncPhase::Failed { message } => body["message"] = serde_json::json!(message),
-        _ => {}
-    }
-    body
-}
-
-fn sync_status(answer: SourceResponse) -> Option<Reply> {
-    match answer {
-        SourceResponse::PlaylistSyncStatus(job) => Some((
-            StatusCode::OK,
-            job.as_ref()
-                .map_or_else(|| serde_json::json!({ "phase": "none" }), job_json),
-        )),
-        _ => None,
-    }
-}
-
-#[derive(Debug, Deserialize)]
-pub struct LinkRequest {
-    /// The Bandcamp playlist: a slug or a URL.
-    source: String,
-}
-
-/// `POST /api/playlists/{name}/link {source}`: link the playlist to a Bandcamp playlist (ADR-032
-/// §8). 200 with the link.
+/// `POST /api/playlists/{name}/link {source}`: `POST /api/sources/:name/links/{name}`.
 pub async fn link(
     State(state): State<Arc<AppState>>,
-    Path(name): Path<String>,
+    Path(local): Path<String>,
     Json(req): Json<LinkRequest>,
 ) -> Response {
-    match playlist_name(&name) {
-        Ok(local) => {
-            let request = SourceRequest::LinkPlaylist {
-                local,
-                source: req.source,
-            };
-            source_call(&state, request, linked).await
-        }
-        Err(response) => response,
-    }
+    let Path(name) = console_source(&state);
+    sources::link(State(state), Path((name, local)), Json(req)).await
 }
 
-fn unlinked(answer: SourceResponse) -> Option<Reply> {
-    match answer {
-        SourceResponse::PlaylistLinkUpdated { changed } => {
-            Some((StatusCode::OK, serde_json::json!({ "unlinked": changed })))
-        }
-        _ => None,
-    }
+/// `DELETE /api/playlists/{name}/link`: `DELETE /api/sources/:name/links/{name}`.
+pub async fn unlink(State(state): State<Arc<AppState>>, Path(local): Path<String>) -> Response {
+    let Path(name) = console_source(&state);
+    sources::unlink(State(state), Path((name, local))).await
 }
 
-/// `DELETE /api/playlists/{name}/link`: drop the link and its base. 200 `{unlinked}`, false when
-/// the playlist had no link. No confirmation: linking again is a first sync, which only adds
-/// what is missing.
-pub async fn unlink(State(state): State<Arc<AppState>>, Path(name): Path<String>) -> Response {
-    match playlist_name(&name) {
-        Ok(local) => {
-            let request = SourceRequest::UnlinkPlaylist { local };
-            source_call(&state, request, unlinked).await
-        }
-        Err(response) => response,
-    }
-}
-
-/// `GET /api/bandcamp/playlist-links`: every link with its pending items.
+/// `GET /api/bandcamp/playlist-links`: `GET /api/sources/:name/links`.
 pub async fn links(State(state): State<Arc<AppState>>) -> Response {
-    source_call(&state, SourceRequest::ListPlaylistLinks, listed_links).await
+    let name = console_source(&state);
+    sources::links(State(state), name).await
 }
 
-/// `POST /api/playlists/{name}/sync`: start the sync job. 202 `{job_id}`; 409 for a playlist that
-/// is not linked or a sync that is running.
-pub async fn sync(State(state): State<Arc<AppState>>, Path(name): Path<String>) -> Response {
-    match playlist_name(&name) {
-        Ok(local) => {
-            let request = SourceRequest::SyncPlaylist { local };
-            source_call(&state, request, sync_started).await
-        }
-        Err(response) => response,
-    }
+/// `POST /api/playlists/{name}/sync`: `POST /api/sources/:name/links/{name}/sync`.
+pub async fn sync(State(state): State<Arc<AppState>>, Path(local): Path<String>) -> Response {
+    let Path(name) = console_source(&state);
+    sources::sync_link(State(state), Path((name, local))).await
 }
 
-/// `GET /api/bandcamp/playlist-sync`: the current or last sync job (the source keeps one), for the
-/// browser to follow by the `job_id` it was given.
+/// `GET /api/bandcamp/playlist-sync`: `GET /api/sources/:name/link-sync`.
 pub async fn sync_job(State(state): State<Arc<AppState>>) -> Response {
-    source_call(&state, SourceRequest::GetPlaylistSyncStatus, sync_status).await
+    let name = console_source(&state);
+    sources::link_sync(State(state), name).await
 }
 
 #[cfg(test)]
 mod tests {
     use crate::test_support::{
-        body_json, library_ok, send_json, test_app, test_app_with, FakeGateway,
+        bandcamp_gateway, body_json, library_ok, send_json, test_app, test_app_with, FakeGateway,
     };
     use axum::http::StatusCode;
     use gateway_client::{
-        GatewayRequest, GatewayResponse, LibraryRequest, LibraryResponse, SourceName,
-        SourceRequest, SourceResponse,
+        GatewayRequest, GatewayResponse, LibraryRequest, LibraryResponse, SourceRequest,
+        SourceResponse,
     };
     use library_ipc_client::{
         CanonicalHash, ContentHash, EditOutcome, EntryError, PlaylistEntry, PlaylistSnapshot,
@@ -714,7 +499,7 @@ mod tests {
 
     #[tokio::test]
     async fn unlinking_is_200_and_asks_the_source_to_drop_the_link() {
-        let gw = source_gateway(SourceResponse::PlaylistLinkUpdated { changed: true });
+        let gw = bandcamp_gateway(SourceResponse::PlaylistLinkUpdated { changed: true });
         let res = send_json(
             test_app_with(gw.addr()),
             "DELETE",
@@ -724,15 +509,12 @@ mod tests {
         .await;
         assert_eq!(res.status(), StatusCode::OK);
         assert_eq!(body_json(res).await, json!({"unlinked": true}));
-        match &gw.requests()[..] {
-            [GatewayRequest::Source {
-                request: SourceRequest::UnlinkPlaylist { local },
-                ..
-            }] => assert_eq!(local.as_str(), "friday"),
+        match &gw.source_requests()[..] {
+            [(_, SourceRequest::UnlinkPlaylist { local })] => assert_eq!(local.as_str(), "friday"),
             other => panic!("{other:?}"),
         }
 
-        let none = source_gateway(SourceResponse::PlaylistLinkUpdated { changed: false });
+        let none = bandcamp_gateway(SourceResponse::PlaylistLinkUpdated { changed: false });
         let res = send_json(
             test_app_with(none.addr()),
             "DELETE",
@@ -746,7 +528,7 @@ mod tests {
 
     #[tokio::test]
     async fn unlinking_a_bad_name_is_400_and_without_a_gateway_503() {
-        let gw = source_gateway(SourceResponse::PlaylistLinkUpdated { changed: true });
+        let gw = bandcamp_gateway(SourceResponse::PlaylistLinkUpdated { changed: true });
         let res = send_json(
             test_app_with(gw.addr()),
             "DELETE",
@@ -956,25 +738,12 @@ mod tests {
     // ---- Bandcamp link and sync (ADR-032) ----
 
     use source_protocol::{
-        BandcampPlaylistId, ImportSyncProgress, PendingPlaylistTrack, PlaylistLinkInfo,
-        PlaylistSyncJobStatus, PlaylistSyncPhase, PlaylistSyncReport, PlaylistUndo, SourceError,
+        ImportSyncProgress, PendingPlaylistTrack, PlaylistLinkInfo, PlaylistSyncJobStatus,
+        PlaylistSyncPhase, PlaylistSyncReport, PlaylistUndo, SourceError, SourcePlaylistId,
     };
 
     fn local(name: &str) -> library_ipc_client::PlaylistName {
         library_ipc_client::PlaylistName::new(name).unwrap()
-    }
-
-    /// A source that answers every request with `answer`.
-    fn source_gateway(answer: SourceResponse) -> FakeGateway {
-        FakeGateway::start(move |req| match req {
-            GatewayRequest::Source { .. } => GatewayResponse::Source {
-                name: SourceName::new("bandcamp"),
-                response: answer.clone(),
-            },
-            other => GatewayResponse::Error {
-                message: format!("unexpected {other:?}"),
-            },
-        })
     }
 
     fn link_info() -> PlaylistLinkInfo {
@@ -987,7 +756,7 @@ mod tests {
                 artist: "Band".into(),
             }],
             last_synced: Some(1234),
-            bandcamp_id: Some(BandcampPlaylistId::new(9)),
+            source_id: Some(SourcePlaylistId::new("9")),
         }
     }
 
@@ -1035,7 +804,7 @@ mod tests {
 
     #[tokio::test]
     async fn linking_is_200_with_the_link_and_sends_the_name_and_source() {
-        let gw = source_gateway(SourceResponse::PlaylistLinked(link_info()));
+        let gw = bandcamp_gateway(SourceResponse::PlaylistLinked(link_info()));
         let res = post(
             test_app_with(gw.addr()),
             "/api/playlists/friday/link",
@@ -1044,11 +813,8 @@ mod tests {
         .await;
         assert_eq!(res.status(), StatusCode::OK);
         assert_eq!(body_json(res).await, link_json());
-        match &gw.requests()[..] {
-            [GatewayRequest::Source {
-                name,
-                request: SourceRequest::LinkPlaylist { local, source },
-            }] => {
+        match &gw.source_requests()[..] {
+            [(name, SourceRequest::LinkPlaylist { local, source })] => {
                 assert_eq!(name.as_str(), "bandcamp");
                 assert_eq!(local.as_str(), "friday");
                 assert_eq!(source, "https://bandcamp.com/me/playlist/9");
@@ -1144,7 +910,7 @@ mod tests {
 
     #[tokio::test]
     async fn linking_a_bad_name_is_400_and_the_source_is_not_asked() {
-        let gw = source_gateway(SourceResponse::PlaylistLinked(link_info()));
+        let gw = bandcamp_gateway(SourceResponse::PlaylistLinked(link_info()));
         let res = post(
             test_app_with(gw.addr()),
             "/api/playlists/bad%20name/link",
@@ -1157,7 +923,7 @@ mod tests {
 
     #[tokio::test]
     async fn linking_a_source_the_source_refuses_is_422() {
-        let gw = source_gateway(SourceResponse::Error(SourceError::InvalidRequest {
+        let gw = bandcamp_gateway(SourceResponse::Error(SourceError::InvalidRequest {
             message: "not a playlist".into(),
         }));
         let res = post(
@@ -1172,7 +938,7 @@ mod tests {
 
     #[tokio::test]
     async fn linking_when_not_authenticated_is_401() {
-        let gw = source_gateway(SourceResponse::Error(SourceError::NotAuthenticated {
+        let gw = bandcamp_gateway(SourceResponse::Error(SourceError::NotAuthenticated {
             message: "no cookies".into(),
         }));
         let res = post(
@@ -1187,16 +953,13 @@ mod tests {
 
     #[tokio::test]
     async fn the_links_are_listed_with_their_pending_items() {
-        let gw = source_gateway(SourceResponse::PlaylistLinks(vec![link_info()]));
+        let gw = bandcamp_gateway(SourceResponse::PlaylistLinks(vec![link_info()]));
         let res = get(test_app_with(gw.addr()), "/api/bandcamp/playlist-links").await;
         assert_eq!(res.status(), StatusCode::OK);
         assert_eq!(body_json(res).await, json!([link_json()]));
         assert!(matches!(
-            &gw.requests()[..],
-            [GatewayRequest::Source {
-                request: SourceRequest::ListPlaylistLinks,
-                ..
-            }]
+            &gw.source_requests()[..],
+            [(_, SourceRequest::ListPlaylistLinks)]
         ));
     }
 
@@ -1205,7 +968,7 @@ mod tests {
     fn summary(slug: &str, title: &str, private: bool) -> source_protocol::SourcePlaylistSummary {
         source_protocol::SourcePlaylistSummary {
             // The listing's id is the playlist's number; the tests use the slug as it.
-            id: slug.to_string(),
+            id: SourcePlaylistId::new(slug),
             title: title.into(),
             url: format!("https://bandcamp.com/me/playlist/{slug}"),
             slug: slug.into(),
@@ -1219,25 +982,18 @@ mod tests {
         playlists: Vec<source_protocol::SourcePlaylistSummary>,
         links: Vec<PlaylistLinkInfo>,
     ) -> FakeGateway {
-        FakeGateway::start(move |req| match req {
-            GatewayRequest::Source {
-                request: SourceRequest::ListPlaylists,
-                ..
-            } => GatewayResponse::Source {
-                name: SourceName::new("bandcamp"),
-                response: SourceResponse::Playlists(playlists.clone()),
+        crate::test_support::sources_gateway(
+            vec![gateway_client::SourceEntry::Described(
+                crate::test_support::bandcamp_description(),
+            )],
+            move |request| match request {
+                SourceRequest::ListPlaylists => SourceResponse::Playlists(playlists.clone()),
+                SourceRequest::ListPlaylistLinks => SourceResponse::PlaylistLinks(links.clone()),
+                other => SourceResponse::Error(SourceError::InvalidRequest {
+                    message: format!("unexpected {other:?}"),
+                }),
             },
-            GatewayRequest::Source {
-                request: SourceRequest::ListPlaylistLinks,
-                ..
-            } => GatewayResponse::Source {
-                name: SourceName::new("bandcamp"),
-                response: SourceResponse::PlaylistLinks(links.clone()),
-            },
-            other => GatewayResponse::Error {
-                message: format!("unexpected {other:?}"),
-            },
-        })
+        )
     }
 
     #[tokio::test]
@@ -1308,7 +1064,7 @@ mod tests {
     #[tokio::test]
     async fn a_link_with_the_same_url_but_another_id_does_not_join() {
         let mut link = link_info();
-        link.bandcamp_id = Some(BandcampPlaylistId::new(10));
+        link.source_id = Some(SourcePlaylistId::new("10"));
         let gw = picker_gateway(vec![summary("9", "November", false)], vec![link]);
         let res = get(test_app_with(gw.addr()), "/api/bandcamp/playlists").await;
         assert_eq!(body_json(res).await[0]["linked_to"], Value::Null);
@@ -1317,7 +1073,7 @@ mod tests {
     #[tokio::test]
     async fn a_link_that_has_no_id_yet_joins_nothing() {
         let mut link = link_info();
-        link.bandcamp_id = None;
+        link.source_id = None;
         let gw = picker_gateway(vec![summary("9", "November", false)], vec![link]);
         let res = get(test_app_with(gw.addr()), "/api/bandcamp/playlists").await;
         assert_eq!(body_json(res).await[0]["linked_to"], Value::Null);
@@ -1325,7 +1081,7 @@ mod tests {
 
     #[tokio::test]
     async fn listing_the_fans_playlists_when_not_authenticated_is_401() {
-        let gw = source_gateway(SourceResponse::Error(SourceError::NotAuthenticated {
+        let gw = bandcamp_gateway(SourceResponse::Error(SourceError::NotAuthenticated {
             message: "no cookies".into(),
         }));
         let res = get(test_app_with(gw.addr()), "/api/bandcamp/playlists").await;
@@ -1341,29 +1097,26 @@ mod tests {
 
     #[tokio::test]
     async fn listing_the_fans_playlists_when_the_source_answers_something_else_is_502() {
-        let gw = source_gateway(SourceResponse::Pong);
+        let gw = bandcamp_gateway(SourceResponse::Pong);
         let res = get(test_app_with(gw.addr()), "/api/bandcamp/playlists").await;
         assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
     }
 
     #[tokio::test]
     async fn starting_a_sync_answers_the_job_id() {
-        let gw = source_gateway(SourceResponse::PlaylistSyncStarted { job_id: 7 });
+        let gw = bandcamp_gateway(SourceResponse::PlaylistSyncStarted { job_id: 7 });
         let res = post(test_app_with(gw.addr()), "/api/playlists/friday/sync", None).await;
         assert_eq!(res.status(), StatusCode::ACCEPTED);
         assert_eq!(body_json(res).await, json!({"job_id": 7}));
-        match &gw.requests()[..] {
-            [GatewayRequest::Source {
-                request: SourceRequest::SyncPlaylist { local },
-                ..
-            }] => assert_eq!(local.as_str(), "friday"),
+        match &gw.source_requests()[..] {
+            [(_, SourceRequest::SyncPlaylist { local })] => assert_eq!(local.as_str(), "friday"),
             other => panic!("{other:?}"),
         }
     }
 
     #[tokio::test]
     async fn syncing_a_playlist_that_is_not_linked_is_409() {
-        let gw = source_gateway(SourceResponse::Error(SourceError::PlaylistNotLinked {
+        let gw = bandcamp_gateway(SourceResponse::Error(SourceError::PlaylistNotLinked {
             name: local("friday"),
         }));
         let res = post(test_app_with(gw.addr()), "/api/playlists/friday/sync", None).await;
@@ -1373,7 +1126,7 @@ mod tests {
 
     #[tokio::test]
     async fn syncing_while_a_sync_runs_is_409() {
-        let gw = source_gateway(SourceResponse::Error(SourceError::SyncInProgress {
+        let gw = bandcamp_gateway(SourceResponse::Error(SourceError::SyncInProgress {
             job_id: 6,
         }));
         let res = post(test_app_with(gw.addr()), "/api/playlists/friday/sync", None).await;
@@ -1383,7 +1136,7 @@ mod tests {
 
     #[tokio::test]
     async fn syncing_a_bad_name_is_400_and_the_source_is_not_asked() {
-        let gw = source_gateway(SourceResponse::PlaylistSyncStarted { job_id: 7 });
+        let gw = bandcamp_gateway(SourceResponse::PlaylistSyncStarted { job_id: 7 });
         let res = post(
             test_app_with(gw.addr()),
             "/api/playlists/bad%20name/sync",
@@ -1396,7 +1149,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_running_sync_reports_its_phase_and_download_progress() {
-        let gw = source_gateway(job(PlaylistSyncPhase::Syncing));
+        let gw = bandcamp_gateway(job(PlaylistSyncPhase::Syncing));
         let res = get(test_app_with(gw.addr()), "/api/bandcamp/playlist-sync").await;
         assert_eq!(res.status(), StatusCode::OK);
         assert_eq!(
@@ -1416,7 +1169,7 @@ mod tests {
             version: version("after"),
             previous: StoredPlaylist::new("before\n"),
         };
-        let gw = source_gateway(job(PlaylistSyncPhase::Done(report(Some(undo)))));
+        let gw = bandcamp_gateway(job(PlaylistSyncPhase::Done(report(Some(undo)))));
         let res = get(test_app_with(gw.addr()), "/api/bandcamp/playlist-sync").await;
         assert_eq!(res.status(), StatusCode::OK);
         let body = body_json(res).await;
@@ -1432,14 +1185,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_done_sync_that_wrote_nothing_has_no_undo() {
-        let gw = source_gateway(job(PlaylistSyncPhase::Done(report(None))));
+        let gw = bandcamp_gateway(job(PlaylistSyncPhase::Done(report(None))));
         let res = get(test_app_with(gw.addr()), "/api/bandcamp/playlist-sync").await;
         assert_eq!(body_json(res).await["report"]["undo"], Value::Null);
     }
 
     #[tokio::test]
     async fn a_failed_sync_reports_its_message() {
-        let gw = source_gateway(job(PlaylistSyncPhase::Failed {
+        let gw = bandcamp_gateway(job(PlaylistSyncPhase::Failed {
             message: "friday not found".into(),
         }));
         let res = get(test_app_with(gw.addr()), "/api/bandcamp/playlist-sync").await;
@@ -1451,7 +1204,7 @@ mod tests {
 
     #[tokio::test]
     async fn no_sync_job_yet_is_phase_none() {
-        let gw = source_gateway(SourceResponse::PlaylistSyncStatus(None));
+        let gw = bandcamp_gateway(SourceResponse::PlaylistSyncStatus(None));
         let res = get(test_app_with(gw.addr()), "/api/bandcamp/playlist-sync").await;
         assert_eq!(res.status(), StatusCode::OK);
         assert_eq!(body_json(res).await, json!({"phase": "none"}));
@@ -1459,7 +1212,7 @@ mod tests {
 
     #[tokio::test]
     async fn another_answer_from_the_source_is_502() {
-        let gw = source_gateway(SourceResponse::Pong);
+        let gw = bandcamp_gateway(SourceResponse::Pong);
         let res = get(test_app_with(gw.addr()), "/api/bandcamp/playlist-links").await;
         assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
         let res = post(test_app_with(gw.addr()), "/api/playlists/friday/sync", None).await;

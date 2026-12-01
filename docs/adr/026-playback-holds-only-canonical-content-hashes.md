@@ -4,6 +4,8 @@
 
 Proposed, 2026-11-16
 
+Amended by ADR-039 (proposed): §2.1, §2.3 and §3, plus a new play-fact rule (see "Amendment 2026-11-30").
+
 Builds on ADR-017 (play facts; its Context and §6.4 are corrected by this ADR), ADR-004 (readers and writers deploy together), ADR-009 (gateway compatibility). Related: ADR-011 (read-your-writes), ADR-013 (duplicate merge).
 
 ## Context
@@ -136,3 +138,25 @@ Updates §2.3 ("Playback has no library dependency") and §2.4 ("`load_queue` dr
 ### B3. Waiting for the library
 
 Under runit playback depends on mdma-audio, which depends on mdma-library, so the library is started before playback. The waiting covers a library that is up but not answering yet, or one that restarts during startup. While a lookup fails with a transport error (`ResolveError::is_transport`), playback asks again after 0.5, 1, 2, 4 and 8 s, then every 8 s. The 60 s cap counts the next wait and one request timeout (5 s), so the restore ends after about 60 s (one request can take up to its send and receive timeouts). The first answer that is not a transport error ends the waiting. If the library stays unreachable, the canonical entries are kept, the others dropped, and playback warns "Library unreachable; original kept at queue.json.rejected". It starts either way and never panics. The restore runs before the command socket is bound, so clients get a refused connection rather than a late answer while it waits.
+
+## Amendment 2026-11-30: PlayRef, resolution of recordings (ADR-039)
+
+Proposed with ADR-039. Updates §2.1, §2.3 and §3. They stay above as written.
+
+### C1. PlayRef (updates §2.1)
+
+Playback state, `QueueEntry` and play facts hold `PlayRef::{Owned(CanonicalHash), Recording(RecordingId)}`. Explore and session devices (ADR-039 §12.3) add variants later.
+- The serde form of `Owned` stays the bare canonical hash string, so old queue files and old clients parse unchanged.
+- `require_canonical` applies to `Owned`. `Recording` requires a valid UUID.
+
+### C2. Resolution (updates §2.3)
+
+Playback still does no resolution. mdma-audio resolves `Recording` through the library's layered `ResolveRecording` into parts with their measurements. It computes the gain with the shared `normalize_gain` from the preload's `PlaybackNormalize` (node default or explicit, ADR-039 §7.3). The engine applies per-item gain.
+
+### C3. Play facts follow the layer (new rule)
+
+Play facts are written to the log of the ref's layer. Plays of a recording go to the recordings log, never the owned log.
+
+### C4. Deploy (updates §3)
+
+Deploy library, gateway and console first, then playback and mdma-audio together.

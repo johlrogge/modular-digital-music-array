@@ -13,12 +13,39 @@ use std::path::{Path, PathBuf};
 use library_ipc_client::{CanonicalHash, PlaylistEntry, PlaylistName};
 use serde::{Deserialize, Serialize};
 use source_protocol::{
-    BandcampPlaylistId, PendingPlaylistTrack, PlaylistLinkInfo, SourcePlaylistSummary,
+    PendingPlaylistTrack, PlaylistLinkInfo, SourcePlaylistId, SourcePlaylistSummary,
 };
 use thiserror::Error;
 
 /// File name of the link state, in the directory of the download cache.
 pub const LINKS_FILE: &str = "playlist-links.json";
+
+/// A Bandcamp playlist by its id: `PlaylistSummary.id` of the fan's listing
+/// and `Playlist.id` of a fetched playlist are the same number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct BandcampPlaylistId(u64);
+
+impl BandcampPlaylistId {
+    #[cfg(test)]
+    pub fn new(id: u64) -> Self {
+        Self(id)
+    }
+}
+
+impl std::str::FromStr for BandcampPlaylistId {
+    type Err = std::num::ParseIntError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        s.parse().map(Self)
+    }
+}
+
+impl std::fmt::Display for BandcampPlaylistId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
 
 /// A track on a Bandcamp playlist, by Bandcamp's track id (the id type of
 /// `bandcamp_api`'s playlist tracks). Not the purchase level `ItemId` of a
@@ -121,7 +148,9 @@ impl PlaylistLink {
                 })
                 .collect(),
             last_synced: self.last_synced,
-            bandcamp_id: self.bandcamp_id,
+            source_id: self
+                .bandcamp_id
+                .map(|id| SourcePlaylistId::new(id.to_string())),
         }
     }
 }
@@ -203,7 +232,7 @@ impl PlaylistLinks {
             let id = listed
                 .iter()
                 .find(|p| p.url == link.bandcamp)
-                .and_then(|p| p.id.parse().ok());
+                .and_then(|p| p.id.as_str().parse().ok());
             if id.is_some() {
                 link.bandcamp_id = id;
                 changed = true;
@@ -415,7 +444,7 @@ mod tests {
         let info = links.link(name("friday"), url, Some(BandcampPlaylistId::new(7)));
         assert!(info.pending.is_empty());
         assert_eq!(info.last_synced, None);
-        assert_eq!(info.bandcamp_id, Some(BandcampPlaylistId::new(7)));
+        assert_eq!(info.source_id, Some(SourcePlaylistId::new("7")));
         let link = links.get(&name("friday")).unwrap();
         assert!(link.base.is_empty());
         assert!(link.matches.is_empty());
@@ -463,7 +492,7 @@ mod tests {
             "https://bandcamp.com/x/playlist/f".into(),
             Some(BandcampPlaylistId::new(982341)),
         );
-        assert_eq!(info.bandcamp_id, Some(BandcampPlaylistId::new(982341)));
+        assert_eq!(info.source_id, Some(SourcePlaylistId::new("982341")));
 
         let dir = tempfile::tempdir().unwrap();
         let store = LinkStore::new(dir.path().join(LINKS_FILE));
@@ -483,7 +512,7 @@ mod tests {
 
     fn listed(id: &str, url: &str) -> SourcePlaylistSummary {
         SourcePlaylistSummary {
-            id: id.to_string(),
+            id: SourcePlaylistId::new(id),
             title: "F".to_string(),
             url: url.to_string(),
             slug: "f".to_string(),
@@ -504,7 +533,7 @@ mod tests {
         assert!(links.backfill_ids(&[other, same.clone()]));
         let link = links.get(&name("friday")).unwrap();
         assert_eq!(link.bandcamp_id, Some(BandcampPlaylistId::new(7)));
-        assert_eq!(link.info().bandcamp_id, Some(BandcampPlaylistId::new(7)));
+        assert_eq!(link.info().source_id, Some(SourcePlaylistId::new("7")));
         assert_eq!(link.base.len(), 2, "the base is untouched");
 
         assert!(!links.backfill_ids(&[same]), "nothing left to fill");

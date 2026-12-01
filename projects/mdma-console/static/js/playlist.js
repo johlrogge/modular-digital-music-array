@@ -10,20 +10,21 @@
 // toast offers Undo, and a menu next to it unlinks; an unlinked one offers "Link to Bandcamp…".
 import { h, icon, route, store, api, enc, plural, playlistHref, toast, loadPlaylists, ofPlaylist, setOf, askName, askText, openMenu, closeMenu, revertPlaylist } from "./core.js";
 import { playlistRows, albumCovers } from "./logic.js";
-import { songCounts } from "./lists.js";
+import { phaseText, reportText, songCounts } from "./format.js";
+import { failure, isConflict, isGone, nodeWords, reason } from "./errors.js";
+import { createPoller, lifetime } from "./poll.js";
 import { restoreBinned } from "./bin.js";
 import { collectionPage, missing, LIBRARY_LINK, NO_MUSIC, NONE } from "./collections.js";
 
 /** The page's state: "loading" until the fetch answers, then "ready", "notfound" or "failed", with the snapshot's `version` and `entries` when ready. */
-const settled = (status, snapshot = {}) => ({ status, version: snapshot.version, entries: snapshot.entries || [] });
-const FAILURE_STATUS = { 404: "notfound" };
+const settled = (status, snapshot = {}, error = null) => ({ status, version: snapshot.version, entries: snapshot.entries || [], error });
 
-/** Read the playlist: a `settled` state. The workbench edits against its `version`. */
+/** Read the playlist: a `settled` state (a failed one keeps its `error`). The workbench edits against its `version`. */
 export async function load(name) {
   try {
     return settled("ready", await api("/api/playlists/" + enc(name)));
   } catch (e) {
-    return settled(FAILURE_STATUS[e.status] || "failed");
+    return settled(isGone(e) ? "notfound" : "failed", {}, e);
   }
 }
 
@@ -36,11 +37,11 @@ export const PLAYLIST_ROW = { lead: "number", number: (t) => t.at + 1, sub: "art
 // The note for a page without rows, by state. With the catalogue not loaded there are no rows to
 // show for any state but the failures.
 const EMPTY = ["Empty playlist", "This playlist has no songs. ", LIBRARY_LINK];
-export const notes = (name) => ({
+export const notes = (name, state) => ({
   loading: () => ["Loading playlist", "One moment."],
   ready: () => (store.order.length ? EMPTY : NO_MUSIC),
   notfound: missing("Playlist", name),
-  failed: () => ["Couldn't load this playlist", "Open it again in a moment. ", LIBRARY_LINK],
+  failed: () => ["Couldn't load this playlist", reason(state.error) + " Open it again in a moment. ", LIBRARY_LINK],
 });
 
 /**
@@ -54,7 +55,7 @@ async function binPlaylist(name, version) {
   try {
     binned = await api(path, { method: "DELETE" });
   } catch (e) {
-    toast(e.status === 409 ? "This playlist changed elsewhere. Open it again to delete it." : "Couldn't delete: " + e.message);
+    toast(failure("delete", e, { 409: "This playlist changed elsewhere. Open it again to delete it." }));
     return false;
   }
   await loadPlaylists();
@@ -81,14 +82,13 @@ async function binPlaylist(name, version) {
 // they undo in their cleanup; the done and failed toasts are the follower's, and fire once.
 const POLL_MS = 1500;
 const LOST_AFTER = 4;
-const PHASES = { fetching: "Fetching", matching: "Matching", syncing: "Downloading", rematching: "Matching", merging: "Merging" };
 const playlistPath = (name, sub) => "/api/playlists/" + enc(name) + "/" + sub;
 const SYNC_JOB = "/api/bandcamp/playlist-sync";
 const BANDCAMP_LIST = "/api/bandcamp/playlists";
 
-/** What a failed Bandcamp call says, by status; `own` has the sentences of the call itself. */
-const COMMON_SAY = { 0: "Couldn't reach the console", 400: "That is not a playlist name", 401: "Bandcamp is not signed in", 429: "Bandcamp asked to slow down. Try again in a minute.", 502: "Couldn't reach Bandcamp", 503: "Couldn't reach Bandcamp" };
-const say = (own, e, fallback) => own[e.status] || COMMON_SAY[e.status] || fallback;
+/** What a failed Bandcamp call says, by status; `own` has the sentences of the call itself. Any other failure is told as errors.js tells it. */
+const COMMON_SAY = { 400: "That is not a playlist name", 401: "Bandcamp is not signed in", 429: "Bandcamp asked to slow down. Try again in a minute.", 502: "Couldn't reach Bandcamp", 503: "Couldn't reach Bandcamp" };
+const say = (own, e, what) => failure(what, e, { ...COMMON_SAY, ...own });
 const SYNC_SAY = { 404: "This playlist is gone", 409: "This playlist is no longer linked to Bandcamp" };
 const LINK_SAY = { 422: "That doesn't look like a Bandcamp playlist address" };
 
@@ -114,11 +114,7 @@ async function loadLink(name) {
   }
 }
 
-const phaseText = (job) => (PHASES[job.phase] || "Syncing") + (job.downloads && job.downloads.queued ? " " + job.downloads.completed + "/" + job.downloads.queued : "");
 const finished = (job) => job.phase === "done" || job.phase === "failed";
-
-/** The toast text of a done sync's `report`: "Synced from Bandcamp: +3 −1 ↕2, 2 pending". */
-const reportText = (r) => "Synced from Bandcamp: +" + r.added + " −" + r.removed + " ↕" + r.moved + (r.pending ? ", " + r.pending + " pending" : "");
 
 /** Undo a sync: revert the playlist to its `undo.previous` if it is still at `undo.version` (the library refuses to overwrite a later edit). */
 async function undoSync(name, undo) {
@@ -127,7 +123,7 @@ async function undoSync(name, undo) {
     toast("Sync undone");
     tell(name, { reload: true });
   } catch (e) {
-    toast(e.status === 409 ? "This playlist changed after the sync, so it was left as it is." : "Couldn't undo the sync");
+    toast(failure("undo the sync", e, { 409: "This playlist changed after the sync, so it was left as it is." }));
   }
 }
 
@@ -140,37 +136,37 @@ function announce(text) {
 }
 
 /** Follow the job until it ends, then say how it went; a poll that keeps failing is reported as lost, not as a failed sync. */
-async function follow(mine) {
-  let failed = 0;
-  while (follower === mine) {
-    await new Promise((r) => setTimeout(r, POLL_MS));
-    let job;
-    try {
-      job = await api(SYNC_JOB);
-      failed = 0;
-    } catch (e) {
-      if (++failed < LOST_AFTER) continue;
-    }
-    if (!job || job.job_id !== mine.job_id) {
-      announce(null);
-      follower = null;
-      toast("Lost track of the sync; it may still be running");
-      return;
-    }
-    if (!finished(job)) {
-      announce(phaseText(job));
-      continue;
-    }
+function follow(mine) {
+  const lost = () => {
     announce(null);
     follower = null;
-    if (job.phase === "failed") {
-      toast("The sync failed: " + job.message);
-      return;
-    }
-    tell(mine.name, { reload: true });
-    const undo = job.report.undo;
-    toast(reportText(job.report), undo && (() => undoSync(mine.name, undo)));
-  }
+    toast("Lost track of the sync; it may still be running");
+  };
+  createPoller({
+    fetch: () => api(SYNC_JOB),
+    onResult: (job) => {
+      if (!job || job.job_id !== mine.job_id) {
+        lost();
+        return false;
+      }
+      if (!finished(job)) {
+        announce(phaseText(job));
+        return true;
+      }
+      announce(null);
+      follower = null;
+      if (job.phase === "failed") toast("The sync failed: " + job.message);
+      else {
+        tell(mine.name, { reload: true });
+        const undo = job.report.undo;
+        toast(reportText(job.report), undo && (() => undoSync(mine.name, undo)));
+      }
+      return false;
+    },
+    onGiveUp: lost,
+    intervalMs: POLL_MS,
+    maxFails: LOST_AFTER,
+  }).start();
 }
 
 /** Start the sync of `name`, unless one is being followed. A sync that does not start is told in a toast. */
@@ -188,12 +184,12 @@ async function startSync(name) {
     announce(null);
     follower = null;
     // 409: a sync another client started, or a link that is gone. Show what is true now.
-    if (e.status === 409) {
+    if (isConflict(e)) {
       if (await resume(name)) return;
       tell(name, { reload: true });
       if ((await loadLink(name)) !== null) return;
     }
-    toast(say(SYNC_SAY, e, "Couldn't start the sync"));
+    toast(say(SYNC_SAY, e, "start the sync"));
     return;
   }
   follow(mine);
@@ -257,7 +253,7 @@ async function makeLink(name, source, fail = toast) {
   try {
     return await api(playlistPath(name, "link"), { body: { source } });
   } catch (e) {
-    fail(say(LINK_SAY, e, "Couldn't link this playlist"));
+    fail(say(LINK_SAY, e, "link this playlist"));
     return null;
   }
 }
@@ -276,7 +272,7 @@ async function unlinkNow(name, unlinked) {
   try {
     await api(playlistPath(name, "link"), { method: "DELETE" });
   } catch (e) {
-    toast(say({}, e, "Couldn't unlink this playlist"));
+    toast(say({}, e, "unlink this playlist"));
     return false;
   }
   unlinked();
@@ -311,7 +307,7 @@ async function pickBandcamp(anchor, { head, unlinkedOnly, extra }, picked) {
     lists = await api(BANDCAMP_LIST);
   } catch (e) {
     if (!dismissed) closeMenu();
-    toast(say({}, e, "Couldn't list your Bandcamp playlists"));
+    toast(say({}, e, "list your Bandcamp playlists"));
     return;
   }
   if (dismissed) return;
@@ -336,7 +332,7 @@ async function binLeftBehind(name) {
 
 /** Link the new playlist `name` to `source` and sync it; the follower shows the progress and the end. A link that fails says that the playlist is there, empty, and offers to bin it. A sync that does not start is startSync's toast: the page then shows Sync. */
 async function linkAndSync(name, source) {
-  const leftBehind = (reason) => toast(reason + ". “" + name + "” was created and is still empty.", () => binLeftBehind(name), "Bin it");
+  const leftBehind = (why) => toast(why + ". “" + name + "” was created and is still empty.", () => binLeftBehind(name), "Bin it");
   if (!(await makeLink(name, source, leftBehind))) return;
   tell(name, { reload: true });
   await startSync(name);
@@ -412,7 +408,7 @@ function drawPlaylist(root, name, state, page, act) {
       tracks: () => rowsOf(state.entries),
       order: "natural",
       row: PLAYLIST_ROW,
-      empty: { missing: notes(name)[state.status], none: NONE },
+      empty: { missing: notes(name, state)[state.status], none: NONE },
     },
   });
 }
@@ -438,7 +434,7 @@ async function createPlaylist(name) {
     await loadPlaylists();
     return made.name;
   } catch (e) {
-    toast(e.message);
+    toast(nodeWords(e));
     return null;
   }
 }
@@ -475,7 +471,7 @@ function askBandcampName(slot, opener, playlist) {
 function viewPlaylist(root, params) {
   const name = params.name;
   let stop = () => {};
-  let gone = false;
+  const life = lifetime();
   let state = settled("loading");
   // The sync is the follower's (above): this page shows what it hears, and touches nothing once gone.
   const page = { link: undefined, busy: follower && follower.name === name ? follower.text : null, pendingOpen: false };
@@ -486,14 +482,14 @@ function viewPlaylist(root, params) {
   };
   const reload = async () => {
     const [read, link] = await Promise.all([load(name), loadLink(name)]);
-    if (gone) return;
+    if (life.gone) return;
     state = read;
     page.link = link;
     draw();
   };
   // The progress shows on the button in place: a redraw every poll would cost the focus.
   const unwatch = watch(name, (ev) => {
-    if (gone) return;
+    if (life.gone) return;
     if (ev.reload) reload();
     else {
       page.busy = ev.busy;
@@ -502,20 +498,21 @@ function viewPlaylist(root, params) {
   });
   function linked(link) {
     page.link = link;
-    if (!gone) draw();
+    if (!life.gone) draw();
   }
   function unlinked() {
     page.link = null;
-    if (!gone) draw();
+    if (!life.gone) draw();
   }
   draw();
   reload();
   resume(name);
-  return () => {
-    gone = true;
-    unwatch();
-    stop();
-  };
+  life.onEnd(unwatch);
+  life.onEnd(() => stop());
+  return life.end;
 }
 
-route("playlist/:name", viewPlaylist, { nav: "library" });
+/** Register the playlist page. app.js calls it. */
+export function init() {
+  route("playlist/:name", viewPlaylist, { nav: "library" });
+}

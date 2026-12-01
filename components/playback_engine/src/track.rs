@@ -5,6 +5,7 @@ use audio_resampler::Resampler;
 use audio_types::{AudioSegment, DecodedSegment, SegmentIndex, SEGMENT_SIZE};
 
 use std::collections::VecDeque;
+use std::num::NonZeroU32;
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -71,37 +72,10 @@ fn decoder_thread_fn<S: Source + Send + Sync + 'static>(
     mut output: HeapProducer<f32>,
     command_rx: mpsc::Receiver<TrackCommand>,
     state: Arc<AtomicU8>,
-    source_rate: u32,
-    target_rate: u32,
+    mut resampler: Option<Resampler>,
     stop: Arc<AtomicBool>,
     input_complete: Arc<AtomicBool>,
 ) {
-    let channels = source.audio_channels() as usize;
-
-    let mut resampler: Option<Resampler> = if source_rate != target_rate {
-        match Resampler::new(source_rate, target_rate, channels) {
-            Ok(r) => {
-                tracing::info!(
-                    "Resampling {}Hz → {}Hz ({}ch)",
-                    source_rate,
-                    target_rate,
-                    channels
-                );
-                Some(r)
-            }
-            Err(e) => {
-                tracing::error!("Failed to create resampler, playing at source rate: {e}");
-                None
-            }
-        }
-    } else {
-        tracing::info!(
-            "Source rate matches target ({}Hz), no resampling needed",
-            source_rate
-        );
-        None
-    };
-
     // Resampled samples waiting to be written to the ring buffer
     let mut pending: VecDeque<f32> = VecDeque::new();
     let mut eof = false;
@@ -193,13 +167,40 @@ fn decoder_thread_fn<S: Source + Send + Sync + 'static>(
     }
 }
 
+/// The resampler taking `source_rate` to `target_rate`, or none when they
+/// match. Failing to make one is an error: samples must never reach a stream
+/// at a rate other than the one it was opened with.
+fn make_resampler(
+    source_rate: NonZeroU32,
+    target_rate: NonZeroU32,
+    channels: usize,
+) -> Result<Option<Resampler>, PlaybackError> {
+    if source_rate == target_rate {
+        tracing::info!(
+            "Source rate matches target ({}Hz), no resampling needed",
+            source_rate
+        );
+        return Ok(None);
+    }
+    let resampler = Resampler::new(source_rate.get(), target_rate.get(), channels)?;
+    tracing::info!(
+        "Resampling {}Hz → {}Hz ({}ch)",
+        source_rate,
+        target_rate,
+        channels
+    );
+    Ok(Some(resampler))
+}
+
 impl Track {
     pub fn new<S: Source + Send + Sync + 'static>(
         source: S,
         output_producer: HeapProducer<f32>,
-        source_rate: u32,
-        target_rate: u32,
+        source_rate: NonZeroU32,
+        target_rate: NonZeroU32,
     ) -> Result<Self, PlaybackError> {
+        let channels = source.audio_channels() as usize;
+        let resampler = make_resampler(source_rate, target_rate, channels)?;
         let state = Arc::new(AtomicU8::new(TrackState::Stopped as u8));
         let stop = Arc::new(AtomicBool::new(false));
         let duration_ms = source.duration_ms().unwrap_or(0);
@@ -216,8 +217,7 @@ impl Track {
                 output_producer,
                 command_rx,
                 state_clone,
-                source_rate,
-                target_rate,
+                resampler,
                 stop_clone,
                 input_complete_clone,
             );
@@ -515,8 +515,14 @@ impl Track {
         let buffer = HeapRb::new(1024 * 8);
         let (prod, _cons) = buffer.split();
         // Tests use same source and target rate to skip resampling
-        Self::new(TestSource::new_from_samples(samples), prod, 48_000, 48_000)
+        let rate = test_rate(48_000);
+        Self::new(TestSource::new_from_samples(samples), prod, rate, rate)
     }
+}
+
+#[cfg(test)]
+fn test_rate(hz: u32) -> NonZeroU32 {
+    NonZeroU32::new(hz).expect("a non-zero test rate")
 }
 
 #[cfg(test)]
@@ -536,7 +542,8 @@ mod tests {
         let buffer = HeapRb::new(1024 * 8);
         let (prod, _cons) = buffer.split();
         // This must compile and succeed without a tokio runtime on the current thread
-        let _track = Track::new(source, prod, sample_rate, sample_rate)
+        let rate = test_rate(sample_rate);
+        let _track = Track::new(source, prod, rate, rate)
             .expect("Track::new should succeed without tokio runtime");
     }
 
@@ -548,8 +555,8 @@ mod tests {
         let source = TestSource::new_from_samples(samples);
         let buffer = HeapRb::new(1024 * 8);
         let (prod, _cons) = buffer.split();
-        let track =
-            Track::new(source, prod, sample_rate, sample_rate).expect("Track::new should succeed");
+        let rate = test_rate(sample_rate);
+        let track = Track::new(source, prod, rate, rate).expect("Track::new should succeed");
         // Dropping the track should not panic or deadlock
         drop(track);
     }
@@ -569,7 +576,8 @@ mod tests {
     fn playing_track_with_consumer(samples: usize) -> (Track, ringbuf::HeapConsumer<f32>, usize) {
         let source = TestSource::new_from_samples(vec![0.25f32; samples]);
         let (prod, cons) = HeapRb::new(samples * 2).split();
-        let mut track = Track::new(source, prod, 48_000, 48_000).expect("Track::new");
+        let rate = test_rate(48_000);
+        let mut track = Track::new(source, prod, rate, rate).expect("Track::new");
         track.play();
         (track, cons, samples)
     }
@@ -606,7 +614,8 @@ mod tests {
         let samples = 4096usize;
         let source = TestSource::new_from_samples(vec![0.25f32; samples]);
         let (prod, mut cons) = HeapRb::new(1024).split();
-        let mut track = Track::new(source, prod, 48_000, 48_000).expect("Track::new");
+        let rate = test_rate(48_000);
+        let mut track = Track::new(source, prod, rate, rate).expect("Track::new");
         let complete = track.input_complete();
         assert!(!complete.load(Ordering::Acquire), "false before playing");
         track.play();
@@ -643,7 +652,8 @@ mod tests {
         let source = TestSource::new_from_samples(vec![0.25f32; samples]);
         source.seek(48_000).expect("seek the source");
         let (prod, mut cons) = HeapRb::new(4_096).split();
-        let mut track = Track::new(source, prod, 48_000, 48_000).expect("Track::new");
+        let rate = test_rate(48_000);
+        let mut track = Track::new(source, prod, rate, rate).expect("Track::new");
         track.play();
 
         assert!(

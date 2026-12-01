@@ -2,21 +2,14 @@ use std::path::Path;
 
 use crate::PlaybackError;
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct AudioOutputConfig {
     /// Selected device name, or None for PipeWire auto-connect
     pub device_name: Option<String>,
-    /// Output sample rate in Hz
-    pub sample_rate: u32,
-}
-
-impl Default for AudioOutputConfig {
-    fn default() -> Self {
-        Self {
-            device_name: None,
-            sample_rate: 192_000, // Current default, matches iFi HD USB Audio
-        }
-    }
+    /// Retired: the stream rate is planned per track from the sink's rates and
+    /// never persisted. Still read from old config files, never written.
+    #[serde(default, skip_serializing)]
+    pub sample_rate: Option<u32>,
 }
 
 /// Load audio output config from a JSON file. Returns default if file doesn't exist.
@@ -53,10 +46,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_has_no_device_and_192k_rate() {
+    fn default_has_no_device_and_no_rate() {
         let config = AudioOutputConfig::default();
         assert_eq!(config.device_name, None);
-        assert_eq!(config.sample_rate, 192_000);
+        assert_eq!(config.sample_rate, None);
+    }
+
+    #[test]
+    fn an_old_config_with_a_rate_still_loads_and_the_rate_is_not_saved_again() {
+        let tmp_dir = tempfile::tempdir().expect("tempdir");
+        let path = tmp_dir.path().join("audio_config.json");
+        std::fs::write(
+            &path,
+            r#"{"device_name": "iFi HD USB Audio", "sample_rate": 768000}"#,
+        )
+        .expect("write");
+
+        let loaded = load_audio_config(&path).expect("load should succeed");
+        assert_eq!(loaded.device_name.as_deref(), Some("iFi HD USB Audio"));
+
+        save_audio_config(&path, &loaded).expect("save should succeed");
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(!text.contains("sample_rate"), "{text}");
+        let reloaded = load_audio_config(&path).expect("load should succeed");
+        assert_eq!(reloaded.device_name, loaded.device_name);
+        assert_eq!(reloaded.sample_rate, None);
     }
 
     #[test]
@@ -74,7 +88,7 @@ mod tests {
 
         let original = AudioOutputConfig {
             device_name: Some("iFi HD USB Audio".to_string()),
-            sample_rate: 96_000,
+            sample_rate: None,
         };
 
         save_audio_config(&path, &original).expect("save should succeed");

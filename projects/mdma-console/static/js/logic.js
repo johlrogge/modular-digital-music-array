@@ -11,6 +11,9 @@
 // Anything that decides what is heard (idle guard, filter semantics, queue CAS) is enforced in
 // Rust (text search included: the browser never matches text); this file only sorts, pages and groups.
 
+import { bpmText, plural } from "./format.js";
+import { classify, reason } from "./errors.js";
+
 const collator = new Intl.Collator(undefined, { sensitivity: "base", numeric: true });
 
 /** The one string ordering used everywhere: case/accent-insensitive, numbers in natural order. */
@@ -50,7 +53,7 @@ export function isIdle(player) {
  */
 export function metaLine(track, keyLabel, durationText) {
   if (!track) return "";
-  return [track.album, track.bpm == null ? null : Math.round(track.bpm) + " BPM", keyLabel, durationText].filter(Boolean).join(" · ");
+  return [track.album, bpmText(track, " BPM"), keyLabel, durationText].filter(Boolean).join(" · ");
 }
 
 /**
@@ -62,21 +65,38 @@ export function speakerRows(outputs, config) {
   return (Array.isArray(outputs) ? outputs : []).map((s) => ({ name: s.name, label: s.description || s.name, current: cur !== null && s.name === cur }));
 }
 
-/** "1 song", "2 songs": a count with its word, plural by adding an s. */
-export const plural = (n, w) => n + " " + w + (n === 1 ? "" : "s");
+/** The children worth rendering: everything but null, undefined and false (0 and "" stay). */
+export const shown = (kids) => (kids || []).filter((c) => c != null && c !== false);
 
 /** Rows for the upload result list from POST /upload ({ files: [{ file, success?, error? }] }): [{ name, ok, text }]. */
 export function uploadRows(data) {
   return (data && Array.isArray(data.files) ? data.files : []).map((f) => ({ name: f.file, ok: !f.error, text: f.error || "Added to the inbox" }));
 }
 
-/** One line for POST /ingest-all's answer ([{ path, success, message }]). */
+/** One line for POST /ingest-all's answer ([{ path, success, pending, message }]); a pending file is still converting. */
 export function ingestSummary(results) {
   const all = Array.isArray(results) ? results : [];
   if (!all.length) return "Nothing to ingest";
-  const ok = all.filter((r) => r.success).length;
-  const failed = all.length - ok;
-  return "Ingested " + plural(ok, "file") + (failed ? ", " + failed + " failed" : "");
+  const failed = all.filter((r) => !r.success).length;
+  const converting = all.filter((r) => r.success && r.pending).length;
+  return "Ingested " + plural(all.length - failed - converting, "file") + (converting ? ", converting " + converting : "") + (failed ? ", " + failed + " failed" : "");
+}
+
+/** The files of GET /api/inbox ({ files: [{ path, state, attempt?, error? }], done: [{ path, warnings }] }). */
+export const inboxFiles = (data) => (data && Array.isArray(data.files) ? data.files : []);
+
+/** True while a file is queued, converting or retrying: the page polls only then. */
+export const isConverting = (data) => inboxFiles(data).some((f) => ["queued", "converting", "retrying"].includes(f.state));
+
+/** What an inbox row says of its file's conversion; "" for a file the converter does not hold. */
+export function fileNote(f) {
+  const notes = { queued: "Waiting to convert", converting: "Converting to FLAC…", retrying: "Retrying after attempt " + f.attempt + ": " + f.error, failed: "Failed: " + f.error };
+  return notes[f.state] || "";
+}
+
+/** Rows for the recently converted files of GET /api/inbox: [{ name, text }], the warnings if there are any. */
+export function doneRows(data) {
+  return (data && Array.isArray(data.done) ? data.done : []).map((d) => ({ name: d.path, text: (d.warnings || []).join("; ") || "Added to the library" }));
 }
 
 /**
@@ -97,6 +117,12 @@ export function bandcampSummary(s) {
   };
 }
 
+/** The line that says how Bandcamp is: the status's words, "not running" when the source is unavailable (503), else why the status failed (`error`). */
+export function bandcampLine(status, error) {
+  if (!error) return bandcampSummary(status).auth;
+  return classify(error) === "unavailable" ? bandcampSummary(null).auth : reason(error);
+}
+
 /** The package that is this console: updating it restarts the page's own server. */
 const SELF_PACKAGE = "mdma-console";
 
@@ -113,17 +139,6 @@ export const consoleLast = (rows) => rows.some((r) => r.self && r.update) && row
 export function updatesSummary(rows) {
   const n = rows.filter((r) => r.update).length;
   return n ? plural(n, "update") + " available" : "No updates found. Check for newer versions.";
-}
-
-export const RESTART_TIMEOUT_MS = 30000;
-
-/**
- * Where a wait for the Bandcamp service to restart stands: "back" once it answers connected, "gave-up"
- * when RESTART_TIMEOUT_MS has passed since `since` (ms), else "waiting".
- */
-export function restartPhase(since, now, connected) {
-  if (connected) return "back";
-  return now - since >= RESTART_TIMEOUT_MS ? "gave-up" : "waiting";
 }
 
 /**
@@ -179,13 +194,6 @@ export function albumOrder(a, b) {
     (a.track_number || 0) - (b.track_number || 0) ||
     collate(a.title, b.title)
   );
-}
-
-/** One slice of a paged list: items [page*size, (page+1)*size) plus whether more remain. */
-export function pageSlice(items, page, size) {
-  const start = Math.max(0, page) * size;
-  const end = Math.min(items.length, start + size);
-  return { items: items.slice(start, end), shown: end, total: items.length, more: end < items.length };
 }
 
 /**

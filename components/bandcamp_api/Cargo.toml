@@ -53,5 +53,9 @@ async-stream = "0.3"
 # URL parsing
 url = "2"
 
+# Atomic config file writes
+private-file = { workspace = true }
+
 [dev-dependencies]
 pretty_assertions = "1"
+tempfile = "3"

@@ -23,7 +23,7 @@ pub enum BandcampError {
     #[error("Invalid cookie format: {0}")]
     InvalidCookieFormat(String),
 
-    #[error("Missing required cookie: {name}")]
+    #[error("The {name} cookie is missing: log in to bandcamp.com and export the cookies again")]
     MissingCookie { name: String },
 
     #[error("Collection fetch failed: {0}")]

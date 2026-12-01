@@ -1,8 +1,8 @@
 // Settings > About: which node this is, the console version and what Bandcamp says. Facts only.
 import { appInfo, api, h } from "./core.js";
 import { SETTINGS_LINK, pageHead } from "./collections.js";
-import { failReason } from "./lists.js";
-import { bandcampSummary } from "./logic.js";
+import { lifetime } from "./poll.js";
+import { bandcampLine, bandcampSummary } from "./logic.js";
 
 export function viewAbout(root) {
   pageHead(root, SETTINGS_LINK, "About");
@@ -15,18 +15,16 @@ export function viewAbout(root) {
       ]),
     ]),
   );
-  let gone = false;
+  const life = lifetime();
   api("/bandcamp/status").then(
     (s) => {
-      if (gone) return;
+      if (life.gone) return;
       const b = bandcampSummary(s);
-      bandcamp.textContent = [b.auth, b.counts, b.cookies].filter(Boolean).join(" · ");
+      bandcamp.textContent = [bandcampLine(s, null), b.counts, b.cookies].filter(Boolean).join(" · ");
     },
     (e) => {
-      if (!gone) bandcamp.textContent = failReason(e);
+      if (!life.gone) bandcamp.textContent = bandcampLine(null, e);
     },
   );
-  return () => {
-    gone = true;
-  };
+  return life.end;
 }

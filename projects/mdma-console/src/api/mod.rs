@@ -2,6 +2,7 @@
 
 use crate::AppState;
 use axum::{
+    extract::DefaultBodyLimit,
     http::StatusCode,
     response::{IntoResponse, Json, Response},
     routing::{delete, get, post},
@@ -21,6 +22,7 @@ pub mod library;
 pub mod marks;
 pub mod player;
 pub mod playlists;
+pub mod sources;
 pub mod system;
 pub mod timeline;
 
@@ -48,6 +50,35 @@ pub fn routes() -> Router<Arc<AppState>> {
             "/api/playlists/:name",
             get(library::playlist).delete(playlists::delete),
         )
+        // Generic source routes (ADR-038 §6.5), guarded by the source's description. The
+        // `/api/bandcamp/...` routes below and `/bandcamp/...` call into the same handlers.
+        .route("/api/sources", get(sources::list))
+        .route("/api/sources/:name/queue", get(sources::queue))
+        .route("/api/sources/:name/sync", post(sources::sync))
+        .route("/api/sources/:name/downloads", get(sources::downloads))
+        .route("/api/sources/:name/pause", post(sources::pause))
+        .route("/api/sources/:name/resume", post(sources::resume))
+        .route(
+            "/api/sources/:name/config",
+            get(sources::get_config)
+                .put(sources::put_config)
+                .layer(DefaultBodyLimit::max(sources::CONFIG_BODY_LIMIT)),
+        )
+        .route("/api/sources/:name/playlists", get(sources::playlists))
+        .route(
+            "/api/sources/:name/import",
+            get(sources::import_status).post(sources::import),
+        )
+        .route("/api/sources/:name/links", get(sources::links))
+        .route(
+            "/api/sources/:name/links/:local",
+            post(sources::link).delete(sources::unlink),
+        )
+        .route(
+            "/api/sources/:name/links/:local/sync",
+            post(sources::sync_link),
+        )
+        .route("/api/sources/:name/link-sync", get(sources::link_sync))
         .route(
             "/api/bandcamp/playlists",
             get(playlists::bandcamp_playlists),
@@ -154,6 +185,17 @@ pub fn gateway_failure_status(error: &gateway_client::ClientError) -> StatusCode
     match error {
         E::Service(_) | E::Refused(_) => StatusCode::BAD_GATEWAY,
         E::Connection(_) | E::Nng(_) | E::Serialization(_) => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
+/// The one policy for a source request that failed in transit: a source the gateway has no socket
+/// for is 404 (the route exists; the source it fronts does not, ADR-038 §6.3); any other failure
+/// is the gateway's ([`gateway_failure_status`]).
+pub fn source_request_failure_status(error: &gateway_client::SourceRequestError) -> StatusCode {
+    use gateway_client::SourceRequestError as E;
+    match error {
+        E::NotInstalled(_) => StatusCode::NOT_FOUND,
+        E::Client(e) => gateway_failure_status(e),
     }
 }
 

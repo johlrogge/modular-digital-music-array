@@ -41,8 +41,8 @@ in
     picocom               # Pi serial console (ttyAMA0, 115200) for boot/hang debugging
     gh
     gitflow               # Git-flow branching workflow
-    # Fixture regeneration for components/audio_hash/testdata/pcm (ADR-012)
-    flac                  # libFLAC command-line tools
+    # Fixture regeneration for components/audio_hash/testdata/pcm (ADR-012);
+    # flac itself is in nix/ci-base.nix (lossless-encoder tests need it in CI)
     sox
   ] ++ lib.optionals (!isCI && pkgs.stdenv.isLinux) [
     # Bevy (dj-workspace) graphics stack — laptop-only, Linux only.
@@ -259,7 +259,9 @@ in
     type = "stdio";
     command = "bb";
     args = [ "${inputs.metadev}/tools/just/server.bb"
-             "--allow" "build" "watch" "bdd" ];
+             "--allow" "build" "watch" "bdd" "console-js-test"
+             "test-baseline-check" "test-baseline-update"
+             "test-baseline-script-test" ];
   };
 
   claude.code.mcpServers.just-ci = {

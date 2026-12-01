@@ -15,6 +15,7 @@ pub mod test_support;
 
 pub use client_config::ClientConfig;
 pub use error::{map_gw_to_lib_error, source_label, upgrade_node_text};
+pub use gateway_client::SourceRequestError;
 pub use library::LibraryBackend;
 pub use node::{Answer, NeededBy, Node, NodeError, NodeOptions};
 pub use node_discovery::{NodeSpec, RemoteTarget, Source, Target};
@@ -34,6 +35,7 @@ pub use library_ipc_client::{
 pub use library_search::TrackQuery;
 pub use media_client::{
     AudioOutputConfig, AudioSinkInfo, ClientError as PlaybackClientError, Command, Deck,
-    PositionMs, PreviewStatus, Response, ResponseData, SourceName, Transport, TransportStatus,
+    PositionMs, PreviewStatus, RateConversion, Response, ResponseData, SourceName, Transport,
+    TransportStatus,
 };
 pub use source_protocol::{SourceRequest, SourceResponse};

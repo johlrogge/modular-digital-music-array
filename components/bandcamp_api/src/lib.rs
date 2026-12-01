@@ -40,6 +40,7 @@
 //! ```
 
 mod client;
+pub mod config;
 mod cookies;
 mod error;
 mod html;
@@ -47,7 +48,7 @@ mod playlist;
 mod types;
 
 pub use client::BandcampClient;
-pub use cookies::{load_cookies, parse_cookies, CookieJar};
+pub use cookies::{load_cookies, parse_cookies, CookieError, CookieJar, ValidCookies};
 pub use error::BandcampError;
 pub use playlist::{Playlist, PlaylistSummary, PlaylistTrack};
 pub use types::{

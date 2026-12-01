@@ -1,0 +1,46 @@
+// How a failed request is told. Pure: it reads the `status` and `body` of core.js's ApiError (status 0:
+// the network failed) and nothing else, so every view says the same thing for the same failure.
+
+/** The class of a failure: network, gone, conflict, refused, unavailable, server, or other. */
+export function classify(e) {
+  const s = e && typeof e.status === "number" ? e.status : -1;
+  if (s === 0) return "network";
+  if (s === 404 || s === 410) return "gone";
+  if (s === 409) return "conflict";
+  if (s === 400 || s === 403) return "refused";
+  if (s === 503) return "unavailable";
+  return s >= 500 ? "server" : "other";
+}
+
+export const isNetwork = (e) => classify(e) === "network";
+export const isGone = (e) => classify(e) === "gone";
+export const isConflict = (e) => classify(e) === "conflict";
+/** The node did not answer, or could not: a reason to show the player as offline. */
+export const isDown = (e) => ["network", "unavailable", "server"].includes(classify(e));
+
+/** The sentence the node itself sent with the failure, or null. */
+export const nodeSaid = (e) => (e && e.body && typeof e.body.error === "string" && e.body.error) || null;
+
+/** The playlist a 409 carries as it is now (ADR-027 §5.1), or null. */
+export const conflictCurrent = (e) => (isConflict(e) && e.body && e.body.current) || null;
+
+const WORDING = {
+  network: "The node did not answer.",
+  gone: "That is no longer there.",
+  conflict: "That changed elsewhere. Try again.",
+  unavailable: "The node can't do that right now. Try again in a moment.",
+};
+// These say what the node said when it said anything.
+const FALLBACK = { refused: "The node refused that.", server: "The node hit a problem. Try again in a moment." };
+
+/** Why a request failed, in words for the user. */
+export function reason(e) {
+  const kind = classify(e);
+  return WORDING[kind] || nodeSaid(e) || FALLBACK[kind] || (e && e.message) || "Something went wrong.";
+}
+
+/** What the node said about the failure in its own words, else the wording of its class (never the client's "offline"). */
+export const nodeWords =(e) => (isNetwork(e) ? reason(e) : nodeSaid(e) || reason(e));
+
+/** "Couldn't <what>: <why>", or the sentence of the call's own for the status (`own`: { status: sentence }). */
+export const failure = (what, e, own = {}) => (e && own[e.status]) || "Couldn't " + what + ": " + reason(e);

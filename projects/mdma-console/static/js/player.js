@@ -6,7 +6,9 @@
 // server's idle guard). While previewing, Back (button or B) takes Next's place.
 import { isIdle, outputDown, trackTitle, metaLine, LIKED, markLabel } from "./logic.js";
 import { artBg, setArt, setCover } from "./art.js";
-import { $, $$, ApiError, actions, api, enc, fmt, h, icon, macroForKey, keyText, marksOf, on, openMenu, refreshPlayer, store, toast, typing } from "./core.js";
+import { fmt } from "./format.js";
+import { failure, isConflict, nodeSaid } from "./errors.js";
+import { $, $$, actions, api, enc, h, icon, macroForKey, keyText, marksOf, on, openMenu, refreshPlayer, store, toast, typing } from "./core.js";
 
 const DESKTOP = 1024; // px, matches the CSS breakpoint
 
@@ -246,8 +248,8 @@ export async function transport(fn) {
   try {
     applied = (await fn()) === true;
   } catch (e) {
-    const served = e instanceof ApiError && e.body && e.body.error;
-    toast(served && served !== "busy" ? served : e instanceof ApiError && e.status === 409 ? "The player is busy" : "Couldn't reach the player");
+    const served = nodeSaid(e);
+    toast(isConflict(e) && served && served !== "busy" ? served : failure("skip", e, { 409: "The player is busy" }));
   } finally {
     busy = false;
     if (!applied) refreshPlayer();
@@ -303,148 +305,151 @@ function closePlayer() {
 
 /* ------------------------------------------------------------ wiring */
 
-on("tracks", render);
-on("queue", render);
-on("marks", render);
-on("notation", render);
-on("position", (pos) => {
-  if (pos.hash !== store.player.now) return; // a late tick of the previous track
-  // Equal positions only mean a stall when a tick's worth of time passed between them: a refresh
-  // answers between ticks and may repeat the position it just saw.
-  const at = nowMs();
-  advancing = !(lastPos && lastPos.hash === pos.hash && pos.position_ms === lastPos.position_ms && at - lastPos.at >= STALL_MS);
-  lastPos = { ...pos, at };
-  rebase(pos.hash, pos.position_ms, clockRuns(store.player) && advancing);
-  renderProgress();
-});
-
-// Keep the local clock honest across state changes: freeze when the clock may not run, restart on
-// resume, reset on a new track.
-on("player", () => {
-  const p = store.player;
-  if (base.hash !== p.now) resetAdvancing();
-  const ms = base.hash === p.now ? localPosition() : 0;
-  rebase(p.now, ms, clockRuns(p) && advancing);
-  render();
-});
-
-setInterval(() => {
-  if (clockRuns(store.player)) renderProgress();
-}, 500);
-
-document.addEventListener("click", (e) => {
-  const t = e.target.closest("button,a,[data-open-player]");
-  if (!t) return;
-  if (t.hasAttribute("data-pp")) {
-    e.stopPropagation();
-    togglePlay();
-  } else if (t.hasAttribute("data-next")) {
-    e.stopPropagation();
-    skip();
-  } else if (t.hasAttribute("data-back")) {
-    e.stopPropagation();
-    transport(() => actions.back());
-  } else if (t.hasAttribute("data-open-queue")) {
-    e.stopPropagation();
-    closePlayer();
-    location.hash = "#/queue";
-  } else if (t.hasAttribute("data-close-player")) {
-    closePlayer();
-  } else if (t.hasAttribute("data-menu-current")) {
-    e.stopPropagation();
-    const tr = currentTrack();
-    if (!tr) return;
-    const items = [];
-    if (tr.album) items.push(["disc", "Go to album", () => (location.hash = "#/album/" + enc(tr.album))]);
-    if (tr.artist) items.push(["user", "Go to artist", () => (location.hash = "#/artist/" + enc(tr.artist))]);
-    if (items.length) openMenu(t, items, [trackTitle(tr), tr.artist || ""]);
-  } else if (t.hasAttribute("data-like-now")) {
-    e.stopPropagation();
-    flipShown();
-  } else if (t.hasAttribute("data-macro")) {
-    e.stopPropagation();
-    flipShown(t.getAttribute("data-macro"));
-  } else if (t.hasAttribute("data-open-player")) {
-    openPlayer();
-  }
-});
-
-// On phones the whole bar opens the player; on desktop only the "now" area does (handled above).
-bar().addEventListener("click", (e) => {
-  if (innerWidth < DESKTOP && !e.target.closest("button,a")) openPlayer();
-});
-$("#scrim").addEventListener("click", closePlayer);
-
-// Navigating anywhere (e.g. Go to album from the Up next panel) puts the overlay away.
-window.addEventListener("hashchange", closePlayer);
-
-document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") {
-    closePlayer(); // core's capture handler already took care of any menu or confirm
-    return;
-  }
-  const a = document.activeElement;
-  if (e.key === " " && !e.ctrlKey && !e.metaKey && !e.altKey) {
-    // Space toggles playback only from the page itself or the player overlay, never from inside
-    // a menu, sheet, dialog, narrowing bar or any control. A preview row (lists.js) may have the
-    // focus too, as it is what was clicked: Space on it plays or pauses like anywhere else.
-    if (a && a !== document.body && a !== playerEl() && !a._preview) return;
-    e.preventDefault();
-    togglePlay();
-    return;
-  }
-  if (e.ctrlKey || e.metaKey || e.altKey) return;
-  // B goes back while previewing, from anywhere but a text field, menu, sheet or dialog.
-  if ((e.key === "b" || e.key === "B") && !e.shiftKey && store.player.preview && !typing(a)) {
-    e.preventDefault();
-    if (!e.repeat) transport(() => actions.back());
-    return;
-  }
-  // M likes and Shift+1..9 sets a macro mark on the track the bar shows, but only when no row has
-  // the focus (a row handles its own) and not from inside a text field, menu, sheet or dialog.
-  if (!shown || typing(a) || (a && a.closest(".trow"))) return;
-  if ((e.key === "m" || e.key === "M") && !e.shiftKey) {
-    e.preventDefault();
-    if (!e.repeat) flipShown();
-  } else {
-    const macro = macroForKey(e);
-    if (macro) {
-      e.preventDefault();
-      if (!e.repeat) flipShown(macro);
-    }
-  }
-});
-
-// Seek: dragging previews locally. On
-// release the node places the seek: on the nearest beat, or exactly where asked while Alt is held
-// (the browser only says which; the rule is the node's).
-$$("[data-seek]").forEach((r) => {
-  let free = false;
-  for (const ev of ["pointerdown", "pointerup", "keydown"]) r.addEventListener(ev, (e) => (free = e.altKey));
-  r.addEventListener("input", () => {
-    const dur = durationMs();
-    if (!dur || !store.player.now) return;
-    rebase(store.player.now, (Number(r.value) / 1000) * dur, clockRuns(store.player) && advancing);
+/** Subscribe to the store, start the progress clock, wire the bar, overlay, keys and seek bars, and draw once. app.js calls it. */
+export function init() {
+  on("tracks", render);
+  on("queue", render);
+  on("marks", render);
+  on("notation", render);
+  on("position", (pos) => {
+    if (pos.hash !== store.player.now) return; // a late tick of the previous track
+    // Equal positions only mean a stall when a tick's worth of time passed between them: a refresh
+    // answers between ticks and may repeat the position it just saw.
+    const at = nowMs();
+    advancing = !(lastPos && lastPos.hash === pos.hash && pos.position_ms === lastPos.position_ms && at - lastPos.at >= STALL_MS);
+    lastPos = { ...pos, at };
+    rebase(pos.hash, pos.position_ms, clockRuns(store.player) && advancing);
     renderProgress();
   });
-  r.addEventListener("change", () => seekAt(Number(r.value) / 1000, free));
-});
 
-// Swipe down on the overlay closes it (not while dragging the seek bar).
-{
-  let y0 = null;
-  const p = playerEl();
-  p.addEventListener(
-    "touchstart",
-    (e) => {
-      y0 = e.target.closest("input,.side") ? null : e.touches[0].clientY;
-    },
-    { passive: true },
-  );
-  p.addEventListener("touchend", (e) => {
-    if (y0 !== null && e.changedTouches[0].clientY - y0 > 120) closePlayer();
-    y0 = null;
+  // Keep the local clock honest across state changes: freeze when the clock may not run, restart on
+  // resume, reset on a new track.
+  on("player", () => {
+    const p = store.player;
+    if (base.hash !== p.now) resetAdvancing();
+    const ms = base.hash === p.now ? localPosition() : 0;
+    rebase(p.now, ms, clockRuns(p) && advancing);
+    render();
   });
-}
 
-render();
+  setInterval(() => {
+    if (clockRuns(store.player)) renderProgress();
+  }, 500);
+
+  document.addEventListener("click", (e) => {
+    const t = e.target.closest("button,a,[data-open-player]");
+    if (!t) return;
+    if (t.hasAttribute("data-pp")) {
+      e.stopPropagation();
+      togglePlay();
+    } else if (t.hasAttribute("data-next")) {
+      e.stopPropagation();
+      skip();
+    } else if (t.hasAttribute("data-back")) {
+      e.stopPropagation();
+      transport(() => actions.back());
+    } else if (t.hasAttribute("data-open-queue")) {
+      e.stopPropagation();
+      closePlayer();
+      location.hash = "#/queue";
+    } else if (t.hasAttribute("data-close-player")) {
+      closePlayer();
+    } else if (t.hasAttribute("data-menu-current")) {
+      e.stopPropagation();
+      const tr = currentTrack();
+      if (!tr) return;
+      const items = [];
+      if (tr.album) items.push(["disc", "Go to album", () => (location.hash = "#/album/" + enc(tr.album))]);
+      if (tr.artist) items.push(["user", "Go to artist", () => (location.hash = "#/artist/" + enc(tr.artist))]);
+      if (items.length) openMenu(t, items, [trackTitle(tr), tr.artist || ""]);
+    } else if (t.hasAttribute("data-like-now")) {
+      e.stopPropagation();
+      flipShown();
+    } else if (t.hasAttribute("data-macro")) {
+      e.stopPropagation();
+      flipShown(t.getAttribute("data-macro"));
+    } else if (t.hasAttribute("data-open-player")) {
+      openPlayer();
+    }
+  });
+
+  // On phones the whole bar opens the player; on desktop only the "now" area does (handled above).
+  bar().addEventListener("click", (e) => {
+    if (innerWidth < DESKTOP && !e.target.closest("button,a")) openPlayer();
+  });
+  $("#scrim").addEventListener("click", closePlayer);
+
+  // Navigating anywhere (e.g. Go to album from the Up next panel) puts the overlay away.
+  window.addEventListener("hashchange", closePlayer);
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      closePlayer(); // core's capture handler already took care of any menu or confirm
+      return;
+    }
+    const a = document.activeElement;
+    if (e.key === " " && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      // Space toggles playback only from the page itself or the player overlay, never from inside
+      // a menu, sheet, dialog, narrowing bar or any control. A preview row (lists.js) may have the
+      // focus too, as it is what was clicked: Space on it plays or pauses like anywhere else.
+      if (a && a !== document.body && a !== playerEl() && !a._preview) return;
+      e.preventDefault();
+      togglePlay();
+      return;
+    }
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    // B goes back while previewing, from anywhere but a text field, menu, sheet or dialog.
+    if ((e.key === "b" || e.key === "B") && !e.shiftKey && store.player.preview && !typing(a)) {
+      e.preventDefault();
+      if (!e.repeat) transport(() => actions.back());
+      return;
+    }
+    // M likes and Shift+1..9 sets a macro mark on the track the bar shows, but only when no row has
+    // the focus (a row handles its own) and not from inside a text field, menu, sheet or dialog.
+    if (!shown || typing(a) || (a && a.closest(".trow"))) return;
+    if ((e.key === "m" || e.key === "M") && !e.shiftKey) {
+      e.preventDefault();
+      if (!e.repeat) flipShown();
+    } else {
+      const macro = macroForKey(e);
+      if (macro) {
+        e.preventDefault();
+        if (!e.repeat) flipShown(macro);
+      }
+    }
+  });
+
+  // Seek: dragging previews locally. On
+  // release the node places the seek: on the nearest beat, or exactly where asked while Alt is held
+  // (the browser only says which; the rule is the node's).
+  $$("[data-seek]").forEach((r) => {
+    let free = false;
+    for (const ev of ["pointerdown", "pointerup", "keydown"]) r.addEventListener(ev, (e) => (free = e.altKey));
+    r.addEventListener("input", () => {
+      const dur = durationMs();
+      if (!dur || !store.player.now) return;
+      rebase(store.player.now, (Number(r.value) / 1000) * dur, clockRuns(store.player) && advancing);
+      renderProgress();
+    });
+    r.addEventListener("change", () => seekAt(Number(r.value) / 1000, free));
+  });
+
+  // Swipe down on the overlay closes it (not while dragging the seek bar).
+  {
+    let y0 = null;
+    const p = playerEl();
+    p.addEventListener(
+      "touchstart",
+      (e) => {
+        y0 = e.target.closest("input,.side") ? null : e.touches[0].clientY;
+      },
+      { passive: true },
+    );
+    p.addEventListener("touchend", (e) => {
+      if (y0 !== null && e.changedTouches[0].clientY - y0 > 120) closePlayer();
+      y0 = null;
+    });
+  }
+
+  render();
+}

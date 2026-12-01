@@ -31,13 +31,17 @@ anyhow = "1.0"
 [features]
 # `PlaybackEngine::new_headless`: an engine without an audio output, for tests
 # on machines with no sound server.
-test-support = []
+#
+# Also `PlaybackEngine::apply_output_for_test`, and the rate helpers of
+# `audio-output`, so tests can build sink rates without PipeWire.
+test-support = ["audio-output/test-support"]
 
 [[bench]]
 name = "track_loading"
 harness = false
 
 [dev-dependencies]
+audio-output = { workspace = true, features = ["test-support"] }
 pretty_assertions = "1"
 criterion = "0.5"
 tempfile = "3.8"

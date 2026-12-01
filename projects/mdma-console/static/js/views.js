@@ -1,27 +1,21 @@
 // Home and Library views. Library has the tabs Tracks / Albums / Artists / Playlists; only Tracks
 // is fully built here, the other tabs show a plain card grid that the browsing phase replaces.
 // lists.js and narrow.js supply the rows, cards and the narrowing bar.
-import { h, icon, route, routeFallback, appInfo, store, catalogue, onView, enc, plural } from "./core.js";
+import { h, icon, kicker, route, routeFallback, appInfo, store, catalogue, onView, enc, plural } from "./core.js";
+import { greeting } from "./format.js";
 import { art } from "./art.js";
 import { groupAlbums, groupArtists, sortTracks, collate, visiblePlaylists, LIKED, markLabel } from "./logic.js";
 import { topbar, pagedList, thead, bulkBar, emptyNote, albumCard, artistCard, playlistCard, playlistTile, recentAlbums, narrowedTracks } from "./lists.js";
-import { narrowedView, matchLibrary, filterCount, setSort, LIBRARY_KEY, SEARCH_FAILED_NOTE, FILTERS_EMPTY_NOTE } from "./narrow.js";
+import { narrowedView, matchLibrary, filterCount, setSort, LIBRARY_KEY, searchFailedNote, FILTERS_EMPTY_NOTE } from "./narrow.js";
 import { backLink, NONE } from "./collections.js";
 import { askNewPlaylist } from "./playlist.js";
 
 const GRID_LIMIT = 120;
 
-function greeting(hour) {
-  if (hour < 5) return "Good night";
-  if (hour < 12) return "Good morning";
-  if (hour < 18) return "Good afternoon";
-  return "Good evening";
-}
-
 function section(title, count, href, row) {
   return h("div", { class: "section" }, [
     h("div", { class: "section-head" }, [
-      h("h2", {}, [title + " ", h("span", { class: "kicker", text: String(count).padStart(2, "0") })]),
+      h("h2", {}, [title + " ", kicker(count)]),
       h("a", { class: "link", href, text: "Show all" }),
     ]),
     row,
@@ -138,7 +132,7 @@ function viewLibrary(root, params, query) {
     region.appendChild(box);
 
     if (failed) {
-      box.appendChild(emptyNote(...SEARCH_FAILED_NOTE));
+      box.appendChild(emptyNote(...searchFailedNote(state.error)));
     } else if (!store.order.length) {
       box.appendChild(emptyNote("No music yet", "Your library is empty or still loading."));
     } else if (!counts[tab]) {
@@ -243,7 +237,10 @@ function viewMarked(root, params) {
   return () => pane.dispose();
 }
 
-route("home", viewHome, { nav: "home" });
-route("library/:tab?", viewLibrary, { nav: "library" });
-route("marked/:mark?", viewMarked, { nav: "library" });
-routeFallback(viewHome, { nav: "home" });
+/** Register home, Library and Marked, and home as the fallback. app.js calls it. */
+export function init() {
+  route("home", viewHome, { nav: "home" });
+  route("library/:tab?", viewLibrary, { nav: "library" });
+  route("marked/:mark?", viewMarked, { nav: "library" });
+  routeFallback(viewHome, { nav: "home" });
+}

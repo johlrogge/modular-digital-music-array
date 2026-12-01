@@ -4,6 +4,8 @@
 
 Proposed, 2026-11-11
 
+Amended by ADR-039 (proposed): §1, §2, §4, §6, §8, §9, §11, Consequences, Phasing, and open questions 1 and 3.
+
 Depends on ADR-020 (client-owned fact sources) for import provenance (§7). Related: ADR-010, ADR-012, ADR-013 (dedup tiers), ADR-018 (source identity).
 
 ## Context
@@ -24,6 +26,8 @@ Points marked **Decided** were decided by Joakim. Everything else is **Proposed*
 
 A profile maps a stick to a selection: named playlists, named queries (library search grammar) and a target format list. Profiles are device configuration, not music knowledge, so they live in a settings file under `/metadata` (which survives a reinstall). mdma-usb is its only writer. The CLI edits it over the gateway (`mdma usb assign`, `mdma usb show`).
 
+**Amended by ADR-039 §2.5:** the profile is the PlayerSync role's configuration inside mdma-usb's device registry (`/metadata/usb/registry.json`). Still settings, not facts; mdma-usb is still its only writer.
+
 ### 2. Identity is the filesystem UUID (Decided)
 
 - The key is the volume UUID (vfat/exFAT volume serial). The label is a display name only. When a known UUID shows up with a new label, mdma-usb updates the stored label.
@@ -32,6 +36,7 @@ A profile maps a stick to a selection: named playlists, named queries (library s
   - Inserted one at a time, clones are the same stick to MDMA and get the same profile. This is safe, because the sync state (the manifest, §4) lives on each stick, so each clone is diffed against its own contents.
   - Two sticks with the same UUID attached at the same time: neither is mounted or synced, the LED shows an error, and the CLI reports the collision.
   - A stick without a UUID cannot be linked.
+- **Amended by ADR-039 §2.2–2.4 (confirmed by Joakim 2026-11-30):** identity is a `DeviceId` written to `/.mdma/device.json` at registration, not the volume UUID. Measured: a card formatted by the DR-40X has exFAT UUID `0123-4567`, a constant shared by every card it formats. The UUID and label become display and suggestion data. The label-selector rule for the first link and the clone rules carry over to the `DeviceId`. "A stick without a UUID cannot be linked" no longer applies.
 
 ### 3. Layout (Decided; naming may be revisited)
 
@@ -54,6 +59,7 @@ Path safety reuses the `transfer.rs` logic, moved into a shared component rather
 - An owned file whose size or mtime has changed is left alone and dropped from the manifest. It becomes the user's file.
 - The plan is a pure function: (desired selection, manifest, stick listing) gives copies, deletions, disowned files, skips and import candidates. This makes it unit-testable, and `--dry-run` prints it.
 - Writes: copy to `/.mdma/tmp/`, flush, rename into place, flush the directory. The manifest is written the same way after each batch. An interrupted sync is safe and resumes. Leftover files in `/.mdma/tmp/` are MDMA's and are cleaned up on the next mount.
+- **Amended by ADR-039 §2.2:** the manifest records the `DeviceId`, not the volume UUID. The marker `/.mdma/device.json` sits next to it and is never deleted by a sync.
 
 ### 5. Formats (Decided)
 
@@ -65,6 +71,7 @@ Copy the stored format. Convert (via `components/audio_transcoder`) only formats
 - Unknown sticks are not synced and not written to.
 - Eject (button, CLI or console): finish the current file, write the manifest, flush, unmount.
 - Detection: poll `/sys/block` in mdma-usb (no libudev dependency). A udev `RUN+=` notifier is the later alternative.
+- **Amended by ADR-039 §2:** detection is the shared `removable_media` component inside mdma-usb. A device counts as inserted when its medium is present (empty card readers exist). Which devices are acted on is decided by mdma-usb's registry, not by per-service claim rules: unregistered media are only offered for registration, and "a stick with a profile" means a device registered with the PlayerSync role.
 
 ### 7. Import from a stick (Decided; provenance depends on ADR-020)
 
@@ -78,11 +85,17 @@ Copy the stored format. Convert (via `components/audio_transcoder`) only formats
 - New `AdminRequest` variants: `ListRemovable`, `Mount { device, mode: ReadWrite | ReadOnly }`, `Unmount { device }`.
 - mdma-admin checks the device itself rather than trusting the caller: it must be on the USB bus (sysfs path) and the filesystem must be vfat or exfat. Anything else is refused, so the NVMe can never be mounted or written.
 - Mount point `/run/mdma/usb/<uuid>`, never under `/music`. Options `nosuid,nodev,noexec`, owned by the mdma-usb user. Not `sync`: mdma-usb flushes explicitly instead.
+- **Amended by ADR-039 §3:** implemented ahead of stick sync, as part of mdma-usb.
+  - `ListRemovable` answers fs, uuid, label, size, usb id and serial, `medium_present` and mount state.
+  - `Mount` is idempotent for the same mode, and the mode changes only after `Unmount`.
+  - The mount point is `/run/mdma/usb/<kernel device>` (e.g. `sda1`), not `<uuid>`: two DR-40X cards attached at once share one UUID. It is readable by group `mdma`.
+  - `ReadWrite` is used only for the registration marker, the recordings card clear (ADR-039 §8.4) and sync writes.
 
 ### 9. Playback must not suffer
 
 - Copies run at low CPU and I/O priority (`nice` 19, ionice idle class).
 - Pi 5 USB power: the total budget is 600 mA unless a 5 V/5 A supply is detected or `usb_max_current_enable=1` is set (then 1.6 A). The stick shares this with a bus-powered DAC. Phase 1 checks the kernel log for undervoltage and over-current, and listens for audio glitches, during a sync while playing.
+- **Amended by ADR-039 §3.4:** the plug-in power check also applies to recorder cards, and automatic import on plug-in is gated on #145. All mdma-usb roles share one low-priority job worker.
 
 ### 10. Status light and eject button (Decided: NeoPixel + button; pin open)
 
@@ -116,6 +129,7 @@ Playing from a guest's stick without syncing means indexing it and making it bro
 - Mounting supports `ReadOnly` and lives in ephemeral `/run`.
 - Stick state lives on the stick or in settings, never in facts, so a layer can sit over the library without polluting the fact log.
 - The planner's stick listing and hashing step is separate and can be reused to build an in-memory index.
+- **Amended by ADR-039 §12.3:** a guest stick gets a session binding. The user picks "play from this device" for the current insertion, and nothing is written to the medium, the registry or facts.
 
 ## Why
 
@@ -143,6 +157,7 @@ Playing from a guest's stick without syncing means indexing it and making it bro
 - `admin_ipc_protocol` and `mdma-admin` gain the narrow mount API.
 - Event bus: usb events (inserted, syncing, progress, importing, safe to remove, error).
 - Import provenance relies on ADR-020 (client-owned fact sources).
+- **Amended by ADR-039 §1:** mdma-usb is a source service (`/run/mdma/sources/usb.sock`, ADR-038 §6.5) hosting every USB role. Stick sync is its PlayerSync role, with no separate gateway route. "The usb IPC protocol" is `usb_protocol` (Devices) plus one protocol per role.
 
 ## Phasing
 
@@ -153,11 +168,13 @@ Playing from a guest's stick without syncing means indexing it and making it bro
 4. **LED and button.**
 5. **Import:** after ADR-020 is implemented.
 
+**Amended by ADR-039 §13:** the mount API and hotplug watcher come from ADR-039 U1, and binding comes from U2 (the registry), not UUID binding.
+
 ## Open questions
 
-1. Should a pending label-only link bind silently on the first matching insert, or ask for confirmation? Many sticks are labelled "USB".
+1. Should a pending label-only link bind silently on the first matching insert, or ask for confirmation? Many sticks are labelled "USB". Answered by ADR-039 §2.4: there are no pending links; registration acts on an attached device.
 2. Do profiles refer to playlists by name (a rename breaks the profile) or by a stable id?
-3. Should there be a "make distinct" command that rewrites a clone's volume serial?
+3. Should there be a "make distinct" command that rewrites a clone's volume serial? Answered by ADR-039 §2.4: `MakeDistinct` writes a new marker id; the volume serial is never rewritten.
 4. Is exfat built into the Pi kernel? Does the car need MBR rather than GPT?
 5. LED and button pins: will the HyperPixel be fitted, and does it work on a Pi 5 at all? Which of SPI, PIO or a USB controller, then?
 6. Are the proposed LED colours acceptable?

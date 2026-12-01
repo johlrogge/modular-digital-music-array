@@ -1,6 +1,6 @@
 //! Source client abstraction — works in both gateway and direct mode.
 
-use gateway_client::SourceName;
+use gateway_client::{SourceName, SourceRequestError};
 use nng_transport::NngClientError;
 use source_protocol::{SourceRequest, SourceResponse};
 
@@ -65,12 +65,12 @@ impl SourceClient {
     /// Send a request to the source service.
     pub fn request(
         &self,
-        name: &str,
+        name: &SourceName,
         req: &SourceRequest,
-    ) -> Result<SourceResponse, NngClientError> {
+    ) -> Result<SourceResponse, SourceRequestError> {
         match self {
             SourceClient::Gateway(gw) => gw.source_request(name, req),
-            SourceClient::Direct(socket) => nng_transport::request_response(socket, req),
+            SourceClient::Direct(socket) => Ok(nng_transport::request_response(socket, req)?),
         }
     }
 }
@@ -94,7 +94,8 @@ pub fn list_available_sources(
                 let entry = entry.ok()?;
                 let path = entry.path();
                 if path.extension()?.to_str()? == "sock" {
-                    path.file_stem()?.to_str().map(SourceName::new)
+                    // A file that is not a valid source name is not a source.
+                    SourceName::new(path.file_stem()?.to_str()?).ok()
                 } else {
                     None
                 }

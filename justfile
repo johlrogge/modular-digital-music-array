@@ -32,6 +32,28 @@ bdd:
     cargo polylith cargo --profile dev build -q --bin mdma
     cargo polylith cargo --profile dev test -p mdma-bdd --test cucumber -- -vv
 
+# Run the console's JS unit tests (deno)
+[group('test')]
+console-js-test:
+    deno test projects/mdma-console/tests-js/
+
+# Fail if any crate's test count or line coverage dropped below quality/test-baseline.json
+[group('test')]
+test-baseline-check:
+    deno run --allow-run --allow-read --allow-write --allow-env scripts/ci/test-baseline.ts check
+
+# Run the Deno tests for the baseline script's merge logic
+[group('test')]
+test-baseline-script-test:
+    deno test scripts/ci/
+
+# Ratchet quality/test-baseline.json upward; coverage only via --coverage-from <CI file>;
+# a decrease needs --allow-decrease "<reason>"
+[group('test')]
+[positional-arguments]
+test-baseline-update *args:
+    deno run --allow-run --allow-read --allow-write --allow-env scripts/ci/test-baseline.ts update "$@"
+
 # Cross-compile a standard MDMA binary for aarch64
 [group('build')]
 cross bin label=bin:
@@ -271,6 +293,8 @@ ci-simulate:
     echo ""
     just ci-pipeline
     just ci-test-beacon
+    just console-js-test
+    just test-baseline-script-test
     just pkg-verify-static
     just pkg-build-all
     just pkg-verify --require-all
@@ -882,7 +906,7 @@ deploy-playback host=env_var_or_default("PI_HOST", "mdma-johlyroger.local"): pla
 # Deploy audio source to Pi
 [group('dev')]
 deploy-audio host=env_var_or_default("PI_HOST", "mdma-johlyroger.local"): audio-cross
-    @just _deploy-svc mdma-audio mdma-audio {{host}}
+    @just _deploy-svc mdma-audio mdma-audio {{host}} "void-packages/srcpkgs/mdma-audio/files/rootfs/usr/share/pipewire/pipewire.conf.d/10-mdma-rates.conf" "void-packages/srcpkgs/mdma-audio/files/rootfs/usr/libexec/mdma/apply-pipewire-rates"
 
 # Cross-compile gateway for aarch64 (dev profile workspace)
 [group('build')]

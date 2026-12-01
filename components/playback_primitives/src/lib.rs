@@ -11,12 +11,30 @@ pub struct AudioSinkInfo {
     pub max_sample_rate: Option<u32>,
 }
 
+/// How a track's source rate reaches the output stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RateConversion {
+    /// The sink supports the source rate: samples pass through untouched.
+    BitPerfect,
+    /// The engine resamples from the source rate to the stream rate (Hz).
+    Resampled { from: u32, to: u32 },
+    /// The sink's rates are unknown: the source rate is used as is.
+    Unchecked,
+}
+
 /// The currently active audio output configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioOutputConfig {
     pub device_name: Option<String>,
+    /// The rate (Hz) the output stream runs at now; `None` while there is no
+    /// output.
     pub sample_rate: Option<u32>,
     pub channels: Option<u32>,
+    /// How the audible track reaches `sample_rate`; `None` if nothing is
+    /// loaded (or the source predates this field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversion: Option<RateConversion>,
 }
 
 /// Whether the audio output is actually pulling samples. Reported alongside
@@ -134,17 +152,45 @@ impl Db for Volume {
     }
 }
 
-/// Identifies a named audio source (e.g. "audio", "bandcamp").
+/// Longest source name accepted.
+const SOURCE_NAME_MAX_LEN: usize = 64;
+
+/// Why a string is not a source name.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum SourceNameError {
+    #[error("source name is empty")]
+    Empty,
+    #[error("source name {0:?} is longer than {SOURCE_NAME_MAX_LEN} characters")]
+    TooLong(String),
+    #[error("source name {0:?} must be lowercase letters, digits, '-' and '_'")]
+    InvalidChar(String),
+}
+
+/// Names a source: a playback source (e.g. "audio") or a music source service
+/// (e.g. "bandcamp"). It is also the name of the service's socket file, so it is
+/// limited to lowercase ASCII letters, digits, '-' and '_' (never a path).
 ///
-/// This is a newtype around `String` to prevent confusion with other string fields
-/// and to centralise the canonical "audio" default.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
+/// A parsed newtype: `new`, `FromStr` and deserialization all validate.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct SourceName(String);
 
 impl SourceName {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self(name.into())
+    pub fn new(name: impl Into<String>) -> Result<Self, SourceNameError> {
+        let name = name.into();
+        if name.is_empty() {
+            return Err(SourceNameError::Empty);
+        }
+        if name.len() > SOURCE_NAME_MAX_LEN {
+            return Err(SourceNameError::TooLong(name));
+        }
+        if !name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+        {
+            return Err(SourceNameError::InvalidChar(name));
+        }
+        Ok(Self(name))
     }
 
     /// Returns the canonical audio source name.
@@ -154,6 +200,22 @@ impl SourceName {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+impl TryFrom<String> for SourceName {
+    type Error = SourceNameError;
+
+    fn try_from(name: String) -> Result<Self, Self::Error> {
+        Self::new(name)
+    }
+}
+
+impl std::str::FromStr for SourceName {
+    type Err = SourceNameError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::new(s)
     }
 }
 
@@ -236,6 +298,33 @@ mod tests {
         assert_eq!(p.as_millis(), 90_000);
         assert_eq!(PositionMs::from(5), PositionMs::new(5));
         assert!(PositionMs::START < p);
+    }
+
+    #[test]
+    fn an_output_config_from_an_older_source_has_no_conversion() {
+        let old = r#"{"device_name":"dac","sample_rate":44100,"channels":null}"#;
+        let config: AudioOutputConfig = serde_json::from_str(old).unwrap();
+        assert_eq!(config.conversion, None);
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(!json.contains("conversion"));
+    }
+
+    #[test]
+    fn a_resampling_conversion_round_trips() {
+        let config = AudioOutputConfig {
+            device_name: None,
+            sample_rate: Some(48_000),
+            channels: None,
+            conversion: Some(RateConversion::Resampled {
+                from: 44_100,
+                to: 48_000,
+            }),
+        };
+        let json = serde_json::to_string(&config).unwrap();
+        assert_eq!(
+            serde_json::from_str::<AudioOutputConfig>(&json).unwrap(),
+            config
+        );
     }
 
     #[test]
@@ -322,14 +411,30 @@ mod tests {
 
         #[test]
         fn new_constructor_wraps_string() {
-            let s = SourceName::new("bandcamp");
+            let s = SourceName::new("bandcamp").unwrap();
             assert_eq!(s.as_str(), "bandcamp");
         }
 
         #[test]
         fn display_shows_inner_string() {
-            let s = SourceName::new("beatport");
+            let s = SourceName::new("beatport").unwrap();
             assert_eq!(s.to_string(), "beatport");
+        }
+
+        #[test]
+        fn names_that_are_not_socket_file_names_are_rejected() {
+            for ok in ["audio", "yt-dlp", "my_source2"] {
+                assert!(SourceName::new(ok).is_ok(), "{ok}");
+            }
+            for bad in ["", "Bandcamp", "a b", "a/b", "..", "a.b", "a\0b"] {
+                assert!(SourceName::new(bad).is_err(), "{bad:?} accepted");
+            }
+            assert!(matches!(
+                SourceName::new("x".repeat(65)),
+                Err(SourceNameError::TooLong(_))
+            ));
+            assert!("bandcamp".parse::<SourceName>().is_ok());
+            assert!(serde_json::from_str::<SourceName>("\"../x\"").is_err());
         }
 
         #[test]
@@ -343,7 +448,7 @@ mod tests {
 
         #[test]
         fn from_source_name_into_string() {
-            let s = SourceName::new("audio");
+            let s = SourceName::new("audio").unwrap();
             let st: String = s.into();
             assert_eq!(st, "audio");
         }

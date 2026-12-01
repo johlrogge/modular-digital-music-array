@@ -1,6 +1,7 @@
 // Core: store, events, DOM helpers, toast/confirm, API client, sync, hash router, queue actions.
 // Feature modules (player, queue, lists, narrow, views, collections, settings) only use what is
-// exported here; each registers its own routes when imported.
+// exported here; each registers its own routes in its init(), which app.js calls. Importing a
+// module does nothing (no DOM, fetch, storage, timers, subscriptions or routes).
 //
 // ============================================================ events
 // on(evt, fn) / emit(evt, detail). Exactly when each one fires:
@@ -26,7 +27,10 @@
 // Non-2xx rejects with ApiError (status 0 means the network failed, 409 means busy or stale).
 // Every /api/queue/* mutation returns the resulting { queue: [hash] }; pass it to applyQueue().
 
-import { LIKED, markLabel, plural, trackTitle } from "./logic.js";
+import { LIKED, markLabel, shown, trackTitle } from "./logic.js";
+import { paddedCount, plural } from "./format.js";
+import { match, parseHash } from "./routeMatch.js";
+import { failure, isConflict, isDown, nodeSaid, nodeWords, reason } from "./errors.js";
 
 /* ============================================================ store + events */
 
@@ -81,11 +85,17 @@ export function h(tag, attrs, kids) {
       else e.setAttribute(k, v);
     }
   }
-  for (const c of kids || []) {
-    if (c == null || c === false) continue;
-    e.appendChild(c instanceof Node ? c : document.createTextNode(String(c)));
-  }
+  for (const c of shown(kids)) e.appendChild(c instanceof Node ? c : document.createTextNode(String(c)));
   return e;
+}
+
+/**
+ * Replace el's children with kids, skipping null, undefined and false like `h` does. Use it instead
+ * of el.replaceChildren(...) when a child can be absent: the DOM would render those as "null".
+ */
+export function fill(el, ...kids) {
+  el.replaceChildren(...shown(kids));
+  return el;
 }
 
 const SVG = "http://www.w3.org/2000/svg";
@@ -108,18 +118,8 @@ export function typing(a = document.activeElement) {
   return !!a && (/^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) || !!a.closest("#menu,#fsheet,#confirm"));
 }
 
-/* ============================================================ formatting */
-
-export function fmt(secs) {
-  const s = Math.max(0, Math.round(secs));
-  return Math.floor(s / 60) + ":" + ("0" + (s % 60)).slice(-2);
-}
-
-export function fmtTotal(tracks) {
-  const s = tracks.reduce((a, t) => a + (t.duration_secs || 0), 0);
-  const m = Math.round(s / 60);
-  return m >= 60 ? Math.floor(m / 60) + " h " + (m % 60) + " min" : m + " min";
-}
+/** A section heading's count: <span class="kicker">07</span>. */
+export const kicker = (n) => h("span", { class: "kicker", text: paddedCount(n) });
 
 /* ------------------------------------------------------------ key notation */
 
@@ -142,7 +142,7 @@ function readKeyNotation() {
   }
 }
 
-let keyNotation = readKeyNotation();
+let keyNotation = DEFAULT_KEY_NOTATION; // read from localStorage by init()
 
 export const getKeyNotation = () => keyNotation;
 
@@ -161,7 +161,7 @@ export function setKeyNotation(n) {
 /** A track's key ({ musical, camelot, open_key } or null) in the chosen notation; "" when it has none. */
 export const keyText = (k) => (k && k[keyNotation]) || "";
 
-export { plural }; // defined in logic.js; the other modules keep importing it via core.js
+export { plural }; // defined in format.js; the other modules keep importing it via core.js
 export const enc = (s) => encodeURIComponent(s);
 /** The address of playlist `name`'s page, or of its sub page (`sub`: "edit"). */
 export const playlistHref = (name, sub) => "#/playlist/" + enc(name) + (sub ? "/" + sub : "");
@@ -341,29 +341,38 @@ export function closeMenu() {
   if (fn) fn();
 }
 
-document.addEventListener(
-  "click",
-  (e) => {
-    if (menuIsOpen() && !e.target.closest("#menu")) closeMenu();
-  },
-  true,
-);
-$("#menu-scrim").addEventListener("click", closeMenu);
+/* ============================================================ init */
 
-// Esc closes the topmost core overlay (menu, then confirm) and goes no further, so the player
-// or sheet behind it stays. Capture phase: it runs before every other Esc handler.
-document.addEventListener(
-  "keydown",
-  (e) => {
-    if (e.key !== "Escape") return;
-    const cf = $("#confirm");
-    if (menuIsOpen()) closeMenu();
-    else if (cf.classList.contains("open")) cf.classList.remove("open");
-    else return;
-    e.stopPropagation();
-  },
-  true,
-);
+/**
+ * Read the key notation and wire the menu and confirm overlays to the page. app.js calls it first,
+ * before every feature module's init(): its capture handlers must be the first ones registered.
+ */
+export function init() {
+  keyNotation = readKeyNotation();
+  document.addEventListener(
+    "click",
+    (e) => {
+      if (menuIsOpen() && !e.target.closest("#menu")) closeMenu();
+    },
+    true,
+  );
+  $("#menu-scrim").addEventListener("click", closeMenu);
+
+  // Esc closes the topmost core overlay (menu, then confirm) and goes no further, so the player
+  // or sheet behind it stays. Capture phase: it runs before every other Esc handler.
+  document.addEventListener(
+    "keydown",
+    (e) => {
+      if (e.key !== "Escape") return;
+      const cf = $("#confirm");
+      if (menuIsOpen()) closeMenu();
+      else if (cf.classList.contains("open")) cf.classList.remove("open");
+      else return;
+      e.stopPropagation();
+    },
+    true,
+  );
+}
 
 /* ============================================================ API client */
 
@@ -426,7 +435,7 @@ const reported = new Set();
 
 function loadFailed(kind, label, e) {
   // No answer or a broken server means offline; a 4xx (e.g. route not there yet) is not.
-  if (e instanceof ApiError && (e.status === 0 || e.status >= 500)) setOffline(true);
+  if (isDown(e)) setOffline(true);
   if (!reported.has(kind)) {
     reported.add(kind);
     toast("Couldn't load " + label);
@@ -575,47 +584,6 @@ export function onView(evt, fn) {
   return off;
 }
 
-function match(r, parts) {
-  const params = {};
-  for (let i = 0; i < r.segs.length; i++) {
-    const s = r.segs[i];
-    const optional = s.endsWith("?");
-    const name = s.replace(/^:/, "").replace(/\?$/, "");
-    if (parts[i] === undefined || parts[i] === "") {
-      if (s.startsWith(":") && optional) continue;
-      return null;
-    }
-    if (s.startsWith(":")) params[name] = parts[i];
-    else if (s !== parts[i]) return null;
-  }
-  return parts.length > r.segs.length ? null : params;
-}
-
-const decode = (s) => {
-  try {
-    return decodeURIComponent(s);
-  } catch (e) {
-    return s;
-  }
-};
-
-/** Split a location hash into path parts and query. "#/library/tracks?focus&q=a%20b" -> parts + query. */
-export function parseHash(hash) {
-  const raw = (hash || "#/home").replace(/^#\/?/, "");
-  const [path, qs] = raw.split("?");
-  const parts = path.split("/").map(decode);
-  const query = {};
-  for (const kv of (qs || "").split("&").filter(Boolean)) {
-    const [k, v] = kv.split("=");
-    query[decode(k)] = v === undefined ? true : decode(v);
-  }
-  return { parts, query };
-}
-
-export function currentRoute() {
-  return currentView;
-}
-
 function teardown() {
   for (const off of viewOffs) off();
   viewOffs = [];
@@ -635,7 +603,7 @@ export function renderRoute() {
   const { parts, query } = parseHash(location.hash);
   let hit = null;
   for (const r of routes) {
-    const params = match(r, parts);
+    const params = match(r.segs, parts);
     if (params) {
       hit = { r, params };
       break;
@@ -709,18 +677,18 @@ async function queueCall(path, body, stale = "Up next changed, try again") {
     if (b && Array.isArray(b.queue)) applyQueue(b.queue);
     const queued = b && b.queued > 0 ? b.queued : 0;
     if (b && b.stage === "start") {
-      toast("Queued, but couldn't start: " + (e.message || "error"));
+      toast("Queued, but couldn't start: " + reason(e));
       refreshPlayer();
-    } else if (e instanceof ApiError && e.status === 409 && e.message === "busy" && queued) {
+    } else if (isConflict(e) && nodeSaid(e) === "busy" && queued) {
       toast("Queued " + queued + "; something else started playing");
       refreshPlayer();
-    } else if (e instanceof ApiError && e.status === 409 && e.message === "busy") {
+    } else if (isConflict(e) && nodeSaid(e) === "busy") {
       toast("Something is already playing. Use Queue next or Queue last.");
       refreshPlayer();
-    } else if (e instanceof ApiError && e.status === 409) {
+    } else if (isConflict(e)) {
       toast(stale);
     } else {
-      toast("Couldn't change Up next: " + (e.message || "error"));
+      toast(failure("change Up next", e));
       refreshPlayer();
     }
     return null;
@@ -817,7 +785,7 @@ async function markCall(action, hash, mark) {
   try {
     body = await api("/api/marks", { body: { action, hashes: [hash], mark } });
   } catch (e) {
-    toast("Couldn't change the mark: " + (e.message || "error"));
+    toast(failure("change the mark", e));
     return null;
   }
   settled(body);
@@ -871,7 +839,7 @@ async function energyCall(hashes, level) {
   try {
     body = await api("/api/energy", { body: { hashes, level } });
   } catch (e) {
-    toast("Couldn't set the energy: " + (e.message || "error"));
+    toast(failure("set the energy", e));
     return null;
   }
   settled(body);
@@ -928,7 +896,7 @@ async function playerAction(path, body, what) {
     applyPlayer(await api(path, { method: "POST", body }));
     return true;
   } catch (e) {
-    toast(e instanceof ApiError && e.status === 409 ? e.message : "Couldn't " + what + (e.message ? ": " + e.message : ""));
+    toast(isConflict(e) ? nodeWords(e) : failure(what, e));
     return false;
   } finally {
     transportBusy = false;
@@ -991,6 +959,13 @@ export const actions = {
    */
   seek: (body) => playerAction("/api/seek", body, "seek"),
 };
+
+/** How many event subscriptions and routes exist, and whether a fallback is set: for tests that importing registers nothing. */
+export function registrations() {
+  let n = 0;
+  for (const set of listeners.values()) n += set.size;
+  return { listeners: n, routes: routes.length, fallback: notFound !== null };
+}
 
 /** Read build facts the server put on #app. */
 export function appInfo() {

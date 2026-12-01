@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted, 2026-11-16 (architect design)
+Accepted, 2026-11-16 (architect design). Amended by ADR-041 (§5, 2026-11-30).
 
 Related: ADR-017 (§2.5 audio-output commands are exempt from naming a deck; §4.4 plans an optional master/cue selector).
 

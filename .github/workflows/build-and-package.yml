@@ -216,6 +216,9 @@ jobs:
     - name: Setup cross-compilation sysroot
       run: devenv shell -- ./scripts/ci/setup-cross-sysroot.sh
 
+    - name: Test baseline script tests
+      run: devenv shell -- just test-baseline-script-test
+
     - uses: actions/cache@v4
       with:
         path: |
@@ -228,10 +231,23 @@ jobs:
     - name: Build mdma binary for BDD tests
       run: devenv shell -- cargo polylith cargo --profile dev build --bin mdma
 
-    - name: Unit tests
-      # dj-workspace and bevy-app are laptop-only GUI crates; Vulkan/Wayland/libudev are
-      # intentionally absent from the CI shell (see devenv.nix isCI gate).
-      run: devenv shell -- cargo polylith cargo --profile dev test --workspace --exclude dj-workspace --exclude bevy-app
+    - name: Test baseline
+      # Replaces the former "Unit tests" and "Console JS tests" steps: the check
+      # runs the whole Rust suite (a failing test fails it), re-measures coverage
+      # with cargo-llvm-cov, runs the console JS tests, and fails on any regression
+      # from quality/test-baseline.json. The script excludes the laptop-only GUI
+      # crates (dj-workspace, bevy-app; EXCLUDED_CRATES), whose Vulkan/Wayland/libudev
+      # deps are absent from the CI shell (see devenv.nix isCI gate).
+      run: devenv shell -- just test-baseline-check
+
+    - name: Upload measured test baseline
+      # Coverage baselines come only from here: see quality/README.md.
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: test-baseline-measured
+        path: target/test-baseline-measured.json
+        if-no-files-found: warn
 
     - name: BDD integration tests
       timeout-minutes: 30

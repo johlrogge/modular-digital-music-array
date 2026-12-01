@@ -3,8 +3,15 @@
 
 use crate::AppState;
 use axum::{body::Body, http::Request, response::Response, Router};
-use gateway_client::{Command, GatewayRequest, GatewayResponse};
+use gateway_client::{
+    Command, GatewayRequest, GatewayResponse, SourceEntry, SourceName, SourceRequest,
+    SourceResponse,
+};
 use nng::options::{Options, RecvTimeout};
+use source_protocol::{
+    Capability, ConfigField, ConfigFieldKind, ConfigKey, ConfigPage, LayerName, SourceDescription,
+    DESCRIBE_PROTO,
+};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -21,16 +28,21 @@ pub fn test_app() -> Router {
 /// The app state with its gateway client pointed at `gateway_addr`.
 pub fn test_state(gateway_addr: &str) -> Arc<AppState> {
     let (tx, _) = tokio::sync::broadcast::channel(4);
-    Arc::new(AppState::new(
+    let mut state = AppState::new(
         "ipc:///nonexistent/library.sock".into(),
         gateway_addr.into(),
-        "bandcamp".into(),
+        SourceName::new("bandcamp").unwrap(),
         tx,
         std::path::PathBuf::from("/nonexistent"),
-        std::path::PathBuf::from("/nonexistent/cookies"),
-        std::path::PathBuf::from("/nonexistent/conf"),
-    ))
+    );
+    state.sources =
+        crate::api::sources::SourcesCache::with_miss_refresh_after(TEST_MISS_REFRESH_AFTER);
+    Arc::new(state)
 }
+
+/// The window after which a cached answer is asked again for a missing source, in tests: short,
+/// so a test can wait it out, long enough for a few requests to fit in it.
+pub const TEST_MISS_REFRESH_AFTER: Duration = Duration::from_millis(100);
 
 /// The whole application with its gateway client pointed at `gateway_addr`.
 pub fn test_app_with(gateway_addr: &str) -> Router {
@@ -124,6 +136,105 @@ pub fn track_not_found(hash: &str) -> GatewayResponse {
             hash: hash.to_string(),
         },
     ))
+}
+
+/// PUT/POST a multipart form of `fields` (name, bytes) to `path` on `app`.
+pub async fn send_multipart(
+    app: Router,
+    method: &str,
+    path: &str,
+    fields: &[(&str, &[u8])],
+) -> Response {
+    let boundary = "XBOUNDARYX";
+    let mut body = Vec::new();
+    for (name, value) in fields {
+        body.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n")
+                .as_bytes(),
+        );
+        body.extend_from_slice(value);
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    let request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(Body::from(body))
+        .unwrap();
+    app.oneshot(request).await.unwrap()
+}
+
+pub fn source_name(name: &str) -> SourceName {
+    SourceName::new(name).unwrap()
+}
+
+fn config_field(key: &str, kind: ConfigFieldKind) -> ConfigField {
+    ConfigField {
+        key: ConfigKey::new(key).unwrap(),
+        label: key.to_string(),
+        kind,
+        required: true,
+    }
+}
+
+/// What the Bandcamp source describes itself as: every capability it has, and a config page of
+/// a text `username` and a `cookies` file.
+pub fn bandcamp_description() -> SourceDescription {
+    SourceDescription {
+        name: source_name("bandcamp"),
+        version: "1".to_string(),
+        proto: DESCRIBE_PROTO,
+        capabilities: [
+            Capability::Purchases,
+            Capability::PlaylistImport,
+            Capability::PlaylistSync,
+            Capability::Config,
+        ]
+        .into(),
+        writes: [LayerName::Library].into(),
+        config: Some(ConfigPage {
+            title: "Bandcamp".to_string(),
+            fields: vec![
+                config_field("username", ConfigFieldKind::Text),
+                config_field("cookies", ConfigFieldKind::File),
+            ],
+        }),
+    }
+}
+
+/// A gateway that describes `entries` and answers each source request with `answer`'s reply, as
+/// the real one does: a source that is in no entry is not installed.
+pub fn sources_gateway<F>(entries: Vec<SourceEntry>, mut answer: F) -> FakeGateway
+where
+    F: FnMut(&SourceRequest) -> SourceResponse + Send + 'static,
+{
+    FakeGateway::start(move |req| match req {
+        GatewayRequest::DescribeSources => GatewayResponse::source_entries(entries.clone()),
+        GatewayRequest::Source { name, request } => {
+            if entries.iter().any(|e| e.name() == name) {
+                let request = serde_json::from_value(request.clone())
+                    .expect("the console sends a request the fake source can read");
+                GatewayResponse::source(name.clone(), &answer(&request))
+            } else {
+                GatewayResponse::SourceNotInstalled { name: name.clone() }
+            }
+        }
+        other => GatewayResponse::Error {
+            message: format!("unexpected {other:?}"),
+        },
+    })
+}
+
+/// A gateway with the Bandcamp source, which answers every request with `answer`.
+pub fn bandcamp_gateway(answer: SourceResponse) -> FakeGateway {
+    sources_gateway(
+        vec![SourceEntry::Described(bandcamp_description())],
+        move |_| answer.clone(),
+    )
 }
 
 /// Short form of a playback command for asserting on recorded traffic: `now`, `list`,
@@ -238,6 +349,30 @@ impl FakeGateway {
     /// Every request received so far, in order.
     pub fn requests(&self) -> Vec<GatewayRequest> {
         self.recorded.lock().unwrap().clone()
+    }
+
+    /// The requests to sources received so far, in order (not the `DescribeSources` that guard
+    /// them).
+    pub fn source_requests(&self) -> Vec<(SourceName, SourceRequest)> {
+        self.requests()
+            .into_iter()
+            .filter_map(|r| match r {
+                GatewayRequest::Source { name, request } => Some((
+                    name,
+                    serde_json::from_value(request)
+                        .expect("the console sends a request the fake source can read"),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// How many times the gateway was asked to describe the sources.
+    pub fn describe_count(&self) -> usize {
+        self.requests()
+            .iter()
+            .filter(|r| matches!(r, GatewayRequest::DescribeSources))
+            .count()
     }
 
     /// The playback commands received so far, in order.

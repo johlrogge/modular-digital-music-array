@@ -68,17 +68,17 @@ mod tests {
 
     #[test]
     fn serialize_request() {
-        let req = SourceRequest::GetStatus;
+        let req = SourceRequest::GetQueueStatus;
         let json = serde_json::to_string(&req).unwrap();
-        assert!(json.contains("GetStatus"));
+        assert!(json.contains("GetQueueStatus"));
     }
 
     #[test]
     fn parse_request_roundtrip_and_garbage() {
-        let bytes = serde_json::to_vec(&SourceRequest::GetStatus).unwrap();
+        let bytes = serde_json::to_vec(&SourceRequest::GetQueueStatus).unwrap();
         assert!(matches!(
             parse_request(&bytes),
-            Ok(SourceRequest::GetStatus)
+            Ok(SourceRequest::GetQueueStatus)
         ));
         assert!(parse_request(b"{\"NoSuchRequest\":1}").is_err());
         assert!(parse_request(b"not json").is_err());

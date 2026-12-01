@@ -1,0 +1,80 @@
+// Importing a console module must do nothing: no DOM, no fetch, no storage, no timers, no event
+// subscriptions and no routes. All of that happens in each module's init(), which app.js calls.
+// Deno has no `document` or `window`, so touching the page throws; the rest is trapped below.
+
+function assertEquals(actual, expected) {
+  const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
+  if (a !== e) throw new Error("expected " + e + ", got " + a);
+}
+
+// Literal specifiers: Deno loads them with the test (no read permission needed) and runs each when first called.
+const MODULES = {
+  core: () => import("../static/js/core.js"),
+  logic: () => import("../static/js/logic.js"),
+  format: () => import("../static/js/format.js"),
+  routeMatch: () => import("../static/js/routeMatch.js"),
+  errors: () => import("../static/js/errors.js"),
+  poll: () => import("../static/js/poll.js"),
+  art: () => import("../static/js/art.js"),
+  player: () => import("../static/js/player.js"),
+  narrow: () => import("../static/js/narrow.js"),
+  lists: () => import("../static/js/lists.js"),
+  queue: () => import("../static/js/queue.js"),
+  collections: () => import("../static/js/collections.js"),
+  bin: () => import("../static/js/bin.js"),
+  playlist: () => import("../static/js/playlist.js"),
+  views: () => import("../static/js/views.js"),
+  rail: () => import("../static/js/rail.js"),
+  timeline: () => import("../static/js/timeline.js"),
+  workbench: () => import("../static/js/workbench.js"),
+  about: () => import("../static/js/about.js"),
+  addmusic: () => import("../static/js/addmusic.js"),
+  bandcamp: () => import("../static/js/bandcamp.js"),
+  updates: () => import("../static/js/updates.js"),
+  settings: () => import("../static/js/settings.js"),
+};
+
+/** Run `fn` with fetch, timers, storage, EventSource and global listeners replaced by traps; resolves to what was touched. */
+async function trapped(fn) {
+  const touched = [];
+  const saved = {};
+  const trap = (name, value) => {
+    saved[name] = Object.getOwnPropertyDescriptor(globalThis, name);
+    Object.defineProperty(globalThis, name, { configurable: true, get: () => (touched.push(name), value) });
+  };
+  const noop = () => {};
+  trap("fetch", () => new Promise(noop));
+  trap("setTimeout", noop);
+  trap("setInterval", noop);
+  trap("localStorage", { getItem: noop, setItem: noop, removeItem: noop });
+  trap("sessionStorage", { getItem: noop, setItem: noop, removeItem: noop });
+  trap("EventSource", class {});
+  // A bare addEventListener (no `window.`) resolves to globalThis, which Deno has: trap it too.
+  trap("addEventListener", noop);
+  trap("dispatchEvent", noop);
+  try {
+    await fn();
+  } finally {
+    for (const [name, d] of Object.entries(saved)) {
+      if (d) Object.defineProperty(globalThis, name, d);
+      else delete globalThis[name];
+    }
+  }
+  return touched;
+}
+
+Deno.test("the test runs without a page", () => {
+  assertEquals([typeof document, typeof window], ["undefined", "undefined"]);
+});
+
+for (const [m, load] of Object.entries(MODULES)) {
+  Deno.test("importing " + m + ".js touches no page, network, storage or timer", async () => {
+    assertEquals(await trapped(load), []);
+  });
+}
+
+Deno.test("importing every module subscribes to no event and registers no route", async () => {
+  for (const load of Object.values(MODULES)) await load();
+  const { registrations } = await MODULES.core();
+  assertEquals(registrations(), { listeners: 0, routes: 0, fallback: false });
+});

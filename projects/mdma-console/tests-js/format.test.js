@@ -1,0 +1,122 @@
+// Text formatting shown across the console: durations, counts, times, BPM, sync progress.
+import { plural, fmt, fmtTotal, ago, greeting, phaseText, reportText, subOf, songCounts, paddedCount, bpmText } from "../static/js/format.js";
+
+function eq(actual, expected) {
+  if (actual !== expected) throw new Error("expected " + JSON.stringify(expected) + ", got " + JSON.stringify(actual));
+}
+
+Deno.test("plural: adds an s unless the count is one", () => {
+  eq(plural(1, "song"), "1 song");
+  eq(plural(0, "song"), "0 songs");
+  eq(plural(2, "song"), "2 songs");
+});
+
+Deno.test("fmt: minutes and zero-padded seconds, rounded to the second", () => {
+  eq(fmt(0), "0:00");
+  eq(fmt(65), "1:05");
+  eq(fmt(59.6), "1:00");
+  eq(fmt(3600), "60:00");
+});
+
+Deno.test("fmt: a negative time is zero", () => {
+  eq(fmt(-3), "0:00");
+});
+
+Deno.test("fmtTotal: minutes under an hour, rounded", () => {
+  eq(fmtTotal([]), "0 min");
+  eq(fmtTotal([{ duration_secs: 60 }, { duration_secs: 30 }]), "2 min");
+  eq(fmtTotal([{ duration_secs: 29 }]), "0 min");
+});
+
+Deno.test("fmtTotal: hours and minutes from an hour up", () => {
+  eq(fmtTotal([{ duration_secs: 3600 }]), "1 h 0 min");
+  eq(fmtTotal([{ duration_secs: 3000 }, { duration_secs: 1500 }]), "1 h 15 min");
+});
+
+Deno.test("fmtTotal: a track without a duration counts as none", () => {
+  eq(fmtTotal([{ duration_secs: 120 }, {}, { duration_secs: null }]), "2 min");
+});
+
+Deno.test("ago: under a minute, and a time in the future, is just now", () => {
+  const now = 1_000_000_000;
+  eq(ago(now, now), "just now");
+  eq(ago(now - 59_999, now), "just now");
+  eq(ago(now + 600_000, now), "just now");
+});
+
+Deno.test("ago: minutes, then hours, then days", () => {
+  const now = 1_000_000_000;
+  const min = 60_000;
+  eq(ago(now - 5 * min, now), "5 min ago");
+  eq(ago(now - 59 * min, now), "59 min ago");
+  eq(ago(now - 60 * min, now), "1 h ago");
+  eq(ago(now - 1439 * min, now), "23 h ago");
+  eq(ago(now - 1440 * min, now), "1 day ago");
+  eq(ago(now - 3 * 1440 * min, now), "3 days ago");
+});
+
+Deno.test("greeting: night until 5, morning until 12, afternoon until 18, then evening", () => {
+  eq(greeting(0), "Good night");
+  eq(greeting(4), "Good night");
+  eq(greeting(5), "Good morning");
+  eq(greeting(11), "Good morning");
+  eq(greeting(12), "Good afternoon");
+  eq(greeting(17), "Good afternoon");
+  eq(greeting(18), "Good evening");
+  eq(greeting(23), "Good evening");
+});
+
+Deno.test("phaseText: each phase's word, Syncing for one it does not know", () => {
+  eq(phaseText({ phase: "fetching" }), "Fetching");
+  eq(phaseText({ phase: "matching" }), "Matching");
+  eq(phaseText({ phase: "rematching" }), "Matching");
+  eq(phaseText({ phase: "merging" }), "Merging");
+  eq(phaseText({ phase: "new-phase" }), "Syncing");
+});
+
+Deno.test("phaseText: downloads say how far they got, once any are queued", () => {
+  eq(phaseText({ phase: "syncing", downloads: { completed: 2, queued: 5 } }), "Downloading 2/5");
+  eq(phaseText({ phase: "syncing", downloads: { completed: 0, queued: 0 } }), "Downloading");
+  eq(phaseText({ phase: "syncing", downloads: null }), "Downloading");
+});
+
+Deno.test("reportText: added, removed and moved, and pending only when there are any", () => {
+  eq(reportText({ added: 3, removed: 1, moved: 2, pending: 2 }), "Synced from Bandcamp: +3 −1 ↕2, 2 pending");
+  eq(reportText({ added: 0, removed: 0, moved: 0, pending: 0 }), "Synced from Bandcamp: +0 −0 ↕0");
+});
+
+Deno.test("subOf: artist and duration, whichever the track has", () => {
+  eq(subOf({ artist: "Ann", duration_secs: 65 }), "Ann · 1:05");
+  eq(subOf({ artist: "Ann" }), "Ann");
+  eq(subOf({ duration_secs: 65 }), "1:05");
+  eq(subOf({ artist: "Ann", duration_secs: 0 }), "Ann");
+});
+
+Deno.test("subOf: no track is no line", () => {
+  eq(subOf(null), "");
+});
+
+Deno.test("songCounts: the songs, and the unavailable lines only when there are any", () => {
+  eq(songCounts(1, 0), "1 song");
+  eq(songCounts(0, 0), "0 songs");
+  eq(songCounts(3, 2), "3 songs · 2 unavailable");
+});
+
+Deno.test("paddedCount: two digits at least", () => {
+  eq(paddedCount(0), "00");
+  eq(paddedCount(7), "07");
+  eq(paddedCount(42), "42");
+  eq(paddedCount(120), "120");
+});
+
+Deno.test("bpmText: the BPM rounded to a whole number, empty without one", () => {
+  eq(bpmText({ bpm: 127.6 }), "128");
+  eq(bpmText({ bpm: 0 }), "0");
+  eq(bpmText({ bpm: null }), "");
+  eq(bpmText({}), "");
+});
+
+Deno.test("bpmText: a unit follows the number only when there is one", () => {
+  eq(bpmText({ bpm: 124.2 }, " BPM"), "124 BPM");
+  eq(bpmText({ bpm: null }, " BPM"), "");
+});

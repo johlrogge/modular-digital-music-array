@@ -12,11 +12,10 @@ use axum::{
 use clap::Parser;
 use color_eyre::Result;
 use futures::stream::Stream;
-use gateway_client::{Command, GatewayClient};
+use gateway_client::{Command, GatewayClient, SourceName};
 use library_ipc_client::{ContentHash, LibraryClient};
 use media_protocol::{AudioSinkInfo, ResponseData};
 use nng::options::Options;
-use source_protocol::{DownloadState, SourceRequest, SourceResponse};
 use std::convert::Infallible;
 use std::sync::Arc;
 use tokio::sync::{broadcast, Mutex};
@@ -61,9 +60,9 @@ struct Args {
     )]
     gateway: String,
 
-    /// Source name to use for bandcamp operations
+    /// Source name to use for bandcamp operations (checked at startup)
     #[arg(long, default_value = "bandcamp")]
-    source_name: String,
+    source_name: SourceName,
 
     /// Event socket address for SSE bridge
     #[arg(long, default_value = "tcp://mdma-909.local:5556")]
@@ -72,14 +71,6 @@ struct Args {
     /// Root path of the music library on the filesystem
     #[arg(long, default_value = "/music")]
     music_root: std::path::PathBuf,
-
-    /// Path to the Bandcamp cookies file
-    #[arg(long, default_value = "/etc/mdma/bandcamp-cookies.json")]
-    bandcamp_cookies: std::path::PathBuf,
-
-    /// Path to the Bandcamp configuration file
-    #[arg(long, default_value = "/etc/mdma/bandcamp.conf")]
-    bandcamp_conf: std::path::PathBuf,
 }
 
 // =============================================================================
@@ -96,26 +87,22 @@ struct AppState {
     /// Gateway address
     gateway: String,
     /// Source name for bandcamp operations
-    source_name: String,
+    source_name: SourceName,
+    /// The last description of the sources (ADR-038 §6.5.3)
+    sources: api::sources::SourcesCache,
     /// Broadcast channel for SSE events
     event_tx: broadcast::Sender<String>,
     /// Root path of the music library
     music_root: std::path::PathBuf,
-    /// Path to the Bandcamp cookies file
-    bandcamp_cookies_path: std::path::PathBuf,
-    /// Path to the Bandcamp configuration file
-    bandcamp_conf_path: std::path::PathBuf,
 }
 
 impl AppState {
     fn new(
         library_socket: String,
         gateway: String,
-        source_name: String,
+        source_name: SourceName,
         event_tx: broadcast::Sender<String>,
         music_root: std::path::PathBuf,
-        bandcamp_cookies_path: std::path::PathBuf,
-        bandcamp_conf_path: std::path::PathBuf,
     ) -> Self {
         Self {
             packages: Mutex::new(Vec::new()),
@@ -123,10 +110,9 @@ impl AppState {
             library_socket,
             gateway,
             source_name,
+            sources: api::sources::SourcesCache::default(),
             event_tx,
             music_root,
-            bandcamp_cookies_path,
-            bandcamp_conf_path,
         }
     }
 
@@ -176,12 +162,13 @@ struct BandcampView {
     paused: bool,
     /// Configured Bandcamp username (empty string if not set)
     configured_username: String,
-    /// Whether the saved cookie file parses successfully
-    cookies_valid: bool,
+    /// Whether the source has usable cookies (`GetConfig` says `cookies` is set); `null` when the
+    /// source could not be asked, so the page does not call the cookies expired.
+    cookies_valid: Option<bool>,
 }
 
 impl BandcampView {
-    fn disconnected(configured_username: String, cookies_valid: bool) -> Self {
+    fn disconnected() -> Self {
         Self {
             connected: false,
             authenticated: false,
@@ -190,75 +177,36 @@ impl BandcampView {
             downloads_completed: 0,
             downloads_failed: 0,
             paused: false,
+            configured_username: String::new(),
+            cookies_valid: None,
+        }
+    }
+
+    /// The one mapping from what the source says to the view. `authenticated` is "configured" as
+    /// `SourceDescription::missing` defines it (nothing missing); the username and cookies come
+    /// from `GetConfig`, never from files.
+    fn from_source(source: api::sources::QueueAndConfig) -> Self {
+        use source_protocol::{ConfigFieldState, ConfigKey, QueueState};
+        let state = |key: &str| {
+            ConfigKey::new(key)
+                .ok()
+                .and_then(|key| source.config.values.get(&key))
+        };
+        let configured_username = match state("username") {
+            Some(ConfigFieldState::Text(username)) => username.clone(),
+            _ => String::new(),
+        };
+        Self {
+            connected: true,
+            authenticated: source.missing.is_empty(),
+            downloads_active: source.queue.active,
+            downloads_queued: source.queue.queued,
+            downloads_completed: source.queue.completed,
+            downloads_failed: source.queue.failed,
+            paused: source.queue.state == QueueState::Paused,
             configured_username,
-            cookies_valid,
+            cookies_valid: Some(matches!(state("cookies"), Some(ConfigFieldState::Set))),
         }
-    }
-
-    fn from_source_response(
-        response: Option<SourceResponse>,
-        configured_username: String,
-        cookies_valid: bool,
-    ) -> Self {
-        match response {
-            Some(SourceResponse::Status(status)) => Self {
-                connected: true,
-                authenticated: status.auth == source_protocol::AuthStatus::Authenticated,
-                downloads_active: status.downloads_active,
-                downloads_queued: status.downloads_queued,
-                downloads_completed: status.downloads_completed,
-                downloads_failed: status.downloads_failed,
-                paused: status.queue == source_protocol::QueueState::Paused,
-                configured_username,
-                cookies_valid,
-            },
-            None => Self::disconnected(configured_username, cookies_valid),
-            Some(other) => {
-                tracing::warn!(
-                    variant = ?other,
-                    "Unexpected source response variant in BandcampView"
-                );
-                Self::disconnected(configured_username, cookies_valid)
-            }
-        }
-    }
-}
-
-/// Read bandcamp username from conf file (format: MDMA_BANDCAMP_USERNAME="value")
-fn read_bandcamp_username(conf_path: &std::path::Path) -> String {
-    std::fs::read_to_string(conf_path)
-        .unwrap_or_default()
-        .lines()
-        .find_map(|line| {
-            let line = line.trim();
-            if let Some(rest) = line.strip_prefix("MDMA_BANDCAMP_USERNAME=") {
-                let val = rest.trim_matches('"');
-                Some(val.to_string())
-            } else {
-                None
-            }
-        })
-        .unwrap_or_default()
-}
-
-/// Write `contents` to `path` with mode 0600 (owner read/write only).
-///
-/// Cookies are credentials, so they must never be group- or world-readable.
-/// The write itself is atomic (see `private_file`); this wraps it in
-/// `spawn_blocking`.
-async fn write_private_file_async(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
-    let path = path.to_path_buf();
-    let contents = contents.to_vec();
-    tokio::task::spawn_blocking(move || private_file::write_private_file(&path, &contents))
-        .await
-        .map_err(std::io::Error::other)?
-}
-
-/// Check whether the cookies file parses successfully
-fn check_cookies_valid(cookies_path: &std::path::Path) -> bool {
-    match std::fs::read_to_string(cookies_path) {
-        Ok(content) => bandcamp_api::parse_cookies(&content).is_ok(),
-        Err(_) => false,
     }
 }
 
@@ -340,6 +288,9 @@ async fn forget_update(state: &AppState, pkg: &PackageName) {
 struct IngestResultJson {
     path: String,
     success: bool,
+    /// An AIFF queued for conversion to FLAC (ADR-037): accepted, not stored yet.
+    /// `success` is true for it too (the page's summary counts it as ingested).
+    pending: bool,
     message: String,
     hash: Option<String>,
 }
@@ -384,7 +335,7 @@ async fn upload_file(
 
         // Check if ZIP — extract audio files, then remove the ZIP
         let file_type = inbox_utils::detect_file_type(&dest);
-        if file_type == Some("zip") {
+        if file_type == Some(inbox_utils::Upload::Zip) {
             match inbox_utils::extract_zip(&dest, &inbox_dir) {
                 Ok(extracted) => {
                     let _ = std::fs::remove_file(&dest);
@@ -399,12 +350,6 @@ async fn upload_file(
             }
         } else if inbox_utils::is_ingestible_audio(&dest) {
             results.push(serde_json::json!({"file": file_name, "success": true}));
-        } else if inbox_utils::is_audio_file(&dest) {
-            // Recognized audio format but not accepted for ingest (AIFF is export-only)
-            let _ = std::fs::remove_file(&dest);
-            results.push(
-                serde_json::json!({"file": file_name, "error": inbox_utils::NON_INGESTIBLE_ERROR}),
-            );
         } else {
             let _ = std::fs::remove_file(&dest);
             results.push(
@@ -434,15 +379,24 @@ async fn ingest_all(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             let json_results: Vec<IngestResultJson> = results
                 .into_iter()
                 .map(|item| match item.result {
-                    IngestResult::Success { hash, message } => IngestResultJson {
+                    IngestResult::Success { hash, message, .. } => IngestResultJson {
                         path: item.path.to_string(),
                         success: true,
+                        pending: false,
                         message,
                         hash: hash.map(|h| h.as_str().to_owned()),
+                    },
+                    IngestResult::Pending { message } => IngestResultJson {
+                        path: item.path.to_string(),
+                        success: true,
+                        pending: true,
+                        message,
+                        hash: None,
                     },
                     IngestResult::Failure { message } => IngestResultJson {
                         path: item.path.to_string(),
                         success: false,
+                        pending: false,
                         message,
                         hash: None,
                     },
@@ -476,72 +430,24 @@ fn playback_success_or_error(
     }
 }
 
-#[allow(clippy::result_large_err)]
-fn source_request_or_error(
-    state: &AppState,
-    request: &SourceRequest,
-) -> Result<SourceResponse, axum::response::Response> {
-    let client = require_gateway(state)?;
-    match client.source_request(&state.source_name, request) {
-        Ok(SourceResponse::Error(e)) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response()),
-        Ok(resp) => Ok(resp),
-        Err(e) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response()),
-    }
-}
-
 // =============================================================================
 // Bandcamp Handlers
 // =============================================================================
+//
+// Each legacy route is the generic source route (`api::sources`) for the source the console was
+// started with (`--source-name`), except the status view, which is made of the source's queue and
+// config. S3b of ADR-038 §6.5 moves the front end over and deletes them.
 
+/// `GET /bandcamp/status`: `{connected, authenticated, downloads_*, paused, configured_username,
+/// cookies_valid}`, from `GetQueueStatus` and `GetConfig`. A gateway that cannot be reached is a
+/// view that is not connected (`cookies_valid` null); any other failure is the generic route's.
 async fn bandcamp_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let configured_username = read_bandcamp_username(&state.bandcamp_conf_path);
-    let cookies_valid = check_cookies_valid(&state.bandcamp_cookies_path);
-    match state.gateway_client() {
-        Some(client) => {
-            match client.source_request(&state.source_name, &SourceRequest::GetStatus) {
-                Ok(SourceResponse::Status(status)) => Json(BandcampView {
-                    connected: true,
-                    authenticated: status.auth == source_protocol::AuthStatus::Authenticated,
-                    downloads_active: status.downloads_active,
-                    downloads_queued: status.downloads_queued,
-                    downloads_completed: status.downloads_completed,
-                    downloads_failed: status.downloads_failed,
-                    paused: status.queue == source_protocol::QueueState::Paused,
-                    configured_username,
-                    cookies_valid,
-                })
-                .into_response(),
-                Ok(SourceResponse::Error(e)) => (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({"error": e.to_string()})),
-                )
-                    .into_response(),
-                Ok(_) => (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({"error": "Unexpected response from source"})),
-                )
-                    .into_response(),
-                Err(e) => (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({"error": e.to_string()})),
-                )
-                    .into_response(),
-            }
+    match api::sources::queue_and_config(&state, state.source_name.clone()).await {
+        Ok(source) => Json(BandcampView::from_source(source)).into_response(),
+        Err(api::sources::Lookup::Unavailable) => {
+            Json(BandcampView::disconnected()).into_response()
         }
-        None => Json(BandcampView::from_source_response(
-            None,
-            configured_username,
-            cookies_valid,
-        ))
-        .into_response(),
+        Err(refused) => refused.into(),
     }
 }
 
@@ -553,214 +459,44 @@ struct SyncRequest {
     username: Option<String>,
 }
 
+/// `POST /bandcamp/sync`: `POST /api/sources/:name/sync`.
 async fn bandcamp_sync(
     State(state): State<Arc<AppState>>,
     Json(_req): Json<SyncRequest>,
 ) -> impl IntoResponse {
-    match source_request_or_error(&state, &SourceRequest::Sync) {
-        Ok(SourceResponse::SyncStarted {
-            total_items,
-            new_items,
-        }) => Json(serde_json::json!({
-            "success": true,
-            "total_items": total_items,
-            "new_items": new_items
-        }))
-        .into_response(),
-        Ok(_) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": "Unexpected response from source"})),
-        )
-            .into_response(),
-        Err(e) => e,
-    }
+    let name = api::sources::console_source(&state);
+    api::sources::sync(State(state), name).await
 }
 
-#[derive(serde::Serialize)]
-struct DownloadJson {
-    id: String,
-    artist: String,
-    title: String,
-    state: String,
-    downloaded_bytes: u64,
-    total_bytes: Option<u64>,
-    error: Option<String>,
-}
-
+/// `GET /bandcamp/downloads`: `GET /api/sources/:name/downloads`.
 async fn bandcamp_downloads(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    match source_request_or_error(&state, &SourceRequest::ListDownloads) {
-        Ok(SourceResponse::Downloads(downloads)) => {
-            let json_downloads: Vec<DownloadJson> = downloads
-                .into_iter()
-                .map(|d| {
-                    let error = match &d.state {
-                        DownloadState::Failed { message } => Some(message.clone()),
-                        _ => None,
-                    };
-                    DownloadJson {
-                        id: d.id.to_string(),
-                        artist: d.artist,
-                        title: d.title,
-                        state: d.state.to_string(),
-                        downloaded_bytes: d.downloaded_bytes,
-                        total_bytes: d.total_bytes,
-                        error,
-                    }
-                })
-                .collect();
-            Json(json_downloads).into_response()
-        }
-        Ok(_) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": "Unexpected response from source"})),
-        )
-            .into_response(),
-        Err(e) => e,
-    }
+    let name = api::sources::console_source(&state);
+    api::sources::downloads(State(state), name).await
 }
 
+/// `POST /bandcamp/pause`: `POST /api/sources/:name/pause`.
 async fn bandcamp_pause(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    match source_request_or_error(&state, &SourceRequest::PauseAll) {
-        Ok(SourceResponse::Paused) => Json(serde_json::json!({"success": true})).into_response(),
-        Ok(_) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": "Unexpected response from source"})),
-        )
-            .into_response(),
-        Err(e) => e,
-    }
+    let name = api::sources::console_source(&state);
+    api::sources::pause(State(state), name).await
 }
 
+/// `POST /bandcamp/resume`: `POST /api/sources/:name/resume`.
 async fn bandcamp_resume(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    match source_request_or_error(&state, &SourceRequest::ResumeAll) {
-        Ok(SourceResponse::Resumed) => Json(serde_json::json!({"success": true})).into_response(),
-        Ok(_) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": "Unexpected response from source"})),
-        )
-            .into_response(),
-        Err(e) => e,
-    }
+    let name = api::sources::console_source(&state);
+    api::sources::resume(State(state), name).await
 }
 
+/// `POST /bandcamp/configure`: `PUT /api/sources/:name/config`, the same multipart form (a
+/// `cookies` file and a `username`). The size cap, the check against the source's `ConfigPage`
+/// and the `SetConfig` are the generic route's; the Bandcamp service validates the values
+/// itself (cookies need `identity`, the username its pattern) and a refusal is a 422 with its
+/// message. A field that was not given keeps its saved value.
 async fn bandcamp_configure(
     State(state): State<Arc<AppState>>,
-    mut multipart: Multipart,
+    multipart: Multipart,
 ) -> impl IntoResponse {
-    let mut cookies_content: Option<String> = None;
-    let mut username: Option<String> = None;
-
-    while let Ok(Some(field)) = multipart.next_field().await {
-        match field.name() {
-            Some("cookies") => match field.text().await {
-                Ok(text) => cookies_content = Some(text),
-                Err(e) => {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(serde_json::json!({"error": format!("Failed to read cookies field: {}", e)})),
-                    )
-                        .into_response()
-                }
-            },
-            Some("username") => match field.text().await {
-                Ok(text) => username = Some(text.trim().to_string()),
-                Err(e) => {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(serde_json::json!({"error": format!("Failed to read username field: {}", e)})),
-                    )
-                        .into_response()
-                }
-            },
-            _ => {
-                // consume unrecognised fields
-                let _ = field.text().await;
-            }
-        }
-    }
-
-    // Validate cookie content
-    let cookies_str = match cookies_content {
-        Some(ref c) if !c.trim().is_empty() => c.as_str(),
-        _ => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": "cookies field is required"})),
-            )
-                .into_response()
-        }
-    };
-
-    if let Err(e) = bandcamp_api::parse_cookies(cookies_str) {
-        return (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(serde_json::json!({"error": format!("Invalid cookie file: {}", e)})),
-        )
-            .into_response();
-    }
-
-    // Ensure parent dirs exist
-    if let Some(parent) = state.bandcamp_cookies_path.parent() {
-        if let Err(e) = tokio::fs::create_dir_all(parent).await {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": format!("Cannot create config dir: {}", e)})),
-            )
-                .into_response();
-        }
-    }
-    if let Some(parent) = state.bandcamp_conf_path.parent() {
-        if let Err(e) = tokio::fs::create_dir_all(parent).await {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": format!("Cannot create config dir: {}", e)})),
-            )
-                .into_response();
-        }
-    }
-
-    // Save cookies file
-    if let Err(e) =
-        write_private_file_async(&state.bandcamp_cookies_path, cookies_str.as_bytes()).await
-    {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": format!("Failed to save cookies: {}", e)})),
-        )
-            .into_response();
-    }
-
-    // Validate and save conf file
-    let username_val = username.unwrap_or_default();
-    if !username_val
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "Username may only contain letters, numbers, hyphens, and underscores"})),
-        )
-            .into_response();
-    }
-    let conf_content = format!("MDMA_BANDCAMP_USERNAME=\"{}\"\n", username_val);
-    if let Err(e) = tokio::fs::write(&state.bandcamp_conf_path, conf_content.as_bytes()).await {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": format!("Failed to save config: {}", e)})),
-        )
-            .into_response();
-    }
-
-    // Restart bandcamp service (best-effort)
-    let restart_result = tokio::process::Command::new("sv")
-        .args(["restart", "mdma-bandcamp"])
-        .status()
-        .await;
-    if let Err(e) = restart_result {
-        tracing::warn!(error = %e, "Failed to restart mdma-bandcamp service");
-    }
-
-    Json(serde_json::json!({"success": true})).into_response()
+    let name = api::sources::console_source(&state);
+    api::sources::put_config(State(state), name, multipart).await
 }
 
 // =============================================================================
@@ -1179,8 +915,6 @@ async fn main() -> Result<()> {
         args.source_name,
         event_tx.clone(),
         args.music_root,
-        args.bandcamp_cookies,
-        args.bandcamp_conf,
     ));
     spawn_event_bridge(args.event_socket, event_tx);
 
@@ -1234,7 +968,7 @@ fn app(state: Arc<AppState>) -> Router {
         .route("/bandcamp/resume", post(bandcamp_resume))
         .route(
             "/bandcamp/configure",
-            post(bandcamp_configure).layer(DefaultBodyLimit::max(5 * 1024 * 1024)),
+            post(bandcamp_configure).layer(DefaultBodyLimit::max(api::sources::CONFIG_BODY_LIMIT)),
         )
         // Player routes
         .route("/player/skip", post(player_skip))
@@ -1345,6 +1079,65 @@ fn export_filename(artist: Option<&str>, title: Option<&str>, ext: &str) -> Stri
     format!("{}.{}", safe, ext)
 }
 
+/// How a blob is exported: the extension and content type of the download, and
+/// whether the blob is served unchanged.
+#[derive(Debug, PartialEq, Eq)]
+struct ExportPlan {
+    ext: String,
+    content_type: String,
+    serve_directly: bool,
+}
+
+use audio_transcoder::{canonical_ext, describe_source, ExportSource};
+
+/// Decide the export of a blob with extension `source_ext` as `req_format`.
+/// `source` is `None` for `original` (nothing was read from the file) and
+/// describes the blob for the converted formats.
+///
+/// `original` always serves the blob unchanged. A PCM export format (`aiff`,
+/// `wav`) serves it unchanged only when it already is what the export would
+/// produce: the same canonical extension, plain PCM, and its rate and depth are
+/// ones the export keeps (`SourceAudio::is_pcm_export_ready`, the transcoder's own
+/// rule). Everything else is transcoded.
+fn export_plan(
+    req_format: &ExportFormatParam,
+    source_ext: &str,
+    source: Option<&ExportSource>,
+) -> ExportPlan {
+    let (ext, content_type) = if req_format.is_passthrough() {
+        let ct = match canonical_ext(source_ext) {
+            "flac" => "audio/flac",
+            "mp3" => "audio/mpeg",
+            "aiff" => "audio/aiff",
+            "wav" => "audio/wav",
+            "ogg" => "audio/ogg",
+            "opus" => "audio/opus",
+            _ => "application/octet-stream",
+        };
+        (source_ext, ct)
+    } else {
+        (
+            req_format.extension().unwrap_or("bin"),
+            req_format
+                .content_type()
+                .unwrap_or("application/octet-stream"),
+        )
+    };
+    let serve_directly = match req_format {
+        ExportFormatParam::Original => true,
+        // PCM exports resample and re-depth: only a blob that needs neither is served
+        ExportFormatParam::Aiff | ExportFormatParam::Wav => {
+            canonical_ext(source_ext) == ext
+                && source.is_some_and(|s| s.plain_pcm && s.audio.is_pcm_export_ready())
+        }
+    };
+    ExportPlan {
+        ext: ext.to_string(),
+        content_type: content_type.to_string(),
+        serve_directly,
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct ExportParams {
     #[serde(default)]
@@ -1394,31 +1187,26 @@ async fn export_track(
     // Determine actual extension and content-type.
     // For Original, derive from blob_path; for others use fixed values.
     let source_ext = blob_extension(&blob_rel).unwrap_or("bin").to_lowercase();
-    let (ext, content_type_str): (String, String) = if req_format.is_passthrough() {
-        let ct = match source_ext.as_str() {
-            "flac" => "audio/flac",
-            "mp3" => "audio/mpeg",
-            "aiff" | "aif" => "audio/aiff",
-            "wav" => "audio/wav",
-            "ogg" => "audio/ogg",
-            "opus" => "audio/opus",
-            _ => "application/octet-stream",
-        };
-        (source_ext.clone(), ct.to_string())
+    // `original` needs nothing from the file; a converted format reads its properties.
+    let source = if req_format.is_passthrough() {
+        None
     } else {
-        let fixed_ext = req_format.extension().unwrap_or("bin");
-        let fixed_ct = req_format
-            .content_type()
-            .unwrap_or("application/octet-stream");
-        (fixed_ext.to_string(), fixed_ct.to_string())
+        let (path, ext) = (blob_path.clone(), source_ext.clone());
+        match tokio::task::spawn_blocking(move || describe_source(&path, &ext)).await {
+            Ok(s) => Some(s),
+            Err(e) => {
+                tracing::error!(error = %e, "Describing the export source failed");
+                return (StatusCode::INTERNAL_SERVER_ERROR, "Export failed").into_response();
+            }
+        }
     };
+    let ExportPlan {
+        ext,
+        content_type: content_type_str,
+        serve_directly,
+    } = export_plan(req_format, &source_ext, source.as_ref());
 
     let filename = export_filename(track.artist.as_deref(), track.title.as_deref(), &ext);
-
-    // Original always takes the direct-serve path.
-    // For converted formats, also take the direct path when source already matches.
-    let serve_directly =
-        req_format.is_passthrough() || source_ext == ext || (source_ext == "aif" && ext == "aiff");
 
     if serve_directly {
         let data = match tokio::fs::read(&blob_path).await {
@@ -1449,6 +1237,8 @@ async fn export_track(
     // Transcode: ffmpeg reads the source directly and writes to a temp file.
     // This is blocking CPU/IO work so we run it in spawn_blocking.
     let transcode_format = req_format.to_transcoder_format();
+    // only `original` has no description, and it never transcodes
+    let source_audio = source.map(|s| s.audio).unwrap_or_default();
 
     let metadata = audio_transcoder::ExportMetadata {
         title: track.title.clone(),
@@ -1465,22 +1255,15 @@ async fn export_track(
             .suffix(ext_suffix)
             .tempfile()
             .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
-        // Describe the source so the transcoder can downsample for CDJs, keep
-        // 16-bit sources 16-bit and trim AAC padding. Unreadable metadata means
-        // an unknown source: exported as-is.
-        let source_meta = audio_metadata::extract_metadata(&blob_path).ok();
-        let source = audio_transcoder::SourceAudio {
-            ext: source_ext,
-            sample_rate: source_meta.as_ref().and_then(|m| m.sample_rate),
-            bit_depth: source_meta.as_ref().and_then(|m| m.bit_depth),
-            duration: source_meta.as_ref().and_then(|m| m.duration),
-        };
+        // `source` describes the blob so the transcoder can downsample for CDJs,
+        // keep 16-bit sources 16-bit and trim AAC padding. Unreadable metadata
+        // means an unknown source: exported as-is.
         audio_transcoder::transcode(
             &blob_path,
             tmp.path(),
             &transcode_format,
             &metadata,
-            &source,
+            &source_audio,
         )
         .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
         std::fs::read(tmp.path())
@@ -1602,8 +1385,173 @@ async fn cover_art(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gateway_client::SourceEntry;
     use pretty_assertions::assert_eq;
-    use source_protocol::{AuthStatus, QueueState, SourceResponse, SourceStatus};
+    use source_protocol::{
+        ConfigFieldState, ConfigKey, QueueState, QueueStatus, SourceConfig, SourceRequest,
+        SourceResponse,
+    };
+
+    /// POST a multipart form with one text field to `/bandcamp/configure`.
+    async fn post_configure_field(name: &str, value: &str) -> axum::response::Response {
+        post_configure(crate::test_support::test_app(), &[(name, value)]).await
+    }
+
+    /// POST a multipart form of text fields to `/bandcamp/configure` on `app`.
+    async fn post_configure(
+        app: axum::Router,
+        fields: &[(&str, &str)],
+    ) -> axum::response::Response {
+        let fields: Vec<(&str, &[u8])> = fields.iter().map(|(n, v)| (*n, v.as_bytes())).collect();
+        crate::test_support::send_multipart(app, "POST", "/bandcamp/configure", &fields).await
+    }
+
+    const COOKIES: &str = r#"[{"name":"identity","value":"abc","domain":".bandcamp.com"}]"#;
+
+    use crate::test_support::bandcamp_gateway;
+
+    /// The `SetConfig` values the gateway was sent, keys as text.
+    fn sent_values(gw: &crate::test_support::FakeGateway) -> Vec<Vec<String>> {
+        gw.source_requests()
+            .into_iter()
+            .map(|(_, request)| match request {
+                SourceRequest::SetConfig { values } => {
+                    values.keys().map(|k| k.as_str().to_string()).collect()
+                }
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn bandcamp_configure_sends_set_config_and_reports_saved() {
+        let gw = bandcamp_gateway(SourceResponse::ConfigSaved);
+        let app = crate::test_support::test_app_with(gw.addr());
+        let response =
+            post_configure(app, &[("cookies", COOKIES), ("username", "johlyroger")]).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(sent_values(&gw), vec![vec!["cookies", "username"]]);
+    }
+
+    #[tokio::test]
+    async fn bandcamp_configure_sends_only_the_fields_given() {
+        let gw = bandcamp_gateway(SourceResponse::ConfigSaved);
+        let app = crate::test_support::test_app_with(gw.addr());
+        let response = post_configure(app, &[("cookies", ""), ("username", "johlyroger")]).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(sent_values(&gw), vec![vec!["username"]]);
+    }
+
+    #[tokio::test]
+    async fn bandcamp_configure_with_no_fields_is_refused_without_asking_the_source() {
+        let gw = bandcamp_gateway(SourceResponse::ConfigSaved);
+        let app = crate::test_support::test_app_with(gw.addr());
+        let response = post_configure(app, &[("username", "")]).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(gw.requests().is_empty());
+    }
+
+    /// The legacy route is the generic one: the file field is sent as the file the source's
+    /// `ConfigPage` says it is, the username as text.
+    #[tokio::test]
+    async fn bandcamp_configure_sends_the_values_as_the_config_page_says() {
+        let gw = bandcamp_gateway(SourceResponse::ConfigSaved);
+        let app = crate::test_support::test_app_with(gw.addr());
+        post_configure(app, &[("cookies", COOKIES), ("username", "johlyroger")]).await;
+        match &gw.source_requests()[..] {
+            [(name, SourceRequest::SetConfig { values })] => {
+                assert_eq!(name.as_str(), "bandcamp");
+                let get =
+                    |key: &str| values[&source_protocol::ConfigKey::new(key).unwrap()].clone();
+                assert_eq!(
+                    get("cookies"),
+                    source_protocol::ConfigValue::File(COOKIES.as_bytes().to_vec())
+                );
+                assert_eq!(
+                    get("username"),
+                    source_protocol::ConfigValue::Text("johlyroger".to_string())
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The legacy sync, downloads, pause and resume are the generic routes, guarded the same.
+    #[tokio::test]
+    async fn the_legacy_purchase_routes_go_through_the_generic_handlers() {
+        use crate::test_support::{body_json, send_json, test_app_with};
+        let gw = bandcamp_gateway(SourceResponse::Paused);
+        let res = send_json(test_app_with(gw.addr()), "POST", "/bandcamp/pause", None).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(body_json(res).await, serde_json::json!({"success": true}));
+        assert_eq!(gw.describe_count(), 1);
+        assert!(matches!(
+            &gw.source_requests()[..],
+            [(_, SourceRequest::PauseAll)]
+        ));
+
+        // No Bandcamp source: not installed, 404 as the generic route says.
+        let none = crate::test_support::sources_gateway(vec![], |_| SourceResponse::Pong);
+        let res = send_json(
+            test_app_with(none.addr()),
+            "GET",
+            "/bandcamp/downloads",
+            None,
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        assert!(none.source_requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn bandcamp_configure_maps_a_source_refusal_to_422_with_its_message() {
+        let gw = bandcamp_gateway(SourceResponse::Error(
+            source_protocol::SourceError::InvalidRequest {
+                message: "nope".into(),
+            },
+        ));
+        let app = crate::test_support::test_app_with(gw.addr());
+        let response = post_configure(app, &[("username", "johlyroger")]).await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        assert!(String::from_utf8(body.to_vec()).unwrap().contains("nope"));
+    }
+
+    /// ADR-038 §6.5.2: an upload over the cap is refused before anything else
+    /// (the request never reaches the gateway, which is dead in this test).
+    #[tokio::test]
+    async fn bandcamp_configure_rejects_a_value_over_the_cap() {
+        let over = "a".repeat(source_protocol::MAX_CONFIG_VALUE_BYTES + 1);
+        for field in ["cookies", "username"] {
+            let response = post_configure_field(field, &over).await;
+            assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE, "{field}");
+        }
+    }
+
+    #[tokio::test]
+    async fn bandcamp_configure_at_the_cap_gets_past_the_size_check() {
+        let at_cap = "a".repeat(source_protocol::MAX_CONFIG_VALUE_BYTES);
+        let response = post_configure_field("cookies", &at_cap).await;
+        assert_ne!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    /// The cookie check is the Bandcamp service's (it needs `identity`): the console has none of
+    /// its own, and the service's refusal is a 422 with its message.
+    #[tokio::test]
+    async fn bandcamp_configure_shows_the_services_refusal_of_cookies_without_identity() {
+        let gw = bandcamp_gateway(SourceResponse::Error(
+            source_protocol::SourceError::InvalidRequest {
+                message: "cookies need identity: log in to bandcamp.com".into(),
+            },
+        ));
+        let app = crate::test_support::test_app_with(gw.addr());
+        let response = post_configure(app, &[("cookies", "[]")]).await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body = crate::test_support::body_text(response).await;
+        assert!(body.contains("log in to bandcamp.com"), "{body}");
+    }
 
     #[test]
     fn library_failures_are_classified_by_one_policy() {
@@ -1642,23 +1590,38 @@ mod tests {
         );
     }
 
-    fn make_source_status() -> SourceStatus {
-        SourceStatus {
-            name: "bandcamp".to_string(),
-            version: "0.1.0".to_string(),
-            auth: AuthStatus::Authenticated,
-            downloads_active: 2,
-            downloads_queued: 3,
-            downloads_completed: 10,
-            downloads_failed: 1,
-            uptime_seconds: 3600,
-            queue: QueueState::Active,
+    fn config_of(username: ConfigFieldState, cookies: ConfigFieldState) -> SourceConfig {
+        SourceConfig {
+            values: [
+                (ConfigKey::new("username").unwrap(), username),
+                (ConfigKey::new("cookies").unwrap(), cookies),
+            ]
+            .into(),
+        }
+    }
+
+    fn source_with(config: SourceConfig) -> api::sources::QueueAndConfig {
+        let missing = crate::test_support::bandcamp_description()
+            .missing(&config)
+            .into_iter()
+            .map(|field| field.key.clone())
+            .collect();
+        api::sources::QueueAndConfig {
+            queue: QueueStatus {
+                active: 2,
+                queued: 3,
+                completed: 10,
+                failed: 1,
+                state: QueueState::Active,
+            },
+            config,
+            missing,
         }
     }
 
     #[test]
-    fn bandcamp_view_from_none_is_disconnected() {
-        let view = BandcampView::from_source_response(None, String::new(), false);
+    fn the_disconnected_view_knows_nothing_about_the_cookies() {
+        let view = BandcampView::disconnected();
         assert!(!view.connected);
         assert!(!view.authenticated);
         assert_eq!(view.downloads_active, 0);
@@ -1666,16 +1629,21 @@ mod tests {
         assert_eq!(view.downloads_completed, 0);
         assert_eq!(view.downloads_failed, 0);
         assert!(!view.paused);
+        assert_eq!(view.configured_username, "");
+        assert_eq!(view.cookies_valid, None);
+        assert_eq!(
+            serde_json::to_value(&view).unwrap()["cookies_valid"],
+            serde_json::Value::Null
+        );
     }
 
     #[test]
-    fn bandcamp_view_from_status_maps_correctly() {
-        let status = make_source_status();
-        let view = BandcampView::from_source_response(
-            Some(SourceResponse::Status(status)),
-            String::new(),
-            false,
+    fn bandcamp_view_maps_the_queue_and_a_configured_source() {
+        let config = config_of(
+            ConfigFieldState::Text("johlyroger".into()),
+            ConfigFieldState::Set,
         );
+        let view = BandcampView::from_source(source_with(config));
         assert!(view.connected);
         assert!(view.authenticated);
         assert_eq!(view.downloads_active, 2);
@@ -1683,75 +1651,112 @@ mod tests {
         assert_eq!(view.downloads_completed, 10);
         assert_eq!(view.downloads_failed, 1);
         assert!(!view.paused);
-    }
-
-    #[test]
-    fn bandcamp_view_from_unexpected_variant_is_disconnected() {
-        let view =
-            BandcampView::from_source_response(Some(SourceResponse::Pong), String::new(), false);
-        assert!(!view.connected);
-        assert!(!view.authenticated);
-    }
-
-    #[test]
-    fn bandcamp_view_carries_configured_username() {
-        let view = BandcampView::from_source_response(None, "johlyroger".to_string(), true);
         assert_eq!(view.configured_username, "johlyroger");
-        assert!(view.cookies_valid);
+        assert_eq!(view.cookies_valid, Some(true));
     }
 
+    /// "Authenticated" is "nothing missing" on the config page: a source without cookies is
+    /// connected but not authenticated, and still shows its username.
     #[test]
-    fn read_bandcamp_username_parses_conf() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("bandcamp.conf");
-        std::fs::write(&path, "MDMA_BANDCAMP_USERNAME=\"testuser\"\n").unwrap();
-        assert_eq!(read_bandcamp_username(&path), "testuser");
+    fn bandcamp_view_is_not_authenticated_while_a_required_field_is_missing() {
+        let config = config_of(
+            ConfigFieldState::Text("johlyroger".into()),
+            ConfigFieldState::Unset,
+        );
+        let view = BandcampView::from_source(source_with(config));
+        assert!(view.connected);
+        assert!(!view.authenticated);
+        assert_eq!(view.configured_username, "johlyroger");
+        assert_eq!(view.cookies_valid, Some(false));
     }
 
-    #[test]
-    fn read_bandcamp_username_missing_file_returns_empty() {
-        let path = std::path::PathBuf::from("/nonexistent/bandcamp.conf");
-        assert_eq!(read_bandcamp_username(&path), "");
-    }
+    /// The legacy status needs both Purchases and Config: a source with only Purchases is a 403
+    /// naming `get_config`, and one that is not installed is a 404.
+    #[tokio::test]
+    async fn bandcamp_status_is_guarded_like_the_generic_routes() {
+        use crate::test_support::{body_json, send_json, sources_gateway, test_app_with};
+        let mut description = crate::test_support::bandcamp_description();
+        description.capabilities = [source_protocol::Capability::Purchases].into();
+        let gw = sources_gateway(vec![SourceEntry::Described(description)], |_| {
+            SourceResponse::Pong
+        });
+        let res = send_json(test_app_with(gw.addr()), "GET", "/bandcamp/status", None).await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        assert_eq!(body_json(res).await["request"], "get_config");
+        assert!(gw.source_requests().is_empty());
 
-    #[test]
-    fn check_cookies_valid_with_valid_json() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("cookies.json");
-        // Minimal valid JSON cookie
-        let content = r#"[{"name":"identity","value":"abc123","domain":".bandcamp.com"}]"#;
-        std::fs::write(&path, content).unwrap();
-        assert!(check_cookies_valid(&path));
+        let none = sources_gateway(vec![], |_| SourceResponse::Pong);
+        let res = send_json(test_app_with(none.addr()), "GET", "/bandcamp/status", None).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        assert!(none.source_requests().is_empty());
     }
 
     #[tokio::test]
-    async fn write_private_file_creates_owner_only_file() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("cookies.json");
-        write_private_file_async(&path, b"[]").await.unwrap();
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
-        assert_eq!(std::fs::read(&path).unwrap(), b"[]");
+    async fn bandcamp_status_keeps_its_json_shape_and_comes_from_the_source() {
+        use crate::test_support::{body_json, send_json, test_app_with};
+        let gw = crate::test_support::sources_gateway(
+            vec![SourceEntry::Described(
+                crate::test_support::bandcamp_description(),
+            )],
+            |request| match request {
+                SourceRequest::GetQueueStatus => SourceResponse::QueueStatus(QueueStatus {
+                    active: 1,
+                    queued: 2,
+                    completed: 3,
+                    failed: 4,
+                    state: QueueState::Paused,
+                }),
+                SourceRequest::GetConfig => SourceResponse::Config(config_of(
+                    ConfigFieldState::Text("johlyroger".into()),
+                    ConfigFieldState::Set,
+                )),
+                other => panic!("unexpected {other:?}"),
+            },
+        );
+        let res = send_json(test_app_with(gw.addr()), "GET", "/bandcamp/status", None).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            body_json(res).await,
+            serde_json::json!({
+                "connected": true,
+                "authenticated": true,
+                "downloads_active": 1,
+                "downloads_queued": 2,
+                "downloads_completed": 3,
+                "downloads_failed": 4,
+                "paused": true,
+                "configured_username": "johlyroger",
+                "cookies_valid": true,
+            })
+        );
     }
 
     #[tokio::test]
-    async fn write_private_file_overwrite_tightens_existing_mode() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("cookies.json");
-        std::fs::write(&path, "old").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        write_private_file_async(&path, b"new").await.unwrap();
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
-        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+    async fn bandcamp_status_without_a_gateway_is_not_connected() {
+        use crate::test_support::{body_json, send_json, test_app};
+        let res = send_json(test_app(), "GET", "/bandcamp/status", None).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_json(res).await;
+        assert_eq!(body["connected"], false);
+        assert_eq!(body["cookies_valid"], serde_json::Value::Null);
     }
 
-    #[test]
-    fn check_cookies_valid_with_missing_file() {
-        let path = std::path::PathBuf::from("/nonexistent/cookies.json");
-        assert!(!check_cookies_valid(&path));
+    /// Only an unreachable gateway is "not connected": a gateway that answers with a failure is
+    /// that failure (502), as on the generic routes.
+    #[tokio::test]
+    async fn bandcamp_status_with_a_failing_gateway_is_not_a_disconnected_view() {
+        use crate::test_support::{send_json, test_app_with, FakeGateway};
+        let failing = FakeGateway::start(|_| gateway_client::GatewayResponse::Error {
+            message: "boom".into(),
+        });
+        let res = send_json(
+            test_app_with(failing.addr()),
+            "GET",
+            "/bandcamp/status",
+            None,
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
     }
 
     #[test]
@@ -1852,51 +1857,6 @@ mod tests {
         assert_eq!(blob_extension("blobs/ab/noext"), None);
     }
 
-    // ── Username validation ───────────────────────────────────────────────────
-
-    fn is_valid_username(username: &str) -> bool {
-        username
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    }
-
-    #[test]
-    fn username_valid_alphanumeric_hyphen_underscore() {
-        assert!(is_valid_username("johlyroger"));
-        assert!(is_valid_username("john-doe"));
-        assert!(is_valid_username("john_doe"));
-        assert!(is_valid_username("User123"));
-        assert!(is_valid_username("a-b_c-1"));
-    }
-
-    #[test]
-    fn username_rejects_shell_metacharacters() {
-        // Each of these would allow shell injection if embedded in the conf file
-        let bad_inputs = [
-            "user;rm -rf /",
-            "user$(whoami)",
-            "user`id`",
-            "user|cat /etc/passwd",
-            "user&&evil",
-            "user\nMDMA_OTHER=injected",
-            "user\"extra",
-            "user'quoted",
-            "user space",
-            "user!bang",
-        ];
-        for bad in &bad_inputs {
-            assert!(!is_valid_username(bad), "Expected '{}' to be rejected", bad);
-        }
-    }
-
-    #[test]
-    fn username_rejects_empty_string() {
-        // An empty username is technically valid per the char check (vacuously true),
-        // but the actual handler accepts empty as "no username configured".
-        // This test documents the current behaviour of the pure char predicate.
-        assert!(is_valid_username(""));
-    }
-
     // ── Cover art content type ─────────────────────────────────────────────
 
     #[test]
@@ -1931,6 +1891,99 @@ mod tests {
     fn cover_art_content_type_case_insensitive() {
         assert_eq!(cover_art_content_type("cover-art/abc.JPG"), "image/jpeg");
         assert_eq!(cover_art_content_type("cover-art/abc.PNG"), "image/png");
+    }
+
+    fn src(rate: Option<u32>, depth: Option<u8>, plain_pcm: bool) -> ExportSource {
+        ExportSource {
+            audio: audio_transcoder::SourceAudio {
+                sample_rate: rate,
+                bit_depth: depth,
+                ..Default::default()
+            },
+            plain_pcm,
+        }
+    }
+
+    fn plan(fmt: &ExportFormatParam, ext: &str, source: &ExportSource) -> ExportPlan {
+        export_plan(fmt, ext, Some(source))
+    }
+
+    #[test]
+    fn canonical_ext_maps_aif_to_aiff_only() {
+        assert_eq!(canonical_ext("aif"), "aiff");
+        assert_eq!(canonical_ext("aiff"), "aiff");
+        assert_eq!(canonical_ext("flac"), "flac");
+    }
+
+    #[test]
+    fn original_always_passes_an_aiff_blob_through() {
+        // ADR-037: whatever the AIFF blob is, `original` serves it as it is.
+        // `original` reads nothing from the file, so it has no description
+        for ext in ["aiff", "aif"] {
+            let plan = export_plan(&ExportFormatParam::Original, ext, None);
+            assert!(plan.serve_directly);
+            assert_eq!(plan.content_type, "audio/aiff");
+            assert_eq!(plan.ext, ext);
+        }
+    }
+
+    #[test]
+    fn plain_aiff_within_the_limits_is_served_for_format_aiff() {
+        for ext in ["aiff", "aif"] {
+            for (rate, depth) in [(44_100, 16), (48_000, 24), (44_100, 24)] {
+                let source = src(Some(rate), Some(depth), true);
+                let plan = plan(&ExportFormatParam::Aiff, ext, &source);
+                assert!(plan.serve_directly, "{ext} {rate} {depth}");
+                // named .aiff even for an .aif blob
+                assert_eq!(plan.ext, "aiff");
+                assert_eq!(plan.content_type, "audio/aiff");
+            }
+        }
+    }
+
+    #[test]
+    fn blobs_outside_the_export_rules_are_transcoded_for_the_pcm_formats() {
+        let cases = [
+            (
+                "AIFF-C or codec",
+                "aiff",
+                src(Some(44_100), Some(16), false),
+            ),
+            ("above 48 kHz", "aiff", src(Some(96_000), Some(24), true)),
+            ("32-bit", "aiff", src(Some(44_100), Some(32), true)),
+            ("20-bit", "aiff", src(Some(44_100), Some(20), true)),
+            ("8-bit", "aiff", src(Some(44_100), Some(8), true)),
+            ("unknown properties", "aiff", src(None, None, true)),
+            ("flac blob", "flac", src(Some(44_100), Some(16), true)),
+        ];
+        for (what, ext, source) in cases {
+            assert!(
+                !plan(&ExportFormatParam::Aiff, ext, &source).serve_directly,
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
+    fn wav_follows_the_same_rule_as_aiff() {
+        let wav = |source: &ExportSource| plan(&ExportFormatParam::Wav, "wav", source);
+        assert!(wav(&src(Some(44_100), Some(16), true)).serve_directly);
+        assert!(wav(&src(Some(48_000), Some(24), true)).serve_directly);
+        assert!(!wav(&src(Some(96_000), Some(24), true)).serve_directly);
+        assert!(!wav(&src(Some(44_100), Some(32), true)).serve_directly);
+        assert!(!wav(&src(None, None, true)).serve_directly);
+        assert!(!wav(&src(Some(44_100), Some(16), false)).serve_directly);
+    }
+
+    #[test]
+    fn a_blob_of_another_format_is_transcoded_to_wav() {
+        let aiff = src(Some(44_100), Some(16), true);
+        let p = plan(&ExportFormatParam::Wav, "aiff", &aiff);
+        assert!(!p.serve_directly);
+        assert_eq!(
+            (p.ext.as_str(), p.content_type.as_str()),
+            ("wav", "audio/wav")
+        );
     }
 
     #[test]

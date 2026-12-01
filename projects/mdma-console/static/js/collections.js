@@ -4,7 +4,8 @@
 // configurations of it, and so is the playlist page (playlist.js). Clicks never interrupt playback:
 // the buttons come from lists.js queueButtons, where Play now exists only while idle. NO_MUSIC and
 // missing() are the notes shared by every page that needs the catalogue (playlist.js too).
-import { h, icon, route, store, catalogue, enc, plural, fmtTotal, setOf } from "./core.js";
+import { h, icon, route, store, catalogue, enc, plural, setOf } from "./core.js";
+import { fmtTotal } from "./format.js";
 import { art } from "./art.js";
 import { albumOrder, groupAlbums, isIdle, coverOf } from "./logic.js";
 import { queueButtons, narrowedTracks, albumCard, topbar } from "./lists.js";
@@ -150,6 +151,10 @@ function viewArtist(root, params) {
   });
 }
 
-route("album/:name", viewAlbum, { nav: "library" });
-route("artist/:name", viewArtist, { nav: "library" });
 // The playlist page is playlist.js: a collectionPage too, with its own route.
+
+/** Register the album and artist views. app.js calls it. */
+export function init() {
+  route("album/:name", viewAlbum, { nav: "library" });
+  route("artist/:name", viewArtist, { nav: "library" });
+}

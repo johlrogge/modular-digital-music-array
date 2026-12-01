@@ -23,3 +23,8 @@ ringbuf = "0.3"
 # devenv both provide 1.4.9.
 pipewire = { version = "0.8", features = ["v0_3_49"] }
 spa_sys = { package = "libspa-sys", version = "0.8" }
+
+[features]
+# `SinkRates::discrete` / `SinkRates::range` and `test_support::hz`, for the
+# tests of the crates that plan with sink rates.
+test-support = []

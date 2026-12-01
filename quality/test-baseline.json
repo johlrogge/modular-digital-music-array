@@ -1,0 +1,294 @@
+{
+  "measured_at": "2026-11-30",
+  "commit": "76e75aa3",
+  "console_js_tests": 194,
+  "crates": {
+    "acid-client": {
+      "tests": 12,
+      "line_coverage_pct": 89.41
+    },
+    "acid-protocol": {
+      "tests": 22,
+      "line_coverage_pct": 95.48
+    },
+    "acid-service": {
+      "tests": 8,
+      "line_coverage_pct": 83.79
+    },
+    "admin-ipc-protocol": {
+      "tests": 14,
+      "line_coverage_pct": 98.48
+    },
+    "audio-decoder": {
+      "tests": 31,
+      "line_coverage_pct": 91.14
+    },
+    "audio-fixtures": {
+      "tests": 20,
+      "line_coverage_pct": 99.42
+    },
+    "audio-format": {
+      "tests": 8,
+      "line_coverage_pct": 98.36
+    },
+    "audio-hash": {
+      "tests": 154,
+      "line_coverage_pct": 98.78
+    },
+    "audio-metadata": {
+      "tests": 9,
+      "line_coverage_pct": 79.83
+    },
+    "audio-output": {
+      "tests": 71,
+      "line_coverage_pct": 77.76
+    },
+    "audio-resampler": {
+      "tests": 3,
+      "line_coverage_pct": 96.77
+    },
+    "audio-transcoder": {
+      "tests": 98,
+      "line_coverage_pct": 95.01
+    },
+    "audio-types": {
+      "tests": 7,
+      "line_coverage_pct": 100
+    },
+    "bandcamp-api": {
+      "tests": 61,
+      "line_coverage_pct": 67.29
+    },
+    "bdd-runner": {
+      "tests": 0,
+      "line_coverage_pct": 0
+    },
+    "boot-health": {
+      "tests": 29,
+      "line_coverage_pct": 85.24
+    },
+    "cli-base": {
+      "tests": 2,
+      "line_coverage_pct": 100
+    },
+    "client-facts": {
+      "tests": 69,
+      "line_coverage_pct": 94.4
+    },
+    "date-expression": {
+      "tests": 27,
+      "line_coverage_pct": 91.21
+    },
+    "event-protocol": {
+      "tests": 24,
+      "line_coverage_pct": 98.02
+    },
+    "fact-replica": {
+      "tests": 38,
+      "line_coverage_pct": 97.96
+    },
+    "fact-store": {
+      "tests": 14,
+      "line_coverage_pct": 99.22
+    },
+    "gateway-client": {
+      "tests": 16,
+      "line_coverage_pct": 86.48
+    },
+    "gateway-protocol": {
+      "tests": 27,
+      "line_coverage_pct": 96.4
+    },
+    "http-server": {
+      "tests": 2,
+      "line_coverage_pct": 79.25
+    },
+    "inbox-utils": {
+      "tests": 51,
+      "line_coverage_pct": 96.28
+    },
+    "library-ingestion": {
+      "tests": 72,
+      "line_coverage_pct": 94.8
+    },
+    "library-ipc-client": {
+      "tests": 17,
+      "line_coverage_pct": 54.14
+    },
+    "library-ipc-protocol": {
+      "tests": 134,
+      "line_coverage_pct": 97.02
+    },
+    "library-projection": {
+      "tests": 90,
+      "line_coverage_pct": 98.81
+    },
+    "library-search": {
+      "tests": 229,
+      "line_coverage_pct": 95.66
+    },
+    "library-service": {
+      "tests": 383,
+      "line_coverage_pct": 95.56
+    },
+    "library-service-stub": {
+      "tests": 71,
+      "line_coverage_pct": 88.6
+    },
+    "lossless-encoder": {
+      "tests": 52,
+      "line_coverage_pct": 86.78
+    },
+    "mdma-acid": {
+      "tests": 0,
+      "line_coverage_pct": 0
+    },
+    "mdma-admin": {
+      "tests": 8,
+      "line_coverage_pct": 39.75
+    },
+    "mdma-audio": {
+      "tests": 29,
+      "line_coverage_pct": 80.03
+    },
+    "mdma-bandcamp": {
+      "tests": 178,
+      "line_coverage_pct": 86.46
+    },
+    "mdma-bdd": {
+      "tests": 0,
+      "line_coverage_pct": 74.55
+    },
+    "mdma-beacon": {
+      "tests": 397,
+      "line_coverage_pct": 63.03
+    },
+    "mdma-cli": {
+      "tests": 562,
+      "line_coverage_pct": 77.37
+    },
+    "mdma-client": {
+      "tests": 120,
+      "line_coverage_pct": 80.19
+    },
+    "mdma-console": {
+      "tests": 352,
+      "line_coverage_pct": 90.49
+    },
+    "mdma-gateway": {
+      "tests": 34,
+      "line_coverage_pct": 88.65
+    },
+    "mdma-library": {
+      "tests": 0,
+      "line_coverage_pct": 0
+    },
+    "mdma-playback": {
+      "tests": 162,
+      "line_coverage_pct": 92.22
+    },
+    "mdma-tui": {
+      "tests": 248,
+      "line_coverage_pct": 70.93
+    },
+    "media-client": {
+      "tests": 1,
+      "line_coverage_pct": 52.05
+    },
+    "media-protocol": {
+      "tests": 29,
+      "line_coverage_pct": 96.6
+    },
+    "music-facts": {
+      "tests": 162,
+      "line_coverage_pct": 97.59
+    },
+    "music-primitives": {
+      "tests": 208,
+      "line_coverage_pct": 98.08
+    },
+    "nng-transport": {
+      "tests": 24,
+      "line_coverage_pct": 89.88
+    },
+    "node-discovery": {
+      "tests": 89,
+      "line_coverage_pct": 94.06
+    },
+    "playback-engine": {
+      "tests": 115,
+      "line_coverage_pct": 91.45
+    },
+    "playback-primitives": {
+      "tests": 22,
+      "line_coverage_pct": 92.61
+    },
+    "playlist-edit": {
+      "tests": 57,
+      "line_coverage_pct": 98.04
+    },
+    "playlist-import": {
+      "tests": 42,
+      "line_coverage_pct": 98.05
+    },
+    "private-file": {
+      "tests": 6,
+      "line_coverage_pct": 93.81
+    },
+    "rekordbox-roundtrip": {
+      "tests": 93,
+      "line_coverage_pct": 97.23
+    },
+    "rekordbox-xml": {
+      "tests": 101,
+      "line_coverage_pct": 99.22
+    },
+    "rpi-eeprom": {
+      "tests": 28,
+      "line_coverage_pct": 72.71
+    },
+    "sequence-merge": {
+      "tests": 42,
+      "line_coverage_pct": 100
+    },
+    "service": {
+      "tests": 4,
+      "line_coverage_pct": 86.11
+    },
+    "source-protocol": {
+      "tests": 60,
+      "line_coverage_pct": 97.05
+    },
+    "storage_primitives": {
+      "tests": 16,
+      "line_coverage_pct": 86.36
+    },
+    "stream-source-protocol": {
+      "tests": 33,
+      "line_coverage_pct": 97.34
+    },
+    "track-formatter": {
+      "tests": 34,
+      "line_coverage_pct": 98.07
+    },
+    "track-matcher": {
+      "tests": 24,
+      "line_coverage_pct": 100
+    },
+    "tui-base": {
+      "tests": 6,
+      "line_coverage_pct": 57.32
+    },
+    "wifi-config": {
+      "tests": 56,
+      "line_coverage_pct": 94.26
+    }
+  },
+  "allowed_decreases": [
+    {
+      "date": "2026-11-30",
+      "commit": "2c431291",
+      "reason": "initial measurement replaces hand-derived counts"
+    }
+  ]
+}

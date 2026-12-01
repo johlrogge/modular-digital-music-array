@@ -1,7 +1,7 @@
 use library_ipc_client::LibraryClient;
 use music_primitives::ContentHash;
 use playback_engine::{PlaybackEngine, TrackId};
-use playback_primitives::{AudioSinkInfo, PositionMs};
+use playback_primitives::{AudioSinkInfo, PositionMs, RateConversion};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use stream_source_protocol::{
@@ -21,11 +21,26 @@ fn is_read_only(command: &StreamCommand) -> bool {
     )
 }
 
-fn engine_audio_config_to_protocol(c: playback_engine::AudioOutputConfig) -> AudioOutputConfig {
+fn engine_audio_config_to_protocol(
+    c: playback_engine::AudioOutputConfig,
+    status: &playback_engine::EngineStatus,
+) -> AudioOutputConfig {
     AudioOutputConfig {
         device_name: c.device_name,
-        sample_rate: Some(c.sample_rate),
+        sample_rate: status.output_rate,
         channels: None,
+        conversion: status.conversion.map(conversion_to_protocol),
+    }
+}
+
+fn conversion_to_protocol(c: playback_engine::Conversion) -> RateConversion {
+    match c {
+        playback_engine::Conversion::BitPerfect => RateConversion::BitPerfect,
+        playback_engine::Conversion::Resampled { from, to } => RateConversion::Resampled {
+            from: from.get(),
+            to: to.get(),
+        },
+        playback_engine::Conversion::Unchecked => RateConversion::Unchecked,
     }
 }
 
@@ -352,21 +367,34 @@ impl Server {
                 message: format!("Seek failed: {}", e),
             };
         }
-        // The engine restarts the track under a new id: the metadata goes with
-        // it, or `Loaded` would report nothing after a seek.
-        if let Some(after) = self.engine.audible_track_id() {
+        self.carry_meta(Some(before));
+        match self.resume() {
+            Ok(()) => StreamResponse::Ok,
+            Err(message) => StreamResponse::Error { message },
+        }
+    }
+
+    /// Bring the metadata along after the engine restarted the audible track
+    /// (`before` is its id, if there was one): a seek or an output switch
+    /// gives it a new id, and `Loaded` would report nothing without it.
+    fn carry_meta(&mut self, before: Option<TrackId>) {
+        if let (Some(before), Some(after)) = (before, self.engine.audible_track_id()) {
             carry_meta(&mut self.tracks, before, after);
         }
         self.prune();
-        if self.play_state == LoadedState::Playing {
+    }
+
+    /// Play again a track that was playing: the engine leaves a seeked track
+    /// stopped. An output switch needs no resume, the engine keeps the
+    /// transport state there ([`PlaybackEngine::set_output`]).
+    fn resume(&mut self) -> Result<(), String> {
+        if self.play_state == LoadedState::Playing && self.engine.audible_track_id().is_some() {
             if let Err(e) = self.engine.play() {
-                warn!("Resume after seek failed: {}", e);
-                return StreamResponse::Error {
-                    message: format!("Resume after seek failed: {}", e),
-                };
+                warn!("Resume after restart failed: {}", e);
+                return Err(format!("Resume after restart failed: {}", e));
             }
         }
-        StreamResponse::Ok
+        Ok(())
     }
 
     fn handle_loaded(&mut self) -> StreamResponse {
@@ -402,10 +430,16 @@ impl Server {
     }
 
     fn handle_set_output(&mut self, device_name: String) -> StreamResponse {
+        // The engine restarts the audible track on the new output, under a
+        // new id.
+        let before = self.engine.audible_track_id();
         match self.engine.set_output(device_name) {
-            Ok(config) => StreamResponse::Output {
-                config: engine_audio_config_to_protocol(config),
-            },
+            Ok(config) => {
+                self.carry_meta(before);
+                StreamResponse::Output {
+                    config: engine_audio_config_to_protocol(config, &self.engine.status()),
+                }
+            }
             Err(e) => StreamResponse::Error {
                 message: e.to_string(),
             },
@@ -415,7 +449,7 @@ impl Server {
     fn handle_get_output(&self) -> StreamResponse {
         let config = self.engine.get_output().clone();
         StreamResponse::Output {
-            config: engine_audio_config_to_protocol(config),
+            config: engine_audio_config_to_protocol(config, &self.engine.status()),
         }
     }
 }
@@ -658,6 +692,120 @@ mod tests {
         });
         assert_eq!(info.content_hash, Some(ContentHash::new("a")));
         assert_eq!(info.state, StreamPlaybackState::Playing);
+    }
+
+    /// One source of truth for the stream rates: the PipeWire drop-in the
+    /// package ships allows exactly the rates the engine plans with.
+    #[test]
+    fn the_shipped_pipewire_rates_are_the_engines_standard_rates() {
+        let conf = include_str!(
+            "../../../void-packages/srcpkgs/mdma-audio/files/rootfs/usr/share/pipewire/pipewire.conf.d/10-mdma-rates.conf"
+        );
+        let list = conf
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .find_map(|line| line.split_once("default.clock.allowed-rates"))
+            .map(|(_, rest)| rest)
+            .and_then(|rest| rest.split_once('[')?.1.split_once(']'))
+            .map(|(rates, _)| rates)
+            .expect("an allowed-rates list");
+        let rates: Vec<u32> = list
+            .split_whitespace()
+            .map(|r| r.parse().expect("a rate"))
+            .collect();
+        assert_eq!(rates, playback_engine::stream_rate::STANDARD_RATES);
+    }
+
+    /// Switching output restarts the audible track under a new id, like a
+    /// seek: the metadata must follow it and a playing track must play on.
+    #[tokio::test]
+    async fn a_track_playing_through_an_output_switch_keeps_its_metadata_and_plays_on() {
+        use playback_engine::stream_rate::SinkRates;
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../components/audio_decoder/benches/test_data/medium.flac");
+        let mut server = make_server();
+        server
+            .engine
+            .load_track(&path)
+            .await
+            .expect("load the fixture");
+        let id = server.engine.audible_track_id().expect("a loaded track");
+        server.tracks.insert(id, track("a"));
+        let played = server.handle_command(StreamCommand::Play).await;
+        assert!(matches!(played, StreamResponse::Ok), "{played:?}");
+        pull_until_loaded(&mut server, "the start to play", |i| {
+            i.position_ms.is_some_and(|p| p >= 500)
+        });
+
+        let before = server.engine.audible_track_id();
+        server
+            .engine
+            .apply_output_for_test("hi-res-dac".to_string(), SinkRates::discrete(&[96_000]))
+            .expect("switch output");
+        server.carry_meta(before);
+
+        let info = pull_until_loaded(&mut server, "the track to play on", |i| {
+            i.position_ms.is_some_and(|p| p >= 1_500)
+        });
+        assert_eq!(info.content_hash, Some(ContentHash::new("a")));
+        assert_eq!(info.state, StreamPlaybackState::Playing);
+    }
+
+    fn output_of(response: StreamResponse) -> AudioOutputConfig {
+        match response {
+            StreamResponse::Output { config } => config,
+            other => panic!("expected Output, got {other:?}"),
+        }
+    }
+
+    /// The stream rate in the output config is the rate the stream runs at
+    /// now, not the retired configured rate, and says how the track got there.
+    #[tokio::test]
+    async fn the_output_config_reports_the_stream_rate_and_how_the_track_gets_there() {
+        use playback_engine::stream_rate::SinkRates;
+        use playback_primitives::RateConversion;
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../components/audio_decoder/benches/test_data/medium.flac");
+        let mut server = make_server();
+        assert_eq!(
+            output_of(server.handle_get_output()).sample_rate,
+            None,
+            "no output yet"
+        );
+        server
+            .engine
+            .load_track(&path)
+            .await
+            .expect("load the fixture");
+
+        let config = output_of(server.handle_get_output());
+        assert_eq!(config.sample_rate, Some(48_000));
+        assert_eq!(config.conversion, Some(RateConversion::Unchecked));
+
+        server
+            .engine
+            .apply_output_for_test("wide".to_string(), SinkRates::range(44_100, 768_000))
+            .expect("switch output");
+        let config = output_of(server.handle_get_output());
+        assert_eq!(config.device_name.as_deref(), Some("wide"));
+        assert_eq!(config.sample_rate, Some(48_000));
+        assert_eq!(config.conversion, Some(RateConversion::BitPerfect));
+
+        server
+            .engine
+            .apply_output_for_test("hi-res-dac".to_string(), SinkRates::discrete(&[96_000]))
+            .expect("switch output");
+        let config = output_of(server.handle_get_output());
+        assert_eq!(config.sample_rate, Some(96_000));
+        assert_eq!(
+            config.conversion,
+            Some(RateConversion::Resampled {
+                from: 48_000,
+                to: 96_000
+            })
+        );
     }
 
     /// Loaded with nothing loaded returns Loaded { info: None }.

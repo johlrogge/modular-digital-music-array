@@ -3,10 +3,12 @@
 // playback route. A plain tap on a row or card opens a menu or a page and NEVER plays; the one
 // exception is a preview row (opts.preview, the playlist workbench), which can always go Back.
 // Play now is offered only when logic.isIdle(store.player) (paused counts as playing).
-import { $$, typing, h, icon, store, actions, setOf, enc, fmt, fmtTotal, plural, openMenu, on, onView, playlistHref, marksOf, macroForKey, keyText, api, toast, loadPlaylists, editPlaylist, revertPlaylist, ApiError } from "./core.js";
+import { $$, typing, h, icon, store, actions, setOf, enc, plural, openMenu, on, onView, playlistHref, marksOf, macroForKey, keyText, api, toast, loadPlaylists, editPlaylist, revertPlaylist } from "./core.js";
+import { conflictCurrent, failure, reason } from "./errors.js";
 import { art } from "./art.js";
+import { bpmText, fmt, fmtTotal, songCounts } from "./format.js";
 import { isIdle, groupAlbums, trackTitle, sortTracks, placeholderTrack, albumCovers, coverOf, LIKED, markLabel, appendOps, editOutcome, addedAndSkipped } from "./logic.js";
-import { narrowedView, matchSet, setSort, SEARCH_FAILED_NOTE, FILTERS_EMPTY_NOTE } from "./narrow.js";
+import { narrowedView, matchSet, setSort, searchFailedNote, FILTERS_EMPTY_NOTE } from "./narrow.js";
 
 const PAGE = 60;
 const SWIPE_THRESHOLD = 96;
@@ -135,11 +137,9 @@ export function trackMenu(anchor, track, extra, opts) {
   if (track.album) nav.push(["disc", "Go to album", () => (location.hash = "#/album/" + enc(track.album))]);
   if (track.artist) nav.push(["user", "Go to artist", () => (location.hash = "#/artist/" + enc(track.artist))]);
   if (nav.length) items.push("-", ...nav);
-  const tech = [track.artist, track.bpm == null ? null : Math.round(track.bpm) + " BPM", keyText(track.key)].filter(Boolean);
+  const tech = [track.artist, bpmText(track, " BPM"), keyText(track.key)].filter(Boolean);
   openMenu(anchor, items, [label, tech.join(" · ")], opts);
 }
-
-on("marks", () => $$("[data-mid]").forEach((e) => e._msync && e._msync()));
 
 /**
  * Menu to set the energy (1..10) of `tracks`, or clear it: one entry per level, the level every
@@ -167,8 +167,9 @@ async function appendTo(name, hashes, duplicates) {
     try {
       return await editPlaylist(name, snap.version, appendOps(snap, hashes, duplicates));
     } catch (e) {
-      if (e.status !== 409 || !e.body || !e.body.current || attempt >= ADD_ATTEMPTS) throw e;
-      snap = e.body.current;
+      const current = conflictCurrent(e);
+      if (!current || attempt >= ADD_ATTEMPTS) throw e;
+      snap = current;
     }
   }
 }
@@ -185,7 +186,7 @@ export async function addToPlaylist(name, hashes, duplicates = "Skip", before = 
   try {
     res = await appendTo(name, hashes, duplicates);
   } catch (e) {
-    toast(e.status === 409 ? "“" + name + "” changed elsewhere. Try again." : "Couldn't add to “" + name + "”: " + e.message);
+    toast(failure("add to “" + name + "”", e, { 409: "“" + name + "” changed elsewhere. Try again." }));
     return;
   }
   loadPlaylists();
@@ -199,7 +200,7 @@ export async function addToPlaylist(name, hashes, duplicates = "Skip", before = 
         loadPlaylists();
         toast("Removed from " + name);
       } catch (e) {
-        toast(e.status === 409 ? "“" + name + "” changed since; can't undo" : "Couldn't undo");
+        toast(failure("undo", e, { 409: "“" + name + "” changed since; can't undo" }));
       }
     },
   ];
@@ -239,7 +240,6 @@ export function collMenu(anchor, tracks, label) {
 /* ============================================================ track row */
 
 const dateOf = (added) => (added ? String(added).slice(0, 10) : "");
-const bpmOf = (t) => (t.bpm == null ? "" : String(Math.round(t.bpm)));
 const energyOf = (t) => (t.energy == null ? "" : String(t.energy));
 
 /**
@@ -294,7 +294,7 @@ function resolvedRow(t, opts, index) {
   const now = store.player.now;
   const current = now === t.hash && !isIdle(store.player);
   const title = trackTitle(t);
-  const tech = [bpmOf(t), keyText(t.key)].filter(Boolean).join(" · ");
+  const tech = [bpmText(t), keyText(t.key)].filter(Boolean).join(" · ");
   const more = h("button", { class: "icon-btn more-btn", "aria-label": "Actions for " + title, tabindex: "-1" }, [icon("more", "sm")]);
   const qn = h("button", { class: "qa", title: "Queue next (N)", tabindex: "-1" }, [icon("next-up", "sm"), "Queue next"]);
   const ql = h("button", { class: "qa", title: "Queue last (L)", tabindex: "-1" }, [icon("plus", "sm"), "Queue last"]);
@@ -329,7 +329,7 @@ function resolvedRow(t, opts, index) {
         h("div", { class: "m" }, [opts.sub === "album" ? t.album || "" : t.artist || "", tech ? h("span", { class: "tech", text: tech }) : null, mks]),
       ]),
       h("span", { class: "c", text: t.album || "" }),
-      h("span", { class: "c num", text: bpmOf(t) }),
+      h("span", { class: "c num", text: bpmText(t) }),
       h("span", { class: "c num", text: keyText(t.key) }),
       energyCell,
       h("span", { class: "c num", text: dateOf(t.added) }),
@@ -583,11 +583,8 @@ export function emptyNote(title, text, link) {
   return h("div", { class: "empty" }, [h("b", { text: title }), text, link ? h("a", { class: "link", href: link.href, text: link.text }) : null]);
 }
 
-/** Why a request failed, in words for the user. */
-export const failReason = (e) => (e instanceof ApiError && e.status === 0 ? "The node did not answer." : e.message);
-
 /** The nodes of a failed load: the note and a "Try again" that calls `retry`. */
-export const failedNote = (title, e, retry) => [emptyNote(title, failReason(e)), h("button", { class: "link", text: "Try again", onclick: retry })];
+export const failedNote = (title, e, retry) => [emptyNote(title, reason(e)), h("button", { class: "link", text: "Try again", onclick: retry })];
 
 /* ============================================================ keyboard row navigation */
 
@@ -659,13 +656,18 @@ function rowNav(e) {
   e.preventDefault();
   focusRowEl(to);
 }
-document.addEventListener("keydown", rowNav);
-document.addEventListener("focusin", (e) => {
-  const r = e.target.closest && e.target.closest(NAV);
-  if (!r) return;
-  setRove(r);
-  lastList = r.closest("ul.trows");
-});
+
+/** Repaint hearts and chips on every mark change, and wire row keyboard navigation. app.js calls it. */
+export function init() {
+  on("marks", () => $$("[data-mid]").forEach((e) => e._msync && e._msync()));
+  document.addEventListener("keydown", rowNav);
+  document.addEventListener("focusin", (e) => {
+    const r = e.target.closest && e.target.closest(NAV);
+    if (!r) return;
+    setRove(r);
+    lastList = r.closest("ul.trows");
+  });
+}
 
 /* ============================================================ narrowed track pane */
 
@@ -760,7 +762,7 @@ export function narrowedTracks(o) {
       list = null;
       region.innerHTML = "";
       if (failed) {
-        region.appendChild(emptyNote(...SEARCH_FAILED_NOTE));
+        region.appendChild(emptyNote(...searchFailedNote(state.error)));
       } else if (!rows.length) {
         region.appendChild(emptyNote(...(nFilters ? FILTERS_EMPTY_NOTE : o.empty.none)));
       } else {
@@ -841,11 +843,6 @@ export function card(name, meta, artOpts, tracksFn, href, subject = name) {
 /** Tracks of a playlist ({ name, hashes: [full], unavailable }), joined with the catalogue (a hash it lacks is a placeholder track). */
 export function playlistTracks(pl) {
   return pl.hashes.map((hash) => store.tracks.get(hash) || placeholderTrack(hash));
-}
-
-/** "N songs" and, only when there are any, "k unavailable": the one line for playlist cards and the playlist page. */
-export function songCounts(songs, unavailable) {
-  return [plural(songs, "song"), unavailable > 0 && unavailable + " unavailable"].filter(Boolean).join(" · ");
 }
 
 /** Card for an album as grouped by logic.groupAlbums. */

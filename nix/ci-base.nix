@@ -12,6 +12,7 @@
   packages = with pkgs; [
     git
     just
+    deno              # console JS tests (projects/mdma-console/tests-js), run in CI
 
     # Rust build dependencies (bindgen)
     clang
@@ -24,7 +25,12 @@
     # Audio development
     pkg-config
     ffmpeg            # audio_decoder's build.rs generates FLAC test fixtures with it
+    flac              # lossless-encoder (ADR-037) shells out to it; its tests need 1.4 or newer
   ] ++ lib.optionals pkgs.stdenv.isLinux [
+    # Coverage for the test baseline (scripts/ci/test-baseline.ts); needs llvm-tools
+    # below. Linux only: marked broken in nixpkgs on darwin, and the baseline step
+    # runs only in the Linux CI job.
+    cargo-llvm-cov
     alsa-lib
     pipewire          # link-time dep; pulls ffmpeg transitively — accepted
     xbps              # Void Linux package tools (xbps-create, xbps-rindex)
@@ -34,6 +40,10 @@
   languages.rust = {
     enable = true;
     channel = "stable";
+    # Overriding components replaces devenv's default list, so the defaults
+    # (rustc cargo clippy rustfmt rust-analyzer) are restated; llvm-tools-preview
+    # gives cargo-llvm-cov its llvm-cov/llvm-profdata inside the toolchain sysroot.
+    components = [ "rustc" "cargo" "clippy" "rustfmt" "rust-analyzer" "llvm-tools-preview" ];
     targets = lib.optionals pkgs.stdenv.isLinux [ "aarch64-unknown-linux-gnu" ];
   };
 

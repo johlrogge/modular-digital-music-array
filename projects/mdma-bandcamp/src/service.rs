@@ -5,14 +5,15 @@
 
 use crate::cache::DownloadCache;
 use crate::check_updates::{check_item, failure_reason, with_rate_limit_retry};
+use crate::config::{config_keys, ConfigFiles};
 use crate::ipc::{
-    parse_request, DownloadId, DownloadState, DownloadStatus, IpcServer, SourceError,
+    parse_request, DownloadId, DownloadState, DownloadStatus, IpcServer, QueueStatus, SourceError,
     SourcePlaylist, SourcePlaylistSummary, SourcePlaylistTrack, SourceRequest, SourceResponse,
-    SourceStatus,
 };
 use crate::job::{spawn_guarded, JobSlot};
 use crate::playlist_links::{LinkStore, PlaylistLink, PlaylistLinks};
 use crate::playlist_sync::{library_error, resolve_items, sync_playlist, PlaylistSyncError};
+use bandcamp_api::config::BandcampUsername;
 use bandcamp_api::{AudioFormat, BandcampClient, CollectionItem, CookieJar};
 use library_ipc_client::PlaylistName;
 use library_ipc_client::{
@@ -27,9 +28,10 @@ use playlist_import::{
 use source_protocol::{
     CheckJobStatus, CheckPhase, ImportJobStatus, ImportPhase, ImportResult, ImportSyncProgress,
     ImportWritten, PlaylistLinkInfo, PlaylistSyncJobStatus, PlaylistSyncPhase, PlaylistSyncReport,
-    SyncWaitEnd,
+    SourceDescription, SourcePlaylistId, SyncWaitEnd,
 };
-use std::collections::{HashMap, HashSet, VecDeque};
+use source_protocol::{ConfigKey, ConfigValue};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -129,7 +131,8 @@ fn resync_attributes() -> AttributeList {
 }
 
 /// Message returned to clients while no usable cookie file exists.
-const NOT_CONFIGURED_MESSAGE: &str = "Bandcamp not configured: upload cookies via the web console.";
+const NOT_CONFIGURED_MESSAGE: &str =
+    "Bandcamp not configured: upload cookies in the Bandcamp settings.";
 
 /// Whether a usable cookie file is present.
 ///
@@ -176,16 +179,17 @@ struct IpcMessage {
 
 /// Bandcamp download service
 pub struct BandcampService {
-    /// Cookie file path
-    cookie_path: PathBuf,
+    /// The config files this service owns (cookies and username conf)
+    config_files: ConfigFiles,
+    /// What this service answers to `Describe`; also what `handle_request`
+    /// checks every request against
+    description: SourceDescription,
     /// Downloads staging directory
     downloads_dir: PathBuf,
     /// Inbox directory (where completed downloads go)
     inbox_dir: PathBuf,
     /// Download cache
     cache: Mutex<DownloadCache>,
-    /// Current username
-    current_username: Mutex<Option<String>>,
     /// Download queue
     download_queue: Mutex<VecDeque<QueuedDownload>>,
     /// Active downloads
@@ -194,16 +198,16 @@ pub struct BandcampService {
     downloads_completed: AtomicUsize,
     /// Failed downloads count
     downloads_failed: AtomicUsize,
-    /// Service start time
-    start_time: Instant,
     /// Whether downloads are paused
     paused: AtomicBool,
     /// Audio format to download
     format: AudioFormat,
     /// Library service socket address for auto-ingest
     library_socket: String,
-    /// Bandcamp username (read from cookies/config)
-    username: Option<String>,
+    /// Bandcamp username: read from the conf at startup and replaced by
+    /// `SetConfig`, so a config change needs no restart. The cookies are not
+    /// held: each request re-reads the cookie file (see `client`).
+    username: Mutex<Option<BandcampUsername>>,
     /// Current or last playlist import job
     import_job: JobSlot<ImportJobStatus>,
     /// Current or last check-updates job
@@ -418,7 +422,7 @@ pub(crate) fn check_outcome(live: Option<usize>, stored: usize) -> Result<(usize
 /// Pure mapping: bandcamp_api playlist summary -> wire type.
 fn to_source_playlist_summary(summary: bandcamp_api::PlaylistSummary) -> SourcePlaylistSummary {
     SourcePlaylistSummary {
-        id: summary.id.to_string(),
+        id: SourcePlaylistId::new(summary.id.to_string()),
         title: summary.title,
         url: summary.url,
         slug: summary.slug,
@@ -430,7 +434,7 @@ fn to_source_playlist_summary(summary: bandcamp_api::PlaylistSummary) -> SourceP
 /// Pure mapping: bandcamp_api playlist -> wire type (positions preserved).
 fn to_source_playlist(playlist: bandcamp_api::Playlist) -> SourcePlaylist {
     SourcePlaylist {
-        id: playlist.id.to_string(),
+        id: SourcePlaylistId::new(playlist.id.to_string()),
         title: playlist.title,
         url: playlist.url,
         total_count: playlist.total_count,
@@ -510,15 +514,19 @@ fn unix_now() -> u64 {
 }
 
 impl BandcampService {
-    /// Create a new service
+    /// Create a new service.
+    ///
+    /// The username is read from `conf_path`. Neither it nor the cookie file
+    /// has to exist: the service starts in the not-configured state and is
+    /// configured by `SetConfig`.
     pub fn new(
         cookie_path: PathBuf,
+        conf_path: PathBuf,
         downloads_dir: PathBuf,
         inbox_dir: PathBuf,
         cache_path: PathBuf,
         format: AudioFormat,
         library_socket: String,
-        username: Option<String>,
     ) -> Result<Self, ServiceError> {
         // Load cache
         let cache = DownloadCache::open(&cache_path)?;
@@ -532,25 +540,35 @@ impl BandcampService {
             tracing::warn!(
                 path = %cookie_path.display(),
                 %reason,
-                "Bandcamp not configured: upload cookies via the web console (see bandcamp-setup.md). Running in not-configured state"
+                "Bandcamp not configured: upload cookies in the Bandcamp settings. Running in not-configured state"
+            );
+        }
+
+        let username = bandcamp_api::config::read_username(&conf_path);
+        if username.is_none() {
+            tracing::warn!(
+                path = %conf_path.display(),
+                "No Bandcamp username configured: set it in the Bandcamp settings. Running in not-configured state"
             );
         }
 
         Ok(Self {
-            cookie_path,
+            config_files: ConfigFiles {
+                conf: conf_path,
+                cookies: cookie_path,
+            },
+            description: crate::config::description(),
             downloads_dir,
             inbox_dir,
             cache: Mutex::new(cache),
-            current_username: Mutex::new(None),
             download_queue: Mutex::new(VecDeque::new()),
             active_downloads: Mutex::new(HashMap::new()),
             downloads_completed: AtomicUsize::new(0),
             downloads_failed: AtomicUsize::new(0),
-            start_time: Instant::now(),
             paused: AtomicBool::new(false),
             format,
             library_socket,
-            username,
+            username: Mutex::new(username),
             import_job: JobSlot::new(),
             check_job: JobSlot::new(),
             playlist_sync_job: JobSlot::new(),
@@ -559,38 +577,68 @@ impl BandcampService {
         })
     }
 
-    /// Current cookie state, re-read from disk.
-    pub fn cookie_state(&self) -> CookieState {
-        self.load_jar().into()
-    }
-
     /// The single cookie-loading primitive: silent, re-reads the file each call.
     fn load_jar(&self) -> Result<CookieJar, bandcamp_api::BandcampError> {
-        bandcamp_api::load_cookies(&self.cookie_path)
+        bandcamp_api::load_cookies(&self.config_files.cookies)
     }
 
     /// Build a Bandcamp client from the cookie file, or the not-configured error.
+    ///
+    /// The client is built per request from the file as it is now, so cookies
+    /// saved by `SetConfig` are in effect for the next request.
     fn client(&self) -> Result<BandcampClient, SourceError> {
         match self.load_jar() {
             Ok(jar) => {
-                tracing::info!(path = %self.cookie_path.display(), "Loaded cookies");
+                tracing::info!(path = %self.config_files.cookies.display(), "Loaded cookies");
                 Ok(BandcampClient::new(jar))
             }
             Err(e) => {
-                tracing::warn!(error = %e, path = %self.cookie_path.display(), "Failed to load cookies");
+                tracing::warn!(error = %e, path = %self.config_files.cookies.display(), "Failed to load cookies");
                 Err(not_configured_error())
             }
         }
     }
 
     /// The configured username, or a NotAuthenticated error explaining how to set it.
-    fn require_username(&self) -> Result<String, SourceError> {
+    fn require_username(&self) -> Result<BandcampUsername, SourceError> {
         self.username
+            .lock()
             .clone()
             .ok_or_else(|| SourceError::NotAuthenticated {
-                message: "No username configured. Set --username or MDMA_BANDCAMP_USERNAME."
+                message: "Bandcamp not configured: no username, set it in the Bandcamp settings."
                     .to_string(),
             })
+    }
+
+    /// `GetConfig`: the username as text, the cookies as set or not.
+    fn get_config(&self) -> SourceResponse {
+        let username = self.username.lock().clone();
+        SourceResponse::Config(self.config_files.current(username.as_ref()))
+    }
+
+    /// `SetConfig`: validate and store the values, then reload in process.
+    ///
+    /// The reload is the username swap here: cookies are re-read from the
+    /// file on every request, so the files written are enough for them.
+    async fn set_config(&self, values: BTreeMap<ConfigKey, ConfigValue>) -> SourceResponse {
+        let files = self.config_files.clone();
+        let applied = tokio::task::spawn_blocking(move || files.apply(&values)).await;
+        match applied {
+            Ok(Ok(username)) => {
+                if let Some(username) = username {
+                    *self.username.lock() = Some(username);
+                }
+                tracing::info!("Bandcamp config saved and reloaded");
+                SourceResponse::ConfigSaved
+            }
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "SetConfig refused");
+                SourceResponse::Error(e.into())
+            }
+            Err(e) => SourceResponse::Error(SourceError::Internal {
+                message: format!("config task failed: {e}"),
+            }),
+        }
     }
 
     /// Try to connect to the library service
@@ -632,34 +680,42 @@ impl BandcampService {
 
     /// Handle a request asynchronously
     pub async fn handle_request(self: &Arc<Self>, request: SourceRequest) -> SourceResponse {
-        tracing::debug!(?request, "Handling request");
+        // Log what the request is, never its arguments: a SetConfig carries
+        // secrets, and redaction should not depend on the variant a client sent.
+        match &request {
+            SourceRequest::SetConfig { values } => {
+                tracing::debug!(kind = ?request.kind(), keys = ?config_keys(values), "Handling request")
+            }
+            _ => tracing::debug!(kind = ?request.kind(), "Handling request"),
+        }
+
+        if !self.description.allows(&request) {
+            return SourceResponse::Error(SourceError::unsupported(format!(
+                "{:?}",
+                request.kind()
+            )));
+        }
 
         match request {
             SourceRequest::Ping => SourceResponse::Pong,
 
-            SourceRequest::GetStatus => {
-                let status = SourceStatus {
-                    name: "bandcamp".to_string(),
-                    version: env!("CARGO_PKG_VERSION").to_string(),
-                    auth: match self.cookie_state() {
-                        CookieState::Configured => source_protocol::AuthStatus::Authenticated,
-                        CookieState::NotConfigured { .. } => {
-                            source_protocol::AuthStatus::NotAuthenticated
-                        }
-                    },
-                    downloads_active: self.active_downloads.lock().len(),
-                    downloads_queued: self.download_queue.lock().len(),
-                    downloads_completed: self.downloads_completed.load(Ordering::Relaxed),
-                    downloads_failed: self.downloads_failed.load(Ordering::Relaxed),
-                    uptime_seconds: self.start_time.elapsed().as_secs(),
-                    queue: if self.paused.load(Ordering::Relaxed) {
-                        source_protocol::QueueState::Paused
-                    } else {
-                        source_protocol::QueueState::Active
-                    },
-                };
-                SourceResponse::Status(status)
-            }
+            SourceRequest::Describe => SourceResponse::Description(self.description.clone()),
+
+            SourceRequest::GetConfig => self.get_config(),
+
+            SourceRequest::SetConfig { values } => self.set_config(values).await,
+
+            SourceRequest::GetQueueStatus => SourceResponse::QueueStatus(QueueStatus {
+                active: self.active_downloads.lock().len(),
+                queued: self.download_queue.lock().len(),
+                completed: self.downloads_completed.load(Ordering::Relaxed),
+                failed: self.downloads_failed.load(Ordering::Relaxed),
+                state: if self.paused.load(Ordering::Relaxed) {
+                    source_protocol::QueueState::Paused
+                } else {
+                    source_protocol::QueueState::Active
+                },
+            }),
 
             SourceRequest::Sync => self.handle_sync().await,
 
@@ -799,7 +855,7 @@ impl BandcampService {
         source: &str,
     ) -> Result<PlaylistLinkInfo, SourceError> {
         let fetched = self.fetch_playlist(source).await?;
-        let id = fetched.id.parse().ok();
+        let id = fetched.id.as_str().parse().ok();
         let socket = self.library_socket.clone();
         let (store, lock) = (self.links.clone(), Arc::clone(&self.link_lock));
         tokio::task::spawn_blocking(move || -> Result<PlaylistLinkInfo, PlaylistSyncError> {
@@ -882,6 +938,8 @@ impl BandcampService {
     }
 
     /// Fetch the playlist, sync with it, and end the job with the result.
+    /// The client and username are read when the job fetches the playlist: a
+    /// `SetConfig` during the job applies to the next job.
     async fn run_playlist_sync_job(&self, job_id: u64, local: PlaylistName, source: String) {
         let result = async {
             let fetched = self.fetch_playlist(&source).await?;
@@ -916,7 +974,7 @@ impl BandcampService {
         on_phase: impl Fn(PlaylistSyncPhase),
         on_progress: impl Fn(ImportSyncProgress),
     ) -> Result<PlaylistSyncReport, SourceError> {
-        let playlist_id = fetched.id.parse().ok();
+        let playlist_id = fetched.id.as_str().parse().ok();
         let tracks: Arc<[SourcePlaylistTrack]> = fetched.tracks.into();
         let outcomes = self
             .resolve_outcomes(
@@ -966,6 +1024,9 @@ impl BandcampService {
     ///
     /// Only one job runs at a time. The job ends in Done or Failed, whatever
     /// happens inside it.
+    ///
+    /// The job captures the client and username at its start: a `SetConfig`
+    /// during the job applies to the next job, not to this one.
     fn handle_check_updates(self: &Arc<Self>, item_ids: Vec<String>) -> SourceResponse {
         let client = match self.client() {
             Ok(c) => c,
@@ -1010,15 +1071,18 @@ impl BandcampService {
         SourceResponse::CheckStarted { job_id }
     }
 
-    /// Fetch the collection once, then check the items against it.
+    /// Fetch the collection once, then check the items against it, with the
+    /// `client` and `username` the job started with.
     async fn run_check_job(
         &self,
         job_id: u64,
         client: BandcampClient,
-        username: String,
+        username: BandcampUsername,
         item_ids: Vec<String>,
     ) {
-        let collection = match with_rate_limit_retry(|| client.get_collection(&username)).await {
+        let collection = match with_rate_limit_retry(|| client.get_collection(username.as_str()))
+            .await
+        {
             Ok(collection) => collection,
             Err(e) => {
                 tracing::error!(error = %e, "CheckUpdates: failed to fetch collection");
@@ -1052,7 +1116,7 @@ impl BandcampService {
             Err(e) => return SourceResponse::Error(e),
         };
 
-        match client.list_playlists(&username).await {
+        match client.list_playlists(username.as_str()).await {
             Ok(playlists) => {
                 let summaries: Vec<SourcePlaylistSummary> = playlists
                     .into_iter()
@@ -1102,7 +1166,7 @@ impl BandcampService {
         let client = self.client()?;
         let username = self.require_username()?;
 
-        let url = BandcampClient::playlist_url(&username, playlist).map_err(|e| {
+        let url = BandcampClient::playlist_url(username.as_str(), playlist).map_err(|e| {
             tracing::warn!(error = %e, %playlist, "Rejected playlist argument");
             playlist_error(&e, Some(playlist))
         })?;
@@ -1188,7 +1252,7 @@ impl BandcampService {
             Err(e) => return SourceResponse::Error(e),
         };
 
-        let collection = match client.get_collection(&username).await {
+        let collection = match client.get_collection(username.as_str()).await {
             Ok(c) => c,
             Err(e) => {
                 tracing::error!(error = %e, "Failed to fetch collection for resync");
@@ -1241,16 +1305,17 @@ impl BandcampService {
         };
 
         // Fetch the collection to find the item's download URL
-        let collection = match with_rate_limit_retry(|| client.get_collection(&username)).await {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::error!(error = %e, "CheckItem: failed to fetch collection");
-                return SourceResponse::Error(SourceError::CheckFailed {
-                    identifier,
-                    reason: failure_reason(&e),
-                });
-            }
-        };
+        let collection =
+            match with_rate_limit_retry(|| client.get_collection(username.as_str())).await {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::error!(error = %e, "CheckItem: failed to fetch collection");
+                    return SourceResponse::Error(SourceError::CheckFailed {
+                        identifier,
+                        reason: failure_reason(&e),
+                    });
+                }
+            };
 
         let item = match collection.into_iter().find(|i| i.id.as_str() == identifier) {
             Some(i) => i,
@@ -1318,13 +1383,10 @@ impl BandcampService {
         // Get username from config
         let username = self.require_username()?;
 
-        // Store the username
-        *self.current_username.lock() = Some(username.clone());
-
         tracing::info!(username = %username, "Starting collection sync");
 
         // Fetch the collection
-        let collection = match client.get_collection(&username).await {
+        let collection = match client.get_collection(username.as_str()).await {
             Ok(c) => c,
             Err(e) => {
                 tracing::error!(error = %e, "Failed to fetch collection");
@@ -1506,7 +1568,8 @@ impl BandcampService {
         });
     }
 
-    /// Fetch the playlist, then run the import.
+    /// Fetch the playlist, then run the import. As with the other jobs, a
+    /// `SetConfig` during the job applies to the next job.
     async fn run_import_job(
         &self,
         job_id: u64,
@@ -1821,7 +1884,7 @@ impl BandcampService {
     }
 }
 
-use inbox_utils::{detect_file_type, extract_zip, sanitize_filename, unique_path};
+use inbox_utils::{detect_file_type, extract_zip, sanitize_filename, unique_path, Upload};
 
 /// Process a downloaded file - extract if ZIP, move if audio file.
 /// Returns the list of files moved to inbox.
@@ -1835,12 +1898,12 @@ fn process_download_to_inbox(
     tracing::debug!(path = %download_path.display(), file_type = ?file_type, "Detected file type");
 
     match file_type {
-        Some("zip") => extract_zip(download_path, inbox_dir),
-        Some(ext @ ("flac" | "mp3" | "wav" | "aiff")) => {
+        Some(Upload::Zip) => extract_zip(download_path, inbox_dir),
+        Some(Upload::Audio(format)) => {
             // Single track - move directly to inbox with proper name
             let safe_artist = sanitize_filename(artist);
             let safe_title = sanitize_filename(title);
-            let filename = format!("{} - {}.{}", safe_artist, safe_title, ext);
+            let filename = format!("{} - {}.{}", safe_artist, safe_title, format.extension());
             let dest_path = unique_path(inbox_dir, &filename);
 
             std::fs::rename(download_path, &dest_path)?;
@@ -2123,6 +2186,15 @@ pub async fn run_download_worker(service: Arc<BandcampService>) {
                                                         "Auto-ingested into library"
                                                     );
                                                 }
+                                                Ok(library_ipc_client::IngestResult::Pending {
+                                                    message,
+                                                }) => {
+                                                    tracing::info!(
+                                                        file = %filename,
+                                                        msg = %message,
+                                                        "Library is converting the file in the background"
+                                                    );
+                                                }
                                                 Ok(library_ipc_client::IngestResult::Failure {
                                                     message,
                                                 }) => {
@@ -2274,6 +2346,36 @@ mod tests {
     }
 
     // =========================================================================
+    // process_download_to_inbox tests
+    // =========================================================================
+
+    /// A single ALAC/AAC download is an M4A by its `ftyp` box and is named from the
+    /// format's extension.
+    #[test]
+    fn a_single_m4a_download_is_moved_to_the_inbox_as_m4a() {
+        let dir = tempfile::tempdir().unwrap();
+        let download = dir.path().join("download");
+        std::fs::write(&download, b"\0\0\0\x18ftypM4A \0\0\0\0M4A isom").unwrap();
+        let inbox = dir.path().join("inbox");
+        std::fs::create_dir(&inbox).unwrap();
+
+        let moved = process_download_to_inbox(&download, &inbox, "Artist", "Title").unwrap();
+
+        assert_eq!(moved, vec![inbox.join("Artist - Title.m4a")]);
+        assert!(moved[0].exists());
+        assert!(!download.exists());
+    }
+
+    #[test]
+    fn a_download_that_is_not_audio_or_zip_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let download = dir.path().join("download");
+        std::fs::write(&download, b"FORM\0\0\0\x048SVXVHDR").unwrap();
+        let err = process_download_to_inbox(&download, dir.path(), "A", "T").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    // =========================================================================
     // classify_check_result tests
     // =========================================================================
 
@@ -2343,7 +2445,7 @@ mod tests {
             is_private: true,
         };
         let mapped = to_source_playlist_summary(summary);
-        assert_eq!(mapped.id, "42");
+        assert_eq!(mapped.id, SourcePlaylistId::new("42"));
         assert_eq!(mapped.title, "Night drive");
         assert_eq!(mapped.slug, "night-drive");
         assert_eq!(mapped.track_count, 7);
@@ -2384,7 +2486,7 @@ mod tests {
             ],
         };
         let mapped = to_source_playlist(playlist);
-        assert_eq!(mapped.id, "9");
+        assert_eq!(mapped.id, SourcePlaylistId::new("9"));
         assert_eq!(mapped.total_count, 2);
         assert_eq!(mapped.tracks.len(), 2);
         assert_eq!(mapped.tracks[0].position, 1);
@@ -2555,6 +2657,9 @@ mod tests {
     const VALID_COOKIES: &str =
         r#"[{"name":"identity","value":"abc123","domain":".bandcamp.com"}]"#;
 
+    /// A bandcamp.com export with cookies, but not the login.
+    const NO_IDENTITY: &str = r#"[{"name":"js_id","value":"v","domain":".bandcamp.com"}]"#;
+
     fn make_service(dir: &std::path::Path, cookies: PathBuf) -> Arc<BandcampService> {
         make_service_with_library(dir, cookies, "ipc:///nonexistent/library.sock")
     }
@@ -2564,15 +2669,17 @@ mod tests {
         cookies: PathBuf,
         library_socket: &str,
     ) -> Arc<BandcampService> {
+        let conf = dir.join("bandcamp.conf");
+        std::fs::write(&conf, "MDMA_BANDCAMP_USERNAME=\"someone\"\n").unwrap();
         Arc::new(
             BandcampService::new(
                 cookies,
+                conf,
                 dir.join("downloads"),
                 dir.join("inbox"),
                 dir.join("cache"),
                 AudioFormat::Flac,
                 library_socket.to_string(),
-                Some("someone".to_string()),
             )
             .expect("service should start even without cookies"),
         )
@@ -3023,36 +3130,30 @@ mod tests {
     }
 
     /// Regression guard for #70: a missing cookie file must not make startup fail.
-    #[test]
-    fn new_succeeds_without_cookie_file() {
+    #[tokio::test]
+    async fn new_succeeds_without_cookie_file() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("missing.json");
         let result = BandcampService::new(
             missing,
+            dir.path().join("bandcamp.conf"),
             dir.path().join("downloads"),
             dir.path().join("inbox"),
             dir.path().join("cache"),
             AudioFormat::Flac,
             "ipc:///nonexistent/library.sock".to_string(),
-            None,
         );
-        let service = result.expect("missing cookie file must not fail startup");
-        assert!(matches!(
-            service.cookie_state(),
-            CookieState::NotConfigured { .. }
-        ));
+        let service = Arc::new(result.expect("missing cookie file must not fail startup"));
+        assert!(missing_of(&service).await.contains(&"cookies".to_string()));
     }
 
-    #[test]
-    fn startup_with_invalid_cookie_file_is_not_configured() {
+    #[tokio::test]
+    async fn startup_with_invalid_cookie_file_is_not_configured() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cookies.json");
         std::fs::write(&path, "not json").unwrap();
         let service = make_service(dir.path(), path);
-        assert!(matches!(
-            service.cookie_state(),
-            CookieState::NotConfigured { .. }
-        ));
+        assert!(missing_of(&service).await.contains(&"cookies".to_string()));
     }
 
     #[rstest::rstest]
@@ -3071,15 +3172,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn status_without_cookies_reports_not_authenticated() {
+    async fn queue_status_counts_the_queue_and_is_active_until_paused() {
         let dir = tempfile::tempdir().unwrap();
         let service = make_service(dir.path(), dir.path().join("missing.json"));
-        match service.handle_request(SourceRequest::GetStatus).await {
-            SourceResponse::Status(status) => {
-                assert_eq!(status.auth, source_protocol::AuthStatus::NotAuthenticated);
-            }
-            other => panic!("expected Status, got {other:?}"),
-        }
+        let queue = |response| match response {
+            SourceResponse::QueueStatus(status) => status,
+            other => panic!("expected QueueStatus, got {other:?}"),
+        };
+        let status = queue(service.handle_request(SourceRequest::GetQueueStatus).await);
+        assert_eq!(
+            (
+                status.active,
+                status.queued,
+                status.completed,
+                status.failed
+            ),
+            (0, 0, 0, 0)
+        );
+        assert_eq!(status.state, source_protocol::QueueState::Active);
+
+        service.handle_request(SourceRequest::PauseAll).await;
+        let status = queue(service.handle_request(SourceRequest::GetQueueStatus).await);
+        assert_eq!(status.state, source_protocol::QueueState::Paused);
     }
 
     #[tokio::test]
@@ -3087,27 +3201,299 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cookies.json");
         let service = make_service(dir.path(), path.clone());
-        assert!(matches!(
-            service.cookie_state(),
-            CookieState::NotConfigured { .. }
-        ));
+        assert_eq!(missing_of(&service).await, ["cookies"]);
 
         std::fs::write(&path, VALID_COOKIES).unwrap();
 
-        assert_eq!(service.cookie_state(), CookieState::Configured);
-        match service.handle_request(SourceRequest::GetStatus).await {
-            SourceResponse::Status(status) => {
-                assert_eq!(status.auth, source_protocol::AuthStatus::Authenticated);
-            }
-            other => panic!("expected Status, got {other:?}"),
+        // `make_service` has a username, so the cookies were all that was missing.
+        assert!(missing_of(&service).await.is_empty());
+    }
+
+    // =========================================================================
+    // Describe and config (ADR-038 §6.5)
+    // =========================================================================
+
+    /// A service with no conf, no cookies and no username.
+    fn make_unconfigured(dir: &std::path::Path) -> Arc<BandcampService> {
+        Arc::new(
+            BandcampService::new(
+                dir.join("cookies.json"),
+                dir.join("bandcamp.conf"),
+                dir.join("downloads"),
+                dir.join("inbox"),
+                dir.join("cache"),
+                AudioFormat::Flac,
+                "ipc:///nonexistent/library.sock".to_string(),
+            )
+            .expect("service should start without any config"),
+        )
+    }
+
+    fn set_config(
+        entries: impl IntoIterator<Item = (&'static str, source_protocol::ConfigValue)>,
+    ) -> SourceRequest {
+        SourceRequest::SetConfig {
+            values: entries
+                .into_iter()
+                .map(|(k, v)| (source_protocol::ConfigKey::new(k).unwrap(), v))
+                .collect(),
         }
+    }
+
+    /// The keys of the required fields with no value: "configured" is this being empty
+    /// (`GetConfig` plus `ConfigPage::missing`).
+    async fn missing_of(service: &Arc<BandcampService>) -> Vec<String> {
+        match service.handle_request(SourceRequest::GetConfig).await {
+            SourceResponse::Config(config) => service
+                .description
+                .config
+                .as_ref()
+                .expect("bandcamp has a config page")
+                .missing(&config)
+                .iter()
+                .map(|field| field.key.to_string())
+                .collect(),
+            other => panic!("expected Config, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn describe_answers_with_the_bandcamp_description() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = make_unconfigured(dir.path());
+        match service.handle_request(SourceRequest::Describe).await {
+            SourceResponse::Description(d) => assert_eq!(d, crate::config::description()),
+            other => panic!("expected Description, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn request_outside_the_capabilities_is_unsupported() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut service = make_unconfigured(dir.path());
+        Arc::get_mut(&mut service)
+            .unwrap()
+            .description
+            .capabilities
+            .remove(&source_protocol::Capability::PlaylistSync);
+
+        match service
+            .handle_request(SourceRequest::ListPlaylistLinks)
+            .await
+        {
+            SourceResponse::Error(SourceError::Unsupported { .. }) => {}
+            other => panic!("expected Unsupported, got {other:?}"),
+        }
+        // Core requests stay allowed, and so do the other capabilities.
+        assert!(matches!(
+            service.handle_request(SourceRequest::Describe).await,
+            SourceResponse::Description(_)
+        ));
+        assert!(matches!(
+            service.handle_request(SourceRequest::GetConfig).await,
+            SourceResponse::Config(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn starts_without_conf_or_cookies_and_reports_not_configured() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = make_unconfigured(dir.path());
+
+        assert_eq!(missing_of(&service).await, ["username", "cookies"]);
+        for request in [
+            SourceRequest::ListPlaylists,
+            SourceRequest::Sync,
+            SourceRequest::CheckUpdates { item_ids: vec![] },
+        ] {
+            match service.handle_request(request).await {
+                SourceResponse::Error(SourceError::NotAuthenticated { .. }) => {}
+                SourceResponse::Error(SourceError::SyncFailed { .. }) => {
+                    // Sync checks the library first, which is not there in this test.
+                }
+                other => panic!("expected a not-configured error, got {other:?}"),
+            }
+        }
+        match service.handle_request(SourceRequest::GetConfig).await {
+            SourceResponse::Config(config) => assert!(config
+                .values
+                .values()
+                .all(|state| *state == source_protocol::ConfigFieldState::Unset)),
+            other => panic!("expected Config, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn username_is_read_from_the_conf_at_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("bandcamp.conf"),
+            "MDMA_BANDCAMP_USERNAME=\"fromconf\"\n",
+        )
+        .unwrap();
+        let service = make_unconfigured(dir.path());
+        assert_eq!(service.require_username().unwrap().as_str(), "fromconf");
+    }
+
+    /// The service loop is never restarted: the same `Arc` serves the request
+    /// before and after, and the new username and cookies are in effect.
+    #[tokio::test]
+    async fn set_config_reloads_in_process() {
+        use source_protocol::{ConfigFieldState, ConfigValue};
+        let dir = tempfile::tempdir().unwrap();
+        let service = make_unconfigured(dir.path());
+        assert!(service.require_username().is_err());
+        assert!(service.client().is_err());
+
+        let saved = service
+            .handle_request(set_config([
+                ("username", ConfigValue::Text("johlyroger".to_string())),
+                (
+                    "cookies",
+                    ConfigValue::File(VALID_COOKIES.as_bytes().to_vec()),
+                ),
+            ]))
+            .await;
+        assert!(
+            matches!(saved, SourceResponse::ConfigSaved),
+            "got {saved:?}"
+        );
+
+        assert_eq!(service.require_username().unwrap().as_str(), "johlyroger");
+        assert!(service.client().is_ok());
+        assert!(missing_of(&service).await.is_empty());
+        match service.handle_request(SourceRequest::GetConfig).await {
+            SourceResponse::Config(config) => {
+                let state = |k: &str| {
+                    config
+                        .values
+                        .get(&source_protocol::ConfigKey::new(k).unwrap())
+                        .cloned()
+                };
+                assert_eq!(
+                    state("username"),
+                    Some(ConfigFieldState::Text("johlyroger".to_string()))
+                );
+                assert_eq!(state("cookies"), Some(ConfigFieldState::Set));
+            }
+            other => panic!("expected Config, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("bandcamp.conf")).unwrap(),
+            "MDMA_BANDCAMP_USERNAME=\"johlyroger\"\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn set_config_with_a_bad_username_changes_nothing() {
+        use source_protocol::ConfigValue;
+        let dir = tempfile::tempdir().unwrap();
+        let service = make_unconfigured(dir.path());
+
+        let response = service
+            .handle_request(set_config([
+                ("username", ConfigValue::Text("bad name;".to_string())),
+                (
+                    "cookies",
+                    ConfigValue::File(VALID_COOKIES.as_bytes().to_vec()),
+                ),
+            ]))
+            .await;
+
+        assert!(
+            matches!(
+                response,
+                SourceResponse::Error(SourceError::InvalidRequest { .. })
+            ),
+            "got {response:?}"
+        );
+        assert!(service.require_username().is_err());
+        assert!(!dir.path().join("bandcamp.conf").exists());
+        assert!(!dir.path().join("cookies.json").exists());
+    }
+
+    /// What the old SetConfig accepted and every request then failed on.
+    #[tokio::test]
+    async fn set_config_rejects_cookies_the_service_could_not_load() {
+        use source_protocol::ConfigValue;
+        let dir = tempfile::tempdir().unwrap();
+        let service = make_unconfigured(dir.path());
+        let other_domain = r#"[{"name":"identity","value":"x","domain":".example.com"}]"#;
+        for bad in ["[]", other_domain, NO_IDENTITY] {
+            let response = service
+                .handle_request(set_config([(
+                    "cookies",
+                    ConfigValue::File(bad.as_bytes().to_vec()),
+                )]))
+                .await;
+            assert!(
+                matches!(
+                    response,
+                    SourceResponse::Error(SourceError::InvalidRequest { .. })
+                ),
+                "{bad}: {response:?}"
+            );
+        }
+        assert!(!dir.path().join("cookies.json").exists());
+        assert!(missing_of(&service).await.contains(&"cookies".to_string()));
+    }
+
+    #[tokio::test]
+    async fn cookies_only_set_config_keeps_the_username() {
+        use source_protocol::ConfigValue;
+        let dir = tempfile::tempdir().unwrap();
+        let service = make_unconfigured(dir.path());
+        service
+            .handle_request(set_config([(
+                "username",
+                ConfigValue::Text("johlyroger".to_string()),
+            )]))
+            .await;
+
+        let saved = service
+            .handle_request(set_config([(
+                "cookies",
+                ConfigValue::File(VALID_COOKIES.as_bytes().to_vec()),
+            )]))
+            .await;
+
+        assert!(
+            matches!(saved, SourceResponse::ConfigSaved),
+            "got {saved:?}"
+        );
+        assert_eq!(service.require_username().unwrap().as_str(), "johlyroger");
+    }
+
+    /// A file saved before `identity` was required: the cookies read as missing.
+    #[tokio::test]
+    async fn cookies_without_identity_are_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("cookies.json"), NO_IDENTITY).unwrap();
+        std::fs::write(
+            dir.path().join("bandcamp.conf"),
+            "MDMA_BANDCAMP_USERNAME=\"johlyroger\"\n",
+        )
+        .unwrap();
+        let service = make_unconfigured(dir.path());
+
+        assert_eq!(missing_of(&service).await, ["cookies"]);
+    }
+
+    /// Cookies alone are not enough to be configured.
+    #[tokio::test]
+    async fn valid_cookies_without_a_username_leave_the_username_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let cookies = dir.path().join("cookies.json");
+        std::fs::write(&cookies, VALID_COOKIES).unwrap();
+        let service = make_unconfigured(dir.path());
+
+        assert_eq!(missing_of(&service).await, ["username"]);
     }
 
     // =========================================================================
     // Integration test: work-identity dedup via IPC stub
     // =========================================================================
 
-    #[cfg(test)]
     mod integration {
         use super::*;
         use library_service_stub::service::{run_ipc_server, LibraryService};
@@ -3295,7 +3681,7 @@ mod tests {
 
         fn source_playlist(tracks: Vec<SourcePlaylistTrack>) -> SourcePlaylist {
             SourcePlaylist {
-                id: "1".to_string(),
+                id: SourcePlaylistId::new("1"),
                 title: "My Set".to_string(),
                 url: "https://bandcamp.com/someone/playlist/my-set".to_string(),
                 total_count: tracks.len() as u32,
@@ -3543,10 +3929,7 @@ mod tests {
                     assert_eq!(links[0].pending[0].source_track_id, "2");
                     assert!(links[0].last_synced.is_some());
                     // The link was made without an id: the sync fills it in.
-                    assert_eq!(
-                        links[0].bandcamp_id,
-                        Some(source_protocol::BandcampPlaylistId::new(1))
-                    );
+                    assert_eq!(links[0].source_id, Some(SourcePlaylistId::new("1")));
                 }
                 other => panic!("expected PlaylistLinks, got {other:?}"),
             }

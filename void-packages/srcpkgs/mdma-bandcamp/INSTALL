@@ -14,7 +14,7 @@ post)
     if [ ! -f /etc/mdma/bandcamp.conf ]; then
         cp /etc/mdma/bandcamp.conf.example /etc/mdma/bandcamp.conf
         echo "mdma-bandcamp: installed default conf at /etc/mdma/bandcamp.conf"
-        echo "  Edit MDMA_BANDCAMP_USERNAME to match your Bandcamp account"
+        echo "  The username is empty: set it in the Bandcamp settings"
     fi
 
     # Create mdma user if doesn't exist

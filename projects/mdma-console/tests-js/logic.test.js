@@ -1,9 +1,15 @@
 // Run with `deno test projects/mdma-console/tests-js/`. Kept out of static/, which is all served.
-import { barTarget, appendOps, editOutcome, insertedCount, addedAndSkipped, speakerRows, metaLine, bandcampSummary, restartPhase, RESTART_TIMEOUT_MS, uploadRows, ingestSummary, plural, packageRows, updatesSummary, consoleLast } from "../static/js/logic.js";
+import { barTarget, appendOps, editOutcome, insertedCount, addedAndSkipped, speakerRows, metaLine, bandcampSummary, bandcampLine, uploadRows, ingestSummary, inboxFiles, isConverting, fileNote, doneRows, packageRows, updatesSummary, consoleLast, shown } from "../static/js/logic.js";
+import { trackComparator, sortTracks, albumOrder, groupAlbums, groupArtists, visiblePlaylists, removeAt, moveToNext, reorder, filterGroups, isNarrowedBy, rangeOn, RANGES, playlistRows, albumCovers, outputDown, isIdle, trackTitle, markLabel, fnv, initials, placeholderTrack, coverOf } from "../static/js/logic.js";
 
 function eq(actual, expected) {
   if (actual !== expected) throw new Error("expected " + expected + ", got " + actual);
 }
+
+Deno.test("shown: null, undefined and false are dropped; 0 and the empty string stay", () => {
+  eq(JSON.stringify(shown(["a", null, undefined, false, 0, "", "b"])), JSON.stringify(["a", 0, "", "b"]));
+  eq(shown(undefined).length, 0);
+});
 
 Deno.test("package rows: a null update stays null, only the console is self, and it comes last", () => {
   const rows = packageRows([{ name: "mdma-console", version: "1", update_version: "2" }, { name: "mdma-library", version: "1", update_version: null }]);
@@ -70,15 +76,25 @@ Deno.test("bandcamp: invalid cookies are reported, connected or not", () => {
   eq(bandcampSummary({ connected: false, cookies_valid: false }).cookies, "Cookie file expired or invalid");
   eq(bandcampSummary({ connected: true, authenticated: true, cookies_valid: true }).cookies, "");
   eq(bandcampSummary({ connected: true, authenticated: true }).cookies, "");
+  // Unknown (the console could not reach the source) is not "expired".
+  eq(bandcampSummary({ connected: false, cookies_valid: null }).cookies, "");
   eq(bandcampSummary(null).cookies, "");
 });
 
-Deno.test("restart: waits, comes back, or gives up after the timeout", () => {
-  eq(restartPhase(1000, 1000, false), "waiting");
-  eq(restartPhase(1000, 1000 + RESTART_TIMEOUT_MS - 1, false), "waiting");
-  eq(restartPhase(1000, 1000 + RESTART_TIMEOUT_MS, false), "gave-up");
-  eq(restartPhase(1000, 1000, true), "back");
-  eq(restartPhase(1000, 1000 + RESTART_TIMEOUT_MS * 2, true), "back");
+Deno.test("bandcamp line: the status's own words when the status came", () => {
+  eq(bandcampLine({ connected: true, authenticated: true }, null), "Signed in");
+  eq(bandcampLine({ connected: true, authenticated: false }, null), "Not signed in");
+  eq(bandcampLine({ connected: false }, null), "Bandcamp is not running");
+});
+
+Deno.test("bandcamp line: an unavailable source is not running", () => {
+  eq(bandcampLine(null, { status: 503, body: null, message: "HTTP 503" }), "Bandcamp is not running");
+});
+
+Deno.test("bandcamp line: any other failure says why, as every view does", () => {
+  eq(bandcampLine(null, { status: 0, body: { error: "offline" }, message: "offline" }), "The node did not answer.");
+  eq(bandcampLine(null, { status: 500, body: null, message: "HTTP 500" }), "The node hit a problem. Try again in a moment.");
+  eq(bandcampLine(null, { status: 404, body: null, message: "HTTP 404" }), "That is no longer there.");
 });
 
 Deno.test("meta line: album, BPM, key and duration joined", () => {
@@ -102,17 +118,51 @@ Deno.test("upload rows: anything but a files list is no rows", () => {
   eq(uploadRows({}).length, 0);
 });
 
-Deno.test("plural: adds an s unless the count is one", () => {
-  eq(plural(1, "song"), "1 song");
-  eq(plural(0, "song"), "0 songs");
-  eq(plural(2, "song"), "2 songs");
-});
-
 Deno.test("ingest summary: counts ingested and failed, plural-aware", () => {
   eq(ingestSummary([{ success: true }, { success: true }, { success: false }]), "Ingested 2 files, 1 failed");
   eq(ingestSummary([{ success: true }]), "Ingested 1 file");
   eq(ingestSummary([]), "Nothing to ingest");
   eq(ingestSummary(null), "Nothing to ingest");
+});
+
+Deno.test("ingest summary: files still converting are counted apart from the ingested and the failed", () => {
+  const ok = { success: true, pending: false };
+  const converting = { success: true, pending: true };
+  eq(ingestSummary([ok, ok, converting, converting, converting, { success: false }]), "Ingested 2 files, converting 3, 1 failed");
+  eq(ingestSummary([converting]), "Ingested 0 files, converting 1");
+  eq(ingestSummary([ok, ok]), "Ingested 2 files");
+});
+
+Deno.test("inbox: the files are the answer's list, and anything else is none", () => {
+  eq(inboxFiles({ files: [{ path: "a.flac" }], done: [] }).length, 1);
+  eq(inboxFiles(null).length, 0);
+  eq(inboxFiles({}).length, 0);
+});
+
+Deno.test("inbox: the page polls only while a file is queued, converting or retrying", () => {
+  const files = (...states) => ({ files: states.map((state) => ({ path: "a", state })), done: [] });
+  for (const s of ["queued", "converting", "retrying"]) eq(isConverting(files("idle", s)), true);
+  eq(isConverting(files("idle", "failed")), false);
+  eq(isConverting(files()), false);
+  eq(isConverting(null), false);
+});
+
+Deno.test("inbox: a row says where the conversion of its file is, and nothing for a file the converter does not hold", () => {
+  eq(fileNote({ state: "queued" }), "Waiting to convert");
+  eq(fileNote({ state: "converting" }), "Converting to FLAC…");
+  eq(fileNote({ state: "retrying", attempt: 2, error: "no flac" }), "Retrying after attempt 2: no flac");
+  eq(fileNote({ state: "failed", error: "gave up" }), "Failed: gave up");
+  eq(fileNote({ state: "idle" }), "");
+});
+
+Deno.test("inbox: recent outcomes show their warnings, or that the file was added", () => {
+  const rows = doneRows({ files: [], done: [{ path: "a.aiff", warnings: ["not converted to FLAC, stored as AIFF (r)", "tags unreadable"] }, { path: "b.aiff", warnings: [] }] });
+  eq(JSON.stringify(rows), JSON.stringify([{ name: "a.aiff", text: "not converted to FLAC, stored as AIFF (r); tags unreadable" }, { name: "b.aiff", text: "Added to the library" }]));
+  // The row of a file stored as an AIFF says so, as the server words it.
+  const aiff = doneRows({ done: [{ path: "c.aiff", hash: "sha256:abc", warnings: ["not converted to FLAC, stored as AIFF (float or compressed)"] }] });
+  eq(aiff[0].text, "not converted to FLAC, stored as AIFF (float or compressed)");
+  eq(doneRows(null).length, 0);
+  eq(doneRows({ files: [] }).length, 0);
 });
 
 Deno.test("speakers: anything but a list is no devices", () => {
@@ -183,4 +233,418 @@ Deno.test("skipped duplicates come out as hashes", () => {
   const out = editOutcome({ previous: "x", skipped: [{ hash: "h1", at: 0 }, { hash: "h2", at: 1 }] });
   eq(out.wrote, true);
   eq(JSON.stringify(out.skipped), '["h1","h2"]');
+});
+
+// ---- Sorting: the console's collation semantics (ADR-040: the spec for the order shared with the CLI) ----
+
+/** A catalogue track: every ApiTrack key null except `hash` and the given fields. */
+const tr = (hash, fields = {}) => ({ ...placeholderTrack(hash), ...fields });
+/** The hashes of `tracks`, in order, comma-joined. */
+const order = (tracks) => tracks.map((t) => t.hash).join(",");
+
+Deno.test("sort: titles ascending and descending, case-insensitive", () => {
+  const ts = [tr("h1", { title: "banana" }), tr("h2", { title: "Apple" }), tr("h3", { title: "cherry" })];
+  eq(order(sortTracks(ts, "title", "asc")), "h2,h1,h3");
+  eq(order(sortTracks(ts, "title", "desc")), "h3,h1,h2");
+});
+
+Deno.test("sort: a track missing the value sorts last in both directions", () => {
+  const ts = [tr("h1", { artist: null }), tr("h2", { artist: "B" }), tr("h3", { artist: "A" })];
+  eq(order(sortTracks(ts, "artist", "asc")), "h3,h2,h1");
+  eq(order(sortTracks(ts, "artist", "desc")), "h2,h3,h1");
+  const nums = [tr("h1", { bpm: null }), tr("h2", { bpm: 120 }), tr("h3", { bpm: 90 })];
+  eq(order(sortTracks(nums, "bpm", "asc")), "h3,h2,h1");
+  eq(order(sortTracks(nums, "bpm", "desc")), "h2,h3,h1");
+  const added = [tr("h1"), tr("h2", { added: "2026-01-02T00:00:00Z" }), tr("h3", { added: "2025-12-31T00:00:00Z" })];
+  eq(order(sortTracks(added, "added", "asc")), "h3,h2,h1");
+  eq(order(sortTracks(added, "added", "desc")), "h2,h3,h1");
+});
+
+Deno.test("sort: numbers compare as numbers, not as text", () => {
+  const ts = [tr("h1", { bpm: 100 }), tr("h2", { bpm: 99.5 }), tr("h3", { bpm: 9 })];
+  eq(order(sortTracks(ts, "bpm", "asc")), "h3,h2,h1");
+  const es = [tr("h1", { energy: 10 }), tr("h2", { energy: 2 }), tr("h3", { energy: 0 })];
+  eq(order(sortTracks(es, "energy", "asc")), "h3,h2,h1");
+  eq(order(sortTracks(es, "energy", "desc")), "h1,h2,h3");
+  // Fractions: as text 120.5 would sort before 120.25 (digit run 5 < 25).
+  eq(order(sortTracks([tr("h1", { bpm: 120.5 }), tr("h2", { bpm: 120.25 })], "bpm", "asc")), "h2,h1");
+});
+
+Deno.test("sort: equal values break the tie on hash, ascending whatever the direction", () => {
+  const ts = [tr("sha256:c", { bpm: 120 }), tr("sha256:a", { bpm: 120 }), tr("sha256:b", { bpm: 120 })];
+  eq(order(sortTracks(ts, "bpm", "asc")), "sha256:a,sha256:b,sha256:c");
+  eq(order(sortTracks(ts, "bpm", "desc")), "sha256:a,sha256:b,sha256:c");
+  // Two missing values tie too, and go by hash.
+  const blanks = [tr("sha256:z", { title: "T" }), tr("sha256:y"), tr("sha256:x")];
+  eq(order(sortTracks(blanks, "title", "desc")), "sha256:z,sha256:x,sha256:y");
+});
+
+Deno.test("sort: accents do not count, É sorts with E", () => {
+  const ts = [tr("h1", { title: "Fog" }), tr("h2", { title: "Éclair" }), tr("h3", { title: "Dance" }), tr("h4", { title: "Ezra" })];
+  eq(order(sortTracks(ts, "title", "asc")), "h3,h2,h4,h1");
+  eq(order(sortTracks(ts, "title", "desc")), "h1,h4,h2,h3");
+  // "Éclair" and "Eclair" are the same string to the sort: the hash decides, in both directions and either way round.
+  eq(order(sortTracks([tr("a", { title: "Éclair" }), tr("b", { title: "Eclair" })], "title", "asc")), "a,b");
+  eq(order(sortTracks([tr("a", { title: "Eclair" }), tr("b", { title: "Éclair" })], "title", "asc")), "a,b");
+  eq(order(sortTracks([tr("b", { title: "Éclair" }), tr("a", { title: "eclair" })], "title", "desc")), "a,b");
+});
+
+Deno.test("sort: numbers inside text are in natural order, Track 2 before Track 10", () => {
+  const ts = [tr("h1", { title: "Track 10" }), tr("h2", { title: "Track 2" }), tr("h3", { title: "Track 1" })];
+  eq(order(sortTracks(ts, "title", "asc")), "h3,h2,h1");
+  eq(order(sortTracks(ts, "title", "desc")), "h1,h2,h3");
+  // Leading zeros do not count: "Track 02" and "Track 2" tie, and the hash decides.
+  eq(order(sortTracks([tr("b", { title: "Track 02" }), tr("a", { title: "Track 2" })], "title", "asc")), "a,b");
+});
+
+Deno.test("sort: an unknown key sorts by added, and any direction but asc is descending", () => {
+  const ts = [tr("h1", { added: "2026-01-01" }), tr("h2", { added: "2026-03-01" }), tr("h3", { added: "2026-02-01" })];
+  eq(order(sortTracks(ts, "nonsense", "asc")), "h1,h3,h2");
+  eq(order(sortTracks(ts, "added", undefined)), "h2,h3,h1");
+  eq(trackComparator("added", "up")(ts[0], ts[1]) > 0, true);
+});
+
+Deno.test("sort: an empty string is a value, not a missing one (documents current behaviour)", () => {
+  // NOTE: current behaviour, not necessarily intended. Only null/undefined count as missing, so ""
+  // sorts first ascending but last descending, unlike null. ApiTrack sends null for absent facts.
+  const ts = [tr("h1", { title: "A" }), tr("h2", { title: "" }), tr("h3", { title: null })];
+  eq(order(sortTracks(ts, "title", "asc")), "h2,h1,h3");
+  eq(order(sortTracks(ts, "title", "desc")), "h1,h2,h3");
+});
+
+Deno.test("sort: a sorted copy, the input untouched", () => {
+  const ts = [tr("h2", { title: "B" }), tr("h1", { title: "A" })];
+  const out = sortTracks(ts, "title", "asc");
+  eq(order(out), "h1,h2");
+  eq(order(ts), "h2,h1");
+  eq(out === ts, false);
+});
+
+// ---- Album order and grouping (ADR-040: the behaviour spec when grouping moves to the server) ----
+
+Deno.test("album order: disc, then track number, then title", () => {
+  const ts = [tr("h1", { disc: 2, track_number: 1 }), tr("h2", { disc: 1, track_number: 3 }), tr("h3", { disc: 1, track_number: 1, title: "B" }), tr("h4", { disc: 1, track_number: 1, title: "a" })];
+  eq(order(ts.slice().sort(albumOrder)), "h4,h3,h2,h1");
+});
+
+Deno.test("album order: no disc is disc 1, no track number comes before track 1", () => {
+  const ts = [tr("h1", { disc: 2, track_number: 1 }), tr("h2", { disc: null, track_number: 2 }), tr("h3", { disc: 1, track_number: null }), tr("h4", { disc: 1, track_number: 1 })];
+  eq(order(ts.slice().sort(albumOrder)), "h3,h4,h2,h1");
+});
+
+Deno.test("group albums: by name, sorted by name, tracks in album order", () => {
+  const ts = [
+    tr("h1", { album: "Zed", artist: "X", track_number: 2 }),
+    tr("h2", { album: "alpha", artist: "Y", track_number: 2 }),
+    tr("h3", { album: "Zed", artist: "X", track_number: 1 }),
+    tr("h4", { album: "alpha", artist: "Y", track_number: 1 }),
+  ];
+  const albums = groupAlbums(ts);
+  eq(albums.map((a) => a.name).join(","), "alpha,Zed");
+  eq(order(albums[0].tracks), "h4,h2");
+  eq(order(albums[1].tracks), "h3,h1");
+});
+
+Deno.test("group albums: tracks without an album are left out", () => {
+  const albums = groupAlbums([tr("h1", { album: null }), tr("h2", { album: "" }), tr("h3", { album: "A" })]);
+  eq(albums.length, 1);
+  eq(order(albums[0].tracks), "h3");
+  eq(groupAlbums([]).length, 0);
+});
+
+Deno.test("group albums: same-named albums by different artists merge; the artist is the first track's in album order", () => {
+  const albums = groupAlbums([tr("h1", { album: "Hits", artist: "Second", track_number: 2 }), tr("h2", { album: "Hits", artist: "First", track_number: 1 })]);
+  eq(albums.length, 1);
+  eq(albums[0].artist, "First");
+  eq(order(albums[0].tracks), "h2,h1");
+});
+
+Deno.test("group albums: the cover is the first track in album order that has one, or null", () => {
+  const albums = groupAlbums([
+    tr("h1", { album: "A", track_number: 3, has_cover: true }),
+    tr("h2", { album: "A", track_number: 1 }),
+    tr("h3", { album: "A", track_number: 2, has_cover: true }),
+    tr("h4", { album: "B" }),
+  ]);
+  eq(albums[0].cover, "h3");
+  eq(albums[1].cover, null);
+});
+
+Deno.test("group albums: names group by exact string, though they sort accent- and case-insensitively", () => {
+  // Spec point for the server move: "Café" and "Cafe" are two albums (grouping is exact),
+  // and since the sort calls them equal they keep their first-seen order.
+  const albums = groupAlbums([tr("h1", { album: "Café" }), tr("h2", { album: "Cafe" }), tr("h3", { album: "cafe" })]);
+  eq(albums.map((a) => a.name).join(","), "Café,Cafe,cafe");
+});
+
+Deno.test("group artists: by name, sorted, tracks in input order, distinct albums sorted", () => {
+  const ts = [
+    tr("h1", { artist: "bob", album: "Zed" }),
+    tr("h2", { artist: "Alice", album: "One" }),
+    tr("h3", { artist: "bob", album: "Album 10" }),
+    tr("h4", { artist: "bob", album: "Album 2" }),
+    tr("h5", { artist: "bob", album: "Zed" }),
+    tr("h6", { artist: "bob", album: null }),
+  ];
+  const artists = groupArtists(ts);
+  eq(artists.map((a) => a.name).join(","), "Alice,bob");
+  eq(order(artists[1].tracks), "h1,h3,h4,h5,h6");
+  eq(artists[1].albums.join(","), "Album 2,Album 10,Zed");
+  eq(artists[0].albums.join(","), "One");
+});
+
+Deno.test("group artists: tracks without an artist are left out", () => {
+  const artists = groupArtists([tr("h1", { artist: null, album: "A" }), tr("h2", { artist: "", album: "B" })]);
+  eq(artists.length, 0);
+});
+
+// ---- Playlist visibility under narrowing ----
+
+const pl = (name, ...hashes) => ({ name, hashes, unavailable: 0 });
+const lists = [pl("Friday", "a", "b"), pl("Chill", "c"), pl("Empty")];
+const names = (ps) => ps.map((p) => p.name).join(",");
+
+Deno.test("playlists: nothing narrowed shows them all", () => {
+  const out = visiblePlaylists(lists, { narrowed: false, matched: new Set(), names: null, filterOnly: null });
+  eq(names(out), "Friday,Chill,Empty");
+});
+
+Deno.test("playlists: a playlist holding a matched track shows", () => {
+  eq(names(visiblePlaylists(lists, { narrowed: true, matched: new Set(["c"]), names: null, filterOnly: null })), "Chill");
+});
+
+Deno.test("playlists: a name match alone is enough without filters", () => {
+  eq(names(visiblePlaylists(lists, { narrowed: true, matched: new Set(), names: new Set(["Empty"]), filterOnly: null })), "Empty");
+});
+
+Deno.test("playlists: with filters on, a name match also needs a track passing the filters", () => {
+  const out = visiblePlaylists(lists, { narrowed: true, matched: new Set(), names: new Set(["Friday", "Chill"]), filterOnly: new Set(["b"]) });
+  eq(names(out), "Friday");
+});
+
+Deno.test("playlists: narrowed with no matches shows none", () => {
+  eq(visiblePlaylists(lists, { narrowed: true, matched: new Set(), names: new Set(), filterOnly: null }).length, 0);
+  eq(visiblePlaylists(lists, { narrowed: true, matched: new Set(["zz"]), names: null, filterOnly: null }).length, 0);
+});
+
+Deno.test("playlists: filters only (no text, no names) show the playlists holding a matched track", () => {
+  const out = visiblePlaylists(lists, { narrowed: true, matched: new Set(["a", "c"]), names: null, filterOnly: null });
+  eq(names(out), "Friday,Chill");
+});
+
+// ---- Queue edits by index ----
+
+const q = ["a", "b", "c", "d"];
+/** Exact contents, so an undefined slot cannot hide the way it does in join(""). */
+const seq = (a) => JSON.stringify(a);
+
+Deno.test("remove at: drops the item at the index, a new array", () => {
+  const out = removeAt(q, 1);
+  eq(seq(out), seq([..."acd"]));
+  eq(seq(q), seq([..."abcd"]));
+  eq(seq(removeAt(q, 0)), seq([..."bcd"]));
+  eq(seq(removeAt(q, 3)), seq([..."abc"]));
+});
+
+Deno.test("remove at: an index out of range is an unchanged copy", () => {
+  for (const i of [-1, 4, 99]) {
+    const out = removeAt(q, i);
+    eq(seq(out), seq([..."abcd"]));
+    eq(out === q, false);
+  }
+});
+
+Deno.test("move to next: the item goes to the front, the rest keep their order", () => {
+  eq(seq(moveToNext(q, 2)), seq([..."cabd"]));
+  eq(seq(moveToNext(q, 3)), seq([..."dabc"]));
+  eq(seq(q), seq([..."abcd"]));
+});
+
+Deno.test("move to next: the front item, a negative or too large index is an unchanged copy", () => {
+  for (const i of [0, -1, 4]) {
+    const out = moveToNext(q, i);
+    eq(seq(out), seq([..."abcd"]));
+    eq(out === q, false);
+  }
+});
+
+Deno.test("reorder: forward uses splice semantics, the item lands at `to` in the result", () => {
+  eq(seq(reorder(q, 0, 2)), seq([..."bcad"]));
+  eq(seq(reorder(q, 0, 3)), seq([..."bcda"]));
+  eq(seq(reorder(q, 1, 2)), seq([..."acbd"]));
+});
+
+Deno.test("reorder: backward moves the item up", () => {
+  eq(seq(reorder(q, 3, 0)), seq([..."dabc"]));
+  eq(seq(reorder(q, 2, 1)), seq([..."acbd"]));
+});
+
+Deno.test("reorder: the input is never mutated", () => {
+  const input = q.slice();
+  const out = reorder(input, 0, 3);
+  eq(seq(input), seq([..."abcd"]));
+  eq(out === input, false);
+});
+
+Deno.test("reorder: equal indices are an unchanged copy", () => {
+  const out = reorder(q, 2, 2);
+  eq(seq(out), seq([..."abcd"]));
+  eq(out === q, false);
+});
+
+Deno.test("reorder: out-of-range from or to is an unchanged copy", () => {
+  for (const [from, to] of [[-1, 0], [4, 0], [0, -1], [0, 4]]) eq(seq(reorder(q, from, to)), seq([..."abcd"]));
+  eq(reorder([], 0, 0).length, 0);
+});
+
+Deno.test("reorder: a single-item queue cannot move", () => {
+  eq(seq(reorder(["a"], 0, 1)), seq([..."a"]));
+});
+
+// ---- Filters and narrowing ----
+
+const noFilters = () => ({ bmin: "", bmax: "", emin: "", emax: "", key: "", steps: "", shape: "", jump: "", added: "any", mark: "" });
+
+Deno.test("range on: either end set turns the range on", () => {
+  const [bpm, energy] = RANGES;
+  eq(rangeOn(noFilters(), bpm), false);
+  eq(rangeOn({ ...noFilters(), bmin: "120" }, bpm), true);
+  eq(rangeOn({ ...noFilters(), bmax: "130" }, bpm), true);
+  eq(rangeOn({ ...noFilters(), bmin: "120" }, energy), false);
+  eq(rangeOn({ ...noFilters(), emax: "5" }, energy), true);
+});
+
+Deno.test("filter groups: none on is zero", () => {
+  eq(filterGroups(noFilters()), 0);
+});
+
+Deno.test("filter groups: tempo, energy, key, added and mark each count once", () => {
+  eq(filterGroups({ ...noFilters(), bmin: "120", bmax: "130" }), 1);
+  eq(filterGroups({ ...noFilters(), emin: "3" }), 1);
+  eq(filterGroups({ ...noFilters(), key: "8A" }), 1);
+  eq(filterGroups({ ...noFilters(), added: "week" }), 1);
+  eq(filterGroups({ ...noFilters(), mark: "liked" }), 1);
+  eq(filterGroups({ ...noFilters(), bmin: "1", bmax: "2", emin: "1", emax: "2", key: "8A", added: "week", mark: "liked" }), 5);
+});
+
+Deno.test("filter groups: the key's step/shape/jump refinements do not count on their own", () => {
+  eq(filterGroups({ ...noFilters(), steps: "1", shape: "x", jump: "y" }), 0);
+});
+
+Deno.test("narrowed: by text that is not blank, or by any filter group", () => {
+  eq(isNarrowedBy("", noFilters()), false);
+  eq(isNarrowedBy("   ", noFilters()), false);
+  eq(isNarrowedBy(null, noFilters()), false);
+  eq(isNarrowedBy(" x ", noFilters()), true);
+  eq(isNarrowedBy("", { ...noFilters(), mark: "liked" }), true);
+});
+
+// ---- Playlist rows, covers, output ----
+
+Deno.test("playlist rows: one per line in file order, duplicates kept, `at` is the 0-based line", () => {
+  const cat = { h1: tr("h1", { title: "One" }) };
+  const rows = playlistRows([{ status: "Track", hash: "h1" }, { status: "Unresolved", token: "abc", reason: "NotFound" }, { status: "Track", hash: "h1" }], (h) => cat[h]);
+  eq(rows.map((r) => r.kind + ":" + r.at).join(","), "track:0,unresolved:1,track:2");
+  eq(rows[0].title, "One");
+  eq(rows[2].hash, "h1");
+  eq(rows[1].token, "abc");
+  eq(rows[1].reason, "NotFound");
+});
+
+Deno.test("playlist rows: a hash the catalogue lacks becomes a placeholder track", () => {
+  const rows = playlistRows([{ status: "Track", hash: "hx" }], () => undefined);
+  eq(rows[0].kind, "track");
+  eq(rows[0].hash, "hx");
+  eq(rows[0].title, null);
+  eq(rows[0].has_cover, false);
+  eq(playlistRows([], () => null).length, 0);
+});
+
+Deno.test("album covers: one per distinct album, in track order, the first with a cover", () => {
+  const ts = [tr("h1", { album: "A" }), tr("h2", { album: "A", has_cover: true }), tr("h3", { album: "A", has_cover: true }), tr("h4", { album: "B", has_cover: true })];
+  eq(albumCovers(ts).join(","), "h2,h4");
+});
+
+Deno.test("album covers: tracks without an album each count as their own", () => {
+  const ts = [tr("h1", { has_cover: true }), tr("h2", { has_cover: true }), tr("h3", { album: "" , has_cover: true })];
+  eq(albumCovers(ts).join(","), "h1,h2,h3");
+});
+
+Deno.test("album covers: at most `max`, four by default", () => {
+  const ts = ["a", "b", "c", "d", "e"].map((x) => tr("h" + x, { album: x, has_cover: true }));
+  eq(albumCovers(ts).join(","), "ha,hb,hc,hd");
+  eq(albumCovers(ts, 2).join(","), "ha,hb");
+  eq(albumCovers([]).length, 0);
+});
+
+Deno.test("output down: only when something is loaded and the output is stalled or absent", () => {
+  for (const state of ["playing", "paused"]) {
+    eq(outputDown({ state, output: "stalled" }), true);
+    eq(outputDown({ state, output: "absent" }), true);
+    eq(outputDown({ state, output: "running" }), false);
+    eq(outputDown({ state, output: "starting" }), false);
+    eq(outputDown({ state, output: null }), false);
+  }
+});
+
+Deno.test("output down: idle or no player shows nothing, even with no output", () => {
+  eq(outputDown({ state: "idle", output: "absent" }), false);
+  eq(outputDown({ state: "idle", output: "stalled" }), false);
+  eq(outputDown(null), false);
+});
+
+// ---- Small helpers ----
+
+Deno.test("idle: no player or the idle state; paused is busy", () => {
+  eq(isIdle(null), true);
+  eq(isIdle(undefined), true);
+  eq(isIdle({ state: "idle" }), true);
+  eq(isIdle({ state: "paused" }), false);
+  eq(isIdle({ state: "playing" }), false);
+});
+
+Deno.test("track title: the title, or Unknown track for a missing track or title", () => {
+  eq(trackTitle({ title: "Song" }), "Song");
+  eq(trackTitle({ title: null }), "Unknown track");
+  eq(trackTitle({ title: "" }), "Unknown track");
+  eq(trackTitle(null), "Unknown track");
+});
+
+Deno.test("mark label: the first letter upper-cased", () => {
+  eq(markLabel("liked"), "Liked");
+  eq(markLabel("banger"), "Banger");
+  eq(markLabel("Already"), "Already");
+  eq(markLabel(""), "");
+});
+
+Deno.test("fnv: 32-bit FNV-1a reference values, unsigned", () => {
+  eq(fnv(""), 0x811c9dc5);
+  eq(fnv("a"), 0xe40c292c);
+  eq(fnv("foobar"), 0xbf9cf968);
+  eq(fnv("x") >= 0, true);
+});
+
+Deno.test("initials: two leading letters upper-cased, punctuation ignored, ? when empty", () => {
+  eq(initials("daft punk"), "DP");
+  eq(initials("Aphex"), "A");
+  eq(initials("The Chemical Brothers"), "TC");
+  eq(initials("  !!!  "), "?");
+  eq(initials(""), "?");
+  eq(initials("Sigur Rós"), "SR");
+  eq(initials("2 Unlimited"), "2U");
+});
+
+Deno.test("placeholder track: every ApiTrack key present, null but the hash, no cover, no marks", () => {
+  const t = placeholderTrack("sha256:x");
+  eq(Object.keys(t).join(","), "hash,title,artist,album,track_number,disc,bpm,key,energy,duration_secs,added,has_cover,marks");
+  eq(t.hash, "sha256:x");
+  eq(t.has_cover, false);
+  eq(t.marks.length, 0);
+  eq(Object.entries(t).filter(([k, v]) => !["hash", "has_cover", "marks"].includes(k) && v !== null).length, 0);
+});
+
+Deno.test("cover of: the first track with a cover, or null", () => {
+  eq(coverOf([tr("h1"), tr("h2", { has_cover: true }), tr("h3", { has_cover: true })]), "h2");
+  eq(coverOf([tr("h1")]), null);
+  eq(coverOf([]), null);
 });

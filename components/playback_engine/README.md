@@ -9,8 +9,8 @@ Real-time audio playback component for MDMA. Decodes audio files via Symphonia, 
 ## What it does
 
 - Decodes FLAC, WAV, AIFF, and MP3 via Symphonia (runs in a dedicated `std::thread` to avoid IPC contention)
-- Resamples decoded PCM with rubato's high-quality sinc resampler only when the source rate differs from the output rate
-- Outputs a PipeWire stream at the source's native sample rate — 44.1 kHz files no longer forced to 192 kHz; PipeWire `allowed-rates` config enables graph-level rate switching
+- Resamples decoded PCM with rubato's high-quality sinc resampler only when the output does not support the track's rate
+- Plays bit-perfect at the track's own sample rate when the output supports it, and reports the stream rate and whether it is bit-perfect or resampled (ADR-041). Switching outputs no longer plays at the wrong speed. The `mdma-audio` package ships a PipeWire `allowed-rates` config for graph-level rate switching
 - Flushes the pipeline on track change — skip latency ~50 ms
 - Manages a single loaded track (`Option<Track>`); loading a new track stops and replaces any existing one
 - Exposes volume control in dBFS via the `Volume` type

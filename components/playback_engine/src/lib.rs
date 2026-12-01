@@ -3,6 +3,7 @@ mod error;
 mod mixer;
 mod output_watch;
 mod playhead;
+pub mod stream_rate;
 mod track;
 
 use std::{
@@ -30,6 +31,8 @@ use playback_primitives::Db;
 pub use playback_primitives::{OutputHealth, PositionMs, Volume};
 use playhead::{Playhead, Segment};
 use ringbuf::{HeapConsumer, HeapRb};
+pub use stream_rate::Conversion;
+use stream_rate::{plan_stream, SinkRates, StreamPlan};
 use tracing::info;
 pub use track::Track;
 
@@ -63,17 +66,11 @@ impl SourceFormat {
     }
 
     /// The layout of a source from what it reports. A source with no channels
-    /// has no samples to index. One with no rate is given `fallback_rate`, as
-    /// [`select_target_rate`] does for the rate it is decoded to; with neither
-    /// there is no layout.
-    fn of_source(
-        channels: u32,
-        source_rate: u32,
-        fallback_rate: u32,
-    ) -> Result<Self, PlaybackError> {
+    /// has no samples to index, nor has one with no rate (the decoder already
+    /// defaults a rate the container omits, ADR-036 section 7).
+    fn of_source(channels: u32, source_rate: u32) -> Result<Self, PlaybackError> {
         let channels = NonZeroU32::new(channels).ok_or(PlaybackError::NoFormat("channels"))?;
-        let rate = NonZeroU32::new(select_target_rate(source_rate, fallback_rate))
-            .ok_or(PlaybackError::NoFormat("sample rate"))?;
+        let rate = NonZeroU32::new(source_rate).ok_or(PlaybackError::NoFormat("sample rate"))?;
         Ok(Self::new(channels, rate))
     }
 
@@ -94,10 +91,18 @@ impl SourceFormat {
 struct TrackEntry {
     track: Track,
     path: PathBuf,
-    /// Output sample rate (frames per second) the track is decoded to.
-    rate: u32,
+    /// The stream rate the track is decoded to, and how the source gets there.
+    plan: StreamPlan,
     /// Layout of the source's samples, for seeking by time.
     format: SourceFormat,
+}
+
+/// What an output stream was opened with: the device (`None` is PipeWire's
+/// default) and the rate samples are fed at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OutputSpec {
+    device: Option<String>,
+    rate: NonZeroU32,
 }
 
 /// Where a preloaded track's audio currently is.
@@ -136,12 +141,13 @@ struct OpenedTrack {
     track: Track,
     consumer: HeapConsumer<f32>,
     format: SourceFormat,
-    /// Rate the track is decoded to (the output rate it needs).
-    rate: u32,
+    /// The stream rate the track is decoded to (the output rate it needs).
+    plan: StreamPlan,
 }
 
-/// Open `path` and start its (stopped) decoder, decoding at the source's
-/// native rate (`fallback_rate` only if the source reports none).
+/// Open `path` and start its (stopped) decoder, decoded at the stream rate
+/// [`plan_stream`] picks for `sink`: the source's own rate when the sink
+/// supports it, otherwise a rate it does (the decoder resamples).
 ///
 /// With `start` (interleaved sample index at the source rate) the source is
 /// moved there before the decoder thread exists. A track is never seeked once
@@ -149,7 +155,7 @@ struct OpenedTrack {
 /// just set, leaving the track silently stopped.
 fn open_track(
     path: &Path,
-    fallback_rate: u32,
+    sink: &SinkRates,
     start: Option<usize>,
 ) -> Result<OpenedTrack, PlaybackError> {
     let source = AudioSource::new(path)?;
@@ -157,20 +163,16 @@ fn open_track(
         source.seek(position)?;
     }
     let source_rate = source.sample_rate();
-    let format = SourceFormat::of_source(
-        u32::from(source.audio_channels()),
-        source_rate,
-        fallback_rate,
-    )?;
-    let rate = select_target_rate(source_rate, fallback_rate);
+    let format = SourceFormat::of_source(u32::from(source.audio_channels()), source_rate)?;
+    let plan = plan_stream(format.rate, sink);
     let (producer, consumer) = HeapRb::<f32>::new(TRACK_BUFFER_SAMPLES).split();
-    // The decoder resamples source_rate -> rate if they differ.
-    let track = Track::new(source, producer, source_rate, rate)?;
+    // The decoder resamples source_rate -> plan.rate if they differ.
+    let track = Track::new(source, producer, format.rate, plan.rate)?;
     Ok(OpenedTrack {
         track,
         consumer,
         format,
-        rate,
+        plan,
     })
 }
 
@@ -207,6 +209,12 @@ pub struct EngineStatus {
     /// Whether the output is pulling samples as of the last
     /// [`PlaybackEngine::reconcile`]. Independent of `paused`/transport state.
     pub output: OutputHealth,
+    /// The rate the output stream was opened at, `None` while there is no
+    /// output.
+    pub output_rate: Option<u32>,
+    /// How the audible track's source reaches the stream; `None` if nothing
+    /// is loaded.
+    pub conversion: Option<Conversion>,
 }
 
 /// What a reader saw in one go: playhead (with mixer promotions folded in and
@@ -232,7 +240,15 @@ pub struct PlaybackEngine {
     /// Judges the output's callback heartbeat; `None` while there is no output.
     output_watch: Option<OutputWatch>,
     mixer_consumer: Option<HeapConsumer<f32>>,
-    current_sample_rate: Option<u32>,
+    /// What the live output stream was opened with; `None` while there is none.
+    /// A headless engine records what it would have opened.
+    current_output: Option<OutputSpec>,
+    /// What is known of the rates the selected sink accepts, which
+    /// [`plan_stream`] plans for.
+    sinks: SinkKnowledge,
+    /// Asks PipeWire about a sink; replaced in a headless engine, which never
+    /// talks to PipeWire.
+    lookup: SinkLookup,
     command_sender: mpsc::Sender<MixerCommand>,
     mix_task: Option<std::thread::JoinHandle<()>>,
     /// Engine-owned state shared with the output callback; survives output
@@ -327,23 +343,43 @@ fn run_mix_loop(
 /// How long to wait for the mix thread to acknowledge a command.
 const MIX_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50);
 
-/// Compute the PipeWire output rate for a track.
-///
-/// Passes the source's native sample rate through directly so no resampling
-/// is required. Falls back to `fallback_rate` only when `source_rate` is 0
-/// (defensive; Symphonia should never produce this, but we guard against it).
-/// If PipeWire rejects an unusual rate that is a real error surfaced upward —
-/// we do not silently mask it with a clamp.
-pub fn select_target_rate(source_rate: u32, fallback_rate: u32) -> u32 {
-    if source_rate == 0 {
-        fallback_rate
-    } else {
-        source_rate
+/// What the engine knows of the rates of the sink it plays to.
+enum SinkKnowledge {
+    /// Not asked yet, or the sink could not be seen: PipeWire was not up, or
+    /// the device does not exist yet (a USB sink at boot). Asked again before
+    /// the next track is planned.
+    Unresolved,
+    /// The sink was seen. Its rates may still be [`SinkRates::Unknown`] when it
+    /// listed none. Forgotten (back to `Unresolved`) when the output is
+    /// re-created because it stalled or failed to open: the sink may be gone
+    /// or changed.
+    Resolved(SinkRates),
+}
+
+impl SinkKnowledge {
+    /// What to plan with: nothing is assumed of a sink that was not seen.
+    fn rates(&self) -> SinkRates {
+        match self {
+            Self::Unresolved => SinkRates::Unknown,
+            Self::Resolved(rates) => rates.clone(),
+        }
     }
 }
 
+/// Looks up the sink named by the argument, or PipeWire's default sink for
+/// `None`. `Ok(None)` when there is no such sink (yet).
+type SinkLookup = Box<dyn Fn(Option<&str>) -> Result<Option<AudioSink>, AudioOutputError> + Send>;
+
 impl PlaybackEngine {
     pub fn new(config_path: PathBuf) -> Result<Self, PlaybackError> {
+        Self::build(config_path, Box::new(pipewire_devices::lookup_sink), false)
+    }
+
+    fn build(
+        config_path: PathBuf,
+        lookup: SinkLookup,
+        headless: bool,
+    ) -> Result<Self, PlaybackError> {
         let audio_config = load_audio_config(&config_path)?;
 
         let (command_sender, command_receiver) = std::sync::mpsc::channel();
@@ -374,25 +410,27 @@ impl PlaybackEngine {
             audio_output: None,
             output_watch: None,
             mixer_consumer: Some(mixer_consumer),
-            current_sample_rate: None,
+            current_output: None,
+            sinks: SinkKnowledge::Unresolved,
+            lookup,
             command_sender,
             mix_task: Some(mix_task),
             shared: OutputShared::new(Arc::new(AtomicBool::new(true))),
             mix_thread_running,
             config_path,
             audio_config,
-            headless: false,
+            headless,
         })
     }
 
     /// An engine that never opens an audio output, so the real decoder, mixer
     /// and seek path run on a machine without a sound server (CI). Nothing is
-    /// heard and positions do not advance, as no output consumes samples.
+    /// heard and positions do not advance, as no output consumes samples. It
+    /// never asks PipeWire about sinks either: every sink is unknown until
+    /// [`apply_output_for_test`](Self::apply_output_for_test) says otherwise.
     #[cfg(any(test, feature = "test-support"))]
     pub fn new_headless(config_path: PathBuf) -> Result<Self, PlaybackError> {
-        let mut engine = Self::new(config_path)?;
-        engine.headless = true;
-        Ok(engine)
+        Self::build(config_path, Box::new(|_| Ok(None)), true)
     }
 
     /// Stand in for the output callback of a headless engine: unless paused,
@@ -436,55 +474,85 @@ impl PlaybackEngine {
 
     /// Select a named audio output device.
     ///
-    /// Looks up the device in the live sink list to obtain its maximum sample rate,
-    /// persists the new config, then hot-swaps the PipeWire output: if one is
-    /// currently active its consumer is recovered via `shutdown()` and a new output
-    /// is created immediately on the new device.
+    /// Looks up the device in PipeWire to learn the rates it accepts, persists
+    /// the device, then moves playback onto it (`apply_output`). A track that
+    /// is audible restarts from where it is heard, a playing one keeps
+    /// playing and a paused one stays paused; the caller only has to carry
+    /// its own per-track data over to the track's new id.
     pub fn set_output(&mut self, device_name: String) -> Result<AudioOutputConfig, PlaybackError> {
-        let sinks = list_sinks()?;
-        let sink = sinks
-            .iter()
-            .find(|s| s.name == device_name)
-            .ok_or_else(|| {
-                PlaybackError::AudioOutput(audio_output::AudioOutputError::AudioDevice(format!(
-                    "Audio device not found: {device_name}"
-                )))
-            })?;
+        let sink = (self.lookup)(Some(&device_name))?.ok_or_else(|| {
+            PlaybackError::AudioOutput(AudioOutputError::AudioDevice(format!(
+                "Audio device not found: {device_name}"
+            )))
+        })?;
+        let rates = sink.rates;
 
         let new_config = AudioOutputConfig {
             device_name: Some(device_name.clone()),
-            sample_rate: sink.max_sample_rate,
+            sample_rate: None,
         };
-
         save_audio_config(&self.config_path, &new_config)?;
 
-        if let Some(current_rate) = self.current_sample_rate {
-            if current_rate != sink.max_sample_rate {
-                tracing::info!(
-                    "Sample rate change from {}Hz to {}Hz takes effect on next track load",
-                    current_rate,
-                    sink.max_sample_rate
-                );
+        self.apply_output(device_name, rates)?;
+        Ok(self.audio_config.clone())
+    }
+
+    /// [`apply_output`](Self::apply_output) for tests, which have no
+    /// PipeWire to look the sink up in.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn apply_output_for_test(
+        &mut self,
+        device_name: String,
+        rates: SinkRates,
+    ) -> Result<(), PlaybackError> {
+        self.apply_output(device_name, rates)
+    }
+
+    /// Make `device_name`, which accepts `rates`, the output.
+    ///
+    /// A track that is audible restarts from where it is heard, through the
+    /// normal seek path: it is planned again for the new sink, and the output
+    /// is re-created on the new device at the planned rate. This owns the
+    /// transport state: a track that was playing keeps playing, a paused one
+    /// stays paused. The preload is gone (the seek path drops it). With
+    /// nothing loaded the output is just closed; the next track opens it.
+    fn apply_output(&mut self, device_name: String, rates: SinkRates) -> Result<(), PlaybackError> {
+        self.reconcile();
+        info!("Switching output to {device_name:?}, which accepts {rates:?}");
+        self.audio_config.device_name = Some(device_name);
+        self.sinks = SinkKnowledge::Resolved(rates);
+
+        let Some(position) = self.status().position_ms else {
+            self.close_output();
+            return Ok(());
+        };
+        let was_playing = !self.is_paused();
+        self.seek_ms(PositionMs::new(position))?;
+        if was_playing {
+            self.play()?;
+        }
+        Ok(())
+    }
+
+    /// The rates to plan the next track with. A sink not seen yet is looked
+    /// up now, so a sink that appears after the engine started (a USB DAC at
+    /// boot) or a PipeWire that was not up yet is picked up by the next
+    /// track. With no device selected that is PipeWire's default sink.
+    fn sink_rates(&mut self) -> SinkRates {
+        if matches!(self.sinks, SinkKnowledge::Unresolved) {
+            let device = self.audio_config.device_name.as_deref();
+            match (self.lookup)(device) {
+                Ok(Some(sink)) => {
+                    info!("Output sink {:?} accepts {:?}", sink.name, sink.rates);
+                    self.sinks = SinkKnowledge::Resolved(sink.rates);
+                }
+                Ok(None) => {
+                    tracing::warn!("Output sink {device:?} not found: its rates are unchecked")
+                }
+                Err(e) => tracing::warn!("Could not look up the output sink: {e}"),
             }
         }
-
-        let had_output = self.audio_output.is_some();
-        // A mid-play hot swap keeps what is buffered. Until a new output
-        // exists there is no output rate (preload's registered-vs-parked
-        // decision reads it); `close_output` resets it.
-        self.close_output(Residue::Keep);
-        self.audio_config = new_config.clone();
-
-        if had_output {
-            tracing::info!(
-                "Hot-swapping PipeWire output to device {:?} at {}Hz",
-                new_config.device_name,
-                new_config.sample_rate
-            );
-            self.open_output(new_config.sample_rate, Some(device_name.as_str()))?;
-        }
-
-        Ok(new_config)
+        self.sinks.rates()
     }
 
     fn alloc_track_id(&mut self) -> TrackId {
@@ -495,32 +563,45 @@ impl PlaybackEngine {
 
     /// Make sure an output exists at `target_rate`, re-creating it (and
     /// recovering the mixer consumer from the old one) when the rate differs.
+    /// A headless engine records the output it would have opened.
     ///
     /// Never returns `Ok` without an output: a failed start leaves the
     /// consumer in `mixer_consumer` and the output absent, so the next call
     /// tries again.
-    fn ensure_output(&mut self, target_rate: u32) -> Result<(), PlaybackError> {
-        if self.headless {
-            return Ok(());
-        }
+    fn ensure_output(&mut self, target_rate: NonZeroU32) -> Result<(), PlaybackError> {
         let verdict = self.output_verdict();
-        if !needs_new_output(self.current_sample_rate, target_rate, verdict) {
+        let target = OutputSpec {
+            device: self.audio_config.device_name.clone(),
+            rate: target_rate,
+        };
+        if !needs_new_output(self.current_output.as_ref(), &target, verdict) {
             return Ok(());
         }
         if verdict == Some(OutputHealth::Stalled) {
             tracing::warn!("ensure_output: output stalled, re-creating the PipeWire stream");
+            // The sink may be gone or changed (a default sink that moved, a
+            // DAC plugged back in with other rates): see it again.
+            self.sinks = SinkKnowledge::Unresolved;
         }
-        let target_device = self.audio_config.device_name.clone();
 
         // Recover the consumer from the old output (if any) so we can hand it
         // to the new one without touching the mix thread. Audio left in the
         // ring belongs to the old stream and must not reach the new one.
-        self.close_output(Residue::Discard);
+        self.close_output();
+        if self.headless {
+            self.current_output = Some(target);
+            return Ok(());
+        }
         info!(
             "Creating PipeWire output at {}Hz (device: {:?})",
-            target_rate, target_device
+            target.rate, target.device
         );
-        self.open_output(target_rate, target_device.as_deref())
+        let opened = self.open_output(target.rate, target.device.as_deref());
+        if opened.is_err() {
+            // The sink the rate was planned for may not be there any more.
+            self.sinks = SinkKnowledge::Unresolved;
+        }
+        opened
     }
 
     /// The output watch's verdict, `None` while there is no output.
@@ -529,8 +610,10 @@ impl PlaybackEngine {
     }
 
     /// Shut the output down (if any) and take its mixer consumer back. Always
-    /// leaves the engine without an output: no watch, no output rate.
-    fn close_output(&mut self, residue: Residue) {
+    /// leaves the engine without an output: no watch, no output spec. Audio
+    /// still in the mixer ring belongs to the old stream (a stalled one never
+    /// played it) and is discarded.
+    fn close_output(&mut self) {
         if let Some(old_output) = self.audio_output.take() {
             match old_output.shutdown() {
                 Some(consumer) => self.mixer_consumer = Some(consumer),
@@ -539,26 +622,24 @@ impl PlaybackEngine {
                 ),
             }
         }
-        if residue == Residue::Discard {
-            if let Some(consumer) = self.mixer_consumer.as_mut() {
-                discard_residue(consumer, &self.shared.consumed_total);
-            }
+        if let Some(consumer) = self.mixer_consumer.as_mut() {
+            discard_residue(consumer, &self.shared.consumed_total);
         }
         self.output_watch = None;
-        self.current_sample_rate = None;
+        self.current_output = None;
     }
 
     /// Create the output at `rate` from the engine's mixer consumer. On
     /// failure the consumer goes back into `mixer_consumer` (when it could be
     /// recovered) and the output stays absent.
-    fn open_output(&mut self, rate: u32, device: Option<&str>) -> Result<(), PlaybackError> {
+    fn open_output(&mut self, rate: NonZeroU32, device: Option<&str>) -> Result<(), PlaybackError> {
         self.open_output_on(rate, device, None)
     }
 
     /// [`open_output`](Self::open_output) on a named PipeWire remote.
     fn open_output_on(
         &mut self,
-        rate: u32,
+        rate: NonZeroU32,
         device: Option<&str>,
         remote: Option<&str>,
     ) -> Result<(), PlaybackError> {
@@ -568,7 +649,13 @@ impl PlaybackEngine {
                 "the mixer consumer was lost by an earlier failed output start".to_string(),
             )));
         };
-        match PipewireOutput::new_with_remote(consumer, self.shared.clone(), rate, device, remote) {
+        match PipewireOutput::new_with_remote(
+            consumer,
+            self.shared.clone(),
+            rate.get(),
+            device,
+            remote,
+        ) {
             Ok(output) => {
                 self.audio_output = Some(output);
                 // Seeded with the live count: the heartbeat survives output
@@ -577,7 +664,10 @@ impl PlaybackEngine {
                     self.shared.callbacks.load(Ordering::Acquire),
                     Instant::now(),
                 ));
-                self.current_sample_rate = Some(rate);
+                self.current_output = Some(OutputSpec {
+                    device: device.map(str::to_string),
+                    rate,
+                });
                 Ok(())
             }
             Err(StartError { error, consumer }) => {
@@ -608,7 +698,7 @@ impl PlaybackEngine {
                         start_sample: p.boundary_sample,
                         base_ms: 0,
                         output_channels: DEFAULT_CHANNELS,
-                        rate: e.rate,
+                        rate: e.plan.rate.get(),
                     });
                 }
             }
@@ -708,14 +798,15 @@ impl PlaybackEngine {
     fn start_fresh(&mut self, path: &Path, seek_to: Option<usize>) -> Result<(), PlaybackError> {
         self.drop_everything()?;
 
+        let sink = self.sink_rates();
         let OpenedTrack {
             track,
             consumer,
             format,
-            rate,
-        } = open_track(path, self.audio_config.sample_rate, seek_to)?;
+            plan,
+        } = open_track(path, &sink, seek_to)?;
 
-        self.ensure_output(rate)?;
+        self.ensure_output(plan.rate)?;
 
         let base_ms = seek_to.map_or(0, |position| format.position(position).as_millis());
         tracing::info!("Track is ready for playback");
@@ -730,11 +821,11 @@ impl PlaybackEngine {
             TrackEntry {
                 track,
                 path: path.to_path_buf(),
-                rate,
+                plan,
                 format,
             },
         );
-        self.start_playhead(id, start_sample, base_ms, rate);
+        self.start_playhead(id, start_sample, base_ms, plan.rate.get());
         self.command_sender
             .send(MixerCommand::RegisterTrack { slot })
             .map_err(|_| PlaybackError::TaskCancelled)?;
@@ -782,11 +873,16 @@ impl PlaybackEngine {
         if entry.path != path {
             return Ok(false);
         }
-        let rate = entry.rate;
+        let rate = entry.plan.rate;
 
         // A registered preload plays through the existing output; if that is
         // stalled (or gone) fall back to a fresh load, which re-creates it.
-        if !parked && needs_new_output(self.current_sample_rate, rate, self.output_verdict()) {
+        let target = OutputSpec {
+            device: self.audio_config.device_name.clone(),
+            rate,
+        };
+        if !parked && needs_new_output(self.current_output.as_ref(), &target, self.output_verdict())
+        {
             return Ok(false);
         }
 
@@ -830,17 +926,18 @@ impl PlaybackEngine {
         };
 
         self.preload = None;
-        self.start_playhead(id, start_sample, 0, rate);
+        self.start_playhead(id, start_sample, 0, rate.get());
         self.reconcile();
         Ok(true)
     }
 
     /// Decode `path` ahead of time so it can follow the audible track
-    /// gaplessly. It is decoded at its native rate and fills its own ring
-    /// (~1.5 s). If that rate equals the output's it is registered with the
-    /// mixer (sample-accurate switch); otherwise it is *parked* and the
-    /// caller falls back to drain-then-`load_track`. Replaces any existing
-    /// preload. Requires a loaded track.
+    /// gaplessly. It is decoded at the stream rate planned for the selected
+    /// sink (see [`plan_stream`]) and fills its own ring (~1.5 s). If that
+    /// rate equals the output's it is registered with the mixer
+    /// (sample-accurate switch); otherwise it is *parked* and the caller
+    /// falls back to drain-then-`load_track`. Replaces any existing preload.
+    /// Requires a loaded track.
     pub fn preload_track(&mut self, path: &Path) -> Result<TrackId, PlaybackError> {
         self.reconcile();
         if self.playhead.audible().is_none() {
@@ -848,12 +945,13 @@ impl PlaybackEngine {
         }
         self.clear_preload();
 
+        let sink = self.sink_rates();
         let OpenedTrack {
             mut track,
             consumer,
             format,
-            rate,
-        } = open_track(path, self.audio_config.sample_rate, None)?;
+            plan,
+        } = open_track(path, &sink, None)?;
         // Fill the ring now; the decoder blocks when it is full. Independent
         // of the pause flag.
         track.play();
@@ -864,12 +962,12 @@ impl PlaybackEngine {
             TrackEntry {
                 track,
                 path: path.to_path_buf(),
-                rate,
+                plan,
                 format,
             },
         );
 
-        let slot = if self.current_sample_rate == Some(rate) {
+        let slot = if preload_is_registered(self.current_output.as_ref(), plan.rate) {
             let slot = make_slot(id, consumer, &self.tracks[&id].track);
             self.command_sender
                 .send(MixerCommand::RegisterNext { slot })
@@ -877,9 +975,9 @@ impl PlaybackEngine {
             PreloadSlot::Registered
         } else {
             tracing::info!(
-                "Preload at {}Hz differs from output {:?}Hz: parked",
-                rate,
-                self.current_sample_rate
+                "Preload at {}Hz differs from output {:?}: parked",
+                plan.rate,
+                self.current_output
             );
             PreloadSlot::Parked(consumer)
         };
@@ -1069,6 +1167,8 @@ impl PlaybackEngine {
                 .output_watch
                 .as_ref()
                 .map_or(OutputHealth::Absent, OutputWatch::verdict),
+            output_rate: self.current_output.as_ref().map(|o| o.rate.get()),
+            conversion: entry.map(|e| e.plan.conversion),
         }
     }
 
@@ -1118,16 +1218,6 @@ fn within_track(position: PositionMs, duration_ms: u64) -> PositionMs {
     }
 }
 
-/// What to do with audio still in the mixer ring when its consumer comes home
-/// from a closed output.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Residue {
-    /// A hot swap mid-play keeps its buffer.
-    Keep,
-    /// The ring belongs to the old stream (a stalled one never played it).
-    Discard,
-}
-
 /// Throw away everything in the mixer ring and count it as consumed, the same
 /// accounting a serviced flush does, so `produced == consumed + ring_len`
 /// still holds. Only call while no output callback can run. Returns the
@@ -1140,10 +1230,22 @@ fn discard_residue(consumer: &mut HeapConsumer<f32>, consumed_total: &AtomicU64)
     discarded
 }
 
-/// Whether the output must be (re-)created before playing at `target` Hz:
-/// there is none, it runs at another rate, or it is stalled.
-fn needs_new_output(current_rate: Option<u32>, target: u32, verdict: Option<OutputHealth>) -> bool {
-    verdict == Some(OutputHealth::Stalled) || current_rate != Some(target)
+/// Whether the output must be (re-)created before playing as `target`:
+/// there is none, it runs on another device or at another rate, or it is
+/// stalled.
+fn needs_new_output(
+    current: Option<&OutputSpec>,
+    target: &OutputSpec,
+    verdict: Option<OutputHealth>,
+) -> bool {
+    verdict == Some(OutputHealth::Stalled) || current != Some(target)
+}
+
+/// Whether a preloaded track decoded at `rate` can be registered with the
+/// mixer: only when the live output runs at that rate. Otherwise it is parked
+/// until the output is re-created for it.
+fn preload_is_registered(current: Option<&OutputSpec>, rate: NonZeroU32) -> bool {
+    current.is_some_and(|output| output.rate == rate)
 }
 
 /// Whether the engine may report the audible track as finished. `drained` is
@@ -1169,6 +1271,7 @@ impl Drop for PlaybackEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use audio_output::test_support::hz;
     use std::time::{Duration, Instant};
 
     #[test]
@@ -1221,22 +1324,18 @@ mod tests {
 
     /// The layout of a source with `channels` and `rate`, as the engine reads it.
     fn fmt(channels: u32, rate: u32) -> SourceFormat {
-        SourceFormat::of_source(channels, rate, 0).unwrap()
+        SourceFormat::of_source(channels, rate).unwrap()
     }
 
     #[test]
     fn a_source_with_no_channels_has_no_layout() {
-        let err = SourceFormat::of_source(0, 48_000, 48_000).unwrap_err();
+        let err = SourceFormat::of_source(0, 48_000).unwrap_err();
         assert!(matches!(err, PlaybackError::NoFormat("channels")), "{err}");
     }
 
     #[test]
-    fn a_source_with_no_rate_takes_the_fallback_rate_and_with_neither_has_no_layout() {
-        assert_eq!(
-            SourceFormat::of_source(2, 0, 44_100).unwrap(),
-            fmt(2, 44_100)
-        );
-        let err = SourceFormat::of_source(2, 0, 0).unwrap_err();
+    fn a_source_with_no_rate_has_no_layout() {
+        let err = SourceFormat::of_source(2, 0).unwrap_err();
         assert!(
             matches!(err, PlaybackError::NoFormat("sample rate")),
             "{err}"
@@ -1396,7 +1495,10 @@ mod tests {
                 TrackEntry {
                     track: Track::new_test().expect("test track"),
                     path: PathBuf::from(format!("/test/{id}")),
-                    rate: 48_000,
+                    plan: StreamPlan {
+                        rate: hz(48_000),
+                        conversion: Conversion::Unchecked,
+                    },
                     format: fmt(2, 48_000),
                 },
             );
@@ -1457,7 +1559,7 @@ mod tests {
         let engine = PlaybackEngine::new(config_path).expect("engine created");
         let config = engine.get_output();
         assert_eq!(config.device_name, None);
-        assert_eq!(config.sample_rate, 192_000);
+        assert_eq!(config.sample_rate, None);
     }
 
     /// Verify that a pre-existing config file is loaded on construction.
@@ -1467,7 +1569,7 @@ mod tests {
         let config_path = tmp.path().join("audio_config.json");
         let saved = AudioOutputConfig {
             device_name: Some("test-device".to_string()),
-            sample_rate: 48_000,
+            sample_rate: None,
         };
         save_audio_config(&config_path, &saved).expect("save");
 
@@ -1809,14 +1911,429 @@ mod tests {
         assert_eq!(engine.status().output, OutputHealth::Starting);
     }
 
+    fn spec(device: Option<&str>, rate: u32) -> OutputSpec {
+        OutputSpec {
+            device: device.map(str::to_string),
+            rate: hz(rate),
+        }
+    }
+
     #[test]
     fn needs_new_output_table() {
         use OutputHealth::{Running, Stalled, Starting};
-        assert!(needs_new_output(Some(44_100), 44_100, Some(Stalled)));
-        assert!(!needs_new_output(Some(44_100), 44_100, Some(Running)));
-        assert!(!needs_new_output(Some(44_100), 44_100, Some(Starting)));
-        assert!(needs_new_output(None, 44_100, None));
-        assert!(needs_new_output(Some(48_000), 44_100, Some(Running)));
+        let dac = spec(Some("dac"), 44_100);
+        assert!(needs_new_output(Some(&dac), &dac, Some(Stalled)));
+        assert!(!needs_new_output(Some(&dac), &dac, Some(Running)));
+        assert!(!needs_new_output(Some(&dac), &dac, Some(Starting)));
+        assert!(needs_new_output(None, &dac, None));
+        assert!(needs_new_output(
+            Some(&spec(Some("dac"), 48_000)),
+            &dac,
+            Some(Running)
+        ));
+    }
+
+    #[test]
+    fn the_same_rate_on_another_device_needs_a_new_output() {
+        use OutputHealth::Running;
+        assert!(needs_new_output(
+            Some(&spec(Some("dac"), 44_100)),
+            &spec(Some("headphones"), 44_100),
+            Some(Running)
+        ));
+        assert!(needs_new_output(
+            Some(&spec(None, 44_100)),
+            &spec(Some("dac"), 44_100),
+            Some(Running)
+        ));
+    }
+
+    #[test]
+    fn a_preload_is_registered_only_at_the_output_rate() {
+        assert!(preload_is_registered(
+            Some(&spec(Some("dac"), 48_000)),
+            hz(48_000)
+        ));
+        assert!(!preload_is_registered(
+            Some(&spec(Some("dac"), 44_100)),
+            hz(48_000)
+        ));
+        assert!(!preload_is_registered(None, hz(48_000)));
+    }
+
+    /// The rate of the audible track's entry.
+    fn audible_rate(engine: &PlaybackEngine) -> u32 {
+        let id = engine.audible_track_id().expect("an audible track");
+        engine.tracks[&id].plan.rate.get()
+    }
+
+    #[test]
+    fn switching_output_mid_track_plans_the_rate_for_the_new_sink() {
+        let (mut engine, _tmp) = headless_engine_playing_medium();
+        pull_until(&mut engine, "the start to play", |s| {
+            s.position_ms.is_some_and(|p| p >= 1_000)
+        });
+        let before = engine.status().position_ms.expect("a position");
+        assert_eq!(audible_rate(&engine), 48_000, "the fixture is 48 kHz");
+
+        // The new sink takes only 96 kHz: the engine resamples to it.
+        engine
+            .apply_output("hi-res-dac".to_string(), SinkRates::discrete(&[96_000]))
+            .expect("switch output");
+
+        assert_eq!(audible_rate(&engine), 96_000);
+        let status = engine.status();
+        assert_eq!(
+            status.output_rate,
+            Some(audible_rate(&engine)),
+            "the output runs at the rate the track is decoded to"
+        );
+        assert_ne!(status.output_rate, Some(768_000));
+        assert_eq!(
+            status.conversion,
+            Some(Conversion::Resampled {
+                from: hz(48_000),
+                to: hz(96_000)
+            })
+        );
+        let after = status.position_ms.expect("a position");
+        assert!(
+            after.abs_diff(before) <= 200,
+            "continues from {before} ms, resumed at {after} ms"
+        );
+        assert!(!engine.is_paused(), "a playing track keeps playing");
+        pull_until(&mut engine, "the track to play on", |s| {
+            s.position_ms.is_some_and(|p| p >= before + 1_000)
+        });
+        assert_eq!(
+            engine.get_output().device_name.as_deref(),
+            Some("hi-res-dac")
+        );
+    }
+
+    #[test]
+    fn a_wide_range_sink_gets_the_track_rate_never_its_maximum() {
+        let (mut engine, _tmp) = headless_engine_playing_medium();
+        engine
+            .apply_output("fosi".to_string(), SinkRates::range(44_100, 768_000))
+            .expect("switch output");
+
+        assert_eq!(audible_rate(&engine), 48_000);
+        let status = engine.status();
+        assert_eq!(status.conversion, Some(Conversion::BitPerfect));
+        assert_eq!(
+            status.output_rate,
+            Some(audible_rate(&engine)),
+            "the stream is opened at the track rate"
+        );
+        assert_ne!(status.output_rate, Some(768_000));
+        assert!(engine.tracks.values().all(|e| e.plan.rate != hz(768_000)));
+    }
+
+    /// A preload that was registered at the old output's rate is gone after
+    /// an output switch; preloading again plans it for the new sink and
+    /// registers it with the new output.
+    #[test]
+    fn gapless_preload_is_planned_again_after_an_output_switch() {
+        let (mut engine, _tmp) = headless_engine_playing_medium();
+        let first = engine
+            .preload_track(&fixture("short.flac"))
+            .expect("preload");
+        assert!(
+            matches!(
+                engine.preload,
+                Some(Preload {
+                    slot: PreloadSlot::Registered,
+                    ..
+                })
+            ),
+            "at the output's rate, so registered"
+        );
+        assert_eq!(engine.tracks[&first].plan.rate, hz(48_000));
+
+        engine
+            .apply_output("hi-res-dac".to_string(), SinkRates::discrete(&[96_000]))
+            .expect("switch output");
+        assert!(engine.preload.is_none(), "the switch drops the preload");
+        assert_eq!(engine.next_track_id(), None);
+
+        let second = engine
+            .preload_track(&fixture("short.flac"))
+            .expect("preload again");
+        assert_eq!(engine.tracks[&second].plan.rate, hz(96_000));
+        assert_eq!(engine.status().output_rate, Some(96_000));
+        assert!(
+            matches!(
+                engine.preload,
+                Some(Preload {
+                    slot: PreloadSlot::Registered,
+                    ..
+                })
+            ),
+            "at the new output's rate, so registered again"
+        );
+        assert_eq!(engine.next_track_id(), Some(second));
+    }
+
+    /// What a test PipeWire answers when the engine asks for a sink.
+    #[derive(Clone, Default)]
+    struct FakePipewire {
+        /// `pw-dump` works.
+        up: Arc<AtomicBool>,
+        /// The sink there is, if any.
+        sink: Arc<std::sync::Mutex<Option<AudioSink>>>,
+        /// The devices asked for so far.
+        asked: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+    }
+
+    impl FakePipewire {
+        fn up_with(sink: Option<AudioSink>) -> Self {
+            let pw = Self::default();
+            pw.set(true, sink);
+            pw
+        }
+
+        fn set(&self, up: bool, sink: Option<AudioSink>) {
+            self.up.store(up, Ordering::Release);
+            *self.sink.lock().unwrap() = sink;
+        }
+
+        fn asked(&self) -> Vec<Option<String>> {
+            self.asked.lock().unwrap().clone()
+        }
+
+        fn lookup(&self) -> SinkLookup {
+            let pw = self.clone();
+            Box::new(move |device| {
+                pw.asked.lock().unwrap().push(device.map(str::to_string));
+                if !pw.up.load(Ordering::Acquire) {
+                    return Err(AudioOutputError::AudioDevice("pw-dump failed".to_string()));
+                }
+                Ok(pw.sink.lock().unwrap().clone())
+            })
+        }
+    }
+
+    fn sink(name: &str, rates: SinkRates) -> AudioSink {
+        AudioSink {
+            id: 1,
+            name: name.to_string(),
+            description: String::new(),
+            max_sample_rate: rates.max().map_or(48_000, NonZeroU32::get),
+            rates,
+        }
+    }
+
+    /// The sink a test PipeWire has: a USB DAC accepting `rates`.
+    fn usb_dac(rates: SinkRates) -> Option<AudioSink> {
+        Some(sink("usb-dac", rates))
+    }
+
+    /// A headless engine that asks `pw` about sinks.
+    fn headless_engine_on(pw: &FakePipewire) -> (PlaybackEngine, tempfile::TempDir) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut engine =
+            PlaybackEngine::new_headless(tmp.path().join("audio_config.json")).expect("engine");
+        engine.lookup = pw.lookup();
+        (engine, tmp)
+    }
+
+    fn load_medium(engine: &mut PlaybackEngine) {
+        block_on(engine.load_track(&fixture("medium.flac"))).expect("load the fixture");
+    }
+
+    /// The boot race: PipeWire (or the USB sink) is not there when the engine
+    /// starts. Asking once at construction left every track unchecked.
+    #[test]
+    fn a_sink_that_is_not_up_at_the_first_track_is_resolved_for_the_next() {
+        let pw = FakePipewire::default();
+        let (mut engine, _tmp) = headless_engine_on(&pw);
+
+        load_medium(&mut engine);
+        assert_eq!(engine.status().conversion, Some(Conversion::Unchecked));
+
+        pw.set(true, usb_dac(SinkRates::discrete(&[96_000])));
+        load_medium(&mut engine);
+        let status = engine.status();
+        assert_eq!(
+            status.conversion,
+            Some(Conversion::Resampled {
+                from: hz(48_000),
+                to: hz(96_000)
+            })
+        );
+        assert_eq!(status.output_rate, Some(96_000));
+    }
+
+    #[test]
+    fn a_sink_that_does_not_exist_yet_stays_unresolved_and_is_asked_again() {
+        let pw = FakePipewire::up_with(None);
+        let (mut engine, _tmp) = headless_engine_on(&pw);
+
+        load_medium(&mut engine);
+        load_medium(&mut engine);
+        assert_eq!(pw.asked().len(), 2, "not found is asked about again");
+        assert_eq!(engine.status().conversion, Some(Conversion::Unchecked));
+
+        pw.set(true, usb_dac(SinkRates::range(44_100, 96_000)));
+        load_medium(&mut engine);
+        assert_eq!(engine.status().conversion, Some(Conversion::BitPerfect));
+    }
+
+    #[test]
+    fn a_resolved_sink_is_not_asked_again() {
+        let pw = FakePipewire::up_with(usb_dac(SinkRates::range(44_100, 96_000)));
+        let (mut engine, _tmp) = headless_engine_on(&pw);
+
+        load_medium(&mut engine);
+        load_medium(&mut engine);
+        let short = fixture("short.flac");
+        engine.preload_track(&short).expect("preload");
+
+        assert_eq!(pw.asked().len(), 1);
+    }
+
+    /// With no device configured, a changed default sink (or a DAC plugged
+    /// back in with other rates) is only seen if a resolved sink can expire:
+    /// a stalled output being re-created is the moment it does.
+    #[test]
+    fn re_creating_a_stalled_output_asks_for_the_sink_again() {
+        let pw = FakePipewire::up_with(usb_dac(SinkRates::range(44_100, 96_000)));
+        let (mut engine, _tmp) = headless_engine_on(&pw);
+        load_medium(&mut engine);
+        engine.play().expect("play");
+        let t0 = Instant::now();
+        engine.start_output_watch_at(t0);
+        engine.reconcile_at(t0 + Duration::from_millis(1100));
+        assert_eq!(engine.status().output, OutputHealth::Stalled);
+        assert_eq!(pw.asked().len(), 1);
+
+        pw.set(true, usb_dac(SinkRates::discrete(&[96_000])));
+        load_medium(&mut engine);
+        load_medium(&mut engine);
+
+        assert_eq!(pw.asked().len(), 2, "asked again after the stall");
+        assert_eq!(
+            engine.status().conversion,
+            Some(Conversion::Resampled {
+                from: hz(48_000),
+                to: hz(96_000)
+            })
+        );
+    }
+
+    #[test]
+    fn a_sink_that_lists_no_rates_is_resolved_as_unknown_not_asked_again() {
+        let pw = FakePipewire::up_with(usb_dac(SinkRates::Unknown));
+        let (mut engine, _tmp) = headless_engine_on(&pw);
+
+        load_medium(&mut engine);
+        load_medium(&mut engine);
+
+        assert_eq!(pw.asked().len(), 1);
+        assert_eq!(engine.status().conversion, Some(Conversion::Unchecked));
+    }
+
+    #[test]
+    fn without_a_selected_device_the_default_sink_is_asked_for() {
+        let pw = FakePipewire::up_with(usb_dac(SinkRates::discrete(&[96_000])));
+        let (mut engine, _tmp) = headless_engine_on(&pw);
+
+        load_medium(&mut engine);
+
+        assert_eq!(pw.asked(), vec![None]);
+        assert_eq!(audible_rate(&engine), 96_000);
+    }
+
+    #[test]
+    fn with_a_selected_device_that_device_is_asked_for() {
+        let pw = FakePipewire::up_with(usb_dac(SinkRates::discrete(&[96_000])));
+        let (mut engine, _tmp) = headless_engine_on(&pw);
+        engine.audio_config.device_name = Some("dac".to_string());
+
+        load_medium(&mut engine);
+
+        assert_eq!(pw.asked(), vec![Some("dac".to_string())]);
+    }
+
+    #[test]
+    fn a_preload_is_planned_for_a_sink_resolved_by_then() {
+        let pw = FakePipewire::default();
+        let (mut engine, _tmp) = headless_engine_on(&pw);
+        load_medium(&mut engine);
+
+        pw.set(true, usb_dac(SinkRates::discrete(&[96_000])));
+        let short = fixture("short.flac");
+        let id = engine.preload_track(&short).expect("preload");
+
+        assert_eq!(engine.tracks[&id].plan.rate, hz(96_000));
+        assert!(
+            engine.preload.as_ref().is_some_and(Preload::is_parked),
+            "96 kHz is not the 48 kHz output: parked"
+        );
+    }
+
+    #[test]
+    fn set_output_looks_the_sink_up_and_plays_on_at_its_rate() {
+        let pw = FakePipewire::up_with(usb_dac(SinkRates::discrete(&[96_000])));
+        let (mut engine, _tmp) = headless_engine_on(&pw);
+        load_medium(&mut engine);
+        engine.play().expect("play");
+
+        let config = engine.set_output("dac".to_string()).expect("set output");
+
+        assert_eq!(config.device_name.as_deref(), Some("dac"));
+        assert_eq!(audible_rate(&engine), 96_000);
+        assert_eq!(engine.status().output_rate, Some(96_000));
+        assert!(!engine.is_paused());
+        assert_eq!(pw.asked().last(), Some(&Some("dac".to_string())));
+    }
+
+    #[test]
+    fn set_output_to_a_missing_sink_changes_nothing() {
+        let pw = FakePipewire::up_with(None);
+        let (mut engine, _tmp) = headless_engine_on(&pw);
+        load_medium(&mut engine);
+
+        let result = engine.set_output("gone".to_string());
+
+        assert!(
+            matches!(result, Err(PlaybackError::AudioOutput(_))),
+            "{result:?}"
+        );
+        assert_eq!(engine.get_output().device_name, None);
+        assert_eq!(audible_rate(&engine), 48_000);
+    }
+
+    #[test]
+    fn switching_output_while_paused_stays_paused_at_the_same_place() {
+        let (mut engine, _tmp) = headless_engine_playing_medium();
+        pull_until(&mut engine, "the start to play", |s| {
+            s.position_ms.is_some_and(|p| p >= 1_000)
+        });
+        engine.stop().expect("pause");
+        let before = engine.status().position_ms.expect("a position");
+
+        engine
+            .apply_output("dac".to_string(), SinkRates::Unknown)
+            .expect("switch output");
+
+        assert!(engine.is_paused());
+        let after = engine.status().position_ms.expect("a position");
+        assert!(
+            after.abs_diff(before) <= 200,
+            "{before} ms became {after} ms"
+        );
+    }
+
+    #[test]
+    fn switching_output_with_nothing_loaded_only_records_the_device() {
+        let (mut engine, _tmp) = engine_with_tempdir();
+        engine
+            .apply_output("dac".to_string(), SinkRates::Unknown)
+            .expect("switch output");
+        assert_eq!(engine.get_output().device_name.as_deref(), Some("dac"));
+        assert!(engine.audible_track_id().is_none());
     }
 
     #[test]
@@ -1840,29 +2357,16 @@ mod tests {
             producer.push(0.5).unwrap();
         }
         engine.mixer_consumer = Some(consumer);
-        engine.close_output(Residue::Discard);
+        engine.close_output();
         assert_eq!(engine.shared.consumed_total.load(Ordering::Acquire), 10);
         assert!(engine.mixer_consumer.as_ref().unwrap().is_empty());
-    }
-
-    #[test]
-    fn closing_with_keep_leaves_the_ring_alone() {
-        let (mut engine, _tmp) = engine_with_tempdir();
-        let (mut producer, consumer) = HeapRb::<f32>::new(64).split();
-        for _ in 0..10 {
-            producer.push(0.5).unwrap();
-        }
-        engine.mixer_consumer = Some(consumer);
-        engine.close_output(Residue::Keep);
-        assert_eq!(engine.shared.consumed_total.load(Ordering::Acquire), 0);
-        assert_eq!(engine.mixer_consumer.as_ref().unwrap().len(), 10);
     }
 
     #[test]
     fn failed_open_keeps_the_consumer_reports_absent_and_retries() {
         let (mut engine, _tmp) = engine_with_tempdir();
         for _ in 0..2 {
-            let r = engine.open_output_on(44_100, None, Some("mdma-test-no-such-remote"));
+            let r = engine.open_output_on(hz(44_100), None, Some("mdma-test-no-such-remote"));
             assert!(
                 matches!(r, Err(PlaybackError::NoAudioOutput(_))),
                 "got {r:?}"
@@ -1872,7 +2376,7 @@ mod tests {
                 "the consumer is handed back for the next attempt"
             );
             assert!(engine.audio_output.is_none());
-            assert_eq!(engine.current_sample_rate, None);
+            assert_eq!(engine.current_output, None);
             engine.reconcile();
             assert_eq!(engine.status().output, OutputHealth::Absent);
         }
@@ -1882,7 +2386,7 @@ mod tests {
     fn open_without_a_consumer_is_an_error_not_ok() {
         let (mut engine, _tmp) = engine_with_tempdir();
         engine.mixer_consumer = None;
-        let r = engine.open_output(44_100, None);
+        let r = engine.open_output(hz(44_100), None);
         assert!(
             matches!(r, Err(PlaybackError::NoAudioOutput(_))),
             "got {r:?}"
@@ -1986,34 +2490,13 @@ mod tests {
         );
     }
 
-    /// select_target_rate passes source rate through without clamping (no 192 kHz ceiling).
+    /// A source rate the sink supports is the stream rate, however high.
     #[test]
-    fn select_target_rate_passes_through_high_rate() {
-        assert_eq!(select_target_rate(384_000, 192_000), 384_000);
-    }
-
-    /// select_target_rate passes through source rate when below default.
-    #[test]
-    fn select_target_rate_passes_through_44100() {
-        assert_eq!(select_target_rate(44_100, 192_000), 44_100);
-    }
-
-    /// select_target_rate passes through 96 kHz (common hi-res rate).
-    #[test]
-    fn select_target_rate_passes_through_96000() {
-        assert_eq!(select_target_rate(96_000, 192_000), 96_000);
-    }
-
-    /// select_target_rate falls back to default when source rate is zero.
-    #[test]
-    fn select_target_rate_zero_source_falls_back_to_max() {
-        assert_eq!(select_target_rate(0, 192_000), 192_000);
-    }
-
-    /// select_target_rate passes through exact default rate.
-    #[test]
-    fn select_target_rate_at_ceiling_is_unchanged() {
-        assert_eq!(select_target_rate(192_000, 192_000), 192_000);
+    fn open_track_plans_the_source_rate_when_the_sink_supports_it() {
+        let sink = SinkRates::range(44_100, 768_000);
+        let opened = open_track(&fixture("short.flac"), &sink, None).expect("open");
+        assert_eq!(opened.plan.rate, hz(48_000));
+        assert_eq!(opened.plan.conversion, Conversion::BitPerfect);
     }
 
     /// With a full mixer ring (the old blocking-push scenario), an acked

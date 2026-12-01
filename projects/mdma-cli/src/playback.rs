@@ -6,7 +6,7 @@ use color_eyre::eyre::eyre;
 use color_eyre::Result;
 use hicli::Arg;
 use library_ipc_client::ContentHash;
-use mdma_client::{Deck, PlaybackBackend};
+use mdma_client::{AudioOutputConfig, Deck, PlaybackBackend, RateConversion};
 use track_formatter::short_hash;
 
 /// Start playback from the queue (use `mdma queue append <hash>` to enqueue tracks)
@@ -187,11 +187,8 @@ pub(crate) fn set_output(name: OutputNameArg, ctx: &Ctx) -> Result<()> {
     let playback = ctx.node().playback()?;
     let cfg = playback.set_audio_output(name).map_err(display_error)?;
     let device = cfg.device_name.as_deref().unwrap_or("auto");
-    let rate = cfg
-        .sample_rate
-        .map(|r| r.to_string())
-        .unwrap_or_else(|| "?".to_string());
-    println!("Audio output set to: {} ({}Hz)", device, rate);
+    let stream = describe_stream(&cfg);
+    println!("Audio output set to: {device} ({stream})");
     Ok(())
 }
 
@@ -201,18 +198,69 @@ pub(crate) fn get_output(ctx: &Ctx) -> Result<()> {
     let playback = ctx.node().playback()?;
     let cfg = playback.get_audio_output().map_err(display_error)?;
     let device = cfg.device_name.as_deref().unwrap_or("auto");
-    let rate = cfg
-        .sample_rate
-        .map(|r| r.to_string())
-        .unwrap_or_else(|| "?".to_string());
-    println!("{} ({}Hz)", device, rate);
+    println!("{device} ({})", describe_stream(&cfg));
     Ok(())
+}
+
+/// How the output stream runs now: its rate, and how the track gets there
+/// when the source says.
+fn describe_stream(cfg: &AudioOutputConfig) -> String {
+    let Some(rate) = cfg.sample_rate else {
+        return "no output".to_string();
+    };
+    match cfg.conversion {
+        None => format!("{rate} Hz"),
+        Some(RateConversion::BitPerfect) => format!("{rate} Hz (bit-perfect)"),
+        Some(RateConversion::Resampled { from, .. }) => {
+            format!("{rate} Hz (resampled from {from})")
+        }
+        Some(RateConversion::Unchecked) => format!("{rate} Hz (unchecked)"),
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::OutputNameArg;
+    use super::{describe_stream, OutputNameArg};
     use crate::test_support::run_arg;
+    use mdma_client::{AudioOutputConfig, RateConversion};
+
+    fn config(sample_rate: Option<u32>, conversion: Option<RateConversion>) -> AudioOutputConfig {
+        AudioOutputConfig {
+            device_name: Some("dac".to_string()),
+            sample_rate,
+            channels: None,
+            conversion,
+        }
+    }
+
+    #[test]
+    fn no_stream_rate_says_there_is_no_output() {
+        assert_eq!(describe_stream(&config(None, None)), "no output");
+    }
+
+    #[test]
+    fn the_stream_rate_and_how_the_track_gets_there_are_shown() {
+        let bit_perfect = config(Some(44_100), Some(RateConversion::BitPerfect));
+        assert_eq!(describe_stream(&bit_perfect), "44100 Hz (bit-perfect)");
+        let resampled = config(
+            Some(48_000),
+            Some(RateConversion::Resampled {
+                from: 44_100,
+                to: 48_000,
+            }),
+        );
+        assert_eq!(
+            describe_stream(&resampled),
+            "48000 Hz (resampled from 44100)"
+        );
+        let unchecked = config(Some(44_100), Some(RateConversion::Unchecked));
+        assert_eq!(describe_stream(&unchecked), "44100 Hz (unchecked)");
+    }
+
+    #[test]
+    fn a_source_that_does_not_say_how_gives_just_the_rate() {
+        assert_eq!(describe_stream(&config(Some(96_000), None)), "96000 Hz");
+    }
 
     #[test]
     fn output_name_arg_parser_reads_a_positional() {

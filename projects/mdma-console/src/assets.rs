@@ -46,7 +46,27 @@ const ASSETS: &[Asset] = &[
         content_type: JS,
         body: include_str!("../static/js/logic.js"),
     },
-    // Feature modules. Each phase owns whole files; each registers its own routes on import.
+    Asset {
+        path: "js/format.js",
+        content_type: JS,
+        body: include_str!("../static/js/format.js"),
+    },
+    Asset {
+        path: "js/routeMatch.js",
+        content_type: JS,
+        body: include_str!("../static/js/routeMatch.js"),
+    },
+    Asset {
+        path: "js/errors.js",
+        content_type: JS,
+        body: include_str!("../static/js/errors.js"),
+    },
+    Asset {
+        path: "js/poll.js",
+        content_type: JS,
+        body: include_str!("../static/js/poll.js"),
+    },
+    // Feature modules. Each phase owns whole files; each registers its own routes in its init(), which app.js calls.
     Asset {
         path: "js/player.js",
         content_type: JS,
@@ -235,7 +255,9 @@ mod tests {
 
     /// Budgets are for what goes over the wire: gzipped bytes.
     const CSS_BUDGET_GZ: usize = 15 * 1024;
-    const JS_BUDGET_GZ: usize = 86 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
+    // Raised deliberately (89 to 92 KiB) for Step 1b of the console test-debt plan (ADR-040): errors.js and
+    // poll.js each pay their own gzip and import cost. The budget is re-baselined per step.
+    const JS_BUDGET_GZ: usize = 92 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
     /// The only external-looking URL allowed: the SVG namespace, which is an identifier, not a request.
     const SVG_NS: &str = "http://www.w3.org/2000/svg";
 
@@ -285,7 +307,9 @@ mod tests {
         let mut out = Vec::new();
         for line in js.lines() {
             let line = line.trim_start();
-            if line.starts_with("export ") && line.contains(" from ") {
+            if (line.starts_with("export {") || line.starts_with("export *"))
+                && line.contains("from \"")
+            {
                 return Err(format!("re-export is not allowed: {line}"));
             }
             if !line.starts_with("import ") && !line.starts_with("} from ") {
@@ -318,7 +342,22 @@ mod tests {
         assert!(scan_imports("import { a } from './a.js';").is_err());
         assert!(scan_imports("export { a } from \"./a.js\";").is_err());
         assert!(scan_imports("export * from \"./a.js\";").is_err());
+        assert!(scan_imports("export * from \"./a.js\"").is_err());
+        assert!(scan_imports("export { a } from \"./a.js\"").is_err());
         assert!(scan_imports("const m = await import(\"./a.js\");").is_err());
+    }
+
+    #[test]
+    fn import_scan_allows_exports_whose_text_says_from() {
+        assert!(scan_imports("export const x = () => \"a from b\";")
+            .unwrap()
+            .is_empty());
+        assert!(
+            scan_imports("export function f() {\n  return \"sent from \" + who;\n}")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(scan_imports("export { plural };").unwrap().is_empty());
     }
 
     /// Resolve a relative import against the importing asset's path.
