@@ -24,6 +24,8 @@ Production deployment infrastructure for MDMA music system on Raspberry Pi 5 har
 
 **Package-Driven Deployment:** All application changes are delivered via xbps packages built in CI. System configuration is managed via provisioning scripts and beacon, not configuration management tools.
 
+**Official Tools First:** Deploy release packages through the product's own update path: the console Updates page (`POST /check-updates`, `POST /update/<package>` on port 80; python3 `urllib` on the Pi, no curl), or the beacon's update button on an unprovisioned unit. SSH is for read-only verification (`xbps-query -l | grep mdma`, `sv status`, logs). Manual `xbps-install`/`sv restart` is a fallback only when the official path is broken, only with Joakim's OK, and recorded as a workaround. Every deploy, stage2 or prod, is a rehearsal of the release process: a failure or rough edge in the official path is a finding, so stop, report and file an issue. See RELEASING.md step 10. develop builds go to stage2 via the `just deploy-*` recipes (the dev loop).
+
 ## Quick Start - Beacon Provisioning
 
 ### Method 1: Setup Script (Current Recommended)
@@ -479,7 +481,7 @@ The secondary drive serves transcoded audio to CDJ-900/2000 players over the net
 
 ```
 Git push → GitHub Actions → just pkg-build-all (cargo-zigbuild cross-compile +
-xbps-create per service) → Upload to repository → Units update with xbps-install -Su
+xbps-create per service) → Upload to repository → Units update through the console Updates page (RELEASING.md step 10)
 ```
 
 **Time from push to live: 2-5 minutes**
@@ -605,11 +607,14 @@ git push
 
 # Wait for GitHub Actions (~3 min)
 
-# On Pi
+# On the unit: use the beacon's update button at http://welcome-to-mdma.local
+# Verify read-only over SSH:
 ssh root@welcome-to-mdma.local
-xbps-install -Suy
-sv restart beacon
+xbps-query -l | grep beacon
+sv status beacon
 ```
+
+If the update button is broken: stop, report, file an issue. Manual `xbps-install -u beacon` + `sv restart beacon` only with Joakim's OK, recorded as a workaround.
 
 ## Best Practices
 
@@ -889,6 +894,6 @@ For alternative configurations, adapt accordingly.
 **Package Repository:**
 - Hosted on GitHub Pages
 - URL: `https://johlrogge.github.io/modular-digital-music-array/aarch64`
-- Units can update with: `xbps-install -Su`
+- Units update through the console Updates page (manual `xbps-install -Su` is a fallback, see Official Tools First)
 
 **Current Status:** Beacon builds and deploys successfully, golden image workflow under development.

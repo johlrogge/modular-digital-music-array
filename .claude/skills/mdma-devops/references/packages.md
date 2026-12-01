@@ -280,90 +280,44 @@ repository=https://yourusername.github.io/mdma/aarch64
 
 ## Update Workflow
 
-### Manual Update (Safe)
+### Official Update (Console Updates Page)
+
+Always use the official tools unless they are broken. Every deploy, stage2 or prod, is a
+rehearsal of the release process; a failure or rough edge in the official path is a finding
+(file an issue, don't paper over it).
+
+Through the console (Settings > Updates), or the same routes on the node (port 80, no base
+path; python3 `urllib`, no curl on the Pi):
+
+- `POST /check-updates`: `xbps-install -S`, then `-Sun`, filtered to `mdma-*` and `beacon`.
+- `POST /update/<package>`: `xbps-install -uy <package>`, then `sv restart` of the service
+  with the same name. Update `mdma-console` last (it restarts itself; the page waits for
+  `/health` and reloads).
+- `GET /api/packages`: installed versions and pending updates.
+
+Breaking-protocol releases need all `mdma-*` packages updated together before judging health.
+develop builds go to stage2 via the `just deploy-*` recipes (the dev loop), not this path.
+See RELEASING.md step 10.
+
+Verify read-only over SSH:
 
 ```bash
-ssh mdma@mdma-909-studio.local
-
-# Check for updates
-xbps-install -Sn
-
-# Review changes
-xbps-install -Sun
-
-# Apply updates (after confirming no audio playback)
-sudo xbps-install -Su
-
-# Verify health
-mdma-health-check
+xbps-query -l | grep mdma
+sudo sv status /var/service/mdma-*
 ```
 
-### Automated Update (Deploy First Philosophy)
+### Fallback and Rollback (Joakim's OK, record as workaround)
 
-**mdma-update wrapper script** (shipped in mdma-common package):
+Only when the official path is broken: stop, report, file an issue first. With Joakim's OK:
 
 ```bash
-#!/bin/bash
-set -e
-
-# Check if audio is active
-if pgrep -f mdma-909 > /dev/null; then
-    echo "⚠️  MDMA services running. Stop playback first."
-    exit 1
-fi
-
-# Snapshot current package versions
-xbps-query -l > /var/lib/mdma/snapshots/pre-update-$(date +%s).txt
-
-# Update package database
+# Manual update (fallback)
 xbps-install -S
+xbps-install -u mdma-library          # per package, console last
+sv restart mdma-library
 
-# Check for updates
-if xbps-install -Sn | grep -q mdma; then
-    echo "📦 Updates available:"
-    xbps-install -Sun | grep mdma
-    
-    # Apply updates
-    xbps-install -Su
-    
-    echo "✅ Update complete"
-    
-    # Run health check
-    if mdma-health-check; then
-        echo "✅ Health check passed"
-    else
-        echo "❌ Health check failed - consider rollback"
-        exit 1
-    fi
-else
-    echo "✅ No updates available"
-fi
-```
-
-Usage:
-```bash
-mdma-update
-```
-
-### Rollback Procedure
-
-If an update breaks the system:
-
-```bash
-# View snapshot history
-ls -lh /var/lib/mdma/snapshots/
-
-# Check what changed
-diff /var/lib/mdma/snapshots/pre-update-{previous}.txt \
-     /var/lib/mdma/snapshots/pre-update-{latest}.txt
-
-# Downgrade specific package
-xbps-install -f mdma-909-0.0.9_1
-
-# Or restore entire snapshot
-while read pkg; do
-    xbps-install -f "$pkg"
-done < /var/lib/mdma/snapshots/pre-update-{previous}.txt
+# Downgrade a package (rollback; there is no official rollback yet, worth an issue)
+xbps-install -f mdma-playback-0.7.0_1
 ```
 
 ## Health Check Implementation

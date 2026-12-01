@@ -74,10 +74,15 @@ GitHub Actions on the `master` push:
 
 ### 9. Verify on Pi
 
+Deploy through the console Updates page (check for updates, then update each `mdma-*`
+package, console last), or trigger `POST /check-updates` and `POST /update/<package>` on the
+node. Do not deploy with SSH `xbps-install`: every deploy rehearses the release process, and a
+failure in the official path is an issue to file. See RELEASING.md step 10.
+
+Verify read-only over SSH:
+
 ```bash
 ssh -4 -i ~/.ssh/mdma_pi admin@mdma-909.local
-sudo xbps-install -Su
-# Verify new versions installed
 xbps-query -l | grep mdma
 ```
 

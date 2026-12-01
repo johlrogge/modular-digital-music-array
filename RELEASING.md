@@ -161,29 +161,69 @@ Monitor the Actions run and verify it completes without errors before proceeding
 
 ### 10. Deploy and verify on Pi
 
-Dispatch **devops** to update packages (use `mcp__ssh__ssh_run` with host `pi`):
+**Rule: always use the official mdma tools unless they are broken.** Every deploy, stage2 or
+prod, is a rehearsal of the release process. The official update path is the console's
+Updates page (Settings > Updates). Do not deploy with SSH `xbps-install` and `sv restart`:
+that bypasses the path users rely on.
+
+**Stage2 first.** Install the release on stage2 through the console Updates path as a
+rehearsal, then do the same on prod. (develop builds reach stage2 through the `just deploy-*`
+recipes, the dev loop; release packages never do.)
+
+Deploy through the console, in this order:
+
+1. Check for updates (`POST /check-updates`: `xbps-install -S`, then `-Sun`, filtered to
+   `mdma-*` and `beacon`).
+2. Update each `mdma-*` package (`POST /update/<package>`: `xbps-install -uy <package>`,
+   then `sv restart` of the service with the same name). The console does not restart
+   anything else, and a failed restart is only logged, so the response is still 200.
+3. Update `mdma-console` last. It restarts itself, so the request never answers; the page
+   expects the dropped connection, waits for `/health` and reloads.
+
+Joakim can click it. Otherwise **devops** triggers the same routes on the Pi against
+`localhost` (console listens on port 80, no base path; python3 `urllib`, there is no curl on
+the Pi):
 
 ```
-sudo xbps-install -Su
+python3 -c "import urllib.request as u; print(u.urlopen(u.Request('http://localhost/check-updates', method='POST')).status)"
+python3 -c "import urllib.request as u; print(u.urlopen(u.Request('http://localhost/update/mdma-library', method='POST')).status)"
 ```
 
-After install, services do NOT restart automatically. Restart in dependency order using
-`mcp__ssh__ssh_run`:
+`GET /api/packages` lists installed versions and pending updates. The page reports results
+as a toast per action ("Updated <pkg>" or the failure) and a summary line ("N updates
+available").
 
-```
-sudo sv restart mdma-library
-sudo sv restart mdma-audio
-sudo sv restart mdma-playback
-sudo sv restart mdma-gateway
-sudo sv restart mdma-bandcamp
-sudo sv restart mdma-console
-```
+Services that restart: the console restarts the service named like the package, so
+`mdma-library`, `mdma-audio`, `mdma-playback`, `mdma-gateway`, `mdma-bandcamp`,
+`mdma-console`, `mdma-acid`, `mdma-admin` (and `beacon`) are all covered; there is no
+dependency ordering, so update them one after another. `mdma-klog` ships inside
+`mdma-admin` and is never restarted on upgrade, by design.
 
-Verify installed versions:
+Breaking-protocol releases (major bump, or an upgrade note in the changelog) need all
+`mdma-*` packages updated together before judging health; mixed versions fail until the
+last package is in.
+
+**Verify over SSH, read-only** (`mcp__ssh__ssh_run`, host `pi` for prod, stage2 host for
+stage2):
 
 ```
 xbps-query -l | grep mdma
+sudo sv status /var/service/mdma-*
 ```
+
+Then read the service logs (read-only) for errors after the restart.
+
+**Known open questions to check on the first rehearsal** (watch for these; Joakim files issues):
+
+- (a) The console runs as the unprivileged `mdma` user (`chpst -u mdma`) and calls
+  `xbps-install` and `sv` without sudo. Updates may fail with permission errors.
+- (b) Each package's INSTALL script restarts its own service. For `mdma-console` that kills
+  the console in the middle of `xbps-install`.
+
+**If the official path is broken, or rough:** stop, report, and file an issue. A failure or
+rough edge in the official path is a finding, not something to paper over. Manual
+`xbps-install` and `sv restart` only with Joakim's OK, and record it as a workaround in the
+issue (see Troubleshooting, fallback).
 
 ### 11. Smoke test
 
@@ -235,7 +275,8 @@ git push github master develop vX.Y.Z
 ```
 
 Wait for CI to build and publish, then dispatch **devops** to deploy as per steps 10–11
-of the release checklist.
+of the release checklist: through the console Updates path (stage2 first, then prod), not
+SSH `xbps-install`. A hotfix deploy is a rehearsal too.
 
 ---
 
@@ -288,8 +329,14 @@ docs(beacon): update provisioning workflow
 
 ### Services not responding after deploy
 
-Services must be restarted manually after `xbps-install -Su`. Use `mcp__ssh__ssh_run` with
-host `pi` in dependency order: library → audio → playback → gateway → bandcamp → console.
+Check the console Updates page first: did every `mdma-*` package update, and did the toast
+report an error? Verify read-only (`xbps-query -l | grep mdma`, `sv status`, logs). A
+package that installed but whose service did not restart is a finding in the official path:
+file an issue.
+
+Fallback, only with Joakim's OK and recorded as a workaround: restart by hand via
+`mcp__ssh__ssh_run` with host `pi`, in order library → audio → playback → gateway →
+bandcamp → acid → admin → console (console last).
 
 ### Package build fails in CI
 
@@ -302,17 +349,24 @@ Check the GitHub Actions run log. Common causes:
 
 ### Version mismatch between Pi and expected
 
-Via `mcp__ssh__ssh_run` with host `pi`:
+Diagnosis (read-only) via `mcp__ssh__ssh_run` with host `pi`:
 
 ```
 xbps-query -S mdma-playback   # show installed version and details
+```
+
+Then use the console's Check for updates and Update. The commands below are a **fallback**
+(the official path is broken; Joakim's OK, record as a workaround):
+
+```
 xbps-install -S               # force re-sync repository index
 xbps-install -Su              # update to latest
 ```
 
 ### Rollback a bad deploy
 
-Via `mcp__ssh__ssh_run` with host `pi`:
+There is no official rollback yet, so this is a **fallback**: needs Joakim's OK, and the
+missing rollback is itself worth an issue. Via `mcp__ssh__ssh_run` with host `pi`:
 
 ```
 sudo xbps-install -f mdma-playback-0.7.0_1
