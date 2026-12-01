@@ -1132,6 +1132,68 @@ mod tests {
             .is_none());
     }
 
+    fn assert_layer_absent(resp: LibraryResponse, expected: LayerName) {
+        match resp {
+            LibraryResponse::Error(ProtocolError::LayerAbsent { layer }) => {
+                assert_eq!(layer, expected)
+            }
+            other => panic!("expected LayerAbsent, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_write_to_a_layer_the_stub_lacks_is_refused_and_changes_nothing() {
+        for layer in [LayerName::Explore, LayerName::Recordings] {
+            let svc = service_with_mark_track(&[]);
+            let fact = MusicValue::ItemId("p1".to_string());
+            let hash = ContentHash::new(MARK_TRACK);
+            let resp = svc.handle_request(LibraryRequest::WriteFact {
+                hash: hash.clone(),
+                fact: fact.clone(),
+                source: None,
+                layer,
+            });
+            assert_layer_absent(resp, layer);
+            assert!(svc.written_source(&hash, &fact).is_none());
+        }
+    }
+
+    #[test]
+    fn a_retract_in_a_layer_the_stub_lacks_is_refused_and_keeps_the_owned_fact() {
+        for layer in [LayerName::Explore, LayerName::Recordings] {
+            let svc = service_with_mark_track(&[]);
+            let resp = svc.handle_request(LibraryRequest::RetractFact {
+                hash: ContentHash::new(MARK_TRACK),
+                fact: MusicValue::Title(music_facts::Title::new("T")),
+                source: Some(FactSource::new("test", "1.0.0", "Unknown")),
+                layer,
+            });
+            assert_layer_absent(resp, layer);
+            assert_eq!(
+                listed(&svc),
+                strs(&[MARK_TRACK]),
+                "the owned track is untouched"
+            );
+        }
+    }
+
+    #[test]
+    fn a_read_of_a_layer_the_stub_lacks_is_refused_not_answered_from_the_owned_index() {
+        let svc = service_with_mark_track(&[]);
+        for layer in [LayerName::Explore, LayerName::Recordings] {
+            let resp = svc.handle_request(LibraryRequest::GetFacts {
+                hash: ContentHash::new(MARK_TRACK),
+                layer,
+            });
+            assert_layer_absent(resp, layer);
+        }
+        let owned = svc.handle_request(LibraryRequest::GetFacts {
+            hash: ContentHash::new(MARK_TRACK),
+            layer: LayerName::Library,
+        });
+        assert!(matches!(owned, LibraryResponse::Facts { .. }), "{owned:?}");
+    }
+
     #[test]
     fn a_retract_that_empties_an_entity_drops_it_from_the_list() {
         let svc = service_with_mark_track(&[]);
