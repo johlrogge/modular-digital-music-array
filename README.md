@@ -155,7 +155,7 @@ Service startup order: mdma-library → mdma-audio → mdma-playback
 
 The library is a content-addressed blob store with an immutable fact stream (`stainless_facts`). Every track attribute — artist, BPM, key, play history — is a typed fact appended to `facts.jsonl`. Nothing is ever overwritten. Fact writes go through `mdma-acid`, a dedicated service that owns the `facts.jsonl` file and accepts batched writes from any other service via IPC.
 
-Audio path: FLAC/MP3 → Symphonia decoder (std::thread) → rubato resampler → PipeWire stream at source native rate → iFi USB DAC
+Audio path: FLAC/MP3 → Symphonia decoder (std::thread) → rubato resampler (only when the output cannot take the track's rate) → PipeWire stream at the track's own rate → iFi USB DAC (ADR-041)
 
 ---
 
@@ -171,7 +171,7 @@ This is a [Polylith](https://polylith.gitbook.io/polylith/) workspace. Deployabl
 | `mdma-library` | Library service — content-addressed storage and fact-based metadata |
 | `mdma-acid` | ACID service — standalone append-only fact stream writer |
 | `mdma-playback` | Queue manager — drives audio sources via StreamClient; persists queue to `/metadata/queue.json` |
-| `mdma-audio` | Audio playback source — wraps PlaybackEngine (Symphonia + rubato + PipeWire), speaks `stream_source_protocol` over NNG |
+| `mdma-audio` | Audio playback source — wraps PlaybackEngine (Symphonia + rubato + PipeWire), speaks `stream_source_protocol` over NNG; the package ships a PipeWire allowed-rates config |
 | `mdma-tui` | Terminal UI — multi-pane tabs (nnn-style, `1`–`5`/`6`–`0`), field-aware search grammar (`:artist`, `:bpm`, `:added`, …), DJ shortcuts (`A`, `P`, `d`/`p`, `u`), modal keybindings, command palette, live queue sync, intelligent column compression, own theme colours on every terminal (`MDMA_TUI_COLORS=truecolor\|24bit\|256` overrides detection) |
 | `mdma-bandcamp` | Bandcamp source — collection sync into the library inbox, fan playlist listing/fetching, and background playlist import jobs for `mdma source bandcamp` |
 | `mdma-console` | Web management console — player controls, search with mix-well key filter, queue, playlist workbench with preview timeline and seek, marks/hearts, energy filter/column/editing, playlist bin, Bandcamp playlist picker and sync, "Add to playlist", Settings pages (speakers, theme, key notation), upload, export |
@@ -283,7 +283,7 @@ Quick install is at the [top](#install). Every `vX.Y.Z` release publishes `mdma-
 
 ```bash
 # Install a specific release
-curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s v0.42.0
+curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s v0.43.0
 
 # Install to a user-writable location (no sudo)
 curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | MDMA_INSTALL_DIR=~/.local/bin bash
@@ -301,6 +301,22 @@ cp target/release/mdma /usr/local/bin/
 ---
 
 See [ROADMAP.md](ROADMAP.md) for detailed status and planned work.
+
+---
+
+## What's new in 0.43
+
+### Bit-perfect playback, AIFF ingest, self-describing sources
+
+- **Bit-perfect playback (ADR-041):** a track plays at its own sample rate when the output supports it, and is resampled otherwise. Switching outputs no longer plays at the wrong speed. `mdma playback get-output` shows the stream rate and whether it is bit-perfect or resampled, for example `44100 Hz (bit-perfect)`. The mdma-audio package ships a PipeWire allowed-rates config.
+- **AIFF ingest:** AIFF files are converted in the background to verified lossless FLAC, keeping their metadata. Conversion outcomes are reported.
+- **Self-describing sources:** sources answer Describe with their capabilities and config. Bandcamp owns its config through Get/SetConfig, and the console has generic `/api/sources` routes. The gateway relays source requests and replies raw.
+- **Console:** one error wording and one poller across all views (ADR-040 step 1), and Swedish sort order.
+- **Playback:** restoring the queue drops entries with invalid sources instead of rejecting the whole queue.
+- **Quality:** a committed test and coverage baseline that may not regress. Coverage baselines come only from CI's measured artifact (see [quality/README.md](quality/README.md)).
+- **ADR-038 (library layers) and ADR-039 (USB sources and recordings)** are proposed, not implemented.
+
+**Upgrade notes:** BREAKING. `GetStatus` is replaced by Purchases `GetQueueStatus` in the source protocol. Upgrade all mdma-* packages together, by name. See CHANGELOG.md.
 
 ---
 
