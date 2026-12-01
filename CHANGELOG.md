@@ -4,6 +4,33 @@ All notable changes to MDMA are documented here.
 
 ---
 
+## [0.45.0] — 2026-12-01
+
+### Upgrade note
+
+mdma-usb requires mdma-acid, mdma-library, mdma-gateway and mdma-admin ≥ 0.45.0. Run "Update all" first, then install the plugin.
+
+### Added
+
+- **Optional plugins.**
+  - The Updates page lists optional plugins (packages tagged `mdma-plugin` from the MDMA repository) with an Install button.
+  - Install uses the same root helper, lock and progress as "Update all".
+  - Refusals are 422 with the reason. Progress and failures are worded per job (update or install).
+- **mdma-usb: USB sources and recordings (first slices).** An optional plugin. Nothing is imported yet.
+  - Detects removable USB media.
+  - mdma-admin mounts it read-only (vfat/exfat, under root-owned `/run/mdma-usb`).
+  - Identifies the Tascam DR-40X and groups its split files into recordings.
+  - CLI: `mdma usb devices` and `mdma usb show <device>`.
+- **Named fact logs (ADR-038 L1).** ACID and the library can keep a separate log per layer (`/metadata/layers/<name>/`). The owned log is unchanged and old messages are byte-identical. Replies name their log, so an old ACID or gateway is detected.
+
+### Changed
+
+- **Console JS** budget is raised to 184 KiB, and the JS is type-checked (JSDoc and `deno check`, a CI gate).
+- **CI:** file-store tests run under the production profile.
+- **"Check for updates"** takes the update lock.
+
+---
+
 ## [0.44.0] — 2026-12-01
 
 ### Upgrade note
