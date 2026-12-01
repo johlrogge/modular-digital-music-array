@@ -5,9 +5,9 @@
 //! ACID, ingestion, or file-system side effects.
 
 use crate::ipc::{
-    bookmark_scope_mark, parse_request, BinId, ContentHash, FactType, IpcServer, LibraryRequest,
-    LibraryResponse, Mark, MarkWrite, OrphanInfo, OrphanReason, PlaylistName, PlaylistVersion,
-    ProtocolError, ServiceStatus, TrackInfo, TrackQuery, Unmark,
+    bookmark_scope_mark, parse_request, BinId, ContentHash, FactType, IpcServer, LayerName,
+    LibraryRequest, LibraryResponse, Mark, MarkWrite, OrphanInfo, OrphanReason, PlaylistName,
+    PlaylistVersion, ProtocolError, ServiceStatus, TrackInfo, TrackQuery, Unmark,
 };
 use library_projection::{
     apply_fact, distinct_retractions, fact_values, marked, project, resolve_prefix,
@@ -54,6 +54,13 @@ impl ReleaseVersion {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+/// The stub keeps the owned library only, so every other layer is absent, as it is on
+/// a node that lacks the package. Answering from the owned index would put a layer's
+/// facts in it.
+fn unsupported_layer(layer: LayerName) -> ProtocolError {
+    ProtocolError::LayerAbsent { layer }
 }
 
 /// What `playlists_lock` guards.
@@ -255,7 +262,11 @@ impl LibraryService {
                 Err(e) => LibraryResponse::Error(e),
             },
 
-            LibraryRequest::GetFacts { hash } => match self.resolve_hash(&hash) {
+            LibraryRequest::GetFacts { layer, .. } if !layer.is_library() => {
+                LibraryResponse::Error(unsupported_layer(layer))
+            }
+
+            LibraryRequest::GetFacts { hash, .. } => match self.resolve_hash(&hash) {
                 Ok(full_hash) => LibraryResponse::Facts {
                     hash: full_hash,
                     facts: vec![],
@@ -496,7 +507,15 @@ impl LibraryService {
                 Err(e) => LibraryResponse::Error(e),
             },
 
-            LibraryRequest::WriteFact { hash, fact, source } => {
+            LibraryRequest::WriteFact { layer, .. } | LibraryRequest::RetractFact { layer, .. }
+                if !layer.is_library() =>
+            {
+                LibraryResponse::Error(unsupported_layer(layer))
+            }
+
+            LibraryRequest::WriteFact {
+                hash, fact, source, ..
+            } => {
                 // Like the real service, a write names a track that exists.
                 let entity = match self.resolve_hash(&hash) {
                     Ok(h) => h,
@@ -512,7 +531,9 @@ impl LibraryService {
                 LibraryResponse::FactWritten
             }
 
-            LibraryRequest::RetractFact { hash, fact, source } => {
+            LibraryRequest::RetractFact {
+                hash, fact, source, ..
+            } => {
                 let full_hash = match self.resolve_hash(&hash) {
                     Ok(h) => h,
                     Err(e) => return LibraryResponse::Error(e),
@@ -1099,6 +1120,7 @@ mod tests {
             hash: ContentHash::new("sha256:nobody"),
             fact: MusicValue::ItemId("p1".to_string()),
             source: None,
+            layer: LayerName::Library,
         });
         assert_track_not_found(resp);
         assert_eq!(listed(&svc), strs(&[MARK_TRACK]));
@@ -1117,6 +1139,7 @@ mod tests {
             hash: ContentHash::new(MARK_TRACK),
             fact: MusicValue::Title(music_facts::Title::new("T")),
             source: Some(FactSource::new("test", "1.0.0", "Unknown")),
+            layer: LayerName::Library,
         });
         assert!(matches!(resp, LibraryResponse::FactRetracted), "{resp:?}");
         assert!(listed(&svc).is_empty());
@@ -1370,6 +1393,7 @@ mod tests {
             hash: ContentHash::new(MARK_TRACK),
             fact: MusicValue::Source("nothing".to_string()),
             source: None,
+            layer: LayerName::Library,
         });
         assert!(
             matches!(resp, LibraryResponse::NothingToRetract),
@@ -1387,6 +1411,7 @@ mod tests {
             hash: ContentHash::new(MARK_TRACK),
             fact,
             source: None,
+            layer: LayerName::Library,
         });
         assert!(matches!(resp, LibraryResponse::FactRetracted), "{resp:?}");
         assert!(live_bookmarks(&svc).is_empty());

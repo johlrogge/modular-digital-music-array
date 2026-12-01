@@ -234,6 +234,10 @@ Proposed, 2026-11-30 (architect draft, revised the same day to Joakim's reframin
 
    If `bext` `TimeReference` is present, it is used for exact continuity. The grouping is property-tested. A manual join covers the cases it misses.
 5. **Entity sorting** follows ADR-035 §4.1 within the recordings log: `recording:` lines are recording facts and `sha256:` lines are take facts. A take never becomes an owned track (ADR-038 §3.1).
+6. **A layered write names a typed subject (amendment, 2026-12-01, found in slice 2).** The library's layered requests (`WriteFact`, `RetractFact`, `GetFacts`) are keyed by `ContentHash` today, which fits owned tracks and takes. A recording is not a `ContentHash`, and its `recording:<uuid>` entity is never smuggled through one.
+   - The subject of a layered write is a typed value: `ContentHash` for an owned track or a take, `RecordingId` for a recording. The request that writes recording facts takes a `RecordingId`, and its entity string is made in one place from the type.
+   - `RecordingId` is a parsed type (a UUID) in a primitives crate (with `ContentHash`'s siblings), not in the `recordings_protocol` role crate. `library_projection` (the recordings fold) and the library's request both need it, and neither may depend on a role crate.
+   - The shape of that request (a `subject` enum on the existing requests, or a recordings-only request) is decided with slice 3b, which implements it. Slice 2 changes nothing here: its layered requests accept `ContentHash` keys only.
 
 ### 7. Audio processing
 

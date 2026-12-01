@@ -9,9 +9,9 @@ use library_ipc_client::{
     resolve_full_hashes, ArchiveEmptyReport, ArchiveListing, CanonicalHash, ClientError,
     ContentHash, DedupApplyReport, DedupScanReport, EnergyLevel, FactSource, FactType,
     IdentityBackfillScope, IdentityBackfillStart, IdentityBackfillStatus, InboxPath, IngestAllItem,
-    IngestResult, IngestSource, LibraryClient, LibraryRequest, LibraryResponse, Mark, MarkFilter,
-    MarkWrite, MusicValue, OrphanInfo, PlaylistEntry, PlaylistName, ProtocolError, ResolveError,
-    ServiceStatus, TrackInfo, TrackQuery, Unmark,
+    IngestResult, IngestSource, LayerName, LibraryClient, LibraryRequest, LibraryResponse, Mark,
+    MarkFilter, MarkWrite, MusicValue, OrphanInfo, PlaylistEntry, PlaylistName, ProtocolError,
+    ResolveError, ServiceStatus, TrackInfo, TrackQuery, Unmark,
 };
 use playlist_import::PlaylistWriteOps;
 
@@ -132,12 +132,10 @@ impl LibraryBackend {
         &self,
         hash: &ContentHash,
     ) -> Result<(ContentHash, Vec<(String, String)>), ClientError> {
-        match self {
-            LibraryBackend::Direct(c) => c.get_facts(hash),
-            LibraryBackend::Gateway(_) => {
-                interpret_facts(self.request(&LibraryRequest::GetFacts { hash: hash.clone() })?)
-            }
-        }
+        interpret_facts(self.request(&LibraryRequest::GetFacts {
+            hash: hash.clone(),
+            layer: LayerName::default(),
+        })?)
     }
 
     pub fn search(&self, query: &TrackQuery) -> Result<Vec<TrackInfo>, ClientError> {
@@ -392,6 +390,7 @@ impl LibraryBackend {
             hash: hash.clone(),
             fact,
             source: Some(source.clone()),
+            layer: LayerName::default(),
         })?)
     }
 
@@ -407,6 +406,7 @@ impl LibraryBackend {
             hash: hash.clone(),
             fact,
             source: Some(source.clone()),
+            layer: LayerName::default(),
         })?)
     }
 

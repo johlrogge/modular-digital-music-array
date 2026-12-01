@@ -241,6 +241,12 @@ jobs:
       # deps are absent from the CI shell (see devenv.nix isCI gate).
       run: devenv shell -- just test-baseline-check
 
+    - name: File-backed fact store tests
+      # The baseline step above runs the dev profile, whose in-memory fact store keeps no
+      # log files. Production runs the file store, so the tests of which file a write
+      # lands in (acid-service, ADR-038 log isolation) run again with that profile.
+      run: devenv shell -- just test-file-store
+
     - name: Console JS type check
       # Files that opt in with `// @ts-check` (JSDoc types); the JS tests run in the baseline step above.
       if: always()

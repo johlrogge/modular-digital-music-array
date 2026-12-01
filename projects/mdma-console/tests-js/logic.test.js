@@ -1,5 +1,5 @@
 // Run with `just console-js-test`. Kept out of static/, which is all served.
-import { barTarget, appendOps, editOutcome, insertedCount, addedAndSkipped, speakerRows, metaLine, bandcampSummary, bandcampLine, uploadRows, ingestSummary, inboxFiles, isConverting, fileNote, canActOn, ingestedOne, doneRows, packageRows, pluginRows, updatesSummary, updateProgress, UPDATE_JOB, installJob, jobName, jobBusy, pendingFor, shown } from "../static/js/logic.js";
+import { barTarget, appendOps, editOutcome, insertedCount, addedAndSkipped, speakerRows, metaLine, bandcampSummary, bandcampLine, uploadRows, ingestSummary, inboxFiles, isConverting, fileNote, canActOn, ingestedOne, doneRows, packageRows, pluginRows, updatesSummary, updateProgress, UPDATE_JOB, installJob, jobName, jobBusy, pendingFor, shown, ownedLogEvent } from "../static/js/logic.js";
 import { trackComparator, sortTracks, albumOrder, groupAlbums, groupArtists, visiblePlaylists, removeAt, moveToNext, reorder, filterGroups, isNarrowedBy, rangeOn, RANGES, playlistRows, albumCovers, outputDown, isIdle, trackTitle, markLabel, fnv, initials, placeholderTrack, coverOf } from "../static/js/logic.js";
 
 import { fill } from "../static/js/core.js";
@@ -7,6 +7,12 @@ import { fill } from "../static/js/core.js";
 function eq(actual, expected) {
   if (actual !== expected) throw new Error("expected " + expected + ", got " + actual);
 }
+
+Deno.test("ownedLogEvent: an event with no log or the library log is the catalogue's; another log's is not", () => {
+  eq(ownedLogEvent({ type: "FactsAsserted" }), true);
+  eq(ownedLogEvent({ type: "FactsAsserted", log: "library" }), true);
+  eq(ownedLogEvent({ type: "FactsAsserted", log: "recordings" }), false);
+});
 
 Deno.test("shown: null, undefined and false are dropped; 0 and the empty string stay", () => {
   eq(JSON.stringify(shown(["a", null, undefined, false, 0, "", "b"])), JSON.stringify(["a", 0, "", "b"]));

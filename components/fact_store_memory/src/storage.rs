@@ -1,5 +1,5 @@
 //! In-memory FactStorage for ACID server.
-use acid_protocol::{cursor_from_offset, is_entity_match, FactEntry, StreamChunk};
+use acid_protocol::{cursor_from_offset, is_entity_match, FactEntry, LogName, StreamChunk};
 use chrono::Utc;
 use stainless_facts::{Fact, Operation};
 use std::io::{self, BufRead, BufReader};
@@ -78,6 +78,8 @@ impl FactStorage {
         let chunk_lines: Vec<String> = lines.iter().skip(after_line).take(limit).cloned().collect();
         let new_offset = after_line + chunk_lines.len();
         Ok(StreamChunk {
+            // The store does not know its name; the service stamps the reply.
+            log: LogName::library(),
             lines: chunk_lines,
             cursor: cursor_from_offset(new_offset),
             epoch: None,

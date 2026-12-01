@@ -1,3 +1,4 @@
+use acid_protocol::LogName;
 use playback_primitives::{ContentHash, OutputHealth, SessionId};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use thiserror::Error;
@@ -135,7 +136,12 @@ pub enum AcidEvent {
     /// This is a lightweight notification — it does NOT contain the fact data.
     /// Subscribers should issue a `ReadStream` request with the provided cursor
     /// to fetch the new facts.
+    ///
+    /// `log` names the log written, and `cursor` is a cursor of that log. Absent
+    /// means the owned `library` log.
     FactsAsserted {
+        #[serde(default, skip_serializing_if = "LogName::is_library")]
+        log: LogName,
         entity: String,
         count: usize,
         cursor: String,
@@ -146,6 +152,8 @@ pub enum AcidEvent {
     /// Subscribers should issue a `ReadStream` request with the provided cursor
     /// to fetch the retraction records.
     FactsRetracted {
+        #[serde(default, skip_serializing_if = "LogName::is_library")]
+        log: LogName,
         entity: String,
         count: usize,
         cursor: String,
@@ -153,6 +161,13 @@ pub enum AcidEvent {
 }
 
 impl AcidEvent {
+    /// The log the event is about.
+    pub fn log(&self) -> &LogName {
+        match self {
+            AcidEvent::FactsAsserted { log, .. } | AcidEvent::FactsRetracted { log, .. } => log,
+        }
+    }
+
     /// Returns the topic string for this event.
     fn topic(&self) -> &'static str {
         match self {
@@ -375,6 +390,16 @@ mod tests {
     #[rstest]
     #[case(
         AcidEvent::FactsAsserted {
+            log: LogName::library(),
+            entity: "sha256:abc123".to_string(),
+            count: 5,
+            cursor: "line:42".to_string(),
+        },
+        TOPIC_ACID_FACTS_ASSERTED
+    )]
+    #[case(
+        AcidEvent::FactsAsserted {
+            log: LogName::new("recordings").unwrap(),
             entity: "sha256:abc123".to_string(),
             count: 5,
             cursor: "line:42".to_string(),
@@ -383,6 +408,7 @@ mod tests {
     )]
     #[case(
         AcidEvent::FactsRetracted {
+            log: LogName::library(),
             entity: "sha256:def456".to_string(),
             count: 2,
             cursor: "line:44".to_string(),
@@ -399,6 +425,7 @@ mod tests {
     #[rstest]
     #[case(
         AcidEvent::FactsAsserted {
+            log: LogName::library(),
             entity: "sha256:abc".to_string(),
             count: 1,
             cursor: "line:0".to_string(),
@@ -407,6 +434,7 @@ mod tests {
     )]
     #[case(
         AcidEvent::FactsRetracted {
+            log: LogName::library(),
             entity: "sha256:abc".to_string(),
             count: 1,
             cursor: "line:0".to_string(),
@@ -417,6 +445,42 @@ mod tests {
         let bytes = acid_event_to_topic_message(&event);
         assert!(bytes.starts_with(topic.as_bytes()));
         assert_eq!(bytes[topic.len()], 0);
+    }
+
+    /// An event from an ACID that predates log names has no `log`: the owned log.
+    #[test]
+    fn acid_event_without_log_is_the_owned_log() {
+        let mut bytes = Vec::from(TOPIC_ACID_FACTS_ASSERTED.as_bytes());
+        bytes.push(0);
+        bytes.extend_from_slice(
+            br#"{"type":"FactsAsserted","entity":"e","count":1,"cursor":"line:1"}"#,
+        );
+        let (_, event) = acid_event_from_topic_message(&bytes).unwrap();
+        assert_eq!(
+            event,
+            AcidEvent::FactsAsserted {
+                log: LogName::library(),
+                entity: "e".to_string(),
+                count: 1,
+                cursor: "line:1".to_string(),
+            }
+        );
+        // And the owned log is not written, so the line is unchanged.
+        assert_eq!(acid_event_to_topic_message(&event), bytes);
+    }
+
+    #[test]
+    fn acid_event_names_its_log() {
+        let event = |log: LogName| AcidEvent::FactsRetracted {
+            log,
+            entity: "e".to_string(),
+            count: 1,
+            cursor: "line:1".to_string(),
+        };
+        assert!(event(LogName::library()).log().is_library());
+        assert!(!event(LogName::new("recordings").unwrap())
+            .log()
+            .is_library());
     }
 
     #[test]

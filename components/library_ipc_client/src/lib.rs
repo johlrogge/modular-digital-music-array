@@ -166,7 +166,10 @@ impl LibraryClient {
         &self,
         hash: &ContentHash,
     ) -> Result<(ContentHash, Vec<(String, String)>), ClientError> {
-        match self.request(&LibraryRequest::GetFacts { hash: hash.clone() })? {
+        match self.request(&LibraryRequest::GetFacts {
+            hash: hash.clone(),
+            layer: LayerName::default(),
+        })? {
             LibraryResponse::Facts { hash, facts } => Ok((hash, facts)),
             LibraryResponse::Error(e) => Err(ClientError::Protocol(e)),
             _ => Err(ClientError::Protocol(ProtocolError::Internal {
@@ -481,6 +484,7 @@ impl LibraryClient {
             hash: hash.clone(),
             fact,
             source: Some(source.clone()),
+            layer: LayerName::default(),
         })? {
             LibraryResponse::FactRetracted => Ok(true),
             LibraryResponse::NothingToRetract => Ok(false),
@@ -503,6 +507,7 @@ impl LibraryClient {
             hash: hash.clone(),
             fact,
             source: Some(source.clone()),
+            layer: LayerName::default(),
         })? {
             LibraryResponse::FactWritten => Ok(()),
             LibraryResponse::Error(e) => Err(ClientError::Protocol(e)),

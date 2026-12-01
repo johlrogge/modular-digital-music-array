@@ -447,7 +447,10 @@ fn connect(node: &Node) -> Result<NodeLink> {
     };
     let id = node_id_from(answer)?;
     let read: Reader = Box::new(move |cursor, limit, expect| {
+        // The replica mirrors the owned log; other layers' replicas come with
+        // their own folds (ADR-038 §8).
         let request = AcidRequest::ReadStream {
+            log: acid_protocol::LogName::library(),
             cursor,
             limit,
             expect,
@@ -455,7 +458,8 @@ fn connect(node: &Node) -> Result<NodeLink> {
         let response = client
             .acid_request(&request)
             .map_err(|e| ReadFailure(e.to_string()))?;
-        acid_protocol::classify_read(response).map_err(ReadFailure)
+        acid_protocol::classify_read(response, &acid_protocol::LogName::library())
+            .map_err(|e| ReadFailure(e.to_string()))
     });
     Ok(NodeLink { id, host, read })
 }

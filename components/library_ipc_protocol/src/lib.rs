@@ -599,6 +599,12 @@ pub enum ProtocolError {
     /// the offending op.
     #[error("invalid edit (op {op}): {reason}")]
     InvalidEdit { op: usize, reason: String },
+
+    /// The request named a layer whose log does not exist on this node, because
+    /// the package that creates it is not installed (ADR-038 §6.1). The same for
+    /// a read, a write and a retract.
+    #[error("layer not installed: {layer}")]
+    LayerAbsent { layer: LayerName },
 }
 
 impl ProtocolError {
@@ -653,7 +659,19 @@ pub enum LayerName {
     Recordings,
 }
 
+impl Default for LayerName {
+    /// The owned layer: what a request that names no layer means.
+    fn default() -> Self {
+        LayerName::Library
+    }
+}
+
 impl LayerName {
+    /// Whether this is the owned layer. Requests leave it out on the wire.
+    pub fn is_library(&self) -> bool {
+        matches!(self, LayerName::Library)
+    }
+
     /// The name as written on the wire and in the log directory.
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -728,7 +746,14 @@ pub enum LibraryRequest {
     GetTrack { hash: ContentHash },
 
     /// Get all facts for a track (supports partial hashes).
-    GetFacts { hash: ContentHash },
+    ///
+    /// `layer` names the layer read; absent means the owned library. A layer
+    /// other than the library is read from its own fact log, by the hash as given.
+    GetFacts {
+        hash: ContentHash,
+        #[serde(default, skip_serializing_if = "LayerName::is_library")]
+        layer: LayerName,
+    },
 
     /// Search tracks by structured query.
     Search { query: TrackQuery },
@@ -896,22 +921,32 @@ pub enum LibraryRequest {
     ///
     /// `source` is the writer's own source. Absent, the fact is the user's
     /// (`user_fact_source`).
+    ///
+    /// `layer` names the layer written (ADR-038 §5); absent means the owned
+    /// library, so old clients are unchanged. A write to another layer goes to
+    /// that layer's own fact log and never touches the owned log or its index.
     WriteFact {
         hash: ContentHash,
         fact: MusicValue,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source: Option<FactSource>,
+        #[serde(default, skip_serializing_if = "LayerName::is_library")]
+        layer: LayerName,
     },
 
     /// Retract a single fact for a track. Used for removing manually-added metadata.
     ///
     /// Cancels the assertions of an equal value from `source`'s identity. Absent,
     /// that is the user's source (`user_fact_source`).
+    ///
+    /// `layer` is as for `WriteFact`.
     RetractFact {
         hash: ContentHash,
         fact: MusicValue,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source: Option<FactSource>,
+        #[serde(default, skip_serializing_if = "LayerName::is_library")]
+        layer: LayerName,
     },
 
     /// Retract the live facts of the given `attributes` that the source `source`
@@ -2498,6 +2533,7 @@ mod tests {
             hash: hash.clone(),
             fact: fact.clone(),
             source: None,
+            layer: LayerName::Library,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(
@@ -2509,6 +2545,7 @@ mod tests {
             hash: h,
             fact: f,
             source,
+            ..
         } = decoded
         {
             assert_eq!(h.as_str(), hash.as_str());
@@ -2525,6 +2562,7 @@ mod tests {
             hash: ContentHash::new("sha256:abc"),
             fact: MusicValue::ItemId("p1".to_string()),
             source: Some(FactSource::new("mdma-bandcamp", "0.4.0", "Bandcamp")),
+            layer: LayerName::Library,
         };
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(
@@ -2547,8 +2585,77 @@ mod tests {
             hash: ContentHash::new("sha256:abc"),
             fact: MusicValue::ItemId("p1".to_string()),
             source: None,
+            layer: LayerName::Library,
         };
         serde_json::to_string(&req).unwrap()
+    }
+
+    /// An old client names no layer: the owned library, and the owned library is
+    /// not written, so its requests are unchanged on the wire.
+    #[test]
+    fn write_fact_without_layer_key_is_the_owned_library() {
+        // A WriteFact line as v0.44.0 sent it, written out, not built by this
+        // build's serializer.
+        let v0_44_0 = r#"{"type":"WriteFact","hash":"sha256:abc","fact":{"t":"ItemId","v":"p1"},"source":{"tool":"mdma-bandcamp","version":"0.44.0","origin":{"type":"Bandcamp"}}}"#;
+        assert!(matches!(
+            serde_json::from_str::<LibraryRequest>(v0_44_0).unwrap(),
+            LibraryRequest::WriteFact {
+                layer: LayerName::Library,
+                ..
+            }
+        ));
+        // And this build writes the owned layer in the same bytes, so an old
+        // node still reads what a new client sends.
+        let owned: LibraryRequest = serde_json::from_str(v0_44_0).unwrap();
+        assert_eq!(serde_json::to_string(&owned).unwrap(), v0_44_0);
+    }
+
+    #[test]
+    fn named_layer_roundtrips_on_every_request_that_carries_one() {
+        let hash = ContentHash::new("sha256:abc");
+        let requests = [
+            LibraryRequest::WriteFact {
+                hash: hash.clone(),
+                fact: MusicValue::ItemId("p1".to_string()),
+                source: None,
+                layer: LayerName::Recordings,
+            },
+            LibraryRequest::RetractFact {
+                hash: hash.clone(),
+                fact: MusicValue::ItemId("p1".to_string()),
+                source: None,
+                layer: LayerName::Recordings,
+            },
+            LibraryRequest::GetFacts {
+                hash,
+                layer: LayerName::Recordings,
+            },
+        ];
+        for request in requests {
+            let json = serde_json::to_string(&request).unwrap();
+            assert!(json.contains(r#""layer":"recordings""#), "{json}");
+            let decoded: LibraryRequest = serde_json::from_str(&json).unwrap();
+            assert_eq!(serde_json::to_string(&decoded).unwrap(), json);
+        }
+    }
+
+    /// A layer this build does not know is an error, never the owned library.
+    #[test]
+    fn unknown_layer_on_a_write_is_an_error() {
+        let json = with_keys(&old_write_fact_json(), r#""layer":"mixes""#);
+        assert!(serde_json::from_str::<LibraryRequest>(&json).is_err());
+    }
+
+    #[test]
+    fn get_facts_without_layer_is_the_owned_library() {
+        let json = r#"{"type":"GetFacts","hash":"sha256:abc"}"#;
+        assert!(matches!(
+            serde_json::from_str::<LibraryRequest>(json).unwrap(),
+            LibraryRequest::GetFacts {
+                layer: LayerName::Library,
+                ..
+            }
+        ));
     }
 
     /// Splice extra top-level keys (a JSON fragment such as `"source":{...}`) into a
@@ -2822,6 +2929,7 @@ mod tests {
             hash: hash.clone(),
             fact: fact.clone(),
             source: None,
+            layer: LayerName::Library,
         };
         let json = serde_json::to_string(&req).unwrap();
         let decoded: LibraryRequest = serde_json::from_str(&json).unwrap();
@@ -2916,6 +3024,7 @@ mod tests {
             hash: ContentHash::new("sha256:abc"),
             fact: MusicValue::ItemId("p1".to_string()),
             source: None,
+            layer: LayerName::Library,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(

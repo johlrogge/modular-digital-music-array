@@ -167,6 +167,15 @@ export function doneRows(data) {
 }
 
 /**
+ * Whether an ACID event (`Facts*`) is about the owned library log, the one the catalogue is
+ * folded from. The event names its log, and leaves the owned log out.
+ * @param {{ log?: string } | null | undefined} ev
+ */
+export function ownedLogEvent(ev) {
+  return !ev || ev.log === undefined || ev.log === "library";
+}
+
+/**
  * Texts for the Bandcamp page from GET /bandcamp/status ({ connected, authenticated, downloads_active,
  * downloads_queued, downloads_completed, downloads_failed, paused, ... }).
  * @param {BandcampStatus | null | undefined} s

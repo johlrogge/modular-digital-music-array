@@ -26,8 +26,12 @@ Proposed, 2026-11-27 (Joakim decided the direction).
    - `explore`: `/metadata/layers/explore/facts.jsonl` with its own `facts.epoch`.
    - `recordings`: `/metadata/layers/recordings/facts.jsonl` with its own `facts.epoch`. (Amended by ADR-039 §4.1: was `mixes`.)
 2. **One ACID process, named logs.** `AcidRequest::{WriteFacts, RetractFacts, ReadStream, ReadEntity}` gain `log: LogName`. It defaults to `library` through serde and is skipped when serialised as `library`, so every existing client and line is unchanged. `StreamChunk` and `StreamDiverged` name their log.
-   - `LogName` is a validated newtype (`[a-z0-9-]+`) in `acid_protocol`. ACID stays schemaless: it maps a name to a path and knows nothing about layers.
-   - **A log exists if its directory exists.** `library` always exists. For any other name, ACID creates the file and epoch on the first write into an existing `layers/<name>/` directory. A write to a log with no directory is `UnknownLog`. A read of one is `LogAbsent { log }`, which is distinct from an empty log.
+   - `LogName` is a validated newtype (`[a-z0-9-]{1,64}`) in `acid_protocol`. ACID stays schemaless: it maps a name to a path and knows nothing about layers.
+   - **A log exists if its directory exists.** `library` always exists. For any other name, ACID opens the log on first use and only when `layers/<name>/` is already there: it never creates that directory.
+     - The epoch file is created on first open (a read may be the first open). The log file is created on the first write.
+     - A write to a log with no directory is `UnknownLog`. A read of one is `LogAbsent { log }`, which is distinct from an empty log.
+   - **Replies echo the log.** `StreamChunk`, `StreamDiverged` and `EntityFacts` carry `log` (default `library`, skipped when `library`). A client checks that the echo equals the log it asked for, the same way for every log, and a mismatch is an error (`WrongLog`). An ACID or gateway that predates named logs drops the name, so without the check its owned-log answer would pass for the requested log's.
+   - Events (`FactsAsserted`, `FactsRetracted`) carry `log` too, and `cursor` is a cursor of that log. A subscriber that folds the owned log only ignores the events of other logs.
    - Each log has its own writer lock, its own epoch and its own cursor space. Cursors never cross logs.
 3. **ACID stays the only writer of every log** (ADR-001, amended in §8).
 
@@ -70,7 +74,7 @@ Proposed, 2026-11-27 (Joakim decided the direction).
 2. **Packaging.** Every optional service is its own xbps package. Core packages never depend on an optional one.
    - `mdma-ytdlp`:
      - The source is named after its upstream (like mdma-bandcamp); the layer it writes stays `explore`, which later sources (e.g. SoundCloud) may also write. Socket: `ytdlp.sock`.
-     - `depends="yt-dlp ffmpeg mdma-acid>=<v> mdma-library>=<v>"`, where `<v>` is the release that ships this ADR. The version pins are mandatory: an older ACID ignores the unknown `log` field and would write explore facts into the owned log.
+     - `depends="yt-dlp ffmpeg mdma-acid>=<v> mdma-gateway>=<v> mdma-library>=<v>"`, where `<v>` is the release that ships this ADR. The version pins are mandatory: an older ACID ignores the unknown `log` field and would write explore facts into the owned log, and an older gateway drops the `log` echo (a new client then refuses the reply, §1.2). The same pins apply to `mdma-usb`.
      - Its INSTALL creates `/metadata/layers/explore/` (chowned `mdma`) and enables its runit service.
      - Its REMOVE (not on upgrade) removes `/var/service/mdma-ytdlp`. It keeps the layer directory: dropping explore data is a deliberate, confirmed purge action in the console, never a side effect of removal.
    - The `recordings` directory is created by the INSTALL of `mdma-usb` (ADR-039 §1.1).

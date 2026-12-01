@@ -913,11 +913,19 @@ mod tests {
         let reads = [
             AcidRequest::Ping,
             AcidRequest::ReadStream {
+                log: acid_protocol::LogName::library(),
+                cursor: None,
+                limit: 10,
+                expect: None,
+            },
+            AcidRequest::ReadStream {
+                log: acid_protocol::LogName::new("recordings").unwrap(),
                 cursor: None,
                 limit: 10,
                 expect: None,
             },
             AcidRequest::ReadEntity {
+                log: acid_protocol::LogName::library(),
                 entity: "e".to_string(),
             },
         ];
@@ -941,10 +949,17 @@ mod tests {
     fn write_variants_are_rejected_and_never_reach_backend() {
         let writes = [
             AcidRequest::WriteFacts {
+                log: acid_protocol::LogName::library(),
+                entity: "e".to_string(),
+                facts: vec![fact()],
+            },
+            AcidRequest::WriteFacts {
+                log: acid_protocol::LogName::new("recordings").unwrap(),
                 entity: "e".to_string(),
                 facts: vec![fact()],
             },
             AcidRequest::RetractFacts {
+                log: acid_protocol::LogName::library(),
                 entity: "e".to_string(),
                 facts: vec![fact()],
             },

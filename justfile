@@ -32,6 +32,13 @@ bdd:
     cargo polylith cargo --profile dev build -q --bin mdma
     cargo polylith cargo --profile dev test -p mdma-bdd --test cucumber -- -vv
 
+# Run the tests of the crates that sit on the file-backed fact store (production profile).
+# The dev profile swaps in the in-memory store, which keeps no log files, so tests of
+# what lands in which file (acid-service) are only complete here.
+[group('test')]
+test-file-store:
+    cargo polylith cargo --profile production test -p acid-service -p acid-client -p fact-store-file -p library-service
+
 # Run the console's JS unit tests (deno)
 [group('test')]
 console-js-test:

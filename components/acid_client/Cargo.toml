@@ -16,6 +16,7 @@ acid-protocol = { workspace = true }
 nng = "1.0"
 nng-transport = { workspace = true }
 serde_json = "1.0"
+thiserror = "1.0"
 
 [features]
 music = ["music-facts", "playback-primitives"]

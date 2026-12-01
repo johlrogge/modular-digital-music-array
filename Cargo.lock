@@ -101,6 +101,7 @@ dependencies = [
  "pretty_assertions",
  "serde_json",
  "tempfile",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -111,6 +112,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -119,7 +121,7 @@ version = "0.10.1"
 dependencies = [
  "acid-protocol",
  "event-protocol",
- "fact-store",
+ "fact-store-file",
  "nng",
  "serde_json",
  "tempfile",
@@ -4022,6 +4024,7 @@ dependencies = [
 name = "event-protocol"
 version = "0.10.1"
 dependencies = [
+ "acid-protocol",
  "playback-primitives",
  "pretty_assertions",
  "rstest",
@@ -4061,7 +4064,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "fact-store"
+name = "fact-store-file"
 version = "0.10.1"
 dependencies = [
  "acid-protocol",
