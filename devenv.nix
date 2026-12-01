@@ -260,6 +260,7 @@ in
     command = "bb";
     args = [ "${inputs.metadev}/tools/just/server.bb"
              "--allow" "build" "watch" "bdd" "console-js-test"
+             "console-js-check"
              "test-baseline-check" "test-baseline-update"
              "test-baseline-script-test" ];
   };

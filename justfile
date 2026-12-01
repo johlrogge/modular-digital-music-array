@@ -35,7 +35,12 @@ bdd:
 # Run the console's JS unit tests (deno)
 [group('test')]
 console-js-test:
-    deno test projects/mdma-console/tests-js/
+    deno test --no-check projects/mdma-console/tests-js/
+
+# Type-check the console JS (JSDoc types; only files with `// @ts-check` report, via deno check)
+[group('test')]
+console-js-check:
+    deno check --config projects/mdma-console/deno.json projects/mdma-console/static/js/*.js
 
 # Fail if any crate's test count or line coverage dropped below quality/test-baseline.json
 [group('test')]
@@ -294,6 +299,7 @@ ci-simulate:
     just ci-pipeline
     just ci-test-beacon
     just console-js-test
+    just console-js-check
     just test-baseline-script-test
     just pkg-verify-static
     just pkg-build-all

@@ -241,6 +241,11 @@ jobs:
       # deps are absent from the CI shell (see devenv.nix isCI gate).
       run: devenv shell -- just test-baseline-check
 
+    - name: Console JS type check
+      # Files that opt in with `// @ts-check` (JSDoc types); the JS tests run in the baseline step above.
+      if: always()
+      run: devenv shell -- just console-js-check
+
     - name: Upload measured test baseline
       # Coverage baselines come only from here: see quality/README.md.
       if: always()

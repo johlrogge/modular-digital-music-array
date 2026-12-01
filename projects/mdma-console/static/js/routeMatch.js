@@ -1,3 +1,4 @@
+// @ts-check
 // The hash router's pure parts: splitting a location hash, and matching its parts against a route
 // pattern's segments. core.js holds the routes and renders; this only answers. Tested in
 // tests-js/routeMatch.test.js.
@@ -6,8 +7,11 @@
  * The parameters when `parts` match the pattern segments `segs` ("album/:name".split("/")), else
  * null. ":x" takes any non-empty part as params.x; ":x?" may also be absent or empty; any other
  * segment must equal its part. More parts than segments do not match.
+ * @param {string[]} segs
+ * @param {string[]} parts
  */
 export function match(segs, parts) {
+  /** @type {Record<string, string>} */
   const params = {};
   for (let i = 0; i < segs.length; i++) {
     const s = segs[i];
@@ -23,6 +27,7 @@ export function match(segs, parts) {
   return parts.length > segs.length ? null : params;
 }
 
+/** @param {string} s */
 const decode = (s) => {
   try {
     return decodeURIComponent(s);
@@ -31,11 +36,15 @@ const decode = (s) => {
   }
 };
 
-/** Split a location hash into path parts and query. "#/library/tracks?focus&q=a%20b" -> parts + query. */
+/**
+ * Split a location hash into path parts and query. "#/library/tracks?focus&q=a%20b" -> parts + query.
+ * @param {string | null | undefined} hash
+ */
 export function parseHash(hash) {
   const raw = (hash || "#/home").replace(/^#\/?/, "");
   const [path, qs] = raw.split("?");
   const parts = path.split("/").map(decode);
+  /** @type {Record<string, string | true>} */
   const query = {};
   for (const kv of (qs || "").split("&").filter(Boolean)) {
     const [k, v] = kv.split("=");

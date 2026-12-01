@@ -302,7 +302,12 @@ mod tests {
     /// and relative; anything this scan cannot see is an error rather than a silent miss:
     /// single-quoted imports, `export ... from`, and dynamic `import(`.
     fn scan_imports(js: &str) -> Result<Vec<String>, String> {
-        if js.contains("import(") {
+        // Comment lines (JSDoc type imports among them) are not code.
+        let is_comment = |l: &str| {
+            let l = l.trim_start();
+            l.starts_with("//") || l.starts_with('*') || l.starts_with("/*")
+        };
+        if js.lines().any(|l| !is_comment(l) && l.contains("import(")) {
             return Err("dynamic import() is not allowed".into());
         }
         let mut out = Vec::new();
@@ -346,6 +351,15 @@ mod tests {
         assert!(scan_imports("export * from \"./a.js\"").is_err());
         assert!(scan_imports("export { a } from \"./a.js\"").is_err());
         assert!(scan_imports("const m = await import(\"./a.js\");").is_err());
+        assert!(
+            scan_imports("x = 1; // import(\"./a.js\")\nconst m = import(\"./a.js\");").is_err()
+        );
+    }
+
+    #[test]
+    fn import_scan_ignores_type_imports_in_comments() {
+        let js = "/** @typedef {import(\"../../types/api.d.ts\").ApiTrack} Track */\n/**\n * @param {import(\"./x.js\").T} t\n */\n// import(\"./y.js\")\nimport { a } from \"./a.js\";";
+        assert_eq!(scan_imports(js).unwrap(), ["./a.js"]);
     }
 
     #[test]

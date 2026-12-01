@@ -217,7 +217,7 @@ async function measureCoverage(
 
 async function measureConsoleJs(): Promise<number> {
   const r = await new Deno.Command(Deno.execPath(), {
-    args: ["test", CONSOLE_JS_DIR],
+    args: ["test", "--no-check", CONSOLE_JS_DIR], // types are checked by `just console-js-check`
     env: { NO_COLOR: "1" },
     stdout: "piped",
     stderr: "piped",
