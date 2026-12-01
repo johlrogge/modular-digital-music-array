@@ -46,13 +46,22 @@ impl TrackState {
 pub struct Track {
     state: Arc<AtomicU8>,
     command_tx: mpsc::SyncSender<TrackCommand>,
-    decoder_thread: Option<std::thread::JoinHandle<()>>,
+    decoder: Decoder,
     stop: Arc<AtomicBool>,
     /// Total track duration in milliseconds (0 if unknown).
     duration_ms: u64,
     /// Set (Release) once EOF was reached and everything pending has been
     /// pushed into the track ring. Reset by seek.
     input_complete: Arc<AtomicBool>,
+}
+
+/// What runs a track's decoder.
+enum Decoder {
+    /// A decoder thread, joined on drop (`None` once joined, or before spawn).
+    Thread(Option<std::thread::JoinHandle<()>>),
+    /// No thread: the owner runs the decoder step by step (see `Track::new_manual`).
+    #[cfg(any(test, feature = "test-support"))]
+    Manual(std::sync::Mutex<Box<dyn FnMut() -> Step + Send>>),
 }
 
 /// Commands to the decoder thread. A track is never moved once it exists: a
@@ -66,102 +75,136 @@ pub enum TrackCommand {
 /// At 192 kHz stereo this is ~170 ms of audio.
 const DECODE_AHEAD: usize = 65_536;
 
-#[allow(clippy::too_many_arguments)]
-fn decoder_thread_fn<S: Source + Send + Sync + 'static>(
+/// Waits between decoder iterations that had nothing to do.
+const STOPPED_WAIT: std::time::Duration = std::time::Duration::from_millis(10);
+const RING_WAIT: std::time::Duration = std::time::Duration::from_micros(500);
+const FINISHED_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// What the decoder thread does after one iteration of its loop.
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    /// Stop or shutdown was requested: leave the loop.
+    Exit,
+    /// Made progress: go round again at once.
+    Continue,
+    /// Nothing to do for now: wait this long, then go round again.
+    Idle(std::time::Duration),
+}
+
+/// The decoder thread's state. The thread only calls [`step`](Self::step) and
+/// sleeps as it says, so tests drive every arm by stepping, with no thread.
+struct DecoderLoop<S: Source> {
     source: S,
-    mut output: HeapProducer<f32>,
+    output: HeapProducer<f32>,
     command_rx: mpsc::Receiver<TrackCommand>,
     state: Arc<AtomicU8>,
-    mut resampler: Option<Resampler>,
+    resampler: Option<Resampler>,
     stop: Arc<AtomicBool>,
     input_complete: Arc<AtomicBool>,
-) {
-    // Resampled samples waiting to be written to the ring buffer
-    let mut pending: VecDeque<f32> = VecDeque::new();
-    let mut eof = false;
+    /// Resampled samples waiting to be written to the ring buffer
+    pending: VecDeque<f32>,
+    eof: bool,
+}
 
-    loop {
+impl<S: Source> DecoderLoop<S> {
+    fn run(&mut self) {
+        self.run_with(std::thread::sleep);
+    }
+
+    /// Step until told to exit, calling `sleep` for each wait.
+    fn run_with(&mut self, mut sleep: impl FnMut(std::time::Duration)) {
+        loop {
+            match self.step() {
+                Step::Exit => return,
+                Step::Continue => {}
+                Step::Idle(wait) => sleep(wait),
+            }
+        }
+    }
+
+    fn step(&mut self) -> Step {
         // Check stop flag first — set by Drop before join
-        if stop.load(Ordering::Acquire) {
+        if self.stop.load(Ordering::Acquire) {
             tracing::debug!("Decoder thread stopping (stop flag set)");
-            return;
+            return Step::Exit;
         }
 
         // Handle commands (shutdown) — checked every iteration
-        if let Ok(TrackCommand::Shutdown) = command_rx.try_recv() {
+        if let Ok(TrackCommand::Shutdown) = self.command_rx.try_recv() {
             tracing::debug!("Decoder thread shutting down");
-            return;
+            return Step::Exit;
         }
 
         // Decode more audio when the pending buffer runs low
-        if !eof && pending.len() < DECODE_AHEAD {
-            match source.decode_next_frame() {
-                Ok(segments) if segments.is_empty() => {
-                    tracing::debug!("Decoder reached EOF");
-                    eof = true;
-                }
-                Ok(segments) => {
-                    for seg in segments {
-                        let valid = &seg.segment.samples[..seg.valid_samples];
-                        let samples = if let Some(ref mut r) = resampler {
-                            match r.process_segment(valid) {
-                                Ok(s) => s,
-                                Err(e) => {
-                                    tracing::error!("Resampler error: {e}");
-                                    continue;
-                                }
-                            }
-                        } else {
-                            valid.to_vec()
-                        };
-                        pending.extend(samples);
-                    }
-                }
-                Err(e) => {
-                    tracing::error!("Decode error: {e}");
-                }
-            }
+        if !self.eof && self.pending.len() < DECODE_AHEAD {
+            self.decode_more();
         }
 
-        match TrackState::from_u8(state.load(Ordering::Acquire)) {
-            TrackState::Stopped => {
-                // Paused: keep decoding ahead for instant resume, but don't write
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            TrackState::Playing if !pending.is_empty() => {
+        match TrackState::from_u8(self.state.load(Ordering::Acquire)) {
+            // Paused: keep decoding ahead for instant resume, but don't write
+            TrackState::Stopped => Step::Idle(STOPPED_WAIT),
+            TrackState::Playing if !self.pending.is_empty() => {
                 // Write as much as the ring buffer will accept
-                let (front, _) = pending.as_slices();
-                let written = output.push_slice(front);
-                pending.drain(..written);
+                let (front, _) = self.pending.as_slices();
+                let written = self.output.push_slice(front);
+                self.pending.drain(..written);
 
                 if written == 0 {
                     // Ring buffer full — yield so the mixer can consume
-                    std::thread::sleep(std::time::Duration::from_micros(500));
+                    Step::Idle(RING_WAIT)
+                } else {
+                    Step::Continue
                 }
             }
-            TrackState::Playing if eof => {
+            TrackState::Playing if self.eof => {
                 // Every sample is now in the ring: the mixer may switch to
                 // the next track once it has drained this one.
-                input_complete.store(true, Ordering::Release);
-                if output.is_empty() {
+                self.input_complete.store(true, Ordering::Release);
+                if self.output.is_empty() {
                     // All samples handed to the mixer (ring consumed) — track is done
-                    state.store(TrackState::Finished as u8, Ordering::Release);
+                    self.state
+                        .store(TrackState::Finished as u8, Ordering::Release);
                     // The mixer's ring still holds ~3 s that are not yet audible;
                     // the audible end is reported by mdma-playback.
                     tracing::debug!("Decoder done: all samples handed to mixer");
-                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    Step::Idle(FINISHED_WAIT)
                 } else {
                     // Ring still holds unconsumed samples — wait for the mixer.
                     // Loop top keeps honouring stop/seek/shutdown.
-                    std::thread::sleep(std::time::Duration::from_micros(500));
+                    Step::Idle(RING_WAIT)
                 }
             }
-            TrackState::Playing => {
-                std::thread::sleep(std::time::Duration::from_micros(500));
+            TrackState::Playing => Step::Idle(RING_WAIT),
+            // Nothing to do — wait for a seek command to reset or shutdown
+            TrackState::Finished => Step::Idle(FINISHED_WAIT),
+        }
+    }
+
+    fn decode_more(&mut self) {
+        match self.source.decode_next_frame() {
+            Ok(segments) if segments.is_empty() => {
+                tracing::debug!("Decoder reached EOF");
+                self.eof = true;
             }
-            TrackState::Finished => {
-                // Nothing to do — wait for a seek command to reset or shutdown
-                std::thread::sleep(std::time::Duration::from_millis(50));
+            Ok(segments) => {
+                for seg in segments {
+                    let valid = &seg.segment.samples[..seg.valid_samples];
+                    let samples = if let Some(ref mut r) = self.resampler {
+                        match r.process_segment(valid) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                tracing::error!("Resampler error: {e}");
+                                continue;
+                            }
+                        }
+                    } else {
+                        valid.to_vec()
+                    };
+                    self.pending.extend(samples);
+                }
+            }
+            Err(e) => {
+                tracing::error!("Decode error: {e}");
             }
         }
     }
@@ -199,6 +242,58 @@ impl Track {
         source_rate: NonZeroU32,
         target_rate: NonZeroU32,
     ) -> Result<Self, PlaybackError> {
+        let (mut track, mut decoder) =
+            Self::assemble(source, output_producer, source_rate, target_rate)?;
+        track.decoder = Decoder::Thread(Some(std::thread::spawn(move || decoder.run())));
+        Ok(track)
+    }
+
+    /// A track with no decoder thread: its decoder moves only when
+    /// [`pump`](Self::pump) is called, so a test decides exactly when decoding
+    /// happens. Otherwise it behaves like [`Track::new`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn new_manual<S: Source + Send + Sync + 'static>(
+        source: S,
+        output_producer: HeapProducer<f32>,
+        source_rate: NonZeroU32,
+        target_rate: NonZeroU32,
+    ) -> Result<Self, PlaybackError> {
+        let (mut track, mut decoder) =
+            Self::assemble(source, output_producer, source_rate, target_rate)?;
+        track.decoder = Decoder::Manual(std::sync::Mutex::new(Box::new(move || decoder.step())));
+        Ok(track)
+    }
+
+    /// Run a manual track's decoder until it has nothing to do. Answers whether
+    /// anything changed: samples were written, or the track's state or
+    /// completion flag moved. A threaded track answers `false`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn pump(&self) -> bool {
+        let Decoder::Manual(step) = &self.decoder else {
+            return false;
+        };
+        let before = (
+            self.state.load(Ordering::Acquire),
+            self.input_complete.load(Ordering::Acquire),
+        );
+        let mut step = step.lock().unwrap();
+        let mut wrote = false;
+        while step() == Step::Continue {
+            wrote = true;
+        }
+        let after = (
+            self.state.load(Ordering::Acquire),
+            self.input_complete.load(Ordering::Acquire),
+        );
+        wrote || before != after
+    }
+
+    fn assemble<S: Source + Send + Sync + 'static>(
+        source: S,
+        output_producer: HeapProducer<f32>,
+        source_rate: NonZeroU32,
+        target_rate: NonZeroU32,
+    ) -> Result<(Self, DecoderLoop<S>), PlaybackError> {
         let channels = source.audio_channels() as usize;
         let resampler = make_resampler(source_rate, target_rate, channels)?;
         let state = Arc::new(AtomicU8::new(TrackState::Stopped as u8));
@@ -211,26 +306,27 @@ impl Track {
         let stop_clone = stop.clone();
         let input_complete = Arc::new(AtomicBool::new(false));
         let input_complete_clone = input_complete.clone();
-        let decoder_thread = std::thread::spawn(move || {
-            decoder_thread_fn(
-                source,
-                output_producer,
-                command_rx,
-                state_clone,
-                resampler,
-                stop_clone,
-                input_complete_clone,
-            );
-        });
+        let decoder = DecoderLoop {
+            source,
+            output: output_producer,
+            command_rx,
+            state: state_clone,
+            resampler,
+            stop: stop_clone,
+            input_complete: input_complete_clone,
+            pending: VecDeque::new(),
+            eof: false,
+        };
 
-        Ok(Self {
+        let track = Self {
             state,
             command_tx,
-            decoder_thread: Some(decoder_thread),
+            decoder: Decoder::Thread(None),
             stop,
             duration_ms,
             input_complete,
-        })
+        };
+        Ok((track, decoder))
     }
 
     pub fn play(&mut self) {
@@ -275,8 +371,14 @@ impl Drop for Track {
         let _ = self.command_tx.try_send(TrackCommand::Shutdown);
 
         // 3. Join the decoder thread — deterministic shutdown
-        if let Some(handle) = self.decoder_thread.take() {
-            handle.join().ok();
+        match &mut self.decoder {
+            Decoder::Thread(handle) => {
+                if let Some(handle) = handle.take() {
+                    handle.join().ok();
+                }
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            Decoder::Manual(_) => {}
         }
 
         tracing::debug!("Track dropped: decoder stopped and joined");
@@ -499,7 +601,6 @@ impl Source for TestSource {
 }
 
 #[cfg(test)]
-#[allow(dead_code)]
 impl Track {
     pub(crate) fn new_test() -> Result<Self, PlaybackError> {
         // Generate 1 second of 440Hz test tone
@@ -516,7 +617,7 @@ impl Track {
         let (prod, _cons) = buffer.split();
         // Tests use same source and target rate to skip resampling
         let rate = test_rate(48_000);
-        Self::new(TestSource::new_from_samples(samples), prod, rate, rate)
+        Self::new_manual(TestSource::new_from_samples(samples), prod, rate, rate)
     }
 }
 
@@ -561,115 +662,247 @@ mod tests {
         drop(track);
     }
 
-    fn wait_until(timeout: std::time::Duration, mut cond: impl FnMut() -> bool) -> bool {
-        let deadline = std::time::Instant::now() + timeout;
-        while std::time::Instant::now() < deadline {
-            if cond() {
-                return true;
+    // --- the decoder loop, stepped on the test thread: no thread, no timing ---
+
+    use audio_decoder::DecoderError;
+    use std::collections::VecDeque as Script;
+    use std::sync::Mutex;
+
+    /// A source that answers from a script, then reports EOF. When the script
+    /// runs out it also raises `stop_at_eof`, if given, so `run` can be driven
+    /// to its end on the test thread.
+    struct ScriptedSource {
+        script: Mutex<Script<Result<Vec<DecodedSegment>, DecoderError>>>,
+        stop_at_eof: Option<Arc<AtomicBool>>,
+    }
+
+    impl ScriptedSource {
+        fn new(script: Vec<Result<Vec<DecodedSegment>, DecoderError>>) -> Self {
+            Self {
+                script: Mutex::new(script.into()),
+                stop_at_eof: None,
             }
-            std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        cond()
+
+        fn samples(count: usize) -> Result<Vec<DecodedSegment>, DecoderError> {
+            Ok(TestSource::create_segments_from_samples(vec![0.25; count]))
+        }
     }
 
-    /// Build a playing track whose whole source fits in the ring; the test holds the consumer.
-    fn playing_track_with_consumer(samples: usize) -> (Track, ringbuf::HeapConsumer<f32>, usize) {
-        let source = TestSource::new_from_samples(vec![0.25f32; samples]);
-        let (prod, cons) = HeapRb::new(samples * 2).split();
-        let rate = test_rate(48_000);
-        let mut track = Track::new(source, prod, rate, rate).expect("Track::new");
-        track.play();
-        (track, cons, samples)
-    }
-
-    #[test]
-    fn track_not_finished_while_ring_still_holds_samples() {
-        let (track, mut cons, samples) = playing_track_with_consumer(4096);
-        // Wait until everything has been pushed into the ring.
-        assert!(wait_until(std::time::Duration::from_secs(5), || cons.len() == samples));
-        // EOF has been reached and pending is empty, but the ring is not drained.
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        assert!(
-            !track.is_finished(),
-            "must not finish while ring is non-empty"
-        );
-        assert_eq!(cons.len(), samples);
-        while cons.pop().is_some() {}
-    }
-
-    #[test]
-    fn track_finishes_after_ring_is_drained() {
-        let (track, mut cons, samples) = playing_track_with_consumer(4096);
-        assert!(wait_until(std::time::Duration::from_secs(5), || cons.len() == samples));
-        while cons.pop().is_some() {}
-        assert!(
-            wait_until(std::time::Duration::from_secs(5), || track.is_finished()),
-            "track should finish once ring is drained"
-        );
-    }
-
-    #[test]
-    fn input_complete_set_only_after_last_push() {
-        // Ring smaller than the source so the decoder must wait for us.
-        let samples = 4096usize;
-        let source = TestSource::new_from_samples(vec![0.25f32; samples]);
-        let (prod, mut cons) = HeapRb::new(1024).split();
-        let rate = test_rate(48_000);
-        let mut track = Track::new(source, prod, rate, rate).expect("Track::new");
-        let complete = track.input_complete();
-        assert!(!complete.load(Ordering::Acquire), "false before playing");
-        track.play();
-
-        // Let the decoder fill the ring; it cannot have pushed everything yet.
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        assert!(
-            !complete.load(Ordering::Acquire),
-            "must not be complete while samples are still pending"
-        );
-
-        let mut received = 0usize;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !complete.load(Ordering::Acquire) {
-            assert!(std::time::Instant::now() < deadline, "never completed");
-            while cons.pop().is_some() {
-                received += 1;
+    impl Source for ScriptedSource {
+        fn decode_next_frame(&self) -> Result<Vec<DecodedSegment>, DecoderError> {
+            match self.script.lock().unwrap().pop_front() {
+                Some(next) => next,
+                None => {
+                    if let Some(stop) = &self.stop_at_eof {
+                        stop.store(true, Ordering::Release);
+                    }
+                    Ok(Vec::new())
+                }
             }
-            std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        // Everything was pushed before the flag flipped.
-        while cons.pop().is_some() {
-            received += 1;
+        fn seek(&self, _position: usize) -> Result<(), DecoderError> {
+            Ok(())
         }
-        assert_eq!(received, samples);
+        fn sample_rate(&self) -> u32 {
+            48_000
+        }
+        fn audio_channels(&self) -> u16 {
+            2
+        }
+        fn current_position(&self) -> usize {
+            0
+        }
+        fn duration_ms(&self) -> Option<u64> {
+            None
+        }
+    }
+
+    struct Rig<S: Source> {
+        decoder: DecoderLoop<S>,
+        consumer: ringbuf::HeapConsumer<f32>,
+        command_tx: mpsc::SyncSender<TrackCommand>,
+    }
+
+    impl<S: Source> Rig<S> {
+        fn new(source: S, ring: usize, state: TrackState, stop: Arc<AtomicBool>) -> Self {
+            let (output, consumer) = HeapRb::new(ring).split();
+            let (command_tx, command_rx) = mpsc::sync_channel(32);
+            let decoder = DecoderLoop {
+                source,
+                output,
+                command_rx,
+                state: Arc::new(AtomicU8::new(state as u8)),
+                resampler: None,
+                stop,
+                input_complete: Arc::new(AtomicBool::new(false)),
+                pending: VecDeque::new(),
+                eof: false,
+            };
+            Self {
+                decoder,
+                consumer,
+                command_tx,
+            }
+        }
+
+        fn state(&self) -> TrackState {
+            TrackState::from_u8(self.decoder.state.load(Ordering::Acquire))
+        }
+
+        fn input_complete(&self) -> bool {
+            self.decoder.input_complete.load(Ordering::Acquire)
+        }
+    }
+
+    fn rig(source: ScriptedSource, ring: usize, state: TrackState) -> Rig<ScriptedSource> {
+        Rig::new(source, ring, state, Arc::new(AtomicBool::new(false)))
+    }
+
+    #[test]
+    fn a_stopped_track_decodes_ahead_but_writes_nothing() {
+        let mut r = rig(
+            ScriptedSource::new(vec![ScriptedSource::samples(512)]),
+            1024,
+            TrackState::Stopped,
+        );
+        assert_eq!(r.decoder.step(), Step::Idle(STOPPED_WAIT));
+        assert_eq!(r.decoder.pending.len(), 512);
+        assert!(r.consumer.is_empty());
+    }
+
+    #[test]
+    fn a_playing_track_writes_what_the_ring_accepts_then_waits_while_it_is_full() {
+        let mut r = rig(
+            ScriptedSource::new(vec![ScriptedSource::samples(4096)]),
+            1024,
+            TrackState::Playing,
+        );
+        assert_eq!(r.decoder.step(), Step::Continue);
+        assert_eq!(r.consumer.len(), 1024);
+        assert_eq!(r.decoder.pending.len(), 3072);
+        // The ring is full: nothing is written and the decoder waits.
+        assert_eq!(r.decoder.step(), Step::Idle(RING_WAIT));
+        assert_eq!(r.consumer.len(), 1024);
+        assert!(!r.input_complete(), "samples are still pending");
+        // Room again: it goes on.
+        while r.consumer.pop().is_some() {}
+        assert_eq!(r.decoder.step(), Step::Continue);
+        assert_eq!(r.consumer.len(), 1024);
+    }
+
+    #[test]
+    fn input_is_complete_only_after_eof_and_the_last_push() {
+        let mut r = rig(
+            ScriptedSource::new(vec![ScriptedSource::samples(2048)]),
+            4096,
+            TrackState::Playing,
+        );
+        assert_eq!(r.decoder.step(), Step::Continue);
+        assert_eq!(r.consumer.len(), 2048);
+        assert!(!r.input_complete(), "EOF is not seen yet");
+        // EOF is seen and nothing is pending: input is complete, the ring is not drained.
+        assert_eq!(r.decoder.step(), Step::Idle(RING_WAIT));
+        assert!(r.input_complete());
+        assert_eq!(
+            r.state(),
+            TrackState::Playing,
+            "the ring still holds samples"
+        );
+    }
+
+    #[test]
+    fn a_track_finishes_once_the_ring_is_drained_and_then_stays_finished() {
+        let mut r = rig(
+            ScriptedSource::new(vec![ScriptedSource::samples(2048)]),
+            4096,
+            TrackState::Playing,
+        );
+        assert_eq!(r.decoder.step(), Step::Continue);
+        assert_eq!(r.decoder.step(), Step::Idle(RING_WAIT));
+        while r.consumer.pop().is_some() {}
+        assert_eq!(r.decoder.step(), Step::Idle(FINISHED_WAIT));
+        assert_eq!(r.state(), TrackState::Finished);
+        assert_eq!(r.decoder.step(), Step::Idle(FINISHED_WAIT));
+        assert_eq!(r.state(), TrackState::Finished);
+    }
+
+    #[test]
+    fn a_decode_error_is_skipped_and_the_track_waits_for_more() {
+        let mut r = rig(
+            ScriptedSource::new(vec![
+                Err(DecoderError::Decode("bad frame".into())),
+                ScriptedSource::samples(512),
+            ]),
+            1024,
+            TrackState::Playing,
+        );
+        // Nothing decoded, nothing pending, not at EOF: wait.
+        assert_eq!(r.decoder.step(), Step::Idle(RING_WAIT));
+        assert!(r.consumer.is_empty());
+        // The next frame decodes fine.
+        assert_eq!(r.decoder.step(), Step::Continue);
+        assert_eq!(r.consumer.len(), 512);
+    }
+
+    #[test]
+    fn the_stop_flag_ends_the_loop() {
+        let stop = Arc::new(AtomicBool::new(true));
+        let mut r = Rig::new(ScriptedSource::new(vec![]), 16, TrackState::Playing, stop);
+        assert_eq!(r.decoder.step(), Step::Exit);
+    }
+
+    #[test]
+    fn a_shutdown_command_ends_the_loop() {
+        let mut r = rig(ScriptedSource::new(vec![]), 16, TrackState::Playing);
+        r.command_tx
+            .try_send(TrackCommand::Shutdown)
+            .expect("room in the channel");
+        assert_eq!(r.decoder.step(), Step::Exit);
+    }
+
+    #[test]
+    fn run_steps_and_waits_as_each_step_says_until_stopped() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut source = ScriptedSource::new(vec![ScriptedSource::samples(512)]);
+        source.stop_at_eof = Some(Arc::clone(&stop));
+        let mut r = Rig::new(source, 1024, TrackState::Playing, stop);
+        // Step 1 writes (Continue), step 2 sees EOF and waits (Idle), step 3 exits.
+        let mut waits = Vec::new();
+        r.decoder.run_with(|wait| waits.push(wait));
+        assert_eq!(waits, [RING_WAIT]);
+        assert_eq!(r.consumer.len(), 512);
+        assert!(r.input_complete());
     }
 
     /// A seek makes a track that starts at the position: the source is moved
-    /// before the decoder thread exists, so `play()` right after creation
-    /// cannot be undone by a late seek command, and the track keeps delivering.
+    /// before the decoder exists, so a late seek command cannot undo `play()`.
     #[test]
-    fn a_track_created_at_a_position_plays_and_keeps_playing() {
-        let samples = 96_000usize;
-        let source = TestSource::new_from_samples(vec![0.25f32; samples]);
+    fn a_track_created_at_a_position_delivers_from_there() {
+        let source = TestSource::new_from_samples(vec![0.25f32; 96_000]);
         source.seek(48_000).expect("seek the source");
-        let (prod, mut cons) = HeapRb::new(4_096).split();
-        let rate = test_rate(48_000);
-        let mut track = Track::new(source, prod, rate, rate).expect("Track::new");
-        track.play();
-
-        assert!(
-            wait_until(std::time::Duration::from_secs(2), || !cons.is_empty()),
-            "the track must deliver samples"
+        let mut r = Rig::new(
+            source,
+            200_000,
+            TrackState::Playing,
+            Arc::new(AtomicBool::new(false)),
         );
-        // Keep consuming: it goes on delivering, and stays playing.
-        let mut received = 0usize;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
-        while std::time::Instant::now() < deadline {
-            while cons.pop().is_some() {
-                received += 1;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        assert!(received > 4_096, "only {received} samples delivered");
-        assert!(track.is_playing() || track.is_finished());
+        assert_eq!(r.decoder.step(), Step::Continue);
+        assert_eq!(r.consumer.len(), 96_000);
+    }
+
+    /// A (manual) `Track` follows `play` and `stop` through its public surface:
+    /// state changes are plain stores.
+    #[test]
+    fn track_state_follows_play_and_stop() {
+        let mut track = Track::new_test().expect("Track::new_test");
+        assert!(!track.is_playing());
+        track.play();
+        assert!(track.is_playing());
+        track.stop();
+        assert!(!track.is_playing());
+        assert!(!track.is_finished());
+        assert_eq!(track.duration_ms(), 0);
+        assert!(!track.input_complete().load(Ordering::Acquire));
     }
 }

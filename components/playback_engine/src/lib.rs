@@ -136,6 +136,58 @@ impl Preload {
     }
 }
 
+/// What moves the engine's background work (decoding, mixing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Drive {
+    /// A decoder thread per track and one mix thread: what runs in production.
+    Threads,
+    /// Nothing runs by itself: the engine steps decoders and the mixer when it
+    /// waits for the mixer and when asked to ([`PlaybackEngine::settle_for_test`],
+    /// [`PlaybackEngine::pull_for_test`]), so the work happens at known moments.
+    /// Such an engine is headless: no output stream is ever opened, as a real
+    /// output callback would drain rings only the engine refills.
+    #[cfg(any(test, feature = "test-support"))]
+    Manual,
+}
+
+impl Drive {
+    /// Whether an output stream is opened (a manual engine never opens one).
+    fn opens_output(self) -> bool {
+        match self {
+            Drive::Threads => true,
+            #[cfg(any(test, feature = "test-support"))]
+            Drive::Manual => false,
+        }
+    }
+}
+
+/// What runs the mixer: its thread, or (in tests) the caller.
+enum MixRunner {
+    /// The mix thread, joined on shutdown (`None` once joined).
+    Thread(Option<std::thread::JoinHandle<()>>),
+    /// No thread: the engine runs the mixer when it settles.
+    #[cfg(any(test, feature = "test-support"))]
+    Manual(std::sync::Mutex<ManualMix>),
+}
+
+impl MixRunner {
+    fn drive(&self) -> Drive {
+        match self {
+            MixRunner::Thread(_) => Drive::Threads,
+            #[cfg(any(test, feature = "test-support"))]
+            MixRunner::Manual(_) => Drive::Manual,
+        }
+    }
+}
+
+/// The mixer, its commands and scratch buffer, in an engine driven by hand.
+#[cfg(any(test, feature = "test-support"))]
+struct ManualMix {
+    mixer: Mixer,
+    commands: mpsc::Receiver<MixerCommand>,
+    scratch: Vec<f32>,
+}
+
 /// A track opened for decoding together with the consumer of its ring.
 struct OpenedTrack {
     track: Track,
@@ -157,6 +209,7 @@ fn open_track(
     path: &Path,
     sink: &SinkRates,
     start: Option<usize>,
+    drive: Drive,
 ) -> Result<OpenedTrack, PlaybackError> {
     let source = AudioSource::new(path)?;
     if let Some(position) = start {
@@ -167,7 +220,11 @@ fn open_track(
     let plan = plan_stream(format.rate, sink);
     let (producer, consumer) = HeapRb::<f32>::new(TRACK_BUFFER_SAMPLES).split();
     // The decoder resamples source_rate -> plan.rate if they differ.
-    let track = Track::new(source, producer, format.rate, plan.rate)?;
+    let track = match drive {
+        Drive::Threads => Track::new(source, producer, format.rate, plan.rate)?,
+        #[cfg(any(test, feature = "test-support"))]
+        Drive::Manual => Track::new_manual(source, producer, format.rate, plan.rate)?,
+    };
     Ok(OpenedTrack {
         track,
         consumer,
@@ -250,7 +307,8 @@ pub struct PlaybackEngine {
     /// talks to PipeWire.
     lookup: SinkLookup,
     command_sender: mpsc::Sender<MixerCommand>,
-    mix_task: Option<std::thread::JoinHandle<()>>,
+    /// What runs the mixer; decoders follow its [`Drive`].
+    mix: MixRunner,
     /// Engine-owned state shared with the output callback; survives output
     /// re-creation. `paused`: while set the callback emits silence and keeps
     /// the mixer ring untouched (but still services flushes). `consumed_total`
@@ -259,9 +317,6 @@ pub struct PlaybackEngine {
     mix_thread_running: Arc<AtomicBool>,
     config_path: PathBuf,
     audio_config: AudioOutputConfig,
-    /// No audio output is ever opened: tracks are decoded and mixed, nothing
-    /// is played. Only set by [`PlaybackEngine::new_headless`].
-    headless: bool,
 }
 
 enum MixerCommand {
@@ -333,12 +388,22 @@ fn run_mix_loop(
     commands: mpsc::Receiver<MixerCommand>,
     running: Arc<AtomicBool>,
 ) {
-    let mut temp_buffer = vec![0.0f32; 1920 * 2];
+    let mut temp_buffer = vec![0.0f32; MIX_BLOCK_SAMPLES];
     while running.load(Ordering::Acquire) {
         mix_step(&mut mixer, &mut temp_buffer, &commands);
         std::thread::sleep(std::time::Duration::from_micros(500));
     }
 }
+
+/// How many samples one [`PlaybackEngine::pull_until_for_test`] pull takes, and
+/// how many pulls it makes at most (the longest fixture needs a few thousand).
+#[cfg(any(test, feature = "test-support"))]
+pub const PULL_BLOCK_SAMPLES: usize = 2_048;
+#[cfg(any(test, feature = "test-support"))]
+pub const PULL_LIMIT: usize = 100_000;
+
+/// Samples the mixer moves per step.
+const MIX_BLOCK_SAMPLES: usize = 1920 * 2;
 
 /// How long to wait for the mix thread to acknowledge a command.
 const MIX_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50);
@@ -372,13 +437,17 @@ type SinkLookup = Box<dyn Fn(Option<&str>) -> Result<Option<AudioSink>, AudioOut
 
 impl PlaybackEngine {
     pub fn new(config_path: PathBuf) -> Result<Self, PlaybackError> {
-        Self::build(config_path, Box::new(pipewire_devices::lookup_sink), false)
+        Self::build(
+            config_path,
+            Box::new(pipewire_devices::lookup_sink),
+            Drive::Threads,
+        )
     }
 
     fn build(
         config_path: PathBuf,
         lookup: SinkLookup,
-        headless: bool,
+        drive: Drive,
     ) -> Result<Self, PlaybackError> {
         let audio_config = load_audio_config(&config_path)?;
 
@@ -394,12 +463,20 @@ impl PlaybackEngine {
         let mix_thread_running = Arc::new(AtomicBool::new(true));
         let running = Arc::clone(&mix_thread_running);
 
-        // Start the mix thread with command receiver
-        let mix_task = std::thread::spawn(move || {
-            tracing::info!("MIX THREAD: Started, will process audio");
-            run_mix_loop(mixer, command_receiver, running);
-            tracing::info!("MIX THREAD: Exiting cleanly");
-        });
+        let mix = match drive {
+            // Start the mix thread with command receiver
+            Drive::Threads => MixRunner::Thread(Some(std::thread::spawn(move || {
+                tracing::info!("MIX THREAD: Started, will process audio");
+                run_mix_loop(mixer, command_receiver, running);
+                tracing::info!("MIX THREAD: Exiting cleanly");
+            }))),
+            #[cfg(any(test, feature = "test-support"))]
+            Drive::Manual => MixRunner::Manual(std::sync::Mutex::new(ManualMix {
+                mixer,
+                commands: command_receiver,
+                scratch: vec![0.0f32; MIX_BLOCK_SAMPLES],
+            })),
+        };
 
         Ok(Self {
             tracks: HashMap::new(),
@@ -414,12 +491,11 @@ impl PlaybackEngine {
             sinks: SinkKnowledge::Unresolved,
             lookup,
             command_sender,
-            mix_task: Some(mix_task),
+            mix,
             shared: OutputShared::new(Arc::new(AtomicBool::new(true))),
             mix_thread_running,
             config_path,
             audio_config,
-            headless,
         })
     }
 
@@ -428,16 +504,94 @@ impl PlaybackEngine {
     /// heard and positions do not advance, as no output consumes samples. It
     /// never asks PipeWire about sinks either: every sink is unknown until
     /// [`apply_output_for_test`](Self::apply_output_for_test) says otherwise.
+    ///
+    /// Nothing runs in the background either: decoders and the mixer move only
+    /// when [`settle_for_test`](Self::settle_for_test), an operation that waits
+    /// for the mixer, or [`pull_for_test`](Self::pull_for_test) runs them, so a
+    /// test sees exactly the state it caused.
     #[cfg(any(test, feature = "test-support"))]
     pub fn new_headless(config_path: PathBuf) -> Result<Self, PlaybackError> {
-        Self::build(config_path, Box::new(|_| Ok(None)), true)
+        Self::build(config_path, Box::new(|_| Ok(None)), Drive::Manual)
+    }
+
+    /// Run the work the threads would have done, until there is nothing left
+    /// that can move: every track's decoder, then the mixer, again and again
+    /// until neither changes anything (the rings are full, the tracks idle).
+    /// A threaded engine has nothing to run by hand and ignores this.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn settle_for_test(&self) {
+        let MixRunner::Manual(manual) = &self.mix else {
+            return;
+        };
+        // Bounded, though a full settle takes far fewer rounds.
+        for _ in 0..1_000_000 {
+            let mut changed = false;
+            for entry in self.tracks.values() {
+                changed |= entry.track.pump();
+            }
+            let before = self.mixer_status.produced_total();
+            let mut guard = manual.lock().unwrap();
+            let ManualMix {
+                mixer,
+                commands,
+                scratch,
+            } = &mut *guard;
+            mix_step(mixer, scratch, commands);
+            changed |= self.mixer_status.produced_total() != before;
+            drop(guard);
+            if !changed {
+                return;
+            }
+        }
+        panic!("the engine did not settle");
+    }
+
+    /// Wait for the answer to a command sent to the mixer: for a mix thread,
+    /// up to [`MIX_ACK_TIMEOUT`]; for a mixer driven by hand, run it first and
+    /// then see whether it answered.
+    fn await_ack<T>(&self, answers: &mpsc::Receiver<T>) -> Result<T, mpsc::RecvTimeoutError> {
+        #[cfg(any(test, feature = "test-support"))]
+        if matches!(self.mix, MixRunner::Manual(_)) {
+            self.settle_for_test();
+            return answers
+                .try_recv()
+                .map_err(|_| mpsc::RecvTimeoutError::Timeout);
+        }
+        answers.recv_timeout(MIX_ACK_TIMEOUT)
     }
 
     /// Stand in for the output callback of a headless engine: unless paused,
     /// pop up to `max_samples` from the mixer ring and count them as consumed
     /// (which is what moves the playhead). Returns how many were consumed.
+    ///
+    /// On an engine driven by hand the decoders and the mixer are settled
+    /// before and after, so what the output would have found is in the ring,
+    /// and what it frees is refilled.
     #[cfg(any(test, feature = "test-support"))]
     pub fn pull_for_test(&mut self, max_samples: usize) -> usize {
+        self.settle_for_test();
+        let pulled = self.pull_ring(max_samples);
+        self.settle_for_test();
+        pulled
+    }
+
+    /// Pull [`PULL_BLOCK_SAMPLES`] at a time, as the output would, until `done`
+    /// holds of the engine's status. Nothing runs in the background, so this
+    /// counts pulls ([`PULL_LIMIT`]) instead of waiting; it panics if `done`
+    /// never holds.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pull_until_for_test(&mut self, what: &str, done: impl Fn(&EngineStatus) -> bool) {
+        for _ in 0..PULL_LIMIT {
+            self.pull_for_test(PULL_BLOCK_SAMPLES);
+            if done(&self.status()) {
+                return;
+            }
+        }
+        panic!("never reached {what}; status: {:?}", self.status());
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn pull_ring(&mut self, max_samples: usize) -> usize {
         if self.shared.paused.load(Ordering::Acquire) {
             return 0;
         }
@@ -457,8 +611,18 @@ impl PlaybackEngine {
     /// Signal the mix thread to stop and wait for it to join.
     pub fn shutdown(&mut self) {
         self.mix_thread_running.store(false, Ordering::Release);
-        if let Some(handle) = self.mix_task.take() {
-            let _ = handle.join();
+        self.join_mix_thread();
+    }
+
+    fn join_mix_thread(&mut self) {
+        match &mut self.mix {
+            MixRunner::Thread(handle) => {
+                if let Some(handle) = handle.take() {
+                    let _ = handle.join();
+                }
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            MixRunner::Manual(_) => {}
         }
     }
 
@@ -588,7 +752,7 @@ impl PlaybackEngine {
         // to the new one without touching the mix thread. Audio left in the
         // ring belongs to the old stream and must not reach the new one.
         self.close_output();
-        if self.headless {
+        if !self.mix.drive().opens_output() {
             self.current_output = Some(target);
             return Ok(());
         }
@@ -804,7 +968,7 @@ impl PlaybackEngine {
             consumer,
             format,
             plan,
-        } = open_track(path, &sink, seek_to)?;
+        } = open_track(path, &sink, seek_to, self.mix.drive())?;
 
         self.ensure_output(plan.rate)?;
 
@@ -914,7 +1078,7 @@ impl PlaybackEngine {
             self.command_sender
                 .send(MixerCommand::PromoteNext { id, done: tx })
                 .map_err(|_| PlaybackError::TaskCancelled)?;
-            match rx.recv_timeout(MIX_ACK_TIMEOUT) {
+            match self.await_ack(&rx) {
                 Ok(Some(start)) => start,
                 _ => {
                     // Already promoted (it is playing) or mix thread stalled:
@@ -951,7 +1115,7 @@ impl PlaybackEngine {
             consumer,
             format,
             plan,
-        } = open_track(path, &sink, None)?;
+        } = open_track(path, &sink, None, self.mix.drive())?;
         // Fill the ring now; the decoder blocks when it is full. Independent
         // of the pause flag.
         track.play();
@@ -1087,7 +1251,7 @@ impl PlaybackEngine {
         self.command_sender
             .send(make(done_tx))
             .map_err(|_| PlaybackError::TaskCancelled)?;
-        if done_rx.recv_timeout(MIX_ACK_TIMEOUT).is_err() {
+        if self.await_ack(&done_rx).is_err() {
             tracing::warn!(
                 "cut_and_flush: mix thread did not acknowledge within {:?}",
                 MIX_ACK_TIMEOUT
@@ -1261,10 +1425,7 @@ fn finished_decision(
 
 impl Drop for PlaybackEngine {
     fn drop(&mut self) {
-        self.mix_thread_running.store(false, Ordering::Release);
-        if let Some(handle) = self.mix_task.take() {
-            let _ = handle.join();
-        }
+        self.shutdown();
     }
 }
 
@@ -1418,34 +1579,17 @@ mod tests {
         (engine, tmp)
     }
 
-    /// Consume samples until `done` holds of the engine's status; fail after 5 s.
-    fn pull_until(engine: &mut PlaybackEngine, what: &str, done: impl Fn(&EngineStatus) -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            engine.pull_for_test(2_048);
-            let status = engine.status();
-            if done(&status) {
-                return;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for {what}; status: {status:?}"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    }
-
     #[test]
     fn a_track_plays_on_after_a_seek_while_playing() {
         let (mut engine, _tmp) = headless_engine_playing_medium();
-        pull_until(&mut engine, "the start to play", |s| {
+        engine.pull_until_for_test("the start to play", |s| {
             s.position_ms.is_some_and(|p| p >= 500)
         });
 
         engine.seek_ms(PositionMs::new(10_000)).expect("seek");
         engine.play().expect("play after the seek");
 
-        pull_until(&mut engine, "the position to pass the seek target", |s| {
+        engine.pull_until_for_test("the position to pass the seek target", |s| {
             s.position_ms.is_some_and(|p| p >= 11_000)
         });
     }
@@ -1461,7 +1605,7 @@ mod tests {
         engine.seek_ms(PositionMs::new(10_000)).expect("seek");
         engine.play().expect("play");
 
-        pull_until(&mut engine, "the position to pass the seek target", |s| {
+        engine.pull_until_for_test("the position to pass the seek target", |s| {
             s.position_ms.is_some_and(|p| p >= 11_000)
         });
     }
@@ -1476,13 +1620,13 @@ mod tests {
             .expect("seek");
         engine.play().expect("play after the seek");
 
-        pull_until(&mut engine, "the track to finish", |s| s.finished);
+        engine.pull_until_for_test("the track to finish", |s| s.finished);
     }
 
     fn engine_with_tempdir() -> (PlaybackEngine, tempfile::TempDir) {
         let tmp = tempfile::tempdir().expect("tempdir");
         let config_path = tmp.path().join("audio_config.json");
-        let engine = PlaybackEngine::new(config_path).expect("engine created");
+        let engine = PlaybackEngine::new_headless(config_path).expect("engine created");
         (engine, tmp)
     }
 
@@ -1521,14 +1665,6 @@ mod tests {
         }
     }
 
-    fn wait_until(mut cond: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !cond() {
-            assert!(Instant::now() < deadline, "timed out waiting for condition");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    }
-
     /// A mixer slot pre-filled with `count` samples.
     fn filled_slot(id: u64, count: usize, complete: bool) -> Slot {
         let (mut producer, consumer) = HeapRb::<f32>::new(count + 64).split();
@@ -1542,13 +1678,137 @@ mod tests {
         }
     }
 
+    /// A mixer stepped on the test thread by `mix_step`: no thread to race, so
+    /// each command arm runs on every run.
+    struct MixRig {
+        mixer: Mixer,
+        status: Arc<MixerStatus>,
+        commands: mpsc::Sender<MixerCommand>,
+        inbox: mpsc::Receiver<MixerCommand>,
+        scratch: Vec<f32>,
+        _output: HeapConsumer<f32>,
+    }
+
+    impl MixRig {
+        fn new() -> Self {
+            let (producer, output) = HeapRb::<f32>::new(4_096).split();
+            let mixer = Mixer::new(producer);
+            let (commands, inbox) = mpsc::channel();
+            Self {
+                status: mixer.status(),
+                mixer,
+                commands,
+                inbox,
+                scratch: vec![0.0f32; MIX_BLOCK_SAMPLES],
+                _output: output,
+            }
+        }
+
+        /// Send `command` and step the mixer once.
+        fn run(&mut self, command: MixerCommand) {
+            self.commands.send(command).unwrap();
+            mix_step(&mut self.mixer, &mut self.scratch, &self.inbox);
+        }
+
+        /// The ids of the current and next track, 0 for none.
+        fn ids(&self) -> (u64, u64) {
+            (self.status.current_id(), self.status.next_id())
+        }
+
+        /// A rig holding track 1 as current and track 2 as next.
+        fn with_current_and_next() -> Self {
+            let mut rig = Self::new();
+            rig.run(MixerCommand::RegisterTrack {
+                slot: filled_slot(1, 8, false),
+            });
+            rig.run(MixerCommand::RegisterNext {
+                slot: filled_slot(2, 8, false),
+            });
+            assert_eq!(rig.ids(), (1, 2), "precondition");
+            rig
+        }
+    }
+
+    #[test]
+    fn mix_step_registers_the_current_track() {
+        let mut rig = MixRig::new();
+        assert_eq!(rig.ids(), (0, 0), "precondition");
+        rig.run(MixerCommand::RegisterTrack {
+            slot: filled_slot(1, 8, false),
+        });
+        assert_eq!(rig.ids(), (1, 0));
+    }
+
+    #[test]
+    fn mix_step_registers_the_next_track() {
+        let mut rig = MixRig::new();
+        rig.run(MixerCommand::RegisterTrack {
+            slot: filled_slot(1, 8, false),
+        });
+        rig.run(MixerCommand::RegisterNext {
+            slot: filled_slot(2, 8, false),
+        });
+        assert_eq!(rig.ids(), (1, 2));
+    }
+
+    #[test]
+    fn mix_step_clears_the_next_track() {
+        let mut rig = MixRig::with_current_and_next();
+        rig.run(MixerCommand::ClearNext { id: 2 });
+        assert_eq!(rig.ids(), (1, 0));
+    }
+
+    #[test]
+    fn mix_step_detaches_the_current_track_and_acknowledges() {
+        let mut rig = MixRig::with_current_and_next();
+        let (done, acked) = mpsc::sync_channel(1);
+        rig.run(MixerCommand::DetachCurrent { done });
+        assert_eq!(rig.ids(), (0, 2));
+        acked.try_recv().expect("the detach is acknowledged");
+    }
+
+    #[test]
+    fn mix_step_promotes_the_next_track_and_answers_where_it_starts() {
+        let mut rig = MixRig::with_current_and_next();
+        let (done, answer) = mpsc::sync_channel(1);
+        rig.run(MixerCommand::PromoteNext { id: 2, done });
+        assert_eq!(rig.ids(), (2, 0));
+        assert!(answer
+            .try_recv()
+            .expect("the promote is answered")
+            .is_some());
+    }
+
+    #[test]
+    fn mix_step_clears_both_tracks_and_acknowledges() {
+        let mut rig = MixRig::with_current_and_next();
+        let (done, acked) = mpsc::sync_channel(1);
+        rig.run(MixerCommand::ClearTrack { done });
+        assert_eq!(rig.ids(), (0, 0));
+        acked.try_recv().expect("the clear is acknowledged");
+    }
+
     /// Verify that the mix thread stops cleanly when shutdown() is called.
+    ///
+    /// This is the one engine with a real mix thread. It waits for the thread's
+    /// answer to a command (no timeout), so the thread has run a full loop
+    /// iteration whatever the machine's speed, and asserts only the end state.
     #[test]
     fn shutdown_stops_mix_thread() {
-        let (mut engine, _tmp) = engine_with_tempdir();
-        assert!(engine.mix_task.is_some());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut engine =
+            PlaybackEngine::new(tmp.path().join("audio_config.json")).expect("engine created");
+        assert!(matches!(engine.mix, MixRunner::Thread(Some(_))));
+
+        let (done, answered) = mpsc::sync_channel::<()>(1);
+        engine
+            .command_sender
+            .send(MixerCommand::ClearTrack { done })
+            .expect("the mix thread is listening");
+        answered.recv().expect("the mix thread answers");
+
         engine.shutdown();
-        assert!(engine.mix_task.is_none());
+        assert!(matches!(engine.mix, MixRunner::Thread(None)));
     }
 
     /// Verify that a missing config file results in the default config being used.
@@ -1758,9 +2018,10 @@ mod tests {
             slot: PreloadSlot::Registered,
         });
 
-        // Wait for the mix thread to promote B.
+        // The mixer runs: it promotes B.
         let status = Arc::clone(&engine.mixer_status);
-        wait_until(|| status.current_id() == b);
+        engine.settle_for_test();
+        assert_eq!(status.current_id(), b);
         assert_eq!(
             status.last_promotion().map(|p| p.boundary_sample),
             Some(100)
@@ -1785,6 +2046,48 @@ mod tests {
         engine.reconcile();
         assert_eq!(engine.audible_track_id(), Some(b));
         assert!(!engine.tracks.contains_key(&a));
+    }
+
+    /// The other order: the output has already consumed past the boundary
+    /// when the engine first looks at the mixer. The promotion is seen and
+    /// the audible switch applied in the same observation, so B is audible at
+    /// once, with nothing queued after it, and A is dropped.
+    #[test]
+    fn a_promotion_first_seen_after_its_boundary_was_consumed_switches_at_once() {
+        let (mut engine, _tmp) = engine_with_tempdir();
+        let a = engine.insert_audible_test_track();
+        let b = engine.insert_test_track();
+        engine
+            .command_sender
+            .send(MixerCommand::RegisterTrack {
+                slot: filled_slot(a, 100, true),
+            })
+            .unwrap();
+        engine
+            .command_sender
+            .send(MixerCommand::RegisterNext {
+                slot: filled_slot(b, 50, false),
+            })
+            .unwrap();
+        engine.preload = Some(Preload {
+            id: b,
+            slot: PreloadSlot::Registered,
+        });
+        engine.settle_for_test();
+        assert_eq!(engine.mixer_status.current_id(), b, "the mixer promoted B");
+
+        // Nothing has looked at the mixer yet; the boundary is consumed.
+        engine.shared.consumed_total.store(100, Ordering::Release);
+        let st = engine.status();
+        assert_eq!(st.audible, Some(b));
+        assert_eq!(st.next, None);
+        engine.reconcile();
+        assert!(!engine.tracks.contains_key(&a), "A is dropped");
+        assert!(
+            engine.preload.is_none(),
+            "the promoted preload is no preload"
+        );
+        assert!(engine.tracks.contains_key(&b));
     }
 
     /// B1: after the mixer promoted B, B is the track the source plays next
@@ -1813,8 +2116,8 @@ mod tests {
         });
         assert_eq!(engine.next_track_id(), Some(b), "registered preload");
 
-        let mixer_status = Arc::clone(&engine.mixer_status);
-        wait_until(|| mixer_status.snapshot().current_id == b);
+        engine.settle_for_test();
+        assert_eq!(engine.mixer_status.snapshot().current_id, b);
 
         // The Loaded poll: reconcile, then read one status.
         engine.reconcile();
@@ -1970,7 +2273,7 @@ mod tests {
     #[test]
     fn switching_output_mid_track_plans_the_rate_for_the_new_sink() {
         let (mut engine, _tmp) = headless_engine_playing_medium();
-        pull_until(&mut engine, "the start to play", |s| {
+        engine.pull_until_for_test("the start to play", |s| {
             s.position_ms.is_some_and(|p| p >= 1_000)
         });
         let before = engine.status().position_ms.expect("a position");
@@ -2002,7 +2305,7 @@ mod tests {
             "continues from {before} ms, resumed at {after} ms"
         );
         assert!(!engine.is_paused(), "a playing track keeps playing");
-        pull_until(&mut engine, "the track to play on", |s| {
+        engine.pull_until_for_test("the track to play on", |s| {
             s.position_ms.is_some_and(|p| p >= before + 1_000)
         });
         assert_eq!(
@@ -2073,6 +2376,25 @@ mod tests {
             "at the new output's rate, so registered again"
         );
         assert_eq!(engine.next_track_id(), Some(second));
+    }
+
+    /// A mixer that never answers (its commands go to a queue nobody reads):
+    /// cutting to the preload cannot promote it, so the engine falls back to a
+    /// normal load. The engine is driven by hand, so a missing answer is
+    /// certain and the test does not wait.
+    #[test]
+    fn a_mixer_that_never_acknowledges_makes_a_preload_load_normally() {
+        let (mut engine, _tmp) = headless_engine_playing_medium();
+        let short = fixture("short.flac");
+        let preloaded = engine.preload_track(&short).expect("preload");
+        assert!(engine.preload.is_some());
+
+        let (stalled, _unread) = mpsc::channel();
+        engine.command_sender = stalled;
+
+        block_on(engine.load_track(&short)).expect("load falls back to a normal load");
+        let audible = engine.audible_track_id().expect("a track is loaded");
+        assert_ne!(audible, preloaded, "a fresh load, not the promoted preload");
     }
 
     /// What a test PipeWire answers when the engine asks for a sink.
@@ -2308,7 +2630,7 @@ mod tests {
     #[test]
     fn switching_output_while_paused_stays_paused_at_the_same_place() {
         let (mut engine, _tmp) = headless_engine_playing_medium();
-        pull_until(&mut engine, "the start to play", |s| {
+        engine.pull_until_for_test("the start to play", |s| {
             s.position_ms.is_some_and(|p| p >= 1_000)
         });
         engine.stop().expect("pause");
@@ -2410,12 +2732,9 @@ mod tests {
     #[test]
     fn detach_flush_promote_delivers_only_the_promoted_tracks_samples() {
         let (mixer_producer, mut mixer_output) = HeapRb::<f32>::new(4096).split();
+        let mut mixer = mixer::Mixer::new(mixer_producer);
         let (cmd_tx, cmd_rx) = mpsc::channel::<MixerCommand>();
-        let running = Arc::new(AtomicBool::new(true));
-        let running_clone = Arc::clone(&running);
-        let thread = std::thread::spawn(move || {
-            run_mix_loop(mixer::Mixer::new(mixer_producer), cmd_rx, running_clone);
-        });
+        let mut scratch = vec![0.0f32; MIX_BLOCK_SAMPLES];
 
         // A has plenty of audio (1.0); B (0.5) is registered as next.
         let (mut a_producer, a_consumer) = HeapRb::<f32>::new(8192).split();
@@ -2436,19 +2755,21 @@ mod tests {
                 slot: filled_slot(2, 300, true),
             })
             .unwrap();
-        // Let A's audio reach the ring.
-        std::thread::sleep(Duration::from_millis(20));
+        // A's audio reaches the ring.
+        mix_step(&mut mixer, &mut scratch, &cmd_rx);
+        assert_eq!(mixer_output.len(), 2048);
 
         let (detach_tx, detach_rx) = mpsc::sync_channel::<()>(1);
         cmd_tx
             .send(MixerCommand::DetachCurrent { done: detach_tx })
             .unwrap();
-        detach_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        mix_step(&mut mixer, &mut scratch, &cmd_rx);
+        detach_rx.try_recv().expect("the detach is acknowledged");
 
         // The output flush: discard everything A produced.
         let mut sink = vec![0.0f32; 4096];
         mixer_output.pop_slice(&mut sink);
-        std::thread::sleep(Duration::from_millis(10));
+        mix_step(&mut mixer, &mut scratch, &cmd_rx);
         assert_eq!(
             mixer_output.len(),
             0,
@@ -2462,18 +2783,14 @@ mod tests {
                 done: promote_tx,
             })
             .unwrap();
+        mix_step(&mut mixer, &mut scratch, &cmd_rx);
         let start = promote_rx
-            .recv_timeout(Duration::from_secs(1))
+            .try_recv()
             .unwrap()
             .expect("B is the pending next");
         assert!(start > 0, "A's samples were produced before the cut");
 
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while mixer_output.len() < 300 {
-            assert!(Instant::now() < deadline, "B's samples never arrived");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        std::thread::sleep(Duration::from_millis(10));
+        mix_step(&mut mixer, &mut scratch, &cmd_rx);
         let got = {
             let mut v = vec![0.0f32; mixer_output.len()];
             let n = mixer_output.pop_slice(&mut v);
@@ -2481,8 +2798,6 @@ mod tests {
             v
         };
 
-        running.store(false, Ordering::Release);
-        thread.join().unwrap();
         assert_eq!(got.len(), 300);
         assert!(
             got.iter().all(|s| *s == 0.5),
@@ -2494,7 +2809,7 @@ mod tests {
     #[test]
     fn open_track_plans_the_source_rate_when_the_sink_supports_it() {
         let sink = SinkRates::range(44_100, 768_000);
-        let opened = open_track(&fixture("short.flac"), &sink, None).expect("open");
+        let opened = open_track(&fixture("short.flac"), &sink, None, Drive::Manual).expect("open");
         assert_eq!(opened.plan.rate, hz(48_000));
         assert_eq!(opened.plan.conversion, Conversion::BitPerfect);
     }
@@ -2505,15 +2820,11 @@ mod tests {
     #[test]
     fn full_ring_then_acked_clear_leaks_nothing() {
         use ringbuf::HeapRb;
-        use std::time::Duration;
 
         let (mixer_producer, mut mixer_output) = HeapRb::<f32>::new(256).split();
+        let mut mixer = mixer::Mixer::new(mixer_producer);
         let (cmd_tx, cmd_rx) = mpsc::channel::<MixerCommand>();
-        let running = Arc::new(AtomicBool::new(true));
-        let running_clone = Arc::clone(&running);
-        let thread = std::thread::spawn(move || {
-            run_mix_loop(mixer::Mixer::new(mixer_producer), cmd_rx, running_clone);
-        });
+        let mut scratch = vec![0.0f32; MIX_BLOCK_SAMPLES];
 
         let (mut track_producer, track_consumer) = HeapRb::<f32>::new(4096).split();
         for _ in 0..2048 {
@@ -2528,48 +2839,41 @@ mod tests {
                 },
             })
             .unwrap();
-        // Let the output ring fill up.
-        std::thread::sleep(Duration::from_millis(20));
+        // The output ring fills up.
+        mix_step(&mut mixer, &mut scratch, &cmd_rx);
+        assert_eq!(mixer_output.len(), 256);
 
         let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
         cmd_tx
             .send(MixerCommand::ClearTrack { done: done_tx })
             .unwrap();
-        done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        mix_step(&mut mixer, &mut scratch, &cmd_rx);
+        done_rx.try_recv().expect("the clear is acknowledged");
 
         // "Flush": discard everything in the ring.
         let mut drain = vec![0.0f32; 256];
         mixer_output.pop_slice(&mut drain);
-        std::thread::sleep(Duration::from_millis(10));
+        mix_step(&mut mixer, &mut scratch, &cmd_rx);
         let leaked = mixer_output.len();
 
-        running.store(false, Ordering::Release);
-        thread.join().unwrap();
         assert_eq!(leaked, 0, "no samples may reach the ring after the ack");
     }
 
-    /// After sending ClearTrack, the mix thread stops producing samples.
-    /// We verify by registering a consumer with data, sending ClearTrack,
-    /// letting the mix thread run briefly, then checking the mixer output ring
-    /// is still empty (because the consumer was cleared before the mixer ran).
+    /// After ClearTrack, the mixer stops producing samples. We register a track
+    /// with data, step the mixer, send ClearTrack, step again, and check the
+    /// mixer output ring stays empty once drained.
     #[test]
-    fn clear_track_command_stops_mix_thread_producing_samples() {
+    fn clear_track_command_stops_the_mixer_producing_samples() {
         use ringbuf::HeapRb;
-        use std::time::Duration;
 
-        // Build a standalone mix thread replicating the engine's mix loop
-        // so we can inspect the mixer output consumer directly.
+        // The engine's real mix step, run on this thread so we can inspect the
+        // mixer output consumer directly.
         let mixer_rb = HeapRb::<f32>::new(262_144);
         let (mixer_producer, mut mixer_output) = mixer_rb.split();
+        let mut mixer = mixer::Mixer::new(mixer_producer);
+        let mut scratch = vec![0.0f32; MIX_BLOCK_SAMPLES];
 
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<MixerCommand>();
-        let running = Arc::new(AtomicBool::new(true));
-        let running_clone = Arc::clone(&running);
-
-        // Runs the engine's real mix loop.
-        let thread = std::thread::spawn(move || {
-            run_mix_loop(mixer::Mixer::new(mixer_producer), cmd_rx, running_clone);
-        });
 
         // Push samples into a track ring buffer and register it
         let track_rb = HeapRb::<f32>::new(131_072);
@@ -2587,34 +2891,33 @@ mod tests {
             })
             .unwrap();
 
-        // Let the mix thread run a few cycles so it starts consuming
-        std::thread::sleep(Duration::from_millis(5));
+        // The mixer starts consuming
+        mix_step(&mut mixer, &mut scratch, &cmd_rx);
+        assert_eq!(mixer_output.len(), 1024);
 
         // Now send ClearTrack and drain any samples that already landed
         let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
         cmd_tx
             .send(MixerCommand::ClearTrack { done: done_tx })
             .unwrap();
+        mix_step(&mut mixer, &mut scratch, &cmd_rx);
         done_rx
-            .recv_timeout(Duration::from_secs(1))
-            .expect("mix thread must acknowledge ClearTrack");
+            .try_recv()
+            .expect("the mixer must acknowledge ClearTrack");
 
         let before_len = mixer_output.len();
         // After the ack nothing more may arrive: drain, then the ring stays empty.
         let mut drain = vec![0.0f32; 262_144];
         mixer_output.pop_slice(&mut drain);
 
-        // Wait another round — mix thread should not produce any more samples
-        std::thread::sleep(Duration::from_millis(5));
+        // Another round: the mixer must not produce any more samples
+        mix_step(&mut mixer, &mut scratch, &cmd_rx);
 
         let after_len = mixer_output.len();
 
-        running.store(false, Ordering::Release);
-        thread.join().unwrap();
-
         assert_eq!(
             after_len, 0,
-            "after ClearTrack, mix thread must produce 0 new samples (had {} before drain)",
+            "after ClearTrack, the mixer must produce 0 new samples (had {} before drain)",
             before_len
         );
     }
