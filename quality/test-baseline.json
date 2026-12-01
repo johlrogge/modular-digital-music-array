@@ -192,6 +192,10 @@
       "tests": 248,
       "line_coverage_pct": 70.93
     },
+    "mdma-usb": {
+      "tests": 4,
+      "line_coverage_pct": null
+    },
     "media-client": {
       "tests": 1,
       "line_coverage_pct": 52.05

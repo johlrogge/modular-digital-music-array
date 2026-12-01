@@ -221,6 +221,11 @@ if [[ -n "$TPL_CONF_FILES" ]]; then
     XBPS_ARGS+=(--config-files "$TPL_CONF_FILES")
 fi
 
+if [[ -n "$TPL_TAGS" ]]; then
+    # One -t argument holding the whole space-separated list (xbps keeps it as one string).
+    XBPS_ARGS+=(-t "$TPL_TAGS")
+fi
+
 XBPS_ARGS+=("$PACKAGE_DIR_ABS")
 
 if XBPS_TARGET_ARCH=aarch64 xbps-create "${XBPS_ARGS[@]}" 2>&1; then

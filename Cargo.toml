@@ -73,7 +73,8 @@ members = [
     "projects/mdma-gateway",
     "projects/mdma-library",
     "projects/mdma-playback",
-    "projects/mdma-tui"
+    "projects/mdma-tui",
+    "projects/mdma-usb"
 ]
 resolver = "2"
 

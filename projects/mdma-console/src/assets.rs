@@ -256,8 +256,9 @@ mod tests {
     /// Budgets are for what goes over the wire: gzipped bytes.
     const CSS_BUDGET_GZ: usize = 15 * 1024;
     // Raised deliberately (89 to 92 KiB) for Step 1b of the console test-debt plan (ADR-040): errors.js and
-    // poll.js each pay their own gzip and import cost. The budget is re-baselined per step.
-    const JS_BUDGET_GZ: usize = 92 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
+    // poll.js each pay their own gzip and import cost. Raised again, 92 to 184 KiB, on Joakim's decision
+    // (2026-12-01, "double the JS budget") to make room for the recordings and devices views.
+    const JS_BUDGET_GZ: usize = 184 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
     /// The only external-looking URL allowed: the SVG namespace, which is an identifier, not a request.
     const SVG_NS: &str = "http://www.w3.org/2000/svg";
 

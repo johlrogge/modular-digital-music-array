@@ -74,6 +74,11 @@ Proposed, 2026-11-27 (Joakim decided the direction).
      - Its INSTALL creates `/metadata/layers/explore/` (chowned `mdma`) and enables its runit service.
      - Its REMOVE (not on upgrade) removes `/var/service/mdma-ytdlp`. It keeps the layer directory: dropping explore data is a deliberate, confirmed purge action in the console, never a side effect of removal.
    - The `recordings` directory is created by the INSTALL of `mdma-usb` (ADR-039 §1.1).
+   - **Plugin lifecycle (implemented with `mdma-usb`).**
+     - An optional package carries `tags="mdma-plugin"` in its template and is named `mdma-*`. Provisioning does not install it.
+     - The console lists, under "Optional plugins" on the Updates page, the packages the synced index tags `mdma-plugin` (a whole word of the joined tags string) that are not installed and that come from the MDMA repository.
+     - Installing goes through the privileged helper only: `mdma-pkg install-plugin <name>`. The helper checks the name rule itself, takes the update lock, syncs the index, and requires the repository (`xbps-query -R --property repository`) to be the MDMA one and the tag to be present, before it installs, so a plugin cannot come from another configured repository and the check and the install see one index.
+     - The job runs detached like Update all and records what it is in `/var/log/mdma-update/all.job` (`update`, or `install <package>`). Progress and failure go through the same `all.status` and `all.log`, and `GET /api/update-status` carries the job, so the page words them as an install. Once installed, a plugin is updated by Update all like any other package.
 3. **Graceful degradation, no silent fallback** (ADR-001, ADR-022 §6).
    - Library: an absent layer is left out of `compose`. An unavailable layer is left out and reported in `GET /api/layers` and in the CLI and TUI source note ("explore layer unavailable: <cause>"). Owned reads never fail because of another layer.
    - Console: `GET /api/layers` returns each layer's presence, retention and service presence. Navigation, filters and row badges follow that answer. Routes of an absent service answer a typed "<service> is not installed" error, never a timeout. It joins in the source descriptions from §6.5.3.

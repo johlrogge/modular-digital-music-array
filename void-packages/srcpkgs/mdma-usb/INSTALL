@@ -1,0 +1,56 @@
+#!/bin/sh
+# INSTALL script for mdma-usb package
+# $1 = action (pre/post), $2 = pkgname, $3 = version, $4 = "yes" if upgrade
+#
+# Recordings are permanent and the registry is user data: this script only ever creates the
+# directories below when they are missing. It never deletes, and never changes the owner or mode
+# of a directory that exists (so nothing under /music is touched on an upgrade), and there is no
+# REMOVE script.
+case "$1" in
+post)
+    # Create log directory for svlogd
+    mkdir -p /var/log/mdma-usb
+
+    mkdir -p /run/mdma/sources
+
+    # Create mdma user if doesn't exist
+    if ! id mdma >/dev/null 2>&1; then
+        useradd -r -s /sbin/nologin -d /music -c "MDMA Service User" mdma || true
+    fi
+
+    # make_dir MODE DIR: create DIR owned by mdma when it is missing; leave an existing one alone.
+    # mkdir -m sets the mode atomically, and chown -h never follows a symlink.
+    make_dir() {
+        [ -d "$2" ] && return 0
+        mkdir -m "$1" "$2" || return 0
+        chown -h mdma:mdma "$2" 2>/dev/null || true
+    }
+
+    make_dir 0755 /metadata
+    make_dir 0755 /metadata/layers
+    make_dir 0755 /metadata/layers/recordings
+    # The device registry (settings, ADR-039 §2.5): private to the service
+    make_dir 0700 /metadata/usb
+    make_dir 0755 /music
+    make_dir 0755 /music/recordings
+
+    chown mdma:mdma /run/mdma/sources 2>/dev/null || true
+
+    # Enable service on first install
+    if [ ! -d /var/service ]; then
+        mkdir -p /var/service
+    fi
+    if [ ! -e /var/service/mdma-usb ]; then
+        ln -sf /etc/sv/mdma-usb /var/service/mdma-usb
+        echo "mdma-usb service enabled"
+    fi
+
+    # On upgrade, restart only if the service is currently running
+    if [ "$4" = "yes" ]; then
+        if sv check mdma-usb >/dev/null 2>&1; then
+            sv restart mdma-usb
+            echo "mdma-usb service restarted"
+        fi
+    fi
+    ;;
+esac

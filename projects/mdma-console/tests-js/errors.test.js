@@ -90,6 +90,10 @@ Deno.test("failure: a sentence of the call's own for a status wins, any other st
   same(failure("link", new Error("boom"), own), "Couldn't link: boom");
 });
 
+Deno.test("failure: a 422 refusal says what the node said, not the conflict wording", () => {
+  same(failure("install mdma-usb", err(422, "mdma-usb is not in the MDMA repository")), "Couldn't install mdma-usb: mdma-usb is not in the MDMA repository");
+});
+
 Deno.test("failure: no error at all still says something", () => {
   same(failure("save", null, { 409: "Taken." }), "Couldn't save: Something went wrong.");
   same(failure("save", undefined), "Couldn't save: Something went wrong.");

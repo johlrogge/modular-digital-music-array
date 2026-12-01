@@ -233,7 +233,7 @@ async fn check_updates(State(state): State<Arc<AppState>>) -> Response {
         }
         Err(e) => {
             tracing::error!(error = %e, "Failed to check updates");
-            api::fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+            api::package_failure(&e)
         }
     }
 }
@@ -255,7 +255,7 @@ async fn update_all() -> Response {
             } else {
                 tracing::error!(error = %e, "Failed to start the update");
             }
-            api::fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+            api::package_failure(&e)
         }
     }
 }

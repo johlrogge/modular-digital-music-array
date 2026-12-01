@@ -132,10 +132,31 @@ export function bandcampLine(status, error) {
 /** Rows for the Updates page from GET /api/packages: [{ name, version, update }]. */
 export const packageRows = (list) => (Array.isArray(list) ? list : []).map((p) => ({ name: p.name, version: p.version, update: p.update_version || null }));
 
-/** How an update stands (from GET /api/update-status): null while it goes on, "" when done, else why it failed. */
+/** Rows for the optional plugins from GET /api/plugins: [{ name, note }], the note being the version and what it is. */
+export const pluginRows = (list) => (Array.isArray(list) ? list : []).map((p) => ({ name: p.name, note: [p.version, p.description].filter(Boolean).join(" · ") }));
+
+/** The jobs the node runs: an update of everything, or the install of one plugin (from GET /api/update-status, `job`). */
+export const UPDATE_JOB = { kind: "update" };
+export const installJob = (name) => ({ kind: "install", package: name });
+const isInstall = (job) => !!job && job.kind === "install";
+
+/** What a job is called in a sentence: "update" or "install mdma-usb". */
+export const jobName = (job) => (isInstall(job) ? "install " + job.package : "update");
+
+/** The status line while a job runs. */
+export const jobBusy = (job) => (isInstall(job) ? "Installing " + job.package + "…" : "Updating…");
+
+/** The packages that must change for a job to count as done: the ones with an update waiting; an install has none. */
+export const pendingFor = (job, rows) => (isInstall(job) ? [] : rows.filter((r) => r.update));
+
+/**
+ * How a job stands (from GET /api/update-status): null while it goes on, "" when done, else why it failed.
+ * An update is done when no pending package is left on its old version; an install, when the package is installed.
+ */
 export function updateProgress(pending, rows, last) {
   if (!last || last.state === "running") return null;
   if (last.state === "failed") return last.code == null ? "interrupted (reboot or crash)" : "xbps-install failed with exit code " + last.code;
+  if (isInstall(last.job)) return rows.some((r) => r.name === last.job.package) ? "" : "the install finished, but " + last.job.package + " is not installed";
   const left = pending.filter((p) => rows.some((r) => r.name === p.name && r.version === p.version));
   return left.length ? "the update finished, but " + left.map((p) => p.name).join(", ") + " did not change" : "";
 }

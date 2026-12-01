@@ -122,6 +122,11 @@ static_check() {
         [[ "$d" =~ $re ]] || fail "malformed dependency '$d' in depends"
     done
 
+    # tags: plain words (the console matches "mdma-plugin" as a whole word of the joined string)
+    for d in $TPL_TAGS; do
+        [[ "$d" =~ ^[a-z0-9][a-z0-9-]*$ ]] || fail "malformed tag '$d' in tags"
+    done
+
     # conf_files: absolute, and shipped through the rootfs overlay
     for d in $TPL_CONF_FILES; do
         if [[ "$d" != /* ]]; then
@@ -191,17 +196,39 @@ static_check() {
     if [[ -f "$d" ]]; then
         sh -n "$d" 2>/dev/null || fail "mdma-pkg has a shell syntax error"
         local args rc
-        # Only sync, list-updates and update-all exist, and none takes an argument: the old
-        # per-package update and restart are refused too.
+        # Only sync, list-updates, update-all and install-plugin exist. The first three take no
+        # argument; install-plugin takes exactly one valid package name. The old per-package
+        # update and restart are refused too. (No case here names a valid package: that would
+        # take the lock and sync the index. The repository and tag checks are tested below.)
         for args in "" "bogus" "restart mdma-console" "sync extra" "list-updates extra" \
             "update-all extra" "update-all mdma-console" "update-all;id" "update-all -- x" \
             "update" "update x" "update mdma-console" "update vim" "update mdma-a;id" \
-            "update mdma-\$(id)" "update mdma-a/b" "update mdma-a mdma-b"; do
+            "update mdma-\$(id)" "update mdma-a/b" "update mdma-a mdma-b" \
+            "install-plugin" "install-plugin mdma-a mdma-b" "install-plugin mdma-a extra" \
+            "install-plugin vim" "install-plugin mdma-" "install-plugin mdma-A" \
+            "install-plugin mdma-a;id" "install-plugin mdma-\$(id)" "install-plugin mdma-a/b" \
+            "install-plugin -y" "install-plugin --" "install-plugin ../mdma-a"; do
             # Word-split on purpose: each case is a literal argument list.
             # shellcheck disable=SC2086
             rc=0
             (set -f; sh "$d" $args >/dev/null 2>&1) || rc=$?
             [[ $rc -eq 2 ]] || fail "mdma-pkg '$args' exited $rc, expected the refusal 2"
+        done
+
+        # The plugin checks, run on the helper's own functions (extracted, so the text under test
+        # is the shipped text): the tag is a whole word, and only the MDMA repository counts.
+        local fns check kind want
+        fns="$(grep '^MDMA_REPO=' "$d"; sed -n '/^plugin_tags_ok() {$/,/^}$/p;/^plugin_repo_ok() {$/,/^}$/p' "$d")"
+        for check in "tags|mdma-plugin|0" "tags|a mdma-plugin b|0" "tags||1" "tags|mdma-plugins|1" \
+            "tags|not-mdma-plugin|1" "tags|mdma-plugin-x|1" \
+            "repo|https://johlrogge.github.io/modular-digital-music-array/aarch64|0" \
+            "repo|https://example.org/aarch64|1" "repo||1" \
+            "repo|https://johlrogge.github.io/modular-digital-music-array/aarch64/|1"; do
+            IFS='|' read -r kind args want <<<"$check"
+            rc=0
+            sh -c "$fns"'
+                case "$1" in tags) plugin_tags_ok "$2" ;; repo) plugin_repo_ok "$2" ;; esac' sh "$kind" "$args" || rc=$?
+            [[ $rc -eq $want ]] || fail "mdma-pkg $kind check of '$args' exited $rc, expected $want"
         done
     fi
 
@@ -271,6 +298,10 @@ package_check() {
                 fail "usr/bin/$name is not an ELF binary"
         fi
     fi
+
+    # tags (a plugin is found by its tag in the repository index)
+    act="$(plist_string tags <"$x/props.plist")"
+    [[ "$act" = "$TPL_TAGS" ]] || fail "tags '$act' != template tags '$TPL_TAGS'"
 
     # run_depends / conf_files
     exp="$(sorted_words "$TPL_DEPENDS")"
