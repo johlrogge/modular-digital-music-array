@@ -670,7 +670,7 @@ dependencies = [
 
 [[package]]
 name = "audio-fixtures"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "lofty",
  "pretty_assertions",
@@ -679,11 +679,11 @@ dependencies = [
 
 [[package]]
 name = "audio-format"
-version = "0.43.0"
+version = "0.44.0"
 
 [[package]]
 name = "audio-hash"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "audio-fixtures",
  "audio-format",
@@ -885,7 +885,7 @@ dependencies = [
 
 [[package]]
 name = "bevy-app"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "bevy",
  "bevy_egui",
@@ -2504,7 +2504,7 @@ dependencies = [
 
 [[package]]
 name = "boot-health"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "pretty_assertions",
  "serde",
@@ -2881,7 +2881,7 @@ checksum = "4bfbf56724aa9eca8afa4fcfadeb479e722935bb2a0900c2d37e0cc477af0688"
 
 [[package]]
 name = "cli-base"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "color-eyre",
  "libc",
@@ -2889,7 +2889,7 @@ dependencies = [
 
 [[package]]
 name = "client-facts"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "acid-protocol",
  "color-eyre",
@@ -3739,7 +3739,7 @@ checksum = "c9c272297e804878a2a4b707cfcfc6d2328b5bb936944613b4fdf2b9269afdfd"
 
 [[package]]
 name = "dj-workspace"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "bevy-app",
  "clap",
@@ -5924,7 +5924,7 @@ checksum = "5e5032e24019045c762d3c0f28f5b6b8bbf38563a65908389bf7978758920897"
 
 [[package]]
 name = "lossless-encoder"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "audio-fixtures",
  "audio-hash",
@@ -6032,7 +6032,7 @@ dependencies = [
 
 [[package]]
 name = "mdma-acid"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "acid-service",
  "clap",
@@ -6046,7 +6046,7 @@ dependencies = [
 
 [[package]]
 name = "mdma-admin"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "admin-ipc-protocol",
  "boot-health",
@@ -6065,7 +6065,7 @@ dependencies = [
 
 [[package]]
 name = "mdma-audio"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "clap",
  "color-eyre",
@@ -6086,7 +6086,7 @@ dependencies = [
 
 [[package]]
 name = "mdma-bandcamp"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "bandcamp-api",
  "chrono",
@@ -6146,7 +6146,7 @@ dependencies = [
 
 [[package]]
 name = "mdma-beacon"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "askama",
  "async-stream",
@@ -6178,7 +6178,7 @@ dependencies = [
 
 [[package]]
 name = "mdma-cli"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "audio-metadata",
  "audio-transcoder",
@@ -6246,7 +6246,7 @@ dependencies = [
 
 [[package]]
 name = "mdma-console"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "admin-ipc-protocol",
  "askama",
@@ -6286,7 +6286,7 @@ dependencies = [
 
 [[package]]
 name = "mdma-gateway"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "acid-protocol",
  "clap",
@@ -6306,7 +6306,7 @@ dependencies = [
 
 [[package]]
 name = "mdma-library"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "clap",
  "color-eyre",
@@ -6319,7 +6319,7 @@ dependencies = [
 
 [[package]]
 name = "mdma-playback"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "acid-client",
  "clap",
@@ -6344,7 +6344,7 @@ dependencies = [
 
 [[package]]
 name = "mdma-tui"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "clap",
  "client-facts",
@@ -7667,7 +7667,7 @@ dependencies = [
 
 [[package]]
 name = "playlist-edit"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "library-ipc-protocol",
  "library-projection",
@@ -7680,7 +7680,7 @@ dependencies = [
 
 [[package]]
 name = "playlist-import"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "library-ipc-client",
  "library-search",
@@ -7848,7 +7848,7 @@ dependencies = [
 
 [[package]]
 name = "private-file"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "tempfile",
 ]
@@ -8456,7 +8456,7 @@ dependencies = [
 
 [[package]]
 name = "rpi-eeprom"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "tempfile",
  "thiserror 1.0.69",
@@ -8741,7 +8741,7 @@ checksum = "cd0b0ec5f1c1ca621c432a25813d8d60c88abe6d3e08a3eb9cf37d97a0fe3d73"
 
 [[package]]
 name = "sequence-merge"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "proptest",
 ]
@@ -10953,7 +10953,7 @@ dependencies = [
 
 [[package]]
 name = "wifi-config"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "pbkdf2",
  "proptest",
