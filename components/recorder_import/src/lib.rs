@@ -1,0 +1,18 @@
+//! Recorder profiles, reading a recorder's card, and joining its split takes into recordings
+//! (ADR-039 §2.3, §6.4, §8.1).
+//!
+//! No USB code: a card is a directory the caller has mounted, read-only. This slice only lists:
+//! [`list_card`] reads the chunk headers of every take and [`group_chains`] says which files are
+//! one recording. Nothing here writes to the card or copies from it.
+
+pub mod card;
+pub mod chains;
+pub mod profile;
+pub mod riff;
+pub mod time;
+
+pub use card::{list_card, scan_card, CardFile, CardListing, CardScan, Unreadable};
+pub use chains::{group_chains, Chain};
+pub use profile::{RecorderProfile, Sequence, TakeName, UnknownProfile};
+pub use riff::{parse_wav, ChunkId, RiffError, StreamFormat, WavInfo};
+pub use time::RecorderTime;

@@ -1,10 +1,10 @@
-// Settings > Updates: the packages on this node, a check for newer versions and one Update all.
+// Settings > Updates: the packages on this node, a check for newer versions, one Update all, and the optional plugins to install.
 import { api, confirmDlg, h, toast } from "./core.js";
 import { SETTINGS_LINK, pageHead } from "./collections.js";
 import { emptyNote, failedNote } from "./lists.js";
 import { failure } from "./errors.js";
 import { createPoller, lifetime } from "./poll.js";
-import { packageRows, updateProgress, updatesSummary } from "./logic.js";
+import { UPDATE_JOB, installJob, jobBusy, jobName, packageRows, pendingFor, pluginRows, updateProgress, updatesSummary } from "./logic.js";
 
 const UPDATE_POLL_MS = 1500;
 const UPDATE_SILENT_MS = 180000;
@@ -18,21 +18,54 @@ export function viewUpdates(root) {
   const problem = h("pre", { class: "sub", role: "alert" });
   const check = h("button", { class: "btn", type: "button", text: "Check for updates", onclick: () => checkNow() });
   const all = h("button", { class: "btn primary", type: "button", text: "Update all", hidden: "", onclick: () => updateAll() });
-  root.appendChild(h("div", { class: "settings-wrap" }, [h("div", { class: "section" }, [summary, table, problem, h("div", { class: "btn-row", style: "margin-top:var(--s-4)" }, [check, all])])]));
+  const plugins = h("div");
+  root.appendChild(h("div", { class: "settings-wrap" }, [h("div", { class: "section" }, [summary, table, problem, h("div", { class: "btn-row", style: "margin-top:var(--s-4)" }, [check, all])]), plugins]));
   const life = lifetime();
   let busy = false;
   let loads = 0;
+  let pluginLoads = 0;
   let rows = [];
 
   // One action at a time: every button is held while one runs, so nothing is sent twice.
   function hold(on) {
     busy = on;
-    root.querySelector(".settings-wrap").toggleAttribute("aria-busy", on);
-    check.disabled = all.disabled = on;
+    const wrap = root.querySelector(".settings-wrap");
+    wrap.toggleAttribute("aria-busy", on);
+    for (const button of wrap.querySelectorAll("button")) button.disabled = on;
   }
+
+  // The plugins the repository offers that this node has not installed; the list is as fresh as the last check.
+  async function loadPlugins() {
+    const mine = ++pluginLoads;
+    let list;
+    try {
+      list = pluginRows(await api("/api/plugins"));
+    } catch (e) {
+      if (!life.gone && mine === pluginLoads) show(...failedNote("Couldn't load the optional plugins", e, () => loadPlugins()));
+      return;
+    }
+    if (life.gone || mine !== pluginLoads) return;
+    if (!list.length) return void plugins.replaceChildren();
+    show(
+      h(
+        "div",
+        { class: "list", role: "list", "aria-label": "Optional plugins" },
+        list.map((p) =>
+          h("div", { role: "listitem" }, [
+            h("span", { class: "ttl" }, [p.name, h("small", { text: p.note })]),
+            h("div", { class: "btn-row" }, [h("button", { class: "btn", type: "button", text: "Install", "aria-label": "Install " + p.name, disabled: busy ? "" : null, onclick: () => start("/api/plugins/" + encodeURIComponent(p.name) + "/install", installJob(p.name)) })]),
+          ]),
+        ),
+      ),
+    );
+  }
+
+  // The "Optional plugins" section: its heading, then what the section has to say.
+  const show = (...nodes) => plugins.replaceChildren(h("div", { class: "section-head" }, [h("h2", { text: "Optional plugins" })]), ...nodes);
 
   async function load(hadFocus = false) {
     const mine = ++loads;
+    loadPlugins();
     try {
       rows = packageRows(await api("/api/packages"));
     } catch (e) {
@@ -79,36 +112,38 @@ export function viewUpdates(root) {
 
   function updateAll() {
     if (busy) return;
-    confirmDlg("Update all?", "All MDMA packages update together. The console restarts, so this page reloads when done.", "Update all", run);
+    confirmDlg("Update all?", "All MDMA packages update together. The console restarts, so this page reloads when done.", "Update all", () => start("/update-all", UPDATE_JOB));
   }
 
-  async function run() {
+  // Start a detached job (an update or a plugin install) and wait for the node to say how it went.
+  async function start(path, job) {
     if (busy) return;
     hold(true);
     problem.textContent = "";
     try {
-      await api("/update-all", { method: "POST" });
+      await api(path, { method: "POST" });
     } catch (e) {
-      toast(failure("update", e));
+      toast(failure(jobName(job), e));
       hold(false);
       if (!life.gone) load();
       return;
     }
-    waitFor(rows.filter((r) => r.update));
+    waitFor(job);
   }
 
-  const fail = (said, tail = []) => (problem.textContent = ["Couldn't update: " + said, ...tail].join("\n"));
+  const fail = (job, said, tail = []) => (problem.textContent = ["Couldn't " + jobName(job) + ": " + said, ...tail].join("\n"));
 
   // Poll until the status says how it went; the asks fail while the console restarts.
-  function waitFor(pending) {
+  function waitFor(job) {
     hold(true);
-    summary.textContent = "Updating…";
+    summary.textContent = jobBusy(job);
+    const pending = pendingFor(job, rows);
     const start = Date.now();
     let heard = start;
     const end = (said, tail) => {
       poller.stop();
       hold(false);
-      fail(said, tail);
+      fail(job, said, tail);
       load();
     };
     const late = (answered) => {
@@ -135,8 +170,8 @@ export function viewUpdates(root) {
   load()
     .then(() => api("/api/update-status"))
     .then((last) => {
-      if (last && last.state === "running") waitFor(rows.filter((r) => r.update));
-      else if (last && last.state === "failed") fail(updateProgress([], rows, last), last.log_tail);
+      if (last && last.state === "running") waitFor(last.job);
+      else if (last && last.state === "failed") fail(last.job, updateProgress([], rows, last), last.log_tail);
     }, () => {});
   return life.end;
 }

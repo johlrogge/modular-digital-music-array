@@ -27,7 +27,7 @@
 // Non-2xx rejects with ApiError (status 0 means the network failed, 409 means busy or stale).
 // Every /api/queue/* mutation returns the resulting { queue: [hash] }; pass it to applyQueue().
 
-import { LIKED, markLabel, shown, trackTitle } from "./logic.js";
+import { LIKED, markLabel, ownedLogEvent, shown, trackTitle } from "./logic.js";
 import { paddedCount, plural } from "./format.js";
 import { match, parseHash } from "./routeMatch.js";
 import { failure, isConflict, isDown, nodeSaid, nodeWords, reason } from "./errors.js";
@@ -534,8 +534,8 @@ export function handleServerEvent(ev) {
     }
   } else if (type === "QueueChanged" || type === "Connected" || type === "Lagged" || (type || "").startsWith("Track") || (type || "").startsWith("Preview")) {
     refreshPlayer();
-  } else if ((type || "").startsWith("Facts")) {
-    loadCatalogueSoon(); // ACID events
+  } else if ((type || "").startsWith("Facts") && ownedLogEvent(ev)) {
+    loadCatalogueSoon(); // ACID events of the owned log; another log's do not change the catalogue
   }
 }
 

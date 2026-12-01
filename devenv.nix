@@ -260,6 +260,7 @@ in
     command = "bb";
     args = [ "${inputs.metadev}/tools/just/server.bb"
              "--allow" "build" "watch" "bdd" "console-js-test"
+             "console-js-check" "test-file-store"
              "test-baseline-check" "test-baseline-update"
              "test-baseline-script-test" ];
   };
@@ -273,7 +274,7 @@ in
              "ci-build-console" "ci-build-playback" "ci-build-gateway"
              "ci-build-bandcamp" "ci-simulate" "ci-check-deps" "ci-clean"
              "pkg-build-all" "pkg-beacon" "pkg-library" "pkg-console"
-             "pkg-playback" "pkg-gateway" "pkg-bandcamp" "pkg-audio" "pkg-acid"
+             "pkg-playback" "pkg-gateway" "pkg-bandcamp" "pkg-usb" "pkg-audio" "pkg-acid"
              "pkg-cli" "pkg-tui" "pkg-repository"
              "pkg-serve" "pkg-version" "pkg-bump-revision" "pkg-clean"
              "pkg-verify-static" ];

@@ -97,7 +97,12 @@ void-packages/srcpkgs/mdma-bandcamp/template
 void-packages/srcpkgs/mdma-console/template
 void-packages/srcpkgs/mdma-acid/template
 void-packages/srcpkgs/mdma-admin/template
+void-packages/srcpkgs/mdma-usb/template
 ```
+
+`mdma-usb` is an optional plugin (`tags="mdma-plugin"`): provisioning does not install it, and
+the Updates page offers it under "Optional plugins". Once installed, Update all updates it like
+the others.
 
 ### 5. Update documentation
 
@@ -189,8 +194,9 @@ Deploy through the console, in this order:
    service on upgrade, and that is the only restart.
 
 How it is privileged: the console runs as `mdma` and calls only
-`sudo -n /usr/libexec/mdma/mdma-pkg <sync|list-updates|update-all>`, none of which takes
-input from the caller. The helper and the sudoers drop-in `/etc/sudoers.d/mdma-console`
+`sudo -n /usr/libexec/mdma/mdma-pkg <sync|list-updates|update-all|install-plugin NAME>`. Only
+`install-plugin` takes input from the caller (one package name, which the helper validates
+itself; see below). The helper and the sudoers drop-in `/etc/sudoers.d/mdma-console`
 (0440) ship in the mdma-console package, so a plain package install sets everything up.
 
 How a failure shows: the helper writes `/var/log/mdma-update/all.status` (`running`, then the
@@ -221,10 +227,17 @@ python3 -c "import urllib.request as u; print(u.urlopen(u.Request('http://localh
 the last update. The page shows a summary line ("N updates available") and the error with
 the log tail when an update fails.
 
+Optional plugins (packages tagged `mdma-plugin`, today `mdma-usb`) are installed from the same
+page, under "Optional plugins": `GET /api/plugins` lists the ones the synced index offers that
+are not installed, and `POST /api/plugins/{name}/install` starts the install (202). It runs
+through the same helper, lock, status and log as Update all; follow it with
+`GET /api/update-status`. The helper refuses (exit 2) any name that is not a valid package
+name or is not tagged `mdma-plugin` in the index.
+
 Services that restart: each package's INSTALL script restarts the service named like the
 package, so `mdma-library`, `mdma-audio`, `mdma-playback`, `mdma-gateway`, `mdma-bandcamp`,
-`mdma-console`, `mdma-acid`, `mdma-admin` (and `beacon`) are all covered, all in the one
-transaction. `mdma-klog` ships inside `mdma-admin` and is never restarted on upgrade, by
+`mdma-console`, `mdma-acid`, `mdma-admin`, `mdma-usb` once installed (and `beacon`) are all
+covered, all in the one transaction. `mdma-klog` ships inside `mdma-admin` and is never restarted on upgrade, by
 design.
 
 Breaking-protocol releases (major bump, or an upgrade note in the changelog) need all

@@ -1,5 +1,5 @@
 //! File-backed FactStorage for the ACID service (production).
-use acid_protocol::{cursor_from_offset, is_entity_match, FactEntry, StreamChunk};
+use acid_protocol::{cursor_from_offset, is_entity_match, FactEntry, LogName, StreamChunk};
 use chrono::Utc;
 use stainless_facts::{Fact, FactStreamWriter, Operation};
 use std::io::{self, BufRead, BufReader};
@@ -61,6 +61,8 @@ impl FactStorage {
         let facts_path = self.metadata_dir.join("facts.jsonl");
         if !facts_path.exists() {
             return Ok(StreamChunk {
+                // The store does not know its name; the service stamps the reply.
+                log: LogName::library(),
                 lines: vec![],
                 cursor: cursor_from_offset(after_line),
                 epoch: None,
@@ -76,6 +78,7 @@ impl FactStorage {
             .collect::<Result<_, _>>()?;
         let next_offset = after_line + lines.len();
         Ok(StreamChunk {
+            log: LogName::library(),
             lines,
             cursor: cursor_from_offset(next_offset),
             epoch: None,

@@ -355,6 +355,7 @@ mod tests {
                         hash,
                         fact: MusicValue::Energy(level),
                         source,
+                        ..
                     } => {
                         state.entry(hash.as_str().to_owned()).or_default().push((
                             level.value(),
@@ -366,6 +367,7 @@ mod tests {
                         hash,
                         fact: MusicValue::Energy(level),
                         source,
+                        ..
                     } => {
                         let by = source.unwrap_or_else(|| user_fact_source("0"));
                         let asserted = state.entry(hash.as_str().to_owned()).or_default();

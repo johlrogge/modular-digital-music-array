@@ -447,17 +447,34 @@ fn connect(node: &Node) -> Result<NodeLink> {
     };
     let id = node_id_from(answer)?;
     let read: Reader = Box::new(move |cursor, limit, expect| {
-        let request = AcidRequest::ReadStream {
+        read_library_page(
+            |request| client.acid_request(request).map_err(|e| e.to_string()),
             cursor,
             limit,
             expect,
-        };
-        let response = client
-            .acid_request(&request)
-            .map_err(|e| ReadFailure(e.to_string()))?;
-        acid_protocol::classify_read(response).map_err(ReadFailure)
+        )
     });
     Ok(NodeLink { id, host, read })
+}
+
+/// Read one page of the owned log through `ask`, which carries the request to the
+/// node. The replica mirrors the owned log; other layers' replicas come with
+/// their own folds (ADR-038 §8), so a reply of another log is a failure.
+fn read_library_page(
+    ask: impl FnOnce(&AcidRequest) -> std::result::Result<acid_protocol::AcidResponse, String>,
+    cursor: Option<String>,
+    limit: usize,
+    expect: Option<acid_protocol::LinePin>,
+) -> std::result::Result<acid_protocol::PinnedRead, ReadFailure> {
+    let log = acid_protocol::LogName::library();
+    let request = AcidRequest::ReadStream {
+        log: log.clone(),
+        cursor,
+        limit,
+        expect,
+    };
+    let response = ask(&request).map_err(ReadFailure)?;
+    acid_protocol::classify_read(response, &log).map_err(|e| ReadFailure(e.to_string()))
 }
 
 /// Run `step`, the part of a sync before the store is reached. If it fails, the
@@ -1232,6 +1249,78 @@ mod tests {
         assert_eq!(pick(None), Some(id("alpha")), "MDMA_NODE decides");
         assert_eq!(pick(Some("beta.local")), Some(id("beta")), "--node wins");
         assert_eq!(pick(Some("gamma.local")), None, "and does not fall back");
+    }
+
+    // --- reading the owned log ---------------------------------------------------
+
+    fn chunk_of(log: acid_protocol::LogName) -> acid_protocol::AcidResponse {
+        acid_protocol::AcidResponse::StreamChunk(acid_protocol::StreamChunk {
+            log,
+            lines: vec!["a".into()],
+            cursor: "line:1".into(),
+            epoch: Some("e".into()),
+            total_lines: Some(1),
+        })
+    }
+
+    #[test]
+    fn a_page_is_requested_from_the_owned_log_and_returned_when_it_echoes_it() {
+        let mut sent = None;
+        let page = read_library_page(
+            |request| {
+                sent = Some(request.clone());
+                Ok(chunk_of(acid_protocol::LogName::library()))
+            },
+            Some("line:0".into()),
+            50,
+            None,
+        )
+        .unwrap();
+        match sent {
+            Some(AcidRequest::ReadStream {
+                log,
+                cursor,
+                limit,
+                expect,
+            }) => {
+                assert_eq!(log, acid_protocol::LogName::library());
+                assert_eq!(cursor, Some("line:0".to_string()));
+                assert_eq!(limit, 50);
+                assert!(expect.is_none());
+            }
+            other => panic!("expected a ReadStream, got {other:?}"),
+        }
+        assert!(matches!(
+            page,
+            acid_protocol::PinnedRead::Chunk { total_lines: 1, .. }
+        ));
+    }
+
+    #[test]
+    fn a_reply_of_another_log_fails_the_read_instead_of_filling_the_replica() {
+        let recordings = acid_protocol::LogName::new("recordings").unwrap();
+        let failure = read_library_page(|_| Ok(chunk_of(recordings)), None, 10, None).unwrap_err();
+        assert!(failure.0.contains("recordings"), "{}", failure.0);
+        assert!(failure.0.contains("named logs"), "{}", failure.0);
+    }
+
+    #[test]
+    fn an_absent_owned_log_and_a_failed_transport_both_fail_the_read() {
+        let absent = read_library_page(
+            |_| {
+                Ok(acid_protocol::AcidResponse::LogAbsent {
+                    log: acid_protocol::LogName::library(),
+                })
+            },
+            None,
+            10,
+            None,
+        )
+        .unwrap_err();
+        assert!(absent.0.contains("does not exist"), "{}", absent.0);
+
+        let down = read_library_page(|_| Err("link down".to_string()), None, 10, None).unwrap_err();
+        assert_eq!(down.0, "link down");
     }
 
     // --- the hint under --facts=node --------------------------------------------

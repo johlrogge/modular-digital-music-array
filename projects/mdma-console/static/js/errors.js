@@ -1,7 +1,13 @@
+// @ts-check
 // How a failed request is told. Pure: it reads the `status` and `body` of core.js's ApiError (status 0:
 // the network failed) and nothing else, so every view says the same thing for the same failure.
 
-/** The class of a failure: network, gone, conflict, refused, unavailable, server, or other. */
+/** @typedef {{ status: number, body?: any, message?: string }} Failure core.js's ApiError, or anything shaped like it. */
+
+/**
+ * The class of a failure: network, gone, conflict, refused, unavailable, server, or other.
+ * @param {Failure | null | undefined} e
+ */
 export function classify(e) {
   const s = e && typeof e.status === "number" ? e.status : -1;
   if (s === 0) return "network";
@@ -12,18 +18,31 @@ export function classify(e) {
   return s >= 500 ? "server" : "other";
 }
 
+/** @param {Failure | null | undefined} e */
 export const isNetwork = (e) => classify(e) === "network";
+/** @param {Failure | null | undefined} e */
 export const isGone = (e) => classify(e) === "gone";
+/** @param {Failure | null | undefined} e */
 export const isConflict = (e) => classify(e) === "conflict";
-/** The node did not answer, or could not: a reason to show the player as offline. */
+/**
+ * The node did not answer, or could not: a reason to show the player as offline.
+ * @param {Failure | null | undefined} e
+ */
 export const isDown = (e) => ["network", "unavailable", "server"].includes(classify(e));
 
-/** The sentence the node itself sent with the failure, or null. */
+/**
+ * The sentence the node itself sent with the failure, or null.
+ * @param {Failure | null | undefined} e
+ */
 export const nodeSaid = (e) => (e && e.body && typeof e.body.error === "string" && e.body.error) || null;
 
-/** The playlist a 409 carries as it is now (ADR-027 §5.1), or null. */
-export const conflictCurrent = (e) => (isConflict(e) && e.body && e.body.current) || null;
+/**
+ * The playlist a 409 carries as it is now (ADR-027 §5.1), or null.
+ * @param {Failure | null | undefined} e
+ */
+export const conflictCurrent = (e) => (e && isConflict(e) && e.body && e.body.current) || null;
 
+/** @type {Record<string, string>} */
 const WORDING = {
   network: "The node did not answer.",
   gone: "That is no longer there.",
@@ -31,16 +50,28 @@ const WORDING = {
   unavailable: "The node can't do that right now. Try again in a moment.",
 };
 // These say what the node said when it said anything.
+/** @type {Record<string, string>} */
 const FALLBACK = { refused: "The node refused that.", server: "The node hit a problem. Try again in a moment." };
 
-/** Why a request failed, in words for the user. */
+/**
+ * Why a request failed, in words for the user.
+ * @param {Failure | null | undefined} e
+ */
 export function reason(e) {
   const kind = classify(e);
   return WORDING[kind] || nodeSaid(e) || FALLBACK[kind] || (e && e.message) || "Something went wrong.";
 }
 
-/** What the node said about the failure in its own words, else the wording of its class (never the client's "offline"). */
+/**
+ * What the node said about the failure in its own words, else the wording of its class (never the client's "offline").
+ * @param {Failure | null | undefined} e
+ */
 export const nodeWords =(e) => (isNetwork(e) ? reason(e) : nodeSaid(e) || reason(e));
 
-/** "Couldn't <what>: <why>", or the sentence of the call's own for the status (`own`: { status: sentence }). */
+/**
+ * "Couldn't <what>: <why>", or the sentence of the call's own for the status (`own`: { status: sentence }).
+ * @param {string} what
+ * @param {Failure | null | undefined} e
+ * @param {Record<number, string>} [own]
+ */
 export const failure = (what, e, own = {}) => (e && own[e.status]) || "Couldn't " + what + ": " + reason(e);

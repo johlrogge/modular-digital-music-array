@@ -800,6 +800,9 @@ impl BandcampService {
             SourceRequest::UnlinkPlaylist { local } => {
                 self.update_links(move |links| links.unlink(&local)).await
             }
+
+            // No `Devices` capability, so `allows` has refused it above.
+            SourceRequest::Devices(_) => SourceResponse::Error(SourceError::unsupported("Devices")),
         }
     }
 

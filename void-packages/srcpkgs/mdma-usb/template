@@ -1,0 +1,15 @@
+# Package metadata for mdma-usb (not an xbps-src build template; see
+# void-packages/srcpkgs/beacon/template for the contract).
+#
+# An optional plugin (ADR-038, ADR-039): provisioning does not install it, and the console
+# offers it under "Optional plugins" because of its tag. `tags` is one space-separated string.
+pkgname=mdma-usb
+version=0.45.0
+revision=1
+archs="aarch64"
+depends="mdma-acid>=0.45.0 mdma-library>=0.45.0 mdma-gateway>=0.45.0 mdma-admin>=0.45.0"
+tags="mdma-plugin"
+short_desc="MDMA USB sources and recordings (optional plugin)"
+maintainer="Joakim Ohlrogge <joakim.ohlrogge@agical.se>"
+license="MIT"
+homepage="https://github.com/johlrogge/modular-digital-music-array"

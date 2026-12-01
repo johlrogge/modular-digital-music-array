@@ -3,17 +3,111 @@
 //! NNG client for connecting to the ACID fact store service.
 
 pub use acid_protocol::{
-    line_digest, AcidRequest, AcidResponse, EntityFacts, FactEntry, LinePin, PinnedRead,
-    StreamChunk,
+    line_digest, AcidRequest, AcidResponse, EntityFacts, FactEntry, LinePin, LogName, PinnedRead,
+    ReadError, StreamChunk,
 };
 pub use nng_transport::NngClientError as ClientError;
 
+use acid_protocol::check_echo;
 use nng::options::{Options, RecvTimeout, SendTimeout};
 use nng_transport::request_response;
 use std::time::Duration;
+use thiserror::Error;
 
-fn classify_read(response: AcidResponse) -> Result<PinnedRead, ClientError> {
-    acid_protocol::classify_read(response).map_err(ClientError::Service)
+/// Why a log has no answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Missing {
+    /// A write named a log with no directory.
+    Unknown,
+    /// A read named a log with no directory.
+    Absent,
+}
+
+/// Why an operation on a named log failed.
+#[derive(Debug, Error)]
+pub enum LogError {
+    /// The log does not exist: it has no directory (ADR-038 §1.2). The caller
+    /// decides what that means for it (an optional layer is not installed).
+    #[error("log {log} does not exist ({kind:?})")]
+    Missing { log: LogName, kind: Missing },
+
+    /// The reply is of another log than the one asked for: an ACID or gateway
+    /// that predates named logs dropped the name, and its answer is the owned
+    /// log's.
+    #[error(
+        "asked for log {requested} but the reply is of log {echoed}: \
+         the node or gateway does not know named logs"
+    )]
+    WrongLog { requested: LogName, echoed: LogName },
+
+    #[error(transparent)]
+    Client(#[from] ClientError),
+}
+
+impl From<LogError> for ClientError {
+    fn from(e: LogError) -> Self {
+        match e {
+            LogError::Client(e) => e,
+            other => ClientError::Service(other.to_string()),
+        }
+    }
+}
+
+impl From<ReadError> for LogError {
+    fn from(e: ReadError) -> Self {
+        match e {
+            ReadError::Service(message) => LogError::Client(ClientError::Service(message)),
+            ReadError::LogAbsent(log) => LogError::Missing {
+                log,
+                kind: Missing::Absent,
+            },
+            ReadError::WrongLog { requested, echoed } => LogError::WrongLog { requested, echoed },
+        }
+    }
+}
+
+/// The answer an operation did not expect: a missing log, or the service's own
+/// message, or a description of the answer.
+fn unexpected(response: AcidResponse) -> LogError {
+    match response {
+        AcidResponse::UnknownLog { log } => LogError::Missing {
+            log,
+            kind: Missing::Unknown,
+        },
+        AcidResponse::LogAbsent { log } => LogError::Missing {
+            log,
+            kind: Missing::Absent,
+        },
+        AcidResponse::Error { message } => LogError::Client(ClientError::Service(message)),
+        other => LogError::Client(ClientError::Service(format!(
+            "unexpected response: {:?}",
+            other
+        ))),
+    }
+}
+
+/// The lines of an `EntityFacts` reply to a read of `log`; a reply of another
+/// log is refused.
+fn entity_lines(response: AcidResponse, log: &LogName) -> Result<Vec<String>, LogError> {
+    match response {
+        AcidResponse::EntityFacts(ef) => {
+            check_echo(log, &ef.log)?;
+            Ok(ef.lines)
+        }
+        other => Err(unexpected(other)),
+    }
+}
+
+/// The chunk of a `StreamChunk` reply to a read of `log`; a reply of another
+/// log is refused.
+fn stream_chunk(response: AcidResponse, log: &LogName) -> Result<StreamChunk, LogError> {
+    match response {
+        AcidResponse::StreamChunk(chunk) => {
+            check_echo(log, &chunk.log)?;
+            Ok(chunk)
+        }
+        other => Err(unexpected(other)),
+    }
 }
 
 pub struct AcidClient {
@@ -36,30 +130,30 @@ impl AcidClient {
         request_response(&self.socket, request)
     }
 
+    /// The operations on the log `name`. A log has its own epoch, lock and
+    /// cursors; nothing written through one view shows in another.
+    pub fn log(&self, name: &LogName) -> LogClient<'_> {
+        LogClient {
+            client: self,
+            log: name.clone(),
+        }
+    }
+
+    /// The owned log (`library`), which every operation of the client itself
+    /// works on.
+    fn owned(&self) -> LogClient<'_> {
+        self.log(&LogName::library())
+    }
+
     pub fn ping(&self) -> Result<(), ClientError> {
         match self.request(&AcidRequest::Ping)? {
             AcidResponse::Pong => Ok(()),
-            AcidResponse::Error { message } => Err(ClientError::Service(message)),
-            other => Err(ClientError::Service(format!(
-                "unexpected response: {:?}",
-                other
-            ))),
+            other => Err(unexpected(other).into()),
         }
     }
 
     pub fn write_facts(&self, entity: &str, facts: &[FactEntry]) -> Result<usize, ClientError> {
-        let req = AcidRequest::WriteFacts {
-            entity: entity.to_string(),
-            facts: facts.to_vec(),
-        };
-        match self.request(&req)? {
-            AcidResponse::WriteOk { facts_written } => Ok(facts_written),
-            AcidResponse::Error { message } => Err(ClientError::Service(message)),
-            other => Err(ClientError::Service(format!(
-                "unexpected response: {:?}",
-                other
-            ))),
-        }
+        Ok(self.owned().write_facts(entity, facts)?)
     }
 
     pub fn read_stream(
@@ -67,19 +161,7 @@ impl AcidClient {
         cursor: Option<String>,
         limit: usize,
     ) -> Result<StreamChunk, ClientError> {
-        let req = AcidRequest::ReadStream {
-            cursor,
-            limit,
-            expect: None,
-        };
-        match self.request(&req)? {
-            AcidResponse::StreamChunk(chunk) => Ok(chunk),
-            AcidResponse::Error { message } => Err(ClientError::Service(message)),
-            other => Err(ClientError::Service(format!(
-                "unexpected response: {:?}",
-                other
-            ))),
-        }
+        Ok(self.owned().read_stream(cursor, limit)?)
     }
 
     /// Read a chunk, pinning the last line the caller already has.
@@ -92,43 +174,92 @@ impl AcidClient {
         limit: usize,
         expect: Option<LinePin>,
     ) -> Result<PinnedRead, ClientError> {
-        let req = AcidRequest::ReadStream {
-            cursor,
-            limit,
-            expect,
-        };
-        classify_read(self.request(&req)?)
+        Ok(self.owned().read_stream_pinned(cursor, limit, expect)?)
     }
 
     /// Retract a batch of facts for `entity`. Returns the number of retractions appended.
     pub fn retract_facts(&self, entity: &str, facts: &[FactEntry]) -> Result<usize, ClientError> {
-        let req = AcidRequest::RetractFacts {
-            entity: entity.to_string(),
-            facts: facts.to_vec(),
-        };
-        match self.request(&req)? {
-            AcidResponse::RetractOk { facts_retracted } => Ok(facts_retracted),
-            AcidResponse::Error { message } => Err(ClientError::Service(message)),
-            other => Err(ClientError::Service(format!(
-                "unexpected response: {:?}",
-                other
-            ))),
-        }
+        Ok(self.owned().retract_facts(entity, facts)?)
     }
 
     /// Read all stored facts for a single entity. Returns JSONL lines.
     pub fn read_entity(&self, entity: &str) -> Result<Vec<String>, ClientError> {
+        Ok(self.owned().read_entity(entity)?)
+    }
+}
+
+/// [`AcidClient`] operations on one named log.
+pub struct LogClient<'a> {
+    client: &'a AcidClient,
+    log: LogName,
+}
+
+impl LogClient<'_> {
+    pub fn write_facts(&self, entity: &str, facts: &[FactEntry]) -> Result<usize, LogError> {
+        let req = AcidRequest::WriteFacts {
+            log: self.log.clone(),
+            entity: entity.to_string(),
+            facts: facts.to_vec(),
+        };
+        match self.client.request(&req)? {
+            AcidResponse::WriteOk { facts_written } => Ok(facts_written),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn read_stream(
+        &self,
+        cursor: Option<String>,
+        limit: usize,
+    ) -> Result<StreamChunk, LogError> {
+        let req = AcidRequest::ReadStream {
+            log: self.log.clone(),
+            cursor,
+            limit,
+            expect: None,
+        };
+        stream_chunk(self.client.request(&req)?, &self.log)
+    }
+
+    /// See [`AcidClient::read_stream_pinned`].
+    pub fn read_stream_pinned(
+        &self,
+        cursor: Option<String>,
+        limit: usize,
+        expect: Option<LinePin>,
+    ) -> Result<PinnedRead, LogError> {
+        let req = AcidRequest::ReadStream {
+            log: self.log.clone(),
+            cursor,
+            limit,
+            expect,
+        };
+        Ok(acid_protocol::classify_read(
+            self.client.request(&req)?,
+            &self.log,
+        )?)
+    }
+
+    /// Retract a batch of facts for `entity`. Returns the number of retractions appended.
+    pub fn retract_facts(&self, entity: &str, facts: &[FactEntry]) -> Result<usize, LogError> {
+        let req = AcidRequest::RetractFacts {
+            log: self.log.clone(),
+            entity: entity.to_string(),
+            facts: facts.to_vec(),
+        };
+        match self.client.request(&req)? {
+            AcidResponse::RetractOk { facts_retracted } => Ok(facts_retracted),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Read all stored facts for a single entity. Returns JSONL lines.
+    pub fn read_entity(&self, entity: &str) -> Result<Vec<String>, LogError> {
         let req = AcidRequest::ReadEntity {
+            log: self.log.clone(),
             entity: entity.to_string(),
         };
-        match self.request(&req)? {
-            AcidResponse::EntityFacts(ef) => Ok(ef.lines),
-            AcidResponse::Error { message } => Err(ClientError::Service(message)),
-            other => Err(ClientError::Service(format!(
-                "unexpected response: {:?}",
-                other
-            ))),
-        }
+        entity_lines(self.client.request(&req)?, &self.log)
     }
 }
 
@@ -145,6 +276,26 @@ mod music {
             hash: &ContentHash,
             facts: &[(MusicValue, FactSource)],
         ) -> Result<usize, ClientError> {
+            Ok(self.owned().write_music_facts(hash, facts)?)
+        }
+
+        /// Retract music facts through ACID, serializing MusicValue and FactSource to JSON strings.
+        pub fn retract_music_facts(
+            &self,
+            hash: &ContentHash,
+            facts: &[(MusicValue, FactSource)],
+        ) -> Result<usize, ClientError> {
+            Ok(self.owned().retract_music_facts(hash, facts)?)
+        }
+    }
+
+    impl LogClient<'_> {
+        /// Write music facts through ACID, serializing MusicValue and FactSource to JSON strings.
+        pub fn write_music_facts(
+            &self,
+            hash: &ContentHash,
+            facts: &[(MusicValue, FactSource)],
+        ) -> Result<usize, LogError> {
             let entries: Vec<FactEntry> = facts
                 .iter()
                 .map(|(value, source)| -> Result<FactEntry, ClientError> {
@@ -162,7 +313,7 @@ mod music {
             &self,
             hash: &ContentHash,
             facts: &[(MusicValue, FactSource)],
-        ) -> Result<usize, ClientError> {
+        ) -> Result<usize, LogError> {
             let entries: Vec<FactEntry> = facts
                 .iter()
                 .map(|(value, source)| -> Result<FactEntry, ClientError> {
@@ -206,6 +357,7 @@ mod tests {
             source_json: r#"{"source":"analyser"}"#.to_string(),
         };
         let req = AcidRequest::WriteFacts {
+            log: LogName::library(),
             entity: "track:abc".to_string(),
             facts: vec![entry],
         };
@@ -213,6 +365,7 @@ mod tests {
         assert!(json.contains("WriteFacts"));
 
         let chunk = StreamChunk {
+            log: LogName::library(),
             lines: vec!["line".to_string()],
             cursor: "line:1".to_string(),
             epoch: None,
@@ -264,8 +417,13 @@ mod tests {
 
     // ---- pinned reads -----------------------------------------------------------
 
+    fn classify_read(response: AcidResponse) -> Result<PinnedRead, ReadError> {
+        acid_protocol::classify_read(response, &LogName::library())
+    }
+
     fn chunk(epoch: Option<&str>, total: Option<usize>) -> AcidResponse {
         AcidResponse::StreamChunk(StreamChunk {
+            log: LogName::library(),
             lines: vec!["a".to_string()],
             cursor: "line:1".to_string(),
             epoch: epoch.map(str::to_string),
@@ -306,6 +464,7 @@ mod tests {
     #[test]
     fn classify_diverged() {
         let resp = AcidResponse::StreamDiverged {
+            log: LogName::library(),
             epoch: "e".to_string(),
             total_lines: 3,
         };
@@ -400,6 +559,120 @@ mod tests {
         let (_h2, addr2) = spawn_acid_at(dir.path());
         let e2 = epoch_of(&addr2);
         assert_eq!(e1, e2);
+    }
+
+    // ---- named logs over the wire -------------------------------------------
+
+    fn recordings() -> LogName {
+        LogName::new("recordings").unwrap()
+    }
+
+    #[test]
+    fn named_log_is_separate_from_the_owned_log_through_the_wire() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("layers").join("recordings")).unwrap();
+        let (_handle, addr) = spawn_acid_at(dir.path());
+        let client = AcidClient::connect(&addr).unwrap();
+
+        client.write_facts("owned:1", &one_fact("o")).unwrap();
+        let rec = client.log(&recordings());
+        rec.write_facts("recording:1", &one_fact("r")).unwrap();
+        rec.write_facts("recording:2", &one_fact("r")).unwrap();
+
+        let owned = client.read_stream(None, 100).unwrap();
+        assert_eq!(owned.lines.len(), 1);
+        assert!(owned.lines[0].contains("owned:1"));
+
+        let recorded = rec.read_stream(None, 100).unwrap();
+        assert_eq!(recorded.lines.len(), 2);
+        assert!(recorded.lines.iter().all(|l| l.contains("recording:")));
+        assert_ne!(owned.epoch, recorded.epoch);
+        assert_eq!(owned.total_lines, Some(1));
+        assert_eq!(recorded.total_lines, Some(2));
+        assert!(client.read_entity("recording:1").unwrap().is_empty());
+        assert_eq!(rec.read_entity("recording:1").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_log_without_a_directory_is_refused_by_name() {
+        let (_guard, addr) = spawn_acid();
+        let client = AcidClient::connect(&addr).unwrap();
+        let rec = client.log(&recordings());
+
+        assert!(matches!(
+            rec.write_facts("recording:1", &one_fact("r")),
+            Err(LogError::Missing { log, kind: Missing::Unknown }) if log == recordings()
+        ));
+        assert!(matches!(
+            rec.retract_facts("recording:1", &one_fact("r")),
+            Err(LogError::Missing {
+                kind: Missing::Unknown,
+                ..
+            })
+        ));
+        assert!(matches!(
+            rec.read_stream(None, 10),
+            Err(LogError::Missing {
+                kind: Missing::Absent,
+                ..
+            })
+        ));
+        assert!(matches!(
+            rec.read_entity("recording:1"),
+            Err(LogError::Missing {
+                kind: Missing::Absent,
+                ..
+            })
+        ));
+        // Nothing leaked into the owned log.
+        assert!(client.read_stream(None, 10).unwrap().lines.is_empty());
+    }
+
+    /// What an ACID or gateway that predates named logs answers to a read of
+    /// recordings: the owned log's lines, with no `log`.
+    fn old_style(json: &str) -> AcidResponse {
+        serde_json::from_str(json).unwrap()
+    }
+
+    /// Hand a caller that asked for recordings the owned facts: must fail instead.
+    #[test]
+    fn an_old_style_stream_reply_is_refused_for_a_named_log() {
+        let reply = old_style(
+            r#"{"type":"StreamChunk","lines":["owned"],"cursor":"line:1","epoch":"e","total_lines":1}"#,
+        );
+        assert!(matches!(
+            stream_chunk(reply, &recordings()),
+            Err(LogError::WrongLog { requested, echoed })
+                if requested == recordings() && echoed.is_library()
+        ));
+    }
+
+    #[test]
+    fn an_old_style_entity_reply_is_refused_for_a_named_log() {
+        let reply = old_style(r#"{"type":"EntityFacts","lines":["owned"]}"#);
+        assert!(matches!(
+            entity_lines(reply, &recordings()),
+            Err(LogError::WrongLog { .. })
+        ));
+    }
+
+    /// An old reply is exactly what the owned log expects, so old nodes keep working.
+    #[test]
+    fn an_old_style_reply_is_accepted_for_the_owned_log() {
+        let reply = old_style(r#"{"type":"EntityFacts","lines":["owned"]}"#);
+        assert_eq!(
+            entity_lines(reply, &LogName::library()).unwrap(),
+            vec!["owned"]
+        );
+    }
+
+    #[test]
+    fn a_pinned_read_refuses_an_old_style_reply_for_a_named_log() {
+        let reply = old_style(r#"{"type":"StreamDiverged","epoch":"e","total_lines":1}"#);
+        assert!(matches!(
+            acid_protocol::classify_read(reply, &recordings()),
+            Err(ReadError::WrongLog { .. })
+        ));
     }
 
     #[test]

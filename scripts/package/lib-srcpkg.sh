@@ -33,6 +33,7 @@ normalize_deps() {
 # Sources DIR/template in a subshell (so nothing leaks into the caller) and sets:
 #   TPL_PKGNAME TPL_VERSION TPL_REVISION (default 1) TPL_SHORT_DESC
 #   TPL_DEPENDS_RAW TPL_DEPENDS (normalised) TPL_CONF_FILES (whitespace-normalised)
+#   TPL_TAGS (whitespace-normalised; "mdma-plugin" marks an optional package)
 srcpkg_load() {
     local dir="$1" tpl out
     tpl="$dir/template"
@@ -49,6 +50,7 @@ srcpkg_load() {
         printf 'TPL_SHORT_DESC=%q\n' "${short_desc-}"
         printf 'TPL_DEPENDS_RAW=%q\n' "${depends-}"
         printf 'TPL_CONF_FILES=%q\n' "${conf_files-}"
+        printf 'TPL_TAGS=%q\n' "${tags-}"
     )" || {
         echo "Error: failed to source $tpl" >&2
         return 1
@@ -56,6 +58,7 @@ srcpkg_load() {
     eval "$out"
     TPL_DEPENDS="$(normalize_deps "$TPL_DEPENDS_RAW")"
     TPL_CONF_FILES="$(normalize_words "$TPL_CONF_FILES")"
+    TPL_TAGS="$(normalize_words "$TPL_TAGS")"
 }
 
 # Files in a service dir that runit executes: always 0755.

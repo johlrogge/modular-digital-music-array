@@ -138,7 +138,7 @@ Proposed, 2026-11-30 (architect draft, revised the same day to Joakim's reframin
    - `Unmount { device }` flushes and unmounts.
 
    mdma-admin checks every device itself (USB bus in sysfs, vfat or exfat, medium present).
-2. **The mount point is `/run/mdma/usb/<kernel device>`** (for example `sda1`), mounted `nosuid,nodev,noexec` and readable by group `mdma`. It is not keyed by UUID: two DR-40X cards attached at once share one.
+2. **The mount point is `/run/mdma-usb/<kernel device>`** (for example `sda1`), mounted `nosuid,nodev,noexec` and readable by group `mdma`. It is not keyed by UUID: two DR-40X cards attached at once share one. **Amended 2026-12-01 (slice 1b):** the root was `/run/mdma/usb`, but `/run/mdma` is owned by `mdma`, which could swap `/run/mdma/usb/<name>` for a symlink and steer a root mount over `/etc`. The root is now `/run/mdma-usb`, root-owned directly under root-owned `/run`; see the amendment at the end of this ADR.
 3. **Read-only by default.** `ReadWrite` is used only for:
    - the registration marker (§2.4);
    - the recordings card clear (§8.4);
@@ -229,11 +229,15 @@ Proposed, 2026-11-30 (architect draft, revised the same day to Joakim's reframin
    - a part is at the profile's split size;
    - the next sequence number follows;
    - the stream format is equal;
-   - the mtime gap equals the next part's duration within a tolerance;
+   - the mtime does not contradict a split (amended 2026-12-01: an overlap veto, not a tolerance; see the amendment at the end of this ADR);
    - the date is the same, or the next day's. **Measured:** the DR-40X names a continuation with its creation date, so a part started after midnight carries the next date. A gap of more than one day is never a chain.
 
    If `bext` `TimeReference` is present, it is used for exact continuity. The grouping is property-tested. A manual join covers the cases it misses.
 5. **Entity sorting** follows ADR-035 §4.1 within the recordings log: `recording:` lines are recording facts and `sha256:` lines are take facts. A take never becomes an owned track (ADR-038 §3.1).
+6. **A layered write names a typed subject (amendment, 2026-12-01, found in slice 2).** The library's layered requests (`WriteFact`, `RetractFact`, `GetFacts`) are keyed by `ContentHash` today, which fits owned tracks and takes. A recording is not a `ContentHash`, and its `recording:<uuid>` entity is never smuggled through one.
+   - The subject of a layered write is a typed value: `ContentHash` for an owned track or a take, `RecordingId` for a recording. The request that writes recording facts takes a `RecordingId`, and its entity string is made in one place from the type.
+   - `RecordingId` is a parsed type (a UUID) in a primitives crate (with `ContentHash`'s siblings), not in the `recordings_protocol` role crate. `library_projection` (the recordings fold) and the library's request both need it, and neither may depend on a role crate.
+   - The shape of that request (a `subject` enum on the existing requests, or a recordings-only request) is decided with slice 3b, which implements it. Slice 2 changes nothing here: its layered requests accept `ContentHash` keys only.
 
 ### 7. Audio processing
 
@@ -365,6 +369,25 @@ Before `RecordingsRequest` grows:
 - clients parse replies.
 
 New source request types then need no gateway deploy, and `Capability::Unknown` stops losing information.
+
+## Amendment, 2026-12-01 (slice 1b: found in review and measured on a real card)
+
+1. **The mount root is root-owned (replaces §3.2's path).** Mounts go under `/run/mdma-usb/<kernel device>`, a directory owned by root and not writable by anyone else, directly under root-owned `/run`. Nothing under `/run/mdma` is used: that directory is `mdma`-owned, so `mdma` could replace a mount point in it with a symlink and get a root mount over any directory.
+   - On every `Mount` mdma-admin looks at the root with `symlink_metadata`: a real directory, owned by root, `mode & 0o022 == 0`. A missing root is created (one `mkdir`, never `create_dir_all`) with mode 0755.
+   - The mount point is made with a plain `mkdir` and looked at again: a real directory (not a symlink), owned by root. Anything else is refused.
+   - `Unmount` uses `umount2(target, UMOUNT_NOFOLLOW)`.
+   - The admin service also refuses: a medium whose `diskseq` changed while the mount ran (it is unmounted again), a device with anything stacked on it (`holders/`), and a device whose disk has a part mounted outside the mount root.
+   - Mounts are `ro,nosuid,nodev,noexec`, `fmask=0337`, `dmask=0227`, `time_offset=0`, with `iocharset=utf8` (exFAT) or `utf8` (FAT).
+   - **Residual attack surface:** auto-mounting a stranger's stick hands its filesystem to the kernel's exFAT/FAT driver. `ro,nosuid,nodev,noexec` stops the medium acting through the mount, but not a bug in the parser, which is why only vfat and exfat are mounted, only read-only, and only after the checks above. A parser bug in those drivers is the exposure that remains, and it is accepted.
+2. **Measured facts about the recorder (R1).**
+   - **A split is told by the size of the `data` chunk, not of the file:** a full part has exactly 2,146,404,096 B of audio. A file edited afterwards (a trailing `cue ` chunk) is bigger and its audio is not.
+   - **An edited file is one with chunks after its audio.** Its modification time is ignored: the edit changed it (260309_0094.wav's is two days late).
+   - **The recorder's times are wall-clock readings.** The card stores local time; mounting with `time_offset=0` makes the kernel's seconds those readings read as UTC, whatever the node's own zone, and they are read back as a naive wall clock (`RecorderTime`).
+   - **Chain arithmetic is on naive time.** The recorder's clock has no daylight saving, so a recording across the night the clocks change (29 March, 25 October 2026) joins like any other. A reading becomes an instant only at the edge (display of a real time, the future `RecordedAt`), with a configured zone passed in, by one total rule: a reading that happened twice is its first time, one that never happened is taken at the offset before the gap.
+   - **The overlap veto replaces §6.4's tolerance.** Sequence, a full data chunk, equal format and the date (same day or the next) decide. The modification times only veto: a file may not start before the one before it ended (four seconds of slack, for two clocks of two-second resolution), nor more than an hour after it (a guard against reuse of a number). A final part's stamp can be late by any amount (260315_0105 is 26.8 s late, the end of a chain of eight), so lateness is not evidence against a join. Skipped for an edited file. **Inherent ambiguity:** a recording that stops exactly at the split size, followed within the hour by a separate recording that is the next number, looks like a split; a manual join and unjoin (R5) cover it.
+3. **Clients address a source by capability.** The CLI lists the node's sources, asks each `Describe`, and uses the one whose capabilities include `Devices`; none or several is an error that says so. No client names the `usb` source.
+4. **Wire shape.** `DevicesRequest` and `DevicesResponse` are tagged `op`, with struct variants, so a response mirrors its request. `DeviceRef` is a kernel name or a label (`Kernel` is tried first, and also matches a label case-insensitively); it is a string on the wire.
+5. **`device_registry`** is created now with the marker read (`/.mdma/device.json`). The registry model and store and the pure `identify` arrive with U2.
 
 ## Why
 

@@ -96,6 +96,8 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/api/inbox/ingest", post(inbox::ingest))
         .route("/api/packages", get(system::packages))
         .route("/api/update-status", get(system::update_status))
+        .route("/api/plugins", get(system::plugins))
+        .route("/api/plugins/:name/install", post(system::install_plugin))
         .route("/api/bin", get(bin::list).delete(bin::empty))
         .route("/api/bin/:id", delete(bin::purge))
         .route("/api/bin/:id/restore", post(bin::restore))
@@ -132,6 +134,20 @@ pub fn error_reply(status: StatusCode, message: impl Into<String>) -> Reply {
 /// A JSON error response: `{"error": message}`.
 pub fn fail(status: StatusCode, message: String) -> Response {
     respond(Ok(error_reply(status, message)))
+}
+
+/// The status of a failed package operation: 422 when the helper refused the request (the reason
+/// is the message), 500 for anything else.
+pub fn package_status(e: &crate::packages::PackageError) -> StatusCode {
+    match e {
+        crate::packages::PackageError::Refused(_) => StatusCode::UNPROCESSABLE_ENTITY,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+/// `{error: <what went wrong>}` with the status of `package_status`.
+pub fn package_failure(e: &crate::packages::PackageError) -> Response {
+    fail(package_status(e), e.to_string())
 }
 
 /// 503 `{error: "Gateway not available"}`: the one reply for a gateway that cannot be reached.
@@ -354,7 +370,7 @@ pub fn library_backend(state: &AppState) -> Result<LibraryBackend, Reply> {
 
 /// The one policy for a library call that failed, shared by every route:
 /// - transport (the gateway or library cannot be reached): 503;
-/// - no such playlist or bin entry: 404;
+/// - no such playlist or bin entry, or a layer that is not installed: 404;
 /// - a playlist that already exists: 409;
 /// - input the library refused (an unknown or ambiguous hash, ...): 422;
 /// - anything else (`InvalidRequest` from an old node, `Internal`): 502.
@@ -365,7 +381,9 @@ pub fn library_failure_status(error: &ClientError) -> StatusCode {
     match error {
         ClientError::Transport(_) => StatusCode::SERVICE_UNAVAILABLE,
         ClientError::Protocol(
-            ProtocolError::PlaylistNotFound { .. } | ProtocolError::BinEntryNotFound { .. },
+            ProtocolError::PlaylistNotFound { .. }
+            | ProtocolError::BinEntryNotFound { .. }
+            | ProtocolError::LayerAbsent { .. },
         ) => StatusCode::NOT_FOUND,
         ClientError::Protocol(
             ProtocolError::AmbiguousHash { .. }

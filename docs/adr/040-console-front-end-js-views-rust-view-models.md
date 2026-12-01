@@ -61,3 +61,16 @@ Accepted, 2026-11-30 (Joakim).
 - `sort_catalog` changes collation, so CLI sort order changes.
 - No new toolchain is needed now.
 - This builds on and references ADR-030, ADR-038 §6.5, ADR-016, ADR-027, ADR-036 and ADR-039.
+
+## Amendment, 2026-12-01 (Joakim): types and budget
+
+- **Gradual JSDoc typing, no switch to `.ts`.**
+  - Modules opt in with `// @ts-check` and JSDoc types, and are checked by `deno check` (`just console-js-check`, a CI step). The JS stays raw ES modules, embedded with `include_str!`, with no build step.
+  - Types are checked only by `console-js-check`. `just console-js-test` and the test baseline run `deno test --no-check`: the tests prove behaviour.
+  - `projects/mdma-console/deno.json` holds the compiler options (`strict`, `lib` with `dom`). `checkJs` is off, so only files with the pragma report.
+  - The pure modules (logic, format, errors, poll, routeMatch) opt in first; DOM modules follow as they become testable (Step 1).
+- **Server-shape types live outside `static/`.**
+  - `projects/mdma-console/types/api.d.ts` names the JSON the server sends after the Rust view models (`ApiTrack`, `ApiPlayer`, `InboxView`, ...). It is not served or embedded, so it costs nothing on the wire.
+  - JS refers to it with one-line `@typedef {import("../../types/api.d.ts").ApiTrack} Track` comments. `assets.rs` ignores comment lines when it rejects `import()`, so these typedefs are allowed and real dynamic imports are still rejected.
+  - Later the file is generated from the Rust view models (ts-rs), so the shapes cannot drift. Until then, the Rust shape tests (Decision 3) and this file change together.
+- **The gzipped JS budget is raised to 184 KiB** (`JS_BUDGET_GZ`, Joakim's decision), landing in another branch. JSDoc ships to the browser, and the budget is a tripwire for growth, not a target.

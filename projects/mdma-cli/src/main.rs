@@ -97,6 +97,18 @@ mod subscribe;
 mod test_support;
 mod tracks;
 mod transfer;
+/// Removable media: USB devices and recorder cards
+///
+/// Read-only for now: lists what is attached and what a recorder's card holds.
+///
+/// # Examples
+///
+/// ```sh
+/// mdma usb devices
+/// mdma usb show DR-40X
+/// ```
+#[hicli::group]
+mod usb;
 
 use ctx::Ctx;
 
@@ -109,7 +121,7 @@ fn app() -> hicli::App<ctx::Globals, ctx::Ctx> {
             search, inbox, source, playback, queue, tracks::sort, subscribe::subscribe,
             transfer::upload, transfer::export, rekordbox, playlist, library,
             tracks::mark, tracks::unmark, tracks::marked, fact, tracks::view,
-            completions::generate_completions, admin, node, replica, plays::plays,
+            completions::generate_completions, admin, node, replica, plays::plays, usb,
         ]
     }
     // Fixed, so usage reads `mdma ...` however the binary was invoked (a
@@ -487,6 +499,8 @@ mod tests {
             ),
             (vec!["admin", "boot-health"], vec!["admin", "boot-health"]),
             (vec!["admin", "reboot", "--force"], vec!["admin", "reboot"]),
+            (vec!["usb", "devices"], vec!["usb", "devices"]),
+            (vec!["usb", "show", "DR-40X"], vec!["usb", "show"]),
             (vec!["plays", "abcd1234"], vec!["plays"]),
             (vec!["plays", "-"], vec!["plays"]),
             (vec!["plays", "--recent", "10"], vec!["plays"]),
@@ -516,6 +530,7 @@ mod tests {
             &["search", "--added", "-7"],
             &["get", "xyz"],
             &["bandcamp", "playlists"],
+            &["usb", "show"],
         ];
         for argv in rejected {
             usage_error(argv);

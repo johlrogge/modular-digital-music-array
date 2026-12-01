@@ -12,6 +12,7 @@ license = "MIT"
 interface = "event-protocol"
 
 [dependencies]
+acid-protocol = { workspace = true }
 playback-primitives = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0"

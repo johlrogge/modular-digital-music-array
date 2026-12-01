@@ -19,6 +19,7 @@ members = [
     "components/boot_health",
     "components/client_facts_replica",
     "components/date_expression",
+    "components/device_registry",
     "components/event_protocol",
     "components/fact_replica",
     "components/fact_store_memory",
@@ -45,8 +46,10 @@ members = [
     "components/playlist_edit",
     "components/playlist_import",
     "components/private_file",
+    "components/recorder_import",
     "components/rekordbox_roundtrip",
     "components/rekordbox_xml",
+    "components/removable_media",
     "components/rpi_eeprom",
     "components/sequence_merge",
     "components/source_protocol",
@@ -54,6 +57,7 @@ members = [
     "components/stream_source_protocol",
     "components/track_formatter",
     "components/track_matcher",
+    "components/usb_protocol",
     "components/wifi_config",
     "bases/bdd-runner",
     "bases/bevy-app",
@@ -73,12 +77,13 @@ members = [
     "projects/mdma-gateway",
     "projects/mdma-library",
     "projects/mdma-playback",
-    "projects/mdma-tui"
+    "projects/mdma-tui",
+    "projects/mdma-usb"
 ]
 resolver = "2"
 
 [workspace.package]
-version = "0.44.0"
+version = "0.45.0"
 edition = "2021"
 authors = ["MDMA Development Team"]
 license = "MIT"
@@ -102,6 +107,7 @@ bandcamp-api = { path = "components/bandcamp_api" }
 boot-health = { path = "components/boot_health" }
 client-facts = { path = "components/client_facts_replica" }
 date-expression = { path = "components/date_expression" }
+device-registry = { path = "components/device_registry" }
 event-protocol = { path = "components/event_protocol" }
 fact-replica = { path = "components/fact_replica" }
 fact-store = { path = "components/fact_store_memory" }
@@ -129,8 +135,10 @@ playback-primitives = { path = "components/playback_primitives" }
 playlist-edit = { path = "components/playlist_edit" }
 playlist-import = { path = "components/playlist_import" }
 private-file = { path = "components/private_file" }
+recorder-import = { path = "components/recorder_import" }
 rekordbox-roundtrip = { path = "components/rekordbox_roundtrip" }
 rekordbox-xml = { path = "components/rekordbox_xml" }
+removable-media = { path = "components/removable_media" }
 rpi-eeprom = { path = "components/rpi_eeprom" }
 sequence-merge = { path = "components/sequence_merge" }
 service = { path = "bases/service" }
@@ -139,6 +147,7 @@ storage_primitives = { path = "components/storage_primitives" }
 stream-source-protocol = { path = "components/stream_source_protocol" }
 track-formatter = { path = "components/track_formatter" }
 track-matcher = { path = "components/track_matcher" }
+usb-protocol = { path = "components/usb_protocol" }
 wifi-config = { path = "components/wifi_config" }
 askama = "0.12"
 assert_matches = "1.5"
@@ -147,7 +156,8 @@ axum = { version = "0.7", features = ["multipart"] }
 bevy = "=0.19.0"
 bevy_egui = "=0.40.1"
 chrono = "0.4"
-clap = { version = "4.5", features = ["derive", "env"] }
+chrono-tz = "0.10"
+clap ={ version = "4.5", features = ["derive", "env"] }
 clap_complete = "4"
 claxon = "0.4"
 color-eyre = "0.6"
@@ -177,6 +187,7 @@ tower-http = { version = "0.5", features = ["fs"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 unicode-normalization = "0.1"
+uuid = { version = "1", features = ["serde"] }
 zip = "2"
 
 [profile]

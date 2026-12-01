@@ -32,10 +32,22 @@ bdd:
     cargo polylith cargo --profile dev build -q --bin mdma
     cargo polylith cargo --profile dev test -p mdma-bdd --test cucumber -- -vv
 
+# Run the tests of the crates that sit on the file-backed fact store (production profile).
+# The dev profile swaps in the in-memory store, which keeps no log files, so tests of
+# what lands in which file (acid-service) are only complete here.
+[group('test')]
+test-file-store:
+    cargo polylith cargo --profile production test -p acid-service -p acid-client -p fact-store-file -p library-service
+
 # Run the console's JS unit tests (deno)
 [group('test')]
 console-js-test:
-    deno test projects/mdma-console/tests-js/
+    deno test --no-check projects/mdma-console/tests-js/
+
+# Type-check the console JS (JSDoc types; only files with `// @ts-check` report, via deno check)
+[group('test')]
+console-js-check:
+    deno check --config projects/mdma-console/deno.json projects/mdma-console/static/js/*.js
 
 # Fail if any crate's test count or line coverage dropped below quality/test-baseline.json
 [group('test')]
@@ -294,6 +306,7 @@ ci-simulate:
     just ci-pipeline
     just ci-test-beacon
     just console-js-test
+    just console-js-check
     just test-baseline-script-test
     just pkg-verify-static
     just pkg-build-all
@@ -408,6 +421,11 @@ pkg-gateway:
 pkg-bandcamp:
     ./scripts/package/create-bandcamp-package.sh
 
+# Build mdma-usb Void package (an optional plugin, tagged mdma-plugin)
+[group('package')]
+pkg-usb:
+    bash ./scripts/package/create-usb-package.sh
+
 # Build mdma-audio Void package
 [group('package')]
 pkg-audio:
@@ -425,7 +443,7 @@ pkg-admin:
 
 # Create repository structure and index (all packages)
 [group('package')]
-pkg-repository: ci-build-all pkg-beacon pkg-library pkg-console pkg-playback pkg-audio pkg-acid pkg-admin pkg-gateway pkg-bandcamp
+pkg-repository: ci-build-all pkg-beacon pkg-library pkg-console pkg-playback pkg-audio pkg-acid pkg-admin pkg-gateway pkg-bandcamp pkg-usb
     ./scripts/package/create-repository.sh
 
 # Full package build pipeline (what CI runs!)
@@ -435,7 +453,7 @@ pkg-build-all: check-prereqs pkg-repository
     @echo "🎉 Package build complete!"
     @echo ""
     @echo "Repository ready at: build/repository/"
-    @echo "Packages: beacon, mdma-library, mdma-console, mdma-playback, mdma-audio, mdma-acid, mdma-admin, mdma-gateway, mdma-bandcamp"
+    @echo "Packages: beacon, mdma-library, mdma-console, mdma-playback, mdma-audio, mdma-acid, mdma-admin, mdma-gateway, mdma-bandcamp, mdma-usb (optional plugin)"
     @echo ""
     @echo "To test locally:"
     @echo "  1. Serve repository: just pkg-serve"

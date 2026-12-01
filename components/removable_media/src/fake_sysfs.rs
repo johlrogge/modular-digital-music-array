@@ -1,0 +1,216 @@
+//! A tempdir tree that looks like `/sys` and the udev database, for tests.
+//!
+//! Real sysfs has `block/<name>` as a symlink into the device tree, and the USB device
+//! (`idVendor`, `idProduct`, `serial`) several levels above the block device. The fake keeps that
+//! shape, because finding the USB ancestor through a symlink is part of what is tested.
+
+use crate::sysfs::Roots;
+use std::cell::Cell;
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use tempfile::TempDir;
+
+/// A fake `/sys` and `/run/udev/data`, removed when dropped.
+pub struct FakeSysfs {
+    dir: TempDir,
+    next_minor: Cell<u32>,
+    next_usb_bus: Cell<u32>,
+    next_diskseq: Cell<u64>,
+}
+
+impl Default for FakeSysfs {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn write(path: &Path, text: &str) {
+    fs::create_dir_all(path.parent().expect("a parent")).expect("create dirs");
+    fs::write(path, text).expect("write file");
+}
+
+impl FakeSysfs {
+    pub fn new() -> Self {
+        let dir = tempfile::tempdir().expect("temp dir");
+        fs::create_dir_all(dir.path().join("sys/block")).expect("sys/block");
+        fs::create_dir_all(dir.path().join("udev")).expect("udev");
+        Self {
+            dir,
+            next_minor: Cell::new(0),
+            next_usb_bus: Cell::new(1),
+            next_diskseq: Cell::new(100),
+        }
+    }
+
+    fn block_dir(&self, device: &str) -> PathBuf {
+        // A partition is a directory of its disk's, so look for it there if it is not a disk.
+        let disk = self.dir.path().join("sys/block").join(device);
+        if let Ok(real) = fs::canonicalize(&disk) {
+            return real;
+        }
+        let blocks = self.dir.path().join("sys/block");
+        for entry in fs::read_dir(blocks).expect("sys/block").flatten() {
+            let real = fs::canonicalize(entry.path()).expect("disk");
+            if real.join(device).join("partition").is_file() {
+                return real.join(device);
+            }
+        }
+        panic!("no block device {device}");
+    }
+
+    /// Give `disk` another `diskseq`: a different medium in the same reader.
+    pub fn set_diskseq(&self, disk: &str, seq: u64) {
+        write(&self.block_dir(disk).join("diskseq"), &format!("{seq}\n"));
+    }
+
+    /// A kernel that does not report `diskseq` for `disk`.
+    pub fn remove_diskseq(&self, disk: &str) {
+        fs::remove_file(self.block_dir(disk).join("diskseq")).expect("diskseq");
+    }
+
+    /// Stack another block device (device-mapper, md) on `device`, a disk or a partition.
+    pub fn add_holder(&self, device: &str) {
+        let holders = self.block_dir(device).join("holders/dm-0");
+        fs::create_dir_all(holders).expect("holders");
+    }
+
+    /// The roots to scan.
+    pub fn roots(&self) -> Roots {
+        Roots {
+            sys: self.dir.path().join("sys"),
+            udev_data: self.dir.path().join("udev"),
+        }
+    }
+
+    fn next_dev(&self) -> String {
+        let minor = self.next_minor.get();
+        self.next_minor.set(minor + 16);
+        format!("8:{minor}")
+    }
+
+    fn link_block(&self, name: &str, real: &Path) {
+        let link = self.dir.path().join("sys/block").join(name);
+        let _ = fs::remove_file(&link);
+        // Relative, like the kernel's: ../devices/...
+        let target = pathdiff(real, &self.dir.path().join("sys/block"));
+        symlink(target, link).expect("symlink");
+    }
+
+    /// A disk behind a USB device `usb_id` (`058f:6335`). Returns the disk's `major:minor`.
+    pub fn usb_disk(
+        &self,
+        name: &str,
+        usb_id: &str,
+        serial: Option<&str>,
+        removable: bool,
+        sectors: u64,
+    ) -> String {
+        let (vendor, product) = usb_id.split_once(':').expect("vendor:product");
+        let bus = self.next_usb_bus.get();
+        self.next_usb_bus.set(bus + 1);
+        let usb = self
+            .dir
+            .path()
+            .join(format!("sys/devices/pci0000:00/usb{bus}/{bus}-1"));
+        write(&usb.join("idVendor"), &format!("{vendor}\n"));
+        write(&usb.join("idProduct"), &format!("{product}\n"));
+        if let Some(serial) = serial {
+            write(&usb.join("serial"), &format!("{serial}\n"));
+        }
+        let real = usb.join(format!(
+            "{bus}-1:1.0/host0/target0:0:0/0:0:0:0/block/{name}"
+        ));
+        self.disk_files(name, &real, removable, sectors)
+    }
+
+    /// A disk that is not behind a USB device.
+    pub fn non_usb_disk(&self, name: &str, removable: bool, sectors: u64) -> String {
+        let real = self.dir.path().join(format!(
+            "sys/devices/pci0000:00/0000:00:1f.2/ata1/block/{name}"
+        ));
+        self.disk_files(name, &real, removable, sectors)
+    }
+
+    fn disk_files(&self, name: &str, real: &Path, removable: bool, sectors: u64) -> String {
+        let dev = self.next_dev();
+        write(
+            &real.join("removable"),
+            if removable { "1\n" } else { "0\n" },
+        );
+        write(&real.join("size"), &format!("{sectors}\n"));
+        write(&real.join("dev"), &format!("{dev}\n"));
+        let seq = self.next_diskseq.get();
+        self.next_diskseq.set(seq + 1);
+        write(&real.join("diskseq"), &format!("{seq}\n"));
+        self.link_block(name, real);
+        dev
+    }
+
+    /// A partition of `disk`. Returns its `major:minor`.
+    pub fn partition(&self, disk: &str, name: &str, sectors: u64) -> String {
+        let real = fs::canonicalize(self.dir.path().join("sys/block").join(disk))
+            .expect("the disk exists");
+        let disk_dev = fs::read_to_string(real.join("dev")).expect("disk dev");
+        let (major, minor) = disk_dev.trim().split_once(':').expect("major:minor");
+        let index = real
+            .read_dir()
+            .expect("read disk")
+            .filter(|e| {
+                e.as_ref()
+                    .is_ok_and(|e| e.path().join("partition").is_file())
+            })
+            .count() as u32
+            + 1;
+        let dev = format!("{major}:{}", minor.parse::<u32>().expect("minor") + index);
+        let part = real.join(name);
+        write(&part.join("partition"), &format!("{index}\n"));
+        write(&part.join("size"), &format!("{sectors}\n"));
+        write(&part.join("dev"), &format!("{dev}\n"));
+        dev
+    }
+
+    /// What the udev database knows of the block device `dev` (`8:1`).
+    pub fn filesystem(&self, dev: &str, fs_type: &str, label: Option<&str>, uuid: Option<&str>) {
+        let mut text = format!("S:disk/by-path/fake\nE:ID_BUS=usb\nE:ID_FS_TYPE={fs_type}\n");
+        if let Some(label) = label {
+            text.push_str(&format!("E:ID_FS_LABEL={label}\n"));
+        }
+        if let Some(uuid) = uuid {
+            text.push_str(&format!("E:ID_FS_UUID={uuid}\n"));
+        }
+        write(&self.dir.path().join("udev").join(format!("b{dev}")), &text);
+    }
+
+    /// Take the card out: the disk stays, its size drops to 0 and its partitions go.
+    pub fn eject_medium(&self, disk: &str) {
+        let real = fs::canonicalize(self.dir.path().join("sys/block").join(disk))
+            .expect("the disk exists");
+        write(&real.join("size"), "0\n");
+        for entry in real.read_dir().expect("read disk").flatten() {
+            if entry.path().join("partition").is_file() {
+                fs::remove_dir_all(entry.path()).expect("remove partition");
+            }
+        }
+    }
+
+    /// Unplug the reader: the disk is gone.
+    pub fn unplug(&self, disk: &str) {
+        fs::remove_file(self.dir.path().join("sys/block").join(disk)).expect("remove link");
+    }
+}
+
+/// `target` relative to `from` (both under one root, `from` a directory).
+fn pathdiff(target: &Path, from: &Path) -> PathBuf {
+    let target: Vec<_> = target.components().collect();
+    let from: Vec<_> = from.components().collect();
+    let common = target.iter().zip(&from).take_while(|(a, b)| a == b).count();
+    let mut relative = PathBuf::new();
+    for _ in common..from.len() {
+        relative.push("..");
+    }
+    for component in &target[common..] {
+        relative.push(component);
+    }
+    relative
+}

@@ -165,6 +165,7 @@ mod tests {
                             hash,
                             fact: MusicValue::Energy(level),
                             source,
+                            ..
                         },
                 } => {
                     let by = source.clone().unwrap_or_else(|| user.clone());
@@ -180,6 +181,7 @@ mod tests {
                             hash,
                             fact: MusicValue::Energy(level),
                             source,
+                            ..
                         },
                 } => {
                     let by = source.clone().unwrap_or_else(|| user.clone());

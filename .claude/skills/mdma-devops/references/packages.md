@@ -49,7 +49,8 @@ to a wrapper or the script; change the srcpkg instead.
 The template is sourced by the packaging script; nothing in it builds anything.
 Only these fields are read: `depends` (bare names are normalised to `name>=0`),
 `short_desc`, `conf_files` (absolute paths xbps keeps on upgrade; each must exist
-under `files/rootfs/`). Empty directories cannot be packaged (xbps-create skips
+under `files/rootfs/`), `tags` (one space-separated string; `mdma-plugin` marks an
+optional package, see below). Empty directories cannot be packaged (xbps-create skips
 them); create them in INSTALL. `version=` is not used for the package version; it
 is asserted equal to `Cargo.toml` by `verify-packages.sh`.
 
@@ -64,6 +65,25 @@ maintainer="Your Name <your@email>"
 license="MIT"
 homepage="https://github.com/johlrogge/modular-digital-music-array"
 ```
+
+### Optional plugins (`tags="mdma-plugin"`)
+
+`mdma-usb` (source `usb`, ADR-039) is the first plugin. It is built and published like every
+package (`just pkg-usb`, part of `pkg-build-all`; `verify-packages.sh` checks its tags too),
+but provisioning does not install it (not in the beacon's `TARGET_PACKAGES`). It depends on
+`mdma-library`. Its INSTALL only creates `/metadata/layers/recordings/`, `/metadata/usb/` and
+`/music/recordings/` (owner `mdma`) when missing; it never deletes or changes anything that
+exists, and there is no REMOVE script (recordings and the registry are user data).
+
+The Updates page lists, under "Optional plugins", the packages the synced index tags
+`mdma-plugin` that are not installed, each with an Install button
+(`GET /api/plugins`, `POST /api/plugins/{name}/install`, answering 202; progress through the
+same `GET /api/update-status`). The list is as fresh as the last "Check for updates" (it
+never syncs). The helper runs
+`sudo -n /usr/libexec/mdma/mdma-pkg install-plugin <name>` and checks itself that the name is
+valid and that `xbps-query -R --property tags <name>` has `mdma-plugin` as a whole word
+(otherwise exit 2). It runs detached under the same lock, status and log as update-all. Do not
+install a plugin by hand over SSH; use the page.
 
 ### INSTALL / REMOVE
 
@@ -302,8 +322,8 @@ path; python3 `urllib`, no curl on the Pi):
   from `/var/log/mdma-update/all.status` (`running`, then the exit code) and `all.log`.
 
 Privilege: the console (user `mdma`) runs only
-`sudo -n /usr/libexec/mdma/mdma-pkg sync|list-updates|update-all`, none taking input from the
-caller. The helper and `/etc/sudoers.d/mdma-console` (0440) ship in the mdma-console package;
+`sudo -n /usr/libexec/mdma/mdma-pkg sync|list-updates|update-all|install-plugin <name>`; only
+`install-plugin` takes input (one plugin package name, which the helper validates itself). The helper and `/etc/sudoers.d/mdma-console` (0440) ship in the mdma-console package;
 nothing is set up by hand.
 
 One-time bootstrap: a Pi on 0.43.0 or older cannot update its console through the page (no

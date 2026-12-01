@@ -5,13 +5,13 @@
 use crate::identity::{identity_facts_for_blob, BlobFactSet};
 use crate::ipc::{
     bookmark_scope_mark, parse_request, AttributeList, ContentHash, FactType, InboxPath,
-    IngestAllItem, IngestResult, IpcServer, LibraryRequest, LibraryResponse, Mark, MarkWrite,
-    OrphanInfo, OrphanReason, PlaylistName, ProtocolError, ServiceStatus, TrackInfo, TrackQuery,
-    Unmark,
+    IngestAllItem, IngestResult, IpcServer, LayerName, LibraryRequest, LibraryResponse, Mark,
+    MarkWrite, OrphanInfo, OrphanReason, PlaylistName, ProtocolError, ServiceStatus, TrackInfo,
+    TrackQuery, Unmark,
 };
 use crate::pipeline::{AudioFormat, InboxFile};
 use crate::sources::{self, LibrarySources, ReleaseVersion};
-use acid_client::AcidClient;
+use acid_client::{AcidClient, LogName};
 use event_protocol::{acid_event_from_topic_message, AcidEvent, TOPIC_ACID};
 use library_projection::{
     apply_fact, distinct_retractions, entity_facts, fact_values, hash_key, is_play_event,
@@ -536,6 +536,31 @@ fn parse_fact_lines(lines: &[String]) -> (Vec<MusicFact>, usize) {
 fn warn_unparseable(count: usize) {
     if count > 0 {
         tracing::warn!(count, "Fact-log lines skipped because they do not parse");
+    }
+}
+
+/// The ACID log a layer's facts live in (ADR-038 §1): one log per layer, named
+/// after it.
+fn log_of(layer: LayerName) -> LogName {
+    LogName::new(layer.as_str()).expect("a layer name is a valid log name")
+}
+
+/// What an append does to the entity's facts.
+#[derive(Clone, Copy)]
+enum Op {
+    Assert,
+    Retract,
+}
+
+/// A failure of the log of `layer` as the protocol says it: a layer whose log
+/// does not exist (its package is not installed) is `LayerAbsent`, whatever the
+/// operation was. Any other failure is internal.
+fn layer_error(layer: LayerName, e: acid_client::LogError) -> ProtocolError {
+    match e {
+        acid_client::LogError::Missing { .. } => ProtocolError::LayerAbsent { layer },
+        other => ProtocolError::Internal {
+            message: other.to_string(),
+        },
     }
 }
 
@@ -1438,7 +1463,7 @@ impl LibraryService {
                 Err(e) => LibraryResponse::Error(e),
             },
 
-            LibraryRequest::GetFacts { hash } => match self.get_facts(&hash) {
+            LibraryRequest::GetFacts { hash, layer } => match self.get_facts(&hash, layer) {
                 Ok((full_hash, facts)) => LibraryResponse::Facts {
                     hash: full_hash,
                     facts,
@@ -1726,32 +1751,30 @@ impl LibraryService {
                 Err(e) => LibraryResponse::Error(e),
             },
 
-            LibraryRequest::WriteFact { hash, fact, source } => {
-                let full_hash = match self.resolve_hash(&hash) {
-                    Ok(h) => h,
-                    Err(e) => return LibraryResponse::Error(e),
-                };
+            LibraryRequest::WriteFact {
+                hash,
+                fact,
+                source,
+                layer,
+            } => {
                 let source = source.unwrap_or_else(|| self.sources.user_default.clone());
-                match self.write_and_project(&full_hash, &[(fact, source)]) {
-                    Ok(_) => LibraryResponse::FactWritten,
-                    Err(e) => LibraryResponse::Error(acid_error(e)),
+                match self.write_fact(layer, &hash, fact, source) {
+                    Ok(()) => LibraryResponse::FactWritten,
+                    Err(e) => LibraryResponse::Error(e),
                 }
             }
 
-            LibraryRequest::RetractFact { hash, fact, source } => {
-                let full_hash = match self.resolve_hash(&hash) {
-                    Ok(h) => h,
-                    Err(e) => return LibraryResponse::Error(e),
-                };
+            LibraryRequest::RetractFact {
+                hash,
+                fact,
+                source,
+                layer,
+            } => {
                 let source = source.unwrap_or_else(|| self.sources.user_default.clone());
-                match self.has_live_assertion(&full_hash, &fact, &source) {
-                    Ok(true) => {}
-                    Ok(false) => return LibraryResponse::NothingToRetract,
-                    Err(e) => return LibraryResponse::Error(acid_error(e)),
-                }
-                match self.retract_and_project(&full_hash, &[(fact, source)]) {
-                    Ok(_) => LibraryResponse::FactRetracted,
-                    Err(e) => LibraryResponse::Error(acid_error(e)),
+                match self.retract_fact(layer, &hash, fact, source) {
+                    Ok(true) => LibraryResponse::FactRetracted,
+                    Ok(false) => LibraryResponse::NothingToRetract,
+                    Err(e) => LibraryResponse::Error(e),
                 }
             }
 
@@ -1801,14 +1824,91 @@ impl LibraryService {
     /// that is, whether a retract of it would cancel anything (ADR-018).
     fn has_live_assertion(
         &self,
-        hash: &ContentHash,
+        layer: LayerName,
+        key: &ContentHash,
         fact: &MusicValue,
         source: &music_facts::FactSource,
-    ) -> Result<bool, acid_client::ClientError> {
-        let lines = self.acid_client.read_entity(hash.as_str())?;
+    ) -> Result<bool, ProtocolError> {
+        let lines = self
+            .acid_client
+            .log(&log_of(layer))
+            .read_entity(key.as_str())
+            .map_err(|e| layer_error(layer, e))?;
         Ok(dedup::live_facts(&lines)
             .iter()
             .any(|f| retract_matches(&f.value, &f.source, fact, source)))
+    }
+
+    /// The key a fact of `hash` has in `layer`.
+    ///
+    /// Only the owned layer has an index, so only there is a (partial) hash
+    /// resolved against it. In every other layer the key is used as given. This
+    /// and [`append_in`](Self::append_in) are where the owned layer differs from
+    /// the others; everything else treats all layers alike.
+    fn key_in(&self, layer: LayerName, hash: &ContentHash) -> Result<ContentHash, ProtocolError> {
+        match layer {
+            LayerName::Library => self.resolve_hash(hash),
+            _ => Ok(hash.clone()),
+        }
+    }
+
+    /// Append `facts` of `key` to the log of `layer`. An owned append is also
+    /// projected into the index (read-your-writes); any other layer's log has no
+    /// fold yet, and the owned log and its index are left alone.
+    fn append_in(
+        &self,
+        layer: LayerName,
+        key: &ContentHash,
+        facts: &[(MusicValue, music_facts::FactSource)],
+        op: Op,
+    ) -> Result<usize, ProtocolError> {
+        let appended = match (layer, op) {
+            (LayerName::Library, Op::Assert) => self
+                .write_and_project(key, facts)
+                .map_err(acid_client::LogError::from),
+            (LayerName::Library, Op::Retract) => self
+                .retract_and_project(key, facts)
+                .map_err(acid_client::LogError::from),
+            (other, Op::Assert) => self
+                .acid_client
+                .log(&log_of(other))
+                .write_music_facts(key, facts),
+            (other, Op::Retract) => self
+                .acid_client
+                .log(&log_of(other))
+                .retract_music_facts(key, facts),
+        };
+        appended.map_err(|e| layer_error(layer, e))
+    }
+
+    /// Write one fact into the fact log of `layer`.
+    fn write_fact(
+        &self,
+        layer: LayerName,
+        hash: &ContentHash,
+        fact: MusicValue,
+        source: music_facts::FactSource,
+    ) -> Result<(), ProtocolError> {
+        let key = self.key_in(layer, hash)?;
+        self.append_in(layer, &key, &[(fact, source)], Op::Assert)
+            .map(drop)
+    }
+
+    /// Retract one fact in the fact log of `layer` (see [`write_fact`](Self::write_fact)).
+    /// `false` when no live assertion of it from `source`'s identity existed.
+    fn retract_fact(
+        &self,
+        layer: LayerName,
+        hash: &ContentHash,
+        fact: MusicValue,
+        source: music_facts::FactSource,
+    ) -> Result<bool, ProtocolError> {
+        let key = self.key_in(layer, hash)?;
+        if !self.has_live_assertion(layer, &key, &fact, &source)? {
+            return Ok(false);
+        }
+        self.append_in(layer, &key, &[(fact, source)], Op::Retract)
+            .map(|_| true)
     }
 
     /// Scan the in-memory track index and return every ContentHash whose
@@ -2655,15 +2755,15 @@ impl LibraryService {
     fn get_facts(
         &self,
         hash: &ContentHash,
+        layer: LayerName,
     ) -> Result<(ContentHash, Vec<(String, String)>), ProtocolError> {
-        let full_hash = self.resolve_hash(hash)?;
+        let full_hash = self.key_in(layer, hash)?;
 
         let lines = self
             .acid_client
+            .log(&log_of(layer))
             .read_entity(full_hash.as_str())
-            .map_err(|e| ProtocolError::Internal {
-                message: format!("Failed to read entity from ACID: {}", e),
-            })?;
+            .map_err(|e| layer_error(layer, e))?;
 
         let facts = entity_facts(lines.iter().map(String::as_str), &full_hash);
 
@@ -3520,6 +3620,12 @@ pub fn spawn_fact_subscriber(service: Arc<LibraryService>) {
                     }
                 };
 
+                // The index folds the owned log only: another log's write must not
+                // make it rescan the owned file.
+                if !event.log().is_library() {
+                    continue;
+                }
+
                 match &event {
                     AcidEvent::FactsAsserted { cursor, .. } => {
                         tracing::debug!(cursor = %cursor, "Received ACID facts-asserted notification");
@@ -3887,6 +3993,10 @@ mod tests {
         // Every server gets its own metadata dir: under the file-backed fact store a
         // shared directory would mix facts across parallel tests and across runs.
         let dir = tempfile::tempdir().expect("acid metadata dir");
+        // The recordings log exists, as the mdma-usb INSTALL leaves it. Explore does
+        // not, so a write to it is refused.
+        std::fs::create_dir_all(dir.path().join("layers").join("recordings"))
+            .expect("recordings log directory");
         let handle =
             acid_service::start(rep, pub_sock, dir.path()).expect("failed to start acid server");
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -5597,6 +5707,7 @@ mod tests {
             hash: hash.clone(),
             fact: MusicValue::ItemId("p77".to_string()),
             source: Some(stated.clone()),
+            layer: LayerName::Library,
         });
         assert!(matches!(resp, LibraryResponse::FactWritten), "{resp:?}");
 
@@ -5614,11 +5725,230 @@ mod tests {
             hash: hash.clone(),
             fact: MusicValue::ItemId("p78".to_string()),
             source: None,
+            layer: LayerName::Library,
         });
 
         let source = live_item_id_source(&service, &hash).expect("ItemId is live");
         assert_eq!(source.tool, "mdma");
         assert_eq!(source.origin.kind, "User");
+    }
+
+    // ---- layers (ADR-038 §5) ----------------------------------------------------
+
+    /// The whole owned log as ACID serves it: its lines, epoch and length.
+    fn owned_stream(addrs: &AcidAddrs) -> (Vec<String>, Option<String>, Option<usize>) {
+        let chunk = AcidClient::connect(&addrs.0)
+            .unwrap()
+            .read_stream(None, 100_000)
+            .unwrap();
+        (chunk.lines, chunk.epoch, chunk.total_lines)
+    }
+
+    fn write_to_layer(
+        service: &LibraryService,
+        layer: LayerName,
+        hash: &ContentHash,
+        fact: MusicValue,
+    ) -> LibraryResponse {
+        service.handle_request(LibraryRequest::WriteFact {
+            hash: hash.clone(),
+            fact,
+            source: None,
+            layer,
+        })
+    }
+
+    fn facts_in_layer(
+        service: &LibraryService,
+        layer: LayerName,
+        hash: &ContentHash,
+    ) -> LibraryResponse {
+        service.handle_request(LibraryRequest::GetFacts {
+            hash: hash.clone(),
+            layer,
+        })
+    }
+
+    /// A write to Recordings goes to the recordings log: the owned log, its epoch
+    /// and the owned index are untouched, and the key need not be an owned track.
+    #[test]
+    fn writing_to_recordings_leaves_the_owned_log_and_index_untouched() {
+        let (service, _metadata_dir, _acid, addrs) = make_empty_service_with_addrs();
+        let owned = ContentHash::new("sha256:owned_layer_track");
+        seed_track(&service, &owned, "Owned");
+        let before = owned_stream(&addrs);
+        let tracks_before = service.tracks_count();
+        let facts_before = service.facts_count();
+
+        let take = ContentHash::new("sha256:a_recorded_take");
+        let resp = write_to_layer(
+            &service,
+            LayerName::Recordings,
+            &take,
+            MusicValue::Title(Title::new("A take")),
+        );
+        assert!(matches!(resp, LibraryResponse::FactWritten), "{resp:?}");
+
+        assert_eq!(owned_stream(&addrs), before, "owned log is unchanged");
+        assert_eq!(service.tracks_count(), tracks_before);
+        assert_eq!(service.facts_count(), facts_before);
+        assert!(
+            matches!(
+                service.handle_request(LibraryRequest::GetTrack { hash: take.clone() }),
+                LibraryResponse::Error(ProtocolError::TrackNotFound { .. })
+            ),
+            "a take is not an owned track"
+        );
+    }
+
+    /// Each layer reads only its own facts, for the same key.
+    #[test]
+    fn a_read_from_each_layer_returns_only_its_own_facts() {
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let hash = ContentHash::new("sha256:both_layers_key");
+        seed_track(&service, &hash, "Owned title");
+        write_to_layer(
+            &service,
+            LayerName::Recordings,
+            &hash,
+            MusicValue::Title(Title::new("Recording title")),
+        );
+
+        let texts = |layer| match facts_in_layer(&service, layer, &hash) {
+            LibraryResponse::Facts { facts, .. } => facts
+                .into_iter()
+                .map(|(name, value)| format!("{name} {value}"))
+                .collect::<Vec<_>>()
+                .join("|"),
+            other => panic!("expected Facts, got {other:?}"),
+        };
+        let owned = texts(LayerName::Library);
+        let recorded = texts(LayerName::Recordings);
+        assert!(owned.contains("Owned title") && !owned.contains("Recording title"));
+        assert!(recorded.contains("Recording title") && !recorded.contains("Owned title"));
+    }
+
+    /// A request that names no layer is the owned library, so old clients keep
+    /// working: it decodes to Library and writes into the owned log.
+    #[test]
+    fn a_write_that_names_no_layer_is_an_owned_write() {
+        let (service, _metadata_dir, _acid, addrs) = make_empty_service_with_addrs();
+        let hash = ContentHash::new("sha256:old_client_write");
+        seed_track(&service, &hash, "Old client");
+        let before = owned_stream(&addrs);
+
+        let wire = serde_json::json!({
+            "type": "WriteFact",
+            "hash": hash.as_str(),
+            "fact": MusicValue::ItemId("p1".to_string()),
+        });
+        let request = parse_request(wire.to_string().as_bytes()).unwrap();
+        assert!(matches!(
+            service.handle_request(request),
+            LibraryResponse::FactWritten
+        ));
+
+        let after = owned_stream(&addrs);
+        assert_eq!(after.0.len(), before.0.len() + 1);
+        assert_eq!(after.1, before.1, "same epoch");
+    }
+
+    /// A layer whose log has no directory refuses the write by name, and nothing
+    /// reaches the owned log.
+    #[test]
+    fn a_write_to_a_layer_with_no_log_is_refused_and_the_owned_log_is_untouched() {
+        let (service, _metadata_dir, _acid, addrs) = make_empty_service_with_addrs();
+        let before = owned_stream(&addrs);
+        let resp = write_to_layer(
+            &service,
+            LayerName::Explore,
+            &ContentHash::new("sha256:explore_item"),
+            MusicValue::Title(Title::new("X")),
+        );
+        assert!(
+            matches!(
+                resp,
+                LibraryResponse::Error(ProtocolError::LayerAbsent {
+                    layer: LayerName::Explore
+                })
+            ),
+            "{resp:?}"
+        );
+        assert_eq!(owned_stream(&addrs), before);
+    }
+
+    /// Write, retract and read of an absent layer say the same typed thing.
+    #[test]
+    fn an_absent_layer_is_the_same_typed_error_for_write_retract_and_read() {
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let hash = ContentHash::new("sha256:explore_item");
+        let absent = |resp: LibraryResponse| {
+            matches!(
+                resp,
+                LibraryResponse::Error(ProtocolError::LayerAbsent {
+                    layer: LayerName::Explore
+                })
+            )
+        };
+        assert!(absent(write_to_layer(
+            &service,
+            LayerName::Explore,
+            &hash,
+            MusicValue::Title(Title::new("X")),
+        )));
+        assert!(absent(service.handle_request(
+            LibraryRequest::RetractFact {
+                hash: hash.clone(),
+                fact: MusicValue::Title(Title::new("X")),
+                source: None,
+                layer: LayerName::Explore,
+            }
+        )));
+        assert!(absent(facts_in_layer(&service, LayerName::Explore, &hash)));
+    }
+
+    /// A retract in a layer cancels that layer's assertion only.
+    #[test]
+    fn a_retract_in_recordings_cancels_only_the_recordings_assertion() {
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let hash = ContentHash::new("sha256:retract_layers");
+        seed_track(&service, &hash, "Same");
+        let fact = || MusicValue::Title(Title::new("Same"));
+        write_to_layer(&service, LayerName::Recordings, &hash, fact());
+
+        let retract = |layer| {
+            service.handle_request(LibraryRequest::RetractFact {
+                hash: hash.clone(),
+                fact: fact(),
+                source: None,
+                layer,
+            })
+        };
+        assert!(matches!(
+            retract(LayerName::Recordings),
+            LibraryResponse::FactRetracted
+        ));
+        assert!(matches!(
+            retract(LayerName::Recordings),
+            LibraryResponse::NothingToRetract
+        ));
+        // The owned assertion is still live.
+        assert!(matches!(
+            retract(LayerName::Library),
+            LibraryResponse::FactRetracted
+        ));
+    }
+
+    #[test]
+    fn every_layer_maps_to_a_valid_log_name() {
+        for layer in [
+            LayerName::Library,
+            LayerName::Explore,
+            LayerName::Recordings,
+        ] {
+            assert_eq!(log_of(layer).as_str(), layer.as_str());
+        }
+        assert!(log_of(LayerName::Library).is_library());
     }
 
     /// A RetractFact with a client-stated source cancels what that source asserted,
@@ -5633,12 +5963,14 @@ mod tests {
             hash: hash.clone(),
             fact: title(),
             source: Some(client_source()),
+            layer: LayerName::Library,
         });
 
         let resp = service.handle_request(LibraryRequest::RetractFact {
             hash: hash.clone(),
             fact: title(),
             source: Some(client_source()),
+            layer: LayerName::Library,
         });
         assert!(matches!(resp, LibraryResponse::FactRetracted), "{resp:?}");
 
@@ -5672,6 +6004,7 @@ mod tests {
             hash: hash.clone(),
             fact: MusicValue::Title(Title::new("Only By The User")),
             source: Some(client_source()),
+            layer: LayerName::Library,
         });
         assert!(
             matches!(resp, LibraryResponse::NothingToRetract),
@@ -5688,6 +6021,7 @@ mod tests {
             hash: hash.clone(),
             fact: MusicValue::Title(Title::new("Only By The User")),
             source: None,
+            layer: LayerName::Library,
         });
         assert!(matches!(resp, LibraryResponse::FactRetracted), "{resp:?}");
     }
@@ -5768,6 +6102,7 @@ mod tests {
             hash: hash.clone(),
             fact: MusicValue::ItemId("p79".to_string()),
             source: Some(client_source()),
+            layer: LayerName::Library,
         });
 
         let response = service.handle_request(LibraryRequest::RetractSourceFacts {
@@ -5793,6 +6128,7 @@ mod tests {
             hash: hash.clone(),
             fact: MusicValue::ItemId("p99".to_string()),
             source: Some(client_source()),
+            layer: LayerName::Library,
         });
 
         let lines = service.acid_client.read_entity(hash.as_str()).unwrap();
@@ -6036,7 +6372,10 @@ mod tests {
             .push(IndexedTrackInfo::new_empty(hash.as_str().to_owned()));
 
         // Now call GetFacts — implementation MUST read from ACID to find this fact
-        let response = service.handle_request(LibraryRequest::GetFacts { hash: hash.clone() });
+        let response = service.handle_request(LibraryRequest::GetFacts {
+            hash: hash.clone(),
+            layer: LayerName::Library,
+        });
 
         match response {
             LibraryResponse::Facts { hash: h, facts } => {
@@ -6871,6 +7210,7 @@ mod tests {
             hash: hash.clone(),
             fact: MusicValue::Title(Title::new("Retractable Title")),
             source: None,
+            layer: LayerName::Library,
         });
         assert!(
             matches!(write_resp, LibraryResponse::FactWritten),
@@ -6883,6 +7223,7 @@ mod tests {
             hash: hash.clone(),
             fact: MusicValue::Title(Title::new("Retractable Title")),
             source: None,
+            layer: LayerName::Library,
         });
         assert!(
             matches!(retract_resp, LibraryResponse::FactRetracted),
@@ -7160,6 +7501,7 @@ mod tests {
     fn fact_count(service: &LibraryService) -> usize {
         match service.handle_request(LibraryRequest::GetFacts {
             hash: ContentHash::new(MARK_TRACK),
+            layer: LayerName::Library,
         }) {
             LibraryResponse::Facts { facts, .. } => facts.len(),
             other => panic!("expected Facts, got {other:?}"),
@@ -7236,6 +7578,7 @@ mod tests {
             hash: ContentHash::new(MARK_TRACK),
             fact,
             source: None,
+            layer: LayerName::Library,
         });
         assert!(matches!(resp, LibraryResponse::FactRetracted), "{resp:?}");
         assert!(live_bookmarks(&service).is_empty());
@@ -11275,6 +11618,7 @@ mod tests {
                 hash: hash.clone(),
                 fact,
                 source: None,
+                layer: LayerName::Library,
             });
             assert!(matches!(resp, LibraryResponse::FactWritten), "{:?}", resp);
         }
@@ -11304,11 +11648,13 @@ mod tests {
             hash: hash.clone(),
             fact: style.clone(),
             source: None,
+            layer: LayerName::Library,
         });
         let resp = service.handle_request(LibraryRequest::RetractFact {
             hash: hash.clone(),
             fact: style,
             source: None,
+            layer: LayerName::Library,
         });
         assert!(matches!(resp, LibraryResponse::FactRetracted), "{:?}", resp);
 

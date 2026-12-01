@@ -233,7 +233,7 @@ async fn check_updates(State(state): State<Arc<AppState>>) -> Response {
         }
         Err(e) => {
             tracing::error!(error = %e, "Failed to check updates");
-            api::fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+            api::package_failure(&e)
         }
     }
 }
@@ -255,7 +255,7 @@ async fn update_all() -> Response {
             } else {
                 tracing::error!(error = %e, "Failed to start the update");
             }
-            api::fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+            api::package_failure(&e)
         }
     }
 }
@@ -741,10 +741,22 @@ struct AdminRebootingTemplate {
 // Event Bridge
 // =============================================================================
 
+/// The JSON the page's event stream carries for one bus message: a playback event, else
+/// an ACID event as ACID serialised it (so a non-owned log's event names its `log`, and
+/// an owned one has none). `None` for a message that is neither.
+fn relay_json(bytes: &[u8]) -> Option<String> {
+    use event_protocol::{acid_event_from_topic_message, from_topic_message};
+    if let Ok((_topic, event)) = from_topic_message(bytes) {
+        serde_json::to_string(&event).ok()
+    } else if let Ok((_topic, acid_event)) = acid_event_from_topic_message(bytes) {
+        serde_json::to_string(&acid_event).ok()
+    } else {
+        None
+    }
+}
+
 fn spawn_event_bridge(event_socket: String, event_tx: broadcast::Sender<String>) {
-    use event_protocol::{
-        acid_event_from_topic_message, from_topic_message, TOPIC_ACID, TOPIC_PLAYBACK,
-    };
+    use event_protocol::{TOPIC_ACID, TOPIC_PLAYBACK};
     std::thread::spawn(move || {
         let sub = match nng::Socket::new(nng::Protocol::Sub0) {
             Ok(s) => s,
@@ -783,18 +795,8 @@ fn spawn_event_bridge(event_socket: String, event_tx: broadcast::Sender<String>)
             loop {
                 match sub.recv() {
                     Ok(msg) => {
-                        let bytes = msg.as_slice();
-                        // Try playback events first, then ACID events
-                        if let Ok((_topic, event)) = from_topic_message(bytes) {
-                            if let Ok(json) = serde_json::to_string(&event) {
-                                let _ = event_tx.send(json);
-                            }
-                        } else if let Ok((_topic, acid_event)) =
-                            acid_event_from_topic_message(bytes)
-                        {
-                            if let Ok(json) = serde_json::to_string(&acid_event) {
-                                let _ = event_tx.send(json);
-                            }
+                        if let Some(json) = relay_json(msg.as_slice()) {
+                            let _ = event_tx.send(json);
                         }
                     }
                     Err(e) => {
@@ -1313,6 +1315,39 @@ async fn cover_art(
 mod tests {
     use super::*;
     use gateway_client::SourceEntry;
+
+    /// An ACID event message as it is on the bus: topic, a NUL, the JSON.
+    fn acid_message(json: &str) -> Vec<u8> {
+        let mut bytes = event_protocol::TOPIC_ACID_FACTS_ASSERTED
+            .as_bytes()
+            .to_vec();
+        bytes.push(0);
+        bytes.extend_from_slice(json.as_bytes());
+        bytes
+    }
+
+    #[test]
+    fn relay_keeps_the_log_of_a_non_owned_event() {
+        let json = relay_json(&acid_message(
+            r#"{"type":"FactsAsserted","log":"recordings","entity":"e","count":1,"cursor":"line:1"}"#,
+        ))
+        .expect("an ACID event is relayed");
+        assert!(json.contains(r#""log":"recordings""#), "{json}");
+    }
+
+    #[test]
+    fn relay_leaves_no_log_on_an_owned_event() {
+        let json = relay_json(&acid_message(
+            r#"{"type":"FactsAsserted","entity":"e","count":1,"cursor":"line:1"}"#,
+        ))
+        .expect("an ACID event is relayed");
+        assert!(!json.contains("log"), "{json}");
+    }
+
+    #[test]
+    fn relay_drops_what_is_no_event() {
+        assert_eq!(relay_json(b"no separator"), None);
+    }
     use pretty_assertions::assert_eq;
     use source_protocol::{
         ConfigFieldState, ConfigKey, QueueState, QueueStatus, SourceConfig, SourceRequest,

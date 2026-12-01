@@ -1,0 +1,413 @@
+//! What mdma-usb answers (ADR-039 §13, slices U1 and R1): it describes itself, lists the attached
+//! media and shows what a recorder's card holds. Everything is read-only.
+
+use crate::hardware::{Hardware, Mounts};
+use crate::table::DeviceTable;
+use recorder_import::list_card;
+use source_protocol::{
+    Capability, DevicesRequest, DevicesResponse, LayerName, SourceDescription, SourceError,
+    SourceName, SourceRequest, SourceResponse, DESCRIBE_PROTO,
+};
+use std::sync::Arc;
+use usb_protocol::{resolve, DeviceDetail, DeviceEntry, DeviceState, DeviceStatus, RoleSuggestion};
+
+/// What this service answers to `Describe`: the source `usb`, which will write the `recordings`
+/// layer, and can list devices.
+pub fn description() -> SourceDescription {
+    SourceDescription {
+        name: SourceName::new("usb").expect("'usb' is a valid source name"),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        proto: DESCRIBE_PROTO,
+        capabilities: [Capability::Devices].into(),
+        writes: [LayerName::Recordings].into(),
+        config: None,
+    }
+}
+
+/// The service: the attached media the poll thread keeps current, and the way to look at one.
+///
+/// It needs no time zone: a card's times are the recorder's wall-clock readings and are listed
+/// as such (`recorder_import::RecorderTime`). A zone is for the edge that wants an instant.
+pub struct UsbService<H> {
+    mounts: Arc<Mounts<H>>,
+    table: DeviceTable,
+}
+
+impl<H: Hardware> UsbService<H> {
+    pub fn new(mounts: Arc<Mounts<H>>, table: DeviceTable) -> Self {
+        Self { mounts, table }
+    }
+
+    /// The answer to one raw request. Every request gets one: on a REP socket a message without
+    /// a reply stalls the gateway until its timeout.
+    pub fn answer(&self, request: &[u8]) -> SourceResponse {
+        let request: SourceRequest = match serde_json::from_slice(request) {
+            Ok(request) => request,
+            Err(e) => {
+                return SourceResponse::Error(SourceError::unsupported(format!(
+                    "unparseable request: {e}"
+                )))
+            }
+        };
+        let description = description();
+        if !description.allows(&request) {
+            return SourceResponse::Error(SourceError::unsupported(format!(
+                "{:?}",
+                request.kind()
+            )));
+        }
+        match request {
+            SourceRequest::Ping => SourceResponse::Pong,
+            SourceRequest::Describe => SourceResponse::Description(description),
+            SourceRequest::Devices(request) => SourceResponse::Devices(self.devices(request)),
+            // Allowed by a capability this service does not have yet.
+            other => SourceResponse::Error(SourceError::unsupported(format!("{:?}", other.kind()))),
+        }
+    }
+
+    fn devices(&self, request: DevicesRequest) -> DevicesResponse {
+        match request {
+            DevicesRequest::ListDevices => DevicesResponse::Devices {
+                devices: self.table.entries(),
+            },
+            DevicesRequest::GetDeviceStatus { device } => {
+                let entries = self.table.entries();
+                match resolve(&entries, &device) {
+                    Ok(entry) => DevicesResponse::DeviceStatus {
+                        status: DeviceStatus {
+                            detail: self.detail(entry),
+                            entry: entry.clone(),
+                        },
+                    },
+                    Err(error) => DevicesResponse::Error { error },
+                }
+            }
+        }
+    }
+
+    /// What a medium holds, where its suggestion says how to look: a recorder's card is mounted
+    /// read-only, its chunk headers read and its takes joined into recordings.
+    fn detail(&self, entry: &DeviceEntry) -> DeviceDetail {
+        let DeviceState::Unregistered {
+            suggestion: Some(RoleSuggestion::Recordings { profile }),
+            ..
+        } = &entry.state
+        else {
+            return DeviceDetail::None;
+        };
+        let listed = self
+            .mounts
+            .with_mounted(&entry.device, |root| list_card(root, *profile));
+        match listed {
+            Ok(Ok(listing)) => DeviceDetail::Recordings { listing },
+            Ok(Err(e)) => DeviceDetail::ListingFailed {
+                message: format!("cannot read the card: {e}"),
+            },
+            Err(e) => DeviceDetail::ListingFailed {
+                message: e.to_string(),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hardware::fake::FakeHardware;
+    use crate::poller::Poller;
+    use pretty_assertions::assert_eq;
+    use recorder_import::riff::testing::DR40X_FORMAT;
+    use recorder_import::riff::{fmt_body, wav_bytes};
+    use recorder_import::RecorderProfile;
+    use removable_media::Filesystem;
+    use source_protocol::{RequestKind, SourceError};
+    use std::fs::{self, File};
+    use std::time::{Duration, UNIX_EPOCH};
+    use usb_protocol::DeviceRef;
+
+    fn reference(text: &str) -> DeviceRef {
+        text.parse().unwrap()
+    }
+
+    struct Rig {
+        service: UsbService<FakeHardware>,
+        mounts: Arc<Mounts<FakeHardware>>,
+        table: DeviceTable,
+    }
+
+    fn rig() -> Rig {
+        let mounts = Arc::new(Mounts::new(FakeHardware::default()));
+        let table = DeviceTable::default();
+        Rig {
+            service: UsbService::new(Arc::clone(&mounts), table.clone()),
+            mounts,
+            table,
+        }
+    }
+
+    impl Rig {
+        fn ask(&self, request: &SourceRequest) -> SourceResponse {
+            self.service.answer(&serde_json::to_vec(request).unwrap())
+        }
+
+        fn devices(&self, request: DevicesRequest) -> DevicesResponse {
+            match self.ask(&SourceRequest::Devices(request)) {
+                SourceResponse::Devices(response) => response,
+                other => panic!("expected Devices, got {other:?}"),
+            }
+        }
+
+        /// Let the poller find what is plugged in.
+        fn poll(&self) {
+            let mut poller = Poller::new(
+                Arc::clone(&self.mounts),
+                self.table.clone(),
+                Duration::from_secs(2),
+            );
+            poller.tick(Duration::ZERO);
+        }
+    }
+
+    fn write_take(card: &std::path::Path, name: &str, audio: usize, mtime: u64) {
+        let path = card.join("MUSIC").join(name);
+        fs::write(
+            &path,
+            wav_bytes(&[
+                (b"fmt ", fmt_body(DR40X_FORMAT)),
+                (b"data", vec![0u8; audio]),
+            ]),
+        )
+        .unwrap();
+        File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(mtime))
+            .unwrap();
+    }
+
+    fn recorder_card() -> tempfile::TempDir {
+        let card = tempfile::tempdir().unwrap();
+        fs::create_dir(card.path().join("MUSIC")).unwrap();
+        write_take(card.path(), "260314_0098.wav", 576, 1_773_529_896);
+        write_take(card.path(), "260320_0106.wav", 576, 1_774_035_266);
+        card
+    }
+
+    #[test]
+    fn it_describes_itself_as_the_usb_source_with_devices() {
+        let rig = rig();
+        let SourceResponse::Description(d) = rig.ask(&SourceRequest::Describe) else {
+            panic!("expected a Description");
+        };
+        assert_eq!(d.name.as_str(), "usb");
+        assert_eq!(d.proto, DESCRIBE_PROTO);
+        assert_eq!(d.version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(d.writes, [LayerName::Recordings].into());
+        assert_eq!(d.capabilities, [Capability::Devices].into());
+        assert!(d.config.is_none());
+        assert_eq!(d, description());
+    }
+
+    #[test]
+    fn it_answers_ping() {
+        assert!(matches!(
+            rig().ask(&SourceRequest::Ping),
+            SourceResponse::Pong
+        ));
+    }
+
+    #[test]
+    fn a_request_outside_its_capabilities_is_unsupported() {
+        let rig = rig();
+        for request in [
+            SourceRequest::Sync,
+            SourceRequest::GetConfig,
+            SourceRequest::ListPlaylists,
+        ] {
+            assert!(
+                matches!(
+                    rig.ask(&request),
+                    SourceResponse::Error(SourceError::Unsupported { .. })
+                ),
+                "{request:?}"
+            );
+        }
+        assert!(!description().allows(&SourceRequest::Sync));
+        assert!(description().allows_kind(RequestKind::Describe));
+        assert!(description().allows_kind(RequestKind::Devices));
+        assert!(!description().capabilities.contains(&Capability::Config));
+    }
+
+    #[test]
+    fn a_request_it_cannot_parse_is_answered_unsupported_not_dropped() {
+        let rig = rig();
+        for bytes in [&b"not json"[..], br#"{"type":"QuantumFlux","x":1}"#] {
+            match rig.service.answer(bytes) {
+                SourceResponse::Error(SourceError::Unsupported { request }) => {
+                    assert!(request.starts_with("unparseable request"), "{request}")
+                }
+                other => panic!("unexpected answer: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn with_nothing_attached_the_list_is_empty() {
+        let rig = rig();
+        rig.poll();
+        assert_eq!(
+            rig.devices(DevicesRequest::ListDevices),
+            DevicesResponse::Devices { devices: vec![] }
+        );
+    }
+
+    #[test]
+    fn the_recorder_card_is_listed_as_unregistered_with_a_suggestion() {
+        let rig = rig();
+        let card = recorder_card();
+        rig.mounts.hardware().plug(
+            "sda",
+            "sda1",
+            Some("DR-40X"),
+            Filesystem::Exfat,
+            card.path(),
+        );
+        rig.poll();
+        let DevicesResponse::Devices { devices: entries } =
+            rig.devices(DevicesRequest::ListDevices)
+        else {
+            panic!("expected Devices");
+        };
+        let lines: Vec<_> = entries.iter().map(|e| e.summary()).collect();
+        assert_eq!(lines, ["DR-40X (unregistered, suggested: recordings)"]);
+    }
+
+    #[test]
+    fn show_lists_the_card_grouped_into_recordings() {
+        let rig = rig();
+        let card = recorder_card();
+        rig.mounts.hardware().plug(
+            "sda",
+            "sda1",
+            Some("DR-40X"),
+            Filesystem::Exfat,
+            card.path(),
+        );
+        rig.poll();
+        rig.mounts.hardware().clear_log();
+
+        let status = rig.devices(DevicesRequest::GetDeviceStatus {
+            device: reference("DR-40X"),
+        });
+        let DevicesResponse::DeviceStatus { status } = status else {
+            panic!("expected DeviceStatus");
+        };
+        assert_eq!(status.entry.device.as_str(), "sda1");
+        let DeviceDetail::Recordings { listing } = status.detail else {
+            panic!("expected a recorder listing, got {:?}", status.detail);
+        };
+        assert_eq!(listing.profile, RecorderProfile::Dr40x);
+        let names: Vec<Vec<String>> = listing
+            .chains
+            .iter()
+            .map(|chain| chain.parts().iter().map(|p| p.name.file_name()).collect())
+            .collect();
+        assert_eq!(names, [["260314_0098.wav"], ["260320_0106.wav"]]);
+        // Read once, read-only, and given back.
+        assert_eq!(rig.mounts.hardware().log(), ["mount sda1", "unmount sda1"]);
+    }
+
+    #[test]
+    fn show_of_an_unknown_or_ambiguous_device_says_so() {
+        let rig = rig();
+        let first = recorder_card();
+        let second = recorder_card();
+        let hardware = rig.mounts.hardware();
+        hardware.plug(
+            "sda",
+            "sda1",
+            Some("DR-40X"),
+            Filesystem::Exfat,
+            first.path(),
+        );
+        hardware.plug(
+            "sdb",
+            "sdb1",
+            Some("DR-40X"),
+            Filesystem::Exfat,
+            second.path(),
+        );
+        rig.poll();
+        let error = |typed: &str| match rig.devices(DevicesRequest::GetDeviceStatus {
+            device: reference(typed),
+        }) {
+            DevicesResponse::Error { error } => error.to_string(),
+            other => panic!("expected an error, got {other:?}"),
+        };
+        assert_eq!(error("nothing"), "no attached device is named nothing");
+        assert_eq!(
+            error("DR-40X"),
+            "DR-40X names more than one attached device (sda1, sdb1); use a kernel name"
+        );
+        // The kernel name is not ambiguous.
+        assert!(matches!(
+            rig.devices(DevicesRequest::GetDeviceStatus {
+                device: reference("sdb1")
+            }),
+            DevicesResponse::DeviceStatus { .. }
+        ));
+    }
+
+    #[test]
+    fn show_of_a_medium_with_no_suggestion_lists_nothing_and_mounts_nothing() {
+        let rig = rig();
+        let card = tempfile::tempdir().unwrap();
+        rig.mounts.hardware().plug(
+            "sda",
+            "sda1",
+            Some("HOLIDAY"),
+            Filesystem::Vfat,
+            card.path(),
+        );
+        rig.poll();
+        rig.mounts.hardware().clear_log();
+        let DevicesResponse::DeviceStatus { status } =
+            rig.devices(DevicesRequest::GetDeviceStatus {
+                device: reference("HOLIDAY"),
+            })
+        else {
+            panic!("expected DeviceStatus");
+        };
+        assert_eq!(status.detail, DeviceDetail::None);
+        assert_eq!(rig.mounts.hardware().log(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_card_that_cannot_be_mounted_for_the_listing_says_why() {
+        let rig = rig();
+        let card = recorder_card();
+        rig.mounts.hardware().plug(
+            "sda",
+            "sda1",
+            Some("DR-40X"),
+            Filesystem::Exfat,
+            card.path(),
+        );
+        rig.poll();
+        rig.mounts.hardware().state.lock().unwrap().fail_mount = true;
+        let DevicesResponse::DeviceStatus { status } =
+            rig.devices(DevicesRequest::GetDeviceStatus {
+                device: reference("sda1"),
+            })
+        else {
+            panic!("expected DeviceStatus");
+        };
+        assert_eq!(
+            status.detail,
+            DeviceDetail::ListingFailed {
+                message: "failed to mount sda1: no driver".into()
+            }
+        );
+    }
+}

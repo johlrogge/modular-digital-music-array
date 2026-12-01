@@ -13,6 +13,10 @@ pub enum PackageError {
     #[error("an update is already running")]
     UpdateRunning,
 
+    /// The helper refused the request (exit 2), saying why.
+    #[error("{0}")]
+    Refused(String),
+
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -61,23 +65,25 @@ fn parse_installed(stdout: &str) -> Vec<InstalledPackage> {
         .collect()
 }
 
-/// List all installed MDMA packages
-pub async fn list_installed() -> Result<Vec<InstalledPackage>, PackageError> {
-    let output = Command::new("xbps-query")
-        .args(["-l"])
+/// Run `program args` with no stdin; its exit code, stdout and stderr come back as they are.
+async fn output(program: &str, args: &[&str]) -> Result<std::process::Output, PackageError> {
+    Ok(Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
-        .await?;
+        .await?)
+}
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(PackageError::CommandFailed(format!(
-            "xbps-query -l failed: {}",
-            stderr
-        )));
-    }
-
+/// List all installed MDMA packages
+pub async fn list_installed() -> Result<Vec<InstalledPackage>, PackageError> {
+    let output = output("xbps-query", &["-l"]).await?;
+    require_success(
+        "xbps-query -l",
+        output.status.code(),
+        &String::from_utf8_lossy(&output.stderr),
+    )?;
     Ok(parse_installed(&String::from_utf8_lossy(&output.stdout)))
 }
 
@@ -102,11 +108,11 @@ fn find_version_split(s: &str) -> Option<usize> {
 /// its arguments itself.
 const HELPER: &str = "/usr/libexec/mdma/mdma-pkg";
 
-/// Where the helper keeps the status and the log of the last update-all. World-readable, so the
-/// console reads them without sudo.
+/// Where the helper keeps the status, the log and the job of the last update or plugin install.
+/// World-readable, so the console reads them without sudo.
 const UPDATE_DIR: &str = "/var/log/mdma-update";
 
-/// The helper's lock file: held (flock) for as long as an update runs.
+/// The helper's lock file: held (flock) for as long as an update or install runs.
 const UPDATE_LOCK: &str = "/run/mdma-pkg.lock";
 
 /// How many lines of the log go to the page.
@@ -117,15 +123,9 @@ const EXIT_UPDATE_RUNNING: i32 = 3;
 
 /// Run `sudo -n HELPER <args>`; the helper's exit code, stdout and stderr come back as they are.
 async fn run_helper(args: &[&str]) -> Result<std::process::Output, PackageError> {
-    Ok(Command::new("sudo")
-        .arg("-n")
-        .arg(HELPER)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await?)
+    let mut all = vec!["-n", HELPER];
+    all.extend_from_slice(args);
+    output("sudo", &all).await
 }
 
 /// A step that must succeed: anything but exit code 0 is an error carrying what the command said.
@@ -173,7 +173,7 @@ pub async fn list_updates() -> Result<Vec<AvailableUpdate>, PackageError> {
 /// listing fails) the error goes to the caller, never an empty list.
 pub async fn check_updates() -> Result<Vec<AvailableUpdate>, PackageError> {
     let sync = run_helper(&["sync"]).await?;
-    require_success(
+    helper_outcome(
         "syncing the package index",
         sync.status.code(),
         &String::from_utf8_lossy(&sync.stderr),
@@ -214,12 +214,26 @@ fn parse_updates(stdout: &str) -> Vec<AvailableUpdate> {
         .collect()
 }
 
-/// What starting the update of all packages came to: exit code 3 means one is already running.
-fn update_start_outcome(code: Option<i32>, stderr: &str) -> Result<(), PackageError> {
-    if code == Some(EXIT_UPDATE_RUNNING) {
-        return Err(PackageError::UpdateRunning);
+/// The helper's exit code for "refused": a name or package it will not act on.
+const EXIT_REFUSED: i32 = 2;
+
+/// What a helper call (`what`, as in "starting the update") that must succeed came to: exit code 3
+/// means an update or install is running (the helper's lock is held), exit code 2 that the helper
+/// refused, with its reason.
+fn helper_outcome(what: &str, code: Option<i32>, stderr: &str) -> Result<(), PackageError> {
+    match code {
+        Some(EXIT_UPDATE_RUNNING) => Err(PackageError::UpdateRunning),
+        Some(EXIT_REFUSED) => {
+            let said = stderr.trim();
+            let said = said.strip_prefix("mdma-pkg:").unwrap_or(said).trim();
+            Err(PackageError::Refused(if said.is_empty() {
+                "the helper refused that".to_string()
+            } else {
+                said.to_string()
+            }))
+        }
+        _ => require_success(what, code, stderr),
     }
-    require_success("starting the update", code, stderr)
 }
 
 /// Start updating all installed MDMA packages in one transaction and return as soon as it is
@@ -236,7 +250,8 @@ fn update_start_outcome(code: Option<i32>, stderr: &str) -> Result<(), PackageEr
 /// after the first brought it back. The console has no standalone restart button.
 pub async fn update_all() -> Result<(), PackageError> {
     let output = run_helper(&["update-all"]).await?;
-    update_start_outcome(
+    helper_outcome(
+        "starting the update",
         output.status.code(),
         &String::from_utf8_lossy(&output.stderr),
     )?;
@@ -244,7 +259,137 @@ pub async fn update_all() -> Result<(), PackageError> {
     Ok(())
 }
 
-/// How the last update-all stands.
+/// The tag that marks an optional package (ADR-038): `tags` is one space-joined string in the
+/// repository index, and the tag must be a whole word of it, `(^| )mdma-plugin( |$)`.
+const PLUGIN_TAG: &str = "mdma-plugin";
+
+fn has_plugin_tag(tags: &str) -> bool {
+    tags.trim().split(' ').any(|tag| tag == PLUGIN_TAG)
+}
+
+/// The MDMA package repository: the only one a plugin may come from. The helper's `MDMA_REPO` and
+/// the beacon's `10-mdma.conf` say the same (a test keeps the three equal).
+const MDMA_REPOSITORY: &str = "https://johlrogge.github.io/modular-digital-music-array/aarch64";
+
+/// A package of the repository index that is not installed on this node: found by a search, and a
+/// plugin once the index says it is tagged as one (`plugins_from`). Offered on the Updates page.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct AvailablePlugin {
+    pub name: PackageName,
+    pub version: String,
+    pub description: String,
+}
+
+/// What the repository index says about a package, besides what a search shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IndexEntry {
+    tags: String,
+    repository: String,
+}
+
+/// The package lines in the output of `xbps-query -Rs`: `[-] mdma-usb-0.44.0_1  A short
+/// description`, where the marker says whether it is installed (not relied on: the installed list
+/// decides).
+fn parse_search(stdout: &str) -> Vec<AvailablePlugin> {
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let (_marker, rest) = line.trim_start().strip_prefix('[')?.split_once(']')?;
+            let rest = rest.trim_start();
+            let (pkgver, description) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+            let (name, version) = mdma_name_version(pkgver)?;
+            Some(AvailablePlugin {
+                name,
+                version: version.to_string(),
+                description: description.trim().to_string(),
+            })
+        })
+        .collect()
+}
+
+/// The hits not installed on this node, each package once, in the order found.
+fn plugin_candidates(
+    hits: Vec<AvailablePlugin>,
+    installed: &[InstalledPackage],
+) -> Vec<AvailablePlugin> {
+    let mut seen: Vec<PackageName> = Vec::new();
+    hits.into_iter()
+        .filter(|hit| {
+            let new = !seen.contains(&hit.name) && !installed.iter().any(|p| p.name == hit.name);
+            seen.push(hit.name.clone());
+            new
+        })
+        .collect()
+}
+
+/// The candidates that are plugins: tagged `mdma-plugin`, from the MDMA repository (as the
+/// helper insists on before it installs one).
+fn plugins_from(indexed: Vec<(AvailablePlugin, IndexEntry)>) -> Vec<AvailablePlugin> {
+    indexed
+        .into_iter()
+        .filter(|(_, entry)| has_plugin_tag(&entry.tags) && entry.repository == MDMA_REPOSITORY)
+        .map(|(plugin, _)| plugin)
+        .collect()
+}
+
+/// One property of a package in the repository index (read-only; the index is world-readable, so
+/// no helper is needed). `None`: the index has no such package or property.
+async fn index_property(
+    property: &str,
+    name: &PackageName,
+) -> Result<Option<String>, PackageError> {
+    let out = output(
+        "xbps-query",
+        &["-R", "--property", property, &name.to_string()],
+    )
+    .await?;
+    Ok(out
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()))
+}
+
+/// The optional plugins the synced repository index offers that are not installed. The index is
+/// the one the last check synced; this never syncs. A package whose tags or repository cannot be
+/// read is not a plugin.
+pub async fn list_plugins() -> Result<Vec<AvailablePlugin>, PackageError> {
+    let installed = list_installed().await?;
+    let found = output("xbps-query", &["-R", "-s", "mdma-"]).await?;
+    require_success(
+        "searching the repository index",
+        found.status.code(),
+        &String::from_utf8_lossy(&found.stderr),
+    )?;
+    let candidates = plugin_candidates(
+        parse_search(&String::from_utf8_lossy(&found.stdout)),
+        &installed,
+    );
+    let mut indexed = Vec::new();
+    for candidate in candidates {
+        let tags = index_property("tags", &candidate.name).await?;
+        let repository = index_property("repository", &candidate.name).await?;
+        if let (Some(tags), Some(repository)) = (tags, repository) {
+            indexed.push((candidate, IndexEntry { tags, repository }));
+        }
+    }
+    Ok(plugins_from(indexed))
+}
+
+/// Start installing the optional plugin `name` and return as soon as it is started. It runs
+/// exactly like `update_all` (detached, same lock, status and log). The helper checks the name and
+/// the `mdma-plugin` tag itself and refuses anything else.
+pub async fn install_plugin(name: &PackageName) -> Result<(), PackageError> {
+    let output = run_helper(&["install-plugin", &name.to_string()]).await?;
+    helper_outcome(
+        "starting the install",
+        output.status.code(),
+        &String::from_utf8_lossy(&output.stderr),
+    )?;
+    tracing::info!(plugin = %name, "Install of plugin started");
+    Ok(())
+}
+
+/// How the last update or plugin install stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UpdateState {
@@ -253,9 +398,29 @@ pub enum UpdateState {
     Failed,
 }
 
-/// The last update-all: its state, exit code (once it ended) and the end of its log.
+/// What the helper ran: all installed packages updated, or one plugin installed.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Job {
+    Update,
+    Install { package: PackageName },
+}
+
+/// The job from the content of `all.job` (`update`, or `install <package>`). A missing file (a
+/// helper from before the file existed, 0.44) or anything unreadable, including an invalid
+/// package name, is an update.
+fn job_from(content: Option<&str>) -> Job {
+    content
+        .and_then(|job| job.trim().strip_prefix("install "))
+        .and_then(|package| PackageName::new(package.trim()).ok())
+        .map_or(Job::Update, |package| Job::Install { package })
+}
+
+/// The last update or install: what it was, its state, exit code (once it ended) and the end of
+/// its log.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct LastUpdate {
+    pub job: Job,
     pub state: UpdateState,
     pub code: Option<i32>,
     pub log_tail: Vec<String>,
@@ -268,12 +433,17 @@ fn tail_lines(log: &str, n: usize) -> Vec<String> {
     lines
 }
 
-/// The last update from the content of `all.status` (None: no update has run), `all.log` and
-/// whether an update still holds the helper's lock. `running` is running, `0` is ok, any other
-/// number is a failure with that code, and anything else is a failure without one. `running`
-/// with nobody holding the lock is an update that was interrupted (reboot or crash): a failure
-/// without a code.
-fn last_update_from(status: Option<&str>, log: &str, lock_held: bool) -> Option<LastUpdate> {
+/// The last update from the content of `all.status` (None: nothing has run), `all.job`,
+/// `all.log` and whether a job still holds the helper's lock. `running` is running, `0` is ok,
+/// any other number is a failure with that code, and anything else is a failure without one.
+/// `running` with nobody holding the lock is a job that was interrupted (reboot or crash): a
+/// failure without a code.
+fn last_update_from(
+    status: Option<&str>,
+    job: Option<&str>,
+    log: &str,
+    lock_held: bool,
+) -> Option<LastUpdate> {
     let status = status?.trim();
     let (state, code) = match status {
         "running" if lock_held => (UpdateState::Running, None),
@@ -285,16 +455,17 @@ fn last_update_from(status: Option<&str>, log: &str, lock_held: bool) -> Option<
         },
     };
     Some(LastUpdate {
+        job: job_from(job),
         state,
         code,
         log_tail: tail_lines(log, LOG_TAIL_LINES),
     })
 }
 
-/// Whether an update holds the helper's lock. The helper's update (and what it started) keeps an
-/// exclusive flock on the lock file; a shared lock that cannot be taken means it is still there.
-/// No lock file, or a lock that is free, means no update is running. Any other trouble reading
-/// the lock counts as held, so nothing is called interrupted on a guess.
+/// Whether an update or install holds the helper's lock. The helper's job (and what it started)
+/// keeps an exclusive flock on the lock file; a shared lock that cannot be taken means it is still
+/// there. No lock file, or a lock that is free, means nothing is running. Any other trouble
+/// reading the lock counts as held, so nothing is called interrupted on a guess.
 fn update_lock_held() -> bool {
     let Ok(file) = std::fs::File::open(UPDATE_LOCK) else {
         return false;
@@ -302,18 +473,21 @@ fn update_lock_held() -> bool {
     file.try_lock_shared().is_err()
 }
 
-/// The last update-all, read from the helper's files (readable without sudo).
+/// The last update or install, read from the helper's files (readable without sudo).
 pub async fn last_update() -> Option<LastUpdate> {
     let status = tokio::fs::read_to_string(format!("{UPDATE_DIR}/all.status"))
         .await
         .ok()?;
+    let job = tokio::fs::read_to_string(format!("{UPDATE_DIR}/all.job"))
+        .await
+        .ok();
     let log = tokio::fs::read_to_string(format!("{UPDATE_DIR}/all.log"))
         .await
         .unwrap_or_default();
     let lock_held = tokio::task::spawn_blocking(update_lock_held)
         .await
         .unwrap_or(true);
-    last_update_from(Some(&status), &log, lock_held)
+    last_update_from(Some(&status), job.as_deref(), &log, lock_held)
 }
 
 #[cfg(test)]
@@ -410,37 +584,247 @@ ii mdma-Bad-1.0_1 not a valid name
 
     #[test]
     fn exit_3_means_an_update_is_already_running() {
-        let err =
-            update_start_outcome(Some(3), "mdma-pkg: an update is already running\n").unwrap_err();
+        let err = helper_outcome(
+            "starting the update",
+            Some(3),
+            "mdma-pkg: an update is already running\n",
+        )
+        .unwrap_err();
         assert!(matches!(err, PackageError::UpdateRunning));
         assert_eq!(err.to_string(), "an update is already running");
     }
 
     #[test]
     fn a_start_that_fails_otherwise_says_what_the_helper_said() {
-        let said = update_start_outcome(Some(1), "sudo: a password is required")
-            .unwrap_err()
-            .to_string();
+        let said = helper_outcome(
+            "starting the update",
+            Some(1),
+            "sudo: a password is required",
+        )
+        .unwrap_err()
+        .to_string();
         assert!(said.contains("a password is required"), "{said}");
-        assert!(update_start_outcome(Some(0), "").is_ok());
+        assert!(helper_outcome("starting the update", Some(0), "").is_ok());
+    }
+
+    #[test]
+    fn a_refusal_carries_the_helpers_reason_without_its_prefix() {
+        let err = helper_outcome(
+            "starting the install",
+            Some(2),
+            "mdma-pkg: mdma-usb is not in the MDMA repository\n",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, PackageError::Refused(said) if said == "mdma-usb is not in the MDMA repository"),
+            "{err:?}"
+        );
+        assert_eq!(err.to_string(), "mdma-usb is not in the MDMA repository");
+    }
+
+    #[test]
+    fn a_refusal_without_a_reason_still_says_so() {
+        let err = helper_outcome("starting the install", Some(2), "").unwrap_err();
+        assert!(matches!(err, PackageError::Refused(said) if !said.is_empty()));
+    }
+
+    #[rstest]
+    #[case("starting the install")]
+    #[case("starting the update")]
+    #[case("syncing the package index")]
+    fn a_job_running_is_told_for_a_sync_an_update_and_an_install_alike(#[case] what: &str) {
+        let err =
+            helper_outcome(what, Some(3), "mdma-pkg: an update is already running\n").unwrap_err();
+        assert!(matches!(err, PackageError::UpdateRunning));
+    }
+
+    #[rstest]
+    #[case("mdma-plugin", true)]
+    #[case("mdma-plugin\n", true)]
+    #[case("foo mdma-plugin", true)]
+    #[case("mdma-plugin bar", true)]
+    #[case("foo mdma-plugin bar", true)]
+    #[case("", false)]
+    #[case("foo bar", false)]
+    #[case("mdma-plugins", false)]
+    #[case("not-mdma-plugin", false)]
+    #[case("mdma-plugin-x", false)]
+    #[case("mdma", false)]
+    fn the_plugin_tag_is_a_whole_word_of_the_tags(#[case] tags: &str, #[case] expected: bool) {
+        assert_eq!(has_plugin_tag(tags), expected, "{tags:?}");
+    }
+
+    const SEARCH: &str = "\
+[*] mdma-console-0.44.0_1      MDMA web management console
+[-] mdma-usb-0.44.0_1          MDMA USB sources and recordings (optional plugin)
+[-] mdma-usb-0.43.0_1          MDMA USB sources and recordings (optional plugin)
+[-] mdma-909-0.0.9_1
+[-] vim-9.0_1                  Vi IMproved, mdma- flavoured
+[-] mdma-Bad-1.0_1             not a valid name
+not a package line
+";
+
+    #[test]
+    fn a_search_yields_the_mdma_package_lines_with_version_and_description() {
+        let hits: Vec<_> = parse_search(SEARCH)
+            .into_iter()
+            .map(|h| (h.name.to_string(), h.version, h.description))
+            .collect();
+        assert_eq!(
+            hits,
+            [
+                (
+                    "mdma-console".to_string(),
+                    "0.44.0_1".to_string(),
+                    "MDMA web management console".to_string()
+                ),
+                (
+                    "mdma-usb".to_string(),
+                    "0.44.0_1".to_string(),
+                    "MDMA USB sources and recordings (optional plugin)".to_string()
+                ),
+                (
+                    "mdma-usb".to_string(),
+                    "0.43.0_1".to_string(),
+                    "MDMA USB sources and recordings (optional plugin)".to_string()
+                ),
+                ("mdma-909".to_string(), "0.0.9_1".to_string(), String::new()),
+            ]
+        );
+    }
+
+    fn installed(names: &[&str]) -> Vec<InstalledPackage> {
+        names
+            .iter()
+            .map(|n| InstalledPackage {
+                name: PackageName::new(n).unwrap(),
+                version: "0.44.0_1".to_string(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn candidates_are_the_packages_not_installed_each_once() {
+        let names: Vec<_> = plugin_candidates(parse_search(SEARCH), &installed(&["mdma-console"]))
+            .into_iter()
+            .map(|h| (h.name.to_string(), h.version))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("mdma-usb".to_string(), "0.44.0_1".to_string()),
+                ("mdma-909".to_string(), "0.0.9_1".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn only_candidates_tagged_as_plugins_are_offered() {
+        let hits = parse_search(SEARCH);
+        let tagged = |tags: &[&str]| -> Vec<AvailablePlugin> {
+            let candidates = plugin_candidates(hits.clone(), &installed(&["mdma-console"]));
+            assert_eq!(candidates.len(), tags.len());
+            plugins_from(
+                candidates
+                    .into_iter()
+                    .zip(tags)
+                    .map(|(plugin, tags)| {
+                        let entry = IndexEntry {
+                            tags: tags.to_string(),
+                            repository: MDMA_REPOSITORY.to_string(),
+                        };
+                        (plugin, entry)
+                    })
+                    .collect(),
+            )
+        };
+
+        let plugins = tagged(&["mdma-plugin", ""]);
+        assert_eq!(
+            serde_json::to_value(&plugins).unwrap(),
+            serde_json::json!([{
+                "name": "mdma-usb",
+                "version": "0.44.0_1",
+                "description": "MDMA USB sources and recordings (optional plugin)"
+            }])
+        );
+        assert!(tagged(&["", "other"]).is_empty());
+        assert!(tagged(&["mdma-plugins", "xmdma-plugin"]).is_empty());
+    }
+
+    #[test]
+    fn a_plugin_from_another_repository_is_not_offered() {
+        let plugin = parse_search(SEARCH).remove(1);
+        let from = |repository: &str| {
+            let entry = IndexEntry {
+                tags: "mdma-plugin".to_string(),
+                repository: repository.to_string(),
+            };
+            plugins_from(vec![(plugin.clone(), entry)])
+        };
+        assert_eq!(from(MDMA_REPOSITORY), std::slice::from_ref(&plugin));
+        assert!(from("https://example.org/aarch64").is_empty());
+        assert!(from(&format!("{MDMA_REPOSITORY}/")).is_empty());
+        assert!(from("").is_empty());
+    }
+
+    /// The MDMA repository is written in three places: here, the helper that refuses a plugin from
+    /// any other, and the xbps.d drop-in the beacon ships (its provisioning writes the same).
+    #[test]
+    fn the_mdma_repository_is_the_one_the_helper_and_the_beacon_use() {
+        let helper = include_str!(
+            "../../../void-packages/srcpkgs/mdma-console/files/rootfs/usr/libexec/mdma/mdma-pkg"
+        );
+        let helper_repo = helper
+            .lines()
+            .find_map(|line| line.strip_prefix("MDMA_REPO="));
+        assert_eq!(helper_repo, Some(MDMA_REPOSITORY));
+        let conf = include_str!(
+            "../../../void-packages/srcpkgs/beacon/files/rootfs/etc/xbps.d/10-mdma.conf"
+        );
+        assert_eq!(
+            conf.trim().strip_prefix("repository="),
+            Some(MDMA_REPOSITORY)
+        );
+        let provisioning = include_str!("../../mdma-beacon/src/provisioning/stage5_configure.rs");
+        assert!(
+            provisioning.contains(&format!("\"repository={MDMA_REPOSITORY}\"")),
+            "stage5_configure.rs writes another repository"
+        );
+    }
+
+    #[rstest]
+    #[case(Some("update\n"), Job::Update)]
+    #[case(Some("install mdma-usb\n"), Job::Install { package: PackageName::new("mdma-usb").unwrap() })]
+    #[case(None, Job::Update)]
+    #[case(Some("garbage"), Job::Update)]
+    #[case(Some(""), Job::Update)]
+    #[case(Some("install"), Job::Update)]
+    #[case(Some("install vim"), Job::Update)]
+    #[case(Some("install mdma-A;id"), Job::Update)]
+    fn the_job_file_says_what_ran_and_anything_unreadable_is_an_update(
+        #[case] content: Option<&str>,
+        #[case] expected: Job,
+    ) {
+        assert_eq!(job_from(content), expected);
     }
 
     #[test]
     fn no_status_file_is_no_update_yet() {
-        assert_eq!(last_update_from(None, "old log", true), None);
-        assert_eq!(last_update_from(None, "old log", false), None);
+        assert_eq!(last_update_from(None, None, "old log", true), None);
+        assert_eq!(last_update_from(None, None, "old log", false), None);
     }
 
     #[test]
     fn running_with_nobody_holding_the_lock_was_interrupted() {
-        let last = last_update_from(Some("running\n"), "a\n", false).unwrap();
+        let last = last_update_from(Some("running\n"), None, "a\n", false).unwrap();
         assert_eq!((last.state, last.code), (UpdateState::Failed, None));
         assert_eq!(last.log_tail, ["a"]);
     }
 
     #[test]
     fn running_with_the_lock_held_is_running() {
-        let last = last_update_from(Some("running\n"), "", true).unwrap();
+        let last = last_update_from(Some("running\n"), None, "", true).unwrap();
         assert_eq!((last.state, last.code), (UpdateState::Running, None));
     }
 
@@ -453,7 +837,9 @@ ii mdma-Bad-1.0_1 not a valid name
     ) {
         for held in [true, false] {
             assert_eq!(
-                last_update_from(Some(status), "", held).unwrap().state,
+                last_update_from(Some(status), None, "", held)
+                    .unwrap()
+                    .state,
                 state
             );
         }
@@ -485,7 +871,7 @@ ii mdma-gateway-0.43.0_1 MDMA gateway
         #[case] state: UpdateState,
         #[case] code: Option<i32>,
     ) {
-        let last = last_update_from(Some(status), "a\nb\n", true).unwrap();
+        let last = last_update_from(Some(status), None, "a\nb\n", true).unwrap();
         assert_eq!((last.state, last.code), (state, code));
         assert_eq!(last.log_tail, ["a", "b"]);
     }
@@ -501,11 +887,21 @@ ii mdma-gateway-0.43.0_1 MDMA gateway
     }
 
     #[test]
-    fn the_last_update_serialises_with_a_lowercase_state() {
-        let last = last_update_from(Some("2"), "boom", true).unwrap();
+    fn the_last_update_serialises_with_its_job_and_a_lowercase_state() {
+        let last = last_update_from(Some("2"), Some("install mdma-usb"), "boom", true).unwrap();
         assert_eq!(
             serde_json::to_value(last).unwrap(),
-            serde_json::json!({"state": "failed", "code": 2, "log_tail": ["boom"]})
+            serde_json::json!({
+                "job": {"kind": "install", "package": "mdma-usb"},
+                "state": "failed",
+                "code": 2,
+                "log_tail": ["boom"]
+            })
+        );
+        let last = last_update_from(Some("0"), None, "", true).unwrap();
+        assert_eq!(
+            serde_json::to_value(last).unwrap()["job"],
+            serde_json::json!({"kind": "update"})
         );
     }
 }

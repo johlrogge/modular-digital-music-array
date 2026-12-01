@@ -166,7 +166,10 @@ impl LibraryClient {
         &self,
         hash: &ContentHash,
     ) -> Result<(ContentHash, Vec<(String, String)>), ClientError> {
-        match self.request(&LibraryRequest::GetFacts { hash: hash.clone() })? {
+        match self.request(&LibraryRequest::GetFacts {
+            hash: hash.clone(),
+            layer: LayerName::default(),
+        })? {
             LibraryResponse::Facts { hash, facts } => Ok((hash, facts)),
             LibraryResponse::Error(e) => Err(ClientError::Protocol(e)),
             _ => Err(ClientError::Protocol(ProtocolError::Internal {
@@ -481,6 +484,7 @@ impl LibraryClient {
             hash: hash.clone(),
             fact,
             source: Some(source.clone()),
+            layer: LayerName::default(),
         })? {
             LibraryResponse::FactRetracted => Ok(true),
             LibraryResponse::NothingToRetract => Ok(false),
@@ -503,6 +507,7 @@ impl LibraryClient {
             hash: hash.clone(),
             fact,
             source: Some(source.clone()),
+            layer: LayerName::default(),
         })? {
             LibraryResponse::FactWritten => Ok(()),
             LibraryResponse::Error(e) => Err(ClientError::Protocol(e)),
@@ -1210,5 +1215,127 @@ mod tests {
             message: "test".to_string(),
         });
         assert!(err.to_string().contains("test"));
+    }
+
+    /// Serve one request on an in-process socket: the client under test is
+    /// connected to it, and the request the server received is returned when the
+    /// reply (`respond`'s answer) has been sent. Nothing waits on a clock.
+    fn serve_once(
+        name: &str,
+        respond: impl FnOnce(&LibraryRequest) -> LibraryResponse + Send + 'static,
+    ) -> (LibraryClient, std::thread::JoinHandle<LibraryRequest>) {
+        let address = format!("inproc://library-ipc-client-{name}");
+        let server = nng::Socket::new(nng::Protocol::Rep0).unwrap();
+        server.listen(&address).unwrap();
+        let client = LibraryClient::connect(&address).unwrap();
+        let handle = std::thread::spawn(move || {
+            let message = server.recv().unwrap();
+            let request = parse_request(&message).unwrap();
+            let reply = serde_json::to_vec(&respond(&request)).unwrap();
+            server.send(nng::Message::from(&reply[..])).unwrap();
+            request
+        });
+        (client, handle)
+    }
+
+    fn source() -> FactSource {
+        FactSource::new("test", "1.0.0", "Unknown")
+    }
+
+    #[test]
+    fn get_facts_asks_the_owned_layer_and_returns_the_facts() {
+        let hash = ContentHash::new("sha256:aaaa");
+        let answer = LibraryResponse::Facts {
+            hash: hash.clone(),
+            facts: vec![("Title".to_string(), "T".to_string())],
+        };
+        let (client, server) = serve_once("get-facts", move |_| answer);
+        let (got_hash, facts) = client.get_facts(&hash).unwrap();
+        assert_eq!(got_hash, hash);
+        assert_eq!(facts, vec![("Title".to_string(), "T".to_string())]);
+        match server.join().unwrap() {
+            LibraryRequest::GetFacts { hash: asked, layer } => {
+                assert_eq!(asked, hash);
+                assert_eq!(layer, LayerName::Library);
+            }
+            other => panic!("expected GetFacts, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn get_facts_reports_a_layer_the_node_lacks_as_a_protocol_error() {
+        let (client, server) = serve_once("get-facts-absent", |_| {
+            LibraryResponse::Error(ProtocolError::LayerAbsent {
+                layer: LayerName::Recordings,
+            })
+        });
+        let err = client
+            .get_facts(&ContentHash::new("sha256:aaaa"))
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ClientError::Protocol(ProtocolError::LayerAbsent {
+                    layer: LayerName::Recordings
+                })
+            ),
+            "{err:?}"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn write_fact_as_sends_the_fact_and_source_to_the_owned_layer() {
+        let hash = ContentHash::new("sha256:aaaa");
+        let (client, server) = serve_once("write-fact", |_| LibraryResponse::FactWritten);
+        client
+            .write_fact_as(&hash, MusicValue::ItemId("p1".to_string()), &source())
+            .unwrap();
+        match server.join().unwrap() {
+            LibraryRequest::WriteFact {
+                hash: asked,
+                fact,
+                source: Some(by),
+                layer,
+            } => {
+                assert_eq!(asked, hash);
+                assert_eq!(fact, MusicValue::ItemId("p1".to_string()));
+                assert_eq!(by, source());
+                assert_eq!(layer, LayerName::Library);
+            }
+            other => panic!("expected WriteFact with a source, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn retract_fact_as_sends_the_fact_and_source_and_maps_the_answer() {
+        let hash = ContentHash::new("sha256:aaaa");
+        let retracted = |name: &str, answer: LibraryResponse| {
+            let (client, server) = serve_once(name, move |_| answer);
+            let result = client
+                .retract_fact_as(&hash, MusicValue::ItemId("p1".to_string()), &source())
+                .unwrap();
+            (result, server.join().unwrap())
+        };
+
+        let (result, request) = retracted("retract-fact", LibraryResponse::FactRetracted);
+        assert!(result);
+        match request {
+            LibraryRequest::RetractFact {
+                hash: asked,
+                fact,
+                source: Some(by),
+                layer,
+            } => {
+                assert_eq!(asked, hash);
+                assert_eq!(fact, MusicValue::ItemId("p1".to_string()));
+                assert_eq!(by, source());
+                assert_eq!(layer, LayerName::Library);
+            }
+            other => panic!("expected RetractFact with a source, got {other:?}"),
+        }
+
+        let (result, _) = retracted("retract-nothing", LibraryResponse::NothingToRetract);
+        assert!(!result);
     }
 }

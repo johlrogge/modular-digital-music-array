@@ -3,9 +3,11 @@
 //! lists the installed packages and the updates the last check found.
 
 use super::{gw, json_or_failure, library, unexpected_library_response};
+use crate::types::PackageName;
 use crate::{AppState, PackageView};
 use axum::{
-    extract::State,
+    extract::{Path, State},
+    http::StatusCode,
     response::{IntoResponse, Json, Response},
 };
 use gateway_client::{LibraryRequest, LibraryResponse};
@@ -126,10 +128,42 @@ pub async fn packages(State(state): State<Arc<AppState>>) -> Response {
     Json(package_views(&state).await).into_response()
 }
 
-/// `GET /api/update-status`: how the last update-all stands, `{state: running|ok|failed, code,
-/// log_tail}`, or null when none has run. Read from the helper's files, without sudo.
+/// `GET /api/update-status`: how the last update-all or plugin install stands, `{job: {kind:
+/// update} | {kind: install, package}, state: running|ok|failed, code, log_tail}`, or null when
+/// none has run. Read from the helper's files, without sudo.
 pub async fn update_status() -> Response {
     Json(crate::packages::last_update().await).into_response()
+}
+
+/// `GET /api/plugins`: the optional plugins the synced repository index offers that are not
+/// installed, `[{name, version, description}]`. It never syncs: the list is as fresh as the last
+/// "Check for updates". A failure is a 500 `{"error": ...}`, never an empty list.
+pub async fn plugins() -> Response {
+    match crate::packages::list_plugins().await {
+        Ok(list) => Json(list).into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "Failed to list plugins");
+            super::package_failure(&e)
+        }
+    }
+}
+
+/// `POST /api/plugins/:name/install`: start installing the optional plugin `name` and answer 202
+/// at once; the client follows it through `/api/update-status`, as for an update. A name that is
+/// not a valid package name is a 400; whether it is a plugin the helper decides itself, from the
+/// repository index, and refuses with its reason (a 422 carrying what it said).
+pub async fn install_plugin(Path(name): Path<String>) -> Response {
+    let name = match PackageName::new(&name) {
+        Ok(name) => name,
+        Err(e) => return super::fail(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    match crate::packages::install_plugin(&name).await {
+        Ok(()) => StatusCode::ACCEPTED.into_response(),
+        Err(e) => {
+            tracing::error!(plugin = %name, error = %e, "Failed to start the plugin install");
+            super::package_failure(&e)
+        }
+    }
 }
 
 /// The cached installed packages, each with the update the last check found for it.
@@ -344,6 +378,50 @@ mod tests {
         let res = send_json(test_app_with(gw.addr()), "GET", "/api/inbox", None).await;
         assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
         assert!(body_json(res).await["error"].is_string());
+    }
+
+    /// Only a valid package name gets as far as the helper; the helper itself then decides
+    /// whether it is a plugin. (These never reach it: the answer is the console's own.)
+    #[tokio::test]
+    async fn installing_a_plugin_with_an_invalid_name_is_a_400() {
+        for name in ["vim", "mdma-A", "mdma-", "mdma-a%3Bid", "mdma-a%2Fb"] {
+            let path = format!("/api/plugins/{name}/install");
+            let res = send_json(test_app(), "POST", &path, None).await;
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{name}");
+            let said = body_json(res).await["error"].as_str().unwrap().to_string();
+            assert!(said.contains("not an MDMA package name"), "{said}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_is_a_422_with_its_reason_and_other_failures_are_500() {
+        use crate::packages::PackageError;
+        let refused = PackageError::Refused("mdma-x is not in the MDMA repository".into());
+        assert_eq!(
+            crate::api::package_status(&refused),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        for other in [
+            PackageError::UpdateRunning,
+            PackageError::CommandFailed("boom".into()),
+        ] {
+            assert_eq!(
+                crate::api::package_status(&other),
+                StatusCode::INTERNAL_SERVER_ERROR
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_reaches_the_client_as_a_422_with_the_helpers_words() {
+        let res = crate::api::package_failure(&crate::packages::PackageError::Refused(
+            "mdma-x is not in the MDMA repository".into(),
+        ));
+        assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            body_json(res).await["error"],
+            "mdma-x is not in the MDMA repository"
+        );
     }
 
     #[tokio::test]

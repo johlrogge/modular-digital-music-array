@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use thiserror::Error;
+pub use usb_protocol::{DevicesRequest, DevicesResponse};
 
 // ============================================================================
 // DownloadId newtype
@@ -169,6 +170,10 @@ pub enum SourceRequest {
     SetConfig {
         values: BTreeMap<ConfigKey, ConfigValue>,
     },
+
+    /// A request about the removable media attached to the node (ADR-039 §4.3). Needs
+    /// `Capability::Devices`. Answer with `SourceResponse::Devices`.
+    Devices(DevicesRequest),
 }
 
 /// What a `SourceRequest` is, without its arguments.
@@ -201,11 +206,12 @@ pub enum RequestKind {
     ListPlaylistLinks,
     GetConfig,
     SetConfig,
+    Devices,
 }
 
 impl RequestKind {
     /// Every kind, in declaration order.
-    pub const ALL: [RequestKind; 23] = [
+    pub const ALL: [RequestKind; 24] = [
         RequestKind::Describe,
         RequestKind::Ping,
         RequestKind::GetQueueStatus,
@@ -229,6 +235,7 @@ impl RequestKind {
         RequestKind::ListPlaylistLinks,
         RequestKind::GetConfig,
         RequestKind::SetConfig,
+        RequestKind::Devices,
     ];
 
     /// Requests every source answers whatever its capabilities: describing and
@@ -265,6 +272,7 @@ impl SourceRequest {
             SourceRequest::ListPlaylistLinks => RequestKind::ListPlaylistLinks,
             SourceRequest::GetConfig => RequestKind::GetConfig,
             SourceRequest::SetConfig { .. } => RequestKind::SetConfig,
+            SourceRequest::Devices(_) => RequestKind::Devices,
         }
     }
 }
@@ -295,6 +303,8 @@ pub enum Capability {
     Search,
     /// Reserved, as `Resolve`.
     Fetch,
+    /// The removable media attached to the node (`SourceRequest::Devices`).
+    Devices,
     /// A capability this build does not know.
     #[serde(other)]
     Unknown,
@@ -302,7 +312,7 @@ pub enum Capability {
 
 impl Capability {
     /// Every capability this build knows. Not `Unknown`: that is what a build does not know.
-    pub const ALL: [Capability; 7] = [
+    pub const ALL: [Capability; 8] = [
         Capability::Purchases,
         Capability::PlaylistImport,
         Capability::PlaylistSync,
@@ -310,6 +320,7 @@ impl Capability {
         Capability::Resolve,
         Capability::Search,
         Capability::Fetch,
+        Capability::Devices,
     ];
 
     /// The requests this capability allows. The only definition of that mapping.
@@ -341,6 +352,7 @@ impl Capability {
                 RequestKind::ListPlaylistLinks,
             ],
             Capability::Config => &[RequestKind::GetConfig, RequestKind::SetConfig],
+            Capability::Devices => &[RequestKind::Devices],
             // Their requests are defined by a follow-up ADR.
             Capability::Resolve | Capability::Search | Capability::Fetch => &[],
             Capability::Unknown => &[],
@@ -667,6 +679,9 @@ pub enum SourceResponse {
 
     /// The config was stored.
     ConfigSaved,
+
+    /// Result of a `Devices` request.
+    Devices(DevicesResponse),
 
     /// Error response.
     Error(SourceError),
@@ -2167,6 +2182,7 @@ mod tests {
             ListPlaylistLinks => 20,
             GetConfig => 21,
             SetConfig => 22,
+            Devices => 23,
         }
     }
 
@@ -2205,11 +2221,12 @@ mod tests {
             | Capability::Config
             | Capability::Resolve
             | Capability::Search
-            | Capability::Fetch => 1,
+            | Capability::Fetch
+            | Capability::Devices => 1,
             // Not listed: it stands for what this build does not know.
             Capability::Unknown => 0,
         };
-        assert_eq!(Capability::ALL.iter().map(|c| count(*c)).sum::<usize>(), 7);
+        assert_eq!(Capability::ALL.iter().map(|c| count(*c)).sum::<usize>(), 8);
         assert!(!Capability::ALL.contains(&Capability::Unknown));
         let distinct: BTreeSet<_> = Capability::ALL.iter().collect();
         assert_eq!(distinct.len(), Capability::ALL.len());
@@ -2266,6 +2283,7 @@ mod tests {
             SourceRequest::SetConfig {
                 values: BTreeMap::new(),
             },
+            SourceRequest::Devices(DevicesRequest::ListDevices),
         ];
         // The variant name is the Debug text up to its first non-letter.
         let variant_name = |request: &SourceRequest| {
@@ -2284,6 +2302,45 @@ mod tests {
         // One sample per kind: the list above cannot lag behind `RequestKind`.
         let kinds: BTreeSet<_> = requests.iter().map(|r| position(r.kind())).collect();
         assert_eq!(kinds.len(), RequestKind::ALL.len());
+    }
+
+    #[test]
+    fn a_devices_request_travels_in_the_source_envelope_and_needs_the_devices_capability() {
+        let request = SourceRequest::Devices(DevicesRequest::ListDevices);
+        let json = serde_json::to_string(&request).unwrap();
+        assert_eq!(json, r#"{"type":"Devices","op":"ListDevices"}"#);
+        let parsed: SourceRequest = serde_json::from_str(&json).unwrap();
+        assert!(matches!(
+            parsed,
+            SourceRequest::Devices(DevicesRequest::ListDevices)
+        ));
+
+        let with = |capabilities: &[Capability]| SourceDescription {
+            capabilities: capabilities.iter().copied().collect(),
+            ..sample_description()
+        };
+        assert!(with(&[Capability::Devices]).allows(&request));
+        assert!(!with(&[Capability::Config]).allows(&request));
+        assert!(!with(&[]).allows(&request));
+        assert_eq!(
+            serde_json::to_value(Capability::Devices).unwrap(),
+            serde_json::json!("devices")
+        );
+    }
+
+    #[test]
+    fn a_devices_response_roundtrips_in_the_source_envelope() {
+        let response = SourceResponse::Devices(DevicesResponse::Devices { devices: vec![] });
+        let json = serde_json::to_string(&response).unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"Devices","data":{"op":"Devices","devices":[]}}"#
+        );
+        let parsed: SourceResponse = serde_json::from_str(&json).unwrap();
+        assert!(matches!(
+            parsed,
+            SourceResponse::Devices(DevicesResponse::Devices { devices }) if devices.is_empty()
+        ));
     }
 
     #[test]

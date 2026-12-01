@@ -1,0 +1,8 @@
+#!/bin/sh
+exec 2>&1
+
+mkdir -p /run/mdma/sources
+chown mdma:mdma /run/mdma/sources 2>/dev/null || true
+export RUST_LOG=info
+exec chpst -u mdma /usr/bin/mdma-usb \
+    --socket ipc:///run/mdma/sources/usb.sock
