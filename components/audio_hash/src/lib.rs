@@ -448,7 +448,12 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig::with_cases(256))]
+        // A fixed seed: every run explores the same cases, so coverage is repeatable.
+        #![proptest_config(ProptestConfig {
+            cases: 256,
+            rng_seed: proptest::test_runner::RngSeed::Fixed(0x4d44_4d41),
+            ..ProptestConfig::default()
+        })]
 
         // Mutate valid files (4- and 8-byte windows, truncation): never panic.
         #[test]
