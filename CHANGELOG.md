@@ -4,6 +4,35 @@ All notable changes to MDMA are documented here.
 
 ---
 
+## [0.44.0] — 2026-12-01
+
+### Upgrade note
+
+**A node on 0.43.0 or older must install mdma-console 0.44.0 once with `xbps-install`**, because the old console cannot update itself. See `RELEASING.md`.
+
+### Added
+
+- **Console Updates page works on the node** (#154, #155).
+  - The console (user `mdma`) gets a single root-owned helper, `/usr/libexec/mdma/mdma-pkg`, through a sudoers drop-in shipped in the mdma-console package.
+  - One "Update all" action replaces the per-package updates. It updates xbps, then every installed MDMA package, in one transaction (ADR-004).
+  - It runs detached, so the console restarting itself mid-update no longer interrupts it.
+  - Failed or interrupted updates are shown with the log tail.
+- **Add music:** remove or ingest single inbox files.
+
+### Changed
+
+- **Bandcamp:** only in-flight downloads count as active. An expired cookie is warned about once.
+- **Tests** are deterministic: the playback engine is stepped by hand, proptest seeds are fixed, and the stub server race is gone.
+- **CI:** coverage baselines come only from CI and record their commit. Local coverage checks only warn.
+- **Package verification** checks root ownership, the sudoers syntax and the helper's argument refusals.
+
+### Fixed
+
+- A failed index sync is an error, never "No updates".
+- The stray "null" on the Updates page is gone.
+
+---
+
 ## [0.43.0] — 2026-12-01
 
 ### Upgrade note
