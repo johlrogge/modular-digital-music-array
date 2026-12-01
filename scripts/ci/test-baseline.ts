@@ -17,7 +17,7 @@
 // CI is set; locally it warns and checks test counts only (crates with a numeric
 // baseline coverage then fail with a clear message).
 
-import { type Baseline, compare, type Crate, mergeBaseline } from "./baseline-merge.ts";
+import { type Baseline, compare, type Crate, mergeBaseline, nextCoverageCommit } from "./baseline-merge.ts";
 
 const BASELINE_PATH = "quality/test-baseline.json";
 const MEASURED_PATH = "target/test-baseline-measured.json";
@@ -305,7 +305,7 @@ async function check() {
 async function loadCoverageFile(
   file: string,
   allowLocal: boolean,
-): Promise<Record<string, { line_coverage_pct: number | null }>> {
+): Promise<{ crates: Record<string, { line_coverage_pct: number | null }>; commit: string }> {
   let j;
   try {
     j = JSON.parse(await Deno.readTextFile(file));
@@ -331,15 +331,15 @@ async function loadCoverageFile(
     }
   }
   if (refuse.length > 0) throw new Error(`Refusing ${file}:\n  - ` + refuse.join("\n  - "));
-  return j.crates;
+  return { crates: j.crates, commit: j.commit };
 }
 
 async function update(allowDecrease: string | null, coverageFile: string | null, allowLocal: boolean) {
   const base = await loadBaseline().catch(() => null);
-  const coverageFrom = coverageFile !== null ? await loadCoverageFile(coverageFile, allowLocal) : null;
+  const coverage = coverageFile !== null ? await loadCoverageFile(coverageFile, allowLocal) : null;
   const m = await measure(false);
   if (m.tests_failed) throw new Error("cargo test failed; fix the failing tests first");
-  const merged = mergeBaseline(base, m.crates, m.console_js_tests, coverageFrom, allowDecrease !== null);
+  const merged = mergeBaseline(base, m.crates, m.console_js_tests, coverage?.crates ?? null, allowDecrease !== null);
   const decreases = merged.decreases;
   if (decreases.length > 0 && allowDecrease === null) {
     console.error("Refusing to lower the baseline:");
@@ -350,15 +350,22 @@ async function update(allowDecrease: string | null, coverageFile: string | null,
   const crates = merged.crates;
   const commit = (await sh("git rev-parse --short HEAD")).stdout.trim();
   const date = new Date().toISOString().slice(0, 10);
+  const coverageCommit = nextCoverageCommit(base, coverage?.commit ?? null);
   const next: Baseline = {
     measured_at: date,
     commit,
+    ...(coverageCommit !== undefined ? { coverage_commit: coverageCommit } : {}),
     console_js_tests: merged.console_js_tests,
     crates,
   };
   const history = [...(base?.allowed_decreases ?? [])];
   if (allowDecrease !== null && decreases.length > 0) {
-    history.push({ date, commit, reason: allowDecrease });
+    history.push({
+      date,
+      commit,
+      ...(coverage ? { coverage_commit: coverageCommit } : {}),
+      reason: allowDecrease,
+    });
   }
   if (history.length > 0) next.allowed_decreases = history;
   await Deno.writeTextFile(BASELINE_PATH, JSON.stringify(next, null, 2) + "\n");

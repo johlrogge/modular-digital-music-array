@@ -13,6 +13,10 @@ line coverage at a known commit, plus the number of console JS tests.
 - Coverage tolerates `COVERAGE_TOLERANCE_PCT` (0.1 points, a named constant in
   `scripts/ci/baseline-merge.ts`) to absorb rounding noise.
 
+`commit` is the HEAD the test counts were measured at. `coverage_commit` is the
+commit CI measured the coverage at (set by `update --coverage-from`, carried over
+otherwise; optional, and also recorded in `allowed_decreases` entries).
+
 `line_coverage_pct: null` means coverage has not been measured for that crate
 yet. The check then compares test counts only. It stays null until an
 `update --coverage-from` with CI's file covers the crate.

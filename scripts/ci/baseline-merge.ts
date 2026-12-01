@@ -12,9 +12,20 @@ export interface Crate {
 export interface Baseline {
   measured_at: string;
   commit: string;
+  // Short commit CI measured the coverage at; absent until a --coverage-from update.
+  coverage_commit?: string;
   console_js_tests: number;
   crates: Record<string, Crate>;
-  allowed_decreases?: { date: string; commit: string; reason: string }[];
+  allowed_decreases?: { date: string; commit: string; coverage_commit?: string; reason: string }[];
+}
+
+// The coverage commit for the next baseline: the (short) one from the coverage
+// file when given, otherwise carried over from the old baseline (may be absent).
+export function nextCoverageCommit(
+  base: Baseline | null,
+  coverageCommit: string | null,
+): string | undefined {
+  return coverageCommit !== null ? coverageCommit.slice(0, 8) : base?.coverage_commit;
 }
 
 export interface Merged {
