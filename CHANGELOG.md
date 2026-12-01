@@ -4,6 +4,34 @@ All notable changes to MDMA are documented here.
 
 ---
 
+## [0.43.0] — 2026-12-01
+
+### Upgrade note
+
+**BREAKING.** `GetStatus` is replaced by Purchases `GetQueueStatus` in the source protocol. Upgrade all mdma-* packages together, by name.
+
+### Added
+
+- **Bit-perfect playback (ADR-041).** A track plays at its own sample rate when the output supports it, and is resampled otherwise. `mdma playback get-output` and `set-output` show the stream rate and whether it is bit-perfect or resampled. The mdma-audio package ships a PipeWire allowed-rates config.
+- **AIFF ingest.** AIFF files are converted in the background to verified lossless FLAC, keeping metadata. Conversion outcomes are reported.
+- **Self-describing sources.** Sources answer Describe with their capabilities and config. Bandcamp owns its config through Get/SetConfig. The console has generic `/api/sources` routes.
+- **Test and coverage baseline** that may not regress (`quality/README.md`).
+- ADR-038 (library layers) and ADR-039 (USB sources and recordings) are proposed. The layer is named "recordings".
+
+### Changed
+
+- **Purchases `GetQueueStatus` replaces `GetStatus`** (breaking, see the upgrade note).
+- **The gateway relays source requests and replies raw.**
+- **Console:** one error wording and one poller across all views (ADR-040 step 1), test-friendly init seams, and Swedish sort order.
+- **CI:** coverage baselines come only from CI's measured artifact, never from a local run.
+
+### Fixed
+
+- Switching audio outputs no longer plays at the wrong speed.
+- Restoring the playback queue drops entries with invalid sources instead of rejecting the whole queue.
+
+---
+
 ## [0.42.0] — 2026-11-20
 
 ### Upgrade note
