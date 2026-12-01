@@ -6,7 +6,7 @@
 //! the real loop is a sleep around it ([`run`]), so tests move a [`Duration`] and never wait.
 
 use crate::hardware::{Hardware, HardwareError, Mounts};
-use crate::identify::identify;
+use crate::identify::observe;
 use crate::table::DeviceTable;
 use removable_media::{diff, Change, Snapshot};
 use std::sync::Arc;
@@ -140,7 +140,7 @@ impl<H: Hardware> Poller<H> {
                         .iter()
                         .filter(|device| device.medium_present)
                         .filter(|device| after.disk_of(&device.device) == Some(disk))
-                        .map(|device| identify(&self.mounts, device))
+                        .map(|device| observe(&self.mounts, device))
                         .collect();
                     self.table.replace_disk(disk, entries);
                 }
@@ -471,7 +471,7 @@ mod tests {
         let second = recorder_card();
         {
             let mut state = rig.mounts.hardware().state.lock().unwrap();
-            state.disks.get_mut(&name("sda")).unwrap().2 = Some(2);
+            state.disks.get_mut(&name("sda")).unwrap().2 = Some(removable_media::DiskSeq::new(2));
             state
                 .cards
                 .insert(name("sda1"), second.path().to_path_buf());

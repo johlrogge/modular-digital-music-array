@@ -5,13 +5,17 @@ use std::sync::Arc;
 mod hardware;
 mod identify;
 mod poller;
+mod register;
 mod service;
 mod table;
 
 use ::service::{ServiceConfig, ServiceSockets};
+use device_registry::RegistryStore;
 use hardware::{Mounts, RealHardware};
 use poller::{Poller, SystemClock, POLL_INTERVAL};
+use register::SystemMint;
 use service::UsbService;
+use std::path::PathBuf;
 use table::DeviceTable;
 
 #[derive(Parser, Debug)]
@@ -28,6 +32,10 @@ struct Args {
     /// The admin service, which lists, mounts and unmounts removable media
     #[arg(long, default_value = "ipc:///run/mdma/admin.sock")]
     admin_socket: String,
+
+    /// The registry of registered media (created by the package's INSTALL: `/metadata/usb`)
+    #[arg(long, default_value = "/metadata/usb/registry.json")]
+    registry: PathBuf,
 }
 
 fn main() -> Result<()> {
@@ -50,6 +58,12 @@ fn main() -> Result<()> {
 
     let mounts = Arc::new(Mounts::new(RealHardware::connect(&args.admin_socket)?));
     let table = DeviceTable::default();
+    // A registry that cannot be read stops the service: starting from an empty one would let the
+    // next registration overwrite what could not be read.
+    let store = RegistryStore::new(args.registry);
+    let registry = store.load()?;
+    tracing::info!(registered = registry.len(), path = %store.path().display(), "registry loaded");
+    table.set_registry(registry);
     // What a run that died between a mount and its unmount left behind.
     poller::unmount_leftovers(&mounts);
     let poller = Poller::new(Arc::clone(&mounts), table.clone(), POLL_INTERVAL);
@@ -65,7 +79,7 @@ fn main() -> Result<()> {
             tracing::error!("the poll thread ended; exiting so that the service is restarted");
             std::process::exit(1);
         })?;
-    let service = UsbService::new(mounts, table);
+    let service = UsbService::new(mounts, table, store, Box::new(SystemMint));
 
     loop {
         let request = match rep_socket.recv() {

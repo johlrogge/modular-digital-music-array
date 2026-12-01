@@ -82,7 +82,14 @@ mod tests {
 
     #[test]
     fn a_card_of_the_same_size_swapped_within_one_poll_is_seen_by_its_diskseq() {
-        let disk = |seq| Snapshot::from_disks([(name("sda"), 100, vec![name("sda1")], Some(seq))]);
+        let disk = |seq| {
+            Snapshot::from_disks([(
+                name("sda"),
+                100,
+                vec![name("sda1")],
+                Some(crate::DiskSeq::new(seq)),
+            )])
+        };
         assert_eq!(diff(&disk(7), &disk(7)), []);
         assert_eq!(
             diff(&disk(7), &disk(8)),

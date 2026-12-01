@@ -13,7 +13,9 @@ path = "src/main.rs"
 [dependencies]
 admin-ipc-protocol = { workspace = true }
 boot-health = { workspace = true, features = ["io"] }
+device-registry = { workspace = true }
 removable-media = { workspace = true }
+usb-protocol = { workspace = true }
 rpi-eeprom = { workspace = true }
 service = { workspace = true }
 nng = { workspace = true }

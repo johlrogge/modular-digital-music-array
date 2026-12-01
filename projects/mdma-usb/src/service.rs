@@ -1,15 +1,18 @@
-//! What mdma-usb answers (ADR-039 §13, slices U1 and R1): it describes itself, lists the attached
-//! media and shows what a recorder's card holds. Everything is read-only.
+//! What mdma-usb answers (ADR-039 §13, slices U1, R1 and U2): it describes itself, lists the
+//! attached media, shows what a recorder's card holds (read-only) and registers a medium.
 
 use crate::hardware::{Hardware, Mounts};
+use crate::register::{Mint, Registrar};
 use crate::table::DeviceTable;
+use device_registry::{Reading, RegistryStore};
 use recorder_import::list_card;
+use removable_media::KernelName;
 use source_protocol::{
     Capability, DevicesRequest, DevicesResponse, LayerName, SourceDescription, SourceError,
     SourceName, SourceRequest, SourceResponse, DESCRIBE_PROTO,
 };
 use std::sync::Arc;
-use usb_protocol::{resolve, DeviceDetail, DeviceEntry, DeviceState, DeviceStatus, RoleSuggestion};
+use usb_protocol::{resolve, DeviceDetail, DeviceState, DeviceStatus, RoleSuggestion};
 
 /// What this service answers to `Describe`: the source `usb`, which will write the `recordings`
 /// layer, and can list devices.
@@ -31,11 +34,21 @@ pub fn description() -> SourceDescription {
 pub struct UsbService<H> {
     mounts: Arc<Mounts<H>>,
     table: DeviceTable,
+    registrar: Registrar<H>,
 }
 
 impl<H: Hardware> UsbService<H> {
-    pub fn new(mounts: Arc<Mounts<H>>, table: DeviceTable) -> Self {
-        Self { mounts, table }
+    pub fn new(
+        mounts: Arc<Mounts<H>>,
+        table: DeviceTable,
+        store: RegistryStore,
+        mint: Box<dyn Mint>,
+    ) -> Self {
+        Self {
+            registrar: Registrar::new(Arc::clone(&mounts), table.clone(), store, mint),
+            mounts,
+            table,
+        }
     }
 
     /// The answer to one raw request. Every request gets one: on a REP socket a message without
@@ -75,29 +88,43 @@ impl<H: Hardware> UsbService<H> {
                 match resolve(&entries, &device) {
                     Ok(entry) => DevicesResponse::DeviceStatus {
                         status: DeviceStatus {
-                            detail: self.detail(entry),
+                            detail: self.detail(&entry.device, &entry.state),
                             entry: entry.clone(),
                         },
                     },
                     Err(error) => DevicesResponse::Error { error },
                 }
             }
+            DevicesRequest::Register { device, role, name } => {
+                match self.registrar.register(&device, role, name) {
+                    Ok(registration) => DevicesResponse::Registered { registration },
+                    Err(error) => DevicesResponse::Error { error },
+                }
+            }
         }
     }
 
-    /// What a medium holds, where its suggestion says how to look: a recorder's card is mounted
-    /// read-only, its chunk headers read and its takes joined into recordings.
-    fn detail(&self, entry: &DeviceEntry) -> DeviceDetail {
-        let DeviceState::Unregistered {
+    /// What a medium holds, where what was seen of it suggests how to look: a recorder's card is
+    /// mounted read-only, its chunk headers read and its takes joined into recordings. Looking is
+    /// not acting, so it is done for a registered medium too; not for a conflict or a medium that
+    /// could not be read.
+    fn detail(&self, device: &KernelName, state: &DeviceState) -> DeviceDetail {
+        if matches!(
+            state,
+            DeviceState::Conflict { .. } | DeviceState::Unreadable { .. }
+        ) {
+            return DeviceDetail::None;
+        }
+        let Some(Reading::Read {
             suggestion: Some(RoleSuggestion::Recordings { profile }),
             ..
-        } = &entry.state
+        }) = self.table.reading(device)
         else {
             return DeviceDetail::None;
         };
         let listed = self
             .mounts
-            .with_mounted(&entry.device, |root| list_card(root, *profile));
+            .with_mounted(device, |root| list_card(root, profile));
         match listed {
             Ok(Ok(listing)) => DeviceDetail::Recordings { listing },
             Ok(Err(e)) => DeviceDetail::ListingFailed {
@@ -115,6 +142,7 @@ mod tests {
     use super::*;
     use crate::hardware::fake::FakeHardware;
     use crate::poller::Poller;
+    use crate::register::testing::FixedMint;
     use pretty_assertions::assert_eq;
     use recorder_import::riff::testing::DR40X_FORMAT;
     use recorder_import::riff::{fmt_body, wav_bytes};
@@ -133,15 +161,23 @@ mod tests {
         service: UsbService<FakeHardware>,
         mounts: Arc<Mounts<FakeHardware>>,
         table: DeviceTable,
+        registry_dir: tempfile::TempDir,
     }
 
     fn rig() -> Rig {
         let mounts = Arc::new(Mounts::new(FakeHardware::default()));
         let table = DeviceTable::default();
+        let registry_dir = tempfile::tempdir().unwrap();
         Rig {
-            service: UsbService::new(Arc::clone(&mounts), table.clone()),
+            service: UsbService::new(
+                Arc::clone(&mounts),
+                table.clone(),
+                RegistryStore::new(registry_dir.path().join("registry.json")),
+                Box::new(FixedMint),
+            ),
             mounts,
             table,
+            registry_dir,
         }
     }
 
@@ -380,6 +416,102 @@ mod tests {
             panic!("expected DeviceStatus");
         };
         assert_eq!(status.detail, DeviceDetail::None);
+        assert_eq!(rig.mounts.hardware().log(), Vec::<String>::new());
+    }
+
+    fn register_request(device: &str) -> DevicesRequest {
+        DevicesRequest::Register {
+            device: reference(device),
+            role: usb_protocol::Role::Recordings,
+            name: None,
+        }
+    }
+
+    #[test]
+    fn a_card_is_registered_over_the_wire_and_listed_as_registered() {
+        let rig = rig();
+        let card = recorder_card();
+        rig.mounts.hardware().plug(
+            "sda",
+            "sda1",
+            Some("DR-40X"),
+            Filesystem::Exfat,
+            card.path(),
+        );
+        rig.poll();
+        let DevicesResponse::Registered { registration } = rig.devices(register_request("DR-40X"))
+        else {
+            panic!("expected Registered");
+        };
+        assert_eq!(registration.name.as_str(), "DR-40X");
+        let DevicesResponse::Devices { devices } = rig.devices(DevicesRequest::ListDevices) else {
+            panic!("expected Devices");
+        };
+        let lines: Vec<_> = devices.iter().map(|e| e.summary()).collect();
+        assert_eq!(lines, ["Recordings: DR-40X (registered)"]);
+        assert!(rig.registry_dir.path().join("registry.json").is_file());
+    }
+
+    #[test]
+    fn a_refused_registration_is_an_error_answer_that_says_why() {
+        let rig = rig();
+        let DevicesResponse::Error { error } = rig.devices(register_request("nothing")) else {
+            panic!("expected an error");
+        };
+        assert_eq!(error.to_string(), "no attached device is named nothing");
+    }
+
+    #[test]
+    fn show_still_lists_the_card_once_it_is_registered_but_not_for_a_conflict() {
+        let rig = rig();
+        let (first, clone) = (recorder_card(), recorder_card());
+        rig.mounts.hardware().plug(
+            "sda",
+            "sda1",
+            Some("DR-40X"),
+            Filesystem::Exfat,
+            first.path(),
+        );
+        rig.poll();
+        rig.devices(register_request("sda1"));
+        let status = |device: &str| match rig.devices(DevicesRequest::GetDeviceStatus {
+            device: reference(device),
+        }) {
+            DevicesResponse::DeviceStatus { status } => status,
+            other => panic!("expected DeviceStatus, got {other:?}"),
+        };
+        let registered = status("sda1");
+        assert!(matches!(
+            registered.entry.state,
+            DeviceState::Registered { .. }
+        ));
+        assert!(matches!(registered.detail, DeviceDetail::Recordings { .. }));
+
+        // A copy of the card, marker and all, plugged in beside it.
+        for entry in fs::read_dir(first.path().join(".mdma")).unwrap() {
+            let entry = entry.unwrap();
+            fs::create_dir_all(clone.path().join(".mdma")).unwrap();
+            fs::copy(
+                entry.path(),
+                clone.path().join(".mdma").join(entry.file_name()),
+            )
+            .unwrap();
+        }
+        rig.mounts.hardware().plug(
+            "sdb",
+            "sdb1",
+            Some("DR-40X"),
+            Filesystem::Exfat,
+            clone.path(),
+        );
+        rig.poll();
+        rig.mounts.hardware().clear_log();
+        let conflicted = status("sdb1");
+        assert!(matches!(
+            conflicted.entry.state,
+            DeviceState::Conflict { .. }
+        ));
+        assert_eq!(conflicted.detail, DeviceDetail::None);
         assert_eq!(rig.mounts.hardware().log(), Vec::<String>::new());
     }
 

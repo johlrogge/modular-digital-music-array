@@ -153,6 +153,7 @@ dependencies = [
  "removable-media",
  "serde",
  "serde_json",
+ "usb-protocol",
 ]
 
 [[package]]
@@ -3682,9 +3683,12 @@ name = "device-registry"
 version = "0.45.0"
 dependencies = [
  "pretty_assertions",
+ "private-file",
+ "recorder-import",
  "serde",
  "serde_json",
  "tempfile",
+ "thiserror 1.0.69",
  "usb-protocol",
 ]
 
@@ -6077,6 +6081,7 @@ dependencies = [
  "boot-health",
  "clap",
  "color-eyre",
+ "device-registry",
  "libc",
  "nng",
  "pretty_assertions",
@@ -6088,6 +6093,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "usb-protocol",
 ]
 
 [[package]]
@@ -6405,6 +6411,7 @@ name = "mdma-usb"
 version = "0.45.0"
 dependencies = [
  "admin-ipc-protocol",
+ "chrono",
  "clap",
  "color-eyre",
  "device-registry",
@@ -6422,6 +6429,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "usb-protocol",
+ "uuid",
 ]
 
 [[package]]
@@ -10439,6 +10447,7 @@ dependencies = [
 name = "usb-protocol"
 version = "0.45.0"
 dependencies = [
+ "chrono",
  "pretty_assertions",
  "recorder-import",
  "removable-media",

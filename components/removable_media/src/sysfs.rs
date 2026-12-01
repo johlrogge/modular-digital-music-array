@@ -8,7 +8,8 @@
 //! USB is invisible here, so nothing downstream can mount it.
 
 use crate::{
-    ByteSize, Filesystem, FsUuid, KernelName, RemovableDevice, UsbId, UsbSerial, VolumeLabel,
+    ByteSize, DiskSeq, Filesystem, FsUuid, KernelName, RemovableDevice, UsbId, UsbSerial,
+    VolumeLabel,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -46,7 +47,7 @@ struct Disk {
     usb_serial: Option<UsbSerial>,
     sectors: u64,
     dev: Option<String>,
-    diskseq: Option<u64>,
+    diskseq: Option<DiskSeq>,
     has_holders: bool,
 }
 
@@ -254,7 +255,7 @@ pub fn scan(roots: &Roots) -> io::Result<Vec<RemovableDevice>> {
 /// What tells one inserted medium from another, as far as sysfs alone can say: its size in
 /// sectors, the names of its partitions and its `diskseq`, which differs for every medium ever
 /// attached, so a card swapped for one of the same size is seen.
-pub(crate) type MediumFingerprint = (u64, BTreeSet<KernelName>, Option<u64>);
+pub(crate) type MediumFingerprint = (u64, BTreeSet<KernelName>, Option<DiskSeq>);
 
 /// The removable USB disks that have a medium in them, with what makes one medium differ from the
 /// next. Cheap to read and unprivileged: the poll loop takes one every couple of seconds and
@@ -279,7 +280,7 @@ impl Snapshot {
 
     /// A snapshot of the given disks: name, size in sectors, partitions and `diskseq`.
     pub fn from_disks(
-        disks: impl IntoIterator<Item = (KernelName, u64, Vec<KernelName>, Option<u64>)>,
+        disks: impl IntoIterator<Item = (KernelName, u64, Vec<KernelName>, Option<DiskSeq>)>,
     ) -> Self {
         Self(
             disks
@@ -364,18 +365,23 @@ mod tests {
         let sys = dr40x();
         let before = scan(&sys.roots()).unwrap().remove(0);
         assert_eq!(before.disk, name("sda"));
-        assert_eq!(before.diskseq, Some(100));
+        assert_eq!(before.diskseq, Some(DiskSeq::new(100)));
         assert!(!before.has_holders);
 
         sys.add_holder("sda1");
         sys.set_diskseq("sda", 250);
         let after = scan(&sys.roots()).unwrap().remove(0);
         assert!(after.has_holders);
-        assert_eq!(after.diskseq, Some(250));
+        assert_eq!(after.diskseq, Some(DiskSeq::new(250)));
         // The snapshot sees the new medium too.
         assert_ne!(
             snapshot(&sys.roots()).unwrap(),
-            Snapshot::from_disks([(name("sda"), 62_333_952, vec![name("sda1")], Some(100))])
+            Snapshot::from_disks([(
+                name("sda"),
+                62_333_952,
+                vec![name("sda1")],
+                Some(DiskSeq::new(100))
+            )])
         );
     }
 
@@ -447,7 +453,12 @@ mod tests {
         let sys = dr40x();
         assert_eq!(
             snapshot(&sys.roots()).unwrap(),
-            Snapshot::from_disks([(name("sda"), 62_333_952, vec![name("sda1")], Some(100))])
+            Snapshot::from_disks([(
+                name("sda"),
+                62_333_952,
+                vec![name("sda1")],
+                Some(DiskSeq::new(100))
+            )])
         );
     }
 

@@ -3,11 +3,12 @@
 //! identification are tested against a fake that mounts a tempdir.
 
 use admin_ipc_protocol::{AdminRequest, AdminResponse};
-use removable_media::{snapshot, KernelName, MountMode, RemovableDevice, Roots, Snapshot};
+use removable_media::{snapshot, DiskSeq, KernelName, MountMode, RemovableDevice, Roots, Snapshot};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 use thiserror::Error;
+use usb_protocol::DeviceId;
 
 /// Why the machine could not be asked or did not answer. The text is what to show.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -23,6 +24,24 @@ pub trait Hardware: Send + Sync {
     fn mount_read_only(&self, device: &KernelName) -> Result<PathBuf, HardwareError>;
     /// Unmount `device` (`Unmount`).
     fn unmount(&self, device: &KernelName) -> Result<(), HardwareError>;
+    /// Write the registration marker carrying `id` to the medium in `device` (`WriteMarker`), if
+    /// it is the medium `diskseq` names: the admin service refuses another, mounts it read-write
+    /// for that one file and gives it back.
+    fn write_marker(
+        &self,
+        device: &KernelName,
+        id: DeviceId,
+        diskseq: DiskSeq,
+    ) -> Result<Written, HardwareError>;
+}
+
+/// How a written marker was left.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Written {
+    /// On the medium, which was unmounted again.
+    Clean,
+    /// On the medium, which could not be unmounted.
+    LeftMounted { cause: String },
 }
 
 /// The machine's own: sysfs, and the admin service over its socket.
@@ -87,6 +106,28 @@ impl Hardware for RealHardware {
             other => Err(HardwareError(format!("unexpected admin answer: {other:?}"))),
         }
     }
+
+    fn write_marker(
+        &self,
+        device: &KernelName,
+        id: DeviceId,
+        diskseq: DiskSeq,
+    ) -> Result<Written, HardwareError> {
+        let request = AdminRequest::WriteMarker {
+            device: device.clone(),
+            device_id: id,
+            diskseq,
+        };
+        match self.ask(&request)? {
+            AdminResponse::MarkerWritten {
+                unmount_error: None,
+            } => Ok(Written::Clean),
+            AdminResponse::MarkerWritten {
+                unmount_error: Some(cause),
+            } => Ok(Written::LeftMounted { cause }),
+            other => Err(HardwareError(format!("unexpected admin answer: {other:?}"))),
+        }
+    }
 }
 
 /// The hardware, with every mount made through [`Mounts::with_mounted`].
@@ -126,6 +167,18 @@ impl<H: Hardware> Mounts<H> {
         }
         Ok(result)
     }
+
+    /// Write the registration marker to `device`, under the same lock as every other mount, so
+    /// that no read of the card is under way while the admin service mounts it read-write.
+    pub fn write_marker(
+        &self,
+        device: &KernelName,
+        id: DeviceId,
+        diskseq: DiskSeq,
+    ) -> Result<Written, HardwareError> {
+        let _whole = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        self.hardware.write_marker(device, id, diskseq)
+    }
 }
 
 #[cfg(test)]
@@ -139,13 +192,17 @@ pub mod fake {
     #[derive(Default)]
     pub struct State {
         /// Per disk: size in sectors, partitions and `diskseq`.
-        pub disks: BTreeMap<KernelName, (u64, Vec<KernelName>, Option<u64>)>,
+        pub disks: BTreeMap<KernelName, (u64, Vec<KernelName>, Option<DiskSeq>)>,
         pub devices: Vec<RemovableDevice>,
         pub cards: BTreeMap<KernelName, PathBuf>,
         /// What was asked, in order: `snapshot`, `list`, `mount sda1`, `unmount sda1`.
         pub log: Vec<String>,
         pub fail_list: bool,
         pub fail_mount: bool,
+        /// The admin service cannot write the marker.
+        pub fail_write: bool,
+        /// The admin service wrote the marker but could not unmount the card.
+        pub fail_unmount: bool,
     }
 
     #[derive(Default)]
@@ -165,13 +222,14 @@ pub mod fake {
         ) {
             let mut state = self.state.lock().unwrap();
             let name = |text: &str| KernelName::new(text).unwrap();
-            state
-                .disks
-                .insert(name(disk), (1000, vec![name(partition)], Some(1)));
+            state.disks.insert(
+                name(disk),
+                (1000, vec![name(partition)], Some(DiskSeq::new(1))),
+            );
             state.devices.push(RemovableDevice {
                 device: name(partition),
                 disk: name(disk),
-                diskseq: Some(1),
+                diskseq: Some(DiskSeq::new(1)),
                 has_holders: false,
                 usb_id: "058f:6335".parse().unwrap(),
                 usb_serial: None,
@@ -191,6 +249,28 @@ pub mod fake {
             let disk = KernelName::new(disk).unwrap();
             if let Some((_, partitions, _)) = state.disks.remove(&disk) {
                 state.devices.retain(|d| !partitions.contains(&d.device));
+            }
+        }
+
+        /// Another card goes into reader `disk`, at `root`: a new `diskseq`, as the kernel gives.
+        pub fn swap_card(&self, disk: &str, root: &Path, diskseq: u64) {
+            let mut guard = self.state.lock().unwrap();
+            let state = &mut *guard;
+            let disk = KernelName::new(disk).unwrap();
+            let seq = Some(DiskSeq::new(diskseq));
+            if let Some((_, partitions, disk_seq)) = state.disks.get_mut(&disk) {
+                *disk_seq = seq;
+                let partitions = partitions.clone();
+                for device in state
+                    .devices
+                    .iter_mut()
+                    .filter(|d| partitions.contains(&d.device))
+                {
+                    device.diskseq = seq;
+                }
+                for partition in partitions {
+                    state.cards.insert(partition, root.to_path_buf());
+                }
             }
         }
 
@@ -257,6 +337,45 @@ pub mod fake {
                 .log
                 .push(format!("unmount {device}"));
             Ok(())
+        }
+
+        /// Writes the marker for real, into the tempdir that stands for the card.
+        fn write_marker(
+            &self,
+            device: &KernelName,
+            id: DeviceId,
+            diskseq: DiskSeq,
+        ) -> Result<Written, HardwareError> {
+            let mut state = self.state.lock().unwrap();
+            state.log.push(format!("write_marker {device} {id}"));
+            if state.fail_write {
+                return Err(HardwareError(format!(
+                    "failed to mount {device}: read-only"
+                )));
+            }
+            // As the admin service does: not the medium that was listed, nothing is touched.
+            let listed = state
+                .devices
+                .iter()
+                .find(|d| &d.device == device)
+                .and_then(|d| d.diskseq);
+            if listed != Some(diskseq) {
+                return Err(HardwareError(format!(
+                    "the medium in {device} is not the one that was listed; list again"
+                )));
+            }
+            let root =
+                state.cards.get(device).cloned().ok_or_else(|| {
+                    HardwareError(format!("{device} is not a removable USB device"))
+                })?;
+            device_registry::write_marker(&root, id).map_err(|e| HardwareError(e.to_string()))?;
+            Ok(if state.fail_unmount {
+                Written::LeftMounted {
+                    cause: format!("failed to unmount {device}: busy"),
+                }
+            } else {
+                Written::Clean
+            })
         }
     }
 }

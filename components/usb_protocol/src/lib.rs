@@ -1,10 +1,10 @@
 //! The device half of the USB source's protocol (ADR-039 §2, §4.3): which media are attached,
-//! what each is, and what a recorder card holds.
+//! what each is, what a recorder card holds, and how a medium is registered (slice U2).
 //!
-//! Slice U1/R1 only lists. Every medium is [`DeviceState::Unregistered`] or
-//! [`DeviceState::Unreadable`]: nothing is registered yet, so nothing is ever acted on.
-//! `Registered` and `Conflict` come with the registry.
+//! A medium is acted on only when it is [`DeviceState::Registered`]. `Rebind`, `Forget` and
+//! `MakeDistinct` come later.
 
+use chrono::{DateTime, Utc};
 use recorder_import::{CardListing, RecorderProfile};
 use removable_media::{
     ByteSize, Filesystem, FsUuid, KernelName, RemovableDevice, UsbId, UsbSerial, VolumeLabel,
@@ -87,6 +87,106 @@ impl fmt::Display for RoleSuggestion {
     }
 }
 
+/// What a registered medium is a source of (ADR-039 §2.5). Closed: the project dispatches on it
+/// with a `match`. Tagged `role`, so that a role can gain fields (the recorder profile, in the
+/// recordings slice) without changing what is already written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "role", rename_all = "snake_case")]
+pub enum Role {
+    /// A recorder's card: its takes become recordings.
+    Recordings,
+}
+
+impl Role {
+    /// The role as it starts a line: `Recordings`.
+    pub fn title(&self) -> &'static str {
+        match self {
+            Role::Recordings => "Recordings",
+        }
+    }
+}
+
+impl fmt::Display for Role {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Role::Recordings => f.write_str("recordings"),
+        }
+    }
+}
+
+/// The longest display name accepted.
+const MAX_DISPLAY_NAME: usize = 64;
+
+/// Why a string is not a display name.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("a name cannot be empty, longer than {MAX_DISPLAY_NAME} characters, have spaces at either end or contain control characters")]
+pub struct DisplayNameError;
+
+/// The name a registered medium is shown under (`Recordings: DR-40X`). A person's word for it,
+/// never identity.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct DisplayName(String);
+
+impl DisplayName {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for DisplayName {
+    type Err = DisplayNameError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s.is_empty()
+            || s.chars().count() > MAX_DISPLAY_NAME
+            || s.trim() != s
+            || s.chars().any(char::is_control)
+        {
+            return Err(DisplayNameError);
+        }
+        Ok(Self(s.to_string()))
+    }
+}
+
+impl TryFrom<String> for DisplayName {
+    type Error = DisplayNameError;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        text.parse()
+    }
+}
+
+impl From<DisplayName> for String {
+    fn from(name: DisplayName) -> Self {
+        name.0
+    }
+}
+
+/// A kernel name is short, lower-case letters and digits: always a valid name.
+impl From<&KernelName> for DisplayName {
+    fn from(device: &KernelName) -> Self {
+        Self(device.to_string())
+    }
+}
+
+impl fmt::Display for DisplayName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// One entry of the device registry (ADR-039 §2.5): a medium, by the id its marker carries, and
+/// what it is a source of.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Registration {
+    pub id: DeviceId,
+    pub name: DisplayName,
+    #[serde(flatten)]
+    pub role: Role,
+    pub registered_at: DateTime<Utc>,
+}
+
 /// Why a medium could not be identified.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)]
 #[serde(tag = "cause", rename_all = "snake_case")]
@@ -103,12 +203,17 @@ pub enum UnreadableCause {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum DeviceState {
+    /// The medium carries the marker of a registration: the role's actions may run.
+    Registered { registration: Registration },
     /// Not registered, so only offered for registration. `marker` is the id a previous
-    /// registration left on the medium, when it carries one that can be read.
+    /// registration left on the medium, when it carries one that can be read: registering the
+    /// medium adopts it.
     Unregistered {
         marker: Option<DeviceId>,
         suggestion: Option<RoleSuggestion>,
     },
+    /// Two attached media carry the same id (a `dd` clone): neither is acted on.
+    Conflict { id: DeviceId },
     Unreadable {
         #[serde(flatten)]
         cause: UnreadableCause,
@@ -132,9 +237,20 @@ impl DeviceEntry {
             .map_or_else(|| self.device.to_string(), |label| label.to_string())
     }
 
-    /// One line: `DR-40X (unregistered, suggested: recordings)`.
+    /// One line: `DR-40X (unregistered, suggested: recordings)`, or for a registered medium
+    /// `Recordings: DR-40X (registered)`.
     pub fn summary(&self) -> String {
         let state = match &self.state {
+            DeviceState::Registered { registration } => {
+                return format!(
+                    "{}: {} (registered)",
+                    registration.role.title(),
+                    registration.name
+                )
+            }
+            DeviceState::Conflict { id } => {
+                format!("conflict: another attached medium carries the id {id}")
+            }
             DeviceState::Unregistered {
                 suggestion: Some(suggestion),
                 ..
@@ -235,6 +351,26 @@ pub enum DevicesError {
         device: DeviceRef,
         candidates: Vec<KernelName>,
     },
+    #[error("{device} cannot be registered: {cause}")]
+    Unreadable {
+        device: KernelName,
+        cause: UnreadableCause,
+    },
+    #[error("{device} carries the id {id}, which another attached medium carries too; take one of them out")]
+    Conflict { device: KernelName, id: DeviceId },
+    #[error(
+        "{device} is already registered as {role} ({name}, id {id}), not as the role asked for"
+    )]
+    AlreadyRegistered {
+        device: KernelName,
+        id: DeviceId,
+        name: DisplayName,
+        role: Role,
+    },
+    #[error("cannot write the marker to {device}: {message}")]
+    MarkerNotWritten { device: KernelName, message: String },
+    #[error("cannot save the registry: {message}")]
+    RegistryNotSaved { message: String },
 }
 
 /// The one attached medium `device` names, or why none does.
@@ -270,6 +406,17 @@ pub enum DevicesRequest {
     /// taking the card's chunk headers and nothing else). Answer with
     /// `DevicesResponse::DeviceStatus`.
     GetDeviceStatus { device: DeviceRef },
+    /// Register one attached medium as a source of `role` (ADR-039 §2.4). A medium without a
+    /// marker gets one written; a medium that carries a valid marker keeps it and nothing is
+    /// written to it. `name` defaults to the medium's label. Answer with
+    /// `DevicesResponse::Registered`.
+    Register {
+        device: DeviceRef,
+        #[serde(flatten)]
+        role: Role,
+        #[serde(default)]
+        name: Option<DisplayName>,
+    },
 }
 
 /// What a medium holds, as far as the suggestion tells how to look.
@@ -297,9 +444,19 @@ pub struct DeviceStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op")]
 pub enum DevicesResponse {
-    Devices { devices: Vec<DeviceEntry> },
-    DeviceStatus { status: DeviceStatus },
-    Error { error: DevicesError },
+    Devices {
+        devices: Vec<DeviceEntry>,
+    },
+    DeviceStatus {
+        status: DeviceStatus,
+    },
+    /// The registration that now holds (the answer to `Register`).
+    Registered {
+        registration: Registration,
+    },
+    Error {
+        error: DevicesError,
+    },
 }
 
 #[cfg(test)]
@@ -528,6 +685,207 @@ mod tests {
             serde_json::from_str::<DevicesResponse>(&json).unwrap(),
             error
         );
+    }
+
+    const ID: &str = "67e55044-10b1-426f-9247-bb680e5fe0c8";
+
+    pub(crate) fn registration(name: &str) -> Registration {
+        Registration {
+            id: ID.parse().unwrap(),
+            name: name.parse().unwrap(),
+            role: Role::Recordings,
+            registered_at: "2026-12-01T10:30:00Z".parse().unwrap(),
+        }
+    }
+
+    #[test]
+    fn a_registered_medium_is_shown_by_its_role_and_name() {
+        let registered = DeviceState::Registered {
+            registration: registration("DR-40X"),
+        };
+        assert_eq!(
+            entry("sda1", Some("DR-40X"), registered).summary(),
+            "Recordings: DR-40X (registered)"
+        );
+        // The registered name is what shows, not the label of the card.
+        let renamed = DeviceState::Registered {
+            registration: registration("Booth recorder"),
+        };
+        assert_eq!(
+            entry("sda1", Some("DR-40X"), renamed).summary(),
+            "Recordings: Booth recorder (registered)"
+        );
+    }
+
+    #[test]
+    fn a_conflict_says_which_id_is_carried_twice() {
+        let conflict = DeviceState::Conflict {
+            id: ID.parse().unwrap(),
+        };
+        assert_eq!(
+            entry("sda1", Some("DR-40X"), conflict).summary(),
+            format!("DR-40X (conflict: another attached medium carries the id {ID})")
+        );
+    }
+
+    #[test]
+    fn a_display_name_is_a_plain_word_or_phrase() {
+        for good in ["DR-40X", "Booth recorder", "Åsa's card", "x"] {
+            assert_eq!(good.parse::<DisplayName>().unwrap().as_str(), good);
+        }
+        let too_long = "x".repeat(65);
+        for bad in ["", " DR", "DR ", "a\nb", "\t", too_long.as_str()] {
+            assert!(bad.parse::<DisplayName>().is_err(), "{bad:?}");
+        }
+        assert!("x".repeat(64).parse::<DisplayName>().is_ok());
+        assert!(serde_json::from_str::<DisplayName>("\"\"").is_err());
+        assert_eq!(
+            DisplayName::from(&KernelName::new("sda1").unwrap()).as_str(),
+            "sda1"
+        );
+    }
+
+    #[test]
+    fn a_registration_is_flat_json_with_the_role_by_name() {
+        let json = serde_json::to_value(registration("DR-40X")).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "id": ID,
+                "name": "DR-40X",
+                "role": "recordings",
+                "registered_at": "2026-12-01T10:30:00Z"
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<Registration>(json).unwrap(),
+            registration("DR-40X")
+        );
+        assert_eq!(Role::Recordings.to_string(), "recordings");
+    }
+
+    #[test]
+    fn registering_travels_as_a_request_with_an_optional_name() {
+        let request = DevicesRequest::Register {
+            device: reference("DR-40X"),
+            role: Role::Recordings,
+            name: None,
+        };
+        let json = serde_json::to_string(&request).unwrap();
+        assert_eq!(
+            json,
+            r#"{"op":"Register","device":"DR-40X","role":"recordings","name":null}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<DevicesRequest>(&json).unwrap(),
+            request
+        );
+        // A client that leaves the name out altogether.
+        assert_eq!(
+            serde_json::from_str::<DevicesRequest>(
+                r#"{"op":"Register","device":"DR-40X","role":"recordings"}"#
+            )
+            .unwrap(),
+            request
+        );
+        let named = DevicesRequest::Register {
+            device: reference("sda1"),
+            role: Role::Recordings,
+            name: Some("Booth".parse().unwrap()),
+        };
+        let json = serde_json::to_string(&named).unwrap();
+        assert_eq!(
+            serde_json::from_str::<DevicesRequest>(&json).unwrap(),
+            named
+        );
+        // A name that is not one never parses.
+        assert!(serde_json::from_str::<DevicesRequest>(
+            r#"{"op":"Register","device":"sda1","role":"recordings","name":" "}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn the_registration_answers_and_states_roundtrip() {
+        let answers = [
+            DevicesResponse::Registered {
+                registration: registration("DR-40X"),
+            },
+            DevicesResponse::Devices {
+                devices: vec![
+                    entry(
+                        "sda1",
+                        Some("DR-40X"),
+                        DeviceState::Registered {
+                            registration: registration("DR-40X"),
+                        },
+                    ),
+                    entry(
+                        "sdb1",
+                        None,
+                        DeviceState::Conflict {
+                            id: ID.parse().unwrap(),
+                        },
+                    ),
+                ],
+            },
+        ];
+        for answer in answers {
+            let json = serde_json::to_string(&answer).unwrap();
+            assert_eq!(
+                serde_json::from_str::<DevicesResponse>(&json).unwrap(),
+                answer
+            );
+        }
+    }
+
+    #[test]
+    fn every_registration_refusal_says_what_to_do_and_roundtrips() {
+        let device = KernelName::new("sda1").unwrap();
+        let id: DeviceId = ID.parse().unwrap();
+        let errors = [
+            (
+                DevicesError::Unreadable {
+                    device: device.clone(),
+                    cause: UnreadableCause::NoMedium,
+                },
+                "sda1 cannot be registered: no medium",
+            ),
+            (
+                DevicesError::Conflict {
+                    device: device.clone(),
+                    id,
+                },
+                "sda1 carries the id 67e55044-10b1-426f-9247-bb680e5fe0c8, which another attached medium carries too; take one of them out",
+            ),
+            (
+                DevicesError::AlreadyRegistered {
+                    device: device.clone(),
+                    id,
+                    name: "DR-40X".parse().unwrap(),
+                    role: Role::Recordings,
+                },
+                "sda1 is already registered as recordings (DR-40X, id 67e55044-10b1-426f-9247-bb680e5fe0c8), not as the role asked for",
+            ),
+            (
+                DevicesError::MarkerNotWritten {
+                    device,
+                    message: "read-only file system".into(),
+                },
+                "cannot write the marker to sda1: read-only file system",
+            ),
+            (
+                DevicesError::RegistryNotSaved {
+                    message: "disk full".into(),
+                },
+                "cannot save the registry: disk full",
+            ),
+        ];
+        for (error, text) in errors {
+            assert_eq!(error.to_string(), text);
+            let json = serde_json::to_string(&error).unwrap();
+            assert_eq!(serde_json::from_str::<DevicesError>(&json).unwrap(), error);
+        }
     }
 
     #[test]

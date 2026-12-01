@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 admin-ipc-protocol = { workspace = true }
+chrono = { workspace = true }
 device-registry = { workspace = true }
 recorder-import = { workspace = true }
 removable-media = { workspace = true }
@@ -26,6 +27,7 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 usb-protocol = { workspace = true }
+uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
 pretty_assertions = { workspace = true }

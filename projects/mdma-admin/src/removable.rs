@@ -1,5 +1,5 @@
-//! Removable USB media: listing, and mounting read-only under a root-owned directory
-//! (ADR-039 §3).
+//! Removable USB media: listing, mounting read-only under a root-owned directory, and the one
+//! marker write (ADR-039 §3).
 //!
 //! mdma-admin is privileged and mdma-usb is not trusted: the only thing a request contributes is
 //! a [`KernelName`], which cannot hold a separator or a dot. Everything else is decided here:
@@ -14,12 +14,17 @@
 //!   (a real directory, owned by root, writable by nobody else) and so is each mount point;
 //! - the medium is pinned by its `diskseq`, read again after the mount: a card swapped while the
 //!   mount ran is unmounted and refused;
-//! - the mount is `ro,nosuid,nodev,noexec`; read-write is refused in this slice.
+//! - the mount is `ro,nosuid,nodev,noexec`. A client cannot ask for read-write: `Mount` refuses
+//!   it, and only [`Purpose::WriteMarker`] maps to a read-write mount. That is the one write to a
+//!   medium, and `WriteMarker` is its only request: it refuses a medium other than the one the
+//!   client listed (before mounting anything), mounts read-write for root alone (the same
+//!   checks, the same pin), writes exactly `/.mdma/device.json` from a typed id, and unmounts.
 
 use admin_ipc_protocol::{AdminRequest, AdminResponse};
+use device_registry::write_marker as write_marker_file;
 use removable_media::{
-    mount_point, parse_mounts, scan, validate_mountable, KernelName, MountEntry, MountMode,
-    MountState, RemovableDevice, Roots,
+    mount_point, parse_mounts, scan, validate_mountable, DiskSeq, KernelName, MountEntry,
+    MountMode, MountState, RemovableDevice, Roots,
 };
 use std::collections::HashMap;
 use std::fs;
@@ -27,23 +32,24 @@ use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use usb_protocol::DeviceId;
 
 /// The `diskseq` each mounted device had when this service mounted it. A mount is only ever
 /// handed out again for the medium it was made for: a card swapped since (or a service that
 /// restarted and so remembers nothing) gets the old mount torn down and a fresh one made.
 #[derive(Default)]
-pub struct Pins(Mutex<HashMap<KernelName, u64>>);
+pub struct Pins(Mutex<HashMap<KernelName, DiskSeq>>);
 
 impl Pins {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<KernelName, u64>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<KernelName, DiskSeq>> {
         self.0.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn get(&self, name: &KernelName) -> Option<u64> {
+    fn get(&self, name: &KernelName) -> Option<DiskSeq> {
         self.lock().get(name).copied()
     }
 
-    fn pin(&self, name: &KernelName, diskseq: u64) {
+    fn pin(&self, name: &KernelName, diskseq: DiskSeq) {
         self.lock().insert(name.clone(), diskseq);
     }
 
@@ -83,14 +89,15 @@ impl RemovableEnv {
 
 /// The system calls that mount and unmount. A trait so tests mount nothing.
 pub trait Mounter {
-    /// Mount `source` at `target` as `fs_type`, read-only, `nosuid,nodev,noexec`, readable by
+    /// Mount `source` at `target` as `fs_type` in `mode`, `nosuid,nodev,noexec`, readable by
     /// `gid` and by nobody else.
-    fn mount_read_only(
+    fn mount(
         &self,
         source: &Path,
         target: &Path,
         fs_type: &str,
         gid: u32,
+        mode: MountMode,
     ) -> io::Result<()>;
 
     /// Flush and unmount `target`, without following a symlink at its end.
@@ -118,33 +125,54 @@ fn c_path(path: &Path) -> io::Result<std::ffi::CString> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL"))
 }
 
-/// The mount data for `fs_type`: owned by root, readable by `gid`, files `0440` and directories
-/// `0550` (`fmask` and `dmask` are the bits taken away), and timestamps read as the wall clock
-/// they were written as (`time_offset=0`), whatever the node's own time zone says, which is what
-/// the recorder's readings need (ADR-039 §6.4).
-pub fn mount_data(fs_type: &str, gid: u32) -> String {
+/// The mount data for `fs_type`. Read-only: owned by root, readable by `gid`, files `0440` and
+/// directories `0550` (`fmask` and `dmask` are the bits taken away). Read-write: owned by root and
+/// closed to everybody else (`0600`, `0700`), so no one but root can touch the medium while it is
+/// writable. Either way timestamps are read as the wall clock they were written as
+/// (`time_offset=0`), whatever the node's own time zone says, which is what the recorder's
+/// readings need (ADR-039 §6.4).
+pub fn mount_data(fs_type: &str, gid: u32, mode: MountMode) -> String {
     let charset = if fs_type == "vfat" {
         "utf8"
     } else {
         "iocharset=utf8"
     };
-    format!("uid=0,gid={gid},fmask=0337,dmask=0227,{charset},time_offset=0")
+    match mode {
+        MountMode::ReadOnly => {
+            format!("uid=0,gid={gid},fmask=0337,dmask=0227,{charset},time_offset=0")
+        }
+        MountMode::ReadWrite => {
+            format!("uid=0,gid=0,fmask=0177,dmask=0077,{charset},time_offset=0")
+        }
+    }
+}
+
+/// The mount flags for `mode`: never `exec`, never a device or a setuid file; read-only unless
+/// read-write was asked for.
+fn mount_flags(mode: MountMode) -> libc::c_ulong {
+    let base = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
+    match mode {
+        MountMode::ReadOnly => base | libc::MS_RDONLY,
+        MountMode::ReadWrite => base,
+    }
 }
 
 impl Mounter for SystemMounter {
-    fn mount_read_only(
+    fn mount(
         &self,
         source: &Path,
         target: &Path,
         fs_type: &str,
         gid: u32,
+        mode: MountMode,
     ) -> io::Result<()> {
         let source = c_path(source)?;
         let target = c_path(target)?;
         let fs_type_c = std::ffi::CString::new(fs_type)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad filesystem type"))?;
-        let data = std::ffi::CString::new(mount_data(fs_type, gid)).expect("no NUL in mount data");
-        let flags = libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
+        let data =
+            std::ffi::CString::new(mount_data(fs_type, gid, mode)).expect("no NUL in mount data");
+        let flags = mount_flags(mode);
         // SAFETY: every pointer is a NUL-terminated string that outlives the call.
         let rc = unsafe {
             libc::mount(
@@ -205,8 +233,18 @@ pub fn handle(
 ) -> AdminResponse {
     match request {
         AdminRequest::ListRemovable => list(env),
-        AdminRequest::Mount { device, mode } => mount(env, mounter, pins, &device, mode),
+        AdminRequest::Mount { device, mode } => {
+            if mode != MountMode::ReadOnly {
+                return error("read-write mounts are not available");
+            }
+            mount(env, mounter, pins, &device, Purpose::Read)
+        }
         AdminRequest::Unmount { device } => unmount(env, mounter, pins, &device),
+        AdminRequest::WriteMarker {
+            device,
+            device_id,
+            diskseq,
+        } => write_marker(env, mounter, pins, &device, device_id, diskseq),
         other => error(format!("not a removable-media request: {other:?}")),
     }
 }
@@ -292,38 +330,76 @@ fn prepare_point(env: &RemovableEnv, point: &Path) -> Result<(), String> {
     check_owned_dir(point, env.owner_uid, false)
 }
 
+/// Why a medium is mounted. The only thing that decides the mount mode: read-write is not a
+/// value a request can carry, it is what [`Purpose::WriteMarker`] means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    Read,
+    WriteMarker,
+}
+
+impl Purpose {
+    fn mode(self) -> MountMode {
+        match self {
+            Purpose::Read => MountMode::ReadOnly,
+            Purpose::WriteMarker => MountMode::ReadWrite,
+        }
+    }
+}
+
+/// The scan and the gate: the device `name` is, fresh from sysfs and the mount table, and the
+/// filesystem to mount it as, or why it may not be mounted.
+fn validate(
+    env: &RemovableEnv,
+    name: &KernelName,
+) -> Result<(RemovableDevice, &'static str), AdminResponse> {
+    let devices = scan_with_mounts(env).map_err(error)?;
+    validate_mountable(&devices, name, &env.mount_root)
+        .map(|(device, fs_type)| (device.clone(), fs_type))
+        .map_err(|refusal| error(refusal.to_string()))
+}
+
 fn mount(
     env: &RemovableEnv,
     mounter: &dyn Mounter,
     pins: &Pins,
     name: &KernelName,
-    mode: MountMode,
+    purpose: Purpose,
 ) -> AdminResponse {
-    if mode != MountMode::ReadOnly {
-        return error("read-write mounts are not available");
+    match validate(env, name) {
+        Ok((device, fs_type)) => {
+            mount_validated(env, mounter, pins, name, purpose, &device, fs_type)
+        }
+        Err(refusal) => refusal,
     }
-    let devices = match scan_with_mounts(env) {
-        Ok(devices) => devices,
-        Err(message) => return error(message),
-    };
-    let (device, fs_type) = match validate_mountable(&devices, name, &env.mount_root) {
-        Ok(found) => found,
-        Err(refusal) => return error(refusal.to_string()),
-    };
+}
+
+/// Mount `device`, which [`validate`] passed: the mode follows from `purpose`, the medium is
+/// pinned by its `diskseq` and read again after the mount.
+fn mount_validated(
+    env: &RemovableEnv,
+    mounter: &dyn Mounter,
+    pins: &Pins,
+    name: &KernelName,
+    purpose: Purpose,
+    device: &RemovableDevice,
+    fs_type: &str,
+) -> AdminResponse {
+    let mode = purpose.mode();
     let point = mount_point(&env.mount_root, name);
     match &device.mounted {
-        // Ours, read-only, and made for the medium that is in the device now: the same mount.
+        // Ours, in this mode, and made for the medium that is in the device now: the same mount.
         Some(state)
             if state.path == point
-                && state.mode == MountMode::ReadOnly
+                && state.mode == mode
                 && device.diskseq.is_some()
                 && pins.get(name) == device.diskseq =>
         {
             return AdminResponse::Mounted { path: point };
         }
-        // Ours and read-only, but for another medium, or for one this service no longer
+        // Ours and in this mode, but for another medium, or for one this service no longer
         // remembers (it restarted): never hand it out. Tear it down and mount afresh.
-        Some(state) if state.path == point && state.mode == MountMode::ReadOnly => {
+        Some(state) if state.path == point && state.mode == mode => {
             pins.forget(name);
             if let Err(e) = teardown(mounter, &point) {
                 return error(format!(
@@ -352,7 +428,7 @@ fn mount(
         return error(message);
     }
     let pinned = device.diskseq;
-    if let Err(e) = mounter.mount_read_only(&source_of(env, name), &point, fs_type, env.gid) {
+    if let Err(e) = mounter.mount(&source_of(env, name), &point, fs_type, env.gid, mode) {
         let _ = fs::remove_dir(&point);
         return error(format!("failed to mount {name}: {e}"));
     }
@@ -372,8 +448,68 @@ fn mount(
     if let Some(diskseq) = pinned {
         pins.pin(name, diskseq);
     }
-    tracing::info!(device = %name, path = %point.display(), fs_type, "mounted read-only");
+    tracing::info!(device = %name, path = %point.display(), fs_type, ?mode, "mounted");
     AdminResponse::Mounted { path: point }
+}
+
+/// Write the registration marker to `name`, if the medium in it is the one the client listed
+/// (`expected`): mounted read-write for the one file, and given back whatever happened. A medium
+/// that is another one now is refused before anything is mounted. The mount is the same one
+/// `Mount` makes, with the same checks and the same `diskseq` pin (so a card swapped mid-way is
+/// refused too); a device already mounted is refused until it is unmounted, because the mode
+/// never changes under a mount. The mount is given back with a detach if it is busy.
+fn write_marker(
+    env: &RemovableEnv,
+    mounter: &dyn Mounter,
+    pins: &Pins,
+    name: &KernelName,
+    id: DeviceId,
+    expected: DiskSeq,
+) -> AdminResponse {
+    let (device, fs_type) = match validate(env, name) {
+        Ok(found) => found,
+        Err(refusal) => return refusal,
+    };
+    if device.diskseq != Some(expected) {
+        return error(format!(
+            "the medium in {name} is not the one that was listed; list again"
+        ));
+    }
+    let point = match mount_validated(
+        env,
+        mounter,
+        pins,
+        name,
+        Purpose::WriteMarker,
+        &device,
+        fs_type,
+    ) {
+        AdminResponse::Mounted { path } => path,
+        refusal => return refusal,
+    };
+    let written = write_marker_file(&point, id)
+        .map_err(|e| format!("failed to write the marker to {name}: {e}"));
+    let given_back = teardown(mounter, &point);
+    if given_back.is_ok() {
+        pins.forget(name);
+        let _ = fs::remove_dir(&point);
+    }
+    match (written, given_back) {
+        (Ok(()), given_back) => {
+            tracing::info!(device = %name, %id, "wrote the marker");
+            AdminResponse::MarkerWritten {
+                unmount_error: given_back
+                    .err()
+                    .map(|e| format!("failed to unmount {name}: {e}")),
+            }
+        }
+        (Err(message), given_back) => {
+            if let Err(e) = given_back {
+                tracing::error!(device = %name, error = %e, "could not unmount after a failed write");
+            }
+            error(message)
+        }
+    }
 }
 
 fn unmount(
@@ -441,15 +577,20 @@ mod tests {
     }
 
     impl Mounter for FakeMounter {
-        fn mount_read_only(
+        fn mount(
             &self,
             source: &Path,
             target: &Path,
             fs_type: &str,
             gid: u32,
+            mode: MountMode,
         ) -> io::Result<()> {
+            let access = match mode {
+                MountMode::ReadOnly => "ro",
+                MountMode::ReadWrite => "rw",
+            };
             self.calls.borrow_mut().push(format!(
-                "mount {} {} {fs_type} gid={gid}",
+                "mount {} {} {fs_type} gid={gid} {access}",
                 source.display(),
                 target.display()
             ));
@@ -461,7 +602,7 @@ mod tests {
             }
             let mut table = fs::read_to_string(&self.proc_mounts).unwrap_or_default();
             table.push_str(&format!(
-                "{} {} {fs_type} ro,nosuid,nodev,noexec 0 0\n",
+                "{} {} {fs_type} {access},nosuid,nodev,noexec 0 0\n",
                 source.display(),
                 target.display()
             ));
@@ -622,7 +763,7 @@ mod tests {
         assert_eq!(
             fx.calls(),
             [format!(
-                "mount /dev/sda1 {} exfat gid=977",
+                "mount /dev/sda1 {} exfat gid=977 ro",
                 fx.point("sda1").display()
             )]
         );
@@ -790,7 +931,7 @@ mod tests {
         fx.mounter.unmount_fails.set(false);
         *fx.mounter.during_mount.borrow_mut() = None;
         assert!(matches!(fx.mount("sda1"), AdminResponse::Mounted { .. }));
-        assert_eq!(fx.pins.get(&name("sda1")), Some(9_999));
+        assert_eq!(fx.pins.get(&name("sda1")), Some(DiskSeq::new(9_999)));
     }
 
     #[test]
@@ -906,13 +1047,27 @@ mod tests {
 
     #[test]
     fn mount_data_is_per_filesystem_read_only_for_the_group_and_wall_clock() {
+        let ro = MountMode::ReadOnly;
         assert_eq!(
-            mount_data("exfat", 977),
+            mount_data("exfat", 977, ro),
             "uid=0,gid=977,fmask=0337,dmask=0227,iocharset=utf8,time_offset=0"
         );
         assert_eq!(
-            mount_data("vfat", 977),
+            mount_data("vfat", 977, ro),
             "uid=0,gid=977,fmask=0337,dmask=0227,utf8,time_offset=0"
+        );
+    }
+
+    #[test]
+    fn a_writable_mount_is_root_only_whatever_group_was_asked_for() {
+        let rw = MountMode::ReadWrite;
+        assert_eq!(
+            mount_data("exfat", 977, rw),
+            "uid=0,gid=0,fmask=0177,dmask=0077,iocharset=utf8,time_offset=0"
+        );
+        assert_eq!(
+            mount_data("vfat", 977, rw),
+            "uid=0,gid=0,fmask=0177,dmask=0077,utf8,time_offset=0"
         );
     }
 
@@ -1019,6 +1174,236 @@ mod tests {
             }),
             AdminResponse::Ok
         );
+    }
+
+    // The registration marker: the one write to a medium.
+
+    const ID: &str = "67e55044-10b1-426f-9247-bb680e5fe0c8";
+
+    /// The answer to a marker that was written and whose mount was given back.
+    fn written() -> AdminResponse {
+        AdminResponse::MarkerWritten {
+            unmount_error: None,
+        }
+    }
+
+    impl Fixture {
+        /// The medium in `device` as a client that has just listed it knows it (a made-up one
+        /// for a device that is not listed).
+        fn listed_seq(&self, device: &str) -> DiskSeq {
+            scan(&self.env.roots)
+                .unwrap()
+                .iter()
+                .find(|d| d.device == name(device))
+                .and_then(|d| d.diskseq)
+                .unwrap_or(DiskSeq::new(1))
+        }
+
+        fn write_marker_of(&self, device: &str, diskseq: DiskSeq) -> AdminResponse {
+            self.ask(AdminRequest::WriteMarker {
+                device: name(device),
+                device_id: ID.parse().unwrap(),
+                diskseq,
+            })
+        }
+
+        fn write_marker(&self, device: &str) -> AdminResponse {
+            self.write_marker_of(device, self.listed_seq(device))
+        }
+
+        /// The root and the device's mount point, made as the service makes them, so that a
+        /// test can put things in the "medium" (the fake mounter mounts nothing: the point is
+        /// the medium).
+        fn prepared_point(&self, device: &str) -> PathBuf {
+            fs::create_dir(&self.env.mount_root).unwrap();
+            fs::set_permissions(&self.env.mount_root, fs::Permissions::from_mode(0o755)).unwrap();
+            let point = self.point(device);
+            fs::create_dir(&point).unwrap();
+            point
+        }
+    }
+
+    #[test]
+    fn the_marker_is_written_to_a_read_write_mount_that_is_given_back() {
+        let fx = fixture(false);
+        assert_eq!(fx.write_marker("sda1"), written());
+        let point = fx.point("sda1");
+        assert_eq!(
+            fx.calls(),
+            [
+                format!("mount /dev/sda1 {} exfat gid=977 rw", point.display()),
+                format!("unmount {}", point.display()),
+            ]
+        );
+        assert_eq!(
+            fs::read_to_string(point.join(".mdma/device.json")).unwrap(),
+            format!(r#"{{"version":1,"device_id":"{ID}"}}"#)
+        );
+        // Given back: nothing is pinned, and the device can be mounted again.
+        assert_eq!(fx.pins.get(&name("sda1")), None);
+        assert!(matches!(fx.mount("sda1"), AdminResponse::Mounted { .. }));
+    }
+
+    #[test]
+    fn a_read_write_mount_is_still_refused_whatever_write_marker_can_do() {
+        let fx = fixture(false);
+        assert_eq!(fx.write_marker("sda1"), written());
+        let before = fx.calls().len();
+        let message = refused(fx.ask(AdminRequest::Mount {
+            device: name("sda1"),
+            mode: MountMode::ReadWrite,
+        }));
+        assert_eq!(message, "read-write mounts are not available");
+        assert_eq!(fx.calls().len(), before);
+    }
+
+    #[test]
+    fn the_marker_is_refused_for_what_mount_refuses_and_nothing_is_mounted() {
+        let fx = fixture(false);
+        for not_a_device in ["sdc", "sdd", "nvme0n1", "sdz", "sda"] {
+            assert_eq!(
+                refused(fx.write_marker(not_a_device)),
+                format!("{not_a_device} is not a removable USB device")
+            );
+        }
+        assert_eq!(refused(fx.write_marker("sde")), "sde has no medium");
+        assert_eq!(
+            refused(fx.write_marker("sdb")),
+            "sdb has ext4; only vfat and exfat are mounted"
+        );
+        fx.sys.add_holder("sda1");
+        assert_eq!(
+            refused(fx.write_marker("sda1")),
+            "sda1 has other block devices stacked on it"
+        );
+        assert_eq!(fx.calls(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_marker_is_refused_for_a_device_without_a_diskseq() {
+        let fx = fixture(false);
+        fx.sys.remove_diskseq("sda");
+        assert_eq!(
+            refused(fx.write_marker("sda1")),
+            "sda1 reports no diskseq, so its medium cannot be pinned"
+        );
+        assert_eq!(fx.calls(), Vec::<String>::new());
+        assert!(!fx.point("sda1").exists());
+    }
+
+    #[test]
+    fn the_marker_is_not_written_to_a_card_swapped_while_the_mount_ran() {
+        let fx = fixture(false);
+        let sys = Rc::clone(&fx.sys);
+        *fx.mounter.during_mount.borrow_mut() = Some(Box::new(move || {
+            sys.set_diskseq("sda", 9_999);
+        }));
+        assert_eq!(
+            refused(fx.write_marker("sda1")),
+            "the medium in sda1 changed during the mount"
+        );
+        assert!(!fx.point("sda1").join(".mdma").exists());
+    }
+
+    #[test]
+    fn the_marker_waits_for_a_read_only_mount_to_be_given_back() {
+        let fx = fixture(false);
+        fx.mount("sda1");
+        let message = refused(fx.write_marker("sda1"));
+        assert!(message.contains("already mounted at"), "{message}");
+        assert!(message.contains("unmount it first"), "{message}");
+        assert_eq!(fx.calls().len(), 1, "only the read-only mount was made");
+    }
+
+    #[test]
+    fn a_symlinked_mdma_directory_on_the_medium_is_refused_and_the_mount_given_back() {
+        let fx = fixture(false);
+        let point = fx.prepared_point("sda1");
+        let elsewhere = fx.dir.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, point.join(".mdma")).unwrap();
+        let message = refused(fx.write_marker("sda1"));
+        assert!(
+            message.contains("failed to write the marker to sda1"),
+            "{message}"
+        );
+        assert!(message.contains("a real directory"), "{message}");
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+        let calls = fx.calls();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert!(calls[1].starts_with("unmount "), "{calls:?}");
+    }
+
+    #[test]
+    fn a_marker_that_is_written_but_whose_unmount_fails_is_reported_as_written() {
+        let fx = fixture(false);
+        fx.mounter.unmount_fails.set(true);
+        let AdminResponse::MarkerWritten { unmount_error } = fx.write_marker("sda1") else {
+            panic!("the marker was written");
+        };
+        let cause = unmount_error.expect("the unmount failed");
+        assert!(cause.contains("failed to unmount sda1"), "{cause}");
+        assert!(cause.contains("cannot unmount"), "{cause}");
+        assert!(fx.point("sda1").join(".mdma/device.json").is_file());
+    }
+
+    #[test]
+    fn a_busy_mount_is_detached_after_the_marker_is_written() {
+        let fx = fixture(false);
+        fx.mounter.unmount_busy.set(true);
+        assert_eq!(fx.write_marker("sda1"), written());
+        let calls = fx.calls();
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        assert!(calls[1].starts_with("unmount "), "{calls:?}");
+        assert!(calls[2].starts_with("detach "), "{calls:?}");
+        assert_eq!(fx.pins.get(&name("sda1")), None);
+    }
+
+    #[test]
+    fn a_failed_write_whose_unmount_fails_too_is_the_write_failure() {
+        let fx = fixture(false);
+        let point = fx.prepared_point("sda1");
+        fs::write(point.join(".mdma"), "in the way").unwrap();
+        fx.mounter.unmount_fails.set(true);
+        let message = refused(fx.write_marker("sda1"));
+        assert!(message.contains("failed to write the marker"), "{message}");
+    }
+
+    #[test]
+    fn a_medium_that_is_not_the_one_listed_is_refused_before_anything_is_mounted() {
+        let fx = fixture(false);
+        let listed = fx.listed_seq("sda1");
+        // Another card went into the reader after the client listed it.
+        fx.sys.set_diskseq("sda", 500);
+        let message = refused(fx.write_marker_of("sda1", listed));
+        assert_eq!(
+            message,
+            "the medium in sda1 is not the one that was listed; list again"
+        );
+        assert_eq!(fx.calls(), Vec::<String>::new());
+        assert!(!fx.point("sda1").exists());
+        // The medium that is there now can be written once it has been listed.
+        assert_eq!(fx.write_marker("sda1"), written());
+    }
+
+    #[test]
+    fn only_a_write_marker_purpose_means_read_write() {
+        assert_eq!(Purpose::Read.mode(), MountMode::ReadOnly);
+        assert_eq!(Purpose::WriteMarker.mode(), MountMode::ReadWrite);
+    }
+
+    #[test]
+    fn mounts_are_read_only_unless_read_write_was_asked_for() {
+        let base = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
+        assert_eq!(mount_flags(MountMode::ReadOnly), base | libc::MS_RDONLY);
+        assert_eq!(mount_flags(MountMode::ReadWrite), base);
+        // Whatever the mode, nothing executes and no device or setuid file is honoured.
+        for mode in [MountMode::ReadOnly, MountMode::ReadWrite] {
+            let flags = mount_flags(mode);
+            assert_ne!(flags & libc::MS_NOEXEC, 0);
+            assert_ne!(flags & libc::MS_NODEV, 0);
+            assert_ne!(flags & libc::MS_NOSUID, 0);
+        }
     }
 
     #[test]
