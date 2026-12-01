@@ -191,8 +191,26 @@ fn is_live(name: &str, expiry_secs: i64) -> Result<bool, BandcampError> {
             expired_ago_secs: (now - expiry_secs) as u64,
         });
     }
-    tracing::warn!("Cookie '{}' expired, skipping", name);
+    // The file is re-read on every request, so the same expired cookie is
+    // seen again and again: warn the first time, then stay quiet.
+    if note_expired(name, expiry_secs) {
+        tracing::warn!("Cookie '{}' expired, skipping", name);
+    } else {
+        tracing::debug!("Cookie '{}' expired, skipping", name);
+    }
     Ok(false)
+}
+
+/// Records an expired cookie (by name and expiry, so a re-uploaded file with
+/// a different expiry counts as new). True if newly noted.
+fn note_expired(name: &str, expiry_secs: i64) -> bool {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static SEEN: OnceLock<Mutex<HashSet<(String, i64)>>> = OnceLock::new();
+    SEEN.get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert((name.to_string(), expiry_secs))
 }
 
 /// Parse Netscape/txt format cookies (Get cookies.txt)
@@ -283,6 +301,15 @@ fn validate_cookies(cookies: &[(String, String, String)]) -> Result<(), Bandcamp
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn an_expired_cookie_is_reported_once_per_name_and_expiry() {
+        // The set is process-wide: these cookie names must stay unique to this test.
+        assert!(note_expired("dedupe_test_cookie", 1_000));
+        assert!(!note_expired("dedupe_test_cookie", 1_000));
+        assert!(note_expired("dedupe_test_cookie", 2_000));
+        assert!(note_expired("dedupe_other_cookie", 1_000));
+    }
 
     #[test]
     fn parse_json_array_format() {
