@@ -310,6 +310,8 @@ input[type=range].slider:disabled{cursor:default;opacity:.5}
 .list .ttl small{display:block;font-weight:400;font-size:var(--fs-sm);color:var(--text-2)}
 .list .val{font-size:var(--fs-sm);color:var(--text-2);text-align:right;display:flex;align-items:center;gap:6px}
 .list .chev{color:var(--text-3)}
+.list .btn-row{flex:none;flex-wrap:nowrap}
+.list .btn-row .btn{min-height:36px;padding:0 12px}
 .list > button[aria-pressed="true"] .ttl{font-weight:700;color:var(--text)}
 @media (max-width:599px){.list .ttl small{display:none}}
 .dot{width:8px;height:8px;border-radius:50%;background:var(--ok);display:inline-block}

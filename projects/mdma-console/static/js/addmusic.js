@@ -1,16 +1,16 @@
 // Settings > Add music: upload tracks to the inbox and ingest what waits there.
-import { api, fill, h, icon, kicker, plural, toast } from "./core.js";
+import { api, confirmDlg, fill, h, icon, kicker, plural, toast } from "./core.js";
 import { SETTINGS_LINK, pageHead } from "./collections.js";
 import { emptyNote, failedNote } from "./lists.js";
 import { failure, reason } from "./errors.js";
 import { createPoller, lifetime } from "./poll.js";
-import { doneRows, fileNote, inboxFiles, ingestSummary, isConverting, uploadRows } from "./logic.js";
+import { canActOn, doneRows, fileNote, inboxFiles, ingestSummary, ingestedOne, isConverting, uploadRows } from "./logic.js";
 
 const MAX_ROWS = 200; // the inbox list shows this many; the rest is a count
 const POLL_MS = 2000; // how often the list is read again while a conversion runs
 const MAX_FAILS = 3; // failed polls in a row before the page says so and stops
 
-const row = (icn, name, note) => h("div", { role: "listitem" }, [h("span", { class: "ico" }, [icon(icn)]), h("span", { class: "ttl" }, [name, note ? h("small", { text: note }) : null])]);
+const row = (icn, name, note, actions) => h("div", { role: "listitem" }, [h("span", { class: "ico" }, [icon(icn)]), h("span", { class: "ttl" }, [name, note ? h("small", { text: note }) : null]), actions ? h("div", { class: "btn-row" }, actions) : null]);
 const list = (label, rows) => h("div", { class: "list", role: "list", "aria-label": label }, rows);
 
 export function viewAddMusic(root) {
@@ -29,10 +29,9 @@ export function viewAddMusic(root) {
   // The button stays outside the list a poll redraws, so it keeps its focus.
   root.appendChild(h("div", { class: "settings-wrap" }, [uploadBox, h("div", { class: "section" }, [head, inbox, h("div", { class: "btn-row", style: "margin-top:var(--s-4)" }, [ingest])])]));
   const life = lifetime();
+  const busy = new Set(); // files with an Ingest or Remove in flight
 
-  // The list is read again only while a conversion runs (draw says so), and not while the tab is hidden.
-  // A poll is quiet: the list is redrawn in place, and a failed read is tried again, up to MAX_FAILS in a row.
-  // A load the user asked for (loadInbox) says Loading, and a failed read is told at once. The newest wins.
+  // Polls only while a conversion runs and the tab shows; quiet, retrying up to MAX_FAILS. loadInbox says Loading and fails fast.
   const poller = createPoller({
     fetch: () => api("/api/inbox"),
     onResult: draw,
@@ -54,18 +53,21 @@ export function viewAddMusic(root) {
 
   /** Draw the inbox from the answer. False when no conversion runs, so the polling rests. */
   function draw(data) {
-    if (data.accept) input.accept = data.accept.join(","); // the server's ingest policy, so the page cannot drift from it
+    if (data.accept) input.accept = data.accept.join(","); // the server's ingest policy
     const files = inboxFiles(data);
     const done = doneRows(data);
     heading(files.length);
-    ingest.disabled = !files.length || ingest.hasAttribute("aria-busy"); // a poll must not undo the in-flight guard
+    const all = ingest.hasAttribute("aria-busy");
+    ingest.disabled = !files.length || all; // a poll must not undo the in-flight guard
+    const focused = inbox.contains(document.activeElement) && document.activeElement.getAttribute("aria-label");
     fill(
       inbox,
-      files.length ? list("Inbox", files.slice(0, MAX_ROWS).map((f) => row(f.state === "failed" ? "close" : "upload", f.path, fileNote(f)))) : emptyNote("The inbox is empty", "Uploaded files wait here until they are ingested."),
+      files.length ? list("Inbox", files.slice(0, MAX_ROWS).map((f) => row(f.state === "failed" ? "close" : "upload", f.path, fileNote(f), canActOn(f) && !all ? fileActions(f) : null))) : emptyNote("The inbox is empty", "Uploaded files wait here until they are ingested."),
       files.length > MAX_ROWS ? h("div", { class: "sub", text: "and " + (files.length - MAX_ROWS) + " more" }) : null,
       done.length ? h("div", { class: "sub", text: "Recently ingested" }) : null,
       done.length ? list("Recently ingested", done.map((d) => row("check", d.name, d.text))) : null,
     );
+    if (focused) inbox.querySelector('[aria-label="' + CSS.escape(focused) + '"]')?.focus();
     return isConverting(data);
   }
 
@@ -88,6 +90,26 @@ export function viewAddMusic(root) {
       input.value = "";
     }
     if (!life.gone) loadInbox();
+  }
+
+  function fileActions(f) {
+    const act = (label, icn, cls, route, done, ask) => {
+      const run = async () => {
+        busy.add(f.path);
+        btn.disabled = true;
+        try {
+          toast(done(await api(route, { body: { path: f.path } })));
+        } catch (e) {
+          toast(failure(label.toLowerCase() + " " + f.path, e));
+        }
+        busy.delete(f.path);
+        if (!life.gone) poller.poke();
+      };
+      const name = label + " " + f.path;
+      const btn = h("button", { class: "btn " + cls, "aria-label": name, disabled: busy.has(f.path), onclick: ask ? () => confirmDlg(name + "?", "This deletes the file from the inbox. It can't be undone.", label, run) : run }, [icon(icn, "sm"), label]);
+      return btn;
+    };
+    return [act("Ingest", "download", "ghost", "/api/inbox/ingest", ingestedOne), act("Remove", "trash", "danger", "/api/inbox/delete", () => "Removed " + f.path, true)];
   }
 
   async function ingestAll() {

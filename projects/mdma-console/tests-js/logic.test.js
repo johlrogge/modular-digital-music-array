@@ -1,5 +1,5 @@
 // Run with `deno test projects/mdma-console/tests-js/`. Kept out of static/, which is all served.
-import { barTarget, appendOps, editOutcome, insertedCount, addedAndSkipped, speakerRows, metaLine, bandcampSummary, bandcampLine, uploadRows, ingestSummary, inboxFiles, isConverting, fileNote, doneRows, packageRows, updatesSummary, consoleLast, shown } from "../static/js/logic.js";
+import { barTarget, appendOps, editOutcome, insertedCount, addedAndSkipped, speakerRows, metaLine, bandcampSummary, bandcampLine, uploadRows, ingestSummary, inboxFiles, isConverting, fileNote, canActOn, ingestedOne, doneRows, packageRows, updatesSummary, consoleLast, shown } from "../static/js/logic.js";
 import { trackComparator, sortTracks, albumOrder, groupAlbums, groupArtists, visiblePlaylists, removeAt, moveToNext, reorder, filterGroups, isNarrowedBy, rangeOn, RANGES, playlistRows, albumCovers, outputDown, isIdle, trackTitle, markLabel, fnv, initials, placeholderTrack, coverOf } from "../static/js/logic.js";
 
 function eq(actual, expected) {
@@ -153,6 +153,18 @@ Deno.test("inbox: a row says where the conversion of its file is, and nothing fo
   eq(fileNote({ state: "retrying", attempt: 2, error: "no flac" }), "Retrying after attempt 2: no flac");
   eq(fileNote({ state: "failed", error: "gave up" }), "Failed: gave up");
   eq(fileNote({ state: "idle" }), "");
+});
+
+Deno.test("inbox: a file can be ingested or removed unless the converter holds it", () => {
+  for (const s of ["idle", "failed"]) eq(canActOn({ path: "a", state: s }), true);
+  for (const s of ["queued", "converting", "retrying", "unknown"]) eq(canActOn({ path: "a", state: s }), false);
+});
+
+Deno.test("inbox: ingesting one file says whether it is stored or converting", () => {
+  eq(ingestedOne({ path: "a.flac", success: true, pending: false }), "Ingested a.flac");
+  eq(ingestedOne({ path: "a.flac", success: true, pending: false, message: "File ingested successfully" }), "Ingested a.flac");
+  eq(ingestedOne({ path: "a.flac", success: true, pending: false, message: "File ingested with warnings: tags unreadable" }), "File ingested with warnings: tags unreadable");
+  eq(ingestedOne({ path: "a.aiff", success: true, pending: true }), "Converting a.aiff to FLAC");
 });
 
 Deno.test("inbox: recent outcomes show their warnings, or that the file was added", () => {

@@ -233,6 +233,15 @@ impl Conversions {
         !known
     }
 
+    /// Whether the worker holds `path` for conversion: claimed, queued, being
+    /// converted or waiting to retry. Files it gave up on are not held.
+    pub(super) fn holds(&self, path: &Path) -> bool {
+        let queue = self.lock();
+        queue.current.as_deref() == Some(path)
+            || queue.pending.iter().any(|j| j.path == path)
+            || queue.reserved.contains(path)
+    }
+
     /// Queue `job`, unless that file is queued or being converted already. A file
     /// that failed before starts over.
     pub(super) fn enqueue(&self, job: Job) {
@@ -540,7 +549,7 @@ impl LibraryService {
             .map_err(|e| e.to_string())
     }
 
-    fn remove_job_context(&self, path: &Path) {
+    pub(super) fn remove_job_context(&self, path: &Path) {
         match std::fs::remove_file(self.context_file(path)) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
