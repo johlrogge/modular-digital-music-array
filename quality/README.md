@@ -24,12 +24,16 @@ yet. The check then compares test counts only. It stays null until an
 ## Commands
 
 ```
-just test-baseline-check                                  # fail on any regression; writes target/test-baseline-measured.json
+just test-baseline-check                                  # fail on count regressions (coverage too in CI); writes target/test-baseline-measured.json
 just test-baseline-update                                 # ratchet test counts upward, refuse decreases, leave coverage alone
 just test-baseline-update --coverage-from <file>          # also take coverage from CI's measured file
 just test-baseline-update --coverage-from <file> --allow-local-coverage  # accept a file not measured in CI (needs --coverage-from)
 just test-baseline-update --allow-decrease "<reason>"     # deliberate decrease, reason is logged
 ```
+
+Outside CI, `test-baseline-check` only warns about coverage below the baseline
+(including cargo-llvm-cov being unavailable); it fails on test counts, the console
+JS count and crates gone. In CI (`CI` set) coverage findings fail as well.
 
 Coverage baselines come only from CI, never from a local run: coverage depends
 on timing and environment, so a laptop value can be higher than CI's and turn

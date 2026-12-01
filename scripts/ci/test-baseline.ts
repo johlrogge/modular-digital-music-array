@@ -17,7 +17,14 @@
 // CI is set; locally it warns and checks test counts only (crates with a numeric
 // baseline coverage then fail with a clear message).
 
-import { type Baseline, compare, type Crate, mergeBaseline, nextCoverageCommit } from "./baseline-merge.ts";
+import {
+  type Baseline,
+  compare,
+  type Crate,
+  type Findings,
+  mergeBaseline,
+  nextCoverageCommit,
+} from "./baseline-merge.ts";
 
 const BASELINE_PATH = "quality/test-baseline.json";
 const MEASURED_PATH = "target/test-baseline-measured.json";
@@ -245,21 +252,24 @@ async function loadBaseline(): Promise<Baseline> {
   }
 }
 
-// Every way the measurement falls below the baseline, as human-readable lines.
-function regressions(base: Baseline, m: Measurement): string[] {
-  const bad: string[] = [];
+// Every way the measurement falls below the baseline, as human-readable lines,
+// split into count findings (always fatal) and coverage findings (fatal only in CI).
+function regressions(base: Baseline, m: Measurement): Findings {
+  const counts: string[] = [];
+  const coverage: string[] = [];
   for (const name of Object.keys(m.crates)) {
     if (!(name in base.crates)) {
-      bad.push(`${name}: new crate missing from ${BASELINE_PATH}; add it with: just test-baseline-update`);
+      counts.push(`${name}: new crate missing from ${BASELINE_PATH}; add it with: just test-baseline-update`);
     }
   }
   for (const [name, b] of Object.entries(base.crates)) {
     const cur = m.crates[name];
     if (cur && b.line_coverage_pct !== null && (!m.coverage_available || cur.line_coverage_pct === null)) {
-      bad.push(`${name}: baseline has coverage ${b.line_coverage_pct}% but cargo-llvm-cov is not available`);
+      coverage.push(`${name}: baseline has coverage ${b.line_coverage_pct}% but cargo-llvm-cov is not available`);
     }
   }
-  return [...bad, ...compare(base, m, m.coverage_available)];
+  const found = compare(base, m, m.coverage_available);
+  return { counts: [...counts, ...found.counts], coverage: [...coverage, ...found.coverage] };
 }
 
 async function check() {
@@ -290,7 +300,13 @@ async function check() {
       2,
     ) + "\n",
   );
-  const bad = regressions(base, m);
+  const found = regressions(base, m);
+  // CI's measurement is the reference for coverage; laptop numbers differ slightly.
+  const bad = IN_CI ? [...found.counts, ...found.coverage] : [...found.counts];
+  if (!IN_CI && found.coverage.length > 0) {
+    console.warn("Coverage below CI baseline (warning only outside CI; CI is the reference):");
+    for (const w of found.coverage) console.warn("  - " + w);
+  }
   if (m.tests_failed) bad.unshift("cargo test failed; fix the failing tests first");
   if (bad.length > 0) {
     console.error("Test baseline check FAILED:");
