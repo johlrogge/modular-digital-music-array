@@ -110,10 +110,24 @@ async function measureTests(withCoverage: boolean) {
 
   const prefix = withCoverage ? covPrefix() : "";
   if (withCoverage) {
-    const clean = await sh(`export CARGO_TARGET_DIR='${COV_TARGET_DIR}' && ` + cargo("llvm-cov clean --workspace"));
-    if (clean.code !== 0) {
-      console.error(clean.stderr);
-      throw new Error("cargo llvm-cov clean failed");
+    // Brute force: llvm-cov clean / cargo clean -p miss stale test binaries under the
+    // polylith-generated manifest, and llvm-cov then maps fresh profraw to stale objects.
+    await Deno.remove(COV_TARGET_DIR, { recursive: true }).catch((e) => {
+      if (!(e instanceof Deno.errors.NotFound)) throw e;
+    });
+    const stale: string[] = [];
+    try {
+      for await (const e of Deno.readDir(COV_TARGET_DIR)) {
+        if (e.isFile && e.name.endsWith(".profraw")) stale.push(e.name);
+      }
+    } catch (e) {
+      if (!(e instanceof Deno.errors.NotFound)) throw e;
+    }
+    if (stale.length > 0) {
+      throw new Error(
+        `removing the coverage dir left ${stale.length} .profraw file(s) in ${COV_TARGET_DIR}; ` +
+          "coverage would merge stale data and not be deterministic",
+      );
     }
   }
 

@@ -225,6 +225,7 @@ jobs:
           ~/.cargo/registry
           ~/.cargo/git
           target
+          !target/llvm-cov-target
         key: cargo-aarch64-${{ hashFiles('**/Cargo.lock') }}
         restore-keys: cargo-aarch64-
 

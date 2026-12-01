@@ -55,6 +55,8 @@ file covers it.
 once, instrumented by `cargo-llvm-cov` (show-env flow, separate target dir
 `target/llvm-cov-target`), which yields both the test counts and the coverage.
 `update` only runs the tests, uninstrumented, for the counts.
+Each measurement starts from an empty coverage build dir (deleted first; slower, but deterministic, and it fails if stale `.profraw` remain).
+CI does not cache `target/llvm-cov-target`, so stale coverage artifacts are never restored.
 The laptop-only GUI crates `dj-workspace` and `bevy-app` are in the dev
 profile but excluded (`EXCLUDED_CRATES` in the script), since CI cannot build
 them. Without `cargo-llvm-cov` the script fails when `CI` is set and only
