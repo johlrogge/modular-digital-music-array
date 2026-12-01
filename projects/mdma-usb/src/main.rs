@@ -1,9 +1,18 @@
 use clap::Parser;
 use color_eyre::Result;
+use std::sync::Arc;
 
+mod hardware;
+mod identify;
+mod poller;
 mod service;
+mod table;
 
 use ::service::{ServiceConfig, ServiceSockets};
+use hardware::{Mounts, RealHardware};
+use poller::{Poller, SystemClock, POLL_INTERVAL};
+use service::UsbService;
+use table::DeviceTable;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -15,6 +24,10 @@ struct Args {
     /// NNG IPC socket path
     #[arg(long, default_value = "ipc:///run/mdma/sources/usb.sock")]
     socket: String,
+
+    /// The admin service, which lists, mounts and unmounts removable media
+    #[arg(long, default_value = "ipc:///run/mdma/admin.sock")]
+    admin_socket: String,
 }
 
 fn main() -> Result<()> {
@@ -28,12 +41,31 @@ fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
-    tracing::info!(socket = %args.socket, "Starting MDMA USB service");
+    tracing::info!(socket = %args.socket, admin = %args.admin_socket, "Starting MDMA USB service");
 
     let ServiceSockets { rep_socket, .. } = ::service::create_sockets(&ServiceConfig {
         socket_address: args.socket,
         event_address: None,
     })?;
+
+    let mounts = Arc::new(Mounts::new(RealHardware::connect(&args.admin_socket)?));
+    let table = DeviceTable::default();
+    // What a run that died between a mount and its unmount left behind.
+    poller::unmount_leftovers(&mounts);
+    let poller = Poller::new(Arc::clone(&mounts), table.clone(), POLL_INTERVAL);
+    let polling = std::thread::Builder::new()
+        .name("usb-poll".into())
+        .spawn(move || poller::run(poller, &SystemClock::new()))?;
+    // Without its poll thread the service would answer from a table that never changes: if the
+    // thread ends (it panicked), exit, and runit starts the service again.
+    std::thread::Builder::new()
+        .name("usb-poll-watch".into())
+        .spawn(move || {
+            let _ = polling.join();
+            tracing::error!("the poll thread ended; exiting so that the service is restarted");
+            std::process::exit(1);
+        })?;
+    let service = UsbService::new(mounts, table);
 
     loop {
         let request = match rep_socket.recv() {
@@ -45,7 +77,7 @@ fn main() -> Result<()> {
                 return Err(color_eyre::eyre::eyre!("NNG recv error: {e}"));
             }
         };
-        let reply = serde_json::to_vec(&service::answer(request.as_slice()))?;
+        let reply = serde_json::to_vec(&service.answer(request.as_slice()))?;
         if let Err((_, e)) = rep_socket.send(nng::Message::from(&reply[..])) {
             tracing::error!(error = %e, "Failed to send reply");
         }

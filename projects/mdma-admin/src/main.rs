@@ -1,3 +1,4 @@
+mod removable;
 mod service;
 
 use clap::Parser;

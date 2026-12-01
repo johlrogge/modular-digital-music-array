@@ -1,23 +1,23 @@
 {
   "measured_at": "2026-12-01",
-  "commit": "8bbaa06f",
+  "commit": "580a36bc",
   "coverage_commit": "8bbaa06f",
-  "console_js_tests": 196,
+  "console_js_tests": 209,
   "crates": {
     "acid-client": {
-      "tests": 12,
+      "tests": 18,
       "line_coverage_pct": 89.41
     },
     "acid-protocol": {
-      "tests": 22,
+      "tests": 33,
       "line_coverage_pct": 95.48
     },
     "acid-service": {
-      "tests": 8,
+      "tests": 17,
       "line_coverage_pct": 83.79
     },
     "admin-ipc-protocol": {
-      "tests": 14,
+      "tests": 17,
       "line_coverage_pct": 98.48
     },
     "audio-decoder": {
@@ -80,8 +80,12 @@
       "tests": 27,
       "line_coverage_pct": 91.21
     },
+    "device-registry": {
+      "tests": 5,
+      "line_coverage_pct": null
+    },
     "event-protocol": {
-      "tests": 24,
+      "tests": 27,
       "line_coverage_pct": 98.02
     },
     "fact-replica": {
@@ -117,7 +121,7 @@
       "line_coverage_pct": 54.14
     },
     "library-ipc-protocol": {
-      "tests": 134,
+      "tests": 138,
       "line_coverage_pct": 97.2
     },
     "library-projection": {
@@ -129,7 +133,7 @@
       "line_coverage_pct": 95.66
     },
     "library-service": {
-      "tests": 391,
+      "tests": 398,
       "line_coverage_pct": 95.81
     },
     "library-service-stub": {
@@ -145,7 +149,7 @@
       "line_coverage_pct": 0
     },
     "mdma-admin": {
-      "tests": 8,
+      "tests": 39,
       "line_coverage_pct": 39.75
     },
     "mdma-audio": {
@@ -165,7 +169,7 @@
       "line_coverage_pct": 63.02
     },
     "mdma-cli": {
-      "tests": 562,
+      "tests": 577,
       "line_coverage_pct": 77.37
     },
     "mdma-client": {
@@ -173,7 +177,7 @@
       "line_coverage_pct": 81.47
     },
     "mdma-console": {
-      "tests": 361,
+      "tests": 426,
       "line_coverage_pct": 91.09
     },
     "mdma-gateway": {
@@ -193,7 +197,7 @@
       "line_coverage_pct": 70.93
     },
     "mdma-usb": {
-      "tests": 4,
+      "tests": 31,
       "line_coverage_pct": null
     },
     "media-client": {
@@ -240,6 +244,10 @@
       "tests": 6,
       "line_coverage_pct": 93.81
     },
+    "recorder-import": {
+      "tests": 59,
+      "line_coverage_pct": null
+    },
     "rekordbox-roundtrip": {
       "tests": 93,
       "line_coverage_pct": 97.23
@@ -247,6 +255,10 @@
     "rekordbox-xml": {
       "tests": 101,
       "line_coverage_pct": 99.22
+    },
+    "removable-media": {
+      "tests": 30,
+      "line_coverage_pct": null
     },
     "rpi-eeprom": {
       "tests": 28,
@@ -261,7 +273,7 @@
       "line_coverage_pct": 86.11
     },
     "source-protocol": {
-      "tests": 60,
+      "tests": 62,
       "line_coverage_pct": 97.05
     },
     "storage_primitives": {
@@ -283,6 +295,10 @@
     "tui-base": {
       "tests": 6,
       "line_coverage_pct": 57.32
+    },
+    "usb-protocol": {
+      "tests": 9,
+      "line_coverage_pct": null
     },
     "wifi-config": {
       "tests": 56,

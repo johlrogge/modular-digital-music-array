@@ -1,0 +1,543 @@
+//! The device half of the USB source's protocol (ADR-039 §2, §4.3): which media are attached,
+//! what each is, and what a recorder card holds.
+//!
+//! Slice U1/R1 only lists. Every medium is [`DeviceState::Unregistered`] or
+//! [`DeviceState::Unreadable`]: nothing is registered yet, so nothing is ever acted on.
+//! `Registered` and `Conflict` come with the registry.
+
+use recorder_import::{CardListing, RecorderProfile};
+use removable_media::{
+    ByteSize, Filesystem, FsUuid, KernelName, RemovableDevice, UsbId, UsbSerial, VolumeLabel,
+};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::str::FromStr;
+use thiserror::Error;
+use uuid::Uuid;
+
+/// The identity of a registered medium: written to `/.mdma/device.json` at registration, the
+/// only thing on a medium that identifies it (ADR-039 §2.2). Nothing else does: labels collide by
+/// design and the recorder writes one filesystem UUID to every card it formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct DeviceId(Uuid);
+
+impl DeviceId {
+    pub fn new(id: Uuid) -> Self {
+        Self(id)
+    }
+
+    pub fn uuid(&self) -> Uuid {
+        self.0
+    }
+}
+
+impl FromStr for DeviceId {
+    type Err = uuid::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        s.parse().map(Self)
+    }
+}
+
+impl fmt::Display for DeviceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0.hyphenated())
+    }
+}
+
+/// What can be told about a medium without trusting it: for display and suggestions, never
+/// identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceFingerprint {
+    pub usb_id: UsbId,
+    pub usb_serial: Option<UsbSerial>,
+    pub fs: Option<Filesystem>,
+    pub fs_uuid: Option<FsUuid>,
+    pub label: Option<VolumeLabel>,
+    pub size: ByteSize,
+}
+
+impl From<&RemovableDevice> for DeviceFingerprint {
+    fn from(device: &RemovableDevice) -> Self {
+        Self {
+            usb_id: device.usb_id,
+            usb_serial: device.usb_serial.clone(),
+            fs: device.fs.clone(),
+            fs_uuid: device.uuid.clone(),
+            label: device.label.clone(),
+            size: device.size,
+        }
+    }
+}
+
+/// What a medium looks like it could be registered as. A suggestion only: it never acts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "role", rename_all = "snake_case")]
+pub enum RoleSuggestion {
+    /// A recorder's card, by its label and layout.
+    Recordings { profile: RecorderProfile },
+}
+
+impl fmt::Display for RoleSuggestion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RoleSuggestion::Recordings { .. } => f.write_str("recordings"),
+        }
+    }
+}
+
+/// Why a medium could not be identified.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)]
+#[serde(tag = "cause", rename_all = "snake_case")]
+pub enum UnreadableCause {
+    #[error("no medium")]
+    NoMedium,
+    #[error("filesystem {} is not supported (only vfat and exfat)", .filesystem.as_ref().map_or("unknown".to_string(), |fs| fs.to_string()))]
+    UnsupportedFilesystem { filesystem: Option<Filesystem> },
+    #[error("{message}")]
+    Failed { message: String },
+}
+
+/// What mdma-usb made of an attached medium.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum DeviceState {
+    /// Not registered, so only offered for registration. `marker` is the id a previous
+    /// registration left on the medium, when it carries one that can be read.
+    Unregistered {
+        marker: Option<DeviceId>,
+        suggestion: Option<RoleSuggestion>,
+    },
+    Unreadable {
+        #[serde(flatten)]
+        cause: UnreadableCause,
+    },
+}
+
+/// One attached medium.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceEntry {
+    pub device: KernelName,
+    pub fingerprint: DeviceFingerprint,
+    pub state: DeviceState,
+}
+
+impl DeviceEntry {
+    /// The name a person knows it by: its label, else its kernel name.
+    pub fn name(&self) -> String {
+        self.fingerprint
+            .label
+            .as_ref()
+            .map_or_else(|| self.device.to_string(), |label| label.to_string())
+    }
+
+    /// One line: `DR-40X (unregistered, suggested: recordings)`.
+    pub fn summary(&self) -> String {
+        let state = match &self.state {
+            DeviceState::Unregistered {
+                suggestion: Some(suggestion),
+                ..
+            } => format!("unregistered, suggested: {suggestion}"),
+            DeviceState::Unregistered {
+                suggestion: None, ..
+            } => "unregistered".to_string(),
+            DeviceState::Unreadable { cause } => format!("unreadable: {cause}"),
+        };
+        format!("{} ({state})", self.name())
+    }
+}
+
+/// Why a string is not a device reference.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("a device is named by its kernel name or its label, which cannot be empty, have spaces at either end or contain control characters")]
+pub struct DeviceRefError;
+
+/// What a person typed to name a device: a kernel name (`sda1`) or a label (`DR-40X`). On the
+/// wire it is the text, read back the same way: a kernel name if it is one, else a label.
+///
+/// Either matches an attached medium by its kernel name, or by its label without regard to case
+/// (a label that looks like a kernel name, `usb`, is still found), and must match exactly one
+/// medium (ADR-019 §2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub enum DeviceRef {
+    Kernel(KernelName),
+    Label(VolumeLabel),
+}
+
+impl DeviceRef {
+    pub fn as_str(&self) -> &str {
+        match self {
+            DeviceRef::Kernel(name) => name.as_str(),
+            DeviceRef::Label(label) => label.as_str(),
+        }
+    }
+
+    fn names(&self, entry: &DeviceEntry) -> bool {
+        let text = self.as_str();
+        let by_label = entry
+            .fingerprint
+            .label
+            .as_ref()
+            .is_some_and(|label| label.as_str().eq_ignore_ascii_case(text));
+        match self {
+            DeviceRef::Kernel(name) => &entry.device == name || by_label,
+            DeviceRef::Label(_) => by_label,
+        }
+    }
+}
+
+impl FromStr for DeviceRef {
+    type Err = DeviceRefError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match KernelName::new(s) {
+            Ok(name) => Ok(DeviceRef::Kernel(name)),
+            Err(_) => VolumeLabel::parse(s)
+                .map(DeviceRef::Label)
+                .map_err(|_| DeviceRefError),
+        }
+    }
+}
+
+impl TryFrom<String> for DeviceRef {
+    type Error = DeviceRefError;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        text.parse()
+    }
+}
+
+impl From<DeviceRef> for String {
+    fn from(device: DeviceRef) -> Self {
+        device.as_str().to_string()
+    }
+}
+
+impl fmt::Display for DeviceRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Why a request about devices was not answered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)]
+#[serde(tag = "error", rename_all = "snake_case")]
+pub enum DevicesError {
+    #[error("no attached device is named {device}")]
+    NotFound { device: DeviceRef },
+    #[error(
+        "{device} names more than one attached device ({}); use a kernel name",
+        .candidates.iter().map(|c| c.as_str()).collect::<Vec<_>>().join(", ")
+    )]
+    Ambiguous {
+        device: DeviceRef,
+        candidates: Vec<KernelName>,
+    },
+}
+
+/// The one attached medium `device` names, or why none does.
+pub fn resolve<'a>(
+    entries: &'a [DeviceEntry],
+    device: &DeviceRef,
+) -> Result<&'a DeviceEntry, DevicesError> {
+    let mut named = entries.iter().filter(|entry| device.names(entry));
+    match (named.next(), named.next()) {
+        (Some(entry), None) => Ok(entry),
+        (None, _) => Err(DevicesError::NotFound {
+            device: device.clone(),
+        }),
+        (Some(first), Some(second)) => Err(DevicesError::Ambiguous {
+            device: device.clone(),
+            candidates: [first, second]
+                .into_iter()
+                .chain(named)
+                .map(|entry| entry.device.clone())
+                .collect(),
+        }),
+    }
+}
+
+/// Requests about devices (`SourceRequest::Devices`). Tagged `op`: the envelope it travels in is
+/// already tagged `type`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op")]
+pub enum DevicesRequest {
+    /// Every attached medium. Answer with `DevicesResponse::Devices`.
+    ListDevices,
+    /// One medium, and what it holds when it looks like a recorder's card (listed read-only,
+    /// taking the card's chunk headers and nothing else). Answer with
+    /// `DevicesResponse::DeviceStatus`.
+    GetDeviceStatus { device: DeviceRef },
+}
+
+/// What a medium holds, as far as the suggestion tells how to look.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "detail", rename_all = "snake_case")]
+pub enum DeviceDetail {
+    /// Nothing to list: the medium has no suggested role, or cannot be read.
+    None,
+    /// A recorder's card, with its takes joined into recordings.
+    Recordings { listing: CardListing },
+    /// A recorder's card whose listing failed.
+    ListingFailed { message: String },
+}
+
+/// One medium and its detail.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceStatus {
+    pub entry: DeviceEntry,
+    #[serde(flatten)]
+    pub detail: DeviceDetail,
+}
+
+/// Answers to a [`DevicesRequest`], tagged `op` like it: the answer to `ListDevices` is
+/// `Devices`, the answer to `GetDeviceStatus` is `DeviceStatus`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op")]
+pub enum DevicesResponse {
+    Devices { devices: Vec<DeviceEntry> },
+    DeviceStatus { status: DeviceStatus },
+    Error { error: DevicesError },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pretty_assertions::assert_eq;
+
+    pub(crate) fn entry(device: &str, label: Option<&str>, state: DeviceState) -> DeviceEntry {
+        DeviceEntry {
+            device: KernelName::new(device).unwrap(),
+            fingerprint: DeviceFingerprint {
+                usb_id: "058f:6335".parse().unwrap(),
+                usb_serial: Some(UsbSerial::new("058F63356336")),
+                fs: Some(Filesystem::Exfat),
+                fs_uuid: Some(FsUuid::new("0123-4567")),
+                label: label.map(VolumeLabel::new),
+                size: ByteSize::new(31_914_983_424),
+            },
+            state,
+        }
+    }
+
+    fn suggested() -> DeviceState {
+        DeviceState::Unregistered {
+            marker: None,
+            suggestion: Some(RoleSuggestion::Recordings {
+                profile: RecorderProfile::Dr40x,
+            }),
+        }
+    }
+
+    fn reference(text: &str) -> DeviceRef {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn a_recorder_card_is_summarised_with_its_suggestion() {
+        assert_eq!(
+            entry("sda1", Some("DR-40X"), suggested()).summary(),
+            "DR-40X (unregistered, suggested: recordings)"
+        );
+    }
+
+    #[test]
+    fn a_medium_without_a_label_is_named_by_its_kernel_name() {
+        let plain = DeviceState::Unregistered {
+            marker: None,
+            suggestion: None,
+        };
+        assert_eq!(entry("sdb1", None, plain).summary(), "sdb1 (unregistered)");
+        let unreadable = DeviceState::Unreadable {
+            cause: UnreadableCause::UnsupportedFilesystem {
+                filesystem: Some(Filesystem::Other("ntfs".into())),
+            },
+        };
+        assert_eq!(
+            entry("sdc1", Some("BACKUP"), unreadable).summary(),
+            "BACKUP (unreadable: filesystem ntfs is not supported (only vfat and exfat))"
+        );
+        let none = DeviceState::Unreadable {
+            cause: UnreadableCause::NoMedium,
+        };
+        assert_eq!(
+            entry("sdd", None, none).summary(),
+            "sdd (unreadable: no medium)"
+        );
+    }
+
+    #[test]
+    fn a_device_is_found_by_kernel_name_or_label_without_regard_to_case() {
+        let entries = [
+            entry("sda1", Some("DR-40X"), suggested()),
+            entry("sdb1", Some("MUSIC"), suggested()),
+        ];
+        for typed in ["sda1", "DR-40X", "dr-40x"] {
+            assert_eq!(
+                resolve(&entries, &reference(typed))
+                    .unwrap()
+                    .device
+                    .as_str(),
+                "sda1"
+            );
+        }
+        assert_eq!(
+            resolve(&entries, &reference("nothing")),
+            Err(DevicesError::NotFound {
+                device: reference("nothing")
+            })
+        );
+    }
+
+    #[test]
+    fn a_label_two_media_share_names_neither() {
+        // Two DR-40X cards at once: the label is ambiguous, the kernel name is not.
+        let entries = [
+            entry("sda1", Some("DR-40X"), suggested()),
+            entry("sdb1", Some("DR-40X"), suggested()),
+        ];
+        let error = resolve(&entries, &reference("DR-40X")).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "DR-40X names more than one attached device (sda1, sdb1); use a kernel name"
+        );
+        assert_eq!(
+            resolve(&entries, &reference("sdb1"))
+                .unwrap()
+                .device
+                .as_str(),
+            "sdb1"
+        );
+    }
+
+    #[test]
+    fn a_reference_is_a_kernel_name_if_it_can_be_one_and_a_label_otherwise() {
+        assert!(matches!(reference("sda1"), DeviceRef::Kernel(_)));
+        assert!(matches!(reference("DR-40X"), DeviceRef::Label(_)));
+        assert!(matches!(reference("MY CARD"), DeviceRef::Label(_)));
+        for bad in ["", "  ", " DR-40X", "a\nb", "\0"] {
+            assert!(bad.parse::<DeviceRef>().is_err(), "{bad:?}");
+        }
+        assert!(serde_json::from_str::<DeviceRef>("\"\"").is_err());
+        // On the wire it is the text, and reads back as the same kind.
+        for text in ["sda1", "DR-40X"] {
+            let json = serde_json::to_string(&reference(text)).unwrap();
+            assert_eq!(json, format!("\"{text}\""));
+            assert_eq!(
+                serde_json::from_str::<DeviceRef>(&json).unwrap(),
+                reference(text)
+            );
+        }
+    }
+
+    #[test]
+    fn a_label_that_looks_like_a_kernel_name_is_still_found_by_its_label() {
+        let entries = [entry("sda1", Some("USB"), suggested())];
+        assert!(matches!(reference("usb"), DeviceRef::Kernel(_)));
+        assert_eq!(
+            resolve(&entries, &reference("usb"))
+                .unwrap()
+                .device
+                .as_str(),
+            "sda1"
+        );
+        assert_eq!(
+            resolve(&entries, &reference("USB"))
+                .unwrap()
+                .device
+                .as_str(),
+            "sda1"
+        );
+    }
+
+    #[test]
+    fn a_kernel_name_and_a_label_that_spell_the_same_are_ambiguous() {
+        // A card labelled "sdb1" in sda1, and the device sdb1: `sdb1` names both.
+        let entries = [
+            entry("sda1", Some("sdb1"), suggested()),
+            entry("sdb1", Some("OTHER"), suggested()),
+        ];
+        let error = resolve(&entries, &reference("sdb1")).unwrap_err();
+        assert!(matches!(error, DevicesError::Ambiguous { .. }), "{error}");
+    }
+
+    #[test]
+    fn requests_and_answers_roundtrip_on_the_wire() {
+        let request = DevicesRequest::GetDeviceStatus {
+            device: reference("DR-40X"),
+        };
+        let json = serde_json::to_string(&request).unwrap();
+        assert_eq!(json, r#"{"op":"GetDeviceStatus","device":"DR-40X"}"#);
+        assert_eq!(
+            serde_json::from_str::<DevicesRequest>(&json).unwrap(),
+            request
+        );
+        assert_eq!(
+            serde_json::to_string(&DevicesRequest::ListDevices).unwrap(),
+            r#"{"op":"ListDevices"}"#
+        );
+
+        let list = DevicesResponse::Devices {
+            devices: vec![
+                entry("sda1", Some("DR-40X"), suggested()),
+                entry(
+                    "sdb1",
+                    None,
+                    DeviceState::Unreadable {
+                        cause: UnreadableCause::Failed {
+                            message: "mount failed".into(),
+                        },
+                    },
+                ),
+            ],
+        };
+        let json = serde_json::to_string(&list).unwrap();
+        assert!(json.starts_with(r#"{"op":"Devices","devices":["#), "{json}");
+        assert_eq!(
+            serde_json::from_str::<DevicesResponse>(&json).unwrap(),
+            list
+        );
+
+        let status = DevicesResponse::DeviceStatus {
+            status: DeviceStatus {
+                entry: entry("sda1", Some("DR-40X"), suggested()),
+                detail: DeviceDetail::ListingFailed {
+                    message: "boom".into(),
+                },
+            },
+        };
+        let json = serde_json::to_string(&status).unwrap();
+        assert!(
+            json.starts_with(r#"{"op":"DeviceStatus","status":{"#),
+            "{json}"
+        );
+        assert_eq!(
+            serde_json::from_str::<DevicesResponse>(&json).unwrap(),
+            status
+        );
+
+        let error = DevicesResponse::Error {
+            error: DevicesError::NotFound {
+                device: reference("x"),
+            },
+        };
+        let json = serde_json::to_string(&error).unwrap();
+        assert_eq!(
+            serde_json::from_str::<DevicesResponse>(&json).unwrap(),
+            error
+        );
+    }
+
+    #[test]
+    fn a_device_id_reads_and_writes_a_uuid() {
+        let id: DeviceId = "67e55044-10b1-426f-9247-bb680e5fe0c8".parse().unwrap();
+        assert_eq!(id.to_string(), "67e55044-10b1-426f-9247-bb680e5fe0c8");
+        assert_eq!(
+            serde_json::to_string(&id).unwrap(),
+            "\"67e55044-10b1-426f-9247-bb680e5fe0c8\""
+        );
+        assert!("not-a-uuid".parse::<DeviceId>().is_err());
+    }
+}

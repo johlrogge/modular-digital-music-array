@@ -10,8 +10,8 @@ use color_eyre::Result;
 use hicli::{Arg, Success};
 use mdma_client::{SourceClient, SourceName, SourceRequestError};
 use source_protocol::{
-    CheckPhase, ItemCheckOutcome, ItemCheckResult, QueueState, QueueStatus, RequestKind,
-    SourceConfig, SourceDescription, SourceError, SourceRequest, SourceResponse,
+    Capability, CheckPhase, ItemCheckOutcome, ItemCheckResult, QueueState, QueueStatus,
+    RequestKind, SourceConfig, SourceDescription, SourceError, SourceRequest, SourceResponse,
 };
 use std::convert::Infallible;
 use std::str::FromStr;
@@ -131,9 +131,73 @@ pub(crate) fn list(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
+/// The capability as it is written on the wire (`devices`), for messages.
+fn capability_word(capability: Capability) -> String {
+    serde_json::to_value(capability)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_else(|| format!("{capability:?}"))
+}
+
+/// The one of `described` whose capabilities include `capability`. Clients address what a source
+/// can do, not what it is called (ADR-038 §6.5.5): none is "not installed", several is not a
+/// guess.
+pub(crate) fn pick_with(
+    described: &[(SourceName, SourceDescription)],
+    capability: Capability,
+) -> Result<SourceName> {
+    let word = capability_word(capability);
+    let mut found = described
+        .iter()
+        .filter(|(_, description)| description.capabilities.contains(&capability))
+        .map(|(name, _)| name);
+    match (found.next(), found.next()) {
+        (Some(name), None) => Ok(name.clone()),
+        (None, _) => Err(eyre!(
+            "no source on this node has the '{word}' capability (is its plugin installed?)"
+        )),
+        (Some(first), Some(second)) => {
+            let names: Vec<String> = [first, second]
+                .into_iter()
+                .chain(found)
+                .map(|name| name.to_string())
+                .collect();
+            Err(eyre!(
+                "several sources have the '{word}' capability: {}",
+                names.join(", ")
+            ))
+        }
+    }
+}
+
+/// The source on the node that has `capability`, found by asking every source what it is
+/// (`Describe`): a source that does not answer is not a candidate. Exactly one must match.
+/// Requests to the returned client wait at most `timeout`.
+pub(crate) fn source_with(
+    ctx: &Ctx,
+    capability: Capability,
+    timeout: Option<std::time::Duration>,
+) -> Result<(SourceName, SourceClient)> {
+    let gateway = ctx.node().gateway()?;
+    let names = mdma_client::list_available_sources(gateway.as_deref(), ctx.node().sources_dir()?)
+        .map_err(display_error)?;
+    let mut described = Vec::new();
+    for name in names {
+        let client = ctx.node().source(name.as_str(), None)?;
+        if let Ok(SourceResponse::Description(description)) =
+            client.request(&name, &SourceRequest::Describe)
+        {
+            described.push((name, description));
+        }
+    }
+    let name = pick_with(&described, capability)?;
+    let client = ctx.node().source(name.as_str(), timeout)?;
+    Ok((name, client))
+}
+
 /// Send `request` to the source `name` and interpret the reply with
 /// [`interpret_source`]; error responses are reported as they are.
-fn source_call<T>(
+pub(crate) fn source_call<T>(
     source: &SourceClient,
     name: &SourceName,
     request: &SourceRequest,
@@ -1087,6 +1151,48 @@ mod tests {
 
     use playlist_import::sanitize_playlist_name;
     use pretty_assertions::assert_eq;
+
+    fn with_capabilities(
+        name: &str,
+        capabilities: &[Capability],
+    ) -> (SourceName, SourceDescription) {
+        let name = SourceName::new(name).unwrap();
+        let description = SourceDescription {
+            name: name.clone(),
+            capabilities: capabilities.iter().copied().collect(),
+            ..described(&[])
+        };
+        (name, description)
+    }
+
+    #[test]
+    fn the_source_that_can_do_it_is_found_by_what_it_can_do() {
+        let sources = [
+            with_capabilities("bandcamp", &[Capability::Purchases]),
+            with_capabilities("usb", &[Capability::Devices]),
+        ];
+        assert_eq!(
+            pick_with(&sources, Capability::Devices).unwrap().as_str(),
+            "usb"
+        );
+    }
+
+    #[test]
+    fn no_source_that_can_is_not_installed_and_several_is_not_a_guess() {
+        let none = [with_capabilities("bandcamp", &[Capability::Purchases])];
+        assert_eq!(
+            failure_text(pick_with(&none, Capability::Devices)),
+            "no source on this node has the 'devices' capability (is its plugin installed?)"
+        );
+        let two = [
+            with_capabilities("usb", &[Capability::Devices]),
+            with_capabilities("stick", &[Capability::Devices, Capability::Config]),
+        ];
+        assert_eq!(
+            failure_text(pick_with(&two, Capability::Devices)),
+            "several sources have the 'devices' capability: usb, stick"
+        );
+    }
 
     #[test]
     fn source_value_args_parse_any_text() {

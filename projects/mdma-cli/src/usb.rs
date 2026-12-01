@@ -1,0 +1,552 @@
+//! `mdma usb`: the removable media attached to the node, and what a recorder's card holds.
+//!
+//! Read-only: nothing here registers, imports or writes anything. The source is found by what it
+//! can do (the `Devices` capability), not by its name.
+
+use crate::ctx::Ctx;
+use crate::source::{source_call, source_with};
+use chrono::Duration;
+use color_eyre::eyre::eyre;
+use color_eyre::Result;
+use hicli::Arg;
+use recorder_import::Chain;
+use source_protocol::{Capability, DevicesRequest, DevicesResponse, SourceRequest, SourceResponse};
+use std::time::Duration as StdDuration;
+use usb_protocol::{DeviceDetail, DeviceEntry, DeviceRef, DeviceState, DeviceStatus};
+
+/// Listing a card mounts it and reads a header per file: slower than a ping.
+const USB_TIMEOUT: StdDuration = StdDuration::from_secs(30);
+
+/// A device: its kernel name (`sda1`) or its label (`DR-40X`, any case)
+#[derive(Debug, Clone, PartialEq, Eq, Arg)]
+#[arg(positional = "DEVICE")]
+pub(crate) struct DeviceArg(pub DeviceRef);
+
+impl std::str::FromStr for DeviceArg {
+    type Err = usb_protocol::DeviceRefError;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        s.parse().map(Self)
+    }
+}
+
+/// Ask the source that has the `Devices` capability `request` and read its answer: an error
+/// answer is the failure.
+fn ask(ctx: &Ctx, request: DevicesRequest) -> Result<DevicesResponse> {
+    let (name, source) = source_with(ctx, Capability::Devices, Some(USB_TIMEOUT))?;
+    let response = source_call(
+        &source,
+        &name,
+        &SourceRequest::Devices(request),
+        |response| match response {
+            SourceResponse::Devices(response) => Some(response),
+            _ => None,
+        },
+    )?;
+    match response {
+        DevicesResponse::Error { error } => Err(eyre!("{error}")),
+        response => Ok(response),
+    }
+}
+
+fn plural(count: usize, noun: &str) -> String {
+    let s = if count == 1 { "" } else { "s" };
+    format!("{count} {noun}{s}")
+}
+
+/// `1h02m10s`, `8m19s`, `42s`: whole seconds.
+fn duration_text(duration: Duration) -> String {
+    let seconds = duration.num_seconds().max(0);
+    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    match (hours, minutes) {
+        (0, 0) => format!("{seconds}s"),
+        (0, _) => format!("{minutes}m{seconds:02}s"),
+        _ => format!("{hours}h{minutes:02}m{seconds:02}s"),
+    }
+}
+
+/// One line of `devices`: where the medium is and what it is.
+pub(crate) fn device_line(entry: &DeviceEntry) -> String {
+    let fingerprint = &entry.fingerprint;
+    let fs = fingerprint
+        .fs
+        .as_ref()
+        .map_or("unknown filesystem".to_string(), |fs| fs.to_string());
+    format!(
+        "{:<8} {}  {fs}, {}",
+        entry.device.as_str(),
+        entry.summary(),
+        fingerprint.size
+    )
+}
+
+/// One line of `show` for one recording: when it started, how long it is, its files. The time is
+/// the recorder's own wall clock, as it reads on the recorder.
+fn chain_line(chain: &Chain) -> String {
+    let first = chain.first();
+    // An edited first file has no start time: its name still has the day.
+    let when = match first.started() {
+        Some(started) => started.naive().format("%Y-%m-%d %H:%M").to_string(),
+        None => format!("{} --:--", first.name.date),
+    };
+    let files = match chain.parts() {
+        [only] => only.name.file_name(),
+        parts => format!(
+            "{} .. {} ({})",
+            first.name.file_name(),
+            chain.last().name.file_name(),
+            plural(parts.len(), "part")
+        ),
+    };
+    let mut notes = Vec::new();
+    if chain.continuation_missing() {
+        notes.push("continuation missing");
+    }
+    if chain.parts().iter().any(|part| part.edited) {
+        notes.push("edited");
+    }
+    let notes = if notes.is_empty() {
+        String::new()
+    } else {
+        format!("  [{}]", notes.join(", "))
+    };
+    format!(
+        "  {when}  {:>9}  {files}{notes}",
+        duration_text(chain.duration())
+    )
+}
+
+/// The lines of `show`: the medium, then what it holds.
+pub(crate) fn show_lines(status: &DeviceStatus) -> Vec<String> {
+    let entry = &status.entry;
+    let mut lines = vec![entry.summary(), format!("  {}", device_line(entry))];
+    if let DeviceState::Unregistered {
+        marker: Some(marker),
+        ..
+    } = &entry.state
+    {
+        lines.push(format!("  carries the marker {marker}"));
+    }
+    match &status.detail {
+        DeviceDetail::None => {}
+        DeviceDetail::ListingFailed { message } => {
+            lines.push(format!("  cannot list the card: {message}"));
+        }
+        DeviceDetail::Recordings { listing } => {
+            let files: usize = listing.chains.iter().map(|chain| chain.parts().len()).sum();
+            lines.push(format!(
+                "  {} in {} ({})",
+                plural(listing.chains.len(), "recording"),
+                plural(files, "file"),
+                listing.profile
+            ));
+            lines.push(String::new());
+            lines.extend(listing.chains.iter().map(chain_line));
+            for unreadable in &listing.unreadable {
+                lines.push(format!(
+                    "  cannot read {}: {}",
+                    unreadable.name, unreadable.cause
+                ));
+            }
+        }
+    }
+    lines
+}
+
+/// List the attached removable media
+///
+/// A medium nobody has registered is offered for registration only; nothing on it is read
+/// beyond its marker and layout.
+///
+/// # Examples
+///
+/// ```sh
+/// mdma usb devices
+/// ```
+#[hicli::command]
+pub(crate) fn devices(ctx: &Ctx) -> Result<()> {
+    let DevicesResponse::Devices { devices: entries } = ask(ctx, DevicesRequest::ListDevices)?
+    else {
+        return Err(eyre!("Unexpected response from the devices source"));
+    };
+    if entries.is_empty() {
+        println!("No removable media attached");
+    }
+    for entry in &entries {
+        println!("{}", device_line(entry));
+    }
+    Ok(())
+}
+
+/// Show a medium and, for a recorder's card, its takes grouped into recordings
+///
+/// Takes a recorder split at its file size are joined into one recording. Times are the
+/// recorder's own clock. Read-only: the card is mounted read-only and only the headers of its
+/// files are read.
+///
+/// # Examples
+///
+/// ```sh
+/// mdma usb show DR-40X
+/// ```
+#[hicli::command]
+pub(crate) fn show(device: DeviceArg, ctx: &Ctx) -> Result<()> {
+    let DeviceArg(device) = device;
+    let DevicesResponse::DeviceStatus { status } =
+        ask(ctx, DevicesRequest::GetDeviceStatus { device })?
+    else {
+        return Err(eyre!("Unexpected response from the devices source"));
+    };
+    for line in show_lines(&status) {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{help, parses, run_arg, usage_error};
+    use chrono::NaiveDateTime;
+    use pretty_assertions::assert_eq;
+    use recorder_import::riff::testing::DR40X_FORMAT;
+    use recorder_import::{
+        group_chains, CardFile, CardListing, RecorderProfile, RecorderTime, Unreadable,
+    };
+    use removable_media::{ByteSize, Filesystem, FsUuid, KernelName, UsbSerial, VolumeLabel};
+    use source_protocol::{SourceDescription, SourceName, DESCRIBE_PROTO};
+    use usb_protocol::{DeviceFingerprint, RoleSuggestion};
+
+    fn entry(label: &str) -> DeviceEntry {
+        DeviceEntry {
+            device: KernelName::new("sda1").unwrap(),
+            fingerprint: DeviceFingerprint {
+                usb_id: "058f:6335".parse().unwrap(),
+                usb_serial: Some(UsbSerial::new("058F63356336")),
+                fs: Some(Filesystem::Exfat),
+                fs_uuid: Some(FsUuid::new("0123-4567")),
+                label: Some(VolumeLabel::new(label)),
+                size: ByteSize::new(31_914_983_424),
+            },
+            state: DeviceState::Unregistered {
+                marker: None,
+                suggestion: Some(RoleSuggestion::Recordings {
+                    profile: RecorderProfile::Dr40x,
+                }),
+            },
+        }
+    }
+
+    fn reading(text: &str) -> RecorderTime {
+        RecorderTime::new(NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S").unwrap())
+    }
+
+    /// A take of `audio_seconds`, or a full one, that the recorder stopped at `ended`.
+    fn take(name: &str, full: bool, audio_seconds: u64, ended: &str) -> CardFile {
+        let data_size = if full {
+            RecorderProfile::Dr40x.split_data_size()
+        } else {
+            audio_seconds * 576_000
+        };
+        CardFile {
+            name: RecorderProfile::Dr40x.parse_take_name(name).unwrap(),
+            format: DR40X_FORMAT,
+            data_size,
+            file_len: data_size + 44,
+            modified: reading(ended),
+            edited: false,
+        }
+    }
+
+    fn status(files: &[CardFile]) -> DeviceStatus {
+        DeviceStatus {
+            entry: entry("DR-40X"),
+            detail: DeviceDetail::Recordings {
+                listing: CardListing {
+                    profile: RecorderProfile::Dr40x,
+                    chains: group_chains(RecorderProfile::Dr40x, files),
+                    unreadable: vec![],
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn a_device_line_names_the_kernel_device_the_state_and_the_filesystem() {
+        assert_eq!(
+            device_line(&entry("DR-40X")),
+            "sda1     DR-40X (unregistered, suggested: recordings)  exfat, 31 GB"
+        );
+    }
+
+    #[test]
+    fn durations_are_whole_seconds_in_the_largest_units() {
+        for (seconds, text) in [
+            (0, "0s"),
+            (42, "42s"),
+            (499, "8m19s"),
+            (3726, "1h02m06s"),
+            (4241, "1h10m41s"),
+        ] {
+            assert_eq!(duration_text(Duration::seconds(seconds)), text);
+        }
+    }
+
+    #[test]
+    fn show_lists_the_card_one_line_per_recording_with_split_takes_joined() {
+        // 260302_0090 (full) and 0091 are one recording that ended 23:25:40; 0088 stands alone.
+        let lines = show_lines(&status(&[
+            take("260302_0088.wav", false, 499, "2026-03-02 22:14:42"),
+            take("260302_0090.wav", true, 0, "2026-03-02 23:17:04"),
+            take("260302_0091.wav", false, 515, "2026-03-02 23:25:40"),
+        ]));
+        assert_eq!(
+            lines,
+            [
+                "DR-40X (unregistered, suggested: recordings)",
+                "  sda1     DR-40X (unregistered, suggested: recordings)  exfat, 31 GB",
+                "  2 recordings in 3 files (dr-40x)",
+                "",
+                "  2026-03-02 22:06      8m19s  260302_0088.wav",
+                "  2026-03-02 22:14   1h10m41s  260302_0090.wav .. 260302_0091.wav (2 parts)",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_edited_take_has_no_start_time_and_a_chain_cut_short_is_flagged() {
+        // 0094 was edited after it was recorded: only its name says when. 0095 continues it.
+        let mut edited = take("260309_0094.wav", true, 0, "2026-03-11 22:23:24");
+        edited.edited = true;
+        let lines = show_lines(&status(&[
+            edited,
+            take("260310_0095.wav", false, 768, "2026-03-10 00:19:36"),
+        ]));
+        assert_eq!(
+            lines.last().unwrap(),
+            "  2026-03-09 --:--   1h14m54s  260309_0094.wav .. 260310_0095.wav (2 parts)  [edited]"
+        );
+
+        // A full take with no continuation on the card.
+        let lines = show_lines(&status(&[take(
+            "260329_0118.wav",
+            true,
+            0,
+            "2026-03-29 12:08:32",
+        )]));
+        assert_eq!(
+            lines.last().unwrap(),
+            "  2026-03-29 11:06   1h02m06s  260329_0118.wav  [continuation missing]"
+        );
+    }
+
+    #[test]
+    fn a_listing_that_failed_and_unreadable_files_are_said() {
+        let failed = DeviceStatus {
+            entry: entry("DR-40X"),
+            detail: DeviceDetail::ListingFailed {
+                message: "failed to mount sda1: no driver".into(),
+            },
+        };
+        assert_eq!(
+            show_lines(&failed)[2],
+            "  cannot list the card: failed to mount sda1: no driver"
+        );
+
+        let mut listing = status(&[]);
+        let DeviceDetail::Recordings { listing: inner } = &mut listing.detail else {
+            unreachable!()
+        };
+        inner.unreadable.push(Unreadable {
+            name: "260314_0104.wav".into(),
+            cause: "not a RIFF file".into(),
+        });
+        let lines = show_lines(&listing);
+        assert_eq!(lines[2], "  0 recordings in 0 files (dr-40x)");
+        assert_eq!(
+            lines.last().unwrap(),
+            "  cannot read 260314_0104.wav: not a RIFF file"
+        );
+    }
+
+    #[test]
+    fn a_medium_with_no_detail_is_just_described() {
+        let status = DeviceStatus {
+            entry: entry("HOLIDAY"),
+            detail: DeviceDetail::None,
+        };
+        assert_eq!(show_lines(&status).len(), 2);
+    }
+
+    #[test]
+    fn a_marker_on_the_medium_is_shown() {
+        let mut marked = entry("DR-40X");
+        marked.state = DeviceState::Unregistered {
+            marker: Some("67e55044-10b1-426f-9247-bb680e5fe0c8".parse().unwrap()),
+            suggestion: None,
+        };
+        let lines = show_lines(&DeviceStatus {
+            entry: marked,
+            detail: DeviceDetail::None,
+        });
+        assert_eq!(
+            lines[2],
+            "  carries the marker 67e55044-10b1-426f-9247-bb680e5fe0c8"
+        );
+    }
+
+    /// A context whose sources directory is `dir`, where fake sources can listen.
+    fn ctx_with_sources(dir: &std::path::Path) -> Ctx {
+        use crate::ctx::{FactsFlag, Globals, LibrarySocket, NodeFlag, PlaybackSocket, SourcesDir};
+        Ctx::with_target(
+            Globals {
+                facts: FactsFlag::given(Some(client_facts::FactsChoice::Node)),
+                node: NodeFlag(None),
+                socket: LibrarySocket(Some("ipc:///nonexistent/mdma-test/library.sock".into())),
+                playback_socket: PlaybackSocket(Some(
+                    "ipc:///nonexistent/mdma-test/playback.sock".into(),
+                )),
+                sources_dir: SourcesDir(Some(dir.to_path_buf())),
+            },
+            node_discovery::Target::LocalIpc,
+        )
+    }
+
+    fn description(name: &str, capabilities: &[Capability]) -> SourceResponse {
+        SourceResponse::Description(SourceDescription {
+            name: SourceName::new(name).unwrap(),
+            version: "1".into(),
+            proto: DESCRIBE_PROTO,
+            capabilities: capabilities.iter().copied().collect(),
+            writes: Default::default(),
+            config: None,
+        })
+    }
+
+    /// A fake source called `name` that describes itself with `capabilities` and answers
+    /// everything else with `reply`; the requests other than `Describe` it gets.
+    fn fake_source(
+        dir: &std::path::Path,
+        name: &str,
+        capabilities: &[Capability],
+        reply: SourceResponse,
+    ) -> std::sync::mpsc::Receiver<Vec<u8>> {
+        let (sent, received) = std::sync::mpsc::channel();
+        let describe = serde_json::to_vec(&description(name, capabilities)).unwrap();
+        let reply = serde_json::to_vec(&reply).unwrap();
+        crate::test_support::serve(
+            &format!("ipc://{}/{name}.sock", dir.display()),
+            move |request| match serde_json::from_slice(request) {
+                Ok(SourceRequest::Describe) => describe.clone(),
+                _ => {
+                    // The receiver may be gone: nobody wants the request.
+                    let _ = sent.send(request.to_vec());
+                    reply.clone()
+                }
+            },
+        );
+        received
+    }
+
+    #[test]
+    fn devices_are_asked_of_the_source_that_can_list_them_whatever_it_is_called() {
+        let dir = tempfile::tempdir().unwrap();
+        let received = fake_source(
+            dir.path(),
+            "sticks",
+            &[Capability::Devices],
+            SourceResponse::Devices(DevicesResponse::Devices {
+                devices: vec![entry("DR-40X")],
+            }),
+        );
+        // Another source that cannot, which is never asked for devices.
+        let other = fake_source(
+            dir.path(),
+            "bandcamp",
+            &[Capability::Purchases],
+            SourceResponse::Pong,
+        );
+        let answer = ask(&ctx_with_sources(dir.path()), DevicesRequest::ListDevices).unwrap();
+        assert_eq!(
+            answer,
+            DevicesResponse::Devices {
+                devices: vec![entry("DR-40X")]
+            }
+        );
+        let request: SourceRequest = serde_json::from_slice(&received.recv().unwrap()).unwrap();
+        assert!(matches!(
+            request,
+            SourceRequest::Devices(DevicesRequest::ListDevices)
+        ));
+        assert!(other.try_recv().is_err(), "the other source was left alone");
+    }
+
+    #[test]
+    fn an_answer_that_says_no_such_device_is_the_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing: DeviceRef = "nothing".parse().unwrap();
+        let _received = fake_source(
+            dir.path(),
+            "usb",
+            &[Capability::Devices],
+            SourceResponse::Devices(DevicesResponse::Error {
+                error: usb_protocol::DevicesError::NotFound {
+                    device: missing.clone(),
+                },
+            }),
+        );
+        let failed = ask(
+            &ctx_with_sources(dir.path()),
+            DevicesRequest::GetDeviceStatus { device: missing },
+        );
+        assert_eq!(
+            crate::test_support::failure_text(failed),
+            "no attached device is named nothing"
+        );
+    }
+
+    #[test]
+    fn a_node_where_no_source_lists_devices_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let _other = fake_source(
+            dir.path(),
+            "bandcamp",
+            &[Capability::Purchases],
+            SourceResponse::Pong,
+        );
+        let failed = ask(&ctx_with_sources(dir.path()), DevicesRequest::ListDevices);
+        assert_eq!(
+            crate::test_support::failure_text(failed),
+            "no source on this node has the 'devices' capability (is its plugin installed?)"
+        );
+    }
+
+    #[test]
+    fn the_device_argument_is_a_kernel_name_or_a_label() {
+        for typed in ["sda1", "DR-40X", "dr-40x"] {
+            assert_eq!(
+                run_arg::<DeviceArg>(&[typed]),
+                Ok(DeviceArg(typed.parse().unwrap()))
+            );
+        }
+        assert!(run_arg::<DeviceArg>(&[]).is_err());
+        assert!(run_arg::<DeviceArg>(&[""]).is_err());
+    }
+
+    #[test]
+    fn the_usb_commands_parse() {
+        assert_eq!(parses(&["usb", "devices"]), ["usb", "devices"]);
+        assert_eq!(parses(&["usb", "show", "DR-40X"]), ["usb", "show"]);
+        usage_error(&["usb", "show"]);
+        usage_error(&["usb", "register", "DR-40X"]);
+        usage_error(&["usb"]);
+    }
+
+    #[test]
+    fn the_usb_help_names_what_it_does() {
+        let text = help(&["usb", "show", "--help"]);
+        assert!(text.contains("DEVICE"), "{text}");
+        assert!(text.contains("mdma usb show DR-40X"), "{text}");
+        assert!(help(&["usb", "--help"]).contains("devices"));
+    }
+}

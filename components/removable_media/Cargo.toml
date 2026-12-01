@@ -1,0 +1,27 @@
+[package]
+name = "removable-media"
+version.workspace = true
+edition = "2021"
+authors = ["MDMA Development Team"]
+repository = "https://github.com/johlrogge/modular-digital-music-array"
+license = "MIT"
+
+[package.metadata.polylith]
+interface = "removable-media"
+
+[features]
+# `FakeSysfs`: a tempdir tree that looks like /sys/block and the udev database, for the tests
+# of every crate that scans or mounts removable media.
+test-support = ["dep:tempfile"]
+
+[dependencies]
+serde = { workspace = true }
+storage_primitives = { workspace = true }
+tempfile = { workspace = true, optional = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+pretty_assertions = { workspace = true }
+proptest = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }

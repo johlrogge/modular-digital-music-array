@@ -1,3 +1,4 @@
+use crate::removable::{self, Pins, RemovableEnv, SystemMounter};
 use admin_ipc_protocol::{AdminRequest, AdminResponse, REBOOT_REFUSED_PREFIX};
 use boot_health::{assess, gather, BootHealth};
 use nng::options::{Options, RecvTimeout, SendTimeout};
@@ -47,6 +48,19 @@ pub async fn dispatch(req: AdminRequest) -> AdminResponse {
                 }
             });
             AdminResponse::Ok
+        }
+
+        removable @ (AdminRequest::ListRemovable
+        | AdminRequest::Mount { .. }
+        | AdminRequest::Unmount { .. }) => {
+            // What each mount was made for lives as long as the service does.
+            static PINS: std::sync::OnceLock<Pins> = std::sync::OnceLock::new();
+            removable::handle(
+                &RemovableEnv::system(mdma_gid().unwrap_or(0)),
+                &SystemMounter,
+                PINS.get_or_init(Pins::default),
+                removable,
+            )
         }
     }
 }
@@ -105,6 +119,21 @@ fn build_status_response(config: &EepromConfig) -> AdminResponse {
     }
 }
 
+/// The gid of the `mdma` group, which may read what is mounted and connect to the socket;
+/// `None` where the group does not exist (a dev machine).
+fn mdma_gid() -> Option<libc::gid_t> {
+    let name = std::ffi::CString::new("mdma").expect("CString");
+    // SAFETY: `name` is NUL-terminated; the returned entry is read before any other call.
+    unsafe {
+        let grp = libc::getgrnam(name.as_ptr());
+        if grp.is_null() {
+            None
+        } else {
+            Some((*grp).gr_gid)
+        }
+    }
+}
+
 /// Tighten the IPC socket file to `0660 root:mdma` so only root and the `mdma`
 /// group (which the gateway runs as) can connect.
 ///
@@ -128,17 +157,7 @@ fn secure_ipc_socket(socket_path: &str) {
     }
 
     // chown :mdma — look up gid by group name
-    let gid = unsafe {
-        let name = std::ffi::CString::new("mdma").expect("CString");
-        let grp = libc::getgrnam(name.as_ptr());
-        if grp.is_null() {
-            None
-        } else {
-            Some((*grp).gr_gid)
-        }
-    };
-
-    match gid {
+    match mdma_gid() {
         Some(gid) => {
             let path = std::ffi::CString::new(socket_path).expect("CString");
             // uid_t(-1) means "don't change owner", only change group

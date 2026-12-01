@@ -7,7 +7,9 @@
 //! - gateway envelope routing
 
 use boot_health::BootHealth;
+use removable_media::{KernelName, MountMode, RemovableDevice};
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 /// Prefix of the `AdminResponse::Error` message when a reboot is refused by
 /// the boot-health guard (as opposed to an operational failure).
@@ -42,6 +44,16 @@ pub enum AdminRequest {
         #[serde(default)]
         force: bool,
     },
+    /// List the removable USB media (ADR-039 §3.1). Answered with
+    /// `AdminResponse::Removable`.
+    ListRemovable,
+    /// Mount a removable USB device under the admin-owned mount root (ADR-039 §3). The admin
+    /// service checks the device itself: removable, on a USB bus, with a medium and a FAT or
+    /// exFAT filesystem. Idempotent for the same mode. Only `ReadOnly` is available yet; a
+    /// `ReadWrite` request is refused. Answered with `AdminResponse::Mounted`.
+    Mount { device: KernelName, mode: MountMode },
+    /// Flush and unmount a device mounted by `Mount`. Answered with `AdminResponse::Ok`.
+    Unmount { device: KernelName },
 }
 
 // ============================================================================
@@ -65,7 +77,11 @@ pub enum AdminResponse {
     },
     /// Boot health verdict (reply to `BootHealth`).
     BootHealth { verdict: BootHealth },
-    /// Success with no additional data (Enable/Disable/Reboot).
+    /// The removable USB media (reply to `ListRemovable`).
+    Removable { devices: Vec<RemovableDevice> },
+    /// Where the device is mounted (reply to `Mount`).
+    Mounted { path: PathBuf },
+    /// Success with no additional data (Enable/Disable/Reboot/Unmount).
     Ok,
     /// Error response for any failure path.
     Error { message: String },
@@ -103,6 +119,57 @@ mod tests {
             let json = serde_json::to_string(&req).unwrap();
             let parsed: AdminRequest = serde_json::from_str(&json).unwrap();
             assert_eq!(parsed, req, "roundtrip failed for: {json}");
+        }
+    }
+
+    #[test]
+    fn the_removable_media_requests_roundtrip_and_are_additive() {
+        let device = KernelName::new("sda1").unwrap();
+        let variants = vec![
+            AdminRequest::ListRemovable,
+            AdminRequest::Mount {
+                device: device.clone(),
+                mode: MountMode::ReadOnly,
+            },
+            AdminRequest::Unmount { device },
+        ];
+        for req in variants {
+            let json = serde_json::to_string(&req).unwrap();
+            assert_eq!(serde_json::from_str::<AdminRequest>(&json).unwrap(), req);
+        }
+        let mount = serde_json::to_string(&AdminRequest::Mount {
+            device: KernelName::new("sda1").unwrap(),
+            mode: MountMode::ReadOnly,
+        })
+        .unwrap();
+        assert_eq!(
+            mount,
+            r#"{"type":"Mount","device":"sda1","mode":"read_only"}"#
+        );
+    }
+
+    #[test]
+    fn a_mount_request_with_a_path_for_a_device_does_not_parse() {
+        for device in ["../sda1", "/dev/sda1", "sda1/..", ""] {
+            let json = format!(r#"{{"type":"Unmount","device":{device:?}}}"#);
+            assert!(
+                serde_json::from_str::<AdminRequest>(&json).is_err(),
+                "{json}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_removable_media_responses_roundtrip() {
+        let responses = vec![
+            AdminResponse::Removable { devices: vec![] },
+            AdminResponse::Mounted {
+                path: PathBuf::from("/run/mdma/usb/sda1"),
+            },
+        ];
+        for resp in responses {
+            let json = serde_json::to_string(&resp).unwrap();
+            assert_eq!(serde_json::from_str::<AdminResponse>(&json).unwrap(), resp);
         }
     }
 

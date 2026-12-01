@@ -70,6 +70,11 @@ mdma search --artist CBL | mdma facts -            # library track delete/restor
 # Mark the playing track "liked" (the default mark)
 mdma mark
 
+# Removable media (needs the optional mdma-usb plugin): what is attached, and what a recorder's
+# card holds. Takes the recorder split at its file size are joined into one recording. Read-only.
+mdma usb devices                    # DR-40X (unregistered, suggested: recordings)
+mdma usb show DR-40X                # a kernel name (sda1) or a label, any case
+
 # Check Bandcamp for changed items; runs as a background job on the node — new in 0.37.0
 mdma source bandcamp check-updates
 
@@ -172,7 +177,7 @@ This is a [Polylith](https://polylith.gitbook.io/polylith/) workspace. Deployabl
 | `mdma-acid` | ACID service — standalone append-only fact stream writer |
 | `mdma-playback` | Queue manager — drives audio sources via StreamClient; persists queue to `/metadata/queue.json` |
 | `mdma-audio` | Audio playback source — wraps PlaybackEngine (Symphonia + rubato + PipeWire), speaks `stream_source_protocol` over NNG; the package ships a PipeWire allowed-rates config |
-| `mdma-usb` | USB source (optional plugin, `tags="mdma-plugin"`, not installed by provisioning; install it from the console Updates page, "Optional plugins") — answers `Describe` as the source `usb` for now; recordings and device handling follow (ADR-039) |
+| `mdma-usb` | USB source (optional plugin, `tags="mdma-plugin"`, not installed by provisioning; install it from the console Updates page, "Optional plugins") — answers `Describe` as the source `usb` and lists the removable media attached to the node (`mdma usb devices`, `mdma usb show`), read-only; registration, import and playback of recordings follow (ADR-039). Needs `mdma-admin` to list, mount and unmount media |
 | `mdma-tui` | Terminal UI — multi-pane tabs (nnn-style, `1`–`5`/`6`–`0`), field-aware search grammar (`:artist`, `:bpm`, `:added`, …), DJ shortcuts (`A`, `P`, `d`/`p`, `u`), modal keybindings, command palette, live queue sync, intelligent column compression, own theme colours on every terminal (`MDMA_TUI_COLORS=truecolor\|24bit\|256` overrides detection) |
 | `mdma-bandcamp` | Bandcamp source — collection sync into the library inbox, fan playlist listing/fetching, and background playlist import jobs for `mdma source bandcamp` |
 | `mdma-console` | Web management console — player controls, search with mix-well key filter, queue, playlist workbench with preview timeline and seek, marks/hearts, energy filter/column/editing, playlist bin, Bandcamp playlist picker and sync, "Add to playlist", Settings pages (speakers, theme, key notation), upload, export |
