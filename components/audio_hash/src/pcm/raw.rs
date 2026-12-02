@@ -46,7 +46,7 @@ impl ContainerBytes {
         }
     }
 
-    fn stored_bits(self) -> StoredBits {
+    pub fn stored_bits(self) -> StoredBits {
         StoredBits(self.get() as u8 * 8)
     }
 }
@@ -116,11 +116,23 @@ impl RawPcmLayout {
     /// full width (a 12-bit sample left-justified in 16 bits keeps its padding
     /// bits, as the hash sees it).
     pub fn decode_into(&self, raw: &[u8], out: &mut Vec<i32>) {
-        out.extend(
-            raw.chunks_exact(self.container.get())
-                .map(|b| decode_sample(b, self.order, self.eight_bit)),
-        );
+        decode_samples(raw, self.container, self.order, self.eight_bit, out);
     }
+}
+
+/// Decode whole samples of `raw` (see [`RawPcmLayout::decode_into`]); a trailing
+/// part of a sample is ignored.
+pub(crate) fn decode_samples(
+    raw: &[u8],
+    container: ContainerBytes,
+    order: Endian,
+    eight_bit: EightBit,
+    out: &mut Vec<i32>,
+) {
+    out.extend(
+        raw.chunks_exact(container.get())
+            .map(|b| decode_sample(b, order, eight_bit)),
+    );
 }
 
 /// Sign-extended, right-justified value of one stored sample.

@@ -28,6 +28,7 @@ import {
 
 const BASELINE_PATH = "quality/test-baseline.json";
 const MEASURED_PATH = "target/test-baseline-measured.json";
+const RUN_LOG = "target/test-baseline-run.log";
 const CONSOLE_JS_DIR = "projects/mdma-console/tests-js/";
 const PROFILE = ["polylith", "cargo", "--profile", "dev"];
 
@@ -36,6 +37,10 @@ interface Measurement {
   console_js_tests: number;
   coverage_available: boolean;
   tests_failed: boolean;
+  /** Failed test count per crate, for crates whose test binaries reported failures. */
+  failed_crates: Record<string, number>;
+  /** Crates whose test binary ended without a `test result:` line. */
+  crashed_crates: string[];
 }
 
 const root = Deno.cwd();
@@ -156,17 +161,51 @@ async function measureTests(withCoverage: boolean) {
   // stderr and stdout merged so "Running"/"Doc-tests" lines stay ordered with results.
   const run = await sh(prefix + cargo(`test ${WORKSPACE_ARGS} --no-fail-fast`) + " 2>&1");
   let current: string | null = null;
+  let currentRunning = "";
   const unattributed: string[] = [];
+  const failedCrates: Record<string, number> = {};
+  const crashedCrates: string[] = [];
+  const failureReport: string[] = [];
+  let section: string[] = [];
+  // A binary that never printed `test result:` crashed (abort, SIGSEGV, stack overflow,
+  // harness panic): without this it would be hidden.
+  const recordCrash = () => {
+    if (current === null) return;
+    crashedCrates.push(current);
+    failureReport.push(
+      currentRunning,
+      "(no test result: the test binary crashed)",
+      ...section.slice(-20),
+      "",
+    );
+    current = null;
+  };
   for (const line of run.stdout.split("\n")) {
     let m = line.match(/^\s*Running .*\(([^)]+)\)\s*$/);
     if (m) {
+      recordCrash();
       current = exeToPkg[basename(m[1])] ?? null;
+      currentRunning = line.trim();
+      section = [];
       if (!current) unattributed.push(line.trim());
+      continue;
+    }
+    section.push(line);
+    m = line.match(/^test result: FAILED\. (\d+) passed; (\d+) failed/);
+    if (m && current) {
+      // The failed tests ran: count them, so a failure never reads as missing tests.
+      crates[current].tests += Number(m[1]) + Number(m[2]);
+      failedCrates[current] = (failedCrates[current] ?? 0) + Number(m[2]);
+      failureReport.push(currentRunning, ...failureLines(section), "");
+      current = null;
       continue;
     }
     m = line.match(/^\s*Doc-tests (\S+)/);
     if (m) {
+      recordCrash();
       current = libToPkg[m[1]] ?? null;
+      currentRunning = line.trim();
+      section = [];
       if (!current) unattributed.push(line.trim());
       continue;
     }
@@ -176,11 +215,38 @@ async function measureTests(withCoverage: boolean) {
       current = null;
     }
   }
+  recordCrash(); // the last binary
+  if (run.code !== 0) {
+    await Deno.mkdir("target", { recursive: true });
+    await Deno.writeTextFile(RUN_LOG, run.stdout);
+  }
   if (unattributed.length > 0) {
     throw new Error("could not attribute test binaries to a crate:\n  " + unattributed.join("\n  "));
   }
-  if (run.code !== 0) console.error(run.stdout.split("\n").slice(-60).join("\n"));
-  return { crates, pkgDirs, testsFailed: run.code !== 0 };
+  if (run.code !== 0) {
+    if (failureReport.length > 0) {
+      console.error(failureReport.join("\n"));
+    } else {
+      // Nothing parsed as a failed or crashed binary (a build error): show the tail.
+      console.error(run.stdout.split("\n").slice(-60).join("\n"));
+    }
+    // cargo's own closing summary of the failed targets.
+    const closing = run.stdout.split("\n");
+    const at = closing.findIndex((l) => /^error: \d+ targets? failed:/.test(l));
+    if (at >= 0) console.error(closing.slice(at).join("\n").trimEnd());
+    console.error(`(full test output: ${RUN_LOG})`);
+  }
+  return { crates, pkgDirs, testsFailed: run.code !== 0, failedCrates, crashedCrates };
+}
+
+// What explains a failed test binary: its FAILED test lines, then the `failures:` part
+// (each `---- name stdout ----` block with its panic message, and the list of names).
+function failureLines(section: string[]): string[] {
+  const failed = section.filter((l) => /^test .* \.\.\. FAILED$/.test(l));
+  const from = section.findIndex((l) => l === "failures:");
+  const to = section.findIndex((l) => l.startsWith("test result:"));
+  const details = from >= 0 ? section.slice(from, to >= 0 ? to : undefined) : [];
+  return [...failed, ...details];
 }
 
 async function measureCoverage(
@@ -230,8 +296,15 @@ async function measureConsoleJs(): Promise<number> {
 
 async function measure(wantCoverage: boolean): Promise<Measurement> {
   if (!wantCoverage) {
-    const { crates, testsFailed } = await measureTests(false);
-    return { crates, console_js_tests: await measureConsoleJs(), coverage_available: false, tests_failed: testsFailed };
+    const { crates, testsFailed, failedCrates, crashedCrates } = await measureTests(false);
+    return {
+      crates,
+      console_js_tests: await measureConsoleJs(),
+      coverage_available: false,
+      tests_failed: testsFailed,
+      failed_crates: failedCrates,
+      crashed_crates: crashedCrates,
+    };
   }
   const coverage_available = await llvmCovAvailable();
   if (!coverage_available) {
@@ -242,10 +315,19 @@ async function measure(wantCoverage: boolean): Promise<Measurement> {
     }
     console.warn("warning: cargo-llvm-cov not available; measuring test counts only");
   }
-  const { crates, pkgDirs, testsFailed } = await measureTests(coverage_available);
+  const { crates, pkgDirs, testsFailed, failedCrates, crashedCrates } = await measureTests(
+    coverage_available,
+  );
   if (coverage_available) await measureCoverage(crates, pkgDirs);
   const console_js_tests = await measureConsoleJs();
-  return { crates, console_js_tests, coverage_available, tests_failed: testsFailed };
+  return {
+    crates,
+    console_js_tests,
+    coverage_available,
+    tests_failed: testsFailed,
+    failed_crates: failedCrates,
+    crashed_crates: crashedCrates,
+  };
 }
 
 // Full HEAD hash; fails clearly when git cannot produce one.
@@ -321,7 +403,11 @@ async function check() {
     console.warn("Coverage below CI baseline (warning only outside CI; CI is the reference):");
     for (const w of found.coverage) console.warn("  - " + w);
   }
-  if (m.tests_failed) bad.unshift("cargo test failed; fix the failing tests first");
+  if (m.tests_failed) {
+    const failed = Object.entries(m.failed_crates).map(([crate, n]) => `${crate}: ${n} failed`);
+    const crashed = m.crashed_crates.map((crate) => `${crate}: test binary crashed`);
+    bad.unshift("cargo test failed; fix the failing tests first", ...failed, ...crashed);
+  }
   if (bad.length > 0) {
     console.error("Test baseline check FAILED:");
     for (const b of bad) console.error("  - " + b);

@@ -6,6 +6,7 @@ mod hardware;
 mod identify;
 mod import;
 mod known;
+mod playback;
 mod poller;
 mod priority;
 mod register;
@@ -20,6 +21,7 @@ use import::library::{IpcLibrary, LIBRARY_SOCKET};
 use import::worker::ImportSupervisor;
 use import::Importer;
 use lossless_encoder::Encoder;
+use playback::{PlaybackProbe, PLAYBACK_SOCKET};
 use poller::{Poller, SystemClock, POLL_INTERVAL};
 use recordings_facts::TakeLayout;
 use register::SystemMint;
@@ -50,6 +52,11 @@ struct Args {
     /// The library, which holds the facts about takes and recordings
     #[arg(long, default_value = LIBRARY_SOCKET)]
     library_socket: String,
+
+    /// The playback service, asked whether music plays: while it does, an import converts with one
+    /// thread (ADR-039 §5.7)
+    #[arg(long, default_value = PLAYBACK_SOCKET)]
+    playback_socket: String,
 
     /// Where takes are kept: `takes/` and `staging/` are made under it (the package's INSTALL
     /// creates it). Outside `/music/blobs` and `/music/inbox`, so no library sweep sees it.
@@ -90,8 +97,13 @@ fn main() -> Result<()> {
     // sweep of what an import that died left in `staging/`), so a store that cannot be opened
     // fails that import and not this service, which still lists and registers media.
     let layout = TakeLayout::new(args.recordings_root);
-    let open_store: import::StoreFactory =
-        Box::new(move || TakeStore::open(layout.clone(), Encoder::new()));
+    // The encoder asks playback, per take, how much of the machine it may use.
+    let playback = Arc::new(PlaybackProbe::connect(&args.playback_socket)?);
+    let open_store: import::StoreFactory = Box::new(move || {
+        let playback = Arc::clone(&playback);
+        let encoder = Encoder::new().with_budget(move || playback.budget());
+        TakeStore::open(layout.clone(), encoder)
+    });
     let library = IpcLibrary::connect(&args.library_socket)?;
     let control = Arc::new(ImportControl::default());
     // One mint, for registrations and for the recordings an import makes.

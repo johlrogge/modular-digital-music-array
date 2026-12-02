@@ -1300,7 +1300,7 @@ mod tests {
     fn serve_once(
         name: &str,
         respond: impl FnOnce(&LibraryRequest) -> LibraryResponse + Send + 'static,
-    ) -> (LibraryClient, std::thread::JoinHandle<LibraryRequest>) {
+    ) -> (LibraryClient, FakeServer) {
         let address = format!("inproc://library-ipc-client-{name}");
         let server = nng::Socket::new(nng::Protocol::Rep0).unwrap();
         server.listen(&address).unwrap();
@@ -1310,9 +1310,21 @@ mod tests {
             let request = parse_request(&message).unwrap();
             let reply = serde_json::to_vec(&respond(&request)).unwrap();
             server.send(nng::Message::from(&reply[..])).unwrap();
-            request
+            // The socket goes back to the test: nng_close discards replies still
+            // queued, so it must outlive the client's receive.
+            (request, server)
         });
-        (client, handle)
+        (client, FakeServer(handle))
+    }
+
+    /// The thread behind [`serve_once`]. Joining it after the client call
+    /// returns is what finally closes the server socket.
+    struct FakeServer(std::thread::JoinHandle<(LibraryRequest, nng::Socket)>);
+
+    impl FakeServer {
+        fn join(self) -> std::thread::Result<LibraryRequest> {
+            self.0.join().map(|(request, _socket)| request)
+        }
     }
 
     fn source() -> FactSource {

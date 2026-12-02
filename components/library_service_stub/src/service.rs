@@ -957,11 +957,27 @@ impl LibraryService {
 /// This is a free function in `pub mod service` so the harness can call
 /// `library_service::service::run_ipc_server(...)` identically to the real crate.
 pub fn run_ipc_server(svc: Arc<LibraryService>, address: &str) -> Result<(), ServiceError> {
-    serve(svc, &IpcServer::bind(address)?)
+    serve(svc, &IpcServer::bind(address)?);
+    Ok(())
+}
+
+/// Bind `address`, then serve it on a thread of its own.
+///
+/// The socket is listening when this returns, so a client that dials after it
+/// finds the listener: tests need no sleep to wait for the bind, and a bind
+/// failure is reported here instead of vanishing on the thread.
+pub fn spawn_ipc_server(
+    svc: Arc<LibraryService>,
+    address: &str,
+) -> Result<std::thread::JoinHandle<()>, ServiceError> {
+    let server = IpcServer::bind(address)?;
+    Ok(std::thread::spawn(move || {
+        serve(svc, &server);
+    }))
 }
 
 /// Serve requests on an already bound `server` until the socket closes.
-fn serve(svc: Arc<LibraryService>, server: &IpcServer) -> Result<(), ServiceError> {
+fn serve(svc: Arc<LibraryService>, server: &IpcServer) {
     loop {
         match server.recv_raw() {
             Ok(msg) => {
@@ -982,8 +998,6 @@ fn serve(svc: Arc<LibraryService>, server: &IpcServer) -> Result<(), ServiceErro
             }
         }
     }
-
-    Ok(())
 }
 
 /// The stub has no ACID stream to follow; present so callers of the real
@@ -1106,9 +1120,7 @@ mod tests {
             std::process::id()
         );
         let svc = empty_service();
-        // Bind before spawning, so the dial below cannot race the server thread.
-        let bound = IpcServer::bind(&address).expect("bind the stub server");
-        std::thread::spawn(move || serve(svc, &bound));
+        spawn_ipc_server(svc, &address).expect("bind the stub server");
 
         let req = nng::Socket::new(nng::Protocol::Req0).expect("req socket");
         req.set_opt::<RecvTimeout>(Some(std::time::Duration::from_secs(2)))

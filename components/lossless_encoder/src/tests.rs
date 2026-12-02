@@ -1,10 +1,12 @@
 //! The encoder against generated AIFF files (`audio-fixtures`) and the real
-//! `flac` binary. These tests need `flac` 1.4 or newer on PATH (the devenv
+//! `flac` binary. These tests need `flac` 1.5 or newer on PATH (the devenv
 //! shell and CI provide it); they fail, not skip, when it is missing.
 
 use std::fs;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use audio_fixtures::testkit::id3::{self, Id3Version};
@@ -22,8 +24,23 @@ use storage_primitives::ByteSize;
 use tempfile::TempDir;
 
 use crate::{
-    EncodeError, EncodeObserver, Encoder, EnvironmentError, Phase, Refusal, RefusalReason, Verified,
+    CpuBudget, EncodeError, EncodeObserver, Encoder, EnvironmentError, Phase, Refusal,
+    RefusalReason, Verified,
 };
+
+const QUIET: CpuBudget = CpuBudget::Quiet;
+const FULL3: CpuBudget = CpuBudget::Full {
+    threads: NonZeroUsize::new(3).unwrap(),
+};
+
+fn budgets() -> [CpuBudget; 2] {
+    [QUIET, FULL3]
+}
+
+/// An encoder whose budget is always `budget`.
+fn with_budget(budget: CpuBudget) -> Encoder {
+    Encoder::new().with_budget(move || budget)
+}
 
 /// An observer that runs `fault` with the staged FLAC at the end of each phase that has one, to
 /// damage the file and see the checks catch it. It also writes down the phases, as [`Recorder`]
@@ -36,7 +53,7 @@ impl<F: Fn(Phase, &Path)> Fault<F> {
     }
 }
 
-impl<F: Fn(Phase, &Path)> EncodeObserver for Fault<F> {
+impl<F: Fn(Phase, &Path) + Sync> EncodeObserver for Fault<F> {
     fn started(&self, phase: Phase) {
         self.1.started(phase);
     }
@@ -121,8 +138,12 @@ impl Run {
         refusal_of(self.encode().expect_err("a refusal"))
     }
 
-    fn refusal_observed(&self, observer: &dyn EncodeObserver) -> Refusal {
-        refusal_of(self.encode_observed(observer).expect_err("a refusal"))
+    /// The refusal of an observed encode by an encoder that is given `budget`.
+    fn refusal_observed_with(&self, budget: CpuBudget, observer: &dyn EncodeObserver) -> Refusal {
+        let error = with_budget(budget)
+            .encode_observed(&self.src, self.staging(), observer)
+            .expect_err("a refusal");
+        refusal_of(error)
     }
 
     fn refusal_with(&self, encoder: &Encoder) -> Refusal {
@@ -880,8 +901,10 @@ fn io_errors_are_told_from_parse_errors() {
 
 // --- acceptance fails: the checks catch damage ---
 
-#[test]
-fn a_flipped_audio_byte_is_caught_and_staging_is_cleaned() {
+#[rstest]
+#[case::quiet(QUIET)]
+#[case::full(FULL3)]
+fn a_flipped_audio_byte_is_caught_and_staging_is_cleaned(#[case] budget: CpuBudget) {
     let run = Run::new(&tagged(Id3Version::V24).noise());
     let fault = Fault::new(|phase, flac| {
         if phase == Phase::Encode {
@@ -891,19 +914,16 @@ fn a_flipped_audio_byte_is_caught_and_staging_is_cleaned() {
             fs::write(flac, bytes).unwrap();
         }
     });
-    let refusal = run.refusal_observed(&fault);
-    assert!(
-        matches!(
-            refusal.reason,
-            RefusalReason::PcmMismatch | RefusalReason::RebuildMismatch
-        ),
-        "{refusal}"
-    );
+    let refusal = run.refusal_observed_with(budget, &fault);
+    // Both checks see the damage; the first (5.2) is the one reported, in turn or in parallel.
+    assert_eq!(refusal.reason, RefusalReason::PcmMismatch, "{refusal}");
     run.assert_staging_empty();
 }
 
-#[test]
-fn a_damaged_aiff_block_fails_the_rebuild_check() {
+#[rstest]
+#[case::quiet(QUIET)]
+#[case::full(FULL3)]
+fn a_damaged_aiff_block_fails_the_rebuild_check(#[case] budget: CpuBudget) {
     // The audio is intact, the stored chunks are not: only 5.3 can tell.
     let run = Run::new(&tagged(Id3Version::V24));
     let fault = Fault::new(|phase, flac| {
@@ -914,13 +934,15 @@ fn a_damaged_aiff_block_fails_the_rebuild_check() {
             fs::write(flac, bytes).unwrap();
         }
     });
-    let refusal = run.refusal_observed(&fault);
+    let refusal = run.refusal_observed_with(budget, &fault);
     assert_eq!(refusal.reason, RefusalReason::RebuildMismatch, "{refusal}");
     run.assert_staging_empty();
 }
 
-#[test]
-fn changed_tags_fail_the_tag_check() {
+#[rstest]
+#[case::quiet(QUIET)]
+#[case::full(FULL3)]
+fn changed_tags_fail_the_tag_check(#[case] budget: CpuBudget) {
     let run = Run::new(&tagged(Id3Version::V24));
     let fault = Fault::new(|phase, flac| {
         if phase == Phase::Tag {
@@ -929,13 +951,15 @@ fn changed_tags_fail_the_tag_check() {
             });
         }
     });
-    let refusal = run.refusal_observed(&fault);
+    let refusal = run.refusal_observed_with(budget, &fault);
     assert_eq!(refusal.reason, RefusalReason::TagMismatch, "{refusal}");
     run.assert_staging_empty();
 }
 
-#[test]
-fn missing_pictures_fail_the_picture_check() {
+#[rstest]
+#[case::quiet(QUIET)]
+#[case::full(FULL3)]
+fn missing_pictures_fail_the_picture_check(#[case] budget: CpuBudget) {
     let run = Run::new(&tagged(Id3Version::V23));
     let fault = Fault::new(|phase, flac| {
         if phase == Phase::Tag {
@@ -944,7 +968,7 @@ fn missing_pictures_fail_the_picture_check() {
             });
         }
     });
-    let refusal = run.refusal_observed(&fault);
+    let refusal = run.refusal_observed_with(budget, &fault);
     assert_eq!(refusal.reason, RefusalReason::PictureMismatch, "{refusal}");
     assert!(refusal.detail.contains("2 in the source, 1 in the FLAC"));
     run.assert_staging_empty();
@@ -952,56 +976,62 @@ fn missing_pictures_fail_the_picture_check() {
 
 // --- the observer ---
 
-/// Writes down each phase that starts or ends, in order.
+/// Writes down each phase that starts or ends, in order. The checks run in parallel, so the
+/// events of their phases interleave.
 #[derive(Default)]
-struct Recorder(std::cell::RefCell<Vec<(Phase, &'static str)>>);
+struct Recorder(std::sync::Mutex<Vec<(Phase, &'static str)>>);
 
 impl EncodeObserver for Recorder {
     fn started(&self, phase: Phase) {
-        self.0.borrow_mut().push((phase, "start"));
+        self.0.lock().unwrap().push((phase, "start"));
     }
 
     fn finished(&self, phase: Phase, _: Option<&Path>) {
-        self.0.borrow_mut().push((phase, "end"));
+        self.0.lock().unwrap().push((phase, "end"));
     }
 }
 
 impl Recorder {
-    /// The phases in the order they started, each of which must have ended before the next.
+    /// The phases that ran, in the order of [`Phase`] (the order of the parallel ones is not
+    /// fixed): each started once, and ended after it started.
     fn phases(&self) -> Vec<Phase> {
-        let events = self.0.borrow();
-        for pair in events.chunks(2) {
-            assert_eq!(pair.len(), 2, "a phase that did not end: {events:?}");
-            assert_eq!(pair[0].0, pair[1].0, "{events:?}");
-            assert_eq!((pair[0].1, pair[1].1), ("start", "end"), "{events:?}");
+        let events = self.0.lock().unwrap();
+        let mut phases: Vec<Phase> = events
+            .iter()
+            .filter(|(_, what)| *what == "start")
+            .map(|(phase, _)| *phase)
+            .collect();
+        phases.sort();
+        for phase in &phases {
+            let at = |what: &str| events.iter().position(|e| *e == (*phase, what));
+            assert!(at("start") < at("end"), "{phase:?} did not end: {events:?}");
+            assert_eq!(
+                events.iter().filter(|e| e.0 == *phase).count(),
+                2,
+                "{phase:?} more than once: {events:?}"
+            );
         }
-        events.iter().step_by(2).map(|(phase, _)| *phase).collect()
+        phases
     }
 }
 
-const ALL_PHASES: [Phase; 12] = [
-    Phase::ReadSource,
-    Phase::PcmHashSource,
-    Phase::TagFactsSource,
-    Phase::HashSource,
-    Phase::Encode,
-    Phase::Tag,
-    Phase::StreamInfo,
-    Phase::PcmHashFlac,
-    Phase::Rebuild,
-    Phase::HashRebuilt,
-    Phase::CheckTags,
-    Phase::HashFlac,
-];
+/// Every phase of [`Encoder::encode`], in the order they are reported.
+const ALL_PHASES: [Phase; 11] = Phase::ALL;
+
+fn dr40x_wav_bytes(frames: u32) -> Vec<u8> {
+    WavBuilder::new()
+        .rate(96_000)
+        .bits(24)
+        .frames(frames)
+        .build()
+}
+
+fn dr40x_wav_of(frames: u32) -> Run {
+    Run::wav(dr40x_wav_bytes(frames))
+}
 
 fn dr40x_wav() -> Run {
-    Run::wav(
-        WavBuilder::new()
-            .rate(96_000)
-            .bits(24)
-            .frames(20_000)
-            .build(),
-    )
+    dr40x_wav_of(20_000)
 }
 
 #[test]
@@ -1026,8 +1056,144 @@ fn a_file_refused_before_flac_runs_reports_only_the_phases_it_got_to() {
     assert_eq!(recorder.phases(), [Phase::ReadSource]);
 }
 
+// --- a source whose hashes are known ---
+
+fn canonical_hash_of(run: &Run) -> music_primitives::CanonicalHash {
+    music_primitives::CanonicalHash::try_from(compute_hash(&run.src).unwrap()).unwrap()
+}
+
+/// What a copy would have taken of `run`'s source.
+fn known_of(run: &Run) -> crate::KnownSource {
+    crate::KnownSource {
+        content_hash: canonical_hash_of(run),
+        pcm_hash: audio_hash::pcm_hash(&run.src).unwrap(),
+        bytes: run.bytes.len() as u64,
+    }
+}
+
 #[test]
-fn a_file_refused_by_a_check_reports_up_to_the_failed_phase_and_not_the_hash_of_the_flac() {
+fn encode_known_gives_what_encode_gives_for_a_wav_and_an_aiff() {
+    for run in [
+        dr40x_wav(),
+        Run::new(&tagged(Id3Version::V24)),
+        Run::new(&AiffBuilder::new().frames(3_000).bits(24)),
+    ] {
+        let from_pass = Encoder::new()
+            .encode(&run.src, run.staging())
+            .expect("verified");
+        let known = Encoder::new()
+            .encode_known(&run.src, run.staging(), known_of(&run))
+            .expect("verified");
+        assert_eq!(known, from_pass);
+        assert_eq!(known.source_content_hash, compute_hash(&run.src).unwrap());
+    }
+}
+
+#[test]
+fn encode_known_reads_no_source_but_the_header_and_the_tags() {
+    let run = dr40x_wav();
+    let recorder = Recorder::default();
+    Encoder::new()
+        .encode_known_observed(&run.src, run.staging(), known_of(&run), &recorder)
+        .expect("verified");
+    let without_the_pass: Vec<Phase> = ALL_PHASES
+        .into_iter()
+        .filter(|phase| *phase != Phase::HashSource)
+        .collect();
+    assert_eq!(recorder.phases(), without_the_pass);
+}
+
+#[test]
+fn a_pcm_hash_that_is_not_the_audios_is_refused_as_a_pcm_mismatch() {
+    let run = dr40x_wav();
+    let other = dr40x_wav_of(1_000);
+    let known = crate::KnownSource {
+        pcm_hash: audio_hash::pcm_hash(&other.src).unwrap(),
+        ..known_of(&run)
+    };
+    let refusal = refusal_of(
+        Encoder::new()
+            .encode_known(&run.src, run.staging(), known)
+            .unwrap_err(),
+    );
+    assert_eq!(refusal.reason, RefusalReason::PcmMismatch, "{refusal}");
+    run.assert_staging_empty();
+}
+
+#[test]
+fn a_content_hash_that_is_not_the_files_is_refused_as_a_rebuild_mismatch() {
+    // The audio is what was hashed, the file is not (damaged outside the samples, say).
+    let run = dr40x_wav();
+    let other = dr40x_wav_of(1_000);
+    let known = crate::KnownSource {
+        content_hash: canonical_hash_of(&other),
+        ..known_of(&run)
+    };
+    let refusal = refusal_of(
+        Encoder::new()
+            .encode_known(&run.src, run.staging(), known)
+            .unwrap_err(),
+    );
+    assert_eq!(refusal.reason, RefusalReason::RebuildMismatch, "{refusal}");
+    run.assert_staging_empty();
+}
+
+#[test]
+fn when_both_parallel_checks_fail_the_pcm_check_is_reported() {
+    let run = dr40x_wav();
+    let other = dr40x_wav_of(1_000);
+    let known = crate::KnownSource {
+        content_hash: canonical_hash_of(&other),
+        pcm_hash: audio_hash::pcm_hash(&other.src).unwrap(),
+        bytes: run.bytes.len() as u64,
+    };
+    let refusal = refusal_of(
+        Encoder::new()
+            .encode_known(&run.src, run.staging(), known)
+            .unwrap_err(),
+    );
+    assert_eq!(refusal.reason, RefusalReason::PcmMismatch, "{refusal}");
+    run.assert_staging_empty();
+}
+
+#[test]
+fn the_library_path_hashes_a_wav_an_odd_wav_and_an_aiff_to_what_the_files_hash_to() {
+    let wav = dr40x_wav_bytes(2_000);
+    let (head, rest) = wav.split_at(12);
+    let (fmt, data) = rest.split_at(24);
+    let swapped = [head, data, fmt].concat();
+    for run in [
+        Run::wav(wav.clone()),
+        Run::wav(swapped),
+        Run::new(&tagged(Id3Version::V24)),
+    ] {
+        for budget in budgets() {
+            let known = crate::known_source(&run.src, budget).expect("hashable");
+            assert_eq!(known, known_of(&run));
+        }
+    }
+}
+
+#[test]
+fn what_cannot_be_hashed_is_refused_as_encode_always_did() {
+    let float = Run::wav(
+        WavBuilder::new()
+            .format(WavFormat::Float)
+            .bits(32)
+            .frames(50)
+            .build(),
+    );
+    let gone = TempDir::new().unwrap().path().join("gone.wav");
+    for budget in budgets() {
+        let refusal = crate::known_source(&float.src, budget).unwrap_err();
+        assert_eq!(refusal.reason, RefusalReason::UnsupportedFormat);
+        let refusal = crate::known_source(&gone, budget).unwrap_err();
+        assert_eq!(refusal.reason, RefusalReason::UnreadableSource);
+    }
+}
+
+#[test]
+fn a_file_refused_by_the_tag_check_has_run_the_parallel_checks_to_the_end() {
     let run = Run::new(&tagged(Id3Version::V24));
     let fault = Fault::new(|phase, flac| {
         if phase == Phase::Tag {
@@ -1038,11 +1204,12 @@ fn a_file_refused_by_a_check_reports_up_to_the_failed_phase_and_not_the_hash_of_
     });
     let error = run.encode_observed(&fault).unwrap_err();
     assert_eq!(refusal_of(error).reason, RefusalReason::TagMismatch);
-    assert_eq!(fault.1.phases(), ALL_PHASES[..ALL_PHASES.len() - 1]);
+    // The hash of the FLAC runs beside the checks, so it is reported though the file is refused.
+    assert_eq!(fault.1.phases(), ALL_PHASES);
 }
 
 #[test]
-fn a_refusal_in_the_decode_check_still_ends_its_phase() {
+fn a_refusal_in_the_decode_check_still_ends_its_phase_and_stops_before_the_tag_check() {
     let run = Run::new(&tagged(Id3Version::V24).noise());
     let fault = Fault::new(|phase, flac| {
         if phase == Phase::Encode {
@@ -1053,10 +1220,29 @@ fn a_refusal_in_the_decode_check_still_ends_its_phase() {
         }
     });
     run.encode_observed(&fault).unwrap_err();
-    // `phases` checks that every started phase ended; the sequence stops at a failed check.
+    // `phases` checks that every started phase ended.
     let phases = fault.1.phases();
-    assert!(phases.starts_with(&ALL_PHASES[..7]), "{phases:?}");
-    assert!(!phases.contains(&Phase::HashFlac), "{phases:?}");
+    assert!(phases.starts_with(&ALL_PHASES[..6]), "{phases:?}");
+    assert!(phases.contains(&Phase::PcmHashFlac), "{phases:?}");
+    assert!(phases.contains(&Phase::HashFlac), "{phases:?}");
+    assert!(!phases.contains(&Phase::CheckTags), "{phases:?}");
+}
+
+#[test]
+fn all_phases_are_in_reporting_order_and_four_run_in_parallel() {
+    assert!(Phase::ALL.windows(2).all(|pair| pair[0] < pair[1]));
+    let parallel: Vec<&str> = Phase::ALL
+        .into_iter()
+        .filter(|phase| phase.runs_in_parallel())
+        .map(Phase::name)
+        .collect();
+    assert_eq!(
+        parallel,
+        ["pcm_hash_flac", "rebuild", "hash_rebuilt", "hash_flac"]
+    );
+    assert!(Phase::name_runs_in_parallel("rebuild"));
+    assert!(!Phase::name_runs_in_parallel("encode"));
+    assert!(!Phase::name_runs_in_parallel("promote"));
 }
 
 #[test]
@@ -1073,6 +1259,210 @@ fn refusals_read_well() {
         detail: "32-bit".to_string(),
     };
     assert_eq!(refusal.to_string(), "unsupported bit depth: 32-bit");
+}
+
+// --- the budget: how much of the machine an encode takes ---
+
+/// One log of what an encode asks and reports, in the order it happens.
+#[derive(Debug, Clone, PartialEq)]
+enum Event {
+    Asked,
+    Phase(Phase, &'static str),
+}
+
+#[derive(Default, Clone)]
+struct Log(Arc<Mutex<Vec<Event>>>);
+
+impl Log {
+    fn events(&self) -> Vec<Event> {
+        self.0.lock().unwrap().clone()
+    }
+
+    fn push(&self, event: Event) {
+        self.0.lock().unwrap().push(event);
+    }
+
+    /// An encoder that answers `budget` and writes each ask into this log.
+    fn encoder(&self, budget: CpuBudget) -> Encoder {
+        let log = self.clone();
+        Encoder::new().with_budget(move || {
+            log.push(Event::Asked);
+            budget
+        })
+    }
+}
+
+impl EncodeObserver for Log {
+    fn started(&self, phase: Phase) {
+        self.push(Event::Phase(phase, "start"));
+    }
+
+    fn finished(&self, phase: Phase, _: Option<&Path>) {
+        self.push(Event::Phase(phase, "end"));
+    }
+}
+
+fn at(events: &[Event], wanted: Event) -> usize {
+    events
+        .iter()
+        .position(|e| *e == wanted)
+        .unwrap_or_else(|| panic!("{wanted:?} is in {events:?}"))
+}
+
+#[rstest]
+#[case::quiet(QUIET)]
+#[case::full(FULL3)]
+fn the_budget_is_asked_twice_per_take_before_the_encode_and_when_the_checks_start(
+    #[case] budget: CpuBudget,
+) {
+    let run = dr40x_wav();
+    let log = Log::default();
+    log.encoder(budget)
+        .encode_known_observed(&run.src, run.staging(), known_of(&run), &log)
+        .expect("verified");
+    let events = log.events();
+
+    let asks: Vec<usize> = (0..events.len())
+        .filter(|i| events[*i] == Event::Asked)
+        .collect();
+    assert_eq!(asks.len(), 2, "{events:?}");
+    assert!(
+        asks[0] < at(&events, Event::Phase(Phase::Encode, "start")),
+        "{events:?}"
+    );
+    assert!(
+        at(&events, Event::Phase(Phase::StreamInfo, "end")) < asks[1],
+        "{events:?}"
+    );
+    for check in [Phase::PcmHashFlac, Phase::Rebuild, Phase::HashFlac] {
+        assert!(
+            asks[1] < at(&events, Event::Phase(check, "start")),
+            "{events:?}"
+        );
+    }
+}
+
+#[test]
+fn the_library_path_asks_twice_too() {
+    let run = dr40x_wav();
+    let log = Log::default();
+    log.encoder(QUIET)
+        .encode_observed(&run.src, run.staging(), &log)
+        .expect("verified");
+    let events = log.events();
+    assert_eq!(
+        events.iter().filter(|e| **e == Event::Asked).count(),
+        2,
+        "{events:?}"
+    );
+}
+
+#[test]
+fn a_quiet_encode_never_runs_two_checks_at_once() {
+    let run = dr40x_wav();
+    let log = Log::default();
+    log.encoder(QUIET)
+        .encode_observed(&run.src, run.staging(), &log)
+        .expect("verified");
+    let mut running = 0;
+    let mut checks = 0;
+    for event in log.events() {
+        match event {
+            Event::Phase(phase, what) if phase.runs_in_parallel() => {
+                if what == "start" {
+                    running += 1;
+                    checks += 1;
+                } else {
+                    running -= 1;
+                }
+                assert!(running <= 1, "two checks overlap");
+            }
+            Event::Phase(..) | Event::Asked => {}
+        }
+    }
+    assert_eq!(checks, 4, "every check ran");
+}
+
+#[rstest]
+#[case::aiff(Run::new(&tagged(Id3Version::V24)))]
+#[case::wav(dr40x_wav())]
+fn quiet_and_full_give_the_same_verified(#[case] run: Run) {
+    let quiet = with_budget(QUIET)
+        .encode(&run.src, run.staging())
+        .expect("verified");
+    let full = with_budget(FULL3)
+        .encode(&run.src, run.staging())
+        .expect("verified");
+    assert_eq!(quiet, full);
+}
+
+/// `flac` that writes down its arguments, one line per run, then is the real `flac`.
+fn recording_flac(dir: &Path) -> (PathBuf, PathBuf) {
+    let log = dir.join("argv.log");
+    let script = crate::flac_tool::testing::script(
+        dir,
+        &format!("echo \"$*\" >> '{}'\nexec flac \"$@\"", log.display()),
+    );
+    (script, log)
+}
+
+#[rstest]
+#[case::quiet(QUIET, "-8 -j1 -s")]
+#[case::full(FULL3, "-8 -j3 -s")]
+fn flac_is_run_with_the_threads_of_the_budget(#[case] budget: CpuBudget, #[case] start: &str) {
+    let tools = TempDir::new().unwrap();
+    let (flac, log) = recording_flac(tools.path());
+    let run = dr40x_wav();
+    Encoder::with_flac_binary(flac)
+        .with_budget(move || budget)
+        .encode(&run.src, run.staging())
+        .expect("verified");
+    let runs: Vec<String> = fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let encodes: Vec<&String> = runs.iter().filter(|l| l.starts_with("-8")).collect();
+    assert_eq!(encodes.len(), 1, "{runs:?}");
+    assert!(encodes[0].starts_with(start), "{runs:?}");
+    // The rebuild is no encode: no `-j`.
+    assert!(runs
+        .iter()
+        .filter(|l| l.starts_with("-d"))
+        .all(|l| !l.contains("-j")));
+}
+
+#[test]
+fn an_old_flac_is_an_environment_error_that_says_what_is_needed() {
+    let tools = TempDir::new().unwrap();
+    let flac = crate::flac_tool::testing::saying(tools.path(), "1.4.3");
+    let run = Run::new(&AiffBuilder::new().frames(500));
+    let error = environment_of(
+        run.encode_with(&Encoder::with_flac_binary(flac))
+            .unwrap_err(),
+    );
+    assert!(matches!(error, EnvironmentError::FlacTooOld(_)), "{error}");
+    assert!(error.to_string().contains("need 1.5"), "{error}");
+    run.assert_staging_empty();
+}
+
+#[rstest]
+#[case(1, 1)]
+#[case(2, 1)]
+#[case(4, 3)]
+fn the_full_budget_is_every_core_but_one_and_at_least_one(
+    #[case] cores: usize,
+    #[case] threads: usize,
+) {
+    let want = CpuBudget::Full {
+        threads: NonZeroUsize::new(threads).unwrap(),
+    };
+    assert_eq!(CpuBudget::for_cores(cores), want);
+}
+
+#[test]
+fn the_full_budget_is_a_full_budget_of_this_machine() {
+    assert!(matches!(CpuBudget::full(), CpuBudget::Full { .. }));
 }
 
 // --- real files ---

@@ -108,6 +108,16 @@ mod tests {
     }
 
     #[test]
+    fn a_thread_spawned_by_a_lowered_thread_is_nice_19_too() {
+        // The checks of an encode run on scoped threads of the import thread.
+        let nice = on_a_new_thread(|| {
+            lower_this_thread();
+            std::thread::scope(|scope| scope.spawn(read::nice).join().unwrap())
+        });
+        assert_eq!(nice, 19);
+    }
+
+    #[test]
     fn lowering_twice_is_fine() {
         let nice = on_a_new_thread(|| {
             lower_this_thread();

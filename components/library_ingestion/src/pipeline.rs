@@ -212,24 +212,7 @@ pub struct IndexedTrack {
 /// Compute SHA256 hash of file contents (streaming, not loading into memory):
 /// the file's [`ContentHash`] (ADR-003).
 pub fn compute_hash(path: &std::path::Path) -> Result<ContentHash, IngestError> {
-    use sha2::{Digest, Sha256};
-    use std::io::Read;
-
-    let mut file = std::fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 8192];
-
-    loop {
-        let bytes_read = file.read(&mut buffer)?;
-        if bytes_read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..bytes_read]);
-    }
-
-    let result = hasher.finalize();
-    let hash_string = hex::encode(result);
-    Ok(ContentHash::new(format!("sha256:{}", hash_string)))
+    Ok(audio_hash::content_hash(path)?.into())
 }
 
 /// Create human-readable symlink in by-artist directory

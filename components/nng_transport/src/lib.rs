@@ -565,6 +565,9 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(150));
                 server.send(request).map_err(|(_, e)| e).unwrap();
             }
+            // Handed back to the test: nng_close discards replies still queued,
+            // so the socket must outlive the askers' receive.
+            server
         });
 
         let client = SharedSocket::connect(&addr).unwrap();
@@ -582,7 +585,7 @@ mod tests {
             let (word, reply) = asker.join().unwrap();
             assert_eq!(reply, word);
         }
-        echo.join().unwrap();
+        let _server = echo.join().unwrap();
         assert!(client.is_same_socket(&client.clone()));
     }
 

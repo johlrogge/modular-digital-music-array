@@ -37,23 +37,54 @@ pub(crate) fn info<R: Read + Seek>(r: &mut R, file_len: u64) -> Result<PcmInfo, 
     })
 }
 
+/// What a WAV's `fmt ` chunk says that the hash needs.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WavFormat {
+    pub container: ContainerBytes,
+    pub channels: Channels,
+    pub rate: SampleRate,
+}
+
+/// How many bytes of the `fmt ` payload [`parse_fmt`] reads.
+pub(crate) fn fmt_bytes_needed(fmt_len: u64) -> usize {
+    fmt_len.min(EXTENSIBLE_LEN) as usize
+}
+
 pub(crate) fn layout<R: Read + Seek>(
     r: &mut R,
     file_len: u64,
 ) -> Result<RawPcmLayout, PcmHashError> {
     let l = wav::layout(r, file_len)?;
     let fmt_len = l.fmt.end - l.fmt.start;
+    let mut fmt = vec![0u8; fmt_bytes_needed(fmt_len)];
+    r.seek(SeekFrom::Start(l.fmt.start))?;
+    r.read_exact(&mut fmt)?;
+    let format = parse_fmt(&fmt, fmt_len)?;
+
+    // `data` must be whole frames. With an unbounded (0xFFFFFFFF) data size
+    // the payload runs to EOF, so a trailing chunk of whole frames is hashed
+    // as audio (consistent with AudioHash v1); anything else is Malformed.
+    RawPcmLayout::new(
+        Endian::Little,
+        EightBit::Unsigned,
+        format.container,
+        format.channels,
+        format.rate,
+        l.data,
+    )
+    .ok_or_else(|| PcmHashError::malformed(C, "data is not a whole number of frames"))
+}
+
+/// The format a `fmt ` chunk of `fmt_len` bytes declares, from its first
+/// [`fmt_bytes_needed`] bytes. Shared by the file hash and the streaming one.
+pub(crate) fn parse_fmt(fmt: &[u8], fmt_len: u64) -> Result<WavFormat, PcmHashError> {
     if fmt_len < 16 {
         return Err(PcmHashError::malformed(
             C,
             "fmt chunk shorter than 16 bytes",
         ));
     }
-    let mut fmt = vec![0u8; fmt_len.min(EXTENSIBLE_LEN) as usize];
-    r.seek(SeekFrom::Start(l.fmt.start))?;
-    r.read_exact(&mut fmt)?;
-
-    let mut tag = le_u16(&fmt, 0);
+    let mut tag = le_u16(fmt, 0);
     if tag == FORMAT_EXTENSIBLE {
         if fmt_len < EXTENSIBLE_LEN {
             return Err(PcmHashError::malformed(C, "extensible fmt chunk too short"));
@@ -74,11 +105,11 @@ pub(crate) fn layout<R: Read + Seek>(
         _ => return Err(PcmHashError::Unsupported(Unsupported::WavNonPcmFormat)),
     }
 
-    let channel_count = le_u16(&fmt, 2);
+    let channel_count = le_u16(fmt, 2);
     let channels = Channels::from_field(u32::from(channel_count), C)?;
-    let rate = SampleRate::new(le_u32(&fmt, 4))
+    let rate = SampleRate::new(le_u32(fmt, 4))
         .ok_or_else(|| PcmHashError::malformed(C, "zero sample rate"))?;
-    let block_align = le_u16(&fmt, 12);
+    let block_align = le_u16(fmt, 12);
     if block_align == 0 || !block_align.is_multiple_of(channel_count) {
         return Err(PcmHashError::malformed(
             C,
@@ -90,17 +121,9 @@ pub(crate) fn layout<R: Read + Seek>(
     let container = ContainerBytes::new(block_align / channel_count).ok_or(
         PcmHashError::Unsupported(Unsupported::WavContainerOver4Bytes),
     )?;
-
-    // `data` must be whole frames. With an unbounded (0xFFFFFFFF) data size
-    // the payload runs to EOF, so a trailing chunk of whole frames is hashed
-    // as audio (consistent with AudioHash v1); anything else is Malformed.
-    RawPcmLayout::new(
-        Endian::Little,
-        EightBit::Unsigned,
+    Ok(WavFormat {
         container,
         channels,
         rate,
-        l.data,
-    )
-    .ok_or_else(|| PcmHashError::malformed(C, "data is not a whole number of frames"))
+    })
 }

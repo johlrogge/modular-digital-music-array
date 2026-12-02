@@ -171,12 +171,16 @@ const IMPORT_TIMEOUT: Duration = Duration::from_secs(30);
 #[arg(long = "device", metavar = "DEVICE")]
 pub(crate) struct ImportDeviceArg(pub Option<DeviceRef>);
 
+/// What `--stop` says: a copy is cut short between two buffers and its partial file is removed,
+/// an encode is not interrupted.
+const STOPPING: &str = "Stopping: a copy in progress is abandoned (the partial file is cleaned up), an encode in progress finishes; mdma recordings import --status";
+
 /// Show how the current or last import is going, and start nothing
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Arg)]
 #[arg(long = "status")]
 pub(crate) struct StatusArg(pub bool);
 
-/// Ask the running import to stop after the take it is on
+/// Ask the running import to stop (a copy in progress is abandoned, an encode in progress finishes)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Arg)]
 #[arg(long = "stop")]
 pub(crate) struct StopArg(pub bool);
@@ -303,9 +307,7 @@ fn run_import(
         ImportAction::Stop => {
             let before = ask_import(&source, &name, RecordingsRequest::StopImport)?;
             if before.is_running() {
-                out(Output::Line(
-                    "Stopping: the import ends after the take it is on; mdma recordings import --status".to_string(),
-                ));
+                out(Output::Line(STOPPING.to_string()));
             } else {
                 out(Output::Line("No import is running".to_string()));
                 say(status_lines(&before), out);
@@ -326,7 +328,8 @@ fn run_import(
 /// copied from the card, encoded to FLAC, verified and stored, and each recording is stated.
 /// It runs for hours on a full card, at the lowest priority, and goes on without this command:
 /// Ctrl-C only stops following, and --status shows how it goes. Taking the card out stops the
-/// import after the take it was copying; running the command again continues where it stopped.
+/// import (the copy in progress is abandoned); running the command again continues where it
+/// stopped.
 /// With no --device the one registered recorder's card that is attached is imported.
 ///
 /// # Examples
@@ -916,12 +919,18 @@ mod tests {
     }
 
     #[test]
-    fn stop_says_the_import_ends_after_the_take_or_that_none_is_running() {
+    fn stop_says_what_happens_to_a_copy_and_an_encode_or_that_none_is_running() {
         let (_, outputs, requests) = run(ImportAction::Stop, 100, |_| {
             status(ImportStatus::Running(progress(0)))
         });
         assert_eq!(requests, [RecordingsRequest::StopImport]);
-        assert!(lines(&outputs)[0].starts_with("Stopping: the import ends after the take it is on"));
+        let said = &lines(&outputs)[0];
+        assert!(
+            said.starts_with("Stopping: a copy in progress is abandoned"),
+            "{said}"
+        );
+        assert!(said.contains("an encode in progress finishes"), "{said}");
+        assert!(!said.contains("after the take it is on"), "{said}");
 
         let (_, outputs, _) = run(ImportAction::Stop, 100, |_| status(ImportStatus::Idle));
         assert_eq!(lines(&outputs)[0], "No import is running");

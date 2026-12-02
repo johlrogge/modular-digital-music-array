@@ -109,8 +109,9 @@ pub enum Step {
 pub struct Aborted;
 
 /// What one take cost, from its copy to its recording's facts written: each phase in the order it
-/// ran (the store's `copy`, `sync`, the encoder's phases, `sync_flac`, `promote`, then
-/// `take_facts` and `recording_facts`) and the whole. All of it is logged as the take completes.
+/// ran (the store's `copy`, the encoder's phases, `sync_flac`, `promote`, then `take_facts` and
+/// `recording_facts`; the encoder's parallel checks overlap, each with its own duration) and the
+/// whole. All of it is logged as the take completes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TakeRecord {
     /// The file name on the card.

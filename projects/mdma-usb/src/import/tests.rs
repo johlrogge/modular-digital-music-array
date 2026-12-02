@@ -1179,19 +1179,16 @@ fn a_flac_take_carries_every_phase_with_the_durations_of_the_injected_clock() {
         phases,
         [
             "copy",
-            "sync",
             "read_source",
-            "pcm_hash_source",
             "tag_facts_source",
-            "hash_source",
             "encode",
             "tag",
             "stream_info",
             "pcm_hash_flac",
             "rebuild",
             "hash_rebuilt",
-            "check_tags",
             "hash_flac",
+            "check_tags",
             "sync_flac",
             "promote",
             "take_facts",
@@ -1199,8 +1196,14 @@ fn a_flac_take_carries_every_phase_with_the_durations_of_the_injected_clock() {
         ]
     );
     // A phase is its two reads of the clock, one second apart; the facts also wait for the
-    // library, 9 and 19 seconds.
-    for timing in &record.phases {
+    // library, 9 and 19 seconds. The encoder's four parallel checks interleave their reads of
+    // the clock: what each took is not fixed here (`take_store` times overlapping phases by
+    // hand), but they are all in the record, and in the total below.
+    for timing in record
+        .phases
+        .iter()
+        .filter(|t| !lossless_encoder::Phase::name_runs_in_parallel(t.phase))
+    {
         let expected = match timing.phase {
             "take_facts" => 10,
             "recording_facts" => 20,
@@ -1247,10 +1250,11 @@ fn a_wav_kept_as_it_is_carries_the_phases_the_encoder_got_to_and_its_own() {
     assert_eq!(
         names_of(record),
         [
+            // Three channels: the audio could not be hashed while it was copied, so the encoder
+            // is not asked (no `read_source`).
             "copy",
-            "sync",
-            "read_source",
-            "rehash",
+            "hash_staged",
+            "sync_wav",
             "identify",
             "promote",
             "take_facts",
@@ -1277,7 +1281,7 @@ fn a_take_stored_already_carries_its_copy_and_its_import_record_only() {
     let [record] = probe.records.as_slice() else {
         panic!("expected one take, got {:?}", probe.records);
     };
-    assert_eq!(&names_of(record)[..3], ["copy", "sync", "take_facts"]);
+    assert_eq!(&names_of(record)[..2], ["copy", "take_facts"]);
     assert!(!names_of(record).contains(&"encode"));
     assert_eq!(record.stored, StoredAs::Flac);
 }
