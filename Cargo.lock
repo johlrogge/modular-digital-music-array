@@ -6243,6 +6243,7 @@ dependencies = [
  "library-service-stub",
  "mdma-client",
  "music-facts",
+ "music-primitives",
  "nng",
  "nng-transport",
  "node-discovery",
@@ -6250,6 +6251,7 @@ dependencies = [
  "pretty_assertions",
  "private-file",
  "recorder-import",
+ "recordings-protocol",
  "rekordbox-roundtrip",
  "rekordbox-xml",
  "removable-media",
@@ -6264,6 +6266,7 @@ dependencies = [
  "track-matcher",
  "unicode-normalization",
  "usb-protocol",
+ "uuid",
 ]
 
 [[package]]
@@ -6421,22 +6424,31 @@ name = "mdma-usb"
 version = "0.45.0"
 dependencies = [
  "admin-ipc-protocol",
+ "audio-fixtures",
  "chrono",
  "clap",
  "color-eyre",
  "device-registry",
+ "libc",
+ "library-ipc-client",
  "library-ipc-protocol",
+ "library-projection",
+ "lossless-encoder",
+ "music-facts",
  "music-primitives",
  "nng",
  "nng-transport",
  "pretty_assertions",
  "recorder-import",
  "recordings-facts",
+ "recordings-protocol",
  "removable-media",
  "serde",
  "serde_json",
  "service",
  "source-protocol",
+ "stainless-facts",
+ "storage_primitives",
  "take-store",
  "tempfile",
  "thiserror 1.0.69",
@@ -8373,6 +8385,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "recordings-protocol"
+version = "0.45.0"
+dependencies = [
+ "chrono",
+ "music-primitives",
+ "pretty_assertions",
+ "serde",
+ "serde_json",
+ "storage_primitives",
+ "thiserror 1.0.69",
+ "usb-protocol",
+ "uuid",
+]
+
+[[package]]
 name = "rectangle-pack"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9251,6 +9278,7 @@ dependencies = [
  "library-ipc-protocol",
  "playback-primitives",
  "pretty_assertions",
+ "recordings-protocol",
  "serde",
  "serde_json",
  "thiserror 1.0.69",

@@ -1,15 +1,26 @@
-//! `mdma recordings`: the recordings the node holds.
+//! `mdma recordings`: the recordings the node holds, and importing a recorder's card.
 //!
-//! Read-only for now. The list is the library's own answer (`ListRecordings`, folded by
+//! The list is the library's own answer (`ListRecordings`, folded by
 //! `library_projection::recordings`): the CLI formats it and counts nothing. It goes to the
-//! library through the node's gateway, like every other library command.
+//! library through the node's gateway, like every other library command. `import` is a request
+//! to the source that has the `Recordings` capability (found by that, not by its name): it starts
+//! the import on the node, which goes on without the CLI, and follows it until it ends.
 
 use crate::ctx::Ctx;
+use crate::duration::{duration_text, Precision};
+use crate::import_view::{follow, status_lines, Clock, Followed, Output, Sleeper, Terminal};
 use crate::output::library_error;
+use crate::source::{source_call, source_with};
+use color_eyre::eyre::eyre;
 use color_eyre::Result;
 use hicli::Arg;
 use library_ipc_client::{PartInfo, RecordedReading, RecordingInfo, StoredAs};
-use mdma_client::LibraryBackend;
+use mdma_client::{LibraryBackend, SourceClient, SourceName};
+use recordings_protocol::{DeviceRef, ImportStatus, RecordingsRequest, RecordingsResponse};
+use source_protocol::{Capability, SourceRequest, SourceResponse};
+use std::io::{IsTerminal, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use storage_primitives::ByteSize;
 
 /// Print the recordings as JSON, for scripts
@@ -30,13 +41,7 @@ fn length_text(duration_ms: Option<u64>) -> String {
     let Some(ms) = duration_ms else {
         return "?".to_string();
     };
-    let seconds = ms / 1000;
-    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
-    match (hours, minutes) {
-        (0, 0) => format!("{seconds}s"),
-        (0, _) => format!("{minutes}m{seconds:02}s"),
-        _ => format!("{hours}h{minutes:02}m"),
-    }
+    duration_text(ms / 1000, Precision::Minutes)
 }
 
 /// `1:02:06`: the length of a part, `-` when unknown.
@@ -153,6 +158,208 @@ pub(crate) fn list(json: JsonArg, ctx: &Ctx) -> Result<()> {
     let library = ctx.node().library()?;
     println!("{}", list_with(&library, json)?);
     Ok(())
+}
+
+/// How long a request to the recordings source may take. It answers at once, but a node that is
+/// busy copying may be slow to look up the card.
+const IMPORT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The card to import (default: the one registered recorder's card that is attached)
+///
+/// A kernel name (`sda1`) or a label (`DR-40X`); a label two cards share needs the kernel name.
+#[derive(Debug, Clone, PartialEq, Eq, Arg)]
+#[arg(long = "device", metavar = "DEVICE")]
+pub(crate) struct ImportDeviceArg(pub Option<DeviceRef>);
+
+/// Show how the current or last import is going, and start nothing
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Arg)]
+#[arg(long = "status")]
+pub(crate) struct StatusArg(pub bool);
+
+/// Ask the running import to stop after the take it is on
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Arg)]
+#[arg(long = "stop")]
+pub(crate) struct StopArg(pub bool);
+
+#[derive(Debug, PartialEq, Arg)]
+pub(crate) struct ImportArgs {
+    device: ImportDeviceArg,
+    status: StatusArg,
+    stop: StopArg,
+}
+
+/// What the command is asked to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ImportAction {
+    Start(Option<DeviceRef>),
+    Status,
+    Stop,
+}
+
+impl ImportArgs {
+    fn action(self) -> Result<ImportAction> {
+        match (self.status.0, self.stop.0, self.device.0) {
+            (true, true, _) => Err(eyre!("--status and --stop cannot be used together")),
+            (true, false, None) => Ok(ImportAction::Status),
+            (false, true, None) => Ok(ImportAction::Stop),
+            (true, false, Some(_)) | (false, true, Some(_)) => Err(eyre!(
+                "--device names the card to import; --status and --stop are about the import that is running"
+            )),
+            (false, false, device) => Ok(ImportAction::Start(device)),
+        }
+    }
+}
+
+/// Ask the source `name` `request` and read its answer: an error answer is the failure.
+fn ask_import(
+    source: &SourceClient,
+    name: &SourceName,
+    request: RecordingsRequest,
+) -> Result<ImportStatus> {
+    let response = source_call(
+        source,
+        name,
+        &SourceRequest::Recordings(request),
+        |response| match response {
+            SourceResponse::Recordings(response) => Some(response),
+            _ => None,
+        },
+    )?;
+    match response {
+        RecordingsResponse::ImportStatus { status } => Ok(status),
+        RecordingsResponse::Error { error } => Err(eyre!("{error}")),
+    }
+}
+
+/// Set by SIGINT: the user lets go of the import.
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_interrupt(_: libc::c_int) {
+    INTERRUPTED.store(true, Ordering::SeqCst);
+}
+
+/// The machine's clock and sleep, and Ctrl-C: waiting is done in short naps so that the
+/// interrupt is noticed at once, and the import (on the node) goes on without us.
+#[derive(Clone, Copy)]
+struct Pace {
+    started: Instant,
+}
+
+impl Pace {
+    /// Starts the clock, and makes Ctrl-C let go of the import instead of ending the command
+    /// without a word.
+    fn new() -> Self {
+        // SAFETY: the handler only stores to an atomic, which is async-signal-safe.
+        unsafe {
+            libc::signal(
+                libc::SIGINT,
+                on_interrupt as *const () as libc::sighandler_t,
+            );
+        }
+        Self {
+            started: Instant::now(),
+        }
+    }
+}
+
+impl Clock for Pace {
+    fn now(&self) -> Duration {
+        self.started.elapsed()
+    }
+}
+
+impl Sleeper for Pace {
+    fn sleep(&mut self, interval: Duration) -> bool {
+        const NAP: Duration = Duration::from_millis(100);
+        let until = Instant::now() + interval;
+        while Instant::now() < until {
+            if INTERRUPTED.load(Ordering::SeqCst) {
+                return false;
+            }
+            std::thread::sleep(NAP);
+        }
+        !INTERRUPTED.load(Ordering::SeqCst)
+    }
+}
+
+/// Do what `action` says of the source that imports recorders' cards, writing through `out`.
+fn run_import(
+    ctx: &Ctx,
+    action: ImportAction,
+    clock: &dyn Clock,
+    sleeper: &mut dyn Sleeper,
+    out: &mut dyn FnMut(Output),
+) -> Result<Followed> {
+    let (name, source) = source_with(ctx, Capability::Recordings, Some(IMPORT_TIMEOUT))?;
+    let say = |lines: Vec<String>, out: &mut dyn FnMut(Output)| {
+        lines.into_iter().for_each(|line| out(Output::Line(line)));
+    };
+    match action {
+        ImportAction::Status => {
+            let status = ask_import(&source, &name, RecordingsRequest::GetImportStatus)?;
+            say(status_lines(&status), out);
+            Ok(Followed::Finished)
+        }
+        ImportAction::Stop => {
+            let before = ask_import(&source, &name, RecordingsRequest::StopImport)?;
+            if before.is_running() {
+                out(Output::Line(
+                    "Stopping: the import ends after the take it is on; mdma recordings import --status".to_string(),
+                ));
+            } else {
+                out(Output::Line("No import is running".to_string()));
+                say(status_lines(&before), out);
+            }
+            Ok(Followed::Finished)
+        }
+        ImportAction::Start(device) => {
+            let started = ask_import(&source, &name, RecordingsRequest::StartImport { device })?;
+            let mut ask = || ask_import(&source, &name, RecordingsRequest::GetImportStatus);
+            follow(started, &mut ask, clock, sleeper, out)
+        }
+    }
+}
+
+/// Import the takes of a recorder's card
+///
+/// Starts the import on the node and follows it: the takes the library does not hold yet are
+/// copied from the card, encoded to FLAC, verified and stored, and each recording is stated.
+/// It runs for hours on a full card, at the lowest priority, and goes on without this command:
+/// Ctrl-C only stops following, and --status shows how it goes. Taking the card out stops the
+/// import after the take it was copying; running the command again continues where it stopped.
+/// With no --device the one registered recorder's card that is attached is imported.
+///
+/// # Examples
+///
+/// ```sh
+/// mdma recordings import
+/// mdma recordings import --device sda1
+/// mdma recordings import --status
+/// mdma recordings import --stop
+/// ```
+#[hicli::command]
+pub(crate) fn import(args: ImportArgs, ctx: &Ctx) -> Result<()> {
+    let action = args.action()?;
+    let pace = Pace::new();
+    let mut sleeper = pace;
+    let mut terminal = Terminal::new(std::io::stdout().is_terminal());
+    let mut write = |output: Output| {
+        let text = terminal.render(&output, pace.now());
+        let mut stdout = std::io::stdout().lock();
+        // A closed pipe ends the command quietly, as everywhere else.
+        let _ = stdout
+            .write_all(text.as_bytes())
+            .and_then(|()| stdout.flush());
+    };
+    let followed = run_import(ctx, action, &pace, &mut sleeper, &mut write);
+    let tail = terminal.finish();
+    if !tail.is_empty() {
+        print!("{tail}");
+    }
+    match followed? {
+        Followed::Failed => Err(eyre!("the import did not finish")),
+        Followed::Finished | Followed::Stopped | Followed::Detached => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -416,5 +623,353 @@ mod tests {
         assert!(text.contains("recorder's own clock"), "{text}");
         assert!(text.contains("mdma recordings list --json"), "{text}");
         assert!(text.contains("--json"), "{text}");
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // import
+
+    use crate::import_view::testing::{FakeClock, FakeSleeper};
+    use crate::import_view::DETACHED;
+    use crate::test_support::{ctx_with_sources, failure_text, fake_source_answering};
+    use recordings_protocol::{
+        CurrentTake, DeviceId, ImportError, ImportProgress, ImportSummary, Phase,
+    };
+    use std::cell::Cell;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+
+    fn args(device: Option<&str>, status: bool, stop: bool) -> ImportArgs {
+        ImportArgs {
+            device: ImportDeviceArg(device.map(|d| d.parse().unwrap())),
+            status: StatusArg(status),
+            stop: StopArg(stop),
+        }
+    }
+
+    fn device_id() -> DeviceId {
+        "5b1ce000-0000-4000-8000-000020261201".parse().unwrap()
+    }
+
+    fn progress(done: u64) -> ImportProgress {
+        ImportProgress {
+            device: device_id(),
+            device_name: "DR-40X".into(),
+            takes_new: 25,
+            takes_known: 116,
+            takes_done: 2,
+            bytes_total: ByteSize::new(52_100_000_000),
+            bytes_done: ByteSize::new(done),
+            current: Some(CurrentTake {
+                number: 3,
+                name: "260314_0099.wav".into(),
+                phase: Phase::Copying {
+                    done: ByteSize::new(done),
+                    total: ByteSize::new(2_100_000_000),
+                },
+            }),
+            failed: vec![],
+            started_at: "2026-12-02T10:00:00Z".parse().unwrap(),
+        }
+    }
+
+    fn summary() -> ImportSummary {
+        ImportSummary {
+            device: device_id(),
+            device_name: "DR-40X".into(),
+            takes_done: 25,
+            takes_known: 116,
+            bytes_done: ByteSize::new(52_100_000_000),
+            failed: vec![],
+            conflicts: vec![],
+            started_at: "2026-12-02T10:00:00Z".parse().unwrap(),
+            finished_at: "2026-12-02T11:58:10Z".parse().unwrap(),
+        }
+    }
+
+    fn status(status: ImportStatus) -> SourceResponse {
+        SourceResponse::Recordings(RecordingsResponse::ImportStatus { status })
+    }
+
+    fn refusal(error: ImportError) -> SourceResponse {
+        SourceResponse::Recordings(RecordingsResponse::Error { error })
+    }
+
+    fn lines(outputs: &[Output]) -> Vec<String> {
+        outputs
+            .iter()
+            .map(|output| match output {
+                Output::Line(text) | Output::Live { text, .. } => text.clone(),
+            })
+            .collect()
+    }
+
+    /// Run `action` against a node whose recordings source answers with `answer`; what was said,
+    /// how it ended, and the requests the source got.
+    fn run(
+        action: ImportAction,
+        patience: usize,
+        answer: impl Fn(RecordingsRequest) -> SourceResponse + Send + 'static,
+    ) -> (Result<Followed>, Vec<Output>, Vec<RecordingsRequest>) {
+        let dir = tempfile::tempdir().unwrap();
+        let received = fake_source_answering(
+            dir.path(),
+            "usb",
+            &[Capability::Recordings],
+            move |request| match request {
+                SourceRequest::Recordings(request) => answer(request),
+                other => panic!("the CLI asked for something else: {other:?}"),
+            },
+        );
+        let clock = FakeClock(Cell::new(0));
+        let mut sleeper = FakeSleeper::new(&clock, patience);
+        let mut outputs = Vec::new();
+        let result = run_import(
+            &ctx_with_sources(dir.path()),
+            action,
+            &clock,
+            &mut sleeper,
+            &mut |output| outputs.push(output),
+        );
+        let requests = received
+            .try_iter()
+            .map(|bytes| match serde_json::from_slice(&bytes).unwrap() {
+                SourceRequest::Recordings(request) => request,
+                other => panic!("not a recordings request: {other:?}"),
+            })
+            .collect();
+        (result, outputs, requests)
+    }
+
+    #[test]
+    fn the_import_commands_parse() {
+        assert_eq!(parses(&["recordings", "import"]), ["recordings", "import"]);
+        for extra in [
+            &["--device", "sda1"][..],
+            &["--device", "DR-40X"],
+            &["--status"],
+            &["--stop"],
+        ] {
+            let mut command = vec!["recordings", "import"];
+            command.extend_from_slice(extra);
+            assert_eq!(parses(&command), ["recordings", "import"], "{extra:?}");
+        }
+        usage_error(&["recordings", "import", "--nope"]);
+        usage_error(&["recordings", "import", "--device"]);
+        assert_eq!(
+            run_arg::<ImportDeviceArg>(&["--device", "sda1"]),
+            Ok(ImportDeviceArg(Some("sda1".parse().unwrap())))
+        );
+        assert_eq!(run_arg::<ImportDeviceArg>(&[]), Ok(ImportDeviceArg(None)));
+        assert_eq!(run_arg::<StatusArg>(&["--status"]), Ok(StatusArg(true)));
+        assert_eq!(run_arg::<StopArg>(&[]), Ok(StopArg(false)));
+    }
+
+    #[test]
+    fn the_help_says_it_goes_on_without_the_command_and_how_to_look() {
+        let text = help(&["recordings", "import", "--help"]);
+        assert!(text.contains("goes on without this command"), "{text}");
+        assert!(text.contains("--status"), "{text}");
+        assert!(text.contains("--stop"), "{text}");
+        assert!(text.contains("--device"), "{text}");
+        assert!(
+            text.contains("mdma recordings import --device sda1"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn what_the_arguments_ask_for_is_one_thing_or_a_usage_error() {
+        assert_eq!(
+            args(None, false, false).action().unwrap(),
+            ImportAction::Start(None)
+        );
+        assert_eq!(
+            args(Some("sda1"), false, false).action().unwrap(),
+            ImportAction::Start(Some("sda1".parse().unwrap()))
+        );
+        assert_eq!(
+            args(None, true, false).action().unwrap(),
+            ImportAction::Status
+        );
+        assert_eq!(
+            args(None, false, true).action().unwrap(),
+            ImportAction::Stop
+        );
+        assert_eq!(
+            failure_text(args(None, true, true).action()),
+            "--status and --stop cannot be used together"
+        );
+        assert!(failure_text(args(Some("sda1"), true, false).action())
+            .contains("--device names the card to import"));
+    }
+
+    #[test]
+    fn an_import_is_started_with_the_device_named_and_followed_to_its_summary() {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&polls);
+        let (result, outputs, requests) = run(
+            ImportAction::Start(Some("sda1".parse().unwrap())),
+            100,
+            move |request| match request {
+                RecordingsRequest::StartImport { .. } => status(ImportStatus::Running(progress(0))),
+                RecordingsRequest::GetImportStatus => {
+                    match seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                        0 => status(ImportStatus::Running(progress(20_000_000))),
+                        _ => status(ImportStatus::Finished(summary())),
+                    }
+                }
+                other => panic!("unexpected {other:?}"),
+            },
+        );
+        assert_eq!(result.unwrap(), Followed::Finished);
+        assert_eq!(
+            requests,
+            [
+                RecordingsRequest::StartImport {
+                    device: Some("sda1".parse().unwrap())
+                },
+                RecordingsRequest::GetImportStatus,
+                RecordingsRequest::GetImportStatus,
+            ]
+        );
+        assert_eq!(
+            lines(&outputs),
+            [
+                "Importing from DR-40X: 25 new takes (52.1 GB), 116 already imported",
+                "[ 3/25] 260314_0099.wav  copying 0 bytes / 2.1 GB",
+                "[ 3/25] 260314_0099.wav  copying 20 MB / 2.1 GB  10 MB/s  ETA 1h26m",
+                "Imported 25 takes (52.1 GB) from DR-40X in 1h58m",
+                "116 already imported",
+            ]
+        );
+    }
+
+    #[test]
+    fn letting_go_leaves_the_import_running_and_says_how_to_look() {
+        let (result, outputs, requests) =
+            run(ImportAction::Start(None), 1, |request| match request {
+                RecordingsRequest::StartImport { .. } => status(ImportStatus::Running(progress(0))),
+                other => panic!("unexpected {other:?}"),
+            });
+        assert_eq!(result.unwrap(), Followed::Detached);
+        assert_eq!(
+            requests.len(),
+            1,
+            "no stop was sent: the import is the node's"
+        );
+        assert_eq!(lines(&outputs).last().map(String::as_str), Some(DETACHED));
+    }
+
+    #[test]
+    fn a_refusal_from_the_node_is_the_failure_and_says_what_to_do() {
+        for (error, text) in [
+            (
+                ImportError::NoRecorderAttached,
+                "no recorder's card is attached",
+            ),
+            (
+                ImportError::SeveralRecordersAttached {
+                    devices: vec!["sda1".into(), "sdb1".into()],
+                },
+                "several recorders' cards are attached (sda1, sdb1); name one with --device",
+            ),
+            (ImportError::AlreadyRunning, "an import is already running"),
+        ] {
+            let (result, outputs, _) = run(ImportAction::Start(None), 100, {
+                let error = error.clone();
+                move |_| refusal(error.clone())
+            });
+            assert_eq!(failure_text(result), text);
+            assert_eq!(outputs, vec![], "nothing was said before the refusal");
+        }
+    }
+
+    #[test]
+    fn an_import_that_fails_on_the_node_is_said_and_is_a_failed_command() {
+        let (result, outputs, _) = run(ImportAction::Start(None), 100, |request| match request {
+            RecordingsRequest::StartImport { .. } => status(ImportStatus::Running(progress(0))),
+            _ => status(ImportStatus::Failed {
+                error: ImportError::CardRemoved,
+                progress: Some(progress(1)),
+            }),
+        });
+        assert_eq!(result.unwrap(), Followed::Failed);
+        assert!(lines(&outputs)
+            .iter()
+            .any(|line| line == "Import failed: the card was taken out"));
+    }
+
+    #[test]
+    fn status_asks_once_and_starts_nothing() {
+        let (result, outputs, requests) = run(ImportAction::Status, 100, |request| match request {
+            RecordingsRequest::GetImportStatus => status(ImportStatus::Idle),
+            other => panic!("unexpected {other:?}"),
+        });
+        assert_eq!(result.unwrap(), Followed::Finished);
+        assert_eq!(requests, [RecordingsRequest::GetImportStatus]);
+        assert_eq!(
+            lines(&outputs),
+            ["No import has run on the node since it started"]
+        );
+    }
+
+    #[test]
+    fn stop_says_the_import_ends_after_the_take_or_that_none_is_running() {
+        let (_, outputs, requests) = run(ImportAction::Stop, 100, |_| {
+            status(ImportStatus::Running(progress(0)))
+        });
+        assert_eq!(requests, [RecordingsRequest::StopImport]);
+        assert!(lines(&outputs)[0].starts_with("Stopping: the import ends after the take it is on"));
+
+        let (_, outputs, _) = run(ImportAction::Stop, 100, |_| status(ImportStatus::Idle));
+        assert_eq!(lines(&outputs)[0], "No import is running");
+    }
+
+    #[test]
+    fn the_source_is_found_by_the_recordings_capability_and_none_or_several_is_an_error() {
+        let none = tempfile::tempdir().unwrap();
+        let _bandcamp = crate::test_support::fake_source(
+            none.path(),
+            "bandcamp",
+            &[Capability::Purchases],
+            SourceResponse::Pong,
+        );
+        assert_eq!(
+            failure_text(
+                source_with(&ctx_with_sources(none.path()), Capability::Recordings, None)
+                    .map(|_| ())
+            ),
+            "no source on this node has the 'recordings' capability (is its plugin installed?)"
+        );
+
+        let two = tempfile::tempdir().unwrap();
+        for name in ["usb", "stick"] {
+            let _ = crate::test_support::fake_source(
+                two.path(),
+                name,
+                &[Capability::Devices, Capability::Recordings],
+                SourceResponse::Pong,
+            );
+        }
+        let text = failure_text(
+            source_with(&ctx_with_sources(two.path()), Capability::Recordings, None).map(|_| ()),
+        );
+        assert!(
+            text.starts_with("several sources have the 'recordings' capability: "),
+            "{text}"
+        );
+        assert!(text.contains("usb") && text.contains("stick"), "{text}");
+
+        // Whatever it is called, the one that can is the one.
+        let one = tempfile::tempdir().unwrap();
+        let _ = crate::test_support::fake_source(
+            one.path(),
+            "recorders",
+            &[Capability::Recordings],
+            SourceResponse::Pong,
+        );
+        let (name, _) =
+            source_with(&ctx_with_sources(one.path()), Capability::Recordings, None).unwrap();
+        assert_eq!(name.as_str(), "recorders");
     }
 }

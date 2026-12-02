@@ -100,13 +100,10 @@ fn plural(count: usize, noun: &str) -> String {
 
 /// `1h02m10s`, `8m19s`, `42s`: whole seconds.
 fn duration_text(duration: Duration) -> String {
-    let seconds = duration.num_seconds().max(0);
-    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
-    match (hours, minutes) {
-        (0, 0) => format!("{seconds}s"),
-        (0, _) => format!("{minutes}m{seconds:02}s"),
-        _ => format!("{hours}h{minutes:02}m{seconds:02}s"),
-    }
+    crate::duration::duration_text(
+        duration.num_seconds().max(0) as u64,
+        crate::duration::Precision::Seconds,
+    )
 }
 
 /// One line of `devices`: where the medium is and what it is.
@@ -289,7 +286,7 @@ pub(crate) fn register(args: RegisterArgs, ctx: &Ctx) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{help, parses, run_arg, usage_error};
+    use crate::test_support::{ctx_with_sources, fake_source, help, parses, run_arg, usage_error};
     use chrono::NaiveDateTime;
     use pretty_assertions::assert_eq;
     use recorder_import::riff::testing::DR40X_FORMAT;
@@ -297,7 +294,6 @@ mod tests {
         group_chains, CardFile, CardListing, RecorderProfile, RecorderTime, Unreadable,
     };
     use removable_media::{ByteSize, Filesystem, FsUuid, KernelName, UsbSerial, VolumeLabel};
-    use source_protocol::{SourceDescription, SourceName, DESCRIBE_PROTO};
     use usb_protocol::{DeviceFingerprint, RoleSuggestion};
 
     fn entry(label: &str) -> DeviceEntry {
@@ -476,59 +472,6 @@ mod tests {
             lines[2],
             "  carries the marker 67e55044-10b1-426f-9247-bb680e5fe0c8"
         );
-    }
-
-    /// A context whose sources directory is `dir`, where fake sources can listen.
-    fn ctx_with_sources(dir: &std::path::Path) -> Ctx {
-        use crate::ctx::{FactsFlag, Globals, LibrarySocket, NodeFlag, PlaybackSocket, SourcesDir};
-        Ctx::with_target(
-            Globals {
-                facts: FactsFlag::given(Some(client_facts::FactsChoice::Node)),
-                node: NodeFlag(None),
-                socket: LibrarySocket(Some("ipc:///nonexistent/mdma-test/library.sock".into())),
-                playback_socket: PlaybackSocket(Some(
-                    "ipc:///nonexistent/mdma-test/playback.sock".into(),
-                )),
-                sources_dir: SourcesDir(Some(dir.to_path_buf())),
-            },
-            node_discovery::Target::LocalIpc,
-        )
-    }
-
-    fn description(name: &str, capabilities: &[Capability]) -> SourceResponse {
-        SourceResponse::Description(SourceDescription {
-            name: SourceName::new(name).unwrap(),
-            version: "1".into(),
-            proto: DESCRIBE_PROTO,
-            capabilities: capabilities.iter().copied().collect(),
-            writes: Default::default(),
-            config: None,
-        })
-    }
-
-    /// A fake source called `name` that describes itself with `capabilities` and answers
-    /// everything else with `reply`; the requests other than `Describe` it gets.
-    fn fake_source(
-        dir: &std::path::Path,
-        name: &str,
-        capabilities: &[Capability],
-        reply: SourceResponse,
-    ) -> std::sync::mpsc::Receiver<Vec<u8>> {
-        let (sent, received) = std::sync::mpsc::channel();
-        let describe = serde_json::to_vec(&description(name, capabilities)).unwrap();
-        let reply = serde_json::to_vec(&reply).unwrap();
-        crate::test_support::serve(
-            &format!("ipc://{}/{name}.sock", dir.display()),
-            move |request| match serde_json::from_slice(request) {
-                Ok(SourceRequest::Describe) => describe.clone(),
-                _ => {
-                    // The receiver may be gone: nobody wants the request.
-                    let _ = sent.send(request.to_vec());
-                    reply.clone()
-                }
-            },
-        );
-        received
     }
 
     #[test]
