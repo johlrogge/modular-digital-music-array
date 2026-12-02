@@ -160,14 +160,10 @@ pub fn boot_test_env(tracks: &[SeedTrack]) -> TestEnv {
     );
 
     // Start library IPC server in background thread
-    let lib_svc = Arc::clone(&library_service);
-    let lib_addr = library_addr.clone();
-    let library_thread = std::thread::spawn(move || {
-        let _ = library_service::service::run_ipc_server(lib_svc, &lib_addr);
-    });
-
-    // Give the library server a moment to bind
-    std::thread::sleep(std::time::Duration::from_millis(50));
+    // Listening when this returns, so the clients below can dial at once.
+    let library_thread =
+        library_service::service::spawn_ipc_server(Arc::clone(&library_service), &library_addr)
+            .expect("failed to start library server");
 
     // Start playback simulator
     let (playback_state, playback_thread) = start_playback_simulator(&playback_addr);

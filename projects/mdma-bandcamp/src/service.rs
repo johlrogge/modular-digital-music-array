@@ -3541,7 +3541,7 @@ mod tests {
 
     mod integration {
         use super::*;
-        use library_service_stub::service::{run_ipc_server, LibraryService};
+        use library_service_stub::service::{spawn_ipc_server, LibraryService};
         use music_facts::{
             Album, Artist, ContentHash as MusicContentHash, MusicValue as MV, Title,
         };
@@ -3597,16 +3597,15 @@ mod tests {
             writer.write_batch(&facts).expect("failed to write facts");
         }
 
-        /// Spin up a stub library IPC server on a temp socket and return the address.
+        /// Spin up a stub library IPC server on a temp socket. It is listening
+        /// when this returns.
         fn start_stub_library(
             metadata_dir: &std::path::Path,
             socket_path: &std::path::Path,
         ) -> std::thread::JoinHandle<()> {
             let svc = LibraryService::from_metadata_dir(metadata_dir.to_path_buf());
             let addr = format!("ipc://{}", socket_path.display());
-            std::thread::spawn(move || {
-                run_ipc_server(svc, &addr).ok();
-            })
+            spawn_ipc_server(svc, &addr).expect("stub library listens")
         }
 
         #[test]
@@ -3626,8 +3625,6 @@ mod tests {
 
             // Start stub server
             let _srv = start_stub_library(&metadata_dir, &socket_path);
-            // Give the thread time to bind
-            std::thread::sleep(std::time::Duration::from_millis(100));
 
             let lib_socket = format!("ipc://{}", socket_path.display());
 
@@ -3763,7 +3760,6 @@ mod tests {
             }
             let socket_path = temp.path().join(socket_name);
             let _srv = start_stub_library(temp.path(), &socket_path);
-            std::thread::sleep(std::time::Duration::from_millis(100));
             let lib_socket = format!("ipc://{}", socket_path.display());
             let service = make_service_with_library(
                 temp.path(),
@@ -4273,14 +4269,7 @@ mod tests {
             let stub = LibraryService::from_metadata_dir(temp.path().to_path_buf());
             let socket_path = temp.path().join("drop-known.sock");
             let socket = format!("ipc://{}", socket_path.display());
-            let _srv = {
-                let stub = Arc::clone(&stub);
-                let addr = socket.clone();
-                std::thread::spawn(move || {
-                    run_ipc_server(stub, &addr).ok();
-                })
-            };
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            let _srv = spawn_ipc_server(Arc::clone(&stub), &socket).expect("stub library listens");
             let client = LibraryClient::connect(&socket).expect("connect");
             let items = vec![
                 make_collection_item("p_1", "Carbon Based Lifeforms", "Interloper"),
@@ -4675,7 +4664,6 @@ mod tests {
             );
 
             let _srv = start_stub_library(&metadata_dir, &socket_path);
-            std::thread::sleep(std::time::Duration::from_millis(100));
 
             let lib_socket = format!("ipc://{}", socket_path.display());
             let client = LibraryClient::connect(&lib_socket).expect("connect");

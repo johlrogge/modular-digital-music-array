@@ -563,7 +563,7 @@ mod tests {
     /// A stub library with tracks '1'..'f', an empty playlist `mine` linked
     /// to the Bandcamp playlist `SOURCE` with no base.
     fn world(name: &str) -> World {
-        use library_service_stub::service::{run_ipc_server, LibraryService};
+        use library_service_stub::service::{spawn_ipc_server, LibraryService};
         let dir = tempfile::TempDir::new().unwrap();
         seed_library(dir.path());
         let stub = LibraryService::from_metadata_dir(dir.path().to_path_buf());
@@ -571,13 +571,7 @@ mod tests {
             "ipc://{}",
             dir.path().join(format!("{name}.sock")).display()
         );
-        {
-            let address = address.clone();
-            std::thread::spawn(move || {
-                run_ipc_server(stub, &address).ok();
-            });
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        spawn_ipc_server(stub, &address).expect("stub library listens");
         let client = LibraryClient::connect(&address).expect("connect");
         let local = PlaylistName::new("mine").unwrap();
         client.playlist_new(&local, String::new()).unwrap();
