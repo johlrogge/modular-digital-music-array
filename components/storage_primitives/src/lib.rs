@@ -22,6 +22,9 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+#[cfg(unix)]
+pub mod fs;
+
 /// Size in bytes with smart display formatting
 ///
 /// This type represents a size in bytes but provides human-readable
