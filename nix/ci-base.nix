@@ -25,7 +25,7 @@
     # Audio development
     pkg-config
     ffmpeg            # audio_decoder's build.rs generates FLAC test fixtures with it
-    flac              # lossless-encoder (ADR-037) shells out to it; its tests need 1.4 or newer
+    flac              # lossless-encoder (ADR-037) shells out to it; its tests need 1.5 or newer
   ] ++ lib.optionals pkgs.stdenv.isLinux [
     # Coverage for the test baseline (scripts/ci/test-baseline.ts); needs llvm-tools
     # below. Linux only: marked broken in nixpkgs on darwin, and the baseline step

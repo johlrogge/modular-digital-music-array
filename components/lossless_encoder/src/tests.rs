@@ -1,10 +1,12 @@
 //! The encoder against generated AIFF files (`audio-fixtures`) and the real
-//! `flac` binary. These tests need `flac` 1.4 or newer on PATH (the devenv
+//! `flac` binary. These tests need `flac` 1.5 or newer on PATH (the devenv
 //! shell and CI provide it); they fail, not skip, when it is missing.
 
 use std::fs;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use audio_fixtures::testkit::id3::{self, Id3Version};
@@ -22,8 +24,23 @@ use storage_primitives::ByteSize;
 use tempfile::TempDir;
 
 use crate::{
-    EncodeError, EncodeObserver, Encoder, EnvironmentError, Phase, Refusal, RefusalReason, Verified,
+    CpuBudget, EncodeError, EncodeObserver, Encoder, EnvironmentError, Phase, Refusal,
+    RefusalReason, Verified,
 };
+
+const QUIET: CpuBudget = CpuBudget::Quiet;
+const FULL3: CpuBudget = CpuBudget::Full {
+    threads: NonZeroUsize::new(3).unwrap(),
+};
+
+fn budgets() -> [CpuBudget; 2] {
+    [QUIET, FULL3]
+}
+
+/// An encoder whose budget is always `budget`.
+fn with_budget(budget: CpuBudget) -> Encoder {
+    Encoder::new().with_budget(move || budget)
+}
 
 /// An observer that runs `fault` with the staged FLAC at the end of each phase that has one, to
 /// damage the file and see the checks catch it. It also writes down the phases, as [`Recorder`]
@@ -121,8 +138,12 @@ impl Run {
         refusal_of(self.encode().expect_err("a refusal"))
     }
 
-    fn refusal_observed(&self, observer: &dyn EncodeObserver) -> Refusal {
-        refusal_of(self.encode_observed(observer).expect_err("a refusal"))
+    /// The refusal of an observed encode by an encoder that is given `budget`.
+    fn refusal_observed_with(&self, budget: CpuBudget, observer: &dyn EncodeObserver) -> Refusal {
+        let error = with_budget(budget)
+            .encode_observed(&self.src, self.staging(), observer)
+            .expect_err("a refusal");
+        refusal_of(error)
     }
 
     fn refusal_with(&self, encoder: &Encoder) -> Refusal {
@@ -880,8 +901,10 @@ fn io_errors_are_told_from_parse_errors() {
 
 // --- acceptance fails: the checks catch damage ---
 
-#[test]
-fn a_flipped_audio_byte_is_caught_and_staging_is_cleaned() {
+#[rstest]
+#[case::quiet(QUIET)]
+#[case::full(FULL3)]
+fn a_flipped_audio_byte_is_caught_and_staging_is_cleaned(#[case] budget: CpuBudget) {
     let run = Run::new(&tagged(Id3Version::V24).noise());
     let fault = Fault::new(|phase, flac| {
         if phase == Phase::Encode {
@@ -891,14 +914,16 @@ fn a_flipped_audio_byte_is_caught_and_staging_is_cleaned() {
             fs::write(flac, bytes).unwrap();
         }
     });
-    let refusal = run.refusal_observed(&fault);
-    // Both parallel checks see the damage; the first (5.2) is the one reported.
+    let refusal = run.refusal_observed_with(budget, &fault);
+    // Both checks see the damage; the first (5.2) is the one reported, in turn or in parallel.
     assert_eq!(refusal.reason, RefusalReason::PcmMismatch, "{refusal}");
     run.assert_staging_empty();
 }
 
-#[test]
-fn a_damaged_aiff_block_fails_the_rebuild_check() {
+#[rstest]
+#[case::quiet(QUIET)]
+#[case::full(FULL3)]
+fn a_damaged_aiff_block_fails_the_rebuild_check(#[case] budget: CpuBudget) {
     // The audio is intact, the stored chunks are not: only 5.3 can tell.
     let run = Run::new(&tagged(Id3Version::V24));
     let fault = Fault::new(|phase, flac| {
@@ -909,13 +934,15 @@ fn a_damaged_aiff_block_fails_the_rebuild_check() {
             fs::write(flac, bytes).unwrap();
         }
     });
-    let refusal = run.refusal_observed(&fault);
+    let refusal = run.refusal_observed_with(budget, &fault);
     assert_eq!(refusal.reason, RefusalReason::RebuildMismatch, "{refusal}");
     run.assert_staging_empty();
 }
 
-#[test]
-fn changed_tags_fail_the_tag_check() {
+#[rstest]
+#[case::quiet(QUIET)]
+#[case::full(FULL3)]
+fn changed_tags_fail_the_tag_check(#[case] budget: CpuBudget) {
     let run = Run::new(&tagged(Id3Version::V24));
     let fault = Fault::new(|phase, flac| {
         if phase == Phase::Tag {
@@ -924,13 +951,15 @@ fn changed_tags_fail_the_tag_check() {
             });
         }
     });
-    let refusal = run.refusal_observed(&fault);
+    let refusal = run.refusal_observed_with(budget, &fault);
     assert_eq!(refusal.reason, RefusalReason::TagMismatch, "{refusal}");
     run.assert_staging_empty();
 }
 
-#[test]
-fn missing_pictures_fail_the_picture_check() {
+#[rstest]
+#[case::quiet(QUIET)]
+#[case::full(FULL3)]
+fn missing_pictures_fail_the_picture_check(#[case] budget: CpuBudget) {
     let run = Run::new(&tagged(Id3Version::V23));
     let fault = Fault::new(|phase, flac| {
         if phase == Phase::Tag {
@@ -939,7 +968,7 @@ fn missing_pictures_fail_the_picture_check() {
             });
         }
     });
-    let refusal = run.refusal_observed(&fault);
+    let refusal = run.refusal_observed_with(budget, &fault);
     assert_eq!(refusal.reason, RefusalReason::PictureMismatch, "{refusal}");
     assert!(refusal.detail.contains("2 in the source, 1 in the FLAC"));
     run.assert_staging_empty();
@@ -1138,8 +1167,10 @@ fn the_library_path_hashes_a_wav_an_odd_wav_and_an_aiff_to_what_the_files_hash_t
         Run::wav(swapped),
         Run::new(&tagged(Id3Version::V24)),
     ] {
-        let known = crate::known_source(&run.src).expect("hashable");
-        assert_eq!(known, known_of(&run));
+        for budget in budgets() {
+            let known = crate::known_source(&run.src, budget).expect("hashable");
+            assert_eq!(known, known_of(&run));
+        }
     }
 }
 
@@ -1152,11 +1183,13 @@ fn what_cannot_be_hashed_is_refused_as_encode_always_did() {
             .frames(50)
             .build(),
     );
-    let refusal = crate::known_source(&float.src).unwrap_err();
-    assert_eq!(refusal.reason, RefusalReason::UnsupportedFormat);
     let gone = TempDir::new().unwrap().path().join("gone.wav");
-    let refusal = crate::known_source(&gone).unwrap_err();
-    assert_eq!(refusal.reason, RefusalReason::UnreadableSource);
+    for budget in budgets() {
+        let refusal = crate::known_source(&float.src, budget).unwrap_err();
+        assert_eq!(refusal.reason, RefusalReason::UnsupportedFormat);
+        let refusal = crate::known_source(&gone, budget).unwrap_err();
+        assert_eq!(refusal.reason, RefusalReason::UnreadableSource);
+    }
 }
 
 #[test]
@@ -1226,6 +1259,210 @@ fn refusals_read_well() {
         detail: "32-bit".to_string(),
     };
     assert_eq!(refusal.to_string(), "unsupported bit depth: 32-bit");
+}
+
+// --- the budget: how much of the machine an encode takes ---
+
+/// One log of what an encode asks and reports, in the order it happens.
+#[derive(Debug, Clone, PartialEq)]
+enum Event {
+    Asked,
+    Phase(Phase, &'static str),
+}
+
+#[derive(Default, Clone)]
+struct Log(Arc<Mutex<Vec<Event>>>);
+
+impl Log {
+    fn events(&self) -> Vec<Event> {
+        self.0.lock().unwrap().clone()
+    }
+
+    fn push(&self, event: Event) {
+        self.0.lock().unwrap().push(event);
+    }
+
+    /// An encoder that answers `budget` and writes each ask into this log.
+    fn encoder(&self, budget: CpuBudget) -> Encoder {
+        let log = self.clone();
+        Encoder::new().with_budget(move || {
+            log.push(Event::Asked);
+            budget
+        })
+    }
+}
+
+impl EncodeObserver for Log {
+    fn started(&self, phase: Phase) {
+        self.push(Event::Phase(phase, "start"));
+    }
+
+    fn finished(&self, phase: Phase, _: Option<&Path>) {
+        self.push(Event::Phase(phase, "end"));
+    }
+}
+
+fn at(events: &[Event], wanted: Event) -> usize {
+    events
+        .iter()
+        .position(|e| *e == wanted)
+        .unwrap_or_else(|| panic!("{wanted:?} is in {events:?}"))
+}
+
+#[rstest]
+#[case::quiet(QUIET)]
+#[case::full(FULL3)]
+fn the_budget_is_asked_twice_per_take_before_the_encode_and_when_the_checks_start(
+    #[case] budget: CpuBudget,
+) {
+    let run = dr40x_wav();
+    let log = Log::default();
+    log.encoder(budget)
+        .encode_known_observed(&run.src, run.staging(), known_of(&run), &log)
+        .expect("verified");
+    let events = log.events();
+
+    let asks: Vec<usize> = (0..events.len())
+        .filter(|i| events[*i] == Event::Asked)
+        .collect();
+    assert_eq!(asks.len(), 2, "{events:?}");
+    assert!(
+        asks[0] < at(&events, Event::Phase(Phase::Encode, "start")),
+        "{events:?}"
+    );
+    assert!(
+        at(&events, Event::Phase(Phase::StreamInfo, "end")) < asks[1],
+        "{events:?}"
+    );
+    for check in [Phase::PcmHashFlac, Phase::Rebuild, Phase::HashFlac] {
+        assert!(
+            asks[1] < at(&events, Event::Phase(check, "start")),
+            "{events:?}"
+        );
+    }
+}
+
+#[test]
+fn the_library_path_asks_twice_too() {
+    let run = dr40x_wav();
+    let log = Log::default();
+    log.encoder(QUIET)
+        .encode_observed(&run.src, run.staging(), &log)
+        .expect("verified");
+    let events = log.events();
+    assert_eq!(
+        events.iter().filter(|e| **e == Event::Asked).count(),
+        2,
+        "{events:?}"
+    );
+}
+
+#[test]
+fn a_quiet_encode_never_runs_two_checks_at_once() {
+    let run = dr40x_wav();
+    let log = Log::default();
+    log.encoder(QUIET)
+        .encode_observed(&run.src, run.staging(), &log)
+        .expect("verified");
+    let mut running = 0;
+    let mut checks = 0;
+    for event in log.events() {
+        match event {
+            Event::Phase(phase, what) if phase.runs_in_parallel() => {
+                if what == "start" {
+                    running += 1;
+                    checks += 1;
+                } else {
+                    running -= 1;
+                }
+                assert!(running <= 1, "two checks overlap");
+            }
+            Event::Phase(..) | Event::Asked => {}
+        }
+    }
+    assert_eq!(checks, 4, "every check ran");
+}
+
+#[rstest]
+#[case::aiff(Run::new(&tagged(Id3Version::V24)))]
+#[case::wav(dr40x_wav())]
+fn quiet_and_full_give_the_same_verified(#[case] run: Run) {
+    let quiet = with_budget(QUIET)
+        .encode(&run.src, run.staging())
+        .expect("verified");
+    let full = with_budget(FULL3)
+        .encode(&run.src, run.staging())
+        .expect("verified");
+    assert_eq!(quiet, full);
+}
+
+/// `flac` that writes down its arguments, one line per run, then is the real `flac`.
+fn recording_flac(dir: &Path) -> (PathBuf, PathBuf) {
+    let log = dir.join("argv.log");
+    let script = crate::flac_tool::testing::script(
+        dir,
+        &format!("echo \"$*\" >> '{}'\nexec flac \"$@\"", log.display()),
+    );
+    (script, log)
+}
+
+#[rstest]
+#[case::quiet(QUIET, "-8 -j1 -s")]
+#[case::full(FULL3, "-8 -j3 -s")]
+fn flac_is_run_with_the_threads_of_the_budget(#[case] budget: CpuBudget, #[case] start: &str) {
+    let tools = TempDir::new().unwrap();
+    let (flac, log) = recording_flac(tools.path());
+    let run = dr40x_wav();
+    Encoder::with_flac_binary(flac)
+        .with_budget(move || budget)
+        .encode(&run.src, run.staging())
+        .expect("verified");
+    let runs: Vec<String> = fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let encodes: Vec<&String> = runs.iter().filter(|l| l.starts_with("-8")).collect();
+    assert_eq!(encodes.len(), 1, "{runs:?}");
+    assert!(encodes[0].starts_with(start), "{runs:?}");
+    // The rebuild is no encode: no `-j`.
+    assert!(runs
+        .iter()
+        .filter(|l| l.starts_with("-d"))
+        .all(|l| !l.contains("-j")));
+}
+
+#[test]
+fn an_old_flac_is_an_environment_error_that_says_what_is_needed() {
+    let tools = TempDir::new().unwrap();
+    let flac = crate::flac_tool::testing::saying(tools.path(), "1.4.3");
+    let run = Run::new(&AiffBuilder::new().frames(500));
+    let error = environment_of(
+        run.encode_with(&Encoder::with_flac_binary(flac))
+            .unwrap_err(),
+    );
+    assert!(matches!(error, EnvironmentError::FlacTooOld(_)), "{error}");
+    assert!(error.to_string().contains("need 1.5"), "{error}");
+    run.assert_staging_empty();
+}
+
+#[rstest]
+#[case(1, 1)]
+#[case(2, 1)]
+#[case(4, 3)]
+fn the_full_budget_is_every_core_but_one_and_at_least_one(
+    #[case] cores: usize,
+    #[case] threads: usize,
+) {
+    let want = CpuBudget::Full {
+        threads: NonZeroUsize::new(threads).unwrap(),
+    };
+    assert_eq!(CpuBudget::for_cores(cores), want);
+}
+
+#[test]
+fn the_full_budget_is_a_full_budget_of_this_machine() {
+    assert!(matches!(CpuBudget::full(), CpuBudget::Full { .. }));
 }
 
 // --- real files ---

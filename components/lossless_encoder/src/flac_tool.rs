@@ -1,15 +1,16 @@
 //! The `flac` command-line program (libFLAC), found on PATH or at a given path.
 
 use std::collections::HashSet;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 
 use crate::refusal::{EncodeError, EnvironmentError, Refusal, RefusalReason};
 
-/// `--keep-foreign-metadata` for AIFF needs libFLAC 1.4.
-const MIN_VERSION: (u32, u32) = (1, 4);
+/// `-j` (multi-threaded encoding) needs flac 1.5; `--keep-foreign-metadata` for AIFF needs 1.4.
+const MIN_VERSION: (u32, u32) = (1, 5);
 const DETAIL_LIMIT: usize = 400;
 
 #[derive(Debug, Clone)]
@@ -60,7 +61,7 @@ impl FlacTool {
         }
     }
 
-    /// The program exists and is 1.4 or newer. Checked once per binary and
+    /// The program exists and is [`MIN_VERSION`] or newer. Checked once per binary and
     /// process; only success is remembered.
     pub fn ensure_usable(&self) -> Result<(), EnvironmentError> {
         if accepted()
@@ -86,8 +87,8 @@ impl FlacTool {
         })?;
         if version < MIN_VERSION {
             return Err(EnvironmentError::FlacTooOld(format!(
-                "found {}.{}, need 1.4",
-                version.0, version.1
+                "found {}.{}, need {}.{}",
+                version.0, version.1, MIN_VERSION.0, MIN_VERSION.1
             )));
         }
         if let Ok(mut accepted) = accepted().lock() {
@@ -96,12 +97,12 @@ impl FlacTool {
         Ok(())
     }
 
-    /// `flac -8 --keep-foreign-metadata -o out src`. `-f` replaces a leftover
+    /// `flac -8 -j<threads> --keep-foreign-metadata -o out src`. `-f` replaces a leftover
     /// of a crashed run; `-s` keeps stderr to the errors. No `--verify`: the
     /// rebuild check (`flac -d`, then the hash of what it wrote against the
     /// hash of the source) is stronger (ADR-037, 2026-12-02).
-    pub fn encode(&self, src: &Path, out: &Path) -> Result<(), EncodeError> {
-        self.run(encode_args(src, out), RefusalReason::EncoderFailed)
+    pub fn encode(&self, src: &Path, out: &Path, threads: NonZeroUsize) -> Result<(), EncodeError> {
+        self.run(encode_args(src, out, threads), RefusalReason::EncoderFailed)
     }
 
     /// `flac -d --keep-foreign-metadata -o out flac`.
@@ -113,9 +114,9 @@ impl FlacTool {
     /// ran and rejected the file. There is no timeout: this runs on the
     /// background conversion worker (ADR-037 decision 7), never on a request
     /// thread, and a long track legitimately takes a while.
-    fn run<'a>(
+    fn run(
         &self,
-        args: impl IntoIterator<Item = &'a OsStr>,
+        args: impl IntoIterator<Item = impl AsRef<OsStr>>,
         failure: RefusalReason,
     ) -> Result<(), EncodeError> {
         // The version check has passed, so the program exists: a failure to
@@ -137,15 +138,17 @@ impl FlacTool {
     }
 }
 
-fn encode_args<'a>(src: &'a Path, out: &'a Path) -> [&'a OsStr; 7] {
+/// Always passes `-j`, `-j1` included: one path for every budget.
+fn encode_args(src: &Path, out: &Path, threads: NonZeroUsize) -> [OsString; 8] {
     [
-        OsStr::new("-8"),
-        OsStr::new("-s"),
-        OsStr::new("-f"),
-        OsStr::new("--keep-foreign-metadata"),
-        OsStr::new("-o"),
-        out.as_os_str(),
-        src.as_os_str(),
+        OsString::from("-8"),
+        OsString::from(format!("-j{threads}")),
+        OsString::from("-s"),
+        OsString::from("-f"),
+        OsString::from("--keep-foreign-metadata"),
+        OsString::from("-o"),
+        out.as_os_str().to_owned(),
+        src.as_os_str().to_owned(),
     ]
 }
 
@@ -182,10 +185,48 @@ fn die_with_parent(command: &mut Command) {
 #[cfg(not(target_os = "linux"))]
 fn die_with_parent(_command: &mut Command) {}
 
+/// Stand-ins for the `flac` program.
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+
+    /// An executable shell script `flac` in `dir`: a path of its own, so that the version cache
+    /// (by path) cannot carry an answer from another test.
+    pub fn script(dir: &Path, body: &str) -> PathBuf {
+        let path = dir.join("flac");
+        // Written by a child process: a write fd held here would leak into children other
+        // test threads fork meanwhile, and exec of the script would then fail with ETXTBSY.
+        let mut writer = Command::new("sh")
+            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(&path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writer
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(format!("#!/bin/sh\n{body}\n").as_bytes())
+            .unwrap();
+        assert!(writer.wait().unwrap().success());
+        path
+    }
+
+    /// A `flac` that only says its version.
+    pub fn saying(dir: &Path, version: &str) -> PathBuf {
+        script(dir, &format!("echo 'flac {version}'"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::testing;
     use super::*;
     use pretty_assertions::assert_eq;
+    use rstest::rstest;
+    use tempfile::TempDir;
 
     #[test]
     fn versions_parse_to_major_and_minor() {
@@ -199,22 +240,29 @@ mod tests {
         assert_eq!(parse_version("echo (GNU coreutils) 9.5"), None);
     }
 
-    fn strings(args: [&OsStr; 7]) -> Vec<String> {
-        args.iter()
-            .map(|a| a.to_string_lossy().into_owned())
+    fn strings<S: AsRef<OsStr>>(args: impl IntoIterator<Item = S>) -> Vec<String> {
+        args.into_iter()
+            .map(|a| a.as_ref().to_string_lossy().into_owned())
             .collect()
     }
 
-    #[test]
-    fn encode_runs_level_8_with_foreign_metadata_and_no_verify() {
+    #[rstest]
+    #[case(3, "-j3")]
+    #[case(1, "-j1")]
+    fn encode_runs_level_8_with_the_threads_foreign_metadata_and_no_verify(
+        #[case] threads: usize,
+        #[case] j: &str,
+    ) {
         let args = strings(encode_args(
             Path::new("/in/a.wav"),
             Path::new("/out/a.flac"),
+            NonZeroUsize::new(threads).unwrap(),
         ));
         assert_eq!(
             args,
             [
                 "-8",
+                j,
                 "-s",
                 "-f",
                 "--keep-foreign-metadata",
@@ -232,6 +280,7 @@ mod tests {
             Path::new("/in/a.flac"),
             Path::new("/out/a.wav"),
         ));
+        assert!(!args.iter().any(|a| a.starts_with("-j")));
         assert_eq!(
             args,
             [
@@ -247,10 +296,26 @@ mod tests {
     }
 
     #[test]
-    fn the_minimum_is_1_4() {
-        assert!((1, 3) < MIN_VERSION);
-        assert!((1, 4) >= MIN_VERSION);
+    fn the_minimum_is_1_5() {
+        assert!((1, 4) < MIN_VERSION);
+        assert!((1, 5) >= MIN_VERSION);
         assert!((2, 0) >= MIN_VERSION);
+    }
+
+    #[test]
+    fn a_flac_1_4_is_too_old_and_says_what_is_needed() {
+        let dir = TempDir::new().unwrap();
+        let tool = FlacTool::at(testing::saying(dir.path(), "1.4.3"));
+        let error = tool.ensure_usable().unwrap_err();
+        assert!(matches!(error, EnvironmentError::FlacTooOld(_)), "{error}");
+        assert!(error.to_string().contains("need 1.5"), "{error}");
+    }
+
+    #[test]
+    fn a_flac_1_5_is_accepted() {
+        let dir = TempDir::new().unwrap();
+        let tool = FlacTool::at(testing::saying(dir.path(), "1.5.0"));
+        tool.ensure_usable().expect("usable");
     }
 
     #[test]

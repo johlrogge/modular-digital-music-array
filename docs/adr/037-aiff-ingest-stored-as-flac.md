@@ -37,7 +37,7 @@ Accepted, 2026-11-20 (Joakim decided). Implemented on develop (merged 2026-11-21
 2. **Encoding.**
    - It uses libFLAC: `flac -8 --keep-foreign-metadata`. (`--verify` was dropped on 2026-12-02, see the note at the end of decision 5.)
    - Every non-audio AIFF chunk is stored verbatim in the FLAC APPLICATION block `aiff`.
-   - `mdma-library` depends on `flac`, version 1.4 or newer.
+   - `mdma-library` depends on `flac`, version 1.5 or newer (was 1.4; raised 2026-12-02 for `-j N`, see ADR-039 §5.7, which also says when the encoder uses more than one thread).
 3. **Tags for tools.** Vorbis comments and all PICTURE blocks are written with lofty from the AIFF's tag. They are a view for tools: cover extraction, export, rekordbox. The lossless record is the `aiff` block.
 4. **Where facts come from.** `generate_facts` is split into `tag_facts`, `file_facts` and `name_facts`.
    - **Tag facts** (`tag_facts`) come from the source AIFF, read before conversion. They are only what the tags state: title, artist, album, track and disc numbers, year, BPM, key, genre, comment, catalog and encoder fields. They carry the content source.

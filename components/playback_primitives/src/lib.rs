@@ -248,6 +248,9 @@ impl Display for Deck {
 }
 
 impl Deck {
+    /// Every deck.
+    pub const ALL: [Deck; 2] = [Deck::A, Deck::B];
+
     pub fn new(deck: u8) -> Result<Self, PlaybackError> {
         match deck {
             0 => Ok(Self::A),

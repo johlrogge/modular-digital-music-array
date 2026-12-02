@@ -64,7 +64,7 @@ impl Refusal {
 pub enum EnvironmentError {
     #[error("the flac program was not found: {0}")]
     FlacMissing(String),
-    #[error("the flac program is not version 1.4 or newer: {0}")]
+    #[error("the flac program is too old to use: {0}")]
     FlacTooOld(String),
     /// flac could not be started, or its output could not be collected.
     #[error("flac could not be run: {0}")]

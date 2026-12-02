@@ -260,14 +260,23 @@ impl MediaClient {
         extract: fn(ResponseData) -> Option<T>,
     ) -> Result<T, ClientError> {
         let response: Response = self.socket.request_response(&cmd)?;
+        answer(response, extract)
+    }
+}
 
-        match response {
-            Response::Err { message } => Err(ClientError::Refused(message)),
-            Response::Ok { data: Some(data) } => extract(data)
-                .ok_or_else(|| ClientError::Service("Unexpected response data type".to_string())),
-            Response::Ok { data: None } => {
-                Err(ClientError::Service("Missing response data".to_string()))
-            }
+/// The data of a response to a command that answers one: `extract` picks it out of
+/// [`ResponseData`] (see [`into_transport`]). For callers that send the command on a
+/// connection of their own.
+pub fn answer<T>(
+    response: Response,
+    extract: fn(ResponseData) -> Option<T>,
+) -> Result<T, ClientError> {
+    match response {
+        Response::Err { message } => Err(ClientError::Refused(message)),
+        Response::Ok { data: Some(data) } => extract(data)
+            .ok_or_else(|| ClientError::Service("Unexpected response data type".to_string())),
+        Response::Ok { data: None } => {
+            Err(ClientError::Service("Missing response data".to_string()))
         }
     }
 }

@@ -20,6 +20,7 @@
 
 use std::fs;
 use std::io;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -86,7 +87,7 @@ pub enum Phase {
     HashSource,
     /// The tag facts of the source.
     TagFactsSource,
-    /// `flac -8 --keep-foreign-metadata`.
+    /// `flac -8 -j<N> --keep-foreign-metadata`.
     Encode,
     /// `tags::write_from`: the Vorbis comments and pictures (lofty may rewrite the FLAC).
     Tag,
@@ -205,9 +206,46 @@ type FreeSpace = Box<dyn Fn(&Path) -> io::Result<ByteSize> + Send + Sync>;
 /// blamed on a full disk.
 const SPACE_MARGIN: ByteSize = ByteSize::new(16 * 1024 * 1024);
 
+/// How much of the machine an encode may take (ADR-039 section 5: background work yields to
+/// playback). Asked per take, never mid-run (`flac` cannot change `-j` while running).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CpuBudget {
+    /// One core's worth: `flac -j1`, and the checks and the source hashes run one after another.
+    Quiet,
+    /// `flac -j threads`, and the checks and the source hashes run in parallel.
+    Full { threads: NonZeroUsize },
+}
+
+impl CpuBudget {
+    /// Every core but one (the one is left to the rest of the node), at least one thread.
+    pub fn full() -> Self {
+        Self::for_cores(std::thread::available_parallelism().map_or(1, NonZeroUsize::get))
+    }
+
+    /// [`full`](Self::full) on a machine of `cores` cores.
+    fn for_cores(cores: usize) -> Self {
+        CpuBudget::Full {
+            threads: NonZeroUsize::new(cores.saturating_sub(1)).unwrap_or(NonZeroUsize::MIN),
+        }
+    }
+
+    /// The `-j` of `flac`.
+    fn threads(self) -> NonZeroUsize {
+        match self {
+            CpuBudget::Quiet => NonZeroUsize::MIN,
+            CpuBudget::Full { threads } => threads,
+        }
+    }
+}
+
+/// Who says how much of the machine an encode may take, asked twice per encode: before `flac`
+/// encodes (its thread count) and when the checks start (in parallel or in turn).
+type BudgetProbe = Box<dyn Fn() -> CpuBudget + Send + Sync>;
+
 pub struct Encoder {
     tool: FlacTool,
     free_space: FreeSpace,
+    budget: BudgetProbe,
 }
 
 impl Default for Encoder {
@@ -231,7 +269,16 @@ impl Encoder {
         Encoder {
             tool,
             free_space: Box::new(storage_primitives::fs::available_bytes),
+            // Quiet unless told otherwise: the library's conversions run while music may play.
+            budget: Box::new(|| CpuBudget::Quiet),
         }
+    }
+
+    /// Asks `budget` how much of the machine each encode may take (twice per encode, see
+    /// [`CpuBudget`]).
+    pub fn with_budget(mut self, budget: impl Fn() -> CpuBudget + Send + Sync + 'static) -> Self {
+        self.budget = Box::new(budget);
+        self
     }
 
     /// Test hook: replaces the free-space probe.
@@ -268,8 +315,12 @@ impl Encoder {
     ) -> Result<Verified, EncodeError> {
         let src = absolute_source(src)?;
         let info = read_source(&src, observer)?;
-        let known = timed(observer, Phase::HashSource, None, || known_source(&src))?;
-        self.encode_checked(&src, staging_dir, info, known, observer)
+        // The one ask before `flac` encodes: it also sizes the source hashing.
+        let budget = (self.budget)();
+        let known = timed(observer, Phase::HashSource, None, || {
+            known_source(&src, budget)
+        })?;
+        self.encode_checked(&src, staging_dir, info, known, budget, observer)
     }
 
     /// [`encode`](Self::encode) of a source whose hashes (and length) the caller took while it
@@ -294,17 +345,19 @@ impl Encoder {
     ) -> Result<Verified, EncodeError> {
         let src = absolute_source(src)?;
         let info = read_source(&src, observer)?;
-        self.encode_checked(&src, staging_dir, info, known, observer)
+        let budget = (self.budget)();
+        self.encode_checked(&src, staging_dir, info, known, budget, observer)
     }
 
     /// The one path both come to: `info` is what the header of the source says, `known` what the
-    /// hashes say.
+    /// hashes say, `budget` what the machine may give `flac`'s encode.
     fn encode_checked(
         &self,
         src: &Path,
         staging_dir: &Path,
         info: SourceInfo,
         known: KnownSource,
+        budget: CpuBudget,
         observer: &dyn EncodeObserver,
     ) -> Result<Verified, EncodeError> {
         let tag_facts = timed(observer, Phase::TagFactsSource, None, || {
@@ -345,7 +398,7 @@ impl Encoder {
             .into());
         }
 
-        self.encode_staged(src, source, &staged, &final_path, observer)
+        self.encode_staged(src, source, &staged, &final_path, budget, observer)
             .map_err(|e| self.blame_the_disk(e, &staging))
     }
 
@@ -356,17 +409,19 @@ impl Encoder {
         source: Source,
         staged: &Staged,
         final_path: &Path,
+        budget: CpuBudget,
         observer: &dyn EncodeObserver,
     ) -> Result<Verified, EncodeError> {
         let flac = Some(staged.flac.as_path());
         timed(observer, Phase::Encode, flac, || {
-            self.tool.encode(src, &staged.flac)
+            self.tool.encode(src, &staged.flac, budget.threads())
         })?;
         timed(observer, Phase::Tag, flac, || {
             tags::write_from(src, &staged.flac)
         })?;
 
-        let (flac_content_hash, flac_bytes) = accept(&self.tool, src, &source, staged, observer)?;
+        let (flac_content_hash, flac_bytes) =
+            accept(&self.tool, src, &source, staged, &*self.budget, observer)?;
         fs::rename(&staged.flac, final_path)
             .map_err(|e| EnvironmentError::StagedFile(format!("{}: {e}", final_path.display())))?;
         // `staged` still names the work file, which the rename has moved away:
@@ -482,14 +537,18 @@ fn read_source(src: &Path, observer: &dyn EncodeObserver) -> Result<SourceInfo, 
 }
 
 /// The hashes of the source (the library path, which has not read it before): the ContentHash
-/// and the PcmHash are two reads of it in parallel, as the one that is a decode of the AIFF
-/// or WAV is the slower of the two and the page cache serves both.
-fn known_source(src: &Path) -> Result<KnownSource, Refusal> {
-    let (content, pcm) = std::thread::scope(|scope| {
-        let content = scope.spawn(|| content_hash(src));
-        let pcm = pcm_hash(src);
-        (joined(content), pcm)
-    });
+/// and the PcmHash are two reads of it, in parallel with a full budget (the one that is a
+/// decode of the AIFF or WAV is the slower of the two and the page cache serves both), one
+/// after the other when quiet.
+fn known_source(src: &Path, budget: CpuBudget) -> Result<KnownSource, Refusal> {
+    let (content, pcm) = match budget {
+        CpuBudget::Quiet => (content_hash(src), pcm_hash(src)),
+        CpuBudget::Full { .. } => std::thread::scope(|scope| {
+            let content = scope.spawn(|| content_hash(src));
+            let pcm = pcm_hash(src);
+            (joined(content), pcm)
+        }),
+    };
     // The refusal of the audio first, as when the header was read before the file was hashed.
     let pcm_hash = pcm.map_err(|e| Refusal::from(&e))?;
     Ok(KnownSource {
@@ -569,32 +628,42 @@ impl Drop for Staged {
 /// in parallel: 5.2 (claxon decode), 5.3 (`flac -d`, then the hash of what it wrote) and
 /// the hash of the FLAC. The refusal is the first of 5.2, 5.3, then 5.4 and the pictures, as
 /// when they ran in turn; the hash of the FLAC is the machine's to fail, and last.
+///
+/// `budget` is asked once the header is checked: with a full budget the three run in parallel,
+/// when quiet they run in turn (5.2, 5.3, the hash), all to the end, so that the result is the
+/// same either way.
 fn accept(
     tool: &FlacTool,
     src: &Path,
     source: &Source,
     staged: &Staged,
+    budget: &dyn Fn() -> CpuBudget,
     observer: &dyn EncodeObserver,
 ) -> Result<(CanonicalHash, u64), EncodeError> {
     let flac = Some(staged.flac.as_path());
     timed(observer, Phase::StreamInfo, flac, || {
         check_stream_info(&source.info.info, &staged.flac)
     })?;
-    let (pcm, rebuild, hashed) = std::thread::scope(|scope| {
-        let pcm = scope.spawn(|| {
-            timed(observer, Phase::PcmHashFlac, flac, || {
-                check_pcm_hash(&source.known.pcm_hash, &staged.flac)
-            })
-        });
-        let rebuild =
-            scope.spawn(|| check_rebuild(tool, &source.known.content_hash, staged, observer));
-        let hashed = scope.spawn(|| {
-            timed(observer, Phase::HashFlac, flac, || {
-                Ok::<_, EnvironmentError>((staged_hash(&staged.flac)?, staged_len(&staged.flac)?))
-            })
-        });
-        (joined(pcm), joined(rebuild), joined(hashed))
-    });
+    let pcm_check = || {
+        timed(observer, Phase::PcmHashFlac, flac, || {
+            check_pcm_hash(&source.known.pcm_hash, &staged.flac)
+        })
+    };
+    let rebuild_check = || check_rebuild(tool, &source.known.content_hash, staged, observer);
+    let hash_flac = || {
+        timed(observer, Phase::HashFlac, flac, || {
+            Ok::<_, EnvironmentError>((staged_hash(&staged.flac)?, staged_len(&staged.flac)?))
+        })
+    };
+    let (pcm, rebuild, hashed) = match budget() {
+        CpuBudget::Quiet => (pcm_check(), rebuild_check(), hash_flac()),
+        CpuBudget::Full { .. } => std::thread::scope(|scope| {
+            let pcm = scope.spawn(pcm_check);
+            let rebuild = scope.spawn(rebuild_check);
+            let hashed = scope.spawn(hash_flac);
+            (joined(pcm), joined(rebuild), joined(hashed))
+        }),
+    };
     pcm?;
     rebuild?;
     timed(observer, Phase::CheckTags, flac, || {
