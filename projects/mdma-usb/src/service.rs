@@ -2,6 +2,7 @@
 //! attached media, shows what a recorder's card holds (read-only) and registers a medium.
 
 use crate::hardware::{Hardware, Mounts};
+use crate::import::worker::ImportSupervisor;
 use crate::register::{Mint, Registrar};
 use crate::table::DeviceTable;
 use device_registry::{Reading, RegistryStore};
@@ -14,14 +15,14 @@ use source_protocol::{
 use std::sync::Arc;
 use usb_protocol::{resolve, DeviceDetail, DeviceState, DeviceStatus, RoleSuggestion};
 
-/// What this service answers to `Describe`: the source `usb`, which will write the `recordings`
-/// layer, and can list devices.
+/// What this service answers to `Describe`: the source `usb`, which writes the `recordings`
+/// layer, lists devices and imports a recorder's card.
 pub fn description() -> SourceDescription {
     SourceDescription {
         name: SourceName::new("usb").expect("'usb' is a valid source name"),
         version: env!("CARGO_PKG_VERSION").to_string(),
         proto: DESCRIBE_PROTO,
-        capabilities: [Capability::Devices].into(),
+        capabilities: [Capability::Devices, Capability::Recordings].into(),
         writes: [LayerName::Recordings].into(),
         config: None,
     }
@@ -35,19 +36,22 @@ pub struct UsbService<H> {
     mounts: Arc<Mounts<H>>,
     table: DeviceTable,
     registrar: Registrar<H>,
+    imports: ImportSupervisor<H>,
 }
 
-impl<H: Hardware> UsbService<H> {
+impl<H: Hardware + 'static> UsbService<H> {
     pub fn new(
         mounts: Arc<Mounts<H>>,
         table: DeviceTable,
         store: RegistryStore,
-        mint: Box<dyn Mint>,
+        mint: Arc<dyn Mint>,
+        imports: ImportSupervisor<H>,
     ) -> Self {
         Self {
             registrar: Registrar::new(Arc::clone(&mounts), table.clone(), store, mint),
             mounts,
             table,
+            imports,
         }
     }
 
@@ -73,7 +77,10 @@ impl<H: Hardware> UsbService<H> {
             SourceRequest::Ping => SourceResponse::Pong,
             SourceRequest::Describe => SourceResponse::Description(description),
             SourceRequest::Devices(request) => SourceResponse::Devices(self.devices(request)),
-            // Allowed by a capability this service does not have yet.
+            SourceRequest::Recordings(request) => {
+                SourceResponse::Recordings(self.imports.handle(request))
+            }
+            // Allowed by a capability this service does not have.
             other => SourceResponse::Error(SourceError::unsupported(format!("{:?}", other.kind()))),
         }
     }
@@ -143,11 +150,16 @@ impl<H: Hardware> UsbService<H> {
 mod tests {
     use super::*;
     use crate::hardware::fake::FakeHardware;
+    use crate::import::control::ImportControl;
+    use crate::import::library::fake::FakeLibrary;
+    use crate::import::testing::roomy_store;
+    use crate::import::{Importer, StoreFactory};
     use crate::poller::Poller;
     use crate::register::testing::FixedMint;
     use pretty_assertions::assert_eq;
     use recorder_import::riff::testing::{take, DR40X_FORMAT};
     use recorder_import::RecorderProfile;
+    use recordings_protocol::{ImportError, ImportStatus, RecordingsRequest, RecordingsResponse};
     use removable_media::Filesystem;
     use source_protocol::{RequestKind, SourceError};
     use std::fs::{self, File};
@@ -162,23 +174,43 @@ mod tests {
         service: UsbService<FakeHardware>,
         mounts: Arc<Mounts<FakeHardware>>,
         table: DeviceTable,
+        control: Arc<ImportControl>,
         registry_dir: tempfile::TempDir,
+        _recordings_dir: tempfile::TempDir,
     }
 
     fn rig() -> Rig {
+        rig_with_store(|root| roomy_store(root.join("recordings"), None))
+    }
+
+    /// A rig whose take store opens as `open_store` says, given a directory of its own.
+    fn rig_with_store(open_store: impl FnOnce(&std::path::Path) -> StoreFactory) -> Rig {
         let mounts = Arc::new(Mounts::new(FakeHardware::default()));
         let table = DeviceTable::default();
         let registry_dir = tempfile::tempdir().unwrap();
+        let recordings_dir = tempfile::tempdir().unwrap();
+        let mint = Arc::<FixedMint>::default();
+        let control = Arc::<ImportControl>::default();
+        let importer = Arc::new(Importer::new(
+            Arc::clone(&mounts),
+            table.clone(),
+            open_store(recordings_dir.path()),
+            Arc::new(FakeLibrary::new()),
+            mint.clone(),
+        ));
         Rig {
             service: UsbService::new(
                 Arc::clone(&mounts),
                 table.clone(),
                 RegistryStore::new(registry_dir.path().join("registry.json")),
-                Box::<FixedMint>::default(),
+                mint,
+                ImportSupervisor::new(importer, table.clone(), Arc::clone(&control)),
             ),
             mounts,
             table,
+            control,
             registry_dir,
+            _recordings_dir: recordings_dir,
         }
     }
 
@@ -225,7 +257,7 @@ mod tests {
     }
 
     #[test]
-    fn it_describes_itself_as_the_usb_source_with_devices() {
+    fn it_describes_itself_as_the_usb_source_with_devices_and_recordings() {
         let rig = rig();
         let SourceResponse::Description(d) = rig.ask(&SourceRequest::Describe) else {
             panic!("expected a Description");
@@ -234,7 +266,10 @@ mod tests {
         assert_eq!(d.proto, DESCRIBE_PROTO);
         assert_eq!(d.version, env!("CARGO_PKG_VERSION"));
         assert_eq!(d.writes, [LayerName::Recordings].into());
-        assert_eq!(d.capabilities, [Capability::Devices].into());
+        assert_eq!(
+            d.capabilities,
+            [Capability::Devices, Capability::Recordings].into()
+        );
         assert!(d.config.is_none());
         assert_eq!(d, description());
     }
@@ -266,7 +301,110 @@ mod tests {
         assert!(!description().allows(&SourceRequest::Sync));
         assert!(description().allows_kind(RequestKind::Describe));
         assert!(description().allows_kind(RequestKind::Devices));
+        assert!(description().allows_kind(RequestKind::Recordings));
         assert!(!description().capabilities.contains(&Capability::Config));
+    }
+
+    fn recordings(rig: &Rig, request: RecordingsRequest) -> RecordingsResponse {
+        match rig.ask(&SourceRequest::Recordings(request)) {
+            SourceResponse::Recordings(response) => response,
+            other => panic!("expected Recordings, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_import_status_is_idle_until_one_starts_and_stopping_nothing_changes_nothing() {
+        let rig = rig();
+        let idle = RecordingsResponse::ImportStatus {
+            status: ImportStatus::Idle,
+        };
+        assert_eq!(recordings(&rig, RecordingsRequest::GetImportStatus), idle);
+        assert_eq!(recordings(&rig, RecordingsRequest::StopImport), idle);
+    }
+
+    #[test]
+    fn an_import_with_no_recorder_attached_is_a_typed_refusal_over_the_wire() {
+        let rig = rig();
+        rig.poll();
+        assert_eq!(
+            recordings(&rig, RecordingsRequest::StartImport { device: None }),
+            RecordingsResponse::Error {
+                error: ImportError::NoRecorderAttached
+            }
+        );
+    }
+
+    #[test]
+    fn a_take_store_that_cannot_be_opened_fails_the_import_and_leaves_the_service_working() {
+        let rig = rig_with_store(|root| {
+            // A file where the store's directory should go: it cannot be made.
+            let blocked = root.join("blocked");
+            fs::write(&blocked, b"not a directory").unwrap();
+            roomy_store(blocked.join("recordings"), None)
+        });
+        let card = recorder_card();
+        rig.mounts.hardware().plug(
+            "sda",
+            "sda1",
+            Some("DR-40X"),
+            Filesystem::Exfat,
+            card.path(),
+        );
+        rig.poll();
+        assert!(matches!(
+            rig.devices(register_request("DR-40X")),
+            DevicesResponse::Registered { .. }
+        ));
+
+        assert!(matches!(
+            recordings(&rig, RecordingsRequest::StartImport { device: None }),
+            RecordingsResponse::ImportStatus {
+                status: ImportStatus::Running(_)
+            }
+        ));
+        assert!(rig.control.wait_until_idle(Duration::from_secs(60)));
+        let RecordingsResponse::ImportStatus {
+            status: ImportStatus::Failed { error, progress },
+        } = recordings(&rig, RecordingsRequest::GetImportStatus)
+        else {
+            panic!("expected the import to have failed");
+        };
+        let ImportError::Environment { message } = error else {
+            panic!("expected an Environment error, got {error:?}");
+        };
+        assert!(message.contains("cannot open the take store"), "{message}");
+        assert_eq!(progress, None);
+
+        // Devices are still listed, and the registration stands.
+        let DevicesResponse::Devices { devices } = rig.devices(DevicesRequest::ListDevices) else {
+            panic!("expected Devices");
+        };
+        assert_eq!(
+            devices.iter().map(|e| e.summary()).collect::<Vec<_>>(),
+            ["Recordings: DR-40X (registered)"]
+        );
+    }
+
+    #[test]
+    fn an_unregistered_recorder_card_is_not_imported_and_registering_is_what_to_do() {
+        let rig = rig();
+        let card = recorder_card();
+        rig.mounts.hardware().plug(
+            "sda",
+            "sda1",
+            Some("DR-40X"),
+            Filesystem::Exfat,
+            card.path(),
+        );
+        rig.poll();
+        assert_eq!(
+            recordings(&rig, RecordingsRequest::StartImport { device: None }),
+            RecordingsResponse::Error {
+                error: ImportError::NotRegistered {
+                    device: "DR-40X".into()
+                }
+            }
+        );
     }
 
     #[test]

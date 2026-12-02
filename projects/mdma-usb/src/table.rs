@@ -63,6 +63,15 @@ impl DeviceTable {
             .and_then(|slot| slot.seen.diskseq)
     }
 
+    /// The disk `device` is on, if it is attached.
+    pub fn disk_of(&self, device: &KernelName) -> Option<KernelName> {
+        self.inner()
+            .slots
+            .iter()
+            .find(|slot| &slot.seen.device == device)
+            .map(|slot| slot.disk.clone())
+    }
+
     /// The marker of the medium `diskseq` in `device` is now `id` (it was just written, or is the
     /// one it carries): what was seen is brought up to date, so the medium is not mounted again
     /// to find out. Only for that medium: if another one is in the device now, it is left alone.
@@ -221,6 +230,14 @@ mod tests {
             .map(|e| e.device.to_string())
             .collect();
         assert_eq!(names, ["sda1", "sdb1"]);
+    }
+
+    #[test]
+    fn a_device_knows_the_disk_it_is_on() {
+        let table = DeviceTable::default();
+        table.replace_disk(&name("sda"), vec![seen("sda1", None), seen("sda2", None)]);
+        assert_eq!(table.disk_of(&name("sda2")), Some(name("sda")));
+        assert_eq!(table.disk_of(&name("sdb1")), None);
     }
 
     #[test]

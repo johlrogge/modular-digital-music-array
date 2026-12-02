@@ -85,19 +85,59 @@ pub struct PlannedChain {
 }
 
 impl PlannedChain {
-    /// The `recordings.parts` to write once `done`, the takes of the chain's first parts in order,
-    /// are stored: `done` if it is more than the recording has now and starts with it, so a
-    /// recording only grows. `None` when there is nothing to add, when the chain is in conflict,
-    /// or when `done` does not continue what the recording has.
+    /// What to do about `recordings.parts` once `done`, the takes of the chain's first parts in
+    /// order, are stored: see [`decide_parts`], which this is for the plan's own assignment.
+    pub fn decide_parts(&self, done: &[CanonicalHash]) -> PartsDecision {
+        decide_parts(&self.assignment, &self.current_parts, done)
+    }
+
+    /// The parts to write, if the decision is to write: `None` for nothing to add and for a
+    /// chain that has diverged.
     pub fn parts_to_write(&self, done: &[CanonicalHash]) -> Option<Vec<CanonicalHash>> {
-        let extends = match &self.assignment {
-            Assignment::Conflict(_) => false,
-            Assignment::New => !done.is_empty(),
-            Assignment::Existing(_) => {
-                done.len() > self.current_parts.len() && done.starts_with(&self.current_parts)
-            }
-        };
-        extends.then(|| done.to_vec())
+        match self.decide_parts(done) {
+            PartsDecision::Write(parts) => Some(parts),
+            PartsDecision::Nothing | PartsDecision::Diverged => None,
+        }
+    }
+}
+
+/// What a chain's stored parts say about its recording's `recordings.parts`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PartsDecision {
+    /// State these parts: they extend the recording (or make it).
+    Write(Vec<CanonicalHash>),
+    /// Nothing to add yet (the recording has all of them, or the chain has none stored, or the
+    /// chain is in conflict already and touches nothing).
+    Nothing,
+    /// The chain contradicts the recording: a take twice in the chain, or parts that are not the
+    /// recording's first parts in order. A conflict for a person; the chain writes no more.
+    Diverged,
+}
+
+/// The one rule for `recordings.parts`, for an assignment and current parts that are not the
+/// plan's: the importer re-decides them while it runs, when a part turns out to be a take that a
+/// recording holds already. A recording only grows, and never lists a take twice.
+pub fn decide_parts(
+    assignment: &Assignment,
+    current: &[CanonicalHash],
+    done: &[CanonicalHash],
+) -> PartsDecision {
+    if matches!(assignment, Assignment::Conflict(_)) {
+        return PartsDecision::Nothing;
+    }
+    let mut seen = std::collections::HashSet::new();
+    if !done.iter().all(|take| seen.insert(take)) {
+        return PartsDecision::Diverged;
+    }
+    match assignment {
+        Assignment::Conflict(_) => PartsDecision::Nothing,
+        Assignment::New if done.is_empty() => PartsDecision::Nothing,
+        Assignment::New => PartsDecision::Write(done.to_vec()),
+        Assignment::Existing(_) if done.len() > current.len() && done.starts_with(current) => {
+            PartsDecision::Write(done.to_vec())
+        }
+        Assignment::Existing(_) if current.starts_with(done) => PartsDecision::Nothing,
+        Assignment::Existing(_) => PartsDecision::Diverged,
     }
 }
 
@@ -660,6 +700,145 @@ mod tests {
                 + 3 * u128::from(*lens.iter().max().unwrap())
                 + (1u128 << 30);
             prop_assert_eq!(u128::from(space_needed(&plan).bytes()), expected);
+        }
+    }
+
+    // ---- decide_parts: the one rule for what a recording's parts become
+
+    fn take(n: u8) -> CanonicalHash {
+        CanonicalHash::try_from(music_primitives::ContentHash::new(format!(
+            "sha256:{:064x}",
+            u64::from(n)
+        )))
+        .unwrap()
+    }
+
+    fn takes(ns: &[u8]) -> Vec<CanonicalHash> {
+        ns.iter().map(|n| take(*n)).collect()
+    }
+
+    fn existing() -> Assignment {
+        Assignment::Existing(recording(1))
+    }
+
+    #[test]
+    fn a_chain_in_conflict_touches_nothing() {
+        let conflict = Assignment::Conflict(vec![recording(1), recording(2)]);
+        assert_eq!(
+            decide_parts(&conflict, &[], &takes(&[1, 2])),
+            PartsDecision::Nothing
+        );
+        // Not even a take twice: it is in conflict already and was said.
+        assert_eq!(
+            decide_parts(&conflict, &[], &takes(&[1, 1])),
+            PartsDecision::Nothing
+        );
+    }
+
+    #[test]
+    fn a_new_chain_writes_what_it_has_stored_and_nothing_before_that() {
+        assert_eq!(
+            decide_parts(&Assignment::New, &[], &[]),
+            PartsDecision::Nothing
+        );
+        assert_eq!(
+            decide_parts(&Assignment::New, &[], &takes(&[1, 2])),
+            PartsDecision::Write(takes(&[1, 2]))
+        );
+    }
+
+    #[test]
+    fn an_existing_recording_only_grows_by_what_continues_it() {
+        let current = takes(&[1, 2]);
+        // Strictly more, starting with what it has: written.
+        assert_eq!(
+            decide_parts(&existing(), &current, &takes(&[1, 2, 3])),
+            PartsDecision::Write(takes(&[1, 2, 3]))
+        );
+        // Equal, a prefix or nothing yet: nothing to add.
+        for done in [&[1, 2][..], &[1], &[]] {
+            assert_eq!(
+                decide_parts(&existing(), &current, &takes(done)),
+                PartsDecision::Nothing,
+                "{done:?}"
+            );
+        }
+        // An empty recording is grown from nothing.
+        assert_eq!(
+            decide_parts(&existing(), &[], &takes(&[1])),
+            PartsDecision::Write(takes(&[1]))
+        );
+    }
+
+    #[test]
+    fn a_chain_that_is_not_the_recordings_parts_in_order_has_diverged() {
+        let current = takes(&[1, 2]);
+        for done in [
+            &[2][..],   // starts at the recording's second take
+            &[2, 3],    // so does this, and goes on
+            &[1, 3],    // leaves the recording's second part out
+            &[3, 1, 2], // something before it
+            &[1, 2, 1], // a take twice, though it extends
+            &[1, 1],    // a take twice, though a "prefix" by length
+        ] {
+            assert_eq!(
+                decide_parts(&existing(), &current, &takes(done)),
+                PartsDecision::Diverged,
+                "{done:?}"
+            );
+        }
+        // A new chain with a take twice cannot be written either.
+        assert_eq!(
+            decide_parts(&Assignment::New, &[], &takes(&[1, 2, 1])),
+            PartsDecision::Diverged
+        );
+    }
+
+    #[test]
+    fn the_chain_delegates_to_the_rule() {
+        let plan = plan_import(
+            &rules(),
+            &[file(1, false)],
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        let chain = &plan.chains[0];
+        assert_eq!(chain.decide_parts(&[]), PartsDecision::Nothing);
+        assert_eq!(
+            chain.decide_parts(&takes(&[1])),
+            PartsDecision::Write(takes(&[1]))
+        );
+        assert_eq!(chain.parts_to_write(&takes(&[1])), Some(takes(&[1])));
+        assert_eq!(chain.parts_to_write(&takes(&[1, 1])), None);
+    }
+
+    proptest! {
+        /// Whatever the chain has stored, a write never lists a take twice, always starts with
+        /// what the recording has, and always adds something.
+        #[test]
+        fn a_write_never_has_a_take_twice_and_always_extends_the_recording(
+            current_len in 0usize..4,
+            done in proptest::collection::vec(0u8..6, 0..8),
+            kind in 0u8..3,
+        ) {
+            let current: Vec<CanonicalHash> = (0..current_len as u8).map(take).collect();
+            let assignment = match kind {
+                0 => Assignment::New,
+                1 => existing(),
+                _ => Assignment::Conflict(vec![recording(1), recording(2)]),
+            };
+            let current = if kind == 1 { current } else { Vec::new() };
+            let done: Vec<CanonicalHash> = done.into_iter().map(take).collect();
+            if let PartsDecision::Write(parts) = decide_parts(&assignment, &current, &done) {
+                let mut sorted: Vec<&str> = parts.iter().map(CanonicalHash::as_str).collect();
+                sorted.sort_unstable();
+                sorted.dedup();
+                prop_assert_eq!(sorted.len(), parts.len(), "a take twice");
+                prop_assert!(parts.starts_with(&current));
+                prop_assert!(parts.len() > current.len());
+                prop_assert_eq!(parts, done);
+                prop_assert!(!matches!(assignment, Assignment::Conflict(_)));
+            }
         }
     }
 }

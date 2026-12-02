@@ -9,9 +9,6 @@
 //! These live here and not in `recorder_import` because that crate does not know the library's
 //! wire types, and not in `library_ipc_protocol` because the wire does not know the planner.
 
-// The importer worker is the first caller (3b.3c).
-#![allow(dead_code)]
-
 use library_ipc_protocol::TakeRow;
 use music_primitives::CanonicalHash;
 use recorder_import::{KnownTake, RecorderProfile, TakeKey};
