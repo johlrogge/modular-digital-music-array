@@ -9,8 +9,7 @@ pub use acid_protocol::{
 pub use nng_transport::NngClientError as ClientError;
 
 use acid_protocol::check_echo;
-use nng::options::{Options, RecvTimeout, SendTimeout};
-use nng_transport::request_response;
+use nng_transport::ReqSlot;
 use std::time::Duration;
 use thiserror::Error;
 
@@ -110,24 +109,35 @@ fn stream_chunk(response: AcidResponse, log: &LogName) -> Result<StreamChunk, Lo
     }
 }
 
+/// How long a request may wait to be sent: to find a connection to ACID.
+/// Short, so a dead socket is replaced and the request retried once quickly.
+pub const SEND_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How long ACID may take to answer.
+pub const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The longest a request can take: a send that fails, the retry's send wait and
+/// the reply wait. What a caller that retries must budget for one attempt.
+pub const REQUEST_WORST_CASE: Duration =
+    SEND_TIMEOUT.saturating_mul(2).saturating_add(REPLY_TIMEOUT);
+
 pub struct AcidClient {
-    socket: nng::Socket,
+    slot: ReqSlot,
 }
 
 impl AcidClient {
+    /// A client of the ACID at `address`, which need not be up yet: the dial is
+    /// in the background (acid writes are fire-and-forget and must not block
+    /// startup), and the slot replaces the socket after a connection failure, so
+    /// an ACID that restarts is found again (ADR-030).
     pub fn connect(address: &str) -> Result<Self, ClientError> {
-        // Uses dial_async (non-blocking dial) rather than nng_transport::connect()
-        // which uses blocking dial. Acid writes are fire-and-forget and benefit
-        // from async dialing to avoid blocking startup if the acid service is slow.
-        let socket = nng::Socket::new(nng::Protocol::Req0)?;
-        socket.set_opt::<SendTimeout>(Some(Duration::from_secs(5)))?;
-        socket.set_opt::<RecvTimeout>(Some(Duration::from_secs(5)))?;
-        socket.dial_async(address)?;
-        Ok(Self { socket })
+        let slot = ReqSlot::new(address, SEND_TIMEOUT, REPLY_TIMEOUT);
+        slot.connect()?;
+        Ok(Self { slot })
     }
 
     fn request(&self, request: &AcidRequest) -> Result<AcidResponse, ClientError> {
-        request_response(&self.socket, request)
+        self.slot.request_response(request)
     }
 
     /// The operations on the log `name`. A log has its own epoch, lock and
@@ -744,5 +754,58 @@ mod tests {
             "stream line should contain Retract, got: {}",
             chunk.lines[0]
         );
+    }
+
+    /// A stand-in ACID that answers every request with `Pong` until closed.
+    fn spawn_pong(addr: &str) -> (nng::Socket, std::thread::JoinHandle<()>) {
+        let socket = nng::Socket::new(nng::Protocol::Rep0).expect("rep socket");
+        socket.listen(addr).expect("rep listen");
+        let served = socket.clone();
+        let thread = std::thread::spawn(move || {
+            let pong = serde_json::to_vec(&AcidResponse::Pong).unwrap();
+            while served.recv().is_ok() {
+                if served.send(pong.as_slice()).is_err() {
+                    break;
+                }
+            }
+        });
+        (socket, thread)
+    }
+
+    #[test]
+    fn the_client_starts_before_acid_and_finds_a_restarted_acid() {
+        let addr = format!(
+            "ipc://{}/mdma-test-acidclient-restart-{}.sock",
+            std::env::temp_dir().display(),
+            std::process::id()
+        );
+        let client = AcidClient::connect(&addr).expect("connect needs no acid");
+
+        let (first, first_thread) = spawn_pong(&addr);
+        client.ping().expect("acid came up after the client");
+        first.close();
+        first_thread.join().unwrap();
+
+        let (second, second_thread) = spawn_pong(&addr);
+        client.ping().expect("the client finds the restarted acid");
+        second.close();
+        second_thread.join().unwrap();
+    }
+
+    #[test]
+    fn the_worst_case_of_a_request_is_two_sends_and_a_reply() {
+        assert_eq!(REQUEST_WORST_CASE, SEND_TIMEOUT * 2 + REPLY_TIMEOUT);
+    }
+
+    #[test]
+    fn a_request_while_acid_is_down_is_unreachable() {
+        let addr = format!(
+            "ipc://{}/mdma-test-acidclient-down-{}.sock",
+            std::env::temp_dir().display(),
+            std::process::id()
+        );
+        let client = AcidClient::connect(&addr).unwrap();
+        let error = client.ping().expect_err("nobody listens");
+        assert!(error.is_unreachable(), "{error}");
     }
 }

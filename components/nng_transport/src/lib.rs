@@ -2,6 +2,10 @@
 //!
 //! Shared NNG connection logic with hostname resolution for mDNS (.local) support.
 
+mod req_slot;
+
+pub use req_slot::{BlockingContext, ReqSlot};
+
 use std::path::PathBuf;
 use std::time::Duration;
 use thiserror::Error;
@@ -58,7 +62,7 @@ pub enum ConnectionError {
 /// # Ok::<(), nng_transport::ConnectionError>(())
 /// ```
 pub fn connect(address: &str) -> Result<nng::Socket, ConnectionError> {
-    let socket = new_req_socket(DEFAULT_TIMEOUT)?;
+    let socket = new_req_socket(Some(DEFAULT_TIMEOUT))?;
     dial(&socket, address, false)?;
     Ok(socket)
 }
@@ -76,33 +80,40 @@ pub fn connect_with_timeout(
     address: &str,
     timeout: Duration,
 ) -> Result<nng::Socket, ConnectionError> {
-    let socket = new_req_socket(timeout)?;
+    let socket = new_req_socket(Some(timeout))?;
     dial(&socket, address, true)?;
     Ok(socket)
 }
 
-fn new_req_socket(timeout: Duration) -> Result<nng::Socket, ConnectionError> {
+/// The constructor of Req0 sockets for [`connect`] and [`connect_with_timeout`]
+/// (a [`ReqSlot`] adds its own options on top). `timeout` bounds send and receive
+/// on the socket itself; `None` leaves them to the caller (a slot sets them per
+/// operation on an `Aio`).
+pub(crate) fn new_req_socket(timeout: Option<Duration>) -> Result<nng::Socket, ConnectionError> {
+    let socket = bare_req_socket()?;
+    if let Some(timeout) = timeout {
+        socket
+            .set_opt::<SendTimeout>(Some(timeout))
+            .map_err(|cause| ConnectionError::SocketOption {
+                option: "send",
+                cause,
+            })?;
+        socket
+            .set_opt::<RecvTimeout>(Some(timeout))
+            .map_err(|cause| ConnectionError::SocketOption {
+                option: "recv",
+                cause,
+            })?;
+    }
+    Ok(socket)
+}
+
+/// A Req0 socket that never resends: NNG would resend an unanswered request
+/// after 60s, and a slow operation could then run twice. Failure is reported
+/// through the timeout of whoever sends.
+pub(crate) fn bare_req_socket() -> Result<nng::Socket, nng::Error> {
     let socket = nng::Socket::new(nng::Protocol::Req0)?;
-    socket
-        .set_opt::<SendTimeout>(Some(timeout))
-        .map_err(|cause| ConnectionError::SocketOption {
-            option: "send",
-            cause,
-        })?;
-    socket
-        .set_opt::<RecvTimeout>(Some(timeout))
-        .map_err(|cause| ConnectionError::SocketOption {
-            option: "recv",
-            cause,
-        })?;
-    // Never let NNG resend an unanswered request (default after 60s): a slow
-    // operation could otherwise run twice. Failure is reported through `timeout`.
-    socket
-        .set_opt::<ResendTime>(None)
-        .map_err(|cause| ConnectionError::SocketOption {
-            option: "resend",
-            cause,
-        })?;
+    socket.set_opt::<ResendTime>(None)?;
     Ok(socket)
 }
 
@@ -479,6 +490,48 @@ impl NngClientError {
     }
 }
 
+/// Why a [`ReqSlot`] exchange failed: the request was not taken, or its reply
+/// did not come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExchangeError {
+    Send(nng::Error),
+    Recv(nng::Error),
+}
+
+impl ExchangeError {
+    /// Whether the connection itself looks broken, so a [`ReqSlot`] must
+    /// *replace* it. A reply that merely took too long (`TimedOut`) says nothing
+    /// about the connection; any failed send does.
+    ///
+    /// Not the same question as [`NngClientError::is_unreachable`], which decides
+    /// what to *report*: there a timeout counts, because the caller got no answer.
+    pub fn is_connection_failure(&self) -> bool {
+        matches!(
+            self,
+            ExchangeError::Send(_)
+                | ExchangeError::Recv(nng::Error::Closed | nng::Error::ConnectionReset)
+        )
+    }
+
+    /// The NNG error underneath.
+    pub fn cause(&self) -> nng::Error {
+        match self {
+            ExchangeError::Send(cause) | ExchangeError::Recv(cause) => *cause,
+        }
+    }
+}
+
+impl std::fmt::Display for ExchangeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ExchangeError::Send(e) => write!(f, "send failed: {}", e),
+            ExchangeError::Recv(e) => write!(f, "recv failed: {}", e),
+        }
+    }
+}
+
+impl std::error::Error for ExchangeError {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -492,7 +545,7 @@ mod tests {
 
     #[test]
     fn req_sockets_never_resend_requests() {
-        let socket = new_req_socket(Duration::from_secs(60)).unwrap();
+        let socket = new_req_socket(Some(Duration::from_secs(60))).unwrap();
         assert_eq!(socket.get_opt::<ResendTime>().unwrap(), None);
     }
 

@@ -25,6 +25,7 @@ use library_projection::{apply_fact_to_track, blob_path_for, IndexedCue};
 #[cfg(test)]
 use music_facts::MarkFilter;
 use music_facts::{MusicValue, ServiceValue, Subject};
+use retry::{retry_while, Backoff, Clock, RealClock};
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -609,6 +610,41 @@ fn acid_error(e: acid_client::ClientError) -> ProtocolError {
     }
 }
 
+/// How long and how often the bootstrap asks an unreachable ACID again. ACID may
+/// be running but not answering yet (it is started just before the library):
+/// 0.5, 1, 2 s, then every 4 s, for at most 30 s, counting an attempt that is
+/// still running at the end (up to `acid_client::REQUEST_WORST_CASE`).
+fn acid_startup_backoff() -> Backoff {
+    Backoff {
+        initial: [500, 1000, 2000]
+            .into_iter()
+            .map(std::time::Duration::from_millis)
+            .collect(),
+        steady: std::time::Duration::from_secs(4),
+        attempt_budget: acid_client::REQUEST_WORST_CASE,
+        deadline: std::time::Duration::from_secs(30),
+    }
+}
+
+/// Run `attempt`, again while ACID cannot be reached. Any other failure, or the
+/// last unreachable one, is returned as it is: giving up is reported once, by
+/// whoever starts the service.
+fn retry_while_unreachable<T>(
+    backoff: &Backoff,
+    clock: &dyn Clock,
+    attempt: impl FnMut() -> Result<T, ServiceError>,
+) -> Result<T, ServiceError> {
+    retry_while(
+        backoff,
+        clock,
+        |e| matches!(e, ServiceError::Acid(cause) if cause.is_unreachable()),
+        |e, delay| {
+            tracing::warn!("ACID unreachable during library bootstrap ({e}); retrying in {delay:?}")
+        },
+        attempt,
+    )
+}
+
 impl LibraryService {
     /// Create a new library service. `version` is the release version of the binary
     /// hosting it (ADR-020).
@@ -658,12 +694,41 @@ impl LibraryService {
         version: ReleaseVersion,
         conversion: ConversionConfig,
     ) -> Result<Arc<Self>, ServiceError> {
+        Self::new_with_startup_retry(
+            music_dir,
+            metadata_dir,
+            acid_socket,
+            acid_events_socket,
+            version,
+            conversion,
+            &acid_startup_backoff(),
+            &RealClock::start(),
+        )
+    }
+
+    /// [`new_with_conversion`](Self::new_with_conversion) with the policy and the
+    /// clock that bound the wait for ACID.
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_startup_retry(
+        music_dir: PathBuf,
+        metadata_dir: PathBuf,
+        acid_socket: &str,
+        acid_events_socket: &str,
+        version: ReleaseVersion,
+        conversion: ConversionConfig,
+        backoff: &Backoff,
+        clock: &dyn Clock,
+    ) -> Result<Arc<Self>, ServiceError> {
         // Connect to ACID service for writing and streaming
         let acid_client = AcidClient::connect(acid_socket)?;
 
         // Always do a full bootstrap from the beginning (cursor=None).
-        // No on-disk cursor is read; the cursor lives in memory only.
-        let (loaded, final_cursor) = Self::load_from_acid_stream(&acid_client, None)?;
+        // No on-disk cursor is read; the cursor lives in memory only. ACID may be
+        // starting at the same time (the run script only checks that it runs), so
+        // an unreachable ACID is asked again, within the policy's bound.
+        let (loaded, final_cursor) = retry_while_unreachable(backoff, clock, || {
+            Self::load_from_acid_stream(&acid_client, None)
+        })?;
 
         let tracks_count = loaded.tracks.len();
         let album_cover_cache = AlbumCovers::build(&loaded.tracks);
@@ -774,10 +839,7 @@ impl LibraryService {
         loop {
             let chunk = match acid_client.read_stream(current_cursor.clone(), PAGE_SIZE) {
                 Ok(c) => c,
-                Err(e) => {
-                    tracing::error!("ACID read failed during library bootstrap: {}", e);
-                    return Err(ServiceError::Acid(e));
-                }
+                Err(e) => return Err(ServiceError::Acid(e)),
             };
 
             if chunk.lines.is_empty() {
@@ -7606,11 +7668,15 @@ mod tests {
         // Verify that the cursor functions no longer exist on LibraryService by
         // ensuring we can still construct the service (even against a dead socket —
         // the new code should fail loud, not silently fall back).
-        let result = LibraryService::new(
+        let result = LibraryService::new_with_startup_retry(
             music_dir.path().to_path_buf(),
             metadata_dir.path().to_path_buf(),
             "ipc:///tmp/mdma-test-acid-nonexistent-bootstrap.sock",
+            "ipc:///tmp/mdma-test-acid-nonexistent-bootstrap-events.sock",
             test_version(),
+            ConversionConfig::default(),
+            &no_retry(),
+            &retry::FakeClock::default(),
         );
         // New code: ACID unreachable => Err(ServiceError::Acid(_)), not Ok with fallback
         assert!(
@@ -7643,11 +7709,15 @@ mod tests {
         let music_dir = tempfile::tempdir().unwrap();
         let metadata_dir = tempfile::tempdir().unwrap();
 
-        let result = LibraryService::new(
+        let result = LibraryService::new_with_startup_retry(
             music_dir.path().to_path_buf(),
             metadata_dir.path().to_path_buf(),
             "ipc:///tmp/mdma-test-acid-fail-loud.sock",
+            "ipc:///tmp/mdma-test-acid-fail-loud-events.sock",
             test_version(),
+            ConversionConfig::default(),
+            &no_retry(),
+            &retry::FakeClock::default(),
         );
 
         assert!(
@@ -7658,6 +7728,77 @@ mod tests {
             ServiceError::Acid(_) => {} // correct: propagated ACID IPC error
             other => panic!("expected ServiceError::Acid(_), got {:?}", other),
         }
+    }
+
+    /// One attempt, no waiting: a dead ACID fails startup at once. (Real attempts
+    /// take a couple of seconds to fail, so the retry itself is tested through
+    /// `retry_while_unreachable` and a fake clock instead.)
+    fn no_retry() -> Backoff {
+        Backoff {
+            initial: vec![],
+            steady: std::time::Duration::ZERO,
+            attempt_budget: std::time::Duration::ZERO,
+            deadline: std::time::Duration::ZERO,
+        }
+    }
+
+    fn unreachable_acid() -> ServiceError {
+        ServiceError::Acid(acid_client::ClientError::Nng(nng::Error::ConnectionRefused))
+    }
+
+    #[test]
+    fn the_bootstrap_waits_for_an_acid_that_comes_up_late() {
+        let clock = retry::FakeClock::default();
+        let mut attempts = 0;
+
+        let loaded = retry_while_unreachable(&acid_startup_backoff(), &clock, || {
+            attempts += 1;
+            if attempts <= 3 {
+                Err(unreachable_acid())
+            } else {
+                Ok("loaded")
+            }
+        })
+        .expect("ACID came up after three failed attempts");
+
+        assert_eq!(loaded, "loaded");
+        assert_eq!(attempts, 4);
+        assert_eq!(clock.slept().len(), 3);
+    }
+
+    #[test]
+    fn the_bootstrap_fails_with_the_acid_error_when_acid_never_comes_up() {
+        let clock = retry::FakeClock::default();
+
+        let error = retry_while_unreachable::<()>(&acid_startup_backoff(), &clock, || {
+            // An attempt that fails after its whole budget.
+            clock.advance(acid_client::REQUEST_WORST_CASE);
+            Err(unreachable_acid())
+        })
+        .expect_err("ACID never answers");
+
+        assert!(matches!(error, ServiceError::Acid(_)), "{error}");
+        assert!(error.to_string().contains("Connection refused"), "{error}");
+        // "At most 30 s, attempts included" holds.
+        assert!(clock.elapsed() <= std::time::Duration::from_secs(30));
+    }
+
+    #[test]
+    fn the_bootstrap_does_not_retry_an_acid_refusal() {
+        let clock = retry::FakeClock::default();
+        let mut attempts = 0;
+
+        let error = retry_while_unreachable::<()>(&acid_startup_backoff(), &clock, || {
+            attempts += 1;
+            Err(ServiceError::Acid(acid_client::ClientError::Service(
+                "bad".to_string(),
+            )))
+        })
+        .expect_err("a refusal is final");
+
+        assert!(matches!(error, ServiceError::Acid(_)));
+        assert_eq!(attempts, 1);
+        assert!(clock.slept().is_empty());
     }
 
     /// RetractFact handler writes a Retract entry to ACID after a prior Assert.

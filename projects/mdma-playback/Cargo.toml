@@ -19,6 +19,8 @@ music-facts = { path = "../../components/music_facts" }
 playback-primitives = { path = "../../components/playback_primitives" }
 acid-client = { path = "../../components/acid_client", features = ["music"] }
 library-ipc-client = { path = "../../components/library_ipc_client" }
+nng-transport = { path = "../../components/nng_transport" }
+retry = { workspace = true }
 tokio = { version = "1.36", features = ["full"] }
 color-eyre = "0.6"
 clap = { version = "4.5", features = ["derive", "env"] }
@@ -31,4 +33,5 @@ thiserror = "1.0"
 
 [dev-dependencies]
 pretty_assertions = "1"
+retry = { workspace = true, features = ["test-support"] }
 tempfile = "3"

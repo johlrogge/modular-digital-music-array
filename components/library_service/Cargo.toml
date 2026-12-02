@@ -32,6 +32,7 @@ lossless-encoder = { workspace = true }
 library-ipc-protocol = { workspace = true }
 acid-client = { workspace = true, features = ["music"] }
 event-protocol = { workspace = true }
+retry = { workspace = true }
 
 # Fact stream
 stainless-facts = { git = "https://github.com/johlrogge/stainless_facts", rev = "2aa820a808fd5345a1bd59c11d90969bfa84b285" }
@@ -53,6 +54,7 @@ rstest = "0.26"
 tempfile = "3"
 playlist-edit = { workspace = true, features = ["test-support"] }
 acid-service = { workspace = true }
+retry = { workspace = true, features = ["test-support"] }
 # Tags the fixture blobs of the cover heal tests with a picture
 lofty = "0.18"
 # Builds the AIFF files of the conversion worker tests in memory
