@@ -888,8 +888,8 @@ fn a_device_held_for_another_medium_is_a_changed_medium() {
 
 #[test]
 fn a_stop_is_seen_between_buffers_and_drops_the_copy_in_progress() {
-    // 360 000 frames is 2.1 MB: three buffers to copy.
-    let rig = Rig::new(&[CardFileSpec::new("260314_0098.wav", 360_000, 1, 0)]);
+    // 1 600 000 frames is 9.6 MB: three 4 MiB buffers to copy.
+    let rig = Rig::new(&[CardFileSpec::new("260314_0098.wav", 1_600_000, 1, 0)]);
     let control = Arc::clone(&rig.control);
     let mut probe = Probe::on_progress(move |progress| {
         if let Some(CurrentTake {
@@ -912,7 +912,7 @@ fn a_stop_is_seen_between_buffers_and_drops_the_copy_in_progress() {
         ByteSize::new(0),
         "the dropped copy is not counted"
     );
-    // The copy went after one buffer, not after all three.
+    // The copy stopped after one buffer, not after all three.
     let copied: Vec<u64> = probe
         .progress
         .iter()
@@ -924,7 +924,7 @@ fn a_stop_is_seen_between_buffers_and_drops_the_copy_in_progress() {
             _ => None,
         })
         .collect();
-    assert_eq!(copied.last(), Some(&(1024 * 1024)));
+    assert_eq!(copied.last(), Some(&(4 * 1024 * 1024)));
     // No facts for a partial take, and nothing left behind.
     assert_eq!(rig.library.writes(), vec![]);
     assert_eq!(rig.takes_on_disk(), Vec::<String>::new());

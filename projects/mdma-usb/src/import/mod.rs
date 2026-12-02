@@ -370,6 +370,20 @@ fn emit(observer: &mut dyn Observer, progress: &ImportProgress) {
     observer.progress(progress);
 }
 
+/// Tell the kernel the card file is read from start to end. It is a hint: a failure is only logged.
+fn advise_sequential(file: &File) {
+    use std::os::fd::AsRawFd;
+    // SAFETY: the descriptor is open for as long as `file` is borrowed; offset and length 0 mean
+    // the whole file.
+    let error = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL) };
+    if error != 0 {
+        tracing::debug!(
+            error = %std::io::Error::from_raw_os_error(error),
+            "cannot advise sequential reads"
+        );
+    }
+}
+
 /// The importer: what it needs to do one import, none of it chosen by the card.
 pub struct Importer<H> {
     mounts: Arc<Mounts<H>>,
@@ -385,7 +399,8 @@ pub struct Importer<H> {
 
 /// Opens the take store (`TakeStore::open`: an idempotent making of `takes/` and `staging/`).
 /// Done at the start of every run, so a store that cannot be opened fails that import and not the
-/// service, which still lists devices and registers cards.
+/// service, which still lists devices and registers cards. Called once per run: the per-run
+/// first-decision log of the CPU budget relies on it.
 pub type StoreFactory = Box<dyn Fn() -> std::io::Result<TakeStore> + Send + Sync>;
 
 impl<H: Hardware> Importer<H> {
@@ -778,6 +793,7 @@ impl<H: Hardware> Importer<H> {
 
         let source = File::open(&path)
             .map_err(|e| PartError::from(self.read_failure(ctx.target, &name, &e)))?;
+        advise_sequential(&source);
         let staged = {
             let cancel = || ctx.control.cancelled().is_some();
             let mut copied = |bytes: u64| {

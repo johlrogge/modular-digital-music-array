@@ -21,7 +21,7 @@ use import::library::{IpcLibrary, LIBRARY_SOCKET};
 use import::worker::ImportSupervisor;
 use import::Importer;
 use lossless_encoder::Encoder;
-use playback::{PlaybackProbe, PLAYBACK_SOCKET};
+use playback::{PlaybackProbe, RunBudget, PLAYBACK_SOCKET};
 use poller::{Poller, SystemClock, POLL_INTERVAL};
 use recordings_facts::TakeLayout;
 use register::SystemMint;
@@ -100,8 +100,9 @@ fn main() -> Result<()> {
     // The encoder asks playback, per take, how much of the machine it may use.
     let playback = Arc::new(PlaybackProbe::connect(&args.playback_socket)?);
     let open_store: import::StoreFactory = Box::new(move || {
-        let playback = Arc::clone(&playback);
-        let encoder = Encoder::new().with_budget(move || playback.budget());
+        // Called once per run: a fresh budget, so each run's first decision is logged.
+        let run = RunBudget::over(Arc::clone(&playback));
+        let encoder = Encoder::new().with_budget(move || run.budget());
         TakeStore::open(layout.clone(), encoder)
     });
     let library = IpcLibrary::connect(&args.library_socket)?;
