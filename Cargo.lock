@@ -5965,6 +5965,7 @@ dependencies = [
  "music-primitives",
  "pretty_assertions",
  "rstest",
+ "storage_primitives",
  "tempfile",
  "thiserror 1.0.69",
 ]
@@ -8328,6 +8329,7 @@ dependencies = [
 name = "recorder-import"
 version = "0.45.0"
 dependencies = [
+ "audio-fixtures",
  "chrono",
  "chrono-tz",
  "pretty_assertions",
@@ -9297,9 +9299,11 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 name = "storage_primitives"
 version = "0.10.1"
 dependencies = [
+ "libc",
  "pretty_assertions",
  "rstest",
  "serde",
+ "tempfile",
 ]
 
 [[package]]
