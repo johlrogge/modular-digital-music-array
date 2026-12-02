@@ -1,0 +1,673 @@
+//! Running imports in the background and answering about them (ADR-039 §8, slice 3b.3c).
+//!
+//! A card import takes hours, so the socket thread only starts it: [`ImportSupervisor::handle`]
+//! answers `StartImport` at once, with the import running, and the work is done by a thread called
+//! `usb-import`, at the lowest CPU and I/O priority. Every other request asks the supervisor how
+//! it goes, or tells it to stop. One import runs at a time; the last one's status stays until the
+//! next starts, so a client that looks later still learns how it ended.
+
+use super::control::ImportControl;
+use super::{Aborted, ImportTarget, Importer, Observer, Step};
+use crate::hardware::Hardware;
+use crate::priority;
+use crate::table::DeviceTable;
+use recordings_protocol::{
+    ImportError, ImportProgress, ImportStatus, RecordingsRequest, RecordingsResponse,
+};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Arc, Mutex, MutexGuard};
+use storage_primitives::ByteSize;
+use usb_protocol::{resolve, DeviceEntry, DeviceRef, DeviceState, DevicesError, Role};
+
+/// A hook for tests that sits at the [`Step`]s of the import thread. Never set in production.
+pub trait StepHook: Send + Sync {
+    fn reached(&self, step: Step, take: &str) -> Result<(), Aborted>;
+}
+
+/// The status the socket answers from, kept current by the import thread.
+struct StatusObserver {
+    status: Arc<Mutex<ImportStatus>>,
+    hook: Option<Arc<dyn StepHook>>,
+}
+
+impl Observer for StatusObserver {
+    fn progress(&mut self, progress: &ImportProgress) {
+        *self.status.lock().unwrap_or_else(|p| p.into_inner()) =
+            ImportStatus::Running(progress.clone());
+    }
+
+    fn reached(&mut self, step: Step, take: &str) -> Result<(), Aborted> {
+        match &self.hook {
+            Some(hook) => hook.reached(step, take),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Starts imports, and answers about the one that runs or ran last.
+pub struct ImportSupervisor<H> {
+    importer: Arc<Importer<H>>,
+    table: DeviceTable,
+    control: Arc<ImportControl>,
+    status: Arc<Mutex<ImportStatus>>,
+    /// What the import thread does first: lower its own priority.
+    lower_priority: fn(),
+    hook: Option<Arc<dyn StepHook>>,
+}
+
+impl<H: Hardware + 'static> ImportSupervisor<H> {
+    pub fn new(
+        importer: Arc<Importer<H>>,
+        table: DeviceTable,
+        control: Arc<ImportControl>,
+    ) -> Self {
+        Self {
+            importer,
+            table,
+            control,
+            status: Arc::new(Mutex::new(ImportStatus::Idle)),
+            lower_priority: priority::lower_this_thread,
+            hook: None,
+        }
+    }
+
+    /// What the import thread does to lower its priority, where a test wants to see it called.
+    #[cfg(test)]
+    pub fn with_priority(mut self, lower: fn()) -> Self {
+        self.lower_priority = lower;
+        self
+    }
+
+    /// Stop the import thread at the steps `hook` says.
+    #[cfg(test)]
+    pub fn with_hook(mut self, hook: Arc<dyn StepHook>) -> Self {
+        self.hook = Some(hook);
+        self
+    }
+
+    fn status(&self) -> MutexGuard<'_, ImportStatus> {
+        self.status.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The answer to one request.
+    pub fn handle(&self, request: RecordingsRequest) -> RecordingsResponse {
+        let result = match request {
+            RecordingsRequest::StartImport { device } => self.start(device),
+            RecordingsRequest::GetImportStatus => Ok(self.status().clone()),
+            RecordingsRequest::StopImport => {
+                self.control.stop();
+                Ok(self.status().clone())
+            }
+        };
+        match result {
+            Ok(status) => RecordingsResponse::ImportStatus { status },
+            Err(error) => RecordingsResponse::Error { error },
+        }
+    }
+
+    /// Start an import of the card `device` names (the one registered recorder's card if none is
+    /// named) and answer with it running.
+    fn start(&self, device: Option<DeviceRef>) -> Result<ImportStatus, ImportError> {
+        // A running import is the answer whatever else is the matter.
+        if self.control.is_running() {
+            return Err(ImportError::AlreadyRunning);
+        }
+        let target = select(&self.table, device.as_ref())?;
+        let Some(running) = self.control.begin(&target.disk) else {
+            return Err(ImportError::AlreadyRunning);
+        };
+        let started = ImportStatus::Running(ImportProgress {
+            device: target.id,
+            device_name: target.name.clone(),
+            takes_new: 0,
+            takes_known: 0,
+            takes_done: 0,
+            bytes_total: ByteSize::new(0),
+            bytes_done: ByteSize::new(0),
+            current: None,
+            failed: Vec::new(),
+            started_at: self.importer.now(),
+        });
+        *self.status() = started.clone();
+
+        let importer = Arc::clone(&self.importer);
+        let control = Arc::clone(&self.control);
+        let status = Arc::clone(&self.status);
+        let hook = self.hook.clone();
+        let lower = self.lower_priority;
+        let spawned = std::thread::Builder::new()
+            .name("usb-import".into())
+            .spawn(move || {
+                lower();
+                let mut observer = StatusObserver {
+                    status: Arc::clone(&status),
+                    hook,
+                };
+                // The lease is dropped by the time `run_once` returns, even by a panic.
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    importer.run_once(&target, &control, &mut observer)
+                }))
+                .unwrap_or_else(|_| ImportStatus::Failed {
+                    error: ImportError::Environment {
+                        message: "the import thread panicked".to_string(),
+                    },
+                    progress: None,
+                });
+                tracing::info!(?result, "import ended");
+                *status.lock().unwrap_or_else(|p| p.into_inner()) = result;
+                // Last: whoever waits for the import to end finds its status final.
+                drop(running);
+            });
+        match spawned {
+            Ok(_) => Ok(started),
+            Err(e) => {
+                // The closure, and with it the running mark, went when the spawn failed.
+                let error = ImportError::Environment {
+                    message: format!("cannot start the import thread: {e}"),
+                };
+                *self.status() = ImportStatus::Failed {
+                    error: error.clone(),
+                    progress: None,
+                };
+                Err(error)
+            }
+        }
+    }
+}
+
+/// The card to import: the one `device` names, or the one registered recorder's card attached.
+fn select(table: &DeviceTable, device: Option<&DeviceRef>) -> Result<ImportTarget, ImportError> {
+    let entries = table.entries();
+    let is_recorder = |entry: &DeviceEntry| {
+        matches!(
+            &entry.state,
+            DeviceState::Registered { registration }
+                if matches!(registration.role, Role::Recordings { .. })
+        )
+    };
+    let entry = match device {
+        Some(device) => {
+            let entry = resolve(&entries, device).map_err(|e| match e {
+                DevicesError::NotFound { device } => ImportError::NotRegistered {
+                    device: device.to_string(),
+                },
+                DevicesError::Ambiguous { candidates, .. } => {
+                    ImportError::SeveralRecordersAttached {
+                        devices: candidates.iter().map(ToString::to_string).collect(),
+                    }
+                }
+                other => ImportError::Environment {
+                    message: other.to_string(),
+                },
+            })?;
+            if !is_recorder(entry) {
+                return Err(ImportError::NotRegistered {
+                    device: entry.name(),
+                });
+            }
+            entry
+        }
+        None => {
+            let recorders: Vec<&DeviceEntry> =
+                entries.iter().filter(|entry| is_recorder(entry)).collect();
+            match recorders.as_slice() {
+                [only] => *only,
+                [] => {
+                    // A card that looks like a recorder's and is not registered is the thing to
+                    // say: registering it is what is missing.
+                    let unregistered = entries.iter().find(|entry| {
+                        matches!(
+                            entry.state,
+                            DeviceState::Unregistered {
+                                suggestion: Some(_),
+                                ..
+                            }
+                        )
+                    });
+                    return Err(match unregistered {
+                        Some(entry) => ImportError::NotRegistered {
+                            device: entry.name(),
+                        },
+                        None => ImportError::NoRecorderAttached,
+                    });
+                }
+                several => {
+                    return Err(ImportError::SeveralRecordersAttached {
+                        devices: several.iter().map(|e| e.device.to_string()).collect(),
+                    })
+                }
+            }
+        }
+    };
+    let DeviceState::Registered { registration } = &entry.state else {
+        unreachable!("is_recorder checked above");
+    };
+    let environment = |message: &str| ImportError::Environment {
+        message: format!("{}: {message}", entry.device),
+    };
+    // The medium that was looked at: the import is for that one, never for what is in the
+    // device by the time it gets to read.
+    let diskseq = table.diskseq(&entry.device).ok_or_else(|| {
+        environment("it reports no diskseq, so it cannot be told from another card")
+    })?;
+    let disk = table
+        .disk_of(&entry.device)
+        .ok_or_else(|| environment("it is no longer attached"))?;
+    Ok(ImportTarget {
+        device: entry.device.clone(),
+        disk,
+        diskseq,
+        id: registration.id,
+        name: registration.name.to_string(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hardware::fake::FakeHardware;
+    use crate::hardware::Mounts;
+    use crate::import::testing::{two_recordings, Rig};
+    use crate::poller::Poller;
+    use crate::priority::read;
+    use device_registry::Registry;
+    use pretty_assertions::assert_eq;
+    use removable_media::{DiskSeq, Filesystem};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use usb_protocol::{DeviceId, Registration};
+
+    const LONG: Duration = Duration::from_secs(60);
+
+    fn start(supervisor: &ImportSupervisor<FakeHardware>) -> RecordingsResponse {
+        supervisor.handle(RecordingsRequest::StartImport { device: None })
+    }
+
+    fn status(supervisor: &ImportSupervisor<FakeHardware>) -> ImportStatus {
+        match supervisor.handle(RecordingsRequest::GetImportStatus) {
+            RecordingsResponse::ImportStatus { status } => status,
+            other => panic!("expected a status, got {other:?}"),
+        }
+    }
+
+    fn running(response: RecordingsResponse) -> ImportProgress {
+        match response {
+            RecordingsResponse::ImportStatus {
+                status: ImportStatus::Running(progress),
+            } => progress,
+            other => panic!("expected the import to be running, got {other:?}"),
+        }
+    }
+
+    /// Holds the import thread at a step of a take until the test lets it go.
+    struct Gate {
+        at: Step,
+        take: &'static str,
+        entered: Mutex<mpsc::Sender<()>>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl StepHook for Gate {
+        fn reached(&self, step: Step, take: &str) -> Result<(), Aborted> {
+            if step == self.at && take == self.take {
+                self.entered.lock().unwrap().send(()).unwrap();
+                self.release.lock().unwrap().recv().unwrap();
+            }
+            Ok(())
+        }
+    }
+
+    fn gate(at: Step, take: &'static str) -> (Arc<Gate>, mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let gate = Arc::new(Gate {
+            at,
+            take,
+            entered: Mutex::new(entered_tx),
+            release: Mutex::new(release_rx),
+        });
+        (gate, entered_rx, release_tx)
+    }
+
+    #[test]
+    fn start_answers_at_once_with_the_import_running_and_the_work_ends_in_a_finished_status() {
+        let rig = Rig::new(&two_recordings());
+        let supervisor = rig.supervisor();
+        let progress = running(start(&supervisor));
+        assert_eq!(progress.device_name, "DR-40X");
+        assert_eq!(progress.device, crate::import::testing::device_id());
+
+        assert!(rig.control.wait_until_idle(LONG));
+        let ImportStatus::Finished(summary) = status(&supervisor) else {
+            panic!("expected Finished, got {:?}", status(&supervisor));
+        };
+        assert_eq!(summary.takes_done, 4);
+        // The status stays until the next import starts.
+        assert!(matches!(status(&supervisor), ImportStatus::Finished(_)));
+        assert_eq!(rig.takes_on_disk().len(), 4);
+    }
+
+    #[test]
+    fn a_second_start_while_one_runs_is_refused_and_a_stop_ends_the_first_at_the_next_take() {
+        let rig = Rig::new(&two_recordings());
+        let (gate, entered, release) = gate(Step::Copied, "260314_0099.wav");
+        let supervisor = rig.supervisor().with_hook(gate);
+        running(start(&supervisor));
+        entered.recv().unwrap();
+
+        // The second take is being worked on.
+        assert_eq!(
+            start(&supervisor),
+            RecordingsResponse::Error {
+                error: ImportError::AlreadyRunning
+            }
+        );
+        let ImportStatus::Running(progress) = status(&supervisor) else {
+            panic!("expected Running");
+        };
+        assert_eq!(progress.takes_done, 1);
+        assert_eq!(progress.current.unwrap().name, "260314_0099.wav");
+
+        // A stop is a request: the import is still running until it sees it.
+        assert!(status_is_running(
+            &supervisor.handle(RecordingsRequest::StopImport)
+        ));
+        release.send(()).unwrap();
+        assert!(rig.control.wait_until_idle(LONG));
+        let ImportStatus::Stopped(progress) = status(&supervisor) else {
+            panic!("expected Stopped, got {:?}", status(&supervisor));
+        };
+        // The take that was being worked on is finished, not dropped; the next is not begun.
+        assert_eq!(progress.takes_done, 2);
+        assert_eq!(rig.library.projection().takes(None).len(), 2);
+        assert_eq!(rig.staging_on_disk(), Vec::<String>::new());
+
+        // A new import resumes where it stopped.
+        running(start(&supervisor));
+        assert!(rig.control.wait_until_idle(LONG));
+        let ImportStatus::Finished(summary) = status(&supervisor) else {
+            panic!("expected Finished");
+        };
+        assert_eq!((summary.takes_done, summary.takes_known), (2, 2));
+    }
+
+    fn status_is_running(response: &RecordingsResponse) -> bool {
+        matches!(
+            response,
+            RecordingsResponse::ImportStatus {
+                status: ImportStatus::Running(_)
+            }
+        )
+    }
+
+    /// Reads the thread's priorities from the kernel, at every step.
+    #[derive(Default)]
+    struct ReadPriority(Mutex<Vec<(String, i32, Option<i64>)>>);
+
+    impl StepHook for ReadPriority {
+        fn reached(&self, _: Step, _: &str) -> Result<(), Aborted> {
+            self.0.lock().unwrap().push((
+                std::thread::current().name().unwrap_or("").to_string(),
+                read::nice(),
+                read::ioprio(),
+            ));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_import_runs_at_nice_19_and_the_idle_io_class_and_the_caller_does_not() {
+        let rig = Rig::new(&two_recordings());
+        let reader = Arc::new(ReadPriority::default());
+        let supervisor = rig.supervisor().with_hook(reader.clone());
+        let mine = (read::nice(), read::ioprio());
+        running(start(&supervisor));
+        assert!(rig.control.wait_until_idle(LONG));
+
+        let seen = reader.0.lock().unwrap();
+        assert!(!seen.is_empty());
+        for (thread, nice, ioprio) in seen.iter() {
+            assert_eq!(thread, "usb-import");
+            assert_eq!(*nice, 19);
+            if let Some(ioprio) = ioprio {
+                assert_eq!(*ioprio, read::IDLE);
+            }
+        }
+        assert_eq!(
+            (read::nice(), read::ioprio()),
+            mine,
+            "only the import thread is lowered"
+        );
+    }
+
+    static LOWERED_ON: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    fn record_the_thread() {
+        LOWERED_ON
+            .lock()
+            .unwrap()
+            .push(std::thread::current().name().unwrap_or("").to_string());
+    }
+
+    #[test]
+    fn the_priority_is_lowered_by_the_import_thread_before_it_works() {
+        let rig = Rig::new(&two_recordings());
+        let supervisor = rig.supervisor().with_priority(record_the_thread);
+        running(start(&supervisor));
+        assert!(rig.control.wait_until_idle(LONG));
+        assert_eq!(*LOWERED_ON.lock().unwrap(), ["usb-import"]);
+    }
+
+    /// Holds the import thread, the first time it copies the second file, until it is told to
+    /// stop.
+    struct WaitForCancel {
+        control: Arc<ImportControl>,
+        entered: Mutex<mpsc::Sender<()>>,
+        waited: AtomicBool,
+    }
+
+    impl StepHook for WaitForCancel {
+        fn reached(&self, step: Step, take: &str) -> Result<(), Aborted> {
+            if step == Step::Copied
+                && take == "260314_0099.wav"
+                && !self.waited.swap(true, Ordering::SeqCst)
+            {
+                self.entered.lock().unwrap().send(()).unwrap();
+                while self.control.cancelled().is_none() {
+                    std::thread::yield_now();
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_card_taken_out_is_waited_for_by_the_poller_before_it_looks_at_the_reader_again() {
+        let rig = Rig::new(&two_recordings());
+        let (entered_tx, entered) = mpsc::channel();
+        let supervisor = rig.supervisor().with_hook(Arc::new(WaitForCancel {
+            control: Arc::clone(&rig.control),
+            entered: Mutex::new(entered_tx),
+            waited: AtomicBool::new(false),
+        }));
+        let mut poller = Poller::new(
+            Arc::clone(&rig.mounts),
+            rig.table.clone(),
+            Duration::from_secs(2),
+        )
+        .with_control(Arc::clone(&rig.control));
+        poller.tick(Duration::ZERO);
+
+        running(start(&supervisor));
+        entered.recv().unwrap();
+        rig.mounts.hardware().unplug("sda");
+        // This waits for the import to end, which it does when it sees the stop.
+        poller.tick(Duration::from_secs(2));
+
+        assert!(!rig.control.is_running(), "the lease was given back");
+        let ImportStatus::Failed { error, progress } = status(&supervisor) else {
+            panic!("expected Failed, got {:?}", status(&supervisor));
+        };
+        assert_eq!(error, ImportError::CardRemoved);
+        assert_eq!(progress.unwrap().takes_done, 1);
+        assert_eq!(
+            rig.admin_log().last().map(String::as_str),
+            Some("unmount sda1")
+        );
+        assert_eq!(rig.table.entries(), vec![]);
+        assert_eq!(rig.staging_on_disk(), Vec::<String>::new());
+
+        // There is no restart by itself: the status says what happened until someone asks again.
+        assert!(matches!(status(&supervisor), ImportStatus::Failed { .. }));
+        rig.mounts.hardware().plug(
+            "sda",
+            "sda1",
+            Some("DR-40X"),
+            Filesystem::Exfat,
+            rig.card.path(),
+        );
+        poller.tick(Duration::from_secs(4));
+        assert_eq!(
+            rig.table.entries().len(),
+            1,
+            "the reinserted card is identified"
+        );
+        running(start(&supervisor));
+        assert!(rig.control.wait_until_idle(LONG));
+        // The first take was complete; the others are copied now (the hook only held the first
+        // attempt at the second).
+        let ImportStatus::Finished(summary) = status(&supervisor) else {
+            panic!("expected Finished, got {:?}", status(&supervisor));
+        };
+        assert_eq!((summary.takes_done, summary.takes_known), (3, 1));
+    }
+
+    /// Two registered recorders' cards, in readers `sda` and `sdb`, and a third that is not.
+    struct Cards {
+        table: DeviceTable,
+        _keep: Vec<tempfile::TempDir>,
+    }
+
+    fn card(marker: Option<DeviceId>) -> tempfile::TempDir {
+        let card = tempfile::tempdir().unwrap();
+        std::fs::create_dir(card.path().join("MUSIC")).unwrap();
+        if let Some(id) = marker {
+            device_registry::write_marker(card.path(), id).unwrap();
+        }
+        card
+    }
+
+    fn registration(id: DeviceId, name: &str) -> Registration {
+        Registration {
+            id,
+            name: name.parse().unwrap(),
+            role: Role::recordings(usb_protocol::dr40x()),
+            registered_at: "2026-12-01T10:30:00Z".parse().unwrap(),
+        }
+    }
+
+    fn cards(registered: &[(&str, &str, &str)], unregistered: &[(&str, &str)]) -> Cards {
+        let mounts = Arc::new(Mounts::new(FakeHardware::default()));
+        let table = DeviceTable::default();
+        let mut registry = Registry::default();
+        let mut keep = Vec::new();
+        for (n, (disk, partition, name)) in registered.iter().enumerate() {
+            let id = DeviceId::new(uuid::Uuid::from_u128(n as u128 + 1));
+            let dir = card(Some(id));
+            mounts.hardware().plug(
+                disk,
+                partition,
+                Some("DR-40X"),
+                Filesystem::Exfat,
+                dir.path(),
+            );
+            registry = registry.with(registration(id, name));
+            keep.push(dir);
+        }
+        for (disk, partition) in unregistered {
+            let dir = card(None);
+            mounts.hardware().plug(
+                disk,
+                partition,
+                Some("DR-40X"),
+                Filesystem::Exfat,
+                dir.path(),
+            );
+            keep.push(dir);
+        }
+        table.set_registry(registry);
+        Poller::new(Arc::clone(&mounts), table.clone(), Duration::from_secs(2))
+            .tick(Duration::ZERO);
+        Cards { table, _keep: keep }
+    }
+
+    fn reference(text: &str) -> DeviceRef {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn with_several_recorders_attached_one_must_be_named_and_a_kernel_name_is_enough() {
+        let cards = cards(&[("sda", "sda1", "Booth"), ("sdb", "sdb1", "Stage")], &[]);
+        assert_eq!(
+            select(&cards.table, None).unwrap_err(),
+            ImportError::SeveralRecordersAttached {
+                devices: vec!["sda1".into(), "sdb1".into()]
+            }
+        );
+        // Both are labelled DR-40X: the label does not tell them apart, the kernel name does.
+        assert_eq!(
+            select(&cards.table, Some(&reference("DR-40X"))).unwrap_err(),
+            ImportError::SeveralRecordersAttached {
+                devices: vec!["sda1".into(), "sdb1".into()]
+            }
+        );
+        let target = select(&cards.table, Some(&reference("sdb1"))).unwrap();
+        assert_eq!(target.device.as_str(), "sdb1");
+        assert_eq!(target.disk.as_str(), "sdb");
+        assert_eq!(target.name, "Stage");
+        assert_eq!(target.diskseq, DiskSeq::new(1));
+        assert_eq!(
+            target.id,
+            DeviceId::new(uuid::Uuid::from_u128(2)),
+            "the id its marker carries"
+        );
+    }
+
+    #[test]
+    fn the_one_registered_recorder_is_chosen_without_naming_it_and_a_stranger_is_not() {
+        let cards = cards(&[("sda", "sda1", "Booth")], &[("sdb", "sdb1")]);
+        let target = select(&cards.table, None).unwrap();
+        assert_eq!(target.device.as_str(), "sda1");
+        assert_eq!(target.name, "Booth");
+        // The card nobody registered is named, and registering it is the cure.
+        assert_eq!(
+            select(&cards.table, Some(&reference("sdb1"))).unwrap_err(),
+            ImportError::NotRegistered {
+                device: "DR-40X".into()
+            }
+        );
+        assert_eq!(
+            select(&cards.table, Some(&reference("nothing"))).unwrap_err(),
+            ImportError::NotRegistered {
+                device: "nothing".into()
+            }
+        );
+    }
+
+    #[test]
+    fn nothing_attached_and_only_a_stranger_attached_are_told_apart() {
+        let none = cards(&[], &[]);
+        assert_eq!(
+            select(&none.table, None).unwrap_err(),
+            ImportError::NoRecorderAttached
+        );
+        let stranger = cards(&[], &[("sda", "sda1")]);
+        assert_eq!(
+            select(&stranger.table, None).unwrap_err(),
+            ImportError::NotRegistered {
+                device: "DR-40X".into()
+            }
+        );
+    }
+}

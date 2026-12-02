@@ -297,6 +297,12 @@ impl Snapshot {
         self.0.keys()
     }
 
+    /// Which medium `disk` holds now: its `diskseq`, if the kernel reports one. `None` for a disk
+    /// with no medium in this snapshot, and for one that reports no `diskseq`.
+    pub fn diskseq_of(&self, disk: &KernelName) -> Option<DiskSeq> {
+        self.0.get(disk).and_then(|(_, _, diskseq)| *diskseq)
+    }
+
     /// The disk `device` is, or is a partition of. A partition name is not told from a disk
     /// name by its spelling (`sdaa1` begins like `sda`), only by this.
     pub fn disk_of(&self, device: &KernelName) -> Option<&KernelName> {
@@ -472,6 +478,19 @@ mod tests {
         assert_eq!(snap.disk_of(&name("sdaa2")), Some(&name("sdaa")));
         assert_eq!(snap.disk_of(&name("sdaa")), Some(&name("sdaa")));
         assert_eq!(snap.disk_of(&name("sdb1")), None);
+    }
+
+    #[test]
+    fn a_disk_says_which_medium_it_holds_by_its_diskseq() {
+        let snap = Snapshot::from_disks([
+            (name("sda"), 1, vec![name("sda1")], Some(DiskSeq::new(7))),
+            (name("sdb"), 1, vec![name("sdb1")], None),
+        ]);
+        assert_eq!(snap.diskseq_of(&name("sda")), Some(DiskSeq::new(7)));
+        // No diskseq reported, and no such disk, and a partition name (not a disk).
+        assert_eq!(snap.diskseq_of(&name("sdb")), None);
+        assert_eq!(snap.diskseq_of(&name("sdc")), None);
+        assert_eq!(snap.diskseq_of(&name("sda1")), None);
     }
 
     #[test]

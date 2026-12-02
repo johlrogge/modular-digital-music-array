@@ -801,8 +801,11 @@ impl BandcampService {
                 self.update_links(move |links| links.unlink(&local)).await
             }
 
-            // No `Devices` capability, so `allows` has refused it above.
+            // No `Devices` or `Recordings` capability, so `allows` has refused them above.
             SourceRequest::Devices(_) => SourceResponse::Error(SourceError::unsupported("Devices")),
+            SourceRequest::Recordings(_) => {
+                SourceResponse::Error(SourceError::unsupported("Recordings"))
+            }
         }
     }
 

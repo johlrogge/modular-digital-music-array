@@ -11,11 +11,13 @@ mod args;
 mod background;
 mod completions;
 mod ctx;
+mod duration;
 mod editor;
 /// Add or retract metadata facts on a track
 #[hicli::group]
 mod fact;
 mod fact_filter;
+mod import_view;
 /// Inbox management commands
 #[hicli::group]
 mod inbox;
@@ -41,12 +43,13 @@ mod preview;
 mod queue;
 /// Recordings the node holds, imported from recorders
 ///
-/// Read-only for now: lists the recordings and their files.
+/// Lists the recordings and their files, and imports a recorder's card.
 ///
 /// # Examples
 ///
 /// ```sh
 /// mdma recordings list
+/// mdma recordings import
 /// ```
 #[hicli::group]
 mod recordings;

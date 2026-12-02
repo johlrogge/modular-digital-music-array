@@ -3,6 +3,9 @@
 use crate::ctx::{Ctx, FactsFlag, Globals, LibrarySocket, NodeFlag, PlaybackSocket, SourcesDir};
 use bpaf::{ParseFailure, Parser as _};
 use library_ipc_client::{ContentHash, TrackInfo};
+use source_protocol::{
+    Capability, SourceDescription, SourceName, SourceRequest, SourceResponse, DESCRIBE_PROTO,
+};
 
 /// Parse `args` (without the program name) as an `mdma` command line.
 pub(crate) fn parse_cli(args: &[&str]) -> Result<(Globals, hicli::Invocation<Ctx>), ParseFailure> {
@@ -298,6 +301,70 @@ pub(crate) fn serve(address: &str, handler: impl Fn(&[u8]) -> Vec<u8> + Send + '
             }
         }
     });
+}
+
+/// A context whose sources directory is `dir`, where fake sources can listen.
+pub(crate) fn ctx_with_sources(dir: &std::path::Path) -> Ctx {
+    Ctx::with_target(
+        Globals {
+            facts: FactsFlag::given(Some(client_facts::FactsChoice::Node)),
+            node: NodeFlag(None),
+            socket: LibrarySocket(Some("ipc:///nonexistent/mdma-test/library.sock".into())),
+            playback_socket: PlaybackSocket(Some(
+                "ipc:///nonexistent/mdma-test/playback.sock".into(),
+            )),
+            sources_dir: SourcesDir(Some(dir.to_path_buf())),
+        },
+        node_discovery::Target::LocalIpc,
+    )
+}
+
+fn description(name: &str, capabilities: &[Capability]) -> SourceResponse {
+    SourceResponse::Description(SourceDescription {
+        name: SourceName::new(name).unwrap(),
+        version: "1".into(),
+        proto: DESCRIBE_PROTO,
+        capabilities: capabilities.iter().copied().collect(),
+        writes: Default::default(),
+        config: None,
+    })
+}
+
+/// A fake source called `name` that describes itself with `capabilities` and answers
+/// everything else with `reply`; the requests other than `Describe` it gets.
+pub(crate) fn fake_source(
+    dir: &std::path::Path,
+    name: &str,
+    capabilities: &[Capability],
+    reply: SourceResponse,
+) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    fake_source_answering(dir, name, capabilities, move |_| reply.clone())
+}
+
+/// Like [`fake_source`], answering each request other than `Describe` with what `answer` says
+/// (it may answer differently the second time).
+pub(crate) fn fake_source_answering(
+    dir: &std::path::Path,
+    name: &str,
+    capabilities: &[Capability],
+    answer: impl Fn(SourceRequest) -> SourceResponse + Send + 'static,
+) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (sent, received) = std::sync::mpsc::channel();
+    let describe = serde_json::to_vec(&description(name, capabilities)).unwrap();
+    serve(
+        &format!("ipc://{}/{name}.sock", dir.display()),
+        move |request| match serde_json::from_slice(request) {
+            Ok(SourceRequest::Describe) => describe.clone(),
+            Ok(parsed) => {
+                // The receiver may be gone: nobody wants the request.
+                let _ = sent.send(request.to_vec());
+                serde_json::to_vec(&answer(parsed)).unwrap()
+            }
+            // Nothing the CLI sends: say so rather than leave the client waiting.
+            Err(_) => serde_json::to_vec(&SourceResponse::Pong).unwrap(),
+        },
+    );
+    received
 }
 
 /// A command as the fake playback records it.

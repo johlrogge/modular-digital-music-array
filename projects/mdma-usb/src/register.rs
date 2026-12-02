@@ -27,8 +27,6 @@ use usb_protocol::{
 pub trait Mint: Send + Sync {
     fn device_id(&self) -> DeviceId;
     /// The id of a recording that is imported for the first time.
-    // The import worker (slice 3b.3c) is its first caller.
-    #[allow(dead_code)]
     fn recording_id(&self) -> RecordingId;
     fn now(&self) -> DateTime<Utc>;
 }
@@ -55,7 +53,7 @@ pub struct Registrar<H> {
     mounts: Arc<Mounts<H>>,
     table: DeviceTable,
     store: RegistryStore,
-    mint: Box<dyn Mint>,
+    mint: Arc<dyn Mint>,
 }
 
 impl<H: Hardware> Registrar<H> {
@@ -63,7 +61,7 @@ impl<H: Hardware> Registrar<H> {
         mounts: Arc<Mounts<H>>,
         table: DeviceTable,
         store: RegistryStore,
-        mint: Box<dyn Mint>,
+        mint: Arc<dyn Mint>,
     ) -> Self {
         Self {
             mounts,
@@ -238,7 +236,7 @@ mod tests {
                 Arc::clone(&mounts),
                 table.clone(),
                 RegistryStore::new(dir.path().join("registry.json")),
-                Box::<FixedMint>::default(),
+                Arc::<FixedMint>::default(),
             ),
             mounts,
             table,
@@ -387,7 +385,7 @@ mod tests {
             Arc::clone(&rig.mounts),
             rig.table.clone(),
             RegistryStore::new(missing),
-            Box::<FixedMint>::default(),
+            Arc::<FixedMint>::default(),
         );
         let error = broken
             .register(&reference("sda1"), dr40x_role(), None)
@@ -434,7 +432,7 @@ mod tests {
             Arc::clone(&rig.mounts),
             rig.table.clone(),
             RegistryStore::new(rig.dir.path().join("not-there/registry.json")),
-            Box::<FixedMint>::default(),
+            Arc::<FixedMint>::default(),
         );
         assert!(broken
             .register(&reference("sda1"), dr40x_role(), None)

@@ -7,6 +7,7 @@
 
 use crate::hardware::{Hardware, HardwareError, Mounts};
 use crate::identify::observe;
+use crate::import::control::{Cancel, ImportControl, CANCEL_WAIT};
 use crate::table::DeviceTable;
 use removable_media::{diff, Change, Snapshot};
 use std::sync::Arc;
@@ -70,6 +71,8 @@ pub struct Poller<H> {
     next_poll: Duration,
     last: Snapshot,
     health: Health,
+    /// The import that may be reading a card that goes away.
+    control: Option<Arc<ImportControl>>,
 }
 
 impl<H: Hardware> Poller<H> {
@@ -83,6 +86,27 @@ impl<H: Hardware> Poller<H> {
             next_poll: Duration::ZERO,
             last: Snapshot::default(),
             health: Health::default(),
+            control: None,
+        }
+    }
+
+    /// Tell `control`'s import when the card it reads goes or changes, and wait for it to let go
+    /// before the reader is looked at again: the import holds a lease of the old card, and a new
+    /// card is only identified once that is given back.
+    pub fn with_control(mut self, control: Arc<ImportControl>) -> Self {
+        self.control = Some(control);
+        self
+    }
+
+    /// If an import reads `disk`, which has gone or changed (`why`), stop it and wait for it to
+    /// end. A wait that runs out is a warning: the import is in a step that cannot be
+    /// interrupted, and the new card is identified when it lets go (`identify_pending`).
+    fn release_disk(&self, disk: &removable_media::KernelName, why: Cancel) {
+        let Some(control) = &self.control else {
+            return;
+        };
+        if !control.cancel_and_wait(disk, why, CANCEL_WAIT) {
+            tracing::warn!(%disk, ?why, "the import still holds the card; going on without it");
         }
     }
 
@@ -161,10 +185,12 @@ impl<H: Hardware> Poller<H> {
             match change {
                 Change::Removed(disk) => {
                     tracing::info!(%disk, "medium removed");
+                    self.release_disk(disk, Cancel::CardRemoved);
                     self.table.remove_disk(disk);
                 }
                 Change::Inserted(disk) | Change::MediumChanged(disk) => {
                     tracing::info!(%disk, ?change, "medium found");
+                    self.release_disk(disk, Cancel::MediumChanged);
                     let entries = devices
                         .iter()
                         .filter(|device| device.medium_present)
