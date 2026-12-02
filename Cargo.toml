@@ -8,6 +8,7 @@ members = [
     "components/acid_service",
     "components/admin_ipc_protocol",
     "components/audio_decoder",
+    "components/audio_fixtures",
     "components/audio_format",
     "components/audio_hash",
     "components/audio_metadata",
