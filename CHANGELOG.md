@@ -4,6 +4,28 @@ All notable changes to MDMA are documented here.
 
 ---
 
+## [0.48.0] — 2026-12-02
+
+### Upgrade note
+
+mdma-usb and mdma-library now require flac >= 1.5. "Update all" pulls it in.
+
+### Changed
+
+- **Faster recordings import.** The file hash and audio fingerprint are taken during the copy from the card. flac runs without `--verify`, because the rebuild check is stronger (ADR-037). The FLAC checks run in parallel. The staged WAV is no longer synced, and kept WAVs are re-hashed before storing (ADR-039 section 5).
+- **Playback keeps priority.** flac uses several cores (`-j N`, cores - 1) when nothing is playing. While a deck plays (preview included) or playback is unreachable, it uses one core and runs the checks one at a time (ADR-039 section 5.7).
+- **`mdma recordings import`** shows the copy speed of the current take (it was underreporting) and the ETA from the overall rate. `--stop` says a copy in progress is abandoned and its partial file cleaned up, and an encode in progress finishes.
+
+### Added
+
+- **`mdma-usb --playback-socket`** sets the playback socket used to detect playing decks. The default is `ipc:///run/mdma/playback.sock`.
+
+### Fixed
+
+- Two flaky tests, and the test baseline check now names failed or crashed tests.
+
+---
+
 ## [0.47.0] — 2026-12-02
 
 ### Upgrade note
