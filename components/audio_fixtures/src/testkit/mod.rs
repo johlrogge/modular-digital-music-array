@@ -17,6 +17,9 @@
 use crate::{aiff, be_chunk, be_samples, comm, comm_with, ext80, le_samples, ssnd};
 
 pub mod id3;
+pub mod wav;
+
+pub use wav::{bext_payload, list_info_payload, WavBuilder, WavFormat};
 
 /// The synthetic signal.
 #[derive(Debug, Clone, PartialEq)]
