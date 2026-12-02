@@ -4,6 +4,32 @@ All notable changes to MDMA are documented here.
 
 ---
 
+## [0.46.0] — 2026-12-02
+
+### Upgrade note
+
+mdma-usb, mdma-library and mdma-gateway must be updated together. "Update all" does that. mdma-usb now depends on flac >= 1.4.
+
+### Added
+
+- **Recordings import (ADR-039).**
+  - A registered Tascam DR-40X card in storage mode can be imported with `mdma recordings import [--device] [--status] [--stop]`. It runs on the node with progress and ETA, and Ctrl-C detaches.
+  - Each take is copied to NVMe staging, encoded and verified to FLAC (the WAV is kept if encoding is refused), and stored under `/music/recordings/takes`. Facts go to the recordings layer.
+  - Split files are grouped into one recording. Re-runs import only new takes. A pulled card stops cleanly. The import runs at idle priority.
+  - `mdma recordings list [--json]` lists recordings by recorder-clock time, with parts, lengths and sizes.
+- **`mdma usb register ... --profile`:** cards carry a recorder profile. DR-40X is the default.
+
+### Changed
+
+- **Sizes** from 1 GB up show one decimal, for example "31.9 GB".
+- **Encoder** accepts WAV as well as AIFF.
+
+### Fixed
+
+- **#158:** playback survives audio source restarts, at startup and later. The library waits up to 30 s for ACID at startup.
+
+---
+
 ## [0.45.0] — 2026-12-01
 
 ### Upgrade note
