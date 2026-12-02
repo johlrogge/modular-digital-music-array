@@ -89,6 +89,7 @@ Proposed, 2026-11-30 (architect draft, revised the same day to Joakim's reframin
 
 1. **Detection.**
    - A pure diff of `/sys/block` snapshots gives `Inserted`, `Removed` and `MediumChanged`, and a 2 s poll loop runs it. No privilege and no libudev (as ADR-019 §6).
+   - The snapshot also holds the udev facts of each medium's partitions (filesystem, UUID, label). A change in them (udev finishing its probe after the kernel showed the partition) is a `Probed` change: it re-identifies the medium, but it is not a medium change, so it never cancels an import.
    - A change triggers one `ListRemovable` call.
    - `medium_present` counts as insertion: the Alcor reader can appear with no medium.
 2. **Identity is a marker on the medium. Decided** (2026-11-30; supersedes ADR-019 §2's filesystem UUID identity).

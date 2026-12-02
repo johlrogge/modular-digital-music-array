@@ -335,6 +335,46 @@ mod tests {
     }
 
     #[test]
+    fn a_card_udev_had_not_probed_yet_can_be_imported_once_udev_has() {
+        let rig = rig();
+        let card = recorder_card();
+        let hardware = rig.mounts.hardware();
+        hardware.plug("sda", "sda1", None, Filesystem::Exfat, card.path());
+        hardware.state.lock().unwrap().devices[0].fs = None;
+        let mut poller = Poller::new(
+            Arc::clone(&rig.mounts),
+            rig.table.clone(),
+            Duration::from_secs(2),
+        );
+        poller.tick(Duration::ZERO);
+        assert_eq!(
+            recordings(&rig, RecordingsRequest::StartImport { device: None }),
+            RecordingsResponse::Error {
+                error: ImportError::NoRecorderAttached
+            }
+        );
+
+        // udev finishes: the same poller sees a change and identifies the card.
+        {
+            let mut state = hardware.state.lock().unwrap();
+            state.devices[0].fs = Some(Filesystem::Exfat);
+            state.devices[0].label = Some(removable_media::VolumeLabel::new("DR-40X"));
+        }
+        poller.tick(Duration::from_secs(2));
+        assert!(matches!(
+            rig.devices(register_request("DR-40X")),
+            DevicesResponse::Registered { .. }
+        ));
+        assert!(matches!(
+            recordings(&rig, RecordingsRequest::StartImport { device: None }),
+            RecordingsResponse::ImportStatus {
+                status: ImportStatus::Running(_)
+            }
+        ));
+        assert!(rig.control.wait_until_idle(Duration::from_secs(60)));
+    }
+
+    #[test]
     fn a_take_store_that_cannot_be_opened_fails_the_import_and_leaves_the_service_working() {
         let rig = rig_with_store(|root| {
             // A file where the store's directory should go: it cannot be made.

@@ -19,7 +19,7 @@ pub mod sysfs;
 
 pub use diff::{diff, Change};
 pub use mounts::{mount_point, parse_mounts, validate_mountable, MountEntry, MountRefusal};
-pub use sysfs::{scan, snapshot, Roots, Snapshot};
+pub use sysfs::{scan, snapshot, Roots, Snapshot, UdevFacts};
 
 use serde::{Deserialize, Serialize};
 use std::fmt;

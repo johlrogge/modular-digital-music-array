@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 8275c2d4cf96ff7c03e5c800cb4f013e627d3856a46a94942f5211a58823abb2 # shrinks to disks = [("sda", 1, 0, [(0, 0, 0), (0, 0, 0), (0, 0, 0)])], other = [(0, 1, 0), (0, 0, 0), (0, 0, 0)]

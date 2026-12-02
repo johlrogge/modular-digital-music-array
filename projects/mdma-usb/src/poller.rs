@@ -6,12 +6,14 @@
 //! the real loop is a sleep around it ([`run`]), so tests move a [`Duration`] and never wait.
 
 use crate::hardware::{Hardware, HardwareError, Mounts};
-use crate::identify::observe;
+use crate::identify::{observe, Seen};
 use crate::import::control::{Cancel, ImportControl, CANCEL_WAIT};
 use crate::table::DeviceTable;
-use removable_media::{diff, Change, Snapshot};
+use device_registry::Reading;
+use removable_media::{diff, Change, RemovableDevice, Snapshot};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use usb_protocol::UnreadableCause;
 
 /// How often sysfs is read.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -60,6 +62,45 @@ impl Health {
     fn worked(&mut self) -> bool {
         std::mem::replace(&mut self.failing, false)
     }
+}
+
+/// What to say in the log about a medium that was looked at.
+#[derive(Debug, PartialEq, Eq)]
+enum Report<'a> {
+    /// It could not be read: the mount failed.
+    Warn(&'a UnreadableCause),
+    /// udev knows no filesystem on it (yet).
+    NoFilesystemYet,
+}
+
+/// What, if anything, to log about `seen`: a failed mount is a warning, no filesystem known to
+/// udev (yet) is news. A medium that is only waiting for its device to be free is neither.
+fn unreadable_report(seen: &Seen) -> Option<Report<'_>> {
+    if seen.pending {
+        return None;
+    }
+    match &seen.reading {
+        Reading::Unreadable(cause @ UnreadableCause::Failed { .. }) => Some(Report::Warn(cause)),
+        Reading::Unreadable(UnreadableCause::UnsupportedFilesystem { filesystem: None }) => {
+            Some(Report::NoFilesystemYet)
+        }
+        _ => None,
+    }
+}
+
+/// Look at `device` ([`observe`]) and log what [`unreadable_report`] says of it.
+fn observe_and_report<H: Hardware>(mounts: &Arc<Mounts<H>>, device: &RemovableDevice) -> Seen {
+    let seen = observe(mounts, device);
+    match unreadable_report(&seen) {
+        Some(Report::Warn(cause)) => {
+            tracing::warn!(device = %device.device, ?cause, "a medium could not be read");
+        }
+        Some(Report::NoFilesystemYet) => {
+            tracing::info!(device = %device.device, "udev knows no filesystem on it yet");
+        }
+        None => {}
+    }
+    seen
 }
 
 /// Keeps a [`DeviceTable`] in step with the machine.
@@ -145,9 +186,25 @@ impl<H: Hardware> Poller<H> {
                 device.device == name && device.medium_present && device.diskseq == diskseq
             });
             if let Some(device) = waiting {
-                self.table.replace_seen(observe(&mounts, device));
+                self.table.replace_seen(observe_and_report(&mounts, device));
             }
         }
+    }
+
+    /// Identify the media of `disk` among `devices` again and replace what the table has of it.
+    fn identify_disk(
+        &mut self,
+        disk: &removable_media::KernelName,
+        devices: &[RemovableDevice],
+        after: &Snapshot,
+    ) {
+        let entries = devices
+            .iter()
+            .filter(|device| device.medium_present)
+            .filter(|device| after.disk_of(&device.device) == Some(disk))
+            .map(|device| observe_and_report(&self.mounts, device))
+            .collect();
+        self.table.replace_disk(disk, entries);
     }
 
     /// Poll if a poll is due at `now`, and return what changed. A poll that could not read
@@ -191,13 +248,12 @@ impl<H: Hardware> Poller<H> {
                 Change::Inserted(disk) | Change::MediumChanged(disk) => {
                     tracing::info!(%disk, ?change, "medium found");
                     self.release_disk(disk, Cancel::MediumChanged);
-                    let entries = devices
-                        .iter()
-                        .filter(|device| device.medium_present)
-                        .filter(|device| after.disk_of(&device.device) == Some(disk))
-                        .map(|device| observe(&self.mounts, device))
-                        .collect();
-                    self.table.replace_disk(disk, entries);
+                    self.identify_disk(disk, &devices, &after);
+                }
+                // The same medium: an import reading it carries on, sharing its mount.
+                Change::Probed(disk) => {
+                    tracing::info!(%disk, "udev changed what it knows of the medium");
+                    self.identify_disk(disk, &devices, &after);
                 }
             }
         }
@@ -377,6 +433,196 @@ mod tests {
             ["snapshot", "snapshot", "snapshot"]
         );
         assert_eq!(rig.table.entries().len(), 1);
+    }
+
+    #[test]
+    fn a_card_udev_had_not_probed_yet_is_identified_when_udev_has() {
+        let mut rig = rig();
+        let card = recorder_card();
+        let hardware = rig.mounts.hardware();
+        hardware.plug("sda", "sda1", None, Filesystem::Exfat, card.path());
+        // udev has written no ID_FS_TYPE yet.
+        hardware.state.lock().unwrap().devices[0].fs = None;
+        hardware.clear_log();
+
+        assert_eq!(rig.poller.tick(secs(0)), [Change::Inserted(name("sda"))]);
+        assert_eq!(hardware.log(), ["snapshot", "list"]);
+        assert!(matches!(
+            rig.table.entries()[0].state,
+            DeviceState::Unreadable { .. }
+        ));
+
+        // udev settles: the filesystem and the label are there.
+        {
+            let mut state = hardware.state.lock().unwrap();
+            state.devices[0].fs = Some(Filesystem::Exfat);
+            state.devices[0].label = Some(removable_media::VolumeLabel::new("DR-40X"));
+        }
+        hardware.clear_log();
+        assert_eq!(rig.poller.tick(secs(2)), [Change::Probed(name("sda"))]);
+        assert_eq!(
+            hardware.log(),
+            ["snapshot", "list", "mount sda1", "unmount sda1"]
+        );
+        assert!(matches!(
+            rig.table.entries()[0].state,
+            DeviceState::Unregistered {
+                suggestion: Some(RoleSuggestion::Recordings { .. }),
+                ..
+            }
+        ));
+
+        // Settled: nothing is asked again.
+        hardware.clear_log();
+        assert_eq!(rig.poller.tick(secs(4)), []);
+        assert_eq!(hardware.log(), ["snapshot"]);
+    }
+
+    #[test]
+    fn udev_facts_that_flap_under_a_running_import_do_not_cancel_it_or_mount_again() {
+        let rig = rig();
+        let card = recorder_card();
+        let hardware = rig.mounts.hardware();
+        hardware.plug(
+            "sda",
+            "sda1",
+            Some("DR-40X"),
+            Filesystem::Exfat,
+            card.path(),
+        );
+        let control = Arc::<ImportControl>::default();
+        let mut poller = Poller::new(Arc::clone(&rig.mounts), rig.table.clone(), secs(2))
+            .with_control(Arc::clone(&control));
+        poller.tick(secs(0));
+
+        // An import reads the card: it holds a lease and is marked as running.
+        let _lease = rig
+            .mounts
+            .lease(&name("sda1"), Some(removable_media::DiskSeq::new(1)))
+            .unwrap();
+        let _running = control.begin(&name("sda")).unwrap();
+        hardware.clear_log();
+
+        // udev's database is missing for one poll, then it is back.
+        hardware.state.lock().unwrap().devices[0].fs = None;
+        assert_eq!(poller.tick(secs(2)), [Change::Probed(name("sda"))]);
+        assert_eq!(control.cancelled(), None);
+        assert_eq!(hardware.log(), ["snapshot", "list"]);
+        assert!(matches!(
+            rig.table.entries()[0].state,
+            DeviceState::Unreadable { .. }
+        ));
+
+        hardware.state.lock().unwrap().devices[0].fs = Some(Filesystem::Exfat);
+        hardware.clear_log();
+        assert_eq!(poller.tick(secs(4)), [Change::Probed(name("sda"))]);
+        assert_eq!(control.cancelled(), None);
+        // Read through the import's own mount: no mount of its own.
+        assert_eq!(hardware.log(), ["snapshot", "list"]);
+        assert!(matches!(
+            rig.table.entries()[0].state,
+            DeviceState::Unregistered { .. }
+        ));
+        assert!(control.is_running());
+    }
+
+    #[test]
+    fn another_card_swapped_in_under_a_running_import_cancels_it() {
+        let rig = rig();
+        let card = recorder_card();
+        let hardware = rig.mounts.hardware();
+        hardware.plug(
+            "sda",
+            "sda1",
+            Some("DR-40X"),
+            Filesystem::Exfat,
+            card.path(),
+        );
+        let control = Arc::<ImportControl>::default();
+        let mut poller = Poller::new(Arc::clone(&rig.mounts), rig.table.clone(), secs(2))
+            .with_control(Arc::clone(&control));
+        poller.tick(secs(0));
+
+        // An import reads the card: it holds a lease and runs until it is told to stop.
+        let _lease = rig
+            .mounts
+            .lease(&name("sda1"), Some(removable_media::DiskSeq::new(1)))
+            .unwrap();
+        let (running, running_rx) = std::sync::mpsc::channel();
+        let import = {
+            let control = Arc::clone(&control);
+            std::thread::spawn(move || {
+                let run = control.begin(&name("sda")).unwrap();
+                running.send(()).unwrap();
+                while control.cancelled().is_none() {
+                    std::thread::yield_now();
+                }
+                drop(run);
+            })
+        };
+        running_rx.recv().unwrap();
+
+        // Another card goes into the reader: a new diskseq.
+        let second = recorder_card();
+        hardware.swap_card("sda", second.path(), 2);
+        assert_eq!(poller.tick(secs(2)), [Change::MediumChanged(name("sda"))]);
+        import.join().unwrap();
+        assert_eq!(control.cancelled(), Some(Cancel::MediumChanged));
+    }
+
+    /// `sda1` plugged in with a recorder card, looked at as `observe` sees it.
+    fn seen_after(change: impl FnOnce(&Arc<Mounts<FakeHardware>>)) -> Seen {
+        let mounts = Arc::new(Mounts::new(FakeHardware::default()));
+        let card = recorder_card();
+        mounts.hardware().plug(
+            "sda",
+            "sda1",
+            Some("DR-40X"),
+            Filesystem::Exfat,
+            card.path(),
+        );
+        change(&mounts);
+        let device = mounts.hardware().state.lock().unwrap().devices[0].clone();
+        observe(&mounts, &device)
+    }
+
+    #[test]
+    fn a_medium_that_could_not_be_mounted_is_a_warning() {
+        let seen = seen_after(|mounts| mounts.hardware().state.lock().unwrap().fail_mount = true);
+        assert!(matches!(
+            unreadable_report(&seen),
+            Some(Report::Warn(UnreadableCause::Failed { .. }))
+        ));
+    }
+
+    #[test]
+    fn a_medium_waiting_for_a_busy_device_is_not_reported() {
+        let held = std::cell::RefCell::new(None);
+        let seen = seen_after(|mounts| {
+            *held.borrow_mut() = Some(
+                mounts
+                    .lease(&name("sda1"), Some(removable_media::DiskSeq::new(1)))
+                    .unwrap(),
+            );
+            // Another medium is in the device by now.
+            mounts.hardware().state.lock().unwrap().devices[0].diskseq =
+                Some(removable_media::DiskSeq::new(2));
+        });
+        assert!(seen.pending);
+        assert_eq!(unreadable_report(&seen), None);
+    }
+
+    #[test]
+    fn a_medium_udev_knows_no_filesystem_on_is_news_not_a_warning() {
+        let seen =
+            seen_after(|mounts| mounts.hardware().state.lock().unwrap().devices[0].fs = None);
+        assert_eq!(unreadable_report(&seen), Some(Report::NoFilesystemYet));
+    }
+
+    #[test]
+    fn a_medium_that_was_read_is_not_reported() {
+        let seen = seen_after(|_| {});
+        assert_eq!(unreadable_report(&seen), None);
     }
 
     #[test]

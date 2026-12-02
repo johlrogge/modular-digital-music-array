@@ -293,7 +293,7 @@ pub mod fake {
     //! A machine with cards in readers: each card is a tempdir that "mounting" hands out.
 
     use super::*;
-    use removable_media::{ByteSize, Filesystem, FsUuid, VolumeLabel};
+    use removable_media::{ByteSize, Filesystem, FsUuid, UdevFacts, VolumeLabel};
     use std::collections::BTreeMap;
 
     #[derive(Default)]
@@ -408,11 +408,15 @@ pub mod fake {
         fn snapshot(&self) -> Result<Snapshot, HardwareError> {
             let mut state = self.state.lock().unwrap();
             state.log.push("snapshot".into());
-            Ok(Snapshot::from_disks(state.disks.iter().map(
+            let snapshot = Snapshot::from_disks(state.disks.iter().map(
                 |(disk, (sectors, partitions, seq))| {
                     (disk.clone(), *sectors, partitions.clone(), *seq)
                 },
-            )))
+            ));
+            // What udev says of each partition is what the devices say.
+            Ok(state.devices.iter().fold(snapshot, |snapshot, device| {
+                snapshot.with_udev_facts(&device.device, UdevFacts::from(device))
+            }))
         }
 
         fn list_removable(&self) -> Result<Vec<RemovableDevice>, HardwareError> {

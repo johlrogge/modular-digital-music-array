@@ -234,19 +234,41 @@ pub fn handle(
     match request {
         AdminRequest::ListRemovable => list(env),
         AdminRequest::Mount { device, mode } => {
-            if mode != MountMode::ReadOnly {
-                return error("read-write mounts are not available");
-            }
-            mount(env, mounter, pins, &device, Purpose::Read)
+            let response = if mode != MountMode::ReadOnly {
+                error("read-write mounts are not available")
+            } else {
+                mount(env, mounter, pins, &device, Purpose::Read)
+            };
+            logged_refusal(&device, response)
         }
         AdminRequest::Unmount { device } => unmount(env, mounter, pins, &device),
         AdminRequest::WriteMarker {
             device,
             device_id,
             diskseq,
-        } => write_marker(env, mounter, pins, &device, device_id, diskseq),
+        } => logged_refusal(
+            &device,
+            write_marker(env, mounter, pins, &device, device_id, diskseq),
+        ),
         other => error(format!("not a removable-media request: {other:?}")),
     }
+}
+
+/// Why `response` refuses a request, if it does.
+fn refusal(response: &AdminResponse) -> Option<&str> {
+    match response {
+        AdminResponse::Error { message } => Some(message),
+        _ => None,
+    }
+}
+
+/// `response`, and a warning in the log if it refuses the request: the client gets the reason, and
+/// so does whoever reads the log of what the service was asked to do.
+fn logged_refusal(device: &KernelName, response: AdminResponse) -> AdminResponse {
+    if let Some(reason) = refusal(&response) {
+        tracing::warn!(%device, reason, "request refused");
+    }
+    response
 }
 
 /// The removable devices of a fresh scan, each with where it is mounted.
@@ -713,10 +735,9 @@ mod tests {
     }
 
     fn refused(response: AdminResponse) -> String {
-        match response {
-            AdminResponse::Error { message } => message,
-            other => panic!("expected a refusal, got {other:?}"),
-        }
+        refusal(&response)
+            .unwrap_or_else(|| panic!("expected a refusal, got {response:?}"))
+            .to_string()
     }
 
     #[test]
@@ -779,6 +800,24 @@ mod tests {
         let second = fx.mount("sda1");
         assert_eq!(first, second);
         assert_eq!(fx.calls().len(), 1);
+    }
+
+    #[test]
+    fn a_refused_mount_or_marker_has_a_reason_to_log_and_a_success_has_none() {
+        let fx = fixture(false);
+        assert_eq!(
+            refusal(&fx.mount("sdb")),
+            Some("sdb has ext4; only vfat and exfat are mounted")
+        );
+        assert_eq!(
+            refusal(&fx.ask(AdminRequest::Mount {
+                device: name("sda1"),
+                mode: MountMode::ReadWrite,
+            })),
+            Some("read-write mounts are not available")
+        );
+        assert_eq!(refusal(&fx.write_marker("sde")), Some("sde has no medium"));
+        assert_eq!(refusal(&fx.mount("sda1")), None);
     }
 
     #[test]
