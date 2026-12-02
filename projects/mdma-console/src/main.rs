@@ -1544,6 +1544,12 @@ mod tests {
             }),
             StatusCode::NOT_FOUND
         );
+        assert_eq!(
+            protocol(ProtocolError::RecordingNotFound {
+                id: "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9".parse().unwrap()
+            }),
+            StatusCode::NOT_FOUND
+        );
         // A refused service-fact write is input the library refused.
         assert_eq!(
             protocol(ProtocolError::ServiceFactsToOwnedLayer),

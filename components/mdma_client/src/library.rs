@@ -5,12 +5,13 @@ use crate::queue_resolve::{combine, queue_entries, resolve_queue_entry, Outcome}
 use library_ipc_client::{
     content_to_hashes, energy_sources, interpret_archive_emptied, interpret_archive_listing,
     interpret_dedup_merged, interpret_dedup_scan, interpret_identity_backfill,
-    interpret_identity_backfill_status, interpret_playlist_entries, resolve_full_hash,
-    resolve_full_hashes, ArchiveEmptyReport, ArchiveListing, CanonicalHash, ClientError,
-    ContentHash, DedupApplyReport, DedupScanReport, EnergyLevel, FactSource, FactType,
-    IdentityBackfillScope, IdentityBackfillStart, IdentityBackfillStatus, InboxPath, IngestAllItem,
-    IngestResult, IngestSource, LayerName, LibraryClient, LibraryRequest, LibraryResponse, Mark,
-    MarkFilter, MarkWrite, MusicValue, OrphanInfo, PlaylistEntry, PlaylistName, ProtocolError,
+    interpret_identity_backfill_status, interpret_playlist_entries, interpret_recording,
+    interpret_recordings, resolve_full_hash, resolve_full_hashes, ArchiveEmptyReport,
+    ArchiveListing, CanonicalHash, ClientError, ContentHash, DedupApplyReport, DedupScanReport,
+    EnergyLevel, FactSource, FactType, IdentityBackfillScope, IdentityBackfillStart,
+    IdentityBackfillStatus, InboxPath, IngestAllItem, IngestResult, IngestSource, LayerName,
+    LibraryClient, LibraryRequest, LibraryResponse, Mark, MarkFilter, MarkWrite, MusicValue,
+    OrphanInfo, PlaylistEntry, PlaylistName, ProtocolError, RecordingId, RecordingInfo,
     ResolveError, ServiceStatus, TrackInfo, TrackQuery, Unmark,
 };
 use playlist_import::PlaylistWriteOps;
@@ -497,6 +498,26 @@ impl LibraryBackend {
                     winner: winner.clone(),
                     losers: losers.to_vec(),
                 })?)
+            }
+        }
+    }
+
+    /// Every recording of the recordings layer, newest recorded first.
+    pub fn list_recordings(&self) -> Result<Vec<RecordingInfo>, ClientError> {
+        match self {
+            LibraryBackend::Direct(c) => c.list_recordings(),
+            LibraryBackend::Gateway(_) => {
+                interpret_recordings(self.request(&LibraryRequest::ListRecordings)?)
+            }
+        }
+    }
+
+    /// One recording, or `RecordingNotFound`.
+    pub fn get_recording(&self, id: &RecordingId) -> Result<RecordingInfo, ClientError> {
+        match self {
+            LibraryBackend::Direct(c) => c.get_recording(id),
+            LibraryBackend::Gateway(_) => {
+                interpret_recording(self.request(&LibraryRequest::GetRecording { id: *id })?)
             }
         }
     }

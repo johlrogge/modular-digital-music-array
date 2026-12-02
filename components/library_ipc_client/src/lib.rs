@@ -542,6 +542,25 @@ impl LibraryClient {
         }
     }
 
+    /// Every recording of the recordings layer, newest recorded first. `LayerAbsent` when the
+    /// node has no recordings layer.
+    pub fn list_recordings(&self) -> Result<Vec<RecordingInfo>, ClientError> {
+        interpret_recordings(self.request(&LibraryRequest::ListRecordings)?)
+    }
+
+    /// One recording, or `RecordingNotFound`.
+    pub fn get_recording(&self, id: &RecordingId) -> Result<RecordingInfo, ClientError> {
+        interpret_recording(self.request(&LibraryRequest::GetRecording { id: *id })?)
+    }
+
+    /// The takes of the recordings layer with their imports; with a `device`, only the takes
+    /// it imported.
+    pub fn list_takes(&self, device: Option<&SourceDevice>) -> Result<Vec<TakeRow>, ClientError> {
+        interpret_takes(self.request(&LibraryRequest::ListTakes {
+            device: device.copied(),
+        })?)
+    }
+
     /// Retract the live facts of `attributes` that `source` wrote (matched on tool and
     /// origin kind) for every content hash that has an `ItemId` fact equal to
     /// `item_id`. A value another source also asserts stays (ADR-018).
@@ -727,6 +746,39 @@ pub fn interpret_dedup_merged(response: LibraryResponse) -> Result<DedupApplyRep
         LibraryResponse::Error(e) => Err(ClientError::Protocol(e)),
         _ => Err(ClientError::Protocol(ProtocolError::Internal {
             message: "Unexpected response to DedupMerge".to_string(),
+        })),
+    }
+}
+
+/// Interpret the answer to `ListRecordings`.
+pub fn interpret_recordings(response: LibraryResponse) -> Result<Vec<RecordingInfo>, ClientError> {
+    match response {
+        LibraryResponse::Recordings { recordings } => Ok(recordings),
+        LibraryResponse::Error(e) => Err(ClientError::Protocol(e)),
+        _ => Err(ClientError::Protocol(ProtocolError::Internal {
+            message: "Unexpected response to ListRecordings".to_string(),
+        })),
+    }
+}
+
+/// Interpret the answer to `GetRecording`.
+pub fn interpret_recording(response: LibraryResponse) -> Result<RecordingInfo, ClientError> {
+    match response {
+        LibraryResponse::Recording { recording } => Ok(recording),
+        LibraryResponse::Error(e) => Err(ClientError::Protocol(e)),
+        _ => Err(ClientError::Protocol(ProtocolError::Internal {
+            message: "Unexpected response to GetRecording".to_string(),
+        })),
+    }
+}
+
+/// Interpret the answer to `ListTakes`.
+pub fn interpret_takes(response: LibraryResponse) -> Result<Vec<TakeRow>, ClientError> {
+    match response {
+        LibraryResponse::Takes { takes } => Ok(takes),
+        LibraryResponse::Error(e) => Err(ClientError::Protocol(e)),
+        _ => Err(ClientError::Protocol(ProtocolError::Internal {
+            message: "Unexpected response to ListTakes".to_string(),
         })),
     }
 }
@@ -1376,6 +1428,53 @@ mod tests {
             ),
             "{err:?}"
         );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn the_recordings_reads_send_their_requests_and_map_the_answers() {
+        let id: RecordingId = "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9".parse().unwrap();
+        let device: SourceDevice =
+            serde_json::from_str("\"5b1ce000-0000-4000-8000-000020261201\"").unwrap();
+
+        let (client, server) = serve_once("list-recordings", |_| LibraryResponse::Recordings {
+            recordings: vec![],
+        });
+        assert!(client.list_recordings().unwrap().is_empty());
+        assert!(matches!(
+            server.join().unwrap(),
+            LibraryRequest::ListRecordings
+        ));
+
+        let (client, server) = serve_once("get-recording-missing", move |_| {
+            LibraryResponse::Error(ProtocolError::RecordingNotFound { id })
+        });
+        let err = client.get_recording(&id).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ClientError::Protocol(ProtocolError::RecordingNotFound { id: missing }) if missing == id
+            ),
+            "{err:?}"
+        );
+        match server.join().unwrap() {
+            LibraryRequest::GetRecording { id: asked } => assert_eq!(asked, id),
+            other => panic!("expected GetRecording, got {other:?}"),
+        }
+
+        let (client, server) =
+            serve_once("list-takes", |_| LibraryResponse::Takes { takes: vec![] });
+        assert!(client.list_takes(Some(&device)).unwrap().is_empty());
+        match server.join().unwrap() {
+            LibraryRequest::ListTakes { device: asked } => assert_eq!(asked, Some(device)),
+            other => panic!("expected ListTakes, got {other:?}"),
+        }
+
+        let (client, server) = serve_once("list-takes-wrong-answer", |_| LibraryResponse::Pong);
+        assert!(matches!(
+            client.list_takes(None).unwrap_err(),
+            ClientError::Protocol(ProtocolError::Internal { .. })
+        ));
         server.join().unwrap();
     }
 

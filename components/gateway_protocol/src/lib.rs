@@ -427,6 +427,51 @@ mod tests {
         ));
     }
 
+    /// The recordings reads cross the envelope typed, and so do their answers and the
+    /// missing recording.
+    #[test]
+    fn library_recordings_reads_cross_the_envelope_and_so_do_their_answers() {
+        let id: library_ipc_protocol::RecordingId =
+            "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9".parse().unwrap();
+        for request in [
+            LibraryRequest::ListRecordings,
+            LibraryRequest::GetRecording { id },
+            LibraryRequest::ListTakes { device: None },
+        ] {
+            let json = serde_json::to_string(&GatewayRequest::Library { request }).unwrap();
+            assert!(json.contains(r#""service":"library""#), "{json}");
+            let parsed: GatewayRequest = serde_json::from_str(&json).unwrap();
+            assert_eq!(serde_json::to_string(&parsed).unwrap(), json);
+        }
+
+        for response in [
+            LibraryResponse::Recordings { recordings: vec![] },
+            LibraryResponse::Takes { takes: vec![] },
+            LibraryResponse::Error(library_ipc_protocol::ProtocolError::RecordingNotFound { id }),
+        ] {
+            let json = serde_json::to_string(&GatewayResponse::Library { response }).unwrap();
+            let parsed: GatewayResponse = serde_json::from_str(&json).unwrap();
+            assert_eq!(serde_json::to_string(&parsed).unwrap(), json);
+        }
+        let missing = serde_json::to_string(&GatewayResponse::Library {
+            response: LibraryResponse::Error(
+                library_ipc_protocol::ProtocolError::RecordingNotFound { id },
+            ),
+        })
+        .unwrap();
+        assert!(
+            matches!(
+                serde_json::from_str::<GatewayResponse>(&missing).unwrap(),
+                GatewayResponse::Library {
+                    response: LibraryResponse::Error(
+                        library_ipc_protocol::ProtocolError::RecordingNotFound { .. }
+                    )
+                }
+            ),
+            "{missing}"
+        );
+    }
+
     #[test]
     fn playback_request_roundtrip() {
         let req = GatewayRequest::Playback {

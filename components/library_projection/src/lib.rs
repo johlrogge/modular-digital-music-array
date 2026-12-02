@@ -37,6 +37,7 @@
 //! keeps what that needs, and [`LineageLog::apply_to`] sets it with the play times.
 
 mod read;
+pub mod recordings;
 
 pub use read::{
     entity_facts, fact_values, format_fact_for_display, marked, search, search_fields,
@@ -427,12 +428,13 @@ pub fn apply_fact_to_track(
 /// equals `value` and whose source is the same source as `source`
 /// (`FactSource::same_source`). Returns whether anything was removed. `of` reads the
 /// value and source out of an entry, so the in-memory provenance and the ACID replay
-/// (`dedup::live_facts`) share it.
-pub fn remove_cancelled<T>(
+/// (`dedup::live_facts`) share it. It is generic in the value, so the fold of a
+/// service's facts ([`recordings`]) retracts by the very same rule.
+pub fn remove_cancelled<T, V: PartialEq>(
     live: &mut Vec<T>,
-    value: &MusicValue,
+    value: &V,
     source: &music_facts::FactSource,
-    of: impl Fn(&T) -> (&MusicValue, &music_facts::FactSource),
+    of: impl Fn(&T) -> (&V, &music_facts::FactSource),
 ) -> bool {
     let before = live.len();
     live.retain(|e| {
@@ -445,10 +447,10 @@ pub fn remove_cancelled<T>(
 /// Whether a retract of `value` from `source` cancels the assertion `(v, s)`: an equal
 /// value from the same source (`FactSource::same_source`). The one predicate behind
 /// `remove_cancelled`, `distinct_retractions` and `IndexedTrackInfo::is_live_from`.
-pub fn retract_matches(
-    v: &MusicValue,
+pub fn retract_matches<V: PartialEq>(
+    v: &V,
     s: &music_facts::FactSource,
-    value: &MusicValue,
+    value: &V,
     source: &music_facts::FactSource,
 ) -> bool {
     v == value && s.same_source(source)
@@ -1404,7 +1406,7 @@ impl CoverEvent {
                     live.push((value, source));
                 }
                 CoverEvent::Retracted { value, source } if open => {
-                    live.retain(|(v, s)| !retract_matches(v, s, value, source));
+                    live.retain(|(v, s)| !retract_matches(*v, s, value, source));
                 }
                 CoverEvent::Retracted { .. } => {}
                 CoverEvent::Retired { at } if open => {

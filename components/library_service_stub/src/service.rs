@@ -10,6 +10,7 @@ use crate::ipc::{
     PlaylistVersion, ProtocolError, ServiceStatus, ServiceValue, Subject, TrackInfo, TrackQuery,
     Unmark,
 };
+use library_projection::recordings::RecordingsProjection;
 use library_projection::{
     apply_fact, distinct_retractions, entity_facts, fact_values, marked, parse_fact_line, project,
     remove_cancelled, resolve_prefix, resolve_visible, retain_live, retract_matches, search,
@@ -164,6 +165,13 @@ impl LibraryService {
             log.push(fact_line(&entity, fact, source.clone(), Operation::Assert));
         }
         LibraryResponse::FactsWritten { count }
+    }
+
+    /// The recordings layer's log folded by the projection's own `RecordingsProjection`, the
+    /// fold the real service answers from: the stub cannot disagree with it about a recording.
+    fn recordings_projection(&self) -> RecordingsProjection {
+        let log = self.recordings_log.lock().unwrap();
+        RecordingsProjection::project(log.iter().map(String::as_str))
     }
 
     /// A `WriteFact` to a non-owned layer: the key as given, appended to the layer's log
@@ -658,6 +666,21 @@ impl LibraryService {
                 facts,
                 source,
             } => self.write_subject_facts(layer, subject, facts, source),
+
+            LibraryRequest::ListRecordings => LibraryResponse::Recordings {
+                recordings: self.recordings_projection().recordings(),
+            },
+
+            LibraryRequest::GetRecording { id } => {
+                match self.recordings_projection().recording(&id) {
+                    Some(recording) => LibraryResponse::Recording { recording },
+                    None => LibraryResponse::Error(ProtocolError::RecordingNotFound { id }),
+                }
+            }
+
+            LibraryRequest::ListTakes { device } => LibraryResponse::Takes {
+                takes: self.recordings_projection().takes(device.as_ref()),
+            },
 
             LibraryRequest::WriteFact {
                 hash,
@@ -1459,6 +1482,144 @@ mod tests {
             LayerName::Explore,
         );
         assert!(svc.recordings_service_facts(&recording).is_empty());
+    }
+
+    /// The recordings answers: the stub folds its raw log with the real projection.
+    mod recordings {
+        use super::*;
+        use chrono::NaiveDateTime;
+        use music_primitives::PcmHash;
+        use recordings_facts::{
+            ImportRecord, RecordedReading, RecorderTime, RecordingParts, RecordingsFact,
+            SourceDevice, StoredAs, TakeFormat, TakeInfo,
+        };
+
+        fn recording() -> library_ipc_protocol::RecordingId {
+            "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9".parse().unwrap()
+        }
+
+        fn device() -> SourceDevice {
+            serde_json::from_str("\"5b1ce000-0000-4000-8000-000020261201\"").unwrap()
+        }
+
+        fn take_hash() -> library_ipc_protocol::CanonicalHash {
+            library_ipc_protocol::CanonicalHash::try_from(ContentHash::new(format!(
+                "sha256:{}",
+                "ab".repeat(32)
+            )))
+            .unwrap()
+        }
+
+        fn write(svc: &LibraryService, subject: Subject, fact: impl RecordingsFact) {
+            let resp = svc.handle_request(LibraryRequest::WriteSubjectFacts {
+                layer: LayerName::Recordings,
+                subject,
+                facts: vec![fact.encode().unwrap()],
+                source: FactSource::new("mdma-usb", "1.0.0", "Import"),
+            });
+            assert!(
+                matches!(resp, LibraryResponse::FactsWritten { count: 1 }),
+                "{resp:?}"
+            );
+        }
+
+        fn write_a_recording(svc: &LibraryService) {
+            let reading = RecorderTime::new(
+                NaiveDateTime::parse_from_str("2026-03-14 23:11:37", "%Y-%m-%d %H:%M:%S").unwrap(),
+            );
+            write(
+                svc,
+                take_hash().into(),
+                TakeInfo {
+                    stored: StoredAs::Flac,
+                    stored_bytes: 1_400_000_000,
+                    encoded_from: None,
+                    pcm_hash: PcmHash::from_sha256_v1([7; 32]),
+                    format: TakeFormat {
+                        channels: 2,
+                        sample_rate: 96_000,
+                        bits_per_sample: 24,
+                    },
+                    frames: 96_000 * 62,
+                    refusal: None,
+                },
+            );
+            write(
+                svc,
+                take_hash().into(),
+                ImportRecord {
+                    device: device(),
+                    original_name: "260314_0099.wav".to_string(),
+                    file_len: 100,
+                    data_size: 56,
+                    modified: reading,
+                    edited: false,
+                    head_sha256: "aa".repeat(32),
+                    tail_sha256: "bb".repeat(32),
+                    imported_at: chrono::DateTime::from_timestamp(1_780_000_000, 0).unwrap(),
+                },
+            );
+            write(svc, recording().into(), RecordingParts(vec![take_hash()]));
+            write(svc, recording().into(), RecordedReading::At(reading));
+        }
+
+        #[test]
+        fn a_recording_written_is_listed_got_and_its_take_found_by_device() {
+            let svc = service_with_mark_track(&[]);
+            match svc.handle_request(LibraryRequest::ListRecordings) {
+                LibraryResponse::Recordings { recordings } => assert!(recordings.is_empty()),
+                other => panic!("expected Recordings, got {other:?}"),
+            }
+
+            write_a_recording(&svc);
+
+            match svc.handle_request(LibraryRequest::ListRecordings) {
+                LibraryResponse::Recordings { recordings } => {
+                    assert_eq!(recordings.len(), 1);
+                    assert_eq!(recordings[0].id, recording());
+                    assert_eq!(recordings[0].duration_ms, Some(62_000));
+                    assert_eq!(
+                        recordings[0].parts[0].original_name.as_deref(),
+                        Some("260314_0099.wav")
+                    );
+                }
+                other => panic!("expected Recordings, got {other:?}"),
+            }
+            match svc.handle_request(LibraryRequest::GetRecording { id: recording() }) {
+                LibraryResponse::Recording { recording: found } => {
+                    assert_eq!(found.id, recording())
+                }
+                other => panic!("expected Recording, got {other:?}"),
+            }
+            let takes = |device| match svc.handle_request(LibraryRequest::ListTakes { device }) {
+                LibraryResponse::Takes { takes } => takes,
+                other => panic!("expected Takes, got {other:?}"),
+            };
+            let mine = takes(Some(device()));
+            assert_eq!(mine.len(), 1);
+            assert_eq!(mine[0].take, take_hash());
+            assert_eq!(mine[0].recordings, vec![recording()]);
+            assert_eq!(takes(None).len(), 1);
+            let other_device =
+                serde_json::from_str("\"5b1ce000-0000-4000-8000-000000000002\"").unwrap();
+            assert!(takes(Some(other_device)).is_empty());
+        }
+
+        #[test]
+        fn an_unknown_recording_is_not_found() {
+            let svc = service_with_mark_track(&[]);
+            write_a_recording(&svc);
+            let other: library_ipc_protocol::RecordingId =
+                "00000000-0000-4000-8000-000000000009".parse().unwrap();
+            let resp = svc.handle_request(LibraryRequest::GetRecording { id: other });
+            assert!(
+                matches!(
+                    resp,
+                    LibraryResponse::Error(ProtocolError::RecordingNotFound { id }) if id == other
+                ),
+                "{resp:?}"
+            );
+        }
     }
 
     #[test]
