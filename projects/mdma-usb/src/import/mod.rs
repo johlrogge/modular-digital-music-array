@@ -36,6 +36,8 @@
 //! read) and a card that went away stop the run. Nothing is retried by itself.
 
 pub mod control;
+mod copying;
+mod finishing;
 mod handoff;
 pub mod library;
 pub mod worker;
@@ -45,39 +47,32 @@ pub(crate) mod testing;
 #[cfg(test)]
 mod tests;
 
-use crate::hardware::{Hardware, MountError, MountLease, Mounts};
-use crate::known::{known_takes, known_wavs};
+use crate::hardware::{Hardware, MountError, Mounts};
+use crate::known::known_takes;
 use crate::register::Mint;
 use crate::table::DeviceTable;
-use control::{Cancel, CardHold, ImportControl};
+use control::{Cancel, ImportControl};
+use copying::{CardCtx, Handed, OnCard};
 use device_registry::read_marker;
-use handoff::{ConsumerEnd, Handoff, ProducerEnd, Took};
+use finishing::{Finishing, Held, StoreCtx};
+use handoff::Handoff;
 use library::{LibraryError, RecordingsLibrary};
-use library_ipc_protocol::{RecordingInfo, TakeRow};
-use music_facts::{OpaqueValueError, ServiceValue, Subject};
-use music_primitives::{CanonicalHash, RecordingId};
 use recorder_import::{
-    decide_parts, plan_import, scan_card, space_needed, Assignment, CardFile, ChainRules,
-    PartAction, PartsDecision, PlannedChain, PlannedPart, RecorderProfile,
+    plan_import, scan_card, space_needed, CardFile, ChainRules, PartAction, PlannedChain,
 };
-use recordings_facts::{
-    ImportRecord, RecordedReading, RecordingOrigin, RecordingParts, RecordingsFact, SourceDevice,
-    StoredAs, TakeInfo,
-};
+use recordings_facts::{SourceDevice, StoredAs};
 use recordings_protocol::{
-    Budget, ChainConflict, CurrentTake, DoneTake, ImportError, ImportProgress, ImportStatus,
-    ImportSummary, Phase, TakeFailure,
+    Budget, ChainConflict, DoneTake, ImportError, ImportProgress, ImportStatus, ImportSummary,
+    TakeFailure,
 };
 use removable_media::{DiskSeq, KernelName};
 use retry::{Clock, RealClock};
-use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
-use std::path::{Path, PathBuf};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use storage_primitives::ByteSize;
-use take_store::{timed, CpuBudget, PhaseTiming, StageError, Staged, StoreError, TakeStore};
+use take_store::{PhaseTiming, TakeStore};
 use usb_protocol::{DeviceId, Role};
 
 /// The medium to import from, as it was looked at when the import was asked for.
@@ -208,14 +203,6 @@ impl TakeRecord {
     }
 }
 
-/// The budget as the status names it.
-fn budget_of(budget: CpuBudget) -> Budget {
-    match budget {
-        CpuBudget::Quiet => Budget::Quiet,
-        CpuBudget::Full { .. } => Budget::Full,
-    }
-}
-
 /// Who is told how the import goes. The one in production keeps the status the socket answers
 /// from; a test's can also stop the run at a [`Step`]. Both stages of the import call it, each
 /// from its own thread.
@@ -299,47 +286,11 @@ impl From<Aborted> for PartError {
     }
 }
 
-/// Whether the medium the import was started for is still in its reader.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Medium {
-    Present,
-    Gone,
-    Changed,
-}
-
 /// What the run found out that the final status carries.
 #[derive(Default)]
 struct Run {
     progress: Option<ImportProgress>,
     conflicts: Vec<ChainConflict>,
-}
-
-/// What the copying stage needs of the run: the card, and where to copy to.
-struct CardCtx<'a> {
-    target: &'a ImportTarget,
-    control: &'a ImportControl,
-    /// Where the card is mounted.
-    root: PathBuf,
-    profile: RecorderProfile,
-    store: &'a TakeStore,
-}
-
-/// What the finishing stage needs of the run. It never touches the card.
-struct StoreCtx<'a> {
-    control: &'a ImportControl,
-    profile: RecorderProfile,
-    device: SourceDevice,
-    device_name: &'a str,
-    store: &'a TakeStore,
-}
-
-/// The card, as the copying stage holds it. Dropped in the order of its fields, which is the
-/// order that matters: the lease unmounts the card, and only then does the hold tell the poll
-/// thread that the card is given back, so that it never looks at a reader that is still mounted.
-struct OnCard<'a, H: Hardware> {
-    lease: MountLease<H>,
-    /// Kept for its drop.
-    _hold: CardHold<'a>,
 }
 
 /// Where a part is in the plan.
@@ -349,35 +300,6 @@ struct Place {
     part: usize,
     /// 1-based among the parts to copy: stable for the run, whatever stops.
     number: usize,
-}
-
-/// A part copied into `staging/` and checked, on its way to the finishing stage.
-struct Copied {
-    at: Place,
-    staged: Staged,
-    /// When the copy began, on the importer's clock.
-    began: Duration,
-    /// When it was ready to be handed over.
-    ready: Duration,
-}
-
-/// What the copying stage gives the finishing stage, in plan order.
-enum Handed {
-    Staged(Copied),
-    /// The part cannot be imported now (its file changed, or is gone): its chain stops.
-    Failed {
-        at: Place,
-        cause: String,
-    },
-}
-
-impl Handed {
-    fn at(&self) -> Place {
-        match self {
-            Handed::Staged(copied) => copied.at,
-            Handed::Failed { at, .. } => *at,
-        }
-    }
 }
 
 /// What the two stages share while a run goes.
@@ -519,137 +441,14 @@ impl<'a> Shared<'a> {
 }
 
 /// Halts the run when dropped: a stage that ends, however it ends (a panic too), leaves nothing
-/// for the other to wait for.
+/// for the other to wait for. Halting after a successful finishing stage is harmless: the copying
+/// stage's `reached(Handed)` for the last take may then return `Halted`, and `combine(Ok, Halted)`
+/// is `Ok`.
 struct HaltOnExit<'a, 'b>(&'a Shared<'b>);
 
 impl Drop for HaltOnExit<'_, '_> {
     fn drop(&mut self) {
         self.0.halt();
-    }
-}
-
-/// What the library holds that the run keeps current as it writes: which take has each WAV's
-/// audio, which recordings hold each take, and each recording's parts.
-struct Held {
-    wavs: HashMap<CanonicalHash, CanonicalHash>,
-    owners: HashMap<CanonicalHash, Vec<RecordingId>>,
-    parts: HashMap<RecordingId, Vec<CanonicalHash>>,
-}
-
-impl Held {
-    fn of(everything: &[TakeRow], recordings: &[RecordingInfo]) -> Self {
-        Self {
-            wavs: known_wavs(everything),
-            owners: everything
-                .iter()
-                .map(|row| (row.take.clone(), row.recordings.clone()))
-                .collect(),
-            parts: recordings
-                .iter()
-                .map(|recording| {
-                    (
-                        recording.id,
-                        recording.parts.iter().map(|p| p.take.clone()).collect(),
-                    )
-                })
-                .collect(),
-        }
-    }
-
-    /// `parts` were written as the parts of `id`.
-    fn record(&mut self, id: RecordingId, parts: &[CanonicalHash]) {
-        for take in parts {
-            let owners = self.owners.entry(take.clone()).or_default();
-            if !owners.contains(&id) {
-                owners.push(id);
-                owners.sort();
-            }
-        }
-        self.parts.insert(id, parts.to_vec());
-    }
-}
-
-/// A take that `finish_part` stored (or found stored already).
-struct Imported {
-    take: CanonicalHash,
-    /// What is left of it in `staging/`.
-    staged: Staged,
-    /// Its audio was stored already, from another name or card.
-    deduped: bool,
-    /// What it has cost so far: its recording's facts are still to come.
-    cost: TakeRecord,
-}
-
-/// What a take cost, and when its copy began and the finishing stage took it.
-struct Costed {
-    record: TakeRecord,
-    began: Duration,
-    taken: Duration,
-}
-
-/// Which recording a chain belongs to as the run goes: the plan's assignment, until a part turns
-/// out to be a take that a recording holds already.
-struct ChainState {
-    assignment: Assignment,
-    /// The parts of the recording now (`Existing` only).
-    current_parts: Vec<CanonicalHash>,
-    /// The recording: given by the plan, found by a part, or minted when the first part is stated.
-    recording: Option<RecordingId>,
-}
-
-impl ChainState {
-    fn of(chain: &PlannedChain, held: &Held) -> Self {
-        match &chain.assignment {
-            Assignment::Existing(id) => Self {
-                assignment: chain.assignment.clone(),
-                current_parts: held
-                    .parts
-                    .get(id)
-                    .cloned()
-                    .unwrap_or_else(|| chain.current_parts.clone()),
-                recording: Some(*id),
-            },
-            other => Self {
-                assignment: other.clone(),
-                current_parts: Vec::new(),
-                recording: None,
-            },
-        }
-    }
-
-    /// `take`, stored before this run, is a part of this chain. If the chain has no recording yet
-    /// it joins the recording that holds the take (several: a conflict); if it has one and the
-    /// take is in another, that is a conflict. Returns the recordings in conflict, when it
-    /// becomes one: the chain then states no more parts.
-    fn adopt(&mut self, take: &CanonicalHash, held: &Held) -> Option<Vec<RecordingId>> {
-        let owners = held.owners.get(take).cloned().unwrap_or_default();
-        if owners.is_empty() || matches!(self.assignment, Assignment::Conflict(_)) {
-            return None;
-        }
-        match self.recording {
-            None => match owners.as_slice() {
-                [only] => {
-                    self.assignment = Assignment::Existing(*only);
-                    self.current_parts = held.parts.get(only).cloned().unwrap_or_default();
-                    self.recording = Some(*only);
-                    None
-                }
-                _ => self.conflict(owners),
-            },
-            Some(mine) if owners.contains(&mine) => None,
-            Some(mine) => {
-                let mut all = owners;
-                all.push(mine);
-                self.conflict(all)
-            }
-        }
-    }
-
-    fn conflict(&mut self, mut recordings: Vec<RecordingId>) -> Option<Vec<RecordingId>> {
-        recordings.sort();
-        recordings.dedup();
-        self.assignment = Assignment::Conflict(recordings.clone());
-        Some(recordings)
     }
 }
 
@@ -682,33 +481,6 @@ fn combine(finishing: Result<(), StageEnd>, copying: Result<(), StageEnd>) -> Re
         }));
     }
     Ok(())
-}
-
-/// Remove what is left of `staged` in `staging/`; what cannot be removed is for the sweep.
-fn discard(store: &TakeStore, staged: &Staged) {
-    if let Err(e) = store.discard(staged) {
-        tracing::warn!(error = %e, "cannot remove a staged copy; the sweep will");
-    }
-}
-
-/// The take of `staged` cannot be stated, for `cause`: it is dropped, and its chain stops.
-fn refuse(store: &TakeStore, staged: &Staged, cause: impl std::fmt::Display) -> PartError {
-    discard(store, staged);
-    PartError::Failed(format!("cannot state the take: {cause}"))
-}
-
-/// Tell the kernel the card file is read from start to end. It is a hint: a failure is only logged.
-fn advise_sequential(file: &File) {
-    use std::os::fd::AsRawFd;
-    // SAFETY: the descriptor is open for as long as `file` is borrowed; offset and length 0 mean
-    // the whole file.
-    let error = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL) };
-    if error != 0 {
-        tracing::debug!(
-            error = %std::io::Error::from_raw_os_error(error),
-            "cannot advise sequential reads"
-        );
-    }
 }
 
 /// Says a part cannot be stated, where a test wants the finishing stage to fail one.
@@ -1005,14 +777,20 @@ impl<H: Hardware> Importer<H> {
                     }))
                 }
             };
-            let finished = self.finish_stage(
-                &finishing,
+            let finished = Finishing {
+                ctx: finishing,
                 chains,
                 shared,
-                &mut held,
+                held: &mut held,
                 conflicts,
-                handoff.consumer(),
-            );
+                end: handoff.consumer(),
+                clock: &*self.clock,
+                library: &*self.library,
+                mint: &*self.mint,
+                #[cfg(test)]
+                take_fault: self.take_fault.as_ref(),
+            }
+            .run();
             let copied = copying.join().unwrap_or_else(|_| {
                 Err(Stop::Error(ImportError::Environment {
                     message: "the copying thread panicked".to_string(),
@@ -1023,651 +801,5 @@ impl<H: Hardware> Importer<H> {
         });
         run.progress = Some(shared.into_progress());
         result
-    }
-
-    // -----------------------------------------------------------------------------------------
-    // The copying stage
-
-    /// Copy the parts of the plan that are to be copied and hand them over, and give the card
-    /// back: unmount it and say so, and only then close the hand-off.
-    fn copy_stage(
-        &self,
-        card: &CardCtx<'_>,
-        on_card: OnCard<'_, H>,
-        chains: &[PlannedChain],
-        shared: &Shared<'_>,
-        end: ProducerEnd<'_, Handed>,
-    ) -> Result<(), StageEnd> {
-        let mut on_card = Some(on_card);
-        let result = self.copy_all(card, &mut on_card, chains, shared, &end);
-        drop(on_card);
-        drop(end);
-        result
-    }
-
-    /// `on_card` is dropped as soon as the last copy is made: nothing more is read from the card
-    /// then, and the poll thread is not kept waiting for the finishing stage.
-    fn copy_all(
-        &self,
-        card: &CardCtx<'_>,
-        on_card: &mut Option<OnCard<'_, H>>,
-        chains: &[PlannedChain],
-        shared: &Shared<'_>,
-        end: &ProducerEnd<'_, Handed>,
-    ) -> Result<(), StageEnd> {
-        let stop = || shared.stop_reason(card.control).is_some();
-        // The chains whose part failed here: no more of them is copied.
-        let mut failed: HashSet<usize> = HashSet::new();
-        for (chain, planned) in chains.iter().enumerate() {
-            for (part, planned_part) in planned.parts.iter().enumerate() {
-                if planned_part.action != PartAction::Copy {
-                    continue;
-                }
-                if failed.contains(&chain) || shared.is_stopped(chain) {
-                    continue;
-                }
-                // A cancel is seen before anything is begun, and before anything is handed over.
-                if let Some(end) = shared.stop_reason(card.control) {
-                    return Err(end);
-                }
-                let at = shared.place(chain, part);
-                let name = planned_part.file.name.file_name();
-                let began = self.clock.elapsed();
-                let handed = match self.copy_part(card, shared, at, planned_part, began) {
-                    Ok(copied) => Handed::Staged(copied),
-                    Err(PartError::Failed(cause)) => {
-                        failed.insert(chain);
-                        Handed::Failed { at, cause }
-                    }
-                    Err(PartError::Stop(end)) => return Err(end),
-                };
-                let staged = matches!(handed, Handed::Staged(_));
-                if let Some(end) = shared.stop_reason(card.control) {
-                    // Copied, and left for the sweep: nobody takes it now.
-                    return Err(end);
-                }
-                if !shared.copies_left_after(chains, chain, part, &failed) {
-                    drop(on_card.take());
-                }
-                if end.put(handed, &stop).is_err() {
-                    return Err(shared.stop_reason(card.control).unwrap_or(StageEnd::Halted));
-                }
-                if staged {
-                    shared.reached(Step::Handed, &name)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Copy one part into `staging/`, checking the card file before and after.
-    fn copy_part(
-        &self,
-        card: &CardCtx<'_>,
-        shared: &Shared<'_>,
-        at: Place,
-        part: &PlannedPart,
-        began: Duration,
-    ) -> Result<Copied, PartError> {
-        let file = &part.file;
-        let name = file.name.file_name();
-        let path = card.root.join(card.profile.audio_dir()).join(&name);
-        self.check_card_file(card.target, file, &path, &name)?;
-
-        let base = shared.read(|progress| progress.bytes_done);
-        let total = ByteSize::new(file.file_len);
-        let copying = |done: u64| {
-            Some(CurrentTake {
-                number: at.number,
-                name: name.clone(),
-                phase: Phase::Copying {
-                    done: ByteSize::new(done),
-                    total,
-                },
-                bytes: Some(total),
-            })
-        };
-        shared.update(|progress| progress.current = copying(0));
-
-        let staged = match self.stage_and_check(card, shared, part, &path, base, &copying) {
-            Ok(staged) => staged,
-            Err(e) => {
-                // A copy that is dropped is not counted.
-                shared.update(|progress| {
-                    progress.bytes_done = base;
-                    progress.current = None;
-                });
-                return Err(e);
-            }
-        };
-        shared.update(|progress| progress.current = None);
-        shared.reached(Step::Copied, &name)?;
-        let ready = self.clock.elapsed();
-        shared.reached(Step::Staged, &name)?;
-        Ok(Copied {
-            at,
-            staged,
-            began,
-            ready,
-        })
-    }
-
-    /// Stage the card file, and check that it is what was listed (the file and the medium) once it
-    /// is copied: what was copied is what the plan was made for.
-    fn stage_and_check(
-        &self,
-        card: &CardCtx<'_>,
-        shared: &Shared<'_>,
-        part: &PlannedPart,
-        path: &Path,
-        base: ByteSize,
-        copying: &dyn Fn(u64) -> Option<CurrentTake>,
-    ) -> Result<Staged, PartError> {
-        let file = &part.file;
-        let name = file.name.file_name();
-        let source = File::open(path)
-            .map_err(|e| PartError::from(self.read_failure(card.target, &name, &e)))?;
-        advise_sequential(&source);
-        let cancel = || shared.stop_reason(card.control).is_some();
-        let mut copied = |bytes: u64| {
-            shared.update(|progress| {
-                progress.bytes_done = base.saturating_add(ByteSize::new(bytes));
-                progress.current = copying(bytes);
-            });
-        };
-        let staged = card
-            .store
-            .stage(source, file.file_len, &cancel, &mut copied)
-            .map_err(|e| self.stage_failure(card, shared, &name, e))?;
-        if let Err(e) = self.check_card_file(card.target, file, path, &name) {
-            let _ = card.store.discard(&staged);
-            return Err(e);
-        }
-        Ok(staged)
-    }
-
-    // -----------------------------------------------------------------------------------------
-    // The finishing stage
-
-    /// Import the chains, in order, from what the copying stage hands over. The hand-off is closed
-    /// when this returns, and the other stage is told to stop, however this ended.
-    fn finish_stage(
-        &self,
-        ctx: &StoreCtx<'_>,
-        chains: &[PlannedChain],
-        shared: &Shared<'_>,
-        held: &mut Held,
-        conflicts: &mut Vec<ChainConflict>,
-        end: ConsumerEnd<'_, Handed>,
-    ) -> Result<(), StageEnd> {
-        let _halt = HaltOnExit(shared);
-        self.finish_all(ctx, chains, shared, held, conflicts, &end)
-    }
-
-    fn finish_all(
-        &self,
-        ctx: &StoreCtx<'_>,
-        chains: &[PlannedChain],
-        shared: &Shared<'_>,
-        held: &mut Held,
-        conflicts: &mut Vec<ChainConflict>,
-        end: &ConsumerEnd<'_, Handed>,
-    ) -> Result<(), StageEnd> {
-        for (chain_at, chain) in chains.iter().enumerate() {
-            let first_part = chain.parts[0].file.name.file_name();
-            let mut state = ChainState::of(chain, held);
-            if let Assignment::Conflict(ids) = &chain.assignment {
-                conflicts.push(ChainConflict {
-                    first_part: first_part.clone(),
-                    recordings: ids.clone(),
-                });
-            }
-            let mut done: Vec<CanonicalHash> = Vec::new();
-            for (part_at, part) in chain.parts.iter().enumerate() {
-                if let Some(end) = shared.stop_reason(ctx.control) {
-                    return Err(end);
-                }
-                let name = part.file.name.file_name();
-                // Everything the finishing stage does for a take says which it is.
-                let span = tracing::info_span!("take", take = %name);
-                let _entered;
-                // What this take cost, and when: set once it is copied and stored.
-                let mut cost: Option<Costed> = None;
-                let (take, staged, deduped) = match &part.action {
-                    PartAction::Known(take) => (take.clone(), None, false),
-                    PartAction::Copy => {
-                        let at = shared.place(chain_at, part_at);
-                        let asked = self.clock.elapsed();
-                        let copied = match self.receive(ctx, shared, end, at)? {
-                            Handed::Staged(copied) => copied,
-                            Handed::Failed { cause, .. } => {
-                                self.fail_chain(shared, chain_at, name, cause);
-                                break;
-                            }
-                        };
-                        _entered = span.enter();
-                        let taken = self.clock.elapsed();
-                        let mut record = TakeRecord::new(&name);
-                        record.bytes = copied.staged.bytes;
-                        record.phases.extend(copied.staged.timings.iter().copied());
-                        record.phases.push(PhaseTiming {
-                            phase: "handoff",
-                            elapsed: taken.saturating_sub(copied.ready),
-                            bytes: None,
-                        });
-                        record.phases.push(PhaseTiming {
-                            phase: "idle",
-                            elapsed: taken.saturating_sub(asked),
-                            bytes: None,
-                        });
-                        let finished = self.finish_part(
-                            ctx,
-                            shared,
-                            held,
-                            part,
-                            at.number,
-                            copied.staged,
-                            record,
-                        );
-                        match finished {
-                            Ok(imported) => {
-                                cost = Some(Costed {
-                                    record: imported.cost,
-                                    began: copied.began,
-                                    taken,
-                                });
-                                (imported.take, Some(imported.staged), imported.deduped)
-                            }
-                            Err(PartError::Failed(cause)) => {
-                                self.fail_chain(shared, chain_at, name, cause);
-                                // This chain stops here for this run, so that what is stated of
-                                // its recording has no gap; the next chain goes on.
-                                break;
-                            }
-                            Err(PartError::Stop(stop)) => return Err(stop),
-                        }
-                    }
-                };
-                // A take that is stored already says which recording the chain belongs to.
-                if deduped {
-                    if let Some(conflict) = state.adopt(&take, held) {
-                        conflicts.push(ChainConflict {
-                            first_part: first_part.clone(),
-                            recordings: conflict,
-                        });
-                    }
-                }
-                done.push(take.clone());
-                match decide_parts(&state.assignment, &state.current_parts, &done) {
-                    PartsDecision::Write(parts) => {
-                        let (written, timing) =
-                            timed(&*self.clock, "recording_facts", None, || {
-                                self.write_recording(
-                                    ctx,
-                                    chain,
-                                    &mut state.recording,
-                                    parts.clone(),
-                                )
-                            });
-                        let id = written?;
-                        if let Some(costed) = &mut cost {
-                            costed.record.phases.push(timing);
-                        }
-                        held.record(id, &parts);
-                        state.assignment = Assignment::Existing(id);
-                        state.current_parts = parts;
-                        shared.reached(Step::RecordingFactsWritten, &name)?;
-                    }
-                    PartsDecision::Nothing => {}
-                    // The chain contradicts its recording (a take twice, or parts that are not
-                    // the recording's in order): stating them would be wrong, and leaving them
-                    // out silently would lose a take. It is a conflict, said now and on every
-                    // run, since the same files give the same decision.
-                    PartsDecision::Diverged => {
-                        let mut involved: Vec<RecordingId> = state.recording.into_iter().collect();
-                        involved.extend(held.owners.get(&take).cloned().unwrap_or_default());
-                        if let Some(recordings) = state.conflict(involved) {
-                            conflicts.push(ChainConflict {
-                                first_part: first_part.clone(),
-                                recordings,
-                            });
-                        }
-                    }
-                }
-                if let Some(staged) = staged {
-                    discard(ctx.store, &staged);
-                }
-                if let Some(Costed {
-                    mut record,
-                    began,
-                    taken,
-                }) = cost
-                {
-                    let now = self.clock.elapsed();
-                    record.total = now.saturating_sub(began);
-                    record.finish = now.saturating_sub(taken);
-                    let last = record.done();
-                    shared.update(|progress| {
-                        progress.takes_done += 1;
-                        progress.finishing = None;
-                        progress.last_done = Some(last);
-                    });
-                    record.log();
-                    shared.observer.take_done(&record);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// The part could not be imported: its chain stops here, for the copying stage too.
-    fn fail_chain(&self, shared: &Shared<'_>, chain: usize, name: String, cause: String) {
-        tracing::warn!(%name, %cause, "take not imported");
-        shared.stop_chain(chain);
-        shared.update(|progress| {
-            progress.failed.push(TakeFailure { name, cause });
-            progress.finishing = None;
-        });
-    }
-
-    /// Wait for what the copying stage hands over for the part at `at`. What it handed over for a
-    /// chain this stage has stopped is dropped.
-    fn receive(
-        &self,
-        ctx: &StoreCtx<'_>,
-        shared: &Shared<'_>,
-        end: &ConsumerEnd<'_, Handed>,
-        at: Place,
-    ) -> Result<Handed, StageEnd> {
-        let stop = || shared.stop_reason(ctx.control).is_some();
-        loop {
-            match end.take(&stop) {
-                Took::Item(handed) => {
-                    if shared.is_stopped(handed.at().chain) {
-                        if let Handed::Staged(copied) = handed {
-                            discard(ctx.store, &copied.staged);
-                        }
-                        continue;
-                    }
-                    let got = handed.at();
-                    if (got.chain, got.part) != (at.chain, at.part) {
-                        return Err(Stop::Error(ImportError::Environment {
-                            message: format!(
-                                "the copying stage handed over part {} of chain {} when part {} of chain {} was next",
-                                got.part, got.chain, at.part, at.chain
-                            ),
-                        })
-                        .into());
-                    }
-                    return Ok(handed);
-                }
-                // The copying stage ended: what it ended with is the run's.
-                Took::Finished => return Err(StageEnd::Halted),
-                Took::Stopped => {
-                    return Err(shared.stop_reason(ctx.control).unwrap_or(StageEnd::Halted))
-                }
-            }
-        }
-    }
-
-    /// Check, store and state one take that was copied. Returns the take and what is left of it in
-    /// `staging/` to remove once its recording is stated, and what it has cost so far.
-    #[allow(clippy::too_many_arguments)]
-    fn finish_part(
-        &self,
-        ctx: &StoreCtx<'_>,
-        shared: &Shared<'_>,
-        held: &mut Held,
-        part: &PlannedPart,
-        number: usize,
-        staged: Staged,
-        mut cost: TakeRecord,
-    ) -> Result<Imported, PartError> {
-        let file = &part.file;
-        let name = file.name.file_name();
-        let total = ByteSize::new(file.file_len);
-        let current = |phase| {
-            Some(CurrentTake {
-                number,
-                name: name.clone(),
-                phase,
-                bytes: Some(total),
-            })
-        };
-
-        let record = ImportRecord {
-            device: ctx.device,
-            original_name: name.clone(),
-            file_len: file.file_len,
-            data_size: file.data_size,
-            modified: file.modified,
-            edited: file.edited,
-            head_sha256: staged.head_sha256.clone(),
-            tail_sha256: staged.tail_sha256.clone(),
-            imported_at: self.mint.now(),
-        };
-        let encode_error = |e: OpaqueValueError| refuse(ctx.store, &staged, e);
-
-        // The same WAV, from this card under another name or from another card: its audio is
-        // stored. Only the import is new.
-        if let Some(take) = held.wavs.get(&staged.content_hash).cloned() {
-            let facts = vec![record.encode().map_err(encode_error)?];
-            shared.update(|progress| progress.finishing = current(Phase::Storing));
-            // The audio is stored already: as the WAV it is itself, else as the FLAC from it.
-            cost.stored = if take == staged.content_hash {
-                StoredAs::Wav
-            } else {
-                StoredAs::Flac
-            };
-            let (written, timing) = timed(&*self.clock, "take_facts", None, || {
-                self.library.write(Subject::Content(take.clone()), facts)
-            });
-            written.map_err(library_error)?;
-            cost.phases.push(timing);
-            shared.reached(Step::TakeFactsWritten, &name)?;
-            return Ok(Imported {
-                take,
-                staged,
-                deduped: true,
-                cost,
-            });
-        }
-
-        shared.update(|progress| progress.finishing = current(Phase::Encoding));
-        let stored = ctx
-            .store
-            .store(&staged)
-            .map_err(|e| self.store_failure(&name, e))?;
-        cost.stored = stored.stored;
-        cost.budget = stored.budget.map(budget_of);
-        cost.phases.extend(stored.timings.iter().copied());
-        if stored.stored == StoredAs::Flac {
-            shared.reached(Step::Encoded, &name)?;
-        }
-        shared.reached(Step::Stored, &name)?;
-        match (&stored.info.encoded_from, stored.stored) {
-            (Some(wav), _) => {
-                held.wavs.insert(wav.clone(), stored.take.clone());
-            }
-            (None, StoredAs::Wav) => {
-                held.wavs.insert(stored.take.clone(), stored.take.clone());
-            }
-            (None, StoredAs::Flac) => {}
-        }
-
-        shared.update(|progress| progress.finishing = current(Phase::Storing));
-        #[cfg(test)]
-        if self.take_fault.as_ref().is_some_and(|fault| fault(&name)) {
-            return Err(refuse(ctx.store, &staged, "refused by a test"));
-        }
-        let info: &TakeInfo = &stored.info;
-        let facts = vec![
-            info.encode().map_err(encode_error)?,
-            record.encode().map_err(encode_error)?,
-        ];
-        let (written, timing) = timed(&*self.clock, "take_facts", None, || {
-            self.library
-                .write(Subject::Content(stored.take.clone()), facts)
-        });
-        written.map_err(library_error)?;
-        cost.phases.push(timing);
-        shared.reached(Step::TakeFactsWritten, &name)?;
-        Ok(Imported {
-            take: stored.take,
-            staged,
-            deduped: false,
-            cost,
-        })
-    }
-
-    /// State the recording of `chain`: its parts, and the first time (when its id is minted) its
-    /// origin and when it was recorded.
-    fn write_recording(
-        &self,
-        ctx: &StoreCtx<'_>,
-        chain: &PlannedChain,
-        recording: &mut Option<RecordingId>,
-        parts: Vec<CanonicalHash>,
-    ) -> Result<RecordingId, Stop> {
-        let encode = |e: OpaqueValueError| {
-            Stop::Error(ImportError::Environment {
-                message: format!("cannot state the recording: {e}"),
-            })
-        };
-        let mut facts: Vec<ServiceValue> = vec![RecordingParts(parts).encode().map_err(encode)?];
-        let (id, first_time) = match *recording {
-            Some(id) => (id, false),
-            None => (self.mint.recording_id(), true),
-        };
-        if first_time {
-            let first = &chain.parts[0].file;
-            facts.push(
-                RecordingOrigin {
-                    device: ctx.device,
-                    device_name: ctx.device_name.to_string(),
-                    profile: ctx.profile.id().to_string(),
-                    continuation_missing: chain.continuation_missing,
-                }
-                .encode()
-                .map_err(encode)?,
-            );
-            // The reading at the start of the first part; an edited part says nothing of the time,
-            // only its name says the day.
-            let recorded = match first.started() {
-                Some(started) => RecordedReading::At(started),
-                None => RecordedReading::Date(first.name.date),
-            };
-            facts.push(recorded.encode().map_err(encode)?);
-        }
-        self.library
-            .write(Subject::Recording(id), facts)
-            .map_err(library_error)?;
-        *recording = Some(id);
-        Ok(id)
-    }
-
-    // -----------------------------------------------------------------------------------------
-    // The card, as the copying stage sees it
-
-    /// Where the medium the import is for is now.
-    fn medium(&self, target: &ImportTarget) -> Medium {
-        let Ok(snapshot) = self.mounts.hardware().snapshot() else {
-            // Cannot tell: a read that failed is reported as it failed.
-            return Medium::Present;
-        };
-        match snapshot.disk_of(&target.device) {
-            None => Medium::Gone,
-            Some(disk) if snapshot.diskseq_of(disk) == Some(target.diskseq) => Medium::Present,
-            Some(_) => Medium::Changed,
-        }
-    }
-
-    fn check_medium(&self, target: &ImportTarget) -> Result<(), Stop> {
-        match self.medium(target) {
-            Medium::Present => Ok(()),
-            Medium::Gone => Err(Stop::Cancelled(Cancel::CardRemoved)),
-            Medium::Changed => Err(Stop::Cancelled(Cancel::MediumChanged)),
-        }
-    }
-
-    /// The card file is the file that was listed: the same medium, the same length, the same
-    /// modification time.
-    fn check_card_file(
-        &self,
-        target: &ImportTarget,
-        file: &CardFile,
-        path: &Path,
-        name: &str,
-    ) -> Result<(), PartError> {
-        self.check_medium(target)?;
-        let metadata = fs::metadata(path).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                PartError::Failed("the file is gone from the card".to_string())
-            } else {
-                PartError::from(self.read_failure(target, name, &e))
-            }
-        })?;
-        let modified = metadata
-            .modified()
-            .ok()
-            .and_then(recorder_import::RecorderTime::from_system_time);
-        if metadata.len() != file.file_len || modified != Some(file.modified) {
-            return Err(PartError::Failed(
-                "the file changed on the card after it was listed".to_string(),
-            ));
-        }
-        Ok(())
-    }
-
-    /// An I/O error reading the card: the card going away if it has, else the read that failed.
-    fn read_failure(&self, target: &ImportTarget, name: &str, error: &std::io::Error) -> Stop {
-        match self.medium(target) {
-            Medium::Gone => Stop::Cancelled(Cancel::CardRemoved),
-            Medium::Changed => Stop::Cancelled(Cancel::MediumChanged),
-            Medium::Present => Stop::Error(ImportError::ReadFailed {
-                name: name.to_string(),
-                cause: error.to_string(),
-            }),
-        }
-    }
-
-    fn stage_failure(
-        &self,
-        card: &CardCtx<'_>,
-        shared: &Shared<'_>,
-        name: &str,
-        error: StageError,
-    ) -> PartError {
-        match error {
-            StageError::Cancelled => PartError::Stop(
-                shared
-                    .stop_reason(card.control)
-                    .unwrap_or(Stop::Cancelled(Cancel::Stop).into()),
-            ),
-            StageError::Read(e) => self.read_failure(card.target, name, &e).into(),
-            StageError::Write { path, source } => {
-                PartError::from(Stop::Error(ImportError::Environment {
-                    message: format!("cannot write {}: {source}", path.display()),
-                }))
-            }
-            // The card file grew or shrank while it was read: not this run's card file any more.
-            StageError::LengthMismatch { .. } => {
-                PartError::Failed("the file changed on the card while it was copied".to_string())
-            }
-        }
-    }
-
-    fn store_failure(&self, name: &str, error: StoreError) -> PartError {
-        PartError::from(Stop::Error(match error {
-            StoreError::CopyMismatch { .. } => ImportError::CopyMismatch {
-                name: name.to_string(),
-            },
-            StoreError::Environment(e) => ImportError::Environment {
-                message: e.to_string(),
-            },
-            e @ StoreError::Io { .. } => ImportError::Environment {
-                message: e.to_string(),
-            },
-        }))
     }
 }

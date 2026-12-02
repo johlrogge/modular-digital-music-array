@@ -43,7 +43,9 @@ struct State {
 #[derive(Default)]
 pub struct ImportControl {
     state: Mutex<State>,
-    ended: Condvar,
+    /// Signalled when the state changes: an import begins or ends, the card is given back, or a
+    /// stop is asked for.
+    changed: Condvar,
 }
 
 /// Held for as long as an import runs; dropping it says the import is over. Drop it after the
@@ -58,7 +60,7 @@ impl Drop for Running {
         state.running = None;
         // The card is given back with the run if nobody did before.
         state.reading = None;
-        self.control.ended.notify_all();
+        self.control.changed.notify_all();
     }
 }
 
@@ -74,7 +76,7 @@ impl Drop for CardHold<'_> {
         let mut state = self.control.state();
         if state.generation == self.generation {
             state.reading = None;
-            self.control.ended.notify_all();
+            self.control.changed.notify_all();
         }
     }
 }
@@ -130,7 +132,7 @@ impl ImportControl {
     #[cfg(test)]
     pub fn cancel(&self, why: Cancel) {
         self.state().cancel.get_or_insert(why);
-        self.ended.notify_all();
+        self.changed.notify_all();
     }
 
     /// Wait up to `timeout` until the import is asked to stop, and say why: a test holds a stage
@@ -139,7 +141,7 @@ impl ImportControl {
     pub fn wait_cancelled(&self, timeout: Duration) -> Option<Cancel> {
         let state = self.state();
         let (state, _) = self
-            .ended
+            .changed
             .wait_timeout_while(state, timeout, |state| state.cancel.is_none())
             .unwrap_or_else(|p| p.into_inner());
         state.cancel
@@ -150,7 +152,7 @@ impl ImportControl {
     pub fn wait_until_given_back(&self, disk: &KernelName, timeout: Duration) -> bool {
         let state = self.state();
         let (state, _) = self
-            .ended
+            .changed
             .wait_timeout_while(state, timeout, |state| state.reading.as_ref() == Some(disk))
             .unwrap_or_else(|p| p.into_inner());
         state.reading.as_ref() != Some(disk)
@@ -162,7 +164,7 @@ impl ImportControl {
     pub fn wait_until_idle(&self, timeout: Duration) -> bool {
         let state = self.state();
         let (state, _) = self
-            .ended
+            .changed
             .wait_timeout_while(state, timeout, |state| state.running.is_some())
             .unwrap_or_else(|p| p.into_inner());
         state.running.is_none()
@@ -175,7 +177,7 @@ impl ImportControl {
             return false;
         }
         state.cancel.get_or_insert(Cancel::Stop);
-        self.ended.notify_all();
+        self.changed.notify_all();
         true
     }
 
@@ -193,9 +195,9 @@ impl ImportControl {
             return true;
         }
         state.cancel.get_or_insert(why);
-        self.ended.notify_all();
+        self.changed.notify_all();
         let (state, _) = self
-            .ended
+            .changed
             .wait_timeout_while(state, timeout, |state| state.reading.as_ref() == Some(disk))
             .unwrap_or_else(|p| p.into_inner());
         state.reading.as_ref() != Some(disk)

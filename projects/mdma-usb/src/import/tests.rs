@@ -8,8 +8,12 @@ use super::testing::*;
 use super::*;
 use crate::hardware::MountError;
 use crate::test_support::bounded;
+use library_ipc_protocol::{RecordingInfo, TakeRow};
+use music_facts::{ServiceValue, Subject};
+use music_primitives::RecordingId;
 use pretty_assertions::assert_eq;
-use recordings_facts::RecordedReading;
+use recordings_facts::{RecordedReading, RecordingParts, RecordingsFact};
+use recordings_protocol::{CurrentTake, Phase};
 use removable_media::Filesystem;
 use std::sync::mpsc;
 
