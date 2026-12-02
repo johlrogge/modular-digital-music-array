@@ -66,8 +66,9 @@ fn main() -> Result<()> {
 
     let runtime = Runtime::new()?;
 
-    // NNG Req0 dial is non-blocking — it starts connecting in background.
-    // The actual error only surfaces on the first send if nobody is listening.
+    // The dial is in the background (like the acid and library ones): playback
+    // starts whether or not the audio source is up. A request made while it is
+    // down fails with an error naming the source, and is logged.
     let audio_client = StreamClient::connect(&args.audio_socket)?;
     let audio = Arc::new(tokio::sync::Mutex::new(audio_client));
 

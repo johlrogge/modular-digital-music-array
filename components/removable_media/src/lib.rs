@@ -259,6 +259,32 @@ impl fmt::Display for Filesystem {
     }
 }
 
+/// The kernel's count of media ever attached (`diskseq`): no two media share one, so it tells a
+/// swapped card from the one that was there, even when everything else is equal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct DiskSeq(u64);
+
+impl DiskSeq {
+    pub fn new(seq: u64) -> Self {
+        Self(seq)
+    }
+}
+
+impl FromStr for DiskSeq {
+    type Err = std::num::ParseIntError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        s.parse().map(Self)
+    }
+}
+
+impl fmt::Display for DiskSeq {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
 /// How a medium is mounted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -281,9 +307,8 @@ pub struct RemovableDevice {
     pub device: KernelName,
     /// The disk this is, or a partition of.
     pub disk: KernelName,
-    /// The kernel's count of media ever attached (`diskseq`), which no two media share: it tells
-    /// a swapped card from the one that was there, even when everything else is equal.
-    pub diskseq: Option<u64>,
+    /// Which medium is in the device now.
+    pub diskseq: Option<DiskSeq>,
     /// Another block device (device-mapper, md, loop) is stacked on this one.
     pub has_holders: bool,
     pub usb_id: UsbId,
@@ -302,6 +327,20 @@ pub struct RemovableDevice {
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn a_diskseq_is_a_number_on_the_wire_and_in_text() {
+        let seq: DiskSeq = "250".parse().unwrap();
+        assert_eq!(seq, DiskSeq::new(250));
+        assert_eq!(seq.to_string(), "250");
+        assert_eq!(serde_json::to_string(&seq).unwrap(), "250");
+        assert_eq!(
+            serde_json::from_str::<DiskSeq>("7").unwrap(),
+            DiskSeq::new(7)
+        );
+        assert!("seven".parse::<DiskSeq>().is_err());
+        assert!(DiskSeq::new(1) < DiskSeq::new(2));
+    }
 
     #[test]
     fn kernel_names_are_letters_and_digits_only() {

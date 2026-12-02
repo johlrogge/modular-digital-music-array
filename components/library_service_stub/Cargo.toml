@@ -28,4 +28,6 @@ music-facts = { workspace = true }
 stainless-facts = { git = "https://github.com/johlrogge/stainless_facts", rev = "2aa820a808fd5345a1bd59c11d90969bfa84b285" }
 
 [dev-dependencies]
+music-primitives = { workspace = true }
+recordings-facts = { workspace = true }
 playlist-edit = { workspace = true, features = ["test-support"] }

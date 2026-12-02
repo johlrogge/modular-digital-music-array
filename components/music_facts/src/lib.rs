@@ -1,15 +1,21 @@
 mod mark;
 mod primitives;
+pub mod service;
 mod source;
+mod subject;
 mod value;
 
 pub use mark::{Mark, MarkFilter, MarkName, MarkNameError, StoredMark};
 pub use music_primitives::{
-    Bpm, BpmError, EnergyLevel, EnergyLevelError, Key, KeyError, Mode, PitchClass, TrackRole,
-    TrackRoleError,
+    Bpm, BpmError, CanonicalHash, EnergyLevel, EnergyLevelError, Key, KeyError, Mode, PitchClass,
+    RecordingId, TrackRole, TrackRoleError,
 };
 pub use primitives::*;
+pub use service::{
+    OpaqueValue, OpaqueValueError, OpaqueValueTooLarge, ServiceKey, ServiceKeyError, ServiceValue,
+};
 pub use source::{EmptyNameError, FactSource, Origin, OriginKind, SourceIdentity, ToolName};
+pub use subject::{Subject, SubjectParseError};
 pub use value::{
     AlbumArtPresence, CueKind, FactKind, MusicFormat, MusicValue, StartReason, StopReason,
     UnknownFactKind,

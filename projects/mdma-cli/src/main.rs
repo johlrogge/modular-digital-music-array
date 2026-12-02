@@ -11,11 +11,13 @@ mod args;
 mod background;
 mod completions;
 mod ctx;
+mod duration;
 mod editor;
 /// Add or retract metadata facts on a track
 #[hicli::group]
 mod fact;
 mod fact_filter;
+mod import_view;
 /// Inbox management commands
 #[hicli::group]
 mod inbox;
@@ -39,6 +41,18 @@ mod preview;
 /// Queue management (feeds deck A)
 #[hicli::group]
 mod queue;
+/// Recordings the node holds, imported from recorders
+///
+/// Lists the recordings and their files, and imports a recorder's card.
+///
+/// # Examples
+///
+/// ```sh
+/// mdma recordings list
+/// mdma recordings import
+/// ```
+#[hicli::group]
+mod recordings;
 /// Export tracks for Pioneer Rekordbox
 ///
 /// Downloads audio files and generates rekordbox.xml for import
@@ -122,6 +136,7 @@ fn app() -> hicli::App<ctx::Globals, ctx::Ctx> {
             transfer::upload, transfer::export, rekordbox, playlist, library,
             tracks::mark, tracks::unmark, tracks::marked, fact, tracks::view,
             completions::generate_completions, admin, node, replica, plays::plays, usb,
+            recordings,
         ]
     }
     // Fixed, so usage reads `mdma ...` however the binary was invoked (a
@@ -501,6 +516,11 @@ mod tests {
             (vec!["admin", "reboot", "--force"], vec!["admin", "reboot"]),
             (vec!["usb", "devices"], vec!["usb", "devices"]),
             (vec!["usb", "show", "DR-40X"], vec!["usb", "show"]),
+            (vec!["recordings", "list"], vec!["recordings", "list"]),
+            (
+                vec!["recordings", "list", "--json"],
+                vec!["recordings", "list"],
+            ),
             (vec!["plays", "abcd1234"], vec!["plays"]),
             (vec!["plays", "-"], vec!["plays"]),
             (vec!["plays", "--recent", "10"], vec!["plays"]),

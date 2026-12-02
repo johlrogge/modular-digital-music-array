@@ -7,6 +7,9 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+mod follow;
+pub use follow::{follow, FollowError, FollowReport, LogPosition, LogSink};
+
 // ============================================================================
 // JSONL line helpers
 // ============================================================================

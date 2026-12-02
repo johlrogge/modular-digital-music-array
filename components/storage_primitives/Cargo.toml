@@ -13,7 +13,9 @@ interface = "storage-primitives"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
+libc = { workspace = true }
 
 [dev-dependencies]
+tempfile = { workspace = true }
 pretty_assertions = "1"
 rstest = "0.26"

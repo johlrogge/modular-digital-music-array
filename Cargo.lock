@@ -99,6 +99,7 @@ dependencies = [
  "nng-transport",
  "playback-primitives",
  "pretty_assertions",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror 1.0.69",
@@ -153,6 +154,7 @@ dependencies = [
  "removable-media",
  "serde",
  "serde_json",
+ "usb-protocol",
 ]
 
 [[package]]
@@ -673,7 +675,7 @@ dependencies = [
 
 [[package]]
 name = "audio-fixtures"
-version = "0.45.0"
+version = "0.46.0"
 dependencies = [
  "lofty",
  "pretty_assertions",
@@ -682,11 +684,11 @@ dependencies = [
 
 [[package]]
 name = "audio-format"
-version = "0.45.0"
+version = "0.46.0"
 
 [[package]]
 name = "audio-hash"
-version = "0.45.0"
+version = "0.46.0"
 dependencies = [
  "audio-fixtures",
  "audio-format",
@@ -888,7 +890,7 @@ dependencies = [
 
 [[package]]
 name = "bevy-app"
-version = "0.45.0"
+version = "0.46.0"
 dependencies = [
  "bevy",
  "bevy_egui",
@@ -2507,7 +2509,7 @@ dependencies = [
 
 [[package]]
 name = "boot-health"
-version = "0.45.0"
+version = "0.46.0"
 dependencies = [
  "pretty_assertions",
  "serde",
@@ -2894,7 +2896,7 @@ checksum = "4bfbf56724aa9eca8afa4fcfadeb479e722935bb2a0900c2d37e0cc477af0688"
 
 [[package]]
 name = "cli-base"
-version = "0.45.0"
+version = "0.46.0"
 dependencies = [
  "color-eyre",
  "libc",
@@ -2902,7 +2904,7 @@ dependencies = [
 
 [[package]]
 name = "client-facts"
-version = "0.45.0"
+version = "0.46.0"
 dependencies = [
  "acid-protocol",
  "color-eyre",
@@ -3679,12 +3681,15 @@ dependencies = [
 
 [[package]]
 name = "device-registry"
-version = "0.45.0"
+version = "0.46.0"
 dependencies = [
  "pretty_assertions",
+ "private-file",
+ "recorder-import",
  "serde",
  "serde_json",
  "tempfile",
+ "thiserror 1.0.69",
  "usb-protocol",
 ]
 
@@ -3763,7 +3768,7 @@ checksum = "c9c272297e804878a2a4b707cfcfc6d2328b5bb936944613b4fdf2b9269afdfd"
 
 [[package]]
 name = "dj-workspace"
-version = "0.45.0"
+version = "0.46.0"
 dependencies = [
  "bevy-app",
  "clap",
@@ -5731,6 +5736,7 @@ dependencies = [
  "music-primitives",
  "pretty_assertions",
  "proptest",
+ "recordings-facts",
  "rstest",
  "serde",
  "serde_json",
@@ -5747,9 +5753,13 @@ dependencies = [
  "library-ipc-protocol",
  "library-search",
  "music-facts",
+ "music-primitives",
  "pretty_assertions",
+ "proptest",
+ "recordings-facts",
  "serde_json",
  "stainless-facts",
+ "uuid",
 ]
 
 [[package]]
@@ -5793,6 +5803,8 @@ dependencies = [
  "playlist-edit",
  "pretty_assertions",
  "private-file",
+ "recordings-facts",
+ "retry",
  "rstest",
  "serde",
  "serde_json",
@@ -5811,8 +5823,10 @@ dependencies = [
  "library-projection",
  "library-search",
  "music-facts",
+ "music-primitives",
  "nng",
  "playlist-edit",
+ "recordings-facts",
  "serde",
  "serde_json",
  "stainless-facts",
@@ -5949,7 +5963,7 @@ checksum = "5e5032e24019045c762d3c0f28f5b6b8bbf38563a65908389bf7978758920897"
 
 [[package]]
 name = "lossless-encoder"
-version = "0.45.0"
+version = "0.46.0"
 dependencies = [
  "audio-fixtures",
  "audio-hash",
@@ -5961,6 +5975,7 @@ dependencies = [
  "music-primitives",
  "pretty_assertions",
  "rstest",
+ "storage_primitives",
  "tempfile",
  "thiserror 1.0.69",
 ]
@@ -6057,7 +6072,7 @@ dependencies = [
 
 [[package]]
 name = "mdma-acid"
-version = "0.45.0"
+version = "0.46.0"
 dependencies = [
  "acid-service",
  "clap",
@@ -6071,12 +6086,13 @@ dependencies = [
 
 [[package]]
 name = "mdma-admin"
-version = "0.45.0"
+version = "0.46.0"
 dependencies = [
  "admin-ipc-protocol",
  "boot-health",
  "clap",
  "color-eyre",
+ "device-registry",
  "libc",
  "nng",
  "pretty_assertions",
@@ -6088,11 +6104,12 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "usb-protocol",
 ]
 
 [[package]]
 name = "mdma-audio"
-version = "0.45.0"
+version = "0.46.0"
 dependencies = [
  "clap",
  "color-eyre",
@@ -6113,7 +6130,7 @@ dependencies = [
 
 [[package]]
 name = "mdma-bandcamp"
-version = "0.45.0"
+version = "0.46.0"
 dependencies = [
  "bandcamp-api",
  "chrono",
@@ -6173,7 +6190,7 @@ dependencies = [
 
 [[package]]
 name = "mdma-beacon"
-version = "0.45.0"
+version = "0.46.0"
 dependencies = [
  "askama",
  "async-stream",
@@ -6205,7 +6222,7 @@ dependencies = [
 
 [[package]]
 name = "mdma-cli"
-version = "0.45.0"
+version = "0.46.0"
 dependencies = [
  "audio-metadata",
  "audio-transcoder",
@@ -6227,6 +6244,7 @@ dependencies = [
  "library-service-stub",
  "mdma-client",
  "music-facts",
+ "music-primitives",
  "nng",
  "nng-transport",
  "node-discovery",
@@ -6234,6 +6252,7 @@ dependencies = [
  "pretty_assertions",
  "private-file",
  "recorder-import",
+ "recordings-protocol",
  "rekordbox-roundtrip",
  "rekordbox-xml",
  "removable-media",
@@ -6248,6 +6267,7 @@ dependencies = [
  "track-matcher",
  "unicode-normalization",
  "usb-protocol",
+ "uuid",
 ]
 
 [[package]]
@@ -6276,7 +6296,7 @@ dependencies = [
 
 [[package]]
 name = "mdma-console"
-version = "0.45.0"
+version = "0.46.0"
 dependencies = [
  "admin-ipc-protocol",
  "askama",
@@ -6316,7 +6336,7 @@ dependencies = [
 
 [[package]]
 name = "mdma-gateway"
-version = "0.45.0"
+version = "0.46.0"
 dependencies = [
  "acid-protocol",
  "clap",
@@ -6326,6 +6346,7 @@ dependencies = [
  "library-ipc-protocol",
  "media-protocol",
  "nng",
+ "nng-transport",
  "serde",
  "serde_json",
  "service",
@@ -6336,7 +6357,7 @@ dependencies = [
 
 [[package]]
 name = "mdma-library"
-version = "0.45.0"
+version = "0.46.0"
 dependencies = [
  "clap",
  "color-eyre",
@@ -6349,7 +6370,7 @@ dependencies = [
 
 [[package]]
 name = "mdma-playback"
-version = "0.45.0"
+version = "0.46.0"
 dependencies = [
  "acid-client",
  "clap",
@@ -6359,8 +6380,10 @@ dependencies = [
  "media-protocol",
  "music-facts",
  "nng",
+ "nng-transport",
  "playback-primitives",
  "pretty_assertions",
+ "retry",
  "serde",
  "serde_json",
  "service",
@@ -6374,7 +6397,7 @@ dependencies = [
 
 [[package]]
 name = "mdma-tui"
-version = "0.45.0"
+version = "0.46.0"
 dependencies = [
  "clap",
  "client-facts",
@@ -6402,26 +6425,41 @@ dependencies = [
 
 [[package]]
 name = "mdma-usb"
-version = "0.45.0"
+version = "0.46.0"
 dependencies = [
  "admin-ipc-protocol",
+ "audio-fixtures",
+ "chrono",
  "clap",
  "color-eyre",
  "device-registry",
+ "libc",
+ "library-ipc-client",
+ "library-ipc-protocol",
+ "library-projection",
+ "lossless-encoder",
+ "music-facts",
+ "music-primitives",
  "nng",
  "nng-transport",
  "pretty_assertions",
  "recorder-import",
+ "recordings-facts",
+ "recordings-protocol",
  "removable-media",
  "serde",
  "serde_json",
  "service",
  "source-protocol",
+ "stainless-facts",
+ "storage_primitives",
+ "take-store",
  "tempfile",
  "thiserror 1.0.69",
  "tracing",
  "tracing-subscriber",
  "usb-protocol",
+ "uuid",
 ]
 
 [[package]]
@@ -6595,6 +6633,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 1.0.69",
+ "uuid",
 ]
 
 [[package]]
@@ -7739,7 +7778,7 @@ dependencies = [
 
 [[package]]
 name = "playlist-edit"
-version = "0.45.0"
+version = "0.46.0"
 dependencies = [
  "library-ipc-protocol",
  "library-projection",
@@ -7752,7 +7791,7 @@ dependencies = [
 
 [[package]]
 name = "playlist-import"
-version = "0.45.0"
+version = "0.46.0"
 dependencies = [
  "library-ipc-client",
  "library-search",
@@ -7920,7 +7959,7 @@ dependencies = [
 
 [[package]]
 name = "private-file"
-version = "0.45.0"
+version = "0.46.0"
 dependencies = [
  "tempfile",
 ]
@@ -8318,16 +8357,50 @@ dependencies = [
 
 [[package]]
 name = "recorder-import"
-version = "0.45.0"
+version = "0.46.0"
+dependencies = [
+ "audio-fixtures",
+ "chrono",
+ "music-primitives",
+ "pretty_assertions",
+ "proptest",
+ "recordings-facts",
+ "serde",
+ "serde_json",
+ "storage_primitives",
+ "tempfile",
+ "thiserror 1.0.69",
+ "uuid",
+]
+
+[[package]]
+name = "recordings-facts"
+version = "0.46.0"
 dependencies = [
  "chrono",
  "chrono-tz",
+ "music-facts",
+ "music-primitives",
  "pretty_assertions",
- "proptest",
  "serde",
  "serde_json",
- "tempfile",
  "thiserror 1.0.69",
+ "uuid",
+]
+
+[[package]]
+name = "recordings-protocol"
+version = "0.46.0"
+dependencies = [
+ "chrono",
+ "music-primitives",
+ "pretty_assertions",
+ "serde",
+ "serde_json",
+ "storage_primitives",
+ "thiserror 1.0.69",
+ "usb-protocol",
+ "uuid",
 ]
 
 [[package]]
@@ -8441,7 +8514,7 @@ checksum = "ba39f3699c378cd8970968dcbff9c43159ea4cfbd88d43c00b22f2ef10a435d2"
 
 [[package]]
 name = "removable-media"
-version = "0.45.0"
+version = "0.46.0"
 dependencies = [
  "pretty_assertions",
  "proptest",
@@ -8503,6 +8576,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "retry"
+version = "0.46.0"
+
+[[package]]
 name = "ring"
 version = "0.17.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8555,7 +8632,7 @@ dependencies = [
 
 [[package]]
 name = "rpi-eeprom"
-version = "0.45.0"
+version = "0.46.0"
 dependencies = [
  "tempfile",
  "thiserror 1.0.69",
@@ -8840,7 +8917,7 @@ checksum = "cd0b0ec5f1c1ca621c432a25813d8d60c88abe6d3e08a3eb9cf37d97a0fe3d73"
 
 [[package]]
 name = "sequence-merge"
-version = "0.45.0"
+version = "0.46.0"
 dependencies = [
  "proptest",
 ]
@@ -9209,6 +9286,7 @@ dependencies = [
  "library-ipc-protocol",
  "playback-primitives",
  "pretty_assertions",
+ "recordings-protocol",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
@@ -9289,9 +9367,11 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 name = "storage_primitives"
 version = "0.10.1"
 dependencies = [
+ "libc",
  "pretty_assertions",
  "rstest",
  "serde",
+ "tempfile",
 ]
 
 [[package]]
@@ -9717,6 +9797,22 @@ dependencies = [
  "grid",
  "serde",
  "slotmap",
+]
+
+[[package]]
+name = "take-store"
+version = "0.46.0"
+dependencies = [
+ "audio-fixtures",
+ "audio-hash",
+ "lossless-encoder",
+ "music-primitives",
+ "pretty_assertions",
+ "recordings-facts",
+ "sha2",
+ "storage_primitives",
+ "tempfile",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -10437,10 +10533,12 @@ dependencies = [
 
 [[package]]
 name = "usb-protocol"
-version = "0.45.0"
+version = "0.46.0"
 dependencies = [
+ "chrono",
  "pretty_assertions",
  "recorder-import",
+ "recordings-facts",
  "removable-media",
  "serde",
  "serde_json",
@@ -11066,7 +11164,7 @@ dependencies = [
 
 [[package]]
 name = "wifi-config"
-version = "0.45.0"
+version = "0.46.0"
 dependencies = [
  "pbkdf2",
  "proptest",

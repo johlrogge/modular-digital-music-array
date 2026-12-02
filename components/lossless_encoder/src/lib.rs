@@ -1,12 +1,12 @@
-//! The verified AIFF to FLAC encoder (ADR-037).
+//! The verified AIFF or WAV to FLAC encoder (ADR-037).
 //!
-//! [`encode_aiff_to_flac`] runs `flac -8 --keep-foreign-metadata --verify`,
-//! writes Vorbis comments and PICTURE blocks from the AIFF's tag, then proves
+//! [`encode_to_flac`] runs `flac -8 --keep-foreign-metadata --verify`,
+//! writes Vorbis comments and PICTURE blocks from the source's tag, then proves
 //! the result: stream properties equal, PcmHash equal, the original file
 //! rebuilt byte for byte, tag facts and pictures equal. Anything less is an
 //! [`EncodeError`]:
 //! - [`EncodeError::Refused`]: the file cannot be converted or verified; the
-//!   caller keeps the AIFF as an AIFF blob;
+//!   caller keeps the source as the blob it was;
 //! - [`EncodeError::Environment`]: the machine failed (no `flac`, disk I/O);
 //!   the caller retries later.
 //!
@@ -28,6 +28,7 @@ use library_ingestion::compute_hash;
 use library_ingestion::fact_generator::tag_facts;
 use music_facts::{ContentHash, FactSource, MusicValue};
 use music_primitives::PcmHash;
+use storage_primitives::ByteSize;
 
 mod flac_tool;
 mod refusal;
@@ -48,7 +49,7 @@ pub struct Verified {
     pub flac_path: PathBuf,
     /// PcmHash of the source and of the FLAC, which are equal.
     pub pcm_hash: PcmHash,
-    /// The source AIFF's ContentHash: what `EncodedFrom` records.
+    /// The source file's ContentHash (AIFF or WAV): what `EncodedFrom` records.
     pub source_content_hash: ContentHash,
     /// The FLAC's ContentHash: the blob's entity key.
     pub flac_content_hash: ContentHash,
@@ -61,9 +62,14 @@ pub struct Verified {
     pub flac_bytes: u64,
 }
 
-/// Encode with the `flac` found on PATH.
-pub fn encode_aiff_to_flac(src: &Path, staging_dir: &Path) -> Result<Verified, EncodeError> {
+/// Encode an AIFF or a WAV with the `flac` found on PATH.
+pub fn encode_to_flac(src: &Path, staging_dir: &Path) -> Result<Verified, EncodeError> {
     Encoder::new().encode(src, staging_dir)
+}
+
+/// Alias of [`encode_to_flac`], from when only AIFF was accepted.
+pub fn encode_aiff_to_flac(src: &Path, staging_dir: &Path) -> Result<Verified, EncodeError> {
+    encode_to_flac(src, staging_dir)
 }
 
 /// Where the encoder is, for the test hook.
@@ -80,33 +86,18 @@ pub(crate) enum Stage {
 type Hook = Box<dyn Fn(Stage, &Path) + Send + Sync>;
 
 /// Bytes available to an unprivileged writer in the directory's file system.
-type FreeSpace = Box<dyn Fn(&Path) -> io::Result<u64> + Send + Sync>;
+type FreeSpace = Box<dyn Fn(&Path) -> io::Result<ByteSize> + Send + Sync>;
 
-/// Spare space on top of twice the source (the FLAC, the rebuilt AIFF and
+/// Spare space on top of twice the source (the FLAC, the rebuilt source and
 /// tag rewrites), and what must still be free after a failure for it not to be
 /// blamed on a full disk.
-const SPACE_MARGIN: u64 = 16 * 1024 * 1024;
+const SPACE_MARGIN: ByteSize = ByteSize::new(16 * 1024 * 1024);
 
 pub struct Encoder {
     tool: FlacTool,
     free_space: FreeSpace,
     #[cfg(test)]
     hook: Option<Hook>,
-}
-
-/// `statvfs`: free bytes for an unprivileged writer.
-#[allow(clippy::unnecessary_cast)] // the field widths differ by platform
-fn free_bytes(dir: &Path) -> io::Result<u64> {
-    use std::os::unix::ffi::OsStrExt;
-    let path = std::ffi::CString::new(dir.as_os_str().as_bytes())
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    // SAFETY: `path` is a valid NUL-terminated string and `stat` is a plain
-    // struct that statvfs fills in.
-    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statvfs(path.as_ptr(), &mut stat) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
 }
 
 impl Default for Encoder {
@@ -129,7 +120,7 @@ impl Encoder {
     fn with_tool(tool: FlacTool) -> Self {
         Encoder {
             tool,
-            free_space: Box::new(free_bytes),
+            free_space: Box::new(storage_primitives::fs::available_bytes),
             #[cfg(test)]
             hook: None,
         }
@@ -139,7 +130,7 @@ impl Encoder {
     #[cfg(test)]
     pub(crate) fn with_free_space(
         mut self,
-        probe: impl Fn(&Path) -> io::Result<u64> + Send + Sync + 'static,
+        probe: impl Fn(&Path) -> io::Result<ByteSize> + Send + Sync + 'static,
     ) -> Self {
         self.free_space = Box::new(probe);
         self
@@ -188,19 +179,21 @@ impl Encoder {
         let unique = unique_suffix();
         let staged = Staged {
             flac: staging.join(format!("{hex}.{unique}.encoding.flac")),
-            rebuilt: staging.join(format!("{hex}.{unique}.rebuilt.aiff")),
+            rebuilt: staging.join(format!("{hex}.{unique}.rebuilt.{}", source.extension)),
         };
         let final_path = staging.join(format!("{hex}.flac"));
 
         // A full disk must not look like a bad file: check before, and again
         // when something failed.
-        let need = source.bytes.saturating_mul(2).saturating_add(SPACE_MARGIN);
+        let need = ByteSize::new(source.bytes)
+            .saturating_mul(2)
+            .saturating_add(SPACE_MARGIN);
         let free = (self.free_space)(&staging).map_err(|e| {
             EnvironmentError::Staging(format!("free space of {}: {e}", staging.display()))
         })?;
         if free < need {
             return Err(EnvironmentError::Staging(format!(
-                "not enough space: {free} bytes free in {}, need {need}",
+                "not enough space: {free} free in {}, need {need}",
                 staging.display()
             ))
             .into());
@@ -230,7 +223,7 @@ impl Encoder {
         fs::rename(&staged.flac, final_path)
             .map_err(|e| EnvironmentError::StagedFile(format!("{}: {e}", final_path.display())))?;
         // `staged` still names the work file, which the rename has moved away:
-        // dropping it removes the rebuilt AIFF and nothing else.
+        // dropping it removes the rebuilt source and nothing else.
 
         Ok(Verified {
             flac_path: final_path.to_path_buf(),
@@ -252,7 +245,7 @@ impl Encoder {
         };
         match (self.free_space)(staging) {
             Ok(free) if free < SPACE_MARGIN => EnvironmentError::Staging(format!(
-                "not enough space: {free} bytes free in {} after: {refusal}",
+                "not enough space: {free} free in {} after: {refusal}",
                 staging.display()
             ))
             .into(),
@@ -275,6 +268,8 @@ fn unique_suffix() -> String {
 /// What is known of the source before anything is encoded.
 struct Source {
     info: PcmInfo,
+    /// `aiff` or `wav`: flac rebuilds the file as the kind it came from.
+    extension: &'static str,
     pcm_hash: PcmHash,
     content_hash: ContentHash,
     tag_facts: Vec<(MusicValue, FactSource)>,
@@ -291,12 +286,16 @@ fn comparison_source() -> FactSource {
 /// verified. Runs no external program.
 fn read_source(src: &Path) -> Result<Source, Refusal> {
     let info = pcm_info(src).map_err(source_refusal)?;
-    if info.container != Container::Aiff {
-        return Err(Refusal::new(
-            RefusalReason::UnsupportedFormat,
-            format!("{:?}, not AIFF", info.container),
-        ));
-    }
+    let extension = match info.container {
+        Container::Aiff => "aiff",
+        Container::Wav => "wav",
+        other => {
+            return Err(Refusal::new(
+                RefusalReason::UnsupportedFormat,
+                format!("{other:?}, not AIFF or WAV"),
+            ))
+        }
+    };
     if !FLAC_HASHABLE_BIT_DEPTHS.contains(&info.bits_per_sample) {
         return Err(Refusal::new(
             RefusalReason::UnsupportedDepth,
@@ -313,6 +312,7 @@ fn read_source(src: &Path) -> Result<Source, Refusal> {
     let bytes = fs::metadata(src).map_err(unreadable)?.len();
     Ok(Source {
         info,
+        extension,
         pcm_hash,
         content_hash,
         tag_facts,
@@ -396,14 +396,15 @@ fn accept(
     Ok(())
 }
 
-/// 5.1: COMM and STREAMINFO agree on channels, rate, frames and depth.
-fn check_stream_info(aiff: &PcmInfo, flac: &Path) -> Result<(), EncodeError> {
+/// 5.1: the source's header (COMM, `fmt `) and STREAMINFO agree on channels,
+/// rate, frames and depth.
+fn check_stream_info(source: &PcmInfo, flac: &Path) -> Result<(), EncodeError> {
     let mismatch = |detail: String| Refusal::new(RefusalReason::StreamInfoMismatch, detail);
     let got = pcm_info(flac).map_err(|e| staged_pcm_error(flac, e, mismatch))?;
-    let same = got.channels == aiff.channels
-        && got.sample_rate == aiff.sample_rate
-        && got.frames == aiff.frames
-        && got.bits_per_sample == aiff.bits_per_sample;
+    let same = got.channels == source.channels
+        && got.sample_rate == source.sample_rate
+        && got.frames == source.frames
+        && got.bits_per_sample == source.bits_per_sample;
     if same {
         return Ok(());
     }
@@ -413,7 +414,7 @@ fn check_stream_info(aiff: &PcmInfo, flac: &Path) -> Result<(), EncodeError> {
             i.channels, i.sample_rate, i.frames, i.bits_per_sample
         )
     };
-    Err(mismatch(format!("AIFF {}, FLAC {}", show(aiff), show(&got))).into())
+    Err(mismatch(format!("source {}, FLAC {}", show(source), show(&got))).into())
 }
 
 /// A `PcmHash` failure on a file this encoder wrote. I/O says nothing about the
@@ -431,13 +432,13 @@ fn staged_pcm_error(
     }
 }
 
-/// 5.2: PcmHash of the FLAC, decoded by claxon, equals the AIFF's.
+/// 5.2: PcmHash of the FLAC, decoded by claxon, equals the source's.
 fn check_pcm_hash(want: &PcmHash, flac: &Path) -> Result<(), EncodeError> {
     match pcm_hash(flac) {
         Ok(got) if got == *want => Ok(()),
         Ok(got) => Err(Refusal::new(
             RefusalReason::PcmMismatch,
-            format!("AIFF {}, FLAC {}", want.as_str(), got.as_str()),
+            format!("source {}, FLAC {}", want.as_str(), got.as_str()),
         )
         .into()),
         Err(PcmHashError::Unsupported(why)) => Err(Refusal::new(
@@ -451,7 +452,7 @@ fn check_pcm_hash(want: &PcmHash, flac: &Path) -> Result<(), EncodeError> {
     }
 }
 
-/// 5.3: `flac -d --keep-foreign-metadata` rebuilds the AIFF byte for byte.
+/// 5.3: `flac -d --keep-foreign-metadata` rebuilds the source byte for byte.
 fn check_rebuild(tool: &FlacTool, want: &ContentHash, staged: &Staged) -> Result<(), EncodeError> {
     tool.decode(&staged.flac, &staged.rebuilt)?;
     let got = staged_hash(&staged.rebuilt)?;
@@ -460,12 +461,12 @@ fn check_rebuild(tool: &FlacTool, want: &ContentHash, staged: &Staged) -> Result
     }
     Err(Refusal::new(
         RefusalReason::RebuildMismatch,
-        format!("AIFF {want}, rebuilt {got}"),
+        format!("source {want}, rebuilt {got}"),
     )
     .into())
 }
 
-/// 5.4: the tag facts of the FLAC are those of the AIFF, as sets of facts.
+/// 5.4: the tag facts of the FLAC are those of the source, as sets of facts.
 fn check_tag_facts(want: &[(MusicValue, FactSource)], flac: &Path) -> Result<(), EncodeError> {
     let mismatch = |detail: String| Refusal::new(RefusalReason::TagMismatch, detail);
     // `tag_facts` flattens its errors to text; read the tag once here so that
@@ -475,7 +476,7 @@ fn check_tag_facts(want: &[(MusicValue, FactSource)], flac: &Path) -> Result<(),
         .map_err(|e| mismatch(format!("reading the FLAC's tags: {e}")))?;
     // A Vorbis vendor string reads back as an EncoderSoftware fact. It names
     // what wrote the FLAC (libFLAC, or nothing once lofty rewrote the block),
-    // not what the AIFF's tags state. One the AIFF does state would be written
+    // not what the source's tags state. One the source does state would be written
     // as the vendor and still has to match. (With lofty 0.18 none can: it reads
     // ID3 `TSSE` as EncoderSettings, which is no tag fact.)
     got.retain(|g| !matches!(g.0, MusicValue::EncoderSoftware(_)) || want.contains(g));
@@ -489,7 +490,7 @@ fn check_tag_facts(want: &[(MusicValue, FactSource)], flac: &Path) -> Result<(),
         }
     }
     match unmatched.first() {
-        Some(extra) => Err(mismatch(format!("not in the AIFF: {:?}", extra.0)).into()),
+        Some(extra) => Err(mismatch(format!("not in the source: {:?}", extra.0)).into()),
         None => Ok(()),
     }
 }

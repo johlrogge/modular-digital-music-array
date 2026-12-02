@@ -7,12 +7,14 @@
 use crate::ipc::{
     bookmark_scope_mark, parse_request, BinId, ContentHash, FactType, IpcServer, LayerName,
     LibraryRequest, LibraryResponse, Mark, MarkWrite, OrphanInfo, OrphanReason, PlaylistName,
-    PlaylistVersion, ProtocolError, ServiceStatus, TrackInfo, TrackQuery, Unmark,
+    PlaylistVersion, ProtocolError, ServiceStatus, ServiceValue, Subject, TrackInfo, TrackQuery,
+    Unmark,
 };
+use library_projection::recordings::RecordingsProjection;
 use library_projection::{
-    apply_fact, distinct_retractions, fact_values, marked, project, resolve_prefix,
-    resolve_visible, retain_live, search, track_info, unresolved_error, visible, AlbumCovers,
-    IndexedTrackInfo, LineageLog,
+    apply_fact, distinct_retractions, entity_facts, fact_values, marked, parse_fact_line, project,
+    remove_cancelled, resolve_prefix, resolve_visible, retain_live, retract_matches, search,
+    track_info, unresolved_error, visible, AlbumCovers, IndexedTrackInfo, LineageLog,
 };
 use music_facts::{FactSource, MusicValue};
 use stainless_facts::{Fact, Operation};
@@ -63,6 +65,23 @@ fn unsupported_layer(layer: LayerName) -> ProtocolError {
     ProtocolError::LayerAbsent { layer }
 }
 
+/// One raw fact line of a layer log, as the fact store writes it.
+fn fact_line<V: serde::Serialize>(
+    entity: &str,
+    value: V,
+    source: FactSource,
+    operation: Operation,
+) -> String {
+    let fact = Fact::new(
+        ContentHash::new(entity),
+        value,
+        chrono::Utc::now(),
+        source,
+        operation,
+    );
+    serde_json::to_string(&fact).expect("a fact has a JSON form")
+}
+
 /// What `playlists_lock` guards.
 #[derive(Default)]
 struct Playlists {
@@ -94,6 +113,10 @@ pub struct LibraryService {
     playlists: Mutex<Playlists>,
     /// Every `WriteFact` received, with the source it stated, in order.
     written: Mutex<Vec<(ContentHash, MusicValue, Option<FactSource>)>>,
+    /// The recordings layer's log as raw fact lines, in order, whatever wrote them
+    /// (`WriteFact`, `RetractFact`, `WriteSubjectFacts`): what the real layer's log holds,
+    /// and what a fold of that layer reads. Kept apart from the owned index.
+    recordings_log: Mutex<Vec<String>>,
     tracks_count: usize,
     facts_count: usize,
     /// Release version the host binary passed at construction; reported by `GetStatus`.
@@ -114,6 +137,135 @@ impl LibraryService {
             .collect();
         names.sort_by(|a, b| a.as_str().cmp(b.as_str()));
         names
+    }
+
+    /// `WriteSubjectFacts` as the real service answers it: the same refusals, and the
+    /// batch appended to the in-memory log of the recordings layer, the one
+    /// non-owned layer the stub keeps. Any other layer is absent.
+    fn write_subject_facts(
+        &self,
+        layer: LayerName,
+        subject: Subject,
+        facts: Vec<ServiceValue>,
+        source: FactSource,
+    ) -> LibraryResponse {
+        if layer.is_library() {
+            return LibraryResponse::Error(ProtocolError::ServiceFactsToOwnedLayer);
+        }
+        if subject.is_recording() && layer != LayerName::Recordings {
+            return LibraryResponse::Error(ProtocolError::RecordingOutsideRecordings { layer });
+        }
+        if layer != LayerName::Recordings {
+            return LibraryResponse::Error(unsupported_layer(layer));
+        }
+        let entity = subject.entity();
+        let count = facts.len();
+        let mut log = self.recordings_log.lock().unwrap();
+        for fact in facts {
+            log.push(fact_line(&entity, fact, source.clone(), Operation::Assert));
+        }
+        LibraryResponse::FactsWritten { count }
+    }
+
+    /// The recordings layer's log folded by the projection's own `RecordingsProjection`, the
+    /// fold the real service answers from: the stub cannot disagree with it about a recording.
+    fn recordings_projection(&self) -> RecordingsProjection {
+        let log = self.recordings_log.lock().unwrap();
+        RecordingsProjection::project(log.iter().map(String::as_str))
+    }
+
+    /// A `WriteFact` to a non-owned layer: the key as given, appended to the layer's log
+    /// (no track need exist), as the real service does.
+    fn layer_write_fact(
+        &self,
+        layer: LayerName,
+        hash: &ContentHash,
+        fact: MusicValue,
+        source: Option<FactSource>,
+    ) -> LibraryResponse {
+        if layer != LayerName::Recordings {
+            return LibraryResponse::Error(unsupported_layer(layer));
+        }
+        let source = source.unwrap_or_else(|| self.user_source());
+        self.recordings_log.lock().unwrap().push(fact_line(
+            hash.as_str(),
+            fact,
+            source,
+            Operation::Assert,
+        ));
+        LibraryResponse::FactWritten
+    }
+
+    /// A `RetractFact` in a non-owned layer: `NothingToRetract` unless the layer's log
+    /// holds a live assertion of an equal value from the same source.
+    fn layer_retract_fact(
+        &self,
+        layer: LayerName,
+        hash: &ContentHash,
+        fact: MusicValue,
+        source: Option<FactSource>,
+    ) -> LibraryResponse {
+        if layer != LayerName::Recordings {
+            return LibraryResponse::Error(unsupported_layer(layer));
+        }
+        let source = source.unwrap_or_else(|| self.user_source());
+        let mut log = self.recordings_log.lock().unwrap();
+        let mut live: Vec<(MusicValue, FactSource)> = Vec::new();
+        for parsed in log.iter().filter_map(|line| parse_fact_line(line)) {
+            if parsed.entity().as_str() != hash.as_str() {
+                continue;
+            }
+            match parsed.operation() {
+                Operation::Assert => live.push((parsed.value().clone(), parsed.source().clone())),
+                Operation::Retract => {
+                    remove_cancelled(&mut live, parsed.value(), parsed.source(), |(v, s)| (v, s));
+                }
+            }
+        }
+        if !live
+            .iter()
+            .any(|(v, s)| retract_matches(v, s, &fact, &source))
+        {
+            return LibraryResponse::NothingToRetract;
+        }
+        log.push(fact_line(hash.as_str(), fact, source, Operation::Retract));
+        LibraryResponse::FactRetracted
+    }
+
+    /// A `GetFacts` of a non-owned layer: read from the layer's log by the key as given,
+    /// through the projection's own `entity_facts`; no facts is `TrackNotFound`.
+    fn layer_get_facts(&self, layer: LayerName, hash: &ContentHash) -> LibraryResponse {
+        if layer != LayerName::Recordings {
+            return LibraryResponse::Error(unsupported_layer(layer));
+        }
+        let log = self.recordings_log.lock().unwrap();
+        let facts = entity_facts(log.iter().map(String::as_str), hash);
+        if facts.is_empty() {
+            LibraryResponse::Error(ProtocolError::TrackNotFound {
+                hash: hash.as_str().to_owned(),
+            })
+        } else {
+            LibraryResponse::Facts {
+                hash: hash.clone(),
+                facts,
+            }
+        }
+    }
+
+    /// The service facts written about `subject` in the recordings layer, in order,
+    /// each with the source that stated it.
+    pub fn recordings_service_facts(&self, subject: &Subject) -> Vec<(ServiceValue, FactSource)> {
+        let entity = subject.entity();
+        self.recordings_log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|line| {
+                serde_json::from_str::<Fact<ContentHash, ServiceValue, FactSource>>(line).ok()
+            })
+            .filter(|f| f.entity().as_str() == entity && f.operation() == Operation::Assert)
+            .map(|f| (f.value().clone(), f.source().clone()))
+            .collect()
     }
 
     /// The source the last `WriteFact` of `fact` for `hash` stated: `None` when no
@@ -225,6 +377,7 @@ impl LibraryService {
             fact_index: Mutex::new(projection.fact_index),
             playlists: Mutex::new(Playlists::default()),
             written: Mutex::new(Vec::new()),
+            recordings_log: Mutex::new(Vec::new()),
             facts_count,
             version,
             start_time: Instant::now(),
@@ -262,8 +415,8 @@ impl LibraryService {
                 Err(e) => LibraryResponse::Error(e),
             },
 
-            LibraryRequest::GetFacts { layer, .. } if !layer.is_library() => {
-                LibraryResponse::Error(unsupported_layer(layer))
+            LibraryRequest::GetFacts { hash, layer } if !layer.is_library() => {
+                self.layer_get_facts(layer, &hash)
             }
 
             LibraryRequest::GetFacts { hash, .. } => match self.resolve_hash(&hash) {
@@ -507,11 +660,41 @@ impl LibraryService {
                 Err(e) => LibraryResponse::Error(e),
             },
 
-            LibraryRequest::WriteFact { layer, .. } | LibraryRequest::RetractFact { layer, .. }
-                if !layer.is_library() =>
-            {
-                LibraryResponse::Error(unsupported_layer(layer))
+            LibraryRequest::WriteSubjectFacts {
+                layer,
+                subject,
+                facts,
+                source,
+            } => self.write_subject_facts(layer, subject, facts, source),
+
+            LibraryRequest::ListRecordings => LibraryResponse::Recordings {
+                recordings: self.recordings_projection().recordings(),
+            },
+
+            LibraryRequest::GetRecording { id } => {
+                match self.recordings_projection().recording(&id) {
+                    Some(recording) => LibraryResponse::Recording { recording },
+                    None => LibraryResponse::Error(ProtocolError::RecordingNotFound { id }),
+                }
             }
+
+            LibraryRequest::ListTakes { device } => LibraryResponse::Takes {
+                takes: self.recordings_projection().takes(device.as_ref()),
+            },
+
+            LibraryRequest::WriteFact {
+                hash,
+                fact,
+                source,
+                layer,
+            } if !layer.is_library() => self.layer_write_fact(layer, &hash, fact, source),
+
+            LibraryRequest::RetractFact {
+                hash,
+                fact,
+                source,
+                layer,
+            } if !layer.is_library() => self.layer_retract_fact(layer, &hash, fact, source),
 
             LibraryRequest::WriteFact {
                 hash, fact, source, ..
@@ -1142,51 +1325,328 @@ mod tests {
     }
 
     #[test]
-    fn a_write_to_a_layer_the_stub_lacks_is_refused_and_changes_nothing() {
-        for layer in [LayerName::Explore, LayerName::Recordings] {
-            let svc = service_with_mark_track(&[]);
-            let fact = MusicValue::ItemId("p1".to_string());
-            let hash = ContentHash::new(MARK_TRACK);
-            let resp = svc.handle_request(LibraryRequest::WriteFact {
-                hash: hash.clone(),
-                fact: fact.clone(),
-                source: None,
-                layer,
-            });
-            assert_layer_absent(resp, layer);
-            assert!(svc.written_source(&hash, &fact).is_none());
+    fn a_write_to_the_explore_layer_is_refused_and_changes_nothing() {
+        let svc = service_with_mark_track(&[]);
+        let fact = MusicValue::ItemId("p1".to_string());
+        let hash = ContentHash::new(MARK_TRACK);
+        let resp = svc.handle_request(LibraryRequest::WriteFact {
+            hash: hash.clone(),
+            fact: fact.clone(),
+            source: None,
+            layer: LayerName::Explore,
+        });
+        assert_layer_absent(resp, LayerName::Explore);
+        assert!(svc.written_source(&hash, &fact).is_none());
+    }
+
+    fn layer_title(layer: LayerName, hash: &ContentHash) -> LibraryRequest {
+        LibraryRequest::WriteFact {
+            hash: hash.clone(),
+            fact: MusicValue::Title(music_facts::Title::new("T")),
+            source: Some(FactSource::new("test", "1.0.0", "Unknown")),
+            layer,
+        }
+    }
+
+    fn layer_facts(svc: &LibraryService, hash: &ContentHash) -> LibraryResponse {
+        svc.handle_request(LibraryRequest::GetFacts {
+            hash: hash.clone(),
+            layer: LayerName::Recordings,
+        })
+    }
+
+    /// The recordings layer answers all four requests from one log, as the real service
+    /// does: a write needs no track, a read is by the key as given, a retract cancels only
+    /// a live assertion, and the owned index never sees any of it.
+    #[test]
+    fn the_recordings_layer_answers_write_retract_and_read_from_its_own_log() {
+        let svc = service_with_mark_track(&[]);
+        let take = ContentHash::new("sha256:a_recorded_take");
+        assert!(matches!(
+            layer_facts(&svc, &take),
+            LibraryResponse::Error(ProtocolError::TrackNotFound { .. })
+        ));
+
+        let wrote = svc.handle_request(layer_title(LayerName::Recordings, &take));
+        assert!(matches!(wrote, LibraryResponse::FactWritten), "{wrote:?}");
+        match layer_facts(&svc, &take) {
+            LibraryResponse::Facts { hash, facts } => {
+                assert_eq!(hash, take);
+                assert!(facts.iter().any(|(k, _)| k == "Title"), "{facts:?}");
+            }
+            other => panic!("expected Facts, got {other:?}"),
+        }
+        assert_eq!(listed(&svc), strs(&[MARK_TRACK]), "no track was made");
+
+        let retract = |source: FactSource| {
+            svc.handle_request(LibraryRequest::RetractFact {
+                hash: take.clone(),
+                fact: MusicValue::Title(music_facts::Title::new("T")),
+                source: Some(source),
+                layer: LayerName::Recordings,
+            })
+        };
+        let other = retract(FactSource::new("other", "1.0.0", "Unknown"));
+        assert!(
+            matches!(other, LibraryResponse::NothingToRetract),
+            "{other:?}"
+        );
+        let mine = retract(FactSource::new("test", "2.0.0", "Unknown"));
+        assert!(matches!(mine, LibraryResponse::FactRetracted), "{mine:?}");
+        let again = retract(FactSource::new("test", "1.0.0", "Unknown"));
+        assert!(
+            matches!(again, LibraryResponse::NothingToRetract),
+            "{again:?}"
+        );
+    }
+
+    /// An owned track's own facts are not in the recordings log.
+    #[test]
+    fn a_read_of_the_recordings_layer_does_not_answer_from_the_owned_index() {
+        let svc = service_with_mark_track(&[]);
+        let resp = layer_facts(&svc, &ContentHash::new(MARK_TRACK));
+        assert!(
+            matches!(
+                resp,
+                LibraryResponse::Error(ProtocolError::TrackNotFound { .. })
+            ),
+            "{resp:?}"
+        );
+    }
+
+    /// A service fact and a music fact of one layer share the log, as raw lines.
+    #[test]
+    fn subject_facts_and_music_facts_share_the_recordings_log() {
+        let svc = service_with_mark_track(&[]);
+        let take = ContentHash::new(format!("sha256:{}", "ab".repeat(32)));
+        svc.handle_request(layer_title(LayerName::Recordings, &take));
+        let subject = Subject::parse_entity(take.as_str()).unwrap();
+        svc.handle_request(subject_request(LayerName::Recordings, subject.clone()));
+        assert_eq!(svc.recordings_log.lock().unwrap().len(), 2);
+        assert_eq!(svc.recordings_service_facts(&subject).len(), 1);
+    }
+
+    fn subject_request(layer: LayerName, subject: Subject) -> LibraryRequest {
+        LibraryRequest::WriteSubjectFacts {
+            layer,
+            subject,
+            facts: vec![ServiceValue::new(
+                music_facts::ServiceKey::new("recordings.parts").unwrap(),
+                music_facts::OpaqueValue::new(serde_json::json!(["sha256:aa"])).unwrap(),
+            )],
+            source: FactSource::new("mdma-usb", "1.0.0", "Import"),
         }
     }
 
     #[test]
-    fn a_retract_in_a_layer_the_stub_lacks_is_refused_and_keeps_the_owned_fact() {
-        for layer in [LayerName::Explore, LayerName::Recordings] {
-            let svc = service_with_mark_track(&[]);
-            let resp = svc.handle_request(LibraryRequest::RetractFact {
-                hash: ContentHash::new(MARK_TRACK),
-                fact: MusicValue::Title(music_facts::Title::new("T")),
-                source: Some(FactSource::new("test", "1.0.0", "Unknown")),
-                layer,
+    fn write_subject_facts_is_kept_in_the_recordings_log_and_not_in_the_owned_index() {
+        let svc = service_with_mark_track(&[]);
+        let recording = Subject::Recording("1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9".parse().unwrap());
+        let resp = svc.handle_request(subject_request(LayerName::Recordings, recording.clone()));
+        assert!(
+            matches!(resp, LibraryResponse::FactsWritten { count: 1 }),
+            "{resp:?}"
+        );
+        let stored = svc.recordings_service_facts(&recording);
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].0.key.as_str(), "recordings.parts");
+        assert_eq!(stored[0].1, FactSource::new("mdma-usb", "1.0.0", "Import"));
+        assert_eq!(listed(&svc), strs(&[MARK_TRACK]), "no track was made");
+    }
+
+    #[test]
+    fn write_subject_facts_is_refused_as_the_real_service_refuses_it() {
+        let svc = service_with_mark_track(&[]);
+        let recording = Subject::Recording("1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9".parse().unwrap());
+        let owned = svc.handle_request(subject_request(LayerName::Library, recording.clone()));
+        assert!(
+            matches!(
+                owned,
+                LibraryResponse::Error(ProtocolError::ServiceFactsToOwnedLayer)
+            ),
+            "{owned:?}"
+        );
+        let elsewhere = svc.handle_request(subject_request(LayerName::Explore, recording.clone()));
+        assert!(
+            matches!(
+                elsewhere,
+                LibraryResponse::Error(ProtocolError::RecordingOutsideRecordings {
+                    layer: LayerName::Explore
+                })
+            ),
+            "{elsewhere:?}"
+        );
+        let take = Subject::parse_entity(&format!("sha256:{}", "ab".repeat(32))).unwrap();
+        assert_layer_absent(
+            svc.handle_request(subject_request(LayerName::Explore, take)),
+            LayerName::Explore,
+        );
+        assert!(svc.recordings_service_facts(&recording).is_empty());
+    }
+
+    /// The recordings answers: the stub folds its raw log with the real projection.
+    mod recordings {
+        use super::*;
+        use chrono::NaiveDateTime;
+        use music_primitives::PcmHash;
+        use recordings_facts::{
+            ImportRecord, RecordedReading, RecorderTime, RecordingParts, RecordingsFact,
+            SourceDevice, StoredAs, TakeFormat, TakeInfo,
+        };
+
+        fn recording() -> library_ipc_protocol::RecordingId {
+            "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9".parse().unwrap()
+        }
+
+        fn device() -> SourceDevice {
+            serde_json::from_str("\"5b1ce000-0000-4000-8000-000020261201\"").unwrap()
+        }
+
+        fn take_hash() -> library_ipc_protocol::CanonicalHash {
+            library_ipc_protocol::CanonicalHash::try_from(ContentHash::new(format!(
+                "sha256:{}",
+                "ab".repeat(32)
+            )))
+            .unwrap()
+        }
+
+        fn write(svc: &LibraryService, subject: Subject, fact: impl RecordingsFact) {
+            let resp = svc.handle_request(LibraryRequest::WriteSubjectFacts {
+                layer: LayerName::Recordings,
+                subject,
+                facts: vec![fact.encode().unwrap()],
+                source: FactSource::new("mdma-usb", "1.0.0", "Import"),
             });
-            assert_layer_absent(resp, layer);
-            assert_eq!(
-                listed(&svc),
-                strs(&[MARK_TRACK]),
-                "the owned track is untouched"
+            assert!(
+                matches!(resp, LibraryResponse::FactsWritten { count: 1 }),
+                "{resp:?}"
+            );
+        }
+
+        fn write_a_recording(svc: &LibraryService) {
+            let reading = RecorderTime::new(
+                NaiveDateTime::parse_from_str("2026-03-14 23:11:37", "%Y-%m-%d %H:%M:%S").unwrap(),
+            );
+            write(
+                svc,
+                take_hash().into(),
+                TakeInfo {
+                    stored: StoredAs::Flac,
+                    stored_bytes: 1_400_000_000,
+                    encoded_from: None,
+                    pcm_hash: Some(PcmHash::from_sha256_v1([7; 32])),
+                    format: Some(TakeFormat {
+                        channels: 2,
+                        sample_rate: 96_000,
+                        bits_per_sample: 24,
+                    }),
+                    frames: Some(96_000 * 62),
+                    refusal: None,
+                },
+            );
+            write(
+                svc,
+                take_hash().into(),
+                ImportRecord {
+                    device: device(),
+                    original_name: "260314_0099.wav".to_string(),
+                    file_len: 100,
+                    data_size: 56,
+                    modified: reading,
+                    edited: false,
+                    head_sha256: "aa".repeat(32),
+                    tail_sha256: "bb".repeat(32),
+                    imported_at: chrono::DateTime::from_timestamp(1_780_000_000, 0).unwrap(),
+                },
+            );
+            write(svc, recording().into(), RecordingParts(vec![take_hash()]));
+            write(svc, recording().into(), RecordedReading::At(reading));
+        }
+
+        #[test]
+        fn a_recording_written_is_listed_got_and_its_take_found_by_device() {
+            let svc = service_with_mark_track(&[]);
+            match svc.handle_request(LibraryRequest::ListRecordings) {
+                LibraryResponse::Recordings { recordings } => assert!(recordings.is_empty()),
+                other => panic!("expected Recordings, got {other:?}"),
+            }
+
+            write_a_recording(&svc);
+
+            match svc.handle_request(LibraryRequest::ListRecordings) {
+                LibraryResponse::Recordings { recordings } => {
+                    assert_eq!(recordings.len(), 1);
+                    assert_eq!(recordings[0].id, recording());
+                    assert_eq!(recordings[0].duration_ms, Some(62_000));
+                    assert_eq!(
+                        recordings[0].parts[0].original_name.as_deref(),
+                        Some("260314_0099.wav")
+                    );
+                }
+                other => panic!("expected Recordings, got {other:?}"),
+            }
+            match svc.handle_request(LibraryRequest::GetRecording { id: recording() }) {
+                LibraryResponse::Recording { recording: found } => {
+                    assert_eq!(found.id, recording())
+                }
+                other => panic!("expected Recording, got {other:?}"),
+            }
+            let takes = |device| match svc.handle_request(LibraryRequest::ListTakes { device }) {
+                LibraryResponse::Takes { takes } => takes,
+                other => panic!("expected Takes, got {other:?}"),
+            };
+            let mine = takes(Some(device()));
+            assert_eq!(mine.len(), 1);
+            assert_eq!(mine[0].take, take_hash());
+            assert_eq!(mine[0].recordings, vec![recording()]);
+            assert_eq!(takes(None).len(), 1);
+            let other_device =
+                serde_json::from_str("\"5b1ce000-0000-4000-8000-000000000002\"").unwrap();
+            assert!(takes(Some(other_device)).is_empty());
+        }
+
+        #[test]
+        fn an_unknown_recording_is_not_found() {
+            let svc = service_with_mark_track(&[]);
+            write_a_recording(&svc);
+            let other: library_ipc_protocol::RecordingId =
+                "00000000-0000-4000-8000-000000000009".parse().unwrap();
+            let resp = svc.handle_request(LibraryRequest::GetRecording { id: other });
+            assert!(
+                matches!(
+                    resp,
+                    LibraryResponse::Error(ProtocolError::RecordingNotFound { id }) if id == other
+                ),
+                "{resp:?}"
             );
         }
     }
 
     #[test]
-    fn a_read_of_a_layer_the_stub_lacks_is_refused_not_answered_from_the_owned_index() {
+    fn a_retract_in_the_explore_layer_is_refused_and_keeps_the_owned_fact() {
         let svc = service_with_mark_track(&[]);
-        for layer in [LayerName::Explore, LayerName::Recordings] {
-            let resp = svc.handle_request(LibraryRequest::GetFacts {
-                hash: ContentHash::new(MARK_TRACK),
-                layer,
-            });
-            assert_layer_absent(resp, layer);
-        }
+        let resp = svc.handle_request(LibraryRequest::RetractFact {
+            hash: ContentHash::new(MARK_TRACK),
+            fact: MusicValue::Title(music_facts::Title::new("T")),
+            source: Some(FactSource::new("test", "1.0.0", "Unknown")),
+            layer: LayerName::Explore,
+        });
+        assert_layer_absent(resp, LayerName::Explore);
+        assert_eq!(
+            listed(&svc),
+            strs(&[MARK_TRACK]),
+            "the owned track is untouched"
+        );
+    }
+
+    #[test]
+    fn a_read_of_the_explore_layer_is_refused_not_answered_from_the_owned_index() {
+        let svc = service_with_mark_track(&[]);
+        let resp = svc.handle_request(LibraryRequest::GetFacts {
+            hash: ContentHash::new(MARK_TRACK),
+            layer: LayerName::Explore,
+        });
+        assert_layer_absent(resp, LayerName::Explore);
         let owned = svc.handle_request(LibraryRequest::GetFacts {
             hash: ContentHash::new(MARK_TRACK),
             layer: LayerName::Library,

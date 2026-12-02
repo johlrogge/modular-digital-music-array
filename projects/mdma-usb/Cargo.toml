@@ -11,11 +11,22 @@ path = "src/main.rs"
 
 [dependencies]
 admin-ipc-protocol = { workspace = true }
+chrono = { workspace = true }
 device-registry = { workspace = true }
+libc = { workspace = true }
+library-ipc-client = { workspace = true }
+library-ipc-protocol = { workspace = true }
+lossless-encoder = { workspace = true }
+music-facts = { workspace = true }
+music-primitives = { workspace = true }
 recorder-import = { workspace = true }
+recordings-facts = { workspace = true }
+recordings-protocol = { workspace = true }
 removable-media = { workspace = true }
 source-protocol = { workspace = true }
 service = { workspace = true }
+storage_primitives = { workspace = true }
+take-store = { workspace = true }
 nng = { workspace = true }
 nng-transport = { workspace = true }
 serde = { workspace = true }
@@ -26,8 +37,12 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 usb-protocol = { workspace = true }
+uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
+audio-fixtures = { workspace = true }
+library-projection = { workspace = true }
 pretty_assertions = { workspace = true }
 recorder-import = { workspace = true, features = ["test-support"] }
+stainless-facts = { git = "https://github.com/johlrogge/stainless_facts", rev = "2aa820a808fd5345a1bd59c11d90969bfa84b285" }
 tempfile = { workspace = true }

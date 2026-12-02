@@ -10,7 +10,9 @@ license = "MIT"
 interface = "usb-protocol"
 
 [dependencies]
+chrono = { workspace = true, features = ["serde"] }
 recorder-import = { workspace = true }
+recordings-facts = { workspace = true }
 removable-media = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }

@@ -45,12 +45,15 @@ colored = "2.0"
 terminal_size = "0.4"
 unicode-normalization = { workspace = true }
 cli-base = { path = "../../bases/cli" }
+libc = { workspace = true }
 recorder-import = { workspace = true }
+recordings-protocol = { workspace = true }
 removable-media = { workspace = true }
 usb-protocol = { workspace = true }
 
 [dev-dependencies]
-libc = { workspace = true }
+music-primitives = { workspace = true }
+uuid = { workspace = true }
 client-facts = { workspace = true, features = ["test-support"] }
 fact-replica = { workspace = true, features = ["test-support"] }
 pretty_assertions = "1"

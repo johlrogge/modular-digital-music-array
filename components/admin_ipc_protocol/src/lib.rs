@@ -7,9 +7,10 @@
 //! - gateway envelope routing
 
 use boot_health::BootHealth;
-use removable_media::{KernelName, MountMode, RemovableDevice};
+use removable_media::{DiskSeq, KernelName, MountMode, RemovableDevice};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use usb_protocol::DeviceId;
 
 /// Prefix of the `AdminResponse::Error` message when a reboot is refused by
 /// the boot-health guard (as opposed to an operational failure).
@@ -54,6 +55,18 @@ pub enum AdminRequest {
     Mount { device: KernelName, mode: MountMode },
     /// Flush and unmount a device mounted by `Mount`. Answered with `AdminResponse::Ok`.
     Unmount { device: KernelName },
+    /// Write the registration marker `/.mdma/device.json` to a medium (ADR-039 §2.4), the one
+    /// write to removable media this service does for a client. `diskseq` is the medium the
+    /// client listed: if the device holds another one now, nothing is mounted. Otherwise it
+    /// mounts the device read-write (the same checks and `diskseq` pin as `Mount`, root-only),
+    /// builds the marker itself from `device_id`, writes exactly that file atomically (refusing a
+    /// symlinked `.mdma` or marker), and unmounts. The client sends no content and no path. A
+    /// `ReadWrite` `Mount` stays refused. Answered with `AdminResponse::MarkerWritten`.
+    WriteMarker {
+        device: KernelName,
+        device_id: DeviceId,
+        diskseq: DiskSeq,
+    },
 }
 
 // ============================================================================
@@ -81,6 +94,9 @@ pub enum AdminResponse {
     Removable { devices: Vec<RemovableDevice> },
     /// Where the device is mounted (reply to `Mount`).
     Mounted { path: PathBuf },
+    /// The marker is on the medium (reply to `WriteMarker`). `unmount_error` is set when the
+    /// medium could not be unmounted afterwards: it is written, and left mounted.
+    MarkerWritten { unmount_error: Option<String> },
     /// Success with no additional data (Enable/Disable/Reboot/Unmount).
     Ok,
     /// Error response for any failure path.
@@ -146,6 +162,47 @@ mod tests {
             mount,
             r#"{"type":"Mount","device":"sda1","mode":"read_only"}"#
         );
+    }
+
+    #[test]
+    fn write_marker_is_additive_and_carries_a_typed_id_and_no_content() {
+        let request = AdminRequest::WriteMarker {
+            device: KernelName::new("sda1").unwrap(),
+            device_id: "67e55044-10b1-426f-9247-bb680e5fe0c8".parse().unwrap(),
+            diskseq: DiskSeq::new(7),
+        };
+        let json = serde_json::to_string(&request).unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"WriteMarker","device":"sda1","device_id":"67e55044-10b1-426f-9247-bb680e5fe0c8","diskseq":7}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<AdminRequest>(&json).unwrap(),
+            request
+        );
+        // The id is a UUID, the device a kernel name and the medium is named: nothing else parses.
+        for bad in [
+            r#"{"type":"WriteMarker","device":"sda1","device_id":"../../etc","diskseq":7}"#,
+            r#"{"type":"WriteMarker","device":"../sda1","device_id":"67e55044-10b1-426f-9247-bb680e5fe0c8","diskseq":7}"#,
+            r#"{"type":"WriteMarker","device":"sda1","device_id":"67e55044-10b1-426f-9247-bb680e5fe0c8"}"#,
+            r#"{"type":"WriteMarker","device":"sda1"}"#,
+        ] {
+            assert!(serde_json::from_str::<AdminRequest>(bad).is_err(), "{bad}");
+        }
+        for answer in [
+            AdminResponse::MarkerWritten {
+                unmount_error: None,
+            },
+            AdminResponse::MarkerWritten {
+                unmount_error: Some("busy".into()),
+            },
+        ] {
+            let json = serde_json::to_string(&answer).unwrap();
+            assert_eq!(
+                serde_json::from_str::<AdminResponse>(&json).unwrap(),
+                answer
+            );
+        }
     }
 
     #[test]

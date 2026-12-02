@@ -85,6 +85,7 @@ Accepted 2026-11-19. Not yet implemented.
 ### 4. Projection and replicas
 
 1. **Sort lines before parsing.** `library_projection` decides by entity whether a stream line is a track fact, a playlist fact or unreadable, before parsing its value. A playlist line never becomes a track.
+   - **Follow-up (2026-12-02, slice 3b.1b):** `recordings.*` service facts reach the library only through `WriteSubjectFacts`, into the recordings log, which the owned fold never reads. When non-owned or playlist service facts reach the owned log, the owned fold must sort lines by entity before parsing the value. Until then, such a `recording:` line counts as unparseable (a test in `library_projection` pins this).
 2. **One fold for subject facts.** A `SubjectFacts` fold, implementing §2.4, sits next to the track fold. The service, the stub and the replica all use it.
 3. **Replicas.** These lines reach replicas as part of the log, and replicas fold them.
    - Older clients count them as unreadable (ADR-020 §7).

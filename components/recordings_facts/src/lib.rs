@@ -1,0 +1,17 @@
+//! What a recorder import states about takes and recordings, and where it keeps them
+//! (ADR-039 §5.2, §6.1).
+//!
+//! Pure: no I/O, no USB, no audio. The `recordings.*` service facts with their typed values
+//! ([`facts`]), the recorder's naive clock ([`time`]) and the take store's paths ([`layout`]).
+//! The library stores the facts without reading them (ADR-035); readers decode them here.
+
+pub mod facts;
+pub mod layout;
+pub mod time;
+
+pub use facts::{
+    DecodeError, ImportRecord, RecordedReading, RecordingOrigin, RecordingParts, RecordingsFact,
+    SourceDevice, StoredAs, TakeFormat, TakeInfo,
+};
+pub use layout::TakeLayout;
+pub use time::RecorderTime;

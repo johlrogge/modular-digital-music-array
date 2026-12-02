@@ -3,11 +3,13 @@
 //! identification are tested against a fake that mounts a tempdir.
 
 use admin_ipc_protocol::{AdminRequest, AdminResponse};
-use removable_media::{snapshot, KernelName, MountMode, RemovableDevice, Roots, Snapshot};
+use removable_media::{snapshot, DiskSeq, KernelName, MountMode, RemovableDevice, Roots, Snapshot};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use thiserror::Error;
+use usb_protocol::DeviceId;
 
 /// Why the machine could not be asked or did not answer. The text is what to show.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -23,6 +25,24 @@ pub trait Hardware: Send + Sync {
     fn mount_read_only(&self, device: &KernelName) -> Result<PathBuf, HardwareError>;
     /// Unmount `device` (`Unmount`).
     fn unmount(&self, device: &KernelName) -> Result<(), HardwareError>;
+    /// Write the registration marker carrying `id` to the medium in `device` (`WriteMarker`), if
+    /// it is the medium `diskseq` names: the admin service refuses another, mounts it read-write
+    /// for that one file and gives it back.
+    fn write_marker(
+        &self,
+        device: &KernelName,
+        id: DeviceId,
+        diskseq: DiskSeq,
+    ) -> Result<Written, HardwareError>;
+}
+
+/// How a written marker was left.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Written {
+    /// On the medium, which was unmounted again.
+    Clean,
+    /// On the medium, which could not be unmounted.
+    LeftMounted { cause: String },
 }
 
 /// The machine's own: sysfs, and the admin service over its socket.
@@ -87,23 +107,104 @@ impl Hardware for RealHardware {
             other => Err(HardwareError(format!("unexpected admin answer: {other:?}"))),
         }
     }
+
+    fn write_marker(
+        &self,
+        device: &KernelName,
+        id: DeviceId,
+        diskseq: DiskSeq,
+    ) -> Result<Written, HardwareError> {
+        let request = AdminRequest::WriteMarker {
+            device: device.clone(),
+            device_id: id,
+            diskseq,
+        };
+        match self.ask(&request)? {
+            AdminResponse::MarkerWritten {
+                unmount_error: None,
+            } => Ok(Written::Clean),
+            AdminResponse::MarkerWritten {
+                unmount_error: Some(cause),
+            } => Ok(Written::LeftMounted { cause }),
+            other => Err(HardwareError(format!("unexpected admin answer: {other:?}"))),
+        }
+    }
 }
 
-/// The hardware, with every mount made through [`Mounts::with_mounted`].
+/// Why a medium could not be mounted for reading, or its marker not written (ADR-039 §3).
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum MountError {
+    /// The device is mounted for another medium than the one asked for.
+    #[error("{device} is busy with another medium")]
+    BusyWithAnotherMedium { device: KernelName },
+    /// The medium is being read: it is not mounted read-write under a reader.
+    #[error("{device} is being read; try again when that is done")]
+    Leased { device: KernelName },
+    #[error(transparent)]
+    Hardware(#[from] HardwareError),
+}
+
+/// What is known of a device that is mounted: where, which medium, and how many leases read it.
+struct Held {
+    path: PathBuf,
+    diskseq: Option<DiskSeq>,
+    holders: usize,
+}
+
+/// The hardware, with every mount made through a [`MountLease`].
 ///
-/// Identification (the poll thread) and a status request (the socket thread) both mount a
-/// device, read it and unmount it. One lock makes each such sequence whole, so neither can
-/// unmount a card the other is reading.
+/// Identification (the poll thread), a status request (the socket thread) and an import all read
+/// a device. A device is mounted when its first lease is taken and unmounted when its last one is
+/// dropped, so no reader can unmount a card another is reading, and an import can hold its card
+/// for hours while the poll thread and status requests look at it too. The lock covers the admin
+/// calls and the count, never a read.
 pub struct Mounts<H> {
     hardware: H,
-    lock: Mutex<()>,
+    held: Mutex<HashMap<KernelName, Held>>,
+}
+
+/// A read-only mount of one medium, shared with every other lease of it. The device is unmounted
+/// when the last lease is dropped, if it is still the medium the lease was taken for.
+pub struct MountLease<H: Hardware> {
+    mounts: Arc<Mounts<H>>,
+    device: KernelName,
+    diskseq: Option<DiskSeq>,
+    path: PathBuf,
+}
+
+impl<H: Hardware> MountLease<H> {
+    /// Where the medium is mounted.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl<H: Hardware> Drop for MountLease<H> {
+    fn drop(&mut self) {
+        let mut held = self.mounts.held();
+        let Some(entry) = held.get_mut(&self.device) else {
+            return;
+        };
+        // Not the medium this lease was for: that mount is somebody else's to give back.
+        if entry.diskseq != self.diskseq {
+            tracing::debug!(device = %self.device, "lease dropped for a medium that is gone");
+            return;
+        }
+        entry.holders -= 1;
+        if entry.holders == 0 {
+            held.remove(&self.device);
+            if let Err(e) = self.mounts.hardware.unmount(&self.device) {
+                tracing::warn!(device = %self.device, error = %e, "could not unmount after reading");
+            }
+        }
+    }
 }
 
 impl<H: Hardware> Mounts<H> {
     pub fn new(hardware: H) -> Self {
         Self {
             hardware,
-            lock: Mutex::new(()),
+            held: Mutex::new(HashMap::new()),
         }
     }
 
@@ -111,20 +212,79 @@ impl<H: Hardware> Mounts<H> {
         &self.hardware
     }
 
-    /// Mount `device` read-only, run `read` on where it is mounted and unmount it again,
-    /// whatever `read` found. A failed unmount is logged: `read`'s result is still good.
+    fn held(&self) -> MutexGuard<'_, HashMap<KernelName, Held>> {
+        self.held.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// A read-only mount of the medium `diskseq` names in `device`. A device that is already
+    /// mounted for that medium is shared: nothing is asked of the admin service. One that is
+    /// mounted for another medium is refused.
+    pub fn lease(
+        self: &Arc<Self>,
+        device: &KernelName,
+        diskseq: Option<DiskSeq>,
+    ) -> Result<MountLease<H>, MountError> {
+        let mut held = self.held();
+        let path = match held.get_mut(device) {
+            Some(entry) if entry.diskseq == diskseq => {
+                entry.holders += 1;
+                entry.path.clone()
+            }
+            Some(_) => {
+                return Err(MountError::BusyWithAnotherMedium {
+                    device: device.clone(),
+                })
+            }
+            None => {
+                let path = self.hardware.mount_read_only(device)?;
+                held.insert(
+                    device.clone(),
+                    Held {
+                        path: path.clone(),
+                        diskseq,
+                        holders: 1,
+                    },
+                );
+                path
+            }
+        };
+        Ok(MountLease {
+            mounts: Arc::clone(self),
+            device: device.clone(),
+            diskseq,
+            path,
+        })
+    }
+
+    /// Lease `device`, run `read` on where it is mounted and give the lease back, whatever `read`
+    /// found. The device is unmounted then unless something else is reading it; a failed unmount
+    /// is logged: `read`'s result is still good.
     pub fn with_mounted<T>(
+        self: &Arc<Self>,
+        device: &KernelName,
+        diskseq: Option<DiskSeq>,
+        read: impl FnOnce(&Path) -> T,
+    ) -> Result<T, MountError> {
+        let lease = self.lease(device, diskseq)?;
+        Ok(read(lease.path()))
+    }
+
+    /// Write the registration marker to `device`. Refused while the device is leased: the admin
+    /// service mounts it read-write for the write, under a reader that would be unmounted. The
+    /// lock is held for the write, so no lease starts in the middle of it.
+    pub fn write_marker(
         &self,
         device: &KernelName,
-        read: impl FnOnce(&Path) -> T,
-    ) -> Result<T, HardwareError> {
-        let _whole = self.lock.lock().unwrap_or_else(|p| p.into_inner());
-        let path = self.hardware.mount_read_only(device)?;
-        let result = read(&path);
-        if let Err(e) = self.hardware.unmount(device) {
-            tracing::warn!(%device, error = %e, "could not unmount after reading");
+        id: DeviceId,
+        diskseq: DiskSeq,
+    ) -> Result<Written, MountError> {
+        let held = self.held();
+        if held.contains_key(device) {
+            return Err(MountError::Leased {
+                device: device.clone(),
+            });
         }
-        Ok(result)
+        Ok(self.hardware.write_marker(device, id, diskseq)?)
     }
 }
 
@@ -139,13 +299,19 @@ pub mod fake {
     #[derive(Default)]
     pub struct State {
         /// Per disk: size in sectors, partitions and `diskseq`.
-        pub disks: BTreeMap<KernelName, (u64, Vec<KernelName>, Option<u64>)>,
+        pub disks: BTreeMap<KernelName, (u64, Vec<KernelName>, Option<DiskSeq>)>,
         pub devices: Vec<RemovableDevice>,
         pub cards: BTreeMap<KernelName, PathBuf>,
         /// What was asked, in order: `snapshot`, `list`, `mount sda1`, `unmount sda1`.
         pub log: Vec<String>,
         pub fail_list: bool,
         pub fail_mount: bool,
+        /// The admin service cannot write the marker.
+        pub fail_write: bool,
+        /// The admin service wrote the marker but could not unmount the card.
+        pub fail_unmount: bool,
+        /// The admin service refuses an `Unmount` request.
+        pub fail_unmount_request: bool,
     }
 
     #[derive(Default)]
@@ -165,13 +331,14 @@ pub mod fake {
         ) {
             let mut state = self.state.lock().unwrap();
             let name = |text: &str| KernelName::new(text).unwrap();
-            state
-                .disks
-                .insert(name(disk), (1000, vec![name(partition)], Some(1)));
+            state.disks.insert(
+                name(disk),
+                (1000, vec![name(partition)], Some(DiskSeq::new(1))),
+            );
             state.devices.push(RemovableDevice {
                 device: name(partition),
                 disk: name(disk),
-                diskseq: Some(1),
+                diskseq: Some(DiskSeq::new(1)),
                 has_holders: false,
                 usb_id: "058f:6335".parse().unwrap(),
                 usb_serial: None,
@@ -191,6 +358,28 @@ pub mod fake {
             let disk = KernelName::new(disk).unwrap();
             if let Some((_, partitions, _)) = state.disks.remove(&disk) {
                 state.devices.retain(|d| !partitions.contains(&d.device));
+            }
+        }
+
+        /// Another card goes into reader `disk`, at `root`: a new `diskseq`, as the kernel gives.
+        pub fn swap_card(&self, disk: &str, root: &Path, diskseq: u64) {
+            let mut guard = self.state.lock().unwrap();
+            let state = &mut *guard;
+            let disk = KernelName::new(disk).unwrap();
+            let seq = Some(DiskSeq::new(diskseq));
+            if let Some((_, partitions, disk_seq)) = state.disks.get_mut(&disk) {
+                *disk_seq = seq;
+                let partitions = partitions.clone();
+                for device in state
+                    .devices
+                    .iter_mut()
+                    .filter(|d| partitions.contains(&d.device))
+                {
+                    device.diskseq = seq;
+                }
+                for partition in partitions {
+                    state.cards.insert(partition, root.to_path_buf());
+                }
             }
         }
 
@@ -251,12 +440,289 @@ pub mod fake {
         }
 
         fn unmount(&self, device: &KernelName) -> Result<(), HardwareError> {
-            self.state
-                .lock()
-                .unwrap()
-                .log
-                .push(format!("unmount {device}"));
+            let mut state = self.state.lock().unwrap();
+            state.log.push(format!("unmount {device}"));
+            if state.fail_unmount_request {
+                return Err(HardwareError(format!("failed to unmount {device}: busy")));
+            }
             Ok(())
         }
+
+        /// Writes the marker for real, into the tempdir that stands for the card.
+        fn write_marker(
+            &self,
+            device: &KernelName,
+            id: DeviceId,
+            diskseq: DiskSeq,
+        ) -> Result<Written, HardwareError> {
+            let mut state = self.state.lock().unwrap();
+            state.log.push(format!("write_marker {device} {id}"));
+            if state.fail_write {
+                return Err(HardwareError(format!(
+                    "failed to mount {device}: read-only"
+                )));
+            }
+            // As the admin service does: not the medium that was listed, nothing is touched.
+            let listed = state
+                .devices
+                .iter()
+                .find(|d| &d.device == device)
+                .and_then(|d| d.diskseq);
+            if listed != Some(diskseq) {
+                return Err(HardwareError(format!(
+                    "the medium in {device} is not the one that was listed; list again"
+                )));
+            }
+            let root =
+                state.cards.get(device).cloned().ok_or_else(|| {
+                    HardwareError(format!("{device} is not a removable USB device"))
+                })?;
+            device_registry::write_marker(&root, id).map_err(|e| HardwareError(e.to_string()))?;
+            Ok(if state.fail_unmount {
+                Written::LeftMounted {
+                    cause: format!("failed to unmount {device}: busy"),
+                }
+            } else {
+                Written::Clean
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fake::FakeHardware;
+    use super::*;
+    use pretty_assertions::assert_eq;
+    use removable_media::Filesystem;
+    use std::sync::mpsc;
+
+    fn name(text: &str) -> KernelName {
+        KernelName::new(text).unwrap()
+    }
+
+    fn seq(n: u64) -> Option<DiskSeq> {
+        Some(DiskSeq::new(n))
+    }
+
+    /// One card (diskseq 1) in reader `sda`; the tempdir is what "mounting" hands out.
+    fn rig() -> (Arc<Mounts<FakeHardware>>, tempfile::TempDir) {
+        let card = tempfile::tempdir().unwrap();
+        let hardware = FakeHardware::default();
+        hardware.plug(
+            "sda",
+            "sda1",
+            Some("DR-40X"),
+            Filesystem::Exfat,
+            card.path(),
+        );
+        (Arc::new(Mounts::new(hardware)), card)
+    }
+
+    fn log(mounts: &Mounts<FakeHardware>) -> Vec<String> {
+        mounts.hardware().log()
+    }
+
+    #[test]
+    fn a_lease_mounts_the_card_and_gives_it_back_when_dropped() {
+        let (mounts, card) = rig();
+        let lease = mounts.lease(&name("sda1"), seq(1)).unwrap();
+        assert_eq!(lease.path(), card.path());
+        assert_eq!(log(&mounts), ["mount sda1"]);
+        drop(lease);
+        assert_eq!(log(&mounts), ["mount sda1", "unmount sda1"]);
+    }
+
+    #[test]
+    fn two_leases_share_one_mount_and_the_last_to_drop_unmounts() {
+        let (mounts, _card) = rig();
+        let first = mounts.lease(&name("sda1"), seq(1)).unwrap();
+        let second = mounts.lease(&name("sda1"), seq(1)).unwrap();
+        assert_eq!(first.path(), second.path());
+        assert_eq!(log(&mounts), ["mount sda1"]);
+        drop(first);
+        assert_eq!(log(&mounts), ["mount sda1"], "still read by the second");
+        drop(second);
+        assert_eq!(log(&mounts), ["mount sda1", "unmount sda1"]);
+    }
+
+    #[test]
+    fn a_read_while_a_lease_is_held_asks_nothing_of_the_admin_service() {
+        let (mounts, card) = rig();
+        let lease = mounts.lease(&name("sda1"), seq(1)).unwrap();
+        mounts.hardware().clear_log();
+        let seen = mounts
+            .with_mounted(&name("sda1"), seq(1), |root| root.to_path_buf())
+            .unwrap();
+        assert_eq!(seen, card.path());
+        assert_eq!(log(&mounts), Vec::<String>::new());
+        // The read gave back its share only: the lease still has the card.
+        assert!(mounts.held().contains_key(&name("sda1")));
+        drop(lease);
+        assert_eq!(log(&mounts), ["unmount sda1"]);
+    }
+
+    #[test]
+    fn a_read_with_nothing_else_holding_mounts_reads_and_unmounts() {
+        let (mounts, card) = rig();
+        let read = mounts.with_mounted(&name("sda1"), seq(1), |root| {
+            assert_eq!(log(&mounts), ["mount sda1"]);
+            root.to_path_buf()
+        });
+        assert_eq!(read, Ok(card.path().to_path_buf()));
+        assert_eq!(log(&mounts), ["mount sda1", "unmount sda1"]);
+    }
+
+    #[test]
+    fn a_mount_that_fails_leaves_nothing_held() {
+        let (mounts, _card) = rig();
+        mounts.hardware().state.lock().unwrap().fail_mount = true;
+        let error = mounts.lease(&name("sda1"), seq(1)).err().unwrap();
+        assert_eq!(error.to_string(), "failed to mount sda1: no driver");
+        assert!(mounts.held().is_empty());
+    }
+
+    #[test]
+    fn another_medium_in_a_held_device_is_refused_and_nothing_is_asked() {
+        let (mounts, _card) = rig();
+        let _lease = mounts.lease(&name("sda1"), seq(1)).unwrap();
+        mounts.hardware().clear_log();
+        let error = mounts.lease(&name("sda1"), seq(2)).err().unwrap();
+        assert_eq!(
+            error,
+            MountError::BusyWithAnotherMedium {
+                device: name("sda1")
+            }
+        );
+        assert_eq!(error.to_string(), "sda1 is busy with another medium");
+        let read = mounts.with_mounted(&name("sda1"), None, |_| ());
+        assert!(matches!(
+            read,
+            Err(MountError::BusyWithAnotherMedium { .. })
+        ));
+        assert_eq!(log(&mounts), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_marker_is_not_written_while_the_card_is_leased() {
+        let (mounts, card) = rig();
+        let id: DeviceId = "67e55044-10b1-426f-9247-bb680e5fe0c8".parse().unwrap();
+        let lease = mounts.lease(&name("sda1"), seq(1)).unwrap();
+        mounts.hardware().clear_log();
+        let refused = mounts.write_marker(&name("sda1"), id, DiskSeq::new(1));
+        assert_eq!(
+            refused,
+            Err(MountError::Leased {
+                device: name("sda1")
+            })
+        );
+        assert_eq!(log(&mounts), Vec::<String>::new());
+        assert_eq!(device_registry::read_marker(card.path()), None);
+        // Once the reading is done the write goes through.
+        drop(lease);
+        assert_eq!(
+            mounts.write_marker(&name("sda1"), id, DiskSeq::new(1)),
+            Ok(Written::Clean)
+        );
+        assert_eq!(device_registry::read_marker(card.path()), Some(id));
+    }
+
+    #[test]
+    fn a_lease_of_a_medium_that_is_gone_does_not_unmount_the_one_in_its_place() {
+        let (mounts, _card) = rig();
+        let stale = mounts.lease(&name("sda1"), seq(1)).unwrap();
+        // The device is held for another medium by the time the stale lease is dropped.
+        {
+            let mut held = mounts.held();
+            let entry = held.get_mut(&name("sda1")).unwrap();
+            entry.diskseq = seq(2);
+            entry.holders = 1;
+        }
+        mounts.hardware().clear_log();
+        drop(stale);
+        assert_eq!(log(&mounts), Vec::<String>::new());
+        let held = mounts.held();
+        let entry = held.get(&name("sda1")).unwrap();
+        assert_eq!((entry.diskseq, entry.holders), (seq(2), 1));
+    }
+
+    /// What the tracing subscriber wrote.
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn an_unmount_that_fails_when_the_lease_drops_is_logged_and_the_read_stands() {
+        let (mounts, card) = rig();
+        mounts.hardware().state.lock().unwrap().fail_unmount_request = true;
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let read = tracing::subscriber::with_default(subscriber, || {
+            mounts.with_mounted(&name("sda1"), seq(1), |root| root.to_path_buf())
+        });
+        // The result of the read is good, and the device is not held any more.
+        assert_eq!(read, Ok(card.path().to_path_buf()));
+        assert!(mounts.held().is_empty());
+        let text = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(text.contains("could not unmount after reading"), "{text}");
+        assert!(text.contains("failed to unmount sda1: busy"), "{text}");
+        // The next lease mounts afresh.
+        mounts.hardware().clear_log();
+        let _again = mounts.lease(&name("sda1"), seq(1)).unwrap();
+        assert_eq!(log(&mounts), ["mount sda1"]);
+    }
+
+    #[test]
+    fn leases_taken_and_dropped_on_two_threads_unmount_once_after_the_last() {
+        let (mounts, _card) = rig();
+        let (first_has_it, first_has_it_rx) = mpsc::channel();
+        let (first_may_drop, first_may_drop_rx) = mpsc::channel::<()>();
+        let (second_has_it, second_has_it_rx) = mpsc::channel();
+        let (second_may_drop, second_may_drop_rx) = mpsc::channel::<()>();
+
+        let first = {
+            let mounts = Arc::clone(&mounts);
+            std::thread::spawn(move || {
+                let lease = mounts.lease(&name("sda1"), seq(1)).unwrap();
+                first_has_it.send(()).unwrap();
+                first_may_drop_rx.recv().unwrap();
+                drop(lease);
+            })
+        };
+        first_has_it_rx.recv().unwrap();
+        let second = {
+            let mounts = Arc::clone(&mounts);
+            std::thread::spawn(move || {
+                let lease = mounts.lease(&name("sda1"), seq(1)).unwrap();
+                second_has_it.send(()).unwrap();
+                second_may_drop_rx.recv().unwrap();
+                drop(lease);
+            })
+        };
+        second_has_it_rx.recv().unwrap();
+        assert_eq!(log(&mounts), ["mount sda1"]);
+
+        first_may_drop.send(()).unwrap();
+        first.join().unwrap();
+        assert_eq!(log(&mounts), ["mount sda1"], "the second still reads");
+
+        second_may_drop.send(()).unwrap();
+        second.join().unwrap();
+        assert_eq!(log(&mounts), ["mount sda1", "unmount sda1"]);
+        assert!(mounts.held().is_empty());
     }
 }

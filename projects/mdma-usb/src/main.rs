@@ -4,15 +4,29 @@ use std::sync::Arc;
 
 mod hardware;
 mod identify;
+mod import;
+mod known;
 mod poller;
+mod priority;
+mod register;
 mod service;
 mod table;
 
 use ::service::{ServiceConfig, ServiceSockets};
+use device_registry::RegistryStore;
 use hardware::{Mounts, RealHardware};
+use import::control::ImportControl;
+use import::library::{IpcLibrary, LIBRARY_SOCKET};
+use import::worker::ImportSupervisor;
+use import::Importer;
+use lossless_encoder::Encoder;
 use poller::{Poller, SystemClock, POLL_INTERVAL};
+use recordings_facts::TakeLayout;
+use register::SystemMint;
 use service::UsbService;
+use std::path::PathBuf;
 use table::DeviceTable;
+use take_store::TakeStore;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -28,6 +42,19 @@ struct Args {
     /// The admin service, which lists, mounts and unmounts removable media
     #[arg(long, default_value = "ipc:///run/mdma/admin.sock")]
     admin_socket: String,
+
+    /// The registry of registered media (created by the package's INSTALL: `/metadata/usb`)
+    #[arg(long, default_value = "/metadata/usb/registry.json")]
+    registry: PathBuf,
+
+    /// The library, which holds the facts about takes and recordings
+    #[arg(long, default_value = LIBRARY_SOCKET)]
+    library_socket: String,
+
+    /// Where takes are kept: `takes/` and `staging/` are made under it (the package's INSTALL
+    /// creates it). Outside `/music/blobs` and `/music/inbox`, so no library sweep sees it.
+    #[arg(long, default_value = "/music/recordings")]
+    recordings_root: PathBuf,
 }
 
 fn main() -> Result<()> {
@@ -50,9 +77,36 @@ fn main() -> Result<()> {
 
     let mounts = Arc::new(Mounts::new(RealHardware::connect(&args.admin_socket)?));
     let table = DeviceTable::default();
+    // A registry that cannot be read stops the service: starting from an empty one would let the
+    // next registration overwrite what could not be read.
+    let store = RegistryStore::new(args.registry);
+    let registry = store.load()?;
+    tracing::info!(registered = registry.len(), path = %store.path().display(), "registry loaded");
+    table.set_registry(registry);
     // What a run that died between a mount and its unmount left behind.
     poller::unmount_leftovers(&mounts);
-    let poller = Poller::new(Arc::clone(&mounts), table.clone(), POLL_INTERVAL);
+
+    // The take store is opened by each import (an idempotent making of its directories, and a
+    // sweep of what an import that died left in `staging/`), so a store that cannot be opened
+    // fails that import and not this service, which still lists and registers media.
+    let layout = TakeLayout::new(args.recordings_root);
+    let open_store: import::StoreFactory =
+        Box::new(move || TakeStore::open(layout.clone(), Encoder::new()));
+    let library = IpcLibrary::connect(&args.library_socket)?;
+    let control = Arc::new(ImportControl::default());
+    // One mint, for registrations and for the recordings an import makes.
+    let mint: Arc<dyn register::Mint> = Arc::new(SystemMint);
+    let importer = Arc::new(Importer::new(
+        Arc::clone(&mounts),
+        table.clone(),
+        open_store,
+        Arc::new(library),
+        Arc::clone(&mint),
+    ));
+    let imports = ImportSupervisor::new(importer, table.clone(), Arc::clone(&control));
+
+    let poller = Poller::new(Arc::clone(&mounts), table.clone(), POLL_INTERVAL)
+        .with_control(Arc::clone(&control));
     let polling = std::thread::Builder::new()
         .name("usb-poll".into())
         .spawn(move || poller::run(poller, &SystemClock::new()))?;
@@ -65,7 +119,7 @@ fn main() -> Result<()> {
             tracing::error!("the poll thread ended; exiting so that the service is restarted");
             std::process::exit(1);
         })?;
-    let service = UsbService::new(mounts, table);
+    let service = UsbService::new(mounts, table, store, mint, imports);
 
     loop {
         let request = match rep_socket.recv() {

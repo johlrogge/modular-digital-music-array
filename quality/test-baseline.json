@@ -1,15 +1,15 @@
 {
-  "measured_at": "2026-12-01",
-  "commit": "580a36bc",
+  "measured_at": "2026-12-02",
+  "commit": "d4ce2b6e",
   "coverage_commit": "8bbaa06f",
   "console_js_tests": 209,
   "crates": {
     "acid-client": {
-      "tests": 18,
+      "tests": 21,
       "line_coverage_pct": 89.41
     },
     "acid-protocol": {
-      "tests": 33,
+      "tests": 44,
       "line_coverage_pct": 95.48
     },
     "acid-service": {
@@ -17,7 +17,7 @@
       "line_coverage_pct": 83.79
     },
     "admin-ipc-protocol": {
-      "tests": 17,
+      "tests": 18,
       "line_coverage_pct": 98.48
     },
     "audio-decoder": {
@@ -25,7 +25,7 @@
       "line_coverage_pct": 91.14
     },
     "audio-fixtures": {
-      "tests": 20,
+      "tests": 30,
       "line_coverage_pct": 99.42
     },
     "audio-format": {
@@ -33,7 +33,7 @@
       "line_coverage_pct": 99.45
     },
     "audio-hash": {
-      "tests": 154,
+      "tests": 156,
       "line_coverage_pct": 98.78
     },
     "audio-metadata": {
@@ -73,7 +73,7 @@
       "line_coverage_pct": 100
     },
     "client-facts": {
-      "tests": 69,
+      "tests": 72,
       "line_coverage_pct": 94.4
     },
     "date-expression": {
@@ -81,7 +81,7 @@
       "line_coverage_pct": 91.21
     },
     "device-registry": {
-      "tests": 5,
+      "tests": 31,
       "line_coverage_pct": null
     },
     "event-protocol": {
@@ -101,7 +101,7 @@
       "line_coverage_pct": 86.48
     },
     "gateway-protocol": {
-      "tests": 27,
+      "tests": 29,
       "line_coverage_pct": 96.4
     },
     "http-server": {
@@ -117,15 +117,15 @@
       "line_coverage_pct": 94.8
     },
     "library-ipc-client": {
-      "tests": 17,
+      "tests": 23,
       "line_coverage_pct": 54.14
     },
     "library-ipc-protocol": {
-      "tests": 138,
+      "tests": 142,
       "line_coverage_pct": 97.2
     },
     "library-projection": {
-      "tests": 90,
+      "tests": 112,
       "line_coverage_pct": 98.81
     },
     "library-search": {
@@ -133,15 +133,15 @@
       "line_coverage_pct": 95.66
     },
     "library-service": {
-      "tests": 398,
+      "tests": 410,
       "line_coverage_pct": 95.81
     },
     "library-service-stub": {
-      "tests": 71,
+      "tests": 81,
       "line_coverage_pct": 88.88
     },
     "lossless-encoder": {
-      "tests": 52,
+      "tests": 60,
       "line_coverage_pct": 86.78
     },
     "mdma-acid": {
@@ -149,7 +149,7 @@
       "line_coverage_pct": 0
     },
     "mdma-admin": {
-      "tests": 39,
+      "tests": 53,
       "line_coverage_pct": 39.75
     },
     "mdma-audio": {
@@ -169,7 +169,7 @@
       "line_coverage_pct": 63.02
     },
     "mdma-cli": {
-      "tests": 577,
+      "tests": 626,
       "line_coverage_pct": 77.37
     },
     "mdma-client": {
@@ -181,7 +181,7 @@
       "line_coverage_pct": 91.09
     },
     "mdma-gateway": {
-      "tests": 34,
+      "tests": 35,
       "line_coverage_pct": 88.65
     },
     "mdma-library": {
@@ -189,7 +189,7 @@
       "line_coverage_pct": 0
     },
     "mdma-playback": {
-      "tests": 162,
+      "tests": 167,
       "line_coverage_pct": 92.22
     },
     "mdma-tui": {
@@ -197,7 +197,7 @@
       "line_coverage_pct": 70.93
     },
     "mdma-usb": {
-      "tests": 31,
+      "tests": 125,
       "line_coverage_pct": null
     },
     "media-client": {
@@ -209,15 +209,15 @@
       "line_coverage_pct": 96.6
     },
     "music-facts": {
-      "tests": 162,
+      "tests": 193,
       "line_coverage_pct": 97.59
     },
     "music-primitives": {
-      "tests": 208,
+      "tests": 225,
       "line_coverage_pct": 98.08
     },
     "nng-transport": {
-      "tests": 24,
+      "tests": 36,
       "line_coverage_pct": 89.88
     },
     "node-discovery": {
@@ -245,7 +245,15 @@
       "line_coverage_pct": 93.81
     },
     "recorder-import": {
-      "tests": 59,
+      "tests": 83,
+      "line_coverage_pct": null
+    },
+    "recordings-facts": {
+      "tests": 17,
+      "line_coverage_pct": null
+    },
+    "recordings-protocol": {
+      "tests": 3,
       "line_coverage_pct": null
     },
     "rekordbox-roundtrip": {
@@ -257,7 +265,11 @@
       "line_coverage_pct": 99.22
     },
     "removable-media": {
-      "tests": 30,
+      "tests": 32,
+      "line_coverage_pct": null
+    },
+    "retry": {
+      "tests": 10,
       "line_coverage_pct": null
     },
     "rpi-eeprom": {
@@ -273,16 +285,20 @@
       "line_coverage_pct": 86.11
     },
     "source-protocol": {
-      "tests": 62,
+      "tests": 64,
       "line_coverage_pct": 97.05
     },
     "storage_primitives": {
-      "tests": 16,
+      "tests": 21,
       "line_coverage_pct": 86.36
     },
     "stream-source-protocol": {
       "tests": 33,
       "line_coverage_pct": 97.34
+    },
+    "take-store": {
+      "tests": 19,
+      "line_coverage_pct": null
     },
     "track-formatter": {
       "tests": 34,
@@ -297,7 +313,7 @@
       "line_coverage_pct": 57.32
     },
     "usb-protocol": {
-      "tests": 9,
+      "tests": 18,
       "line_coverage_pct": null
     },
     "wifi-config": {

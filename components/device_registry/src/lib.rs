@@ -1,12 +1,14 @@
-//! What mdma-usb remembers about devices (ADR-039 §2): the marker a registered medium carries,
-//! and, from slice U2, the registry model and store and the pure
-//! `identify(registry, attached) -> DeviceState`.
+//! What mdma-usb remembers about devices (ADR-039 §2): the marker a registered medium carries
+//! (read, and written once at registration), the registry of registered media and its store, and
+//! the pure `identify(registry, attached) -> DeviceState`.
 //!
-//! Slice U1 has only the read side of the marker. The pure `identify` arrives in U2, with the
-//! registry it looks the marker up in: until then mdma-usb's identification (mount read-only,
-//! read the marker, look at the layout) is I/O around this crate's `read_marker`, and every
-//! medium comes out unregistered.
+//! Identification itself (mounting a medium read-only and looking) is I/O around this crate in
+//! mdma-usb; what it saw comes here as a [`Reading`], so the decision is a function of values.
 
+pub mod identify;
 pub mod marker;
+pub mod registry;
 
-pub use marker::{read_marker, MARKER_PATH};
+pub use identify::{identify, Reading};
+pub use marker::{read_marker, write_marker, MarkerWriteError, MARKER_PATH};
+pub use registry::{Registry, RegistryStore, StoreError};

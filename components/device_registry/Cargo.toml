@@ -10,10 +10,13 @@ license = "MIT"
 interface = "device-registry"
 
 [dependencies]
+private-file = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+thiserror = { workspace = true }
 usb-protocol = { workspace = true }
 
 [dev-dependencies]
 pretty_assertions = { workspace = true }
+recorder-import = { workspace = true }
 tempfile = { workspace = true }

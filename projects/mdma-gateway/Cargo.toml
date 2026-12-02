@@ -18,6 +18,7 @@ gateway-protocol = { path = "../../components/gateway_protocol" }
 source-protocol = { path = "../../components/source_protocol" }
 library-ipc-protocol = { path = "../../components/library_ipc_protocol" }
 media-protocol = { path = "../../components/media_protocol" }
+nng-transport = { path = "../../components/nng_transport" }
 nng = "1.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0"

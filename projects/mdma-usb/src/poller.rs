@@ -6,7 +6,8 @@
 //! the real loop is a sleep around it ([`run`]), so tests move a [`Duration`] and never wait.
 
 use crate::hardware::{Hardware, HardwareError, Mounts};
-use crate::identify::identify;
+use crate::identify::observe;
+use crate::import::control::{Cancel, ImportControl, CANCEL_WAIT};
 use crate::table::DeviceTable;
 use removable_media::{diff, Change, Snapshot};
 use std::sync::Arc;
@@ -70,6 +71,8 @@ pub struct Poller<H> {
     next_poll: Duration,
     last: Snapshot,
     health: Health,
+    /// The import that may be reading a card that goes away.
+    control: Option<Arc<ImportControl>>,
 }
 
 impl<H: Hardware> Poller<H> {
@@ -83,6 +86,27 @@ impl<H: Hardware> Poller<H> {
             next_poll: Duration::ZERO,
             last: Snapshot::default(),
             health: Health::default(),
+            control: None,
+        }
+    }
+
+    /// Tell `control`'s import when the card it reads goes or changes, and wait for it to let go
+    /// before the reader is looked at again: the import holds a lease of the old card, and a new
+    /// card is only identified once that is given back.
+    pub fn with_control(mut self, control: Arc<ImportControl>) -> Self {
+        self.control = Some(control);
+        self
+    }
+
+    /// If an import reads `disk`, which has gone or changed (`why`), stop it and wait for it to
+    /// end. A wait that runs out is a warning: the import is in a step that cannot be
+    /// interrupted, and the new card is identified when it lets go (`identify_pending`).
+    fn release_disk(&self, disk: &removable_media::KernelName, why: Cancel) {
+        let Some(control) = &self.control else {
+            return;
+        };
+        if !control.cancel_and_wait(disk, why, CANCEL_WAIT) {
+            tracing::warn!(%disk, ?why, "the import still holds the card; going on without it");
         }
     }
 
@@ -95,6 +119,34 @@ impl<H: Hardware> Poller<H> {
     fn report_recovery(&mut self) {
         if self.health.worked() {
             tracing::info!("the removable media can be read again");
+        }
+    }
+
+    /// Identify again the media that were waiting because their device was held for another
+    /// medium (an import holds its card, and a swap under it gets no look until it lets go). Run
+    /// at a quiet poll, so a held device is asked about once per poll and costs nothing else: the
+    /// admin service is only asked to list devices, and only while something is waiting. A
+    /// medium that is gone or changed again is left: its own change event replaces it.
+    fn identify_pending(&mut self) {
+        let pending = self.table.pending();
+        if pending.is_empty() {
+            return;
+        }
+        let mounts = Arc::clone(&self.mounts);
+        let devices = match mounts.hardware().list_removable() {
+            Ok(devices) => devices,
+            Err(e) => {
+                self.report_failure("cannot list the removable media", &e);
+                return;
+            }
+        };
+        for (name, diskseq) in pending {
+            let waiting = devices.iter().find(|device| {
+                device.device == name && device.medium_present && device.diskseq == diskseq
+            });
+            if let Some(device) = waiting {
+                self.table.replace_seen(observe(&mounts, device));
+            }
         }
     }
 
@@ -118,6 +170,7 @@ impl<H: Hardware> Poller<H> {
         let changes = diff(&self.last, &after);
         if changes.is_empty() {
             self.report_recovery();
+            self.identify_pending();
             return changes;
         }
         let devices = match hardware.list_removable() {
@@ -132,15 +185,17 @@ impl<H: Hardware> Poller<H> {
             match change {
                 Change::Removed(disk) => {
                     tracing::info!(%disk, "medium removed");
+                    self.release_disk(disk, Cancel::CardRemoved);
                     self.table.remove_disk(disk);
                 }
                 Change::Inserted(disk) | Change::MediumChanged(disk) => {
                     tracing::info!(%disk, ?change, "medium found");
+                    self.release_disk(disk, Cancel::MediumChanged);
                     let entries = devices
                         .iter()
                         .filter(|device| device.medium_present)
                         .filter(|device| after.disk_of(&device.device) == Some(disk))
-                        .map(|device| identify(&self.mounts, device))
+                        .map(|device| observe(&self.mounts, device))
                         .collect();
                     self.table.replace_disk(disk, entries);
                 }
@@ -471,7 +526,7 @@ mod tests {
         let second = recorder_card();
         {
             let mut state = rig.mounts.hardware().state.lock().unwrap();
-            state.disks.get_mut(&name("sda")).unwrap().2 = Some(2);
+            state.disks.get_mut(&name("sda")).unwrap().2 = Some(removable_media::DiskSeq::new(2));
             state
                 .cards
                 .insert(name("sda1"), second.path().to_path_buf());
@@ -481,6 +536,93 @@ mod tests {
             [Change::MediumChanged(name("sda"))]
         );
         assert_eq!(rig.table.entries().len(), 1);
+    }
+
+    #[test]
+    fn a_card_swapped_under_a_lease_is_identified_once_the_lease_is_dropped() {
+        let mut rig = rig();
+        let first = recorder_card();
+        rig.mounts.hardware().plug(
+            "sda",
+            "sda1",
+            Some("DR-40X"),
+            Filesystem::Exfat,
+            first.path(),
+        );
+        rig.poller.tick(secs(0));
+        // An import holds the first card; the card is swapped for another under it.
+        let lease = rig
+            .mounts
+            .lease(&name("sda1"), Some(removable_media::DiskSeq::new(1)))
+            .unwrap();
+        let second = recorder_card();
+        rig.mounts.hardware().swap_card("sda", second.path(), 2);
+        rig.mounts.hardware().clear_log();
+        assert_eq!(
+            rig.poller.tick(secs(2)),
+            [Change::MediumChanged(name("sda"))]
+        );
+        // Not mounted again, and not left as unreadable for good: it is waiting.
+        assert_eq!(rig.mounts.hardware().log(), ["snapshot", "list"]);
+        assert!(matches!(
+            rig.table.entries()[0].state,
+            DeviceState::Unreadable { .. }
+        ));
+
+        // Still held at the next poll: asked once more, nothing mounted, still waiting.
+        rig.mounts.hardware().clear_log();
+        assert_eq!(rig.poller.tick(secs(4)), []);
+        assert_eq!(rig.mounts.hardware().log(), ["snapshot", "list"]);
+        assert!(matches!(
+            rig.table.entries()[0].state,
+            DeviceState::Unreadable { .. }
+        ));
+
+        // The lease is dropped: the next poll, with no change event, identifies the new card.
+        drop(lease);
+        rig.mounts.hardware().clear_log();
+        assert_eq!(rig.poller.tick(secs(6)), []);
+        assert_eq!(
+            rig.mounts.hardware().log(),
+            ["snapshot", "list", "mount sda1", "unmount sda1"]
+        );
+        assert!(matches!(
+            rig.table.entries()[0].state,
+            DeviceState::Unregistered { .. }
+        ));
+
+        // Identified: nothing is retried any more.
+        rig.mounts.hardware().clear_log();
+        rig.poller.tick(secs(8));
+        assert_eq!(rig.mounts.hardware().log(), ["snapshot"]);
+    }
+
+    #[test]
+    fn a_card_that_goes_while_waiting_to_be_identified_is_not_asked_for_again() {
+        let mut rig = rig();
+        let first = recorder_card();
+        rig.mounts.hardware().plug(
+            "sda",
+            "sda1",
+            Some("DR-40X"),
+            Filesystem::Exfat,
+            first.path(),
+        );
+        rig.poller.tick(secs(0));
+        let _lease = rig
+            .mounts
+            .lease(&name("sda1"), Some(removable_media::DiskSeq::new(1)))
+            .unwrap();
+        rig.mounts
+            .hardware()
+            .swap_card("sda", recorder_card().path(), 2);
+        rig.poller.tick(secs(2));
+        rig.mounts.hardware().unplug("sda");
+        assert_eq!(rig.poller.tick(secs(4)), [Change::Removed(name("sda"))]);
+        assert_eq!(rig.table.entries(), []);
+        rig.mounts.hardware().clear_log();
+        rig.poller.tick(secs(6));
+        assert_eq!(rig.mounts.hardware().log(), ["snapshot"]);
     }
 
     #[test]

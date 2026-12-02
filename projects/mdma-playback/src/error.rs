@@ -10,6 +10,15 @@ pub enum ServerError {
 
     #[error("Stream source error: {0}")]
     Stream(String),
+
+    /// The audio source address cannot be dialled: a configuration error.
+    #[error("audio source address {address} is invalid: {cause}")]
+    BadAddress { address: String, cause: String },
+
+    /// The audio source did not take the request: it is not listening (yet) or
+    /// the connection broke.
+    #[error("audio source at {address} is unreachable (is mdma-audio running?): {cause}")]
+    Unreachable { address: String, cause: String },
 }
 
 impl From<(nng::Message, nng::Error)> for ServerError {
@@ -25,10 +34,6 @@ impl From<nng::Error> for ServerError {
 }
 
 impl ServerError {
-    pub fn from_nng(e: nng::Error) -> Self {
-        ServerError::Nng(e.to_string())
-    }
-
     pub fn from_json(e: serde_json::Error) -> Self {
         ServerError::Json(e)
     }

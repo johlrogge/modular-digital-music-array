@@ -13,6 +13,7 @@ use crate::pipeline::{AudioFormat, InboxFile};
 use crate::sources::{self, LibrarySources, ReleaseVersion};
 use acid_client::{AcidClient, LogName};
 use event_protocol::{acid_event_from_topic_message, AcidEvent, TOPIC_ACID};
+use library_projection::recordings::RecordingsProjection;
 use library_projection::{
     apply_fact, distinct_retractions, entity_facts, fact_values, hash_key, is_play_event,
     is_provenance_tracked, project, remove_cancelled, resolve_prefix, resolve_visible, retain_live,
@@ -23,7 +24,8 @@ use library_projection::{
 use library_projection::{apply_fact_to_track, blob_path_for, IndexedCue};
 #[cfg(test)]
 use music_facts::MarkFilter;
-use music_facts::MusicValue;
+use music_facts::{MusicValue, ServiceValue, Subject};
+use retry::{retry_while, Backoff, Clock, RealClock};
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -184,6 +186,14 @@ pub struct LibraryService {
     /// `identity_backfill` while holding it, and never take it while holding
     /// `tracks` or any lock listed under `cursor`.
     playlists_lock: Mutex<PlaylistsToken>,
+    /// The fold of the recordings layer and how far into its log it has read (ADR-038 §5,
+    /// ADR-039 §6). Every recordings read catches up first (`read_recordings`), holding
+    /// this mutex across the ACID read, so a write made through this service is read back
+    /// and no line is folded twice.
+    ///
+    /// Lock order: independent. Take it alone and never together with another lock in
+    /// this list: nothing else is held while it is, and it takes none.
+    recordings: Mutex<RecordingsView>,
     /// Test-only: called by the backfill worker after hashing a track and before
     /// the liveness check + write, to inject a concurrent change at that point.
     #[cfg(test)]
@@ -545,6 +555,35 @@ fn log_of(layer: LayerName) -> LogName {
     LogName::new(layer.as_str()).expect("a layer name is a valid log name")
 }
 
+/// The recordings layer folded so far, and where in its log that fold stands (the one
+/// `LogPosition`: the log's epoch, the lines folded and the last of them as a pin). A log
+/// that changed epoch, or no longer holds the pinned line, was replaced or rewritten, so
+/// the fold starts over from line 0 (`acid_client::follow`).
+#[derive(Default)]
+struct RecordingsView {
+    projection: RecordingsProjection,
+    position: acid_client::LogPosition,
+}
+
+/// The fold as the sink of `acid_client::follow`: lines are folded, a reset starts it empty.
+struct FoldSink<'a>(&'a mut RecordingsProjection);
+
+impl acid_client::LogSink for FoldSink<'_> {
+    type Error = std::convert::Infallible;
+
+    fn reset(&mut self) -> Result<(), Self::Error> {
+        *self.0 = RecordingsProjection::default();
+        Ok(())
+    }
+
+    fn append(&mut self, _epoch: &str, lines: &[String]) -> Result<(), Self::Error> {
+        for line in lines {
+            self.0.apply_line(line);
+        }
+        Ok(())
+    }
+}
+
 /// What an append does to the entity's facts.
 #[derive(Clone, Copy)]
 enum Op {
@@ -569,6 +608,41 @@ fn acid_error(e: acid_client::ClientError) -> ProtocolError {
     ProtocolError::Internal {
         message: e.to_string(),
     }
+}
+
+/// How long and how often the bootstrap asks an unreachable ACID again. ACID may
+/// be running but not answering yet (it is started just before the library):
+/// 0.5, 1, 2 s, then every 4 s, for at most 30 s, counting an attempt that is
+/// still running at the end (up to `acid_client::REQUEST_WORST_CASE`).
+fn acid_startup_backoff() -> Backoff {
+    Backoff {
+        initial: [500, 1000, 2000]
+            .into_iter()
+            .map(std::time::Duration::from_millis)
+            .collect(),
+        steady: std::time::Duration::from_secs(4),
+        attempt_budget: acid_client::REQUEST_WORST_CASE,
+        deadline: std::time::Duration::from_secs(30),
+    }
+}
+
+/// Run `attempt`, again while ACID cannot be reached. Any other failure, or the
+/// last unreachable one, is returned as it is: giving up is reported once, by
+/// whoever starts the service.
+fn retry_while_unreachable<T>(
+    backoff: &Backoff,
+    clock: &dyn Clock,
+    attempt: impl FnMut() -> Result<T, ServiceError>,
+) -> Result<T, ServiceError> {
+    retry_while(
+        backoff,
+        clock,
+        |e| matches!(e, ServiceError::Acid(cause) if cause.is_unreachable()),
+        |e, delay| {
+            tracing::warn!("ACID unreachable during library bootstrap ({e}); retrying in {delay:?}")
+        },
+        attempt,
+    )
 }
 
 impl LibraryService {
@@ -620,12 +694,41 @@ impl LibraryService {
         version: ReleaseVersion,
         conversion: ConversionConfig,
     ) -> Result<Arc<Self>, ServiceError> {
+        Self::new_with_startup_retry(
+            music_dir,
+            metadata_dir,
+            acid_socket,
+            acid_events_socket,
+            version,
+            conversion,
+            &acid_startup_backoff(),
+            &RealClock::start(),
+        )
+    }
+
+    /// [`new_with_conversion`](Self::new_with_conversion) with the policy and the
+    /// clock that bound the wait for ACID.
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_startup_retry(
+        music_dir: PathBuf,
+        metadata_dir: PathBuf,
+        acid_socket: &str,
+        acid_events_socket: &str,
+        version: ReleaseVersion,
+        conversion: ConversionConfig,
+        backoff: &Backoff,
+        clock: &dyn Clock,
+    ) -> Result<Arc<Self>, ServiceError> {
         // Connect to ACID service for writing and streaming
         let acid_client = AcidClient::connect(acid_socket)?;
 
         // Always do a full bootstrap from the beginning (cursor=None).
-        // No on-disk cursor is read; the cursor lives in memory only.
-        let (loaded, final_cursor) = Self::load_from_acid_stream(&acid_client, None)?;
+        // No on-disk cursor is read; the cursor lives in memory only. ACID may be
+        // starting at the same time (the run script only checks that it runs), so
+        // an unreachable ACID is asked again, within the policy's bound.
+        let (loaded, final_cursor) = retry_while_unreachable(backoff, clock, || {
+            Self::load_from_acid_stream(&acid_client, None)
+        })?;
 
         let tracks_count = loaded.tracks.len();
         let album_cover_cache = AlbumCovers::build(&loaded.tracks);
@@ -658,6 +761,7 @@ impl LibraryService {
             identity_cancel: std::sync::atomic::AtomicBool::new(false),
             retire_gate: gate::new_gate(),
             playlists_lock: gate::new_playlists_lock(),
+            recordings: Mutex::new(RecordingsView::default()),
             #[cfg(test)]
             identity_write_hook: Mutex::new(None),
             #[cfg(test)]
@@ -735,10 +839,7 @@ impl LibraryService {
         loop {
             let chunk = match acid_client.read_stream(current_cursor.clone(), PAGE_SIZE) {
                 Ok(c) => c,
-                Err(e) => {
-                    tracing::error!("ACID read failed during library bootstrap: {}", e);
-                    return Err(ServiceError::Acid(e));
-                }
+                Err(e) => return Err(ServiceError::Acid(e)),
             };
 
             if chunk.lines.is_empty() {
@@ -1764,6 +1865,39 @@ impl LibraryService {
                 }
             }
 
+            LibraryRequest::WriteSubjectFacts {
+                layer,
+                subject,
+                facts,
+                source,
+            } => match self.append_service_in(layer, &subject, facts, source) {
+                Ok(count) => LibraryResponse::FactsWritten { count },
+                Err(e) => LibraryResponse::Error(e),
+            },
+
+            LibraryRequest::ListRecordings => match self.read_recordings(|p| Ok(p.recordings())) {
+                Ok(recordings) => LibraryResponse::Recordings { recordings },
+                Err(e) => LibraryResponse::Error(e),
+            },
+
+            LibraryRequest::GetRecording { id } => {
+                let found = self.read_recordings(|p| {
+                    p.recording(&id)
+                        .ok_or(ProtocolError::RecordingNotFound { id })
+                });
+                match found {
+                    Ok(recording) => LibraryResponse::Recording { recording },
+                    Err(e) => LibraryResponse::Error(e),
+                }
+            }
+
+            LibraryRequest::ListTakes { device } => {
+                match self.read_recordings(|p| Ok(p.takes(device.as_ref()))) {
+                    Ok(takes) => LibraryResponse::Takes { takes },
+                    Err(e) => LibraryResponse::Error(e),
+                }
+            }
+
             LibraryRequest::RetractFact {
                 hash,
                 fact,
@@ -1879,6 +2013,76 @@ impl LibraryService {
                 .retract_music_facts(key, facts),
         };
         appended.map_err(|e| layer_error(layer, e))
+    }
+
+    /// Append service facts about `subject` to the log of `layer`, in one ACID
+    /// batch. The sibling of [`append_in`](Self::append_in) for facts the library
+    /// never interprets (ADR-035 §2), so it has only the non-owned arm: the owned
+    /// layer's facts are typed and folded into the index, and a service's opaque
+    /// ones have no place there (ADR-038 §4). A recording's facts belong in the
+    /// recordings layer only (ADR-039 §6.6).
+    fn append_service_in(
+        &self,
+        layer: LayerName,
+        subject: &Subject,
+        facts: Vec<ServiceValue>,
+        source: music_facts::FactSource,
+    ) -> Result<usize, ProtocolError> {
+        if layer.is_library() {
+            return Err(ProtocolError::ServiceFactsToOwnedLayer);
+        }
+        if subject.is_recording() && layer != LayerName::Recordings {
+            return Err(ProtocolError::RecordingOutsideRecordings { layer });
+        }
+        let batch: Vec<_> = facts.into_iter().map(|f| (f, source.clone())).collect();
+        self.acid_client
+            .log(&log_of(layer))
+            .write_service_facts(subject, &batch)
+            .map_err(|e| layer_error(layer, e))
+    }
+
+    /// Read the recordings layer's fold, current as of this call: catch the fold up with the
+    /// log, then let `read` answer from it. One path for every recordings read, with no
+    /// subscriber and no fast path, so a write made through this service is always read
+    /// back. A log that does not exist is `LayerAbsent`.
+    fn read_recordings<T>(
+        &self,
+        read: impl FnOnce(&RecordingsProjection) -> Result<T, ProtocolError>,
+    ) -> Result<T, ProtocolError> {
+        let mut view = self.recordings.lock().unwrap();
+        self.catch_up_recordings(&mut view)?;
+        read(&view.projection)
+    }
+
+    /// Fold the lines of the recordings log that `view` has not seen, with the loop the file
+    /// replica follows a log with (`acid_client::follow`): a new epoch or a pinned line that is
+    /// gone throws the fold away and reads the log again from the start, once.
+    fn catch_up_recordings(&self, view: &mut RecordingsView) -> Result<(), ProtocolError> {
+        const PAGE_SIZE: usize = 10_000;
+        let layer = LayerName::Recordings;
+        let log = self.acid_client.log(&log_of(layer));
+        let RecordingsView {
+            projection,
+            position,
+        } = view;
+        acid_client::follow(
+            position,
+            PAGE_SIZE,
+            |cursor, limit, pin| log.read_stream_pinned(cursor, limit, pin),
+            &mut FoldSink(projection),
+        )
+        .map(drop)
+        .map_err(|e| match e {
+            acid_client::FollowError::Read(e) => layer_error(layer, e),
+            acid_client::FollowError::Unversioned => ProtocolError::Internal {
+                message: "the fact store is older than this library: upgrade mdma-acid".to_string(),
+            },
+            acid_client::FollowError::Unstable => ProtocolError::Internal {
+                message: "the recordings log kept changing while it was read; try again"
+                    .to_string(),
+            },
+            acid_client::FollowError::Sink(never) => match never {},
+        })
     }
 
     /// Write one fact into the fact log of `layer`.
@@ -5939,6 +6143,351 @@ mod tests {
         ));
     }
 
+    // ---- service facts about a subject (ADR-035 §2, ADR-039 §6.6) ---------------
+
+    fn recording_subject() -> Subject {
+        Subject::Recording("1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9".parse().unwrap())
+    }
+
+    fn take_subject() -> Subject {
+        Subject::parse_entity(&format!("sha256:{}", "ab".repeat(32))).unwrap()
+    }
+
+    fn service_fact(key: &str, value: serde_json::Value) -> ServiceValue {
+        ServiceValue::new(
+            music_facts::ServiceKey::new(key).unwrap(),
+            music_facts::OpaqueValue::new(value).unwrap(),
+        )
+    }
+
+    fn write_subject_facts(
+        service: &LibraryService,
+        layer: LayerName,
+        subject: &Subject,
+        facts: Vec<ServiceValue>,
+    ) -> LibraryResponse {
+        service.handle_request(LibraryRequest::WriteSubjectFacts {
+            layer,
+            subject: subject.clone(),
+            facts,
+            source: FactSource::new("mdma-usb", "1.0.0", "Import"),
+        })
+    }
+
+    fn layer_lines(service: &LibraryService, layer: LayerName, subject: &Subject) -> Vec<String> {
+        service
+            .acid_client
+            .log(&log_of(layer))
+            .read_entity(&subject.entity())
+            .unwrap()
+    }
+
+    /// A batch goes to the recordings log, one fact per value, as the Service wire
+    /// form, and the owned log is not touched.
+    #[test]
+    fn write_subject_facts_appends_one_batch_to_the_recordings_log() {
+        let (service, _metadata_dir, _acid, addrs) = make_empty_service_with_addrs();
+        let before = owned_stream(&addrs);
+        let subject = recording_subject();
+
+        let resp = write_subject_facts(
+            &service,
+            LayerName::Recordings,
+            &subject,
+            vec![
+                service_fact("recordings.parts", serde_json::json!(["sha256:aa"])),
+                service_fact(
+                    "recordings.recorded",
+                    serde_json::json!({"Date": "2026-03-14"}),
+                ),
+            ],
+        );
+        assert!(
+            matches!(resp, LibraryResponse::FactsWritten { count: 2 }),
+            "{resp:?}"
+        );
+
+        let lines = layer_lines(&service, LayerName::Recordings, &subject);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines[0].contains(r#"{"t":"Service","v":{"k":"recordings.parts","v":["sha256:aa"]}}"#),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[1].contains(r#""k":"recordings.recorded""#),
+            "{}",
+            lines[1]
+        );
+        assert!(lines.iter().all(|l| l.contains("mdma-usb")), "{lines:?}");
+        assert!(
+            lines.iter().all(|l| l.contains(&subject.entity())),
+            "{lines:?}"
+        );
+        assert_eq!(owned_stream(&addrs), before, "owned log is unchanged");
+    }
+
+    /// A take (a content-hash subject) is written to the recordings layer the same way.
+    #[test]
+    fn write_subject_facts_accepts_a_take_in_the_recordings_layer() {
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let resp = write_subject_facts(
+            &service,
+            LayerName::Recordings,
+            &take_subject(),
+            vec![service_fact("recordings.take", serde_json::json!({"x": 1}))],
+        );
+        assert!(
+            matches!(resp, LibraryResponse::FactsWritten { count: 1 }),
+            "{resp:?}"
+        );
+        assert_eq!(
+            layer_lines(&service, LayerName::Recordings, &take_subject()).len(),
+            1
+        );
+    }
+
+    /// The owned layer takes no service facts, whatever the subject, and nothing is written.
+    #[test]
+    fn write_subject_facts_refuses_the_owned_layer() {
+        let (service, _metadata_dir, _acid, addrs) = make_empty_service_with_addrs();
+        let before = owned_stream(&addrs);
+        for subject in [take_subject(), recording_subject()] {
+            let resp = write_subject_facts(
+                &service,
+                LayerName::Library,
+                &subject,
+                vec![service_fact("recordings.take", serde_json::json!(1))],
+            );
+            assert!(
+                matches!(
+                    resp,
+                    LibraryResponse::Error(ProtocolError::ServiceFactsToOwnedLayer)
+                ),
+                "{resp:?}"
+            );
+        }
+        assert_eq!(owned_stream(&addrs), before);
+    }
+
+    /// A recording belongs in the recordings layer only; the refusal comes before the
+    /// layer's own existence is looked at.
+    #[test]
+    fn write_subject_facts_refuses_a_recording_outside_the_recordings_layer() {
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let resp = write_subject_facts(
+            &service,
+            LayerName::Explore,
+            &recording_subject(),
+            vec![service_fact("recordings.parts", serde_json::json!([]))],
+        );
+        assert!(
+            matches!(
+                resp,
+                LibraryResponse::Error(ProtocolError::RecordingOutsideRecordings {
+                    layer: LayerName::Explore
+                })
+            ),
+            "{resp:?}"
+        );
+    }
+
+    /// A layer with no log is absent, as for every other layered write.
+    #[test]
+    fn write_subject_facts_to_a_layer_with_no_log_is_layer_absent() {
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let resp = write_subject_facts(
+            &service,
+            LayerName::Explore,
+            &take_subject(),
+            vec![service_fact("explore.seen", serde_json::json!(true))],
+        );
+        assert!(
+            matches!(
+                resp,
+                LibraryResponse::Error(ProtocolError::LayerAbsent {
+                    layer: LayerName::Explore
+                })
+            ),
+            "{resp:?}"
+        );
+    }
+
+    // ---- the recordings reads (ADR-039 §6, fold in library_projection) ---------
+
+    mod recordings_reads {
+        use super::*;
+        use crate::ipc::{RecordingInfo, TakeRow};
+        use pretty_assertions::assert_eq;
+        use recordings_facts::{
+            ImportRecord, RecordedReading, RecorderTime, RecordingParts, RecordingsFact,
+            SourceDevice,
+        };
+
+        fn take(byte: &str) -> music_primitives::CanonicalHash {
+            music_primitives::CanonicalHash::try_from(ContentHash::new(format!(
+                "sha256:{}",
+                byte.repeat(32)
+            )))
+            .unwrap()
+        }
+
+        fn recording_id() -> crate::ipc::RecordingId {
+            "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9".parse().unwrap()
+        }
+
+        fn device(last: &str) -> SourceDevice {
+            serde_json::from_str(&format!("\"5b1ce000-0000-4000-8000-0000000000{last}\"")).unwrap()
+        }
+
+        fn write(service: &LibraryService, subject: Subject, fact: impl RecordingsFact) {
+            let resp = write_subject_facts(
+                service,
+                LayerName::Recordings,
+                &subject,
+                vec![fact.encode().unwrap()],
+            );
+            assert!(
+                matches!(resp, LibraryResponse::FactsWritten { count: 1 }),
+                "{resp:?}"
+            );
+        }
+
+        fn write_parts(service: &LibraryService, bytes: &[&str]) {
+            let parts = RecordingParts(bytes.iter().map(|b| take(b)).collect());
+            write(service, recording_subject(), parts);
+        }
+
+        fn write_import(service: &LibraryService, byte: &str, on: &str, name: &str) {
+            let modified = RecorderTime::new(
+                chrono::NaiveDateTime::parse_from_str("2026-03-14 23:11:37", "%Y-%m-%d %H:%M:%S")
+                    .unwrap(),
+            );
+            let record = ImportRecord {
+                device: device(on),
+                original_name: name.to_string(),
+                file_len: 100,
+                data_size: 56,
+                modified,
+                edited: false,
+                head_sha256: "aa".repeat(32),
+                tail_sha256: "bb".repeat(32),
+                imported_at: chrono::DateTime::from_timestamp(1_780_000_000, 0).unwrap(),
+            };
+            write(service, take(byte).into(), record);
+        }
+
+        fn recordings(service: &LibraryService) -> Result<Vec<RecordingInfo>, ProtocolError> {
+            match service.handle_request(LibraryRequest::ListRecordings) {
+                LibraryResponse::Recordings { recordings } => Ok(recordings),
+                LibraryResponse::Error(e) => Err(e),
+                other => panic!("expected Recordings, got {other:?}"),
+            }
+        }
+
+        fn takes(
+            service: &LibraryService,
+            device: Option<SourceDevice>,
+        ) -> Result<Vec<TakeRow>, ProtocolError> {
+            match service.handle_request(LibraryRequest::ListTakes { device }) {
+                LibraryResponse::Takes { takes } => Ok(takes),
+                LibraryResponse::Error(e) => Err(e),
+                other => panic!("expected Takes, got {other:?}"),
+            }
+        }
+
+        /// A write made through the service is read back at once, and the next one too:
+        /// each read folds only the lines that came since.
+        #[test]
+        fn a_write_is_read_back_and_so_is_the_next_one() {
+            let (service, _metadata_dir, _acid) = make_empty_service();
+            assert_eq!(recordings(&service).unwrap(), vec![]);
+
+            write_parts(&service, &["01"]);
+            let listed = recordings(&service).unwrap();
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].id, recording_id());
+            assert_eq!(listed[0].parts.len(), 1);
+
+            write_parts(&service, &["01", "02"]);
+            write(
+                &service,
+                recording_subject(),
+                RecordedReading::Date(chrono::NaiveDate::from_ymd_opt(2026, 3, 14).unwrap()),
+            );
+            let listed = recordings(&service).unwrap();
+            assert_eq!(listed[0].parts.len(), 2, "the latest parts win");
+            assert!(listed[0].recorded.is_some());
+        }
+
+        #[test]
+        fn a_recording_nobody_wrote_about_is_not_found() {
+            let (service, _metadata_dir, _acid) = make_empty_service();
+            write_parts(&service, &["01"]);
+            let found = service.handle_request(LibraryRequest::GetRecording { id: recording_id() });
+            assert!(
+                matches!(&found, LibraryResponse::Recording { recording } if recording.id == recording_id()),
+                "{found:?}"
+            );
+
+            let other: crate::ipc::RecordingId =
+                "00000000-0000-4000-8000-000000000009".parse().unwrap();
+            let missing = service.handle_request(LibraryRequest::GetRecording { id: other });
+            assert!(
+                matches!(
+                    missing,
+                    LibraryResponse::Error(ProtocolError::RecordingNotFound { id }) if id == other
+                ),
+                "{missing:?}"
+            );
+        }
+
+        #[test]
+        fn takes_are_listed_by_device() {
+            let (service, _metadata_dir, _acid) = make_empty_service();
+            write_import(&service, "0a", "01", "a.wav");
+            write_import(&service, "0b", "02", "b.wav");
+            write_parts(&service, &["0a"]);
+
+            let all = takes(&service, None).unwrap();
+            assert_eq!(all.len(), 2);
+            let mine = takes(&service, Some(device("01"))).unwrap();
+            assert_eq!(mine.len(), 1);
+            assert_eq!(mine[0].take, take("0a"));
+            assert_eq!(mine[0].imports[0].original_name, "a.wav");
+            assert_eq!(mine[0].recordings, vec![recording_id()]);
+            assert!(takes(&service, Some(device("03"))).unwrap().is_empty());
+        }
+
+        /// Without the log (the package is not installed) every recordings read is
+        /// `LayerAbsent`, not an empty answer.
+        #[test]
+        fn a_missing_recordings_log_is_layer_absent() {
+            let (service, _metadata_dir, acid) = make_empty_service();
+            std::fs::remove_dir_all(acid._dir.path().join("layers").join("recordings")).unwrap();
+            let absent = |e: ProtocolError| {
+                assert!(
+                    matches!(
+                        e,
+                        ProtocolError::LayerAbsent {
+                            layer: LayerName::Recordings
+                        }
+                    ),
+                    "{e:?}"
+                )
+            };
+            absent(recordings(&service).unwrap_err());
+            absent(takes(&service, None).unwrap_err());
+            match service.handle_request(LibraryRequest::GetRecording { id: recording_id() }) {
+                LibraryResponse::Error(e) => absent(e),
+                other => panic!("expected LayerAbsent, got {other:?}"),
+            }
+        }
+
+        // Epoch changes, divergence and an unstable log are tests of `acid_protocol::follow`,
+        // the loop this read is a sink of.
+    }
+
     #[test]
     fn every_layer_maps_to_a_valid_log_name() {
         for layer in [
@@ -7119,11 +7668,15 @@ mod tests {
         // Verify that the cursor functions no longer exist on LibraryService by
         // ensuring we can still construct the service (even against a dead socket —
         // the new code should fail loud, not silently fall back).
-        let result = LibraryService::new(
+        let result = LibraryService::new_with_startup_retry(
             music_dir.path().to_path_buf(),
             metadata_dir.path().to_path_buf(),
             "ipc:///tmp/mdma-test-acid-nonexistent-bootstrap.sock",
+            "ipc:///tmp/mdma-test-acid-nonexistent-bootstrap-events.sock",
             test_version(),
+            ConversionConfig::default(),
+            &no_retry(),
+            &retry::FakeClock::default(),
         );
         // New code: ACID unreachable => Err(ServiceError::Acid(_)), not Ok with fallback
         assert!(
@@ -7156,11 +7709,15 @@ mod tests {
         let music_dir = tempfile::tempdir().unwrap();
         let metadata_dir = tempfile::tempdir().unwrap();
 
-        let result = LibraryService::new(
+        let result = LibraryService::new_with_startup_retry(
             music_dir.path().to_path_buf(),
             metadata_dir.path().to_path_buf(),
             "ipc:///tmp/mdma-test-acid-fail-loud.sock",
+            "ipc:///tmp/mdma-test-acid-fail-loud-events.sock",
             test_version(),
+            ConversionConfig::default(),
+            &no_retry(),
+            &retry::FakeClock::default(),
         );
 
         assert!(
@@ -7171,6 +7728,77 @@ mod tests {
             ServiceError::Acid(_) => {} // correct: propagated ACID IPC error
             other => panic!("expected ServiceError::Acid(_), got {:?}", other),
         }
+    }
+
+    /// One attempt, no waiting: a dead ACID fails startup at once. (Real attempts
+    /// take a couple of seconds to fail, so the retry itself is tested through
+    /// `retry_while_unreachable` and a fake clock instead.)
+    fn no_retry() -> Backoff {
+        Backoff {
+            initial: vec![],
+            steady: std::time::Duration::ZERO,
+            attempt_budget: std::time::Duration::ZERO,
+            deadline: std::time::Duration::ZERO,
+        }
+    }
+
+    fn unreachable_acid() -> ServiceError {
+        ServiceError::Acid(acid_client::ClientError::Nng(nng::Error::ConnectionRefused))
+    }
+
+    #[test]
+    fn the_bootstrap_waits_for_an_acid_that_comes_up_late() {
+        let clock = retry::FakeClock::default();
+        let mut attempts = 0;
+
+        let loaded = retry_while_unreachable(&acid_startup_backoff(), &clock, || {
+            attempts += 1;
+            if attempts <= 3 {
+                Err(unreachable_acid())
+            } else {
+                Ok("loaded")
+            }
+        })
+        .expect("ACID came up after three failed attempts");
+
+        assert_eq!(loaded, "loaded");
+        assert_eq!(attempts, 4);
+        assert_eq!(clock.slept().len(), 3);
+    }
+
+    #[test]
+    fn the_bootstrap_fails_with_the_acid_error_when_acid_never_comes_up() {
+        let clock = retry::FakeClock::default();
+
+        let error = retry_while_unreachable::<()>(&acid_startup_backoff(), &clock, || {
+            // An attempt that fails after its whole budget.
+            clock.advance(acid_client::REQUEST_WORST_CASE);
+            Err(unreachable_acid())
+        })
+        .expect_err("ACID never answers");
+
+        assert!(matches!(error, ServiceError::Acid(_)), "{error}");
+        assert!(error.to_string().contains("Connection refused"), "{error}");
+        // "At most 30 s, attempts included" holds.
+        assert!(clock.elapsed() <= std::time::Duration::from_secs(30));
+    }
+
+    #[test]
+    fn the_bootstrap_does_not_retry_an_acid_refusal() {
+        let clock = retry::FakeClock::default();
+        let mut attempts = 0;
+
+        let error = retry_while_unreachable::<()>(&acid_startup_backoff(), &clock, || {
+            attempts += 1;
+            Err(ServiceError::Acid(acid_client::ClientError::Service(
+                "bad".to_string(),
+            )))
+        })
+        .expect_err("a refusal is final");
+
+        assert!(matches!(error, ServiceError::Acid(_)));
+        assert_eq!(attempts, 1);
+        assert!(clock.slept().is_empty());
     }
 
     /// RetractFact handler writes a Retract entry to ACID after a prior Assert.

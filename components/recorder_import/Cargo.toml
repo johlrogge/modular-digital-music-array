@@ -10,17 +10,22 @@ license = "MIT"
 interface = "recorder-import"
 
 [features]
-# `wav_bytes` and `fmt_body`: tiny synthetic WAV files for the tests of crates that scan a card.
-test-support = []
+# `riff::testing::take`: tiny synthetic WAV files for the tests of crates that scan a card.
+test-support = ["dep:audio-fixtures"]
 
 [dependencies]
+audio-fixtures = { workspace = true, optional = true }
 chrono = { workspace = true, features = ["serde"] }
+music-primitives = { workspace = true }
+recordings-facts = { workspace = true }
 serde = { workspace = true }
+storage_primitives = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-chrono-tz = { workspace = true }
+audio-fixtures = { workspace = true }
 pretty_assertions = { workspace = true }
 proptest = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
+uuid = { workspace = true }

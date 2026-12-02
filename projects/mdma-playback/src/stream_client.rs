@@ -1,6 +1,5 @@
 use media_protocol::ContentHash;
-use nng::options::{Options, RecvTimeout, SendTimeout};
-use nng::{Protocol, Socket};
+use nng_transport::{ExchangeError, ReqSlot};
 use playback_primitives::PositionMs;
 use std::time::Duration;
 use stream_source_protocol::{
@@ -9,32 +8,55 @@ use stream_source_protocol::{
 
 use crate::error::ServerError;
 
-const TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a command may wait to be sent: to find a connection to the source.
+/// Short, so a dead socket is replaced and the command retried once quickly.
+const SEND_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How long the source may take to answer a command.
+///
+/// Budget: the worst case is a send that fails (up to `SEND_TIMEOUT`), then the
+/// one retry on a fresh socket: its send wait plus this reply wait. That is
+/// 1s + 1s + 5s = 7s, under the gateway's 10s reply timeout for playback (see
+/// `exchange_fits_the_gateway_timeout`), so the gateway still gets an answer.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct StreamClient {
-    socket: Socket,
+    slot: ReqSlot,
+    address: String,
 }
 
 impl StreamClient {
+    /// Dial the source in the background: the source need not be listening yet.
+    /// The slot replaces the socket after a connection failure (ADR-030), so a
+    /// source that restarts is found again. A request made while the source is
+    /// down fails with [`ServerError::Unreachable`].
     pub fn connect(addr: &str) -> Result<Self, ServerError> {
-        let socket = Socket::new(Protocol::Req0).map_err(ServerError::from_nng)?;
-        socket
-            .set_opt::<SendTimeout>(Some(TIMEOUT))
-            .map_err(ServerError::from_nng)?;
-        socket
-            .set_opt::<RecvTimeout>(Some(TIMEOUT))
-            .map_err(ServerError::from_nng)?;
-        socket.dial(addr).map_err(ServerError::from_nng)?;
-        Ok(Self { socket })
+        Self::with_timeouts(addr, SEND_TIMEOUT, REPLY_TIMEOUT)
+    }
+
+    fn with_timeouts(
+        addr: &str,
+        send_timeout: Duration,
+        reply_timeout: Duration,
+    ) -> Result<Self, ServerError> {
+        let slot = ReqSlot::new(addr, send_timeout, reply_timeout);
+        slot.connect().map_err(|cause| ServerError::BadAddress {
+            address: addr.to_string(),
+            cause: cause.to_string(),
+        })?;
+        Ok(Self {
+            slot,
+            address: addr.to_string(),
+        })
     }
 
     fn send(&self, cmd: &StreamCommand) -> Result<StreamResponse, ServerError> {
         let bytes = serde_json::to_vec(cmd).map_err(ServerError::from_json)?;
-        self.socket
-            .send(bytes.as_slice())
-            .map_err(|(_, e)| ServerError::from_nng(e))?;
-        let msg = self.socket.recv().map_err(ServerError::from_nng)?;
-        serde_json::from_slice(&msg).map_err(ServerError::from_json)
+        let reply = self
+            .slot
+            .exchange(&bytes)
+            .map_err(|cause| unreachable(&self.address, cause))?;
+        serde_json::from_slice(reply.as_slice()).map_err(ServerError::from_json)
     }
 
     /// Send a command whose only valid success reply is `Ok`.
@@ -115,5 +137,128 @@ impl StreamClient {
             StreamResponse::Error { message } => Err(ServerError::stream(message)),
             other => Err(ServerError::stream(format!("unexpected: {other:?}"))),
         }
+    }
+}
+
+fn unreachable(address: &str, cause: ExchangeError) -> ServerError {
+    ServerError::Unreachable {
+        address: address.to_string(),
+        cause: cause.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn unique_addr() -> String {
+        format!(
+            "ipc://{}/test_stream_client_{}_{}.sock",
+            std::env::temp_dir().display(),
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        )
+    }
+
+    /// A source that answers every command with `Loaded` (nothing loaded), until
+    /// it is stopped.
+    struct Source {
+        socket: nng::Socket,
+        thread: std::thread::JoinHandle<()>,
+    }
+
+    impl Source {
+        fn listen(addr: &str) -> Self {
+            let socket = nng::Socket::new(nng::Protocol::Rep0).unwrap();
+            socket.listen(addr).unwrap();
+            let served = socket.clone();
+            let thread = std::thread::spawn(move || {
+                let reply = StreamResponse::Loaded {
+                    info: None,
+                    output: None,
+                };
+                let reply = serde_json::to_vec(&reply).unwrap();
+                while served.recv().is_ok() {
+                    if served.send(reply.as_slice()).is_err() {
+                        break;
+                    }
+                }
+            });
+            Self { socket, thread }
+        }
+
+        /// Close the socket, as a stopping service does, and wait for its thread.
+        fn stop(self) {
+            self.socket.close();
+            self.thread.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn startup_succeeds_and_requests_work_once_the_source_appears() {
+        let addr = unique_addr();
+
+        // Nothing listens yet: the startup path must still complete.
+        let client = StreamClient::connect(&addr).expect("connect must not need the source");
+
+        let source = Source::listen(&addr);
+        let loaded = client.loaded().expect("request after the source appeared");
+        assert!(loaded.is_none());
+        source.stop();
+    }
+
+    #[test]
+    fn requests_work_again_after_the_source_restarts() {
+        let addr = unique_addr();
+        let client = StreamClient::connect(&addr).unwrap();
+        let first = Source::listen(&addr);
+        client.loaded().expect("the first source answers");
+        first.stop();
+
+        let second = Source::listen(&addr);
+        client
+            .loaded()
+            .expect("the client finds the restarted source");
+        second.stop();
+    }
+
+    #[test]
+    fn request_while_the_source_is_down_names_the_source() {
+        let addr = unique_addr();
+        let client = StreamClient::with_timeouts(
+            &addr,
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+        )
+        .expect("connect must not need the source");
+
+        let error = client.loaded().expect_err("nobody is listening");
+
+        assert!(matches!(error, ServerError::Unreachable { .. }), "{error}");
+        let text = error.to_string();
+        assert!(text.contains(&addr), "{text}");
+        assert!(text.contains("is mdma-audio running?"), "{text}");
+    }
+
+    #[test]
+    fn a_malformed_address_is_a_configuration_error() {
+        let error = StreamClient::connect("not an address")
+            .err()
+            .expect("the address cannot be dialled");
+        assert!(matches!(error, ServerError::BadAddress { .. }), "{error}");
+        assert!(!error.to_string().contains("mdma-audio running"), "{error}");
+    }
+
+    /// The gateway waits 10s for playback's reply (`SERVICE_RECV_TIMEOUT` in
+    /// mdma-gateway); a command to the source must be answered, or fail, before.
+    #[test]
+    fn exchange_fits_the_gateway_timeout() {
+        const GATEWAY_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+        // A failed send, then the retry's send and the reply wait.
+        let worst = SEND_TIMEOUT * 2 + REPLY_TIMEOUT;
+        assert!(worst < GATEWAY_REPLY_TIMEOUT, "{worst:?}");
     }
 }

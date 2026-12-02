@@ -13,7 +13,7 @@
 //! let size = ByteSize::from_gb(512);
 //! assert_eq!(size.bytes(), 512_000_000_000);
 //! assert_eq!(size.gigabytes(), 512);
-//! println!("{}", size); // "512 GB"
+//! println!("{}", size); // "512.0 GB"
 //!
 //! let small = ByteSize::from_mb(100);
 //! println!("{}", small); // "100 MB"
@@ -21,6 +21,9 @@
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
+
+#[cfg(unix)]
+pub mod fs;
 
 /// Size in bytes with smart display formatting
 ///
@@ -133,8 +136,8 @@ impl fmt::Display for ByteSize {
             let tb = self.0 as f64 / TB as f64;
             write!(f, "{:.1} TB", tb)
         } else if self.0 >= GB {
-            // For GB, show whole numbers when >= 1 GB
-            write!(f, "{} GB", self.0 / GB)
+            let gb = self.0 as f64 / GB as f64;
+            write!(f, "{:.1} GB", gb)
         } else if self.0 >= MB {
             write!(f, "{} MB", self.0 / MB)
         } else if self.0 >= KB {
@@ -189,7 +192,9 @@ mod tests {
 
     #[rstest]
     #[case(ByteSize::from_tb(2), "2.0 TB")]
-    #[case(ByteSize::from_gb(512), "512 GB")]
+    #[case(ByteSize::from_gb(512), "512.0 GB")]
+    #[case(ByteSize::new(1_400_000_000), "1.4 GB")]
+    #[case(ByteSize::new(31_914_983_424), "31.9 GB")]
     #[case(ByteSize::from_mb(100), "100 MB")]
     #[case(ByteSize::from_kb(50), "50 KB")]
     #[case(ByteSize::new(500), "500 bytes")]

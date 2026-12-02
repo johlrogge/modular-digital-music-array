@@ -370,7 +370,7 @@ pub fn library_backend(state: &AppState) -> Result<LibraryBackend, Reply> {
 
 /// The one policy for a library call that failed, shared by every route:
 /// - transport (the gateway or library cannot be reached): 503;
-/// - no such playlist or bin entry, or a layer that is not installed: 404;
+/// - no such playlist, bin entry or recording, or a layer that is not installed: 404;
 /// - a playlist that already exists: 409;
 /// - input the library refused (an unknown or ambiguous hash, ...): 422;
 /// - anything else (`InvalidRequest` from an old node, `Internal`): 502.
@@ -383,7 +383,8 @@ pub fn library_failure_status(error: &ClientError) -> StatusCode {
         ClientError::Protocol(
             ProtocolError::PlaylistNotFound { .. }
             | ProtocolError::BinEntryNotFound { .. }
-            | ProtocolError::LayerAbsent { .. },
+            | ProtocolError::LayerAbsent { .. }
+            | ProtocolError::RecordingNotFound { .. },
         ) => StatusCode::NOT_FOUND,
         ClientError::Protocol(
             ProtocolError::AmbiguousHash { .. }
@@ -391,7 +392,9 @@ pub fn library_failure_status(error: &ClientError) -> StatusCode {
             | ProtocolError::TrackNotFound { .. }
             | ProtocolError::InboxFileNotFound { .. }
             | ProtocolError::InvalidPlaylistName { .. }
-            | ProtocolError::InvalidEdit { .. },
+            | ProtocolError::InvalidEdit { .. }
+            | ProtocolError::ServiceFactsToOwnedLayer
+            | ProtocolError::RecordingOutsideRecordings { .. },
         ) => StatusCode::UNPROCESSABLE_ENTITY,
         ClientError::Protocol(ProtocolError::PlaylistAlreadyExists { .. }) => StatusCode::CONFLICT,
         ClientError::Protocol(

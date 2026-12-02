@@ -1,18 +1,23 @@
-//! `mdma usb`: the removable media attached to the node, and what a recorder's card holds.
+//! `mdma usb`: the removable media attached to the node, what a recorder's card holds, and
+//! registering a medium.
 //!
-//! Read-only: nothing here registers, imports or writes anything. The source is found by what it
-//! can do (the `Devices` capability), not by its name.
+//! `devices` and `show` are read-only. `register` is the one command that changes anything: it
+//! asks the node to register a medium, which writes a marker to a card that has none. The source
+//! is found by what it can do (the `Devices` capability), not by its name.
 
 use crate::ctx::Ctx;
 use crate::source::{source_call, source_with};
 use chrono::Duration;
 use color_eyre::eyre::eyre;
 use color_eyre::Result;
-use hicli::Arg;
-use recorder_import::Chain;
+use hicli::{Arg, Choice};
+use recorder_import::{Chain, RecorderProfile};
 use source_protocol::{Capability, DevicesRequest, DevicesResponse, SourceRequest, SourceResponse};
 use std::time::Duration as StdDuration;
-use usb_protocol::{DeviceDetail, DeviceEntry, DeviceRef, DeviceState, DeviceStatus};
+use usb_protocol::{
+    DeviceDetail, DeviceEntry, DeviceRef, DeviceState, DeviceStatus, DisplayName, Registration,
+    Role,
+};
 
 /// Listing a card mounts it and reads a header per file: slower than a ping.
 const USB_TIMEOUT: StdDuration = StdDuration::from_secs(30);
@@ -28,6 +33,45 @@ impl std::str::FromStr for DeviceArg {
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
         s.parse().map(Self)
     }
+}
+
+/// What the medium is a source of
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Choice, Arg)]
+#[arg(long = "role", metavar = "ROLE")]
+pub(crate) enum RoleChoice {
+    /// A recorder's card: its takes become recordings
+    Recordings,
+}
+
+/// Which recorder it is (default: DR-40X, the only one known)
+///
+/// Decides how the files the recorder split are joined back into recordings.
+#[derive(Debug, Clone, PartialEq, Eq, Arg)]
+#[arg(long = "profile", metavar = "PROFILE")]
+pub(crate) struct ProfileArg(pub Option<RecorderProfile>);
+
+impl RegisterArgs {
+    /// The role the arguments ask for.
+    fn role(&self) -> Role {
+        match self.role {
+            RoleChoice::Recordings => {
+                Role::recordings(self.profile.0.unwrap_or_else(usb_protocol::dr40x))
+            }
+        }
+    }
+}
+
+/// Name to show the medium under (default: its label)
+#[derive(Debug, Clone, PartialEq, Eq, Arg)]
+#[arg(long = "name", metavar = "NAME")]
+pub(crate) struct NameArg(pub Option<DisplayName>);
+
+#[derive(Debug, PartialEq, Arg)]
+pub(crate) struct RegisterArgs {
+    role: RoleChoice,
+    profile: ProfileArg,
+    name: NameArg,
+    device: DeviceArg,
 }
 
 /// Ask the source that has the `Devices` capability `request` and read its answer: an error
@@ -56,13 +100,10 @@ fn plural(count: usize, noun: &str) -> String {
 
 /// `1h02m10s`, `8m19s`, `42s`: whole seconds.
 fn duration_text(duration: Duration) -> String {
-    let seconds = duration.num_seconds().max(0);
-    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
-    match (hours, minutes) {
-        (0, 0) => format!("{seconds}s"),
-        (0, _) => format!("{minutes}m{seconds:02}s"),
-        _ => format!("{hours}h{minutes:02}m{seconds:02}s"),
-    }
+    crate::duration::duration_text(
+        duration.num_seconds().max(0) as u64,
+        crate::duration::Precision::Seconds,
+    )
 }
 
 /// One line of `devices`: where the medium is and what it is.
@@ -203,10 +244,49 @@ pub(crate) fn show(device: DeviceArg, ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
+/// What `register` says it did.
+fn registered_line(registration: &Registration) -> String {
+    format!(
+        "Registered {} as {} (id {})",
+        registration.name, registration.role, registration.id
+    )
+}
+
+/// Register a medium as a source of recordings
+///
+/// A card with no marker gets one written (`/.mdma/device.json`), the only write to the card; a
+/// card that already carries a valid marker keeps it and nothing is written. The medium is then
+/// known by that marker, wherever it is plugged in. Name the medium by its kernel name or its
+/// label (a label two cards share needs the kernel name). Unplug and plug it in again to see
+/// `mdma usb devices` list it as registered.
+///
+/// # Examples
+///
+/// ```sh
+/// mdma usb register DR-40X --role recordings
+/// mdma usb register sda1 --role recordings --name "Booth recorder"
+/// mdma usb register DR-40X --role recordings --profile dr-40x
+/// ```
+#[hicli::command]
+pub(crate) fn register(args: RegisterArgs, ctx: &Ctx) -> Result<()> {
+    let role = args.role();
+    let RegisterArgs {
+        name: NameArg(name),
+        device: DeviceArg(device),
+        ..
+    } = args;
+    let request = DevicesRequest::Register { device, role, name };
+    let DevicesResponse::Registered { registration } = ask(ctx, request)? else {
+        return Err(eyre!("Unexpected response from the devices source"));
+    };
+    println!("{}", registered_line(&registration));
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{help, parses, run_arg, usage_error};
+    use crate::test_support::{ctx_with_sources, fake_source, help, parses, run_arg, usage_error};
     use chrono::NaiveDateTime;
     use pretty_assertions::assert_eq;
     use recorder_import::riff::testing::DR40X_FORMAT;
@@ -214,7 +294,6 @@ mod tests {
         group_chains, CardFile, CardListing, RecorderProfile, RecorderTime, Unreadable,
     };
     use removable_media::{ByteSize, Filesystem, FsUuid, KernelName, UsbSerial, VolumeLabel};
-    use source_protocol::{SourceDescription, SourceName, DESCRIBE_PROTO};
     use usb_protocol::{DeviceFingerprint, RoleSuggestion};
 
     fn entry(label: &str) -> DeviceEntry {
@@ -244,7 +323,7 @@ mod tests {
     /// A take of `audio_seconds`, or a full one, that the recorder stopped at `ended`.
     fn take(name: &str, full: bool, audio_seconds: u64, ended: &str) -> CardFile {
         let data_size = if full {
-            RecorderProfile::Dr40x.split_data_size()
+            RecorderProfile::Dr40x.rules().split_data_size
         } else {
             audio_seconds * 576_000
         };
@@ -264,7 +343,7 @@ mod tests {
             detail: DeviceDetail::Recordings {
                 listing: CardListing {
                     profile: RecorderProfile::Dr40x,
-                    chains: group_chains(RecorderProfile::Dr40x, files),
+                    chains: group_chains(&RecorderProfile::Dr40x.rules(), files),
                     unreadable: vec![],
                 },
             },
@@ -275,7 +354,7 @@ mod tests {
     fn a_device_line_names_the_kernel_device_the_state_and_the_filesystem() {
         assert_eq!(
             device_line(&entry("DR-40X")),
-            "sda1     DR-40X (unregistered, suggested: recordings)  exfat, 31 GB"
+            "sda1     DR-40X (unregistered, suggested: recordings)  exfat, 31.9 GB"
         );
     }
 
@@ -304,7 +383,7 @@ mod tests {
             lines,
             [
                 "DR-40X (unregistered, suggested: recordings)",
-                "  sda1     DR-40X (unregistered, suggested: recordings)  exfat, 31 GB",
+                "  sda1     DR-40X (unregistered, suggested: recordings)  exfat, 31.9 GB",
                 "  2 recordings in 3 files (dr-40x)",
                 "",
                 "  2026-03-02 22:06      8m19s  260302_0088.wav",
@@ -393,59 +472,6 @@ mod tests {
             lines[2],
             "  carries the marker 67e55044-10b1-426f-9247-bb680e5fe0c8"
         );
-    }
-
-    /// A context whose sources directory is `dir`, where fake sources can listen.
-    fn ctx_with_sources(dir: &std::path::Path) -> Ctx {
-        use crate::ctx::{FactsFlag, Globals, LibrarySocket, NodeFlag, PlaybackSocket, SourcesDir};
-        Ctx::with_target(
-            Globals {
-                facts: FactsFlag::given(Some(client_facts::FactsChoice::Node)),
-                node: NodeFlag(None),
-                socket: LibrarySocket(Some("ipc:///nonexistent/mdma-test/library.sock".into())),
-                playback_socket: PlaybackSocket(Some(
-                    "ipc:///nonexistent/mdma-test/playback.sock".into(),
-                )),
-                sources_dir: SourcesDir(Some(dir.to_path_buf())),
-            },
-            node_discovery::Target::LocalIpc,
-        )
-    }
-
-    fn description(name: &str, capabilities: &[Capability]) -> SourceResponse {
-        SourceResponse::Description(SourceDescription {
-            name: SourceName::new(name).unwrap(),
-            version: "1".into(),
-            proto: DESCRIBE_PROTO,
-            capabilities: capabilities.iter().copied().collect(),
-            writes: Default::default(),
-            config: None,
-        })
-    }
-
-    /// A fake source called `name` that describes itself with `capabilities` and answers
-    /// everything else with `reply`; the requests other than `Describe` it gets.
-    fn fake_source(
-        dir: &std::path::Path,
-        name: &str,
-        capabilities: &[Capability],
-        reply: SourceResponse,
-    ) -> std::sync::mpsc::Receiver<Vec<u8>> {
-        let (sent, received) = std::sync::mpsc::channel();
-        let describe = serde_json::to_vec(&description(name, capabilities)).unwrap();
-        let reply = serde_json::to_vec(&reply).unwrap();
-        crate::test_support::serve(
-            &format!("ipc://{}/{name}.sock", dir.display()),
-            move |request| match serde_json::from_slice(request) {
-                Ok(SourceRequest::Describe) => describe.clone(),
-                _ => {
-                    // The receiver may be gone: nobody wants the request.
-                    let _ = sent.send(request.to_vec());
-                    reply.clone()
-                }
-            },
-        );
-        received
     }
 
     #[test]
@@ -537,9 +563,117 @@ mod tests {
     fn the_usb_commands_parse() {
         assert_eq!(parses(&["usb", "devices"]), ["usb", "devices"]);
         assert_eq!(parses(&["usb", "show", "DR-40X"]), ["usb", "show"]);
+        assert_eq!(
+            parses(&["usb", "register", "DR-40X", "--role", "recordings"]),
+            ["usb", "register"]
+        );
+        assert_eq!(
+            parses(&[
+                "usb",
+                "register",
+                "sda1",
+                "--role",
+                "recordings",
+                "--name",
+                "Booth"
+            ]),
+            ["usb", "register"]
+        );
         usage_error(&["usb", "show"]);
-        usage_error(&["usb", "register", "DR-40X"]);
         usage_error(&["usb"]);
+    }
+
+    #[test]
+    fn registering_needs_a_device_a_role_and_a_good_one() {
+        // No role, no device, a role that is not one, a name that is not one.
+        usage_error(&["usb", "register", "DR-40X"]);
+        usage_error(&["usb", "register", "--role", "recordings"]);
+        let error = usage_error(&["usb", "register", "DR-40X", "--role", "recordingz"]);
+        assert!(error.contains("recordings"), "{error}");
+        let error = usage_error(&[
+            "usb",
+            "register",
+            "DR-40X",
+            "--role",
+            "recordings",
+            "--name",
+            " ",
+        ]);
+        assert!(error.contains("--name"), "{error}");
+    }
+
+    #[test]
+    fn the_register_arguments_are_read_in_any_order() {
+        assert_eq!(
+            run_arg::<RegisterArgs>(&["--name", "Booth", "DR-40X", "--role", "recordings"]),
+            Ok(RegisterArgs {
+                role: RoleChoice::Recordings,
+                profile: ProfileArg(None),
+                name: NameArg(Some("Booth".parse().unwrap())),
+                device: DeviceArg("DR-40X".parse().unwrap()),
+            })
+        );
+        assert_eq!(
+            run_arg::<RegisterArgs>(&["sda1", "--role", "recordings"]),
+            Ok(RegisterArgs {
+                role: RoleChoice::Recordings,
+                profile: ProfileArg(None),
+                name: NameArg(None),
+                device: DeviceArg("sda1".parse().unwrap()),
+            })
+        );
+    }
+
+    fn register_args(profile: Option<RecorderProfile>) -> RegisterArgs {
+        RegisterArgs {
+            role: RoleChoice::Recordings,
+            profile: ProfileArg(profile),
+            name: NameArg(None),
+            device: DeviceArg("DR-40X".parse().unwrap()),
+        }
+    }
+
+    #[test]
+    fn the_profile_is_read_by_its_name_and_defaults_to_the_dr40x() {
+        let with = |words: &[&str]| run_arg::<RegisterArgs>(words).unwrap();
+        for typed in ["dr-40x", "DR-40X"] {
+            let args = with(&["DR-40X", "--role", "recordings", "--profile", typed]);
+            assert_eq!(args.profile, ProfileArg(Some(RecorderProfile::Dr40x)));
+            assert_eq!(args.role(), Role::recordings(RecorderProfile::Dr40x));
+        }
+        let args = with(&["DR-40X", "--role", "recordings"]);
+        assert_eq!(args.profile, ProfileArg(None));
+        assert_eq!(args.role(), Role::recordings(RecorderProfile::Dr40x));
+        let error = usage_error(&[
+            "usb",
+            "register",
+            "DR-40X",
+            "--role",
+            "recordings",
+            "--profile",
+            "dr-1",
+        ]);
+        assert!(error.contains("--profile"), "{error}");
+        assert!(error.contains("dr-40x"), "{error}");
+    }
+
+    #[test]
+    fn every_role_choice_is_the_word_of_the_role_it_stands_for() {
+        // The word the user types is the word the role is written with.
+        // Add a role here when it gets a choice (a match on `Role` below fails to compile
+        // until it has one).
+        let every_choice = [RoleChoice::Recordings];
+        for choice in every_choice {
+            let role = RegisterArgs {
+                role: choice,
+                ..register_args(None)
+            }
+            .role();
+            match role {
+                Role::Recordings { .. } => {}
+            }
+            assert_eq!(role.to_string().parse::<RoleChoice>(), Ok(choice));
+        }
     }
 
     #[test]
@@ -548,5 +682,113 @@ mod tests {
         assert!(text.contains("DEVICE"), "{text}");
         assert!(text.contains("mdma usb show DR-40X"), "{text}");
         assert!(help(&["usb", "--help"]).contains("devices"));
+        assert!(help(&["usb", "--help"]).contains("register"));
+        let text = help(&["usb", "register", "--help"]);
+        assert!(text.contains("--role"), "{text}");
+        assert!(text.contains("--name"), "{text}");
+        assert!(text.contains("--profile"), "{text}");
+        assert!(
+            text.contains("mdma usb register DR-40X --role recordings"),
+            "{text}"
+        );
+    }
+
+    fn registration(name: &str) -> Registration {
+        Registration {
+            id: "67e55044-10b1-426f-9247-bb680e5fe0c8".parse().unwrap(),
+            name: name.parse().unwrap(),
+            role: Role::recordings(RecorderProfile::Dr40x),
+            registered_at: "2026-12-01T10:30:00Z".parse().unwrap(),
+        }
+    }
+
+    #[test]
+    fn a_registered_medium_is_listed_with_its_role_and_name() {
+        let mut registered = entry("DR-40X");
+        registered.state = DeviceState::Registered {
+            registration: registration("DR-40X"),
+        };
+        assert_eq!(
+            device_line(&registered),
+            "sda1     Recordings: DR-40X (registered)  exfat, 31.9 GB"
+        );
+    }
+
+    #[test]
+    fn registering_says_what_was_registered_and_under_which_id() {
+        assert_eq!(
+            registered_line(&registration("DR-40X")),
+            "Registered DR-40X as recordings (id 67e55044-10b1-426f-9247-bb680e5fe0c8)"
+        );
+    }
+
+    #[test]
+    fn register_asks_the_devices_source_and_gets_the_registration_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let received = fake_source(
+            dir.path(),
+            "usb",
+            &[Capability::Devices],
+            SourceResponse::Devices(DevicesResponse::Registered {
+                registration: registration("Booth"),
+            }),
+        );
+        let ctx = ctx_with_sources(dir.path());
+        register(
+            RegisterArgs {
+                name: NameArg(Some("Booth".parse().unwrap())),
+                ..register_args(Some(RecorderProfile::Dr40x))
+            },
+            &ctx,
+        )
+        .unwrap();
+        let request: SourceRequest = serde_json::from_slice(&received.recv().unwrap()).unwrap();
+        let SourceRequest::Devices(request) = request else {
+            panic!("expected a Devices request, got {request:?}");
+        };
+        assert_eq!(
+            request,
+            DevicesRequest::Register {
+                device: "DR-40X".parse().unwrap(),
+                role: Role::recordings(RecorderProfile::Dr40x),
+                name: Some("Booth".parse().unwrap()),
+            }
+        );
+    }
+
+    #[test]
+    fn a_refused_registration_is_the_failure_with_the_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let _received = fake_source(
+            dir.path(),
+            "usb",
+            &[Capability::Devices],
+            SourceResponse::Devices(DevicesResponse::Error {
+                error: usb_protocol::DevicesError::NotFound {
+                    device: "DR-40X".parse().unwrap(),
+                },
+            }),
+        );
+        let failed = register(register_args(None), &ctx_with_sources(dir.path()));
+        assert_eq!(
+            crate::test_support::failure_text(failed),
+            "no attached device is named DR-40X"
+        );
+    }
+
+    #[test]
+    fn an_answer_that_is_not_a_registration_is_unexpected() {
+        let dir = tempfile::tempdir().unwrap();
+        let _received = fake_source(
+            dir.path(),
+            "usb",
+            &[Capability::Devices],
+            SourceResponse::Devices(DevicesResponse::Devices { devices: vec![] }),
+        );
+        let failed = register(register_args(None), &ctx_with_sources(dir.path()));
+        assert_eq!(
+            crate::test_support::failure_text(failed),
+            "Unexpected response from the devices source"
+        );
     }
 }

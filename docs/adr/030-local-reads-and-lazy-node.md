@@ -247,9 +247,14 @@ Where this conflicts with §4.1 ("connects and reconnects by itself"), the amend
 
 **Rule:** a connection-class failure (a send that fails, `Closed`, `ConnectionReset`) replaces the socket; the dialer is never trusted to recover.
 
-- **The gateway** keeps each backend (library, playback, ACID, admin, and every source) in a `BackendSlot`: a socket made on first use and forgotten on a connection failure (compare and drop, so a worker never drops a newer socket). A failed send is retried once on a fresh socket, because it never reached the service (nng 1.4 req0: a send completes on pipe assignment); a failed receive is never retried. The send timeout (1 s) is shorter than the clients' 5 s, so both send attempts fit inside one client request.
+- **`nng_transport::ReqSlot` is the mechanism** for every long-lived Req0 client of a service that can restart. It holds a socket made on first use and forgets it on a connection failure (compare and drop, so a worker never drops a newer socket). A failed send is retried once on a fresh socket, because it never reached the service (nng 1.4 req0: a send completes on pipe assignment); a failed receive is never retried. A slot's socket never resends and redials quickly (100 ms, backing off to 5 s); those reconnect options are the slot's own, and the sockets of `nng_transport::connect` keep NNG's defaults. The send timeout is shorter than the reply timeout, so both send attempts fit inside one request; each user states its budget (worst case: 2 x send + reply) and keeps it under the timeout of whoever waits for it.
+- **Users so far:** the gateway (each backend, `BackendSlot` is `ReqSlot` with the gateway's timeouts: 1 s send; 10 s reply for core services, 60 s for sources), `mdma-playback` to the audio source (`StreamClient`: 1 s send, 5 s reply, worst case 7 s, under the gateway's 10 s) and `AcidClient` (1 s send, 5 s reply). A service that is not up yet at startup is not an error: the dial is in the background, and a request made while it is down fails with an "unreachable" error that names the service.
+- **The library waits for ACID at startup.** A slot's send timeout would otherwise shorten the library's grace for a slow-starting ACID (the run script only checks that `mdma-acid` runs). The bootstrap read is retried while the error is `is_unreachable()`, with waits of 0.5, 1, 2 s and then every 4 s, until 30 s have passed (the attempts' own time counts); then startup fails with the ACID error. The clock is injected, so the tests do not sleep.
 - **Clients** follow the same rule (`Node::live` already drops a dead connection).
-- **Event subscribers** (SUB sockets, §4.1 and §4.5) are not covered yet: see the Sub0 bridges in the gateway, which have the same exposure.
+- **Not yet migrated** (each still trusts a plain socket or dialer):
+  - the library client playback uses to migrate a persisted queue at startup (`LibraryClient::connect_with_timeout`);
+  - `mdma-usb`'s connection to admin (`SharedSocket`);
+  - **event subscribers** (SUB sockets, §4.1 and §4.5), including the Sub0 bridges in the gateway, which have the same exposure.
 
 ## Related
 

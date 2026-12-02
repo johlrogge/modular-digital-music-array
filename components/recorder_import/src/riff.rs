@@ -46,6 +46,7 @@ impl StreamFormat {
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing {
     use super::StreamFormat;
+    use audio_fixtures::testkit::WavBuilder;
 
     /// What the DR-40X records: 24-bit, 96 kHz, stereo.
     pub const DR40X_FORMAT: StreamFormat = StreamFormat {
@@ -54,6 +55,17 @@ pub mod testing {
         bits_per_sample: 24,
         block_align: 6,
     };
+
+    /// A WAV file of this format with `audio_bytes` of silence: `fmt `, then `data`. Add chunks
+    /// before or after the audio with the builder.
+    pub fn take(format: StreamFormat, audio_bytes: usize) -> WavBuilder {
+        WavBuilder::new()
+            .channels(format.channels)
+            .rate(format.sample_rate)
+            .bits(format.bits_per_sample)
+            .block_align(format.block_align)
+            .data_bytes(vec![0u8; audio_bytes])
+    }
 }
 
 impl fmt::Display for StreamFormat {
@@ -206,55 +218,30 @@ pub fn parse_wav<R: Read + Seek>(source: &mut R) -> Result<WavInfo, RiffError> {
     })
 }
 
-/// Bytes of a WAV file with the given chunks, for tests: `RIFF`, `WAVE`, then the chunks.
-#[cfg(any(test, feature = "test-support"))]
-pub fn wav_bytes(chunks: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
-    let mut body = b"WAVE".to_vec();
-    for (id, data) in chunks {
-        body.extend_from_slice(*id);
-        body.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        body.extend_from_slice(data);
-        if data.len() % 2 == 1 {
-            body.push(0);
-        }
-    }
-    let mut file = b"RIFF".to_vec();
-    file.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    file.extend(body);
-    file
-}
-
-/// A PCM `fmt ` chunk body.
-#[cfg(any(test, feature = "test-support"))]
-pub fn fmt_body(format: StreamFormat) -> Vec<u8> {
-    let block_align = format.block_align;
-    let mut body = Vec::new();
-    body.extend_from_slice(&PCM.to_le_bytes());
-    body.extend_from_slice(&format.channels.to_le_bytes());
-    body.extend_from_slice(&format.sample_rate.to_le_bytes());
-    body.extend_from_slice(&(format.sample_rate * u32::from(block_align)).to_le_bytes());
-    body.extend_from_slice(&block_align.to_le_bytes());
-    body.extend_from_slice(&format.bits_per_sample.to_le_bytes());
-    body
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use audio_fixtures::testkit::WavFormat;
     use pretty_assertions::assert_eq;
     use std::io::Cursor;
 
-    use super::testing::DR40X_FORMAT as DR40X;
+    use super::testing::{take, DR40X_FORMAT as DR40X};
 
     fn parse(bytes: Vec<u8>) -> Result<WavInfo, RiffError> {
         parse_wav(&mut Cursor::new(bytes))
     }
 
     fn plain(audio_bytes: usize) -> Vec<u8> {
-        wav_bytes(&[
-            (b"fmt ", fmt_body(DR40X)),
-            (b"data", vec![0u8; audio_bytes]),
-        ])
+        take(DR40X, audio_bytes).build()
+    }
+
+    /// A tiny take followed by `count` tiny chunks.
+    fn with_junk(count: usize) -> Vec<u8> {
+        let mut wav = take(DR40X, 8);
+        for _ in 0..count {
+            wav = wav.trailing_chunk(b"junk", [0u8; 2]);
+        }
+        wav.build()
     }
 
     #[test]
@@ -276,12 +263,10 @@ mod tests {
     fn chunks_after_the_audio_are_named_in_order_and_the_data_size_stays_the_audios() {
         // What 260309_0094.wav looks like: a `cue ` chunk after the data, and more after it.
         let cue = vec![0u8; 4 + 24 * 3];
-        let bytes = wav_bytes(&[
-            (b"fmt ", fmt_body(DR40X)),
-            (b"data", vec![0u8; 600]),
-            (b"cue ", cue),
-            (b"LIST", vec![1u8; 31]),
-        ]);
+        let bytes = take(DR40X, 600)
+            .trailing_chunk(b"cue ", cue)
+            .trailing_chunk(b"LIST", vec![1u8; 31])
+            .build();
         let info = parse(bytes.clone()).unwrap();
         assert_eq!(info.data_size, 600);
         assert_eq!(
@@ -294,21 +279,35 @@ mod tests {
 
     #[test]
     fn chunks_before_the_audio_are_not_trailing() {
-        let bytes = wav_bytes(&[
-            (b"bext", vec![0u8; 602]),
-            (b"fmt ", fmt_body(DR40X)),
-            (b"data", vec![0u8; 8]),
-        ]);
+        let bytes = take(DR40X, 8)
+            .leading_chunk(b"bext", vec![0u8; 602])
+            .chunk(b"LIST", vec![0u8; 12])
+            .build();
         assert_eq!(parse(bytes).unwrap().trailing_chunks, []);
     }
 
     #[test]
+    fn a_chunk_before_fmt_is_read() {
+        // A broadcast WAV: bext, JUNK and iXML come before `fmt `.
+        let bytes = take(DR40X, 600)
+            .leading_chunk(b"bext", vec![0u8; 602])
+            .leading_chunk(b"JUNK", vec![0u8; 5])
+            .leading_chunk(b"iXML", vec![b'x'; 40])
+            .build();
+        assert_eq!(
+            parse(bytes).unwrap(),
+            WavInfo {
+                format: DR40X,
+                data_size: 600,
+                trailing_chunks: vec![],
+                file_len: 12 + (8 + 602) + (8 + 6) + (8 + 40) + 24 + 8 + 600,
+            }
+        );
+    }
+
+    #[test]
     fn an_odd_sized_chunk_is_followed_by_its_pad_byte() {
-        let bytes = wav_bytes(&[
-            (b"odd ", vec![7u8; 5]),
-            (b"fmt ", fmt_body(DR40X)),
-            (b"data", vec![0u8; 8]),
-        ]);
+        let bytes = take(DR40X, 8).leading_chunk(b"odd ", vec![7u8; 5]).build();
         assert_eq!(parse(bytes).unwrap().data_size, 8);
     }
 
@@ -354,44 +353,28 @@ mod tests {
             parse(b"RIFF\0\0\0\0AVI ".to_vec()),
             Err(RiffError::NotWave)
         ));
-        assert!(matches!(
-            parse(wav_bytes(&[(b"data", vec![0u8; 8])])),
-            Err(RiffError::NoFormat)
-        ));
-        assert!(matches!(
-            parse(wav_bytes(&[(b"fmt ", fmt_body(DR40X))])),
-            Err(RiffError::NoData)
-        ));
-        let mut compressed = fmt_body(DR40X);
-        compressed[0] = 3; // IEEE float
-        assert!(matches!(
-            parse(wav_bytes(&[(b"fmt ", compressed), (b"data", vec![0u8; 8])])),
-            Err(RiffError::BadFormat)
-        ));
+        let no_format = take(DR40X, 8).without_fmt().build();
+        assert!(matches!(parse(no_format), Err(RiffError::NoFormat)));
+        let no_data = take(DR40X, 0).without_data().build();
+        assert!(matches!(parse(no_data), Err(RiffError::NoData)));
+        let float = take(DR40X, 8).format(WavFormat::Float).build();
+        assert!(matches!(parse(float), Err(RiffError::BadFormat)));
     }
 
     #[test]
     fn a_second_data_chunk_is_refused() {
-        let bytes = wav_bytes(&[
-            (b"fmt ", fmt_body(DR40X)),
-            (b"data", vec![0u8; 8]),
-            (b"data", vec![0u8; 8]),
-        ]);
+        let bytes = take(DR40X, 8).trailing_chunk(b"data", [0u8; 8]).build();
         assert!(matches!(parse(bytes), Err(RiffError::DuplicateData)));
     }
 
     #[test]
     fn a_file_of_endless_tiny_chunks_is_refused_after_64() {
-        let mut chunks = vec![(b"fmt ", fmt_body(DR40X)), (b"data", vec![0u8; 8])];
-        chunks.extend((0..70).map(|_| (b"junk", vec![0u8; 2])));
         assert!(matches!(
-            parse(wav_bytes(&chunks)),
+            parse(with_junk(70)),
             Err(RiffError::TooManyChunks)
         ));
         // Sixty-odd is still read.
-        let mut ok = vec![(b"fmt ", fmt_body(DR40X)), (b"data", vec![0u8; 8])];
-        ok.extend((0..50).map(|_| (b"junk", vec![0u8; 2])));
-        assert_eq!(parse(wav_bytes(&ok)).unwrap().trailing_chunks.len(), 50);
+        assert_eq!(parse(with_junk(50)).unwrap().trailing_chunks.len(), 50);
     }
 
     #[test]
@@ -404,10 +387,7 @@ mod tests {
         let mut zero = DR40X;
         zero.block_align = 0;
         assert!(matches!(
-            parse(wav_bytes(&[
-                (b"fmt ", fmt_body(zero)),
-                (b"data", vec![0u8; 8])
-            ])),
+            parse(take(zero, 8).build()),
             Err(RiffError::BadFormat)
         ));
     }

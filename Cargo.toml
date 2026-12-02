@@ -8,6 +8,7 @@ members = [
     "components/acid_service",
     "components/admin_ipc_protocol",
     "components/audio_decoder",
+    "components/audio_fixtures",
     "components/audio_format",
     "components/audio_hash",
     "components/audio_metadata",
@@ -47,14 +48,18 @@ members = [
     "components/playlist_import",
     "components/private_file",
     "components/recorder_import",
+    "components/recordings_facts",
+    "components/recordings_protocol",
     "components/rekordbox_roundtrip",
     "components/rekordbox_xml",
     "components/removable_media",
+    "components/retry",
     "components/rpi_eeprom",
     "components/sequence_merge",
     "components/source_protocol",
     "components/storage_primitives",
     "components/stream_source_protocol",
+    "components/take_store",
     "components/track_formatter",
     "components/track_matcher",
     "components/usb_protocol",
@@ -83,7 +88,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.45.0"
+version = "0.46.0"
 edition = "2021"
 authors = ["MDMA Development Team"]
 license = "MIT"
@@ -136,15 +141,19 @@ playlist-edit = { path = "components/playlist_edit" }
 playlist-import = { path = "components/playlist_import" }
 private-file = { path = "components/private_file" }
 recorder-import = { path = "components/recorder_import" }
+recordings-facts = { path = "components/recordings_facts" }
+recordings-protocol = { path = "components/recordings_protocol" }
 rekordbox-roundtrip = { path = "components/rekordbox_roundtrip" }
 rekordbox-xml = { path = "components/rekordbox_xml" }
 removable-media = { path = "components/removable_media" }
+retry = { path = "components/retry" }
 rpi-eeprom = { path = "components/rpi_eeprom" }
 sequence-merge = { path = "components/sequence_merge" }
 service = { path = "bases/service" }
 source-protocol = { path = "components/source_protocol" }
 storage_primitives = { path = "components/storage_primitives" }
 stream-source-protocol = { path = "components/stream_source_protocol" }
+take-store = { path = "components/take_store" }
 track-formatter = { path = "components/track_formatter" }
 track-matcher = { path = "components/track_matcher" }
 usb-protocol = { path = "components/usb_protocol" }
@@ -157,7 +166,7 @@ bevy = "=0.19.0"
 bevy_egui = "=0.40.1"
 chrono = "0.4"
 chrono-tz = "0.10"
-clap ={ version = "4.5", features = ["derive", "env"] }
+clap = { version = "4.5", features = ["derive", "env"] }
 clap_complete = "4"
 claxon = "0.4"
 color-eyre = "0.6"
