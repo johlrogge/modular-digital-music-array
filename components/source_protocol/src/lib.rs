@@ -7,6 +7,7 @@
 pub use library_ipc_protocol::LayerName;
 use library_ipc_protocol::{PlaylistName, PlaylistVersion, StoredPlaylist};
 pub use playback_primitives::SourceName;
+pub use recordings_protocol::{RecordingsRequest, RecordingsResponse};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -174,6 +175,10 @@ pub enum SourceRequest {
     /// A request about the removable media attached to the node (ADR-039 §4.3). Needs
     /// `Capability::Devices`. Answer with `SourceResponse::Devices`.
     Devices(DevicesRequest),
+
+    /// A request about importing a recorder's card (ADR-039 §8). Needs
+    /// `Capability::Recordings`. Answer with `SourceResponse::Recordings`.
+    Recordings(RecordingsRequest),
 }
 
 /// What a `SourceRequest` is, without its arguments.
@@ -207,11 +212,12 @@ pub enum RequestKind {
     GetConfig,
     SetConfig,
     Devices,
+    Recordings,
 }
 
 impl RequestKind {
     /// Every kind, in declaration order.
-    pub const ALL: [RequestKind; 24] = [
+    pub const ALL: [RequestKind; 25] = [
         RequestKind::Describe,
         RequestKind::Ping,
         RequestKind::GetQueueStatus,
@@ -236,6 +242,7 @@ impl RequestKind {
         RequestKind::GetConfig,
         RequestKind::SetConfig,
         RequestKind::Devices,
+        RequestKind::Recordings,
     ];
 
     /// Requests every source answers whatever its capabilities: describing and
@@ -273,6 +280,7 @@ impl SourceRequest {
             SourceRequest::GetConfig => RequestKind::GetConfig,
             SourceRequest::SetConfig { .. } => RequestKind::SetConfig,
             SourceRequest::Devices(_) => RequestKind::Devices,
+            SourceRequest::Recordings(_) => RequestKind::Recordings,
         }
     }
 }
@@ -305,6 +313,8 @@ pub enum Capability {
     Fetch,
     /// The removable media attached to the node (`SourceRequest::Devices`).
     Devices,
+    /// Importing a recorder's card (`SourceRequest::Recordings`).
+    Recordings,
     /// A capability this build does not know.
     #[serde(other)]
     Unknown,
@@ -312,7 +322,7 @@ pub enum Capability {
 
 impl Capability {
     /// Every capability this build knows. Not `Unknown`: that is what a build does not know.
-    pub const ALL: [Capability; 8] = [
+    pub const ALL: [Capability; 9] = [
         Capability::Purchases,
         Capability::PlaylistImport,
         Capability::PlaylistSync,
@@ -321,6 +331,7 @@ impl Capability {
         Capability::Search,
         Capability::Fetch,
         Capability::Devices,
+        Capability::Recordings,
     ];
 
     /// The requests this capability allows. The only definition of that mapping.
@@ -353,6 +364,7 @@ impl Capability {
             ],
             Capability::Config => &[RequestKind::GetConfig, RequestKind::SetConfig],
             Capability::Devices => &[RequestKind::Devices],
+            Capability::Recordings => &[RequestKind::Recordings],
             // Their requests are defined by a follow-up ADR.
             Capability::Resolve | Capability::Search | Capability::Fetch => &[],
             Capability::Unknown => &[],
@@ -682,6 +694,9 @@ pub enum SourceResponse {
 
     /// Result of a `Devices` request.
     Devices(DevicesResponse),
+
+    /// Result of a `Recordings` request.
+    Recordings(RecordingsResponse),
 
     /// Error response.
     Error(SourceError),
@@ -2183,6 +2198,7 @@ mod tests {
             GetConfig => 21,
             SetConfig => 22,
             Devices => 23,
+            Recordings => 24,
         }
     }
 
@@ -2222,11 +2238,12 @@ mod tests {
             | Capability::Resolve
             | Capability::Search
             | Capability::Fetch
-            | Capability::Devices => 1,
+            | Capability::Devices
+            | Capability::Recordings => 1,
             // Not listed: it stands for what this build does not know.
             Capability::Unknown => 0,
         };
-        assert_eq!(Capability::ALL.iter().map(|c| count(*c)).sum::<usize>(), 8);
+        assert_eq!(Capability::ALL.iter().map(|c| count(*c)).sum::<usize>(), 9);
         assert!(!Capability::ALL.contains(&Capability::Unknown));
         let distinct: BTreeSet<_> = Capability::ALL.iter().collect();
         assert_eq!(distinct.len(), Capability::ALL.len());
@@ -2284,6 +2301,7 @@ mod tests {
                 values: BTreeMap::new(),
             },
             SourceRequest::Devices(DevicesRequest::ListDevices),
+            SourceRequest::Recordings(RecordingsRequest::GetImportStatus),
         ];
         // The variant name is the Debug text up to its first non-letter.
         let variant_name = |request: &SourceRequest| {
@@ -2326,6 +2344,58 @@ mod tests {
             serde_json::to_value(Capability::Devices).unwrap(),
             serde_json::json!("devices")
         );
+    }
+
+    #[test]
+    fn a_recordings_request_travels_in_the_source_envelope_and_needs_the_recordings_capability() {
+        let request = SourceRequest::Recordings(RecordingsRequest::StartImport { device: None });
+        let json = serde_json::to_string(&request).unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"Recordings","op":"StartImport","device":null}"#
+        );
+        let parsed: SourceRequest = serde_json::from_str(&json).unwrap();
+        assert!(matches!(
+            parsed,
+            SourceRequest::Recordings(RecordingsRequest::StartImport { device: None })
+        ));
+        let status = SourceRequest::Recordings(RecordingsRequest::GetImportStatus);
+        assert_eq!(
+            serde_json::to_string(&status).unwrap(),
+            r#"{"type":"Recordings","op":"GetImportStatus"}"#
+        );
+
+        let with = |capabilities: &[Capability]| SourceDescription {
+            capabilities: capabilities.iter().copied().collect(),
+            ..sample_description()
+        };
+        assert!(with(&[Capability::Recordings]).allows(&request));
+        assert!(!with(&[Capability::Devices]).allows(&request));
+        assert!(!with(&[]).allows(&request));
+        assert!(!with(&[Capability::Recordings]).allows(&SourceRequest::GetImportStatus));
+        assert_eq!(
+            serde_json::to_value(Capability::Recordings).unwrap(),
+            serde_json::json!("recordings")
+        );
+    }
+
+    #[test]
+    fn a_recordings_response_roundtrips_in_the_source_envelope() {
+        let response = SourceResponse::Recordings(RecordingsResponse::ImportStatus {
+            status: recordings_protocol::ImportStatus::Idle,
+        });
+        let json = serde_json::to_string(&response).unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"Recordings","data":{"op":"ImportStatus","status":{"state":"idle"}}}"#
+        );
+        let parsed: SourceResponse = serde_json::from_str(&json).unwrap();
+        assert!(matches!(
+            parsed,
+            SourceResponse::Recordings(RecordingsResponse::ImportStatus {
+                status: recordings_protocol::ImportStatus::Idle
+            })
+        ));
     }
 
     #[test]
