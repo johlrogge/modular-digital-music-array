@@ -202,6 +202,8 @@ Proposed, 2026-11-30 (architect draft, revised the same day to Joakim's reframin
    - A render is refused with a typed error when free space would drop below the §5.5 margin.
 5. **Space.** Before an import, check free space for the planned takes (WAV size × 0.75) plus one staged WAV, with a margin. If there isn't enough, the import is refused with a typed error; it is never partly run.
 
+6. **Staging trust model (2026-12-02, slice 3b.4c).** Staging is never synced and never trusted. The hashes taken while a file is read from the card (SHA-256 and PcmHash, in the one copy pass) are the only trust anchor. A FLAC take is proven against them by ADR-037 check 5.3 (the rebuilt WAV hashes to the stage hash). A WAV kept as it is is re-hashed against the stage hash, then synced, before it is promoted; a mismatch is a copy mismatch and no take is made. When the streaming PcmHash cannot take a WAV (for instance `data` before `fmt `), its PcmHash is read from the staged file instead; a FLAC is still proven by 5.2 and 5.3 and a kept WAV by the re-hash.
+
 ### 6. Recordings role: identity
 
 1. **A take** is one stored file, and its entity is its `ContentHash`. Its facts are:

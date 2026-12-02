@@ -9,13 +9,13 @@ use std::io::{Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::Path;
 
-use music_primitives::AudioHash;
+use music_primitives::{AudioHash, CanonicalHash};
 use sha2::{Digest, Sha256};
 
 pub use pcm::{
     aiff_pcm_layout, aiff_pcm_layout_lenient, pcm_hash, pcm_hash_reader, pcm_info, pcm_info_reader,
     stream_info, stream_info_reader, AiffPcmLayout, ByteOrder, PcmHashError, PcmInfo,
-    SampleEncoding, Unsupported, FLAC_HASHABLE_BIT_DEPTHS,
+    SampleEncoding, Unsupported, WavPcmStreamHasher, FLAC_HASHABLE_BIT_DEPTHS,
 };
 
 mod aiff;
@@ -76,6 +76,26 @@ pub enum AudioHashError {
     },
     #[error("no audio payload")]
     NoAudio,
+}
+
+/// The ContentHash (SHA-256 of the bytes) of everything `reader` gives, read in 1 MiB buffers:
+/// the one way files and streams are hashed.
+pub fn content_hash_reader(mut reader: impl Read) -> std::io::Result<CanonicalHash> {
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 1024 * 1024];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => return Ok(CanonicalHash::from_sha256(hasher.finalize().into())),
+            Ok(n) => hasher.update(&buffer[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// [`content_hash_reader`] of the file at `path`.
+pub fn content_hash(path: &Path) -> std::io::Result<CanonicalHash> {
+    content_hash_reader(File::open(path)?)
 }
 
 /// Hash the audio payload of the file at `path`.
@@ -145,6 +165,47 @@ mod tests {
 
     fn payload() -> Vec<u8> {
         flac_frames(3)
+    }
+
+    #[test]
+    fn a_reader_hashes_to_the_sha256_of_what_it_gives() {
+        // sha256("abc"), and of nothing.
+        let hash = |bytes: &[u8]| content_hash_reader(bytes).unwrap().to_string();
+        assert_eq!(
+            hash(b"abc"),
+            "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            hash(b""),
+            "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        // Longer than one buffer.
+        let long = vec![7u8; 2 * 1024 * 1024 + 5];
+        let mut whole = Sha256::new();
+        whole.update(&long);
+        assert_eq!(
+            content_hash_reader(&long[..]).unwrap(),
+            CanonicalHash::from_sha256(whole.finalize().into())
+        );
+    }
+
+    #[test]
+    fn a_file_hashes_like_its_bytes_and_a_failing_reader_is_an_error() {
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("gone"))
+            }
+        }
+        assert!(content_hash_reader(Broken).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        std::fs::write(&path, b"abc").unwrap();
+        assert_eq!(
+            content_hash(&path).unwrap(),
+            content_hash_reader(&b"abc"[..]).unwrap()
+        );
+        assert!(content_hash(&dir.path().join("missing")).is_err());
     }
 
     #[test]

@@ -1,10 +1,13 @@
 //! The verified AIFF or WAV to FLAC encoder (ADR-037).
 //!
-//! [`encode_to_flac`] runs `flac -8 --keep-foreign-metadata --verify`,
+//! [`encode_to_flac`] runs `flac -8 --keep-foreign-metadata`,
 //! writes Vorbis comments and PICTURE blocks from the source's tag, then proves
 //! the result: stream properties equal, PcmHash equal, the original file
-//! rebuilt byte for byte, tag facts and pictures equal. Anything less is an
-//! [`EncodeError`]:
+//! rebuilt byte for byte, tag facts and pictures equal. (No `--verify`: the
+//! rebuild check compares every byte against the hash of the source, which is
+//! stronger; see ADR-037.) The source's two hashes are read from it in
+//! parallel ([`KnownSource`]), or given by whoever read the source already
+//! ([`Encoder::encode_known`]). Anything less is an [`EncodeError`]:
 //! - [`EncodeError::Refused`]: the file cannot be converted or verified; the
 //!   caller keeps the source as the blob it was;
 //! - [`EncodeError::Environment`]: the machine failed (no `flac`, disk I/O);
@@ -21,13 +24,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use audio_hash::{
-    pcm_hash, pcm_info, AudioHashError, Container, PcmHashError, PcmInfo, Unsupported,
-    FLAC_HASHABLE_BIT_DEPTHS,
+    content_hash, pcm_hash, pcm_info, AudioHashError, Container, PcmHashError, PcmInfo,
+    Unsupported, FLAC_HASHABLE_BIT_DEPTHS,
 };
-use library_ingestion::compute_hash;
 use library_ingestion::fact_generator::tag_facts;
 use music_facts::{ContentHash, FactSource, MusicValue};
-use music_primitives::PcmHash;
+use music_primitives::{CanonicalHash, PcmHash};
 use storage_primitives::ByteSize;
 
 mod flac_tool;
@@ -72,52 +74,90 @@ pub fn encode_aiff_to_flac(src: &Path, staging_dir: &Path) -> Result<Verified, E
     encode_to_flac(src, staging_dir)
 }
 
-/// One timed piece of an encode, named after the code it runs. In the order they run; a refusal
-/// ends the sequence early, so a refused file reports only some of them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// One timed piece of an encode, named after the code it runs. Ordered as they are reported (the
+/// order they run in, but for the four of the parallel checks, which overlap); a refusal ends the
+/// sequence early, so a refused file reports only some of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Phase {
     /// `pcm_info` of the source: the header, and what it is (AIFF or WAV, depth).
     ReadSource,
-    /// `pcm_hash` of the source: a full read.
-    PcmHashSource,
+    /// The two reads of the source (in parallel) for its ContentHash and PcmHash. Only
+    /// [`Encoder::encode`] has it: [`Encoder::encode_known`] is given them.
+    HashSource,
     /// The tag facts of the source.
     TagFactsSource,
-    /// `compute_hash` of the source (its ContentHash): a full read.
-    HashSource,
-    /// `flac -8 --keep-foreign-metadata --verify`.
+    /// `flac -8 --keep-foreign-metadata`.
     Encode,
     /// `tags::write_from`: the Vorbis comments and pictures (lofty may rewrite the FLAC).
     Tag,
     /// Check 5.1: STREAMINFO equals the source's header.
     StreamInfo,
-    /// Check 5.2: `pcm_hash` of the FLAC (claxon, a full decode).
+    /// Check 5.2: `pcm_hash` of the FLAC (claxon, a full decode). Runs beside [`Phase::Rebuild`]
+    /// and [`Phase::HashFlac`].
     PcmHashFlac,
-    /// Check 5.3, first half: `flac -d` rebuilds the source.
+    /// Check 5.3, first half: `flac -d` rebuilds the source. Runs beside the other checks.
     Rebuild,
     /// Check 5.3, second half: the hash of the rebuilt source.
     HashRebuilt,
+    /// The hash of the FLAC (the blob's entity key): a full read, beside the checks (a decode
+    /// of it by claxon cannot also hash the file, as it skips the metadata and seeks).
+    HashFlac,
     /// Check 5.4 and the picture check: tag facts and pictures of the FLAC.
     CheckTags,
-    /// The hash of the FLAC (the blob's entity key): a full read.
-    HashFlac,
 }
 
 impl Phase {
+    /// Every phase, in the order they are reported.
+    pub const ALL: [Phase; 11] = [
+        Phase::ReadSource,
+        Phase::HashSource,
+        Phase::TagFactsSource,
+        Phase::Encode,
+        Phase::Tag,
+        Phase::StreamInfo,
+        Phase::PcmHashFlac,
+        Phase::Rebuild,
+        Phase::HashRebuilt,
+        Phase::HashFlac,
+        Phase::CheckTags,
+    ];
+
+    /// Whether the phase named `name` (see [`Phase::name`]) runs in parallel with others.
+    pub fn name_runs_in_parallel(name: &str) -> bool {
+        Phase::ALL
+            .into_iter()
+            .any(|phase| phase.name() == name && phase.runs_in_parallel())
+    }
+
+    /// Whether the phase runs beside others (the checks after 5.1), so that its start and end
+    /// interleave with theirs.
+    pub fn runs_in_parallel(self) -> bool {
+        match self {
+            Phase::PcmHashFlac | Phase::Rebuild | Phase::HashRebuilt | Phase::HashFlac => true,
+            Phase::ReadSource
+            | Phase::HashSource
+            | Phase::TagFactsSource
+            | Phase::Encode
+            | Phase::Tag
+            | Phase::StreamInfo
+            | Phase::CheckTags => false,
+        }
+    }
+
     /// The name in logs.
     pub fn name(self) -> &'static str {
         match self {
             Phase::ReadSource => "read_source",
-            Phase::PcmHashSource => "pcm_hash_source",
-            Phase::TagFactsSource => "tag_facts_source",
             Phase::HashSource => "hash_source",
+            Phase::TagFactsSource => "tag_facts_source",
             Phase::Encode => "encode",
             Phase::Tag => "tag",
             Phase::StreamInfo => "stream_info",
             Phase::PcmHashFlac => "pcm_hash_flac",
             Phase::Rebuild => "rebuild",
             Phase::HashRebuilt => "hash_rebuilt",
-            Phase::CheckTags => "check_tags",
             Phase::HashFlac => "hash_flac",
+            Phase::CheckTags => "check_tags",
         }
     }
 }
@@ -125,10 +165,13 @@ impl Phase {
 /// Who is told when each [`Phase`] of an encode starts and ends, also when it ends in a refusal
 /// or an error (the time was spent). The encoder has no clock: the observer takes the time.
 ///
+/// The checks run in parallel, so these are called from several threads (`Sync`) and phases
+/// overlap: an observer keeps each phase's start apart, and takes the times itself.
+///
 /// `finished` is given the staged FLAC once there is one to name (from the phase that writes it
 /// on). Only a test has a use for it, to damage the file and see the checks catch it; the
 /// observer cannot stop the encode.
-pub trait EncodeObserver {
+pub trait EncodeObserver: Sync {
     fn started(&self, phase: Phase);
     fn finished(&self, phase: Phase, staged_flac: Option<&Path>);
 }
@@ -209,6 +252,9 @@ impl Encoder {
     /// name only once verified, so encodes of the same content at the same
     /// time do not trample each other. On every path the staging directory
     /// keeps nothing but the returned FLAC.
+    ///
+    /// The source's hashes are read from it (two reads in parallel), then this is
+    /// [`encode_known`](Self::encode_known).
     pub fn encode(&self, src: &Path, staging_dir: &Path) -> Result<Verified, EncodeError> {
         self.encode_observed(src, staging_dir, &NoObserver)
     }
@@ -220,30 +266,72 @@ impl Encoder {
         staging_dir: &Path,
         observer: &dyn EncodeObserver,
     ) -> Result<Verified, EncodeError> {
-        // Absolute paths: flac must never take a name for an option.
-        let src = std::path::absolute(src).map_err(|e| {
-            Refusal::new(
-                RefusalReason::UnreadableSource,
-                format!("{}: {e}", src.display()),
-            )
-        })?;
-        let source = read_source(&src, observer)?;
+        let src = absolute_source(src)?;
+        let info = read_source(&src, observer)?;
+        let known = timed(observer, Phase::HashSource, None, || known_source(&src))?;
+        self.encode_checked(&src, staging_dir, info, known, observer)
+    }
+
+    /// [`encode`](Self::encode) of a source whose hashes (and length) the caller took while it
+    /// read it, with a pass over it that the caller made anyway (a copy). Nothing here reads the
+    /// source but `flac`: if the file is not what `known` says, the checks refuse the FLAC.
+    pub fn encode_known(
+        &self,
+        src: &Path,
+        staging_dir: &Path,
+        known: KnownSource,
+    ) -> Result<Verified, EncodeError> {
+        self.encode_known_observed(src, staging_dir, known, &NoObserver)
+    }
+
+    /// [`encode_known`](Self::encode_known), telling `observer` when each [`Phase`] starts and ends.
+    pub fn encode_known_observed(
+        &self,
+        src: &Path,
+        staging_dir: &Path,
+        known: KnownSource,
+        observer: &dyn EncodeObserver,
+    ) -> Result<Verified, EncodeError> {
+        let src = absolute_source(src)?;
+        let info = read_source(&src, observer)?;
+        self.encode_checked(&src, staging_dir, info, known, observer)
+    }
+
+    /// The one path both come to: `info` is what the header of the source says, `known` what the
+    /// hashes say.
+    fn encode_checked(
+        &self,
+        src: &Path,
+        staging_dir: &Path,
+        info: SourceInfo,
+        known: KnownSource,
+        observer: &dyn EncodeObserver,
+    ) -> Result<Verified, EncodeError> {
+        let tag_facts = timed(observer, Phase::TagFactsSource, None, || {
+            tag_facts(src, &comparison_source())
+        })
+        .map_err(|e| Refusal::new(RefusalReason::UnreadableSource, format!("tags: {e}")))?;
+        let source = Source {
+            info,
+            known,
+            tag_facts,
+        };
         self.tool.ensure_usable()?;
 
         let staging = std::path::absolute(staging_dir)
             .and_then(|dir| fs::create_dir_all(&dir).map(|()| dir))
             .map_err(|e| EnvironmentError::Staging(format!("{}: {e}", staging_dir.display())))?;
-        let hex = source.content_hash.hex();
+        let hex = source.known.content_hash.hex();
         let unique = unique_suffix();
         let staged = Staged {
             flac: staging.join(format!("{hex}.{unique}.encoding.flac")),
-            rebuilt: staging.join(format!("{hex}.{unique}.rebuilt.{}", source.extension)),
+            rebuilt: staging.join(format!("{hex}.{unique}.rebuilt.{}", source.info.extension)),
         };
         let final_path = staging.join(format!("{hex}.flac"));
 
         // A full disk must not look like a bad file: check before, and again
         // when something failed.
-        let need = ByteSize::new(source.bytes)
+        let need = ByteSize::new(source.known.bytes)
             .saturating_mul(2)
             .saturating_add(SPACE_MARGIN);
         let free = (self.free_space)(&staging).map_err(|e| {
@@ -257,7 +345,7 @@ impl Encoder {
             .into());
         }
 
-        self.encode_staged(&src, source, &staged, &final_path, observer)
+        self.encode_staged(src, source, &staged, &final_path, observer)
             .map_err(|e| self.blame_the_disk(e, &staging))
     }
 
@@ -278,11 +366,7 @@ impl Encoder {
             tags::write_from(src, &staged.flac)
         })?;
 
-        accept(&self.tool, src, &source, staged, observer)?;
-
-        let (flac_content_hash, flac_bytes) = timed(observer, Phase::HashFlac, flac, || {
-            Ok::<_, EnvironmentError>((staged_hash(&staged.flac)?, staged_len(&staged.flac)?))
-        })?;
+        let (flac_content_hash, flac_bytes) = accept(&self.tool, src, &source, staged, observer)?;
         fs::rename(&staged.flac, final_path)
             .map_err(|e| EnvironmentError::StagedFile(format!("{}: {e}", final_path.display())))?;
         // `staged` still names the work file, which the rename has moved away:
@@ -290,11 +374,11 @@ impl Encoder {
 
         Ok(Verified {
             flac_path: final_path.to_path_buf(),
-            pcm_hash: source.pcm_hash,
-            source_content_hash: source.content_hash,
-            flac_content_hash,
+            pcm_hash: source.known.pcm_hash,
+            source_content_hash: source.known.content_hash.into(),
+            flac_content_hash: flac_content_hash.into(),
             tag_facts: source.tag_facts.into_iter().map(|(v, _)| v).collect(),
-            source_bytes: source.bytes,
+            source_bytes: source.known.bytes,
             flac_bytes,
         })
     }
@@ -328,15 +412,30 @@ fn unique_suffix() -> String {
     )
 }
 
+/// What the hashes say about a source: the ContentHash and the PcmHash of the file, and its
+/// length. Whoever read the file once already (a copy from a card) hands them to
+/// [`Encoder::encode_known`], and no pass over the source is made again. They are not trusted
+/// against the file: the FLAC is proved against them (PcmHash equal, the rebuilt file hashing to
+/// `content_hash`), so a file that is not what they say is refused.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KnownSource {
+    pub content_hash: CanonicalHash,
+    pub pcm_hash: PcmHash,
+    pub bytes: u64,
+}
+
 /// What is known of the source before anything is encoded.
 struct Source {
+    info: SourceInfo,
+    known: KnownSource,
+    tag_facts: Vec<(MusicValue, FactSource)>,
+}
+
+/// What the header of the source says.
+struct SourceInfo {
     info: PcmInfo,
     /// `aiff` or `wav`: flac rebuilds the file as the kind it came from.
     extension: &'static str,
-    pcm_hash: PcmHash,
-    content_hash: ContentHash,
-    tag_facts: Vec<(MusicValue, FactSource)>,
-    bytes: u64,
 }
 
 /// The source of the tag facts compared in check 5.4. Both sides use it, so
@@ -345,11 +444,21 @@ fn comparison_source() -> FactSource {
     FactSource::new("lossless-encoder", env!("CARGO_PKG_VERSION"), "Acceptance")
 }
 
-/// Read what the acceptance needs from the source, refusing what cannot be
-/// verified. Runs no external program.
-fn read_source(src: &Path, observer: &dyn EncodeObserver) -> Result<Source, Refusal> {
-    let info =
-        timed(observer, Phase::ReadSource, None, || pcm_info(src)).map_err(source_refusal)?;
+/// An absolute path: flac must never take a name for an option.
+fn absolute_source(src: &Path) -> Result<PathBuf, Refusal> {
+    std::path::absolute(src).map_err(|e| {
+        Refusal::new(
+            RefusalReason::UnreadableSource,
+            format!("{}: {e}", src.display()),
+        )
+    })
+}
+
+/// Read what the header of the source says, refusing what cannot be verified. Reads only the
+/// header and runs no external program.
+fn read_source(src: &Path, observer: &dyn EncodeObserver) -> Result<SourceInfo, Refusal> {
+    let info = timed(observer, Phase::ReadSource, None, || pcm_info(src))
+        .map_err(|e| Refusal::from(&e))?;
     let extension = match info.container {
         Container::Aiff => "aiff",
         Container::Wav => "wav",
@@ -369,52 +478,56 @@ fn read_source(src: &Path, observer: &dyn EncodeObserver) -> Result<Source, Refu
             ),
         ));
     }
-    let pcm_hash =
-        timed(observer, Phase::PcmHashSource, None, || pcm_hash(src)).map_err(source_refusal)?;
-    let tag_facts = timed(observer, Phase::TagFactsSource, None, || {
-        tag_facts(src, &comparison_source())
-    })
-    .map_err(|e| Refusal::new(RefusalReason::UnreadableSource, format!("tags: {e}")))?;
-    let content_hash =
-        timed(observer, Phase::HashSource, None, || compute_hash(src)).map_err(unreadable)?;
-    let bytes = fs::metadata(src).map_err(unreadable)?.len();
-    Ok(Source {
-        info,
-        extension,
+    Ok(SourceInfo { info, extension })
+}
+
+/// The hashes of the source (the library path, which has not read it before): the ContentHash
+/// and the PcmHash are two reads of it in parallel, as the one that is a decode of the AIFF
+/// or WAV is the slower of the two and the page cache serves both.
+fn known_source(src: &Path) -> Result<KnownSource, Refusal> {
+    let (content, pcm) = std::thread::scope(|scope| {
+        let content = scope.spawn(|| content_hash(src));
+        let pcm = pcm_hash(src);
+        (joined(content), pcm)
+    });
+    // The refusal of the audio first, as when the header was read before the file was hashed.
+    let pcm_hash = pcm.map_err(|e| Refusal::from(&e))?;
+    Ok(KnownSource {
+        content_hash: content.map_err(unreadable)?,
         pcm_hash,
-        content_hash,
-        tag_facts,
-        bytes,
+        bytes: fs::metadata(src).map_err(unreadable)?.len(),
     })
 }
 
 /// What `PcmHash` says about the source, as a reason. Exhaustive: a new
 /// `Unsupported` must be placed here.
-fn source_refusal(e: PcmHashError) -> Refusal {
-    let reason = match &e {
-        PcmHashError::Unsupported(why) => match why {
-            Unsupported::MoreThanTwoChannels => RefusalReason::TooManyChannels,
-            Unsupported::CompressedAiffC => RefusalReason::FloatOrCompressed,
-            Unsupported::SampleSizeOver32 => RefusalReason::UnsupportedDepth,
-            Unsupported::NonIntegerRate => RefusalReason::NonIntegerRate,
-            Unsupported::Mp3Lossy
-            | Unsupported::Mp4
-            | Unsupported::StreamInfoContainer
-            | Unsupported::NotAiff
-            | Unsupported::WavUnknownSubFormat
-            | Unsupported::WavNonPcmSubFormat
-            | Unsupported::WavFloat
-            | Unsupported::WavNonPcmFormat
-            | Unsupported::WavContainerOver4Bytes
-            | Unsupported::FlacDecoder(_) => RefusalReason::UnsupportedFormat,
-        },
-        PcmHashError::Container(_)
-        | PcmHashError::Decode(_)
-        | PcmHashError::Md5Mismatch
-        | PcmHashError::SampleCountMismatch { .. }
-        | PcmHashError::DecoderPanic => RefusalReason::UnreadableSource,
-    };
-    Refusal::new(reason, e)
+impl From<&PcmHashError> for Refusal {
+    fn from(e: &PcmHashError) -> Self {
+        let reason = match e {
+            PcmHashError::Unsupported(why) => match why {
+                Unsupported::MoreThanTwoChannels => RefusalReason::TooManyChannels,
+                Unsupported::CompressedAiffC => RefusalReason::FloatOrCompressed,
+                Unsupported::SampleSizeOver32 => RefusalReason::UnsupportedDepth,
+                Unsupported::NonIntegerRate => RefusalReason::NonIntegerRate,
+                Unsupported::Mp3Lossy
+                | Unsupported::Mp4
+                | Unsupported::StreamInfoContainer
+                | Unsupported::NotAiff
+                | Unsupported::WavUnknownSubFormat
+                | Unsupported::WavNonPcmSubFormat
+                | Unsupported::WavFloat
+                | Unsupported::WavNonPcmFormat
+                | Unsupported::WavContainerOver4Bytes
+                | Unsupported::FlacDecoder(_) => RefusalReason::UnsupportedFormat,
+            },
+            PcmHashError::Container(_)
+            | PcmHashError::Decode(_)
+            | PcmHashError::Md5Mismatch
+            | PcmHashError::SampleCountMismatch { .. }
+            | PcmHashError::DecoderPanic => RefusalReason::UnreadableSource,
+        };
+        Refusal::new(reason, e)
+    }
 }
 
 /// The source could not be read.
@@ -424,8 +537,8 @@ fn unreadable(e: impl std::fmt::Display) -> Refusal {
 
 /// ContentHash of a file this encoder wrote: failing to read it is the
 /// machine's doing.
-fn staged_hash(path: &Path) -> Result<ContentHash, EnvironmentError> {
-    compute_hash(path).map_err(|e| EnvironmentError::StagedFile(format!("{}: {e}", path.display())))
+fn staged_hash(path: &Path) -> Result<CanonicalHash, EnvironmentError> {
+    content_hash(path).map_err(|e| EnvironmentError::StagedFile(format!("{}: {e}", path.display())))
 }
 
 fn staged_len(path: &Path) -> Result<u64, EnvironmentError> {
@@ -449,27 +562,54 @@ impl Drop for Staged {
     }
 }
 
-/// ADR-037 decision 5, every check on the final file.
+/// ADR-037 decision 5, every check on the final file; the hash and length of the FLAC (the
+/// blob's entity key) if it passes them.
+///
+/// After 5.1, the long checks read the FLAC (or rebuild from it) independently, so they run
+/// in parallel: 5.2 (claxon decode), 5.3 (`flac -d`, then the hash of what it wrote) and
+/// the hash of the FLAC. The refusal is the first of 5.2, 5.3, then 5.4 and the pictures, as
+/// when they ran in turn; the hash of the FLAC is the machine's to fail, and last.
 fn accept(
     tool: &FlacTool,
     src: &Path,
     source: &Source,
     staged: &Staged,
     observer: &dyn EncodeObserver,
-) -> Result<(), EncodeError> {
+) -> Result<(CanonicalHash, u64), EncodeError> {
     let flac = Some(staged.flac.as_path());
     timed(observer, Phase::StreamInfo, flac, || {
-        check_stream_info(&source.info, &staged.flac)
+        check_stream_info(&source.info.info, &staged.flac)
     })?;
-    timed(observer, Phase::PcmHashFlac, flac, || {
-        check_pcm_hash(&source.pcm_hash, &staged.flac)
-    })?;
-    check_rebuild(tool, &source.content_hash, staged, observer)?;
+    let (pcm, rebuild, hashed) = std::thread::scope(|scope| {
+        let pcm = scope.spawn(|| {
+            timed(observer, Phase::PcmHashFlac, flac, || {
+                check_pcm_hash(&source.known.pcm_hash, &staged.flac)
+            })
+        });
+        let rebuild =
+            scope.spawn(|| check_rebuild(tool, &source.known.content_hash, staged, observer));
+        let hashed = scope.spawn(|| {
+            timed(observer, Phase::HashFlac, flac, || {
+                Ok::<_, EnvironmentError>((staged_hash(&staged.flac)?, staged_len(&staged.flac)?))
+            })
+        });
+        (joined(pcm), joined(rebuild), joined(hashed))
+    });
+    pcm?;
+    rebuild?;
     timed(observer, Phase::CheckTags, flac, || {
         check_tag_facts(&source.tag_facts, &staged.flac)?;
         tags::check_pictures(src, &staged.flac)?;
         Ok::<(), EncodeError>(())
-    })
+    })?;
+    Ok(hashed?)
+}
+
+/// The result of a check thread; a panic in it is the panic of the caller.
+fn joined<T>(handle: std::thread::ScopedJoinHandle<'_, T>) -> T {
+    handle
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 /// 5.1: the source's header (COMM, `fmt `) and STREAMINFO agree on channels,
@@ -531,11 +671,14 @@ fn check_pcm_hash(want: &PcmHash, flac: &Path) -> Result<(), EncodeError> {
 /// 5.3: `flac -d --keep-foreign-metadata` rebuilds the source byte for byte.
 fn check_rebuild(
     tool: &FlacTool,
-    want: &ContentHash,
+    want: &CanonicalHash,
     staged: &Staged,
     observer: &dyn EncodeObserver,
 ) -> Result<(), EncodeError> {
     let flac = Some(staged.flac.as_path());
+    // The rebuilt file is written, then hashed: flac 1.5.0 refuses `--keep-foreign-metadata`
+    // when decoding to stdout ("cannot be used when decoding from stdin or to stdout"), so it
+    // cannot be piped into the hash.
     timed(observer, Phase::Rebuild, flac, || {
         tool.decode(&staged.flac, &staged.rebuilt)
     })?;

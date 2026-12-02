@@ -96,38 +96,17 @@ impl FlacTool {
         Ok(())
     }
 
-    /// `flac -8 --keep-foreign-metadata --verify -o out src`. `-f` replaces a
-    /// leftover of a crashed run; `-s` keeps stderr to the errors.
+    /// `flac -8 --keep-foreign-metadata -o out src`. `-f` replaces a leftover
+    /// of a crashed run; `-s` keeps stderr to the errors. No `--verify`: the
+    /// rebuild check (`flac -d`, then the hash of what it wrote against the
+    /// hash of the source) is stronger (ADR-037, 2026-12-02).
     pub fn encode(&self, src: &Path, out: &Path) -> Result<(), EncodeError> {
-        self.run(
-            [
-                OsStr::new("-8"),
-                OsStr::new("-s"),
-                OsStr::new("-f"),
-                OsStr::new("--keep-foreign-metadata"),
-                OsStr::new("--verify"),
-                OsStr::new("-o"),
-                out.as_os_str(),
-                src.as_os_str(),
-            ],
-            RefusalReason::EncoderFailed,
-        )
+        self.run(encode_args(src, out), RefusalReason::EncoderFailed)
     }
 
     /// `flac -d --keep-foreign-metadata -o out flac`.
     pub fn decode(&self, flac: &Path, out: &Path) -> Result<(), EncodeError> {
-        self.run(
-            [
-                OsStr::new("-d"),
-                OsStr::new("-s"),
-                OsStr::new("-f"),
-                OsStr::new("--keep-foreign-metadata"),
-                OsStr::new("-o"),
-                out.as_os_str(),
-                flac.as_os_str(),
-            ],
-            RefusalReason::RebuildMismatch,
-        )
+        self.run(decode_args(flac, out), RefusalReason::RebuildMismatch)
     }
 
     /// Run flac to the end and report. `failure` is the refusal for a flac that
@@ -156,6 +135,30 @@ impl FlacTool {
         }
         Err(Refusal::new(failure, detail).into())
     }
+}
+
+fn encode_args<'a>(src: &'a Path, out: &'a Path) -> [&'a OsStr; 7] {
+    [
+        OsStr::new("-8"),
+        OsStr::new("-s"),
+        OsStr::new("-f"),
+        OsStr::new("--keep-foreign-metadata"),
+        OsStr::new("-o"),
+        out.as_os_str(),
+        src.as_os_str(),
+    ]
+}
+
+fn decode_args<'a>(flac: &'a Path, out: &'a Path) -> [&'a OsStr; 7] {
+    [
+        OsStr::new("-d"),
+        OsStr::new("-s"),
+        OsStr::new("-f"),
+        OsStr::new("--keep-foreign-metadata"),
+        OsStr::new("-o"),
+        out.as_os_str(),
+        flac.as_os_str(),
+    ]
 }
 
 /// Have the kernel kill the child with SIGKILL when the thread that started it
@@ -194,6 +197,53 @@ mod tests {
         assert_eq!(parse_version(""), None);
         assert_eq!(parse_version("flac one.two"), None);
         assert_eq!(parse_version("echo (GNU coreutils) 9.5"), None);
+    }
+
+    fn strings(args: [&OsStr; 7]) -> Vec<String> {
+        args.iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn encode_runs_level_8_with_foreign_metadata_and_no_verify() {
+        let args = strings(encode_args(
+            Path::new("/in/a.wav"),
+            Path::new("/out/a.flac"),
+        ));
+        assert_eq!(
+            args,
+            [
+                "-8",
+                "-s",
+                "-f",
+                "--keep-foreign-metadata",
+                "-o",
+                "/out/a.flac",
+                "/in/a.wav"
+            ]
+        );
+        assert!(!args.iter().any(|a| a == "--verify"));
+    }
+
+    #[test]
+    fn decode_keeps_foreign_metadata_to_rebuild_the_source() {
+        let args = strings(decode_args(
+            Path::new("/in/a.flac"),
+            Path::new("/out/a.wav"),
+        ));
+        assert_eq!(
+            args,
+            [
+                "-d",
+                "-s",
+                "-f",
+                "--keep-foreign-metadata",
+                "-o",
+                "/out/a.wav",
+                "/in/a.flac"
+            ]
+        );
     }
 
     #[test]

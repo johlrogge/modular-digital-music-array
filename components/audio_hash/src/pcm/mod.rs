@@ -18,7 +18,10 @@ use crate::{sniff, AudioHashError, Container, BUF_SIZE};
 mod aiff;
 mod flac;
 mod raw;
+mod stream;
 mod wav;
+
+pub use stream::WavPcmStreamHasher;
 
 #[cfg(test)]
 mod builder_tests;

@@ -46,6 +46,14 @@ pub struct CanonicalHash(ContentHash);
 pub struct NotCanonical(pub ContentHash);
 
 impl CanonicalHash {
+    /// The hash of a SHA-256 digest.
+    pub fn from_sha256(digest: [u8; 32]) -> Self {
+        Self(ContentHash(crate::prefixed_hash::render(
+            CANONICAL_PREFIX,
+            digest,
+        )))
+    }
+
     pub fn as_str(&self) -> &str {
         self.0.as_str()
     }
@@ -117,6 +125,17 @@ mod tests {
 
     fn hex64() -> String {
         "0123456789abcdef".repeat(4)
+    }
+
+    #[test]
+    fn a_digest_is_a_canonical_hash() {
+        let digest: [u8; 32] = std::array::from_fn(|i| (i * 8 + 1) as u8);
+        let hash = CanonicalHash::from_sha256(digest);
+        assert!(hash.as_str().starts_with("sha256:01091119"));
+        assert_eq!(
+            CanonicalHash::try_from(ContentHash::new(hash.as_str())),
+            Ok(hash)
+        );
     }
 
     #[rstest]

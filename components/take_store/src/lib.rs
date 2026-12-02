@@ -6,27 +6,32 @@
 //! stop, and what to write to the library are the caller's.
 //!
 //! **Crash order** (brief §3, steps 1 to 4 and 7): the copy goes to `staging/copy-<pid>-<n>.partial`
-//! and is renamed to `staging/<hex>.wav` once complete and synced; encoding happens in `staging/`;
-//! the take is renamed into `takes/` and the directory synced. Nothing in `staging/` outlives a
-//! run: [`TakeStore::sweep`] empties it, at startup and at the start of a run. There are no drop
+//! and is renamed to `staging/<hex>.wav` once complete; encoding happens in `staging/`; the take
+//! is renamed into `takes/` and the directory synced. Nothing in `staging/` outlives a run:
+//! [`TakeStore::sweep`] empties it, at startup and at the start of a run. There are no drop
 //! guards; a caller sweeps (or [`TakeStore::discard`]s) explicitly when a take did not complete.
 //! A rename over an existing name of a take is fine: the name is the hash of the content.
+//!
+//! **Staging is never trusted**, and not synced: the copy is hashed (SHA-256 and PcmHash) as it
+//! is read from the card, once, and everything after is proved against those hashes. A FLAC
+//! is only accepted if it rebuilds the WAV to the hash of the copy; a WAV kept as it is is read
+//! again, to the same hash, before it is synced and promoted.
 
-use audio_hash::{pcm_hash, pcm_info};
+use audio_hash::{content_hash, pcm_hash, pcm_info, WavPcmStreamHasher};
 use lossless_encoder::{
-    EncodeError, EncodeObserver, Encoder, EnvironmentError, Phase, Refusal, Verified,
+    EncodeError, EncodeObserver, Encoder, EnvironmentError, KnownSource, Phase, Refusal, Verified,
 };
-use music_primitives::{CanonicalHash, ContentHash};
+use music_primitives::{CanonicalHash, ContentHash, PcmHash};
 use recordings_facts::{StoredAs, TakeFormat, TakeInfo, TakeLayout};
 use retry::{Clock, RealClock};
 use sha2::{Digest, Sha256};
-use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use storage_primitives::ByteSize;
 
@@ -36,8 +41,8 @@ const MIB: usize = 1024 * 1024;
 /// Bytes available in the directory's file system.
 type FreeSpace = Box<dyn Fn(&Path) -> io::Result<ByteSize> + Send + Sync>;
 
-/// A complete, synced copy of a file in `staging/`, with what was learned of it while it was
-/// read.
+/// A complete copy of a file in `staging/`, with what was learned of it while it was read. Not
+/// synced: it is not trusted until [`TakeStore::store`] has proved it against these hashes.
 ///
 /// The copy is complete as far as the stream went: that the card file did not change meanwhile
 /// (a re-stat of its length and modification time, the `diskseq` of the medium) is the caller's
@@ -48,12 +53,16 @@ pub struct Staged {
     pub path: PathBuf,
     /// SHA-256 of the whole file.
     pub content_hash: CanonicalHash,
+    /// The PcmHash of the audio, taken as the file was read; `None` when the streaming hash could
+    /// not take it (no WAV of PCM, or one laid out so that it cannot be hashed as it goes by).
+    /// [`TakeStore::store`] then asks the file.
+    pub pcm_hash: Option<PcmHash>,
     /// SHA-256 of the first MiB (all of a shorter file), as lowercase hex.
     pub head_sha256: String,
     /// SHA-256 of the last MiB (all of a shorter file), as lowercase hex.
     pub tail_sha256: String,
     pub bytes: u64,
-    /// How long the copy took, by phase (`copy`, `sync`), on the store's clock.
+    /// How long the copy took (`copy`), on the store's clock.
     pub timings: Vec<PhaseTiming>,
 }
 
@@ -66,9 +75,9 @@ pub struct StoredTake {
     pub path: PathBuf,
     /// What `recordings.take` states about it.
     pub info: TakeInfo,
-    /// How long each step of storing it took, in the order they ran: the encoder's phases (by
-    /// [`Phase::name`]), then `sync_flac` and `promote`; for a WAV kept as it is, `rehash`,
-    /// `identify` and `promote`. On the store's clock.
+    /// How long each step of storing it took: the encoder's phases (by [`Phase::name`], in their
+    /// order, the parallel checks overlapping), then `sync_flac` and `promote`; for a WAV kept as
+    /// it is, `hash_staged`, `sync_wav`, `identify` and `promote`. On the store's clock.
     pub timings: Vec<PhaseTiming>,
 }
 
@@ -111,38 +120,39 @@ pub fn timed<T>(
     )
 }
 
-/// Times the encoder's phases on the store's clock.
+/// Times the encoder's phases on the store's clock. The encoder's checks run in parallel, so
+/// phases overlap: each phase's start is kept on its own, and each is timed from its own start to
+/// its own end.
 struct PhaseClock<'a> {
-    clock: &'a dyn Clock,
-    started: Cell<Duration>,
-    done: RefCell<Vec<(Phase, Duration)>>,
+    clock: &'a (dyn Clock + Send + Sync),
+    started: Mutex<HashMap<Phase, Duration>>,
+    done: Mutex<Vec<(Phase, Duration)>>,
 }
 
 impl<'a> PhaseClock<'a> {
-    fn new(clock: &'a dyn Clock) -> Self {
+    fn new(clock: &'a (dyn Clock + Send + Sync)) -> Self {
         Self {
             clock,
-            started: Cell::new(Duration::ZERO),
-            done: RefCell::new(Vec::new()),
+            started: Mutex::new(HashMap::new()),
+            done: Mutex::new(Vec::new()),
         }
     }
 
-    /// The encoder's phases as timings, with the size of the file each one handled (the source
-    /// WAV, or the FLAC where it is known).
+    /// The encoder's phases as timings, in the order of [`Phase`] (that of the parallel ones
+    /// finishing is not fixed), with the size of the file each one handled (the source WAV, or
+    /// the FLAC where it is known).
     fn timings(&self, wav_bytes: u64, flac_bytes: Option<u64>) -> Vec<PhaseTiming> {
-        self.done
-            .borrow()
-            .iter()
-            .map(|&(phase, elapsed)| PhaseTiming {
+        let mut done = locked(&self.done).clone();
+        done.sort_by_key(|&(phase, _)| phase);
+        done.into_iter()
+            .map(|(phase, elapsed)| PhaseTiming {
                 phase: phase.name(),
                 elapsed,
                 bytes: match phase {
                     Phase::ReadSource | Phase::TagFactsSource | Phase::StreamInfo => None,
-                    Phase::PcmHashSource
-                    | Phase::HashSource
-                    | Phase::Encode
-                    | Phase::Rebuild
-                    | Phase::HashRebuilt => Some(wav_bytes),
+                    Phase::HashSource | Phase::Encode | Phase::Rebuild | Phase::HashRebuilt => {
+                        Some(wav_bytes)
+                    }
                     Phase::Tag | Phase::PcmHashFlac | Phase::CheckTags | Phase::HashFlac => {
                         flac_bytes
                     }
@@ -152,14 +162,23 @@ impl<'a> PhaseClock<'a> {
     }
 }
 
+/// The data of a mutex whose holder panicked: a timing is still a timing.
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 impl EncodeObserver for PhaseClock<'_> {
-    fn started(&self, _: Phase) {
-        self.started.set(self.clock.elapsed());
+    fn started(&self, phase: Phase) {
+        let now = self.clock.elapsed();
+        locked(&self.started).insert(phase, now);
     }
 
     fn finished(&self, phase: Phase, _: Option<&Path>) {
-        let elapsed = self.clock.elapsed().saturating_sub(self.started.get());
-        self.done.borrow_mut().push((phase, elapsed));
+        let now = self.clock.elapsed();
+        let started = locked(&self.started).remove(&phase).unwrap_or(now);
+        locked(&self.done).push((phase, now.saturating_sub(started)));
     }
 }
 
@@ -186,8 +205,9 @@ pub enum StoreError {
     /// The machine, not the file: no `flac`, a full disk. The run stops and can be resumed.
     #[error("{0}")]
     Environment(#[from] EnvironmentError),
-    /// What was copied is not what was read from staging afterwards (by the encoder, or by a
-    /// second hashing for a WAV kept as it is): the staging area is not to be trusted.
+    /// What was copied is not what was read from staging afterwards (by the second hashing of a
+    /// WAV that the encoder did not turn into a FLAC, which may well be because the copy was
+    /// damaged): the staging area is not to be trusted, and no WAV take is made of it.
     #[error("the copy hashed to {staged} but staging held {read}")]
     CopyMismatch {
         staged: CanonicalHash,
@@ -280,12 +300,14 @@ impl TakeStore {
         Ok(removed)
     }
 
-    /// Copy `src` into `staging/`, hashing as it goes.
+    /// Copy `src` into `staging/`, hashing as it goes: the SHA-256 of the file, and the PcmHash of
+    /// its audio, in this one pass.
     ///
     /// Reads in 1 MiB buffers into `staging/copy-<pid>-<n>.partial` (created exclusively),
     /// calling `progress` with the bytes copied so far, and `cancel` before each buffer. When the
-    /// stream ends the length must be `expected_len`; the file is then synced and renamed to
-    /// `staging/<hex>.wav`. On any error the partial stays for [`sweep`](Self::sweep).
+    /// stream ends the length must be `expected_len`; the file is then renamed to
+    /// `staging/<hex>.wav`, not synced (it is proved against its hashes before it is trusted).
+    /// On any error the partial stays for [`sweep`](Self::sweep).
     pub fn stage(
         &self,
         src: impl Read,
@@ -313,6 +335,7 @@ impl TakeStore {
         // one that is still being written.
         let mut src = src.take(expected_len.saturating_add(1));
         let mut whole = Sha256::new();
+        let mut audio = WavPcmStreamHasher::new();
         let mut head = None;
         let mut tail: Vec<u8> = Vec::new();
         let mut buffer = vec![0u8; MIB];
@@ -329,6 +352,7 @@ impl TakeStore {
             let chunk = &buffer[..read];
             file.write_all(chunk).map_err(write_error)?;
             whole.update(chunk);
+            audio.update(chunk);
             head.get_or_insert_with(|| hex(Sha256::digest(chunk)));
             keep_last_mib(&mut tail, chunk);
             copied += read as u64;
@@ -349,37 +373,62 @@ impl TakeStore {
                 got: copied,
             });
         }
-        let (synced, sync) = self.measure("sync", Some(copied), || file.sync_all());
-        synced.map_err(write_error)?;
         drop(file);
 
-        let digest = hex(whole.finalize());
-        let path = self.layout.staging().join(format!("{digest}.wav"));
+        let content_hash = CanonicalHash::from_sha256(whole.finalize().into());
+        let path = self
+            .layout
+            .staging()
+            .join(format!("{}.wav", content_hash.hex()));
         fs::rename(&partial, &path).map_err(|source| StageError::Write {
             path: path.clone(),
             source,
         })?;
         Ok(Staged {
             path,
-            content_hash: canonical(&digest),
+            content_hash,
+            pcm_hash: audio.finish(),
             head_sha256: head.unwrap_or_else(|| hex(Sha256::digest([]))),
             tail_sha256: hex(Sha256::digest(&tail)),
             bytes: copied,
-            timings: vec![copy, sync],
+            timings: vec![copy],
         })
     }
 
     /// Encode the staged WAV and put the take in `takes/`.
     ///
     /// A FLAC that passed every check becomes the take (`takes/<flac hex>.flac`, encoded from
-    /// the WAV). A file the encoder refuses is kept as it is: the staged WAV is moved to
-    /// `takes/<wav hex>.wav`, and the refusal is in the take's info. The staged WAV is the file
-    /// the encoder read, and its hash must be the one it computed.
+    /// the WAV). A file the encoder refuses, or whose audio cannot be hashed (then `flac` is not
+    /// run), is kept as it is: the staged WAV is moved to `takes/<wav hex>.wav`, and the refusal
+    /// is in the take's info. The audio's hash is the one taken while copying, or, for a WAV the
+    /// streaming hash does not take (`data` before `fmt `), read from the file. The encoder is
+    /// given the hashes taken of the copy, and proves the FLAC against them; a staged WAV that
+    /// is not that copy any more is refused by them and then by the second hashing of the kept
+    /// WAV ([`StoreError::CopyMismatch`]).
     pub fn store(&self, staged: &Staged) -> Result<StoredTake, StoreError> {
+        let identity = staged
+            .pcm_hash
+            .clone()
+            .map_or_else(|| pcm_hash(&staged.path), Ok);
+        let pcm_hash = match identity {
+            Ok(hash) => hash,
+            Err(e) => {
+                let refusal = Refusal::from(&e);
+                return self.keep_wav(staged, refusal, None, Vec::new());
+            }
+        };
+        let known = KnownSource {
+            content_hash: staged.content_hash.clone(),
+            pcm_hash: pcm_hash.clone(),
+            bytes: staged.bytes,
+        };
         let phases = PhaseClock::new(&*self.clock);
-        let encoded = self
-            .encoder
-            .encode_observed(&staged.path, &self.layout.staging(), &phases);
+        let encoded = self.encoder.encode_known_observed(
+            &staged.path,
+            &self.layout.staging(),
+            known,
+            &phases,
+        );
         match encoded {
             Ok(verified) => {
                 let timings = phases.timings(staged.bytes, Some(verified.flac_bytes));
@@ -387,7 +436,7 @@ impl TakeStore {
             }
             Err(EncodeError::Refused(refusal)) => {
                 let timings = phases.timings(staged.bytes, None);
-                self.keep_wav(staged, refusal, timings)
+                self.keep_wav(staged, refusal, Some(pcm_hash), timings)
             }
             Err(EncodeError::Environment(e)) => Err(e.into()),
         }
@@ -415,20 +464,20 @@ impl TakeStore {
         verified: Verified,
         mut timings: Vec<PhaseTiming>,
     ) -> Result<StoredTake, StoreError> {
-        // The encoder hashed the file it read; the copy was hashed as it was written. The same
-        // file has one hash, so a difference is damage between the two.
-        if verified.source_content_hash != staged.content_hash {
-            return Err(StoreError::CopyMismatch {
-                staged: staged.content_hash.clone(),
-                read: verified.source_content_hash,
-            });
-        }
+        // The FLAC rebuilt the staged WAV to the hash taken of the copy (it was given as known),
+        // so the WAV it came from is that copy.
+        debug_assert_eq!(
+            ContentHash::from(staged.content_hash.clone()),
+            verified.source_content_hash
+        );
         let take =
             CanonicalHash::try_from(verified.flac_content_hash).map_err(|e| StoreError::Io {
                 what: "the hash of the encoder's FLAC".to_string(),
                 source: io::Error::other(e),
             })?;
-        let (format, frames) = self.format_of(&staged.path)?;
+        // From the FLAC, whose STREAMINFO check 5.1 proved equal to the WAV's header: no read of
+        // the WAV, which is not trusted.
+        let (format, frames) = self.format_of(&verified.flac_path)?;
         let path = self.layout.take(&take, StoredAs::Flac);
         let (synced, sync) = self.measure("sync_flac", Some(verified.flac_bytes), || {
             File::open(&verified.flac_path).and_then(|flac| flac.sync_all())
@@ -457,32 +506,42 @@ impl TakeStore {
     ///
     /// No recording is lost for being unusual: if its audio cannot be identified either, the WAV
     /// is still the take, with no hash, format or length, and the refusal says both reasons.
+    /// `identity` is the audio's hash; with none, `refusal` is the reason.
     fn keep_wav(
         &self,
         staged: &Staged,
         refusal: Refusal,
+        identity: Option<PcmHash>,
         mut timings: Vec<PhaseTiming>,
     ) -> Result<StoredTake, StoreError> {
-        // The file's name is its hash, as for a FLAC (whose hash the encoder computed): read it
-        // again so that what is named by the stage hash is what is kept.
-        let (read_back, rehash) =
-            self.measure("rehash", Some(staged.bytes), || hash_file(&staged.path));
+        // The file's name is its hash, as for a FLAC (whose rebuild is proved against the stage
+        // hash): read it again so that what is named by the stage hash is what is kept, and sync
+        // it, as staging is not synced and this is its only way into `takes/`. A copy that was
+        // damaged also comes here, as the encoder refused what it made of it.
+        let (read_back, hash_staged) = self.measure("hash_staged", Some(staged.bytes), || {
+            content_hash(&staged.path)
+        });
         let read_back = read_back.map_err(io_at(&staged.path, "cannot read"))?;
-        timings.push(rehash);
+        timings.push(hash_staged);
         if read_back != staged.content_hash {
             return Err(StoreError::CopyMismatch {
                 staged: staged.content_hash.clone(),
                 read: read_back.into(),
             });
         }
-        let (identified, identify) = self.measure("identify", Some(staged.bytes), || {
-            pcm_hash(&staged.path)
-                .map_err(|e| e.to_string())
-                .and_then(|hash| {
-                    self.format_of(&staged.path)
-                        .map(|(format, frames)| (hash, format, frames))
-                        .map_err(|e| e.to_string())
-                })
+        let (synced, sync) = self.measure("sync_wav", Some(staged.bytes), || {
+            File::open(&staged.path).and_then(|wav| wav.sync_all())
+        });
+        synced.map_err(io_at(&staged.path, "cannot sync"))?;
+        timings.push(sync);
+        // The audio's hash is known already (taken while copying, or read for `store`), and the
+        // file is the copy now that it has been hashed again: only its header is read here.
+        let (identified, identify) = self.measure("identify", None, || {
+            // No hash: `refusal` is the reason, and says it already.
+            let hash = identity.ok_or_else(String::new)?;
+            self.format_of(&staged.path)
+                .map(|(format, frames)| (hash, format, frames))
+                .map_err(|e| format!(": {e}"))
         });
         timings.push(identify);
         let (pcm_hash, format, frames, refusal) = match identified {
@@ -493,7 +552,7 @@ impl TakeStore {
                 None,
                 None,
                 None,
-                format!("{refusal}; audio not identifiable: {cause}"),
+                format!("{refusal}; audio not identifiable{cause}"),
             ),
         };
         let path = self.layout.take(&staged.content_hash, StoredAs::Wav);
@@ -566,26 +625,6 @@ fn keep_last_mib(tail: &mut Vec<u8>, chunk: &[u8]) {
 
 fn hex(digest: impl AsRef<[u8]>) -> String {
     digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// The SHA-256 of a whole file.
-fn hash_file(path: &Path) -> io::Result<CanonicalHash> {
-    let mut file = File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0u8; MIB];
-    loop {
-        let read = read_full(&mut file, &mut buffer)?;
-        hasher.update(&buffer[..read]);
-        if read < MIB {
-            return Ok(canonical(&hex(hasher.finalize())));
-        }
-    }
-}
-
-/// The hash of a SHA-256 digest in hex.
-fn canonical(digest_hex: &str) -> CanonicalHash {
-    CanonicalHash::try_from(ContentHash::new(format!("sha256:{digest_hex}")))
-        .expect("a SHA-256 digest in lowercase hex is a canonical hash")
 }
 
 #[cfg(test)]
@@ -962,7 +1001,9 @@ mod tests {
         assert_eq!(taken.info.frames, None);
         assert_eq!(taken.info.stored_bytes, wav.len() as u64);
         let refusal = taken.info.refusal.as_deref().unwrap();
-        assert!(refusal.contains("; audio not identifiable: "), "{refusal}");
+        // Both facts, the cause once: the refusal states it, the note says what it means.
+        assert!(refusal.ends_with("; audio not identifiable"), "{refusal}");
+        assert_eq!(refusal.matches("float").count(), 1, "{refusal}");
         assert_eq!(names(&store.layout().staging()), Vec::<String>::new());
     }
 
@@ -995,7 +1036,22 @@ mod tests {
 
     /// A store whose clock moves by two seconds every time it is read.
     fn open_ticking(dir: &TempDir) -> TakeStore {
-        open(dir).with_clock(Arc::new(retry::FakeClock::ticking(Duration::from_secs(2))))
+        open_with_ticking(dir, Encoder::new())
+    }
+
+    fn open_with_ticking(dir: &TempDir, encoder: Encoder) -> TakeStore {
+        open_with(dir, encoder)
+            .with_clock(Arc::new(retry::FakeClock::ticking(Duration::from_secs(2))))
+    }
+
+    /// A reader that gives at most this many bytes at a time.
+    struct Chunked<R>(R, usize);
+
+    impl<R: Read> Read for Chunked<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let len = buf.len().min(self.1);
+            self.0.read(&mut buf[..len])
+        }
     }
 
     fn phase_names(timings: &[PhaseTiming]) -> Vec<&'static str> {
@@ -1003,24 +1059,17 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_reports_its_copy_and_its_sync_on_the_injected_clock() {
+    fn a_copy_reports_its_copy_on_the_injected_clock_and_is_not_synced() {
         let dir = tempfile::tempdir().unwrap();
         let store = open_ticking(&dir);
         let staged = stage_bytes(&store, &bytes(3_000_000));
         assert_eq!(
             staged.timings,
-            [
-                PhaseTiming {
-                    phase: "copy",
-                    elapsed: Duration::from_secs(2),
-                    bytes: Some(3_000_000)
-                },
-                PhaseTiming {
-                    phase: "sync",
-                    elapsed: Duration::from_secs(2),
-                    bytes: Some(3_000_000)
-                },
-            ]
+            [PhaseTiming {
+                phase: "copy",
+                elapsed: Duration::from_secs(2),
+                bytes: Some(3_000_000)
+            }]
         );
         // 3 MB in 2 s.
         assert_eq!(staged.timings[0].mb_per_s(), Some(1.5));
@@ -1036,25 +1085,27 @@ mod tests {
             phase_names(&taken.timings),
             [
                 "read_source",
-                "pcm_hash_source",
                 "tag_facts_source",
-                "hash_source",
                 "encode",
                 "tag",
                 "stream_info",
                 "pcm_hash_flac",
                 "rebuild",
                 "hash_rebuilt",
-                "check_tags",
                 "hash_flac",
+                "check_tags",
                 "sync_flac",
                 "promote",
             ]
         );
-        assert!(taken
-            .timings
-            .iter()
-            .all(|t| t.elapsed == Duration::from_secs(2)));
+        // A phase that runs on its own is its two reads of the clock. The four that run in
+        // parallel interleave their reads, so what they took is not fixed here (the
+        // `PhaseClock` test times overlapping phases by hand).
+        for timing in &taken.timings {
+            if !Phase::name_runs_in_parallel(timing.phase) {
+                assert_eq!(timing.elapsed, Duration::from_secs(2), "{}", timing.phase);
+            }
+        }
         let bytes_of = |phase| {
             taken
                 .timings
@@ -1080,9 +1131,167 @@ mod tests {
         let taken = store.store(&staged).unwrap();
         assert_eq!(
             phase_names(&taken.timings),
-            ["read_source", "rehash", "identify", "promote"]
+            [
+                "read_source",
+                "hash_staged",
+                "sync_wav",
+                "identify",
+                "promote"
+            ]
         );
         assert_eq!(taken.timings[1].bytes, Some(staged.bytes));
+        assert_eq!(taken.timings[2].bytes, Some(staged.bytes));
+    }
+
+    #[test]
+    fn overlapping_phases_are_each_timed_from_their_own_start_to_their_own_end() {
+        // A clock that moves a second at every read, and the reads in a fixed interleaving.
+        let clock = retry::FakeClock::ticking(Duration::from_secs(1));
+        let phases = PhaseClock::new(&clock);
+        phases.started(Phase::PcmHashFlac); // 0
+        phases.started(Phase::Rebuild); // 1
+        phases.finished(Phase::Rebuild, None); // 2
+        phases.started(Phase::HashRebuilt); // 3
+        phases.started(Phase::HashFlac); // 4
+        phases.finished(Phase::PcmHashFlac, None); // 5
+        phases.finished(Phase::HashFlac, None); // 6
+        phases.finished(Phase::HashRebuilt, None); // 7
+        let seconds = |timings: &[PhaseTiming]| -> Vec<(&'static str, u64)> {
+            timings
+                .iter()
+                .map(|t| (t.phase, t.elapsed.as_secs()))
+                .collect()
+        };
+        // In the order of `Phase`, whatever the order they ended in.
+        assert_eq!(
+            seconds(&phases.timings(1000, Some(10))),
+            [
+                ("pcm_hash_flac", 5),
+                ("rebuild", 1),
+                ("hash_rebuilt", 4),
+                ("hash_flac", 2),
+            ]
+        );
+        assert_eq!(
+            phases
+                .timings(1000, Some(10))
+                .iter()
+                .map(|t| t.bytes)
+                .collect::<Vec<_>>(),
+            [Some(10), Some(1000), Some(1000), Some(10)]
+        );
+    }
+
+    #[test]
+    fn a_file_whose_audio_cannot_be_hashed_goes_straight_to_a_kept_wav_without_flac() {
+        // No flac to run: a store that tried would fail with an environment error.
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_with_ticking(&dir, Encoder::with_flac_binary("/nonexistent/flac"));
+        let staged = stage_bytes(&store, b"not a wav file at all");
+        assert_eq!(staged.pcm_hash, None);
+        let taken = store.store(&staged).unwrap();
+        assert_eq!(taken.stored, StoredAs::Wav);
+        // No `read_source`: the encoder was not asked.
+        assert_eq!(
+            phase_names(&taken.timings),
+            ["hash_staged", "sync_wav", "identify", "promote"]
+        );
+        // The reason is the one the encoder gives for a file it cannot read.
+        let refusal = taken.info.refusal.as_deref().unwrap();
+        assert!(
+            refusal.starts_with("the source cannot be read as AIFF or WAV"),
+            "{refusal}"
+        );
+    }
+
+    #[test]
+    fn a_wav_the_streaming_hash_cannot_take_is_hashed_from_the_file_and_given_to_the_encoder() {
+        // `data` before `fmt `: not hashable as it is copied, but a valid WAV for the file hash.
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let wav = dr40x(2_000);
+        let (head, rest) = wav.split_at(12);
+        let (fmt, data) = rest.split_at(24);
+        let swapped = [head, data, fmt].concat();
+        let staged = stage_bytes(&store, &swapped);
+        assert_eq!(staged.pcm_hash, None);
+        let taken = store.store(&staged).unwrap();
+        // The encoder ran: the audio's hash came from the file, not from a refusal to hash it.
+        let names = phase_names(&taken.timings);
+        assert_eq!(names[..3], ["read_source", "tag_facts_source", "encode"]);
+        let want = audio_hash::pcm_hash_reader(Cursor::new(&swapped)).unwrap();
+        assert_eq!(taken.info.pcm_hash, Some(want));
+        // What flac 1.5 does with it, observed: it refuses the layout ("data" chunk before "fmt
+        // "), so the WAV is kept, identified, with the encoder's refusal. A libFLAC that takes
+        // it turns this into a FLAC: then this test is to be updated, not worked around.
+        assert_eq!(taken.stored, StoredAs::Wav);
+        let refusal = taken.info.refusal.as_deref().unwrap();
+        assert!(refusal.starts_with("the encoder failed"), "{refusal}");
+        assert!(
+            refusal.contains(r#""data" chunk before "fmt " chunk"#),
+            "{refusal}"
+        );
+        assert!(!refusal.contains("audio not identifiable"), "{refusal}");
+    }
+
+    #[test]
+    fn a_wav_is_staged_with_the_pcm_hash_of_its_audio_and_a_non_wav_without() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let wav = dr40x(3_000);
+        let staged = stage_bytes(&store, &wav);
+        assert_eq!(staged.pcm_hash, Some(pcm_hash(&staged.path).unwrap()));
+        // Hashed to the end whatever the pieces it came in.
+        let in_pieces = store
+            .stage(
+                Chunked(Cursor::new(wav.clone()), 777),
+                wav.len() as u64,
+                &never,
+                &mut |_| {},
+            )
+            .unwrap();
+        assert_eq!(in_pieces.pcm_hash, staged.pcm_hash);
+        assert_eq!(stage_bytes(&store, &bytes(5_000)).pcm_hash, None);
+    }
+
+    #[test]
+    fn a_copy_damaged_outside_its_audio_is_a_copy_mismatch_and_no_take_is_made() {
+        // The audio is intact (the PcmHash matches), the trailing chunk is not: only the
+        // rebuild can tell, and the WAV the encoder refused must not become a take.
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let wav = WavBuilder::new()
+            .rate(96_000)
+            .bits(24)
+            .frames(3_000)
+            .trailing_chunk(b"cue ", vec![0u8; 28])
+            .build();
+        let staged = stage_bytes(&store, &wav);
+        let mut damaged = fs::read(&staged.path).unwrap();
+        *damaged.last_mut().unwrap() ^= 0xff;
+        fs::write(&staged.path, damaged).unwrap();
+        let error = store.store(&staged).unwrap_err();
+        assert!(
+            matches!(error, StoreError::CopyMismatch { .. }),
+            "{error:?}"
+        );
+        assert_eq!(names(&store.layout().takes()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_copy_whose_header_is_damaged_is_a_copy_mismatch_and_no_wav_take_is_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let staged = stage_bytes(&store, &dr40x(3_000));
+        let mut damaged = fs::read(&staged.path).unwrap();
+        damaged[0] = b'X';
+        fs::write(&staged.path, damaged).unwrap();
+        let error = store.store(&staged).unwrap_err();
+        assert!(
+            matches!(error, StoreError::CopyMismatch { .. }),
+            "{error:?}"
+        );
+        assert_eq!(names(&store.layout().takes()), Vec::<String>::new());
     }
 
     #[test]

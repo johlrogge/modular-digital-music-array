@@ -66,23 +66,27 @@ pub(crate) struct LiveKey {
 }
 
 /// The line for the take being worked on: `[ 3/25] 260314_0099.wav  copying 812 MB / 2.1 GB
-/// 9 MB/s  ETA 1h58m`. The speed and the time left are for the whole import, from `rate` (bytes
-/// a second), and are left out while there is none.
-pub(crate) fn take_line(progress: &ImportProgress, rate: Option<f64>) -> Option<(LiveKey, String)> {
+/// 20 MB/s  ETA 1h58m`. The speed is that of the copying (the card's speed), the time left is
+/// that of the whole import (what is left at the speed it has had so far, the encoding of each
+/// take between the copies included), both from `speeds` and left out while there are none.
+pub(crate) fn take_line(
+    progress: &ImportProgress,
+    speeds: Option<Speeds>,
+) -> Option<(LiveKey, String)> {
     let current = progress.current.as_ref()?;
     let width = progress.takes_new.to_string().len();
     let (phase, doing) = match &current.phase {
         Phase::Copying { done, total } => {
             let mut text = format!("copying {done} / {total}");
-            if let Some(rate) = rate.filter(|rate| *rate > 0.0) {
+            if let Some(speeds) = speeds.filter(|s| s.copying > 0.0 && s.overall > 0.0) {
                 let left = progress
                     .bytes_total
                     .bytes()
                     .saturating_sub(progress.bytes_done.bytes());
                 text.push_str(&format!(
                     "  {}  ETA {}",
-                    rate_text(rate),
-                    duration_text((left as f64 / rate) as u64)
+                    rate_text(speeds.copying),
+                    duration_text((left as f64 / speeds.overall) as u64)
                 ));
             }
             ("copying", text)
@@ -253,32 +257,79 @@ pub(crate) trait Sleeper {
     fn sleep(&mut self, interval: Duration) -> bool;
 }
 
-/// The speed of the copy, from the first look at its byte count to the latest: an average over
-/// what this command has seen, which is steady enough to give a time left that does not jump.
+/// Two speeds of an import, in bytes a second.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Speeds {
+    /// How fast the card is read: the bytes copied over the time spent copying, and nothing else.
+    pub copying: f64,
+    /// How fast the import as a whole goes: bytes copied over all the time since the first look,
+    /// the encoding and storing of each take between the copies included.
+    pub overall: f64,
+}
+
+/// What was seen at one look at the node.
+#[derive(Clone, Copy)]
+struct Look {
+    at: Duration,
+    bytes: u64,
+    /// The number of the take being copied, if one was.
+    copying: Option<usize>,
+}
+
+/// The speeds of an import, from what this command has seen of its byte count: averages, which are
+/// steady enough to give a time left that does not jump.
+///
+/// The byte count only grows while a take is copied, and a take is encoded and stored for
+/// longer than it takes to copy: bytes over the time since the first look is the speed of the
+/// import as a whole (right for the time left), but no speed of the card. That is bytes over the
+/// time between two looks that both found the node copying the same take, and only those (between
+/// two takes the node encoded, and the first of the next is not known to have started with the
+/// look).
 #[derive(Default)]
 pub(crate) struct Rate {
-    first: Option<(Duration, u64)>,
+    first: Option<Look>,
+    last: Option<Look>,
+    copied: u64,
+    copy_time: Duration,
 }
 
 impl Rate {
-    /// Note that `bytes_done` bytes were copied at `now`, and say the speed so far in bytes a
-    /// second, once there are two looks to tell it from. A count that went down is another
-    /// import: the speed starts again.
-    pub(crate) fn observe(&mut self, now: Duration, bytes_done: u64) -> Option<f64> {
-        match self.first {
-            Some((_, first_bytes)) if bytes_done < first_bytes => {
-                self.first = Some((now, bytes_done));
-                None
+    /// Note that `bytes_done` bytes were copied at `now`, and that the node was copying take
+    /// number `copying` (or no take), and say the speeds so far once there are two looks to tell
+    /// them from. A count that went down is another import: the speeds start again.
+    pub(crate) fn observe(
+        &mut self,
+        now: Duration,
+        bytes_done: u64,
+        copying: Option<usize>,
+    ) -> Option<Speeds> {
+        let look = Look {
+            at: now,
+            bytes: bytes_done,
+            copying,
+        };
+        let (first, last) = match (self.first, self.last) {
+            (Some(first), Some(last)) if bytes_done >= first.bytes => (first, last),
+            _ => {
+                *self = Self {
+                    first: Some(look),
+                    last: Some(look),
+                    ..Self::default()
+                };
+                return None;
             }
-            Some((at, first_bytes)) if now > at && bytes_done > first_bytes => {
-                Some((bytes_done - first_bytes) as f64 / (now - at).as_secs_f64())
-            }
-            Some(_) => None,
-            None => {
-                self.first = Some((now, bytes_done));
-                None
-            }
+        };
+        let same_take = copying.is_some() && copying == last.copying;
+        if same_take && now > last.at && bytes_done > last.bytes {
+            self.copied += bytes_done - last.bytes;
+            self.copy_time += now - last.at;
         }
+        self.last = Some(look);
+        let overall = (now > first.at && bytes_done > first.bytes)
+            .then(|| (bytes_done - first.bytes) as f64 / (now - first.at).as_secs_f64())?;
+        let copying = (!self.copy_time.is_zero())
+            .then(|| self.copied as f64 / self.copy_time.as_secs_f64())?;
+        Some(Speeds { copying, overall })
     }
 }
 
@@ -399,8 +450,13 @@ pub(crate) fn follow(
                     out(Output::Line(header_line(progress)));
                 }
                 say_new(progress.takes_done, progress.last_done.as_ref(), out);
-                let speed = rate.observe(clock.now(), progress.bytes_done.bytes());
-                if let Some((key, text)) = take_line(progress, speed) {
+                let copying = progress
+                    .current
+                    .as_ref()
+                    .filter(|c| matches!(c.phase, Phase::Copying { .. }))
+                    .map(|c| c.number);
+                let speeds = rate.observe(clock.now(), progress.bytes_done.bytes(), copying);
+                if let Some((key, text)) = take_line(progress, speeds) {
                     out(Output::Live { key, text });
                 }
             }
@@ -581,7 +637,11 @@ mod tests {
     #[test]
     fn a_take_that_is_being_copied_says_how_far_and_how_fast() {
         let p = progress(Some(copying(3, 812_000_000, 2_100_000_000)));
-        let (_, line) = take_line(&p, Some(9_800_000.0)).unwrap();
+        let same = |speed| Speeds {
+            copying: speed,
+            overall: speed,
+        };
+        let (_, line) = take_line(&p, Some(same(9_800_000.0))).unwrap();
         // 48.1 GB left at 9.8 MB/s.
         assert_eq!(
             line,
@@ -591,8 +651,23 @@ mod tests {
         let (_, line) = take_line(&p, None).unwrap();
         assert_eq!(line, "[ 3/25] 260314_0099.wav  copying 812 MB / 2.1 GB");
         // A speed of nothing is no speed.
-        let (_, line) = take_line(&p, Some(0.0)).unwrap();
+        let (_, line) = take_line(&p, Some(same(0.0))).unwrap();
         assert_eq!(line, "[ 3/25] 260314_0099.wav  copying 812 MB / 2.1 GB");
+    }
+
+    #[test]
+    fn the_speed_shown_is_the_copy_speed_and_the_time_left_is_the_whole_imports() {
+        let p = progress(Some(copying(3, 812_000_000, 2_100_000_000)));
+        let speeds = Speeds {
+            copying: 20_400_000.0,
+            overall: 7_000_000.0,
+        };
+        // 48.1 GB left at the 7 MB/s the import goes at, the encoding between copies included.
+        let (_, line) = take_line(&p, Some(speeds)).unwrap();
+        assert_eq!(
+            line,
+            "[ 3/25] 260314_0099.wav  copying 812 MB / 2.1 GB  20 MB/s  ETA 1h54m"
+        );
     }
 
     #[test]
@@ -602,7 +677,11 @@ mod tests {
             (phase(3, Phase::Verifying), "verifying"),
             (phase(3, Phase::Storing), "storing"),
         ] {
-            let (_, line) = take_line(&progress(Some(current)), Some(1.0)).unwrap();
+            let speeds = Speeds {
+                copying: 1.0,
+                overall: 1.0,
+            };
+            let (_, line) = take_line(&progress(Some(current)), Some(speeds)).unwrap();
             assert_eq!(line, format!("[ 3/25] 260314_0099.wav  {word}"));
         }
         let mut few = progress(Some(phase(7, Phase::Storing)));
@@ -717,17 +796,79 @@ mod tests {
     // The speed
 
     #[test]
-    fn the_speed_is_what_was_copied_between_the_first_look_and_this_one() {
+    fn the_speeds_are_what_was_copied_between_the_looks() {
         let mut rate = Rate::default();
         let at = |s| Duration::from_secs(s);
-        assert_eq!(rate.observe(at(0), 1_000), None, "one look is no speed");
-        assert_eq!(rate.observe(at(0), 2_000), None, "no time has passed");
-        assert_eq!(rate.observe(at(2), 1_000), None, "nothing was copied");
-        assert_eq!(rate.observe(at(2), 21_000), Some(10_000.0));
-        assert_eq!(rate.observe(at(10), 101_000), Some(10_000.0));
-        // Another import: the byte count starts again, and so does the speed.
-        assert_eq!(rate.observe(at(12), 500), None);
-        assert_eq!(rate.observe(at(14), 20_500), Some(10_000.0));
+        let speeds = |copying, overall| Some(Speeds { copying, overall });
+        let take = Some(1);
+        assert_eq!(
+            rate.observe(at(0), 1_000, take),
+            None,
+            "one look is no speed"
+        );
+        assert_eq!(rate.observe(at(0), 2_000, take), None, "no time has passed");
+        assert_eq!(rate.observe(at(2), 2_000, take), None, "nothing was copied");
+        // 20 000 bytes in the 2 s since the last look, 21 000 in the 4 s since the first.
+        assert_eq!(rate.observe(at(4), 22_000, take), speeds(10_000.0, 5_250.0));
+        assert_eq!(
+            rate.observe(at(10), 82_000, take),
+            speeds(10_000.0, 8_100.0)
+        );
+        // Another import: the byte count starts again, and so do the speeds.
+        assert_eq!(rate.observe(at(12), 500, take), None);
+        assert_eq!(
+            rate.observe(at(14), 20_500, take),
+            speeds(10_000.0, 10_000.0)
+        );
+    }
+
+    #[test]
+    fn the_copy_speed_leaves_out_the_time_between_copies() {
+        // 20 000 bytes a second while copying: 10 s of it, then 20 s of encoding and storing
+        // (the byte count stands still), then 10 s more of copying.
+        let mut rate = Rate::default();
+        let at = |s| Duration::from_secs(s);
+        assert_eq!(rate.observe(at(0), 0, Some(1)), None);
+        let ten = rate.observe(at(10), 200_000, Some(1)).unwrap();
+        assert_eq!((ten.copying, ten.overall), (20_000.0, 20_000.0));
+        rate.observe(at(20), 200_000, None);
+        let encoding = rate.observe(at(30), 200_000, None).unwrap();
+        assert_eq!(encoding.copying, 20_000.0, "the copy speed does not sink");
+        // 200 000 bytes in 30 s of the import so far.
+        assert_eq!(encoding.overall, 200_000.0 / 30.0);
+        rate.observe(at(31), 200_000, Some(2));
+        let more = rate.observe(at(40), 380_000, Some(2)).unwrap();
+        assert_eq!(more.copying, 20_000.0);
+        // 380 000 bytes in the 40 s since the first look.
+        assert_eq!(more.overall, 9_500.0);
+    }
+
+    #[test]
+    fn a_look_between_a_copy_and_the_work_after_it_does_not_count_as_copying() {
+        // The copy ended somewhere between the two looks: the time up to the end of the copy is
+        // not known, so the interval is no sample of the card's speed.
+        let mut rate = Rate::default();
+        let at = |s| Duration::from_secs(s);
+        rate.observe(at(0), 0, Some(1));
+        rate.observe(at(2), 40_000, Some(1));
+        let after = rate.observe(at(12), 60_000, None).unwrap();
+        assert_eq!(after.copying, 20_000.0);
+    }
+
+    #[test]
+    fn two_looks_at_different_takes_are_no_sample_of_the_copy_speed() {
+        // Take 1 ended and take 2 began between the polls (the encoding of 1 was not seen):
+        // 20 000 bytes in 12 s says nothing of the card, which is 20 000 a second.
+        let mut rate = Rate::default();
+        let at = |s| Duration::from_secs(s);
+        rate.observe(at(0), 0, Some(1));
+        rate.observe(at(2), 40_000, Some(1));
+        let across = rate.observe(at(14), 60_000, Some(2)).unwrap();
+        assert_eq!(across.copying, 20_000.0);
+        // The next look at take 2 is a sample again.
+        let next = rate.observe(at(16), 100_000, Some(2)).unwrap();
+        assert_eq!(next.copying, 20_000.0);
+        assert_eq!(next.overall, 100_000.0 / 16.0);
     }
 
     // -----------------------------------------------------------------------------------------
@@ -851,11 +992,12 @@ mod tests {
                 // Nothing of the takes before the node has a plan.
                 "Importing from DR-40X: 25 new takes (52.1 GB), 116 already imported",
                 "[ 1/25] 260314_0099.wav  copying 0 bytes / 2.0 GB",
-                // The first look (nothing copied) was at 0 s: 20 MB in 4 s is 5 MB/s, and
-                // 40 MB in 6 s is 6.7 MB/s (shown as ByteSize shows it, whole megabytes), so the
-                // time left shrinks as the average climbs.
-                "[ 1/25] 260314_0099.wav  copying 20 MB / 2.0 GB  5 MB/s  ETA 2h53m",
-                "[ 1/25] 260314_0099.wav  copying 40 MB / 2.0 GB  6 MB/s  ETA 2h10m",
+                // The first look (nothing copied, not yet copying) was at 0 s, the first of the
+                // copy at 2 s: the copy goes at 20 MB in 2 s, 10 MB/s. The time left is that of
+                // the import so far: 20 MB in 4 s is 5 MB/s, and 40 MB in 6 s is 6.7 MB/s, so
+                // it shrinks as the average climbs.
+                "[ 1/25] 260314_0099.wav  copying 20 MB / 2.0 GB  10 MB/s  ETA 2h53m",
+                "[ 1/25] 260314_0099.wav  copying 40 MB / 2.0 GB  10 MB/s  ETA 2h10m",
                 "Imported 25 takes (52.1 GB) from DR-40X in 1h58m",
                 "116 already imported",
             ]
