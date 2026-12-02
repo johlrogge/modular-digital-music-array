@@ -6,6 +6,7 @@ use gateway_protocol::{
     IDENTITY_PROTO,
 };
 use nng::options::Options;
+use nng_transport::{BlockingContext, ExchangeError, ReqSlot};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 // Polylith: explicitly names the `service` base crate selected for this binary.
 // In Rust 2018+ the `service::` path prefix already works without this statement,
@@ -16,7 +17,7 @@ use service;
 use source_protocol::{SourceError, SourceRequest};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[derive(Parser, Debug)]
@@ -121,270 +122,32 @@ const SOURCE_RECV_TIMEOUT: Duration = Duration::from_secs(60);
 /// leaves ample headroom while bounding threads and contexts on the Pi.
 const MAX_CONCURRENT_REQUESTS: usize = 16;
 
-/// A backend: a Req0 socket dialled to a service.
-///
-/// Every request uses its own Req0 context on the socket, so concurrent requests to
-/// the same backend do not serialise and each reply reaches the request that asked.
-#[derive(Clone)]
-struct Backend {
-    socket: nng::Socket,
-    /// Lets a test kill the dialer, the state a restarting listener can leave behind.
-    #[cfg(test)]
-    dialer: nng::Dialer,
-}
+/// The connection to one backend service: a [`ReqSlot`] with the gateway's
+/// timeouts. `main` warms the core slots at startup.
+struct BackendSlot(ReqSlot);
 
-/// Connect a Req0 socket to a backend with reconnect options.
-fn connect_backend(address: &str) -> Result<Backend, nng::Error> {
-    let socket = nng::Socket::new(nng::Protocol::Req0)?;
+impl std::ops::Deref for BackendSlot {
+    type Target = ReqSlot;
 
-    // Set reconnect options on the socket before dialing
-    socket.set_opt::<nng::options::ReconnectMinTime>(Some(Duration::from_millis(100)))?;
-    socket.set_opt::<nng::options::ReconnectMaxTime>(Some(Duration::from_secs(5)))?;
-
-    // NNG would resend an unanswered request after 60s (the source timeout); slow
-    // source operations are not idempotent, so never resend.
-    socket.set_opt::<nng::options::protocol::reqrep::ResendTime>(None)?;
-
-    // Nonblocking dial. NNG's dialer is not trusted to reconnect for good (it stops
-    // for good after a connect that ends in `Closed`), so `BackendSlot` replaces the
-    // whole socket on a connection failure.
-    let _dialer = nng::Dialer::new(&socket, address, true)?;
-
-    Ok(Backend {
-        socket,
-        #[cfg(test)]
-        dialer: _dialer,
-    })
-}
-
-/// The connection to one service, made on first use (`get`; `main` warms the core
-/// slots at startup) and replaced after a connection failure, with the timeouts
-/// that apply to it.
-///
-/// The lock is held only to clone or swap the socket handle, never during I/O, so
-/// requests to one backend still run alongside each other.
-struct BackendSlot {
-    address: String,
-    send_timeout: Duration,
-    recv_timeout: Duration,
-    current: Mutex<Option<Backend>>,
+    fn deref(&self) -> &ReqSlot {
+        &self.0
+    }
 }
 
 impl BackendSlot {
-    fn new(address: String, send_timeout: Duration, recv_timeout: Duration) -> Self {
-        Self {
-            address,
-            send_timeout,
-            recv_timeout,
-            current: Mutex::new(None),
-        }
+    fn new(address: &str, send_timeout: Duration, recv_timeout: Duration) -> Self {
+        Self(ReqSlot::new(address, send_timeout, recv_timeout))
     }
 
     /// A slot for a core service, with the standard timeouts.
     fn service(address: &str) -> Self {
-        Self::new(
-            address.to_string(),
-            BACKEND_SEND_TIMEOUT,
-            SERVICE_RECV_TIMEOUT,
-        )
+        Self::new(address, BACKEND_SEND_TIMEOUT, SERVICE_RECV_TIMEOUT)
     }
 
     /// A slot for a source, which may take long to answer.
-    fn source(address: String) -> Self {
+    fn source(address: &str) -> Self {
         Self::new(address, BACKEND_SEND_TIMEOUT, SOURCE_RECV_TIMEOUT)
     }
-
-    /// The current connection, made now if there is none.
-    fn get(&self) -> Result<Backend, nng::Error> {
-        let mut current = self.current.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(backend) = current.as_ref() {
-            return Ok(backend.clone());
-        }
-        let backend = connect_backend(&self.address)?;
-        *current = Some(backend.clone());
-        Ok(backend)
-    }
-
-    /// Drop `backend`, unless another worker has already replaced it with a newer
-    /// connection.
-    fn forget(&self, backend: &Backend) {
-        let dropped = {
-            let mut current = self.current.lock().unwrap_or_else(|e| e.into_inner());
-            if current
-                .as_ref()
-                .is_some_and(|held| held.socket == backend.socket)
-            {
-                current.take()
-            } else {
-                None
-            }
-        };
-        // Dropped after the lock is released: closing a socket may block.
-        drop(dropped);
-    }
-
-    /// One attempt: forward on the current connection, forgetting it if the
-    /// connection looks broken.
-    fn attempt(
-        &self,
-        request_bytes: &[u8],
-        recv_timeout: Duration,
-    ) -> Result<Vec<u8>, ForwardError> {
-        let backend = self.get().map_err(ForwardError::Send)?;
-        let result = forward_raw(&backend, request_bytes, self.send_timeout, recv_timeout);
-        if result
-            .as_ref()
-            .is_err_and(ForwardError::is_connection_failure)
-        {
-            self.forget(&backend);
-        }
-        result
-    }
-
-    /// Forward a serialized request and return the raw response bytes, waiting at
-    /// most `recv_timeout` for the reply.
-    ///
-    /// A `Send` failure is safe to resend once on a fresh socket: in nng 1.4 req0 a
-    /// send completes only when the message is assigned to a pipe
-    /// (`req0_run_send_queue`), and a send that fails was withdrawn from the queue
-    /// (`req0_ctx_cancel_send`), so the service never saw it. A `Recv` failure is
-    /// never retried: the service may have acted on the request.
-    fn exchange_within(
-        &self,
-        request_bytes: &[u8],
-        recv_timeout: Duration,
-    ) -> Result<Vec<u8>, ForwardError> {
-        match self.attempt(request_bytes, recv_timeout) {
-            Err(ForwardError::Send(_)) => self.attempt(request_bytes, recv_timeout),
-            result => result,
-        }
-    }
-
-    /// [`exchange_within`](Self::exchange_within) the slot's own reply timeout.
-    fn exchange(&self, request_bytes: &[u8]) -> Result<Vec<u8>, ForwardError> {
-        self.exchange_within(request_bytes, self.recv_timeout)
-    }
-
-    /// Kill the dialer of the current connection (the dead-dialer state).
-    #[cfg(test)]
-    fn close_dialer(&self) {
-        self.get().unwrap().dialer.close();
-    }
-}
-
-/// An NNG context with its own `Aio`, driven synchronously by one thread.
-///
-/// The `Aio` callback only hands the result to a channel, so the owning thread can
-/// block on one operation at a time while the socket serves many such contexts.
-/// Timeouts live on the `Aio`, so they apply per operation, not per socket.
-///
-/// Invariant: never let the last `Aio` handle drop on an NNG callback thread.
-/// The callback sends its result before the nng crate's trampoline releases its
-/// own handle, so an owner that only waited for the result could drop its handle
-/// first. The trampoline's would then be last, and its drop (`nng_aio_stop`) would
-/// wait on NNG's own callback thread for that thread's own task, losing the thread
-/// for good (#113). Hence `finish` and `Drop` both `Aio::wait`.
-struct BlockingContext {
-    ctx: nng::Context,
-    aio: nng::Aio,
-    results: mpsc::Receiver<nng::AioResult>,
-}
-
-impl BlockingContext {
-    fn new(socket: &nng::Socket) -> Result<Self, nng::Error> {
-        let (tx, results) = mpsc::channel();
-        let aio = nng::Aio::new(move |_aio, result| {
-            let _ = tx.send(result);
-        })?;
-        let ctx = nng::Context::new(socket)?;
-        Ok(Self { ctx, aio, results })
-    }
-
-    fn recv(&self, timeout: Option<Duration>) -> Result<nng::Message, nng::Error> {
-        self.aio.set_timeout(timeout)?;
-        self.ctx.recv(&self.aio)?;
-        match self.finish()? {
-            nng::AioResult::Recv(result) => result,
-            _ => Err(nng::Error::IncorrectState),
-        }
-    }
-
-    fn send(&self, msg: nng::Message, timeout: Option<Duration>) -> Result<(), nng::Error> {
-        self.aio.set_timeout(timeout)?;
-        self.ctx.send(&self.aio, msg).map_err(|(_, e)| e)?;
-        match self.finish()? {
-            nng::AioResult::Send(result) => result.map_err(|(_, e)| e),
-            _ => Err(nng::Error::IncorrectState),
-        }
-    }
-
-    /// Wait for the started operation to complete. The Aio's own timeout bounds
-    /// every operation that has one.
-    ///
-    /// Every wait for a completion goes through here: after the result arrives,
-    /// `Aio::wait` returns only once the callback has returned, and so once the
-    /// nng crate's trampoline has released its own `Aio` handle (see the
-    /// invariant on [`BlockingContext`]).
-    fn finish(&self) -> Result<nng::AioResult, nng::Error> {
-        let outcome = self.results.recv().map_err(|_| nng::Error::Closed);
-        self.aio.wait();
-        outcome
-    }
-}
-
-impl Drop for BlockingContext {
-    /// Guards a panic in the middle of an operation, and future edits: the
-    /// operation must be over before the handle can drop.
-    fn drop(&mut self) {
-        self.aio.cancel();
-        self.aio.wait();
-    }
-}
-
-/// Why forwarding a request to a backend failed.
-#[derive(Debug)]
-enum ForwardError {
-    Send(nng::Error),
-    Recv(nng::Error),
-}
-
-impl ForwardError {
-    /// Whether the connection itself looks broken. A reply that merely took too
-    /// long (`TimedOut`) says nothing about the connection.
-    fn is_connection_failure(&self) -> bool {
-        matches!(
-            self,
-            ForwardError::Send(_)
-                | ForwardError::Recv(nng::Error::Closed | nng::Error::ConnectionReset)
-        )
-    }
-}
-
-impl std::fmt::Display for ForwardError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ForwardError::Send(e) => write!(f, "send failed: {}", e),
-            ForwardError::Recv(e) => write!(f, "recv failed: {}", e),
-        }
-    }
-}
-
-/// Forward a serialized request to a backend and return the raw response bytes,
-/// waiting at most `send_timeout` to send and `recv_timeout` for the reply.
-/// Uses a fresh Req0 context, so other requests to the same backend run alongside.
-fn forward_raw(
-    backend: &Backend,
-    request_bytes: &[u8],
-    send_timeout: Duration,
-    recv_timeout: Duration,
-) -> Result<Vec<u8>, ForwardError> {
-    let io = BlockingContext::new(&backend.socket).map_err(ForwardError::Send)?;
-    io.send(nng::Message::from(request_bytes), Some(send_timeout))
-        .map_err(ForwardError::Send)?;
-
-    let response_msg = io.recv(Some(recv_timeout)).map_err(ForwardError::Recv)?;
-
-    Ok(response_msg.as_slice().to_vec())
 }
 
 /// Serialize a request, forward it through `slot` (waiting its reply timeout),
@@ -404,7 +167,7 @@ where
         .expect("request serialization must not fail for well-formed protocol types");
 
     let resp_bytes = match slot.exchange(&request_bytes) {
-        Ok(bytes) => bytes,
+        Ok(reply) => reply,
         Err(e) => {
             return GatewayResponse::Error {
                 message: format!("{} service unreachable: {}", service_name, e),
@@ -412,7 +175,7 @@ where
         }
     };
 
-    match serde_json::from_slice(&resp_bytes) {
+    match serde_json::from_slice(resp_bytes.as_slice()) {
         Ok(response) => wrap(response),
         Err(e) => GatewayResponse::Error {
             message: format!("{} response parse error: {}", service_name, e),
@@ -445,7 +208,7 @@ fn get_or_connect_source(
         return Some(Arc::clone(slot));
     }
 
-    let slot = Arc::new(BackendSlot::source(format!(
+    let slot = Arc::new(BackendSlot::source(&format!(
         "ipc://{}",
         socket_path.display()
     )));
@@ -611,7 +374,7 @@ fn spawn_event_bridge(event_pub: Arc<nng::Socket>, source_addr: String) {
 /// A core service's slot, connected now so a misconfigured address fails at startup.
 fn core_slot(name: &str, address: &str) -> Result<BackendSlot> {
     let slot = BackendSlot::service(address);
-    slot.get()
+    slot.connect()
         .map_err(|e| color_eyre::eyre::eyre!("Failed to connect to {}: {}", name, e))?;
     tracing::info!(address = %address, "Connected to {} backend", name);
     Ok(slot)
@@ -702,8 +465,8 @@ impl Gateway {
         let bytes = serde_json::to_vec(request)
             .expect("request serialization must not fail for well-formed protocol types");
         match slot.exchange_within(&bytes, SOURCE_PROBE_TIMEOUT) {
-            Ok(reply) => Probe::Reply(reply),
-            Err(ForwardError::Recv(nng::Error::TimedOut)) => Probe::TimedOut,
+            Ok(reply) => Probe::Reply(reply.as_slice().to_vec()),
+            Err(ExchangeError::Recv(nng::Error::TimedOut)) => Probe::TimedOut,
             Err(e) => Probe::Unreachable(e.to_string()),
         }
     }
@@ -894,6 +657,7 @@ mod tests {
     use source_protocol::{
         Capability, LayerName, SourceDescription, SourceResponse, DESCRIBE_PROTO,
     };
+    use std::sync::mpsc;
 
     fn fact() -> FactEntry {
         FactEntry {
@@ -978,27 +742,6 @@ mod tests {
                 other => panic!("expected acid error, got {other:?}"),
             }
         }
-    }
-
-    #[test]
-    fn backend_never_resends_requests() {
-        let _deadline = Deadline::start();
-        let backend = connect_backend("ipc:///tmp/mdma-gateway-test-no-backend.sock").unwrap();
-        assert_eq!(
-            backend
-                .socket
-                .get_opt::<nng::options::protocol::reqrep::ResendTime>()
-                .unwrap(),
-            None
-        );
-    }
-
-    #[test]
-    fn connection_failures_are_send_errors_and_closed_but_not_reply_timeouts() {
-        assert!(ForwardError::Send(nng::Error::TimedOut).is_connection_failure());
-        assert!(ForwardError::Recv(nng::Error::Closed).is_connection_failure());
-        assert!(ForwardError::Recv(nng::Error::ConnectionReset).is_connection_failure());
-        assert!(!ForwardError::Recv(nng::Error::TimedOut).is_connection_failure());
     }
 
     // --- concurrency ---
@@ -1314,11 +1057,7 @@ mod tests {
 
     /// A playback slot with short timeouts, so a test does not wait out the real ones.
     fn quick_playback_slot(address: &str) -> BackendSlot {
-        BackendSlot::new(
-            address.to_string(),
-            Duration::from_millis(300),
-            Duration::from_secs(2),
-        )
+        BackendSlot::new(address, Duration::from_millis(300), Duration::from_secs(2))
     }
 
     fn assert_playback_ok(reply: GatewayResponse) {
@@ -1357,7 +1096,7 @@ mod tests {
         let dir = temp_dir("no-retry");
         let (address, commands) = spawn_fake_playback_dropping_request(&dir);
         let slot = BackendSlot::new(
-            address,
+            &address,
             Duration::from_millis(300),
             Duration::from_millis(500),
         );
@@ -1372,22 +1111,6 @@ mod tests {
         }
         commands.recv().unwrap();
         assert!(commands.try_recv().is_err(), "the request was resent");
-    }
-
-    #[test]
-    fn forget_drops_only_the_connection_it_was_given() {
-        let _deadline = Deadline::start();
-        let slot = BackendSlot::service("ipc:///tmp/mdma-gateway-test-no-backend.sock");
-        let a = slot.get().unwrap();
-        slot.forget(&a);
-        let b = slot.get().unwrap();
-        assert!(a.socket != b.socket);
-
-        slot.forget(&a);
-        assert!(
-            slot.get().unwrap().socket == b.socket,
-            "B was dropped by A's forget"
-        );
     }
 
     /// A source whose socket file is gone is no longer found, and its slot is evicted.
@@ -1763,8 +1486,75 @@ mod tests {
         }
     }
 
-    /// Regression guard for a clean restart between requests. It is not the proof
-    /// for #111: the dead-dialer test below is.
+    #[test]
+    fn a_playback_that_is_down_is_reported_unreachable_with_the_failed_phase() {
+        let _deadline = Deadline::start();
+        let dir = temp_dir("playback-down");
+        let address = format!("ipc://{}/playback.sock", dir.display());
+        let (gateway, _) = start_gateway_with(&dir, quick_playback_slot(&address));
+
+        match ask_playback(&gateway) {
+            GatewayResponse::Error { message } => assert!(
+                message.starts_with("playback service unreachable: send failed:"),
+                "{message}"
+            ),
+            other => panic!("unexpected reply: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_playback_that_starts_after_the_gateway_is_found() {
+        let _deadline = Deadline::start();
+        let dir = temp_dir("playback-late");
+        let address = format!("ipc://{}/playback.sock", dir.display());
+        let (gateway, _) = start_gateway_with(&dir, quick_playback_slot(&address));
+
+        let late = spawn_fake_playback(&dir);
+        assert_playback_ok(ask_playback(&gateway));
+        late.stop();
+    }
+
+    #[test]
+    fn a_core_slot_needs_a_valid_address_but_not_a_running_service() {
+        let _deadline = Deadline::start();
+        let dir = temp_dir("core-slot");
+        let down = format!("ipc://{}/down.sock", dir.display());
+        assert!(core_slot("playback", &down).is_ok());
+
+        let error = core_slot("playback", "not an address")
+            .err()
+            .expect("the address cannot be dialled");
+        assert!(
+            error
+                .to_string()
+                .starts_with("Failed to connect to playback"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn the_slot_of_a_source_is_shared_by_every_request() {
+        let dir = temp_dir("shared-source");
+        std::fs::write(dir.join("shared.sock"), b"").unwrap();
+        let cache: SourceCache = Mutex::new(HashMap::new());
+        let name = SourceName::new("shared").unwrap();
+
+        let first = get_or_connect_source(&dir, &name, &cache).unwrap();
+        let second = get_or_connect_source(&dir, &name, &cache).unwrap();
+
+        assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn service_and_source_slots_differ_only_in_how_long_they_wait_for_a_reply() {
+        assert!(SOURCE_RECV_TIMEOUT > SERVICE_RECV_TIMEOUT);
+        // Both fit a failed send, its retry and the reply wait in the budget the
+        // service timeout documents.
+        assert!(BACKEND_SEND_TIMEOUT * 2 < SERVICE_RECV_TIMEOUT);
+    }
+
+    /// Regression guard for a clean restart between requests. The proof for #111
+    /// is `a_dead_dialer_is_replaced_and_the_exchange_retried` in `nng_transport`.
     #[test]
     fn playback_restart_between_requests_still_answers() {
         let _deadline = Deadline::start();
@@ -1775,20 +1565,6 @@ mod tests {
 
         first.stop();
         let _second = spawn_fake_playback(&dir);
-        assert_playback_ok(ask_playback(&address));
-    }
-
-    /// #111: NNG's dialer can die for good. The next request must replace the
-    /// socket and retry once.
-    #[test]
-    fn a_dead_dialer_is_replaced_and_the_request_retried() {
-        let _deadline = Deadline::start();
-        let dir = temp_dir("dead-dialer");
-        let fake = spawn_fake_playback(&dir);
-        let (address, gateway) = start_gateway_with(&dir, quick_playback_slot(&fake.address));
-        assert_playback_ok(ask_playback(&address));
-
-        gateway.playback.close_dialer();
         assert_playback_ok(ask_playback(&address));
     }
 
