@@ -50,6 +50,7 @@ members = [
     "components/rekordbox_roundtrip",
     "components/rekordbox_xml",
     "components/removable_media",
+    "components/retry",
     "components/rpi_eeprom",
     "components/sequence_merge",
     "components/source_protocol",
@@ -139,6 +140,7 @@ recorder-import = { path = "components/recorder_import" }
 rekordbox-roundtrip = { path = "components/rekordbox_roundtrip" }
 rekordbox-xml = { path = "components/rekordbox_xml" }
 removable-media = { path = "components/removable_media" }
+retry = { path = "components/retry" }
 rpi-eeprom = { path = "components/rpi_eeprom" }
 sequence-merge = { path = "components/sequence_merge" }
 service = { path = "bases/service" }
@@ -157,7 +159,7 @@ bevy = "=0.19.0"
 bevy_egui = "=0.40.1"
 chrono = "0.4"
 chrono-tz = "0.10"
-clap ={ version = "4.5", features = ["derive", "env"] }
+clap = { version = "4.5", features = ["derive", "env"] }
 clap_complete = "4"
 claxon = "0.4"
 color-eyre = "0.6"

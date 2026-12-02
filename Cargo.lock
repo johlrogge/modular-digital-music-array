@@ -5797,6 +5797,7 @@ dependencies = [
  "playlist-edit",
  "pretty_assertions",
  "private-file",
+ "retry",
  "rstest",
  "serde",
  "serde_json",
@@ -6332,6 +6333,7 @@ dependencies = [
  "library-ipc-protocol",
  "media-protocol",
  "nng",
+ "nng-transport",
  "serde",
  "serde_json",
  "service",
@@ -6365,8 +6367,10 @@ dependencies = [
  "media-protocol",
  "music-facts",
  "nng",
+ "nng-transport",
  "playback-primitives",
  "pretty_assertions",
+ "retry",
  "serde",
  "serde_json",
  "service",
@@ -8509,6 +8513,10 @@ dependencies = [
  "web-sys",
  "webpki-roots",
 ]
+
+[[package]]
+name = "retry"
+version = "0.45.0"
 
 [[package]]
 name = "ring"

@@ -13,12 +13,13 @@ use media_protocol::{
 use music_facts::{FactSource, MusicValue};
 use nng::Socket;
 use playback_primitives::PositionMs;
+use retry::{retry_while, Backoff, Clock, RealClock};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use stream_source_protocol::{OutputHealth, StreamPlaybackState, StreamTrackInfo};
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
@@ -102,36 +103,30 @@ pub fn restore(queue_file: &Path, library: &LibraryClient) -> RestoredQueue {
     ))
 }
 
-/// How long and how often [`restore_queue`] asks an unreachable library again.
+/// How long and how often [`restore_queue`] asks an unreachable library again,
+/// on which clock. One clock for the whole restore: the deadline covers it all.
 struct ResolveRetry {
-    /// Waits between the first attempts.
-    initial: Vec<Duration>,
-    /// The wait after `initial` is used up, repeated.
-    steady: Duration,
-    /// How long one request may take, at worst.
-    request_timeout: Duration,
-    /// Total time after which the library counts as unreachable, counting the
-    /// request that is still running at the end.
-    deadline: Duration,
+    backoff: Backoff,
+    clock: Box<dyn Clock>,
 }
 
 impl ResolveRetry {
     /// At startup the library may be up but not answering yet: 0.5, 1, 2, 4,
-    /// 8 s, then every 8 s, for at most 60 s.
+    /// 8 s, then every 8 s, for at most 60 s (a request that is still running at
+    /// the end counts: it may take `LIBRARY_REQUEST_TIMEOUT`).
     fn startup() -> Self {
         Self {
-            initial: [500, 1000, 2000, 4000]
-                .into_iter()
-                .map(Duration::from_millis)
-                .collect(),
-            steady: Duration::from_secs(8),
-            request_timeout: LIBRARY_REQUEST_TIMEOUT,
-            deadline: Duration::from_secs(60),
+            backoff: Backoff {
+                initial: [500, 1000, 2000, 4000]
+                    .into_iter()
+                    .map(Duration::from_millis)
+                    .collect(),
+                steady: Duration::from_secs(8),
+                attempt_budget: LIBRARY_REQUEST_TIMEOUT,
+                deadline: Duration::from_secs(60),
+            },
+            clock: Box::new(RealClock::start()),
         }
-    }
-
-    fn delay(&self, attempt: usize) -> Duration {
-        self.initial.get(attempt).copied().unwrap_or(self.steady)
     }
 }
 
@@ -150,23 +145,14 @@ fn resolve_with_retry(
     prefix: &ContentHash,
     resolve: &dyn Fn(&ContentHash) -> Result<TrackInfo, ClientError>,
     retry: &ResolveRetry,
-    started: Instant,
 ) -> Result<CanonicalHash, ResolveError> {
-    let mut attempt = 0;
-    loop {
-        match resolve_full_hash(prefix, resolve) {
-            Err(e) if e.is_transport() => {
-                let delay = retry.delay(attempt);
-                if started.elapsed() + delay + retry.request_timeout > retry.deadline {
-                    return Err(e);
-                }
-                warn!("Library unreachable resolving {prefix}; retrying in {delay:?}");
-                std::thread::sleep(delay);
-                attempt += 1;
-            }
-            answer => return answer,
-        }
-    }
+    retry_while(
+        &retry.backoff,
+        retry.clock.as_ref(),
+        ResolveError::is_transport,
+        |_, delay| warn!("Library unreachable resolving {prefix}; retrying in {delay:?}"),
+        || resolve_full_hash(prefix, resolve),
+    )
 }
 
 /// Write `data` to `rejected` unless it exists: the first original is kept,
@@ -262,7 +248,6 @@ fn restore_queue(
         }
     }
 
-    let started = Instant::now();
     // Set once the library has not answered in time, so that each remaining
     // prefix does not cost another request timeout.
     let mut unreachable = false;
@@ -274,7 +259,7 @@ fn restore_queue(
                 dropped += 1;
                 continue;
             }
-            Err(prefix) => match resolve_with_retry(&prefix, resolve, retry, started) {
+            Err(prefix) => match resolve_with_retry(&prefix, resolve, retry) {
                 Ok(hash) => hash,
                 Err(e) => {
                     dropped += 1;
@@ -1913,12 +1898,17 @@ mod tests {
         ClientError::from(nng::Error::TimedOut)
     }
 
+    /// Retries on a fake clock: nothing waits, and a library that never answers
+    /// is given up on after a bounded number of asks.
     fn quick_retry() -> ResolveRetry {
         ResolveRetry {
-            initial: vec![],
-            steady: Duration::from_millis(1),
-            request_timeout: Duration::ZERO,
-            deadline: Duration::from_secs(5),
+            backoff: Backoff {
+                initial: vec![],
+                steady: Duration::from_millis(1),
+                attempt_budget: Duration::ZERO,
+                deadline: Duration::from_secs(5),
+            },
+            clock: Box::new(retry::FakeClock::default()),
         }
     }
 
@@ -2079,12 +2069,19 @@ mod tests {
 
     #[test]
     fn restore_queue_gives_up_within_the_deadline_and_keeps_canonical_entries() {
-        let resolve = |_: &ContentHash| -> LibraryAnswer { Err(unreachable_library()) };
+        let asked = std::cell::Cell::new(0);
+        let resolve = |_: &ContentHash| -> LibraryAnswer {
+            asked.set(asked.get() + 1);
+            Err(unreachable_library())
+        };
         let retry = ResolveRetry {
-            initial: vec![],
-            steady: Duration::from_millis(10),
-            request_timeout: Duration::from_millis(20),
-            deadline: Duration::from_millis(100),
+            backoff: Backoff {
+                initial: vec![],
+                steady: Duration::from_millis(10),
+                attempt_budget: Duration::from_millis(20),
+                deadline: Duration::from_millis(100),
+            },
+            clock: Box::new(retry::FakeClock::default()),
         };
         let data = persisted_json(&[
             expanded("a1").as_str(),
@@ -2092,9 +2089,11 @@ mod tests {
             expanded("b2").as_str(),
             "0123456789ab",
         ]);
-        let started = std::time::Instant::now();
         let (queue, file, _dir) = restore_from(&data, &resolve, &retry);
-        assert!(started.elapsed() < Duration::from_secs(1));
+        // The first prefix is asked at 0, 10, .. 80 ms: after the last, another
+        // wait and request (10 + 20 ms) would end after 100 ms. The other prefix
+        // is not asked at all.
+        assert_eq!(asked.get(), 9);
         assert_eq!(
             restored_hashes(&queue),
             vec![canonical("a1"), canonical("b2")]
