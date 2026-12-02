@@ -8,13 +8,17 @@ use std::process::Command;
 use std::time::Instant;
 
 use audio_fixtures::testkit::id3::{self, Id3Version};
-use audio_fixtures::testkit::{comt_payload, inst_payload, mark_payload, AiffBuilder, Codec};
+use audio_fixtures::testkit::{
+    bext_payload, comt_payload, inst_payload, list_info_payload, mark_payload, AiffBuilder, Codec,
+    WavBuilder, WavFormat,
+};
 use library_ingestion::compute_hash;
 use library_ingestion::fact_generator::tag_facts;
 use lofty::{Accessor, ItemKey, Probe, Tag, TagExt, TaggedFileExt};
 use music_facts::{FactSource, MusicValue};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
+use storage_primitives::ByteSize;
 use tempfile::TempDir;
 
 use crate::{EncodeError, Encoder, EnvironmentError, Refusal, RefusalReason, Stage, Verified};
@@ -47,8 +51,16 @@ impl Run {
     }
 
     fn with_bytes(bytes: Vec<u8>) -> Run {
+        Self::with_bytes_named(bytes, "track.aiff")
+    }
+
+    fn wav(bytes: Vec<u8>) -> Run {
+        Self::with_bytes_named(bytes, "track.wav")
+    }
+
+    fn with_bytes_named(bytes: Vec<u8>, name: &str) -> Run {
         let src_dir = TempDir::new().unwrap();
-        let src = src_dir.path().join("track.aiff");
+        let src = src_dir.path().join(name);
         fs::write(&src, &bytes).unwrap();
         Run {
             _src_dir: src_dir,
@@ -64,6 +76,10 @@ impl Run {
 
     fn encode(&self) -> Result<Verified, EncodeError> {
         crate::encode_aiff_to_flac(&self.src, self.staging())
+    }
+
+    fn encode_any(&self) -> Result<Verified, EncodeError> {
+        crate::encode_to_flac(&self.src, self.staging())
     }
 
     fn encode_with(&self, encoder: &Encoder) -> Result<Verified, EncodeError> {
@@ -101,8 +117,12 @@ fn tagged(version: Id3Version) -> AiffBuilder {
 
 /// `flac -d --keep-foreign-metadata`, run here independently of the encoder.
 fn rebuild(flac: &Path) -> Vec<u8> {
+    rebuild_as(flac, "aiff")
+}
+
+fn rebuild_as(flac: &Path, extension: &str) -> Vec<u8> {
     let dir = TempDir::new().unwrap();
-    let out = dir.path().join("out.aiff");
+    let out = dir.path().join(format!("out.{extension}"));
     let status = Command::new("flac")
         .args(["-d", "-s", "--keep-foreign-metadata", "-o"])
         .arg(&out)
@@ -450,6 +470,151 @@ fn flac_is_smaller_than_the_aiff() {
     assert!(ratio < 0.8, "ratio {ratio:.3}");
 }
 
+// --- WAV (Tascam DR-40X style recordings) ---
+
+/// What the DR-40X records: a 24-bit, 96 kHz stereo tone.
+fn dr40x(frames: u32) -> WavBuilder {
+    WavBuilder::new().rate(96_000).bits(24).frames(frames)
+}
+
+fn assert_wav_verified(run: &Run, v: &Verified) {
+    assert_eq!(v.pcm_hash, audio_hash::pcm_hash(&run.src).unwrap());
+    assert_eq!(v.pcm_hash, audio_hash::pcm_hash(&v.flac_path).unwrap());
+    assert_eq!(v.source_content_hash, compute_hash(&run.src).unwrap());
+    assert_eq!(v.source_bytes, run.bytes.len() as u64);
+    let hex = v.source_content_hash.hex();
+    assert_eq!(run.staged_files(), vec![format!("{hex}.flac")]);
+    assert!(
+        rebuild_as(&v.flac_path, "wav") == run.bytes,
+        "rebuilt WAV differs"
+    );
+}
+
+#[test]
+fn a_24_bit_96k_wav_is_verified_and_rebuilt_byte_for_byte() {
+    let run = Run::wav(dr40x(20_000).build());
+    let v = run.encode_any().expect("verified");
+    assert_wav_verified(&run, &v);
+    let info = audio_hash::pcm_info(&v.flac_path).unwrap();
+    assert_eq!(
+        (info.channels, info.sample_rate, info.bits_per_sample),
+        (2, 96_000, 24)
+    );
+}
+
+#[test]
+fn a_wav_keeps_its_bext_and_list_chunks() {
+    let bytes = dr40x(20_000)
+        .chunk(b"bext", bext_payload())
+        .chunk(b"LIST", list_info_payload())
+        .build();
+    let run = Run::wav(bytes);
+    let v = run.encode_any().expect("verified");
+    assert_wav_verified(&run, &v);
+    let flac = fs::read(&v.flac_path).unwrap();
+    let rebuilt = rebuild_as(&v.flac_path, "wav");
+    for needle in [&b"DR-40X take 07"[..], b"Tascam", b"Rehearsal take"] {
+        assert!(contains(&flac, needle), "{needle:?} is in the FLAC");
+        assert!(
+            contains(&rebuilt, needle),
+            "{needle:?} is in the rebuilt WAV"
+        );
+    }
+}
+
+#[test]
+fn a_wav_with_bext_before_fmt_is_verified_and_rebuilt_byte_for_byte() {
+    // A broadcast WAV from a field recorder: bext, then fmt and data.
+    let bytes = dr40x(20_000)
+        .leading_chunk(b"bext", bext_payload())
+        .leading_chunk(b"JUNK", [0u8; 7])
+        .build();
+    let run = Run::wav(bytes);
+    let v = run.encode_any().expect("verified");
+    assert_wav_verified(&run, &v);
+    let rebuilt = rebuild_as(&v.flac_path, "wav");
+    assert!(contains(&rebuilt, b"DR-40X take 07"));
+    assert!(position(&rebuilt, b"bext") < position(&rebuilt, b"fmt "));
+}
+
+#[test]
+fn the_dr40x_layout_with_a_cue_chunk_after_the_audio_is_verified() {
+    // The DR-40X writes `fmt ` and `data` and nothing else (the plain case above),
+    // bar the `cue ` chunk an edit adds after the audio (260309_0094.wav).
+    let cue = vec![0u8; 4 + 24 * 3];
+    let bytes = dr40x(20_000).trailing_chunk(b"cue ", cue).build();
+    let run = Run::wav(bytes);
+    let v = run.encode_any().expect("verified");
+    assert_wav_verified(&run, &v);
+}
+
+#[test]
+fn the_aiff_alias_encodes_a_wav_too() {
+    let run = Run::wav(WavBuilder::new().frames(5_000).build());
+    let v = run.encode().expect("verified");
+    assert_wav_verified(&run, &v);
+}
+
+#[test]
+fn an_extensible_24_bit_wav_is_verified_and_rebuilt_byte_for_byte() {
+    let extensible = WavFormat::Extensible {
+        valid_bits: 24,
+        subformat: 1,
+    };
+    let run = Run::wav(dr40x(20_000).format(extensible).build());
+    let v = run.encode_any().expect("verified");
+    assert_wav_verified(&run, &v);
+}
+
+#[test]
+fn an_extensible_wav_with_fewer_valid_bits_than_its_container_is_refused() {
+    // 20 valid bits in a 24-bit container: PcmHash and `PcmInfo` read the stored
+    // 24 bits (ADR-012), flac writes a 20-bit FLAC, so the stream properties differ.
+    let extensible = WavFormat::Extensible {
+        valid_bits: 20,
+        subformat: 1,
+    };
+    let run = Run::wav(dr40x(20_000).format(extensible).build());
+    let refusal = refusal_of(run.encode_any().unwrap_err());
+    assert_eq!(
+        refusal.reason,
+        RefusalReason::StreamInfoMismatch,
+        "{refusal}"
+    );
+    run.assert_staging_empty();
+}
+
+#[test]
+fn a_float_wav_is_refused_as_an_unsupported_format() {
+    let run = Run::wav(
+        WavBuilder::new()
+            .format(WavFormat::Float)
+            .bits(32)
+            .frames(2_000)
+            .build(),
+    );
+    let refusal = refusal_of(run.encode_any().unwrap_err());
+    assert_eq!(
+        refusal.reason,
+        RefusalReason::UnsupportedFormat,
+        "{refusal}"
+    );
+    run.assert_staging_empty();
+}
+
+#[test]
+fn a_truncated_wav_is_refused_as_unreadable() {
+    // `data` claims 1 MB and the file ends after 4 000 frames.
+    let run = Run::wav(dr40x(4_000).claim_data_len(1_000_000).build());
+    let refusal = refusal_of(run.encode_any().unwrap_err());
+    assert_eq!(
+        refusal.reason,
+        RefusalReason::UnreadableSource,
+        "{refusal:?}"
+    );
+    run.assert_staging_empty();
+}
+
 // --- refusals, before flac runs ---
 
 #[test]
@@ -483,11 +648,7 @@ fn depths_claxon_cannot_read_are_refused(#[case] bits: u16) {
 }
 
 #[test]
-fn what_is_not_an_aiff_is_refused() {
-    let wav = Run::with_bytes(b"RIFF\x24\0\0\0WAVEfmt ".to_vec());
-    assert_eq!(wav.refusal().reason, RefusalReason::UnsupportedFormat);
-    wav.assert_staging_empty();
-
+fn what_is_neither_aiff_nor_wav_is_refused() {
     let junk = Run::with_bytes(vec![7; 100]);
     assert_eq!(junk.refusal().reason, RefusalReason::UnreadableSource);
 
@@ -570,17 +731,15 @@ fn a_staging_directory_that_cannot_be_made_is_an_environment_error() {
 
 // --- a full disk is the machine's, not the file's ---
 
-#[test]
-fn the_real_free_space_probe_reads_the_file_system() {
-    let dir = TempDir::new().unwrap();
-    assert!(crate::free_bytes(dir.path()).unwrap() > 0);
-    assert!(crate::free_bytes(&dir.path().join("missing")).is_err());
+/// What a free-space probe answers when `bytes` are free.
+fn space(bytes: u64) -> std::io::Result<ByteSize> {
+    Ok(ByteSize::new(bytes))
 }
 
 #[test]
 fn too_little_free_space_is_a_staging_error_before_flac_runs() {
     let run = Run::new(&AiffBuilder::new().frames(3_000));
-    let encoder = Encoder::new().with_free_space(|_| Ok(0));
+    let encoder = Encoder::new().with_free_space(|_| space(0));
     let error = environment_of(run.encode_with(&encoder).unwrap_err());
     assert!(
         matches!(&error, EnvironmentError::Staging(what) if what.contains("not enough space")),
@@ -605,7 +764,7 @@ fn a_refusal_with_the_disk_full_afterwards_is_blamed_on_the_disk() {
     // flac fail, which on its own is a refusal (see the AIFF-C test).
     let calls = AtomicUsize::new(0);
     let encoder = Encoder::new().with_free_space(move |_| {
-        Ok(if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+        space(if calls.fetch_add(1, Ordering::SeqCst) == 0 {
             u64::MAX
         } else {
             0
@@ -622,7 +781,7 @@ fn a_refusal_with_the_disk_full_afterwards_is_blamed_on_the_disk() {
 
 #[test]
 fn a_refusal_with_room_to_spare_stays_a_refusal() {
-    let encoder = Encoder::new().with_free_space(|_| Ok(u64::MAX));
+    let encoder = Encoder::new().with_free_space(|_| space(u64::MAX));
     let run = Run::new(&AiffBuilder::new().frames(3_000).aifc(Codec::Twos));
     let refusal = refusal_of(run.encode_with(&encoder).unwrap_err());
     assert_eq!(refusal.reason, RefusalReason::EncoderFailed);
@@ -753,7 +912,7 @@ fn missing_pictures_fail_the_picture_check() {
     });
     let refusal = run.refusal_with(&encoder);
     assert_eq!(refusal.reason, RefusalReason::PictureMismatch, "{refusal}");
-    assert!(refusal.detail.contains("2 in the AIFF, 1 in the FLAC"));
+    assert!(refusal.detail.contains("2 in the source, 1 in the FLAC"));
     run.assert_staging_empty();
 }
 

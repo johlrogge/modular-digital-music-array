@@ -144,8 +144,7 @@ mod tests {
     use crate::poller::Poller;
     use crate::register::testing::FixedMint;
     use pretty_assertions::assert_eq;
-    use recorder_import::riff::testing::DR40X_FORMAT;
-    use recorder_import::riff::{fmt_body, wav_bytes};
+    use recorder_import::riff::testing::{take, DR40X_FORMAT};
     use recorder_import::RecorderProfile;
     use removable_media::Filesystem;
     use source_protocol::{RequestKind, SourceError};
@@ -206,14 +205,7 @@ mod tests {
 
     fn write_take(card: &std::path::Path, name: &str, audio: usize, mtime: u64) {
         let path = card.join("MUSIC").join(name);
-        fs::write(
-            &path,
-            wav_bytes(&[
-                (b"fmt ", fmt_body(DR40X_FORMAT)),
-                (b"data", vec![0u8; audio]),
-            ]),
-        )
-        .unwrap();
+        fs::write(&path, take(DR40X_FORMAT, audio).build()).unwrap();
         File::options()
             .write(true)
             .open(path)

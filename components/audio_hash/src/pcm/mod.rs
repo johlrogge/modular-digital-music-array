@@ -78,8 +78,8 @@ pub enum Unsupported {
     Mp3Lossy,
     #[error("mp4: not supported")]
     Mp4,
-    /// `pcm_info` and `stream_info` read AIFF and FLAC only; this is any other
-    /// container asked for its stream properties.
+    /// `stream_info` reads AIFF and FLAC only (`pcm_info` also reads WAV); this
+    /// is any other container asked for its stream properties.
     #[error("stream info: only AIFF and FLAC")]
     StreamInfoContainer,
     /// A file that is not an AIFF was asked for an AIFF sample layout.
@@ -128,12 +128,14 @@ pub enum SampleEncoding {
 /// The stream properties a container declares, read without decoding samples.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PcmInfo {
-    /// [`Container::Aiff`] or [`Container::Flac`].
+    /// [`Container::Aiff`], [`Container::Wav`] or [`Container::Flac`].
     pub container: Container,
     pub channels: u8,
     pub sample_rate: u32,
     /// Sample frames. FLAC: STREAMINFO's total samples, 0 when it does not say.
     pub frames: u64,
+    /// AIFF, FLAC: the declared bits. WAV: the stored width (block align over
+    /// channels, ADR-012), whatever `wBitsPerSample` or `wValidBitsPerSample` say.
     pub bits_per_sample: u8,
     pub encoding: SampleEncoding,
 }
@@ -148,18 +150,21 @@ impl PcmInfo {
     }
 }
 
-/// The stream properties of the AIFF or FLAC file at `path`.
+/// The stream properties of the AIFF, WAV or FLAC file at `path`.
 pub fn pcm_info(path: &Path) -> Result<PcmInfo, PcmHashError> {
     pcm_info_reader(File::open(path)?)
 }
 
-/// The stream properties of a seekable AIFF or FLAC byte source. AIFF is
-/// validated like [`pcm_hash`] does (supported format, SSND against COMM).
+/// The stream properties of a seekable AIFF, WAV or FLAC byte source. AIFF and
+/// WAV are validated like [`pcm_hash`] does (supported format, sample data
+/// against the header). A WAV's depth is its stored width (block align over
+/// channels), as in the hash.
 pub fn pcm_info_reader<R: Read + Seek>(mut r: R) -> Result<PcmInfo, PcmHashError> {
     let file_len = r.seek(SeekFrom::End(0))?;
     match sniff::sniff(&mut r, file_len)? {
         Container::Flac => flac::info(&mut r, file_len),
         Container::Aiff => aiff::info(&mut r, file_len),
+        Container::Wav => wav::info(&mut r, file_len),
         _ => Err(PcmHashError::Unsupported(Unsupported::StreamInfoContainer)),
     }
 }
@@ -791,6 +796,54 @@ mod tests {
                 AudioHashError::UnsupportedContainer
             ))
         ));
+    }
+
+    #[test]
+    fn pcm_info_reads_a_wav() {
+        let v24: Vec<i32> = VALS.iter().map(|v| v * 256).collect();
+        let w = riff(&[
+            wav_fmt(1, 2, 96000, 6, 24),
+            chunk(b"LIST", b"INFOabcd"),
+            chunk(b"data", &le_samples(&v24, 3)),
+        ]);
+        let info = pcm_info_reader(Cursor::new(&w)).unwrap();
+        assert_eq!(
+            info,
+            PcmInfo {
+                container: Container::Wav,
+                channels: 2,
+                sample_rate: 96000,
+                frames: 3,
+                bits_per_sample: 24,
+                encoding: SampleEncoding::Pcm {
+                    order: ByteOrder::Little
+                },
+            }
+        );
+        // Validated like pcm_hash: float is outside the scope.
+        let float = riff(&[wav_fmt(3, 2, 44100, 8, 32), chunk(b"data", &[0u8; 16])]);
+        assert!(matches!(
+            pcm_info_reader(Cursor::new(&float)),
+            Err(PcmHashError::Unsupported(Unsupported::WavFloat))
+        ));
+    }
+
+    #[test]
+    fn pcm_info_and_hash_ignore_chunks_before_fmt() {
+        use audio_fixtures::testkit::WavBuilder;
+        let plain = WavBuilder::new().rate(96_000).bits(24).frames(500);
+        let leading = plain
+            .clone()
+            .leading_chunk(b"bext", [0u8; 602])
+            .leading_chunk(b"JUNK", [0u8; 5]);
+        assert_eq!(
+            pcm_info_reader(Cursor::new(leading.build())).unwrap(),
+            pcm_info_reader(Cursor::new(plain.build())).unwrap()
+        );
+        assert_eq!(
+            pcm_hash_reader(Cursor::new(leading.build())).unwrap(),
+            pcm_hash_reader(Cursor::new(plain.build())).unwrap()
+        );
     }
 
     #[test]

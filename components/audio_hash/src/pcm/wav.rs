@@ -3,7 +3,7 @@
 use std::io::{Read, Seek, SeekFrom};
 
 use super::raw::{ContainerBytes, EightBit, RawPcmLayout};
-use super::{Channels, PcmHashError, SampleRate, Unsupported};
+use super::{ByteOrder, Channels, PcmHashError, PcmInfo, SampleEncoding, SampleRate, Unsupported};
 use crate::iff::Endian;
 use crate::tags::{le_u16, le_u32};
 use crate::{wav, Container};
@@ -19,6 +19,23 @@ const GUID_TAIL: [u8; 12] = [
 ];
 /// WAVEFORMATEXTENSIBLE: 18-byte WAVEFORMATEX + 22 bytes.
 const EXTENSIBLE_LEN: u64 = 40;
+
+/// The stream properties of a WAV [`layout`] accepts. Bits are the stored
+/// width, which is what the hash uses.
+pub(crate) fn info<R: Read + Seek>(r: &mut R, file_len: u64) -> Result<PcmInfo, PcmHashError> {
+    let l = layout(r, file_len)?;
+    Ok(PcmInfo {
+        container: C,
+        channels: l.channels().count() as u8,
+        sample_rate: l.rate().get(),
+        frames: l.frames(),
+        // At most 32: the container is at most 4 bytes.
+        bits_per_sample: (l.container_bytes() * 8) as u8,
+        encoding: SampleEncoding::Pcm {
+            order: ByteOrder::Little,
+        },
+    })
+}
 
 pub(crate) fn layout<R: Read + Seek>(
     r: &mut R,

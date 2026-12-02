@@ -8,7 +8,8 @@
 use std::io::Cursor;
 use std::ops::Range;
 
-// The IFF/AIFF byte primitives live in the audio-fixtures component.
+// The IFF/AIFF/RIFF byte primitives (`chunk`, `riff`, `wav_fmt`, ...) live in the
+// audio-fixtures component.
 pub use audio_fixtures::*;
 
 use music_primitives::AudioHash;
@@ -229,74 +230,6 @@ pub fn mp3_frames(n: usize) -> Vec<u8> {
         v.extend(vec![(i as u8) | 0x01; 96]);
     }
     v
-}
-
-pub fn chunk(id: &[u8; 4], payload: &[u8]) -> Vec<u8> {
-    let mut v = chunk_sized(id, payload.len() as u32, payload);
-    if payload.len() % 2 == 1 {
-        v.push(0);
-    }
-    v
-}
-
-/// Chunk with an explicit size field and no padding.
-pub fn chunk_sized(id: &[u8; 4], size: u32, payload: &[u8]) -> Vec<u8> {
-    let mut v = id.to_vec();
-    v.extend(size.to_le_bytes());
-    v.extend(payload);
-    v
-}
-
-pub fn fmt_chunk(tag: u8) -> Vec<u8> {
-    chunk(b"fmt ", &[tag; 16])
-}
-
-pub fn riff(chunks: &[Vec<u8>]) -> Vec<u8> {
-    let body: Vec<u8> = chunks.concat();
-    let mut v = b"RIFF".to_vec();
-    v.extend(((body.len() + 4) as u32).to_le_bytes());
-    v.extend(b"WAVE");
-    v.extend(body);
-    v
-}
-
-/// `fmt ` payload (16 bytes, WAVEFORMAT) with real field values.
-pub fn wav_fmt_payload(tag: u16, channels: u16, rate: u32, block_align: u16, bits: u16) -> Vec<u8> {
-    let mut v = tag.to_le_bytes().to_vec();
-    v.extend(channels.to_le_bytes());
-    v.extend(rate.to_le_bytes());
-    v.extend((rate * u32::from(block_align)).to_le_bytes());
-    v.extend(block_align.to_le_bytes());
-    v.extend(bits.to_le_bytes());
-    v
-}
-
-pub fn wav_fmt(tag: u16, channels: u16, rate: u32, block_align: u16, bits: u16) -> Vec<u8> {
-    chunk(
-        b"fmt ",
-        &wav_fmt_payload(tag, channels, rate, block_align, bits),
-    )
-}
-
-/// WAVE_FORMAT_EXTENSIBLE `fmt ` chunk (40-byte payload).
-pub fn wav_fmt_ext(
-    channels: u16,
-    rate: u32,
-    block_align: u16,
-    bits: u16,
-    valid_bits: u16,
-    mask: u32,
-    subformat: u32,
-) -> Vec<u8> {
-    let mut p = wav_fmt_payload(0xFFFE, channels, rate, block_align, bits);
-    p.extend(22u16.to_le_bytes()); // cbSize
-    p.extend(valid_bits.to_le_bytes());
-    p.extend(mask.to_le_bytes());
-    p.extend(subformat.to_le_bytes());
-    p.extend([
-        0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
-    ]);
-    chunk(b"fmt ", &p)
 }
 
 pub fn mp4_box(typ: &[u8; 4], payload: &[u8]) -> Vec<u8> {

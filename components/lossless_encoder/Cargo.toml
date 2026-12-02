@@ -17,6 +17,7 @@ libc = { workspace = true }
 lofty = { workspace = true }
 music-facts = { workspace = true }
 music-primitives = { workspace = true }
+storage_primitives = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

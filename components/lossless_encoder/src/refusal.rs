@@ -2,8 +2,8 @@
 //!
 //! Two kinds, because the caller reacts differently:
 //! - a [`Refusal`] is about the file: it cannot be converted or verified, and
-//!   asking again gives the same answer. The caller stores the AIFF as an AIFF
-//!   blob and shows the reason;
+//!   asking again gives the same answer. The caller stores the source as the
+//!   blob it was and shows the reason;
 //! - an [`EnvironmentError`] is about the machine: no `flac`, a full disk, a
 //!   killed child. The file may well convert later, so the caller leaves the
 //!   ingest pending and retries.
@@ -13,7 +13,7 @@ use std::fmt;
 /// The reason a file is refused, as a value callers can match on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum RefusalReason {
-    #[error("the source cannot be read as AIFF")]
+    #[error("the source cannot be read as AIFF or WAV")]
     UnreadableSource,
     #[error("float or compressed audio")]
     FloatOrCompressed,
@@ -74,15 +74,15 @@ pub enum EnvironmentError {
     FlacKilled(String),
     #[error("staging directory: {0}")]
     Staging(String),
-    /// I/O on the staged FLAC or the rebuilt AIFF.
+    /// I/O on the staged FLAC or the rebuilt source.
     #[error("staged file: {0}")]
     StagedFile(String),
 }
 
-/// Why [`crate::encode_aiff_to_flac`] returned no FLAC.
+/// Why [`crate::encode_to_flac`] returned no FLAC.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum EncodeError {
-    /// About the file: store it as an AIFF blob.
+    /// About the file: store it as the blob it was.
     #[error("refused: {0}")]
     Refused(#[from] Refusal),
     /// About the machine: retry later.

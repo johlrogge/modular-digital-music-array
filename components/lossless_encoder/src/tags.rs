@@ -1,6 +1,6 @@
-//! The FLAC's tags: Vorbis comments and PICTURE blocks, written from the AIFF's
+//! The FLAC's tags: Vorbis comments and PICTURE blocks, written from the source's
 //! tag (ADR-037 decision 3). They are a view for tools; the lossless record is
-//! the `aiff` APPLICATION block libFLAC wrote.
+//! the `aiff` or `riff` APPLICATION block libFLAC wrote.
 
 use std::path::Path;
 
@@ -56,7 +56,7 @@ fn vorbis_view(mut tag: Tag) -> Tag {
 }
 
 /// Write the Vorbis comments and every PICTURE of `src`'s tag into `flac`.
-/// Other metadata blocks of the FLAC, the `aiff` APPLICATION block among them,
+/// Other metadata blocks of the FLAC, the `aiff` or `riff` APPLICATION block among them,
 /// are left alone.
 pub(crate) fn write_from(src: &Path, flac: &Path) -> Result<(), EncodeError> {
     let tag = read_tag(src)
@@ -101,13 +101,13 @@ pub(crate) fn pictures(path: &Path, staged: bool) -> Result<Vec<PictureKey>, Enc
 }
 
 /// Count, types, MIME types and bytes of the pictures are equal.
-pub(crate) fn check_pictures(aiff: &Path, flac: &Path) -> Result<(), EncodeError> {
-    let want = pictures(aiff, false)?;
+pub(crate) fn check_pictures(source: &Path, flac: &Path) -> Result<(), EncodeError> {
+    let want = pictures(source, false)?;
     let got = pictures(flac, true)?;
     if want.len() != got.len() {
         return Err(Refusal::new(
             RefusalReason::PictureMismatch,
-            format!("{} in the AIFF, {} in the FLAC", want.len(), got.len()),
+            format!("{} in the source, {} in the FLAC", want.len(), got.len()),
         )
         .into());
     }
@@ -116,7 +116,7 @@ pub(crate) fn check_pictures(aiff: &Path, flac: &Path) -> Result<(), EncodeError
             return Err(Refusal::new(
                 RefusalReason::PictureMismatch,
                 format!(
-                    "picture {i}: AIFF {:?} {:?}, FLAC {:?} {:?}",
+                    "picture {i}: source {:?} {:?}, FLAC {:?} {:?}",
                     w.pic_type, w.mime, g.pic_type, g.mime
                 ),
             )

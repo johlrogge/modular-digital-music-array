@@ -147,16 +147,19 @@ pub fn list_card(root: &Path, profile: RecorderProfile) -> io::Result<CardListin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::riff::testing::take;
     use crate::riff::testing::DR40X_FORMAT as FORMAT;
-    use crate::riff::{fmt_body, wav_bytes, ChunkId};
+    use crate::riff::ChunkId;
     use chrono::NaiveDateTime;
     use pretty_assertions::assert_eq;
     use std::time::{Duration as StdDuration, UNIX_EPOCH};
 
     fn write_wav(path: &Path, audio: usize, extra: &[(&[u8; 4], Vec<u8>)], modified_secs: u64) {
-        let mut chunks = vec![(b"fmt ", fmt_body(FORMAT)), (b"data", vec![0u8; audio])];
-        chunks.extend(extra.iter().map(|(id, data)| (*id, data.clone())));
-        fs::write(path, wav_bytes(&chunks)).unwrap();
+        let mut wav = take(FORMAT, audio);
+        for (id, data) in extra {
+            wav = wav.trailing_chunk(id, data);
+        }
+        fs::write(path, wav.build()).unwrap();
         File::options()
             .write(true)
             .open(path)
