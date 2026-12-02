@@ -3,8 +3,8 @@
 //! NNG client for connecting to the ACID fact store service.
 
 pub use acid_protocol::{
-    line_digest, AcidRequest, AcidResponse, EntityFacts, FactEntry, LinePin, LogName, PinnedRead,
-    ReadError, StreamChunk,
+    follow, line_digest, AcidRequest, AcidResponse, EntityFacts, FactEntry, FollowError,
+    FollowReport, LinePin, LogName, LogPosition, LogSink, PinnedRead, ReadError, StreamChunk,
 };
 pub use nng_transport::NngClientError as ClientError;
 
