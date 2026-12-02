@@ -98,6 +98,34 @@ impl<H: Hardware> Poller<H> {
         }
     }
 
+    /// Identify again the media that were waiting because their device was held for another
+    /// medium (an import holds its card, and a swap under it gets no look until it lets go). Run
+    /// at a quiet poll, so a held device is asked about once per poll and costs nothing else: the
+    /// admin service is only asked to list devices, and only while something is waiting. A
+    /// medium that is gone or changed again is left: its own change event replaces it.
+    fn identify_pending(&mut self) {
+        let pending = self.table.pending();
+        if pending.is_empty() {
+            return;
+        }
+        let mounts = Arc::clone(&self.mounts);
+        let devices = match mounts.hardware().list_removable() {
+            Ok(devices) => devices,
+            Err(e) => {
+                self.report_failure("cannot list the removable media", &e);
+                return;
+            }
+        };
+        for (name, diskseq) in pending {
+            let waiting = devices.iter().find(|device| {
+                device.device == name && device.medium_present && device.diskseq == diskseq
+            });
+            if let Some(device) = waiting {
+                self.table.replace_seen(observe(&mounts, device));
+            }
+        }
+    }
+
     /// Poll if a poll is due at `now`, and return what changed. A poll that could not read
     /// sysfs, or could not list the media after a change, changes nothing and is tried again at
     /// the next one.
@@ -118,6 +146,7 @@ impl<H: Hardware> Poller<H> {
         let changes = diff(&self.last, &after);
         if changes.is_empty() {
             self.report_recovery();
+            self.identify_pending();
             return changes;
         }
         let devices = match hardware.list_removable() {
@@ -481,6 +510,93 @@ mod tests {
             [Change::MediumChanged(name("sda"))]
         );
         assert_eq!(rig.table.entries().len(), 1);
+    }
+
+    #[test]
+    fn a_card_swapped_under_a_lease_is_identified_once_the_lease_is_dropped() {
+        let mut rig = rig();
+        let first = recorder_card();
+        rig.mounts.hardware().plug(
+            "sda",
+            "sda1",
+            Some("DR-40X"),
+            Filesystem::Exfat,
+            first.path(),
+        );
+        rig.poller.tick(secs(0));
+        // An import holds the first card; the card is swapped for another under it.
+        let lease = rig
+            .mounts
+            .lease(&name("sda1"), Some(removable_media::DiskSeq::new(1)))
+            .unwrap();
+        let second = recorder_card();
+        rig.mounts.hardware().swap_card("sda", second.path(), 2);
+        rig.mounts.hardware().clear_log();
+        assert_eq!(
+            rig.poller.tick(secs(2)),
+            [Change::MediumChanged(name("sda"))]
+        );
+        // Not mounted again, and not left as unreadable for good: it is waiting.
+        assert_eq!(rig.mounts.hardware().log(), ["snapshot", "list"]);
+        assert!(matches!(
+            rig.table.entries()[0].state,
+            DeviceState::Unreadable { .. }
+        ));
+
+        // Still held at the next poll: asked once more, nothing mounted, still waiting.
+        rig.mounts.hardware().clear_log();
+        assert_eq!(rig.poller.tick(secs(4)), []);
+        assert_eq!(rig.mounts.hardware().log(), ["snapshot", "list"]);
+        assert!(matches!(
+            rig.table.entries()[0].state,
+            DeviceState::Unreadable { .. }
+        ));
+
+        // The lease is dropped: the next poll, with no change event, identifies the new card.
+        drop(lease);
+        rig.mounts.hardware().clear_log();
+        assert_eq!(rig.poller.tick(secs(6)), []);
+        assert_eq!(
+            rig.mounts.hardware().log(),
+            ["snapshot", "list", "mount sda1", "unmount sda1"]
+        );
+        assert!(matches!(
+            rig.table.entries()[0].state,
+            DeviceState::Unregistered { .. }
+        ));
+
+        // Identified: nothing is retried any more.
+        rig.mounts.hardware().clear_log();
+        rig.poller.tick(secs(8));
+        assert_eq!(rig.mounts.hardware().log(), ["snapshot"]);
+    }
+
+    #[test]
+    fn a_card_that_goes_while_waiting_to_be_identified_is_not_asked_for_again() {
+        let mut rig = rig();
+        let first = recorder_card();
+        rig.mounts.hardware().plug(
+            "sda",
+            "sda1",
+            Some("DR-40X"),
+            Filesystem::Exfat,
+            first.path(),
+        );
+        rig.poller.tick(secs(0));
+        let _lease = rig
+            .mounts
+            .lease(&name("sda1"), Some(removable_media::DiskSeq::new(1)))
+            .unwrap();
+        rig.mounts
+            .hardware()
+            .swap_card("sda", recorder_card().path(), 2);
+        rig.poller.tick(secs(2));
+        rig.mounts.hardware().unplug("sda");
+        assert_eq!(rig.poller.tick(secs(4)), [Change::Removed(name("sda"))]);
+        assert_eq!(rig.table.entries(), []);
+        rig.mounts.hardware().clear_log();
+        rig.poller.tick(secs(6));
+        assert_eq!(rig.mounts.hardware().log(), ["snapshot"]);
     }
 
     #[test]

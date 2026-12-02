@@ -1,0 +1,665 @@
+//! What an import has to do, worked out from the card and from what the library already knows
+//! (ADR-039 §6.5, brief §1.4). Pure: nothing is read, copied or written here.
+//!
+//! The importer asks the library which takes it has (`ListTakes`) and hands the answer in as
+//! `known`. A take is **known** when an import record of it exists for this card's file: the
+//! same name, length and modification time. A known take is never copied again. A chain's
+//! recording is found from its known parts, and a chain none of whose parts is in any recording
+//! is a new recording; the importer mints its id when the first part is stored.
+//!
+//! **Recordings only grow.** After a part is stored the importer writes the chain's parts, in
+//! order, if that extends what the recording has ([`PlannedChain::parts_to_write`]). Nothing is
+//! ever removed from a recording here: joining and unjoining are a person's decision. A part
+//! that fails stops its chain for the run, so the parts written never have a gap; the other
+//! chains go on.
+
+use crate::card::CardFile;
+use crate::chains::group_chains;
+use crate::profile::{ChainRules, TakeName};
+use music_primitives::{CanonicalHash, RecordingId};
+use recordings_facts::RecorderTime;
+use std::collections::{BTreeSet, HashMap};
+use storage_primitives::ByteSize;
+
+/// What identifies one file of a card from one import to the next: its name, its length and when
+/// it was last written. Not its content: telling a known take needs no read of the card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TakeKey {
+    pub name: TakeName,
+    pub file_len: u64,
+    pub modified: RecorderTime,
+}
+
+impl TakeKey {
+    pub fn of(file: &CardFile) -> Self {
+        Self {
+            name: file.name,
+            file_len: file.file_len,
+            modified: file.modified,
+        }
+    }
+}
+
+/// A take the library has an import of, and the recordings that hold it. More than one recording
+/// is a conflict for a person to resolve.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnownTake {
+    pub take: CanonicalHash,
+    pub recordings: Vec<RecordingId>,
+}
+
+/// Which recording a chain belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Assignment {
+    /// None of its parts is in a recording: one is made when the first part is stored.
+    New,
+    Existing(RecordingId),
+    /// Its parts are in several recordings: the takes are still copied, no recording is touched,
+    /// and the conflict is reported.
+    Conflict(Vec<RecordingId>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PartAction {
+    /// Not imported before: copy, encode and store it.
+    Copy,
+    /// Already stored as this take: nothing to copy.
+    Known(CanonicalHash),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedPart {
+    pub file: CardFile,
+    pub action: PartAction,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedChain {
+    pub assignment: Assignment,
+    /// The files of the chain, first to last.
+    pub parts: Vec<PlannedPart>,
+    /// The last part is full and no file continues it: the recording is cut short.
+    pub continuation_missing: bool,
+    /// The parts the recording has now (`Existing` only; empty otherwise).
+    pub current_parts: Vec<CanonicalHash>,
+}
+
+impl PlannedChain {
+    /// The `recordings.parts` to write once `done`, the takes of the chain's first parts in order,
+    /// are stored: `done` if it is more than the recording has now and starts with it, so a
+    /// recording only grows. `None` when there is nothing to add, when the chain is in conflict,
+    /// or when `done` does not continue what the recording has.
+    pub fn parts_to_write(&self, done: &[CanonicalHash]) -> Option<Vec<CanonicalHash>> {
+        let extends = match &self.assignment {
+            Assignment::Conflict(_) => false,
+            Assignment::New => !done.is_empty(),
+            Assignment::Existing(_) => {
+                done.len() > self.current_parts.len() && done.starts_with(&self.current_parts)
+            }
+        };
+        extends.then(|| done.to_vec())
+    }
+}
+
+/// The chains of a card, in sequence order, each with what is to be done to it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ImportPlan {
+    pub chains: Vec<PlannedChain>,
+}
+
+impl ImportPlan {
+    /// The parts to copy, in the order they are copied.
+    pub fn copies(&self) -> impl Iterator<Item = &CardFile> {
+        self.chains
+            .iter()
+            .flat_map(|chain| &chain.parts)
+            .filter(|part| part.action == PartAction::Copy)
+            .map(|part| &part.file)
+    }
+}
+
+/// Plan the import of `files` under `rules`. `known` is what the library holds of this card's
+/// imports; `recordings` is every recording's parts as the library has them.
+pub fn plan_import(
+    rules: &ChainRules,
+    files: &[CardFile],
+    known: &HashMap<TakeKey, KnownTake>,
+    recordings: &HashMap<RecordingId, Vec<CanonicalHash>>,
+) -> ImportPlan {
+    let chains = group_chains(rules, files)
+        .into_iter()
+        .map(|chain| {
+            let parts: Vec<PlannedPart> = chain
+                .parts()
+                .iter()
+                .map(|file| PlannedPart {
+                    action: match known.get(&TakeKey::of(file)) {
+                        Some(known) => PartAction::Known(known.take.clone()),
+                        None => PartAction::Copy,
+                    },
+                    file: file.clone(),
+                })
+                .collect();
+            let owners: BTreeSet<RecordingId> = chain
+                .parts()
+                .iter()
+                .filter_map(|file| known.get(&TakeKey::of(file)))
+                .flat_map(|known| known.recordings.iter().copied())
+                .collect();
+            let assignment = match owners.len() {
+                0 => Assignment::New,
+                1 => Assignment::Existing(owners.iter().copied().next().expect("one owner")),
+                _ => Assignment::Conflict(owners.into_iter().collect()),
+            };
+            let current_parts = match &assignment {
+                Assignment::Existing(id) => recordings.get(id).cloned().unwrap_or_default(),
+                Assignment::New | Assignment::Conflict(_) => Vec::new(),
+            };
+            PlannedChain {
+                assignment,
+                parts,
+                continuation_missing: chain.continuation_missing(),
+                current_parts,
+            }
+        })
+        .collect();
+    ImportPlan { chains }
+}
+
+/// Spare room on top of what the copies and the encode of the largest need.
+const SPARE: u64 = 1 << 30;
+
+/// The space an import needs, for the whole run to be refused up front when it is not there.
+///
+/// Each copy ends up as a FLAC of about three quarters of its size (per file, rounded down); the
+/// largest copy is also in staging as a WAV, its FLAC and its rebuilt WAV at once (three times its
+/// length); and a GiB is kept spare. An import that copies nothing needs nothing.
+pub fn space_needed(plan: &ImportPlan) -> ByteSize {
+    let mut flacs: u128 = 0;
+    let mut largest: Option<u64> = None;
+    for file in plan.copies() {
+        flacs += u128::from(file.file_len) * 3 / 4;
+        largest = largest.max(Some(file.file_len));
+    }
+    let Some(largest) = largest else {
+        return ByteSize::new(0);
+    };
+    ByteSize::new(u64::try_from(flacs).unwrap_or(u64::MAX))
+        .saturating_add(ByteSize::new(largest).saturating_mul(3))
+        .saturating_add(ByteSize::new(SPARE))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::Sequence;
+    use crate::riff::testing::DR40X_FORMAT as FORMAT;
+    use chrono::NaiveDate;
+    use pretty_assertions::assert_eq;
+    use proptest::prelude::*;
+    use uuid::Uuid;
+
+    const SPLIT: u64 = 28_800;
+
+    fn rules() -> ChainRules {
+        ChainRules {
+            split_data_size: SPLIT,
+            ..crate::RecorderProfile::Dr40x.rules()
+        }
+    }
+
+    fn date() -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 3, 14).unwrap()
+    }
+
+    /// An edited file, so that only numbers, fullness, format and date join files (the stamps say
+    /// nothing): the plan is about what is known, and the grouping has its own tests.
+    fn file(sequence: u32, full: bool) -> CardFile {
+        let data_size = if full { SPLIT } else { 1_000 };
+        CardFile {
+            name: TakeName {
+                sequence: Sequence::new(sequence),
+                date: date(),
+            },
+            format: FORMAT,
+            data_size,
+            file_len: data_size + 44,
+            modified: RecorderTime::new(date().and_hms_opt(12, 0, 0).unwrap())
+                .checked_add(chrono::Duration::seconds(i64::from(sequence)))
+                .unwrap(),
+            edited: true,
+        }
+    }
+
+    fn hash_of(file: &CardFile) -> CanonicalHash {
+        let n = u64::from(file.name.sequence.get()) * 1_000_000 + file.file_len;
+        CanonicalHash::try_from(music_primitives::ContentHash::new(format!(
+            "sha256:{n:064x}"
+        )))
+        .unwrap()
+    }
+
+    fn recording(n: u128) -> RecordingId {
+        RecordingId::new(Uuid::from_u128(n))
+    }
+
+    fn known_of(file: &CardFile, recordings: &[RecordingId]) -> (TakeKey, KnownTake) {
+        (
+            TakeKey::of(file),
+            KnownTake {
+                take: hash_of(file),
+                recordings: recordings.to_vec(),
+            },
+        )
+    }
+
+    /// The files of a card: per file, whether the recorder skipped a number before it and whether
+    /// it is full.
+    fn card(shape: &[(bool, bool)]) -> Vec<CardFile> {
+        let mut sequence = 0;
+        shape
+            .iter()
+            .map(|(skip, full)| {
+                sequence += if *skip { 2 } else { 1 };
+                file(sequence, *full)
+            })
+            .collect()
+    }
+
+    fn shape() -> impl Strategy<Value = Vec<(bool, bool)>> {
+        proptest::collection::vec((any::<bool>(), any::<bool>()), 0..12)
+    }
+
+    /// The library, as the importer leaves it: what a run does, in the model.
+    #[derive(Default)]
+    struct World {
+        known: HashMap<TakeKey, KnownTake>,
+        recordings: HashMap<RecordingId, Vec<CanonicalHash>>,
+        minted: u128,
+        copies: Vec<TakeKey>,
+        writes: usize,
+    }
+
+    impl World {
+        fn plan(&self, files: &[CardFile]) -> ImportPlan {
+            plan_import(&rules(), files, &self.known, &self.recordings)
+        }
+
+        /// Carry out `plan`. Part number `fail_at` (counted across chains) fails: its chain stops,
+        /// the other chains go on.
+        fn run(&mut self, plan: &ImportPlan, fail_at: Option<usize>) {
+            let mut base = 0;
+            for chain in &plan.chains {
+                let mut done: Vec<CanonicalHash> = Vec::new();
+                let mut id = match chain.assignment {
+                    Assignment::Existing(id) => Some(id),
+                    _ => None,
+                };
+                let first = base;
+                base += chain.parts.len();
+                for (n, part) in chain.parts.iter().enumerate() {
+                    if fail_at == Some(first + n) {
+                        break;
+                    }
+                    let hash = match &part.action {
+                        PartAction::Known(hash) => hash.clone(),
+                        PartAction::Copy => {
+                            let key = TakeKey::of(&part.file);
+                            self.copies.push(key);
+                            self.known.insert(
+                                key,
+                                KnownTake {
+                                    take: hash_of(&part.file),
+                                    recordings: Vec::new(),
+                                },
+                            );
+                            hash_of(&part.file)
+                        }
+                    };
+                    done.push(hash);
+                    if let Some(parts) = chain.parts_to_write(&done) {
+                        let id = *id.get_or_insert_with(|| {
+                            self.minted += 1;
+                            recording(0x1000 + self.minted)
+                        });
+                        self.writes += 1;
+                        self.recordings.insert(id, parts.clone());
+                        for part in &chain.parts[..parts.len()] {
+                            let known = self.known.get_mut(&TakeKey::of(&part.file)).unwrap();
+                            if !known.recordings.contains(&id) {
+                                known.recordings.push(id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn sequences(plan: &ImportPlan) -> Vec<Vec<u32>> {
+        plan.chains
+            .iter()
+            .map(|chain| {
+                chain
+                    .parts
+                    .iter()
+                    .map(|p| p.file.name.sequence.get())
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_card_with_nothing_known_copies_everything_into_new_recordings() {
+        let files = card(&[(false, true), (false, true), (false, false), (false, false)]);
+        let plan = plan_import(&rules(), &files, &HashMap::new(), &HashMap::new());
+        assert_eq!(sequences(&plan), [vec![1, 2, 3], vec![4]]);
+        for chain in &plan.chains {
+            assert_eq!(chain.assignment, Assignment::New);
+            assert!(chain.current_parts.is_empty());
+            assert!(chain.parts.iter().all(|p| p.action == PartAction::Copy));
+            assert!(!chain.continuation_missing);
+        }
+        assert_eq!(plan.copies().count(), 4);
+    }
+
+    #[test]
+    fn a_chain_cut_short_says_so() {
+        let files = card(&[(false, true)]);
+        let plan = plan_import(&rules(), &files, &HashMap::new(), &HashMap::new());
+        assert!(plan.chains[0].continuation_missing);
+    }
+
+    #[test]
+    fn a_known_part_is_not_copied_and_names_its_recording() {
+        let files = card(&[(false, true), (false, false)]);
+        let id = recording(7);
+        let known = HashMap::from([known_of(&files[0], &[id])]);
+        let recordings = HashMap::from([(id, vec![hash_of(&files[0])])]);
+        let plan = plan_import(&rules(), &files, &known, &recordings);
+        let chain = &plan.chains[0];
+        assert_eq!(chain.assignment, Assignment::Existing(id));
+        assert_eq!(chain.parts[0].action, PartAction::Known(hash_of(&files[0])));
+        assert_eq!(chain.parts[1].action, PartAction::Copy);
+        assert_eq!(chain.current_parts, [hash_of(&files[0])]);
+        assert_eq!(plan.copies().count(), 1);
+    }
+
+    #[test]
+    fn a_known_take_is_told_by_name_length_and_time_not_by_name_alone() {
+        let files = card(&[(false, false)]);
+        let mut changed = files[0].clone();
+        changed.file_len += 1;
+        let known = HashMap::from([known_of(&changed, &[])]);
+        let plan = plan_import(&rules(), &files, &known, &HashMap::new());
+        assert_eq!(plan.chains[0].parts[0].action, PartAction::Copy);
+        let mut later = files[0].clone();
+        later.modified = later
+            .modified
+            .checked_add(chrono::Duration::seconds(2))
+            .unwrap();
+        let known = HashMap::from([known_of(&later, &[])]);
+        let plan = plan_import(&rules(), &files, &known, &HashMap::new());
+        assert_eq!(plan.chains[0].parts[0].action, PartAction::Copy);
+    }
+
+    #[test]
+    fn known_takes_that_are_in_no_recording_make_a_new_one() {
+        // A crash between the take facts and the recording facts: the planner heals it.
+        let files = card(&[(false, false)]);
+        let known = HashMap::from([known_of(&files[0], &[])]);
+        let plan = plan_import(&rules(), &files, &known, &HashMap::new());
+        assert_eq!(plan.chains[0].assignment, Assignment::New);
+        assert_eq!(
+            plan.chains[0].parts[0].action,
+            PartAction::Known(hash_of(&files[0]))
+        );
+        assert_eq!(plan.copies().count(), 0);
+        assert_eq!(
+            plan.chains[0].parts_to_write(&[hash_of(&files[0])]),
+            Some(vec![hash_of(&files[0])])
+        );
+    }
+
+    #[test]
+    fn parts_in_two_recordings_are_a_conflict_and_nothing_is_written() {
+        let files = card(&[(false, true), (false, false)]);
+        let (a, b) = (recording(1), recording(2));
+        let known = HashMap::from([known_of(&files[0], &[b]), known_of(&files[1], &[a, b])]);
+        let plan = plan_import(&rules(), &files, &known, &HashMap::new());
+        assert_eq!(plan.chains[0].assignment, Assignment::Conflict(vec![a, b]));
+        let all = [hash_of(&files[0]), hash_of(&files[1])];
+        assert_eq!(plan.chains[0].parts_to_write(&all), None);
+        // A take with two owners is a conflict by itself.
+        let one = card(&[(false, false)]);
+        let known = HashMap::from([known_of(&one[0], &[b, a])]);
+        let plan = plan_import(&rules(), &one, &known, &HashMap::new());
+        assert_eq!(plan.chains[0].assignment, Assignment::Conflict(vec![a, b]));
+    }
+
+    #[test]
+    fn a_recording_is_only_written_when_the_parts_extend_it() {
+        let files = card(&[(false, true), (false, true), (false, false)]);
+        let id = recording(3);
+        let h: Vec<_> = files.iter().map(hash_of).collect();
+        let known = HashMap::from([known_of(&files[0], &[id])]);
+        let recordings = HashMap::from([(id, vec![h[0].clone()])]);
+        let plan = plan_import(&rules(), &files, &known, &recordings);
+        let chain = &plan.chains[0];
+        assert_eq!(chain.parts_to_write(&h[..1]), None, "nothing new");
+        assert_eq!(chain.parts_to_write(&h[..2]), Some(h[..2].to_vec()));
+        assert_eq!(chain.parts_to_write(&h), Some(h.clone()));
+        // Not a continuation of what the recording has: left alone.
+        assert_eq!(chain.parts_to_write(&[h[1].clone(), h[2].clone()]), None);
+        assert_eq!(chain.parts_to_write(&[]), None);
+    }
+
+    #[test]
+    fn the_chains_are_in_sequence_order_whatever_the_order_of_the_files() {
+        let mut files = card(&[(false, false), (true, false), (false, false)]);
+        files.reverse();
+        let plan = plan_import(&rules(), &files, &HashMap::new(), &HashMap::new());
+        assert_eq!(sequences(&plan), [vec![1], vec![3], vec![4]]);
+    }
+
+    #[test]
+    fn space_is_three_quarters_of_each_copy_three_times_the_largest_and_a_gib() {
+        let mut files = card(&[(false, false), (false, false)]);
+        files[0].file_len = 400;
+        files[1].file_len = 100;
+        let plan = plan_import(&rules(), &files, &HashMap::new(), &HashMap::new());
+        assert_eq!(
+            space_needed(&plan),
+            ByteSize::new(300 + 75 + 3 * 400 + (1 << 30))
+        );
+        // What is known is not copied, so it is not counted.
+        let known = HashMap::from([known_of(&files[0], &[])]);
+        let plan = plan_import(&rules(), &files, &known, &HashMap::new());
+        assert_eq!(space_needed(&plan), ByteSize::new(75 + 3 * 100 + (1 << 30)));
+        // Rounded down per file.
+        files[1].file_len = 7;
+        let plan = plan_import(&rules(), &files[1..], &HashMap::new(), &HashMap::new());
+        assert_eq!(space_needed(&plan), ByteSize::new(5 + 21 + (1 << 30)));
+    }
+
+    #[test]
+    fn an_import_that_copies_nothing_needs_no_space() {
+        assert_eq!(space_needed(&ImportPlan::default()), ByteSize::new(0));
+        let files = card(&[(false, false)]);
+        let known = HashMap::from([known_of(&files[0], &[])]);
+        let plan = plan_import(&rules(), &files, &known, &HashMap::new());
+        assert_eq!(space_needed(&plan), ByteSize::new(0));
+    }
+
+    #[test]
+    fn a_card_of_enormous_files_saturates_instead_of_wrapping() {
+        let mut files = card(&[(false, false), (true, false)]);
+        for f in &mut files {
+            f.file_len = u64::MAX;
+        }
+        let plan = plan_import(&rules(), &files, &HashMap::new(), &HashMap::new());
+        assert_eq!(space_needed(&plan), ByteSize::new(u64::MAX));
+    }
+
+    proptest! {
+        #[test]
+        fn applying_a_plan_and_planning_again_has_nothing_to_copy_or_write(shape in shape()) {
+            let files = card(&shape);
+            let mut world = World::default();
+            let plan = world.plan(&files);
+            world.run(&plan, None);
+            prop_assert_eq!(world.copies.len(), files.len());
+
+            let (copies, writes) = (world.copies.len(), world.writes);
+            let again = world.plan(&files);
+            prop_assert_eq!(again.copies().count(), 0);
+            prop_assert_eq!(space_needed(&again), ByteSize::new(0));
+            world.run(&again, None);
+            prop_assert_eq!((world.copies.len(), world.writes), (copies, writes));
+            // And one recording per chain.
+            prop_assert_eq!(world.recordings.len(), again.chains.len());
+        }
+
+        #[test]
+        fn a_known_take_is_never_copied(
+            shape in shape(),
+            known_mask in proptest::collection::vec(any::<bool>(), 12),
+        ) {
+            let files = card(&shape);
+            let known: HashMap<_, _> = files
+                .iter()
+                .zip(&known_mask)
+                .filter(|(_, known)| **known)
+                .map(|(file, _)| known_of(file, &[]))
+                .collect();
+            let plan = plan_import(&rules(), &files, &known, &HashMap::new());
+            for part in plan.chains.iter().flat_map(|c| &c.parts) {
+                let is_known = known.contains_key(&TakeKey::of(&part.file));
+                prop_assert_eq!(part.action == PartAction::Copy, !is_known);
+            }
+            prop_assert_eq!(plan.copies().count(), files.len() - known.len());
+        }
+
+        #[test]
+        fn the_assignment_is_none_one_or_many_owners_of_the_known_parts(
+            shape in shape(),
+            owners in proptest::collection::vec(proptest::collection::vec(1u128..4, 0..3), 12),
+        ) {
+            let files = card(&shape);
+            let known: HashMap<_, _> = files
+                .iter()
+                .zip(&owners)
+                .map(|(file, ids)| {
+                    let ids: Vec<_> = ids.iter().map(|n| recording(*n)).collect();
+                    known_of(file, &ids)
+                })
+                .collect();
+            let plan = plan_import(&rules(), &files, &known, &HashMap::new());
+            for chain in &plan.chains {
+                let mut expected: Vec<RecordingId> = chain
+                    .parts
+                    .iter()
+                    .flat_map(|p| known[&TakeKey::of(&p.file)].recordings.clone())
+                    .collect();
+                expected.sort();
+                expected.dedup();
+                match (&chain.assignment, expected.as_slice()) {
+                    (Assignment::New, []) => {}
+                    (Assignment::Existing(id), [only]) => prop_assert_eq!(id, only),
+                    (Assignment::Conflict(ids), many) if many.len() > 1 => {
+                        prop_assert_eq!(ids.as_slice(), many)
+                    }
+                    (got, want) => prop_assert!(false, "{got:?} for owners {want:?}"),
+                }
+            }
+        }
+
+        #[test]
+        fn a_recording_only_ever_grows(
+            shape in shape(),
+            // Per file: in a recording of the three (0 none), and the order the recording lists
+            // it in, which need not be the chain's.
+            held in proptest::collection::vec((0u128..4, any::<u8>()), 12),
+        ) {
+            let files = card(&shape);
+            let mut world = World::default();
+            for (file, (owner, _)) in files.iter().zip(&held) {
+                let owners: Vec<_> = (*owner > 0).then(|| recording(*owner)).into_iter().collect();
+                let (key, known) = known_of(file, &owners);
+                world.known.insert(key, known);
+            }
+            for owner in 1..4u128 {
+                let mut listed: Vec<(u8, CanonicalHash)> = files
+                    .iter()
+                    .zip(&held)
+                    .filter(|(_, (o, _))| *o == owner)
+                    .map(|(file, (_, order))| (*order, hash_of(file)))
+                    .collect();
+                listed.sort_by_key(|(order, _)| *order);
+                if !listed.is_empty() {
+                    world.recordings.insert(recording(owner), listed.into_iter().map(|(_, h)| h).collect());
+                }
+            }
+            let before = world.recordings.clone();
+            let plan = world.plan(&files);
+            world.run(&plan, None);
+            for (id, old) in before {
+                let new = &world.recordings[&id];
+                prop_assert!(new.starts_with(&old), "{id}: {old:?} became {new:?}");
+            }
+        }
+
+        #[test]
+        fn a_failed_part_stops_its_chain_and_leaves_no_gap(
+            shape in shape(),
+            fail_at in 0usize..12,
+        ) {
+            let files = card(&shape);
+            let mut world = World::default();
+            let plan = world.plan(&files);
+            world.run(&plan, Some(fail_at));
+
+            let mut base = 0;
+            for chain in &plan.chains {
+                let failed_at = fail_at
+                    .checked_sub(base)
+                    .filter(|n| *n < chain.parts.len());
+                base += chain.parts.len();
+                // Parts of this chain that were copied: exactly those before the failure.
+                let copied: Vec<_> = chain
+                    .parts
+                    .iter()
+                    .filter(|p| world.known.contains_key(&TakeKey::of(&p.file)))
+                    .map(|p| p.file.name.sequence.get())
+                    .collect();
+                let attempted = failed_at.unwrap_or(chain.parts.len());
+                let expected: Vec<_> = chain.parts[..attempted]
+                    .iter()
+                    .map(|p| p.file.name.sequence.get())
+                    .collect();
+                prop_assert_eq!(&copied, &expected);
+                // Its recording, if it has one, lists a prefix of the chain and nothing after the gap.
+                let all: Vec<_> = chain.parts.iter().map(|p| hash_of(&p.file)).collect();
+                for parts in world.recordings.values().filter(|parts| parts.iter().any(|h| all.contains(h))) {
+                    prop_assert_eq!(parts.as_slice(), &all[..attempted]);
+                }
+            }
+        }
+
+        #[test]
+        fn space_is_the_formula_for_any_copies(
+            lens in proptest::collection::vec(1u64..10_000_000_000, 1..8),
+        ) {
+            let mut files = card(&vec![(false, false); lens.len()]);
+            for (file, len) in files.iter_mut().zip(&lens) {
+                file.file_len = *len;
+            }
+            // Distinct, non-adjoining numbers: each file is a chain of its own.
+            let plan = plan_import(&rules(), &files, &HashMap::new(), &HashMap::new());
+            let expected: u128 = lens.iter().map(|l| u128::from(*l) * 3 / 4).sum::<u128>()
+                + 3 * u128::from(*lens.iter().max().unwrap())
+                + (1u128 << 30);
+            prop_assert_eq!(u128::from(space_needed(&plan).bytes()), expected);
+        }
+    }
+}

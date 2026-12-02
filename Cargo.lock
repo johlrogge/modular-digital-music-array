@@ -6425,16 +6425,19 @@ dependencies = [
  "clap",
  "color-eyre",
  "device-registry",
+ "library-ipc-protocol",
  "music-primitives",
  "nng",
  "nng-transport",
  "pretty_assertions",
  "recorder-import",
+ "recordings-facts",
  "removable-media",
  "serde",
  "serde_json",
  "service",
  "source-protocol",
+ "take-store",
  "tempfile",
  "thiserror 1.0.69",
  "tracing",
@@ -8342,13 +8345,16 @@ version = "0.45.0"
 dependencies = [
  "audio-fixtures",
  "chrono",
+ "music-primitives",
  "pretty_assertions",
  "proptest",
  "recordings-facts",
  "serde",
  "serde_json",
+ "storage_primitives",
  "tempfile",
  "thiserror 1.0.69",
+ "uuid",
 ]
 
 [[package]]
@@ -9755,6 +9761,22 @@ dependencies = [
  "grid",
  "serde",
  "slotmap",
+]
+
+[[package]]
+name = "take-store"
+version = "0.45.0"
+dependencies = [
+ "audio-fixtures",
+ "audio-hash",
+ "lossless-encoder",
+ "music-primitives",
+ "pretty_assertions",
+ "recordings-facts",
+ "sha2",
+ "storage_primitives",
+ "tempfile",
+ "thiserror 1.0.69",
 ]
 
 [[package]]

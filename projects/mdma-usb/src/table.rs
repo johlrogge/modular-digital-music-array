@@ -88,6 +88,29 @@ impl DeviceTable {
         self.inner().registry = registry;
     }
 
+    /// The media that could not be looked at because their device was held for another medium,
+    /// with the medium each is (see [`Seen::pending`]).
+    pub fn pending(&self) -> Vec<(KernelName, Option<DiskSeq>)> {
+        self.inner()
+            .slots
+            .iter()
+            .filter(|slot| slot.seen.pending)
+            .map(|slot| (slot.seen.device.clone(), slot.seen.diskseq))
+            .collect()
+    }
+
+    /// `seen` replaces what was seen of the same device, on the disk it is on.
+    pub fn replace_seen(&self, seen: Seen) {
+        let mut inner = self.inner();
+        if let Some(slot) = inner
+            .slots
+            .iter_mut()
+            .find(|slot| slot.seen.device == seen.device)
+        {
+            slot.seen = seen;
+        }
+    }
+
     /// What `disk` now holds: `seen`, replacing whatever it held.
     pub fn replace_disk(&self, disk: &KernelName, seen: Vec<Seen>) {
         let mut inner = self.inner();
@@ -133,6 +156,7 @@ mod tests {
                 marker: marker.map(|m| m.parse().unwrap()),
                 suggestion: None,
             },
+            pending: false,
         }
     }
 
@@ -215,6 +239,23 @@ mod tests {
         };
         assert_eq!(marker, Some(ID.parse().unwrap()));
         assert_eq!(table.reading(&name("sdz")), None);
+    }
+
+    #[test]
+    fn a_medium_waiting_to_be_identified_is_listed_until_it_is_replaced() {
+        let table = DeviceTable::default();
+        let mut waiting = seen("sda1", None);
+        waiting.pending = true;
+        waiting.diskseq = Some(DiskSeq::new(2));
+        table.replace_disk(&name("sda"), vec![waiting]);
+        table.replace_disk(&name("sdb"), vec![seen("sdb1", None)]);
+        assert_eq!(table.pending(), [(name("sda1"), Some(DiskSeq::new(2)))]);
+
+        // Identified: no longer waiting. A device that is not in the table is not added.
+        table.replace_seen(seen("sda1", Some(ID)));
+        table.replace_seen(seen("sdz1", None));
+        assert_eq!(table.pending(), []);
+        assert_eq!(table.entries().len(), 2);
     }
 
     #[test]

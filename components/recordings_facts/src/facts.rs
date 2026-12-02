@@ -100,9 +100,11 @@ pub struct TakeInfo {
     pub stored_bytes: u64,
     /// The hash of the WAV this take was encoded from, if it was encoded.
     pub encoded_from: Option<CanonicalHash>,
-    pub pcm_hash: PcmHash,
-    pub format: TakeFormat,
-    pub frames: u64,
+    /// `None` for a WAV kept as it was although its audio could not be identified: no recording
+    /// is lost for being unusual. `refusal` then says why.
+    pub pcm_hash: Option<PcmHash>,
+    pub format: Option<TakeFormat>,
+    pub frames: Option<u64>,
     /// Why the take is a WAV although encoding was tried, if it is.
     pub refusal: Option<String>,
 }
@@ -208,14 +210,24 @@ mod tests {
             },
             stored_bytes: 1_400_000_000,
             encoded_from: encoded.then(|| hash("ab")),
-            pcm_hash: pcm(),
-            format: TakeFormat {
+            pcm_hash: Some(pcm()),
+            format: Some(TakeFormat {
                 channels: 2,
                 sample_rate: 96_000,
                 bits_per_sample: 24,
-            },
-            frames: 357_000_000,
+            }),
+            frames: Some(357_000_000),
             refusal: (!encoded).then(|| "flac could not verify".to_string()),
+        }
+    }
+
+    /// A WAV kept as it was, its audio not identifiable.
+    fn unidentified() -> TakeInfo {
+        TakeInfo {
+            pcm_hash: None,
+            format: None,
+            frames: None,
+            ..take(false)
         }
     }
 
@@ -263,6 +275,7 @@ mod tests {
         let other = origin().encode().unwrap();
         round_trips(take(true), &other);
         round_trips(take(false), &other);
+        round_trips(unidentified(), &other);
         round_trips(import(), &other);
         round_trips(RecordingParts(vec![hash("01"), hash("02")]), &other);
         round_trips(RecordingParts(vec![]), &other);
@@ -342,6 +355,17 @@ mod tests {
         take["encoded_from"] = json!("sha256:9fb4105e");
         let value = with_value(TakeInfo::KEY, take);
         assert!(matches!(TakeInfo::decode(&value), Some(Err(_))));
+    }
+
+    #[test]
+    fn a_take_without_identified_audio_decodes_with_the_fields_absent_or_null() {
+        let mut json = take(false).encode().unwrap().value.into_json();
+        let object = json.as_object_mut().unwrap();
+        for field in ["pcm_hash", "format", "frames"] {
+            object.remove(field);
+        }
+        let absent = with_value(TakeInfo::KEY, json);
+        assert_eq!(TakeInfo::decode(&absent), Some(Ok(unidentified())));
     }
 
     #[test]

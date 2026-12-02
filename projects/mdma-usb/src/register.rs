@@ -27,7 +27,7 @@ use usb_protocol::{
 pub trait Mint: Send + Sync {
     fn device_id(&self) -> DeviceId;
     /// The id of a recording that is imported for the first time.
-    // The importer (slice 3b.3b) is its first caller.
+    // The import worker (slice 3b.3c) is its first caller.
     #[allow(dead_code)]
     fn recording_id(&self) -> RecordingId;
     fn now(&self) -> DateTime<Utc>;

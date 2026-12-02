@@ -8,7 +8,7 @@
 //! decided later and purely, by `device_registry::identify`, from what was seen and the registry
 //! as it is then: so a registration shows at once, and no medium is mounted again for it.
 
-use crate::hardware::{Hardware, Mounts};
+use crate::hardware::{Hardware, MountError, Mounts};
 use device_registry::{read_marker, Reading};
 use recorder_import::RecorderProfile;
 use removable_media::{DiskSeq, Filesystem, KernelName, RemovableDevice};
@@ -23,6 +23,10 @@ pub struct Seen {
     /// Which medium was in the device: a write is only ever made to this one.
     pub diskseq: Option<DiskSeq>,
     pub reading: Reading,
+    /// The medium could not be looked at because the device is held (by an import) for another
+    /// one, so `reading` only says so. Identify it again when the hold is gone: the poller does,
+    /// at its next poll, with no change event to wait for.
+    pub pending: bool,
 }
 
 impl Seen {
@@ -51,20 +55,33 @@ fn cannot_be_read(device: &RemovableDevice) -> Option<UnreadableCause> {
 
 /// What `device` looks like, found by mounting it read-only and looking.
 pub fn observe<H: Hardware>(mounts: &Arc<Mounts<H>>, device: &RemovableDevice) -> Seen {
-    let reading = match cannot_be_read(device) {
-        Some(cause) => Reading::Unreadable(cause),
+    let (reading, pending) = match cannot_be_read(device) {
+        Some(cause) => (Reading::Unreadable(cause), false),
         None => {
             let label = device.label.as_ref().map(|label| label.as_str());
             match mounts.with_mounted(&device.device, device.diskseq, |root| {
                 (read_marker(root), RecorderProfile::suggest(label, root))
             }) {
-                Ok((marker, profile)) => Reading::Read {
-                    marker,
-                    suggestion: profile.map(|profile| RoleSuggestion::Recordings { profile }),
-                },
-                Err(e) => Reading::Unreadable(UnreadableCause::Failed {
-                    message: e.to_string(),
-                }),
+                Ok((marker, profile)) => (
+                    Reading::Read {
+                        marker,
+                        suggestion: profile.map(|profile| RoleSuggestion::Recordings { profile }),
+                    },
+                    false,
+                ),
+                // Another medium is being read in this device: not a verdict on this one.
+                Err(e @ MountError::BusyWithAnotherMedium { .. }) => (
+                    Reading::Unreadable(UnreadableCause::Failed {
+                        message: format!("{e}; it is identified when that is done"),
+                    }),
+                    true,
+                ),
+                Err(e) => (
+                    Reading::Unreadable(UnreadableCause::Failed {
+                        message: e.to_string(),
+                    }),
+                    false,
+                ),
             }
         }
     };
@@ -73,6 +90,7 @@ pub fn observe<H: Hardware>(mounts: &Arc<Mounts<H>>, device: &RemovableDevice) -
         fingerprint: DeviceFingerprint::from(device),
         diskseq: device.diskseq,
         reading,
+        pending,
     }
 }
 
@@ -82,7 +100,7 @@ mod tests {
     use crate::hardware::fake::FakeHardware;
     use device_registry::MARKER_PATH;
     use pretty_assertions::assert_eq;
-    use removable_media::{Filesystem, KernelName};
+    use removable_media::{DiskSeq, Filesystem, KernelName};
     use std::fs;
     use std::path::Path;
 
@@ -255,6 +273,36 @@ mod tests {
             }
         );
         assert_eq!(mounts.hardware().log(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_device_held_for_another_medium_is_to_be_identified_later_not_given_up_on() {
+        let card = card(true, None);
+        let mounts = plugged(Some("DR-40X"), Filesystem::Exfat, card.path());
+        let _lease = mounts
+            .lease(&KernelName::new("sda1").unwrap(), Some(DiskSeq::new(1)))
+            .unwrap();
+        let mut device = mounts.hardware().list_removable().unwrap().remove(0);
+        device.diskseq = Some(DiskSeq::new(2));
+        mounts.hardware().clear_log();
+        let seen = observe(&mounts, &device);
+        assert!(seen.pending);
+        assert_eq!(seen.diskseq, Some(DiskSeq::new(2)));
+        assert!(matches!(
+            state_of(&seen),
+            DeviceState::Unreadable {
+                cause: UnreadableCause::Failed { .. }
+            }
+        ));
+        // Nothing was asked of the admin service for it.
+        assert_eq!(mounts.hardware().log(), Vec::<String>::new());
+
+        // A medium that was read, or that cannot be, is not pending.
+        let plain = plugged(Some("DR-40X"), Filesystem::Exfat, card.path());
+        let device = plain.hardware().list_removable().unwrap().remove(0);
+        assert!(!observe(&plain, &device).pending);
+        plain.hardware().state.lock().unwrap().fail_mount = true;
+        assert!(!observe(&plain, &device).pending);
     }
 
     #[test]
