@@ -314,12 +314,23 @@ pub mod fake {
         pub fail_unmount_request: bool,
     }
 
+    /// Called with the device when it is unmounted. The hook's own slot is locked meanwhile (so
+    /// it must not set another hook), and so is the lock of `Mounts` that the last lease dropped
+    /// holds; the state of the fake is not locked.
+    type UnmountHook = Box<dyn Fn(&KernelName) + Send + Sync>;
+
     #[derive(Default)]
     pub struct FakeHardware {
         pub state: Mutex<State>,
+        on_unmount: Mutex<Option<UnmountHook>>,
     }
 
     impl FakeHardware {
+        /// Call `hook` whenever a device is unmounted, to see what else is so at that moment.
+        pub fn on_unmount(&self, hook: impl Fn(&KernelName) + Send + Sync + 'static) {
+            *self.on_unmount.lock().unwrap() = Some(Box::new(hook));
+        }
+
         /// A card with one partition `partition` in reader `disk`, mounted at `root` when asked.
         pub fn plug(
             &self,
@@ -444,6 +455,9 @@ pub mod fake {
         }
 
         fn unmount(&self, device: &KernelName) -> Result<(), HardwareError> {
+            if let Some(hook) = &*self.on_unmount.lock().unwrap() {
+                hook(device);
+            }
             let mut state = self.state.lock().unwrap();
             state.log.push(format!("unmount {device}"));
             if state.fail_unmount_request {

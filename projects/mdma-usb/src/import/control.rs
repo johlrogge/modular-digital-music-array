@@ -130,6 +130,30 @@ impl ImportControl {
     #[cfg(test)]
     pub fn cancel(&self, why: Cancel) {
         self.state().cancel.get_or_insert(why);
+        self.ended.notify_all();
+    }
+
+    /// Wait up to `timeout` until the import is asked to stop, and say why: a test holds a stage
+    /// until then, without spinning.
+    #[cfg(test)]
+    pub fn wait_cancelled(&self, timeout: Duration) -> Option<Cancel> {
+        let state = self.state();
+        let (state, _) = self
+            .ended
+            .wait_timeout_while(state, timeout, |state| state.cancel.is_none())
+            .unwrap_or_else(|p| p.into_inner());
+        state.cancel
+    }
+
+    /// Wait up to `timeout` until the import no longer reads the card of `disk`.
+    #[cfg(test)]
+    pub fn wait_until_given_back(&self, disk: &KernelName, timeout: Duration) -> bool {
+        let state = self.state();
+        let (state, _) = self
+            .ended
+            .wait_timeout_while(state, timeout, |state| state.reading.as_ref() == Some(disk))
+            .unwrap_or_else(|p| p.into_inner());
+        state.reading.as_ref() != Some(disk)
     }
 
     /// Wait up to `timeout` for no import to be running, without asking one to stop: a test waits
@@ -151,6 +175,7 @@ impl ImportControl {
             return false;
         }
         state.cancel.get_or_insert(Cancel::Stop);
+        self.ended.notify_all();
         true
     }
 
@@ -159,12 +184,16 @@ impl ImportControl {
     /// True if nothing reads `disk` any more, false if the wait ran out (the import is in a step
     /// that cannot be interrupted: the caller goes on, and the card that is put in next waits
     /// until the lease is dropped).
+    ///
+    /// An import that has given its card back is left alone: the poll thread only needs the card,
+    /// and what the import holds goes on to the end.
     pub fn cancel_and_wait(&self, disk: &KernelName, why: Cancel, timeout: Duration) -> bool {
         let mut state = self.state();
-        if state.running.as_ref() != Some(disk) {
+        if state.running.as_ref() != Some(disk) || state.reading.as_ref() != Some(disk) {
             return true;
         }
         state.cancel.get_or_insert(why);
+        self.ended.notify_all();
         let (state, _) = self
             .ended
             .wait_timeout_while(state, timeout, |state| state.reading.as_ref() == Some(disk))
@@ -241,10 +270,7 @@ mod tests {
                 let run = control.begin(&disk("sda")).unwrap();
                 seen_cancel.send(()).unwrap();
                 // The import looks between buffers until it is told to stop.
-                while control.cancelled().is_none() {
-                    std::thread::yield_now();
-                }
-                let why = control.cancelled();
+                let why = control.wait_cancelled(Duration::from_secs(60));
                 drop(run);
                 why
             })
@@ -287,9 +313,7 @@ mod tests {
                 control.cancel_and_wait(&disk("sda"), Cancel::CardRemoved, Duration::from_secs(60))
             });
             // The reader of the card looks between buffers until it is told to stop.
-            while control.cancelled().is_none() {
-                std::thread::yield_now();
-            }
+            assert!(control.wait_cancelled(Duration::from_secs(60)).is_some());
             assert!(control.is_running());
             drop(hold);
             waiter.join().unwrap()
@@ -300,6 +324,16 @@ mod tests {
         assert!(!control.is_reading(&disk("sda")));
         drop(run);
         assert!(!control.is_running());
+    }
+
+    #[test]
+    fn cancel_and_wait_leaves_an_import_alone_that_has_given_its_card_back() {
+        let control = control();
+        let _run = control.begin(&disk("sda")).unwrap();
+        drop(control.hold_card());
+        assert!(control.cancel_and_wait(&disk("sda"), Cancel::CardRemoved, Duration::ZERO));
+        assert_eq!(control.cancelled(), None, "what it still holds goes on");
+        assert!(control.is_running());
     }
 
     #[test]

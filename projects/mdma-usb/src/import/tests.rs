@@ -1,18 +1,22 @@
 //! The importer against a card in a tempdir, a library that folds what it is told, the real
 //! `flac` and a take store in a tempdir (brief §9). Nothing waits on a clock.
+//!
+//! The import is two stages that run side by side. Where a test depends on the order between a
+//! step of one and a step of the other, it says so with latches and gates: never with a sleep.
 
 use super::testing::*;
 use super::*;
 use crate::hardware::MountError;
+use crate::test_support::bounded;
 use pretty_assertions::assert_eq;
 use recordings_facts::RecordedReading;
 use removable_media::Filesystem;
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::mpsc;
 
-const ALL_STEPS: [Step; 6] = [
+const ALL_STEPS: [Step; 7] = [
     Step::Copied,
     Step::Staged,
+    Step::Handed,
     Step::Encoded,
     Step::Stored,
     Step::TakeFactsWritten,
@@ -21,7 +25,52 @@ const ALL_STEPS: [Step; 6] = [
 
 fn run(rig: &Rig) -> ImportStatus {
     rig.importer
-        .run_once(&rig.target, &rig.control, &mut Probe::default())
+        .run_once(&rig.target, &rig.control, &Probe::default())
+}
+
+/// One run of the rig's importer with `probe`, on a thread that is given two minutes: a hook
+/// that waits for the other stage cannot hang the test for ever. Gives the probe back to look at.
+fn run_with(rig: &Rig, probe: Probe) -> (ImportStatus, Arc<Probe>) {
+    run_on(Arc::clone(&rig.importer), rig, probe)
+}
+
+/// Like [`run_with`], with another importer over the rig's card.
+fn run_on(
+    importer: Arc<Importer<crate::hardware::fake::FakeHardware>>,
+    rig: &Rig,
+    probe: Probe,
+) -> (ImportStatus, Arc<Probe>) {
+    let probe = Arc::new(probe);
+    let seen = Arc::clone(&probe);
+    let (target, control) = (rig.target.clone(), Arc::clone(&rig.control));
+    let (tx, rx) = mpsc::channel();
+    bounded(move || {
+        tx.send(importer.run_once(&target, &control, &*seen))
+            .unwrap();
+    });
+    (rx.recv().unwrap(), probe)
+}
+
+/// A latch: `wait` returns once `open` was called, whichever came first.
+#[derive(Clone)]
+struct Latch(Arc<(Mutex<bool>, std::sync::Condvar)>);
+
+impl Latch {
+    fn new() -> Self {
+        Latch(Arc::default())
+    }
+
+    fn open(&self) {
+        *self.0 .0.lock().unwrap() = true;
+        self.0 .1.notify_all();
+    }
+
+    fn wait(&self) {
+        let mut open = self.0 .0.lock().unwrap();
+        while !*open {
+            open = self.0 .1.wait(open).unwrap();
+        }
+    }
 }
 
 fn finished(status: ImportStatus) -> ImportSummary {
@@ -85,8 +134,8 @@ fn kind(entity: &str) -> &'static str {
 #[test]
 fn two_full_files_and_a_tail_with_a_single_become_two_recordings_of_four_flac_takes() {
     let rig = Rig::new(&two_recordings());
-    let mut probe = Probe::default();
-    let status = rig.importer.run_once(&rig.target, &rig.control, &mut probe);
+    let probe = Probe::default();
+    let status = rig.importer.run_once(&rig.target, &rig.control, &probe);
     let summary = finished(status);
     assert_eq!(
         (
@@ -189,8 +238,25 @@ fn two_full_files_and_a_tail_with_a_single_become_two_recordings_of_four_flac_ta
     );
     // Taken once, read once, and given back.
     assert_eq!(rig.admin_log(), ["mount sda1", "unmount sda1"]);
-    // Each file went through the steps in order.
-    assert_eq!(probe.steps_of("260314_0099.wav"), ALL_STEPS.to_vec());
+    // Each file went through the steps in order: those of each stage in its own order (what the
+    // two stages reach between them is not fixed).
+    assert_eq!(
+        probe.copy_steps_of("260314_0099.wav"),
+        [Step::Copied, Step::Staged, Step::Handed]
+    );
+    assert_eq!(
+        probe.finish_steps_of("260314_0099.wav"),
+        [
+            Step::Encoded,
+            Step::Stored,
+            Step::TakeFactsWritten,
+            Step::RecordingFactsWritten
+        ]
+    );
+    // The take was copied and handed over before the finishing stage did anything to it.
+    let steps = probe.steps_of("260314_0099.wav");
+    let at = |step| steps.iter().position(|s| *s == step).unwrap();
+    assert!(at(Step::Staged) < at(Step::Encoded));
 }
 
 #[test]
@@ -212,13 +278,13 @@ fn running_it_again_copies_nothing_and_writes_nothing() {
     let projection_lines = rig.library.lines();
     rig.mounts.hardware().clear_log();
 
-    let mut probe = Probe::default();
-    let summary = finished(rig.importer.run_once(&rig.target, &rig.control, &mut probe));
+    let probe = Probe::default();
+    let summary = finished(rig.importer.run_once(&rig.target, &rig.control, &probe));
     assert_eq!(
         (summary.takes_done, summary.takes_known, summary.bytes_done),
         (0, 4, ByteSize::new(0))
     );
-    assert_eq!(probe.steps, vec![], "nothing was copied");
+    assert_eq!(probe.steps(), vec![], "nothing was copied");
     assert_eq!(rig.library.writes().len(), writes, "nothing was written");
     assert_eq!(rig.library.lines(), projection_lines);
     assert_eq!(rig.takes_on_disk().len(), 4);
@@ -233,7 +299,20 @@ fn every_step_of_a_take_can_be_crashed_at_and_a_new_importer_finishes_the_same_j
     for step in ALL_STEPS {
         let rig = Rig::new(&two_recordings());
         let mut probe = Probe::aborting_at(step, "260314_0099.wav");
-        let status = rig.importer.run_once(&rig.target, &rig.control, &mut probe);
+        if step == Step::Handed {
+            // The take is the finishing stage's by now, and may be stored before the copying
+            // stage aborts: hold the finishing stage until the copying stage has ended (the card
+            // is unmounted) and the run is halted, so that the crash leaves the take in staging/.
+            let unmounted = Latch::new();
+            let (opens, waits) = (unmounted.clone(), unmounted);
+            rig.mounts.hardware().on_unmount(move |_| opens.open());
+            probe = probe.and_on_step(move |step, name| {
+                if step == Step::Encoded && name == "260314_0099.wav" {
+                    waits.wait();
+                }
+            });
+        }
+        let (status, _) = run_with(&rig, probe);
         let (error, _) = failed(status);
         assert!(
             matches!(error, ImportError::Environment { .. }),
@@ -252,8 +331,7 @@ fn every_step_of_a_take_can_be_crashed_at_and_a_new_importer_finishes_the_same_j
         // The service starts again: a new importer, a new take store over the same directory.
         let restarted = rig.restarted();
         restarted.store().sweep().expect("the startup sweep");
-        let summary =
-            finished(restarted.run_once(&rig.target, &rig.control, &mut Probe::default()));
+        let summary = finished(restarted.run_once(&rig.target, &rig.control, &Probe::default()));
         assert_eq!(summary.failed, vec![], "{step:?}");
 
         assert_eq!(
@@ -273,20 +351,21 @@ fn every_step_of_a_take_can_be_crashed_at_and_a_new_importer_finishes_the_same_j
 #[test]
 fn a_crash_without_the_startup_sweep_is_swept_by_the_next_run_itself() {
     let rig = Rig::new(&two_recordings());
-    let mut probe = Probe::aborting_at(Step::Stored, "260314_0098.wav");
-    failed(rig.importer.run_once(&rig.target, &rig.control, &mut probe));
+    let probe = Probe::aborting_at(Step::Stored, "260314_0098.wav");
+    failed(rig.importer.run_once(&rig.target, &rig.control, &probe));
     assert!(!rig.staging_on_disk().is_empty());
 
     // The run clears staging before it copies anything, not only when it is over.
     let staging = rig.layout().staging();
-    let at_the_start: Rc<RefCell<Option<usize>>> = Rc::default();
-    let seen = Rc::clone(&at_the_start);
-    let mut probe = Probe::on_progress(move |_| {
-        seen.borrow_mut()
+    let at_the_start: Arc<Mutex<Option<usize>>> = Arc::default();
+    let seen = Arc::clone(&at_the_start);
+    let probe = Probe::on_progress(move |_| {
+        seen.lock()
+            .unwrap()
             .get_or_insert_with(|| std::fs::read_dir(&staging).unwrap().count());
     });
-    finished(rig.importer.run_once(&rig.target, &rig.control, &mut probe));
-    assert_eq!(*at_the_start.borrow(), Some(0));
+    finished(rig.importer.run_once(&rig.target, &rig.control, &probe));
+    assert_eq!(*at_the_start.lock().unwrap(), Some(0));
     assert_eq!(rig.staging_on_disk(), Vec::<String>::new());
     assert_eq!(rig.takes_on_disk().len(), 4);
 }
@@ -301,7 +380,7 @@ fn a_card_pulled_mid_copy_fails_the_run_keeps_the_finished_take_and_a_rerun_comp
 
     let rig = Rig::new(&two_recordings());
     let mounts = Arc::clone(&rig.mounts);
-    let mut probe = Probe::on_progress(move |progress| {
+    let probe = Probe::on_progress(move |progress| {
         if let Some(CurrentTake {
             name,
             phase: Phase::Copying { .. },
@@ -313,7 +392,7 @@ fn a_card_pulled_mid_copy_fails_the_run_keeps_the_finished_take_and_a_rerun_comp
             }
         }
     });
-    let status = rig.importer.run_once(&rig.target, &rig.control, &mut probe);
+    let status = rig.importer.run_once(&rig.target, &rig.control, &probe);
     let (error, progress) = failed(status);
     assert_eq!(error, ImportError::CardRemoved);
     assert_eq!(progress.expect("progress").takes_done, 1);
@@ -347,12 +426,14 @@ fn another_card_in_the_reader_ends_the_run_and_is_not_imported_into_this_cards_f
     let mounts = Arc::clone(&rig.mounts);
     let other = tempfile::tempdir().unwrap();
     let other_path = other.path().to_path_buf();
-    let mut probe = Probe::on_step(move |step, name| {
-        if step == Step::Stored && name == "260314_0098.wav" {
+    // The copying stage reaches this just before it looks at the second file, and the first is
+    // the finishing stage's by now.
+    let probe = Probe::on_step(move |step, name| {
+        if step == Step::Handed && name == "260314_0098.wav" {
             mounts.hardware().swap_card("sda", &other_path, 2);
         }
     });
-    let (error, progress) = failed(rig.importer.run_once(&rig.target, &rig.control, &mut probe));
+    let (error, progress) = failed(rig.importer.run_once(&rig.target, &rig.control, &probe));
     assert_eq!(error, ImportError::MediumChanged);
     assert_eq!(progress.unwrap().takes_done, 1);
     assert_eq!(rig.library.projection().takes(None).len(), 1);
@@ -398,13 +479,14 @@ fn a_read_error_is_the_card_going_away_if_it_has_and_else_the_read_that_failed()
 fn a_file_that_changed_after_it_was_listed_fails_its_chain_and_the_run_goes_on() {
     let rig = Rig::new(&two_recordings());
     let card = rig.card.path().to_path_buf();
-    let mut probe = Probe::on_step(move |step, name| {
-        // While the first file is being stated, the recorder rewrites the second.
-        if step == Step::Stored && name == "260314_0098.wav" {
+    let probe = Probe::on_step(move |step, name| {
+        // The first file is the finishing stage's: the recorder rewrites the second just before
+        // the copying stage looks at it.
+        if step == Step::Handed && name == "260314_0098.wav" {
             write_card_file(&card, &CardFileSpec::new("260314_0099.wav", 4_700, 9, 1));
         }
     });
-    let summary = finished(rig.importer.run_once(&rig.target, &rig.control, &mut probe));
+    let summary = finished(rig.importer.run_once(&rig.target, &rig.control, &probe));
     assert_eq!(summary.failed.len(), 1);
     assert_eq!(summary.failed[0].name, "260314_0099.wav");
     assert!(
@@ -514,7 +596,7 @@ fn the_same_wav_from_a_second_card_is_not_stored_again_and_gets_one_more_import_
     };
     let summary = finished(
         rig.importer
-            .run_once(&target, &rig.control, &mut Probe::default()),
+            .run_once(&target, &rig.control, &Probe::default()),
     );
     assert_eq!(summary.takes_done, 4, "all four were copied to be compared");
     assert_eq!(rig.takes_on_disk(), blobs, "and none was stored again");
@@ -538,7 +620,7 @@ fn the_same_wav_from_a_second_card_is_not_stored_again_and_gets_one_more_import_
     let again = finished(rig.importer.run_once(
         &target_for(&rig, second),
         &rig.control,
-        &mut Probe::default(),
+        &Probe::default(),
     ));
     assert_eq!(again.conflicts, vec![], "the next run reports a conflict");
     assert_eq!(again.takes_done, 0);
@@ -673,15 +755,15 @@ fn two_chains_sharing_a_take_are_a_conflict_for_the_second_and_its_new_take_is_s
 fn not_enough_space_refuses_the_whole_run_and_writes_nothing() {
     let rig = Rig::new(&two_recordings());
     let tight = rig.restarted_with_free(1_000_000);
-    let mut probe = Probe::default();
-    let (error, progress) = failed(tight.run_once(&rig.target, &rig.control, &mut probe));
+    let probe = Probe::default();
+    let (error, progress) = failed(tight.run_once(&rig.target, &rig.control, &probe));
     let ImportError::NotEnoughSpace { need, free } = error else {
         panic!("expected NotEnoughSpace, got {error:?}");
     };
     assert_eq!(free, ByteSize::new(1_000_000));
     assert!(need > free);
     assert_eq!(progress.unwrap().takes_done, 0);
-    assert_eq!(probe.steps, vec![], "nothing was copied");
+    assert_eq!(probe.steps(), vec![], "nothing was copied");
     assert_eq!(rig.library.writes(), vec![]);
     assert_eq!(rig.takes_on_disk(), Vec::<String>::new());
     assert_eq!(rig.staging_on_disk(), Vec::<String>::new());
@@ -754,7 +836,7 @@ fn a_missing_flac_stops_the_run_with_an_environment_error_and_leaves_staging_emp
 
     // With flac, the same card imports: nothing was lost.
     let restarted = rig.restarted();
-    finished(restarted.run_once(&rig.target, &rig.control, &mut Probe::default()));
+    finished(restarted.run_once(&rig.target, &rig.control, &Probe::default()));
     assert_eq!(rig.takes_on_disk().len(), 4);
 }
 
@@ -783,11 +865,11 @@ fn a_library_that_cannot_be_written_stops_the_run_and_the_next_run_heals() {
 fn a_library_that_cannot_be_read_stops_the_run_before_anything_is_copied() {
     let rig = Rig::new(&two_recordings());
     rig.library.fail_reads(true);
-    let mut probe = Probe::default();
-    let (error, progress) = failed(rig.importer.run_once(&rig.target, &rig.control, &mut probe));
+    let probe = Probe::default();
+    let (error, progress) = failed(rig.importer.run_once(&rig.target, &rig.control, &probe));
     assert!(matches!(error, ImportError::Library { .. }), "{error:?}");
     assert_eq!(progress, None);
-    assert_eq!(probe.steps, vec![]);
+    assert_eq!(probe.steps(), vec![]);
     assert_eq!(rig.admin_log(), ["mount sda1", "unmount sda1"]);
 }
 
@@ -891,7 +973,7 @@ fn a_stop_is_seen_between_buffers_and_drops_the_copy_in_progress() {
     // 1 600 000 frames is 9.6 MB: three 4 MiB buffers to copy.
     let rig = Rig::new(&[CardFileSpec::new("260314_0098.wav", 1_600_000, 1, 0)]);
     let control = Arc::clone(&rig.control);
-    let mut probe = Probe::on_progress(move |progress| {
+    let probe = Probe::on_progress(move |progress| {
         if let Some(CurrentTake {
             phase: Phase::Copying { done, .. },
             ..
@@ -902,7 +984,7 @@ fn a_stop_is_seen_between_buffers_and_drops_the_copy_in_progress() {
             }
         }
     });
-    let status = rig.importer.run_once(&rig.target, &rig.control, &mut probe);
+    let status = rig.importer.run_once(&rig.target, &rig.control, &probe);
     let ImportStatus::Stopped(progress) = status else {
         panic!("expected Stopped, got {status:?}");
     };
@@ -914,7 +996,7 @@ fn a_stop_is_seen_between_buffers_and_drops_the_copy_in_progress() {
     );
     // The copy stopped after one buffer, not after all three.
     let copied: Vec<u64> = probe
-        .progress
+        .progress()
         .iter()
         .filter_map(|p| match &p.current {
             Some(CurrentTake {
@@ -939,18 +1021,24 @@ fn a_stop_is_seen_between_buffers_and_drops_the_copy_in_progress() {
 fn the_card_cannot_be_registered_while_it_is_being_imported() {
     let rig = Rig::new(&two_recordings());
     let mounts = Arc::clone(&rig.mounts);
-    let refused: Rc<RefCell<Vec<Result<crate::hardware::Written, MountError>>>> = Rc::default();
-    let seen = Rc::clone(&refused);
-    let mut probe = Probe::on_progress(move |_| {
+    type Refused = Vec<Result<crate::hardware::Written, MountError>>;
+    let refused: Arc<Mutex<Refused>> = Arc::default();
+    let seen = Arc::clone(&refused);
+    // While a take is being copied: the card is given back as soon as the last one is, and the
+    // finishing stage goes on without it.
+    let probe = Probe::on_progress(move |progress| {
+        if progress.current.is_none() {
+            return;
+        }
         let id: DeviceId = "0a5a3f6e-6a43-4e5b-8f0e-0d0d9a7f5b11".parse().unwrap();
-        seen.borrow_mut().push(mounts.write_marker(
+        seen.lock().unwrap().push(mounts.write_marker(
             &KernelName::new("sda1").unwrap(),
             id,
             DiskSeq::new(1),
         ));
     });
-    finished(rig.importer.run_once(&rig.target, &rig.control, &mut probe));
-    let refused = refused.borrow();
+    finished(rig.importer.run_once(&rig.target, &rig.control, &probe));
+    let refused = refused.lock().unwrap();
     assert!(!refused.is_empty());
     for answer in refused.iter() {
         assert_eq!(
@@ -978,10 +1066,10 @@ fn a_status_request_during_the_import_asks_the_admin_service_for_no_mount() {
         Arc::<crate::register::testing::FixedMint>::default(),
         rig.supervisor(),
     );
-    let answers: Rc<RefCell<Vec<Answer>>> = Rc::default();
-    let seen = Rc::clone(&answers);
+    let answers: Arc<Mutex<Vec<Answer>>> = Arc::default();
+    let seen = Arc::clone(&answers);
     let mounts = Arc::clone(&rig.mounts);
-    let mut probe = Probe::on_step(move |step, _| {
+    let probe = Probe::on_step(move |step, _| {
         if step == Step::Copied {
             mounts.hardware().clear_log();
             let request = serde_json::to_vec(&source_protocol::SourceRequest::Devices(
@@ -991,11 +1079,13 @@ fn a_status_request_during_the_import_asks_the_admin_service_for_no_mount() {
             ))
             .unwrap();
             let response = service.answer(&request);
-            seen.borrow_mut().push((mounts.hardware().log(), response));
+            seen.lock()
+                .unwrap()
+                .push((mounts.hardware().log(), response));
         }
     });
-    finished(rig.importer.run_once(&rig.target, &rig.control, &mut probe));
-    let answers = answers.borrow();
+    finished(rig.importer.run_once(&rig.target, &rig.control, &probe));
+    let answers = answers.lock().unwrap();
     assert_eq!(answers.len(), 4, "once per take");
     for (log, response) in answers.iter() {
         let mounted: Vec<_> = log
@@ -1027,56 +1117,79 @@ fn a_status_request_during_the_import_asks_the_admin_service_for_no_mount() {
 #[test]
 fn progress_counts_takes_and_bytes_and_names_what_is_being_done() {
     let rig = Rig::new(&two_recordings());
-    let mut probe = Probe::default();
-    finished(rig.importer.run_once(&rig.target, &rig.control, &mut probe));
-    let first = probe.progress.first().unwrap();
+    let probe = Probe::default();
+    finished(rig.importer.run_once(&rig.target, &rig.control, &probe));
+    let reports = probe.progress();
+    let first = reports.first().unwrap();
     assert_eq!((first.takes_new, first.takes_known), (4, 0));
     let total: u64 = two_recordings().iter().map(|f| f.wav.len() as u64).sum();
     assert_eq!(first.bytes_total, ByteSize::new(total));
-    assert_eq!(first.current, None);
+    assert_eq!((&first.current, &first.finishing), (&None, &None));
 
-    // Every phase of the third take is reported, in order.
-    let phases: Vec<&'static str> = probe
-        .progress
-        .iter()
-        .filter_map(|p| match &p.current {
-            Some(CurrentTake {
-                number: 3, phase, ..
-            }) => Some(match phase {
-                Phase::Copying { .. } => "copying",
-                Phase::Encoding => "encoding",
-                Phase::Verifying => "verifying",
-                Phase::Storing => "storing",
-            }),
-            _ => None,
-        })
-        .collect();
-    let mut deduped = phases.clone();
-    deduped.dedup();
-    assert_eq!(deduped, ["copying", "encoding", "storing"]);
+    // Every phase of the third take is reported, in order: its copy by the copying stage in
+    // `current`, then what the finishing stage does to it in `finishing`. The stages report
+    // each their own take, so what is looked at is the take, not the order of the reports.
+    let of_take = |take: usize| -> Vec<(&'static str, Option<ByteSize>)> {
+        let mut seen = Vec::new();
+        for report in &reports {
+            for current in [&report.current, &report.finishing].into_iter().flatten() {
+                if current.number != take {
+                    continue;
+                }
+                let phase = match current.phase {
+                    Phase::Copying { .. } => "copying",
+                    Phase::Encoding => "encoding",
+                    Phase::Verifying => "verifying",
+                    Phase::Storing => "storing",
+                };
+                seen.push((phase, current.bytes));
+            }
+        }
+        seen.dedup();
+        seen
+    };
+    let third = two_recordings()[2].wav.len() as u64;
+    let bytes = Some(ByteSize::new(third));
+    assert_eq!(
+        of_take(3),
+        [("copying", bytes), ("encoding", bytes), ("storing", bytes)]
+    );
+    // What is copied is never what is being finished, at the same moment.
+    for report in &reports {
+        if let (Some(copying), Some(finishing)) = (&report.current, &report.finishing) {
+            assert!(copying.number > finishing.number, "{report:?}");
+        }
+    }
 
-    let last = probe.progress.last().unwrap();
+    let last = reports.last().unwrap();
     assert_eq!(last.takes_done, 4);
     assert_eq!(last.bytes_done, last.bytes_total);
-    assert_eq!(last.current, None);
+    assert_eq!((&last.current, &last.finishing), (&None, &None));
+    // The bytes copied never go back, and the takes done never go back.
+    for pair in reports.windows(2) {
+        assert!(pair[0].bytes_done <= pair[1].bytes_done);
+        assert!(pair[0].takes_done <= pair[1].takes_done);
+    }
 }
 
 #[test]
 fn the_last_done_take_is_set_as_each_take_completes_and_not_before() {
     let files = two_recordings();
     let rig = Rig::new(&files);
-    let mut probe = Probe::default();
-    let summary = finished(rig.importer.run_once(&rig.target, &rig.control, &mut probe));
+    let probe = Probe::default();
+    let summary = finished(rig.importer.run_once(&rig.target, &rig.control, &probe));
 
     // The summary carries the final take, for a client that never saw it as progress.
-    let last = probe.records.last().unwrap();
+    let records = probe.records();
+    let progress = probe.progress();
+    let last = records.last().unwrap();
     assert_eq!(
         summary.last_done.as_ref().map(|d| d.name.as_str()),
         Some(last.name.as_str())
     );
-    assert_eq!(probe.records.len(), 4);
-    assert_eq!(probe.progress.first().unwrap().last_done, None);
-    for (done, record) in probe.records.iter().enumerate().map(|(i, r)| (i + 1, r)) {
+    assert_eq!(records.len(), 4);
+    assert_eq!(progress.first().unwrap().last_done, None);
+    for (done, record) in records.iter().enumerate().map(|(i, r)| (i + 1, r)) {
         let len = files
             .iter()
             .find(|f| f.name == record.name)
@@ -1088,14 +1201,12 @@ fn the_last_done_take_is_set_as_each_take_completes_and_not_before() {
             stored: StoredAs::Flac,
             bytes: ByteSize::new(len),
             seconds: record.total.as_secs_f64().round() as u64,
-            finish_seconds: None,
-            budget: None,
+            finish_seconds: Some(record.finish.as_secs_f64().round() as u64),
+            // The default encoder runs on one core.
+            budget: Some(Budget::Quiet),
         };
-        let reports: Vec<&ImportProgress> = probe
-            .progress
-            .iter()
-            .filter(|p| p.takes_done == done)
-            .collect();
+        let reports: Vec<&ImportProgress> =
+            progress.iter().filter(|p| p.takes_done == done).collect();
         assert!(!reports.is_empty(), "no report with {done} done");
         for report in reports {
             assert_eq!(report.last_done.as_ref(), Some(&expected), "{done} done");
@@ -1134,8 +1245,37 @@ fn importer_on(
     rig: &Rig,
     clock: &Arc<retry::FakeClock>,
 ) -> Importer<crate::hardware::fake::FakeHardware> {
+    importer_reading(rig, clock, clock.clone())
+}
+
+/// Reads of the clock that are not the copying stage's open the latch (the first of them is the
+/// finishing stage asking for its first take): the test lets time pass only after that.
+struct SignalClock {
+    clock: Arc<retry::FakeClock>,
+    finishing_asked: Latch,
+}
+
+impl Clock for SignalClock {
+    fn elapsed(&self) -> Duration {
+        if std::thread::current().name() != Some("usb-import-copy") {
+            self.finishing_asked.open();
+        }
+        self.clock.elapsed()
+    }
+
+    fn sleep(&self, duration: Duration) {
+        self.clock.sleep(duration);
+    }
+}
+
+/// Like [`importer_on`], timing by `timing`, which reads `clock`.
+fn importer_reading(
+    rig: &Rig,
+    clock: &Arc<retry::FakeClock>,
+    timing: Arc<dyn Clock + Send + Sync>,
+) -> Importer<crate::hardware::fake::FakeHardware> {
     let layout = rig.layout();
-    let store_clock = Arc::clone(clock);
+    let store_clock = Arc::clone(&timing);
     let open_store: StoreFactory = Box::new(move || {
         TakeStore::open(layout.clone(), lossless_encoder::Encoder::new()).map(|store| {
             store
@@ -1155,7 +1295,7 @@ fn importer_on(
         rig.mint.clone(),
     )
     .with_rules(rules())
-    .with_clock(clock.clone())
+    .with_clock(timing)
 }
 
 fn names_of(record: &TakeRecord) -> Vec<&'static str> {
@@ -1167,20 +1307,51 @@ fn a_flac_take_carries_every_phase_with_the_durations_of_the_injected_clock() {
     let file = CardFileSpec::new("260314_0102.wav", 3_000, 4, 600);
     let len = file.wav.len() as u64;
     let rig = Rig::new(&[file]);
-    // Every read of this clock is a second on.
-    let clock = Arc::new(retry::FakeClock::ticking(Duration::from_secs(1)));
-    let mut probe = Probe::default();
-    let status = importer_on(&rig, &clock).run_once(&rig.target, &rig.control, &mut probe);
+    // Nothing moves this clock but the test: the copy (3 s, at its one buffer), what the
+    // copying stage does after it (5 s, then 7 s: the take is ready after the first and handed
+    // after the second) and the library (9 and 19 s a write). The finishing stage waited for the
+    // take from the start of the run, and took it 15 s on; it held the take for the 28 s of the
+    // library.
+    let clock = Arc::new(retry::FakeClock::default());
+    let (on_copy, on_step) = (Arc::clone(&clock), Arc::clone(&clock));
+    // Time passes only once the finishing stage has asked for its take: it waits from then on.
+    let asked = Latch::new();
+    let timing = Arc::new(SignalClock {
+        clock: Arc::clone(&clock),
+        finishing_asked: asked.clone(),
+    });
+    let probe = Probe::on_progress(move |progress| {
+        if let Some(CurrentTake {
+            phase: Phase::Copying { done, .. },
+            ..
+        }) = &progress.current
+        {
+            if done.bytes() > 0 {
+                asked.wait();
+                on_copy.advance(Duration::from_secs(3));
+            }
+        }
+    })
+    .and_on_step(move |step, _| match step {
+        Step::Copied => on_step.advance(Duration::from_secs(5)),
+        Step::Staged => on_step.advance(Duration::from_secs(7)),
+        _ => {}
+    });
+    let importer = importer_reading(&rig, &clock, timing);
+    let (status, probe) = run_on(Arc::new(importer), &rig, probe);
     assert_eq!(finished(status).takes_done, 1);
 
-    let [record] = probe.records.as_slice() else {
-        panic!("expected one take, got {:?}", probe.records);
+    let records = probe.records();
+    let [record] = records.as_slice() else {
+        panic!("expected one take, got {records:?}");
     };
     let phases = names_of(record);
     assert_eq!(
         phases,
         [
             "copy",
+            "handoff",
+            "idle",
             "read_source",
             "tag_facts_source",
             "encode",
@@ -1197,19 +1368,15 @@ fn a_flac_take_carries_every_phase_with_the_durations_of_the_injected_clock() {
             "recording_facts",
         ]
     );
-    // A phase is its two reads of the clock, one second apart; the facts also wait for the
-    // library, 9 and 19 seconds. The encoder's four parallel checks interleave their reads of
-    // the clock: what each took is not fixed here (`take_store` times overlapping phases by
-    // hand), but they are all in the record, and in the total below.
-    for timing in record
-        .phases
-        .iter()
-        .filter(|t| !lossless_encoder::Phase::name_runs_in_parallel(t.phase))
-    {
+    for timing in &record.phases {
         let expected = match timing.phase {
-            "take_facts" => 10,
-            "recording_facts" => 20,
-            _ => 1,
+            "copy" => 3,
+            "handoff" => 7,
+            "idle" => 15,
+            "take_facts" => 9,
+            "recording_facts" => 19,
+            // The encoder and the store take no time on a clock that nothing moves.
+            _ => 0,
         };
         assert_eq!(
             timing.elapsed,
@@ -1220,23 +1387,20 @@ fn a_flac_take_carries_every_phase_with_the_durations_of_the_injected_clock() {
     }
     assert_eq!(record.stored, StoredAs::Flac);
     assert_eq!(record.bytes, len);
-    // From the take's first read of the clock to its last: two reads for each of the phases, one
-    // for each end, and the 28 seconds of the library.
-    assert_eq!(
-        record.total,
-        Duration::from_secs(2 * phases.len() as u64 + 1 + 28)
-    );
+    // From the start of the take's copy to its facts; and what the finishing stage had of it.
+    assert_eq!(record.total, Duration::from_secs(15 + 28));
+    assert_eq!(record.finish, Duration::from_secs(28));
 
-    let done = probe.progress.last().unwrap().last_done.clone().unwrap();
+    let done = probe.progress().last().unwrap().last_done.clone().unwrap();
     assert_eq!(
         done,
         DoneTake {
             name: "260314_0102.wav".into(),
             stored: StoredAs::Flac,
             bytes: ByteSize::new(len),
-            seconds: record.total.as_secs(),
-            finish_seconds: None,
-            budget: None,
+            seconds: 43,
+            finish_seconds: Some(28),
+            budget: Some(Budget::Quiet),
         }
     );
 }
@@ -1244,12 +1408,13 @@ fn a_flac_take_carries_every_phase_with_the_durations_of_the_injected_clock() {
 #[test]
 fn a_wav_kept_as_it_is_carries_the_phases_the_encoder_got_to_and_its_own() {
     let rig = Rig::new(&[three_channel_take("260314_0098.wav", 0)]);
-    let clock = Arc::new(retry::FakeClock::ticking(Duration::from_secs(1)));
-    let mut probe = Probe::default();
-    finished(importer_on(&rig, &clock).run_once(&rig.target, &rig.control, &mut probe));
+    let clock = Arc::new(retry::FakeClock::default());
+    let probe = Probe::default();
+    finished(importer_on(&rig, &clock).run_once(&rig.target, &rig.control, &probe));
 
-    let [record] = probe.records.as_slice() else {
-        panic!("expected one take, got {:?}", probe.records);
+    let records = probe.records();
+    let [record] = records.as_slice() else {
+        panic!("expected one take, got {records:?}");
     };
     assert_eq!(
         names_of(record),
@@ -1257,6 +1422,8 @@ fn a_wav_kept_as_it_is_carries_the_phases_the_encoder_got_to_and_its_own() {
             // Three channels: the audio could not be hashed while it was copied, so the encoder
             // is not asked (no `read_source`).
             "copy",
+            "handoff",
+            "idle",
             "hash_staged",
             "sync_wav",
             "identify",
@@ -1266,8 +1433,10 @@ fn a_wav_kept_as_it_is_carries_the_phases_the_encoder_got_to_and_its_own() {
         ]
     );
     assert_eq!(record.stored, StoredAs::Wav);
-    let done = probe.progress.last().unwrap().last_done.clone().unwrap();
+    let done = probe.progress().last().unwrap().last_done.clone().unwrap();
     assert_eq!(done.stored, StoredAs::Wav);
+    // The encoder was asked nothing of its budget: none ran.
+    assert_eq!(done.budget, None);
 }
 
 #[test]
@@ -1278,14 +1447,376 @@ fn a_take_stored_already_carries_its_copy_and_its_import_record_only() {
         rig.card.path(),
         &CardFileSpec::new("260314_0120.wav", FULL_FRAMES, 1, 7_200),
     );
-    let clock = Arc::new(retry::FakeClock::ticking(Duration::from_secs(1)));
-    let mut probe = Probe::default();
-    finished(importer_on(&rig, &clock).run_once(&rig.target, &rig.control, &mut probe));
+    let clock = Arc::new(retry::FakeClock::default());
+    let probe = Probe::default();
+    finished(importer_on(&rig, &clock).run_once(&rig.target, &rig.control, &probe));
 
-    let [record] = probe.records.as_slice() else {
-        panic!("expected one take, got {:?}", probe.records);
+    let records = probe.records();
+    let [record] = records.as_slice() else {
+        panic!("expected one take, got {records:?}");
     };
-    assert_eq!(&names_of(record)[..2], ["copy", "take_facts"]);
+    assert_eq!(
+        &names_of(record)[..4],
+        ["copy", "handoff", "idle", "take_facts"]
+    );
     assert!(!names_of(record).contains(&"encode"));
     assert_eq!(record.stored, StoredAs::Flac);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The two stages
+
+#[test]
+fn the_next_take_is_copied_while_the_one_before_it_is_finished() {
+    let rig = Rig::new(&two_recordings());
+    let staged = Latch::new();
+    let (opened, waits) = (staged.clone(), staged);
+    // The finishing stage cannot go on with the first take until the copying stage has the
+    // second staged: the two stages in turn on one thread would wait for ever.
+    let probe = Probe::on_step(move |step, name| match (step, name) {
+        (Step::Staged, "260314_0099.wav") => opened.open(),
+        (Step::Encoded, "260314_0098.wav") => waits.wait(),
+        _ => {}
+    });
+    let (status, _) = run_with(&rig, probe);
+    assert_eq!(finished(status).takes_done, 4);
+    assert_eq!(rig.takes_on_disk().len(), 4);
+    assert_eq!(rig.staging_on_disk(), Vec::<String>::new());
+}
+
+#[test]
+fn a_fault_at_each_finishing_step_while_the_next_take_is_staged_is_healed_by_a_rerun() {
+    let reference = Rig::new(&two_recordings());
+    finished(run(&reference));
+
+    for step in [
+        Step::Encoded,
+        Step::Stored,
+        Step::TakeFactsWritten,
+        Step::RecordingFactsWritten,
+    ] {
+        let rig = Rig::new(&two_recordings());
+        let staged = Latch::new();
+        let (opened, waits) = (staged.clone(), staged);
+        // The fault comes when the copying stage has the next take of the chain staged, and is
+        // waiting for the finishing stage to take it.
+        let probe = Probe::aborting_at(step, "260314_0098.wav").and_on_step(move |at, name| {
+            if at == Step::Staged && name == "260314_0099.wav" {
+                opened.open();
+            }
+            if at == step && name == "260314_0098.wav" {
+                waits.wait();
+            }
+        });
+        let (status, probe) = run_with(&rig, probe);
+        let (error, _) = failed(status);
+        assert!(
+            matches!(error, ImportError::Environment { .. }),
+            "{step:?}: {error:?}"
+        );
+        assert!(
+            probe
+                .steps()
+                .contains(&(Step::Staged, "260314_0099.wav".to_string())),
+            "{step:?}: the next take was not staged"
+        );
+        assert!(
+            !rig.staging_on_disk().is_empty(),
+            "{step:?} left nothing in staging/"
+        );
+        assert_eq!(
+            rig.admin_log().last().map(String::as_str),
+            Some("unmount sda1")
+        );
+
+        let restarted = Arc::new(rig.restarted());
+        restarted.store().sweep().expect("the startup sweep");
+        let (status, _) = run_on(restarted, &rig, Probe::default());
+        let summary = finished(status);
+        assert_eq!(summary.failed, vec![], "{step:?}");
+
+        assert_eq!(
+            rig.library.projection(),
+            reference.library.projection(),
+            "{step:?}: the same facts as an import that was not interrupted"
+        );
+        assert_eq!(rig.takes_on_disk(), reference.takes_on_disk(), "{step:?}");
+        assert_eq!(rig.staging_on_disk(), Vec::<String>::new(), "{step:?}");
+        for (key, count) in imports_by_device_and_name(&rig) {
+            assert_eq!(count, 1, "{step:?}: {key:?} was imported more than once");
+        }
+        assert_eq!(imports_by_device_and_name(&rig).len(), 4, "{step:?}");
+    }
+}
+
+#[test]
+fn an_error_of_the_finishing_stage_ends_the_copying_stage_that_waits_to_hand_over() {
+    let rig = Rig::new(&two_recordings());
+    let staged = Latch::new();
+    let (opened, waits) = (staged.clone(), staged);
+    let library = Arc::clone(&rig.library);
+    // The copying stage has the second take staged and offers it; the library goes down while
+    // the finishing stage is still with the first.
+    let probe = Probe::on_step(move |step, name| match (step, name) {
+        (Step::Staged, "260314_0099.wav") => opened.open(),
+        (Step::Stored, "260314_0098.wav") => {
+            waits.wait();
+            library.fail_writes(true);
+        }
+        _ => {}
+    });
+    let (status, _) = run_with(&rig, probe);
+    let (error, _) = failed(status);
+    assert!(matches!(error, ImportError::Library { .. }), "{error:?}");
+    assert_eq!(rig.staging_on_disk(), Vec::<String>::new());
+    assert_eq!(rig.admin_log(), ["mount sda1", "unmount sda1"]);
+    assert_eq!(rig.library.projection().takes(None), vec![]);
+}
+
+#[test]
+fn a_chain_that_fails_in_the_finishing_stage_drops_its_next_part_that_is_staged_already() {
+    let rig = Rig::new(&two_recordings());
+    let staged = Latch::new();
+    let (opened, waits) = (staged.clone(), staged);
+    // The first part's take cannot be stated; the second part is staged by then.
+    let probe = Probe::on_step(move |step, name| match (step, name) {
+        (Step::Staged, "260314_0099.wav") => opened.open(),
+        (Step::Encoded, "260314_0098.wav") => waits.wait(),
+        _ => {}
+    });
+    let importer = rig
+        .restarted()
+        .with_take_fault(|name| name == "260314_0098.wav");
+    let (status, probe) = run_on(Arc::new(importer), &rig, probe);
+    let summary = finished(status);
+
+    assert_eq!(summary.failed.len(), 1, "{:?}", summary.failed);
+    assert_eq!(summary.failed[0].name, "260314_0098.wav");
+    assert!(
+        summary.failed[0].cause.contains("cannot state the take"),
+        "{}",
+        summary.failed[0].cause
+    );
+    // The single of the other chain was imported; nothing of the failed chain was stated, and
+    // its second part, which was staged, was dropped and never stated.
+    assert_eq!(summary.takes_done, 1);
+    assert_eq!(
+        recordings_by_name(&rig),
+        [vec!["260314_0102.wav".to_string()]]
+    );
+    assert_eq!(rig.library.writes().len(), 2, "its take and its recording");
+    assert_eq!(
+        probe.finish_steps_of("260314_0099.wav"),
+        vec![],
+        "dropped, not finished"
+    );
+    // Nor was the rest of the chain copied.
+    assert_eq!(probe.steps_of("260314_0100.wav"), vec![]);
+    assert_eq!(rig.staging_on_disk(), Vec::<String>::new());
+}
+
+#[test]
+fn a_part_that_fails_in_the_copying_stage_stops_its_chain_in_plan_order_and_the_next_goes_on() {
+    let rig = Rig::new(&two_recordings());
+    let card = rig.card.path().to_path_buf();
+    // The recorder rewrites the second file after it was listed, while the first is the
+    // finishing stage's (the copying stage reaches this just before it looks at the second).
+    let probe = Probe::on_step(move |step, name| {
+        if step == Step::Handed && name == "260314_0098.wav" {
+            write_card_file(&card, &CardFileSpec::new("260314_0099.wav", 4_700, 9, 1));
+        }
+    });
+    let (status, probe) = run_with(&rig, probe);
+    let summary = finished(status);
+    assert_eq!(summary.failed.len(), 1);
+    assert_eq!(summary.failed[0].name, "260314_0099.wav");
+    assert_eq!(summary.takes_done, 2);
+    assert_eq!(
+        recordings_by_name(&rig),
+        [
+            vec!["260314_0102.wav".to_string()],
+            vec!["260314_0098.wav".to_string()],
+        ]
+    );
+    // The failure is said where it is in the plan: after the take before it was done.
+    let first_failed = probe
+        .progress()
+        .into_iter()
+        .find(|progress| !progress.failed.is_empty())
+        .expect("a report with the failure");
+    assert_eq!(first_failed.takes_done, 1);
+    // The rest of the chain was not copied, and the failed part was never staged.
+    assert_eq!(probe.steps_of("260314_0099.wav"), vec![]);
+    assert_eq!(probe.steps_of("260314_0100.wav"), vec![]);
+    assert_eq!(rig.staging_on_disk(), Vec::<String>::new());
+}
+
+#[test]
+fn two_chains_state_their_facts_in_plan_order_whatever_the_stages_do() {
+    let rig = Rig::new(&two_recordings());
+    let staged = Latch::new();
+    let (opened, waits) = (staged.clone(), staged);
+    // The copying stage is a take ahead when the finishing stage is held.
+    let probe = Probe::on_step(move |step, name| match (step, name) {
+        (Step::Staged, "260314_0099.wav") => opened.open(),
+        (Step::TakeFactsWritten, "260314_0098.wav") => waits.wait(),
+        _ => {}
+    });
+    let (status, _) = run_with(&rig, probe);
+    finished(status);
+
+    let writes = rig.library.writes();
+    let rows = rig.library.projection().takes(None);
+    let name_of = |entity: &str| {
+        rows.iter()
+            .find(|row| row.take.as_str() == entity)
+            .expect("a take that was stated")
+            .imports[0]
+            .original_name
+            .clone()
+    };
+    let takes: Vec<String> = writes
+        .iter()
+        .filter(|w| kind(&w.entity) == "take")
+        .map(|w| name_of(&w.entity))
+        .collect();
+    assert_eq!(
+        takes,
+        [
+            "260314_0098.wav",
+            "260314_0099.wav",
+            "260314_0100.wav",
+            "260314_0102.wav"
+        ]
+    );
+    // All of the first recording's writes come before any of the second's.
+    let mut recordings: Vec<&str> = writes
+        .iter()
+        .filter(|w| kind(&w.entity) == "recording")
+        .map(|w| w.entity.as_str())
+        .collect();
+    assert_eq!(recordings.len(), 4);
+    recordings.dedup();
+    assert_eq!(
+        recordings.len(),
+        2,
+        "the recordings were stated by turns: {recordings:?}"
+    );
+    assert_eq!(recordings[0], first_recording(&rig).entity());
+}
+
+#[test]
+fn staging_holds_at_most_two_takes_and_one_unfinished_copy_at_every_finishing_step() {
+    // Six full files in one chain: the copying stage has a take to copy at every step.
+    let names = [
+        "260314_0098.wav",
+        "260314_0099.wav",
+        "260314_0100.wav",
+        "260314_0101.wav",
+        "260314_0102.wav",
+        "260314_0103.wav",
+    ];
+    let files: Vec<CardFileSpec> = names
+        .iter()
+        .zip(1u32..)
+        .map(|(name, seed)| CardFileSpec::new(name, FULL_FRAMES, seed, u64::from(seed)))
+        .collect();
+    let rig = Rig::new(&files);
+    let staging = rig.layout().staging();
+    let seen: Arc<Mutex<Vec<(usize, usize)>>> = Arc::default();
+    let observed = Arc::clone(&seen);
+    let probe = Probe::on_step(move |step, _| {
+        if COPY_STEPS.contains(&step) {
+            return;
+        }
+        let mut takes = std::collections::BTreeSet::new();
+        let mut partials = 0;
+        for entry in std::fs::read_dir(&staging).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            if name.ends_with(".partial") {
+                partials += 1;
+            } else {
+                takes.insert(name.split('.').next().unwrap().to_string());
+            }
+        }
+        observed.lock().unwrap().push((takes.len(), partials));
+    });
+    let (status, _) = run_with(&rig, probe);
+    assert_eq!(finished(status).takes_done, 6);
+
+    let seen = seen.lock().unwrap();
+    // Four steps for each of the six takes.
+    assert_eq!(seen.len(), 24);
+    for (takes, partials) in seen.iter() {
+        // The rendezvous: the take being finished and one copy, staged or not yet complete.
+        assert!(
+            takes + partials <= 2,
+            "{takes} takes and {partials} unfinished copies in staging/"
+        );
+    }
+}
+
+#[test]
+fn the_space_an_import_needs_is_three_quarters_of_the_copies_four_times_the_largest_and_a_gib() {
+    let files = two_recordings();
+    let lens: Vec<u64> = files.iter().map(|f| f.wav.len() as u64).collect();
+    let need = lens.iter().map(|len| len * 3 / 4).sum::<u64>()
+        + 4 * lens.iter().max().unwrap()
+        + (1 << 30);
+    let rig = Rig::new(&files);
+
+    // One byte short is refused, and nothing is done.
+    let tight = rig.restarted_with_free(need - 1);
+    let probe = Probe::default();
+    let (error, _) = failed(tight.run_once(&rig.target, &rig.control, &probe));
+    assert_eq!(
+        error,
+        ImportError::NotEnoughSpace {
+            need: ByteSize::new(need),
+            free: ByteSize::new(need - 1)
+        }
+    );
+    assert_eq!(probe.steps(), vec![], "nothing was copied");
+    assert_eq!(rig.library.writes(), vec![]);
+    assert_eq!(rig.takes_on_disk(), Vec::<String>::new());
+
+    // Exactly enough is accepted.
+    let exact = rig.restarted_with_free(need);
+    let summary = finished(exact.run_once(&rig.target, &rig.control, &Probe::default()));
+    assert_eq!(summary.takes_done, 4);
+}
+
+#[test]
+fn the_card_is_unmounted_before_the_poll_thread_is_told_it_is_given_back() {
+    for tight in [false, true] {
+        let rig = Rig::new(&two_recordings());
+        let disk = rig.target.disk.clone();
+        let running = rig.control.begin(&disk).expect("nothing else runs");
+        let reading: Arc<Mutex<Vec<bool>>> = Arc::default();
+        let (control, seen) = (Arc::clone(&rig.control), Arc::clone(&reading));
+        let watched = disk.clone();
+        rig.mounts.hardware().on_unmount(move |_| {
+            seen.lock().unwrap().push(control.is_reading(&watched));
+        });
+
+        // Whether the copying stage gives the card back, or the run ends before there is one.
+        let importer = if tight {
+            rig.restarted_with_free(1_000_000)
+        } else {
+            rig.restarted()
+        };
+        importer.run_once(&rig.target, &rig.control, &Probe::default());
+
+        assert_eq!(
+            *reading.lock().unwrap(),
+            [true],
+            "tight {tight}: the card was still marked as read when it was unmounted"
+        );
+        assert!(
+            !rig.control.is_reading(&disk),
+            "tight {tight}: and is given back once it is"
+        );
+        assert!(rig.control.is_running(), "the run itself is not over");
+        drop(running);
+    }
 }

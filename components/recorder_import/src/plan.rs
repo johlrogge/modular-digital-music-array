@@ -212,8 +212,10 @@ const SPARE: u64 = 1 << 30;
 /// The space an import needs, for the whole run to be refused up front when it is not there.
 ///
 /// Each copy ends up as a FLAC of about three quarters of its size (per file, rounded down); the
-/// largest copy is also in staging as a WAV, its FLAC and its rebuilt WAV at once (three times its
-/// length); and a GiB is kept spare. An import that copies nothing needs nothing.
+/// import is two stages with a rendezvous between them, so staging holds at most the take being
+/// finished (its WAV, its FLAC and its rebuilt WAV at once: 2.75 times its length) and one more
+/// copy of 1 times (taken as four times the largest file in all); and a GiB is kept spare. An
+/// import that copies nothing needs nothing.
 pub fn space_needed(plan: &ImportPlan) -> ByteSize {
     let mut flacs: u128 = 0;
     let mut largest: Option<u64> = None;
@@ -225,7 +227,7 @@ pub fn space_needed(plan: &ImportPlan) -> ByteSize {
         return ByteSize::new(0);
     };
     ByteSize::new(u64::try_from(flacs).unwrap_or(u64::MAX))
-        .saturating_add(ByteSize::new(largest).saturating_mul(3))
+        .saturating_add(ByteSize::new(largest).saturating_mul(4))
         .saturating_add(ByteSize::new(SPARE))
 }
 
@@ -503,23 +505,23 @@ mod tests {
     }
 
     #[test]
-    fn space_is_three_quarters_of_each_copy_three_times_the_largest_and_a_gib() {
+    fn space_is_three_quarters_of_each_copy_four_times_the_largest_and_a_gib() {
         let mut files = card(&[(false, false), (false, false)]);
         files[0].file_len = 400;
         files[1].file_len = 100;
         let plan = plan_import(&rules(), &files, &HashMap::new(), &HashMap::new());
         assert_eq!(
             space_needed(&plan),
-            ByteSize::new(300 + 75 + 3 * 400 + (1 << 30))
+            ByteSize::new(300 + 75 + 4 * 400 + (1 << 30))
         );
         // What is known is not copied, so it is not counted.
         let known = HashMap::from([known_of(&files[0], &[])]);
         let plan = plan_import(&rules(), &files, &known, &HashMap::new());
-        assert_eq!(space_needed(&plan), ByteSize::new(75 + 3 * 100 + (1 << 30)));
+        assert_eq!(space_needed(&plan), ByteSize::new(75 + 4 * 100 + (1 << 30)));
         // Rounded down per file.
         files[1].file_len = 7;
         let plan = plan_import(&rules(), &files[1..], &HashMap::new(), &HashMap::new());
-        assert_eq!(space_needed(&plan), ByteSize::new(5 + 21 + (1 << 30)));
+        assert_eq!(space_needed(&plan), ByteSize::new(5 + 28 + (1 << 30)));
     }
 
     #[test]
@@ -697,7 +699,7 @@ mod tests {
             // Distinct, non-adjoining numbers: each file is a chain of its own.
             let plan = plan_import(&rules(), &files, &HashMap::new(), &HashMap::new());
             let expected: u128 = lens.iter().map(|l| u128::from(*l) * 3 / 4).sum::<u128>()
-                + 3 * u128::from(*lens.iter().max().unwrap())
+                + 4 * u128::from(*lens.iter().max().unwrap())
                 + (1u128 << 30);
             prop_assert_eq!(u128::from(space_needed(&plan).bytes()), expected);
         }

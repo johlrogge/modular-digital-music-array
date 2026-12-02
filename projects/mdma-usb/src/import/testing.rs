@@ -20,7 +20,7 @@ use recordings_protocol::ImportProgress;
 use removable_media::{DiskSeq, Filesystem, KernelName};
 use std::fs::{self, File};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, UNIX_EPOCH};
 use storage_primitives::ByteSize;
 use take_store::TakeStore;
@@ -276,13 +276,15 @@ fn names(dir: &Path) -> Vec<String> {
 }
 
 /// An observer for tests: it notes what it is told, and can stop the run at a step of a take,
-/// as a crash would.
+/// as a crash would. The two stages of the import call it from their own threads, so what it
+/// keeps is behind mutexes and what it calls is `Fn`: a hook that blocks (a latch, a gate) must
+/// not keep the other stage from reaching its own steps.
 #[derive(Default)]
 pub struct Probe {
-    pub steps: Vec<(Step, String)>,
-    pub progress: Vec<ImportProgress>,
+    steps: Mutex<Vec<(Step, String)>>,
+    progress: Mutex<Vec<ImportProgress>>,
     /// What each completed take cost, in the order they completed.
-    pub records: Vec<TakeRecord>,
+    records: Mutex<Vec<TakeRecord>>,
     /// Stop the run when this step of this take (a file name) is reached.
     abort_at: Option<(Step, &'static str)>,
     /// Called with every progress report.
@@ -291,8 +293,12 @@ pub struct Probe {
     on_step: Option<StepFn>,
 }
 
-type ProgressFn = Box<dyn FnMut(&ImportProgress)>;
-type StepFn = Box<dyn FnMut(Step, &str)>;
+type ProgressFn = Box<dyn Fn(&ImportProgress) + Send + Sync>;
+type StepFn = Box<dyn Fn(Step, &str) + Send + Sync>;
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|p| p.into_inner())
+}
 
 impl Probe {
     pub fn aborting_at(step: Step, take: &'static str) -> Self {
@@ -303,7 +309,7 @@ impl Probe {
     }
 
     /// Call `f` with every progress report, where the test changes the world under the import.
-    pub fn on_progress(f: impl FnMut(&ImportProgress) + 'static) -> Self {
+    pub fn on_progress(f: impl Fn(&ImportProgress) + Send + Sync + 'static) -> Self {
         Self {
             on_progress: Some(Box::new(f)),
             ..Self::default()
@@ -311,38 +317,75 @@ impl Probe {
     }
 
     /// Call `f` with every step reached.
-    pub fn on_step(f: impl FnMut(Step, &str) + 'static) -> Self {
-        Self {
-            on_step: Some(Box::new(f)),
-            ..Self::default()
-        }
+    pub fn on_step(f: impl Fn(Step, &str) + Send + Sync + 'static) -> Self {
+        Self::default().and_on_step(f)
     }
 
-    /// The steps reached for `take`, in order.
+    /// Also call `f` with every step reached (before the run is stopped at one).
+    pub fn and_on_step(mut self, f: impl Fn(Step, &str) + Send + Sync + 'static) -> Self {
+        self.on_step = Some(Box::new(f));
+        self
+    }
+
+    /// Every step reached, in the order the stages reached them.
+    pub fn steps(&self) -> Vec<(Step, String)> {
+        locked(&self.steps).clone()
+    }
+
+    /// The steps reached for `take`, in the order they were reached. The copying stage's and the
+    /// finishing stage's interleave as they happen to: see [`Probe::copy_steps_of`] and
+    /// [`Probe::finish_steps_of`].
     pub fn steps_of(&self, take: &str) -> Vec<Step> {
-        self.steps
-            .iter()
+        self.steps()
+            .into_iter()
             .filter(|(_, name)| name == take)
-            .map(|(step, _)| *step)
+            .map(|(step, _)| step)
             .collect()
+    }
+
+    /// The steps of `take` that the copying stage reached, in order.
+    pub fn copy_steps_of(&self, take: &str) -> Vec<Step> {
+        let mut steps = self.steps_of(take);
+        steps.retain(|step| COPY_STEPS.contains(step));
+        steps
+    }
+
+    /// The steps of `take` that the finishing stage reached, in order.
+    pub fn finish_steps_of(&self, take: &str) -> Vec<Step> {
+        let mut steps = self.steps_of(take);
+        steps.retain(|step| !COPY_STEPS.contains(step));
+        steps
+    }
+
+    /// Every progress report, in the order they were made.
+    pub fn progress(&self) -> Vec<ImportProgress> {
+        locked(&self.progress).clone()
+    }
+
+    /// What each completed take cost, in the order they completed.
+    pub fn records(&self) -> Vec<TakeRecord> {
+        locked(&self.records).clone()
     }
 }
 
+/// The steps the copying stage reaches (on the `usb-import-copy` thread).
+pub const COPY_STEPS: [Step; 3] = [Step::Copied, Step::Staged, Step::Handed];
+
 impl Observer for Probe {
-    fn progress(&mut self, progress: &ImportProgress) {
-        if let Some(on_progress) = &mut self.on_progress {
+    fn progress(&self, progress: &ImportProgress) {
+        if let Some(on_progress) = &self.on_progress {
             on_progress(progress);
         }
-        self.progress.push(progress.clone());
+        locked(&self.progress).push(progress.clone());
     }
 
-    fn take_done(&mut self, record: &TakeRecord) {
-        self.records.push(record.clone());
+    fn take_done(&self, record: &TakeRecord) {
+        locked(&self.records).push(record.clone());
     }
 
-    fn reached(&mut self, step: Step, take: &str) -> Result<(), Aborted> {
-        self.steps.push((step, take.to_string()));
-        if let Some(on_step) = &mut self.on_step {
+    fn reached(&self, step: Step, take: &str) -> Result<(), Aborted> {
+        locked(&self.steps).push((step, take.to_string()));
+        if let Some(on_step) = &self.on_step {
             on_step(step, take);
         }
         match self.abort_at {
