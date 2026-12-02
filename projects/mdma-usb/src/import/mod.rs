@@ -24,6 +24,8 @@
 //! read) and a card that went away stop the run. Nothing is retried by itself.
 
 pub mod control;
+#[cfg_attr(not(test), expect(dead_code, reason = "wired in 3b.4e step 2.4"))]
+mod handoff;
 pub mod library;
 pub mod worker;
 
@@ -526,6 +528,9 @@ impl<H: Hardware> Importer<H> {
         run: &mut Run,
         store: &TakeStore,
     ) -> Result<(), Stop> {
+        // The card is given back when this returns: declared before the lease, so it is dropped
+        // after it. (The single-stage import reads the card for the whole run.)
+        let _hold = control.hold_card();
         // What an earlier run that did not finish left behind.
         store.sweep().map_err(|e| {
             Stop::Error(ImportError::Environment {
@@ -606,6 +611,7 @@ impl<H: Hardware> Importer<H> {
             bytes_total: ByteSize::new(copies.iter().map(|file| file.file_len).sum()),
             bytes_done: ByteSize::new(0),
             current: None,
+            finishing: None,
             // A file that looks like a take and cannot be read is not imported, and is said.
             failed: scan
                 .unreadable
@@ -748,6 +754,9 @@ impl<H: Hardware> Importer<H> {
                         stored: record.stored,
                         bytes: ByteSize::new(record.bytes),
                         seconds: record.total.as_secs_f64().round() as u64,
+                        // Filled in by the two-stage importer (slice 3b.4e step 2.4).
+                        finish_seconds: None,
+                        budget: None,
                     });
                     record.log();
                     observer.take_done(&record);
@@ -783,6 +792,7 @@ impl<H: Hardware> Importer<H> {
                 number,
                 name: name.clone(),
                 phase,
+                bytes: None,
             })
         };
         progress.current = current(Phase::Copying {

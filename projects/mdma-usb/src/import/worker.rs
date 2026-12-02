@@ -125,6 +125,7 @@ impl<H: Hardware + 'static> ImportSupervisor<H> {
             bytes_total: ByteSize::new(0),
             bytes_done: ByteSize::new(0),
             current: None,
+            finishing: None,
             failed: Vec::new(),
             started_at: self.importer.now(),
             last_done: None,
@@ -273,7 +274,7 @@ mod tests {
     use crate::priority::read;
     use device_registry::Registry;
     use pretty_assertions::assert_eq;
-    use removable_media::{DiskSeq, Filesystem};
+    use removable_media::{DiskSeq, Filesystem, KernelName};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
     use std::time::Duration;
@@ -503,10 +504,15 @@ mod tests {
         running(start(&supervisor));
         entered.recv().unwrap();
         rig.mounts.hardware().unplug("sda");
-        // This waits for the import to end, which it does when it sees the stop.
+        // This waits for the import to give the card back, which it does when it sees the stop.
         poller.tick(Duration::from_secs(2));
 
-        assert!(!rig.control.is_running(), "the lease was given back");
+        assert!(
+            !rig.control.is_reading(&KernelName::new("sda").unwrap()),
+            "the card was given back"
+        );
+        // The status is final once the import has ended, which is a moment after the card.
+        assert!(rig.control.wait_until_idle(LONG));
         let ImportStatus::Failed { error, progress } = status(&supervisor) else {
             panic!("expected Failed, got {:?}", status(&supervisor));
         };

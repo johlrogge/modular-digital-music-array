@@ -565,6 +565,7 @@ mod tests {
             bytes_total: ByteSize::new(52_100_000_000),
             bytes_done: ByteSize::new(4_000_000_000),
             current,
+            finishing: None,
             failed: vec![],
             started_at: "2026-12-02T10:00:00Z".parse().unwrap(),
             last_done: None,
@@ -579,6 +580,7 @@ mod tests {
                 done: ByteSize::new(done),
                 total: ByteSize::new(total),
             },
+            bytes: None,
         }
     }
 
@@ -587,6 +589,7 @@ mod tests {
             number,
             name: "260314_0099.wav".into(),
             phase,
+            bytes: None,
         }
     }
 
@@ -1012,6 +1015,8 @@ mod tests {
             stored,
             bytes: ByteSize::new(bytes),
             seconds,
+            finish_seconds: None,
+            budget: None,
         }
     }
 

@@ -18,8 +18,10 @@
 //! again, to the same hash, before it is synced and promoted.
 
 use audio_hash::{content_hash, pcm_hash, pcm_info, WavPcmStreamHasher};
+pub use lossless_encoder::CpuBudget;
 use lossless_encoder::{
-    EncodeError, EncodeObserver, Encoder, EnvironmentError, KnownSource, Phase, Refusal, Verified,
+    BudgetPoint, EncodeError, EncodeObserver, Encoder, EnvironmentError, KnownSource, Phase,
+    Refusal, Verified,
 };
 use music_primitives::{CanonicalHash, ContentHash, PcmHash};
 use recordings_facts::{StoredAs, TakeFormat, TakeInfo, TakeLayout};
@@ -84,6 +86,10 @@ pub struct StoredTake {
     /// order, the parallel checks overlapping), then `sync_flac` and `promote`; for a WAV kept as
     /// it is, `hash_staged`, `sync_wav`, `identify` and `promote`. On the store's clock.
     pub timings: Vec<PhaseTiming>,
+    /// The encode's decision, once the encoder asked for one (what `flac` ran with, also for a
+    /// WAV that is kept because the checks refused the FLAC); `None` when it never asked (a file
+    /// whose audio cannot be hashed, or one refused while its header was read).
+    pub budget: Option<CpuBudget>,
 }
 
 /// How long one phase of a take's copy or storing took, and how much it read or wrote.
@@ -132,6 +138,8 @@ struct PhaseClock<'a> {
     clock: &'a (dyn Clock + Send + Sync),
     started: Mutex<HashMap<Phase, Duration>>,
     done: Mutex<Vec<(Phase, Duration)>>,
+    /// The budget the encode ran with ([`BudgetPoint::Encode`]).
+    encode_budget: Mutex<Option<CpuBudget>>,
 }
 
 impl<'a> PhaseClock<'a> {
@@ -140,7 +148,12 @@ impl<'a> PhaseClock<'a> {
             clock,
             started: Mutex::new(HashMap::new()),
             done: Mutex::new(Vec::new()),
+            encode_budget: Mutex::new(None),
         }
+    }
+
+    fn encode_budget(&self) -> Option<CpuBudget> {
+        *locked(&self.encode_budget)
     }
 
     /// The encoder's phases as timings, in the order of [`Phase`] (that of the parallel ones
@@ -184,6 +197,12 @@ impl EncodeObserver for PhaseClock<'_> {
         let now = self.clock.elapsed();
         let started = locked(&self.started).remove(&phase).unwrap_or(now);
         locked(&self.done).push((phase, now.saturating_sub(started)));
+    }
+
+    fn budget(&self, at: BudgetPoint, budget: CpuBudget) {
+        if at == BudgetPoint::Encode {
+            *locked(&self.encode_budget) = Some(budget);
+        }
     }
 }
 
@@ -434,7 +453,7 @@ impl TakeStore {
             Ok(hash) => hash,
             Err(e) => {
                 let refusal = Refusal::from(&e);
-                return self.keep_wav(staged, refusal, None, Vec::new());
+                return self.keep_wav(staged, refusal, None, Vec::new(), None);
             }
         };
         let known = KnownSource {
@@ -452,11 +471,17 @@ impl TakeStore {
         match encoded {
             Ok(verified) => {
                 let timings = phases.timings(staged.bytes, Some(verified.flac_bytes));
-                self.promote_flac(staged, verified, timings)
+                self.promote_flac(staged, verified, timings, phases.encode_budget())
             }
             Err(EncodeError::Refused(refusal)) => {
                 let timings = phases.timings(staged.bytes, None);
-                self.keep_wav(staged, refusal, Some(pcm_hash), timings)
+                self.keep_wav(
+                    staged,
+                    refusal,
+                    Some(pcm_hash),
+                    timings,
+                    phases.encode_budget(),
+                )
             }
             Err(EncodeError::Environment(e)) => Err(e.into()),
         }
@@ -483,6 +508,7 @@ impl TakeStore {
         staged: &Staged,
         verified: Verified,
         mut timings: Vec<PhaseTiming>,
+        budget: Option<CpuBudget>,
     ) -> Result<StoredTake, StoreError> {
         // The FLAC rebuilt the staged WAV to the hash taken of the copy (it was given as known),
         // so the WAV it came from is that copy.
@@ -519,6 +545,7 @@ impl TakeStore {
             take,
             stored: StoredAs::Flac,
             path,
+            budget,
         })
     }
 
@@ -533,6 +560,7 @@ impl TakeStore {
         refusal: Refusal,
         identity: Option<PcmHash>,
         mut timings: Vec<PhaseTiming>,
+        budget: Option<CpuBudget>,
     ) -> Result<StoredTake, StoreError> {
         // The file's name is its hash, as for a FLAC (whose rebuild is proved against the stage
         // hash): read it again so that what is named by the stage hash is what is kept, and sync
@@ -591,6 +619,7 @@ impl TakeStore {
             take: staged.content_hash.clone(),
             stored: StoredAs::Wav,
             path,
+            budget,
         })
     }
 
@@ -1095,6 +1124,50 @@ mod tests {
             taken.path.is_file(),
             "discarding the staging leaves the take"
         );
+    }
+
+    #[test]
+    fn a_flac_take_says_the_budget_its_encode_ran_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let taken = store.store(&stage_bytes(&store, &dr40x(2_000))).unwrap();
+        assert_eq!(taken.budget, Some(CpuBudget::Quiet));
+
+        let full = CpuBudget::full();
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_with(&dir, Encoder::new().with_budget(move || full));
+        let taken = store.store(&stage_bytes(&store, &dr40x(2_000))).unwrap();
+        assert_eq!(taken.budget, Some(full));
+    }
+
+    #[test]
+    fn a_wav_kept_because_the_checks_refused_the_flac_still_has_the_budget_of_its_encode() {
+        // The audio hash taken of the copy is another file's: the encoder is asked (the budget
+        // is decided), and its checks refuse the FLAC as not the audio that was hashed.
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let mut staged = stage_bytes(&store, &dr40x(2_000));
+        let other = stage_bytes(&store, &dr40x(3_000));
+        staged.pcm_hash = other.pcm_hash.clone();
+        let taken = store.store(&staged).unwrap();
+        assert_eq!(taken.stored, StoredAs::Wav);
+        assert!(taken.info.refusal.is_some());
+        assert_eq!(taken.budget, Some(CpuBudget::Quiet));
+    }
+
+    #[test]
+    fn a_wav_kept_before_the_encoder_was_asked_has_no_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        // Refused by depth while its header is read: before the budget is asked.
+        let wav = WavBuilder::new().bits(32).frames(2_000).build();
+        assert_eq!(
+            store.store(&stage_bytes(&store, &wav)).unwrap().budget,
+            None
+        );
+        // No audio hash: the encoder is not run at all.
+        let staged = stage_bytes(&store, b"not a wav file at all");
+        assert_eq!(store.store(&staged).unwrap().budget, None);
     }
 
     #[test]

@@ -1088,6 +1088,8 @@ fn the_last_done_take_is_set_as_each_take_completes_and_not_before() {
             stored: StoredAs::Flac,
             bytes: ByteSize::new(len),
             seconds: record.total.as_secs_f64().round() as u64,
+            finish_seconds: None,
+            budget: None,
         };
         let reports: Vec<&ImportProgress> = probe
             .progress
@@ -1233,6 +1235,8 @@ fn a_flac_take_carries_every_phase_with_the_durations_of_the_injected_clock() {
             stored: StoredAs::Flac,
             bytes: ByteSize::new(len),
             seconds: record.total.as_secs(),
+            finish_seconds: None,
+            budget: None,
         }
     );
 }

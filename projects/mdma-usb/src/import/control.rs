@@ -4,7 +4,9 @@
 //! between buffers and between takes, and ends, which drops its mount lease and then clears the
 //! running mark. The poll thread, when it sees the card it is reading go, waits for that
 //! ([`ImportControl::cancel_and_wait`]) before it looks at the reader again, so a new card is not
-//! identified against a lease of the old one.
+//! identified against a lease of the old one. That wait is for the card ([`CardHold`]), not for
+//! the end of the import: the stage that finishes a copied take may run on after the card is
+//! given back.
 
 use removable_media::KernelName;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -26,9 +28,15 @@ pub const CANCEL_WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 struct State {
-    /// The disk the running import reads.
+    /// The disk the running import works on, until its last stage has ended.
     running: Option<KernelName>,
+    /// The disk whose card the running import still reads: given back (a [`CardHold`] dropped)
+    /// before the import ends, once the card is copied from.
+    reading: Option<KernelName>,
     cancel: Option<Cancel>,
+    /// Which import this is: bumped by `begin`, so that a [`CardHold`] of an earlier import
+    /// cannot give back the card of a later one.
+    generation: u64,
 }
 
 /// The shared state of the import: whether one runs, on which disk, and whether it is to stop.
@@ -48,7 +56,26 @@ impl Drop for Running {
     fn drop(&mut self) {
         let mut state = self.control.state();
         state.running = None;
+        // The card is given back with the run if nobody did before.
+        state.reading = None;
         self.control.ended.notify_all();
+    }
+}
+
+/// Held by the stage that reads the card, for as long as it does; dropping it says the card is
+/// given back (after the import's lease on it) while the import may go on with what it copied.
+pub struct CardHold<'a> {
+    control: &'a ImportControl,
+    generation: u64,
+}
+
+impl Drop for CardHold<'_> {
+    fn drop(&mut self) {
+        let mut state = self.control.state();
+        if state.generation == self.generation {
+            state.reading = None;
+            self.control.ended.notify_all();
+        }
     }
 }
 
@@ -65,14 +92,31 @@ impl ImportControl {
             return None;
         }
         state.running = Some(disk.clone());
+        state.reading = Some(disk.clone());
         state.cancel = None;
+        state.generation += 1;
         Some(Running {
             control: Arc::clone(self),
         })
     }
 
+    /// The guard of the stage that reads the card. Take it before the lease on the card, so that
+    /// it is dropped after it.
+    pub fn hold_card(&self) -> CardHold<'_> {
+        CardHold {
+            control: self,
+            generation: self.state().generation,
+        }
+    }
+
     pub fn is_running(&self) -> bool {
         self.state().running.is_some()
+    }
+
+    /// Whether the running import still reads the card of `disk`.
+    #[cfg(test)]
+    pub fn is_reading(&self, disk: &KernelName) -> bool {
+        self.state().reading.as_ref() == Some(disk)
     }
 
     /// Why the import is to stop, if it is. Read between buffers: cheap.
@@ -110,10 +154,11 @@ impl ImportControl {
         true
     }
 
-    /// If an import reads `disk`, tell it to stop for `why` and wait up to `timeout` for it to
-    /// end and give its card back. True if nothing reads `disk` any more, false if the wait ran
-    /// out (the import is in a step that cannot be interrupted: the caller goes on, and the card
-    /// that is put in next waits until the lease is dropped).
+    /// If an import works on `disk`, tell it to stop for `why` and wait up to `timeout` for it to
+    /// give its card back (not for the end of the import: what it copied may still be finished).
+    /// True if nothing reads `disk` any more, false if the wait ran out (the import is in a step
+    /// that cannot be interrupted: the caller goes on, and the card that is put in next waits
+    /// until the lease is dropped).
     pub fn cancel_and_wait(&self, disk: &KernelName, why: Cancel, timeout: Duration) -> bool {
         let mut state = self.state();
         if state.running.as_ref() != Some(disk) {
@@ -122,9 +167,9 @@ impl ImportControl {
         state.cancel.get_or_insert(why);
         let (state, _) = self
             .ended
-            .wait_timeout_while(state, timeout, |state| state.running.is_some())
+            .wait_timeout_while(state, timeout, |state| state.reading.as_ref() == Some(disk))
             .unwrap_or_else(|p| p.into_inner());
-        state.running.is_none()
+        state.reading.as_ref() != Some(disk)
     }
 }
 
@@ -212,6 +257,84 @@ mod tests {
         ));
         assert_eq!(import.join().unwrap(), Some(Cancel::CardRemoved));
         assert!(!control.is_running());
+    }
+
+    #[test]
+    fn begin_marks_the_card_as_read_and_the_hold_gives_it_back_before_the_run_ends() {
+        let control = control();
+        assert!(!control.is_reading(&disk("sda")));
+        let run = control.begin(&disk("sda")).unwrap();
+        assert!(control.is_reading(&disk("sda")));
+        assert!(!control.is_reading(&disk("sdb")));
+        let hold = control.hold_card();
+        drop(hold);
+        assert!(!control.is_reading(&disk("sda")));
+        assert!(
+            control.is_running(),
+            "the run goes on after the card is given back"
+        );
+        drop(run);
+        assert!(!control.is_running());
+    }
+
+    #[test]
+    fn cancel_and_wait_returns_once_the_card_is_given_back_while_the_run_goes_on() {
+        let control = control();
+        let run = control.begin(&disk("sda")).unwrap();
+        let hold = control.hold_card();
+        let waited = std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                control.cancel_and_wait(&disk("sda"), Cancel::CardRemoved, Duration::from_secs(60))
+            });
+            // The reader of the card looks between buffers until it is told to stop.
+            while control.cancelled().is_none() {
+                std::thread::yield_now();
+            }
+            assert!(control.is_running());
+            drop(hold);
+            waiter.join().unwrap()
+        });
+        assert!(waited, "the card was given back");
+        assert!(control.is_running(), "the finishing stage is still running");
+        assert_eq!(control.cancelled(), Some(Cancel::CardRemoved));
+        assert!(!control.is_reading(&disk("sda")));
+        drop(run);
+        assert!(!control.is_running());
+    }
+
+    #[test]
+    fn a_card_held_for_one_disk_does_not_block_a_cancel_for_another() {
+        let control = control();
+        let _run = control.begin(&disk("sdb")).unwrap();
+        let _hold = control.hold_card();
+        assert!(control.cancel_and_wait(&disk("sda"), Cancel::CardRemoved, Duration::ZERO));
+        assert_eq!(control.cancelled(), None);
+        assert!(control.is_reading(&disk("sdb")));
+    }
+
+    #[test]
+    fn a_hold_of_an_earlier_run_does_not_give_back_the_card_of_the_next() {
+        let control = control();
+        let first = control.begin(&disk("sda")).unwrap();
+        let stale = control.hold_card();
+        drop(first);
+        let second = control.begin(&disk("sda")).unwrap();
+        assert!(control.is_reading(&disk("sda")));
+        drop(stale);
+        assert!(
+            control.is_reading(&disk("sda")),
+            "the second run still reads its card"
+        );
+        drop(second);
+        assert!(!control.is_reading(&disk("sda")));
+    }
+
+    #[test]
+    fn the_end_of_the_run_gives_the_card_back_if_nobody_did() {
+        let control = control();
+        let run = control.begin(&disk("sda")).unwrap();
+        drop(run);
+        assert!(!control.is_reading(&disk("sda")));
     }
 
     #[test]

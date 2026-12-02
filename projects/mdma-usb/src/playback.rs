@@ -196,6 +196,7 @@ fn unreachable(error: &ClientError) -> Unreachable {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::bounded;
     use media_client::{ContentHash, PreviewStatus, ResponseData};
     use rstest::rstest;
     use tempfile::TempDir;
@@ -344,21 +345,6 @@ mod tests {
     fn deck_all_is_every_deck() {
         let decks: Vec<Deck> = (0..=u8::MAX).filter_map(|n| Deck::new(n).ok()).collect();
         assert_eq!(Deck::ALL.to_vec(), decks);
-    }
-
-    /// Run `body` on a thread of its own and fail if it has not finished in two minutes: no test
-    /// blocks without bound. (A panic in `body` ends its thread without the send, so it is
-    /// reported here too.)
-    fn bounded(body: impl FnOnce() + Send + 'static) {
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            body();
-            let _ = tx.send(());
-        });
-        assert!(
-            rx.recv_timeout(Duration::from_secs(120)).is_ok(),
-            "the test body panicked or did not finish in two minutes"
-        );
     }
 
     /// A playback service that answers every request with an idle transport, until dropped.

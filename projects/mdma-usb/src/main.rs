@@ -12,6 +12,8 @@ mod priority;
 mod register;
 mod service;
 mod table;
+#[cfg(test)]
+mod test_support;
 
 use ::service::{ServiceConfig, ServiceSockets};
 use device_registry::RegistryStore;
