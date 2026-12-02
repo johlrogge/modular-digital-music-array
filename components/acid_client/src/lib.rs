@@ -267,7 +267,8 @@ impl LogClient<'_> {
 #[cfg(feature = "music")]
 mod music {
     use super::*;
-    use music_facts::{ContentHash, FactSource, MusicValue};
+    use music_facts::{ContentHash, FactSource, MusicValue, ServiceValue, Subject};
+    use serde::Serialize;
 
     impl AcidClient {
         /// Write music facts through ACID, serializing MusicValue and FactSource to JSON strings.
@@ -296,16 +297,18 @@ mod music {
             hash: &ContentHash,
             facts: &[(MusicValue, FactSource)],
         ) -> Result<usize, LogError> {
-            let entries: Vec<FactEntry> = facts
-                .iter()
-                .map(|(value, source)| -> Result<FactEntry, ClientError> {
-                    Ok(FactEntry {
-                        value_json: serde_json::to_string(value)?,
-                        source_json: serde_json::to_string(source)?,
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            self.write_facts(hash.as_str(), &entries)
+            self.write_facts(hash.as_str(), &fact_entries(facts)?)
+        }
+
+        /// Write service facts of `subject` in one ACID batch (one `WriteFacts`
+        /// request, so one write: all of them or none). The values are written as
+        /// given and never read.
+        pub fn write_service_facts(
+            &self,
+            subject: &Subject,
+            facts: &[(ServiceValue, FactSource)],
+        ) -> Result<usize, LogError> {
+            self.write_facts(&subject.entity(), &fact_entries(facts)?)
         }
 
         /// Retract music facts through ACID, serializing MusicValue and FactSource to JSON strings.
@@ -314,17 +317,23 @@ mod music {
             hash: &ContentHash,
             facts: &[(MusicValue, FactSource)],
         ) -> Result<usize, LogError> {
-            let entries: Vec<FactEntry> = facts
-                .iter()
-                .map(|(value, source)| -> Result<FactEntry, ClientError> {
-                    Ok(FactEntry {
-                        value_json: serde_json::to_string(value)?,
-                        source_json: serde_json::to_string(source)?,
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            self.retract_facts(hash.as_str(), &entries)
+            self.retract_facts(hash.as_str(), &fact_entries(facts)?)
         }
+    }
+
+    /// The ACID entries of a batch: each value and source as JSON strings.
+    fn fact_entries<V: Serialize>(
+        facts: &[(V, FactSource)],
+    ) -> Result<Vec<FactEntry>, ClientError> {
+        facts
+            .iter()
+            .map(|(value, source)| {
+                Ok(FactEntry {
+                    value_json: serde_json::to_string(value)?,
+                    source_json: serde_json::to_string(source)?,
+                })
+            })
+            .collect()
     }
 }
 

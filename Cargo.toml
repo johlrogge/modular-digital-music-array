@@ -47,6 +47,7 @@ members = [
     "components/playlist_import",
     "components/private_file",
     "components/recorder_import",
+    "components/recordings_facts",
     "components/rekordbox_roundtrip",
     "components/rekordbox_xml",
     "components/removable_media",
@@ -136,6 +137,7 @@ playlist-edit = { path = "components/playlist_edit" }
 playlist-import = { path = "components/playlist_import" }
 private-file = { path = "components/private_file" }
 recorder-import = { path = "components/recorder_import" }
+recordings-facts = { path = "components/recordings_facts" }
 rekordbox-roundtrip = { path = "components/rekordbox_roundtrip" }
 rekordbox-xml = { path = "components/rekordbox_xml" }
 removable-media = { path = "components/removable_media" }

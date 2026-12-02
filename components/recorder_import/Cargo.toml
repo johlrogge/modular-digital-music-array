@@ -16,12 +16,12 @@ test-support = ["dep:audio-fixtures"]
 [dependencies]
 audio-fixtures = { workspace = true, optional = true }
 chrono = { workspace = true, features = ["serde"] }
+recordings-facts = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
 audio-fixtures = { workspace = true }
-chrono-tz = { workspace = true }
 pretty_assertions = { workspace = true }
 proptest = { workspace = true }
 serde_json = { workspace = true }

@@ -1539,6 +1539,23 @@ mod tests {
             StatusCode::UNPROCESSABLE_ENTITY
         );
         assert_eq!(
+            protocol(ProtocolError::LayerAbsent {
+                layer: library_ipc_client::LayerName::Recordings
+            }),
+            StatusCode::NOT_FOUND
+        );
+        // A refused service-fact write is input the library refused.
+        assert_eq!(
+            protocol(ProtocolError::ServiceFactsToOwnedLayer),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            protocol(ProtocolError::RecordingOutsideRecordings {
+                layer: library_ipc_client::LayerName::Explore
+            }),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
             protocol(ProtocolError::InvalidRequest {
                 message: "x".into()
             }),

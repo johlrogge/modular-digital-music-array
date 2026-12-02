@@ -32,6 +32,13 @@ impl DeviceId {
     }
 }
 
+/// The device a take was imported from, as the recordings facts name it (the same UUID).
+impl From<DeviceId> for recordings_facts::SourceDevice {
+    fn from(id: DeviceId) -> Self {
+        Self::new(id.0)
+    }
+}
+
 impl FromStr for DeviceId {
     type Err = uuid::Error;
 
@@ -463,6 +470,13 @@ pub enum DevicesResponse {
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn a_device_id_is_the_same_uuid_as_a_source_device() {
+        let id: DeviceId = "5b1ce000-0000-4000-8000-000020261201".parse().unwrap();
+        let source = recordings_facts::SourceDevice::from(id);
+        assert_eq!(source.uuid(), id.uuid());
+    }
 
     pub(crate) fn entry(device: &str, label: Option<&str>, state: DeviceState) -> DeviceEntry {
         DeviceEntry {

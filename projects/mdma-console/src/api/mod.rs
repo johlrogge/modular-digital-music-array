@@ -391,7 +391,9 @@ pub fn library_failure_status(error: &ClientError) -> StatusCode {
             | ProtocolError::TrackNotFound { .. }
             | ProtocolError::InboxFileNotFound { .. }
             | ProtocolError::InvalidPlaylistName { .. }
-            | ProtocolError::InvalidEdit { .. },
+            | ProtocolError::InvalidEdit { .. }
+            | ProtocolError::ServiceFactsToOwnedLayer
+            | ProtocolError::RecordingOutsideRecordings { .. },
         ) => StatusCode::UNPROCESSABLE_ENTITY,
         ClientError::Protocol(ProtocolError::PlaylistAlreadyExists { .. }) => StatusCode::CONFLICT,
         ClientError::Protocol(

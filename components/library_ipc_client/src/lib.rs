@@ -517,6 +517,31 @@ impl LibraryClient {
         }
     }
 
+    /// Write service facts about `subject` into `layer` as one batch under the
+    /// writer's own `source`; returns how many facts were written. The library
+    /// refuses the owned layer and a recording outside the recordings layer
+    /// (`ProtocolError`), and answers `LayerAbsent` for a layer that is not installed.
+    pub fn write_subject_facts(
+        &self,
+        layer: LayerName,
+        subject: &Subject,
+        facts: Vec<ServiceValue>,
+        source: &FactSource,
+    ) -> Result<usize, ClientError> {
+        match self.request(&LibraryRequest::WriteSubjectFacts {
+            layer,
+            subject: subject.clone(),
+            facts,
+            source: source.clone(),
+        })? {
+            LibraryResponse::FactsWritten { count } => Ok(count),
+            LibraryResponse::Error(e) => Err(ClientError::Protocol(e)),
+            _ => Err(ClientError::Protocol(ProtocolError::Internal {
+                message: "Unexpected response to WriteSubjectFacts".to_string(),
+            })),
+        }
+    }
+
     /// Retract the live facts of `attributes` that `source` wrote (matched on tool and
     /// origin kind) for every content hash that has an `ItemId` fact equal to
     /// `item_id`. A value another source also asserts stays (ADR-018).
@@ -1305,6 +1330,53 @@ mod tests {
             }
             other => panic!("expected WriteFact with a source, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn write_subject_facts_sends_the_batch_and_maps_the_answers() {
+        let subject = Subject::Recording("1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9".parse().unwrap());
+        let fact = || {
+            ServiceValue::new(
+                ServiceKey::new("recordings.parts").unwrap(),
+                OpaqueValue::new(serde_json::json!(["sha256:aa"])).unwrap(),
+            )
+        };
+        let (client, server) = serve_once("write-subject-facts", |_| {
+            LibraryResponse::FactsWritten { count: 1 }
+        });
+        let written = client
+            .write_subject_facts(LayerName::Recordings, &subject, vec![fact()], &source())
+            .unwrap();
+        assert_eq!(written, 1);
+        match server.join().unwrap() {
+            LibraryRequest::WriteSubjectFacts {
+                layer,
+                subject: asked,
+                facts,
+                source: by,
+            } => {
+                assert_eq!(layer, LayerName::Recordings);
+                assert_eq!(asked, subject);
+                assert_eq!(facts, vec![fact()]);
+                assert_eq!(by, source());
+            }
+            other => panic!("expected WriteSubjectFacts, got {other:?}"),
+        }
+
+        let (client, server) = serve_once("write-subject-facts-refused", |_| {
+            LibraryResponse::Error(ProtocolError::ServiceFactsToOwnedLayer)
+        });
+        let err = client
+            .write_subject_facts(LayerName::Library, &subject, vec![fact()], &source())
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ClientError::Protocol(ProtocolError::ServiceFactsToOwnedLayer)
+            ),
+            "{err:?}"
+        );
+        server.join().unwrap();
     }
 
     #[test]

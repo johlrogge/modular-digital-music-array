@@ -14,6 +14,7 @@ interface = "music-primitives"
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 thiserror = "1.0"
+uuid = { workspace = true }
 
 [dev-dependencies]
 pretty_assertions = "1"

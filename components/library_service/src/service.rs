@@ -23,7 +23,7 @@ use library_projection::{
 use library_projection::{apply_fact_to_track, blob_path_for, IndexedCue};
 #[cfg(test)]
 use music_facts::MarkFilter;
-use music_facts::MusicValue;
+use music_facts::{MusicValue, ServiceValue, Subject};
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -1764,6 +1764,16 @@ impl LibraryService {
                 }
             }
 
+            LibraryRequest::WriteSubjectFacts {
+                layer,
+                subject,
+                facts,
+                source,
+            } => match self.append_service_in(layer, &subject, facts, source) {
+                Ok(count) => LibraryResponse::FactsWritten { count },
+                Err(e) => LibraryResponse::Error(e),
+            },
+
             LibraryRequest::RetractFact {
                 hash,
                 fact,
@@ -1879,6 +1889,32 @@ impl LibraryService {
                 .retract_music_facts(key, facts),
         };
         appended.map_err(|e| layer_error(layer, e))
+    }
+
+    /// Append service facts about `subject` to the log of `layer`, in one ACID
+    /// batch. The sibling of [`append_in`](Self::append_in) for facts the library
+    /// never interprets (ADR-035 §2), so it has only the non-owned arm: the owned
+    /// layer's facts are typed and folded into the index, and a service's opaque
+    /// ones have no place there (ADR-038 §4). A recording's facts belong in the
+    /// recordings layer only (ADR-039 §6.6).
+    fn append_service_in(
+        &self,
+        layer: LayerName,
+        subject: &Subject,
+        facts: Vec<ServiceValue>,
+        source: music_facts::FactSource,
+    ) -> Result<usize, ProtocolError> {
+        if layer.is_library() {
+            return Err(ProtocolError::ServiceFactsToOwnedLayer);
+        }
+        if subject.is_recording() && layer != LayerName::Recordings {
+            return Err(ProtocolError::RecordingOutsideRecordings { layer });
+        }
+        let batch: Vec<_> = facts.into_iter().map(|f| (f, source.clone())).collect();
+        self.acid_client
+            .log(&log_of(layer))
+            .write_service_facts(subject, &batch)
+            .map_err(|e| layer_error(layer, e))
     }
 
     /// Write one fact into the fact log of `layer`.
@@ -5937,6 +5973,176 @@ mod tests {
             retract(LayerName::Library),
             LibraryResponse::FactRetracted
         ));
+    }
+
+    // ---- service facts about a subject (ADR-035 §2, ADR-039 §6.6) ---------------
+
+    fn recording_subject() -> Subject {
+        Subject::Recording("1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9".parse().unwrap())
+    }
+
+    fn take_subject() -> Subject {
+        Subject::parse_entity(&format!("sha256:{}", "ab".repeat(32))).unwrap()
+    }
+
+    fn service_fact(key: &str, value: serde_json::Value) -> ServiceValue {
+        ServiceValue::new(
+            music_facts::ServiceKey::new(key).unwrap(),
+            music_facts::OpaqueValue::new(value).unwrap(),
+        )
+    }
+
+    fn write_subject_facts(
+        service: &LibraryService,
+        layer: LayerName,
+        subject: &Subject,
+        facts: Vec<ServiceValue>,
+    ) -> LibraryResponse {
+        service.handle_request(LibraryRequest::WriteSubjectFacts {
+            layer,
+            subject: subject.clone(),
+            facts,
+            source: FactSource::new("mdma-usb", "1.0.0", "Import"),
+        })
+    }
+
+    fn layer_lines(service: &LibraryService, layer: LayerName, subject: &Subject) -> Vec<String> {
+        service
+            .acid_client
+            .log(&log_of(layer))
+            .read_entity(&subject.entity())
+            .unwrap()
+    }
+
+    /// A batch goes to the recordings log, one fact per value, as the Service wire
+    /// form, and the owned log is not touched.
+    #[test]
+    fn write_subject_facts_appends_one_batch_to_the_recordings_log() {
+        let (service, _metadata_dir, _acid, addrs) = make_empty_service_with_addrs();
+        let before = owned_stream(&addrs);
+        let subject = recording_subject();
+
+        let resp = write_subject_facts(
+            &service,
+            LayerName::Recordings,
+            &subject,
+            vec![
+                service_fact("recordings.parts", serde_json::json!(["sha256:aa"])),
+                service_fact(
+                    "recordings.recorded",
+                    serde_json::json!({"Date": "2026-03-14"}),
+                ),
+            ],
+        );
+        assert!(
+            matches!(resp, LibraryResponse::FactsWritten { count: 2 }),
+            "{resp:?}"
+        );
+
+        let lines = layer_lines(&service, LayerName::Recordings, &subject);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines[0].contains(r#"{"t":"Service","v":{"k":"recordings.parts","v":["sha256:aa"]}}"#),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[1].contains(r#""k":"recordings.recorded""#),
+            "{}",
+            lines[1]
+        );
+        assert!(lines.iter().all(|l| l.contains("mdma-usb")), "{lines:?}");
+        assert!(
+            lines.iter().all(|l| l.contains(&subject.entity())),
+            "{lines:?}"
+        );
+        assert_eq!(owned_stream(&addrs), before, "owned log is unchanged");
+    }
+
+    /// A take (a content-hash subject) is written to the recordings layer the same way.
+    #[test]
+    fn write_subject_facts_accepts_a_take_in_the_recordings_layer() {
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let resp = write_subject_facts(
+            &service,
+            LayerName::Recordings,
+            &take_subject(),
+            vec![service_fact("recordings.take", serde_json::json!({"x": 1}))],
+        );
+        assert!(
+            matches!(resp, LibraryResponse::FactsWritten { count: 1 }),
+            "{resp:?}"
+        );
+        assert_eq!(
+            layer_lines(&service, LayerName::Recordings, &take_subject()).len(),
+            1
+        );
+    }
+
+    /// The owned layer takes no service facts, whatever the subject, and nothing is written.
+    #[test]
+    fn write_subject_facts_refuses_the_owned_layer() {
+        let (service, _metadata_dir, _acid, addrs) = make_empty_service_with_addrs();
+        let before = owned_stream(&addrs);
+        for subject in [take_subject(), recording_subject()] {
+            let resp = write_subject_facts(
+                &service,
+                LayerName::Library,
+                &subject,
+                vec![service_fact("recordings.take", serde_json::json!(1))],
+            );
+            assert!(
+                matches!(
+                    resp,
+                    LibraryResponse::Error(ProtocolError::ServiceFactsToOwnedLayer)
+                ),
+                "{resp:?}"
+            );
+        }
+        assert_eq!(owned_stream(&addrs), before);
+    }
+
+    /// A recording belongs in the recordings layer only; the refusal comes before the
+    /// layer's own existence is looked at.
+    #[test]
+    fn write_subject_facts_refuses_a_recording_outside_the_recordings_layer() {
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let resp = write_subject_facts(
+            &service,
+            LayerName::Explore,
+            &recording_subject(),
+            vec![service_fact("recordings.parts", serde_json::json!([]))],
+        );
+        assert!(
+            matches!(
+                resp,
+                LibraryResponse::Error(ProtocolError::RecordingOutsideRecordings {
+                    layer: LayerName::Explore
+                })
+            ),
+            "{resp:?}"
+        );
+    }
+
+    /// A layer with no log is absent, as for every other layered write.
+    #[test]
+    fn write_subject_facts_to_a_layer_with_no_log_is_layer_absent() {
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let resp = write_subject_facts(
+            &service,
+            LayerName::Explore,
+            &take_subject(),
+            vec![service_fact("explore.seen", serde_json::json!(true))],
+        );
+        assert!(
+            matches!(
+                resp,
+                LibraryResponse::Error(ProtocolError::LayerAbsent {
+                    layer: LayerName::Explore
+                })
+            ),
+            "{resp:?}"
+        );
     }
 
     #[test]

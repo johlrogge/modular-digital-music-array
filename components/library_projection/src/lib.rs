@@ -2333,6 +2333,36 @@ mod tests {
         assert_eq!(project(Vec::new()).unparseable_lines, 0);
     }
 
+    /// The owned fold reads the owned log only and cannot see the recordings layer. Should
+    /// a `recording:` service fact ever reach it, it is a line that is not a music fact: it
+    /// is counted, and it makes no track (ADR-038 §4: no recording vocabulary in the owned fold).
+    #[test]
+    fn a_recording_service_fact_makes_no_track_in_the_owned_fold() {
+        let s = src("mdma-usb", "1.0.0");
+        let service = music_facts::ServiceValue::new(
+            music_facts::ServiceKey::new("recordings.parts").unwrap(),
+            music_facts::OpaqueValue::new(serde_json::json!(["sha256:aa"])).unwrap(),
+        );
+        let recording = music_facts::Subject::Recording(
+            "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9".parse().unwrap(),
+        );
+        let line = serde_json::to_string(&Fact::new(
+            ContentHash::new(recording.entity()),
+            service,
+            ts(1),
+            s.clone(),
+            Operation::Assert,
+        ))
+        .unwrap();
+        assert!(line.contains(r#""t":"Service""#), "{line}");
+
+        let own = serde_json::to_string(&assert_fact("sha256:a1", title("T"), 1, &s)).unwrap();
+        let projection = project_lines([line.as_str(), own.as_str()]);
+        assert_eq!(projection.unparseable_lines, 1);
+        assert_eq!(projection.tracks.len(), 1);
+        assert_eq!(projection.tracks[0].content_hash.as_str(), "sha256:a1");
+    }
+
     // ---- plays -----------------------------------------------------------------
 
     #[test]

@@ -6,6 +6,7 @@ mod energy_level;
 mod key;
 mod pcm_hash;
 mod prefixed_hash;
+mod recording_id;
 mod track_role;
 
 pub use audio_hash::{AudioHash, AudioHashParseError};
@@ -17,4 +18,5 @@ pub use energy_level::{EnergyLevel, EnergyLevelError};
 pub use key::{Key, KeyError, Mode, PitchClass};
 pub use pcm_hash::PcmHash;
 pub use prefixed_hash::PrefixedHashParseError;
+pub use recording_id::{RecordingId, RecordingIdParseError};
 pub use track_role::{TrackRole, TrackRoleError};

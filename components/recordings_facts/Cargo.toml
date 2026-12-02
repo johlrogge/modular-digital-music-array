@@ -1,0 +1,23 @@
+[package]
+name = "recordings-facts"
+version.workspace = true
+edition = "2021"
+authors = ["MDMA Development Team"]
+repository = "https://github.com/johlrogge/modular-digital-music-array"
+license = "MIT"
+
+[package.metadata.polylith]
+interface = "recordings-facts"
+
+[dependencies]
+chrono = { workspace = true, features = ["serde"] }
+music-facts = { workspace = true }
+music-primitives = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+chrono-tz = { workspace = true }
+pretty_assertions = { workspace = true }

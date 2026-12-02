@@ -7,7 +7,8 @@
 // Re-export types used in the protocol so clients don't need to depend on music-facts
 pub use music_facts::{
     Bitrate, Bpm, ContentHash, CueKind, DurationMs, DurationSeconds, FactKind, FactSource, Key,
-    Mark, MarkFilter, MarkName, MarkNameError, MusicValue, SampleRate,
+    Mark, MarkFilter, MarkName, MarkNameError, MusicValue, OpaqueValue, RecordingId, SampleRate,
+    ServiceKey, ServiceValue, Subject,
 };
 pub use music_primitives::{BeatGrid, CanonicalHash, EnergyLevel, Mode, TrackRole};
 // Re-export query types so clients can use them without depending on library-search directly
@@ -605,6 +606,15 @@ pub enum ProtocolError {
     /// a read, a write and a retract.
     #[error("layer not installed: {layer}")]
     LayerAbsent { layer: LayerName },
+
+    /// A `WriteSubjectFacts` to the owned layer: its facts are typed music facts,
+    /// and a service's opaque facts do not belong in the track fold (ADR-038 §4).
+    #[error("service facts cannot be written to the owned layer")]
+    ServiceFactsToOwnedLayer,
+
+    /// A `WriteSubjectFacts` about a recording outside the recordings layer.
+    #[error("a recording's facts belong in the recordings layer, not {layer}")]
+    RecordingOutsideRecordings { layer: LayerName },
 }
 
 impl ProtocolError {
@@ -949,6 +959,20 @@ pub enum LibraryRequest {
         layer: LayerName,
     },
 
+    /// Write service facts about `subject` into `layer`'s log (ADR-035 §2, ADR-039 §6.6):
+    /// keys and values the library stores and never interprets, in one ACID batch
+    /// (all of `facts` or none), each stated by `source`.
+    ///
+    /// Refused: the owned layer (`ServiceFactsToOwnedLayer`), and a recording
+    /// outside the recordings layer (`RecordingOutsideRecordings`). A layer whose
+    /// log does not exist is `LayerAbsent`. Answered with `FactsWritten`.
+    WriteSubjectFacts {
+        layer: LayerName,
+        subject: Subject,
+        facts: Vec<ServiceValue>,
+        source: FactSource,
+    },
+
     /// Retract the live facts of the given `attributes` that the source `source`
     /// wrote (matched on tool and origin kind) for every ContentHash that has an
     /// ItemId fact equal to `item_id`. Another source's assertion of the same value
@@ -1130,6 +1154,9 @@ pub enum LibraryResponse {
 
     /// Fact retracted successfully.
     FactRetracted,
+
+    /// Answer to `WriteSubjectFacts`: how many facts the batch wrote.
+    FactsWritten { count: usize },
 
     /// A `RetractFact` that matched no live assertion (equal value, same source
     /// identity); nothing was written.
@@ -1759,6 +1786,47 @@ mod tests {
             assert_eq!(format!("\"{layer}\""), wire);
         }
         assert!(serde_json::from_str::<LayerName>("\"other\"").is_err());
+    }
+
+    #[test]
+    fn write_subject_facts_has_a_wire_form_that_round_trips() {
+        let json = r#"{"type":"WriteSubjectFacts","layer":"recordings","subject":"recording:1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9","facts":[{"t":"Service","v":{"k":"recordings.parts","v":["sha256:aa"]}}],"source":{"tool":"mdma-usb","version":"1.0.0","origin":{"type":"Import"}}}"#;
+        let request = parse_request(json.as_bytes()).unwrap();
+        match &request {
+            LibraryRequest::WriteSubjectFacts {
+                layer,
+                subject,
+                facts,
+                source,
+            } => {
+                assert_eq!(*layer, LayerName::Recordings);
+                assert!(subject.is_recording());
+                assert_eq!(facts.len(), 1);
+                assert_eq!(facts[0].key.as_str(), "recordings.parts");
+                assert_eq!(source.tool, "mdma-usb");
+            }
+            other => panic!("expected WriteSubjectFacts, got {other:?}"),
+        }
+        assert_eq!(serde_json::to_string(&request).unwrap(), json);
+
+        let answer = serde_json::to_string(&LibraryResponse::FactsWritten { count: 2 }).unwrap();
+        assert_eq!(answer, r#"{"type":"FactsWritten","data":{"count":2}}"#);
+    }
+
+    #[test]
+    fn write_subject_facts_refuses_a_bad_key_or_subject_at_parse() {
+        let bad_key = r#"{"type":"WriteSubjectFacts","layer":"recordings","subject":"recording:1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9","facts":[{"t":"Service","v":{"k":"Bad","v":1}}],"source":{"tool":"t","version":"1","origin":{"type":"Import"}}}"#;
+        assert!(matches!(
+            parse_request(bad_key.as_bytes()),
+            Err(ProtocolError::InvalidRequest { .. })
+        ));
+        let bad_subject = bad_key
+            .replace("Bad", "recordings.take")
+            .replace("recording:1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9", "nonsense");
+        assert!(matches!(
+            parse_request(bad_subject.as_bytes()),
+            Err(ProtocolError::InvalidRequest { .. })
+        ));
     }
 
     #[test]

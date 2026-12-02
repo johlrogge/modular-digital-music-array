@@ -183,7 +183,7 @@ Proposed, 2026-11-30 (architect draft, revised the same day to Joakim's reframin
    - `/music/recordings/staging/`;
    - `/music/recordings/cache/`.
 
-   It sits outside `/music/blobs` and `/music/inbox`, so no library sweep sees it. `recordings_protocol::layout` is the one definition of these paths.
+   It sits outside `/music/blobs` and `/music/inbox`, so no library sweep sees it. `recordings_facts::layout::TakeLayout` is the one definition of these paths (**amended 2026-12-02**: it was to live in `recordings_protocol`; see the slice 3b.1b amendment). `recordings_protocol::layout` in §1.3 and §9.1 reads the same.
 3. **Crash order** (as ADR-037 §7):
    1. copy from the medium to staging, hashing on the fly;
    2. encode and verify;
@@ -210,6 +210,16 @@ Proposed, 2026-11-30 (architect draft, revised the same day to Joakim's reframin
    - `OriginalName` and `SourceDevice(DeviceId)`;
    - the stream properties and the duration;
    - the import record: size, mtime, and the SHA-256 of the first and last MiB.
+
+   **Amended 2026-12-02 (slice 3b.1b): these are `recordings.*` service facts, not `MusicValue` variants.** A variant would put recording vocabulary in the owned track fold (ADR-038 §4). Typed values with `encode`/`decode` live in `recordings_facts`; the library stores them as opaque `ServiceValue`s. `RecordedAt` is not an instant: `recordings.recorded` holds a naive reading of the recorder's clock (`At(RecorderTime)`, or `Date(NaiveDate)` when the first part was edited), and the device is in `recordings.origin` and the import records. The instant is computed at the edge, later: a per-device clock correction, then `RecorderTime::to_instant(zone)`. The keys:
+
+   | Subject | Key | Value | Semantics |
+   |---|---|---|---|
+   | take | `recordings.take` | `TakeInfo` | latest wins |
+   | take | `recordings.imported` | `ImportRecord` | set: an assert adds, a retract of an equal value removes |
+   | recording | `recordings.parts` | `[ContentHash]` in chain order | latest wins |
+   | recording | `recordings.origin` | `RecordingOrigin` | latest wins, written once |
+   | recording | `recordings.recorded` | `RecordedReading` | latest wins |
 2. **A recording** is a `RecordingId` (UUID) with the entity `recording:<uuid>`. It is the subject of every user-facing fact:
    - `RecordingParts([ContentHash])`: the ordered takes, latest wins;
    - title, artist, date, cover (the `ContentHash` of an image in the take store), tracklist (R6+);
@@ -238,6 +248,7 @@ Proposed, 2026-11-30 (architect draft, revised the same day to Joakim's reframin
    - The subject of a layered write is a typed value: `ContentHash` for an owned track or a take, `RecordingId` for a recording. The request that writes recording facts takes a `RecordingId`, and its entity string is made in one place from the type.
    - `RecordingId` is a parsed type (a UUID) in a primitives crate (with `ContentHash`'s siblings), not in the `recordings_protocol` role crate. `library_projection` (the recordings fold) and the library's request both need it, and neither may depend on a role crate.
    - The shape of that request (a `subject` enum on the existing requests, or a recordings-only request) is decided with slice 3b, which implements it. Slice 2 changes nothing here: its layered requests accept `ContentHash` keys only.
+   - **Decided 2026-12-02 (slice 3b.1b): a new additive request, `WriteSubjectFacts`.** `WriteFact`, `RetractFact` and `GetFacts` are unchanged. See the amendment at the end of this ADR.
 
 ### 7. Audio processing
 
@@ -404,6 +415,17 @@ New source request types then need no gateway deploy, and `Capability::Unknown` 
 3. **`identify` is pure and sits in `device_registry`.** `identify(&Registry, &[Reading]) -> Vec<DeviceState>`, where a `Reading` is what mdma-usb saw of each attached medium (unreadable, or its marker and suggestion). Two media carrying one id are `Conflict`, registered or not. mdma-usb's table keeps what was *seen* and works the state out when it is read, so a registration shows at once and nothing is mounted again for it.
 4. **The registry** is `/metadata/usb/registry.json`: `{"version":1,"registrations":[{id, name, role, registered_at}]}`, written atomically by mdma-usb alone, mode 0600 in a 0700 directory. A missing file is an empty registry. A file that cannot be read or understood stops the service: it is never replaced by an empty registry. `role` is `{"role":"recordings"}` flat in the entry, an internally tagged enum, so a role can gain fields (the recorder profile, with R2) without changing what is written. `last_label` (§2.5) is not kept yet.
 5. **The CLI** is `mdma usb register <device> --role recordings [--name <name>]`. The name defaults to the label, else the kernel name. `mdma usb devices` lists a registered medium as `Recordings: DR-40X (registered)`. Registering a medium that is already registered with the same role answers with its registration and changes nothing; with another role it is refused (there is only one role yet).
+
+## Amendment, 2026-12-02 (slice 3b.1b: subject facts)
+
+1. **`WriteSubjectFacts` (§6.6).** `LibraryRequest::WriteSubjectFacts { layer: LayerName, subject: Subject, facts: Vec<ServiceValue>, source: FactSource }` is answered `LibraryResponse::FactsWritten { count }`.
+   - `Subject` (in `music_facts`) is `Content(CanonicalHash) | Recording(RecordingId)`. Its `entity()` and `parse_entity()` are the one place `recording:<uuid>` is made and read; on the wire a subject is its entity string. `RecordingId(Uuid)` is in `music_primitives`, beside `ContentHash`.
+   - `ServiceValue { key: ServiceKey, value: OpaqueValue }` is ADR-035 §2.1's service fact: the key is `<namespace>.<name>`, the value JSON of at most 64 KiB, both validated on the wire. Its wire form is `{"t":"Service","v":{"k":"<key>","v":<json>}}`, tagged like `MusicValue`, so every fact line is uniform. It is not a `MusicValue` variant.
+   - The library never reads a key or a value. It writes one ACID `WriteFacts` batch per call, under the given `source`.
+   - Refusals are typed `ProtocolError`s: `ServiceFactsToOwnedLayer` for `layer: Library`, and `RecordingOutsideRecordings { layer }` for a recording subject in any layer but `Recordings`. A layer with no log is `LayerAbsent`, as for every layered write. The console maps both refusals to 422.
+   - Retract, read and fold of service facts are not in this slice.
+2. **Layout is not in a role crate (§5.2).** `TakeLayout { takes(), take(hash, StoredAs), staging(), cache() }` is in `recordings_facts::layout`: path functions only, with no I/O.
+3. **`recordings_facts` is pure** (serde, chrono, uuid, `music_primitives`, `music_facts`). It holds the `recordings.*` typed values, `SourceDevice(Uuid)` (`usb_protocol` converts from `DeviceId`), the layout, and `RecorderTime`, which moved from `recorder_import::time`. `recorder_import` re-exports it, so its callers are unchanged. `PcmHash` is `music_primitives::PcmHash`, which has no heavy dependencies.
 
 ## Why
 

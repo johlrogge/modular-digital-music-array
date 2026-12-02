@@ -9,7 +9,9 @@ pub mod card;
 pub mod chains;
 pub mod profile;
 pub mod riff;
-pub mod time;
+/// The recorder's clock now lives in `recordings_facts`, which the recorded facts need too;
+/// re-exported so the paths of this crate's callers are unchanged.
+pub use recordings_facts::time;
 
 pub use card::{list_card, scan_card, CardFile, CardListing, CardScan, Unreadable};
 pub use chains::{group_chains, Chain};

@@ -99,6 +99,7 @@ dependencies = [
  "nng-transport",
  "playback-primitives",
  "pretty_assertions",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror 1.0.69",
@@ -6604,6 +6605,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 1.0.69",
+ "uuid",
 ]
 
 [[package]]
@@ -8331,13 +8333,28 @@ version = "0.45.0"
 dependencies = [
  "audio-fixtures",
  "chrono",
- "chrono-tz",
  "pretty_assertions",
  "proptest",
+ "recordings-facts",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "recordings-facts"
+version = "0.45.0"
+dependencies = [
+ "chrono",
+ "chrono-tz",
+ "music-facts",
+ "music-primitives",
+ "pretty_assertions",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "uuid",
 ]
 
 [[package]]
@@ -10454,6 +10471,7 @@ dependencies = [
  "chrono",
  "pretty_assertions",
  "recorder-import",
+ "recordings-facts",
  "removable-media",
  "serde",
  "serde_json",

@@ -383,6 +383,50 @@ mod tests {
         ));
     }
 
+    /// The gateway parses a library request typed, so a request it does not know is
+    /// refused at the envelope: `WriteSubjectFacts` must cross it, and its answer back.
+    #[test]
+    fn library_write_subject_facts_crosses_the_envelope_and_so_does_its_answer() {
+        let request = LibraryRequest::WriteSubjectFacts {
+            layer: library_ipc_protocol::LayerName::Recordings,
+            subject: library_ipc_protocol::Subject::Recording(
+                "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9".parse().unwrap(),
+            ),
+            facts: vec![library_ipc_protocol::ServiceValue::new(
+                library_ipc_protocol::ServiceKey::new("recordings.parts").unwrap(),
+                library_ipc_protocol::OpaqueValue::new(serde_json::json!(["sha256:aa"])).unwrap(),
+            )],
+            source: library_ipc_protocol::FactSource::new("mdma-usb", "1.0.0", "Import"),
+        };
+        let json = serde_json::to_string(&GatewayRequest::Library { request }).unwrap();
+        assert!(json.contains(r#""service":"library""#), "{json}");
+        assert!(
+            json.contains(r#"{"t":"Service","v":{"k":"recordings.parts","v":["sha256:aa"]}}"#),
+            "{json}"
+        );
+        let parsed: GatewayRequest = serde_json::from_str(&json).unwrap();
+        assert!(matches!(
+            parsed,
+            GatewayRequest::Library {
+                request: LibraryRequest::WriteSubjectFacts {
+                    layer: library_ipc_protocol::LayerName::Recordings,
+                    ..
+                }
+            }
+        ));
+
+        let answer = GatewayResponse::Library {
+            response: LibraryResponse::FactsWritten { count: 1 },
+        };
+        let json = serde_json::to_string(&answer).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<GatewayResponse>(&json).unwrap(),
+            GatewayResponse::Library {
+                response: LibraryResponse::FactsWritten { count: 1 }
+            }
+        ));
+    }
+
     #[test]
     fn playback_request_roundtrip() {
         let req = GatewayRequest::Playback {
