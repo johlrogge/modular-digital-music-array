@@ -13,6 +13,7 @@ path = "src/main.rs"
 admin-ipc-protocol = { workspace = true }
 chrono = { workspace = true }
 device-registry = { workspace = true }
+music-primitives = { workspace = true }
 recorder-import = { workspace = true }
 removable-media = { workspace = true }
 source-protocol = { workspace = true }

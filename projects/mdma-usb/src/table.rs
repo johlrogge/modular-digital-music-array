@@ -140,7 +140,7 @@ mod tests {
         Registry::default().with(Registration {
             id: ID.parse().unwrap(),
             name: "DR-40X".parse().unwrap(),
-            role: Role::Recordings,
+            role: Role::recordings(usb_protocol::dr40x()),
             registered_at: "2026-12-01T10:30:00Z".parse().unwrap(),
         })
     }

@@ -4,7 +4,7 @@
 //! the recorder's wall clock (see [`crate::time`]). Nothing here converts it to an instant.
 
 use crate::chains::{group_chains, Chain};
-use crate::profile::{RecorderProfile, TakeName};
+use crate::profile::{ChainRules, RecorderProfile, TakeName};
 use crate::riff::{parse_wav, StreamFormat, WavInfo};
 use crate::time::RecorderTime;
 use chrono::Duration;
@@ -62,8 +62,8 @@ impl CardFile {
     }
 
     /// Whether the recorder split the take here, so the next file continues it.
-    pub fn is_full(&self, profile: RecorderProfile) -> bool {
-        self.data_size >= profile.split_data_size()
+    pub fn is_full(&self, rules: &ChainRules) -> bool {
+        self.data_size >= rules.split_data_size
     }
 }
 
@@ -139,7 +139,7 @@ pub fn list_card(root: &Path, profile: RecorderProfile) -> io::Result<CardListin
     let CardScan { files, unreadable } = scan_card(root, profile)?;
     Ok(CardListing {
         profile,
-        chains: group_chains(profile, &files),
+        chains: group_chains(&profile.rules(), &files),
         unreadable,
     })
 }
@@ -243,7 +243,7 @@ mod tests {
             .parse_take_name("260309_0094.wav")
             .unwrap();
         let at = reading("2026-03-09 00:00:00");
-        let profile = RecorderProfile::Dr40x;
+        let profile = RecorderProfile::Dr40x.rules();
         let full = CardFile::new(name, &wav(2_146_404_096, 2_146_404_140, vec![]), at);
         // Same audio, bigger file: what the cue chunk did to 260309_0094.wav.
         let cued = CardFile::new(
@@ -252,8 +252,26 @@ mod tests {
             at,
         );
         let short = CardFile::new(name, &wav(2_146_404_095, 2_146_404_139, vec![]), at);
-        assert!(full.is_full(profile) && cued.is_full(profile));
-        assert!(!short.is_full(profile));
+        assert!(full.is_full(&profile) && cued.is_full(&profile));
+        assert!(!short.is_full(&profile));
+    }
+
+    #[test]
+    fn fullness_follows_the_rules_it_is_given() {
+        let name = RecorderProfile::Dr40x
+            .parse_take_name("260309_0094.wav")
+            .unwrap();
+        let file = CardFile::new(
+            name,
+            &wav(28_800, 28_844, vec![]),
+            reading("2026-03-09 00:00:00"),
+        );
+        let small = ChainRules {
+            split_data_size: 28_800,
+            ..RecorderProfile::Dr40x.rules()
+        };
+        assert!(file.is_full(&small));
+        assert!(!file.is_full(&RecorderProfile::Dr40x.rules()));
     }
 
     #[test]

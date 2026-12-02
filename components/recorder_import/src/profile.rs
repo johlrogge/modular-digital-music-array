@@ -82,6 +82,29 @@ impl fmt::Display for TakeName {
 #[error("unknown recorder profile {0:?}; known: dr-40x")]
 pub struct UnknownProfile(String);
 
+/// What decides whether a file continues the one before it (ADR-039 §6.4). Injected into the
+/// grouping, so a test can use a split size of a few kilobytes; the recorder's own values live
+/// in [`RecorderProfile::rules`] only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChainRules {
+    /// The size of the `data` chunk at which the recorder splits a take into the next file. Not
+    /// the file size: a file edited afterwards (a trailing `cue ` chunk) grows, its audio does not.
+    pub split_data_size: u64,
+    /// How far before the end of a take the next file may start and still be its continuation:
+    /// the modification times have two seconds' resolution each, so two files that meet exactly
+    /// can read four seconds apart. Starting earlier than that means the files overlap in time,
+    /// so one cannot continue the other. An overlap veto, not a tolerance: on the measured card
+    /// the gaps are within -1.5 s and +1.6 s, except +26.8 s at the end of a chain of eight (the
+    /// last file of a set is stamped late), so lateness is not evidence against a join.
+    pub max_overlap: Duration,
+    /// How long after the end of a take the next file may start and still be its continuation.
+    /// Not a tolerance (a final part's stamp can be late by any amount): a guard against reusing
+    /// a number, where a recording that stopped exactly at the split size is followed, an hour or
+    /// more later, by a recording that happens to be the next number. Closer than this the two
+    /// cannot be told apart, which is inherent: the recorder leaves no other trace of a split.
+    pub reuse_guard: Duration,
+}
+
 /// A kind of recorder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RecorderProfile {
@@ -114,34 +137,14 @@ impl RecorderProfile {
         }
     }
 
-    /// The size of the `data` chunk at which the recorder splits a take into the next file. Not the
-    /// file size: a file edited afterwards (a trailing `cue ` chunk) grows, its audio does not.
-    pub fn split_data_size(self) -> u64 {
+    /// How this recorder splits a take into files, as the rules that join the files again.
+    pub fn rules(self) -> ChainRules {
         match self {
-            RecorderProfile::Dr40x => 2_146_404_096,
-        }
-    }
-
-    /// How far before the end of a take the next file may start and still be its continuation:
-    /// the modification times have two seconds' resolution each, so two files that meet exactly
-    /// can read four seconds apart. Starting earlier than that means the files overlap in time,
-    /// so one cannot continue the other. An overlap veto, not a tolerance: on the measured card
-    /// the gaps are within -1.5 s and +1.6 s, except +26.8 s at the end of a chain of eight (the
-    /// last file of a set is stamped late), so lateness is not evidence against a join.
-    pub fn max_overlap(self) -> Duration {
-        match self {
-            RecorderProfile::Dr40x => Duration::seconds(4),
-        }
-    }
-
-    /// How long after the end of a take the next file may start and still be its continuation.
-    /// Not a tolerance (a final part's stamp can be late by any amount): a guard against reusing
-    /// a number, where a recording that stopped exactly at the split size is followed, an hour or
-    /// more later, by a recording that happens to be the next number. Closer than this the two
-    /// cannot be told apart, which is inherent: the recorder leaves no other trace of a split.
-    pub fn reuse_guard(self) -> Duration {
-        match self {
-            RecorderProfile::Dr40x => Duration::hours(1),
+            RecorderProfile::Dr40x => ChainRules {
+                split_data_size: 2_146_404_096,
+                max_overlap: Duration::seconds(4),
+                reuse_guard: Duration::hours(1),
+            },
         }
     }
 
@@ -243,6 +246,14 @@ mod tests {
             serde_json::to_string(&RecorderProfile::Dr40x).unwrap(),
             "\"dr-40x\""
         );
+    }
+
+    #[test]
+    fn the_dr40x_rules_are_the_measured_ones() {
+        let rules = RecorderProfile::Dr40x.rules();
+        assert_eq!(rules.split_data_size, 2_146_404_096);
+        assert_eq!(rules.max_overlap, Duration::seconds(4));
+        assert_eq!(rules.reuse_guard, Duration::hours(1));
     }
 
     #[test]

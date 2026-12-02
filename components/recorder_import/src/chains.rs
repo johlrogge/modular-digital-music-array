@@ -32,7 +32,7 @@
 //! join and unjoin of a later slice covers it.
 
 use crate::card::CardFile;
-use crate::profile::RecorderProfile;
+use crate::profile::ChainRules;
 use chrono::Duration;
 use serde::{Deserialize, Serialize};
 
@@ -93,19 +93,19 @@ impl Chain {
 }
 
 /// Whether `next` continues `previous`.
-fn continues(profile: RecorderProfile, previous: &CardFile, next: &CardFile) -> bool {
+fn continues(rules: &ChainRules, previous: &CardFile, next: &CardFile) -> bool {
     let follows = previous.name.sequence.next() == Some(next.name.sequence);
     let days = (next.name.date - previous.name.date).num_days();
     let times_allow = match (previous.ended(), next.started()) {
         (Some(ended), Some(started)) => {
             let gap = started.since(ended);
-            gap >= -profile.max_overlap() && gap <= profile.reuse_guard()
+            gap >= -rules.max_overlap && gap <= rules.reuse_guard
         }
         // An edited file: no evidence either way.
         _ => true,
     };
     follows
-        && previous.is_full(profile)
+        && previous.is_full(rules)
         && previous.format == next.format
         && (0..=1).contains(&days)
         && times_allow
@@ -114,7 +114,7 @@ fn continues(profile: RecorderProfile, previous: &CardFile, next: &CardFile) -> 
 /// The files of one card as the recordings they are: split chains joined, every other file a
 /// chain of one. Ordered by sequence number, whatever the order of `files`; every file is in
 /// exactly one chain.
-pub fn group_chains(profile: RecorderProfile, files: &[CardFile]) -> Vec<Chain> {
+pub fn group_chains(rules: &ChainRules, files: &[CardFile]) -> Vec<Chain> {
     let mut ordered: Vec<&CardFile> = files.iter().collect();
     ordered.sort_by_key(|file| file.name);
     let mut chains: Vec<Vec<CardFile>> = Vec::new();
@@ -123,7 +123,7 @@ pub fn group_chains(profile: RecorderProfile, files: &[CardFile]) -> Vec<Chain> 
             Some(chain)
                 if chain
                     .last()
-                    .is_some_and(|last| continues(profile, last, file)) =>
+                    .is_some_and(|last| continues(rules, last, file)) =>
             {
                 chain.push(file.clone())
             }
@@ -133,7 +133,7 @@ pub fn group_chains(profile: RecorderProfile, files: &[CardFile]) -> Vec<Chain> 
     chains
         .into_iter()
         .map(|parts| Chain {
-            continuation_missing: parts.last().is_some_and(|last| last.is_full(profile)),
+            continuation_missing: parts.last().is_some_and(|last| last.is_full(rules)),
             parts,
         })
         .collect()
@@ -142,7 +142,7 @@ pub fn group_chains(profile: RecorderProfile, files: &[CardFile]) -> Vec<Chain> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::profile::{Sequence, TakeName};
+    use crate::profile::{RecorderProfile, Sequence, TakeName};
     use crate::riff::testing::DR40X_FORMAT as FORMAT;
     use crate::time::RecorderTime;
     use chrono::{NaiveDate, NaiveDateTime};
@@ -152,6 +152,12 @@ mod tests {
     const PROFILE: RecorderProfile = RecorderProfile::Dr40x;
     const BYTES_PER_SECOND: u64 = 576_000;
 
+    /// The grouping under a recorder's own rules, as the tests below (which build files of the
+    /// recorder's real split size) mean it. The small-rules tests call the real one.
+    fn group_chains(profile: RecorderProfile, files: &[CardFile]) -> Vec<Chain> {
+        super::group_chains(&profile.rules(), files)
+    }
+
     fn plus(time: RecorderTime, duration: Duration) -> RecorderTime {
         time.checked_add(duration).expect("in range")
     }
@@ -160,7 +166,7 @@ mod tests {
     /// on the recorder's clock; its name carries the start date.
     fn take(sequence: u32, started: RecorderTime, full: bool, audio_seconds: i64) -> CardFile {
         let data_size = if full {
-            PROFILE.split_data_size()
+            PROFILE.rules().split_data_size
         } else {
             audio_seconds as u64 * BYTES_PER_SECOND
         };
@@ -583,7 +589,7 @@ mod tests {
             for chain in &chains {
                 for pair in chain.parts().windows(2) {
                     prop_assert_eq!(pair[0].name.sequence.next(), Some(pair[1].name.sequence));
-                    prop_assert!(pair[0].is_full(PROFILE));
+                    prop_assert!(pair[0].is_full(&PROFILE.rules()));
                 }
                 prop_assert!(!chain.parts().is_empty());
             }
@@ -595,9 +601,99 @@ mod tests {
         ) {
             let (files, _) = card_of(&recordings);
             for chain in group_chains(PROFILE, &files) {
-                prop_assert_eq!(chain.continuation_missing(), chain.last().is_full(PROFILE));
+                prop_assert_eq!(chain.continuation_missing(), chain.last().is_full(&PROFILE.rules()));
             }
         }
+    }
+
+    // Small rules and small files: real WAV files on a card, scanned and grouped under rules of a
+    // few kilobytes, so no test needs a 2 GB file.
+
+    const SMALL_SPLIT: usize = 28_800;
+    /// 2026-03-14 12:00:00 on the recorder's clock.
+    const NOON: u64 = 1_773_489_600;
+
+    fn small_rules() -> ChainRules {
+        ChainRules {
+            split_data_size: SMALL_SPLIT as u64,
+            ..PROFILE.rules()
+        }
+    }
+
+    /// A card with one file per `(sequence, audio bytes, seconds after noon it was last written)`.
+    fn small_card(files: &[(u32, usize, i64)]) -> Vec<CardFile> {
+        use crate::card::scan_card;
+        use crate::riff::testing::take as wav;
+        use std::time::{Duration as StdDuration, UNIX_EPOCH};
+        let card = tempfile::tempdir().unwrap();
+        std::fs::create_dir(card.path().join("MUSIC")).unwrap();
+        for (sequence, audio, seconds) in files {
+            let path = card.path().join(format!("MUSIC/260314_{sequence:04}.wav"));
+            std::fs::write(&path, wav(FORMAT, *audio).build()).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + StdDuration::from_secs((NOON as i64 + seconds) as u64))
+                .unwrap();
+        }
+        scan_card(card.path(), PROFILE).unwrap().files
+    }
+
+    #[test]
+    fn two_full_files_and_a_tail_are_one_chain_under_small_rules() {
+        let files = small_card(&[
+            (1, SMALL_SPLIT, 0),
+            (2, SMALL_SPLIT, 0),
+            (3, SMALL_SPLIT / 2, 0),
+        ]);
+        let chains = super::group_chains(&small_rules(), &files);
+        assert_eq!(sequences(&chains), [[1, 2, 3]]);
+        assert!(!chains[0].continuation_missing());
+        // Under the recorder's own rules the same files are not full: three recordings.
+        assert_eq!(
+            sequences(&super::group_chains(&PROFILE.rules(), &files)),
+            [[1], [2], [3]]
+        );
+    }
+
+    #[test]
+    fn a_file_that_is_not_full_ends_a_chain_under_small_rules() {
+        let files = small_card(&[
+            (1, SMALL_SPLIT, 0),
+            (2, SMALL_SPLIT - 6, 0),
+            (3, SMALL_SPLIT / 2, 0),
+        ]);
+        assert_eq!(
+            sequences(&super::group_chains(&small_rules(), &files)),
+            [vec![1, 2], vec![3]]
+        );
+    }
+
+    #[test]
+    fn a_full_last_file_is_cut_short_under_small_rules() {
+        let files = small_card(&[(1, SMALL_SPLIT, 0), (2, SMALL_SPLIT, 0)]);
+        let chains = super::group_chains(&small_rules(), &files);
+        assert_eq!(sequences(&chains), [[1, 2]]);
+        assert!(chains[0].continuation_missing());
+    }
+
+    #[test]
+    fn the_overlap_veto_and_the_reuse_guard_still_apply_under_small_rules() {
+        let rules = small_rules();
+        let overlap = small_card(&[(1, SMALL_SPLIT, 0), (2, SMALL_SPLIT / 2, -60)]);
+        assert_eq!(
+            sequences(&super::group_chains(&rules, &overlap)),
+            [[1], [2]]
+        );
+        let reused = small_card(&[(1, SMALL_SPLIT, 0), (2, SMALL_SPLIT / 2, 2 * 3600)]);
+        assert_eq!(sequences(&super::group_chains(&rules, &reused)), [[1], [2]]);
+        // The rules are the ones that are given: a wider guard joins what the default would not.
+        let wide = ChainRules {
+            reuse_guard: Duration::hours(3),
+            ..rules
+        };
+        assert_eq!(sequences(&super::group_chains(&wide, &reused)), [[1, 2]]);
     }
 
     #[test]

@@ -141,7 +141,7 @@ mod tests {
         Registration {
             id: id.parse().unwrap(),
             name: name.parse().unwrap(),
-            role: usb_protocol::Role::Recordings,
+            role: usb_protocol::Role::recordings(usb_protocol::dr40x()),
             registered_at: "2026-12-01T10:30:00Z".parse().unwrap(),
         }
     }
@@ -193,8 +193,31 @@ mod tests {
         assert_eq!(json["version"], 1);
         assert_eq!(json["registrations"][0]["id"], FIRST);
         assert_eq!(json["registrations"][0]["role"], "recordings");
+        assert_eq!(json["registrations"][0]["profile"], "dr-40x");
         let mode = fs::metadata(store.path()).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn a_registry_written_before_profiles_loads_as_dr40x_and_is_saved_with_the_profile() {
+        let (_dir, store) = store();
+        fs::write(
+            store.path(),
+            format!(
+                r#"{{"version":1,"registrations":[
+                {{"id":"{FIRST}","name":"DR-40X","role":"recordings","registered_at":"2026-12-01T10:30:00Z"}}]}}"#
+            ),
+        )
+        .unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(
+            loaded.get(&FIRST.parse().unwrap()),
+            Some(&registration(FIRST, "DR-40X"))
+        );
+        store.save(&loaded).unwrap();
+        assert!(fs::read_to_string(store.path())
+            .unwrap()
+            .contains(r#""profile": "dr-40x""#));
     }
 
     #[test]

@@ -12,6 +12,7 @@ use crate::hardware::{Hardware, Mounts};
 use device_registry::{read_marker, Reading};
 use recorder_import::RecorderProfile;
 use removable_media::{DiskSeq, Filesystem, KernelName, RemovableDevice};
+use std::sync::Arc;
 use usb_protocol::{DeviceEntry, DeviceFingerprint, DeviceState, RoleSuggestion, UnreadableCause};
 
 /// One attached medium, as it was looked at.
@@ -49,12 +50,12 @@ fn cannot_be_read(device: &RemovableDevice) -> Option<UnreadableCause> {
 }
 
 /// What `device` looks like, found by mounting it read-only and looking.
-pub fn observe<H: Hardware>(mounts: &Mounts<H>, device: &RemovableDevice) -> Seen {
+pub fn observe<H: Hardware>(mounts: &Arc<Mounts<H>>, device: &RemovableDevice) -> Seen {
     let reading = match cannot_be_read(device) {
         Some(cause) => Reading::Unreadable(cause),
         None => {
             let label = device.label.as_ref().map(|label| label.as_str());
-            match mounts.with_mounted(&device.device, |root| {
+            match mounts.with_mounted(&device.device, device.diskseq, |root| {
                 (read_marker(root), RecorderProfile::suggest(label, root))
             }) {
                 Ok((marker, profile)) => Reading::Read {
@@ -99,10 +100,10 @@ mod tests {
         card
     }
 
-    fn plugged(label: Option<&str>, fs: Filesystem, root: &Path) -> Mounts<FakeHardware> {
+    fn plugged(label: Option<&str>, fs: Filesystem, root: &Path) -> Arc<Mounts<FakeHardware>> {
         let hardware = FakeHardware::default();
         hardware.plug("sda", "sda1", label, fs, root);
-        Mounts::new(hardware)
+        Arc::new(Mounts::new(hardware))
     }
 
     /// What the medium is, with nothing registered.
@@ -114,7 +115,7 @@ mod tests {
         .remove(0)
     }
 
-    fn identified(mounts: &Mounts<FakeHardware>) -> DeviceEntry {
+    fn identified(mounts: &Arc<Mounts<FakeHardware>>) -> DeviceEntry {
         let device = mounts.hardware().list_removable().unwrap().remove(0);
         mounts.hardware().clear_log();
         let seen = observe(mounts, &device);
@@ -176,7 +177,7 @@ mod tests {
         let registry = device_registry::Registry::default().with(usb_protocol::Registration {
             id: ID.parse().unwrap(),
             name: "DR-40X".parse().unwrap(),
-            role: usb_protocol::Role::Recordings,
+            role: usb_protocol::Role::recordings(usb_protocol::dr40x()),
             registered_at: "2026-12-01T10:30:00Z".parse().unwrap(),
         });
         // The same sighting, registered once the registry says so: nothing is mounted again.

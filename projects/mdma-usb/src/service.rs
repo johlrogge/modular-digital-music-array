@@ -124,7 +124,9 @@ impl<H: Hardware> UsbService<H> {
         };
         let listed = self
             .mounts
-            .with_mounted(device, |root| list_card(root, profile));
+            .with_mounted(device, self.table.diskseq(device), |root| {
+                list_card(root, profile)
+            });
         match listed {
             Ok(Ok(listing)) => DeviceDetail::Recordings { listing },
             Ok(Err(e)) => DeviceDetail::ListingFailed {
@@ -172,7 +174,7 @@ mod tests {
                 Arc::clone(&mounts),
                 table.clone(),
                 RegistryStore::new(registry_dir.path().join("registry.json")),
-                Box::new(FixedMint),
+                Box::<FixedMint>::default(),
             ),
             mounts,
             table,
@@ -414,7 +416,7 @@ mod tests {
     fn register_request(device: &str) -> DevicesRequest {
         DevicesRequest::Register {
             device: reference(device),
-            role: usb_protocol::Role::Recordings,
+            role: usb_protocol::Role::recordings(usb_protocol::dr40x()),
             name: None,
         }
     }

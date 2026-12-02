@@ -6425,6 +6425,7 @@ dependencies = [
  "clap",
  "color-eyre",
  "device-registry",
+ "music-primitives",
  "nng",
  "nng-transport",
  "pretty_assertions",

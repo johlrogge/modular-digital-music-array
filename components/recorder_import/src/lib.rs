@@ -15,6 +15,6 @@ pub use recordings_facts::time;
 
 pub use card::{list_card, scan_card, CardFile, CardListing, CardScan, Unreadable};
 pub use chains::{group_chains, Chain};
-pub use profile::{RecorderProfile, Sequence, TakeName, UnknownProfile};
+pub use profile::{ChainRules, RecorderProfile, Sequence, TakeName, UnknownProfile};
 pub use riff::{parse_wav, ChunkId, RiffError, StreamFormat, WavInfo};
 pub use time::RecorderTime;

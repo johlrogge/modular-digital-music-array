@@ -11,7 +11,7 @@ use chrono::Duration;
 use color_eyre::eyre::eyre;
 use color_eyre::Result;
 use hicli::{Arg, Choice};
-use recorder_import::Chain;
+use recorder_import::{Chain, RecorderProfile};
 use source_protocol::{Capability, DevicesRequest, DevicesResponse, SourceRequest, SourceResponse};
 use std::time::Duration as StdDuration;
 use usb_protocol::{
@@ -43,10 +43,20 @@ pub(crate) enum RoleChoice {
     Recordings,
 }
 
-impl From<RoleChoice> for Role {
-    fn from(role: RoleChoice) -> Self {
-        match role {
-            RoleChoice::Recordings => Role::Recordings,
+/// Which recorder it is (default: DR-40X, the only one known)
+///
+/// Decides how the files the recorder split are joined back into recordings.
+#[derive(Debug, Clone, PartialEq, Eq, Arg)]
+#[arg(long = "profile", metavar = "PROFILE")]
+pub(crate) struct ProfileArg(pub Option<RecorderProfile>);
+
+impl RegisterArgs {
+    /// The role the arguments ask for.
+    fn role(&self) -> Role {
+        match self.role {
+            RoleChoice::Recordings => {
+                Role::recordings(self.profile.0.unwrap_or_else(usb_protocol::dr40x))
+            }
         }
     }
 }
@@ -59,6 +69,7 @@ pub(crate) struct NameArg(pub Option<DisplayName>);
 #[derive(Debug, PartialEq, Arg)]
 pub(crate) struct RegisterArgs {
     role: RoleChoice,
+    profile: ProfileArg,
     name: NameArg,
     device: DeviceArg,
 }
@@ -257,19 +268,17 @@ fn registered_line(registration: &Registration) -> String {
 /// ```sh
 /// mdma usb register DR-40X --role recordings
 /// mdma usb register sda1 --role recordings --name "Booth recorder"
+/// mdma usb register DR-40X --role recordings --profile dr-40x
 /// ```
 #[hicli::command]
 pub(crate) fn register(args: RegisterArgs, ctx: &Ctx) -> Result<()> {
+    let role = args.role();
     let RegisterArgs {
-        role,
         name: NameArg(name),
         device: DeviceArg(device),
+        ..
     } = args;
-    let request = DevicesRequest::Register {
-        device,
-        role: role.into(),
-        name,
-    };
+    let request = DevicesRequest::Register { device, role, name };
     let DevicesResponse::Registered { registration } = ask(ctx, request)? else {
         return Err(eyre!("Unexpected response from the devices source"));
     };
@@ -318,7 +327,7 @@ mod tests {
     /// A take of `audio_seconds`, or a full one, that the recorder stopped at `ended`.
     fn take(name: &str, full: bool, audio_seconds: u64, ended: &str) -> CardFile {
         let data_size = if full {
-            RecorderProfile::Dr40x.split_data_size()
+            RecorderProfile::Dr40x.rules().split_data_size
         } else {
             audio_seconds * 576_000
         };
@@ -338,7 +347,7 @@ mod tests {
             detail: DeviceDetail::Recordings {
                 listing: CardListing {
                     profile: RecorderProfile::Dr40x,
-                    chains: group_chains(RecorderProfile::Dr40x, files),
+                    chains: group_chains(&RecorderProfile::Dr40x.rules(), files),
                     unreadable: vec![],
                 },
             },
@@ -656,6 +665,7 @@ mod tests {
             run_arg::<RegisterArgs>(&["--name", "Booth", "DR-40X", "--role", "recordings"]),
             Ok(RegisterArgs {
                 role: RoleChoice::Recordings,
+                profile: ProfileArg(None),
                 name: NameArg(Some("Booth".parse().unwrap())),
                 device: DeviceArg("DR-40X".parse().unwrap()),
             })
@@ -664,11 +674,44 @@ mod tests {
             run_arg::<RegisterArgs>(&["sda1", "--role", "recordings"]),
             Ok(RegisterArgs {
                 role: RoleChoice::Recordings,
+                profile: ProfileArg(None),
                 name: NameArg(None),
                 device: DeviceArg("sda1".parse().unwrap()),
             })
         );
-        assert_eq!(Role::from(RoleChoice::Recordings), Role::Recordings);
+    }
+
+    fn register_args(profile: Option<RecorderProfile>) -> RegisterArgs {
+        RegisterArgs {
+            role: RoleChoice::Recordings,
+            profile: ProfileArg(profile),
+            name: NameArg(None),
+            device: DeviceArg("DR-40X".parse().unwrap()),
+        }
+    }
+
+    #[test]
+    fn the_profile_is_read_by_its_name_and_defaults_to_the_dr40x() {
+        let with = |words: &[&str]| run_arg::<RegisterArgs>(words).unwrap();
+        for typed in ["dr-40x", "DR-40X"] {
+            let args = with(&["DR-40X", "--role", "recordings", "--profile", typed]);
+            assert_eq!(args.profile, ProfileArg(Some(RecorderProfile::Dr40x)));
+            assert_eq!(args.role(), Role::recordings(RecorderProfile::Dr40x));
+        }
+        let args = with(&["DR-40X", "--role", "recordings"]);
+        assert_eq!(args.profile, ProfileArg(None));
+        assert_eq!(args.role(), Role::recordings(RecorderProfile::Dr40x));
+        let error = usage_error(&[
+            "usb",
+            "register",
+            "DR-40X",
+            "--role",
+            "recordings",
+            "--profile",
+            "dr-1",
+        ]);
+        assert!(error.contains("--profile"), "{error}");
+        assert!(error.contains("dr-40x"), "{error}");
     }
 
     #[test]
@@ -678,9 +721,13 @@ mod tests {
         // until it has one).
         let every_choice = [RoleChoice::Recordings];
         for choice in every_choice {
-            let role = Role::from(choice);
+            let role = RegisterArgs {
+                role: choice,
+                ..register_args(None)
+            }
+            .role();
             match role {
-                Role::Recordings => {}
+                Role::Recordings { .. } => {}
             }
             assert_eq!(role.to_string().parse::<RoleChoice>(), Ok(choice));
         }
@@ -696,6 +743,7 @@ mod tests {
         let text = help(&["usb", "register", "--help"]);
         assert!(text.contains("--role"), "{text}");
         assert!(text.contains("--name"), "{text}");
+        assert!(text.contains("--profile"), "{text}");
         assert!(
             text.contains("mdma usb register DR-40X --role recordings"),
             "{text}"
@@ -706,7 +754,7 @@ mod tests {
         Registration {
             id: "67e55044-10b1-426f-9247-bb680e5fe0c8".parse().unwrap(),
             name: name.parse().unwrap(),
-            role: Role::Recordings,
+            role: Role::recordings(RecorderProfile::Dr40x),
             registered_at: "2026-12-01T10:30:00Z".parse().unwrap(),
         }
     }
@@ -745,9 +793,8 @@ mod tests {
         let ctx = ctx_with_sources(dir.path());
         register(
             RegisterArgs {
-                role: RoleChoice::Recordings,
                 name: NameArg(Some("Booth".parse().unwrap())),
-                device: DeviceArg("DR-40X".parse().unwrap()),
+                ..register_args(Some(RecorderProfile::Dr40x))
             },
             &ctx,
         )
@@ -760,7 +807,7 @@ mod tests {
             request,
             DevicesRequest::Register {
                 device: "DR-40X".parse().unwrap(),
-                role: Role::Recordings,
+                role: Role::recordings(RecorderProfile::Dr40x),
                 name: Some("Booth".parse().unwrap()),
             }
         );
@@ -779,14 +826,7 @@ mod tests {
                 },
             }),
         );
-        let failed = register(
-            RegisterArgs {
-                role: RoleChoice::Recordings,
-                name: NameArg(None),
-                device: DeviceArg("DR-40X".parse().unwrap()),
-            },
-            &ctx_with_sources(dir.path()),
-        );
+        let failed = register(register_args(None), &ctx_with_sources(dir.path()));
         assert_eq!(
             crate::test_support::failure_text(failed),
             "no attached device is named DR-40X"
@@ -802,14 +842,7 @@ mod tests {
             &[Capability::Devices],
             SourceResponse::Devices(DevicesResponse::Devices { devices: vec![] }),
         );
-        let failed = register(
-            RegisterArgs {
-                role: RoleChoice::Recordings,
-                name: NameArg(None),
-                device: DeviceArg("DR-40X".parse().unwrap()),
-            },
-            &ctx_with_sources(dir.path()),
-        );
+        let failed = register(register_args(None), &ctx_with_sources(dir.path()));
         assert_eq!(
             crate::test_support::failure_text(failed),
             "Unexpected response from the devices source"

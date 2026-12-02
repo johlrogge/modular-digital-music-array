@@ -122,7 +122,7 @@ Proposed, 2026-11-30 (architect draft, revised the same day to Joakim's reframin
 5. **The registry is settings, not facts.**
    - It lives in `/metadata/usb/registry.json` (`mdma:mdma 0700`), versioned and written atomically. mdma-usb is the only writer, and it is edited only through `Devices` requests.
    - `Registration { id: DeviceId, name, role: Role, registered_at, last_label }`.
-   - `Role` is a closed enum: `Recordings { profile: RecorderProfile }` now; `PlayerSync { profile: SyncProfile }` and `ImportSource` later (§12).
+   - `Role` is a closed enum: `Recordings { profile: RecorderProfile }` now; `PlayerSync { profile: SyncProfile }` and `ImportSource` later (§12). **Amended 2026-12-02 (slice 3b.3a):** the profile is `#[serde(default)]` to the DR-40X, so the `{"role":"recordings"}` that U2 wrote still parses; it is always written out (`{"role":"recordings","profile":"dr-40x"}`). `mdma usb register ... [--profile <name>]` defaults to the DR-40X; see the amendment at the end of this ADR.
    - Why not facts: a registration is one node's device configuration (ADR-019 §1). ADR-035 service facts attach to library subjects whose lifecycle the library owns. Devices have no library lifecycle, and replicas have no use for them.
    - What happened on a device is facts in the role's layer, keyed by `DeviceId` (§6.1).
 6. **Claiming is the registry.** One service and one lookup: there are no per-service claim rules. The recorder profile never acts on its own.
@@ -144,7 +144,7 @@ Proposed, 2026-11-30 (architect draft, revised the same day to Joakim's reframin
    - the recordings card clear (§8.4);
    - later, stick sync writes (ADR-019 §4).
 
-   Each sequence unmounts when it ends.
+   Each sequence unmounts when it ends. **Amended 2026-12-02 (slice 3b.3a):** reads are mount leases, below.
 4. **Power (#145).** Auto-import makes plugging in the normal interaction, so automatic import is gated on two things:
    - #145's root cause being understood;
    - a measured plug-in and import run on the prod power setup (900 mA PoE), with the kernel log checked for undervoltage.
@@ -427,6 +427,18 @@ New source request types then need no gateway deploy, and `Capability::Unknown` 
 2. **Layout is not in a role crate (§5.2).** `TakeLayout { takes(), take(hash, StoredAs), staging(), cache() }` is in `recordings_facts::layout`: path functions only, with no I/O.
 3. **`recordings_facts` is pure** (serde, chrono, uuid, `music_primitives`, `music_facts`). It holds the `recordings.*` typed values, `SourceDevice(Uuid)` (`usb_protocol` converts from `DeviceId`), the layout, and `RecorderTime`, which moved from `recorder_import::time`. `recorder_import` re-exports it, so its callers are unchanged. `PcmHash` is `music_primitives::PcmHash`, which has no heavy dependencies.
 4. **Values of different sources combine on read (slice 3b.2).** The fold (`library_projection::recordings`) holds one current value per (subject, key, source identity), as ADR-035 §2.4 says: an assert replaces it, a retract equal to it clears it, and nothing replaced comes back. A reader takes the latest current value across sources, in stream order. `recordings.imported` is a set.
+
+## Amendment, 2026-12-02 (slice 3b.3a: mount leases, role profile, injectable chain rules)
+
+1. **Reads are mount leases (§3).** `Mounts::with_mounted` held one global lock for the whole read, so an import of hours would have blocked the poll thread and every status request. Mounting is now a lease: `Mounts::lease(device, diskseq) -> MountLease`, with `MountLease::path()`; `with_mounted` is a lease, a read and a drop.
+   - The lock covers the admin `Mount`/`Unmount` calls and the holder count of each device, never a read.
+   - A device is mounted by its first lease and unmounted when the last is dropped. A second lease of the same medium (the same `diskseq`) shares the mount and asks nothing of the admin service.
+   - A lease for another `diskseq` while the device is held is refused with the typed `MountError::BusyWithAnotherMedium`. A lease whose medium is no longer the one held when it drops leaves that mount alone.
+   - `write_marker` is refused (`MountError::Leased`) while the device has any lease: the admin service would mount the card read-write under the reader.
+   - An unmount that fails when the last lease drops is logged as a warning and never panics; the reads that were made stand.
+2. **`Role::Recordings { profile }` (§2.5).** The profile defaults to the DR-40X when absent and is always written. `mdma usb register` takes `--profile <name>` (a `RecorderProfile` id); when it is not given the CLI sends the DR-40X, the only recorder profile there is. Suggesting the profile from the card (as the node's `RoleSuggestion` already does) moves into the register request when a second profile exists.
+3. **`ChainRules` are injected (§6.4).** `RecorderProfile::rules() -> ChainRules { split_data_size, max_overlap, reuse_guard }` is the only place the DR-40X's numbers (2,146,404,096 bytes, 4 s, 1 h) live. `group_chains(&ChainRules, ..)` and `CardFile::is_full(&ChainRules)` take them, so tests group a few kilobytes of audio instead of 2 GB files.
+4. **`Mint::recording_id()`** mints a `RecordingId` beside the device id: a random UUID on the node, a counting one in tests.
 
 ## Why
 

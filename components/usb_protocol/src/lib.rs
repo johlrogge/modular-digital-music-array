@@ -95,20 +95,36 @@ impl fmt::Display for RoleSuggestion {
 }
 
 /// What a registered medium is a source of (ADR-039 §2.5). Closed: the project dispatches on it
-/// with a `match`. Tagged `role`, so that a role can gain fields (the recorder profile, in the
-/// recordings slice) without changing what is already written.
+/// with a `match`. Tagged `role`, so that a role can gain fields without changing what is already
+/// written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "role", rename_all = "snake_case")]
 pub enum Role {
-    /// A recorder's card: its takes become recordings.
-    Recordings,
+    /// A recorder's card: its takes become recordings. The profile says which recorder, so how
+    /// its split files are joined. A marker registered before the profile was written
+    /// (`{"role":"recordings"}`) is a DR-40X, the only recorder there was; the profile is always
+    /// written out.
+    Recordings {
+        #[serde(default = "dr40x")]
+        profile: RecorderProfile,
+    },
+}
+
+/// The profile of a recordings registration that names none.
+pub fn dr40x() -> RecorderProfile {
+    RecorderProfile::Dr40x
 }
 
 impl Role {
+    /// A recorder's card, of `profile`.
+    pub fn recordings(profile: RecorderProfile) -> Self {
+        Role::Recordings { profile }
+    }
+
     /// The role as it starts a line: `Recordings`.
     pub fn title(&self) -> &'static str {
         match self {
-            Role::Recordings => "Recordings",
+            Role::Recordings { .. } => "Recordings",
         }
     }
 }
@@ -116,7 +132,7 @@ impl Role {
 impl fmt::Display for Role {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Role::Recordings => f.write_str("recordings"),
+            Role::Recordings { .. } => f.write_str("recordings"),
         }
     }
 }
@@ -707,7 +723,7 @@ mod tests {
         Registration {
             id: ID.parse().unwrap(),
             name: name.parse().unwrap(),
-            role: Role::Recordings,
+            role: Role::recordings(dr40x()),
             registered_at: "2026-12-01T10:30:00Z".parse().unwrap(),
         }
     }
@@ -768,6 +784,7 @@ mod tests {
                 "id": ID,
                 "name": "DR-40X",
                 "role": "recordings",
+                "profile": "dr-40x",
                 "registered_at": "2026-12-01T10:30:00Z"
             })
         );
@@ -775,20 +792,41 @@ mod tests {
             serde_json::from_value::<Registration>(json).unwrap(),
             registration("DR-40X")
         );
-        assert_eq!(Role::Recordings.to_string(), "recordings");
+        assert_eq!(Role::recordings(dr40x()).to_string(), "recordings");
+    }
+
+    #[test]
+    fn a_role_written_before_profiles_is_a_dr40x_and_is_written_out_with_its_profile() {
+        // The marker of a card registered before the profile existed.
+        let old: Role = serde_json::from_str(r#"{"role":"recordings"}"#).unwrap();
+        assert_eq!(old, Role::recordings(RecorderProfile::Dr40x));
+        assert_eq!(
+            serde_json::to_string(&old).unwrap(),
+            r#"{"role":"recordings","profile":"dr-40x"}"#
+        );
+        // The same inside a registration, as the registry file has it.
+        let registration: Registration = serde_json::from_value(serde_json::json!({
+            "id": ID,
+            "name": "DR-40X",
+            "role": "recordings",
+            "registered_at": "2026-12-01T10:30:00Z"
+        }))
+        .unwrap();
+        assert_eq!(registration, self::registration("DR-40X"));
+        assert!(serde_json::from_str::<Role>(r#"{"role":"recordings","profile":"dr-1"}"#).is_err());
     }
 
     #[test]
     fn registering_travels_as_a_request_with_an_optional_name() {
         let request = DevicesRequest::Register {
             device: reference("DR-40X"),
-            role: Role::Recordings,
+            role: Role::recordings(dr40x()),
             name: None,
         };
         let json = serde_json::to_string(&request).unwrap();
         assert_eq!(
             json,
-            r#"{"op":"Register","device":"DR-40X","role":"recordings","name":null}"#
+            r#"{"op":"Register","device":"DR-40X","role":"recordings","profile":"dr-40x","name":null}"#
         );
         assert_eq!(
             serde_json::from_str::<DevicesRequest>(&json).unwrap(),
@@ -804,7 +842,7 @@ mod tests {
         );
         let named = DevicesRequest::Register {
             device: reference("sda1"),
-            role: Role::Recordings,
+            role: Role::recordings(dr40x()),
             name: Some("Booth".parse().unwrap()),
         };
         let json = serde_json::to_string(&named).unwrap();
@@ -877,7 +915,7 @@ mod tests {
                     device: device.clone(),
                     id,
                     name: "DR-40X".parse().unwrap(),
-                    role: Role::Recordings,
+                    role: Role::recordings(dr40x()),
                 },
                 "sda1 is already registered as recordings (DR-40X, id 67e55044-10b1-426f-9247-bb680e5fe0c8), not as the role asked for",
             ),

@@ -16,6 +16,7 @@ use crate::hardware::{Hardware, Mounts, Written};
 use crate::table::DeviceTable;
 use chrono::{DateTime, Utc};
 use device_registry::RegistryStore;
+use music_primitives::RecordingId;
 use std::sync::Arc;
 use usb_protocol::{
     resolve, DeviceId, DeviceRef, DeviceState, DevicesError, DisplayName, Registration, Role,
@@ -25,15 +26,23 @@ use usb_protocol::{
 /// Where new ids and the time of a registration come from, so that a test is deterministic.
 pub trait Mint: Send + Sync {
     fn device_id(&self) -> DeviceId;
+    /// The id of a recording that is imported for the first time.
+    // The importer (slice 3b.3b) is its first caller.
+    #[allow(dead_code)]
+    fn recording_id(&self) -> RecordingId;
     fn now(&self) -> DateTime<Utc>;
 }
 
-/// The machine's: a random UUID and the clock.
+/// The machine's: random UUIDs and the clock.
 pub struct SystemMint;
 
 impl Mint for SystemMint {
     fn device_id(&self) -> DeviceId {
         DeviceId::new(uuid::Uuid::new_v4())
+    }
+
+    fn recording_id(&self) -> RecordingId {
+        RecordingId::new(uuid::Uuid::new_v4())
     }
 
     fn now(&self) -> DateTime<Utc> {
@@ -165,12 +174,27 @@ pub(crate) mod testing {
     /// The id every registration is given in tests.
     pub const MINTED: &str = "67e55044-10b1-426f-9247-bb680e5fe0c8";
 
-    /// A mint that always gives the same id and the same time.
-    pub struct FixedMint;
+    /// The id of the first recording a [`FixedMint`] gives.
+    pub const FIRST_RECORDING: &str = "5ec0d1d0-0000-4000-8000-000000000001";
+
+    /// A mint that always gives the same device id and the same time, and recording ids that
+    /// count up from [`FIRST_RECORDING`]: the same run mints the same ids every time.
+    #[derive(Default)]
+    pub struct FixedMint {
+        recordings: std::sync::atomic::AtomicU64,
+    }
 
     impl Mint for FixedMint {
         fn device_id(&self) -> DeviceId {
             MINTED.parse().unwrap()
+        }
+
+        fn recording_id(&self) -> RecordingId {
+            let n = self
+                .recordings
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let first: uuid::Uuid = FIRST_RECORDING.parse().unwrap();
+            RecordingId::new(uuid::Uuid::from_u128(first.as_u128() + u128::from(n)))
         }
 
         fn now(&self) -> DateTime<Utc> {
@@ -181,7 +205,7 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::testing::{FixedMint, MINTED};
+    use super::testing::{FixedMint, FIRST_RECORDING, MINTED};
     use super::*;
     use crate::hardware::fake::FakeHardware;
     use crate::poller::Poller;
@@ -214,7 +238,7 @@ mod tests {
                 Arc::clone(&mounts),
                 table.clone(),
                 RegistryStore::new(dir.path().join("registry.json")),
-                Box::new(FixedMint),
+                Box::<FixedMint>::default(),
             ),
             mounts,
             table,
@@ -241,6 +265,10 @@ mod tests {
         text.parse().unwrap()
     }
 
+    fn dr40x_role() -> Role {
+        Role::recordings(usb_protocol::dr40x())
+    }
+
     impl Rig {
         fn plug(&self, disk: &str, partition: &str, label: Option<&str>, root: &Path) {
             self.mounts
@@ -256,7 +284,7 @@ mod tests {
 
         fn register(&self, device: &str) -> Result<Registration, DevicesError> {
             self.registrar
-                .register(&reference(device), Role::Recordings, None)
+                .register(&reference(device), dr40x_role(), None)
         }
 
         fn writes(&self) -> Vec<String> {
@@ -291,7 +319,7 @@ mod tests {
         let registration = rig.register("DR-40X").unwrap();
         assert_eq!(registration.id, MINTED.parse().unwrap());
         assert_eq!(registration.name.as_str(), "DR-40X");
-        assert_eq!(registration.role, Role::Recordings);
+        assert_eq!(registration.role, dr40x_role());
         // The card carries the marker, the registry the entry, and the list shows it at once.
         assert_eq!(read_marker(card.path()), Some(MINTED.parse().unwrap()));
         assert_eq!(rig.store().load().unwrap().len(), 1);
@@ -359,10 +387,10 @@ mod tests {
             Arc::clone(&rig.mounts),
             rig.table.clone(),
             RegistryStore::new(missing),
-            Box::new(FixedMint),
+            Box::<FixedMint>::default(),
         );
         let error = broken
-            .register(&reference("sda1"), Role::Recordings, None)
+            .register(&reference("sda1"), dr40x_role(), None)
             .unwrap_err();
         assert!(
             matches!(error, DevicesError::RegistryNotSaved { .. }),
@@ -406,10 +434,10 @@ mod tests {
             Arc::clone(&rig.mounts),
             rig.table.clone(),
             RegistryStore::new(rig.dir.path().join("not-there/registry.json")),
-            Box::new(FixedMint),
+            Box::<FixedMint>::default(),
         );
         assert!(broken
-            .register(&reference("sda1"), Role::Recordings, None)
+            .register(&reference("sda1"), dr40x_role(), None)
             .is_err());
         rig.register("sda1").unwrap();
         assert_eq!(rig.writes().len(), 1, "one marker, adopted the second time");
@@ -427,7 +455,7 @@ mod tests {
             .registrar
             .register(
                 &reference("sda1"),
-                Role::Recordings,
+                dr40x_role(),
                 Some("Another name".parse().unwrap()),
             )
             .unwrap();
@@ -448,7 +476,7 @@ mod tests {
             .registrar
             .register(
                 &reference("sda1"),
-                Role::Recordings,
+                dr40x_role(),
                 Some("Booth recorder".parse().unwrap()),
             )
             .unwrap();
@@ -563,6 +591,17 @@ mod tests {
     fn the_system_mint_makes_distinct_ids_and_tells_the_time() {
         let mint = SystemMint;
         assert_ne!(mint.device_id(), mint.device_id());
+        assert_ne!(mint.recording_id(), mint.recording_id());
+    }
+
+    #[test]
+    fn the_fixed_mint_counts_recording_ids_from_a_known_one() {
+        let ids = |mint: &FixedMint| [mint.recording_id(), mint.recording_id()];
+        let first = ids(&FixedMint::default());
+        assert_eq!(first[0].to_string(), FIRST_RECORDING);
+        assert_eq!(first[1].to_string(), "5ec0d1d0-0000-4000-8000-000000000002");
+        // A new mint gives the same ids again: a run is repeatable.
+        assert_eq!(ids(&FixedMint::default()), first);
     }
 
     #[test]

@@ -10,10 +10,15 @@
 use chrono::Duration;
 use pretty_assertions::assert_eq;
 use recorder_import::riff::testing::DR40X_FORMAT as FORMAT;
-use recorder_import::{group_chains, CardFile, Chain, RecorderProfile, RecorderTime};
+use recorder_import::{group_chains, CardFile, Chain, ChainRules, RecorderProfile, RecorderTime};
 use std::time::{Duration as StdDuration, UNIX_EPOCH};
 
 const PROFILE: RecorderProfile = RecorderProfile::Dr40x;
+
+/// The DR-40X's own rules, from its profile.
+fn rules() -> ChainRules {
+    PROFILE.rules()
+}
 const HEADER: u64 = 44;
 const BYTES_PER_MILLISECOND: u64 = 576;
 
@@ -98,7 +103,7 @@ fn the_listing_is_read_as_the_card_says() {
 fn a_file_is_full_when_its_audio_is_the_split_size() {
     let full: Vec<u32> = files()
         .iter()
-        .filter(|file| file.is_full(PROFILE))
+        .filter(|file| file.is_full(&rules()))
         .map(|file| file.name.sequence.get())
         .collect();
     assert_eq!(
@@ -124,7 +129,7 @@ fn the_name_date_is_the_start_date_for_every_file_whose_time_can_be_trusted() {
 
 #[test]
 fn the_card_groups_into_the_recordings_it_holds() {
-    let chains = group_chains(PROFILE, &files());
+    let chains = group_chains(&rules(), &files());
     assert_eq!(
         sequences(&chains),
         [
@@ -168,7 +173,7 @@ fn the_card_groups_into_the_recordings_it_holds() {
 
 #[test]
 fn the_chains_that_cross_midnight_are_joined() {
-    let chains = group_chains(PROFILE, &files());
+    let chains = group_chains(&rules(), &files());
     let chain_of = |sequence: u32| -> &Chain {
         chains
             .iter()
@@ -191,7 +196,7 @@ fn the_chains_that_cross_midnight_are_joined() {
 
 #[test]
 fn only_the_chain_whose_next_take_was_deleted_is_cut_short() {
-    let cut_short: Vec<Vec<u32>> = group_chains(PROFILE, &files())
+    let cut_short: Vec<Vec<u32>> = group_chains(&rules(), &files())
         .iter()
         .filter(|chain| chain.continuation_missing())
         .map(|chain| {
@@ -242,7 +247,7 @@ fn the_edited_take_is_joined_to_its_continuation_by_everything_but_its_time() {
         "the name date is the start date"
     );
 
-    let joined = group_chains(PROFILE, &[edited.clone(), continuation.clone()]);
+    let joined = group_chains(&rules(), &[edited.clone(), continuation.clone()]);
     assert_eq!(sequences(&joined), [[94, 95]]);
 
     // Had the edited time been believed, the pair would be told apart (the veto sees an
@@ -252,7 +257,7 @@ fn the_edited_take_is_joined_to_its_continuation_by_everything_but_its_time() {
         ..edited
     };
     assert_eq!(
-        sequences(&group_chains(PROFILE, &[believed, continuation])),
+        sequences(&group_chains(&rules(), &[believed, continuation])),
         [[94], [95]]
     );
 }
@@ -263,7 +268,7 @@ fn the_edited_take_is_joined_to_its_continuation_by_everything_but_its_time() {
 #[test]
 fn the_gaps_inside_the_chains_pass_the_veto_and_the_guard() {
     let mut gaps = Vec::new();
-    for chain in group_chains(PROFILE, &files()) {
+    for chain in group_chains(&rules(), &files()) {
         for pair in chain.parts().windows(2) {
             if let (Some(ended), Some(started)) = (pair[0].ended(), pair[1].started()) {
                 gaps.push((pair[1].name.file_name(), started.since(ended)));
@@ -278,8 +283,8 @@ fn the_gaps_inside_the_chains_pass_the_veto_and_the_guard() {
         "{worst}"
     );
     for (name, gap) in &gaps {
-        assert!(*gap >= -PROFILE.max_overlap(), "{name}: {gap}");
-        assert!(*gap <= PROFILE.reuse_guard(), "{name}: {gap}");
+        assert!(*gap >= -rules().max_overlap, "{name}: {gap}");
+        assert!(*gap <= rules().reuse_guard, "{name}: {gap}");
         if name != "260315_0105.wav" {
             assert!(gap.abs() < Duration::milliseconds(2000), "{name}: {gap}");
         }
