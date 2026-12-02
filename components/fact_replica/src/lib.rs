@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use acid_protocol::{cursor_from_offset, line_digest, LinePin, PinnedRead};
+use acid_protocol::{follow, line_digest, FollowError, LinePin, LogPosition, LogSink, PinnedRead};
 use serde::{Deserialize, Serialize};
 
 #[cfg(any(test, feature = "test-support"))]
@@ -270,18 +270,21 @@ impl Meta {
         }
     }
 
-    /// The pin for the next read: the last committed line.
-    fn pin(&self) -> Option<LinePin> {
+    /// Where the replica stands in the node's log, for `follow`.
+    fn position(&self) -> LogPosition {
         match &self.committed {
             Committed::Lines {
+                epoch,
                 lines,
                 last_line_sha256,
-                ..
-            } => Some(LinePin {
-                line: lines.get() - 1,
-                sha256: last_line_sha256.as_str().to_string(),
-            }),
-            Committed::Empty { .. } => None,
+            } => LogPosition::held(
+                Some(epoch.as_str().to_string()),
+                lines.get(),
+                Some(last_line_sha256.as_str().to_string()),
+            ),
+            Committed::Empty { epoch } => {
+                LogPosition::held(epoch.as_ref().map(|e| e.as_str().to_string()), 0, None)
+            }
         }
     }
 
@@ -350,6 +353,33 @@ pub enum ReplicaError {
     Unstable,
     #[error("a sync of {0} is running; try again")]
     Busy(NodeId),
+}
+
+/// The replica's files as the sink of `follow`: a page is appended and committed to the meta
+/// before the next is read.
+struct ReplicaSink<'a> {
+    replica: &'a Replica,
+    meta: &'a mut Meta,
+}
+
+impl LogSink for ReplicaSink<'_> {
+    type Error = ReplicaError;
+
+    fn reset(&mut self) -> Result<(), ReplicaError> {
+        *self.meta = self.replica.wipe(self.meta)?;
+        Ok(())
+    }
+
+    fn append(&mut self, epoch: &str, lines: &[String]) -> Result<(), ReplicaError> {
+        self.replica.append(self.meta, Epoch::new(epoch), lines)
+    }
+
+    fn note_epoch(&mut self, epoch: &str) -> Result<(), ReplicaError> {
+        self.meta.committed = Committed::Empty {
+            epoch: Some(Epoch::new(epoch)),
+        };
+        self.replica.write_meta(self.meta)
+    }
 }
 
 fn io_at(path: &Path) -> impl FnOnce(io::Error) -> ReplicaError + '_ {
@@ -728,69 +758,33 @@ impl Replica {
         Ok(fresh)
     }
 
+    /// Follow the node's log with the shared loop (`acid_protocol::follow`), the replica's
+    /// files as its sink.
     fn pull(&self, meta: &mut Meta, read: &mut ReadPage) -> Result<SyncReport, ReplicaError> {
-        let mut reset = false;
-        let mut added = 0usize;
-        loop {
-            let held = meta.lines().get();
-            let cursor = (held > 0).then(|| cursor_from_offset(held));
-            let page = read(cursor, PAGE_LINES, meta.pin())?;
-            match page {
-                PinnedRead::Unversioned => {
-                    *meta = self.wipe(meta)?;
-                    return Err(ReplicaError::NodeTooOld);
-                }
-                PinnedRead::Diverged { .. } => {
-                    self.restart(meta, &mut reset, &mut added)?;
-                }
-                PinnedRead::Chunk {
-                    lines,
-                    epoch,
-                    total_lines,
-                    ..
-                } => {
-                    let epoch = Epoch::new(epoch);
-                    if meta.epoch().is_some_and(|held| *held != epoch) {
-                        self.restart(meta, &mut reset, &mut added)?;
-                        continue;
-                    }
-                    if lines.is_empty() {
-                        if meta.epoch().is_none() {
-                            meta.committed = Committed::Empty { epoch: Some(epoch) };
-                            self.write_meta(meta)?;
-                        }
-                        break;
-                    }
-                    self.append(meta, epoch, &lines)?;
-                    added += lines.len();
-                    if meta.lines().get() >= total_lines {
-                        break;
-                    }
-                }
+        let mut position = meta.position();
+        let followed = follow(
+            &mut position,
+            PAGE_LINES,
+            read,
+            &mut ReplicaSink {
+                replica: self,
+                meta: &mut *meta,
+            },
+        );
+        match followed {
+            Ok(report) => Ok(SyncReport {
+                added: LineCount::new(report.added),
+                total: meta.lines(),
+                reset: report.reset,
+            }),
+            Err(FollowError::Unversioned) => {
+                *meta = self.wipe(meta)?;
+                Err(ReplicaError::NodeTooOld)
             }
+            Err(FollowError::Unstable) => Err(ReplicaError::Unstable),
+            Err(FollowError::Read(e)) => Err(ReplicaError::Read(e)),
+            Err(FollowError::Sink(e)) => Err(e),
         }
-        Ok(SyncReport {
-            added: LineCount::new(added),
-            total: meta.lines(),
-            reset,
-        })
-    }
-
-    /// Discard the replica once per sync; a second time means the node's log is
-    /// not holding still.
-    fn restart(
-        &self,
-        meta: &mut Meta,
-        reset: &mut bool,
-        added: &mut usize,
-    ) -> Result<(), ReplicaError> {
-        if *reset {
-            return Err(ReplicaError::Unstable);
-        }
-        *meta = self.wipe(meta)?;
-        *reset = true;
-        *added = 0;
-        Ok(())
     }
 
     /// Append a page and fsync it, then commit it by rewriting the meta.

@@ -46,6 +46,8 @@ libc = { workspace = true }
 notify = "6.1"
 
 [dev-dependencies]
+# Builds the recordings facts the layer tests write
+recordings-facts = { workspace = true }
 pretty_assertions = "1"
 rstest = "0.26"
 tempfile = "3"

@@ -13,6 +13,7 @@ use crate::pipeline::{AudioFormat, InboxFile};
 use crate::sources::{self, LibrarySources, ReleaseVersion};
 use acid_client::{AcidClient, LogName};
 use event_protocol::{acid_event_from_topic_message, AcidEvent, TOPIC_ACID};
+use library_projection::recordings::RecordingsProjection;
 use library_projection::{
     apply_fact, distinct_retractions, entity_facts, fact_values, hash_key, is_play_event,
     is_provenance_tracked, project, remove_cancelled, resolve_prefix, resolve_visible, retain_live,
@@ -184,6 +185,14 @@ pub struct LibraryService {
     /// `identity_backfill` while holding it, and never take it while holding
     /// `tracks` or any lock listed under `cursor`.
     playlists_lock: Mutex<PlaylistsToken>,
+    /// The fold of the recordings layer and how far into its log it has read (ADR-038 §5,
+    /// ADR-039 §6). Every recordings read catches up first (`read_recordings`), holding
+    /// this mutex across the ACID read, so a write made through this service is read back
+    /// and no line is folded twice.
+    ///
+    /// Lock order: independent. Take it alone and never together with another lock in
+    /// this list: nothing else is held while it is, and it takes none.
+    recordings: Mutex<RecordingsView>,
     /// Test-only: called by the backfill worker after hashing a track and before
     /// the liveness check + write, to inject a concurrent change at that point.
     #[cfg(test)]
@@ -545,6 +554,35 @@ fn log_of(layer: LayerName) -> LogName {
     LogName::new(layer.as_str()).expect("a layer name is a valid log name")
 }
 
+/// The recordings layer folded so far, and where in its log that fold stands (the one
+/// `LogPosition`: the log's epoch, the lines folded and the last of them as a pin). A log
+/// that changed epoch, or no longer holds the pinned line, was replaced or rewritten, so
+/// the fold starts over from line 0 (`acid_client::follow`).
+#[derive(Default)]
+struct RecordingsView {
+    projection: RecordingsProjection,
+    position: acid_client::LogPosition,
+}
+
+/// The fold as the sink of `acid_client::follow`: lines are folded, a reset starts it empty.
+struct FoldSink<'a>(&'a mut RecordingsProjection);
+
+impl acid_client::LogSink for FoldSink<'_> {
+    type Error = std::convert::Infallible;
+
+    fn reset(&mut self) -> Result<(), Self::Error> {
+        *self.0 = RecordingsProjection::default();
+        Ok(())
+    }
+
+    fn append(&mut self, _epoch: &str, lines: &[String]) -> Result<(), Self::Error> {
+        for line in lines {
+            self.0.apply_line(line);
+        }
+        Ok(())
+    }
+}
+
 /// What an append does to the entity's facts.
 #[derive(Clone, Copy)]
 enum Op {
@@ -658,6 +696,7 @@ impl LibraryService {
             identity_cancel: std::sync::atomic::AtomicBool::new(false),
             retire_gate: gate::new_gate(),
             playlists_lock: gate::new_playlists_lock(),
+            recordings: Mutex::new(RecordingsView::default()),
             #[cfg(test)]
             identity_write_hook: Mutex::new(None),
             #[cfg(test)]
@@ -1774,6 +1813,29 @@ impl LibraryService {
                 Err(e) => LibraryResponse::Error(e),
             },
 
+            LibraryRequest::ListRecordings => match self.read_recordings(|p| Ok(p.recordings())) {
+                Ok(recordings) => LibraryResponse::Recordings { recordings },
+                Err(e) => LibraryResponse::Error(e),
+            },
+
+            LibraryRequest::GetRecording { id } => {
+                let found = self.read_recordings(|p| {
+                    p.recording(&id)
+                        .ok_or(ProtocolError::RecordingNotFound { id })
+                });
+                match found {
+                    Ok(recording) => LibraryResponse::Recording { recording },
+                    Err(e) => LibraryResponse::Error(e),
+                }
+            }
+
+            LibraryRequest::ListTakes { device } => {
+                match self.read_recordings(|p| Ok(p.takes(device.as_ref()))) {
+                    Ok(takes) => LibraryResponse::Takes { takes },
+                    Err(e) => LibraryResponse::Error(e),
+                }
+            }
+
             LibraryRequest::RetractFact {
                 hash,
                 fact,
@@ -1915,6 +1977,50 @@ impl LibraryService {
             .log(&log_of(layer))
             .write_service_facts(subject, &batch)
             .map_err(|e| layer_error(layer, e))
+    }
+
+    /// Read the recordings layer's fold, current as of this call: catch the fold up with the
+    /// log, then let `read` answer from it. One path for every recordings read, with no
+    /// subscriber and no fast path, so a write made through this service is always read
+    /// back. A log that does not exist is `LayerAbsent`.
+    fn read_recordings<T>(
+        &self,
+        read: impl FnOnce(&RecordingsProjection) -> Result<T, ProtocolError>,
+    ) -> Result<T, ProtocolError> {
+        let mut view = self.recordings.lock().unwrap();
+        self.catch_up_recordings(&mut view)?;
+        read(&view.projection)
+    }
+
+    /// Fold the lines of the recordings log that `view` has not seen, with the loop the file
+    /// replica follows a log with (`acid_client::follow`): a new epoch or a pinned line that is
+    /// gone throws the fold away and reads the log again from the start, once.
+    fn catch_up_recordings(&self, view: &mut RecordingsView) -> Result<(), ProtocolError> {
+        const PAGE_SIZE: usize = 10_000;
+        let layer = LayerName::Recordings;
+        let log = self.acid_client.log(&log_of(layer));
+        let RecordingsView {
+            projection,
+            position,
+        } = view;
+        acid_client::follow(
+            position,
+            PAGE_SIZE,
+            |cursor, limit, pin| log.read_stream_pinned(cursor, limit, pin),
+            &mut FoldSink(projection),
+        )
+        .map(drop)
+        .map_err(|e| match e {
+            acid_client::FollowError::Read(e) => layer_error(layer, e),
+            acid_client::FollowError::Unversioned => ProtocolError::Internal {
+                message: "the fact store is older than this library: upgrade mdma-acid".to_string(),
+            },
+            acid_client::FollowError::Unstable => ProtocolError::Internal {
+                message: "the recordings log kept changing while it was read; try again"
+                    .to_string(),
+            },
+            acid_client::FollowError::Sink(never) => match never {},
+        })
     }
 
     /// Write one fact into the fact log of `layer`.
@@ -6143,6 +6249,181 @@ mod tests {
             ),
             "{resp:?}"
         );
+    }
+
+    // ---- the recordings reads (ADR-039 §6, fold in library_projection) ---------
+
+    mod recordings_reads {
+        use super::*;
+        use crate::ipc::{RecordingInfo, TakeRow};
+        use pretty_assertions::assert_eq;
+        use recordings_facts::{
+            ImportRecord, RecordedReading, RecorderTime, RecordingParts, RecordingsFact,
+            SourceDevice,
+        };
+
+        fn take(byte: &str) -> music_primitives::CanonicalHash {
+            music_primitives::CanonicalHash::try_from(ContentHash::new(format!(
+                "sha256:{}",
+                byte.repeat(32)
+            )))
+            .unwrap()
+        }
+
+        fn recording_id() -> crate::ipc::RecordingId {
+            "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9".parse().unwrap()
+        }
+
+        fn device(last: &str) -> SourceDevice {
+            serde_json::from_str(&format!("\"5b1ce000-0000-4000-8000-0000000000{last}\"")).unwrap()
+        }
+
+        fn write(service: &LibraryService, subject: Subject, fact: impl RecordingsFact) {
+            let resp = write_subject_facts(
+                service,
+                LayerName::Recordings,
+                &subject,
+                vec![fact.encode().unwrap()],
+            );
+            assert!(
+                matches!(resp, LibraryResponse::FactsWritten { count: 1 }),
+                "{resp:?}"
+            );
+        }
+
+        fn write_parts(service: &LibraryService, bytes: &[&str]) {
+            let parts = RecordingParts(bytes.iter().map(|b| take(b)).collect());
+            write(service, recording_subject(), parts);
+        }
+
+        fn write_import(service: &LibraryService, byte: &str, on: &str, name: &str) {
+            let modified = RecorderTime::new(
+                chrono::NaiveDateTime::parse_from_str("2026-03-14 23:11:37", "%Y-%m-%d %H:%M:%S")
+                    .unwrap(),
+            );
+            let record = ImportRecord {
+                device: device(on),
+                original_name: name.to_string(),
+                file_len: 100,
+                data_size: 56,
+                modified,
+                edited: false,
+                head_sha256: "aa".repeat(32),
+                tail_sha256: "bb".repeat(32),
+                imported_at: chrono::DateTime::from_timestamp(1_780_000_000, 0).unwrap(),
+            };
+            write(service, take(byte).into(), record);
+        }
+
+        fn recordings(service: &LibraryService) -> Result<Vec<RecordingInfo>, ProtocolError> {
+            match service.handle_request(LibraryRequest::ListRecordings) {
+                LibraryResponse::Recordings { recordings } => Ok(recordings),
+                LibraryResponse::Error(e) => Err(e),
+                other => panic!("expected Recordings, got {other:?}"),
+            }
+        }
+
+        fn takes(
+            service: &LibraryService,
+            device: Option<SourceDevice>,
+        ) -> Result<Vec<TakeRow>, ProtocolError> {
+            match service.handle_request(LibraryRequest::ListTakes { device }) {
+                LibraryResponse::Takes { takes } => Ok(takes),
+                LibraryResponse::Error(e) => Err(e),
+                other => panic!("expected Takes, got {other:?}"),
+            }
+        }
+
+        /// A write made through the service is read back at once, and the next one too:
+        /// each read folds only the lines that came since.
+        #[test]
+        fn a_write_is_read_back_and_so_is_the_next_one() {
+            let (service, _metadata_dir, _acid) = make_empty_service();
+            assert_eq!(recordings(&service).unwrap(), vec![]);
+
+            write_parts(&service, &["01"]);
+            let listed = recordings(&service).unwrap();
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].id, recording_id());
+            assert_eq!(listed[0].parts.len(), 1);
+
+            write_parts(&service, &["01", "02"]);
+            write(
+                &service,
+                recording_subject(),
+                RecordedReading::Date(chrono::NaiveDate::from_ymd_opt(2026, 3, 14).unwrap()),
+            );
+            let listed = recordings(&service).unwrap();
+            assert_eq!(listed[0].parts.len(), 2, "the latest parts win");
+            assert!(listed[0].recorded.is_some());
+        }
+
+        #[test]
+        fn a_recording_nobody_wrote_about_is_not_found() {
+            let (service, _metadata_dir, _acid) = make_empty_service();
+            write_parts(&service, &["01"]);
+            let found = service.handle_request(LibraryRequest::GetRecording { id: recording_id() });
+            assert!(
+                matches!(&found, LibraryResponse::Recording { recording } if recording.id == recording_id()),
+                "{found:?}"
+            );
+
+            let other: crate::ipc::RecordingId =
+                "00000000-0000-4000-8000-000000000009".parse().unwrap();
+            let missing = service.handle_request(LibraryRequest::GetRecording { id: other });
+            assert!(
+                matches!(
+                    missing,
+                    LibraryResponse::Error(ProtocolError::RecordingNotFound { id }) if id == other
+                ),
+                "{missing:?}"
+            );
+        }
+
+        #[test]
+        fn takes_are_listed_by_device() {
+            let (service, _metadata_dir, _acid) = make_empty_service();
+            write_import(&service, "0a", "01", "a.wav");
+            write_import(&service, "0b", "02", "b.wav");
+            write_parts(&service, &["0a"]);
+
+            let all = takes(&service, None).unwrap();
+            assert_eq!(all.len(), 2);
+            let mine = takes(&service, Some(device("01"))).unwrap();
+            assert_eq!(mine.len(), 1);
+            assert_eq!(mine[0].take, take("0a"));
+            assert_eq!(mine[0].imports[0].original_name, "a.wav");
+            assert_eq!(mine[0].recordings, vec![recording_id()]);
+            assert!(takes(&service, Some(device("03"))).unwrap().is_empty());
+        }
+
+        /// Without the log (the package is not installed) every recordings read is
+        /// `LayerAbsent`, not an empty answer.
+        #[test]
+        fn a_missing_recordings_log_is_layer_absent() {
+            let (service, _metadata_dir, acid) = make_empty_service();
+            std::fs::remove_dir_all(acid._dir.path().join("layers").join("recordings")).unwrap();
+            let absent = |e: ProtocolError| {
+                assert!(
+                    matches!(
+                        e,
+                        ProtocolError::LayerAbsent {
+                            layer: LayerName::Recordings
+                        }
+                    ),
+                    "{e:?}"
+                )
+            };
+            absent(recordings(&service).unwrap_err());
+            absent(takes(&service, None).unwrap_err());
+            match service.handle_request(LibraryRequest::GetRecording { id: recording_id() }) {
+                LibraryResponse::Error(e) => absent(e),
+                other => panic!("expected LayerAbsent, got {other:?}"),
+            }
+        }
+
+        // Epoch changes, divergence and an unstable log are tests of `acid_protocol::follow`,
+        // the loop this read is a sink of.
     }
 
     #[test]

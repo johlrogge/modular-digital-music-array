@@ -11,6 +11,10 @@ pub use music_facts::{
     ServiceKey, ServiceValue, Subject,
 };
 pub use music_primitives::{BeatGrid, CanonicalHash, EnergyLevel, Mode, TrackRole};
+// The values of the recordings answers, so a client reads them without depending on the facts crate
+pub use recordings_facts::{
+    ImportRecord, RecordedReading, RecordingOrigin, SourceDevice, StoredAs, TakeFormat,
+};
 // Re-export query types so clients can use them without depending on library-search directly
 pub use library_search::{
     DurationQuery, DurationUnit, KeyQuery, NumericQuery, StringQuery, TrackQuery,
@@ -615,6 +619,10 @@ pub enum ProtocolError {
     /// A `WriteSubjectFacts` about a recording outside the recordings layer.
     #[error("a recording's facts belong in the recordings layer, not {layer}")]
     RecordingOutsideRecordings { layer: LayerName },
+
+    /// A `GetRecording` of an id the recordings layer holds no facts for.
+    #[error("recording not found: {id}")]
+    RecordingNotFound { id: RecordingId },
 }
 
 impl ProtocolError {
@@ -637,6 +645,56 @@ pub fn parse_request(bytes: &[u8]) -> Result<LibraryRequest, ProtocolError> {
     serde_json::from_slice(bytes).map_err(|e| ProtocolError::InvalidRequest {
         message: e.to_string(),
     })
+}
+
+// ============================================================================
+// Recordings (ADR-039): what the fold of the recordings layer answers
+// ============================================================================
+
+/// One recording as the recordings layer's facts fold to it: the takes a chain of recorder
+/// files make, with what is known of when and where it was made.
+///
+/// The values are the typed facts of `recordings_facts`; the fold lives in
+/// `library_projection::recordings`, and no client counts facts itself.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecordingInfo {
+    pub id: RecordingId,
+    /// When it was made, as the recorder's clock said; `None` until stated.
+    pub recorded: Option<RecordedReading>,
+    pub origin: Option<RecordingOrigin>,
+    /// The takes in chain order.
+    pub parts: Vec<PartInfo>,
+    /// The sum of the parts' durations; `None` unless it has parts and every one is known.
+    pub duration_ms: Option<u64>,
+    /// The chain ends in a part whose continuation the card did not hold.
+    pub continuation_missing: bool,
+}
+
+/// One take of a recording. Everything but `take` is `None` while the fact that states it is
+/// missing (a take that was never written, or a torn batch).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PartInfo {
+    pub take: CanonicalHash,
+    /// The file name on the recorder, of its first import.
+    pub original_name: Option<String>,
+    pub duration_ms: Option<u64>,
+    pub stored: Option<StoredAs>,
+    pub stored_bytes: Option<u64>,
+    pub format: Option<TakeFormat>,
+}
+
+/// One take as the importer asks for it: what is known of its storage, and every import of
+/// it (`ListTakes` with a device answers that device's imports only).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TakeRow {
+    pub take: CanonicalHash,
+    pub stored: Option<StoredAs>,
+    /// The WAV this take was encoded from, if it was encoded.
+    pub encoded_from: Option<CanonicalHash>,
+    pub imports: Vec<ImportRecord>,
+    /// The recordings whose parts hold this take, by id. More than one is a conflict for
+    /// the importer to report, not to resolve.
+    pub recordings: Vec<RecordingId>,
 }
 
 // ============================================================================
@@ -973,6 +1031,20 @@ pub enum LibraryRequest {
         source: FactSource,
     },
 
+    /// Every recording of the recordings layer, newest recorded first, then by id.
+    /// Answered with `Recordings`; a node without the layer answers `LayerAbsent`.
+    ListRecordings,
+
+    /// One recording. Answered with `Recording`, or `RecordingNotFound`.
+    GetRecording { id: RecordingId },
+
+    /// The takes of the recordings layer, by hash, each with its imports. With a `device`,
+    /// only the takes that device imported, with that device's imports. Answered with `Takes`.
+    ListTakes {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device: Option<SourceDevice>,
+    },
+
     /// Retract the live facts of the given `attributes` that the source `source`
     /// wrote (matched on tool and origin kind) for every ContentHash that has an
     /// ItemId fact equal to `item_id`. Another source's assertion of the same value
@@ -1157,6 +1229,15 @@ pub enum LibraryResponse {
 
     /// Answer to `WriteSubjectFacts`: how many facts the batch wrote.
     FactsWritten { count: usize },
+
+    /// Answer to `ListRecordings`.
+    Recordings { recordings: Vec<RecordingInfo> },
+
+    /// Answer to `GetRecording`.
+    Recording { recording: RecordingInfo },
+
+    /// Answer to `ListTakes`.
+    Takes { takes: Vec<TakeRow> },
 
     /// A `RetractFact` that matched no live assertion (equal value, same source
     /// identity); nothing was written.
@@ -1827,6 +1908,71 @@ mod tests {
             parse_request(bad_subject.as_bytes()),
             Err(ProtocolError::InvalidRequest { .. })
         ));
+    }
+
+    #[test]
+    fn the_recordings_requests_have_wire_forms_that_round_trip() {
+        let id = "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9";
+        let device = "5b1ce000-0000-4000-8000-000020261201";
+        let wires = [
+            r#"{"type":"ListRecordings"}"#.to_string(),
+            format!(r#"{{"type":"GetRecording","id":"{id}"}}"#),
+            r#"{"type":"ListTakes"}"#.to_string(),
+            format!(r#"{{"type":"ListTakes","device":"{device}"}}"#),
+        ];
+        for wire in wires {
+            let parsed = parse_request(wire.as_bytes()).unwrap();
+            assert_eq!(serde_json::to_string(&parsed).unwrap(), wire);
+        }
+        match parse_request(format!(r#"{{"type":"GetRecording","id":"{id}"}}"#).as_bytes()) {
+            Ok(LibraryRequest::GetRecording { id: parsed }) => {
+                assert_eq!(parsed, id.parse().unwrap())
+            }
+            other => panic!("expected GetRecording, got {other:?}"),
+        }
+        match parse_request(format!(r#"{{"type":"ListTakes","device":"{device}"}}"#).as_bytes()) {
+            Ok(LibraryRequest::ListTakes { device: Some(d) }) => {
+                assert_eq!(d.uuid().to_string(), device)
+            }
+            other => panic!("expected ListTakes with a device, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_recordings_answers_and_the_missing_recording_round_trip() {
+        let recording: RecordingInfo = serde_json::from_str(&format!(
+            r#"{{"id":"1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9","recorded":{{"At":"2026-03-14T23:11:37"}},"origin":null,"parts":[{{"take":"sha256:{hash}","original_name":"260314_0099.wav","duration_ms":3726000,"stored":"flac","stored_bytes":1400000000,"format":{{"channels":2,"sample_rate":96000,"bits_per_sample":24}}}}],"duration_ms":3726000,"continuation_missing":false}}"#,
+            hash = "ab".repeat(32)
+        ))
+        .unwrap();
+        for response in [
+            LibraryResponse::Recordings {
+                recordings: vec![recording.clone()],
+            },
+            LibraryResponse::Recording {
+                recording: recording.clone(),
+            },
+            LibraryResponse::Takes { takes: vec![] },
+        ] {
+            let wire = serde_json::to_string(&response).unwrap();
+            let back: LibraryResponse = serde_json::from_str(&wire).unwrap();
+            assert_eq!(serde_json::to_string(&back).unwrap(), wire);
+        }
+        let wire = serde_json::to_string(&LibraryResponse::Takes { takes: vec![] }).unwrap();
+        assert_eq!(wire, r#"{"type":"Takes","data":{"takes":[]}}"#);
+
+        let error = ProtocolError::RecordingNotFound { id: recording.id };
+        assert_eq!(
+            error.to_string(),
+            "recording not found: 1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9"
+        );
+        let wire = serde_json::to_string(&LibraryResponse::Error(error)).unwrap();
+        match serde_json::from_str::<LibraryResponse>(&wire).unwrap() {
+            LibraryResponse::Error(ProtocolError::RecordingNotFound { id: back }) => {
+                assert_eq!(back, recording.id)
+            }
+            other => panic!("expected RecordingNotFound, got {other:?}"),
+        }
     }
 
     #[test]

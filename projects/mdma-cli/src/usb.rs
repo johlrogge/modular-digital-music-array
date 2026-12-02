@@ -349,7 +349,7 @@ mod tests {
     fn a_device_line_names_the_kernel_device_the_state_and_the_filesystem() {
         assert_eq!(
             device_line(&entry("DR-40X")),
-            "sda1     DR-40X (unregistered, suggested: recordings)  exfat, 31 GB"
+            "sda1     DR-40X (unregistered, suggested: recordings)  exfat, 31.9 GB"
         );
     }
 
@@ -378,7 +378,7 @@ mod tests {
             lines,
             [
                 "DR-40X (unregistered, suggested: recordings)",
-                "  sda1     DR-40X (unregistered, suggested: recordings)  exfat, 31 GB",
+                "  sda1     DR-40X (unregistered, suggested: recordings)  exfat, 31.9 GB",
                 "  2 recordings in 3 files (dr-40x)",
                 "",
                 "  2026-03-02 22:06      8m19s  260302_0088.wav",
@@ -719,7 +719,7 @@ mod tests {
         };
         assert_eq!(
             device_line(&registered),
-            "sda1     Recordings: DR-40X (registered)  exfat, 31 GB"
+            "sda1     Recordings: DR-40X (registered)  exfat, 31.9 GB"
         );
     }
 

@@ -426,6 +426,7 @@ New source request types then need no gateway deploy, and `Capability::Unknown` 
    - Retract, read and fold of service facts are not in this slice.
 2. **Layout is not in a role crate (§5.2).** `TakeLayout { takes(), take(hash, StoredAs), staging(), cache() }` is in `recordings_facts::layout`: path functions only, with no I/O.
 3. **`recordings_facts` is pure** (serde, chrono, uuid, `music_primitives`, `music_facts`). It holds the `recordings.*` typed values, `SourceDevice(Uuid)` (`usb_protocol` converts from `DeviceId`), the layout, and `RecorderTime`, which moved from `recorder_import::time`. `recorder_import` re-exports it, so its callers are unchanged. `PcmHash` is `music_primitives::PcmHash`, which has no heavy dependencies.
+4. **Values of different sources combine on read (slice 3b.2).** The fold (`library_projection::recordings`) holds one current value per (subject, key, source identity), as ADR-035 §2.4 says: an assert replaces it, a retract equal to it clears it, and nothing replaced comes back. A reader takes the latest current value across sources, in stream order. `recordings.imported` is a set.
 
 ## Why
 
