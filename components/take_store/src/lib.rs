@@ -13,15 +13,21 @@
 //! A rename over an existing name of a take is fine: the name is the hash of the content.
 
 use audio_hash::{pcm_hash, pcm_info};
-use lossless_encoder::{EncodeError, Encoder, EnvironmentError, Refusal, Verified};
+use lossless_encoder::{
+    EncodeError, EncodeObserver, Encoder, EnvironmentError, Phase, Refusal, Verified,
+};
 use music_primitives::{CanonicalHash, ContentHash};
 use recordings_facts::{StoredAs, TakeFormat, TakeInfo, TakeLayout};
+use retry::{Clock, RealClock};
 use sha2::{Digest, Sha256};
+use std::cell::{Cell, RefCell};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 use storage_primitives::ByteSize;
 
 /// The size of one read, and the length of the head and the tail that are hashed on their own.
@@ -47,6 +53,8 @@ pub struct Staged {
     /// SHA-256 of the last MiB (all of a shorter file), as lowercase hex.
     pub tail_sha256: String,
     pub bytes: u64,
+    /// How long the copy took, by phase (`copy`, `sync`), on the store's clock.
+    pub timings: Vec<PhaseTiming>,
 }
 
 /// A take in `takes/`.
@@ -58,6 +66,101 @@ pub struct StoredTake {
     pub path: PathBuf,
     /// What `recordings.take` states about it.
     pub info: TakeInfo,
+    /// How long each step of storing it took, in the order they ran: the encoder's phases (by
+    /// [`Phase::name`]), then `sync_flac` and `promote`; for a WAV kept as it is, `rehash`,
+    /// `identify` and `promote`. On the store's clock.
+    pub timings: Vec<PhaseTiming>,
+}
+
+/// How long one phase of a take's copy or storing took, and how much it read or wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PhaseTiming {
+    pub phase: &'static str,
+    pub elapsed: Duration,
+    /// The bytes the phase handled, where that is a file's size.
+    pub bytes: Option<u64>,
+}
+
+impl PhaseTiming {
+    /// Megabytes (10^6 bytes) a second, if the phase handled bytes and took time.
+    pub fn mb_per_s(&self) -> Option<f64> {
+        let seconds = self.elapsed.as_secs_f64();
+        self.bytes
+            .filter(|_| seconds > 0.0)
+            .map(|bytes| bytes as f64 / 1e6 / seconds)
+    }
+}
+
+/// Run `work`, and say how long it took on `clock`.
+pub fn timed<T>(
+    clock: &dyn Clock,
+    phase: &'static str,
+    bytes: Option<u64>,
+    work: impl FnOnce() -> T,
+) -> (T, PhaseTiming) {
+    let start = clock.elapsed();
+    let result = work();
+    let elapsed = clock.elapsed().saturating_sub(start);
+    (
+        result,
+        PhaseTiming {
+            phase,
+            elapsed,
+            bytes,
+        },
+    )
+}
+
+/// Times the encoder's phases on the store's clock.
+struct PhaseClock<'a> {
+    clock: &'a dyn Clock,
+    started: Cell<Duration>,
+    done: RefCell<Vec<(Phase, Duration)>>,
+}
+
+impl<'a> PhaseClock<'a> {
+    fn new(clock: &'a dyn Clock) -> Self {
+        Self {
+            clock,
+            started: Cell::new(Duration::ZERO),
+            done: RefCell::new(Vec::new()),
+        }
+    }
+
+    /// The encoder's phases as timings, with the size of the file each one handled (the source
+    /// WAV, or the FLAC where it is known).
+    fn timings(&self, wav_bytes: u64, flac_bytes: Option<u64>) -> Vec<PhaseTiming> {
+        self.done
+            .borrow()
+            .iter()
+            .map(|&(phase, elapsed)| PhaseTiming {
+                phase: phase.name(),
+                elapsed,
+                bytes: match phase {
+                    Phase::ReadSource | Phase::TagFactsSource | Phase::StreamInfo => None,
+                    Phase::PcmHashSource
+                    | Phase::HashSource
+                    | Phase::Encode
+                    | Phase::Rebuild
+                    | Phase::HashRebuilt => Some(wav_bytes),
+                    Phase::Tag | Phase::PcmHashFlac | Phase::CheckTags | Phase::HashFlac => {
+                        flac_bytes
+                    }
+                },
+            })
+            .collect()
+    }
+}
+
+impl EncodeObserver for PhaseClock<'_> {
+    fn started(&self, _: Phase) {
+        self.started.set(self.clock.elapsed());
+    }
+
+    fn finished(&self, phase: Phase, _: Option<&Path>) {
+        let elapsed = self.clock.elapsed().saturating_sub(self.started.get());
+        self.done.borrow_mut().push((phase, elapsed));
+    }
 }
 
 /// Why a copy was not made. Whatever it left in `staging/` is for [`TakeStore::sweep`].
@@ -104,6 +207,8 @@ pub struct TakeStore {
     layout: TakeLayout,
     encoder: Encoder,
     free_space: FreeSpace,
+    /// Where the timings come from: the wall clock, from the store's opening, in production.
+    clock: Arc<dyn Clock + Send + Sync>,
 }
 
 impl TakeStore {
@@ -121,7 +226,24 @@ impl TakeStore {
             layout,
             encoder,
             free_space: Box::new(storage_primitives::fs::available_bytes),
+            clock: Arc::new(RealClock::start()),
         })
+    }
+
+    /// Takes the timings from `clock` (tests move one by fixed amounts).
+    pub fn with_clock(mut self, clock: Arc<dyn Clock + Send + Sync>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Run `work`, and say how long it took on the store's clock.
+    fn measure<T>(
+        &self,
+        phase: &'static str,
+        bytes: Option<u64>,
+        work: impl FnOnce() -> T,
+    ) -> (T, PhaseTiming) {
+        timed(&*self.clock, phase, bytes, work)
     }
 
     /// Replaces the free-space probe (tests of the callers, which cannot fill a disk).
@@ -195,6 +317,7 @@ impl TakeStore {
         let mut tail: Vec<u8> = Vec::new();
         let mut buffer = vec![0u8; MIB];
         let mut copied = 0u64;
+        let copy_started = self.clock.elapsed();
         loop {
             if cancel() {
                 return Err(StageError::Cancelled);
@@ -215,13 +338,19 @@ impl TakeStore {
                 break;
             }
         }
+        let copy = PhaseTiming {
+            phase: "copy",
+            elapsed: self.clock.elapsed().saturating_sub(copy_started),
+            bytes: Some(copied),
+        };
         if copied != expected_len {
             return Err(StageError::LengthMismatch {
                 expected: expected_len,
                 got: copied,
             });
         }
-        file.sync_all().map_err(write_error)?;
+        let (synced, sync) = self.measure("sync", Some(copied), || file.sync_all());
+        synced.map_err(write_error)?;
         drop(file);
 
         let digest = hex(whole.finalize());
@@ -236,6 +365,7 @@ impl TakeStore {
             head_sha256: head.unwrap_or_else(|| hex(Sha256::digest([]))),
             tail_sha256: hex(Sha256::digest(&tail)),
             bytes: copied,
+            timings: vec![copy, sync],
         })
     }
 
@@ -246,9 +376,19 @@ impl TakeStore {
     /// `takes/<wav hex>.wav`, and the refusal is in the take's info. The staged WAV is the file
     /// the encoder read, and its hash must be the one it computed.
     pub fn store(&self, staged: &Staged) -> Result<StoredTake, StoreError> {
-        match self.encoder.encode(&staged.path, &self.layout.staging()) {
-            Ok(verified) => self.promote_flac(staged, verified),
-            Err(EncodeError::Refused(refusal)) => self.keep_wav(staged, refusal),
+        let phases = PhaseClock::new(&*self.clock);
+        let encoded = self
+            .encoder
+            .encode_observed(&staged.path, &self.layout.staging(), &phases);
+        match encoded {
+            Ok(verified) => {
+                let timings = phases.timings(staged.bytes, Some(verified.flac_bytes));
+                self.promote_flac(staged, verified, timings)
+            }
+            Err(EncodeError::Refused(refusal)) => {
+                let timings = phases.timings(staged.bytes, None);
+                self.keep_wav(staged, refusal, timings)
+            }
             Err(EncodeError::Environment(e)) => Err(e.into()),
         }
     }
@@ -269,7 +409,12 @@ impl TakeStore {
         Ok(())
     }
 
-    fn promote_flac(&self, staged: &Staged, verified: Verified) -> Result<StoredTake, StoreError> {
+    fn promote_flac(
+        &self,
+        staged: &Staged,
+        verified: Verified,
+        mut timings: Vec<PhaseTiming>,
+    ) -> Result<StoredTake, StoreError> {
         // The encoder hashed the file it read; the copy was hashed as it was written. The same
         // file has one hash, so a difference is damage between the two.
         if verified.source_content_hash != staged.content_hash {
@@ -285,11 +430,14 @@ impl TakeStore {
             })?;
         let (format, frames) = self.format_of(&staged.path)?;
         let path = self.layout.take(&take, StoredAs::Flac);
-        File::open(&verified.flac_path)
-            .and_then(|flac| flac.sync_all())
-            .map_err(io_at(&verified.flac_path, "cannot sync"))?;
-        self.promote(&verified.flac_path, &path)?;
+        let (synced, sync) = self.measure("sync_flac", Some(verified.flac_bytes), || {
+            File::open(&verified.flac_path).and_then(|flac| flac.sync_all())
+        });
+        synced.map_err(io_at(&verified.flac_path, "cannot sync"))?;
+        timings.push(sync);
+        timings.push(self.promote(&verified.flac_path, &path)?);
         Ok(StoredTake {
+            timings,
             info: TakeInfo {
                 stored: StoredAs::Flac,
                 stored_bytes: verified.flac_bytes,
@@ -309,23 +457,34 @@ impl TakeStore {
     ///
     /// No recording is lost for being unusual: if its audio cannot be identified either, the WAV
     /// is still the take, with no hash, format or length, and the refusal says both reasons.
-    fn keep_wav(&self, staged: &Staged, refusal: Refusal) -> Result<StoredTake, StoreError> {
+    fn keep_wav(
+        &self,
+        staged: &Staged,
+        refusal: Refusal,
+        mut timings: Vec<PhaseTiming>,
+    ) -> Result<StoredTake, StoreError> {
         // The file's name is its hash, as for a FLAC (whose hash the encoder computed): read it
         // again so that what is named by the stage hash is what is kept.
-        let read_back = hash_file(&staged.path).map_err(io_at(&staged.path, "cannot read"))?;
+        let (read_back, rehash) =
+            self.measure("rehash", Some(staged.bytes), || hash_file(&staged.path));
+        let read_back = read_back.map_err(io_at(&staged.path, "cannot read"))?;
+        timings.push(rehash);
         if read_back != staged.content_hash {
             return Err(StoreError::CopyMismatch {
                 staged: staged.content_hash.clone(),
                 read: read_back.into(),
             });
         }
-        let identified = pcm_hash(&staged.path)
-            .map_err(|e| e.to_string())
-            .and_then(|hash| {
-                self.format_of(&staged.path)
-                    .map(|(format, frames)| (hash, format, frames))
-                    .map_err(|e| e.to_string())
-            });
+        let (identified, identify) = self.measure("identify", Some(staged.bytes), || {
+            pcm_hash(&staged.path)
+                .map_err(|e| e.to_string())
+                .and_then(|hash| {
+                    self.format_of(&staged.path)
+                        .map(|(format, frames)| (hash, format, frames))
+                        .map_err(|e| e.to_string())
+                })
+        });
+        timings.push(identify);
         let (pcm_hash, format, frames, refusal) = match identified {
             Ok((hash, format, frames)) => {
                 (Some(hash), Some(format), Some(frames), refusal.to_string())
@@ -338,8 +497,9 @@ impl TakeStore {
             ),
         };
         let path = self.layout.take(&staged.content_hash, StoredAs::Wav);
-        self.promote(&staged.path, &path)?;
+        timings.push(self.promote(&staged.path, &path)?);
         Ok(StoredTake {
+            timings,
             info: TakeInfo {
                 stored: StoredAs::Wav,
                 stored_bytes: staged.bytes,
@@ -370,12 +530,15 @@ impl TakeStore {
     }
 
     /// Rename `from` to `to` (over an identical file, if there is one) and sync `takes/`.
-    fn promote(&self, from: &Path, to: &Path) -> Result<(), StoreError> {
-        fs::rename(from, to).map_err(io_at(to, "cannot move the take to"))?;
-        let takes = self.layout.takes();
-        File::open(&takes)
-            .and_then(|dir| dir.sync_all())
-            .map_err(io_at(&takes, "cannot sync"))
+    fn promote(&self, from: &Path, to: &Path) -> Result<PhaseTiming, StoreError> {
+        let (moved, timing) = self.measure("promote", None, || {
+            fs::rename(from, to).map_err(io_at(to, "cannot move the take to"))?;
+            let takes = self.layout.takes();
+            File::open(&takes)
+                .and_then(|dir| dir.sync_all())
+                .map_err(io_at(&takes, "cannot sync"))
+        });
+        moved.map(|()| timing)
     }
 }
 
@@ -828,6 +991,98 @@ mod tests {
             "{error:?}"
         );
         assert_eq!(names(&store.layout().takes()), Vec::<String>::new());
+    }
+
+    /// A store whose clock moves by two seconds every time it is read.
+    fn open_ticking(dir: &TempDir) -> TakeStore {
+        open(dir).with_clock(Arc::new(retry::FakeClock::ticking(Duration::from_secs(2))))
+    }
+
+    fn phase_names(timings: &[PhaseTiming]) -> Vec<&'static str> {
+        timings.iter().map(|t| t.phase).collect()
+    }
+
+    #[test]
+    fn a_copy_reports_its_copy_and_its_sync_on_the_injected_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_ticking(&dir);
+        let staged = stage_bytes(&store, &bytes(3_000_000));
+        assert_eq!(
+            staged.timings,
+            [
+                PhaseTiming {
+                    phase: "copy",
+                    elapsed: Duration::from_secs(2),
+                    bytes: Some(3_000_000)
+                },
+                PhaseTiming {
+                    phase: "sync",
+                    elapsed: Duration::from_secs(2),
+                    bytes: Some(3_000_000)
+                },
+            ]
+        );
+        // 3 MB in 2 s.
+        assert_eq!(staged.timings[0].mb_per_s(), Some(1.5));
+    }
+
+    #[test]
+    fn a_flac_take_reports_the_encoders_phases_then_the_sync_and_the_promote() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_ticking(&dir);
+        let staged = stage_bytes(&store, &dr40x(20_000));
+        let taken = store.store(&staged).unwrap();
+        assert_eq!(
+            phase_names(&taken.timings),
+            [
+                "read_source",
+                "pcm_hash_source",
+                "tag_facts_source",
+                "hash_source",
+                "encode",
+                "tag",
+                "stream_info",
+                "pcm_hash_flac",
+                "rebuild",
+                "hash_rebuilt",
+                "check_tags",
+                "hash_flac",
+                "sync_flac",
+                "promote",
+            ]
+        );
+        assert!(taken
+            .timings
+            .iter()
+            .all(|t| t.elapsed == Duration::from_secs(2)));
+        let bytes_of = |phase| {
+            taken
+                .timings
+                .iter()
+                .find(|t| t.phase == phase)
+                .unwrap()
+                .bytes
+        };
+        // The passes over the WAV say its size, those over the FLAC its own.
+        assert_eq!(bytes_of("encode"), Some(staged.bytes));
+        assert_eq!(bytes_of("hash_rebuilt"), Some(staged.bytes));
+        assert_eq!(bytes_of("hash_flac"), Some(taken.info.stored_bytes));
+        assert_eq!(bytes_of("sync_flac"), Some(taken.info.stored_bytes));
+        assert_eq!(bytes_of("read_source"), None);
+        assert_eq!(bytes_of("promote"), None);
+    }
+
+    #[test]
+    fn a_kept_wav_reports_the_phases_the_encoder_got_to_then_its_own_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_ticking(&dir);
+        let staged = stage_bytes(&store, &WavBuilder::new().bits(32).frames(2_000).build());
+        let taken = store.store(&staged).unwrap();
+        assert_eq!(
+            phase_names(&taken.timings),
+            ["read_source", "rehash", "identify", "promote"]
+        );
+        assert_eq!(taken.timings[1].bytes, Some(staged.bytes));
     }
 
     #[test]

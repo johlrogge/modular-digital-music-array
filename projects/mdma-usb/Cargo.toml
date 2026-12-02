@@ -23,6 +23,7 @@ recorder-import = { workspace = true }
 recordings-facts = { workspace = true }
 recordings-protocol = { workspace = true }
 removable-media = { workspace = true }
+retry = { workspace = true }
 source-protocol = { workspace = true }
 service = { workspace = true }
 storage_primitives = { workspace = true }
@@ -44,5 +45,6 @@ audio-fixtures = { workspace = true }
 library-projection = { workspace = true }
 pretty_assertions = { workspace = true }
 recorder-import = { workspace = true, features = ["test-support"] }
+retry = { workspace = true, features = ["test-support"] }
 stainless-facts = { git = "https://github.com/johlrogge/stainless_facts", rev = "2aa820a808fd5345a1bd59c11d90969bfa84b285" }
 tempfile = { workspace = true }
