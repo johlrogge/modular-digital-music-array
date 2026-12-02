@@ -440,6 +440,22 @@ New source request types then need no gateway deploy, and `Capability::Unknown` 
 3. **`ChainRules` are injected (§6.4).** `RecorderProfile::rules() -> ChainRules { split_data_size, max_overlap, reuse_guard }` is the only place the DR-40X's numbers (2,146,404,096 bytes, 4 s, 1 h) live. `group_chains(&ChainRules, ..)` and `CardFile::is_full(&ChainRules)` take them, so tests group a few kilobytes of audio instead of 2 GB files.
 4. **`Mint::recording_id()`** mints a `RecordingId` beside the device id: a random UUID on the node, a counting one in tests.
 
+## Amendment, 2026-12-02 (slice 3b.3b: the planner, the take store, identify-later)
+
+1. **The planner (§6.5) is `recorder_import::plan`**, pure. `plan_import(&ChainRules, files, known, recordings) -> ImportPlan` returns the chains in sequence order, each with an `Assignment` (`New`, `Existing(id)`, `Conflict(ids)`) and per part `Copy` or `Known(take)`.
+   - `known` is keyed by `TakeKey { name, file_len, modified }` and carries `KnownTake { take, recordings: Vec<RecordingId> }`: every owner, not one, so two owners are a `Conflict`.
+   - `PlannedChain::parts_to_write(done)` says what to write to `recordings.parts` once `done` parts are stored: only a strict extension of the recording's current parts, never a removal. A failed part stops its chain, so what is written has no gap.
+   - `space_needed(plan)` is the sum of three quarters of each copy (per file, rounded down), three times the largest copy, and 1 GiB. **An import that copies nothing needs nothing** (the brief's formula would have refused a re-run on a nearly full disk).
+2. **`known_takes(rows, device)` and `known_wavs(rows)` live in mdma-usb (`known.rs`)**, which can see both `TakeRow` and the planner. The first answers "imported from this card already" from `ListTakes { device: Some(card) }`; the second is the cross-device index (WAV hash to take, from `encoded_from` and from takes kept as WAVs) from `ListTakes { device: None }`, for the dedup step.
+3. **`take_store` (§5, §6.5) is a component**: no USB, no facts. `TakeStore::{open, sweep, stage, store, discard, available}` as in the brief, with `Staged` and `StoredTake { take, stored, path, info: TakeInfo }`. Differences from the brief:
+   - `available()` and `with_free_space` use `ByteSize`.
+   - `stage` reads at most `expected_len + 1` bytes, so a card file that grows is a length mismatch, not an endless read. After any `StageError` the partial stays for `sweep`.
+   - No recording is lost for being unusual: a refused WAV is always kept. `TakeInfo.pcm_hash`, `format` and `frames` are `Option`s; when the audio cannot be identified they are `None` and `refusal` carries both reasons (`<encoder refusal>; audio not identifiable: <cause>`). Such a part still lists, with no duration, and the recording's duration is then unknown.
+   - A kept WAV is hashed again before it is promoted, so `takes/<hex>.wav` is named by its content as `.flac` is (`CopyMismatch` otherwise).
+   - `format` and `frames` of a FLAC take come from the staged WAV's header; `Verified` does not carry them.
+   - `store` checks `Verified.source_content_hash` against the staged SHA-256 before it promotes anything (`CopyMismatch`).
+4. **A device held for another medium is identified later (§3).** `observe` no longer reports `BusyWithAnotherMedium` as a settled `Unreadable`: the `Seen` is marked `pending`, and the poller re-identifies pending media at its next quiet poll (one `ListRemovable`, only while something waits), so a card swapped under an import is found once the lease is dropped, without a change event. A medium that has gone or changed again is left to its own change event.
+
 ## Why
 
 - **One USB service** gives the device lifecycle one owner (identity, registry, mount state, eject). Roles stay composable components, and a build's capabilities follow from its components.

@@ -56,6 +56,7 @@ members = [
     "components/source_protocol",
     "components/storage_primitives",
     "components/stream_source_protocol",
+    "components/take_store",
     "components/track_formatter",
     "components/track_matcher",
     "components/usb_protocol",
@@ -147,6 +148,7 @@ service = { path = "bases/service" }
 source-protocol = { path = "components/source_protocol" }
 storage_primitives = { path = "components/storage_primitives" }
 stream-source-protocol = { path = "components/stream_source_protocol" }
+take-store = { path = "components/take_store" }
 track-formatter = { path = "components/track_formatter" }
 track-matcher = { path = "components/track_matcher" }
 usb-protocol = { path = "components/usb_protocol" }

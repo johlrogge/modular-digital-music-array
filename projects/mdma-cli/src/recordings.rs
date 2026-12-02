@@ -244,6 +244,28 @@ mod tests {
     }
 
     #[test]
+    fn a_part_of_unknown_length_is_listed_with_a_dash_and_the_recording_with_a_question_mark() {
+        let at = serde_json::json!({"At": "2026-03-14 23:11:37".replace(' ', "T")});
+        let parts = vec![
+            part(
+                Some("260314_0099.wav"),
+                Some(3_726_000),
+                Some(StoredAs::Flac),
+            ),
+            part(Some("260314_0100.wav"), None, Some(StoredAs::Wav)),
+        ];
+        let lines = list_lines(&[recording(at, true, false, parts)]);
+        assert_eq!(
+            lines,
+            [
+                "2026-03-14 23:11 (recorder clock)  ?  2 parts  DR-40X  1b2c3d4e",
+                "  260314_0099.wav  1:02:06  FLAC  1.4 GB",
+                "  260314_0100.wav  -  WAV  1.4 GB",
+            ]
+        );
+    }
+
+    #[test]
     fn a_recording_that_was_cut_short_says_so() {
         let at = serde_json::json!({"At": "2026-03-14T23:11:37"});
         let one = vec![part(

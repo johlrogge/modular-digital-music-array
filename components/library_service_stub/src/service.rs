@@ -1534,13 +1534,13 @@ mod tests {
                     stored: StoredAs::Flac,
                     stored_bytes: 1_400_000_000,
                     encoded_from: None,
-                    pcm_hash: PcmHash::from_sha256_v1([7; 32]),
-                    format: TakeFormat {
+                    pcm_hash: Some(PcmHash::from_sha256_v1([7; 32])),
+                    format: Some(TakeFormat {
                         channels: 2,
                         sample_rate: 96_000,
                         bits_per_sample: 24,
-                    },
-                    frames: 96_000 * 62,
+                    }),
+                    frames: Some(96_000 * 62),
                     refusal: None,
                 },
             );

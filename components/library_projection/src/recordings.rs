@@ -139,10 +139,12 @@ fn imports(live: &Live) -> Vec<&ImportRecord> {
     out
 }
 
-/// The duration of a take: its frames over its sample rate; `None` for a rate of 0.
+/// The duration of a take: its frames over its sample rate; `None` for a rate of 0, or for a
+/// take whose audio was not identified (no frames or no format).
 fn duration_ms(info: &TakeInfo) -> Option<u64> {
-    let rate = u128::from(info.format.sample_rate);
-    (rate != 0).then(|| (u128::from(info.frames) * 1000 / rate) as u64)
+    let rate = u128::from(info.format?.sample_rate);
+    let frames = u128::from(info.frames?);
+    (rate != 0).then(|| (frames * 1000 / rate) as u64)
 }
 
 /// The recordings layer as a projection: takes and recordings with their facts folded.
@@ -304,7 +306,7 @@ impl RecordingsProjection {
             duration_ms: info.and_then(duration_ms),
             stored: info.map(|i| i.stored),
             stored_bytes: info.map(|i| i.stored_bytes),
-            format: info.map(|i| i.format),
+            format: info.and_then(|i| i.format),
         }
     }
 }
@@ -357,13 +359,13 @@ mod tests {
             stored: StoredAs::Flac,
             stored_bytes: 1_400_000_000,
             encoded_from: Some(hash("ee")),
-            pcm_hash: PcmHash::from_sha256_v1([7; 32]),
-            format: TakeFormat {
+            pcm_hash: Some(PcmHash::from_sha256_v1([7; 32])),
+            format: Some(TakeFormat {
                 channels: 2,
                 sample_rate,
                 bits_per_sample: 24,
-            },
-            frames,
+            }),
+            frames: Some(frames),
             refusal: None,
         }
     }
@@ -712,6 +714,38 @@ mod tests {
         assert_eq!(info.parts[1].duration_ms, None);
         assert_eq!(info.parts[1].stored, None);
         assert_eq!(info.duration_ms, None, "not a total of what is known");
+    }
+
+    #[test]
+    fn a_take_with_unidentified_audio_still_lists_but_has_no_duration() {
+        let (known, odd) = (hash("01"), hash("02"));
+        let id = recording(1);
+        let unidentified = TakeInfo {
+            stored: StoredAs::Wav,
+            encoded_from: None,
+            pcm_hash: None,
+            format: None,
+            frames: None,
+            refusal: Some("UnsupportedFormat: float; audio not identifiable: x".into()),
+            ..take_info(0, 1)
+        };
+        let p = project(&[
+            line(
+                known.clone(),
+                &take_info(96_000, 96_000),
+                &mdma_usb(),
+                Assert,
+            ),
+            line(odd.clone(), &unidentified, &mdma_usb(), Assert),
+            line(id, &parts([known, odd]), &mdma_usb(), Assert),
+        ]);
+        let info = p.recording(&id).unwrap();
+        assert_eq!(info.parts.len(), 2);
+        assert_eq!(info.parts[0].duration_ms, Some(1_000));
+        assert_eq!(info.parts[1].duration_ms, None);
+        assert_eq!(info.parts[1].format, None);
+        assert_eq!(info.parts[1].stored, Some(StoredAs::Wav));
+        assert_eq!(info.duration_ms, None);
     }
 
     #[test]

@@ -16,8 +16,10 @@ test-support = ["dep:audio-fixtures"]
 [dependencies]
 audio-fixtures = { workspace = true, optional = true }
 chrono = { workspace = true, features = ["serde"] }
+music-primitives = { workspace = true }
 recordings-facts = { workspace = true }
 serde = { workspace = true }
+storage_primitives = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
@@ -26,3 +28,4 @@ pretty_assertions = { workspace = true }
 proptest = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
+uuid = { workspace = true }

@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 mod hardware;
 mod identify;
+mod known;
 mod poller;
 mod register;
 mod service;

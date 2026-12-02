@@ -7,6 +7,7 @@
 
 pub mod card;
 pub mod chains;
+pub mod plan;
 pub mod profile;
 pub mod riff;
 /// The recorder's clock now lives in `recordings_facts`, which the recorded facts need too;
@@ -15,6 +16,10 @@ pub use recordings_facts::time;
 
 pub use card::{list_card, scan_card, CardFile, CardListing, CardScan, Unreadable};
 pub use chains::{group_chains, Chain};
+pub use plan::{
+    plan_import, space_needed, Assignment, ImportPlan, KnownTake, PartAction, PlannedChain,
+    PlannedPart, TakeKey,
+};
 pub use profile::{ChainRules, RecorderProfile, Sequence, TakeName, UnknownProfile};
 pub use riff::{parse_wav, ChunkId, RiffError, StreamFormat, WavInfo};
 pub use time::RecorderTime;
