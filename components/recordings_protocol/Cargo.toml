@@ -12,6 +12,7 @@ interface = "recordings-protocol"
 [dependencies]
 chrono = { workspace = true, features = ["serde"] }
 music-primitives = { workspace = true }
+recordings-facts = { workspace = true }
 serde = { workspace = true }
 storage_primitives = { workspace = true }
 thiserror = { workspace = true }

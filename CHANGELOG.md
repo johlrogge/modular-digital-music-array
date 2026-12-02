@@ -4,6 +4,22 @@ All notable changes to MDMA are documented here.
 
 ---
 
+## [0.47.0] — 2026-12-02
+
+### Upgrade note
+
+No upgrade steps are needed beyond "Update all".
+
+### Changed
+
+- **`mdma recordings import`** prints a line as each take completes, including the last, for example `stored <file>  FLAC 1.3 GB  5m31s`. When several takes finish between updates it adds "(and N more)".
+
+### Added
+
+- **Import timing in the mdma-usb log.** For each take the log records how long each phase takes (copy, the encoder's checks, promote and facts), with MB/s. This is for measuring before the import speed work.
+
+---
+
 ## [0.46.0] — 2026-12-02
 
 ### Upgrade note

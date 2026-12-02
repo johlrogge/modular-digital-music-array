@@ -51,16 +51,18 @@ use recordings_facts::{
     StoredAs, TakeInfo,
 };
 use recordings_protocol::{
-    ChainConflict, CurrentTake, ImportError, ImportProgress, ImportStatus, ImportSummary, Phase,
-    TakeFailure,
+    ChainConflict, CurrentTake, DoneTake, ImportError, ImportProgress, ImportStatus, ImportSummary,
+    Phase, TakeFailure,
 };
 use removable_media::{DiskSeq, KernelName};
+use retry::{Clock, RealClock};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 use storage_primitives::ByteSize;
-use take_store::{StageError, Staged, StoreError, TakeStore};
+use take_store::{timed, PhaseTiming, StageError, Staged, StoreError, TakeStore};
 use usb_protocol::{DeviceId, Role};
 
 /// The medium to import from, as it was looked at when the import was asked for.
@@ -106,11 +108,70 @@ pub enum Step {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Aborted;
 
+/// What one take cost, from its copy to its recording's facts written: each phase in the order it
+/// ran (the store's `copy`, `sync`, the encoder's phases, `sync_flac`, `promote`, then
+/// `take_facts` and `recording_facts`) and the whole. All of it is logged as the take completes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TakeRecord {
+    /// The file name on the card.
+    pub name: String,
+    pub stored: StoredAs,
+    /// The bytes copied from the card.
+    pub bytes: u64,
+    pub phases: Vec<PhaseTiming>,
+    /// From before the take's copy to after its facts: the clock's, not the phases' sum.
+    pub total: Duration,
+}
+
+impl TakeRecord {
+    fn new(name: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            stored: StoredAs::Flac,
+            bytes: 0,
+            phases: Vec::new(),
+            total: Duration::ZERO,
+        }
+    }
+
+    /// The take's cost in the log: a line for each phase, and one for the whole.
+    fn log(&self) {
+        let seconds = |d: Duration| (d.as_secs_f64() * 1000.0).round() / 1000.0;
+        let rate = |bytes: u64, d: Duration| {
+            let secs = d.as_secs_f64();
+            (secs > 0.0).then(|| (bytes as f64 / 1e5 / secs).round() / 10.0)
+        };
+        for phase in &self.phases {
+            tracing::info!(
+                take = %self.name,
+                phase = phase.phase,
+                seconds = seconds(phase.elapsed),
+                mb_per_s = phase.mb_per_s().map(|r| (r * 10.0).round() / 10.0),
+                "take phase"
+            );
+        }
+        tracing::info!(
+            take = %self.name,
+            phase = "total",
+            stored = self.stored.extension(),
+            bytes = self.bytes,
+            seconds = seconds(self.total),
+            mb_per_s = rate(self.bytes, self.total),
+            "take imported"
+        );
+    }
+}
+
 /// Who is told how the import goes. The one in production keeps the status the socket answers
 /// from; a test's can also stop the run at a [`Step`].
 pub trait Observer {
     /// The progress changed.
     fn progress(&mut self, progress: &ImportProgress);
+
+    /// A take is complete: what it cost.
+    fn take_done(&mut self, record: &TakeRecord) {
+        let _ = record;
+    }
 
     /// `step` of the take `take` (its file name) is reached. `Err(Aborted)` ends the run on the
     /// spot, as a crash would.
@@ -221,6 +282,17 @@ impl Held {
     }
 }
 
+/// A take that `import_part` stored (or found stored already).
+struct Imported {
+    take: CanonicalHash,
+    /// What is left of it in `staging/`.
+    staged: Staged,
+    /// Its audio was stored already, from another name or card.
+    deduped: bool,
+    /// What it has cost so far: its recording's facts are still to come.
+    cost: TakeRecord,
+}
+
 /// Which recording a chain belongs to as the run goes: the plan's assignment, until a part turns
 /// out to be a take that a recording holds already.
 struct ChainState {
@@ -306,6 +378,8 @@ pub struct Importer<H> {
     mint: Arc<dyn Mint>,
     /// The rules that join files into recordings, where a test does not want the profile's own.
     rules: Option<ChainRules>,
+    /// Where the takes' timings come from: the wall clock in production.
+    clock: Arc<dyn Clock + Send + Sync>,
 }
 
 /// Opens the take store (`TakeStore::open`: an idempotent making of `takes/` and `staging/`).
@@ -328,7 +402,15 @@ impl<H: Hardware> Importer<H> {
             library,
             mint,
             rules: None,
+            clock: Arc::new(RealClock::start()),
         }
+    }
+
+    /// Time the takes by `clock` (the store's own clock is set where the store is opened).
+    #[cfg(test)]
+    pub fn with_clock(mut self, clock: Arc<dyn Clock + Send + Sync>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Join files by `rules`, not by the profile's: a test groups a few kilobytes of audio.
@@ -399,6 +481,7 @@ impl<H: Hardware> Importer<H> {
                 conflicts: run.conflicts,
                 started_at: progress.started_at,
                 finished_at: self.mint.now(),
+                last_done: progress.last_done,
             }),
             (Ok(()), None) => fail(
                 ImportError::Environment {
@@ -517,6 +600,7 @@ impl<H: Hardware> Importer<H> {
                 })
                 .collect(),
             started_at: self.mint.now(),
+            last_done: None,
         };
         emit(observer, &progress);
         run.progress = Some(progress.clone());
@@ -564,12 +648,18 @@ impl<H: Hardware> Importer<H> {
                     return Err(Stop::Cancelled(why));
                 }
                 let name = part.file.name.file_name();
+                // What this take cost, and when it began: set once it is copied and stored.
+                let mut cost: Option<(TakeRecord, Duration)> = None;
                 let (take, staged, deduped) = match &part.action {
                     PartAction::Known(take) => (take.clone(), None, false),
                     PartAction::Copy => {
                         number += 1;
+                        let began = self.clock.elapsed();
                         match self.import_part(ctx, part, number, progress, held, observer) {
-                            Ok(imported) => imported,
+                            Ok(imported) => {
+                                cost = Some((imported.cost, began));
+                                (imported.take, Some(imported.staged), imported.deduped)
+                            }
                             Err(PartError::Failed(cause)) => {
                                 tracing::warn!(%name, %cause, "take not imported");
                                 progress.failed.push(TakeFailure { name, cause });
@@ -595,8 +685,19 @@ impl<H: Hardware> Importer<H> {
                 done.push(take.clone());
                 match decide_parts(&state.assignment, &state.current_parts, &done) {
                     PartsDecision::Write(parts) => {
-                        let id =
-                            self.write_recording(ctx, chain, &mut state.recording, parts.clone())?;
+                        let (written, timing) =
+                            timed(&*self.clock, "recording_facts", None, || {
+                                self.write_recording(
+                                    ctx,
+                                    chain,
+                                    &mut state.recording,
+                                    parts.clone(),
+                                )
+                            });
+                        let id = written?;
+                        if let Some((record, _)) = &mut cost {
+                            record.phases.push(timing);
+                        }
                         held.record(id, &parts);
                         state.assignment = Assignment::Existing(id);
                         state.current_parts = parts;
@@ -624,6 +725,17 @@ impl<H: Hardware> Importer<H> {
                     }
                     progress.takes_done += 1;
                 }
+                if let Some((mut record, began)) = cost {
+                    record.total = self.clock.elapsed().saturating_sub(began);
+                    progress.last_done = Some(DoneTake {
+                        name: record.name.clone(),
+                        stored: record.stored,
+                        bytes: ByteSize::new(record.bytes),
+                        seconds: record.total.as_secs_f64().round() as u64,
+                    });
+                    record.log();
+                    observer.take_done(&record);
+                }
                 progress.current = None;
                 emit(observer, progress);
             }
@@ -632,7 +744,7 @@ impl<H: Hardware> Importer<H> {
     }
 
     /// Copy, check, store and state one take. Returns the take and what is left of it in
-    /// `staging/` to remove once its recording is stated.
+    /// `staging/` to remove once its recording is stated, and what it has cost so far.
     fn import_part(
         &self,
         ctx: &Ctx<'_>,
@@ -641,9 +753,10 @@ impl<H: Hardware> Importer<H> {
         progress: &mut ImportProgress,
         held: &mut Held,
         observer: &mut dyn Observer,
-    ) -> Result<(CanonicalHash, Option<Staged>, bool), PartError> {
+    ) -> Result<Imported, PartError> {
         let file = &part.file;
         let name = file.name.file_name();
+        let mut cost = TakeRecord::new(&name);
         let path = ctx.root.join(ctx.profile.audio_dir()).join(&name);
         self.check_card_file(ctx, file, &path, &name)?;
 
@@ -680,6 +793,8 @@ impl<H: Hardware> Importer<H> {
             progress.bytes_done = base;
             self.stage_failure(ctx, &name, e)
         })?;
+        cost.bytes = staged.bytes;
+        cost.phases.extend(staged.timings.iter().copied());
         observer.reached(Step::Copied, &name)?;
 
         // The file and the medium are what they were when the card was listed: what was copied
@@ -713,11 +828,24 @@ impl<H: Hardware> Importer<H> {
             let facts = vec![record.encode().map_err(encode_error)?];
             progress.current = current(Phase::Storing);
             emit(observer, progress);
-            self.library
-                .write(Subject::Content(take.clone()), facts)
-                .map_err(library_error)?;
+            // The audio is stored already: as the WAV it is itself, else as the FLAC from it.
+            cost.stored = if take == staged.content_hash {
+                StoredAs::Wav
+            } else {
+                StoredAs::Flac
+            };
+            let (written, timing) = timed(&*self.clock, "take_facts", None, || {
+                self.library.write(Subject::Content(take.clone()), facts)
+            });
+            written.map_err(library_error)?;
+            cost.phases.push(timing);
             observer.reached(Step::TakeFactsWritten, &name)?;
-            return Ok((take, Some(staged), true));
+            return Ok(Imported {
+                take,
+                staged,
+                deduped: true,
+                cost,
+            });
         }
 
         progress.current = current(Phase::Encoding);
@@ -726,6 +854,8 @@ impl<H: Hardware> Importer<H> {
             .store
             .store(&staged)
             .map_err(|e| self.store_failure(&name, e))?;
+        cost.stored = stored.stored;
+        cost.phases.extend(stored.timings.iter().copied());
         if stored.stored == StoredAs::Flac {
             observer.reached(Step::Encoded, &name)?;
         }
@@ -747,11 +877,19 @@ impl<H: Hardware> Importer<H> {
             info.encode().map_err(encode_error)?,
             record.encode().map_err(encode_error)?,
         ];
-        self.library
-            .write(Subject::Content(stored.take.clone()), facts)
-            .map_err(library_error)?;
+        let (written, timing) = timed(&*self.clock, "take_facts", None, || {
+            self.library
+                .write(Subject::Content(stored.take.clone()), facts)
+        });
+        written.map_err(library_error)?;
+        cost.phases.push(timing);
         observer.reached(Step::TakeFactsWritten, &name)?;
-        Ok((stored.take, Some(staged), false))
+        Ok(Imported {
+            take: stored.take,
+            staged,
+            deduped: false,
+            cost,
+        })
     }
 
     /// State the recording of `chain`: its parts, and the first time (when its id is minted) its

@@ -1060,3 +1060,224 @@ fn progress_counts_takes_and_bytes_and_names_what_is_being_done() {
     assert_eq!(last.bytes_done, last.bytes_total);
     assert_eq!(last.current, None);
 }
+
+#[test]
+fn the_last_done_take_is_set_as_each_take_completes_and_not_before() {
+    let files = two_recordings();
+    let rig = Rig::new(&files);
+    let mut probe = Probe::default();
+    let summary = finished(rig.importer.run_once(&rig.target, &rig.control, &mut probe));
+
+    // The summary carries the final take, for a client that never saw it as progress.
+    let last = probe.records.last().unwrap();
+    assert_eq!(
+        summary.last_done.as_ref().map(|d| d.name.as_str()),
+        Some(last.name.as_str())
+    );
+    assert_eq!(probe.records.len(), 4);
+    assert_eq!(probe.progress.first().unwrap().last_done, None);
+    for (done, record) in probe.records.iter().enumerate().map(|(i, r)| (i + 1, r)) {
+        let len = files
+            .iter()
+            .find(|f| f.name == record.name)
+            .unwrap()
+            .wav
+            .len() as u64;
+        let expected = DoneTake {
+            name: record.name.clone(),
+            stored: StoredAs::Flac,
+            bytes: ByteSize::new(len),
+            seconds: record.total.as_secs_f64().round() as u64,
+        };
+        let reports: Vec<&ImportProgress> = probe
+            .progress
+            .iter()
+            .filter(|p| p.takes_done == done)
+            .collect();
+        assert!(!reports.is_empty(), "no report with {done} done");
+        for report in reports {
+            assert_eq!(report.last_done.as_ref(), Some(&expected), "{done} done");
+        }
+    }
+}
+
+/// The library, where each write takes the clock some time: 9 s for a take, 19 s for a recording.
+struct SlowLibrary {
+    inner: Arc<library::fake::FakeLibrary>,
+    clock: Arc<retry::FakeClock>,
+}
+
+impl RecordingsLibrary for SlowLibrary {
+    fn list_takes(&self, device: Option<&SourceDevice>) -> Result<Vec<TakeRow>, LibraryError> {
+        self.inner.list_takes(device)
+    }
+
+    fn list_recordings(&self) -> Result<Vec<RecordingInfo>, LibraryError> {
+        self.inner.list_recordings()
+    }
+
+    fn write(&self, subject: Subject, facts: Vec<ServiceValue>) -> Result<(), LibraryError> {
+        let seconds = match subject {
+            Subject::Recording(_) => 19,
+            _ => 9,
+        };
+        self.clock.advance(Duration::from_secs(seconds));
+        self.inner.write(subject, facts)
+    }
+}
+
+/// An importer over the rig's card and library, whose store, library writes and own timings all
+/// run on `clock`.
+fn importer_on(
+    rig: &Rig,
+    clock: &Arc<retry::FakeClock>,
+) -> Importer<crate::hardware::fake::FakeHardware> {
+    let layout = rig.layout();
+    let store_clock = Arc::clone(clock);
+    let open_store: StoreFactory = Box::new(move || {
+        TakeStore::open(layout.clone(), lossless_encoder::Encoder::new()).map(|store| {
+            store
+                .with_free_space(|_| Ok(ByteSize::from_tb(1)))
+                .with_clock(store_clock.clone())
+        })
+    });
+    let library = SlowLibrary {
+        inner: Arc::clone(&rig.library),
+        clock: Arc::clone(clock),
+    };
+    Importer::new(
+        Arc::clone(&rig.mounts),
+        rig.table.clone(),
+        open_store,
+        Arc::new(library),
+        rig.mint.clone(),
+    )
+    .with_rules(rules())
+    .with_clock(clock.clone())
+}
+
+fn names_of(record: &TakeRecord) -> Vec<&'static str> {
+    record.phases.iter().map(|p| p.phase).collect()
+}
+
+#[test]
+fn a_flac_take_carries_every_phase_with_the_durations_of_the_injected_clock() {
+    let file = CardFileSpec::new("260314_0102.wav", 3_000, 4, 600);
+    let len = file.wav.len() as u64;
+    let rig = Rig::new(&[file]);
+    // Every read of this clock is a second on.
+    let clock = Arc::new(retry::FakeClock::ticking(Duration::from_secs(1)));
+    let mut probe = Probe::default();
+    let status = importer_on(&rig, &clock).run_once(&rig.target, &rig.control, &mut probe);
+    assert_eq!(finished(status).takes_done, 1);
+
+    let [record] = probe.records.as_slice() else {
+        panic!("expected one take, got {:?}", probe.records);
+    };
+    let phases = names_of(record);
+    assert_eq!(
+        phases,
+        [
+            "copy",
+            "sync",
+            "read_source",
+            "pcm_hash_source",
+            "tag_facts_source",
+            "hash_source",
+            "encode",
+            "tag",
+            "stream_info",
+            "pcm_hash_flac",
+            "rebuild",
+            "hash_rebuilt",
+            "check_tags",
+            "hash_flac",
+            "sync_flac",
+            "promote",
+            "take_facts",
+            "recording_facts",
+        ]
+    );
+    // A phase is its two reads of the clock, one second apart; the facts also wait for the
+    // library, 9 and 19 seconds.
+    for timing in &record.phases {
+        let expected = match timing.phase {
+            "take_facts" => 10,
+            "recording_facts" => 20,
+            _ => 1,
+        };
+        assert_eq!(
+            timing.elapsed,
+            Duration::from_secs(expected),
+            "{}",
+            timing.phase
+        );
+    }
+    assert_eq!(record.stored, StoredAs::Flac);
+    assert_eq!(record.bytes, len);
+    // From the take's first read of the clock to its last: two reads for each of the phases, one
+    // for each end, and the 28 seconds of the library.
+    assert_eq!(
+        record.total,
+        Duration::from_secs(2 * phases.len() as u64 + 1 + 28)
+    );
+
+    let done = probe.progress.last().unwrap().last_done.clone().unwrap();
+    assert_eq!(
+        done,
+        DoneTake {
+            name: "260314_0102.wav".into(),
+            stored: StoredAs::Flac,
+            bytes: ByteSize::new(len),
+            seconds: record.total.as_secs(),
+        }
+    );
+}
+
+#[test]
+fn a_wav_kept_as_it_is_carries_the_phases_the_encoder_got_to_and_its_own() {
+    let rig = Rig::new(&[three_channel_take("260314_0098.wav", 0)]);
+    let clock = Arc::new(retry::FakeClock::ticking(Duration::from_secs(1)));
+    let mut probe = Probe::default();
+    finished(importer_on(&rig, &clock).run_once(&rig.target, &rig.control, &mut probe));
+
+    let [record] = probe.records.as_slice() else {
+        panic!("expected one take, got {:?}", probe.records);
+    };
+    assert_eq!(
+        names_of(record),
+        [
+            "copy",
+            "sync",
+            "read_source",
+            "rehash",
+            "identify",
+            "promote",
+            "take_facts",
+            "recording_facts"
+        ]
+    );
+    assert_eq!(record.stored, StoredAs::Wav);
+    let done = probe.progress.last().unwrap().last_done.clone().unwrap();
+    assert_eq!(done.stored, StoredAs::Wav);
+}
+
+#[test]
+fn a_take_stored_already_carries_its_copy_and_its_import_record_only() {
+    let rig = Rig::new(&two_recordings());
+    finished(run(&rig));
+    write_card_file(
+        rig.card.path(),
+        &CardFileSpec::new("260314_0120.wav", FULL_FRAMES, 1, 7_200),
+    );
+    let clock = Arc::new(retry::FakeClock::ticking(Duration::from_secs(1)));
+    let mut probe = Probe::default();
+    finished(importer_on(&rig, &clock).run_once(&rig.target, &rig.control, &mut probe));
+
+    let [record] = probe.records.as_slice() else {
+        panic!("expected one take, got {:?}", probe.records);
+    };
+    assert_eq!(&names_of(record)[..3], ["copy", "sync", "take_facts"]);
+    assert!(!names_of(record).contains(&"encode"));
+    assert_eq!(record.stored, StoredAs::Flac);
+}

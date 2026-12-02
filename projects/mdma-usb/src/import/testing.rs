@@ -4,7 +4,7 @@
 use super::control::ImportControl;
 use super::library::fake::FakeLibrary;
 use super::worker::ImportSupervisor;
-use super::{Aborted, ImportTarget, Importer, Observer, Step, StoreFactory};
+use super::{Aborted, ImportTarget, Importer, Observer, Step, StoreFactory, TakeRecord};
 use crate::hardware::fake::FakeHardware;
 use crate::hardware::Mounts;
 use crate::poller::Poller;
@@ -281,6 +281,8 @@ fn names(dir: &Path) -> Vec<String> {
 pub struct Probe {
     pub steps: Vec<(Step, String)>,
     pub progress: Vec<ImportProgress>,
+    /// What each completed take cost, in the order they completed.
+    pub records: Vec<TakeRecord>,
     /// Stop the run when this step of this take (a file name) is reached.
     abort_at: Option<(Step, &'static str)>,
     /// Called with every progress report.
@@ -332,6 +334,10 @@ impl Observer for Probe {
             on_progress(progress);
         }
         self.progress.push(progress.clone());
+    }
+
+    fn take_done(&mut self, record: &TakeRecord) {
+        self.records.push(record.clone());
     }
 
     fn reached(&mut self, step: Step, take: &str) -> Result<(), Aborted> {

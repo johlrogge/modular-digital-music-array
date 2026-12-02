@@ -10,7 +10,8 @@
 use crate::duration::Precision;
 use color_eyre::Result;
 use recordings_protocol::{
-    ImportError, ImportProgress, ImportStatus, ImportSummary, Phase, TakeFailure,
+    DoneTake, ImportError, ImportProgress, ImportStatus, ImportSummary, Phase, StoredAs,
+    TakeFailure,
 };
 use std::time::Duration;
 use storage_primitives::ByteSize;
@@ -100,6 +101,29 @@ pub(crate) fn take_line(progress: &ImportProgress, rate: Option<f64>) -> Option<
             current.number, progress.takes_new, current.name
         ),
     ))
+}
+
+/// The line for a take that was completed: `stored 260302_0090.wav  FLAC 1.3 GB  5m31s`.
+pub(crate) fn stored_line(done: &DoneTake) -> String {
+    let kind = match done.stored {
+        StoredAs::Flac => "FLAC",
+        StoredAs::Wav => "WAV",
+    };
+    format!(
+        "stored {}  {kind} {}  {}",
+        done.name,
+        done.bytes,
+        duration_text(done.seconds)
+    )
+}
+
+/// The stored line for the latest of `new` takes done since the last look: the others are only
+/// counted, since the node tells of the last one.
+fn new_takes_line(latest: &DoneTake, new: usize) -> String {
+    match new {
+        0 | 1 => stored_line(latest),
+        more => format!("{} (and {} more)", stored_line(latest), more - 1),
+    }
 }
 
 fn failure_lines(failed: &[TakeFailure]) -> Vec<String> {
@@ -356,6 +380,16 @@ pub(crate) fn follow(
 ) -> Result<Followed> {
     let mut rate = Rate::default();
     let mut header_said = false;
+    // How many takes were done at the last look: what is new since then is said once.
+    let mut takes_seen: Option<usize> = None;
+    let mut say_new = |takes_done: usize, last: Option<&DoneTake>, out: &mut dyn FnMut(Output)| {
+        if let (Some(seen), Some(done)) = (takes_seen, last) {
+            if takes_done > seen {
+                out(Output::Line(new_takes_line(done, takes_done - seen)));
+            }
+        }
+        takes_seen = Some(takes_done);
+    };
     let mut status = first;
     loop {
         match &status {
@@ -364,24 +398,30 @@ pub(crate) fn follow(
                     header_said = true;
                     out(Output::Line(header_line(progress)));
                 }
+                say_new(progress.takes_done, progress.last_done.as_ref(), out);
                 let speed = rate.observe(clock.now(), progress.bytes_done.bytes());
                 if let Some((key, text)) = take_line(progress, speed) {
                     out(Output::Live { key, text });
                 }
             }
             ImportStatus::Finished(summary) => {
+                say_new(summary.takes_done, summary.last_done.as_ref(), out);
                 summary_lines(summary)
                     .into_iter()
                     .for_each(|l| out(Output::Line(l)));
                 return Ok(Followed::Finished);
             }
             ImportStatus::Stopped(progress) => {
+                say_new(progress.takes_done, progress.last_done.as_ref(), out);
                 stopped_lines(progress)
                     .into_iter()
                     .for_each(|l| out(Output::Line(l)));
                 return Ok(Followed::Stopped);
             }
             ImportStatus::Failed { error, progress } => {
+                if let Some(progress) = progress {
+                    say_new(progress.takes_done, progress.last_done.as_ref(), out);
+                }
                 failed_lines(error, progress.as_ref())
                     .into_iter()
                     .for_each(|l| out(Output::Line(l)));
@@ -471,6 +511,7 @@ mod tests {
             current,
             failed: vec![],
             started_at: "2026-12-02T10:00:00Z".parse().unwrap(),
+            last_done: None,
         }
     }
 
@@ -504,6 +545,7 @@ mod tests {
             conflicts: vec![],
             started_at: "2026-12-02T10:00:00Z".parse().unwrap(),
             finished_at: "2026-12-02T11:58:10Z".parse().unwrap(),
+            last_done: None,
         }
     }
 
@@ -820,6 +862,178 @@ mod tests {
         );
         assert!(matches!(outputs[0], Output::Line(_)));
         assert!(matches!(outputs[1], Output::Live { .. }));
+    }
+
+    fn done_take(name: &str, stored: StoredAs, bytes: u64, seconds: u64) -> DoneTake {
+        DoneTake {
+            name: name.into(),
+            stored,
+            bytes: ByteSize::new(bytes),
+            seconds,
+        }
+    }
+
+    #[test]
+    fn a_completed_take_says_what_it_became_how_big_and_how_long_it_took() {
+        assert_eq!(
+            stored_line(&done_take(
+                "260302_0090.wav",
+                StoredAs::Flac,
+                1_300_000_000,
+                331
+            )),
+            "stored 260302_0090.wav  FLAC 1.3 GB  5m31s"
+        );
+        assert_eq!(
+            stored_line(&done_take("260302_0091.wav", StoredAs::Wav, 52_000_000, 9)),
+            "stored 260302_0091.wav  WAV 52 MB  9s"
+        );
+    }
+
+    /// A running status with `takes_done` takes done, the last of which is `last`.
+    fn running_with(takes_done: usize, last: Option<DoneTake>) -> ImportStatus {
+        let mut p = progress(None);
+        p.takes_done = takes_done;
+        p.last_done = last;
+        ImportStatus::Running(p)
+    }
+
+    #[test]
+    fn following_says_a_stored_line_each_time_the_count_of_done_takes_grows() {
+        let first = done_take("260302_0090.wav", StoredAs::Flac, 1_300_000_000, 331);
+        let second = done_take("260302_0091.wav", StoredAs::Wav, 52_000_000, 9);
+        let (_, outputs, _, _) = followed(
+            vec![
+                // Already two done when the following began: nothing new to say of them.
+                running_with(2, Some(done_take("260302_0089.wav", StoredAs::Flac, 1, 1))),
+                running_with(2, Some(done_take("260302_0089.wav", StoredAs::Flac, 1, 1))),
+                running_with(3, Some(first)),
+                running_with(3, None),
+                running_with(4, Some(second)),
+                ImportStatus::Finished(summary()),
+            ],
+            100,
+        );
+        let said: Vec<String> = outputs
+            .iter()
+            .filter_map(|o| match o {
+                Output::Line(text) if text.starts_with("stored ") => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            said,
+            [
+                "stored 260302_0090.wav  FLAC 1.3 GB  5m31s",
+                "stored 260302_0091.wav  WAV 52 MB  9s",
+            ]
+        );
+    }
+
+    /// The lines said, in order, whatever kind they are.
+    fn said_lines(outputs: &[Output]) -> Vec<String> {
+        outputs
+            .iter()
+            .map(|o| match o {
+                Output::Line(text) | Output::Live { text, .. } => text.clone(),
+            })
+            .collect()
+    }
+
+    fn stored_lines(outputs: &[Output]) -> Vec<String> {
+        said_lines(outputs)
+            .into_iter()
+            .filter(|text| text.starts_with("stored "))
+            .collect()
+    }
+
+    #[test]
+    fn the_final_take_of_an_import_that_goes_straight_to_finished_is_said_once_before_the_summary()
+    {
+        let earlier = done_take("260302_0089.wav", StoredAs::Flac, 1, 1);
+        let last = done_take("260302_0090.wav", StoredAs::Flac, 1_300_000_000, 331);
+        let mut finished = summary();
+        finished.takes_done = 3;
+        finished.last_done = Some(last);
+        let (how, outputs, _, _) = followed(
+            vec![
+                running_with(2, Some(earlier.clone())),
+                running_with(2, Some(earlier)),
+                ImportStatus::Finished(finished),
+            ],
+            100,
+        );
+        assert_eq!(how, Followed::Finished);
+        assert_eq!(
+            stored_lines(&outputs),
+            ["stored 260302_0090.wav  FLAC 1.3 GB  5m31s"]
+        );
+        let lines = said_lines(&outputs);
+        let stored = lines.iter().position(|l| l.starts_with("stored ")).unwrap();
+        assert!(lines[stored + 1].starts_with("Imported "), "{lines:?}");
+    }
+
+    #[test]
+    fn a_finished_import_that_did_no_new_take_since_the_last_look_says_no_stored_line() {
+        let last = done_take("260302_0090.wav", StoredAs::Flac, 1, 1);
+        let mut finished = summary();
+        finished.takes_done = 2;
+        finished.last_done = Some(last.clone());
+        let (_, outputs, _, _) = followed(
+            vec![
+                running_with(2, Some(last)),
+                ImportStatus::Finished(finished),
+            ],
+            100,
+        );
+        assert_eq!(stored_lines(&outputs), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_stop_and_a_failure_say_the_take_they_completed_last() {
+        let last = done_take("260302_0090.wav", StoredAs::Wav, 52_000_000, 9);
+        let mut stopped = progress(None);
+        stopped.takes_done = 3;
+        stopped.last_done = Some(last.clone());
+        let (_, outputs, _, _) = followed(
+            vec![
+                running_with(2, None),
+                ImportStatus::Stopped(stopped.clone()),
+            ],
+            100,
+        );
+        assert_eq!(
+            stored_lines(&outputs),
+            ["stored 260302_0090.wav  WAV 52 MB  9s"]
+        );
+        let (_, outputs, _, _) = followed(
+            vec![
+                running_with(2, None),
+                ImportStatus::Failed {
+                    error: ImportError::CardRemoved,
+                    progress: Some(stopped),
+                },
+            ],
+            100,
+        );
+        assert_eq!(stored_lines(&outputs).len(), 1);
+    }
+
+    #[test]
+    fn when_several_takes_were_done_between_two_looks_the_latest_is_said_and_the_rest_counted() {
+        let latest = done_take("260302_0094.wav", StoredAs::Flac, 1_300_000_000, 331);
+        let (_, outputs, _, _) = followed(
+            vec![
+                running_with(2, None),
+                running_with(5, Some(latest)),
+                ImportStatus::Finished(summary()),
+            ],
+            100,
+        );
+        assert_eq!(
+            stored_lines(&outputs),
+            ["stored 260302_0094.wav  FLAC 1.3 GB  5m31s (and 2 more)"]
+        );
     }
 
     #[test]

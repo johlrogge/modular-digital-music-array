@@ -669,6 +669,7 @@ mod tests {
             }),
             failed: vec![],
             started_at: "2026-12-02T10:00:00Z".parse().unwrap(),
+            last_done: None,
         }
     }
 
@@ -683,6 +684,7 @@ mod tests {
             conflicts: vec![],
             started_at: "2026-12-02T10:00:00Z".parse().unwrap(),
             finished_at: "2026-12-02T11:58:10Z".parse().unwrap(),
+            last_done: None,
         }
     }
 

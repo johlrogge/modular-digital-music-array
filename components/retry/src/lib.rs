@@ -34,35 +34,64 @@ impl Clock for RealClock {
 }
 
 /// A clock that only moves when told: sleeping advances it, nothing waits.
+///
+/// Shareable between threads (an `Arc<FakeClock>` can be held by the code under test and by the
+/// test that moves it). A [`ticking`](FakeClock::ticking) one also moves by a fixed step each
+/// time it is read, for code that times pieces of work by reading the clock before and after.
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Default)]
 pub struct FakeClock {
-    now: std::cell::Cell<Duration>,
-    slept: std::cell::RefCell<Vec<Duration>>,
+    state: std::sync::Mutex<FakeState>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Default)]
+struct FakeState {
+    now: Duration,
+    tick: Duration,
+    slept: Vec<Duration>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
 impl FakeClock {
+    /// A clock that moves by `step` after every read of [`Clock::elapsed`].
+    pub fn ticking(step: Duration) -> Self {
+        Self {
+            state: std::sync::Mutex::new(FakeState {
+                tick: step,
+                ..FakeState::default()
+            }),
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, FakeState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     /// Let `duration` pass without a sleep: the time an attempt itself took.
     pub fn advance(&self, duration: Duration) {
-        self.now.set(self.now.get() + duration);
+        self.state().now += duration;
     }
 
     /// The sleeps so far, in order.
     pub fn slept(&self) -> Vec<Duration> {
-        self.slept.borrow().clone()
+        self.state().slept.clone()
     }
 }
 
 #[cfg(any(test, feature = "test-support"))]
 impl Clock for FakeClock {
     fn elapsed(&self) -> Duration {
-        self.now.get()
+        let mut state = self.state();
+        let (now, tick) = (state.now, state.tick);
+        state.now = now + tick;
+        now
     }
 
     fn sleep(&self, duration: Duration) {
-        self.advance(duration);
-        self.slept.borrow_mut().push(duration);
+        let mut state = self.state();
+        state.now += duration;
+        state.slept.push(duration);
     }
 }
 
@@ -322,6 +351,21 @@ mod tests {
         assert_eq!(startup().delay(0), ms(500));
         assert_eq!(startup().delay(3), secs(4));
         assert_eq!(startup().delay(99), secs(4));
+    }
+
+    #[test]
+    fn a_ticking_clock_moves_by_its_step_each_time_it_is_read() {
+        let clock = FakeClock::ticking(secs(3));
+        assert_eq!(clock.elapsed(), secs(0));
+        assert_eq!(clock.elapsed(), secs(3));
+        clock.advance(secs(10));
+        clock.sleep(secs(1));
+        assert_eq!(clock.elapsed(), secs(17));
+        assert_eq!(
+            FakeClock::default().elapsed(),
+            secs(0),
+            "no step by default"
+        );
     }
 
     #[test]

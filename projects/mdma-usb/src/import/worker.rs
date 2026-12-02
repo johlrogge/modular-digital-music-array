@@ -127,6 +127,7 @@ impl<H: Hardware + 'static> ImportSupervisor<H> {
             current: None,
             failed: Vec::new(),
             started_at: self.importer.now(),
+            last_done: None,
         });
         *self.status() = started.clone();
 

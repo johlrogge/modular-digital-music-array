@@ -8,6 +8,7 @@
 
 use chrono::{DateTime, Utc};
 use music_primitives::RecordingId;
+pub use recordings_facts::StoredAs;
 use serde::{Deserialize, Serialize};
 use storage_primitives::ByteSize;
 use thiserror::Error;
@@ -37,6 +38,8 @@ pub enum RecordingsRequest {
 /// Answers to a [`RecordingsRequest`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op")]
+// A response is built and read once per request: the status's size costs nothing worth boxing.
+#[allow(clippy::large_enum_variant)]
 pub enum RecordingsResponse {
     ImportStatus { status: ImportStatus },
     Error { error: ImportError },
@@ -87,6 +90,23 @@ pub struct ImportProgress {
     /// The takes that could not be imported; their recordings stop there for this run.
     pub failed: Vec<TakeFailure>,
     pub started_at: DateTime<Utc>,
+    /// The take that was completed last, set each time `takes_done` grows. Absent before the
+    /// first take is done, and from a node that does not report it.
+    #[serde(default)]
+    pub last_done: Option<DoneTake>,
+}
+
+/// A take that was imported: what it became and what it cost.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoneTake {
+    /// The file name on the card.
+    pub name: String,
+    /// How it is held: a FLAC, or the WAV as it was.
+    pub stored: StoredAs,
+    /// The bytes copied from the card.
+    pub bytes: ByteSize,
+    /// How long the take took from copying to its facts written, in whole seconds.
+    pub seconds: u64,
 }
 
 /// The take being worked on, and what is being done to it.
@@ -145,6 +165,10 @@ pub struct ImportSummary {
     pub conflicts: Vec<ChainConflict>,
     pub started_at: DateTime<Utc>,
     pub finished_at: DateTime<Utc>,
+    /// The take that was completed last (as in [`ImportProgress::last_done`]), so that a client
+    /// that saw the import go from running to finished still learns of its final take.
+    #[serde(default)]
+    pub last_done: Option<DoneTake>,
 }
 
 /// Why an import did not start or did not end well.
@@ -209,6 +233,12 @@ mod tests {
             }),
             failed: vec![],
             started_at: "2026-12-02T10:00:00Z".parse().unwrap(),
+            last_done: Some(DoneTake {
+                name: "260302_0090.wav".into(),
+                stored: StoredAs::Flac,
+                bytes: ByteSize::new(2_100_000_000),
+                seconds: 331,
+            }),
         }
     }
 
@@ -263,6 +293,7 @@ mod tests {
             }],
             started_at: "2026-12-02T10:00:00Z".parse().unwrap(),
             finished_at: "2026-12-02T12:00:00Z".parse().unwrap(),
+            last_done: None,
         };
         for status in [
             ImportStatus::Idle,
@@ -287,6 +318,61 @@ mod tests {
         );
         assert!(ImportStatus::Running(progress()).is_running());
         assert!(!ImportStatus::Idle.is_running());
+    }
+
+    #[test]
+    fn the_last_done_take_round_trips_and_a_status_without_it_still_reads() {
+        let with = progress();
+        let json = serde_json::to_value(&with).unwrap();
+        assert_eq!(
+            json["last_done"],
+            json!({
+                "name": "260302_0090.wav",
+                "stored": "flac",
+                "bytes": serde_json::to_value(ByteSize::new(2_100_000_000)).unwrap(),
+                "seconds": 331
+            })
+        );
+        round_trip(&with);
+
+        // Absent: from a node that does not report it, and before the first take is done.
+        let mut without = progress();
+        without.last_done = None;
+        round_trip(&without);
+        let mut old = serde_json::to_value(&with).unwrap();
+        old.as_object_mut().unwrap().remove("last_done");
+        let read: ImportProgress = serde_json::from_value(old).unwrap();
+        assert_eq!(read, without);
+
+        let wav = DoneTake {
+            name: "260302_0091.wav".into(),
+            stored: StoredAs::Wav,
+            bytes: ByteSize::new(1),
+            seconds: 0,
+        };
+        round_trip(&wav);
+    }
+
+    #[test]
+    fn a_summary_carries_the_last_done_take_and_reads_without_it() {
+        let summary = ImportSummary {
+            device: device(),
+            device_name: "DR-40X".into(),
+            takes_done: 25,
+            takes_known: 0,
+            bytes_done: ByteSize::new(1),
+            failed: vec![],
+            conflicts: vec![],
+            started_at: "2026-12-02T10:00:00Z".parse().unwrap(),
+            finished_at: "2026-12-02T12:00:00Z".parse().unwrap(),
+            last_done: progress().last_done,
+        };
+        round_trip(&summary);
+        let mut json = serde_json::to_value(&summary).unwrap();
+        assert_eq!(json["last_done"]["name"], json!("260302_0090.wav"));
+        json.as_object_mut().unwrap().remove("last_done");
+        let read: ImportSummary = serde_json::from_value(json).unwrap();
+        assert_eq!(read.last_done, None);
     }
 
     fn uuid_from(n: u128) -> uuid::Uuid {
