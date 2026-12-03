@@ -46,7 +46,8 @@ mod recording_set;
 /// Recordings the node holds, imported from recorders
 ///
 /// Lists the recordings and their files, imports a recorder's card, names and describes a
-/// recording, and exports one as a normalized file for sharing.
+/// recording, and exports one as a normalized file for sharing. `list` shows each recording's id,
+/// which `set` and `export` take.
 ///
 /// # Examples
 ///

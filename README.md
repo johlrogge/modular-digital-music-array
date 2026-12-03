@@ -82,9 +82,10 @@ mdma recordings import              # "take ~X left · all ~Y left", "(N encodin
 mdma recordings import --take FILE  # one recording (all chained parts of it), not the whole card — new in 0.49.0
 mdma recordings import --status
 mdma recordings import --stop       # abandons a copy in progress; an encode in progress finishes
-mdma recordings list                # by recorder-clock time; --json for scripts
+mdma recordings list                # by recorder-clock time, each with "id 1b2c3d4e"; --json for scripts
 
-# Name and describe a recording (the start of its id, as `list` shows it); the options left out
+# Name and describe a recording (its id: the 8 characters after `id` in `list`, or enough of the
+# start to be unique); the options left out
 # stay as they are. The cover is a JPEG or PNG of at most 20 MB, sent to the node. `list` shows
 # the title — new in 0.50.0
 mdma recordings set 1b2c3d4e --title "Friday night" --artist "DJ Roger" --genre Techno

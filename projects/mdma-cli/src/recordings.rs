@@ -95,7 +95,7 @@ fn recording_line(recording: &RecordingInfo) -> String {
         .as_ref()
         .map_or(String::new(), |title| format!("  {title}"));
     format!(
-        "{}  {}  {}  {device}  {}{cut_short}{title}",
+        "{}  {}  {}  {device}  id {}{cut_short}{title}",
         recorded_text(recording.recorded.as_ref()),
         length_text(recording.duration_ms),
         plural(recording.parts.len(), "part"),
@@ -154,8 +154,8 @@ fn list_with(library: &LibraryBackend, json: JsonArg) -> Result<String> {
 /// List the recordings the node holds
 ///
 /// Newest first. Each recording shows when it was made on the recorder's own clock, how
-/// long it is, how many files make it, the recorder and the start of its id; its files
-/// follow, indented. A recording marked (cut short) ends in a file whose continuation the
+/// long it is, how many files make it, the recorder and the start of its id, labelled `id`
+/// (`mdma recordings set` and `export` take it); its files follow, indented. A recording marked (cut short) ends in a file whose continuation the
 /// card did not hold.
 ///
 /// # Examples
@@ -546,7 +546,7 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "2026-03-14 23:11 (recorder clock)  2h20m  3 parts  DR-40X  1b2c3d4e",
+                "2026-03-14 23:11 (recorder clock)  2h20m  3 parts  DR-40X  id 1b2c3d4e",
                 "  260314_0099.wav  1:02:06  FLAC  1.4 GB",
                 "  260314_0100.wav  1:02:06  FLAC  1.4 GB",
                 "  260314_0101.wav  0:16:40  WAV  1.4 GB",
@@ -569,7 +569,7 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "2026-03-14 23:11 (recorder clock)  ?  2 parts  DR-40X  1b2c3d4e",
+                "2026-03-14 23:11 (recorder clock)  ?  2 parts  DR-40X  id 1b2c3d4e",
                 "  260314_0099.wav  1:02:06  FLAC  1.4 GB",
                 "  260314_0100.wav  -  WAV  1.4 GB",
             ]
@@ -584,7 +584,7 @@ mod tests {
         let lines = list_lines(&[titled]);
         assert_eq!(
             lines[0],
-            "2026-03-14 23:11 (recorder clock)  2h20m  3 parts  DR-40X  1b2c3d4e (cut short)  Friday night"
+            "2026-03-14 23:11 (recorder clock)  2h20m  3 parts  DR-40X  id 1b2c3d4e (cut short)  Friday night"
         );
     }
 
@@ -599,7 +599,7 @@ mod tests {
         let lines = list_lines(&[recording(at, true, true, one)]);
         assert_eq!(
             lines[0],
-            "2026-03-14 23:11 (recorder clock)  1h02m  1 part  DR-40X  1b2c3d4e (cut short)"
+            "2026-03-14 23:11 (recorder clock)  1h02m  1 part  DR-40X  id 1b2c3d4e (cut short)"
         );
     }
 
@@ -609,7 +609,7 @@ mod tests {
         let lines = list_lines(&[recording(date, true, false, three_parts())]);
         assert_eq!(
             lines[0],
-            "2026-03-14 (recorder clock)  2h20m  3 parts  DR-40X  1b2c3d4e"
+            "2026-03-14 (recorder clock)  2h20m  3 parts  DR-40X  id 1b2c3d4e"
         );
     }
 
@@ -625,7 +625,7 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "date unknown  ?  1 part  unknown recorder  1b2c3d4e",
+                "date unknown  ?  1 part  unknown recorder  id 1b2c3d4e",
                 format!(
                     "  sha256:{} (no import record)  -  ?  ?",
                     &"ab".repeat(32)[..12]
@@ -739,6 +739,23 @@ mod tests {
         assert!(text.contains("recorder's own clock"), "{text}");
         assert!(text.contains("mdma recordings list --json"), "{text}");
         assert!(text.contains("--json"), "{text}");
+    }
+
+    #[test]
+    fn the_group_help_says_where_the_id_comes_from() {
+        let text = help(&["recordings", "--help"]);
+        let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            flat.contains("`list` shows each recording's id, which `set` and `export` take"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_list_help_says_the_id_is_labelled() {
+        let text = help(&["recordings", "list", "--help"]);
+        let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains("labelled `id`"), "{text}");
     }
 
     // -----------------------------------------------------------------------------------------

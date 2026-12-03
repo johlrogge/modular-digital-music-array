@@ -64,7 +64,7 @@ impl FromStr for RecordingIdPrefix {
     }
 }
 
-/// The recording to change: the start of its id, as `mdma recordings list` shows it
+/// The recording: its id from `mdma recordings list` (the 8 characters after `id`), or enough of its start to be unique
 #[derive(Debug, Clone, PartialEq, Eq, Arg)]
 #[arg(positional = "ID")]
 pub(crate) struct RecordingRefArg(pub RecordingIdPrefix);
@@ -223,7 +223,7 @@ pub(crate) fn resolve(
             prefix.as_str()
         )),
         several => Err(eyre!(
-            "{} starts {} recordings ({}); give more of the id",
+            "{} starts {} recordings ({}); give more of the id, as `mdma recordings list` shows it",
             prefix.as_str(),
             several.len(),
             several
@@ -535,7 +535,7 @@ mod tests {
             "--date=DATE The day it is published under, as YYYY-MM-DD",
             "--description=TEXT A description, which may run over lines",
             "--cover=FILE A cover image: a JPEG or PNG of at most 20 MB",
-            "ID The recording to change: the start of its id, as `mdma recordings list`",
+            "ID The recording: its id from `mdma recordings list` (the 8 characters after `id`), or enough of its start to be unique",
             "-h, --help",
         ] {
             assert!(rows.contains(wanted), "{wanted}: {text}");
@@ -624,7 +624,9 @@ mod tests {
         let text = failure_text(resolve(&recordings, &prefix("1b2c")));
         assert_eq!(
             text,
-            format!("1b2c starts 2 recordings ({one}, {two}); give more of the id")
+            format!(
+                "1b2c starts 2 recordings ({one}, {two}); give more of the id, as `mdma recordings list` shows it"
+            )
         );
         assert_eq!(
             failure_text(resolve(&[], &prefix("1b2c"))),
