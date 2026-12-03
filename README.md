@@ -84,6 +84,25 @@ mdma recordings import --status
 mdma recordings import --stop       # abandons a copy in progress; an encode in progress finishes
 mdma recordings list                # by recorder-clock time; --json for scripts
 
+# Name and describe a recording (the start of its id, as `list` shows it); the options left out
+# stay as they are. The cover is a JPEG or PNG of at most 20 MB, sent to the node. `list` shows
+# the title — new in 0.50.0
+mdma recordings set 1b2c3d4e --title "Friday night" --artist "DJ Roger" --genre Techno
+mdma recordings set 1b2c3d4e --date 2026-03-14 --cover ./cover.jpg
+
+# Export a recording as one normalized file, for sharing (e.g. SoundCloud). The node joins the
+# parts sample-exactly, brings the peak to -3 dBFS (--normalize none|peak|peak:<dBFS>), converts and
+# tags it (title, artist, date, genre, description, cover), then the file is downloaded, with resume,
+# to the current directory as "<artist> - <title>.<ext>". Default: FLAC, at most 48 kHz and 24 bits.
+# Formats flac|wav|aiff|mp3, with --rate, --depth, --bitrate. The render runs at background priority,
+# never alongside an import, and is cached, so asking again is instant. Ctrl-C stops the render, or
+# keeps a resumable part during the download. It warns when the file will be over 4 GB (SoundCloud's
+# limit per file). Needs ffmpeg on the node (mdma-usb) — new in 0.50.0
+mdma recordings export 1b2c3d4e
+mdma recordings export 1b2c3d4e --format mp3 --bitrate 192
+mdma recordings export 1b2c3d4e --format wav --depth 16 --normalize peak:-1 -o ~/soundcloud
+mdma recordings export 1b2c3d4e --format aiff --rate keep --depth keep --normalize none
+
 # Check Bandcamp for changed items; runs as a background job on the node — new in 0.37.0
 mdma source bandcamp check-updates
 
@@ -298,7 +317,7 @@ Quick install is at the [top](#install). Every `vX.Y.Z` release publishes `mdma-
 
 ```bash
 # Install a specific release
-curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s v0.49.0
+curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s v0.50.0
 
 # Install to a user-writable location (no sudo)
 curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | MDMA_INSTALL_DIR=~/.local/bin bash

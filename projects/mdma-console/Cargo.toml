@@ -22,6 +22,8 @@ gateway-client = { path = "../../components/gateway_client" }
 mdma-client = { path = "../../components/mdma_client" }
 source-protocol = { path = "../../components/source_protocol" }
 playlist-import = { workspace = true }
+recordings-facts = { workspace = true }
+recordings-protocol = { workspace = true }
 event-protocol = { path = "../../components/event_protocol" }
 nng-transport = { path = "../../components/nng_transport" }
 media-protocol = { path = "../../components/media_protocol" }
@@ -41,9 +43,11 @@ askama = "0.12"
 tower-http = { version = "0.5", features = ["fs", "compression-gzip"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
+tokio-util = { workspace = true, features = ["io"] }
 
 [dev-dependencies]
 pretty_assertions = "1"
 rstest = "0.26"
-tower = { version = "0.5", features = ["util"] }
+storage_primitives = { workspace = true }
 flate2 = "1"

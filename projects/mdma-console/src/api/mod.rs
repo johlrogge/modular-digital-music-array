@@ -5,7 +5,7 @@ use axum::{
     extract::DefaultBodyLimit,
     http::StatusCode,
     response::{IntoResponse, Json, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
     Router,
 };
 use gateway_client::Response as PlaybackResponse;
@@ -23,6 +23,7 @@ pub mod library;
 pub mod marks;
 pub mod player;
 pub mod playlists;
+pub mod recordings;
 pub mod sources;
 pub mod system;
 pub mod timeline;
@@ -91,6 +92,16 @@ pub fn routes() -> Router<Arc<AppState>> {
             post(playlists::link).delete(playlists::unlink),
         )
         .route("/api/playlists/:name/sync", post(playlists::sync))
+        // A recording's cover image (ADR-039): about no one recording until it is stated as a fact.
+        .route(
+            "/api/recordings/covers",
+            put(recordings::put_cover).layer(DefaultBodyLimit::max(recordings::COVER_MAX_BYTES)),
+        )
+        // The file of a finished render, by the key its status gave (ADR-039 §9.1).
+        .route(
+            "/api/recordings/:id/renders/:key",
+            get(recordings::download_render),
+        )
         .route("/api/inbox", get(system::inbox))
         .route("/api/inbox/delete", post(inbox::delete))
         .route("/api/inbox/ingest", post(inbox::ingest))

@@ -152,6 +152,178 @@ impl Db for Volume {
     }
 }
 
+/// A gain in dB: 0 dB leaves a signal as it is. Unlike [`Volume`] it may be positive (a quiet
+/// track brought up) and is `f64`, so that a sample-exact peak target survives the conversion.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "f64", into = "f64")]
+pub struct Gain(f64);
+
+impl Gain {
+    /// No change: the signal passes bit-exact.
+    pub const UNITY: Self = Self(0.0);
+
+    /// `db` must be finite.
+    pub fn new(db: f64) -> Result<Self, PlaybackError> {
+        if db.is_finite() {
+            Ok(Self(db))
+        } else {
+            Err(PlaybackError::ValueOutOfRange)
+        }
+    }
+
+    pub fn db(self) -> f64 {
+        self.0
+    }
+
+    /// The factor a sample is multiplied by: the one conversion from dB.
+    pub fn linear(self) -> f64 {
+        10.0f64.powf(self.0 / 20.0)
+    }
+
+    /// Whether this is exactly 0 dB.
+    pub fn is_unity(self) -> bool {
+        self.0 == 0.0
+    }
+}
+
+impl TryFrom<f64> for Gain {
+    type Error = PlaybackError;
+
+    fn try_from(value: f64) -> Result<Self, Self::Error> {
+        Gain::new(value)
+    }
+}
+
+impl From<Gain> for f64 {
+    fn from(g: Gain) -> f64 {
+        g.0
+    }
+}
+
+impl Display for Gain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:+.2} dB", self.0)
+    }
+}
+
+/// What analysis found in a piece of audio: the input to [`normalize_gain`]. Never stored as a
+/// gain, so a changed method or default never rewrites it. True peak and loudness are to come
+/// as further optional fields, hence `non_exhaustive`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct Measurements {
+    /// The largest absolute sample, as a fraction of full scale (1.0 is 0 dBFS).
+    pub sample_peak: f64,
+}
+
+impl Measurements {
+    /// `sample_peak` is a fraction of full scale: 0 (silence) and above 1.0 (a sample past the
+    /// nominal range) are legal; negative, NaN and infinite values are not.
+    pub fn from_sample_peak(sample_peak: f64) -> Result<Self, PlaybackError> {
+        if sample_peak.is_finite() && sample_peak >= 0.0 {
+            Ok(Self { sample_peak })
+        } else {
+            Err(PlaybackError::ValueOutOfRange)
+        }
+    }
+}
+
+/// A peak target in dBFS: from -96 up to -0.1. The ceiling leaves headroom, so that a gain that
+/// puts a peak on the target never takes a sample past the range of a 16-bit or deeper master
+/// (even with 2 LSB of rounding and dither on top). A number on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "f32", into = "f32")]
+pub struct Dbfs(f32);
+
+impl Dbfs {
+    const MIN: f32 = -96.0;
+    const MAX: f32 = -0.1;
+
+    /// The node default's built-in peak target (ADR-039 section 7.3).
+    pub const DEFAULT: Self = Self(-3.0);
+
+    pub fn new(dbfs: f32) -> Result<Self, PlaybackError> {
+        if (Self::MIN..=Self::MAX).contains(&dbfs) {
+            Ok(Self(dbfs))
+        } else {
+            Err(PlaybackError::ValueOutOfRange)
+        }
+    }
+
+    pub fn db(self) -> f32 {
+        self.0
+    }
+}
+
+impl TryFrom<f32> for Dbfs {
+    type Error = PlaybackError;
+
+    fn try_from(value: f32) -> Result<Self, Self::Error> {
+        Dbfs::new(value)
+    }
+}
+
+impl From<Dbfs> for f32 {
+    fn from(d: Dbfs) -> f32 {
+        d.0
+    }
+}
+
+/// How the gain of a piece of audio is chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Normalize {
+    /// 0 dB: a bit-exact copy.
+    None,
+    /// The sample peak lands on `target`.
+    Peak { target: Dbfs },
+}
+
+impl Normalize {
+    /// Peak normalization to `dbfs`.
+    pub fn peak(dbfs: f32) -> Result<Self, PlaybackError> {
+        Ok(Normalize::Peak {
+            target: Dbfs::new(dbfs)?,
+        })
+    }
+}
+
+impl Default for Normalize {
+    /// Peak at -3 dBFS (ADR-039 section 7.3).
+    fn default() -> Self {
+        Normalize::Peak {
+            target: Dbfs::DEFAULT,
+        }
+    }
+}
+
+/// A gain this close to 0 dB is 0 dB. It is float noise only: the logarithm of a peak that was
+/// computed from the target does not come back as exactly the target, and that must not turn a
+/// bit-exact copy into a dithered one.
+const UNITY_SNAP_DB: f64 = 1e-9;
+
+/// The gain `normalize` asks for, given what was measured. The one function the playback path
+/// and the recording render share (ADR-039 section 7.3).
+///
+/// `Peak` gives `target - sample_peak` in dB. Silence has no peak to move, so it stays at 0 dB.
+pub fn normalize_gain(measurements: &Measurements, normalize: Normalize) -> Gain {
+    match normalize {
+        Normalize::None => Gain::UNITY,
+        Normalize::Peak { target } => {
+            let peak = measurements.sample_peak;
+            if peak == 0.0 {
+                return Gain::UNITY;
+            }
+            let db = f64::from(target.db()) - 20.0 * peak.log10();
+            if db.abs() < UNITY_SNAP_DB {
+                Gain::UNITY
+            } else {
+                Gain(db)
+            }
+        }
+    }
+}
+
 /// Longest source name accepted.
 const SOURCE_NAME_MAX_LEN: usize = 64;
 
@@ -399,6 +571,125 @@ mod tests {
                 result.is_err(),
                 "expected error for out-of-range dBFS value"
             );
+        }
+    }
+
+    mod normalize {
+        use super::*;
+        use rstest::rstest;
+
+        fn peak_target(db: f32) -> Normalize {
+            Normalize::peak(db).unwrap()
+        }
+
+        fn measured(peak: f64) -> Measurements {
+            Measurements::from_sample_peak(peak).unwrap()
+        }
+
+        fn db_of(linear: f64) -> f64 {
+            20.0 * linear.log10()
+        }
+
+        #[rstest]
+        #[case::loud(1.0)]
+        #[case::quiet(0.01)]
+        #[case::silence(0.0)]
+        fn none_is_zero_db(#[case] peak: f64) {
+            let gain = normalize_gain(&measured(peak), Normalize::None);
+            assert_eq!(gain, Gain::UNITY);
+            assert!(gain.is_unity());
+        }
+
+        #[rstest]
+        #[case::full_scale(1.0, -3.0)]
+        #[case::half(0.5, -3.0 - db_of(0.5))]
+        #[case::quiet(0.1, 17.0)]
+        #[case::minus_six(10f64.powf(-6.0 / 20.0), 3.0)]
+        fn peak_is_target_minus_peak(#[case] peak: f64, #[case] db: f64) {
+            let gain = normalize_gain(&measured(peak), peak_target(-3.0));
+            assert!((gain.db() - db).abs() < 1e-9, "{} vs {db}", gain.db());
+        }
+
+        #[test]
+        fn a_peak_already_at_the_target_is_exactly_zero_db() {
+            let at_target = 10f64.powf(-3.0 / 20.0);
+            let gain = normalize_gain(&measured(at_target), peak_target(-3.0));
+            assert!(gain.is_unity(), "{}", gain.db());
+        }
+
+        #[test]
+        fn a_peak_a_hair_off_the_target_is_not_snapped() {
+            // 1e-6 dB is real: only float noise is snapped.
+            let gain = normalize_gain(&measured(10f64.powf(-3.0 / 20.0 - 5e-8)), peak_target(-3.0));
+            assert!(!gain.is_unity());
+        }
+
+        #[test]
+        fn silence_stays_at_zero_db_and_a_peak_past_full_scale_is_brought_down() {
+            assert!(normalize_gain(&measured(0.0), peak_target(-3.0)).is_unity());
+            let gain = normalize_gain(&measured(2.0), peak_target(-3.0));
+            assert!((gain.db() - (-3.0 - db_of(2.0))).abs() < 1e-9);
+        }
+
+        #[rstest]
+        #[case::negative(-1.0)]
+        #[case::nan(f64::NAN)]
+        #[case::infinite(f64::INFINITY)]
+        fn a_peak_that_is_not_a_size_is_refused(#[case] peak: f64) {
+            assert!(Measurements::from_sample_peak(peak).is_err());
+        }
+
+        #[rstest]
+        #[case::floor(-96.0, true)]
+        #[case::default(-3.0, true)]
+        #[case::ceiling(-0.1, true)]
+        #[case::above(-0.05, false)]
+        #[case::full_scale(0.0, false)]
+        #[case::below(-96.5, false)]
+        #[case::nan(f32::NAN, false)]
+        fn a_peak_target_is_between_the_floor_and_a_tenth_of_a_db_below_full_scale(
+            #[case] db: f32,
+            #[case] ok: bool,
+        ) {
+            assert_eq!(Dbfs::new(db).is_ok(), ok);
+            assert_eq!(Normalize::peak(db).is_ok(), ok);
+            assert_eq!(serde_json::from_str::<Dbfs>(&db.to_string()).is_ok(), ok);
+        }
+
+        #[test]
+        fn a_peak_target_is_a_number_on_the_wire() {
+            let target = Dbfs::new(-6.0).unwrap();
+            assert_eq!(serde_json::to_string(&target).unwrap(), "-6.0");
+        }
+
+        #[test]
+        fn the_default_is_peak_minus_three() {
+            assert_eq!(Normalize::default(), peak_target(-3.0));
+        }
+
+        #[test]
+        fn gain_converts_to_a_linear_factor() {
+            assert_eq!(Gain::UNITY.linear(), 1.0);
+            assert!((Gain::new(-6.0).unwrap().linear() - 0.501_187).abs() < 1e-6);
+            assert!((Gain::new(20.0).unwrap().linear() - 10.0).abs() < 1e-12);
+        }
+
+        #[test]
+        fn gain_refuses_what_is_not_a_number_and_round_trips() {
+            assert!(Gain::new(f64::NAN).is_err());
+            assert!(Gain::new(f64::INFINITY).is_err());
+            let g = Gain::new(3.5).unwrap();
+            let json = serde_json::to_string(&g).unwrap();
+            assert_eq!(json, "3.5");
+            assert_eq!(serde_json::from_str::<Gain>(&json).unwrap(), g);
+        }
+
+        #[test]
+        fn normalize_round_trips_on_the_wire() {
+            for n in [Normalize::None, Normalize::default()] {
+                let json = serde_json::to_string(&n).unwrap();
+                assert_eq!(serde_json::from_str::<Normalize>(&json).unwrap(), n);
+            }
         }
     }
 

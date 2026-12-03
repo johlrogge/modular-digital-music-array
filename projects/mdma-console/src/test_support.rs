@@ -27,13 +27,18 @@ pub fn test_app() -> Router {
 
 /// The app state with its gateway client pointed at `gateway_addr`.
 pub fn test_state(gateway_addr: &str) -> Arc<AppState> {
+    test_state_in(gateway_addr, std::path::PathBuf::from("/nonexistent"))
+}
+
+/// As [`test_state`], with the music library at `music_root`.
+pub fn test_state_in(gateway_addr: &str, music_root: std::path::PathBuf) -> Arc<AppState> {
     let (tx, _) = tokio::sync::broadcast::channel(4);
     let mut state = AppState::new(
         "ipc:///nonexistent/library.sock".into(),
         gateway_addr.into(),
         SourceName::new("bandcamp").unwrap(),
         tx,
-        std::path::PathBuf::from("/nonexistent"),
+        music_root,
     );
     state.sources =
         crate::api::sources::SourcesCache::with_miss_refresh_after(TEST_MISS_REFRESH_AFTER);
@@ -47,6 +52,21 @@ pub const TEST_MISS_REFRESH_AFTER: Duration = Duration::from_millis(100);
 /// The whole application with its gateway client pointed at `gateway_addr`.
 pub fn test_app_with(gateway_addr: &str) -> Router {
     crate::app(test_state(gateway_addr))
+}
+
+/// The whole application with a dead gateway and the music library at `music_root`.
+pub fn test_app_in(music_root: &std::path::Path) -> Router {
+    crate::app(test_state_in(DEAD_GATEWAY, music_root.to_path_buf()))
+}
+
+/// PUT `body` to `path` on `app`.
+pub async fn send_put_bytes(app: Router, path: &str, body: Vec<u8>) -> Response {
+    let request = Request::builder()
+        .method("PUT")
+        .uri(path)
+        .body(Body::from(body))
+        .unwrap();
+    app.oneshot(request).await.unwrap()
 }
 
 /// GET `path` on `app`, optionally asking for an encoding (e.g. "gzip").

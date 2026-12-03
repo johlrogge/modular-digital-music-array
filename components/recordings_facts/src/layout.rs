@@ -5,7 +5,8 @@
 //! same paths and neither may depend on the importer.
 
 use crate::facts::StoredAs;
-use music_primitives::CanonicalHash;
+use crate::render_key::{ExportKey, MasterKey};
+use music_primitives::{CanonicalHash, RecordingId};
 use std::path::PathBuf;
 
 /// The take store under `root` (`/music/recordings` on a node).
@@ -17,6 +18,12 @@ pub struct TakeLayout {
 impl TakeLayout {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
+    }
+
+    /// The store of a node whose music library is at `music_root` (`/music`): `recordings/`
+    /// under it, where mdma-usb keeps it by default.
+    pub fn under_music(music_root: impl AsRef<std::path::Path>) -> Self {
+        Self::new(music_root.as_ref().join("recordings"))
     }
 
     /// `<root>/takes`: the verified takes, content-addressed.
@@ -40,6 +47,112 @@ impl TakeLayout {
     pub fn cache(&self) -> PathBuf {
         self.root.join("cache")
     }
+
+    /// `<cache>/<hex>.flac`: the FLAC master of a render.
+    pub fn master(&self, key: &MasterKey) -> PathBuf {
+        self.cache().join(format!("{}.flac", key.hex()))
+    }
+
+    /// `<cache>/<recording uuid>.<hex>.<extension>`: an exported file of `recording`, in the
+    /// format whose extension is given. The recording is in the name, so that a new export of it
+    /// finds the files it supersedes ([`export_prefix`](Self::export_prefix)) without a record
+    /// of its own; the console, which has the id and the key in its route, builds the same name.
+    pub fn export(&self, recording: &RecordingId, key: &ExportKey, extension: &str) -> PathBuf {
+        self.cache()
+            .join(Self::export_file_name(recording, key, extension))
+    }
+
+    /// The exported file of `recording` that `key` names, in whichever format it was made: the
+    /// key does not say the extension, and a console route has only the id and the key. Found by
+    /// name in `cache/` (a hidden temporary file never matches), `None` if there is none.
+    pub fn find_export(&self, recording: &RecordingId, key: &ExportKey) -> Option<PathBuf> {
+        let stem = format!("{}{}.", Self::export_prefix(recording), key.hex());
+        std::fs::read_dir(self.cache())
+            .ok()?
+            .flatten()
+            .find_map(|entry| {
+                let name = entry.file_name();
+                let extension = name.to_str()?.strip_prefix(&stem)?;
+                // One extension, of letters and digits: not a longer name that starts the same.
+                let plain =
+                    !extension.is_empty() && extension.bytes().all(|b| b.is_ascii_alphanumeric());
+                (plain && entry.path().is_file()).then(|| entry.path())
+            })
+    }
+
+    /// The name of an exported file in `cache/`.
+    pub fn export_file_name(recording: &RecordingId, key: &ExportKey, extension: &str) -> String {
+        format!(
+            "{}{}.{extension}",
+            Self::export_prefix(recording),
+            key.hex()
+        )
+    }
+
+    /// What the name of every exported file of `recording` starts with: `<recording uuid>.`.
+    pub fn export_prefix(recording: &RecordingId) -> String {
+        format!("{recording}.")
+    }
+
+    /// `<root>/covers`: the cover images of recordings, content-addressed. Not the library's
+    /// `cover-art/`, which the library heals and prunes.
+    pub fn covers(&self) -> PathBuf {
+        self.root.join("covers")
+    }
+
+    /// `<root>/covers/<hex>.jpg` or `.png`: the cover image that hashes to `hash`.
+    pub fn cover(&self, hash: &CanonicalHash, kind: CoverKind) -> PathBuf {
+        self.covers()
+            .join(format!("{}.{}", hash.hex(), kind.extension()))
+    }
+
+    /// Every place a cover that hashes to `hash` may be held, one per kind: a reader that only
+    /// has the hash (the `recordings.cover` fact) looks at these.
+    pub fn cover_paths(&self, hash: &CanonicalHash) -> [(CoverKind, PathBuf); 2] {
+        [CoverKind::Jpeg, CoverKind::Png].map(|kind| (kind, self.cover(hash, kind)))
+    }
+}
+
+/// The kinds of image a recording's cover may be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CoverKind {
+    Jpeg,
+    Png,
+}
+
+impl CoverKind {
+    /// The most bytes a cover image may have, for whoever sends one and whoever takes it.
+    pub const MAX_BYTES: usize = 20 * 1024 * 1024;
+
+    /// The kind `bytes` say they are by their first bytes, if it is one a cover may be: only the
+    /// signature is looked at, so a file that is cut short is still of its kind.
+    pub fn detect(bytes: &[u8]) -> Option<Self> {
+        const JPEG: &[u8] = &[0xFF, 0xD8, 0xFF];
+        const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        if bytes.starts_with(JPEG) {
+            Some(CoverKind::Jpeg)
+        } else if bytes.starts_with(PNG) {
+            Some(CoverKind::Png)
+        } else {
+            None
+        }
+    }
+
+    /// The file extension, without the dot.
+    pub fn extension(self) -> &'static str {
+        match self {
+            CoverKind::Jpeg => "jpg",
+            CoverKind::Png => "png",
+        }
+    }
+
+    /// The media type.
+    pub fn media_type(self) -> &'static str {
+        match self {
+            CoverKind::Jpeg => "image/jpeg",
+            CoverKind::Png => "image/png",
+        }
+    }
 }
 
 #[cfg(test)]
@@ -59,6 +172,142 @@ mod tests {
         assert_eq!(layout.takes(), Path::new("/music/recordings/takes"));
         assert_eq!(layout.staging(), Path::new("/music/recordings/staging"));
         assert_eq!(layout.cache(), Path::new("/music/recordings/cache"));
+        assert_eq!(layout.covers(), Path::new("/music/recordings/covers"));
+    }
+
+    #[test]
+    fn the_store_of_a_node_is_recordings_under_its_music_library() {
+        assert_eq!(
+            TakeLayout::under_music("/music"),
+            TakeLayout::new("/music/recordings")
+        );
+    }
+
+    #[test]
+    fn a_cover_is_named_by_the_hex_of_its_hash_and_its_kind() {
+        let layout = TakeLayout::new("/music/recordings");
+        let hex = "ab".repeat(32);
+        assert_eq!(
+            layout.cover(&hash(), CoverKind::Jpeg),
+            Path::new(&format!("/music/recordings/covers/{hex}.jpg"))
+        );
+        assert_eq!(
+            layout.cover(&hash(), CoverKind::Png),
+            Path::new(&format!("/music/recordings/covers/{hex}.png"))
+        );
+        assert_ne!(
+            layout.covers(),
+            Path::new("/music/cover-art"),
+            "apart from the library's own"
+        );
+    }
+
+    #[test]
+    fn a_hash_alone_has_one_place_per_kind_of_cover() {
+        let layout = TakeLayout::new("/music/recordings");
+        let hex = "ab".repeat(32);
+        assert_eq!(
+            layout.cover_paths(&hash()),
+            [
+                (
+                    CoverKind::Jpeg,
+                    Path::new(&format!("/music/recordings/covers/{hex}.jpg")).to_path_buf()
+                ),
+                (
+                    CoverKind::Png,
+                    Path::new(&format!("/music/recordings/covers/{hex}.png")).to_path_buf()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_kind_of_a_cover_is_its_signature_and_nothing_else_is_one() {
+        let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0];
+        assert_eq!(
+            CoverKind::detect(&[0xFF, 0xD8, 0xFF, 0xE0, 0]),
+            Some(CoverKind::Jpeg)
+        );
+        assert_eq!(CoverKind::detect(&png), Some(CoverKind::Png));
+        assert_eq!(
+            CoverKind::detect(&png[..4]),
+            None,
+            "a cut signature is none"
+        );
+        for other in [&b"GIF89a"[..], b"RIFF....WEBP", b"<svg", b"", &[0xFF, 0xD8]] {
+            assert_eq!(CoverKind::detect(other), None, "{other:?}");
+        }
+        assert_eq!(CoverKind::Jpeg.extension(), "jpg");
+        assert_eq!(CoverKind::Png.media_type(), "image/png");
+    }
+
+    #[test]
+    fn a_render_is_named_by_its_key_in_the_cache() {
+        let layout = TakeLayout::new("/music/recordings");
+        let parts = crate::PartsKey::of(&[hash()]);
+        let master = MasterKey::of(&parts, 0.0, 1);
+        let export = ExportKey::of(&master, "flac-48000-24", &Default::default(), 1);
+        assert_eq!(
+            layout.master(&master),
+            Path::new(&format!("/music/recordings/cache/{}.flac", master.hex()))
+        );
+        let recording = RecordingId::new(uuid::Uuid::from_u128(7));
+        let prefix = "00000000-0000-0000-0000-000000000007.";
+        assert_eq!(
+            layout.export(&recording, &export, "mp3"),
+            Path::new(&format!(
+                "/music/recordings/cache/{prefix}{}.mp3",
+                export.hex()
+            ))
+        );
+        assert_eq!(TakeLayout::export_prefix(&recording), prefix);
+        assert_eq!(
+            TakeLayout::export_file_name(&recording, &export, "flac"),
+            format!("{prefix}{}.flac", export.hex())
+        );
+    }
+
+    #[test]
+    fn an_export_is_found_by_its_recording_and_key_whatever_its_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = TakeLayout::new(dir.path());
+        let recording = RecordingId::new(uuid::Uuid::from_u128(7));
+        let other = RecordingId::new(uuid::Uuid::from_u128(8));
+        let master = MasterKey::of(&crate::PartsKey::of(&[hash()]), 0.0, 1);
+        let key = ExportKey::of(&master, "flac-48000-24", &Default::default(), 1);
+        let other_key = ExportKey::of(&master, "mp3-48000-k320", &Default::default(), 1);
+        // No cache yet, and nothing in it.
+        assert_eq!(layout.find_export(&recording, &key), None);
+        std::fs::create_dir_all(layout.cache()).unwrap();
+        assert_eq!(layout.find_export(&recording, &key), None);
+
+        for extension in ["flac", "wav", "aiff", "mp3"] {
+            let path = layout.export(&recording, &key, extension);
+            std::fs::write(&path, b"audio").unwrap();
+            assert_eq!(layout.find_export(&recording, &key), Some(path.clone()));
+            std::fs::remove_file(path).unwrap();
+        }
+
+        // Not another key's, not another recording's, not a temporary file, not a longer name.
+        std::fs::write(layout.export(&recording, &other_key, "flac"), b"x").unwrap();
+        std::fs::write(layout.export(&other, &key, "flac"), b"x").unwrap();
+        std::fs::write(
+            layout
+                .cache()
+                .join(format!(".{}.1-0.exporting.flac", key.hex())),
+            b"x",
+        )
+        .unwrap();
+        std::fs::write(
+            layout.cache().join(format!(
+                "{}{}.flac.part",
+                TakeLayout::export_prefix(&recording),
+                key.hex()
+            )),
+            b"x",
+        )
+        .unwrap();
+        assert_eq!(layout.find_export(&recording, &key), None);
     }
 
     #[test]

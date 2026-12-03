@@ -2,14 +2,16 @@ use clap::Parser;
 use color_eyre::Result;
 use std::sync::Arc;
 
+mod exclusion;
 mod hardware;
 mod identify;
 mod import;
 mod known;
+mod metadata;
 mod playback;
 mod poller;
-mod priority;
 mod register;
+mod render;
 mod service;
 mod table;
 #[cfg(test)]
@@ -17,16 +19,20 @@ mod test_support;
 
 use ::service::{ServiceConfig, ServiceSockets};
 use device_registry::RegistryStore;
+use exclusion::JobSlot;
 use hardware::{Mounts, RealHardware};
 use import::control::ImportControl;
 use import::library::{IpcLibrary, LIBRARY_SOCKET};
 use import::worker::ImportSupervisor;
 use import::Importer;
 use lossless_encoder::Encoder;
+use metadata::MetadataWriter;
 use playback::{PlaybackProbe, RunBudget, PLAYBACK_SOCKET};
 use poller::{Poller, SystemClock, POLL_INTERVAL};
 use recordings_facts::TakeLayout;
 use register::SystemMint;
+use render::worker::RenderSupervisor;
+use render::{Budget, BudgetFactory, RenderJob};
 use service::UsbService;
 use std::path::PathBuf;
 use table::DeviceTable;
@@ -99,15 +105,26 @@ fn main() -> Result<()> {
     // sweep of what an import that died left in `staging/`), so a store that cannot be opened
     // fails that import and not this service, which still lists and registers media.
     let layout = TakeLayout::new(args.recordings_root);
+    let covers_layout = layout.clone();
+    let render_layout = layout.clone();
     // The encoder asks playback, per take, how much of the machine it may use.
     let playback = Arc::new(PlaybackProbe::connect(&args.playback_socket)?);
+    let render_playback = Arc::clone(&playback);
     let open_store: import::StoreFactory = Box::new(move || {
         // Called once per run: a fresh budget, so each run's first decision is logged.
         let run = RunBudget::over(Arc::clone(&playback));
         let encoder = Encoder::new().with_budget(move || run.budget());
         TakeStore::open(layout.clone(), encoder)
     });
-    let library = IpcLibrary::connect(&args.library_socket)?;
+    // The render job asks playback the same, once per run: its flac and ffmpeg take one core
+    // while music plays.
+    let render_budget: BudgetFactory = Box::new(move || {
+        let run = RunBudget::over(Arc::clone(&render_playback));
+        let budget: Budget = Arc::new(move || run.budget());
+        budget
+    });
+    let library: Arc<dyn import::library::RecordingsLibrary> =
+        Arc::new(IpcLibrary::connect(&args.library_socket)?);
     let control = Arc::new(ImportControl::default());
     // One mint, for registrations and for the recordings an import makes.
     let mint: Arc<dyn register::Mint> = Arc::new(SystemMint);
@@ -115,10 +132,17 @@ fn main() -> Result<()> {
         Arc::clone(&mounts),
         table.clone(),
         open_store,
-        Arc::new(library),
+        Arc::clone(&library),
         Arc::clone(&mint),
     ));
-    let imports = ImportSupervisor::new(importer, table.clone(), Arc::clone(&control));
+    // An import and a render never run together: they share the node's one slot for a job.
+    let slot = Arc::new(JobSlot::default());
+    let imports = ImportSupervisor::new(
+        importer,
+        table.clone(),
+        Arc::clone(&control),
+        Arc::clone(&slot),
+    );
 
     let poller = Poller::new(Arc::clone(&mounts), table.clone(), POLL_INTERVAL)
         .with_control(Arc::clone(&control));
@@ -134,7 +158,16 @@ fn main() -> Result<()> {
             tracing::error!("the poll thread ended; exiting so that the service is restarted");
             std::process::exit(1);
         })?;
-    let service = UsbService::new(mounts, table, store, mint, imports);
+    let renders = RenderSupervisor::new(
+        Arc::new(RenderJob::new(
+            Arc::clone(&library),
+            render_layout,
+            render_budget,
+        )),
+        slot,
+    );
+    let metadata = MetadataWriter::new(library, covers_layout);
+    let service = UsbService::new(mounts, table, store, mint, imports, metadata, renders);
 
     loop {
         let request = match rep_socket.recv() {

@@ -1,6 +1,6 @@
 [package]
 name = "audio-transcoder"
-version = "0.10.1"
+version = "0.11.0"
 edition = "2021"
 authors = ["MDMA Development Team"]
 repository = "https://github.com/your-org/mdma"
@@ -14,10 +14,15 @@ interface = "audio-transcoder"
 [dependencies]
 audio-hash = { workspace = true }
 audio-metadata = { workspace = true }
+background-priority = { workspace = true }
+libc = { workspace = true }
+serde = { workspace = true }
+storage_primitives = { workspace = true }
 thiserror = "1.0"
 tracing = "0.1"
 
 [dev-dependencies]
+serde_json = { workspace = true }
 audio-fixtures = { workspace = true }
 lossless-encoder = { workspace = true }
 music-primitives = { workspace = true }

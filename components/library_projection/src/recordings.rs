@@ -15,7 +15,8 @@
 //! ## Meaning
 //! Latest wins per (subject, key, source identity), ADR-035 §2.4. Each entity keeps its
 //! current values in stream order, one per key and source identity for `recordings.take`,
-//! `parts`, `origin` and `recorded`:
+//! `parts`, `origin`, `recorded`, `measurements` and the metadata (`title`, `artist`, `genre`,
+//! `date`, `description`, `cover`):
 //! - an assert replaces the current value of its key and source identity;
 //! - a retract equal to a current value clears it ([`remove_cancelled`], the owned fold's
 //!   retract rule: an equal value from the same source identity), and nothing comes back:
@@ -33,8 +34,9 @@ use library_ipc_protocol::{PartInfo, RecordingInfo, TakeRow};
 use music_facts::{ContentHash, FactSource, ServiceValue, Subject};
 use music_primitives::{CanonicalHash, RecordingId};
 use recordings_facts::{
-    ImportRecord, RecordedReading, RecordingOrigin, RecordingParts, RecordingsFact, SourceDevice,
-    TakeInfo,
+    ImportRecord, RecordedReading, RecordingArtist, RecordingCover, RecordingDate,
+    RecordingDescription, RecordingGenre, RecordingMeasurements, RecordingMetadata,
+    RecordingOrigin, RecordingParts, RecordingTitle, RecordingsFact, SourceDevice, TakeInfo,
 };
 use stainless_facts::{Fact, Operation};
 use std::collections::HashMap;
@@ -48,6 +50,13 @@ enum Held {
     Parts(RecordingParts),
     Origin(RecordingOrigin),
     Recorded(RecordedReading),
+    Title(RecordingTitle),
+    Artist(RecordingArtist),
+    Genre(RecordingGenre),
+    Date(RecordingDate),
+    Description(RecordingDescription),
+    Cover(RecordingCover),
+    Measurements(RecordingMeasurements),
 }
 
 impl Held {
@@ -62,7 +71,8 @@ impl Held {
 type Live = Vec<(Held, FactSource)>;
 
 /// The typed value of `value` if it is a well-formed fact that `subject`'s kind can hold: a
-/// take holds `take` and `imported`, a recording `parts`, `origin` and `recorded`.
+/// take holds `take` and `imported`, a recording `parts`, `origin`, `recorded`, the metadata
+/// (`title`, `artist`, `genre`, `date`, `description`, `cover`) and `measurements`.
 fn decode_for(subject: &Subject, value: &ServiceValue) -> Option<Held> {
     fn typed<T: RecordingsFact>(value: &ServiceValue, wrap: fn(T) -> Held) -> Option<Held> {
         T::decode(value)?.ok().map(wrap)
@@ -71,7 +81,14 @@ fn decode_for(subject: &Subject, value: &ServiceValue) -> Option<Held> {
         Subject::Content(_) => typed(value, Held::Take).or_else(|| typed(value, Held::Imported)),
         Subject::Recording(_) => typed(value, Held::Parts)
             .or_else(|| typed(value, Held::Origin))
-            .or_else(|| typed(value, Held::Recorded)),
+            .or_else(|| typed(value, Held::Recorded))
+            .or_else(|| typed(value, Held::Title))
+            .or_else(|| typed(value, Held::Artist))
+            .or_else(|| typed(value, Held::Genre))
+            .or_else(|| typed(value, Held::Date))
+            .or_else(|| typed(value, Held::Description))
+            .or_else(|| typed(value, Held::Cover))
+            .or_else(|| typed(value, Held::Measurements)),
     }
 }
 
@@ -126,6 +143,27 @@ fn parts_of(live: &Live) -> &[CanonicalHash] {
         _ => None,
     })
     .map_or(&[], |parts| parts.0.as_slice())
+}
+
+/// What a recording's latest current metadata facts state, each field on its own.
+fn metadata_of(live: &Live) -> RecordingMetadata {
+    macro_rules! latest {
+        ($variant:ident) => {
+            last_of(live, |h| match h {
+                Held::$variant(value) => Some(value),
+                _ => None,
+            })
+            .cloned()
+        };
+    }
+    RecordingMetadata {
+        title: latest!(Title),
+        artist: latest!(Artist),
+        genre: latest!(Genre),
+        date: latest!(Date),
+        description: latest!(Description),
+        cover: latest!(Cover),
+    }
 }
 
 /// The imports of a take, each once, in the order they were first asserted.
@@ -290,6 +328,12 @@ impl RecordingsProjection {
             origin,
             parts,
             duration_ms,
+            metadata: metadata_of(live),
+            measurements: last_of(live, |h| match h {
+                Held::Measurements(measurements) => Some(measurements),
+                _ => None,
+            })
+            .cloned(),
         }
     }
 
@@ -307,6 +351,7 @@ impl RecordingsProjection {
             stored: info.map(|i| i.stored),
             stored_bytes: info.map(|i| i.stored_bytes),
             format: info.and_then(|i| i.format),
+            pcm_hash: info.and_then(|i| i.pcm_hash.clone()),
         }
     }
 }
@@ -690,6 +735,11 @@ mod tests {
         assert_eq!(info.parts[0].stored, Some(StoredAs::Flac));
         assert_eq!(info.parts[0].stored_bytes, Some(1_400_000_000));
         assert_eq!(info.parts[0].format.unwrap().sample_rate, 96_000);
+        assert_eq!(
+            info.parts[0].pcm_hash,
+            Some(PcmHash::from_sha256_v1([7; 32])),
+            "the audio hash the take store proved"
+        );
         assert_eq!(info.parts[1].original_name, None);
         assert_eq!(info.duration_ms, Some(63_000));
         assert!(info.continuation_missing);
@@ -713,6 +763,7 @@ mod tests {
         assert_eq!(info.parts[0].duration_ms, Some(1_000));
         assert_eq!(info.parts[1].duration_ms, None);
         assert_eq!(info.parts[1].stored, None);
+        assert_eq!(info.parts[1].pcm_hash, None, "no take, no audio hash");
         assert_eq!(info.duration_ms, None, "not a total of what is known");
     }
 
@@ -847,6 +898,265 @@ mod tests {
         assert_eq!(p.takes(None), vec![]);
     }
 
+    // ---- metadata -----------------------------------------------------------------------
+
+    fn title(text: &str) -> RecordingTitle {
+        RecordingTitle::new(text).unwrap()
+    }
+
+    fn date(text: &str) -> RecordingDate {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn a_recording_with_no_metadata_states_none() {
+        let id = recording(1);
+        let p = project(&[line(id, &parts([hash("01")]), &mdma_usb(), Assert)]);
+        assert_eq!(
+            p.recording(&id).unwrap().metadata,
+            RecordingMetadata::default()
+        );
+    }
+
+    #[test]
+    fn every_metadata_fact_is_folded_and_the_latest_of_each_wins() {
+        let id = recording(1);
+        let cover = RecordingCover(hash("cd"));
+        let p = project(&[
+            line(id, &title("First"), &mdma_usb(), Assert),
+            line(id, &title("Friday night"), &mdma_usb(), Assert),
+            line(
+                id,
+                &RecordingArtist::new("DJ Roger").unwrap(),
+                &mdma_usb(),
+                Assert,
+            ),
+            line(
+                id,
+                &RecordingGenre::new("Techno").unwrap(),
+                &mdma_usb(),
+                Assert,
+            ),
+            line(id, &date("2026-03-15"), &mdma_usb(), Assert),
+            line(
+                id,
+                &RecordingDescription::new("Two hours\nlive").unwrap(),
+                &mdma_usb(),
+                Assert,
+            ),
+            line(id, &RecordingCover(hash("ab")), &mdma_usb(), Assert),
+            line(id, &cover, &mdma_usb(), Assert),
+        ]);
+        assert_eq!(
+            p.recording(&id).unwrap().metadata,
+            RecordingMetadata {
+                title: Some(title("Friday night")),
+                artist: Some(RecordingArtist::new("DJ Roger").unwrap()),
+                genre: Some(RecordingGenre::new("Techno").unwrap()),
+                date: Some(date("2026-03-15")),
+                description: Some(RecordingDescription::new("Two hours\nlive").unwrap()),
+                cover: Some(cover),
+            }
+        );
+        assert_eq!(p.unreadable(), 0);
+    }
+
+    #[test]
+    fn metadata_alone_makes_a_recording_and_does_not_touch_its_parts() {
+        let id = recording(1);
+        let p = project(&[
+            line(id, &parts([hash("01")]), &mdma_usb(), Assert),
+            line(id, &title("Set"), &mdma_usb(), Assert),
+        ]);
+        let info = p.recording(&id).unwrap();
+        assert_eq!(info.parts.len(), 1);
+        assert_eq!(info.metadata.title, Some(title("Set")));
+    }
+
+    #[test]
+    fn a_retract_clears_the_current_title_and_the_replaced_one_does_not_come_back() {
+        let id = recording(1);
+        let p = project(&[
+            line(id, &parts([hash("01")]), &mdma_usb(), Assert),
+            line(id, &title("First"), &mdma_usb(), Assert),
+            line(id, &title("Second"), &mdma_usb(), Assert),
+            line(id, &title("Second"), &mdma_usb(), Retract),
+        ]);
+        assert_eq!(p.recording(&id).unwrap().metadata.title, None);
+
+        // A retract of a value that was replaced clears nothing.
+        let p = project(&[
+            line(id, &title("First"), &mdma_usb(), Assert),
+            line(id, &title("Second"), &mdma_usb(), Assert),
+            line(id, &title("First"), &mdma_usb(), Retract),
+        ]);
+        assert_eq!(
+            p.recording(&id).unwrap().metadata.title,
+            Some(title("Second"))
+        );
+    }
+
+    #[test]
+    fn an_unreadable_metadata_value_is_counted_and_the_last_good_one_stands() {
+        let id = recording(1);
+        let entity = id.entity();
+        let p = project(&[
+            line(id, &title("Good"), &mdma_usb(), Assert),
+            raw(&entity, "recordings.title", serde_json::json!(""), Assert),
+            raw(&entity, "recordings.title", serde_json::json!(7), Assert),
+            raw(
+                &entity,
+                "recordings.date",
+                serde_json::json!("2026-02-30"),
+                Assert,
+            ),
+            raw(
+                &entity,
+                "recordings.cover",
+                serde_json::json!("sha256:9fb4105e"),
+                Assert,
+            ),
+        ]);
+        assert_eq!(p.unreadable(), 4);
+        let metadata = p.recording(&id).unwrap().metadata;
+        assert_eq!(metadata.title, Some(title("Good")));
+        assert_eq!(metadata.date, None);
+        assert_eq!(metadata.cover, None);
+    }
+
+    #[test]
+    fn metadata_about_a_take_is_unreadable_there() {
+        let p = project(&[line(hash("0a"), &title("Nope"), &mdma_usb(), Assert)]);
+        assert_eq!(p.unreadable(), 1);
+        assert_eq!(p.takes(None), vec![]);
+    }
+
+    #[test]
+    fn the_date_is_the_stated_one_else_the_recorders_day() {
+        let id = recording(1);
+        let at = RecordedReading::At(reading("2026-03-14 23:11:37"));
+        let recorded = project(&[line(id, &at, &mdma_usb(), Assert)]);
+        assert_eq!(
+            recorded.recording(&id).unwrap().date(),
+            Some(date("2026-03-14"))
+        );
+        let stated = project(&[
+            line(id, &at, &mdma_usb(), Assert),
+            line(id, &date("2026-03-20"), &mdma_usb(), Assert),
+        ]);
+        assert_eq!(
+            stated.recording(&id).unwrap().date(),
+            Some(date("2026-03-20"))
+        );
+        let day_only = project(&[line(
+            id,
+            &RecordedReading::Date(NaiveDate::from_ymd_opt(2026, 3, 9).unwrap()),
+            &mdma_usb(),
+            Assert,
+        )]);
+        assert_eq!(
+            day_only.recording(&id).unwrap().date(),
+            Some(date("2026-03-09"))
+        );
+        let neither = project(&[line(id, &parts([]), &mdma_usb(), Assert)]);
+        assert_eq!(neither.recording(&id).unwrap().date(), None);
+        // A date that was retracted falls back to the recorder's.
+        let cleared = project(&[
+            line(id, &at, &mdma_usb(), Assert),
+            line(id, &date("2026-03-20"), &mdma_usb(), Assert),
+            line(id, &date("2026-03-20"), &mdma_usb(), Retract),
+        ]);
+        assert_eq!(
+            cleared.recording(&id).unwrap().date(),
+            Some(date("2026-03-14"))
+        );
+    }
+
+    // ---- measurements -------------------------------------------------------------------
+
+    fn measured(peak: f64, parts: &[CanonicalHash]) -> RecordingMeasurements {
+        RecordingMeasurements {
+            sample_peak: recordings_facts::SamplePeak::new(peak).unwrap(),
+            parts_key: recordings_facts::PartsKey::of(parts),
+        }
+    }
+
+    #[test]
+    fn a_recording_nobody_measured_states_none() {
+        let id = recording(1);
+        let p = project(&[line(id, &parts([hash("01")]), &mdma_usb(), Assert)]);
+        assert_eq!(p.recording(&id).unwrap().measurements, None);
+    }
+
+    #[test]
+    fn the_latest_measurements_win_and_say_which_parts_they_are_of() {
+        let id = recording(1);
+        let (one, both) = (vec![hash("01")], vec![hash("01"), hash("02")]);
+        let p = project(&[
+            line(id, &parts([hash("01")]), &mdma_usb(), Assert),
+            line(id, &measured(0.5, &one), &mdma_usb(), Assert),
+            line(id, &parts([hash("01"), hash("02")]), &mdma_usb(), Assert),
+            line(id, &measured(0.8, &both), &mdma_usb(), Assert),
+        ]);
+        let info = p.recording(&id).unwrap();
+        assert_eq!(info.measurements, Some(measured(0.8, &both)));
+        assert_eq!(info.parts.len(), 2, "the measurement touches no part");
+        assert_eq!(p.unreadable(), 0);
+    }
+
+    #[test]
+    fn measurements_of_other_parts_are_still_held_and_the_reader_compares_the_keys() {
+        // The fold does not judge staleness: it holds what was stated, and the key says of what.
+        let id = recording(1);
+        let p = project(&[
+            line(id, &parts([hash("01"), hash("02")]), &mdma_usb(), Assert),
+            line(id, &measured(0.5, &[hash("01")]), &mdma_usb(), Assert),
+        ]);
+        let info = p.recording(&id).unwrap();
+        let current = recordings_facts::PartsKey::of(&[hash("01"), hash("02")]);
+        assert!(!info.measurements.unwrap().is_current(&current));
+    }
+
+    #[test]
+    fn a_retract_clears_the_measurements_and_a_bad_peak_is_unreadable() {
+        let id = recording(1);
+        let one = [hash("01")];
+        let p = project(&[
+            line(id, &measured(0.5, &one), &mdma_usb(), Assert),
+            line(id, &measured(0.5, &one), &mdma_usb(), Retract),
+        ]);
+        assert_eq!(p, RecordingsProjection::default());
+
+        let entity = id.entity();
+        let key = recordings_facts::PartsKey::of(&one);
+        let p = project(&[
+            line(id, &measured(0.5, &one), &mdma_usb(), Assert),
+            raw(
+                &entity,
+                "recordings.measurements",
+                serde_json::json!({"sample_peak": -1.0, "parts_key": key.hash().as_str()}),
+                Assert,
+            ),
+        ]);
+        assert_eq!(p.unreadable(), 1);
+        assert_eq!(
+            p.recording(&id).unwrap().measurements,
+            Some(measured(0.5, &one))
+        );
+    }
+
+    #[test]
+    fn measurements_about_a_take_are_unreadable_there() {
+        let p = project(&[line(
+            hash("0a"),
+            &measured(0.5, &[hash("01")]),
+            &mdma_usb(),
+            Assert,
+        )]);
+        assert_eq!(p.unreadable(), 1);
+        assert_eq!(p.takes(None), vec![]);
+    }
+
     // ---- properties ---------------------------------------------------------------------
 
     /// A pool of lines over two recordings and two takes: asserts, retracts (live and not),
@@ -873,6 +1183,14 @@ mod tests {
             line(t2.clone(), &import_record(2, "b.wav"), &mdma_usb(), Assert),
             line(t2, &import_record(1, "c.wav"), &mdma_usb(), Assert),
             line(t1, &parts([]), &mdma_usb(), Assert),
+            line(r1, &title("One"), &mdma_usb(), Assert),
+            line(r1, &title("Two"), &other, Assert),
+            line(r1, &title("One"), &mdma_usb(), Retract),
+            line(r2, &date("2026-03-20"), &mdma_usb(), Assert),
+            line(r2, &RecordingCover(hash("cd")), &mdma_usb(), Assert),
+            line(r1, &measured(0.5, &[hash("01")]), &mdma_usb(), Assert),
+            line(r1, &measured(0.5, &[hash("01")]), &mdma_usb(), Retract),
+            line(r2, &measured(0.9, &[hash("02")]), &other, Assert),
             "{not json".to_string(),
         ]
     }

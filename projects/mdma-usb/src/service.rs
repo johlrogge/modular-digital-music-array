@@ -3,10 +3,13 @@
 
 use crate::hardware::{Hardware, Mounts};
 use crate::import::worker::ImportSupervisor;
+use crate::metadata::MetadataWriter;
 use crate::register::{Mint, Registrar};
+use crate::render::worker::RenderSupervisor;
 use crate::table::DeviceTable;
 use device_registry::{Reading, RegistryStore};
 use recorder_import::list_card;
+use recordings_protocol::{RecordingsRequest, RecordingsResponse};
 use removable_media::KernelName;
 use source_protocol::{
     Capability, DevicesRequest, DevicesResponse, LayerName, SourceDescription, SourceError,
@@ -37,6 +40,8 @@ pub struct UsbService<H> {
     table: DeviceTable,
     registrar: Registrar<H>,
     imports: ImportSupervisor<H>,
+    metadata: MetadataWriter,
+    renders: RenderSupervisor,
 }
 
 impl<H: Hardware + 'static> UsbService<H> {
@@ -46,12 +51,27 @@ impl<H: Hardware + 'static> UsbService<H> {
         store: RegistryStore,
         mint: Arc<dyn Mint>,
         imports: ImportSupervisor<H>,
+        metadata: MetadataWriter,
+        renders: RenderSupervisor,
     ) -> Self {
         Self {
             registrar: Registrar::new(Arc::clone(&mounts), table.clone(), store, mint),
             mounts,
             table,
             imports,
+            metadata,
+            renders,
+        }
+    }
+
+    /// The answer to a recordings request: a metadata edit is the writer's, which touches no
+    /// import; the render requests are the render supervisor's; everything else is about the
+    /// import.
+    fn recordings(&self, request: RecordingsRequest) -> RecordingsResponse {
+        match request {
+            RecordingsRequest::SetMetadata { id, fields } => self.metadata.handle(id, &fields),
+            request if request.is_render() => self.renders.handle(request),
+            other => self.imports.handle(other),
         }
     }
 
@@ -78,7 +98,7 @@ impl<H: Hardware + 'static> UsbService<H> {
             SourceRequest::Describe => SourceResponse::Description(description),
             SourceRequest::Devices(request) => SourceResponse::Devices(self.devices(request)),
             SourceRequest::Recordings(request) => {
-                SourceResponse::Recordings(self.imports.handle(request))
+                SourceResponse::Recordings(self.recordings(request))
             }
             // Allowed by a capability this service does not have.
             other => SourceResponse::Error(SourceError::unsupported(format!("{:?}", other.kind()))),
@@ -149,6 +169,7 @@ impl<H: Hardware + 'static> UsbService<H> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exclusion::JobSlot;
     use crate::hardware::fake::FakeHardware;
     use crate::import::control::ImportControl;
     use crate::import::library::fake::FakeLibrary;
@@ -156,9 +177,11 @@ mod tests {
     use crate::import::{Importer, StoreFactory};
     use crate::poller::Poller;
     use crate::register::testing::FixedMint;
+    use crate::render::RenderJob;
     use pretty_assertions::assert_eq;
     use recorder_import::riff::testing::{take, DR40X_FORMAT};
     use recorder_import::RecorderProfile;
+    use recordings_facts::TakeLayout;
     use recordings_protocol::{ImportError, ImportStatus, RecordingsRequest, RecordingsResponse};
     use removable_media::Filesystem;
     use source_protocol::{RequestKind, SourceError};
@@ -175,6 +198,7 @@ mod tests {
         mounts: Arc<Mounts<FakeHardware>>,
         table: DeviceTable,
         control: Arc<ImportControl>,
+        slot: Arc<JobSlot>,
         registry_dir: tempfile::TempDir,
         _recordings_dir: tempfile::TempDir,
     }
@@ -191,11 +215,13 @@ mod tests {
         let recordings_dir = tempfile::tempdir().unwrap();
         let mint = Arc::<FixedMint>::default();
         let control = Arc::<ImportControl>::default();
+        let slot = Arc::<JobSlot>::default();
+        let library = Arc::new(FakeLibrary::new());
         let importer = Arc::new(Importer::new(
             Arc::clone(&mounts),
             table.clone(),
             open_store(recordings_dir.path()),
-            Arc::new(FakeLibrary::new()),
+            library.clone(),
             mint.clone(),
         ));
         Rig {
@@ -204,11 +230,26 @@ mod tests {
                 table.clone(),
                 RegistryStore::new(registry_dir.path().join("registry.json")),
                 mint,
-                ImportSupervisor::new(importer, table.clone(), Arc::clone(&control)),
+                ImportSupervisor::new(
+                    importer,
+                    table.clone(),
+                    Arc::clone(&control),
+                    Arc::clone(&slot),
+                ),
+                MetadataWriter::new(library.clone(), TakeLayout::new(recordings_dir.path())),
+                RenderSupervisor::new(
+                    Arc::new(RenderJob::new(
+                        library,
+                        TakeLayout::new(recordings_dir.path()),
+                        crate::render::testing::quiet(),
+                    )),
+                    Arc::clone(&slot),
+                ),
             ),
             mounts,
             table,
             control,
+            slot,
             registry_dir,
             _recordings_dir: recordings_dir,
         }
@@ -443,6 +484,117 @@ mod tests {
                 error: ImportError::NotRegistered {
                     device: "DR-40X".into()
                 }
+            }
+        );
+    }
+
+    #[test]
+    fn set_metadata_is_answered_over_the_wire_with_a_typed_refusal() {
+        let rig = rig();
+        let id = music_primitives::RecordingId::new(uuid::Uuid::from_u128(7));
+        let fields = recordings_protocol::RecordingMetadata {
+            title: Some("Friday night".parse().unwrap()),
+            ..Default::default()
+        };
+        // The library holds no recording of that id.
+        assert_eq!(
+            recordings(
+                &rig,
+                RecordingsRequest::SetMetadata {
+                    id,
+                    fields: fields.clone()
+                }
+            ),
+            RecordingsResponse::MetadataRefused {
+                error: recordings_protocol::MetadataError::RecordingNotFound { id }
+            }
+        );
+        assert_eq!(
+            recordings(
+                &rig,
+                RecordingsRequest::SetMetadata {
+                    id,
+                    fields: Default::default()
+                }
+            ),
+            RecordingsResponse::MetadataRefused {
+                error: recordings_protocol::MetadataError::NothingToSet
+            }
+        );
+    }
+
+    fn render_status(rig: &Rig) -> recordings_protocol::RenderStatus {
+        match recordings(rig, RecordingsRequest::GetRenderStatus) {
+            RecordingsResponse::RenderStatus { status } => status,
+            other => panic!("expected a render status, got {other:?}"),
+        }
+    }
+
+    fn render_request(id: music_primitives::RecordingId) -> RecordingsRequest {
+        RecordingsRequest::StartRender {
+            recording: id,
+            format: recordings_protocol::ExportFormat::RECORDING_DEFAULT,
+            normalize: recordings_protocol::Normalize::None,
+        }
+    }
+
+    #[test]
+    fn the_render_status_is_idle_until_one_starts_and_stopping_nothing_changes_nothing() {
+        use recordings_protocol::RenderStatus;
+        let rig = rig();
+        assert_eq!(render_status(&rig), RenderStatus::Idle);
+        assert_eq!(
+            recordings(&rig, RecordingsRequest::StopRender),
+            RecordingsResponse::RenderStatus {
+                status: RenderStatus::Idle
+            }
+        );
+    }
+
+    #[test]
+    fn a_render_of_a_recording_nobody_stated_ends_in_a_typed_failure_over_the_wire() {
+        use recordings_protocol::{RenderError, RenderStatus};
+        let rig = rig();
+        let id = music_primitives::RecordingId::new(uuid::Uuid::from_u128(7));
+        assert!(matches!(
+            recordings(&rig, render_request(id)),
+            RecordingsResponse::RenderStatus {
+                status: RenderStatus::Running(_)
+            }
+        ));
+        assert!(rig.slot.wait_until_free(Duration::from_secs(60)));
+        let RenderStatus::Failed { error, .. } = render_status(&rig) else {
+            panic!("expected Failed, got {:?}", render_status(&rig));
+        };
+        assert_eq!(error, RenderError::RecordingNotFound { id });
+    }
+
+    #[test]
+    fn a_render_is_refused_over_the_wire_while_an_import_holds_the_slot_and_an_import_while_a_render(
+    ) {
+        use crate::exclusion::Job;
+        use recordings_protocol::RenderError;
+        let rig = rig();
+        let id = music_primitives::RecordingId::new(uuid::Uuid::from_u128(7));
+        let import = rig.slot.claim(Job::Import).unwrap();
+        assert_eq!(
+            recordings(&rig, render_request(id)),
+            RecordingsResponse::RenderRefused {
+                error: RenderError::ImportRunning
+            }
+        );
+        drop(import);
+        let _render = rig.slot.claim(Job::Render).unwrap();
+        assert_eq!(
+            recordings(&rig, render_request(id)),
+            RecordingsResponse::RenderRefused {
+                error: RenderError::AlreadyRunning
+            }
+        );
+        assert_eq!(
+            recordings(&rig, RecordingsRequest::StartImport { device: None }),
+            RecordingsResponse::Error {
+                error: ImportError::RenderRunning
             }
         );
     }

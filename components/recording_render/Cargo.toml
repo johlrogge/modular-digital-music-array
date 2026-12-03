@@ -1,0 +1,25 @@
+[package]
+name = "recording-render"
+version.workspace = true
+edition = "2021"
+authors = ["MDMA Development Team"]
+repository = "https://github.com/johlrogge/modular-digital-music-array"
+license = "MIT"
+
+[package.metadata.polylith]
+interface = "recording-render"
+
+[dependencies]
+audio-hash = { workspace = true }
+lossless-encoder = { workspace = true }
+music-primitives = { workspace = true }
+playback-primitives = { workspace = true }
+storage_primitives = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+audio-fixtures = { workspace = true }
+lossless-encoder = { workspace = true, features = ["test-support"] }
+pretty_assertions = { workspace = true }
+rstest = { workspace = true }
+tempfile = { workspace = true }

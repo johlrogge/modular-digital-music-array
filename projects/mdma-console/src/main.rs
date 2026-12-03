@@ -670,6 +670,240 @@ fn reboot_error_status(message: &str) -> StatusCode {
 }
 
 #[cfg(test)]
+mod download_tests {
+    use super::*;
+    use audio_transcoder::TranscoderError;
+    use axum::body::Body;
+    use axum::http::{header, HeaderMap, Request};
+    use std::io::Write;
+    use tower::ServiceExt;
+
+    const BLOB_LEN: usize = 200_000;
+
+    fn blob_bytes() -> Vec<u8> {
+        (0..BLOB_LEN).map(|i| (i % 251) as u8).collect()
+    }
+
+    async fn body_bytes(res: Response) -> Vec<u8> {
+        axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec()
+    }
+
+    const ETAG: &str = "\"abc-200000-1\"";
+
+    /// The direct route's handler over a blob file, behind the app's gzip layer.
+    fn direct_app(path: std::path::PathBuf) -> Router {
+        direct_app_named(path, "Artist - Title.flac")
+    }
+
+    fn direct_app_named(path: std::path::PathBuf, filename: &'static str) -> Router {
+        Router::new()
+            .route(
+                "/dl",
+                get(move |headers: HeaderMap| {
+                    let path = path.clone();
+                    async move {
+                        serve_file_download(&path, "audio/flac", filename, Some(ETAG), &headers)
+                            .await
+                    }
+                }),
+            )
+            .layer(compression())
+    }
+
+    fn blob_file() -> tempfile::NamedTempFile {
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        f.write_all(&blob_bytes()).unwrap();
+        f
+    }
+
+    async fn get_dl(app: Router, range: Option<&str>) -> Response {
+        get_dl_if_range(app, range, None).await
+    }
+
+    async fn get_dl_if_range(app: Router, range: Option<&str>, if_range: Option<&str>) -> Response {
+        let mut req = Request::get("/dl").header(header::ACCEPT_ENCODING, "gzip");
+        if let Some(r) = range {
+            req = req.header(header::RANGE, r);
+        }
+        if let Some(v) = if_range {
+            req = req.header(header::IF_RANGE, v);
+        }
+        app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn direct_route_sends_the_etag() {
+        let blob = blob_file();
+        let res = get_dl(direct_app(blob.path().to_path_buf()), None).await;
+        assert_eq!(res.headers()[header::ETAG], ETAG);
+    }
+
+    #[tokio::test]
+    async fn a_matching_if_range_gets_the_206() {
+        let blob = blob_file();
+        let app = direct_app(blob.path().to_path_buf());
+        let res = get_dl_if_range(app, Some("bytes=150000-"), Some(ETAG)).await;
+        assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(res.headers()[header::ETAG], ETAG);
+        assert_eq!(body_bytes(res).await, blob_bytes()[150_000..]);
+    }
+
+    #[tokio::test]
+    async fn a_stale_or_date_if_range_gets_the_whole_file_with_200() {
+        let blob = blob_file();
+        for stale in ["\"old\"", "Wed, 21 Oct 2015 07:28:00 GMT"] {
+            let app = direct_app(blob.path().to_path_buf());
+            let res = get_dl_if_range(app, Some("bytes=150000-"), Some(stale)).await;
+            assert_eq!(res.status(), StatusCode::OK, "{stale}");
+            assert!(res.headers().get(header::CONTENT_RANGE).is_none());
+            assert_eq!(body_bytes(res).await, blob_bytes(), "{stale}");
+        }
+    }
+
+    #[tokio::test]
+    async fn if_range_without_an_etag_to_compare_gets_a_200() {
+        let blob = blob_file();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RANGE, "bytes=150000-".parse().unwrap());
+        headers.insert(header::IF_RANGE, ETAG.parse().unwrap());
+        let res = serve_file_download(blob.path(), "audio/flac", "a.flac", None, &headers).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(res.headers().get(header::ETAG).is_none());
+    }
+
+    #[test]
+    fn the_blob_etag_is_quoted_hash_size_and_mtime() {
+        let blob = blob_file();
+        let meta = std::fs::metadata(blob.path()).unwrap();
+        let mtime = meta
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert_eq!(
+            blob_etag("deadbeef", &meta),
+            format!("\"deadbeef-{BLOB_LEN}-{mtime}\"")
+        );
+    }
+
+    const BJORK: &str = "Björk – Jóga.flac";
+
+    fn assert_utf8_disposition(res: &Response) {
+        let disposition = res.headers()[header::CONTENT_DISPOSITION].to_str().unwrap();
+        assert_eq!(
+            disposition,
+            "attachment; filename=\"Bj_rk _ J_ga.flac\"; \
+             filename*=UTF-8''Bj%C3%B6rk%20%E2%80%93%20J%C3%B3ga.flac"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_route_names_a_non_ascii_file_in_both_forms() {
+        let blob = blob_file();
+        let res = get_dl(direct_app_named(blob.path().to_path_buf(), BJORK), None).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()[header::CONTENT_TYPE], "audio/flac");
+        assert_utf8_disposition(&res);
+    }
+
+    #[tokio::test]
+    async fn transcoded_route_names_a_non_ascii_file_in_both_forms() {
+        let res = transcoded_response(blob_file(), "audio/flac", BJORK)
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_utf8_disposition(&res);
+    }
+
+    #[tokio::test]
+    async fn direct_route_serves_whole_file_with_download_headers() {
+        let blob = blob_file();
+        let res = get_dl(direct_app(blob.path().to_path_buf()), None).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()[header::CONTENT_TYPE], "audio/flac");
+        assert_eq!(
+            res.headers()[header::CONTENT_DISPOSITION],
+            "attachment; filename=\"Artist - Title.flac\"; filename*=UTF-8''Artist%20-%20Title.flac"
+        );
+        assert_eq!(res.headers()[header::ACCEPT_RANGES], "bytes");
+        assert!(res.headers().get(header::CONTENT_ENCODING).is_none());
+        assert_eq!(body_bytes(res).await, blob_bytes());
+    }
+
+    #[tokio::test]
+    async fn direct_route_answers_a_range_with_206_and_content_range() {
+        let blob = blob_file();
+        let res = get_dl(direct_app(blob.path().to_path_buf()), Some("bytes=150000-")).await;
+        assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            res.headers()[header::CONTENT_RANGE],
+            format!("bytes 150000-{}/{}", BLOB_LEN - 1, BLOB_LEN)
+        );
+        assert_eq!(res.headers()[header::CONTENT_TYPE], "audio/flac");
+        assert_eq!(body_bytes(res).await, blob_bytes()[150_000..]);
+    }
+
+    #[tokio::test]
+    async fn direct_route_missing_file_is_404() {
+        let res = get_dl(direct_app("/nonexistent/blob.flac".into()), None).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn transcoded_route_streams_the_unlinked_temp_file() {
+        let tmp = blob_file();
+        let path = tmp.path().to_path_buf();
+        let res = transcoded_response(tmp, "audio/flac", "x.flac")
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()[header::CONTENT_TYPE], "audio/flac");
+        assert_eq!(
+            res.headers()[header::CONTENT_LENGTH],
+            BLOB_LEN.to_string().as_str()
+        );
+        assert!(!path.exists(), "nothing is left on disk to clean up");
+        assert_eq!(body_bytes(res).await, blob_bytes());
+    }
+
+    #[tokio::test]
+    async fn transcoder_errors_map_to_their_status_codes() {
+        let too_large = TranscoderError::TooLarge {
+            format: "wav",
+            size: storage_primitives::ByteSize::from_gb(5),
+        };
+        let cover = TranscoderError::CoverUnsupported("wav");
+        let cases = [
+            (too_large, StatusCode::UNPROCESSABLE_ENTITY),
+            (cover, StatusCode::UNPROCESSABLE_ENTITY),
+            (
+                TranscoderError::FfmpegNotFound,
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (
+                TranscoderError::FfmpegFailed("boom".into()),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+            (
+                TranscoderError::Io(std::io::Error::other("disk")),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+        ];
+        for (error, status) in cases {
+            let res = transcoder_error_response(&error);
+            assert_eq!(res.status(), status, "{error}");
+            if status == StatusCode::UNPROCESSABLE_ENTITY {
+                assert_eq!(body_bytes(res).await, error.to_string().into_bytes());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod compression_tests {
     use super::compress_predicate;
     use crate::test_support::get_with_encoding;
@@ -954,8 +1188,7 @@ impl ExportFormatParam {
     fn extension(&self) -> Option<&'static str> {
         match self {
             Self::Original => None,
-            Self::Aiff => Some(audio_transcoder::ExportFormat::Aiff.extension()),
-            Self::Wav => Some(audio_transcoder::ExportFormat::Wav.extension()),
+            Self::Aiff | Self::Wav => Some(self.to_transcoder_format().extension()),
         }
     }
 
@@ -965,8 +1198,7 @@ impl ExportFormatParam {
     fn content_type(&self) -> Option<&'static str> {
         match self {
             Self::Original => None,
-            Self::Aiff => Some("audio/aiff"),
-            Self::Wav => Some("audio/wav"),
+            Self::Aiff | Self::Wav => Some(self.to_transcoder_format().content_type()),
         }
     }
 
@@ -979,8 +1211,9 @@ impl ExportFormatParam {
     fn to_transcoder_format(&self) -> audio_transcoder::ExportFormat {
         match self {
             Self::Original => unreachable!("Original format must be handled via passthrough"),
-            Self::Aiff => audio_transcoder::ExportFormat::Aiff,
-            Self::Wav => audio_transcoder::ExportFormat::Wav,
+            // tracks are exported CDJ-safe: at most 48 kHz, 16 or 24 bits
+            Self::Aiff => audio_transcoder::ExportFormat::Aiff(audio_transcoder::PcmQuality::CDJ),
+            Self::Wav => audio_transcoder::ExportFormat::Wav(audio_transcoder::PcmQuality::CDJ),
         }
     }
 }
@@ -1017,7 +1250,7 @@ struct ExportPlan {
     serve_directly: bool,
 }
 
-use audio_transcoder::{canonical_ext, describe_source, ExportSource};
+use audio_transcoder::{content_type_for_ext, describe_source, ExportSource};
 
 /// Decide the export of a blob with extension `source_ext` as `req_format`.
 /// `source` is `None` for `original` (nothing was read from the file) and
@@ -1026,24 +1259,15 @@ use audio_transcoder::{canonical_ext, describe_source, ExportSource};
 /// `original` always serves the blob unchanged. A PCM export format (`aiff`,
 /// `wav`) serves it unchanged only when it already is what the export would
 /// produce: the same canonical extension, plain PCM, and its rate and depth are
-/// ones the export keeps (`SourceAudio::is_pcm_export_ready`, the transcoder's own
-/// rule). Everything else is transcoded.
+/// ones the export keeps (`SourceAudio::is_export_ready` under the CDJ quality, the
+/// transcoder's own rule). Everything else is transcoded.
 fn export_plan(
     req_format: &ExportFormatParam,
     source_ext: &str,
     source: Option<&ExportSource>,
 ) -> ExportPlan {
     let (ext, content_type) = if req_format.is_passthrough() {
-        let ct = match canonical_ext(source_ext) {
-            "flac" => "audio/flac",
-            "mp3" => "audio/mpeg",
-            "aiff" => "audio/aiff",
-            "wav" => "audio/wav",
-            "ogg" => "audio/ogg",
-            "opus" => "audio/opus",
-            _ => "application/octet-stream",
-        };
-        (source_ext, ct)
+        (source_ext, content_type_for_ext(source_ext))
     } else {
         (
             req_format.extension().unwrap_or("bin"),
@@ -1056,8 +1280,8 @@ fn export_plan(
         ExportFormatParam::Original => true,
         // PCM exports resample and re-depth: only a blob that needs neither is served
         ExportFormatParam::Aiff | ExportFormatParam::Wav => {
-            canonical_ext(source_ext) == ext
-                && source.is_some_and(|s| s.plain_pcm && s.audio.is_pcm_export_ready())
+            let format = req_format.to_transcoder_format();
+            source.is_some_and(|s| s.plain_pcm && s.audio.is_export_ready(&format))
         }
     };
     ExportPlan {
@@ -1077,9 +1301,8 @@ async fn export_track(
     State(state): State<Arc<AppState>>,
     Path(hash): Path<String>,
     Query(params): Query<ExportParams>,
+    request_headers: axum::http::HeaderMap,
 ) -> impl IntoResponse {
-    use axum::http::header;
-
     let content_hash = ContentHash::new(hash);
 
     // Resolve track metadata from library
@@ -1111,6 +1334,17 @@ async fn export_track(
 
     let blob_path = state.music_root.join(&blob_rel);
 
+    // One look at the blob up front: a missing file is a 404 whatever the format,
+    // and its size and mtime make the ETag of the direct download.
+    let blob_meta = match tokio::fs::metadata(&blob_path).await {
+        Ok(meta) => meta,
+        Err(e) => {
+            tracing::warn!(path = %blob_path.display(), error = %e, "Blob not readable for export");
+            return (StatusCode::NOT_FOUND, "Blob file not found").into_response();
+        }
+    };
+    let etag = blob_etag(content_hash.as_str(), &blob_meta);
+
     let req_format = &params.format;
 
     // Determine actual extension and content-type.
@@ -1138,29 +1372,14 @@ async fn export_track(
     let filename = export_filename(track.artist.as_deref(), track.title.as_deref(), &ext);
 
     if serve_directly {
-        let data = match tokio::fs::read(&blob_path).await {
-            Ok(d) => d,
-            Err(e) => {
-                tracing::error!(path = %blob_path.display(), error = %e, "Failed to read blob");
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Failed to read blob file",
-                )
-                    .into_response();
-            }
-        };
-
-        return (
-            [
-                (header::CONTENT_TYPE, content_type_str.clone()),
-                (
-                    header::CONTENT_DISPOSITION,
-                    format!("attachment; filename=\"{}\"", filename),
-                ),
-            ],
-            data,
+        return serve_file_download(
+            &blob_path,
+            &content_type_str,
+            &filename,
+            Some(&etag),
+            &request_headers,
         )
-            .into_response();
+        .await;
     }
 
     // Transcode: ffmpeg reads the source directly and writes to a temp file.
@@ -1176,6 +1395,7 @@ async fn export_track(
         bpm: track.bpm.map(|b| b.as_f32() as f64),
         // Short form (`Abm`, `C`): fits the ID3v2 TKEY frame's three characters.
         key: track.key.map(|k| k.to_short_flat()),
+        ..audio_transcoder::ExportMetadata::default()
     };
 
     let transcode_result = tokio::task::spawn_blocking(move || {
@@ -1183,7 +1403,7 @@ async fn export_track(
         let tmp = tempfile::Builder::new()
             .suffix(ext_suffix)
             .tempfile()
-            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
+            .map_err(audio_transcoder::TranscoderError::Io)?;
         // `source` describes the blob so the transcoder can downsample for CDJs,
         // keep 16-bit sources 16-bit and trim AAC padding. Unreadable metadata
         // means an unknown source: exported as-is.
@@ -1193,22 +1413,17 @@ async fn export_track(
             &transcode_format,
             &metadata,
             &source_audio,
-        )
-        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
-        std::fs::read(tmp.path())
-            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })
+            &audio_transcoder::Cover::FromSource,
+        )?;
+        Ok::<_, audio_transcoder::TranscoderError>(tmp)
     })
     .await;
 
-    let encoded = match transcode_result {
-        Ok(Ok(b)) => b,
+    let tmp = match transcode_result {
+        Ok(Ok(tmp)) => tmp,
         Ok(Err(e)) => {
             tracing::error!(error = %e, "Transcode failed");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Transcode failed: {}", e),
-            )
-                .into_response();
+            return transcoder_error_response(&e);
         }
         Err(e) => {
             tracing::error!(error = %e, "Blocking task panicked during transcode");
@@ -1220,17 +1435,159 @@ async fn export_track(
         }
     };
 
-    (
-        [
-            (header::CONTENT_TYPE, content_type_str),
-            (
-                header::CONTENT_DISPOSITION,
-                format!("attachment; filename=\"{}\"", filename),
-            ),
-        ],
-        encoded,
-    )
-        .into_response()
+    match transcoded_response(tmp, &content_type_str, &filename).await {
+        Ok(res) => res,
+        Err(e) => {
+            tracing::error!(error = %e, "Failed to open the transcoded file");
+            (StatusCode::INTERNAL_SERVER_ERROR, "Transcode failed").into_response()
+        }
+    }
+}
+
+/// The HTTP answer to a failed transcode: an export the format cannot hold is
+/// 422 with the reason, a missing ffmpeg is 503, anything else 500.
+fn transcoder_error_response(e: &audio_transcoder::TranscoderError) -> Response {
+    use audio_transcoder::TranscoderError;
+    match e {
+        TranscoderError::TooLarge { .. } | TranscoderError::CoverUnsupported(_) => {
+            (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()).into_response()
+        }
+        TranscoderError::FfmpegNotFound => {
+            (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response()
+        }
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Transcode failed: {}", e),
+        )
+            .into_response(),
+    }
+}
+
+/// The `Content-Type` and `Content-Disposition` of a download. The file name goes
+/// out twice (RFC 6266, RFC 8187): `filename` in ASCII for old clients, and
+/// `filename*` as percent-encoded UTF-8, so a title such as "Björk – Jóga" survives.
+fn download_headers(content_type: &str, filename: &str) -> axum::http::HeaderMap {
+    use axum::http::{header, HeaderMap, HeaderValue};
+
+    let fallback: String = filename
+        .chars()
+        .map(|c| match c {
+            '"' | '\\' => '_',
+            c if c.is_ascii() && !c.is_ascii_control() => c,
+            _ => '_',
+        })
+        .collect();
+    let mut encoded = String::new();
+    for byte in filename.bytes() {
+        match byte {
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'!'
+            | b'#'
+            | b'$'
+            | b'&'
+            | b'+'
+            | b'-'
+            | b'.'
+            | b'^'
+            | b'_'
+            | b'`'
+            | b'|'
+            | b'~' => encoded.push(byte as char),
+            _ => encoded.push_str(&format!("%{:02X}", byte)),
+        }
+    }
+    let disposition = format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}");
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(content_type)
+            .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
+    );
+    // ASCII by construction, so this holds; the fallback keeps the download alive anyway
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&disposition)
+            .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
+    );
+    headers
+}
+
+/// The strong ETag of a blob: its hash, size and modification time, quoted.
+fn blob_etag(content_hash: &str, meta: &std::fs::Metadata) -> String {
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    format!("\"{}-{}-{}\"", content_hash, meta.len(), mtime)
+}
+
+/// Serve the file at `path` as a download, with range requests answered from the
+/// file (`ServeFile`), never read into memory.
+///
+/// `etag` (strong, quoted) is sent as the `ETag`. tower-http's `ServeFile` sends
+/// no ETag and ignores `If-Range`, so that is done here (RFC 9110 §13.1.5): a
+/// `Range` goes through only when `If-Range` is absent or is exactly this ETag;
+/// otherwise (stale ETag, a date, or no ETag to compare) the whole file is
+/// answered with a 200.
+async fn serve_file_download(
+    path: &std::path::Path,
+    content_type: &str,
+    filename: &str,
+    etag: Option<&str>,
+    request_headers: &axum::http::HeaderMap,
+) -> Response {
+    use axum::http::header;
+    use tower::ServiceExt;
+
+    let mut forwarded = request_headers.clone();
+    if let Some(if_range) = forwarded.remove(header::IF_RANGE) {
+        if etag.map(str::as_bytes) != Some(if_range.as_bytes()) {
+            forwarded.remove(header::RANGE);
+        }
+    }
+    let mut request = axum::http::Request::new(axum::body::Body::empty());
+    *request.headers_mut() = forwarded;
+    let mut res = match tower_http::services::ServeFile::new(path)
+        .oneshot(request)
+        .await
+    {
+        Ok(res) => res.into_response(),
+        Err(infallible) => match infallible {},
+    };
+    if res.status().is_success() {
+        res.headers_mut()
+            .extend(download_headers(content_type, filename));
+        if let Some(value) = etag.and_then(|e| header::HeaderValue::from_str(e).ok()) {
+            res.headers_mut().insert(header::ETAG, value);
+        }
+    }
+    res
+}
+
+/// A download that streams the transcoded temp file. The file is opened and then
+/// unlinked: the open handle keeps the data readable until the stream ends or the
+/// client goes away, and then the data is gone with nothing left to clean up.
+async fn transcoded_response(
+    tmp: tempfile::NamedTempFile,
+    content_type: &str,
+    filename: &str,
+) -> std::io::Result<Response> {
+    use axum::http::header;
+
+    let file = tokio::fs::File::open(tmp.path()).await?;
+    let len = file.metadata().await?.len();
+    drop(tmp);
+    let mut res =
+        axum::body::Body::from_stream(tokio_util::io::ReaderStream::with_capacity(file, 64 * 1024))
+            .into_response();
+    res.headers_mut()
+        .extend(download_headers(content_type, filename));
+    res.headers_mut().insert(header::CONTENT_LENGTH, len.into());
+    Ok(res)
 }
 
 // =============================================================================
@@ -1908,12 +2265,21 @@ mod tests {
         }
     }
 
+    /// `describe_source` records the blob's extension in the description; so does this.
     fn plan(fmt: &ExportFormatParam, ext: &str, source: &ExportSource) -> ExportPlan {
-        export_plan(fmt, ext, Some(source))
+        let described = ExportSource {
+            audio: audio_transcoder::SourceAudio {
+                ext: ext.to_string(),
+                ..source.audio.clone()
+            },
+            plain_pcm: source.plain_pcm,
+        };
+        export_plan(fmt, ext, Some(&described))
     }
 
     #[test]
     fn canonical_ext_maps_aif_to_aiff_only() {
+        use audio_transcoder::canonical_ext;
         assert_eq!(canonical_ext("aif"), "aiff");
         assert_eq!(canonical_ext("aiff"), "aiff");
         assert_eq!(canonical_ext("flac"), "flac");

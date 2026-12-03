@@ -16,6 +16,7 @@ members = [
     "components/audio_resampler",
     "components/audio_transcoder",
     "components/audio_types",
+    "components/background_priority",
     "components/bandcamp_api",
     "components/boot_health",
     "components/client_facts_replica",
@@ -48,6 +49,7 @@ members = [
     "components/playlist_import",
     "components/private_file",
     "components/recorder_import",
+    "components/recording_render",
     "components/recordings_facts",
     "components/recordings_protocol",
     "components/rekordbox_roundtrip",
@@ -88,7 +90,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.49.0"
+version = "0.50.0"
 edition = "2021"
 authors = ["MDMA Development Team"]
 license = "MIT"
@@ -108,6 +110,7 @@ audio-output = { path = "components/audio_output" }
 audio-resampler = { path = "components/audio_resampler" }
 audio-transcoder = { path = "components/audio_transcoder" }
 audio-types = { path = "components/audio_types" }
+background-priority = { path = "components/background_priority" }
 bandcamp-api = { path = "components/bandcamp_api" }
 boot-health = { path = "components/boot_health" }
 client-facts = { path = "components/client_facts_replica" }
@@ -141,6 +144,7 @@ playlist-edit = { path = "components/playlist_edit" }
 playlist-import = { path = "components/playlist_import" }
 private-file = { path = "components/private_file" }
 recorder-import = { path = "components/recorder_import" }
+recording-render = { path = "components/recording_render" }
 recordings-facts = { path = "components/recordings_facts" }
 recordings-protocol = { path = "components/recordings_protocol" }
 rekordbox-roundtrip = { path = "components/rekordbox_roundtrip" }

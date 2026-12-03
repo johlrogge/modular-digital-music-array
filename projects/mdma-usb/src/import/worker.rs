@@ -9,14 +9,13 @@
 
 use super::control::ImportControl;
 use super::{Aborted, ImportTarget, Importer, Observer, Step};
+use crate::exclusion::{spawn_job, Job, JobSlot};
 use crate::hardware::Hardware;
-use crate::priority;
 use crate::table::DeviceTable;
 use recorder_import::TakeName;
 use recordings_protocol::{
     ImportError, ImportProgress, ImportStatus, RecordingsRequest, RecordingsResponse,
 };
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, MutexGuard};
 use storage_primitives::ByteSize;
 use usb_protocol::{resolve, DeviceEntry, DeviceRef, DeviceState, DevicesError, Role};
@@ -51,6 +50,9 @@ pub struct ImportSupervisor<H> {
     importer: Arc<Importer<H>>,
     table: DeviceTable,
     control: Arc<ImportControl>,
+    /// The node's one slot for a background job, shared with the render supervisor: an import
+    /// does not start while a render runs.
+    slot: Arc<JobSlot>,
     status: Arc<Mutex<ImportStatus>>,
     /// What the import thread does first: lower its own priority.
     lower_priority: fn(),
@@ -62,13 +64,15 @@ impl<H: Hardware + 'static> ImportSupervisor<H> {
         importer: Arc<Importer<H>>,
         table: DeviceTable,
         control: Arc<ImportControl>,
+        slot: Arc<JobSlot>,
     ) -> Self {
         Self {
             importer,
             table,
             control,
+            slot,
             status: Arc::new(Mutex::new(ImportStatus::Idle)),
-            lower_priority: priority::lower_this_thread,
+            lower_priority: background_priority::lower_this_thread,
             hook: None,
         }
     }
@@ -103,6 +107,11 @@ impl<H: Hardware + 'static> ImportSupervisor<H> {
                 self.control.stop();
                 Ok(self.status().clone())
             }
+            // Not about an import (a metadata edit, a render): the service answers it
+            // (`UsbService::recordings`).
+            _ => Err(ImportError::Environment {
+                message: "that is not an import request".to_string(),
+            }),
         };
         match result {
             Ok(status) => RecordingsResponse::ImportStatus { status },
@@ -122,6 +131,13 @@ impl<H: Hardware + 'static> ImportSupervisor<H> {
         if self.control.is_running() {
             return Err(ImportError::AlreadyRunning);
         }
+        let lease = self
+            .slot
+            .claim(Job::Import)
+            .map_err(|running| match running {
+                Job::Import => ImportError::AlreadyRunning,
+                Job::Render => ImportError::RenderRunning,
+            })?;
         let target = select(&self.table, device.as_ref())?;
         let Some(running) = self.control.begin(&target.disk) else {
             return Err(ImportError::AlreadyRunning);
@@ -146,21 +162,23 @@ impl<H: Hardware + 'static> ImportSupervisor<H> {
         let importer = Arc::clone(&self.importer);
         let control = Arc::clone(&self.control);
         let status = Arc::clone(&self.status);
+        let observed = Arc::clone(&self.status);
         let hook = self.hook.clone();
-        let lower = self.lower_priority;
-        let spawned = std::thread::Builder::new()
-            .name("usb-import".into())
-            .spawn(move || {
-                lower();
+        // The running mark is the job's guard: it goes after the slot (see `spawn_job`).
+        let spawned = spawn_job(
+            lease,
+            running,
+            "usb-import",
+            self.lower_priority,
+            move || {
                 let observer = StatusObserver {
-                    status: Arc::clone(&status),
+                    status: observed,
                     hook,
                 };
-                // The lease is dropped by the time `run_selected` returns, even by a panic.
-                let result = catch_unwind(AssertUnwindSafe(|| {
-                    importer.run_selected(&target, selection.as_ref(), &control, &observer)
-                }))
-                .unwrap_or_else(|_| ImportStatus::Failed {
+                importer.run_selected(&target, selection.as_ref(), &control, &observer)
+            },
+            move |result| {
+                let result = result.unwrap_or_else(|| ImportStatus::Failed {
                     error: ImportError::Environment {
                         message: "the import thread panicked".to_string(),
                     },
@@ -168,11 +186,10 @@ impl<H: Hardware + 'static> ImportSupervisor<H> {
                 });
                 tracing::info!(?result, "import ended");
                 *status.lock().unwrap_or_else(|p| p.into_inner()) = result;
-                // Last: whoever waits for the import to end finds its status final.
-                drop(running);
-            });
+            },
+        );
         match spawned {
-            Ok(_) => Ok(started),
+            Ok(()) => Ok(started),
             Err(e) => {
                 // The closure, and with it the running mark, went when the spawn failed.
                 let error = ImportError::Environment {
@@ -283,7 +300,7 @@ mod tests {
     use crate::import::control::Cancel;
     use crate::import::testing::{two_recordings, Rig};
     use crate::poller::Poller;
-    use crate::priority::read;
+    use background_priority::read;
     use device_registry::Registry;
     use pretty_assertions::assert_eq;
     use recordings_protocol::Phase;

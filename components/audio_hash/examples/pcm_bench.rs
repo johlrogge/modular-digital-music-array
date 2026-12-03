@@ -53,6 +53,7 @@ fn error_key(e: &PcmHashError) -> String {
         PcmHashError::Md5Mismatch => "Md5Mismatch".to_owned(),
         PcmHashError::SampleCountMismatch { .. } => "SampleCountMismatch".to_owned(),
         PcmHashError::DecoderPanic => "DecoderPanic".to_owned(),
+        PcmHashError::SampleOutOfRange { .. } => "SampleOutOfRange".to_owned(),
     }
 }
 

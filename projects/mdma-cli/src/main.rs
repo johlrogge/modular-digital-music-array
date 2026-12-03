@@ -41,15 +41,20 @@ mod preview;
 /// Queue management (feeds deck A)
 #[hicli::group]
 mod queue;
+mod recording_export;
+mod recording_set;
 /// Recordings the node holds, imported from recorders
 ///
-/// Lists the recordings and their files, and imports a recorder's card.
+/// Lists the recordings and their files, imports a recorder's card, names and describes a
+/// recording, and exports one as a normalized file for sharing.
 ///
 /// # Examples
 ///
 /// ```sh
 /// mdma recordings list
 /// mdma recordings import
+/// mdma recordings set 1b2c3d4e --title "Friday night"
+/// mdma recordings export 1b2c3d4e
 /// ```
 #[hicli::group]
 mod recordings;
