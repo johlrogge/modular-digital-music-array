@@ -276,6 +276,7 @@ mod tests {
     use crate::priority::read;
     use device_registry::Registry;
     use pretty_assertions::assert_eq;
+    use recordings_protocol::Phase;
     use removable_media::{DiskSeq, Filesystem, KernelName};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
@@ -417,6 +418,44 @@ mod tests {
         assert_eq!((summary.takes_done, summary.takes_known), (3, 1));
     }
 
+    #[test]
+    fn a_copy_waiting_to_be_taken_stays_the_take_being_copied_and_the_finished_one_the_finishing() {
+        let rig = Rig::new(&two_recordings());
+        // The finishing stage is held in the encode of the first take; the copying stage has
+        // staged the second and waits for the finishing stage to take it.
+        let (finishing, finishing_entered, finishing_release) =
+            gate(Step::Encoded, "260314_0098.wav");
+        let (copying, copying_entered, copying_release) = gate(Step::Staged, "260314_0099.wav");
+        let supervisor = rig
+            .supervisor()
+            .with_hook(Arc::new(Gates(vec![finishing, copying])));
+        running(start(&supervisor));
+        finishing_entered.recv().unwrap();
+        copying_entered.recv().unwrap();
+
+        // Whether the copying stage is before or in the hand-over, the board says the same.
+        let check = |supervisor: &ImportSupervisor<FakeHardware>| {
+            let ImportStatus::Running(progress) = status(supervisor) else {
+                panic!("expected Running");
+            };
+            let current = progress.current.expect("the staged copy is still current");
+            assert_eq!(current.name, "260314_0099.wav");
+            let total = current.bytes.expect("the length of the card file");
+            assert_eq!(current.phase, Phase::Copying { done: total, total });
+            assert_eq!(progress.finishing.unwrap().name, "260314_0098.wav");
+        };
+        check(&supervisor);
+        copying_release.send(()).unwrap();
+        check(&supervisor);
+
+        finishing_release.send(()).unwrap();
+        assert!(rig.control.wait_until_idle(LONG));
+        let ImportStatus::Finished(summary) = status(&supervisor) else {
+            panic!("expected Finished");
+        };
+        assert_eq!(summary.takes_done, 4);
+    }
+
     /// An import that has the first take in the encoder (its gate closed) and the second copied
     /// or staged; the card is then unplugged or a stop is asked for, which the test does through
     /// `interrupt`.
@@ -517,8 +556,31 @@ mod tests {
             panic!("expected Stopped, got {result:?}");
         };
         assert_eq!(progress.takes_done, 1);
+        // The copy that was dropped is no longer reported as the take being copied.
+        assert_eq!(progress.current, None);
         assert_eq!(rig.library.projection().takes(None).len(), 1);
         assert_eq!(rig.takes_on_disk().len(), 1);
+        assert_eq!(rig.staging_on_disk(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_stop_between_the_end_of_a_copy_and_its_hand_over_leaves_no_current_take() {
+        let rig = Rig::new(&two_recordings());
+        // The copying stage has staged 0099 and is held before it hands it over; the stop comes
+        // then, and is seen at the check after the copy, not in the hand-over.
+        let (copying, entered, release) = gate(Step::Staged, "260314_0099.wav");
+        let supervisor = rig.supervisor().with_hook(copying);
+        running(start(&supervisor));
+        entered.recv().unwrap();
+        assert!(status_is_running(
+            &supervisor.handle(RecordingsRequest::StopImport)
+        ));
+        release.send(()).unwrap();
+        assert!(rig.control.wait_until_idle(LONG));
+        let ImportStatus::Stopped(progress) = status(&supervisor) else {
+            panic!("expected Stopped, got {:?}", status(&supervisor));
+        };
+        assert_eq!(progress.current, None);
         assert_eq!(rig.staging_on_disk(), Vec::<String>::new());
     }
 

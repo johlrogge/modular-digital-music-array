@@ -97,6 +97,9 @@ impl<H: Hardware> Importer<H> {
     ) -> Result<(), StageEnd> {
         let mut on_card = Some(on_card);
         let result = self.copy_all(card, &mut on_card, chains, shared, &end);
+        // However the copying ended, no copy is in progress any more (a copy dropped before its
+        // hand-over would otherwise stay in the final progress).
+        shared.update(|progress| progress.current = None);
         drop(on_card);
         drop(end);
         result
@@ -146,7 +149,11 @@ impl<H: Hardware> Importer<H> {
                 if !shared.copies_left_after(chains, chain, part, &failed) {
                     drop(on_card.take());
                 }
-                if end.put(handed, &stop).is_err() {
+                // The take stays the one being copied (done = total) until the finishing stage
+                // has taken it: it is a copy waiting, not yet the finishing stage's.
+                let put = end.put(handed, &stop);
+                shared.update(|progress| progress.current = None);
+                if put.is_err() {
                     return Err(shared.stop_reason(card.control).unwrap_or(StageEnd::Halted));
                 }
                 if staged {
@@ -197,7 +204,6 @@ impl<H: Hardware> Importer<H> {
                 return Err(e);
             }
         };
-        shared.update(|progress| progress.current = None);
         shared.reached(Step::Copied, &name)?;
         let ready = self.clock.elapsed();
         shared.reached(Step::Staged, &name)?;

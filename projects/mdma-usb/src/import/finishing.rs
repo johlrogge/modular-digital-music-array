@@ -446,13 +446,11 @@ impl Finishing<'_> {
         let file = &part.file;
         let name = file.name.file_name();
         let total = ByteSize::new(file.file_len);
-        let current = |phase| {
-            Some(CurrentTake {
-                number,
-                name: name.clone(),
-                phase,
-                bytes: Some(total),
-            })
+        let current = |phase| CurrentTake {
+            number,
+            name: name.clone(),
+            phase,
+            bytes: Some(total),
         };
 
         let record = ImportRecord {
@@ -472,7 +470,7 @@ impl Finishing<'_> {
         // stored. Only the import is new.
         if let Some(take) = self.held.wavs.get(&staged.content_hash).cloned() {
             let facts = vec![record.encode().map_err(encode_error)?];
-            shared.update(|progress| progress.finishing = current(Phase::Storing));
+            shared.finish_take(current(Phase::Storing));
             // The audio is stored already: as the WAV it is itself, else as the FLAC from it.
             cost.stored = if take == staged.content_hash {
                 StoredAs::Wav
@@ -493,7 +491,7 @@ impl Finishing<'_> {
             });
         }
 
-        shared.update(|progress| progress.finishing = current(Phase::Encoding));
+        shared.finish_take(current(Phase::Encoding));
         let stored = store
             .store(&staged)
             .map_err(|e| self.store_failure(&name, e))?;
@@ -516,7 +514,7 @@ impl Finishing<'_> {
             (None, StoredAs::Flac) => {}
         }
 
-        shared.update(|progress| progress.finishing = current(Phase::Storing));
+        shared.finish_take(current(Phase::Storing));
         #[cfg(test)]
         if self.take_fault.is_some_and(|fault| fault(&name)) {
             return Err(refuse(store, &staged, "refused by a test"));

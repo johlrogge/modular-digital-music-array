@@ -358,6 +358,22 @@ impl<'a> Shared<'a> {
         self.observer.progress(&progress);
     }
 
+    /// The finishing stage works on `finishing`. A take it has taken is no longer a copy waiting
+    /// to be taken, so it leaves `current` in the same report (the copying stage clears the slot
+    /// too, once its hand-over returns, which is later).
+    fn finish_take(&self, finishing: recordings_protocol::CurrentTake) {
+        self.update(|progress| {
+            if progress
+                .current
+                .as_ref()
+                .is_some_and(|current| current.number == finishing.number)
+            {
+                progress.current = None;
+            }
+            progress.finishing = Some(finishing);
+        });
+    }
+
     fn read<T>(&self, look: impl FnOnce(&ImportProgress) -> T) -> T {
         look(&self.board())
     }

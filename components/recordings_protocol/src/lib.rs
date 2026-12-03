@@ -85,10 +85,11 @@ pub struct ImportProgress {
     pub bytes_total: ByteSize,
     /// The bytes of those copied so far.
     pub bytes_done: ByteSize,
-    /// The take being copied.
+    /// The take being copied, or copied and waiting to be taken by the finishing stage.
     pub current: Option<CurrentTake>,
-    /// The take being finished (encoded and stored) while the next is copied: `Encoding`,
-    /// `Verifying` or `Storing`. Absent from a node that does not report it.
+    /// The take being finished (encoded and stored) while the next is copied: `Encoding` or
+    /// `Storing` (`Verifying` is not reported, see ADR-039 3b.3c item 8). Absent from a node that
+    /// does not report it.
     #[serde(default)]
     pub finishing: Option<CurrentTake>,
     /// The takes that could not be imported; their recordings stop there for this run.

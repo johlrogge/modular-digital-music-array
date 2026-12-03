@@ -1031,7 +1031,12 @@ fn the_card_cannot_be_registered_while_it_is_being_imported() {
     // While a take is being copied: the card is given back as soon as the last one is, and the
     // finishing stage goes on without it.
     let probe = Probe::on_progress(move |progress| {
-        if progress.current.is_none() {
+        // Only while the card is being read (a staged copy waiting to be taken is not).
+        let reading = matches!(
+            &progress.current,
+            Some(CurrentTake { phase: Phase::Copying { done, total }, .. }) if done < total
+        );
+        if !reading {
             return;
         }
         let id: DeviceId = "0a5a3f6e-6a43-4e5b-8f0e-0d0d9a7f5b11".parse().unwrap();
@@ -1324,13 +1329,16 @@ fn a_flac_take_carries_every_phase_with_the_durations_of_the_injected_clock() {
         clock: Arc::clone(&clock),
         finishing_asked: asked.clone(),
     });
+    // The copy stays `current` until the hand-over returns, and every report of the finishing
+    // stage says so: the copy takes its 3 s once, at the report of its one buffer.
+    let copied = std::sync::atomic::AtomicBool::new(false);
     let probe = Probe::on_progress(move |progress| {
         if let Some(CurrentTake {
             phase: Phase::Copying { done, .. },
             ..
         }) = &progress.current
         {
-            if done.bytes() > 0 {
+            if done.bytes() > 0 && !copied.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 asked.wait();
                 on_copy.advance(Duration::from_secs(3));
             }
