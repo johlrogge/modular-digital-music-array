@@ -6,9 +6,13 @@
 //! the devices requests: the envelope they travel in (`SourceRequest::Recordings`) is already
 //! tagged `type`.
 
+// The formats and the normalization a render is asked for, so a client builds a request without
+// depending on the crates that define them.
+pub use audio_transcoder::ExportFormat;
 use chrono::{DateTime, Utc};
 use music_primitives::{CanonicalHash, RecordingId};
-pub use recordings_facts::{RecordingMetadata, StoredAs, TakeName};
+pub use playback_primitives::{Gain, Normalize};
+pub use recordings_facts::{ExportKey, RecordingMetadata, StoredAs, TakeName};
 use serde::{Deserialize, Serialize};
 use storage_primitives::ByteSize;
 use thiserror::Error;
@@ -55,8 +59,9 @@ mod optional_take_name_text {
     }
 }
 
-/// Requests about importing recordings (`SourceRequest::Recordings`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Requests about importing and rendering recordings (`SourceRequest::Recordings`). Not `Eq`:
+/// a normalization target is a float.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op")]
 pub enum RecordingsRequest {
     /// Start importing the takes of a recorder's card that the library does not hold yet. Without
@@ -93,10 +98,48 @@ pub enum RecordingsRequest {
         id: RecordingId,
         fields: RecordingMetadata,
     },
+    /// Start rendering one recording to a file in `format`, its parts joined and `normalize`d
+    /// (ADR-039 §7, §9): a FLAC master, then the export of it. One job runs at a time, and not
+    /// while an import does. Answered at once with `RecordingsResponse::RenderStatus` (the job
+    /// then running) or `RenderRefused`; the status then says how it goes, and ends in the key
+    /// of the file under `cache/`, which the console serves. A render of the same recording,
+    /// format, normalization and tags that was made before is found, not made again.
+    ///
+    /// A request of its own, and so is every one that follows it: a node that predates the
+    /// render job cannot parse it and refuses it as unsupported, so it never reads it as another.
+    StartRender {
+        recording: RecordingId,
+        format: ExportFormat,
+        normalize: Normalize,
+    },
+    /// How the current or last render is going. Answer with `RecordingsResponse::RenderStatus`.
+    GetRenderStatus,
+    /// Ask a running render to stop: it ends between blocks, and leaves no file under a key.
+    /// Answer with `RecordingsResponse::RenderStatus`, which is still `Running` until the job
+    /// has seen the request.
+    StopRender,
+}
+
+impl RecordingsRequest {
+    /// Whether the request is about the render job (its supervisor answers it) and not about
+    /// an import or a metadata edit. The one place the render requests are listed; the match is
+    /// exhaustive, so a new request must be placed here.
+    pub fn is_render(&self) -> bool {
+        match self {
+            RecordingsRequest::StartRender { .. }
+            | RecordingsRequest::GetRenderStatus
+            | RecordingsRequest::StopRender => true,
+            RecordingsRequest::StartImport { .. }
+            | RecordingsRequest::StartImportRecording { .. }
+            | RecordingsRequest::GetImportStatus
+            | RecordingsRequest::StopImport
+            | RecordingsRequest::SetMetadata { .. } => false,
+        }
+    }
 }
 
 /// Answers to a [`RecordingsRequest`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op")]
 // A response is built and read once per request: the status's size costs nothing worth boxing.
 #[allow(clippy::large_enum_variant)]
@@ -115,6 +158,131 @@ pub enum RecordingsResponse {
     MetadataRefused {
         error: MetadataError,
     },
+    /// How the render is going, to a `StartRender`, `GetRenderStatus` or `StopRender`.
+    RenderStatus {
+        status: RenderStatus,
+    },
+    /// A `StartRender` that did not start.
+    RenderRefused {
+        error: RenderError,
+    },
+}
+
+/// Where a render is. The last one stays until the next starts, so a client that looks later
+/// still learns how it ended.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum RenderStatus {
+    /// No render has run since the service started.
+    Idle,
+    Running(RenderProgress),
+    Finished(RenderDone),
+    /// Stopped by request, with how far it had come. Nothing was kept under a key.
+    Stopped(RenderProgress),
+    /// Ended by an error. A master that was made before the error stays, and the next request
+    /// for the same render finds it.
+    Failed {
+        error: RenderError,
+        progress: Option<RenderProgress>,
+    },
+}
+
+impl RenderStatus {
+    /// Whether a render is running.
+    pub fn is_running(&self) -> bool {
+        matches!(self, RenderStatus::Running(_))
+    }
+}
+
+/// What a running render is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RenderPhase {
+    /// Asking the library for the recording and checking what is already made.
+    Preparing,
+    /// Reading the parts for their sample peak (once per set of parts; later renders reuse it).
+    Measuring,
+    /// Joining the parts, applying the gain and encoding the FLAC master.
+    Mastering,
+    /// Making the file in the format asked for, with its tags and cover.
+    Transcoding,
+}
+
+/// How far a running render has come.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RenderProgress {
+    pub recording: RecordingId,
+    /// What the render was asked for, echoed so that a client can match a status to its request
+    /// (the last render's status stays, and another client may have started a render since).
+    /// Not optional: no node that predates the render job answers with a status at all.
+    pub format: ExportFormat,
+    pub normalize: Normalize,
+    pub phase: RenderPhase,
+    /// Frames of the parts handled in this phase so far, out of `frames_total`. The transcoding
+    /// phase is one step for ffmpeg: it reports none done until it ends.
+    pub frames_done: u64,
+    /// Frames of the recording, in all (the phase measuring and the phase mastering each go
+    /// through all of them).
+    pub frames_total: u64,
+    pub started_at: DateTime<Utc>,
+}
+
+/// A render that ended well.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RenderDone {
+    pub recording: RecordingId,
+    /// What the render was asked for (as in [`RenderProgress`]).
+    pub format: ExportFormat,
+    pub normalize: Normalize,
+    /// Names the file, in `cache/`: what the console serves it by (and its `ETag`).
+    pub key: ExportKey,
+    /// `<recording uuid>.<key>.<extension>`: the file's name in `cache/`
+    /// (`TakeLayout::export_file_name`).
+    pub file_name: String,
+    pub bytes: ByteSize,
+    /// The gain that was applied.
+    pub gain: Gain,
+    /// Samples the gain stage had to bring back into range, in the master it made now: 0 when
+    /// no gain was applied, and for a master that was found, not made. A normalizing gain never
+    /// clamps; a non-zero count says something is wrong.
+    pub clamped: u64,
+    /// The file was there already: nothing was rendered or transcoded.
+    pub cached: bool,
+}
+
+/// Why a render did not start or did not end well.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)]
+#[serde(tag = "error", rename_all = "snake_case")]
+pub enum RenderError {
+    #[error("a render is already running")]
+    AlreadyRunning,
+    #[error("an import is running; render when it has ended")]
+    ImportRunning,
+    #[error("no recording has the id {id}")]
+    RecordingNotFound { id: RecordingId },
+    #[error("the recording has no parts to render")]
+    NoParts,
+    /// A part the node cannot render from: not stored as a FLAC, not identified, or gone.
+    #[error("the part {take} cannot be rendered: {reason}")]
+    PartNotReady { take: CanonicalHash, reason: String },
+    /// The recording's cover names an image the node does not hold.
+    #[error("the node holds no cover image {hash}")]
+    CoverNotFound { hash: CanonicalHash },
+    #[error(
+        "{format} files cannot carry a cover image; take the cover off or choose another format"
+    )]
+    CoverUnsupported { format: String },
+    #[error("a {format} file of {size} does not fit its 32-bit size fields (4 GiB limit); choose flac or a lower rate or depth")]
+    TooLarge { format: String, size: ByteSize },
+    /// The audio of the parts is refused (the parts differ in format, are not the audio that was
+    /// stored, are damaged): asking again gives the same answer.
+    #[error("the parts cannot be rendered: {message}")]
+    Unrenderable { message: String },
+    #[error("the library refused or could not be reached: {message}")]
+    Library { message: String },
+    /// The machine failed (no flac or ffmpeg, a full disk): asking again may work.
+    #[error("{message}")]
+    Environment { message: String },
 }
 
 /// Why a `SetMetadata` was not written.
@@ -320,6 +488,8 @@ pub enum ImportError {
     NotRegistered { device: String },
     #[error("an import is already running")]
     AlreadyRunning,
+    #[error("a render is running; import when it has ended")]
+    RenderRunning,
     #[error("no take named {take} on the card; name the file of any part of the recording")]
     TakeNotOnCard {
         #[serde(with = "take_name_text")]
@@ -812,6 +982,295 @@ mod tests {
 
     fn uuid_from(n: u128) -> uuid::Uuid {
         uuid::Uuid::from_u128(n)
+    }
+
+    // ---- the render job -----------------------------------------------------------------
+
+    fn render_request() -> RecordingsRequest {
+        RecordingsRequest::StartRender {
+            recording: RecordingId::new(uuid_from(7)),
+            format: ExportFormat::RECORDING_DEFAULT,
+            normalize: Normalize::default(),
+        }
+    }
+
+    fn render_progress() -> RenderProgress {
+        RenderProgress {
+            recording: RecordingId::new(uuid_from(7)),
+            format: ExportFormat::RECORDING_DEFAULT,
+            normalize: Normalize::default(),
+            phase: RenderPhase::Mastering,
+            frames_done: 48_000,
+            frames_total: 345_600_000,
+            started_at: "2026-12-03T10:00:00Z".parse().unwrap(),
+        }
+    }
+
+    fn export_key() -> ExportKey {
+        ExportKey::from_hex(&"ab".repeat(32)).unwrap()
+    }
+
+    fn render_done() -> RenderDone {
+        RenderDone {
+            recording: RecordingId::new(uuid_from(7)),
+            format: ExportFormat::RECORDING_DEFAULT,
+            normalize: Normalize::default(),
+            key: export_key(),
+            file_name: recordings_facts::TakeLayout::export_file_name(
+                &RecordingId::new(uuid_from(7)),
+                &export_key(),
+                "flac",
+            ),
+            bytes: ByteSize::new(1_200_000_000),
+            gain: Gain::new(-2.5).unwrap(),
+            clamped: 0,
+            cached: false,
+        }
+    }
+
+    #[test]
+    fn a_render_request_carries_the_recording_the_format_and_the_normalization() {
+        let id = RecordingId::new(uuid_from(7));
+        assert_eq!(
+            serde_json::to_value(render_request()).unwrap(),
+            json!({
+                "op": "StartRender",
+                "recording": id,
+                "format": {"flac": {"rate": {"limit": 48000}, "depth": {"max": 24}}},
+                "normalize": {"peak": {"target": -3.0}}
+            })
+        );
+        round_trip(&render_request());
+        round_trip(&RecordingsRequest::StartRender {
+            recording: id,
+            format: ExportFormat::Mp3(Default::default()),
+            normalize: Normalize::None,
+        });
+        round_trip(&RecordingsRequest::GetRenderStatus);
+        round_trip(&RecordingsRequest::StopRender);
+        assert_eq!(
+            serde_json::to_value(RecordingsRequest::StopRender).unwrap(),
+            json!({"op": "StopRender"})
+        );
+    }
+
+    #[test]
+    fn the_render_requests_are_told_from_the_others_in_one_place() {
+        let id = RecordingId::new(uuid_from(7));
+        for (request, render) in [
+            (render_request(), true),
+            (RecordingsRequest::GetRenderStatus, true),
+            (RecordingsRequest::StopRender, true),
+            (RecordingsRequest::StartImport { device: None }, false),
+            (
+                RecordingsRequest::StartImportRecording {
+                    device: None,
+                    take: take_name("260302_0090"),
+                },
+                false,
+            ),
+            (RecordingsRequest::GetImportStatus, false),
+            (RecordingsRequest::StopImport, false),
+            (
+                RecordingsRequest::SetMetadata {
+                    id,
+                    fields: the_metadata(),
+                },
+                false,
+            ),
+        ] {
+            assert_eq!(request.is_render(), render, "{request:?}");
+        }
+    }
+
+    #[test]
+    fn a_render_request_that_does_not_fit_is_refused_at_the_wire() {
+        let id = RecordingId::new(uuid_from(7));
+        let format = json!({"flac": {"rate": "keep", "depth": "keep"}});
+        for request in [
+            json!({"op": "StartRender", "recording": id, "format": format}),
+            json!({"op": "StartRender", "recording": id, "normalize": "none"}),
+            json!({"op": "StartRender", "format": format, "normalize": "none"}),
+            json!({"op": "StartRender", "recording": id, "normalize": "none",
+                   "format": {"mp3": {"bitrate": 200, "rate": "auto"}}}),
+            json!({"op": "StartRender", "recording": id, "format": format,
+                   "normalize": {"peak": {"target": 3.0}}}),
+        ] {
+            assert!(
+                serde_json::from_value::<RecordingsRequest>(request.clone()).is_err(),
+                "{request}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_render_status_and_answer_round_trips_with_its_state_tag() {
+        for status in [
+            RenderStatus::Idle,
+            RenderStatus::Running(render_progress()),
+            RenderStatus::Finished(render_done()),
+            RenderStatus::Stopped(render_progress()),
+            RenderStatus::Failed {
+                error: RenderError::NoParts,
+                progress: Some(render_progress()),
+            },
+            RenderStatus::Failed {
+                error: RenderError::ImportRunning,
+                progress: None,
+            },
+        ] {
+            round_trip(&status);
+            round_trip(&RecordingsResponse::RenderStatus { status });
+        }
+        assert_eq!(
+            serde_json::to_value(RenderStatus::Idle).unwrap(),
+            json!({"state": "idle"})
+        );
+        let running = serde_json::to_value(RenderStatus::Running(render_progress())).unwrap();
+        assert_eq!(running["state"], json!("running"));
+        assert_eq!(running["phase"], json!("mastering"));
+        assert_eq!(running["frames_total"], json!(345_600_000u64));
+        assert!(RenderStatus::Running(render_progress()).is_running());
+        assert!(!RenderStatus::Idle.is_running());
+        assert!(!RenderStatus::Stopped(render_progress()).is_running());
+    }
+
+    #[test]
+    fn a_finished_render_names_its_file_by_the_key_and_says_what_was_done() {
+        let done = serde_json::to_value(render_done()).unwrap();
+        assert_eq!(done["key"], json!(format!("sha256:{}", export_key().hex())));
+        assert_eq!(
+            done["file_name"],
+            json!(format!(
+                "00000000-0000-0000-0000-000000000007.{}.flac",
+                "ab".repeat(32)
+            ))
+        );
+        // What the request was, echoed.
+        assert_eq!(done["normalize"], json!({"peak": {"target": -3.0}}));
+        assert_eq!(
+            done["format"],
+            json!({"flac": {"rate": {"limit": 48000}, "depth": {"max": 24}}})
+        );
+        assert_eq!(done["gain"], json!(-2.5));
+        assert_eq!(done["clamped"], json!(0));
+        assert_eq!(done["cached"], json!(false));
+        for phase in [
+            (RenderPhase::Preparing, "preparing"),
+            (RenderPhase::Measuring, "measuring"),
+            (RenderPhase::Mastering, "mastering"),
+            (RenderPhase::Transcoding, "transcoding"),
+        ] {
+            assert_eq!(serde_json::to_value(phase.0).unwrap(), json!(phase.1));
+        }
+    }
+
+    #[test]
+    fn every_render_error_round_trips_says_what_to_do_and_is_refused_as_an_answer() {
+        let take = CanonicalHash::from_sha256([1; 32]);
+        let errors = [
+            RenderError::AlreadyRunning,
+            RenderError::ImportRunning,
+            RenderError::RecordingNotFound {
+                id: RecordingId::new(uuid_from(7)),
+            },
+            RenderError::NoParts,
+            RenderError::PartNotReady {
+                take: take.clone(),
+                reason: "it is stored as a WAV".into(),
+            },
+            RenderError::CoverNotFound { hash: take },
+            RenderError::CoverUnsupported {
+                format: "wav".into(),
+            },
+            RenderError::TooLarge {
+                format: "wav".into(),
+                size: ByteSize::new(5_000_000_000),
+            },
+            RenderError::Unrenderable {
+                message: "the parts differ in format".into(),
+            },
+            RenderError::Library {
+                message: "timed out".into(),
+            },
+            RenderError::Environment {
+                message: "ffmpeg not found".into(),
+            },
+        ];
+        for error in &errors {
+            round_trip(error);
+            round_trip(&RecordingsResponse::RenderRefused {
+                error: error.clone(),
+            });
+            assert!(!error.to_string().is_empty());
+        }
+        assert_eq!(
+            errors[6].to_string(),
+            "wav files cannot carry a cover image; take the cover off or choose another format"
+        );
+        assert_eq!(
+            serde_json::to_value(&errors[1]).unwrap(),
+            json!({"error": "import_running"})
+        );
+        // An import says the same of a render that runs.
+        round_trip(&ImportError::RenderRunning);
+        assert_eq!(
+            ImportError::RenderRunning.to_string(),
+            "a render is running; import when it has ended"
+        );
+    }
+
+    /// The requests of the last released node, from before the render job, as that node's serde
+    /// reads them.
+    #[derive(Debug, Deserialize)]
+    #[serde(tag = "op")]
+    #[allow(dead_code)]
+    enum PreRenderRecordingsRequest {
+        StartImport {
+            #[serde(default)]
+            device: Option<DeviceRef>,
+        },
+        StartImportRecording {
+            #[serde(default)]
+            device: Option<DeviceRef>,
+            take: String,
+        },
+        GetImportStatus,
+        StopImport,
+        SetMetadata {
+            id: RecordingId,
+            fields: RecordingMetadata,
+        },
+    }
+
+    #[test]
+    fn an_older_node_refuses_every_render_request_and_never_misreads_one() {
+        for (request, name) in [
+            (render_request(), "StartRender"),
+            (RecordingsRequest::GetRenderStatus, "GetRenderStatus"),
+            (RecordingsRequest::StopRender, "StopRender"),
+        ] {
+            let json = serde_json::to_value(&request).unwrap();
+            let error = serde_json::from_value::<PreRenderRecordingsRequest>(json).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("unknown variant `{name}`")),
+                "{error}"
+            );
+        }
+        // What that node does read is unchanged, so the model is the node's.
+        for old in [
+            json!({"op": "StartImport"}),
+            json!({"op": "StartImportRecording", "take": "260302_0090.wav"}),
+            json!({"op": "GetImportStatus"}),
+            json!({"op": "StopImport"}),
+            json!({"op": "SetMetadata", "id": RecordingId::new(uuid_from(7)),
+                   "fields": {"title": "Friday night"}}),
+        ] {
+            serde_json::from_value::<PreRenderRecordingsRequest>(old.clone()).unwrap();
+            serde_json::from_value::<RecordingsRequest>(old).unwrap();
+        }
     }
 
     #[test]

@@ -1075,6 +1075,14 @@ fn a_status_request_during_the_import_asks_the_admin_service_for_no_mount() {
         Arc::<crate::register::testing::FixedMint>::default(),
         rig.supervisor(),
         crate::metadata::MetadataWriter::new(rig.library.clone(), rig.layout()),
+        crate::render::worker::RenderSupervisor::new(
+            Arc::new(crate::render::RenderJob::new(
+                rig.library.clone(),
+                rig.layout(),
+                crate::render::testing::quiet(),
+            )),
+            Arc::clone(&rig.slot),
+        ),
     );
     let answers: Arc<Mutex<Vec<Answer>>> = Arc::default();
     let seen = Arc::clone(&answers);

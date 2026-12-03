@@ -97,6 +97,11 @@ pub fn routes() -> Router<Arc<AppState>> {
             "/api/recordings/covers",
             put(recordings::put_cover).layer(DefaultBodyLimit::max(recordings::COVER_MAX_BYTES)),
         )
+        // The file of a finished render, by the key its status gave (ADR-039 §9.1).
+        .route(
+            "/api/recordings/:id/renders/:key",
+            get(recordings::download_render),
+        )
         .route("/api/inbox", get(system::inbox))
         .route("/api/inbox/delete", post(inbox::delete))
         .route("/api/inbox/ingest", post(inbox::ingest))

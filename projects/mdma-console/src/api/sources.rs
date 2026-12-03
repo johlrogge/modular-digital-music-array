@@ -269,6 +269,21 @@ async fn describe_source(
     }
 }
 
+/// The one source whose description has `capability`, by the descriptions the gateway last gave
+/// (cached): clients address what a source can do, not what it is called. `None` for no such
+/// source, for several, and when the gateway cannot be asked.
+pub async fn source_with(state: &Arc<AppState>, capability: Capability) -> Option<SourceName> {
+    let found = describe(state, false).await.ok()?;
+    let mut having = found.entries.into_iter().filter_map(|entry| match entry {
+        SourceEntry::Described(d) if d.capabilities.contains(&capability) => Some(d.name),
+        _ => None,
+    });
+    match (having.next(), having.next()) {
+        (Some(name), None) => Some(name),
+        _ => None,
+    }
+}
+
 /// The capability that allows requests of `kind`, if one does.
 fn capability_for(kind: RequestKind) -> Option<Capability> {
     Capability::ALL

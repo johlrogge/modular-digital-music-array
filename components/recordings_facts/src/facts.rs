@@ -8,6 +8,7 @@
 //! - `Some(Err(_))` when it is of this key and malformed;
 //! - `Some(Ok(_))` otherwise.
 
+use crate::render_key::PartsKey;
 use crate::time::RecorderTime;
 use chrono::{DateTime, NaiveDate, Utc};
 use music_facts::{OpaqueValue, OpaqueValueError, ServiceKey, ServiceValue};
@@ -372,6 +373,68 @@ pub struct RecordingCover(pub CanonicalHash);
 
 impl RecordingsFact for RecordingCover {
     const KEY: &'static str = "recordings.cover";
+}
+
+/// A sample peak that is not a fraction of full scale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("a sample peak is a finite, non-negative fraction of full scale")]
+pub struct PeakError;
+
+/// The largest absolute sample of audio, as a fraction of full scale (1.0 is 0 dBFS). Finite and
+/// not negative, checked when it is made and when it is read.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "f64", into = "f64")]
+pub struct SamplePeak(f64);
+
+impl SamplePeak {
+    pub fn new(fraction: f64) -> Result<Self, PeakError> {
+        if fraction.is_finite() && fraction >= 0.0 {
+            Ok(Self(fraction))
+        } else {
+            Err(PeakError)
+        }
+    }
+
+    pub fn fraction(self) -> f64 {
+        self.0
+    }
+}
+
+impl TryFrom<f64> for SamplePeak {
+    type Error = PeakError;
+
+    fn try_from(fraction: f64) -> Result<Self, PeakError> {
+        Self::new(fraction)
+    }
+}
+
+impl From<SamplePeak> for f64 {
+    fn from(peak: SamplePeak) -> f64 {
+        peak.0
+    }
+}
+
+/// `recordings.measurements`, about a recording: what analysis found in its audio. Derived, never
+/// a person's edit: the render job writes it under the importer's own source, once per set of
+/// parts, and later renders reuse it. Latest wins.
+///
+/// It says which parts it was taken from (`parts_key`): a measurement whose key is not the
+/// recording's current [`PartsKey`] describes other audio and is taken again.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecordingMeasurements {
+    pub sample_peak: SamplePeak,
+    pub parts_key: PartsKey,
+}
+
+impl RecordingMeasurements {
+    /// Whether these were taken from the parts that `parts_key` names.
+    pub fn is_current(&self, parts_key: &PartsKey) -> bool {
+        self.parts_key == *parts_key
+    }
+}
+
+impl RecordingsFact for RecordingMeasurements {
+    const KEY: &'static str = "recordings.measurements";
 }
 
 /// What a recording is described as: each field latest wins, `None` while nothing states it. As
@@ -850,6 +913,63 @@ mod tests {
         );
         // A value that does not fit is refused, not dropped.
         assert!(serde_json::from_value::<RecordingMetadata>(json!({"title": ""})).is_err());
+    }
+
+    fn measurements() -> RecordingMeasurements {
+        RecordingMeasurements {
+            sample_peak: SamplePeak::new(0.6).unwrap(),
+            parts_key: PartsKey::of(&[hash("01"), hash("02")]),
+        }
+    }
+
+    #[test]
+    fn measurements_round_trip_exactly_and_ignore_the_others() {
+        let other = origin().encode().unwrap();
+        // A peak that has no short decimal form still comes back bit for bit.
+        let awkward = RecordingMeasurements {
+            sample_peak: SamplePeak::new(1.0 / 3.0).unwrap(),
+            ..measurements()
+        };
+        round_trips(measurements(), &other);
+        round_trips(awkward, &other);
+        assert_eq!(
+            ServiceKey::new(RecordingMeasurements::KEY)
+                .unwrap()
+                .namespace(),
+            "recordings"
+        );
+    }
+
+    #[test]
+    fn measurements_are_plain_json_and_a_bad_peak_is_unreadable() {
+        let json = measurements().encode().unwrap().value.into_json();
+        assert_eq!(json["sample_peak"], json!(0.6));
+        assert_eq!(
+            json["parts_key"],
+            json!(PartsKey::of(&[hash("01"), hash("02")]).hash().as_str())
+        );
+        for bad in [json!(-0.1), json!("loud"), json!(null)] {
+            let mut value = json.clone();
+            value["sample_peak"] = bad;
+            let value = with_value(RecordingMeasurements::KEY, value);
+            assert!(
+                matches!(RecordingMeasurements::decode(&value), Some(Err(_))),
+                "{value:?}"
+            );
+        }
+        assert_eq!(SamplePeak::new(f64::NAN), Err(PeakError));
+        assert_eq!(SamplePeak::new(f64::INFINITY), Err(PeakError));
+        assert_eq!(SamplePeak::new(-0.5), Err(PeakError));
+        assert_eq!(SamplePeak::new(0.0).unwrap().fraction(), 0.0);
+        assert_eq!(SamplePeak::new(1.2).unwrap().fraction(), 1.2);
+    }
+
+    #[test]
+    fn measurements_are_current_only_for_the_parts_they_were_taken_from() {
+        let taken = measurements();
+        assert!(taken.is_current(&PartsKey::of(&[hash("01"), hash("02")])));
+        assert!(!taken.is_current(&PartsKey::of(&[hash("02"), hash("01")])));
+        assert!(!taken.is_current(&PartsKey::of(&[hash("01")])));
     }
 
     #[test]

@@ -4,15 +4,21 @@
 //! size pre-flight, the "serve unchanged" test and the cache key all read that
 //! shape, so they cannot disagree.
 
+use serde::{Deserialize, Serialize};
 use storage_primitives::ByteSize;
 use thiserror::Error;
 
 use crate::{canonical_ext, SourceAudio};
 
+// The formats go over the wire (a render request) and are read back by other versions of the
+// software, so their serde form is explicit and pinned by a test: lower-case names for the
+// variants, and a plain number for a rate, a depth and a bit rate (checked when read).
+
 // ── Rate ───────────────────────────────────────────────────────────────────────
 
-/// A sample rate an export can target: 44.1, 48, 88.2 or 96 kHz.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// A sample rate an export can target: 44.1, 48, 88.2 or 96 kHz. A number on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "u32", into = "u32")]
 pub struct SampleRate(u32);
 
 /// A rate that is not one of the supported export rates.
@@ -38,8 +44,23 @@ impl SampleRate {
     }
 }
 
+impl TryFrom<u32> for SampleRate {
+    type Error = InvalidSampleRate;
+
+    fn try_from(hz: u32) -> Result<Self, InvalidSampleRate> {
+        Self::new(hz)
+    }
+}
+
+impl From<SampleRate> for u32 {
+    fn from(rate: SampleRate) -> u32 {
+        rate.0
+    }
+}
+
 /// What rate an export aims for. Never upsamples.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RateTarget {
     /// The source's rate.
     Keep,
@@ -61,11 +82,35 @@ impl RateTarget {
 
 // ── Depth ──────────────────────────────────────────────────────────────────────
 
-/// The PCM widths an export writes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// The PCM widths an export writes. A number on the wire: 16 or 24.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "u8", into = "u8")]
 pub enum PcmBits {
     B16,
     B24,
+}
+
+/// A depth that is not one an export writes.
+#[derive(Debug, Error, PartialEq, Eq)]
+#[error("unsupported bit depth {0} (use 16 or 24)")]
+pub struct InvalidPcmBits(pub u8);
+
+impl TryFrom<u8> for PcmBits {
+    type Error = InvalidPcmBits;
+
+    fn try_from(bits: u8) -> Result<Self, InvalidPcmBits> {
+        match bits {
+            16 => Ok(Self::B16),
+            24 => Ok(Self::B24),
+            other => Err(InvalidPcmBits(other)),
+        }
+    }
+}
+
+impl From<PcmBits> for u8 {
+    fn from(bits: PcmBits) -> u8 {
+        bits.bits()
+    }
 }
 
 impl PcmBits {
@@ -88,7 +133,8 @@ impl PcmBits {
 }
 
 /// What PCM width an export aims for. Never widens.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum BitDepth {
     /// 16 bits for sources of 16 bits or less, otherwise 24.
     Keep,
@@ -107,7 +153,7 @@ impl BitDepth {
 }
 
 /// Rate and depth of a PCM export (FLAC, WAV, AIFF).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PcmQuality {
     pub rate: RateTarget,
     pub depth: BitDepth,
@@ -134,13 +180,39 @@ impl PcmQuality {
 
 // ── MP3 ────────────────────────────────────────────────────────────────────────
 
-/// Constant bit rates of the MP3 export (libmp3lame CBR).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Constant bit rates of the MP3 export (libmp3lame CBR). The kbps, as a number, on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "u32", into = "u32")]
 pub enum Mp3Bitrate {
     K128,
     K192,
     K256,
     K320,
+}
+
+/// A bit rate that is not one the MP3 export offers.
+#[derive(Debug, Error, PartialEq, Eq)]
+#[error("unsupported MP3 bit rate {0} kbps (use 128, 192, 256 or 320)")]
+pub struct InvalidMp3Bitrate(pub u32);
+
+impl TryFrom<u32> for Mp3Bitrate {
+    type Error = InvalidMp3Bitrate;
+
+    fn try_from(kbps: u32) -> Result<Self, InvalidMp3Bitrate> {
+        match kbps {
+            128 => Ok(Self::K128),
+            192 => Ok(Self::K192),
+            256 => Ok(Self::K256),
+            320 => Ok(Self::K320),
+            other => Err(InvalidMp3Bitrate(other)),
+        }
+    }
+}
+
+impl From<Mp3Bitrate> for u32 {
+    fn from(bitrate: Mp3Bitrate) -> u32 {
+        bitrate.kbps()
+    }
 }
 
 impl Mp3Bitrate {
@@ -155,7 +227,8 @@ impl Mp3Bitrate {
 }
 
 /// The rate of an MP3 export. MP3 cannot exceed 48 kHz, so both limit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Mp3Rate {
     /// At most 48 kHz.
     Auto,
@@ -172,7 +245,7 @@ impl Mp3Rate {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Mp3Settings {
     pub bitrate: Mp3Bitrate,
     pub rate: Mp3Rate,
@@ -194,7 +267,8 @@ impl Default for Mp3Settings {
 
 // ── Format ─────────────────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ExportFormat {
     /// Lossless compressed — archival / smaller exports
     Flac(PcmQuality),
@@ -287,6 +361,32 @@ pub fn output_shape(format: &ExportFormat, source: &SourceAudio) -> Shape {
         None => Shape::Lossy { rate },
     }
 }
+
+/// The canonical text of what `format` makes of `source`, for a cache key: the container, the
+/// resolved rate (`src` when the source's is unknown) and the resolved depth, or for MP3 the bit
+/// rate. Built from the resolved [`Shape`] and the bit rate, so two formats that make the same
+/// output have the same token, and a format that makes another output never does.
+///
+/// Never derived (`Hash`, `Debug`): the text is a promise that outlives a compiler version. A
+/// change to what is written for the same token must bump [`OUTPUT_VERSION`].
+pub fn key_token(format: &ExportFormat, source: &SourceAudio) -> String {
+    let rate = |rate: Option<u32>| rate.map_or("src".to_string(), |hz| hz.to_string());
+    match (output_shape(format, source), format) {
+        (Shape::Pcm { rate: hz, bits }, _) => {
+            format!("{}-{}-{}", format.extension(), rate(hz), bits.bits())
+        }
+        (Shape::Lossy { rate: hz }, ExportFormat::Mp3(settings)) => {
+            format!("mp3-{}-k{}", rate(hz), settings.bitrate.kbps())
+        }
+        // `output_shape` gives only MP3 a lossy shape
+        (Shape::Lossy { .. }, _) => unreachable!("only MP3 has a lossy shape"),
+    }
+}
+
+/// The version of what the transcoder writes for a format and a source. Part of every export's
+/// cache key: bump it when a change to the ffmpeg arguments (resampler, dither, tags, cover
+/// handling) would give other bytes for the same request, so a cached file is not served for it.
+pub const OUTPUT_VERSION: u32 = 1;
 
 impl Shape {
     pub fn rate(&self) -> Option<u32> {
@@ -539,6 +639,127 @@ mod tests {
         assert!(ExportFormat::Aiff(PcmQuality::CDJ).embeds_cover());
         assert!(ExportFormat::Flac(PcmQuality::CDJ).embeds_cover());
         assert!(ExportFormat::Mp3(Mp3Settings::DEFAULT).embeds_cover());
+    }
+
+    // ── wire form and key token ───────────────────────────────────────────────
+
+    #[test]
+    fn the_wire_form_is_pinned() {
+        use serde_json::json;
+        let flac = ExportFormat::Flac(PcmQuality::SHARE);
+        assert_eq!(
+            serde_json::to_value(flac).unwrap(),
+            json!({"flac": {"rate": {"limit": 48000}, "depth": {"max": 24}}})
+        );
+        assert_eq!(
+            serde_json::to_value(ExportFormat::Aiff(PcmQuality::MASTER)).unwrap(),
+            json!({"aiff": {"rate": "keep", "depth": "keep"}})
+        );
+        assert_eq!(
+            serde_json::to_value(ExportFormat::Wav(PcmQuality::CDJ)).unwrap(),
+            json!({"wav": {"rate": {"limit": 48000}, "depth": "keep"}})
+        );
+        assert_eq!(
+            serde_json::to_value(ExportFormat::Mp3(Mp3Settings {
+                bitrate: Mp3Bitrate::K256,
+                rate: Mp3Rate::Hz44100
+            }))
+            .unwrap(),
+            json!({"mp3": {"bitrate": 256, "rate": "hz44100"}})
+        );
+        assert_eq!(
+            serde_json::to_value(Mp3Settings::DEFAULT).unwrap(),
+            json!({"bitrate": 320, "rate": "auto"})
+        );
+    }
+
+    #[test]
+    fn every_format_round_trips_through_its_wire_form() {
+        for format in [
+            ExportFormat::Flac(PcmQuality::SHARE),
+            ExportFormat::Flac(PcmQuality::CDJ),
+            ExportFormat::Wav(PcmQuality::MASTER),
+            ExportFormat::Aiff(PcmQuality {
+                rate: RateTarget::Limit(SampleRate::HZ_96000),
+                depth: BitDepth::Max(PcmBits::B16),
+            }),
+            ExportFormat::Mp3(Mp3Settings::DEFAULT),
+            ExportFormat::Mp3(Mp3Settings {
+                bitrate: Mp3Bitrate::K128,
+                rate: Mp3Rate::Hz44100,
+            }),
+        ] {
+            let json = serde_json::to_string(&format).unwrap();
+            assert_eq!(serde_json::from_str::<ExportFormat>(&json).unwrap(), format);
+        }
+    }
+
+    #[rstest]
+    #[case::rate(r#"{"flac":{"rate":{"limit":32000},"depth":"keep"}}"#)]
+    #[case::depth(r#"{"flac":{"rate":"keep","depth":{"max":20}}}"#)]
+    #[case::bitrate(r#"{"mp3":{"bitrate":200,"rate":"auto"}}"#)]
+    #[case::unknown_format(r#"{"ogg":{"rate":"keep","depth":"keep"}}"#)]
+    #[case::mp3_with_a_depth(r#"{"mp3":{"rate":"auto","depth":"keep"}}"#)]
+    fn a_format_that_does_not_fit_is_refused_when_read(#[case] json: &str) {
+        assert!(
+            serde_json::from_str::<ExportFormat>(json).is_err(),
+            "{json}"
+        );
+    }
+
+    #[rstest]
+    #[case::share_downsamples(ExportFormat::Flac(PcmQuality::SHARE), 96_000, 24, "flac-48000-24")]
+    #[case::share_keeps_cd(ExportFormat::Flac(PcmQuality::SHARE), 44_100, 16, "flac-44100-16")]
+    #[case::master(ExportFormat::Wav(PcmQuality::MASTER), 96_000, 24, "wav-96000-24")]
+    #[case::aiff(ExportFormat::Aiff(PcmQuality::CDJ), 88_200, 24, "aiff-48000-24")]
+    #[case::reduced(
+        ExportFormat::Flac(PcmQuality { rate: RateTarget::Keep, depth: BitDepth::Max(PcmBits::B16) }),
+        96_000, 24, "flac-96000-16"
+    )]
+    #[case::mp3_downsamples(ExportFormat::Mp3(Mp3Settings::DEFAULT), 96_000, 24, "mp3-48000-k320")]
+    #[case::mp3_cd(ExportFormat::Mp3(Mp3Settings::DEFAULT), 44_100, 16, "mp3-44100-k320")]
+    #[case::mp3_bitrate(
+        ExportFormat::Mp3(Mp3Settings { bitrate: Mp3Bitrate::K128, rate: Mp3Rate::Auto }),
+        44_100, 16, "mp3-44100-k128"
+    )]
+    fn the_key_token_is_the_resolved_shape_and_the_bit_rate(
+        #[case] format: ExportFormat,
+        #[case] rate: u32,
+        #[case] bits: u8,
+        #[case] token: &str,
+    ) {
+        assert_eq!(key_token(&format, &src(rate, bits)), token);
+    }
+
+    #[test]
+    fn formats_that_make_the_same_output_share_a_token_and_others_do_not() {
+        // SHARE and CDJ both give 48 kHz / 24 bit from a 96 kHz / 24 bit master.
+        let source = src(96_000, 24);
+        assert_eq!(
+            key_token(&ExportFormat::Flac(PcmQuality::SHARE), &source),
+            key_token(&ExportFormat::Flac(PcmQuality::CDJ), &source)
+        );
+        // The container is part of it.
+        assert_ne!(
+            key_token(&ExportFormat::Flac(PcmQuality::SHARE), &source),
+            key_token(&ExportFormat::Wav(PcmQuality::SHARE), &source)
+        );
+        // And the source decides what a quality resolves to.
+        assert_ne!(
+            key_token(&ExportFormat::Flac(PcmQuality::MASTER), &src(96_000, 24)),
+            key_token(&ExportFormat::Flac(PcmQuality::MASTER), &src(48_000, 24))
+        );
+    }
+
+    #[test]
+    fn an_unknown_source_rate_has_a_token_of_its_own() {
+        assert_eq!(
+            key_token(
+                &ExportFormat::Aiff(PcmQuality::CDJ),
+                &SourceAudio::default()
+            ),
+            "aiff-src-24"
+        );
     }
 
     // ── serve unchanged: today's pcm_export_ready rule, against CDJ ───────────

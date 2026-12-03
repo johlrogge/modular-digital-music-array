@@ -261,8 +261,9 @@ impl CpuBudget {
         }
     }
 
-    /// The `-j` of `flac`.
-    fn threads(self) -> NonZeroUsize {
+    /// The threads this budget allows: the `-j` of `flac`, and what any other background program
+    /// of the same work (the export's ffmpeg) is given.
+    pub fn threads(self) -> NonZeroUsize {
         match self {
             CpuBudget::Quiet => NonZeroUsize::MIN,
             CpuBudget::Full { threads } => threads,

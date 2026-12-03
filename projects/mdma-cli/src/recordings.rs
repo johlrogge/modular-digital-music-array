@@ -9,11 +9,12 @@
 use crate::ctx::Ctx;
 use crate::duration::{duration_text, Precision};
 use crate::import_view::{
-    follow, status_lines, stopping, Clock, Followed, ImportCommand, Output, Sleeper, Terminal,
+    follow, status_lines, stopping, with_stdout, Clock, Followed, ImportCommand, Output, Sleeper,
 };
 use crate::output::library_error;
+use crate::recording_export::{self, ExportArgs};
 use crate::recording_set::{self, SetArgs};
-use crate::source::{source_call, source_with};
+use crate::source::{recordings_call, source_with};
 use color_eyre::eyre::eyre;
 use color_eyre::Result;
 use hicli::Arg;
@@ -22,8 +23,7 @@ use mdma_client::{LibraryBackend, SourceClient, SourceName};
 use recordings_protocol::{
     DeviceRef, ImportStatus, RecordingsRequest, RecordingsResponse, TakeName,
 };
-use source_protocol::{Capability, SourceRequest, SourceResponse};
-use std::io::{IsTerminal, Write};
+use source_protocol::Capability;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use storage_primitives::ByteSize;
@@ -240,21 +240,15 @@ fn ask_import(
     name: &SourceName,
     request: RecordingsRequest,
 ) -> Result<ImportStatus> {
-    let response = source_call(
-        source,
-        name,
-        &SourceRequest::Recordings(request),
-        |response| match response {
-            SourceResponse::Recordings(response) => Some(response),
-            _ => None,
-        },
-    )?;
-    match response {
+    match recordings_call(source, name, request)? {
         RecordingsResponse::ImportStatus { status } => Ok(status),
         RecordingsResponse::Error { error } => Err(eyre!("{error}")),
-        RecordingsResponse::MetadataSet { .. } | RecordingsResponse::MetadataRefused { .. } => Err(
-            eyre!("the node answered an import request with a metadata answer"),
-        ),
+        RecordingsResponse::MetadataSet { .. }
+        | RecordingsResponse::MetadataRefused { .. }
+        | RecordingsResponse::RenderStatus { .. }
+        | RecordingsResponse::RenderRefused { .. } => Err(eyre!(
+            "the node answered an import request with the answer to another kind of request"
+        )),
     }
 }
 
@@ -266,16 +260,17 @@ extern "C" fn on_interrupt(_: libc::c_int) {
 }
 
 /// The machine's clock and sleep, and Ctrl-C: waiting is done in short naps so that the
-/// interrupt is noticed at once, and the import (on the node) goes on without us.
+/// interrupt is noticed at once, and the import (on the node) goes on without us. An export
+/// takes the interrupt as its cue to stop its render.
 #[derive(Clone, Copy)]
-struct Pace {
+pub(crate) struct Pace {
     started: Instant,
 }
 
 impl Pace {
-    /// Starts the clock, and makes Ctrl-C let go of the import instead of ending the command
-    /// without a word.
-    fn new() -> Self {
+    /// Starts the clock, and makes Ctrl-C let go of the command instead of ending it without a
+    /// word.
+    pub(crate) fn new() -> Self {
         // SAFETY: the handler only stores to an atomic, which is async-signal-safe.
         unsafe {
             libc::signal(
@@ -285,6 +280,15 @@ impl Pace {
         }
         Self {
             started: Instant::now(),
+        }
+    }
+
+    /// Give Ctrl-C its default effect again, which ends the command at once. For work that never
+    /// looks at the flag, such as a download, whose partial file is the state to resume from.
+    pub(crate) fn release_interrupt() {
+        // SAFETY: restoring the default disposition of a signal has no preconditions.
+        unsafe {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
         }
     }
 }
@@ -399,20 +403,9 @@ pub(crate) fn import(args: ImportArgs, ctx: &Ctx) -> Result<()> {
     let action = args.action()?;
     let pace = Pace::new();
     let mut sleeper = pace;
-    let mut terminal = Terminal::new(std::io::stdout().is_terminal());
-    let mut write = |output: Output| {
-        let text = terminal.render(&output, pace.now());
-        let mut stdout = std::io::stdout().lock();
-        // A closed pipe ends the command quietly, as everywhere else.
-        let _ = stdout
-            .write_all(text.as_bytes())
-            .and_then(|()| stdout.flush());
-    };
-    let followed = run_import(ctx, action, &pace, &mut sleeper, &mut write);
-    let tail = terminal.finish();
-    if !tail.is_empty() {
-        print!("{tail}");
-    }
+    let followed = with_stdout(&pace, |out| {
+        run_import(ctx, action, &pace, &mut sleeper, out)
+    });
     match followed? {
         Followed::Failed => Err(eyre!("the import did not finish")),
         Followed::Finished | Followed::Stopped | Followed::Detached => Ok(()),
@@ -440,6 +433,38 @@ pub(crate) fn set(args: SetArgs, ctx: &Ctx) -> Result<()> {
     recording_set::run(ctx, args.request()?)
 }
 
+/// Export a recording as one normalized file for sharing
+///
+/// The node joins the recording's parts, brings its level to a peak of -3 dBFS (--normalize),
+/// converts it (--format, --rate, --depth, --bitrate) and tags it with its title, artist, date,
+/// genre, description and cover (`mdma recordings set`); then the file is downloaded into DIR
+/// (default: the current directory) under a name made of the artist and title. Name the
+/// recording by the start of its id, as `mdma recordings list` shows it.
+/// The default is a FLAC of at most 48 kHz and 24 bits, which SoundCloud takes as it is. SoundCloud
+/// takes files of up to 4 GB: the command warns before it starts when the file will be bigger
+/// (WAV and AIFF grow fastest; FLAC and MP3 are smaller). MP3 is made at 320 kbps unless
+/// --bitrate says otherwise, and cannot go above 48 kHz or have a bit depth. WAV cannot carry
+/// a cover image; the node refuses it for a recording that has one.
+/// The render runs on the node at low priority for as long as it takes, which is minutes for a
+/// long recording, and is not started while an import runs. A render made before is found, not
+/// made again. Ctrl-C asks the node to stop the render; nothing half-made is kept. Ctrl-C during
+/// the download keeps the part; run the command again to resume. An export that Ctrl-C ended
+/// exits with code 130.
+///
+/// # Examples
+///
+/// ```sh
+/// mdma recordings export 1b2c3d4e
+/// mdma recordings export 1b2c3d4e --format mp3 --bitrate 192
+/// mdma recordings export 1b2c3d4e --format wav --depth 16 --normalize peak:-1
+/// mdma recordings export 1b2c3d4e --format flac -o ~/soundcloud
+/// mdma recordings export 1b2c3d4e --format aiff --rate keep --depth keep --normalize none
+/// ```
+#[hicli::command]
+pub(crate) fn export(args: ExportArgs, ctx: &Ctx) -> Result<hicli::Success> {
+    recording_export::run(ctx, args.request())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -465,6 +490,7 @@ mod tests {
                 sample_rate: 96_000,
                 bits_per_sample: 24,
             }),
+            pcm_hash: None,
         }
     }
 
@@ -726,6 +752,7 @@ mod tests {
     use recordings_protocol::{
         CurrentTake, DeviceId, ImportError, ImportProgress, ImportSummary, Phase,
     };
+    use source_protocol::{SourceRequest, SourceResponse};
     use std::cell::Cell;
     use std::sync::atomic::AtomicUsize;
     use std::sync::Arc;

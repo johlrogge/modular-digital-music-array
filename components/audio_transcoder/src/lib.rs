@@ -3,14 +3,16 @@ mod quality;
 mod source;
 
 pub use quality::{
-    output_shape, pcm_output_size, BitDepth, ExportFormat, InvalidSampleRate, Mp3Bitrate, Mp3Rate,
-    Mp3Settings, PcmBits, PcmQuality, RateTarget, SampleRate, Shape,
+    key_token, output_shape, pcm_output_size, BitDepth, ExportFormat, InvalidMp3Bitrate,
+    InvalidPcmBits, InvalidSampleRate, Mp3Bitrate, Mp3Rate, Mp3Settings, PcmBits, PcmQuality,
+    RateTarget, SampleRate, Shape, OUTPUT_VERSION,
 };
 pub use source::{canonical_ext, content_type_for_ext, describe_source, ExportSource};
 
 #[cfg(test)]
 mod export_roundtrip_tests;
 
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 use storage_primitives::ByteSize;
@@ -85,6 +87,25 @@ pub enum TranscoderError {
         format: &'static str,
         size: ByteSize,
     },
+
+    /// [`TranscodeOptions::cancel`] said so: ffmpeg was stopped and nothing was kept.
+    #[error("the transcode was cancelled")]
+    Cancelled,
+}
+
+/// How a transcode runs, for a caller that does it in the background. The default is the
+/// foreground: ffmpeg's own thread count, normal priority, no way to stop it.
+#[derive(Clone, Copy, Default)]
+pub struct TranscodeOptions<'a> {
+    /// ffmpeg's `-threads`, on the output (what the caller's CPU budget allows).
+    pub threads: Option<NonZeroUsize>,
+    /// Run ffmpeg at the lowest CPU priority (nice 19) and the idle I/O class, so that playback
+    /// always comes first.
+    pub low_priority: bool,
+    /// Asked while ffmpeg runs; when it says `true`, ffmpeg is killed and the transcode ends in
+    /// [`TranscoderError::Cancelled`]. The output file is left as ffmpeg had it (a caller that
+    /// wants all or nothing writes to a temporary name and renames).
+    pub cancel: Option<&'a dyn Fn() -> bool>,
 }
 
 // ── Public API ─────────────────────────────────────────────────────────────────
@@ -125,7 +146,7 @@ pub struct SourceAudio {
 ///
 /// Refuses before running ffmpeg a WAV or AIFF too large for its 32-bit size
 /// fields ([`TranscoderError::TooLarge`]) and a cover for WAV
-/// ([`TranscoderError::CoverUnsupported`]).
+/// ([`TranscoderError::CoverUnsupported`]): see [`preflight`].
 ///
 /// ffmpeg must be available on `$PATH`.
 pub fn transcode(
@@ -136,12 +157,49 @@ pub fn transcode(
     source: &SourceAudio,
     cover: &Cover,
 ) -> Result<(), TranscoderError> {
-    let args = ffmpeg::build_ffmpeg_args(input, output, format, meta, source, cover)?;
+    transcode_with(
+        input,
+        output,
+        format,
+        meta,
+        source,
+        cover,
+        &TranscodeOptions::default(),
+    )
+}
+
+/// The refusals [`transcode`] makes before it runs ffmpeg, for a caller that has hours of work
+/// to do first and wants to know now: a cover for a format that cannot carry one
+/// ([`TranscoderError::CoverUnsupported`]) and a WAV or AIFF too large for its 32-bit size
+/// fields ([`TranscoderError::TooLarge`], counting the cover image, which is read for its size).
+pub fn preflight(
+    format: &ExportFormat,
+    source: &SourceAudio,
+    cover: &Cover,
+) -> Result<(), TranscoderError> {
+    if matches!(cover, Cover::File(_)) && !format.embeds_cover() {
+        return Err(TranscoderError::CoverUnsupported(format.extension()));
+    }
     let cover_bytes = match cover {
         Cover::File(path) => std::fs::metadata(path).map_err(TranscoderError::Io)?.len(),
         Cover::FromSource | Cover::None => 0,
     };
-    quality::check_size(format, source, cover_bytes)?;
+    quality::check_size(format, source, cover_bytes)
+}
+
+/// [`transcode`] run as `options` say: with a thread count, at background priority, and
+/// stoppable.
+pub fn transcode_with(
+    input: &Path,
+    output: &Path,
+    format: &ExportFormat,
+    meta: &ExportMetadata,
+    source: &SourceAudio,
+    cover: &Cover,
+    options: &TranscodeOptions<'_>,
+) -> Result<(), TranscoderError> {
+    let args = ffmpeg::build_ffmpeg_args(input, output, format, meta, source, cover)?;
+    preflight(format, source, cover)?;
     let shape = output_shape(format, source);
     if let (Some(src_hz), true) = (source.sample_rate, shape.resamples(source)) {
         tracing::info!(
@@ -151,7 +209,7 @@ pub fn transcode(
             "resampling to the export rate"
         );
     }
-    ffmpeg::run_ffmpeg(&args)
+    ffmpeg::run_ffmpeg(&args, options)
 }
 
 /// The bit rate in kbps of uncompressed PCM, as rekordbox writes it to the

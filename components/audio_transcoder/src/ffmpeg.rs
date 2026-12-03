@@ -1,8 +1,13 @@
+use std::io::Read;
+use std::num::NonZeroUsize;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::Duration;
 
 use crate::{
-    output_shape, Cover, ExportFormat, ExportMetadata, PcmBits, Shape, SourceAudio, TranscoderError,
+    output_shape, Cover, ExportFormat, ExportMetadata, PcmBits, Shape, SourceAudio,
+    TranscodeOptions, TranscoderError,
 };
 
 /// soxr precision in bits (28 is "very high quality").
@@ -247,21 +252,123 @@ fn spawn_error(error: std::io::Error) -> TranscoderError {
     }
 }
 
-/// Run ffmpeg with the arguments `build_ffmpeg_args` built.
+/// How often a running ffmpeg is asked whether it is to be cancelled.
+const CANCEL_POLL: Duration = Duration::from_millis(100);
+
+/// `args` with ffmpeg's `-threads` put before the output file (the last argument), where it is
+/// the encoder's.
+fn with_threads(args: &[String], threads: Option<NonZeroUsize>) -> Vec<String> {
+    let mut args = args.to_vec();
+    if let Some(threads) = threads {
+        let at = args.len().saturating_sub(1);
+        args.splice(at..at, ["-threads".to_string(), threads.to_string()]);
+    }
+    args
+}
+
+/// Run ffmpeg with the arguments `build_ffmpeg_args` built, as `options` say.
 ///
 /// Captures ffmpeg's stderr; on a non-zero exit code the stderr content is
 /// returned as `TranscoderError::FfmpegFailed`.
-pub(crate) fn run_ffmpeg(args: &[String]) -> Result<(), TranscoderError> {
-    let result = std::process::Command::new("ffmpeg")
-        .args(args)
-        .output()
-        .map_err(spawn_error)?;
+pub(crate) fn run_ffmpeg(
+    args: &[String],
+    options: &TranscodeOptions<'_>,
+) -> Result<(), TranscoderError> {
+    run_program("ffmpeg", &with_threads(args, options.threads), options)
+}
 
-    if result.status.success() {
+/// Run `program` with `args` to its end: the one place a child is started and waited for, with
+/// the program a parameter so that a test runs it against stand-ins.
+fn run_program(
+    program: &str,
+    args: &[String],
+    options: &TranscodeOptions<'_>,
+) -> Result<(), TranscoderError> {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    if options.low_priority {
+        background_priority::lower_child(&mut command);
+    }
+    let mut child = command.spawn().map_err(spawn_error)?;
+    // Read beside the wait: a full pipe would stop ffmpeg.
+    let stderr = child.stderr.take();
+    let reader = std::thread::spawn(move || {
+        let mut text = Vec::new();
+        if let Some(mut stderr) = stderr {
+            let _ = stderr.read_to_end(&mut text);
+        }
+        text
+    });
+    let status = wait(&mut child, options.cancel);
+    let stderr = reader.join().unwrap_or_default();
+    if status?.success() {
         Ok(())
     } else {
-        let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
-        Err(TranscoderError::FfmpegFailed(stderr))
+        Err(TranscoderError::FfmpegFailed(
+            String::from_utf8_lossy(&stderr).into_owned(),
+        ))
+    }
+}
+
+/// Wait for `child` to end; with a `cancel`, ask it between short waits and kill the child if it
+/// says so.
+///
+/// A short wait is a `poll` on the child's pidfd, which wakes the moment the child ends, so a
+/// transcode that finishes is not held up by the poll period. The child is still reaped by
+/// `try_wait` (a pidfd of a child that has ended and is not yet reaped is still readable), so the
+/// kill cannot hit a process id that was reused. Where the kernel has no pidfd, the wait is a
+/// plain sleep of the same period.
+fn wait(
+    child: &mut Child,
+    cancel: Option<&dyn Fn() -> bool>,
+) -> Result<ExitStatus, TranscoderError> {
+    let Some(cancel) = cancel else {
+        return child.wait().map_err(TranscoderError::Io);
+    };
+    let pidfd = PidFd::of(child);
+    loop {
+        if cancel() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(TranscoderError::Cancelled);
+        }
+        match child.try_wait().map_err(TranscoderError::Io)? {
+            Some(status) => return Ok(status),
+            None => match &pidfd {
+                Some(pidfd) => pidfd.wait_up_to(CANCEL_POLL),
+                None => std::thread::sleep(CANCEL_POLL),
+            },
+        }
+    }
+}
+
+/// A file descriptor that becomes readable when a child process ends (Linux 5.3 and later).
+struct PidFd(OwnedFd);
+
+impl PidFd {
+    /// The pidfd of `child`, or `None` where the kernel will not give one.
+    fn of(child: &Child) -> Option<Self> {
+        // SAFETY: `pidfd_open` takes integers only. On success the descriptor is new and owned
+        // by nobody else, so `OwnedFd` may take it.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, libc::c_long::from(child.id()), 0) };
+        (fd >= 0).then(|| PidFd(unsafe { OwnedFd::from_raw_fd(fd as RawFd) }))
+    }
+
+    /// Return when the child has ended or `timeout` has passed, whichever is first (a signal
+    /// that interrupts the wait just ends it early: the caller looks again).
+    fn wait_up_to(&self, timeout: Duration) {
+        let mut poll = libc::pollfd {
+            fd: self.0.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let millis = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+        // SAFETY: `poll` is given one valid `pollfd` and its count.
+        unsafe { libc::poll(&mut poll, 1, millis) };
     }
 }
 
@@ -899,5 +1006,104 @@ mod tests {
     fn padded_source_end_rounds_up_to_the_next_millisecond() {
         let end = padded_source_end("m4a", Some(Duration::from_micros(1_000_400)));
         assert_eq!(end, Some(Duration::from_millis(1_002)));
+    }
+
+    // ── running the child: threads, priority, cancel ─────────────────────────
+
+    fn strings(words: &[&str]) -> Vec<String> {
+        words.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn threads_go_before_the_output_file_and_only_when_given() {
+        let args = strings(&["-i", "in.flac", "-y", "out.flac"]);
+        assert_eq!(
+            with_threads(&args, NonZeroUsize::new(3)),
+            strings(&["-i", "in.flac", "-y", "-threads", "3", "out.flac"])
+        );
+        assert_eq!(with_threads(&args, None), args);
+    }
+
+    #[test]
+    fn a_built_command_line_keeps_its_output_last_after_the_threads() {
+        let args = build_with(&FLAC, &empty_meta(), &unknown(), &Cover::None);
+        let threaded = with_threads(&args, NonZeroUsize::new(2));
+        assert_eq!(threaded.last(), args.last());
+        assert_eq!(value_after(&threaded, "-threads").unwrap(), "2");
+    }
+
+    #[test]
+    fn the_low_priority_option_has_run_program_start_the_child_at_nice_19() {
+        // The shell succeeds only if it was started at nice 19. (The other half, that a child
+        // that is not lowered is not, depends on how the test process is started, and is not
+        // asked; the priority itself is the background_priority component's test.)
+        let options = TranscodeOptions {
+            low_priority: true,
+            ..TranscodeOptions::default()
+        };
+        let probe = sh("test \"$(nice)\" = 19");
+        assert!(run_program("sh", &probe, &options).is_ok());
+    }
+
+    fn sh(script: &str) -> Vec<String> {
+        strings(&["-c", script])
+    }
+
+    #[test]
+    fn a_program_that_succeeds_is_ok_and_one_that_fails_gives_its_stderr() {
+        let options = TranscodeOptions::default();
+        assert!(run_program("sh", &sh("exit 0"), &options).is_ok());
+        let error = run_program("sh", &sh("echo boom >&2; exit 3"), &options).unwrap_err();
+        assert!(
+            matches!(&error, TranscoderError::FfmpegFailed(text) if text.trim() == "boom"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_program_that_is_not_there_is_ffmpeg_not_found() {
+        let error =
+            run_program("/nonexistent/ffmpeg", &[], &TranscodeOptions::default()).unwrap_err();
+        assert!(matches!(error, TranscoderError::FfmpegNotFound), "{error}");
+    }
+
+    #[test]
+    fn a_cancel_kills_a_program_that_would_never_end() {
+        // A loop that only a kill ends: the cancel is asked first, before anything is waited for.
+        let cancel = || true;
+        let options = TranscodeOptions {
+            cancel: Some(&cancel),
+            ..TranscodeOptions::default()
+        };
+        let error = run_program("sh", &sh("while :; do :; done"), &options).unwrap_err();
+        assert!(matches!(error, TranscoderError::Cancelled), "{error}");
+    }
+
+    #[test]
+    fn a_cancel_that_never_says_so_lets_the_program_finish() {
+        let cancel = || false;
+        let options = TranscodeOptions {
+            cancel: Some(&cancel),
+            ..TranscodeOptions::default()
+        };
+        assert!(run_program("sh", &sh("exit 0"), &options).is_ok());
+        let error = run_program("sh", &sh("exit 1"), &options).unwrap_err();
+        assert!(matches!(error, TranscoderError::FfmpegFailed(_)), "{error}");
+    }
+
+    #[test]
+    fn a_program_that_writes_much_to_stderr_does_not_stall() {
+        // More than a pipe holds (64 KiB), written before the program ends.
+        let options = TranscodeOptions::default();
+        let error = run_program(
+            "sh",
+            &sh("head -c 300000 /dev/zero | tr '\\0' 'x' >&2; exit 1"),
+            &options,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&error, TranscoderError::FfmpegFailed(text) if text.len() == 300_000),
+            "{error}"
+        );
     }
 }
