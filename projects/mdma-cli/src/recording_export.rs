@@ -245,9 +245,10 @@ impl Arg for ExportShape {
 
 /// How the level of the file is set: `none`, `peak` or `peak:<dBFS>`
 ///
-/// `none` leaves the level as recorded, `peak` puts the loudest sample at -3 dBFS and
-/// `peak:-1` at the dBFS given, from -96 to -0.1 (default: peak). The headroom leaves room for
-/// the overs a lower sample rate can make.
+/// `none` leaves the level as recorded, `peak` raises it until the loudest sample reaches
+/// -1 dBFS and `peak:-3` until it reaches the dBFS given, from -96 to -0.1 (default: peak).
+/// The level is never lowered: a recording whose peak is already at or above the target is left
+/// as recorded. The headroom leaves room for the overs a lower sample rate can make.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct NormalizeMode(pub Normalize);
 
@@ -271,8 +272,8 @@ impl FromStr for NormalizeMode {
     }
 }
 
-/// How the level is set: none, peak or peak:<dBFS> from -96 to -0.1 (default: peak, which is -3
-/// dBFS; none leaves the level as recorded)
+/// How the level is set: none, peak or peak:<dBFS> from -96 to -0.1 (default: peak, which raises
+/// the level until the peak reaches -1 dBFS and never lowers it; none leaves the level as recorded)
 #[derive(Debug, Clone, Copy, PartialEq, Arg)]
 #[arg(long = "normalize", metavar = "MODE")]
 pub(crate) struct NormalizeOpt(Option<NormalizeMode>);
@@ -304,7 +305,7 @@ pub(crate) struct ExportRequest {
 
 impl ExportArgs {
     /// The request the arguments make, with the defaults for what they leave out: a FLAC at most
-    /// 48 kHz and 24 bits, normalized to a peak of -3 dBFS, in the current directory.
+    /// 48 kHz and 24 bits, raised to a peak of -1 dBFS (never lowered), in the current directory.
     pub(crate) fn request(self) -> ExportRequest {
         ExportRequest {
             recording: self.id.0,
@@ -431,7 +432,7 @@ fn format_text(format: &ExportFormat) -> String {
 fn normalize_text(normalize: &Normalize) -> String {
     match normalize {
         Normalize::None => "level as recorded".to_string(),
-        Normalize::Peak { target } => format!("peak at {} dBFS", target.db()),
+        Normalize::Peak { target } => format!("peak up to {} dBFS", target.db()),
     }
 }
 
@@ -591,13 +592,27 @@ fn summary_lines(exported: &Exported) -> Vec<String> {
     } else {
         "Saved"
     };
+    let level = if done.gain.is_unity() {
+        match done.normalize {
+            Normalize::Peak { .. } if done.sample_peak == Some(0.0) => {
+                "Level unchanged (silent recording)".to_string()
+            }
+            Normalize::Peak { target } => format!(
+                "Level unchanged (peak already at or above {} dBFS)",
+                target.db()
+            ),
+            Normalize::None => "Level unchanged (as recorded)".to_string(),
+        }
+    } else {
+        format!("Gain applied: {}", done.gain)
+    };
     let mut lines = vec![
         format!(
             "{verb} {} ({}){found}",
             exported.path.display(),
             ByteSize::new(exported.size)
         ),
-        format!("Gain applied: {}", done.gain),
+        level,
     ];
     if done.clamped > 0 {
         lines.push(format!(
@@ -1089,8 +1104,8 @@ mod tests {
         let table: &[(&str, Normalize)] = &[
             ("none", Normalize::None),
             ("peak", Normalize::default()),
-            ("peak:-3", Normalize::default()),
-            ("peak:-1", Normalize::peak(-1.0).unwrap()),
+            ("peak:-1", Normalize::default()),
+            ("peak:-3", Normalize::peak(-3.0).unwrap()),
             ("peak:-1.5", Normalize::peak(-1.5).unwrap()),
             ("peak:-96", Normalize::peak(-96.0).unwrap()),
             ("peak:-0.1", Normalize::peak(-0.1).unwrap()),
@@ -1135,12 +1150,12 @@ mod tests {
                 dir: PathBuf::from("."),
             }
         );
-        // 48 kHz and 24 bits, peak at -3 dBFS: what the ADR names.
+        // 48 kHz and 24 bits, peak up to -1 dBFS: what the ADR names.
         assert_eq!(
             request.format,
             flac(limit(SampleRate::HZ_48000), max(PcmBits::B24))
         );
-        assert_eq!(request.normalize, Normalize::peak(-3.0).unwrap());
+        assert_eq!(request.normalize, Normalize::peak(-1.0).unwrap());
     }
 
     #[test]
@@ -1478,7 +1493,7 @@ mod tests {
                 &ExportFormat::RECORDING_DEFAULT,
                 &Normalize::default()
             ),
-            "Exporting 1b2c3d4e as FLAC, at most 48 kHz, at most 24 bits, peak at -3 dBFS"
+            "Exporting 1b2c3d4e as FLAC, at most 48 kHz, at most 24 bits, peak up to -1 dBFS"
         );
         assert_eq!(
             header_line(
@@ -1497,7 +1512,7 @@ mod tests {
                 &ExportFormat::Wav(PcmQuality::MASTER),
                 &Normalize::peak(-1.5).unwrap()
             ),
-            "Exporting 1b2c3d4e as WAV, at the recorded rate, at the recorded depth, peak at -1.5 dBFS"
+            "Exporting 1b2c3d4e as WAV, at the recorded rate, at the recorded depth, peak up to -1.5 dBFS"
         );
     }
 
@@ -1616,10 +1631,43 @@ mod tests {
             key: recordings_protocol::ExportKey::from_hex(key).unwrap(),
             file_name: format!("{recording}.{key}.flac"),
             bytes: ByteSize::new(1_200_000_000),
-            gain: Gain::new(-2.5).unwrap(),
+            gain: Gain::new(2.5).unwrap(),
+            sample_peak: Some(0.1),
             clamped: 0,
             cached: false,
         }
+    }
+
+    #[test]
+    fn a_level_left_unchanged_says_so_instead_of_a_gain() {
+        let mut exported = Exported {
+            path: PathBuf::from("./mix.flac"),
+            size: 1_200_000_000,
+            replaced: false,
+            done: done(recording_id(), &"ab".repeat(32)),
+        };
+        exported.done.gain = Gain::UNITY;
+        exported.done.sample_peak = Some(0.99);
+        assert_eq!(
+            summary_lines(&exported),
+            [
+                "Saved ./mix.flac (1.2 GB)",
+                "Level unchanged (peak already at or above -1 dBFS)"
+            ]
+        );
+        exported.done.normalize = Normalize::peak(-3.0).unwrap();
+        assert_eq!(
+            summary_lines(&exported)[1],
+            "Level unchanged (peak already at or above -3 dBFS)"
+        );
+        exported.done.sample_peak = Some(0.0);
+        assert_eq!(
+            summary_lines(&exported)[1],
+            "Level unchanged (silent recording)"
+        );
+        exported.done.normalize = Normalize::None;
+        exported.done.sample_peak = None;
+        assert_eq!(summary_lines(&exported)[1], "Level unchanged (as recorded)");
     }
 
     #[test]
@@ -1634,7 +1682,7 @@ mod tests {
             summary_lines(&exported),
             [
                 "Saved ./DJ Roger - Friday night.flac (1.2 GB)",
-                "Gain applied: -2.50 dB"
+                "Gain applied: +2.50 dB"
             ]
         );
         exported.done.cached = true;
@@ -1644,7 +1692,7 @@ mod tests {
             summary_lines(&exported),
             [
                 "Replaced ./DJ Roger - Friday night.flac (1.2 GB) (rendered before, found)",
-                "Gain applied: -2.50 dB",
+                "Gain applied: +2.50 dB",
                 "Warning: 12 samples had to be brought back into range; the file may be distorted, check it before sharing",
             ]
         );
@@ -1965,7 +2013,7 @@ mod tests {
         let lines = ran.lines();
         assert_eq!(
             lines[0],
-            "Exporting 1b2c3d4e as FLAC, at most 48 kHz, at most 24 bits, peak at -3 dBFS"
+            "Exporting 1b2c3d4e as FLAC, at most 48 kHz, at most 24 bits, peak up to -1 dBFS"
         );
         // The live line shows the phase and the percent; once there are two looks, the time left.
         assert_eq!(lines[1], "mastering 10%");
@@ -2048,7 +2096,7 @@ mod tests {
         let lines = ran.lines();
         assert_eq!(
             lines[0],
-            "Exporting 1b2c3d4e as WAV, at the recorded rate, at the recorded depth, peak at -3 dBFS"
+            "Exporting 1b2c3d4e as WAV, at the recorded rate, at the recorded depth, peak up to -1 dBFS"
         );
         assert!(
             lines[1].starts_with("Warning: the wav file will be about 4.1 GB"),
@@ -2198,7 +2246,7 @@ mod tests {
             "{said}"
         );
         assert!(
-            said.contains("run mdma --node mdma-stage2.local recordings export 1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9 --format flac --rate 48000 --depth 24 --normalize peak:-3"),
+            said.contains("run mdma --node mdma-stage2.local recordings export 1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9 --format flac --rate 48000 --depth 24 --normalize peak:-1"),
             "{said}"
         );
         // Not a failure: the command ends with the exit code of Ctrl-C.

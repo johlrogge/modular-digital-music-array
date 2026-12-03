@@ -374,9 +374,9 @@ impl SplitMix64 {
 ///
 /// Every output is within 1.5 LSB of `sample * gain` (0.5 from rounding, under 1 from dither).
 /// The clamp to the depth's range is a guard, counted in [`clamped`](Self::clamped): a sample
-/// whose scaled value is at least 2 LSB inside the range is never clamped. A gain from
-/// `normalize_gain` with a `Dbfs` target puts the peak at least 0.1 dB below full scale, which is
-/// that much room from 16 bits up.
+/// whose scaled value is at least 2 LSB inside the range is never clamped. A normalizing gain
+/// either leaves the signal untouched (0 dB, the identity) or raises its peak to a `Dbfs` target
+/// at least 0.1 dB below full scale, which is enough room from 16 bits up.
 pub struct GainStage {
     gain: Gain,
     factor: f64,
@@ -996,9 +996,11 @@ mod tests {
         #[rstest]
         #[case::dr40x(shape(2, 96_000, 24))]
         #[case::cd(shape(2, 44_100, 16))]
-        fn peak_minus_three_lands_within_the_stage_error_of_the_target(#[case] format: PcmShape) {
+        fn a_quiet_signal_is_boosted_to_within_the_stage_error_of_peak_minus_one(
+            #[case] format: PcmShape,
+        ) {
             let parts = peaked(format);
-            let gain = normalize_gain(&parts.plan().measure().unwrap(), peak_at(-3.0));
+            let gain = normalize_gain(&parts.plan().measure().unwrap(), peak_at(-1.0));
             assert!(gain.db() > 0.0, "the signal is quiet: {gain}");
 
             let (out, rendered) = render_gain(&parts, "all.flac", gain, SEED);
@@ -1006,7 +1008,7 @@ mod tests {
             let output_plan = Plan::of(&[(out, rendered.pcm_hash)]).unwrap();
             let peak = output_plan.measure().unwrap().sample_peak;
             let full = full_scale(format.bits_per_sample());
-            let target = 10f64.powf(-3.0 / 20.0);
+            let target = 10f64.powf(-1.0 / 20.0);
             // The stage's error is under 1.5 LSB (0.5 of rounding, under 1 of dither), and the
             // peak sample is the only one near the peak: not 1 LSB, whatever the seed gives.
             assert!(
@@ -1014,6 +1016,22 @@ mod tests {
                 "peak {peak} is {} LSB from {target}",
                 (peak - target).abs() * full
             );
+        }
+
+        #[rstest]
+        #[case::dr40x(shape(2, 96_000, 24))]
+        #[case::cd(shape(2, 44_100, 16))]
+        fn a_hot_signal_renders_bit_exact_whatever_the_target(#[case] format: PcmShape) {
+            // `Parts::of` reaches full scale: above every target, so nothing is lowered.
+            let parts = Parts::of(format);
+            let gain = normalize_gain(&parts.plan().measure().unwrap(), Normalize::default());
+            assert_eq!(gain, Gain::UNITY);
+
+            let (out, rendered) = render_gain(&parts, "all.flac", gain, SEED);
+
+            assert_eq!(rendered.pcm_hash, hash_of(format, &parts.all_samples()));
+            assert_eq!(rendered.dithered, 0);
+            assert_eq!(decoded(&out), raw(format, &parts.all_samples()));
         }
 
         /// What a gain stage promises whatever the seed: every output is within 1.5 LSB of the

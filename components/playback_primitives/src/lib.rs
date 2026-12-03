@@ -239,8 +239,9 @@ impl Dbfs {
     const MIN: f32 = -96.0;
     const MAX: f32 = -0.1;
 
-    /// The node default's built-in peak target (ADR-039 section 7.3).
-    pub const DEFAULT: Self = Self(-3.0);
+    /// The node default's built-in peak target, -1 dBFS (ADR-039 section 7.3). A peak above it
+    /// is not lowered: normalization only raises the level.
+    pub const DEFAULT: Self = Self(-1.0);
 
     pub fn new(dbfs: f32) -> Result<Self, PlaybackError> {
         if (Self::MIN..=Self::MAX).contains(&dbfs) {
@@ -275,7 +276,8 @@ impl From<Dbfs> for f32 {
 pub enum Normalize {
     /// 0 dB: a bit-exact copy.
     None,
-    /// The sample peak lands on `target`.
+    /// The level is raised until the sample peak reaches `target`; it is never lowered, so a
+    /// peak already at or above `target` stays as recorded.
     Peak { target: Dbfs },
 }
 
@@ -289,7 +291,7 @@ impl Normalize {
 }
 
 impl Default for Normalize {
-    /// Peak at -3 dBFS (ADR-039 section 7.3).
+    /// Peak up to -1 dBFS, never lowering the level (ADR-039 section 7.3).
     fn default() -> Self {
         Normalize::Peak {
             target: Dbfs::DEFAULT,
@@ -305,7 +307,9 @@ const UNITY_SNAP_DB: f64 = 1e-9;
 /// The gain `normalize` asks for, given what was measured. The one function the playback path
 /// and the recording render share (ADR-039 section 7.3).
 ///
-/// `Peak` gives `target - sample_peak` in dB. Silence has no peak to move, so it stays at 0 dB.
+/// `Peak` gives `max(0 dB, target - sample_peak)`: the level is only ever raised, until the peak
+/// reaches the target. A peak at or above the target is left exactly as recorded (unity, which is
+/// bit-exact with no dither). Silence has no peak to move, so it stays at 0 dB.
 pub fn normalize_gain(measurements: &Measurements, normalize: Normalize) -> Gain {
     match normalize {
         Normalize::None => Gain::UNITY,
@@ -314,7 +318,8 @@ pub fn normalize_gain(measurements: &Measurements, normalize: Normalize) -> Gain
             if peak == 0.0 {
                 return Gain::UNITY;
             }
-            let db = f64::from(target.db()) - 20.0 * peak.log10();
+            // Never attenuate: a peak at or above the target is left as recorded.
+            let db = (f64::from(target.db()) - 20.0 * peak.log10()).max(0.0);
             if db.abs() < UNITY_SNAP_DB {
                 Gain::UNITY
             } else {
@@ -601,13 +606,22 @@ mod tests {
         }
 
         #[rstest]
-        #[case::full_scale(1.0, -3.0)]
-        #[case::half(0.5, -3.0 - db_of(0.5))]
         #[case::quiet(0.1, 17.0)]
         #[case::minus_six(10f64.powf(-6.0 / 20.0), 3.0)]
-        fn peak_is_target_minus_peak(#[case] peak: f64, #[case] db: f64) {
+        #[case::minus_four(10f64.powf(-4.0 / 20.0), 1.0)]
+        fn a_peak_below_the_target_is_raised_by_the_difference(#[case] peak: f64, #[case] db: f64) {
             let gain = normalize_gain(&measured(peak), peak_target(-3.0));
+            assert!(gain.db() > 0.0);
             assert!((gain.db() - db).abs() < 1e-9, "{} vs {db}", gain.db());
+        }
+
+        #[rstest]
+        #[case::full_scale(1.0)]
+        #[case::just_above(10f64.powf(-2.9 / 20.0))]
+        #[case::past_full_scale(2.0)]
+        fn a_peak_above_the_target_is_never_lowered(#[case] peak: f64) {
+            let gain = normalize_gain(&measured(peak), peak_target(-3.0));
+            assert_eq!(gain, Gain::UNITY);
         }
 
         #[test]
@@ -625,10 +639,14 @@ mod tests {
         }
 
         #[test]
-        fn silence_stays_at_zero_db_and_a_peak_past_full_scale_is_brought_down() {
+        fn silence_stays_at_zero_db() {
             assert!(normalize_gain(&measured(0.0), peak_target(-3.0)).is_unity());
-            let gain = normalize_gain(&measured(2.0), peak_target(-3.0));
-            assert!((gain.db() - (-3.0 - db_of(2.0))).abs() < 1e-9);
+        }
+
+        #[test]
+        fn half_scale_is_raised_to_the_target() {
+            let gain = normalize_gain(&measured(0.5), peak_target(-1.0));
+            assert!((gain.db() - (-1.0 - db_of(0.5))).abs() < 1e-9);
         }
 
         #[rstest]
@@ -641,7 +659,7 @@ mod tests {
 
         #[rstest]
         #[case::floor(-96.0, true)]
-        #[case::default(-3.0, true)]
+        #[case::minus_three(-3.0, true)]
         #[case::ceiling(-0.1, true)]
         #[case::above(-0.05, false)]
         #[case::full_scale(0.0, false)]
@@ -663,8 +681,19 @@ mod tests {
         }
 
         #[test]
-        fn the_default_is_peak_minus_three() {
-            assert_eq!(Normalize::default(), peak_target(-3.0));
+        fn the_default_is_peak_minus_one() {
+            assert_eq!(Normalize::default(), peak_target(-1.0));
+            assert_eq!(Dbfs::DEFAULT.db(), -1.0);
+        }
+
+        #[test]
+        fn a_hot_recording_is_left_exactly_as_recorded_by_default() {
+            // A peak of -0.5 dBFS is above the -1 dBFS default: unity, not attenuation.
+            let hot = 10f64.powf(-0.5 / 20.0);
+            assert_eq!(
+                normalize_gain(&measured(hot), Normalize::default()),
+                Gain::UNITY
+            );
         }
 
         #[test]

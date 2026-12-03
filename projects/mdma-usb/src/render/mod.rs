@@ -184,12 +184,15 @@ impl RenderJob {
         check(cancel)?;
 
         let parts_key = PartsKey::of(&resolved.takes);
-        let gain = match request.normalize {
-            Normalize::None => Gain::UNITY,
+        let (gain, sample_peak) = match request.normalize {
+            Normalize::None => (Gain::UNITY, None),
             Normalize::Peak { .. } => {
                 let measurements =
                     self.measurements(id, &resolved, &parts_key, &plan, cancel, &report)?;
-                normalize_gain(&measurements, request.normalize)
+                (
+                    normalize_gain(&measurements, request.normalize),
+                    Some(measurements.sample_peak),
+                )
             }
         };
 
@@ -211,6 +214,7 @@ impl RenderJob {
             file_name: file_name.clone(),
             bytes: ByteSize::new(bytes),
             gain,
+            sample_peak,
             clamped,
             cached,
         };

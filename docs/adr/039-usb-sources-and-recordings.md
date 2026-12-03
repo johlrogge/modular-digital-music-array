@@ -36,7 +36,7 @@ Proposed, 2026-11-30 (architect draft, revised the same day to Joakim's reframin
   - NNG messages are capped at about 1 MiB and are JSON, so bytes cost up to 4× their size.
   - The gateway parses `SourceResponse` typed (ADR-038 §6.5.8).
 - **Joakim's decisions:**
-  - normalize is applied at playback and at export, and originals are never modified. The default is peak −3 dBFS, set per node. The method (peak in dBFS, or loudness in LUFS with a true-peak ceiling) can be chosen at export and at playback;
+  - normalize is applied at playback and at export, and originals are never modified. The default is peak −1 dBFS (never lowering the level), set per node. The method (peak in dBFS, or loudness in LUFS with a true-peak ceiling) can be chosen at export and at playback;
   - CLI export honours `--format`;
   - import copies new takes automatically on plug-in, gated on #145;
   - clearing the card is a separate action the user confirms;
@@ -274,14 +274,15 @@ Proposed, 2026-11-30 (architect draft, revised the same day to Joakim's reframin
    - It is computed by one function, `normalize_gain(&Measurements, Normalize) -> Gain`, which the engine path (mdma-audio) and `recording_render` share.
    - `Gain::linear()` is the one conversion to a factor.
    - **Amended 2026-12-03:** the gain stage requantizes to the **master's depth** with seeded TPDF dither (the difference of two uniform draws, ±1 LSB) whenever the gain is not exactly 0 dB; at 0 dB the samples pass bit-exact. The seed is the master key's, so the same key gives the same bytes on every machine (the generator is SplitMix64, written in the crate, not borrowed). Every output is within **less than 1.5 LSB** of `sample × gain` (0.5 from rounding, under 1 from dither); it is not "within 1 LSB". The dither of a later reduction of the export's depth (24 to 16 bits) is not this one: it belongs to `audio_transcoder`, as the only depth-reduction dither in the system (§7.1).
-3. **Normalize. Decided:** applied at playback and at export, with the method selectable at both, and a per-node default of peak −3 dBFS.
+3. **Normalize. Decided:** applied at playback and at export, with the method selectable at both, and a per-node default of peak −1 dBFS.
    - `Normalize::{None, Peak { target: Dbfs }, Loudness { target: Lufs, ceiling: Dbtp }}`, with validated newtypes.
      - `None` gives 0 dB, for bit-exact lossless export. (Proposed; Joakim named only peak and loudness.)
-     - `Peak` gives `target − sample_peak`.
+     - `Peak` gives `max(0 dB, target − sample_peak)`.
      - `Loudness` gives `min(target − integrated, ceiling − true_peak)`, so it never clips. Proposed defaults when loudness is chosen without values: −14 LUFS, −1 dBTP ceiling.
+   - **Amended 2026-12-03: peak normalization never lowers the level, and the default is −1 dBFS.** Peak normalization only raises the level until the peak reaches the target. A recording whose peak is already at or above the target is left exactly as recorded: unity gain, which is bit-exact with no dither. Reason: the first real export of Joakim's mix (peak about −1.25 dBFS) had −1.75 dB applied under the old −3 dBFS default, and he never wants a recording made quieter. `normalize_gain` stays the one gain function. The headroom reasoning of the amendment below (−3 dBFS covers inter-sample overs of a resample) no longer sets the default: a hot recording keeps its level, and the transcoder's own handling covers overs. Loudness is not built yet; under this rule a future loudness mode must not attenuate either, unless Joakim explicitly decides otherwise.
    - Analysis writes only measurements (§6.2). No gain is stored, so changing a method or a default never rewrites facts.
    - **Amended 2026-12-03 (slice E6a): headroom and the measurement fact.**
-     - A peak target is at most −0.1 dBFS (`Dbfs`), and the default is −3 dBFS. Three decibels of headroom also cover the inter-sample overs that a resample to a lower rate can make, which a sample-peak target does not see.
+     - A peak target is at most −0.1 dBFS (`Dbfs`), and the default was −3 dBFS (now −1 dBFS, see above). That headroom also covered the inter-sample overs that a resample to a lower rate can make, which a sample-peak target does not see.
      - The measurement is the fact **`recordings.measurements`** about a recording: `{ sample_peak, parts_key }`, latest wins. `sample_peak` is the largest absolute sample as a fraction of full scale (finite, not negative, checked when read). `parts_key` is a canonical SHA-256 of the ordered content hashes of the parts (`PartsKey`, in `recordings_facts`).
      - It is a fold like the metadata facts: the codec is in `recordings_facts`, the fold in `library_projection::recordings`, and `RecordingInfo::measurements` carries it. The fold does not judge staleness. The render job does: a measurement whose `parts_key` is not the recording's current key (a join, an unjoin, a part replaced) describes other audio and is taken again.
      - The render job takes it once per set of parts and reuses it for every later export, whatever the format or the target. It takes none for `Normalize::None`, which needs no peak.
@@ -291,9 +292,9 @@ Proposed, 2026-11-30 (architect draft, revised the same day to Joakim's reframin
      - It lives in `/metadata/settings/normalize.json` (`mdma:mdma 0640`, written atomically).
      - mdma-usb is its only writer, through its `Config` capability (`normalize_method`, `normalize_target`, `normalize_ceiling`).
      - mdma-usb and mdma-audio read it, so playback resolves it while mdma-usb is down.
-     - An absent file means the built-in default `Peak { target: −3 dBFS }`. That is the normal state before anyone sets it, not a failure.
+     - An absent file means the built-in default `Peak { target: −1 dBFS }`. That is the normal state before anyone sets it, not a failure.
    - **Choice per use.**
-     - Export: `--normalize none|peak[:<dBFS>]|lufs[:<LUFS>[:<dBTP>]]`, defaulting to the node default. **Amended 2026-12-03:** `StartRender` carries a resolved `Normalize`, not an option: the node does not resolve a default on a request. The node default file (above) is not built and no request lets a client read it, so for now every client (the CLI, the console export dialog) sends `Normalize::default()` (peak −3 dBFS) when the user gave no method. When the node default can be read, the client resolves it and still sends a `Normalize`.
+     - Export: `--normalize none|peak[:<dBFS>]|lufs[:<LUFS>[:<dBTP>]]`, defaulting to the node default. **Amended 2026-12-03:** `StartRender` carries a resolved `Normalize`, not an option: the node does not resolve a default on a request. The node default file (above) is not built and no request lets a client read it, so for now every client (the CLI, the console export dialog) sends `Normalize::default()` (peak −1 dBFS) when the user gave no method. When the node default can be read, the client resolves it and still sends a `Normalize`.
      - Playback: a playback setting, `PlaybackNormalize::{NodeDefault, Explicit(Normalize)}`, held by playback and passed to mdma-audio with each preload.
 4. **Verification.**
    - Takes: the §5.1 acceptance.
@@ -359,7 +360,7 @@ Proposed, 2026-11-30 (architect draft, revised the same day to Joakim's reframin
    - If the measurements are missing or stale, gain is 0 dB and the console shows "not yet analysed". The ADR does not guess a gain.
 
    Parts are preloaded back to back, so playback is gapless.
-3. **The engine applies gain per item:** `preload_track(path, gain)`, before the master `Volume`. Output is bit-perfect only at 0 dB (`Normalize::None`, or a measurement that already meets the target).
+3. **The engine applies gain per item:** `preload_track(path, gain)`, before the master `Volume`. Output is bit-perfect only at 0 dB (`Normalize::None`, or a measurement that already meets or exceeds the target).
 4. **Play facts follow the layer.** A play of a recording is written to the recordings log, never the owned log (ADR-038 §4).
 
 ### 11. Bin

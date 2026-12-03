@@ -36,7 +36,7 @@ pub fn take_hash(n: u8) -> CanonicalHash {
 }
 
 /// Quiet, noise-like samples for `frames` frames, seeded, with one sample at `peak` (a sixth of
-/// full scale: there is room to bring it up to -3 dBFS), so the sample peak of a part is known.
+/// full scale: there is room to bring it up to -1 dBFS), so the sample peak of a part is known.
 pub fn samples(frames: usize, seed: u32, peak: i32) -> Vec<i32> {
     let mut state = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
     let mut out: Vec<i32> = (0..frames * CHANNELS)
