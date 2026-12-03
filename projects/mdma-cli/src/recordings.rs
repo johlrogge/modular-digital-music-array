@@ -8,7 +8,9 @@
 
 use crate::ctx::Ctx;
 use crate::duration::{duration_text, Precision};
-use crate::import_view::{follow, status_lines, Clock, Followed, Output, Sleeper, Terminal};
+use crate::import_view::{
+    follow, status_lines, stopping, Clock, Followed, ImportCommand, Output, Sleeper, Terminal,
+};
 use crate::output::library_error;
 use crate::source::{source_call, source_with};
 use color_eyre::eyre::eyre;
@@ -171,10 +173,6 @@ const IMPORT_TIMEOUT: Duration = Duration::from_secs(30);
 #[arg(long = "device", metavar = "DEVICE")]
 pub(crate) struct ImportDeviceArg(pub Option<DeviceRef>);
 
-/// What `--stop` says: a copy is cut short between two buffers and its partial file is removed,
-/// an encode is not interrupted.
-const STOPPING: &str = "Stopping: a copy in progress is abandoned (the partial file is cleaned up), an encode in progress finishes; mdma recordings import --status";
-
 /// Show how the current or last import is going, and start nothing
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Arg)]
 #[arg(long = "status")]
@@ -295,29 +293,31 @@ fn run_import(
     out: &mut dyn FnMut(Output),
 ) -> Result<Followed> {
     let (name, source) = source_with(ctx, Capability::Recordings, Some(IMPORT_TIMEOUT))?;
+    // The hints repeat the `--node` the user gave, so that running one reaches the same node.
+    let hints = ImportCommand::new(ctx.node().node_flag());
     let say = |lines: Vec<String>, out: &mut dyn FnMut(Output)| {
         lines.into_iter().for_each(|line| out(Output::Line(line)));
     };
     match action {
         ImportAction::Status => {
             let status = ask_import(&source, &name, RecordingsRequest::GetImportStatus)?;
-            say(status_lines(&status), out);
+            say(status_lines(&status, &hints), out);
             Ok(Followed::Finished)
         }
         ImportAction::Stop => {
             let before = ask_import(&source, &name, RecordingsRequest::StopImport)?;
             if before.is_running() {
-                out(Output::Line(STOPPING.to_string()));
+                out(Output::Line(stopping(&hints)));
             } else {
                 out(Output::Line("No import is running".to_string()));
-                say(status_lines(&before), out);
+                say(status_lines(&before, &hints), out);
             }
             Ok(Followed::Finished)
         }
         ImportAction::Start(device) => {
             let started = ask_import(&source, &name, RecordingsRequest::StartImport { device })?;
             let mut ask = || ask_import(&source, &name, RecordingsRequest::GetImportStatus);
-            follow(started, &mut ask, clock, sleeper, out)
+            follow(started, &mut ask, clock, sleeper, &hints, out)
         }
     }
 }
@@ -631,9 +631,11 @@ mod tests {
     // -----------------------------------------------------------------------------------------
     // import
 
+    use crate::import_view::detached;
     use crate::import_view::testing::{FakeClock, FakeSleeper};
-    use crate::import_view::DETACHED;
-    use crate::test_support::{ctx_with_sources, failure_text, fake_source_answering};
+    use crate::test_support::{
+        ctx_with_sources, ctx_with_sources_on, failure_text, fake_source_answering,
+    };
     use recordings_protocol::{
         CurrentTake, DeviceId, ImportError, ImportProgress, ImportSummary, Phase,
     };
@@ -717,6 +719,16 @@ mod tests {
         patience: usize,
         answer: impl Fn(RecordingsRequest) -> SourceResponse + Send + 'static,
     ) -> (Result<Followed>, Vec<Output>, Vec<RecordingsRequest>) {
+        run_on(None, action, patience, answer)
+    }
+
+    /// As [`run`], with `--node` given on the command line as `node`.
+    fn run_on(
+        node: Option<&str>,
+        action: ImportAction,
+        patience: usize,
+        answer: impl Fn(RecordingsRequest) -> SourceResponse + Send + 'static,
+    ) -> (Result<Followed>, Vec<Output>, Vec<RecordingsRequest>) {
         let dir = tempfile::tempdir().unwrap();
         let received = fake_source_answering(
             dir.path(),
@@ -731,7 +743,7 @@ mod tests {
         let mut sleeper = FakeSleeper::new(&clock, patience);
         let mut outputs = Vec::new();
         let result = run_import(
-            &ctx_with_sources(dir.path()),
+            &ctx_with_sources_on(dir.path(), node),
             action,
             &clock,
             &mut sleeper,
@@ -844,7 +856,7 @@ mod tests {
             [
                 "Importing from DR-40X: 25 new takes (52.1 GB), 116 already imported",
                 "[ 3/25] 260314_0099.wav  copying 0 bytes / 2.1 GB",
-                "[ 3/25] 260314_0099.wav  copying 20 MB / 2.1 GB  10 MB/s  ETA 1h26m",
+                "[ 3/25] 260314_0099.wav  copying 20 MB / 2.1 GB  10 MB/s  all ~1h26m left",
                 "Imported 25 takes (52.1 GB) from DR-40X in 1h58m",
                 "116 already imported",
             ]
@@ -864,7 +876,70 @@ mod tests {
             1,
             "no stop was sent: the import is the node's"
         );
-        assert_eq!(lines(&outputs).last().map(String::as_str), Some(DETACHED));
+        assert_eq!(
+            lines(&outputs).last().map(String::as_str),
+            Some("Detached: the import continues on the node; mdma recordings import --status")
+        );
+        assert_eq!(
+            lines(&outputs).last(),
+            Some(&detached(&ImportCommand::new(None)))
+        );
+    }
+
+    #[test]
+    fn every_hint_repeats_the_node_given_on_the_command_line() {
+        let node = Some("mdma-stage2.local");
+        let command = "mdma --node mdma-stage2.local recordings import";
+        // Detached while following.
+        let (_, outputs, _) = run_on(node, ImportAction::Start(None), 1, |_| {
+            status(ImportStatus::Running(progress(0)))
+        });
+        assert_eq!(
+            lines(&outputs).last().unwrap(),
+            &format!("Detached: the import continues on the node; {command} --status")
+        );
+        // --stop, whose answer names --status.
+        let (_, outputs, _) = run_on(node, ImportAction::Stop, 100, |_| {
+            status(ImportStatus::Running(progress(0)))
+        });
+        assert!(
+            lines(&outputs)[0].ends_with(&format!("; {command} --status")),
+            "{:?}",
+            lines(&outputs)
+        );
+        // The line that says how to continue, followed and looked at once.
+        let stopped = || status(ImportStatus::Stopped(progress(0)));
+        let (_, outputs, _) = run_on(node, ImportAction::Start(None), 100, move |_| stopped());
+        assert_eq!(
+            lines(&outputs).last().unwrap(),
+            &format!("Import stopped after 2 of 25 takes; to continue, run {command}")
+        );
+        let (_, outputs, _) = run_on(node, ImportAction::Status, 100, move |_| stopped());
+        assert_eq!(
+            lines(&outputs),
+            [format!(
+                "Import stopped after 2 of 25 takes; to continue, run {command}"
+            )]
+        );
+    }
+
+    #[test]
+    fn without_a_node_on_the_command_line_the_hints_are_the_short_form() {
+        let (_, outputs, _) = run(ImportAction::Stop, 100, |_| {
+            status(ImportStatus::Running(progress(0)))
+        });
+        assert!(
+            lines(&outputs)[0].ends_with("; mdma recordings import --status"),
+            "{:?}",
+            lines(&outputs)
+        );
+        let (_, outputs, _) = run(ImportAction::Status, 100, |_| {
+            status(ImportStatus::Stopped(progress(0)))
+        });
+        assert_eq!(
+            lines(&outputs),
+            ["Import stopped after 2 of 25 takes; to continue, run mdma recordings import"]
+        );
     }
 
     #[test]
