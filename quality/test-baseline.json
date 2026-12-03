@@ -1,6 +1,6 @@
 {
   "measured_at": "2026-12-03",
-  "commit": "f9757839",
+  "commit": "19bca7b8",
   "coverage_commit": "8bbaa06f",
   "console_js_tests": 209,
   "crates": {
@@ -49,12 +49,16 @@
       "line_coverage_pct": 96.77
     },
     "audio-transcoder": {
-      "tests": 172,
+      "tests": 197,
       "line_coverage_pct": 95.01
     },
     "audio-types": {
       "tests": 7,
       "line_coverage_pct": 100
+    },
+    "background-priority": {
+      "tests": 6,
+      "line_coverage_pct": null
     },
     "bandcamp-api": {
       "tests": 62,
@@ -125,7 +129,7 @@
       "line_coverage_pct": 97.2
     },
     "library-projection": {
-      "tests": 119,
+      "tests": 124,
       "line_coverage_pct": 98.81
     },
     "library-search": {
@@ -169,7 +173,7 @@
       "line_coverage_pct": 63.02
     },
     "mdma-cli": {
-      "tests": 709,
+      "tests": 745,
       "line_coverage_pct": 77.37
     },
     "mdma-client": {
@@ -177,7 +181,7 @@
       "line_coverage_pct": 81.47
     },
     "mdma-console": {
-      "tests": 448,
+      "tests": 461,
       "line_coverage_pct": 91.09
     },
     "mdma-gateway": {
@@ -197,7 +201,7 @@
       "line_coverage_pct": 70.93
     },
     "mdma-usb": {
-      "tests": 211,
+      "tests": 257,
       "line_coverage_pct": null
     },
     "media-client": {
@@ -249,15 +253,15 @@
       "line_coverage_pct": null
     },
     "recording-render": {
-      "tests": 47,
+      "tests": 51,
       "line_coverage_pct": null
     },
     "recordings-facts": {
-      "tests": 34,
+      "tests": 53,
       "line_coverage_pct": null
     },
     "recordings-protocol": {
-      "tests": 12,
+      "tests": 19,
       "line_coverage_pct": null
     },
     "rekordbox-roundtrip": {
