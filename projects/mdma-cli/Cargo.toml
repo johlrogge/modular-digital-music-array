@@ -47,6 +47,7 @@ unicode-normalization = { workspace = true }
 cli-base = { path = "../../bases/cli" }
 libc = { workspace = true }
 recorder-import = { workspace = true }
+recordings-facts = { workspace = true }
 recordings-protocol = { workspace = true }
 removable-media = { workspace = true }
 usb-protocol = { workspace = true }

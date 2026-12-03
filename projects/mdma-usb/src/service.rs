@@ -3,10 +3,12 @@
 
 use crate::hardware::{Hardware, Mounts};
 use crate::import::worker::ImportSupervisor;
+use crate::metadata::MetadataWriter;
 use crate::register::{Mint, Registrar};
 use crate::table::DeviceTable;
 use device_registry::{Reading, RegistryStore};
 use recorder_import::list_card;
+use recordings_protocol::{RecordingsRequest, RecordingsResponse};
 use removable_media::KernelName;
 use source_protocol::{
     Capability, DevicesRequest, DevicesResponse, LayerName, SourceDescription, SourceError,
@@ -37,6 +39,7 @@ pub struct UsbService<H> {
     table: DeviceTable,
     registrar: Registrar<H>,
     imports: ImportSupervisor<H>,
+    metadata: MetadataWriter,
 }
 
 impl<H: Hardware + 'static> UsbService<H> {
@@ -46,12 +49,23 @@ impl<H: Hardware + 'static> UsbService<H> {
         store: RegistryStore,
         mint: Arc<dyn Mint>,
         imports: ImportSupervisor<H>,
+        metadata: MetadataWriter,
     ) -> Self {
         Self {
             registrar: Registrar::new(Arc::clone(&mounts), table.clone(), store, mint),
             mounts,
             table,
             imports,
+            metadata,
+        }
+    }
+
+    /// The answer to a recordings request: a metadata edit is the writer's, which touches no
+    /// import; everything else is about the import.
+    fn recordings(&self, request: RecordingsRequest) -> RecordingsResponse {
+        match request {
+            RecordingsRequest::SetMetadata { id, fields } => self.metadata.handle(id, &fields),
+            other => self.imports.handle(other),
         }
     }
 
@@ -78,7 +92,7 @@ impl<H: Hardware + 'static> UsbService<H> {
             SourceRequest::Describe => SourceResponse::Description(description),
             SourceRequest::Devices(request) => SourceResponse::Devices(self.devices(request)),
             SourceRequest::Recordings(request) => {
-                SourceResponse::Recordings(self.imports.handle(request))
+                SourceResponse::Recordings(self.recordings(request))
             }
             // Allowed by a capability this service does not have.
             other => SourceResponse::Error(SourceError::unsupported(format!("{:?}", other.kind()))),
@@ -159,6 +173,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use recorder_import::riff::testing::{take, DR40X_FORMAT};
     use recorder_import::RecorderProfile;
+    use recordings_facts::TakeLayout;
     use recordings_protocol::{ImportError, ImportStatus, RecordingsRequest, RecordingsResponse};
     use removable_media::Filesystem;
     use source_protocol::{RequestKind, SourceError};
@@ -191,11 +206,12 @@ mod tests {
         let recordings_dir = tempfile::tempdir().unwrap();
         let mint = Arc::<FixedMint>::default();
         let control = Arc::<ImportControl>::default();
+        let library = Arc::new(FakeLibrary::new());
         let importer = Arc::new(Importer::new(
             Arc::clone(&mounts),
             table.clone(),
             open_store(recordings_dir.path()),
-            Arc::new(FakeLibrary::new()),
+            library.clone(),
             mint.clone(),
         ));
         Rig {
@@ -205,6 +221,7 @@ mod tests {
                 RegistryStore::new(registry_dir.path().join("registry.json")),
                 mint,
                 ImportSupervisor::new(importer, table.clone(), Arc::clone(&control)),
+                MetadataWriter::new(library, TakeLayout::new(recordings_dir.path())),
             ),
             mounts,
             table,
@@ -443,6 +460,41 @@ mod tests {
                 error: ImportError::NotRegistered {
                     device: "DR-40X".into()
                 }
+            }
+        );
+    }
+
+    #[test]
+    fn set_metadata_is_answered_over_the_wire_with_a_typed_refusal() {
+        let rig = rig();
+        let id = music_primitives::RecordingId::new(uuid::Uuid::from_u128(7));
+        let fields = recordings_protocol::RecordingMetadata {
+            title: Some("Friday night".parse().unwrap()),
+            ..Default::default()
+        };
+        // The library holds no recording of that id.
+        assert_eq!(
+            recordings(
+                &rig,
+                RecordingsRequest::SetMetadata {
+                    id,
+                    fields: fields.clone()
+                }
+            ),
+            RecordingsResponse::MetadataRefused {
+                error: recordings_protocol::MetadataError::RecordingNotFound { id }
+            }
+        );
+        assert_eq!(
+            recordings(
+                &rig,
+                RecordingsRequest::SetMetadata {
+                    id,
+                    fields: Default::default()
+                }
+            ),
+            RecordingsResponse::MetadataRefused {
+                error: recordings_protocol::MetadataError::NothingToSet
             }
         );
     }

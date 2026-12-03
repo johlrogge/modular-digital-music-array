@@ -12,6 +12,7 @@ use crate::import_view::{
     follow, status_lines, stopping, Clock, Followed, ImportCommand, Output, Sleeper, Terminal,
 };
 use crate::output::library_error;
+use crate::recording_set::{self, SetArgs};
 use crate::source::{source_call, source_with};
 use color_eyre::eyre::eyre;
 use color_eyre::Result;
@@ -87,8 +88,14 @@ fn recording_line(recording: &RecordingInfo) -> String {
     } else {
         ""
     };
+    // What it was called, when someone said (`mdma recordings set --title`).
+    let title = recording
+        .metadata
+        .title
+        .as_ref()
+        .map_or(String::new(), |title| format!("  {title}"));
     format!(
-        "{}  {}  {}  {device}  {}{cut_short}",
+        "{}  {}  {}  {device}  {}{cut_short}{title}",
         recorded_text(recording.recorded.as_ref()),
         length_text(recording.duration_ms),
         plural(recording.parts.len(), "part"),
@@ -245,6 +252,9 @@ fn ask_import(
     match response {
         RecordingsResponse::ImportStatus { status } => Ok(status),
         RecordingsResponse::Error { error } => Err(eyre!("{error}")),
+        RecordingsResponse::MetadataSet { .. } | RecordingsResponse::MetadataRefused { .. } => Err(
+            eyre!("the node answered an import request with a metadata answer"),
+        ),
     }
 }
 
@@ -409,6 +419,27 @@ pub(crate) fn import(args: ImportArgs, ctx: &Ctx) -> Result<()> {
     }
 }
 
+/// Name and describe a recording
+///
+/// States what the recording is called, who made it, its genre, the date it is published under,
+/// a description and a cover image, as facts of the recording on the node. Name the recording by
+/// the start of its id, as `mdma recordings list` shows it. Give at least one option; the
+/// options left out stay as they are, and a later value replaces an earlier one. Without --date
+/// the day on the recorder's clock stands. The cover is a JPEG or PNG of at most 20 MB, sent to
+/// the node's console, which holds it under its hash.
+///
+/// # Examples
+///
+/// ```sh
+/// mdma recordings set 1b2c3d4e --title "Friday night" --artist "DJ Roger"
+/// mdma recordings set 1b2c3d4e --genre Techno --date 2026-03-14
+/// mdma recordings set 1b2c3d4e --cover ./cover.jpg
+/// ```
+#[hicli::command]
+pub(crate) fn set(args: SetArgs, ctx: &Ctx) -> Result<()> {
+    recording_set::run(ctx, args.request()?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -516,6 +547,18 @@ mod tests {
                 "  260314_0099.wav  1:02:06  FLAC  1.4 GB",
                 "  260314_0100.wav  -  WAV  1.4 GB",
             ]
+        );
+    }
+
+    #[test]
+    fn a_recording_with_a_title_shows_it_at_the_end_of_its_line() {
+        let at = serde_json::json!({"At": "2026-03-14T23:11:37"});
+        let mut titled = recording(at, true, true, three_parts());
+        titled.metadata.title = Some("Friday night".parse().unwrap());
+        let lines = list_lines(&[titled]);
+        assert_eq!(
+            lines[0],
+            "2026-03-14 23:11 (recorder clock)  2h20m  3 parts  DR-40X  1b2c3d4e (cut short)  Friday night"
         );
     }
 

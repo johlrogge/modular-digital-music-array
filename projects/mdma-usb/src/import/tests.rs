@@ -1074,6 +1074,7 @@ fn a_status_request_during_the_import_asks_the_admin_service_for_no_mount() {
         device_registry::RegistryStore::new(registry_dir.path().join("registry.json")),
         Arc::<crate::register::testing::FixedMint>::default(),
         rig.supervisor(),
+        crate::metadata::MetadataWriter::new(rig.library.clone(), rig.layout()),
     );
     let answers: Arc<Mutex<Vec<Answer>>> = Arc::default();
     let seen = Arc::clone(&answers);
@@ -1245,6 +1246,14 @@ impl RecordingsLibrary for SlowLibrary {
         };
         self.clock.advance(Duration::from_secs(seconds));
         self.inner.write(subject, facts)
+    }
+
+    fn write_user_edit(
+        &self,
+        subject: Subject,
+        facts: Vec<ServiceValue>,
+    ) -> Result<(), LibraryError> {
+        self.inner.write_user_edit(subject, facts)
     }
 }
 

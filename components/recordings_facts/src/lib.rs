@@ -11,9 +11,11 @@ pub mod take_name;
 pub mod time;
 
 pub use facts::{
-    DecodeError, ImportRecord, RecordedReading, RecordingOrigin, RecordingParts, RecordingsFact,
-    SourceDevice, StoredAs, TakeFormat, TakeInfo,
+    DateError, DecodeError, ImportRecord, RecordedReading, RecordingArtist, RecordingCover,
+    RecordingDate, RecordingDescription, RecordingGenre, RecordingMetadata, RecordingOrigin,
+    RecordingParts, RecordingTitle, RecordingsFact, SourceDevice, StoredAs, TakeFormat, TakeInfo,
+    TextError,
 };
-pub use layout::TakeLayout;
+pub use layout::{CoverKind, TakeLayout};
 pub use take_name::{InvalidTakeName, Sequence, TakeName};
 pub use time::RecorderTime;
