@@ -13,7 +13,8 @@ pub use music_facts::{
 pub use music_primitives::{BeatGrid, CanonicalHash, EnergyLevel, Mode, TrackRole};
 // The values of the recordings answers, so a client reads them without depending on the facts crate
 pub use recordings_facts::{
-    ImportRecord, RecordedReading, RecordingOrigin, SourceDevice, StoredAs, TakeFormat,
+    ImportRecord, RecordedReading, RecordingDate, RecordingMetadata, RecordingOrigin, SourceDevice,
+    StoredAs, TakeFormat,
 };
 // Re-export query types so clients can use them without depending on library-search directly
 pub use library_search::{
@@ -668,6 +669,19 @@ pub struct RecordingInfo {
     pub duration_ms: Option<u64>,
     /// The chain ends in a part whose continuation the card did not hold.
     pub continuation_missing: bool,
+    /// What it is called and described as, as stated (ADR-039 E4). Absent from a node that does
+    /// not fold them.
+    #[serde(default)]
+    pub metadata: RecordingMetadata,
+}
+
+impl RecordingInfo {
+    /// The day it is published under: the stated date, else the day of the recorder's clock.
+    pub fn date(&self) -> Option<RecordingDate> {
+        self.metadata
+            .date
+            .or_else(|| self.recorded.as_ref().map(RecordedReading::day))
+    }
 }
 
 /// One take of a recording. Everything but `take` is `None` while the fact that states it is

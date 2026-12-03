@@ -5,7 +5,7 @@
 //! wrote, not what it meant to write.
 
 use library_ipc_client::LibraryClient;
-use library_ipc_protocol::{LayerName, RecordingInfo, TakeRow};
+use library_ipc_protocol::{user_fact_source, LayerName, RecordingInfo, TakeRow};
 use music_facts::{FactSource, ServiceValue, Subject};
 use recordings_facts::SourceDevice;
 use std::time::Duration;
@@ -25,6 +25,14 @@ pub trait RecordingsLibrary: Send + Sync {
     fn list_recordings(&self) -> Result<Vec<RecordingInfo>, LibraryError>;
     /// Write `facts` about `subject` to the recordings layer, as one batch: all of them or none.
     fn write(&self, subject: Subject, facts: Vec<ServiceValue>) -> Result<(), LibraryError>;
+    /// As [`write`](Self::write), for facts a person stated (a recording's title): written as
+    /// the user's source (`library_ipc_protocol::user_fact_source`), shared by every UI, and not
+    /// as the importer's, so that an edit is told from what an import wrote.
+    fn write_user_edit(
+        &self,
+        subject: Subject,
+        facts: Vec<ServiceValue>,
+    ) -> Result<(), LibraryError>;
 }
 
 /// The library over its IPC socket.
@@ -69,6 +77,18 @@ impl RecordingsLibrary for IpcLibrary {
     fn write(&self, subject: Subject, facts: Vec<ServiceValue>) -> Result<(), LibraryError> {
         self.client
             .write_subject_facts(LayerName::Recordings, &subject, facts, &self.source)
+            .map(|_| ())
+            .map_err(|e| LibraryError(e.to_string()))
+    }
+
+    fn write_user_edit(
+        &self,
+        subject: Subject,
+        facts: Vec<ServiceValue>,
+    ) -> Result<(), LibraryError> {
+        let source = user_fact_source(env!("CARGO_PKG_VERSION"));
+        self.client
+            .write_subject_facts(LayerName::Recordings, &subject, facts, &source)
             .map(|_| ())
             .map_err(|e| LibraryError(e.to_string()))
     }
@@ -126,6 +146,18 @@ pub mod fake {
 
         pub fn lines(&self) -> Vec<String> {
             self.state().lines.clone()
+        }
+
+        /// The source of every line written, in order.
+        pub fn sources(&self) -> Vec<FactSource> {
+            self.lines()
+                .iter()
+                .map(|line| {
+                    let fact: Fact<ContentHash, ServiceValue, FactSource> =
+                        serde_json::from_str(line).expect("a fact line");
+                    fact.source().clone()
+                })
+                .collect()
         }
 
         /// The `recordings.take` facts written, as `(entity, info)`, in order.
@@ -188,12 +220,30 @@ pub mod fake {
         }
 
         fn write(&self, subject: Subject, facts: Vec<ServiceValue>) -> Result<(), LibraryError> {
+            self.write_as(&self.source, subject, facts)
+        }
+
+        fn write_user_edit(
+            &self,
+            subject: Subject,
+            facts: Vec<ServiceValue>,
+        ) -> Result<(), LibraryError> {
+            self.write_as(&user_fact_source(env!("CARGO_PKG_VERSION")), subject, facts)
+        }
+    }
+
+    impl FakeLibrary {
+        fn write_as(
+            &self,
+            source: &FactSource,
+            subject: Subject,
+            facts: Vec<ServiceValue>,
+        ) -> Result<(), LibraryError> {
             let mut state = self.state();
             if state.fail_writes {
                 return Err(LibraryError("the library is down".into()));
             }
             let entity = subject.entity();
-            let source = self.source.clone();
             // One batch: every line, or (a failure above) none.
             let mut lines = Vec::new();
             for fact in &facts {

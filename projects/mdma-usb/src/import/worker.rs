@@ -99,6 +99,10 @@ impl<H: Hardware + 'static> ImportSupervisor<H> {
                 self.control.stop();
                 Ok(self.status().clone())
             }
+            // Not about an import: the service answers it (`UsbService::recordings`).
+            RecordingsRequest::SetMetadata { .. } => Err(ImportError::Environment {
+                message: "a metadata request is not an import request".to_string(),
+            }),
         };
         match result {
             Ok(status) => RecordingsResponse::ImportStatus { status },

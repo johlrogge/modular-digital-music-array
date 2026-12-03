@@ -226,6 +226,12 @@ Proposed, 2026-11-30 (architect draft, revised the same day to Joakim's reframin
    | recording | `recordings.parts` | `[ContentHash]` in chain order | latest wins |
    | recording | `recordings.origin` | `RecordingOrigin` | latest wins, written once |
    | recording | `recordings.recorded` | `RecordedReading` | latest wins |
+   | recording | `recordings.title`, `.artist`, `.genre` | text (trimmed, non-empty, at most 200, 200 and 100 characters, no control characters) | latest wins |
+   | recording | `recordings.description` | text, as above but at most 5000 characters and it may run over lines | latest wins |
+   | recording | `recordings.date` | `YYYY-MM-DD`, the canonical form only | latest wins; when absent the date is the day of `recordings.recorded` |
+   | recording | `recordings.cover` | the `sha256:` hash of the image (a `CanonicalHash`) | latest wins |
+
+   **Amended 2026-12-03 (slice E4): recording metadata.** The six keys above are written by `RecordingsRequest::SetMetadata { id, fields }`, answered by mdma-usb's service (not by the import supervisor) as `MetadataSet` or `MetadataRefused`, as one batch of `WriteSubjectFacts`. The facts are written as the user's source (`mdma`, origin `User`), not as the importer's, so an edit is told from what an import wrote and a person's edit can be retracted from any UI. A value that does not fit its type is unreadable to the fold (counted in `unreadable`), never half-valid. A `cover` fact is refused (`CoverNotFound`) unless an image of that hash is held under `covers/` (§9.1). An older node cannot parse the request and refuses it as unsupported. Clearing a field is not part of this slice.
 2. **A recording** is a `RecordingId` (UUID) with the entity `recording:<uuid>`. It is the subject of every user-facing fact:
    - `RecordingParts([ContentHash])`: the ordered takes, latest wins;
    - title, artist, date, cover (the `ContentHash` of an image in the take store), tracklist (R6+);
@@ -313,6 +319,8 @@ Proposed, 2026-11-30 (architect draft, revised the same day to Joakim's reframin
    - `GET /api/recordings/{id}/renders/{key}` serves a finished render.
 
    All three support `Range`, with `Content-Length` and `ETag` set to the content or render key. Files are opened read-only, from paths that come only from `recordings_protocol::layout`. The console also hosts uploads (cover art), and the request carries only the stored hash.
+
+   **Amended 2026-12-03 (slice E4): the cover upload.** `PUT /api/recordings/covers` takes the image as the body. It accepts a JPEG or PNG by its first bytes (415 otherwise) of at most 20 MB (413 otherwise), and writes it to `<recordings>/covers/<sha256>.<jpg|png>` by a temporary file in the same directory and a rename, so the same bytes land on the same file and are not written again (`201` when written, `200` when held). The answer is `{hash, kind, created}`; the client then states the hash as the `recordings.cover` fact. The path is `TakeLayout::cover` (`recordings_facts`); `covers/` is apart from the library's `cover-art/`, which the library heals and prunes. The console and mdma-usb both run as `mdma`, so the files are readable without a shared group; the mdma-usb package creates the directory and the console makes it when missing.
 2. **Browser listening** uses one CBR MP3 proxy per recording, covering all parts in one file:
    - seeking is native, by byte range, and there is no gap at part boundaries;
    - gain is the node default's (§7.3), because browser listening is playback. Proxies are not rendered per method: comparing methods is not what the proxy is for, and one proxy per method multiplies the renders;

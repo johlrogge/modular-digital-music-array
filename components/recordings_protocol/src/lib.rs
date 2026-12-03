@@ -7,8 +7,8 @@
 //! tagged `type`.
 
 use chrono::{DateTime, Utc};
-use music_primitives::RecordingId;
-pub use recordings_facts::StoredAs;
+use music_primitives::{CanonicalHash, RecordingId};
+pub use recordings_facts::{RecordingMetadata, StoredAs};
 use serde::{Deserialize, Serialize};
 use storage_primitives::ByteSize;
 use thiserror::Error;
@@ -33,6 +33,14 @@ pub enum RecordingsRequest {
     /// improvement. Answer with `RecordingsResponse::ImportStatus`, which is still `Running`
     /// until the import has seen the request.
     StopImport,
+    /// State what a recording is called and described as: the fields given are written as one
+    /// batch of latest-wins facts, the ones left out stay as they are. Answered with
+    /// `RecordingsResponse::MetadataSet` or `MetadataRefused`. A node that predates it cannot
+    /// parse the request and refuses it as unsupported, so it is never misread as another.
+    SetMetadata {
+        id: RecordingId,
+        fields: RecordingMetadata,
+    },
 }
 
 /// Answers to a [`RecordingsRequest`].
@@ -41,8 +49,35 @@ pub enum RecordingsRequest {
 // A response is built and read once per request: the status's size costs nothing worth boxing.
 #[allow(clippy::large_enum_variant)]
 pub enum RecordingsResponse {
-    ImportStatus { status: ImportStatus },
-    Error { error: ImportError },
+    ImportStatus {
+        status: ImportStatus,
+    },
+    Error {
+        error: ImportError,
+    },
+    /// The facts of a `SetMetadata` were written.
+    MetadataSet {
+        id: RecordingId,
+    },
+    /// A `SetMetadata` that was not written.
+    MetadataRefused {
+        error: MetadataError,
+    },
+}
+
+/// Why a `SetMetadata` was not written.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)]
+#[serde(tag = "error", rename_all = "snake_case")]
+pub enum MetadataError {
+    #[error("no recording has the id {id}")]
+    RecordingNotFound { id: RecordingId },
+    #[error("nothing to set: give at least one field")]
+    NothingToSet,
+    /// The cover's hash names no image the node holds: it was never uploaded, or is gone.
+    #[error("the node holds no cover image {hash}; upload it first")]
+    CoverNotFound { hash: CanonicalHash },
+    #[error("the library refused or could not be reached: {message}")]
+    Library { message: String },
 }
 
 /// Where an import is. The last one stays until the next starts, so a client that looks later
@@ -305,6 +340,115 @@ mod tests {
         );
         round_trip(&start);
         round_trip(&RecordingsRequest::StopImport);
+    }
+
+    fn the_metadata() -> RecordingMetadata {
+        RecordingMetadata {
+            title: Some("Friday night".parse().unwrap()),
+            date: Some("2026-03-14".parse().unwrap()),
+            ..RecordingMetadata::default()
+        }
+    }
+
+    #[test]
+    fn set_metadata_carries_the_id_and_only_the_fields_given() {
+        let id = RecordingId::new(uuid_from(7));
+        let request = RecordingsRequest::SetMetadata {
+            id,
+            fields: the_metadata(),
+        };
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            json!({
+                "op": "SetMetadata",
+                "id": id,
+                "fields": {"title": "Friday night", "date": "2026-03-14"}
+            })
+        );
+        round_trip(&request);
+        for response in [
+            RecordingsResponse::MetadataSet { id },
+            RecordingsResponse::MetadataRefused {
+                error: MetadataError::RecordingNotFound { id },
+            },
+            RecordingsResponse::MetadataRefused {
+                error: MetadataError::NothingToSet,
+            },
+            RecordingsResponse::MetadataRefused {
+                error: MetadataError::CoverNotFound {
+                    hash: CanonicalHash::from_sha256([0xcd; 32]),
+                },
+            },
+            RecordingsResponse::MetadataRefused {
+                error: MetadataError::Library {
+                    message: "timed out".into(),
+                },
+            },
+        ] {
+            round_trip(&response);
+        }
+        assert_eq!(
+            serde_json::to_value(RecordingsResponse::MetadataRefused {
+                error: MetadataError::NothingToSet
+            })
+            .unwrap(),
+            json!({"op": "MetadataRefused", "error": {"error": "nothing_to_set"}})
+        );
+        assert_eq!(
+            MetadataError::NothingToSet.to_string(),
+            "nothing to set: give at least one field"
+        );
+        assert_eq!(
+            MetadataError::RecordingNotFound { id }.to_string(),
+            format!("no recording has the id {id}")
+        );
+    }
+
+    /// The requests of a node that predates `SetMetadata`: the same tag, the same variants.
+    #[derive(Debug, Deserialize)]
+    #[serde(tag = "op")]
+    #[allow(dead_code)]
+    enum RequestBeforeSetMetadata {
+        StartImport {
+            #[serde(default)]
+            device: Option<DeviceRef>,
+        },
+        GetImportStatus,
+        StopImport,
+    }
+
+    #[test]
+    fn an_older_node_cannot_parse_set_metadata_so_it_refuses_it_and_never_misreads_it() {
+        let set = serde_json::to_value(RecordingsRequest::SetMetadata {
+            id: RecordingId::new(uuid_from(7)),
+            fields: the_metadata(),
+        })
+        .unwrap();
+        let error = serde_json::from_value::<RequestBeforeSetMetadata>(set).unwrap_err();
+        assert!(error.to_string().contains("SetMetadata"), "{error}");
+
+        // What it did know is still the same on the wire.
+        for request in [
+            RecordingsRequest::GetImportStatus,
+            RecordingsRequest::StopImport,
+            RecordingsRequest::StartImport { device: None },
+        ] {
+            let json = serde_json::to_value(&request).unwrap();
+            assert!(serde_json::from_value::<RequestBeforeSetMetadata>(json).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_set_metadata_with_a_field_that_does_not_fit_is_refused_at_the_wire() {
+        let id = RecordingId::new(uuid_from(7));
+        for fields in [
+            json!({"title": ""}),
+            json!({"date": "14/03/2026"}),
+            json!({"cover": "sha256:9fb4105e"}),
+        ] {
+            let request = json!({"op": "SetMetadata", "id": id, "fields": fields});
+            assert!(serde_json::from_value::<RecordingsRequest>(request).is_err());
+        }
     }
 
     #[test]

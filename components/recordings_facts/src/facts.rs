@@ -168,8 +168,274 @@ pub enum RecordedReading {
     Date(NaiveDate),
 }
 
+impl RecordedReading {
+    /// The day on the recorder's clock.
+    pub fn day(&self) -> RecordingDate {
+        RecordingDate::new(match self {
+            RecordedReading::At(time) => time.naive().date(),
+            RecordedReading::Date(date) => *date,
+        })
+    }
+}
+
 impl RecordingsFact for RecordedReading {
     const KEY: &'static str = "recordings.recorded";
+}
+
+/// Why a piece of recording metadata text was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum TextError {
+    #[error("must not be empty")]
+    Empty,
+    #[error("must be at most {max} characters")]
+    TooLong { max: usize },
+    #[error("must not hold control characters")]
+    Control,
+}
+
+/// `text` trimmed, if it is something a person wrote: not empty, at most `max` characters and
+/// free of control characters (a line break is one only where `multiline`, and a `\r\n` of
+/// another system is the `\n` of this one).
+fn clean_text(text: &str, max: usize, multiline: bool) -> Result<String, TextError> {
+    let unix;
+    let text = if multiline && text.contains("\r\n") {
+        unix = text.replace("\r\n", "\n");
+        unix.as_str()
+    } else {
+        text
+    };
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(TextError::Empty);
+    }
+    if text.chars().count() > max {
+        return Err(TextError::TooLong { max });
+    }
+    if text
+        .chars()
+        .any(|c| c.is_control() && !(multiline && c == '\n'))
+    {
+        return Err(TextError::Control);
+    }
+    Ok(text.to_string())
+}
+
+/// A text fact of a recording: a trimmed, non-empty string, validated when it is made and when it
+/// is read, so a value that does not fit is unreadable to the fold, never a half-valid one.
+macro_rules! text_fact {
+    ($(#[$doc:meta])* $name:ident, $key:literal, max = $max:expr, multiline = $multiline:expr) => {
+        $(#[$doc])*
+        #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[serde(try_from = "String", into = "String")]
+        pub struct $name(String);
+
+        impl $name {
+            /// The most characters it may hold.
+            pub const MAX_CHARS: usize = $max;
+
+            pub fn new(text: impl AsRef<str>) -> Result<Self, TextError> {
+                clean_text(text.as_ref(), Self::MAX_CHARS, $multiline).map(Self)
+            }
+
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl std::str::FromStr for $name {
+            type Err = TextError;
+
+            fn from_str(text: &str) -> Result<Self, TextError> {
+                Self::new(text)
+            }
+        }
+
+        impl TryFrom<String> for $name {
+            type Error = TextError;
+
+            fn try_from(text: String) -> Result<Self, TextError> {
+                Self::new(text)
+            }
+        }
+
+        impl From<$name> for String {
+            fn from(value: $name) -> String {
+                value.0
+            }
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+
+        impl RecordingsFact for $name {
+            const KEY: &'static str = $key;
+        }
+    };
+}
+
+text_fact!(
+    /// `recordings.title`, about a recording: what it is called. Latest wins.
+    RecordingTitle,
+    "recordings.title",
+    max = 200,
+    multiline = false
+);
+text_fact!(
+    /// `recordings.artist`, about a recording: who made it. Latest wins.
+    RecordingArtist,
+    "recordings.artist",
+    max = 200,
+    multiline = false
+);
+text_fact!(
+    /// `recordings.genre`, about a recording. Latest wins.
+    RecordingGenre,
+    "recordings.genre",
+    max = 100,
+    multiline = false
+);
+text_fact!(
+    /// `recordings.description`, about a recording: free text, which may run over lines. Latest
+    /// wins.
+    RecordingDescription,
+    "recordings.description",
+    max = 5000,
+    multiline = true
+);
+
+/// A date that is not `YYYY-MM-DD`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("must be a date written YYYY-MM-DD")]
+pub struct DateError;
+
+/// `recordings.date`, about a recording: the day it is published under, which the recorder's clock
+/// (`recordings.recorded`) stands in for until one is stated. Latest wins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct RecordingDate(NaiveDate);
+
+impl TryFrom<String> for RecordingDate {
+    type Error = DateError;
+
+    /// The same rule as `FromStr`: a stored date is the canonical form or none.
+    fn try_from(text: String) -> Result<Self, DateError> {
+        text.parse()
+    }
+}
+
+impl From<RecordingDate> for String {
+    fn from(date: RecordingDate) -> String {
+        date.to_string()
+    }
+}
+
+impl RecordingDate {
+    pub const fn new(date: NaiveDate) -> Self {
+        Self(date)
+    }
+
+    pub fn date(&self) -> NaiveDate {
+        self.0
+    }
+}
+
+impl std::str::FromStr for RecordingDate {
+    type Err = DateError;
+
+    fn from_str(text: &str) -> Result<Self, DateError> {
+        // `%Y-%m-%d` alone would also take `2026-3-4`: the text is the canonical form or no date.
+        let date = NaiveDate::parse_from_str(text, "%Y-%m-%d").map_err(|_| DateError)?;
+        (date.format("%Y-%m-%d").to_string() == text)
+            .then_some(Self(date))
+            .ok_or(DateError)
+    }
+}
+
+impl std::fmt::Display for RecordingDate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0.format("%Y-%m-%d"))
+    }
+}
+
+impl RecordingsFact for RecordingDate {
+    const KEY: &'static str = "recordings.date";
+}
+
+/// `recordings.cover`, about a recording: the hash of its cover image, a JPEG or PNG held under
+/// `covers/` (see `TakeLayout::cover`). Latest wins.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RecordingCover(pub CanonicalHash);
+
+impl RecordingsFact for RecordingCover {
+    const KEY: &'static str = "recordings.cover";
+}
+
+/// What a recording is described as: each field latest wins, `None` while nothing states it. As
+/// a request it is the fields to set; the ones left `None` stay as they are.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordingMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<RecordingTitle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist: Option<RecordingArtist>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub genre: Option<RecordingGenre>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date: Option<RecordingDate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<RecordingDescription>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover: Option<RecordingCover>,
+}
+
+impl RecordingMetadata {
+    /// Whether no field is set.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The facts that state the fields set, in a fixed order, to write as one batch.
+    pub fn facts(&self) -> Result<Vec<ServiceValue>, OpaqueValueError> {
+        fn push<T: RecordingsFact>(
+            facts: &mut Vec<ServiceValue>,
+            value: &Option<T>,
+        ) -> Result<(), OpaqueValueError> {
+            if let Some(value) = value {
+                facts.push(value.encode()?);
+            }
+            Ok(())
+        }
+        let mut facts = Vec::new();
+        push(&mut facts, &self.title)?;
+        push(&mut facts, &self.artist)?;
+        push(&mut facts, &self.genre)?;
+        push(&mut facts, &self.date)?;
+        push(&mut facts, &self.description)?;
+        push(&mut facts, &self.cover)?;
+        Ok(facts)
+    }
+
+    /// The names of the fields set (`title`, `artist`, ...), in the order of [`facts`](Self::facts):
+    /// the key of each fact without its `recordings.`.
+    pub fn set_fields(&self) -> Vec<&'static str> {
+        fn name<T: RecordingsFact>(names: &mut Vec<&'static str>, value: &Option<T>) {
+            if value.is_some() {
+                names.push(T::KEY.strip_prefix("recordings.").unwrap_or(T::KEY));
+            }
+        }
+        let mut names = Vec::new();
+        name(&mut names, &self.title);
+        name(&mut names, &self.artist);
+        name(&mut names, &self.genre);
+        name(&mut names, &self.date);
+        name(&mut names, &self.description);
+        name(&mut names, &self.cover);
+        names
+    }
 }
 
 #[cfg(test)]
@@ -407,6 +673,183 @@ mod tests {
             device().uuid().to_string(),
             "5b1ce000-0000-4000-8000-000020261201"
         );
+    }
+
+    fn metadata() -> RecordingMetadata {
+        RecordingMetadata {
+            title: Some(RecordingTitle::new("Friday night").unwrap()),
+            artist: Some(RecordingArtist::new("DJ Roger").unwrap()),
+            genre: Some(RecordingGenre::new("Techno").unwrap()),
+            date: Some("2026-03-14".parse().unwrap()),
+            description: Some(RecordingDescription::new("Two hours\nlive").unwrap()),
+            cover: Some(RecordingCover(hash("cd"))),
+        }
+    }
+
+    #[test]
+    fn every_metadata_fact_round_trips_and_ignores_the_others() {
+        let other = origin().encode().unwrap();
+        let m = metadata();
+        round_trips(m.title.clone().unwrap(), &other);
+        round_trips(m.artist.clone().unwrap(), &other);
+        round_trips(m.genre.clone().unwrap(), &other);
+        round_trips(m.date.unwrap(), &other);
+        round_trips(m.description.clone().unwrap(), &other);
+        round_trips(m.cover.clone().unwrap(), &other);
+        for key in [
+            RecordingTitle::KEY,
+            RecordingArtist::KEY,
+            RecordingGenre::KEY,
+            RecordingDate::KEY,
+            RecordingDescription::KEY,
+            RecordingCover::KEY,
+        ] {
+            assert_eq!(ServiceKey::new(key).unwrap().namespace(), "recordings");
+        }
+    }
+
+    #[test]
+    fn the_metadata_wire_shapes_are_plain_json() {
+        let m = metadata();
+        assert_eq!(
+            m.title.unwrap().encode().unwrap().value.as_json(),
+            &json!("Friday night")
+        );
+        assert_eq!(
+            m.date.unwrap().encode().unwrap().value.as_json(),
+            &json!("2026-03-14")
+        );
+        assert_eq!(
+            m.cover.unwrap().encode().unwrap().value.as_json(),
+            &json!(hash("cd").as_str())
+        );
+    }
+
+    #[test]
+    fn a_text_is_trimmed_and_an_empty_long_or_control_one_is_refused() {
+        assert_eq!(RecordingTitle::new("  Set  ").unwrap().as_str(), "Set");
+        assert_eq!(RecordingTitle::new("  \t "), Err(TextError::Empty));
+        assert_eq!(
+            RecordingTitle::new("x".repeat(201)),
+            Err(TextError::TooLong { max: 200 })
+        );
+        assert!(RecordingTitle::new("x".repeat(200)).is_ok());
+        assert_eq!(RecordingTitle::new("two\nlines"), Err(TextError::Control));
+        assert_eq!(RecordingTitle::new("bell\u{7}"), Err(TextError::Control));
+        // Only a description runs over lines, and a Windows line break is a plain one.
+        assert!(RecordingDescription::new("two\nlines").is_ok());
+        assert_eq!(
+            RecordingDescription::new("two\r\nlines\r\n")
+                .unwrap()
+                .as_str(),
+            "two\nlines"
+        );
+        assert_eq!(RecordingTitle::new("two\r\nlines"), Err(TextError::Control));
+        assert_eq!(
+            RecordingDescription::new("lone\rreturn"),
+            Err(TextError::Control)
+        );
+        assert_eq!(
+            RecordingDescription::new("tab\there"),
+            Err(TextError::Control)
+        );
+        assert_eq!(TextError::Empty.to_string(), "must not be empty");
+    }
+
+    #[test]
+    fn a_text_value_that_does_not_fit_is_an_error_not_none_when_decoded() {
+        for bad in [json!(""), json!("  "), json!(3), json!("a\nb")] {
+            let value = with_value(RecordingTitle::KEY, bad);
+            assert!(matches!(RecordingTitle::decode(&value), Some(Err(_))));
+        }
+        // A stored date is read by the rule of the typed one: canonical or none.
+        for bad in ["2026-02-30", "2026-3-4", "2026-03-14T10:00"] {
+            let value = with_value(RecordingDate::KEY, json!(bad));
+            assert!(
+                matches!(RecordingDate::decode(&value), Some(Err(_))),
+                "{bad}"
+            );
+        }
+        let short = with_value(RecordingCover::KEY, json!("sha256:9fb4105e"));
+        assert!(matches!(RecordingCover::decode(&short), Some(Err(_))));
+    }
+
+    #[test]
+    fn a_date_is_written_year_month_day_and_nothing_else() {
+        let date: RecordingDate = "2026-03-14".parse().unwrap();
+        assert_eq!(date.date(), NaiveDate::from_ymd_opt(2026, 3, 14).unwrap());
+        assert_eq!(date.to_string(), "2026-03-14");
+        for bad in [
+            "2026-3-14",
+            "14/03/2026",
+            "2026-02-30",
+            "",
+            "2026-03-14T10:00",
+        ] {
+            assert_eq!(bad.parse::<RecordingDate>(), Err(DateError), "{bad}");
+        }
+        assert_eq!(DateError.to_string(), "must be a date written YYYY-MM-DD");
+    }
+
+    #[test]
+    fn metadata_states_the_fields_set_in_a_fixed_order_and_none_when_empty() {
+        let keys = |m: &RecordingMetadata| -> Vec<String> {
+            m.facts()
+                .unwrap()
+                .iter()
+                .map(|f| f.key.as_str().to_string())
+                .collect()
+        };
+        assert!(RecordingMetadata::default().is_empty());
+        assert_eq!(keys(&RecordingMetadata::default()), Vec::<String>::new());
+        assert!(!metadata().is_empty());
+        assert_eq!(
+            keys(&metadata()),
+            [
+                "recordings.title",
+                "recordings.artist",
+                "recordings.genre",
+                "recordings.date",
+                "recordings.description",
+                "recordings.cover"
+            ]
+        );
+        let only_genre = RecordingMetadata {
+            genre: metadata().genre,
+            ..RecordingMetadata::default()
+        };
+        assert_eq!(keys(&only_genre), ["recordings.genre"]);
+
+        // The names of the fields set follow the facts.
+        assert_eq!(
+            metadata().set_fields(),
+            ["title", "artist", "genre", "date", "description", "cover"]
+        );
+        assert_eq!(only_genre.set_fields(), ["genre"]);
+        assert_eq!(
+            RecordingMetadata::default().set_fields(),
+            Vec::<&str>::new()
+        );
+    }
+
+    #[test]
+    fn metadata_as_a_request_leaves_out_what_is_not_set_and_reads_it_back() {
+        let only_title = RecordingMetadata {
+            title: metadata().title,
+            ..RecordingMetadata::default()
+        };
+        let json = serde_json::to_value(&only_title).unwrap();
+        assert_eq!(json, json!({"title": "Friday night"}));
+        assert_eq!(
+            serde_json::from_value::<RecordingMetadata>(json).unwrap(),
+            only_title
+        );
+        assert_eq!(
+            serde_json::from_value::<RecordingMetadata>(json!({})).unwrap(),
+            RecordingMetadata::default()
+        );
+        // A value that does not fit is refused, not dropped.
+        assert!(serde_json::from_value::<RecordingMetadata>(json!({"title": ""})).is_err());
     }
 
     #[test]

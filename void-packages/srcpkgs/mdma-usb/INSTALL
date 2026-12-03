@@ -33,6 +33,10 @@ post)
     make_dir 0700 /metadata/usb
     make_dir 0755 /music
     make_dir 0755 /music/recordings
+    # Cover images of recordings (ADR-039): written by the console, read by mdma-usb. Both run as
+    # mdma (chpst -u mdma), so no shared group is needed; the console makes this directory itself
+    # when it is missing.
+    make_dir 0755 /music/recordings/covers
 
     chown mdma:mdma /run/mdma/sources 2>/dev/null || true
 

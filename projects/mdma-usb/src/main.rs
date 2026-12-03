@@ -6,6 +6,7 @@ mod hardware;
 mod identify;
 mod import;
 mod known;
+mod metadata;
 mod playback;
 mod poller;
 mod priority;
@@ -23,6 +24,7 @@ use import::library::{IpcLibrary, LIBRARY_SOCKET};
 use import::worker::ImportSupervisor;
 use import::Importer;
 use lossless_encoder::Encoder;
+use metadata::MetadataWriter;
 use playback::{PlaybackProbe, RunBudget, PLAYBACK_SOCKET};
 use poller::{Poller, SystemClock, POLL_INTERVAL};
 use recordings_facts::TakeLayout;
@@ -99,6 +101,7 @@ fn main() -> Result<()> {
     // sweep of what an import that died left in `staging/`), so a store that cannot be opened
     // fails that import and not this service, which still lists and registers media.
     let layout = TakeLayout::new(args.recordings_root);
+    let covers_layout = layout.clone();
     // The encoder asks playback, per take, how much of the machine it may use.
     let playback = Arc::new(PlaybackProbe::connect(&args.playback_socket)?);
     let open_store: import::StoreFactory = Box::new(move || {
@@ -107,7 +110,8 @@ fn main() -> Result<()> {
         let encoder = Encoder::new().with_budget(move || run.budget());
         TakeStore::open(layout.clone(), encoder)
     });
-    let library = IpcLibrary::connect(&args.library_socket)?;
+    let library: Arc<dyn import::library::RecordingsLibrary> =
+        Arc::new(IpcLibrary::connect(&args.library_socket)?);
     let control = Arc::new(ImportControl::default());
     // One mint, for registrations and for the recordings an import makes.
     let mint: Arc<dyn register::Mint> = Arc::new(SystemMint);
@@ -115,7 +119,7 @@ fn main() -> Result<()> {
         Arc::clone(&mounts),
         table.clone(),
         open_store,
-        Arc::new(library),
+        Arc::clone(&library),
         Arc::clone(&mint),
     ));
     let imports = ImportSupervisor::new(importer, table.clone(), Arc::clone(&control));
@@ -134,7 +138,8 @@ fn main() -> Result<()> {
             tracing::error!("the poll thread ended; exiting so that the service is restarted");
             std::process::exit(1);
         })?;
-    let service = UsbService::new(mounts, table, store, mint, imports);
+    let metadata = MetadataWriter::new(library, covers_layout);
+    let service = UsbService::new(mounts, table, store, mint, imports, metadata);
 
     loop {
         let request = match rep_socket.recv() {
