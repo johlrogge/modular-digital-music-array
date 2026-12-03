@@ -290,7 +290,7 @@ pub(crate) struct ExportArgs {
     shape: ExportShape,
     normalize: NormalizeOpt,
     output: DirOpt,
-    /// The recording to export: the start of its id, as `mdma recordings list` shows it
+    /// The recording: its id from `mdma recordings list` (the 8 characters after `id`), or enough of its start to be unique
     id: RecordingRefArg,
 }
 
@@ -1231,7 +1231,7 @@ mod tests {
             "--bitrate=KBPS Bit rate of an MP3 in kbit/s (default: 320; only for --format mp3) [128, 192, 256, 320]",
             "--normalize=MODE How the level is set: none, peak or peak:<dBFS>",
             "-o, --output=DIR Directory to save the file in",
-            "ID The recording to export: the start of its id, as `mdma recordings list` shows it",
+            "ID The recording: its id from `mdma recordings list` (the 8 characters after `id`), or enough of its start to be unique",
             "-h, --help",
         ] {
             assert!(rows.contains(wanted), "{wanted}: {text}");
