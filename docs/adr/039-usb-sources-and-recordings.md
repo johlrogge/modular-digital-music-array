@@ -25,7 +25,7 @@ Proposed, 2026-11-30 (architect draft, revised the same day to Joakim's reframin
   - Files are `MUSIC/YYMMDD_NNNN.wav`. NNNN is a global sequence that never resets; the date is the recording date.
   - The audio is 24-bit/96 kHz stereo PCM.
   - A recording is split at about 2,146,404,140 B (about 62 min). The continuation takes the next sequence number, with no suffix.
-  - The card measured holds 141 WAVs (77 GB) and reads at 20.4 MB/s through the import (measured 0.47.0; 21–22 MB/s raw, dd). A full first import took about 2 h; about 1 h 07 min idle is expected after 3b.4e, to be measured in 0.49.0.
+  - The card measured holds 66 WAVs (77 GB, 36 recordings) and reads at 20.4 MB/s through the import (measured 0.47.0; 21–22 MB/s raw, dd). A full first import took about 2 h; about 1 h 07 min idle is expected after 3b.4e (per part measured in 0.49.0: about 99 s idle, see the 2026-12-03 measurement amendment).
   - A power-only cable triggered PBTN shutdowns (#145). Prod ran on 900 mA PoE; since 2026-12-03 it runs on the official 27 W Raspberry Pi 5 USB-PD supply.
   - A continuation file is named with the date it was created, so a recording that crosses midnight continues under the next day's date.
 - **Today:**
@@ -506,7 +506,7 @@ New source request types then need no gateway deploy, and `Capability::Unknown` 
 
 ## Amendment, 2026-12-02 (slice 3b.4e: overlapped import)
 
-The first import ran copy, hash, encode and checks in turn on one thread, and the card sat idle while a take was finished. The run is now two stages. Measurements for it are recorded after the 0.49.0 release.
+The first import ran copy, hash, encode and checks in turn on one thread, and the card sat idle while a take was finished. The run is now two stages. Its measurements are in the 2026-12-03 amendment below.
 
 1. **Two stages (replaces 3b.3c items 2 and 4's single sequence).**
    - **`usb-import-copy`** is a scoped thread spawned by `usb-import`; it inherits nice 19 and the idle I/O class. It owns the card as `OnCard { lease, hold }` (the lease drops first, then the `CardHold`), and for each part to copy, in plan order, it re-stats the file, stages it (the hashing is in that pass), re-stats it again, and hands it over. A chain that failed is skipped.
@@ -533,6 +533,29 @@ The first import ran copy, hash, encode and checks in turn on one thread, and th
    - **D5 (a):** `Quiet` stays one finishing thread with the copy beside it (about 1.3 cores). Also running the encode of the next take beside the checks of this one under `Quiet` was rejected: about 2.3 cores, a three-stage pipeline and about 1.75× the staging. Revisit only if imports while playing matter.
    - **D6:** two progress slots with no compatibility shim; an old CLI shows nothing for the last take's encode.
    - **D7:** `Full` stays at `-j(cores − 1)`. It drops to `-j2` only if the 0.49.0 measurement shows the idle copy under about 19 MB/s.
+
+## Amendment, 2026-12-03 (measured: import speed, 0.47.0 to 0.49.0)
+
+Measured on stage2 (Pi 5), DR-40X over USB 2.0, one full 2.1 GB part. Seconds; copy rate in MB/s in brackets.
+
+| version, budget | copy | encode | checks | after copy | total |
+|---|---|---|---|---|---|
+| 0.47.0 (before 3b.4c/d) | 105.0 (20.4) | 95.6 (`-8 --verify`, 1 core) | serial | n/a | 307.6 |
+| 0.48.0 idle, Full `-j3` | 133.0 (16.1) | 29.3 | about 45, parallel | 74 | 207.0 |
+| 0.48.0 playing, Quiet `-j1` | 133.8 | 89.7 | 78, serial | 168.3 | 302.1 |
+| 0.49.0 idle, Full `-j3` | 99.1 (21.7) | 29.9 | 44.0, parallel | 75.3 | 174.3 |
+| 0.49.0 playing, Quiet `-j1` | 99.2 (21.6) | 87.8 | 76.4, serial | 164.7 | 263.9 |
+
+1. **The 0.48.0 copy regression** came from hashing inside the serial copy loop. In 0.49.0 the copy is back at card speed, about 21.7 MB/s.
+2. **Overlap (3b.4e).** The next part is copied while the previous one finishes, so the steady state on a multi-part card is max(copy, finish) per part: about 99 s idle (copy-bound) and about 165 s while playing (finish-bound). This matches the plan's about 105 s and about 170 s.
+3. **Whole runs on 0.49.0.** 2 takes, 2.62 GB, nothing playing: 3 min 11 s. 2 takes, 3.01 GB, while playing: 5 min 31 s.
+4. **Playback priority held.** `pw-top` ERR stayed 0 throughout the playing run (Fosi Q6, quantum 1024 at 48 kHz). No underruns in the logs or dmesg, and mdma-audio BUSY peaked at 35 µs. 0.48.0 also showed zero xruns idle, playing and paused.
+5. **D7 check.** The idle copy rate, 21.7 MB/s, is at least 19 MB/s, so `Full` stays at `-j(cores − 1)`.
+6. **Notes.**
+   - The budget is decided when the first take starts finishing, not at import start.
+   - In `Quiet` mode three cores sit idle, a conservative choice.
+   - A 0.49.0 import of Joakim's mix on prod (2 parts) completed with no issues, after Update all from 0.44.0.
+   - A whole-card import (66 WAVs, 77 GB, 36 recordings) has not been timed; the per-part figures above give the estimate.
 
 ## Amendment, 2026-12-03 (selective import: one recording of the card)
 
@@ -624,7 +647,7 @@ The last piece of the recording export: the console serves the file, and the CLI
 - P0 changes `LayerName` and `SourceDescription` on develop: gateway, console, bandcamp and CLI change and deploy together.
 - Playback, mdma-audio, the library, the gateway and the console change together for `PlayRef` (§10).
 - Every registered medium carries `/.mdma/device.json`.
-- First import of the measured card: about 2 h of reads (about 1 h 07 min idle expected after 3b.4e, to be measured in 0.49.0) and about 45–55 GB of NVMe.
+- First import of the measured card: about 2 h of reads (about 1 h 07 min idle expected after 3b.4e; per part measured in 0.49.0 at about 99 s idle) and about 45–55 GB of NVMe.
 - `lossless_encoder` depends on `library_ingestion` for tag facts, so mdma-usb pulls that crate in. Splitting out `tag_facts` is optional follow-up work.
 - `/metadata/settings/normalize.json` is shared node configuration: mdma-usb writes it, and mdma-usb and mdma-audio read it.
 - Playback gains a `PlaybackNormalize` setting, passed to mdma-audio with each preload.
