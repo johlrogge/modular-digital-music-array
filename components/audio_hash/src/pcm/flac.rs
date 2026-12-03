@@ -226,6 +226,52 @@ mod tests {
     }
 
     #[test]
+    fn a_decoder_panic_is_an_error_of_the_file() {
+        let error = guarded::<(), Infallible>(|| panic!("decoder bug")).unwrap_err();
+        assert!(
+            matches!(error, DecodeError::Audio(PcmHashError::DecoderPanic)),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_decoder_result_passes_through_the_guard() {
+        assert_eq!(guarded::<_, Infallible>(|| Ok(7)).unwrap(), 7);
+    }
+
+    #[test]
+    fn each_kind_of_claxon_error_maps_to_its_own_error() {
+        let io = map_claxon::<Infallible>(claxon::Error::IoError(std::io::Error::other("disk")));
+        assert!(
+            matches!(
+                io,
+                DecodeError::Audio(PcmHashError::Container(AudioHashError::Io(_)))
+            ),
+            "{io}"
+        );
+
+        let format = map_claxon::<Infallible>(claxon::Error::FormatError("bad frame"));
+        assert!(
+            matches!(
+                format,
+                DecodeError::Audio(PcmHashError::Decode("bad frame"))
+            ),
+            "{format}"
+        );
+
+        let unsupported = map_claxon::<Infallible>(claxon::Error::Unsupported("exotic"));
+        assert!(
+            matches!(
+                unsupported,
+                DecodeError::Audio(PcmHashError::Unsupported(Unsupported::FlacDecoder(
+                    "exotic"
+                )))
+            ),
+            "{unsupported}"
+        );
+    }
+
+    #[test]
     fn streaminfo_fields_unpack_at_their_bit_positions() {
         let md5 = [0xA5; 16];
         // Every field at its maximum: exercises the low nibble of byte 12

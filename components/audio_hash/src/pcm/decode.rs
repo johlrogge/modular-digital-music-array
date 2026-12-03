@@ -62,6 +62,10 @@ mod tests {
         "/testdata/pcm/fixtures/s16_l8.flac"
     );
 
+    fn ignore(_: &[i32]) -> Result<(), Infallible> {
+        Ok(())
+    }
+
     #[test]
     fn the_blocks_are_interleaved_and_make_the_hash_of_the_file() {
         let mut samples = 0usize;
@@ -98,11 +102,26 @@ mod tests {
     }
 
     #[test]
+    fn an_io_error_converts_to_an_audio_error_of_the_container() {
+        let error: DecodeError<Infallible> = io::Error::other("disk").into();
+        assert!(
+            matches!(
+                error,
+                DecodeError::Audio(PcmHashError::Container(crate::AudioHashError::Io(_)))
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_decode_without_a_handler_need_has_the_same_hash() {
+        let digest = decode_flac(Path::new(STEREO_16), ignore).unwrap();
+        assert_eq!(digest.pcm_hash, pcm_hash(Path::new(STEREO_16)).unwrap());
+    }
+
+    #[test]
     fn a_missing_file_is_an_io_error_of_the_container() {
-        let error = decode_flac(Path::new("/nonexistent/x.flac"), |_| {
-            Ok::<(), Infallible>(())
-        })
-        .unwrap_err();
+        let error = decode_flac(Path::new("/nonexistent/x.flac"), ignore).unwrap_err();
         assert!(
             matches!(
                 error,
