@@ -41,6 +41,12 @@ use storage_primitives::ByteSize;
 /// Ends the name of a render that is not whole yet.
 const STAGING_SUFFIX: &str = ".rendering";
 
+/// The version of what a render writes for the same parts and gain: part of a master's cache key
+/// (`recordings_facts::MasterKey`). Bump it when a change here (the dither, the encoder's
+/// settings, the order of the samples) would give other bytes, so that a cached master made by
+/// the old code is not served for the new.
+pub const RENDER_VERSION: u32 = 1;
+
 /// A finished render.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rendered {
@@ -113,6 +119,9 @@ pub enum RenderError {
     },
     #[error("the output has no file name: {}", path.display())]
     NoFileName { path: PathBuf },
+    /// The caller's `cancel` said so: the encoder was stopped and nothing was written.
+    #[error("the render was cancelled")]
+    Cancelled,
     #[error("reading back the render: {0}")]
     Verify(#[source] PcmHashError),
     #[error("the written file holds other audio than was fed to the encoder: fed {fed} ({fed_frames} frames), written {written} ({written_frames} frames)")]
@@ -146,6 +155,7 @@ impl RenderError {
             | RenderError::PartHashMismatch { .. }
             | RenderError::SampleOutOfRange { .. }
             | RenderError::NoFileName { .. }
+            | RenderError::Cancelled
             | RenderError::HashMismatch { .. } => false,
         }
     }
@@ -187,6 +197,9 @@ enum Stop<E> {
     Render(RenderError),
     Caller(E),
 }
+
+/// What a handler of blocks that watches for a cancel stops a decode with.
+struct Cancelled;
 
 impl Plan {
     /// `parts` are the paths of the parts in order, each with the PcmHash recorded for it.
@@ -287,12 +300,35 @@ impl Plan {
     /// The pass before a gain: the sample peak of the parts as a fraction of full scale. The
     /// parts are checked as in a render.
     pub fn measure(&self) -> Result<Measurements, RenderError> {
+        self.measure_observed(&|| false, &mut |_| {})
+    }
+
+    /// [`measure`](Self::measure) that asks `cancel` before each block (and ends in
+    /// [`RenderError::Cancelled`] if it says so) and tells `progress` the frames done so far
+    /// after each: out of [`frames`](Self::frames). The shape of `TakeStore::stage`.
+    pub fn measure_observed(
+        &self,
+        cancel: &dyn Fn() -> bool,
+        progress: &mut dyn FnMut(u64),
+    ) -> Result<Measurements, RenderError> {
+        let channels = usize::from(self.format.channels());
         let mut peak = 0u32;
-        self.for_each_block(|block| {
+        let mut done = 0u64;
+        match self.decode(|block| {
+            if cancel() {
+                return Err(Cancelled);
+            }
             for sample in block {
                 peak = peak.max(sample.unsigned_abs());
             }
-        })?;
+            done += (block.len() / channels) as u64;
+            progress(done);
+            Ok(())
+        }) {
+            Ok(()) => {}
+            Err(Stop::Render(error)) => return Err(error),
+            Err(Stop::Caller(Cancelled)) => return Err(RenderError::Cancelled),
+        }
         // At most 2^(bits-1) over 2^(bits-1): finite and not negative.
         Ok(Measurements::from_sample_peak(
             f64::from(peak) / full_scale(self.format.bits_per_sample()),
@@ -399,6 +435,7 @@ enum FeedError {
     /// The encoder's input broke: a `flac` that died shows so first.
     Sink(io::Error),
     Hash(PcmHashError),
+    Cancelled,
 }
 
 /// Render the parts, in order, to the FLAC `out`, with the `flac` on PATH.
@@ -440,8 +477,24 @@ impl Renderer {
         gain: Gain,
         seed: u64,
     ) -> Result<Rendered, RenderError> {
+        self.render_normalized_observed(plan, out, gain, seed, &|| false, &mut |_| {})
+    }
+
+    /// [`render_normalized`](Self::render_normalized) that asks `cancel` before each block (a
+    /// `true` stops `flac`, removes what was written and ends in [`RenderError::Cancelled`]) and
+    /// tells `progress` the frames done so far, out of [`Plan::frames`].
+    pub fn render_normalized_observed(
+        &self,
+        plan: &Plan,
+        out: &Path,
+        gain: Gain,
+        seed: u64,
+        cancel: &dyn Fn() -> bool,
+        progress: &mut dyn FnMut(u64),
+    ) -> Result<Rendered, RenderError> {
         let mut stage = GainStage::new(plan.format, gain, seed);
-        let rendered = self.render_through(plan, out, |block| stage.apply(block))?;
+        let rendered =
+            self.render_watched(plan, out, |block| stage.apply(block), cancel, progress)?;
         Ok(Rendered {
             clamped: stage.clamped(),
             dithered: stage.dithered(),
@@ -456,9 +509,24 @@ impl Renderer {
         &self,
         plan: &Plan,
         out: &Path,
+        transform: impl FnMut(&mut [i32]),
+    ) -> Result<Rendered, RenderError> {
+        self.render_watched(plan, out, transform, &|| false, &mut |_| {})
+    }
+
+    /// [`render_through`](Self::render_through), watched by `cancel` and `progress` as in
+    /// [`render_normalized_observed`](Self::render_normalized_observed).
+    fn render_watched(
+        &self,
+        plan: &Plan,
+        out: &Path,
         mut transform: impl FnMut(&mut [i32]),
+        cancel: &dyn Fn() -> bool,
+        progress: &mut dyn FnMut(u64),
     ) -> Result<Rendered, RenderError> {
         let shape = plan.format;
+        let channels = usize::from(shape.channels());
+        let mut done = 0u64;
         // `staged` is declared before `encode` so that the encoder is dropped (and `flac`
         // killed) before the file it writes is removed.
         let staged = Staged(staging_path(out)?);
@@ -468,6 +536,9 @@ impl Renderer {
         let mut samples: Vec<i32> = Vec::new();
         let mut bytes: Vec<u8> = Vec::new();
         let decoded = plan.decode(|block| {
+            if cancel() {
+                return Err(FeedError::Cancelled);
+            }
             samples.clear();
             samples.extend_from_slice(block);
             transform(&mut samples);
@@ -478,11 +549,15 @@ impl Renderer {
             for sample in &samples {
                 bytes.extend_from_slice(&sample.to_le_bytes()[..shape.sample_bytes()]);
             }
-            encode.write_all(&bytes).map_err(FeedError::Sink)
+            encode.write_all(&bytes).map_err(FeedError::Sink)?;
+            done += (samples.len() / channels) as u64;
+            progress(done);
+            Ok(())
         });
         match decoded {
             Ok(()) => {}
             Err(Stop::Render(error)) => return Err(error),
+            Err(Stop::Caller(FeedError::Cancelled)) => return Err(RenderError::Cancelled),
             Err(Stop::Caller(FeedError::Hash(PcmHashError::SampleOutOfRange {
                 bits_per_sample,
             }))) => return Err(RenderError::SampleOutOfRange { bits_per_sample }),
@@ -1053,6 +1128,112 @@ mod tests {
             stage.apply(&mut block);
             assert_eq!(block[..2], [32_767, -32_768]);
             assert_eq!(stage.clamped(), 2);
+        }
+    }
+
+    mod watched {
+        use super::*;
+        use pretty_assertions::assert_eq;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        /// A cancel that says yes from the `n`th time it is asked, and how often it was asked.
+        fn cancel_from(n: u32) -> (Rc<Cell<u32>>, impl Fn() -> bool) {
+            let asked = Rc::new(Cell::new(0));
+            let shared = Rc::clone(&asked);
+            (asked, move || {
+                shared.set(shared.get() + 1);
+                shared.get() >= n
+            })
+        }
+
+        #[test]
+        fn progress_counts_frames_up_to_the_plans_total_and_never_back() {
+            let parts = Parts::of(shape(2, 44_100, 16));
+            let plan = parts.plan();
+            let mut seen = Vec::new();
+            Renderer::new()
+                .render_normalized_observed(
+                    &plan,
+                    &parts.out_dir().join("all.flac"),
+                    Gain::UNITY,
+                    0,
+                    &|| false,
+                    &mut |done| seen.push(done),
+                )
+                .unwrap();
+            assert!(seen.len() >= 3, "a report per block: {seen:?}");
+            assert!(seen.windows(2).all(|w| w[0] < w[1]), "{seen:?}");
+            assert_eq!(seen.last(), Some(&plan.frames()));
+
+            let mut measured = Vec::new();
+            plan.measure_observed(&|| false, &mut |done| measured.push(done))
+                .unwrap();
+            assert_eq!(measured, seen);
+        }
+
+        #[test]
+        fn a_cancel_during_a_render_stops_flac_and_leaves_no_file() {
+            let parts = Parts::of(shape(2, 96_000, 24));
+            let out_dir = parts.out_dir();
+            let out = out_dir.join("all.flac");
+            fs::write(&out, b"an earlier render").unwrap();
+            let (asked, cancel) = cancel_from(2);
+            let mut done = 0;
+
+            let error = Renderer::new()
+                .render_normalized_observed(
+                    &parts.plan(),
+                    &out,
+                    Gain::UNITY,
+                    0,
+                    &cancel,
+                    &mut |frames| done = frames,
+                )
+                .unwrap_err();
+
+            assert!(matches!(error, RenderError::Cancelled), "{error}");
+            assert!(!error.is_environment());
+            assert_eq!(asked.get(), 2, "it stopped at the first yes");
+            assert!(
+                done > 0 && done < parts.frames(),
+                "stopped part-way: {done}"
+            );
+            // The earlier file is as it was, and no staging file is left.
+            assert_eq!(fs::read(&out).unwrap(), b"an earlier render");
+            assert_eq!(names(&out_dir), ["all.flac"]);
+        }
+
+        #[test]
+        fn a_cancel_during_the_measure_ends_it_part_way() {
+            let parts = Parts::of(shape(2, 44_100, 16));
+            let (asked, cancel) = cancel_from(2);
+            let mut done = 0;
+            let error = parts
+                .plan()
+                .measure_observed(&cancel, &mut |frames| done = frames)
+                .unwrap_err();
+            assert!(matches!(error, RenderError::Cancelled), "{error}");
+            assert_eq!(asked.get(), 2);
+            assert!(done > 0 && done < parts.frames());
+        }
+
+        #[test]
+        fn a_cancel_that_never_says_yes_changes_nothing() {
+            let format = shape(2, 44_100, 16);
+            let parts = Parts::of(format);
+            let out = parts.out_dir().join("all.flac");
+            let rendered = Renderer::new()
+                .render_normalized_observed(
+                    &parts.plan(),
+                    &out,
+                    Gain::UNITY,
+                    0,
+                    &|| false,
+                    &mut |_| {},
+                )
+                .unwrap();
+            assert_eq!(rendered.pcm_hash, hash_of(format, &parts.all_samples()));
         }
     }
 

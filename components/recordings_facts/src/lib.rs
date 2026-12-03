@@ -7,15 +7,17 @@
 
 pub mod facts;
 pub mod layout;
+pub mod render_key;
 pub mod take_name;
 pub mod time;
 
 pub use facts::{
-    DateError, DecodeError, ImportRecord, RecordedReading, RecordingArtist, RecordingCover,
-    RecordingDate, RecordingDescription, RecordingGenre, RecordingMetadata, RecordingOrigin,
-    RecordingParts, RecordingTitle, RecordingsFact, SourceDevice, StoredAs, TakeFormat, TakeInfo,
-    TextError,
+    DateError, DecodeError, ImportRecord, PeakError, RecordedReading, RecordingArtist,
+    RecordingCover, RecordingDate, RecordingDescription, RecordingGenre, RecordingMeasurements,
+    RecordingMetadata, RecordingOrigin, RecordingParts, RecordingTitle, RecordingsFact, SamplePeak,
+    SourceDevice, StoredAs, TakeFormat, TakeInfo, TextError,
 };
 pub use layout::{CoverKind, TakeLayout};
+pub use render_key::{ExportKey, MasterKey, PartsKey};
 pub use take_name::{InvalidTakeName, Sequence, TakeName};
 pub use time::RecorderTime;

@@ -10,11 +10,11 @@ pub use music_facts::{
     Mark, MarkFilter, MarkName, MarkNameError, MusicValue, OpaqueValue, RecordingId, SampleRate,
     ServiceKey, ServiceValue, Subject,
 };
-pub use music_primitives::{BeatGrid, CanonicalHash, EnergyLevel, Mode, TrackRole};
+pub use music_primitives::{BeatGrid, CanonicalHash, EnergyLevel, Mode, PcmHash, TrackRole};
 // The values of the recordings answers, so a client reads them without depending on the facts crate
 pub use recordings_facts::{
-    ImportRecord, RecordedReading, RecordingDate, RecordingMetadata, RecordingOrigin, SourceDevice,
-    StoredAs, TakeFormat,
+    ImportRecord, RecordedReading, RecordingDate, RecordingMeasurements, RecordingMetadata,
+    RecordingOrigin, SourceDevice, StoredAs, TakeFormat,
 };
 // Re-export query types so clients can use them without depending on library-search directly
 pub use library_search::{
@@ -673,6 +673,10 @@ pub struct RecordingInfo {
     /// not fold them.
     #[serde(default)]
     pub metadata: RecordingMetadata,
+    /// What the render job measured of its audio, if it has, and of which parts
+    /// (`recordings.measurements`). Absent from a node that does not fold it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measurements: Option<RecordingMeasurements>,
 }
 
 impl RecordingInfo {
@@ -695,6 +699,11 @@ pub struct PartInfo {
     pub stored: Option<StoredAs>,
     pub stored_bytes: Option<u64>,
     pub format: Option<TakeFormat>,
+    /// The hash of the audio the take holds, as the take store proved it: what a render checks
+    /// each part against. `None` for a take whose audio was not identified, and from a node that
+    /// does not report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pcm_hash: Option<PcmHash>,
 }
 
 /// One take as the importer asks for it: what is known of its storage, and every import of
@@ -1147,6 +1156,8 @@ pub enum LibraryRequest {
 /// Responses from the library service.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data")]
+// A response is built and read once per request: a recording's size costs nothing worth boxing.
+#[allow(clippy::large_enum_variant)]
 pub enum LibraryResponse {
     /// Pong response to Ping.
     Pong,

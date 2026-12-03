@@ -11,6 +11,8 @@ path = "src/main.rs"
 
 [dependencies]
 admin-ipc-protocol = { workspace = true }
+audio-transcoder = { workspace = true }
+background-priority = { workspace = true }
 chrono = { workspace = true }
 device-registry = { workspace = true }
 libc = { workspace = true }
@@ -20,8 +22,8 @@ lossless-encoder = { workspace = true }
 media-client = { workspace = true }
 music-facts = { workspace = true }
 music-primitives = { workspace = true }
+playback-primitives = { workspace = true }
 recorder-import = { workspace = true }
-# render job (ADR-039 §9.3, export E6); unused until then
 recording-render = { workspace = true }
 recordings-facts = { workspace = true }
 recordings-protocol = { workspace = true }
@@ -45,7 +47,9 @@ uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
 audio-fixtures = { workspace = true }
+audio-hash = { workspace = true }
 library-projection = { workspace = true }
+lossless-encoder = { workspace = true, features = ["test-support"] }
 pretty_assertions = { workspace = true }
 recorder-import = { workspace = true, features = ["test-support"] }
 retry = { workspace = true, features = ["test-support"] }

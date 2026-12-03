@@ -264,31 +264,36 @@ Proposed, 2026-11-30 (architect draft, revised the same day to Joakim's reframin
 
 ### 7. Audio processing
 
-1. **`recording_render`** is pure Rust except for the encoders:
-   - decode (the existing `audio_decoder`);
+1. **`recording_render`** is pure Rust except for the encoder. **Amended 2026-12-03 (slice E6a):**
+   - decode is `audio_hash::decode_flac`, the claxon path that checks each part's frames, its FLAC MD5 and the PcmHash the take store recorded for it; it is not `audio_decoder`;
    - sample-exact concatenation across parts;
-   - gain;
-   - EBU R128 integrated loudness and true-peak analysis (`ebur128`);
-   - output to WAV or RF64 (written in Rust), FLAC (the `flac` CLI fed on stdin), or lossy formats (ffmpeg).
-
-   `audio_transcoder` is unchanged.
+   - the gain stage (§7.2) and the peak analysis pass (§7.3);
+   - output is a **FLAC master only**, written by the `flac` CLI fed raw PCM on stdin. `recording_render` writes no WAV, no RF64 and no lossy file, and its EBU R128 loudness and true-peak analysis (`ebur128`) is not built (`Normalize::Loudness` stays open, §7.3).
+   - **Every other format, and all shaping (rate, depth, MP3, tags, cover), goes through `audio_transcoder` (ffmpeg),** which gained the quality, MP3 and cover support the export needs (slice E1). It is the one place that resamples (soxr) and the one place that dithers a depth reduction.
 2. **Gain** is a `Gain` newtype in dB, in `playback_primitives`, next to `Volume`.
    - It is computed by one function, `normalize_gain(&Measurements, Normalize) -> Gain`, which the engine path (mdma-audio) and `recording_render` share.
    - `Gain::linear()` is the one conversion to a factor.
-   - Requantisation to 24 or 16 bits uses TPDF dither whenever gain is not 0 dB.
+   - **Amended 2026-12-03:** the gain stage requantizes to the **master's depth** with seeded TPDF dither (the difference of two uniform draws, ±1 LSB) whenever the gain is not exactly 0 dB; at 0 dB the samples pass bit-exact. The seed is the master key's, so the same key gives the same bytes on every machine (the generator is SplitMix64, written in the crate, not borrowed). Every output is within **less than 1.5 LSB** of `sample × gain` (0.5 from rounding, under 1 from dither); it is not "within 1 LSB". The dither of a later reduction of the export's depth (24 to 16 bits) is not this one: it belongs to `audio_transcoder`, as the only depth-reduction dither in the system (§7.1).
 3. **Normalize. Decided:** applied at playback and at export, with the method selectable at both, and a per-node default of peak −3 dBFS.
    - `Normalize::{None, Peak { target: Dbfs }, Loudness { target: Lufs, ceiling: Dbtp }}`, with validated newtypes.
      - `None` gives 0 dB, for bit-exact lossless export. (Proposed; Joakim named only peak and loudness.)
      - `Peak` gives `target − sample_peak`.
      - `Loudness` gives `min(target − integrated, ceiling − true_peak)`, so it never clips. Proposed defaults when loudness is chosen without values: −14 LUFS, −1 dBTP ceiling.
    - Analysis writes only measurements (§6.2). No gain is stored, so changing a method or a default never rewrites facts.
+   - **Amended 2026-12-03 (slice E6a): headroom and the measurement fact.**
+     - A peak target is at most −0.1 dBFS (`Dbfs`), and the default is −3 dBFS. Three decibels of headroom also cover the inter-sample overs that a resample to a lower rate can make, which a sample-peak target does not see.
+     - The measurement is the fact **`recordings.measurements`** about a recording: `{ sample_peak, parts_key }`, latest wins. `sample_peak` is the largest absolute sample as a fraction of full scale (finite, not negative, checked when read). `parts_key` is a canonical SHA-256 of the ordered content hashes of the parts (`PartsKey`, in `recordings_facts`).
+     - It is a fold like the metadata facts: the codec is in `recordings_facts`, the fold in `library_projection::recordings`, and `RecordingInfo::measurements` carries it. The fold does not judge staleness. The render job does: a measurement whose `parts_key` is not the recording's current key (a join, an unjoin, a part replaced) describes other audio and is taken again.
+     - The render job takes it once per set of parts and reuses it for every later export, whatever the format or the target. It takes none for `Normalize::None`, which needs no peak.
+     - It is written under mdma-usb's own fact source (`Import`), through `RecordingsLibrary::write`, and not as the user's (`write_user_edit`): it is derived from the audio and no person's edit, and a person's edit must stay distinguishable from what the node worked out.
+     - Follow-up, not built: take each part's sample peak at import, in the PcmHash pass, so that a recording's peak is the largest of its parts and a first export needs no extra decode.
    - **Node default.**
      - It lives in `/metadata/settings/normalize.json` (`mdma:mdma 0640`, written atomically).
      - mdma-usb is its only writer, through its `Config` capability (`normalize_method`, `normalize_target`, `normalize_ceiling`).
      - mdma-usb and mdma-audio read it, so playback resolves it while mdma-usb is down.
      - An absent file means the built-in default `Peak { target: −3 dBFS }`. That is the normal state before anyone sets it, not a failure.
    - **Choice per use.**
-     - Export: `--normalize none|peak[:<dBFS>]|lufs[:<LUFS>[:<dBTP>]]`, defaulting to the node default. The CLI, `StartRender` and the console export dialog carry an `Option<Normalize>`.
+     - Export: `--normalize none|peak[:<dBFS>]|lufs[:<LUFS>[:<dBTP>]]`, defaulting to the node default. **Amended 2026-12-03:** `StartRender` carries a resolved `Normalize`, not an option: the node does not resolve a default on a request. The node default file (above) is not built and no request lets a client read it, so for now every client (the CLI, the console export dialog) sends `Normalize::default()` (peak −3 dBFS) when the user gave no method. When the node default can be read, the client resolves it and still sends a `Normalize`.
      - Playback: a playback setting, `PlaybackNormalize::{NodeDefault, Explicit(Normalize)}`, held by playback and passed to mdma-audio with each preload.
 4. **Verification.**
    - Takes: the §5.1 acceptance.
@@ -328,13 +333,22 @@ Proposed, 2026-11-30 (architect draft, revised the same day to Joakim's reframin
    - it is rendered as a cached job after import, join, unjoin or a change of default. Until it exists, the route answers 409 with the job status.
 3. **Downloads.**
    - Takes are served as stored.
-   - Exports are render jobs (`StartRender { recording, format, split, normalize: Option<Normalize> }`), downloaded when done, so a multi-GB download has a length and can be resumed.
+   - Exports are render jobs, downloaded when done, so a multi-GB download has a length and can be resumed. **Amended 2026-12-03 (slice E6a):** the request is `StartRender { recording, format: ExportFormat, normalize: Normalize }`, with `GetRenderStatus` and `StopRender` beside it (a separate status type, not a kind of `ImportStatus`: an import is about a card and its takes, a render about frames and a file). There is no `split`. The default `Normalize` is the node default's, resolved by the caller before the request.
+   - **The job is a two-stage cached job in mdma-usb**, which the console only serves from: a FLAC master `cache/<master key>.flac` (the parts joined with the gain, §7), then the export `cache/<recording uuid>.<export key>.<extension>` made from it by `audio_transcoder`, with the tags and cover of the recording's metadata (§6, E4) written into it. The keys are canonical SHA-256 digests (never `derive(Hash)`):
+     - the **master key** is the parts key, the gain in dB (as the bits of the `f64`) and the renderer's version;
+     - the **export key** is the master key, the transcoder's `key_token` for the format (the container and the resolved rate, depth or bit rate, so that two formats that make the same output share a key), the title, artist, genre, date (the recorder's day when none is stated), description and cover hash, and the transcoder's output version.
+     - A request that finds its export ends at once; one that finds only the master transcodes; the measurement and the master are made only when missing. The export is **always** transcoded, even when the master already is the format asked for: `is_export_ready` looks at the audio alone, and the tags and the cover only get in by a transcode.
+     - Files appear under a key only whole (written beside it under a hidden temporary name and renamed); a killed run's leftovers are swept when the next job starts. One export is kept per recording: the one an export supersedes is deleted, the master stays. The recording's id is in the export's name so that the job finds its files without a record of its own.
+     - **One background job at a time:** a render is refused while an import runs (`RenderError::ImportRunning`) and an import while a render runs (`ImportError::RenderRunning`), by one slot the two supervisors share. The render thread runs at nice 19 and the idle I/O class, like the import's; the `flac` and the ffmpeg it starts run so too (the `flac` inherits it from its thread, ffmpeg is also asked for it), with their threads from the CPU budget that playback decides. A `StopRender` ends it between blocks and kills the child, and leaves nothing under a key.
+     - The status carries the phase (preparing, measuring, mastering, transcoding), the frames done out of the recording's frames, and at the end the key, the file name, the size, the gain, the number of samples the gain stage clamped (which a normalizing gain never makes: a non-zero count is logged) and whether the file was found. A failure is a typed `RenderError` (a cover the format cannot carry, a size a WAV cannot hold, a part that cannot be rendered from, a library or machine failure).
+     - The route `GET /api/recordings/{id}/renders/{key}` serves the export with `Range`, `ETag` = the key, `If-Range`, and 409 while the job is unfinished.
 4. **CLI.** `mdma recordings export --format <f> [--normalize <method>]` asks the `Recordings` source for the render over the gateway. It then downloads from the node's console route, resuming if interrupted, and verifies the ETag.
-5. **Formats and the 4 GB limit** (**Decided**: `--format`, honoured literally).
-   - `--format` is `flac` (the default), `wav`, `rf64`, `aiff` or `mp3`.
-   - The output size is known before rendering.
-   - `wav` or `aiff` over 4 GiB is refused before any work, with a message naming `rf64`, `flac` and `--split`.
-   - `--split <part|duration>` writes several files.
+5. **Formats, quality and the 4 GB limit** (**Decided**: `--format`, honoured literally). **Amended 2026-12-03:**
+   - `--format` is `flac` (the default), `wav`, `aiff` or `mp3`. **There is no `rf64`:** `wav` and `aiff` have 32-bit size fields, and the way past them is `flac`, not a format the players and the transcoder do not share.
+   - The quality flags are `--rate keep|44100|48000|88200|96000`, `--depth keep|16|24` and, for `mp3`, `--bitrate 128|192|256|320`. They parse together into one `ExportFormat`. `--bitrate` without `mp3`, `--depth` with `mp3` and a `--rate` above 48 kHz with `mp3` are each a parse error. A rate is a limit (a source at or below it is kept), a depth a ceiling: never an upsample and never a widening.
+   - The defaults are constants in `audio_transcoder`, which the CLI and the console read: **`PcmQuality::SHARE` for recordings** (at most 48 kHz and 24 bits: what SoundCloud takes, and what a share wants) and `PcmQuality::CDJ` for tracks (at most 48 kHz, the depth kept); the MP3 default is 320 kbps CBR.
+   - The output size is known before rendering, from the resolved shape. `wav` or `aiff` over 4 GiB is refused before any work, with `TooLarge` naming the size, and the CLI warns when the predicted file is over 4 GB (SoundCloud's limit). A `wav` with a cover is refused before any work too (`CoverUnsupported`): a WAV cannot carry one, and the cover is never dropped silently.
+   - `--split <part|duration>` is not built.
 
 ### 10. Playback on the Pi
 
@@ -529,6 +543,18 @@ An import of the whole card runs for hours. A person who wants one recording now
 4. **`TakeNotOnCard { take }`.** The card is read on the import thread, so the node answers `Running` at once, and a take the card does not have ends the import as `Failed { error: TakeNotOnCard, progress: None }` before anything is copied or written. The CLI prints `Import failed: no take named 260302_0090.wav on the card; name the file of any part of the recording` and exits 1. A take that is on the card but could not be read (a corrupt header) is not "not on the card": the failure is `ReadFailed { name, cause }`. The summary of a selective import lists only the unreadable files of its recording, those numbered from its first part to one after its last (an unreadable next part is probably its continuation); other recordings' unreadable files are left out. On the wire a take is its file name (`"260302_0090.wav"`, read with or without `.wav`), like every other take reference of this protocol, in the request, in `TakeNotOnCard` and in `selection`; the card listing keeps its own form. `ImportProgress` and `ImportSummary` carry `selection: Option<TakeName>` (`#[serde(default)]`: absent means the whole card), set from the start of the run, so that `--status` of a stopped import can say how to resume it.
 5. **A later full import picks up the rest.** What a selective import writes for its chain is what a full import would have written (the same takes and the same recording facts; the recording id is minted when the chain's first part is stored, so each run mints its own, and the id is only the same as a full run's where that run happens to store the same first part). A full `mdma recordings import` afterwards finds those takes known and imports only the other chains, with no conflict and no duplicate import records. The hints to run it again (stopped, failed, retry, resume) repeat what the import was of: `mdma recordings import [--device D] --take <file name>` for one recording, and the bare command for the whole card. The hints that ask how it goes (`--status`) are the bare command either way.
 
+## Amendment, 2026-12-03 (slice E6a: the render job on the node)
+
+The node side of the recording export, in mdma-usb. The console route and `mdma recordings export` are slice E6b. The decisions that are not in §7 and §9 above:
+
+1. **A separate status.** `RecordingsRequest::{StartRender, GetRenderStatus, StopRender}` and `RecordingsResponse::{RenderStatus, RenderRefused}`, with `RenderStatus::{Idle, Running, Finished, Stopped, Failed}` mirroring `ImportStatus`. The last status stays until the next render starts. The request answers at once with the job running; a recording that is not found, a part that is not ready or a library that is down end the job as `Failed` with a typed error, not the start as a refusal (the library is read on the job's thread, like the card is on the import's).
+2. **Every new request fails closed.** Each is a variant of its own, so a node from before this slice cannot parse it and answers `SourceError::Unsupported("unparseable request: ...")`; a render is never read as another request. Tested against an enum of the requests of the node before it, for each of the three.
+3. **`ExportFormat` and `Normalize` go over the wire** with a pinned form: `{"flac": {"rate": {"limit": 48000}, "depth": {"max": 24}}}`, `{"mp3": {"bitrate": 320, "rate": "auto"}}`, `{"peak": {"target": -3.0}}` or `"none"`. A rate, a depth and a bit rate are plain numbers that are checked when read: a format that does not fit is refused at the wire.
+4. **Cancel and progress** are in the shape `TakeStore::stage` has: a `cancel: &dyn Fn() -> bool` asked before each block and a `progress: &mut dyn FnMut(u64)` told the frames done, with `Plan::frames` as the denominator. `recording_render` has `measure_observed` and `render_normalized_observed`, and `RenderError::Cancelled`; `audio_transcoder` has `transcode_with` and `TranscodeOptions { threads, low_priority, cancel }` (one runner, not a fork), and `TranscoderError::Cancelled`. A cancel while ffmpeg runs kills it.
+5. **Keys live in `recordings_facts`** (`PartsKey`, `MasterKey`, `ExportKey`, and the cache paths in `TakeLayout`), so that the console builds the same names; the digests are pinned by a test, since a changed encoding orphans every cached render. `RENDER_VERSION` (`recording_render`) and `OUTPUT_VERSION` (`audio_transcoder`) are bumped when what is written for the same key would change.
+6. **`PartInfo` carries the PcmHash** the take store proved (`pcm_hash`, absent from an older node), which a render checks every part against; a part that is not a FLAC, has no identified audio or is gone from the take store is `PartNotReady { take, reason }`.
+7. **Packaging.** `ffmpeg` is a dependency of the `mdma-usb` package.
+
 ## Why
 
 - **One USB service** gives the device lifecycle one owner (identity, registry, mount state, eject). Roles stay composable components, and a build's capabilities follow from its components.
@@ -582,6 +608,10 @@ An import of the whole card runs for hours. A person who wants one recording now
 - `lossless_encoder` depends on `library_ingestion` for tag facts, so mdma-usb pulls that crate in. Splitting out `tag_facts` is optional follow-up work.
 - `/metadata/settings/normalize.json` is shared node configuration: mdma-usb writes it, and mdma-usb and mdma-audio read it.
 - Playback gains a `PlaybackNormalize` setting, passed to mdma-audio with each preload.
+- **Added 2026-12-03 (slice E6a):**
+  - An older CLI cannot parse `ImportError::RenderRunning`: while a render runs, a `mdma recordings import` from an older CLI fails to read the node's refusal and shows a parse error instead of the reason. The node itself is right, and nothing is started.
+  - `recordings_protocol` now depends on `audio_transcoder` (for `ExportFormat`) and `playback_primitives` (for `Normalize` and `Gain`), which pulls ffmpeg's wrapper and its metadata reader into every client of the protocol. The wire types (`ExportFormat` and what it holds, `Normalize`) could move to a small `export_format` component if a third consumer appears that wants them without the transcoder.
+  - A new component, `background_priority`, holds the nice 19 and idle I/O calls for the import thread, the render thread and the ffmpeg child.
 
 ## Open questions
 

@@ -10,8 +10,10 @@ license = "MIT"
 interface = "recordings-protocol"
 
 [dependencies]
+audio-transcoder = { workspace = true }
 chrono = { workspace = true, features = ["serde"] }
 music-primitives = { workspace = true }
+playback-primitives = { workspace = true }
 recordings-facts = { workspace = true }
 serde = { workspace = true }
 storage_primitives = { workspace = true }

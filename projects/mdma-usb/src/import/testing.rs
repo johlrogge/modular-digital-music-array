@@ -5,6 +5,7 @@ use super::control::ImportControl;
 use super::library::fake::FakeLibrary;
 use super::worker::ImportSupervisor;
 use super::{Aborted, ImportTarget, Importer, Observer, Step, StoreFactory, TakeRecord};
+use crate::exclusion::JobSlot;
 use crate::hardware::fake::FakeHardware;
 use crate::hardware::Mounts;
 use crate::poller::Poller;
@@ -115,6 +116,8 @@ pub struct Rig {
     pub library: Arc<FakeLibrary>,
     pub mint: Arc<FixedMint>,
     pub control: Arc<ImportControl>,
+    /// The node's slot for a background job, which every supervisor of the rig shares.
+    pub slot: Arc<JobSlot>,
     pub importer: Arc<Importer<FakeHardware>>,
     pub card: tempfile::TempDir,
     pub dir: tempfile::TempDir,
@@ -179,6 +182,7 @@ impl Rig {
             library,
             mint,
             control,
+            slot: Arc::default(),
             importer,
             card,
             dir,
@@ -225,6 +229,7 @@ impl Rig {
             Arc::clone(&self.importer),
             self.table.clone(),
             Arc::clone(&self.control),
+            Arc::clone(&self.slot),
         )
     }
 

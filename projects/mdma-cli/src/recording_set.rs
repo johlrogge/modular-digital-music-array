@@ -302,8 +302,11 @@ pub(crate) fn set_on_node(
     match response {
         RecordingsResponse::MetadataSet { .. } => Ok(()),
         RecordingsResponse::MetadataRefused { error } => Err(eyre!("{error}")),
-        RecordingsResponse::ImportStatus { .. } | RecordingsResponse::Error { .. } => Err(eyre!(
-            "the node answered a metadata request with an import answer"
+        RecordingsResponse::ImportStatus { .. }
+        | RecordingsResponse::Error { .. }
+        | RecordingsResponse::RenderStatus { .. }
+        | RecordingsResponse::RenderRefused { .. } => Err(eyre!(
+            "the node answered a metadata request with the answer to another kind of request"
         )),
     }
 }

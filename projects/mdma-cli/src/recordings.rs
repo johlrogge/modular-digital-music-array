@@ -252,9 +252,12 @@ fn ask_import(
     match response {
         RecordingsResponse::ImportStatus { status } => Ok(status),
         RecordingsResponse::Error { error } => Err(eyre!("{error}")),
-        RecordingsResponse::MetadataSet { .. } | RecordingsResponse::MetadataRefused { .. } => Err(
-            eyre!("the node answered an import request with a metadata answer"),
-        ),
+        RecordingsResponse::MetadataSet { .. }
+        | RecordingsResponse::MetadataRefused { .. }
+        | RecordingsResponse::RenderStatus { .. }
+        | RecordingsResponse::RenderRefused { .. } => Err(eyre!(
+            "the node answered an import request with the answer to another kind of request"
+        )),
     }
 }
 
@@ -465,6 +468,7 @@ mod tests {
                 sample_rate: 96_000,
                 bits_per_sample: 24,
             }),
+            pcm_hash: None,
         }
     }
 

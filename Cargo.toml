@@ -16,6 +16,7 @@ members = [
     "components/audio_resampler",
     "components/audio_transcoder",
     "components/audio_types",
+    "components/background_priority",
     "components/bandcamp_api",
     "components/boot_health",
     "components/client_facts_replica",
@@ -109,6 +110,7 @@ audio-output = { path = "components/audio_output" }
 audio-resampler = { path = "components/audio_resampler" }
 audio-transcoder = { path = "components/audio_transcoder" }
 audio-types = { path = "components/audio_types" }
+background-priority = { path = "components/background_priority" }
 bandcamp-api = { path = "components/bandcamp_api" }
 boot-health = { path = "components/boot_health" }
 client-facts = { path = "components/client_facts_replica" }
