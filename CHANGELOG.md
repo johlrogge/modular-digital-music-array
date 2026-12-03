@@ -4,6 +4,30 @@ All notable changes to MDMA are documented here.
 
 ---
 
+## [0.50.0] — 2026-12-03
+
+### Upgrade note
+
+mdma-usb now depends on ffmpeg. "Update all" pulls it in.
+
+### Added
+
+- **`mdma recordings export <id>`** writes one file from a recording's parts, joined sample-exactly and normalized (peak -3 dBFS by default; `--normalize none|peak|peak:<dBFS>`), then converted, tagged with title, artist, date, genre, description and cover, and downloaded with resume. Formats are `--format flac|wav|aiff|mp3`, with `--rate`, `--depth` and `--bitrate`. The default is FLAC at most 48 kHz/24-bit, which suits SoundCloud. It warns when a file would exceed SoundCloud's 4 GB limit. The render runs on the node at background priority, never alongside an import, and is cached, so asking again is instant. Ctrl-C stops the render, or keeps a resumable part during the download.
+- **`mdma recordings set <id>`** with `--title`, `--artist`, `--genre`, `--date`, `--description` and `--cover FILE` stores metadata as facts. The cover (JPEG or PNG, at most 20 MB) is uploaded to the node. `mdma recordings list` shows the title.
+- **MP3 export** at 320k CBR, shared by track and rekordbox export.
+
+### Changed
+
+- **Export quality** (track, rekordbox and recording export): cover art and date/genre/comment tags are written, resampling is high quality, and dither is applied only when the bit depth is reduced.
+- **Track exports of 88.2 kHz sources** now give 48 kHz instead of 44.1 kHz.
+- **Track and rekordbox downloads** stream to disk and resume an interrupted download (ETag/If-Range).
+
+### Fixed
+
+- Non-ASCII file names work in downloads.
+
+---
+
 ## [0.49.0] — 2026-12-03
 
 ### Changed
