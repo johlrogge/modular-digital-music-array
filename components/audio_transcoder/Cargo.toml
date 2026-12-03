@@ -14,6 +14,7 @@ interface = "audio-transcoder"
 [dependencies]
 audio-hash = { workspace = true }
 audio-metadata = { workspace = true }
+storage_primitives = { workspace = true }
 thiserror = "1.0"
 tracing = "0.1"
 

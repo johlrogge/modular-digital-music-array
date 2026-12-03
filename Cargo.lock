@@ -749,6 +749,7 @@ dependencies = [
  "music-primitives",
  "pretty_assertions",
  "rstest",
+ "storage_primitives",
  "tempfile",
  "thiserror 1.0.69",
  "tracing",

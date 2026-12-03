@@ -1,13 +1,19 @@
 mod ffmpeg;
+mod quality;
 mod source;
 
-pub use source::{canonical_ext, describe_source, ExportSource};
+pub use quality::{
+    output_shape, pcm_output_size, BitDepth, ExportFormat, InvalidSampleRate, Mp3Bitrate, Mp3Rate,
+    Mp3Settings, PcmBits, PcmQuality, RateTarget, SampleRate, Shape,
+};
+pub use source::{canonical_ext, content_type_for_ext, describe_source, ExportSource};
 
 #[cfg(test)]
 mod export_roundtrip_tests;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use storage_primitives::ByteSize;
 use thiserror::Error;
 
 // ── Public types ───────────────────────────────────────────────────────────────
@@ -33,36 +39,6 @@ impl FormatCategory {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ExportFormat {
-    /// Uncompressed PCM, big-endian — CDJ/Rekordbox standard
-    Aiff,
-    /// Uncompressed PCM, little-endian — universal compatibility
-    Wav,
-    /// Lossless compressed — archival / smaller exports
-    Flac,
-}
-
-impl ExportFormat {
-    /// Return the file extension (without leading dot) for this format.
-    pub fn extension(&self) -> &'static str {
-        match self {
-            Self::Aiff => "aiff",
-            Self::Wav => "wav",
-            Self::Flac => "flac",
-        }
-    }
-
-    /// Return the file suffix (with leading dot) for this format.
-    pub fn suffix(&self) -> &'static str {
-        match self {
-            Self::Aiff => ".aiff",
-            Self::Wav => ".wav",
-            Self::Flac => ".flac",
-        }
-    }
-}
-
 /// Metadata to inject into exported files.
 #[derive(Debug, Clone, Default)]
 pub struct ExportMetadata {
@@ -71,6 +47,21 @@ pub struct ExportMetadata {
     pub album: Option<String>,
     pub bpm: Option<f64>,
     pub key: Option<String>,
+    /// ISO date (`2026-12-03`, or just the year).
+    pub date: Option<String>,
+    pub genre: Option<String>,
+    pub comment: Option<String>,
+}
+
+/// Where the cover image of an export comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cover {
+    /// The source's own cover, when it has one and the container can carry it.
+    FromSource,
+    /// This image file (JPEG or PNG), copied into the file as is.
+    File(PathBuf),
+    /// No cover.
+    None,
 }
 
 // ── Error ──────────────────────────────────────────────────────────────────────
@@ -85,12 +76,22 @@ pub enum TranscoderError {
 
     #[error("ffmpeg failed: {0}")]
     FfmpegFailed(String),
+
+    #[error("{0} files cannot carry a cover image")]
+    CoverUnsupported(&'static str),
+
+    #[error("a {format} file of {size} does not fit its 32-bit size fields (4 GiB limit)")]
+    TooLarge {
+        format: &'static str,
+        size: ByteSize,
+    },
 }
 
 // ── Public API ─────────────────────────────────────────────────────────────────
 
-/// What is known about a source file; the transcoder decides from it the PCM
-/// bit depth, the CDJ downsample and the trimming of encoder padding.
+/// What is known about a source file; the transcoder decides from it the output
+/// shape ([`output_shape`]: rate and depth), the size pre-flight and the trimming
+/// of encoder padding.
 ///
 /// Every field may be unknown: the file is then exported as-is (risk of
 /// "illegal format" on CDJs for high-rate sources).
@@ -105,38 +106,52 @@ pub struct SourceAudio {
     pub bit_depth: Option<u8>,
     /// Duration as the container states it; zero counts as unknown.
     pub duration: Option<std::time::Duration>,
+    /// Channel count.
+    pub channels: Option<u16>,
+    /// Sample frames, when the container states them (else the size estimate falls
+    /// back to the duration).
+    pub frames: Option<u64>,
 }
 
 /// Transcode `input` audio to `output` in the given `format`, embedding `meta`
-/// tags and passing through cover art from the source via ffmpeg.
+/// tags and the `cover`.
 ///
-/// `source` describes the input: AIFF/WAV exports are downsampled to ≤ 48 kHz
-/// when required by CDJ hardware (logged at `info!` level with the source rate,
-/// target rate and file path, so the user can audit which tracks were
-/// resampled), are 16-bit for sources of 16 bits or less and 24-bit otherwise,
-/// and AAC sources are cut at their container duration, dropping the trailing
-/// encoder padding.
+/// `source` describes the input; [`output_shape`] resolves from it, for the
+/// quality the format carries, the output rate (a higher source is resampled with
+/// soxr, logged at `info!` level so the user can audit which tracks were
+/// resampled) and the PCM depth (reduced depth gets triangular dither), and AAC
+/// sources are cut at their container duration, dropping the trailing encoder
+/// padding.
 ///
-/// ffmpeg must be available on `$PATH`. Cover art is preserved automatically
-/// via `-map_metadata 0`.
+/// Refuses before running ffmpeg a WAV or AIFF too large for its 32-bit size
+/// fields ([`TranscoderError::TooLarge`]) and a cover for WAV
+/// ([`TranscoderError::CoverUnsupported`]).
+///
+/// ffmpeg must be available on `$PATH`.
 pub fn transcode(
     input: &Path,
     output: &Path,
     format: &ExportFormat,
     meta: &ExportMetadata,
     source: &SourceAudio,
+    cover: &Cover,
 ) -> Result<(), TranscoderError> {
-    if let (Some(src_hz), Some(target_hz)) =
-        (source.sample_rate, source.cdj_downsample_rate(format))
-    {
+    let args = ffmpeg::build_ffmpeg_args(input, output, format, meta, source, cover)?;
+    let cover_bytes = match cover {
+        Cover::File(path) => std::fs::metadata(path).map_err(TranscoderError::Io)?.len(),
+        Cover::FromSource | Cover::None => 0,
+    };
+    quality::check_size(format, source, cover_bytes)?;
+    let shape = output_shape(format, source);
+    if let (Some(src_hz), true) = (source.sample_rate, shape.resamples(source)) {
         tracing::info!(
             source = %input.display(),
             src_hz,
-            target_hz,
-            "downsampling to CDJ-safe rate"
+            target_hz = shape.rate(),
+            "resampling to the export rate"
         );
     }
-    ffmpeg::run_ffmpeg(input, output, format, meta, source)
+    ffmpeg::run_ffmpeg(&args)
 }
 
 /// The bit rate in kbps of uncompressed PCM, as rekordbox writes it to the
@@ -155,25 +170,10 @@ mod tests {
     use rstest::rstest;
 
     #[rstest]
-    #[case(ExportFormat::Aiff, "aiff")]
-    #[case(ExportFormat::Wav, "wav")]
-    #[case(ExportFormat::Flac, "flac")]
-    fn export_format_extension(#[case] fmt: ExportFormat, #[case] expected: &str) {
-        assert_eq!(fmt.extension(), expected);
-    }
-
-    #[rstest]
-    #[case(ExportFormat::Aiff, ".aiff")]
-    #[case(ExportFormat::Wav, ".wav")]
-    #[case(ExportFormat::Flac, ".flac")]
-    fn export_format_suffix(#[case] fmt: ExportFormat, #[case] expected: &str) {
-        assert_eq!(fmt.suffix(), expected);
-    }
-
-    #[rstest]
-    #[case(ExportFormat::Aiff)]
-    #[case(ExportFormat::Wav)]
-    #[case(ExportFormat::Flac)]
+    #[case(ExportFormat::Aiff(PcmQuality::CDJ))]
+    #[case(ExportFormat::Wav(PcmQuality::CDJ))]
+    #[case(ExportFormat::Flac(PcmQuality::CDJ))]
+    #[case(ExportFormat::Mp3(Mp3Settings::DEFAULT))]
     fn export_format_suffix_has_leading_dot(#[case] fmt: ExportFormat) {
         assert!(
             fmt.suffix().starts_with('.'),
@@ -183,9 +183,10 @@ mod tests {
     }
 
     #[rstest]
-    #[case(ExportFormat::Aiff)]
-    #[case(ExportFormat::Wav)]
-    #[case(ExportFormat::Flac)]
+    #[case(ExportFormat::Aiff(PcmQuality::CDJ))]
+    #[case(ExportFormat::Wav(PcmQuality::CDJ))]
+    #[case(ExportFormat::Flac(PcmQuality::CDJ))]
+    #[case(ExportFormat::Mp3(Mp3Settings::DEFAULT))]
     fn export_format_extension_matches_suffix_without_dot(#[case] fmt: ExportFormat) {
         assert_eq!(
             fmt.extension(),
