@@ -15,6 +15,7 @@ use recordings_protocol::{
     Budget, CurrentTake, DeviceRef, DoneTake, ImportError, ImportProgress, ImportStatus,
     ImportSummary, Phase, StoredAs, TakeFailure, TakeName,
 };
+use std::ops::ControlFlow;
 use std::time::Duration;
 use storage_primitives::ByteSize;
 
@@ -122,6 +123,13 @@ fn has_plan(progress: &ImportProgress) -> bool {
 pub(crate) struct LiveKey {
     number: usize,
     phase: &'static str,
+}
+
+impl LiveKey {
+    /// The live line of step `number` in `phase`: it is rewritten while both stay the same.
+    pub(crate) fn new(number: usize, phase: &'static str) -> Self {
+        Self { number, phase }
+    }
 }
 
 /// The take being copied (or copied and waiting to be taken), if there is one.
@@ -698,8 +706,65 @@ impl Terminal {
     }
 }
 
+/// Run `work` with an `out` that writes to stdout as a terminal or a pipe wants it (`clock` says
+/// when), and end the output. A closed pipe ends the writing quietly, as everywhere else.
+pub(crate) fn with_stdout<T>(
+    clock: &dyn Clock,
+    work: impl FnOnce(&mut dyn FnMut(Output)) -> T,
+) -> T {
+    use std::io::{IsTerminal, Write};
+
+    let mut terminal = Terminal::new(std::io::stdout().is_terminal());
+    let result = {
+        let mut write = |output: Output| {
+            let text = terminal.render(&output, clock.now());
+            let mut stdout = std::io::stdout().lock();
+            let _ = stdout
+                .write_all(text.as_bytes())
+                .and_then(|()| stdout.flush());
+        };
+        work(&mut write)
+    };
+    let tail = terminal.finish();
+    if !tail.is_empty() {
+        print!("{tail}");
+    }
+    result
+}
+
 // ---------------------------------------------------------------------------------------------
 // Following
+
+/// How a [`poll`] ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Polled<R> {
+    /// The step said it was over, with this.
+    Done(R),
+    /// The user let go while the loop waited.
+    Interrupted,
+}
+
+/// The one loop that follows a job on the node: `step` is told the status (`first`, the one the
+/// start was answered with, and then each that `ask` fetches every [`POLL_INTERVAL`]) and says
+/// whether it goes on. The loop ends when the step breaks, when `ask` fails, or when the sleeper
+/// says the user let go.
+pub(crate) fn poll<S, R>(
+    first: S,
+    ask: &mut dyn FnMut() -> Result<S>,
+    sleeper: &mut dyn Sleeper,
+    step: &mut dyn FnMut(&S) -> ControlFlow<R>,
+) -> Result<Polled<R>> {
+    let mut status = first;
+    loop {
+        if let ControlFlow::Break(done) = step(&status) {
+            return Ok(Polled::Done(done));
+        }
+        if !sleeper.sleep(POLL_INTERVAL) {
+            return Ok(Polled::Interrupted);
+        }
+        status = ask()?;
+    }
+}
 
 /// How following an import ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -735,9 +800,8 @@ pub(crate) fn follow(
         }
         takes_seen = Some(takes_done);
     };
-    let mut status = first;
-    loop {
-        match &status {
+    let mut step = |status: &ImportStatus| -> ControlFlow<Followed> {
+        match status {
             ImportStatus::Running(progress) => {
                 if !header_said && has_plan(progress) {
                     header_said = true;
@@ -752,20 +816,21 @@ pub(crate) fn follow(
                 if let Some((key, text)) = take_line(progress, &eta) {
                     out(Output::Live { key, text });
                 }
+                ControlFlow::Continue(())
             }
             ImportStatus::Finished(summary) => {
                 say_new(summary.takes_done, summary.last_done.as_ref(), out);
                 summary_lines(summary, hints)
                     .into_iter()
                     .for_each(|l| out(Output::Line(l)));
-                return Ok(Followed::Finished);
+                ControlFlow::Break(Followed::Finished)
             }
             ImportStatus::Stopped(progress) => {
                 say_new(progress.takes_done, progress.last_done.as_ref(), out);
                 stopped_lines(progress, hints)
                     .into_iter()
                     .for_each(|l| out(Output::Line(l)));
-                return Ok(Followed::Stopped);
+                ControlFlow::Break(Followed::Stopped)
             }
             ImportStatus::Failed { error, progress } => {
                 if let Some(progress) = progress {
@@ -774,21 +839,23 @@ pub(crate) fn follow(
                 failed_lines(error, progress.as_ref(), hints)
                     .into_iter()
                     .for_each(|l| out(Output::Line(l)));
-                return Ok(Followed::Failed);
+                ControlFlow::Break(Followed::Failed)
             }
             ImportStatus::Idle => {
                 out(Output::Line(format!(
                     "The node has no import running any more (was it restarted?); to resume, run {}",
                     hints.resume_command()
                 )));
-                return Ok(Followed::Failed);
+                ControlFlow::Break(Followed::Failed)
             }
         }
-        if !sleeper.sleep(POLL_INTERVAL) {
+    };
+    match poll(first, ask, sleeper, &mut step)? {
+        Polled::Done(followed) => Ok(followed),
+        Polled::Interrupted => {
             out(Output::Line(detached(hints)));
-            return Ok(Followed::Detached);
+            Ok(Followed::Detached)
         }
-        status = ask()?;
     }
 }
 

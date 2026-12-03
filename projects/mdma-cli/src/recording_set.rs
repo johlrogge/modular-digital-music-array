@@ -8,7 +8,7 @@
 
 use crate::ctx::Ctx;
 use crate::output::library_error;
-use crate::source::{source_call, source_with};
+use crate::source::{recordings_call, source_with};
 use color_eyre::eyre::eyre;
 use color_eyre::Result;
 use hicli::Arg;
@@ -21,7 +21,7 @@ use recordings_facts::{
     RecordingGenre, RecordingTitle,
 };
 use recordings_protocol::{RecordingsRequest, RecordingsResponse};
-use source_protocol::{Capability, SourceRequest, SourceResponse};
+use source_protocol::Capability;
 use std::io::Read;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -160,7 +160,8 @@ impl FromStr for CoverFile {
     }
 }
 
-/// The options of `mdma recordings set`, and the recording they are about.
+// No doc comment: a composed struct's doc is a heading above its rows, which would take them out
+// of "Available options" and leave only `--help` there.
 #[derive(Debug, PartialEq, Arg)]
 pub(crate) struct SetArgs {
     title: TitleArg,
@@ -290,15 +291,7 @@ pub(crate) fn set_on_node(
     id: RecordingId,
     fields: RecordingMetadata,
 ) -> Result<()> {
-    let response = source_call(
-        source,
-        name,
-        &SourceRequest::Recordings(RecordingsRequest::SetMetadata { id, fields }),
-        |response| match response {
-            SourceResponse::Recordings(response) => Some(response),
-            _ => None,
-        },
-    )?;
+    let response = recordings_call(source, name, RecordingsRequest::SetMetadata { id, fields })?;
     match response {
         RecordingsResponse::MetadataSet { .. } => Ok(()),
         RecordingsResponse::MetadataRefused { error } => Err(eyre!("{error}")),
@@ -344,6 +337,7 @@ mod tests {
         ctx_with_sources, failure_text, fake_source_answering, help, parses, run_arg, usage_error,
     };
     use pretty_assertions::assert_eq;
+    use source_protocol::{SourceRequest, SourceResponse};
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
@@ -528,16 +522,25 @@ mod tests {
     #[test]
     fn the_help_says_what_each_option_is_and_how_to_name_the_recording() {
         let text = help(&["recordings", "set", "--help"]);
+        // The id under "Available positional items", the options (with `--help`) under
+        // "Available options": not under a heading made of a struct's doc comment.
+        for heading in ["Available positional items:", "Available options:"] {
+            assert!(text.contains(heading), "{heading}: {text}");
+        }
+        let rows = text.split_whitespace().collect::<Vec<_>>().join(" ");
         for wanted in [
-            "--title",
-            "--artist",
-            "--genre",
-            "--date",
-            "--description",
-            "--cover",
-            "mdma recordings list",
-            "mdma recordings set",
+            "--title=TITLE What the recording is called",
+            "--artist=ARTIST Who made it",
+            "--genre=GENRE Its genre",
+            "--date=DATE The day it is published under, as YYYY-MM-DD",
+            "--description=TEXT A description, which may run over lines",
+            "--cover=FILE A cover image: a JPEG or PNG of at most 20 MB",
+            "ID The recording to change: the start of its id, as `mdma recordings list`",
+            "-h, --help",
         ] {
+            assert!(rows.contains(wanted), "{wanted}: {text}");
+        }
+        for wanted in ["mdma recordings list", "mdma recordings set"] {
             assert!(text.contains(wanted), "{wanted}: {text}");
         }
     }

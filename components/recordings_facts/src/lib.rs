@@ -5,12 +5,14 @@
 //! ([`facts`]), the recorder's naive clock ([`time`]) and the take store's paths ([`layout`]).
 //! The library stores the facts without reading them (ADR-035); readers decode them here.
 
+pub mod download_name;
 pub mod facts;
 pub mod layout;
 pub mod render_key;
 pub mod take_name;
 pub mod time;
 
+pub use download_name::download_file_name;
 pub use facts::{
     DateError, DecodeError, ImportRecord, PeakError, RecordedReading, RecordingArtist,
     RecordingCover, RecordingDate, RecordingDescription, RecordingGenre, RecordingMeasurements,

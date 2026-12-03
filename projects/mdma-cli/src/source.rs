@@ -206,6 +206,24 @@ pub(crate) fn source_call<T>(
     source_call_with(source, name, request, display_error, accept)
 }
 
+/// Send a recordings request to the source `name`, and answer as that source did: the one way
+/// every `mdma recordings` command asks (an error response is the failure, as in [`source_call`]).
+pub(crate) fn recordings_call(
+    source: &SourceClient,
+    name: &SourceName,
+    request: source_protocol::RecordingsRequest,
+) -> Result<source_protocol::RecordingsResponse> {
+    source_call(
+        source,
+        name,
+        &SourceRequest::Recordings(request),
+        |response| match response {
+            SourceResponse::Recordings(response) => Some(response),
+            _ => None,
+        },
+    )
+}
+
 /// Like [`source_call`], with `on_error` deciding how an error response is reported.
 /// A source that is not installed reads "source 'x' is not installed"
 /// (`SourceRequestError::NotInstalled`), whichever command asked.

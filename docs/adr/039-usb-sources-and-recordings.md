@@ -555,6 +555,25 @@ The node side of the recording export, in mdma-usb. The console route and `mdma 
 6. **`PartInfo` carries the PcmHash** the take store proved (`pcm_hash`, absent from an older node), which a render checks every part against; a part that is not a FLAC, has no identified audio or is gone from the take store is `PartNotReady { take, reason }`.
 7. **Packaging.** `ffmpeg` is a dependency of the `mdma-usb` package.
 
+## Amendment, 2026-12-03 (slice E6b: the download route and `mdma recordings export`)
+
+The last piece of the recording export: the console serves the file, and the CLI asks for the render, follows it and downloads it. §9.1 and §9.4 above are amended by:
+
+1. **The route** `GET /api/recordings/{id}/renders/{key}`:
+   - **400** for an id or a key that is not one (the key is 64 lowercase hex digits); the file is found by `TakeLayout::find_export`, under the node's music root, whatever its extension (the key does not say it);
+   - **200** or **206**: the file is served from disk by `ServeFile` (never read into memory), with the content type from the file's extension, `ETag: "<key hex>-<mtime nanoseconds>-<length>"` and `If-Range` honoured against it, and `Content-Disposition` carrying a friendly name. The ETag says which bytes, not only which render: a render of the same key made again (after an ffmpeg upgrade, say) may differ, and a resumed download must never splice two such files together. The friendly name is looked up in the library only for a request without `Range`;
+   - **409** `{error, status}` when there is no file and the recordings source (found by its `Recordings` capability, not its name) says the render running now is of this recording; `status` is the render's `RenderStatus`;
+   - **404** when there is no file and none is being made: an export a newer one of the recording superseded, or one never made. A source that cannot be asked is the same 404: the file is not there. The client renders again, which finds the export if nothing changed;
+   - the route is not gzipped (an `audio/` content type, which the compression predicate excludes), so `Content-Length` and `Range` stay true.
+2. **The download name** is `<artist> - <title>.<ext>`, `<title>.<ext>`, or `recording-<date>.<ext>` (the stated date, else the recorder's day), with what a file system refuses replaced by `_`. It is `recordings_facts::download_file_name`, one function that the console (for `Content-Disposition`, with RFC 6266 for non-ASCII) and the CLI (for the file it writes) both call, from the recording's metadata as the library has it. When the library cannot say, the console names the download after the file in `cache/`.
+3. **The CLI** `mdma recordings export <ID-PREFIX> [--format flac|wav|aiff|mp3] [--rate keep|44100|48000|88200|96000] [--depth keep|16|24] [--bitrate 128|192|256|320] [--normalize none|peak|peak:<dBFS>] [-o DIR]`:
+   - the four format flags parse together into one `ExportFormat`; an MP3 at `--rate 48000` or `keep` is `Mp3Rate::Auto`; the defaults are `ExportFormat::RECORDING_DEFAULT` and `Normalize::default()`;
+   - the id prefix is resolved against the library's own list, as `recordings set` does;
+   - before it starts it warns when the predicted file is over 4 GB: `pcm_output_size` for WAV and AIFF (from the parts' format and the recording's length), the bit rate times the length for MP3, nothing for FLAC;
+   - it sends `StartRender`, then asks `GetRenderStatus` every two seconds and matches each status to its request by recording, format and normalization (the last render's status stays, and another client may have started one since). Ctrl-C while it follows the render sends `StopRender`; Ctrl-C during the download (which never looks at the flag) ends the command at once with its default effect and keeps the part and its ETag to resume from. An export that Ctrl-C ended exits with code 130;
+   - when finished it downloads with `download_to` (resumable, `Range` + `If-Range`, renamed into place whole) into `DIR`. A **404** starts the render again once; a second is an error. A **409** is waited out (asking the render's status for the live line, then the route again; Ctrl-C there ends it without stopping a render that is not this command's);
+   - it prints the path (saying "Replaced" when a file of that name was there), the size and the gain applied, and warns when samples were clamped; a typed `RenderError` is said in words that name what to choose (`CoverUnsupported`: flac, aiff or mp3; `TooLarge`: flac). Every hint repeats the `--node` the user gave, and the "export again" hint repeats the whole request as explicit flags.
+
 ## Why
 
 - **One USB service** gives the device lifecycle one owner (identity, registry, mount state, eject). Roles stay composable components, and a build's capabilities follow from its components.

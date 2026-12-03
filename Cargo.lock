@@ -6334,6 +6334,7 @@ dependencies = [
  "playlist-import",
  "pretty_assertions",
  "recordings-facts",
+ "recordings-protocol",
  "rstest",
  "serde",
  "serde_json",
