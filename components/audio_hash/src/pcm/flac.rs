@@ -2,14 +2,15 @@
 //! STREAMINFO, then the audio frames) so the decoder never sees any other
 //! metadata or tags.
 
+use std::convert::Infallible;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use music_primitives::PcmHash;
 
 use super::{
-    AudioHashError, Channels, PcmHashError, PcmHasher, PcmInfo, SampleEncoding, SampleRate,
-    StoredBits, Unsupported,
+    AudioHashError, Channels, DecodeError, PartDigest, PcmHashError, PcmHasher, PcmInfo,
+    SampleEncoding, SampleRate, StoredBits, Unsupported,
 };
 use crate::tags::be_u32;
 use crate::{flac, Container};
@@ -68,42 +69,56 @@ fn parse_streaminfo(b: &[u8; STREAMINFO_LEN]) -> Result<StreamInfo, PcmHashError
     })
 }
 
-fn map_claxon(e: claxon::Error) -> PcmHashError {
-    match e {
+fn map_claxon<E>(e: claxon::Error) -> DecodeError<E> {
+    DecodeError::Audio(match e {
         claxon::Error::IoError(e) => PcmHashError::Container(AudioHashError::Io(e)),
         claxon::Error::FormatError(s) => PcmHashError::Decode(s),
         claxon::Error::Unsupported(s) => PcmHashError::Unsupported(Unsupported::FlacDecoder(s)),
-    }
+    })
+}
+
+/// Run a call into the decoder in a catch_unwind: a decoder bug must fail this one file, not
+/// the caller. Only the decoder is guarded: a panic in the caller's `on_block` is the caller's
+/// and goes on unwinding.
+fn guarded<T, E>(call: impl FnOnce() -> claxon::Result<T>) -> Result<T, DecodeError<E>> {
+    catch_unwind(AssertUnwindSafe(call))
+        .map_err(|_| DecodeError::Audio(PcmHashError::DecoderPanic))?
+        .map_err(map_claxon)
 }
 
 /// Decode every frame of `stream` into `hasher`, checking each block against
-/// STREAMINFO.
-fn decode<R: Read>(stream: R, si: &StreamInfo, hasher: &mut PcmHasher) -> Result<(), PcmHashError> {
-    let mut reader = claxon::FlacReader::new(stream).map_err(map_claxon)?;
+/// STREAMINFO, and hand each block, interleaved, to `on_block`.
+fn decode<R: Read, E>(
+    stream: R,
+    si: &StreamInfo,
+    hasher: &mut PcmHasher,
+    on_block: &mut impl FnMut(&[i32]) -> Result<(), E>,
+) -> Result<(), DecodeError<E>> {
+    let mut reader = guarded(|| claxon::FlacReader::new(stream))?;
     let mut frames = reader.blocks();
     let mut buf: Vec<i32> = Vec::new();
-    while let Some(block) = frames.read_next_or_eof(buf).map_err(map_claxon)? {
-        if block.channels() as usize != si.channels.count() {
-            return Err(PcmHashError::Decode(
-                "frame channel count differs from STREAMINFO",
-            ));
+    let mut interleaved: Vec<i32> = Vec::new();
+    let channels = si.channels.count();
+    while let Some(block) = guarded(|| frames.read_next_or_eof(buf))? {
+        if block.channels() as usize != channels {
+            return Err(PcmHashError::Decode("frame channel count differs from STREAMINFO").into());
         }
-        let planes: [&[i32]; 2] = [
-            block.channel(0),
-            block.channel(si.channels.count() as u32 - 1),
-        ];
-        // Mono: both entries are channel 0, only the first is written.
+        let planes: [&[i32]; 2] = [block.channel(0), block.channel(channels as u32 - 1)];
+        // Mono: both entries are channel 0, only the first is used.
+        let planes = &planes[..channels];
         if planes
             .iter()
-            .take(si.channels.count())
             .flat_map(|p| p.iter())
             .any(|&s| !si.bits.fits(s))
         {
-            return Err(PcmHashError::Decode(
-                "sample exceeds STREAMINFO bits per sample",
-            ));
+            return Err(PcmHashError::Decode("sample exceeds STREAMINFO bits per sample").into());
         }
-        hasher.write_planar(&planes[..si.channels.count()])?;
+        interleaved.clear();
+        for i in 0..planes[0].len() {
+            interleaved.extend(planes.iter().map(|p| p[i]));
+        }
+        hasher.write_interleaved(&interleaved);
+        on_block(&interleaved).map_err(DecodeError::Block)?;
         buf = block.into_buffer();
     }
     Ok(())
@@ -139,6 +154,21 @@ pub(crate) fn info<R: Read + Seek>(r: &mut R, file_len: u64) -> Result<PcmInfo, 
 }
 
 pub(crate) fn hash<R: Read + Seek>(r: &mut R, file_len: u64) -> Result<PcmHash, PcmHashError> {
+    match decode_blocks(r, file_len, |_| Ok::<(), Infallible>(())) {
+        Ok(digest) => Ok(digest.pcm_hash),
+        Err(DecodeError::Audio(e)) => Err(e),
+        Err(DecodeError::Block(never)) => match never {},
+    }
+}
+
+/// The one decode of a FLAC: every block, interleaved, goes to `on_block` as it is hashed, and
+/// the file is checked against its STREAMINFO (sample count, MD5) when the last block is read.
+/// A decoder panic is an error of this file; a panic of `on_block` is not caught.
+pub(crate) fn decode_blocks<R: Read + Seek, E>(
+    r: &mut R,
+    file_len: u64,
+    mut on_block: impl FnMut(&[i32]) -> Result<(), E>,
+) -> Result<PartDigest, DecodeError<E>> {
     let (audio, si_bytes, si) = load_streaminfo(r, file_len)?;
 
     let mut head = b"fLaC".to_vec();
@@ -151,27 +181,35 @@ pub(crate) fn hash<R: Read + Seek>(r: &mut R, file_len: u64) -> Result<PcmHash, 
     if si.md5 != [0u8; 16] {
         hasher = hasher.with_md5();
     }
-    // Decode in a catch_unwind: a decoder bug must fail this one file, not
-    // the caller.
-    catch_unwind(AssertUnwindSafe(|| decode(stream, &si, &mut hasher)))
-        .map_err(|_| PcmHashError::DecoderPanic)??;
+    decode(stream, &si, &mut hasher, &mut on_block)?;
     let digest = hasher.finish()?;
 
     if digest.frames == 0 {
-        return Err(PcmHashError::no_audio());
+        return Err(PcmHashError::no_audio().into());
     }
     if si.total_samples != 0 && si.total_samples != digest.frames {
         return Err(PcmHashError::SampleCountMismatch {
             declared: si.total_samples,
             decoded: digest.frames,
-        });
+        }
+        .into());
     }
     if let Some(md5) = digest.md5 {
         if md5 != si.md5 {
-            return Err(PcmHashError::Md5Mismatch);
+            return Err(PcmHashError::Md5Mismatch.into());
         }
     }
-    Ok(digest.hash)
+    Ok(PartDigest {
+        info: PcmInfo {
+            container: C,
+            channels: si.channels.count() as u8,
+            sample_rate: si.rate.get(),
+            frames: digest.frames,
+            bits_per_sample: si.bits.get(),
+            encoding: SampleEncoding::Other(*b"flac"),
+        },
+        pcm_hash: digest.hash,
+    })
 }
 
 #[cfg(test)]

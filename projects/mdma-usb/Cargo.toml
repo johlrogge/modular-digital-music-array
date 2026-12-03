@@ -21,6 +21,8 @@ media-client = { workspace = true }
 music-facts = { workspace = true }
 music-primitives = { workspace = true }
 recorder-import = { workspace = true }
+# render job (ADR-039 §9.3, export E6); unused until then
+recording-render = { workspace = true }
 recordings-facts = { workspace = true }
 recordings-protocol = { workspace = true }
 removable-media = { workspace = true }
@@ -29,7 +31,7 @@ source-protocol = { workspace = true }
 service = { workspace = true }
 storage_primitives = { workspace = true }
 take-store = { workspace = true }
-nng = { workspace = true }
+nng ={ workspace = true }
 nng-transport = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

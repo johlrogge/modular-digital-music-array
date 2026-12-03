@@ -9,6 +9,10 @@ license = "MIT"
 [package.metadata.polylith]
 interface = "lossless-encoder"
 
+[features]
+# `testing::script` and `testing::saying`: stand-ins for the `flac` program.
+test-support = []
+
 [dependencies]
 audio-hash = { workspace = true }
 audio-metadata = { workspace = true }
