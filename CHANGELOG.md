@@ -4,11 +4,13 @@ All notable changes to MDMA are documented here.
 
 ---
 
-## [Unreleased]
+## [0.50.1] — 2026-12-03
 
 ### Changed
 
-- Peak normalization never lowers the level. It only raises it until the peak reaches the target; a recording whose peak is already at or above the target is left exactly as recorded (0 dB, bit-exact, no dither). The default peak target is now -1 dBFS, not -3. `mdma recordings export` says "Level unchanged (peak already at or above -1 dBFS)" when nothing was applied.
+- Peak normalization now only raises the level, never lowers it. A recording whose peak is already at or above the target is exported bit-exact: left exactly as recorded (0 dB, no dither).
+- The default peak target is now -1 dBFS, not -3.
+- `mdma recordings export` says "Level unchanged (peak already at or above -1 dBFS)" instead of a gain when nothing was applied.
 
 ---
 
