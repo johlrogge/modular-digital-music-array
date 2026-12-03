@@ -1,5 +1,6 @@
 use std::io::Read;
 use std::num::NonZeroUsize;
+#[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -329,7 +330,7 @@ fn wait(
     let Some(cancel) = cancel else {
         return child.wait().map_err(TranscoderError::Io);
     };
-    let pidfd = PidFd::of(child);
+    let pause = Pause::of(child);
     loop {
         if cancel() {
             let _ = child.kill();
@@ -338,17 +339,49 @@ fn wait(
         }
         match child.try_wait().map_err(TranscoderError::Io)? {
             Some(status) => return Ok(status),
-            None => match &pidfd {
-                Some(pidfd) => pidfd.wait_up_to(CANCEL_POLL),
-                None => std::thread::sleep(CANCEL_POLL),
-            },
+            None => pause.wait_up_to(CANCEL_POLL),
         }
     }
 }
 
+/// How a short wait between two looks at a child is spent: on Linux a `poll` on the child's
+/// pidfd where the kernel gives one, everywhere else a plain sleep.
+#[cfg(target_os = "linux")]
+struct Pause(Option<PidFd>);
+
+#[cfg(target_os = "linux")]
+impl Pause {
+    fn of(child: &Child) -> Self {
+        Pause(PidFd::of(child))
+    }
+
+    fn wait_up_to(&self, timeout: Duration) {
+        match &self.0 {
+            Some(pidfd) => pidfd.wait_up_to(timeout),
+            None => std::thread::sleep(timeout),
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+struct Pause;
+
+#[cfg(not(target_os = "linux"))]
+impl Pause {
+    fn of(_child: &Child) -> Self {
+        Pause
+    }
+
+    fn wait_up_to(&self, timeout: Duration) {
+        std::thread::sleep(timeout);
+    }
+}
+
 /// A file descriptor that becomes readable when a child process ends (Linux 5.3 and later).
+#[cfg(target_os = "linux")]
 struct PidFd(OwnedFd);
 
+#[cfg(target_os = "linux")]
 impl PidFd {
     /// The pidfd of `child`, or `None` where the kernel will not give one.
     fn of(child: &Child) -> Option<Self> {

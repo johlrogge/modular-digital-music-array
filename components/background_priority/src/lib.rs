@@ -16,18 +16,32 @@
 use std::process::Command;
 
 /// `IOPRIO_WHO_PROCESS`: the id names a process or, with `0`, the calling thread.
+#[cfg(target_os = "linux")]
 const IOPRIO_WHO_PROCESS: libc::c_long = 1;
 /// The I/O priority class shift, and the idle class (`IOPRIO_CLASS_IDLE`).
+#[cfg(target_os = "linux")]
 const IOPRIO_CLASS_SHIFT: libc::c_long = 13;
+#[cfg(target_os = "linux")]
 const IOPRIO_CLASS_IDLE: libc::c_long = 3;
 /// What `ioprio_set` is given for the idle class.
+#[cfg(target_os = "linux")]
 const IOPRIO_IDLE: libc::c_long = IOPRIO_CLASS_IDLE << IOPRIO_CLASS_SHIFT;
 
 /// The lowest CPU priority.
+#[cfg(target_os = "linux")]
 const NICE_LOWEST: libc::c_int = 19;
 
 /// Lower the priority of the calling thread: nice 19, and the idle I/O class. A failure is a
 /// warning, never an error: work at normal priority is slower for the others, not wrong.
+///
+/// Linux only: elsewhere this does nothing. The jobs that call it run on the Linux node; the
+/// macOS command line only links the component.
+#[cfg(not(target_os = "linux"))]
+pub fn lower_this_thread() {}
+
+/// Lower the priority of the calling thread: nice 19, and the idle I/O class. A failure is a
+/// warning, never an error: work at normal priority is slower for the others, not wrong.
+#[cfg(target_os = "linux")]
 pub fn lower_this_thread() {
     // SAFETY: `gettid` takes no arguments and cannot fail.
     let tid = unsafe { libc::syscall(libc::SYS_gettid) } as libc::id_t;
@@ -56,9 +70,16 @@ pub fn lower_this_thread() {
     }
 }
 
+/// Have `command`'s child start at nice 19 and in the idle I/O class.
+///
+/// Linux only: elsewhere this does nothing, as the child is only run on the Linux node.
+#[cfg(not(target_os = "linux"))]
+pub fn lower_child(_command: &mut Command) {}
+
 /// Have `command`'s child start at nice 19 and in the idle I/O class. Lowering is always
 /// allowed; a failure is ignored (there is nothing safe to do between fork and exec but carry
 /// on, and the program at normal priority is slower for the others, not wrong).
+#[cfg(target_os = "linux")]
 pub fn lower_child(command: &mut Command) {
     use std::os::unix::process::CommandExt;
 
@@ -84,7 +105,8 @@ pub fn lower_child(command: &mut Command) {
     }
 }
 
-/// What the tests read back from the kernel.
+/// What the tests read back from the kernel (Linux only).
+#[cfg(target_os = "linux")]
 pub mod read {
     use super::*;
 
@@ -115,7 +137,7 @@ pub mod read {
     pub const IDLE: libc::c_long = IOPRIO_IDLE;
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
