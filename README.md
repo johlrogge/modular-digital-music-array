@@ -78,7 +78,8 @@ mdma usb show DR-40X                # a kernel name (sda1) or a label, any case
 # Import a registered DR-40X card (runs on the node, idle priority) — new in 0.46.0
 # Needs flac >= 1.5 (mdma-usb, mdma-library). flac uses cores-1 when nothing plays, one core while a
 # deck plays (mdma-usb --playback-socket, default ipc:///run/mdma/playback.sock).
-mdma recordings import              # per-take copy speed, ETA from overall rate; Ctrl-C detaches
+mdma recordings import              # "take ~X left · all ~Y left", "(N encoding)" while copying; Ctrl-C detaches
+mdma recordings import --take FILE  # one recording (all chained parts of it), not the whole card — new in 0.49.0
 mdma recordings import --status
 mdma recordings import --stop       # abandons a copy in progress; an encode in progress finishes
 mdma recordings list                # by recorder-clock time; --json for scripts
@@ -297,7 +298,7 @@ Quick install is at the [top](#install). Every `vX.Y.Z` release publishes `mdma-
 
 ```bash
 # Install a specific release
-curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s v0.48.0
+curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s v0.49.0
 
 # Install to a user-writable location (no sudo)
 curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | MDMA_INSTALL_DIR=~/.local/bin bash
