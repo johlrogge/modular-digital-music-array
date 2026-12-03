@@ -5,7 +5,7 @@
 # only thing the console runs through sudo) and /etc/sudoers.d/mdma-console (root:root 0440).
 # INSTALL creates /var/log/mdma-update and removes the sudoers drop-in if visudo rejects it.
 pkgname=mdma-console
-version=0.50.0
+version=0.50.1
 revision=1
 archs="aarch64"
 depends="ffmpeg sudo"
