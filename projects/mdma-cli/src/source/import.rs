@@ -1,3 +1,4 @@
+use crate::ctx::Ctx;
 use crate::output::{lost_contact, success_unless};
 use crate::source::import_status_command;
 use color_eyre::Result;
@@ -136,6 +137,7 @@ pub(crate) fn finish_import(status: &ImportJobStatus) -> Success {
 
 /// Poll the server until `job_id` finishes, then print its report.
 pub(crate) fn follow_import_job(
+    ctx: &Ctx,
     source: &SourceClient,
     name: &SourceName,
     job_id: u64,
@@ -167,6 +169,7 @@ pub(crate) fn follow_import_job(
             PollFlow::Finished(status) => return Ok(finish_import(&status)),
             PollFlow::GiveUp => {
                 return Err(lost_import_job(
+                    ctx,
                     name.as_str(),
                     job_id,
                     last_error.as_deref(),
@@ -177,11 +180,16 @@ pub(crate) fn follow_import_job(
 }
 
 /// The failure for an import job whose status could not be polled any more.
-fn lost_import_job(name: &str, job_id: u64, last_error: Option<&str>) -> color_eyre::Report {
+fn lost_import_job(
+    ctx: &Ctx,
+    name: &str,
+    job_id: u64,
+    last_error: Option<&str>,
+) -> color_eyre::Report {
     lost_contact(
         &format!("the import job {job_id}"),
         &last_error.unwrap_or("no status for the job"),
-        &import_status_command(name),
+        &import_status_command(ctx, name),
     )
 }
 
@@ -218,18 +226,26 @@ mod tests {
 
     #[test]
     fn lost_import_job_names_the_job_the_cause_and_how_to_check() {
-        let text = |cause| {
-            crate::test_support::failure_text::<()>(Err(lost_import_job("bandcamp", 7, cause)))
+        let text = |node, cause| {
+            let ctx = crate::test_support::ctx_named(node);
+            crate::test_support::failure_text::<()>(Err(lost_import_job(
+                &ctx, "bandcamp", 7, cause,
+            )))
         };
         assert_eq!(
-            text(Some("timed out")),
+            text(None, Some("timed out")),
             "Lost contact with the import job 7 (timed out); \
              check later with 'mdma source bandcamp import-status'"
         );
         assert_eq!(
-            text(None),
+            text(None, None),
             "Lost contact with the import job 7 (no status for the job); \
              check later with 'mdma source bandcamp import-status'"
+        );
+        assert_eq!(
+            text(Some("mdma-stage2.local"), None),
+            "Lost contact with the import job 7 (no status for the job); check later with \
+             'mdma --node mdma-stage2.local source bandcamp import-status'"
         );
     }
 

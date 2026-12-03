@@ -21,27 +21,33 @@ pub(crate) struct BinIdArg(pub BinId);
 #[arg(long = "as", metavar = "NAME")]
 pub(crate) struct RestoreAs(pub Option<NewPlaylistArg>);
 
-/// The library's answer, `accept`ed, with the bin's refusals in their own words.
-/// A reply `accept` declines is unexpected.
+/// The command of the bin, as a hint tells the user to run it: `mdma [--node N] playlist bin`.
+pub(crate) fn bin_command(ctx: &Ctx) -> String {
+    ctx.command("playlist bin")
+}
+
+/// The library's answer, `accept`ed, with the bin's refusals in their own words (`bin` is the
+/// bin's command, for the hints). A reply `accept` declines is unexpected.
 fn bin_answer<T>(
     reply: Result<LibraryResponse, ClientError>,
     accept: impl FnOnce(LibraryResponse) -> Option<T>,
+    bin: &str,
 ) -> Result<T> {
     let response = match reply {
-        Ok(LibraryResponse::Error(e)) => return Err(bin_error(ClientError::Protocol(e))),
+        Ok(LibraryResponse::Error(e)) => return Err(bin_error(ClientError::Protocol(e), bin)),
         Ok(response) => response,
-        Err(e) => return Err(bin_error(e)),
+        Err(e) => return Err(bin_error(e, bin)),
     };
     accept(response).ok_or_else(|| unexpected_response("library"))
 }
 
-fn bin_error(err: ClientError) -> color_eyre::Report {
+fn bin_error(err: ClientError, bin: &str) -> color_eyre::Report {
     match err {
         ClientError::Protocol(ProtocolError::PlaylistAlreadyExists { name }) => eyre!(
             "A playlist named '{name}' already exists; restore under another name with --as <name>"
         ),
         ClientError::Protocol(ProtocolError::BinEntryNotFound { id }) => {
-            eyre!("'{id}' is not in the bin; list the bin with: mdma playlist bin ls")
+            eyre!("'{id}' is not in the bin; list the bin with: {bin} ls")
         }
         other => library_error(other),
     }
@@ -71,13 +77,18 @@ fn accept_binned(response: LibraryResponse) -> Option<Binned> {
 /// Move `name` to the bin as it is now (read its version, then bin at that version),
 /// and give the id it is under. A playlist that changed in between is not binned.
 /// A node that does not know `PlaylistBin` refuses, and deletes nothing.
-pub(crate) fn bin_playlist(library: &LibraryBackend, name: &PlaylistName) -> Result<BinId> {
+pub(crate) fn bin_playlist(
+    library: &LibraryBackend,
+    name: &PlaylistName,
+    bin: &str,
+) -> Result<BinId> {
     let version = bin_answer(
         library.request(&LibraryRequest::PlaylistSnapshot { name: name.clone() }),
         |response| match response {
             LibraryResponse::PlaylistSnapshot(snapshot) => Some(snapshot.version),
             _ => None,
         },
+        bin,
     )?;
     let binned = bin_answer(
         library.request(&LibraryRequest::PlaylistBin {
@@ -85,6 +96,7 @@ pub(crate) fn bin_playlist(library: &LibraryBackend, name: &PlaylistName) -> Res
             version,
         }),
         accept_binned,
+        bin,
     )?;
     match binned {
         Binned::Id(id) => Ok(id),
@@ -99,6 +111,7 @@ pub(crate) fn restore_playlist(
     library: &LibraryBackend,
     id: BinId,
     as_name: Option<PlaylistName>,
+    bin: &str,
 ) -> Result<PlaylistName> {
     bin_answer(
         library.request(&LibraryRequest::PlaylistRestore { id, as_name }),
@@ -106,12 +119,13 @@ pub(crate) fn restore_playlist(
             LibraryResponse::PlaylistRestored { name } => Some(name),
             _ => None,
         },
+        bin,
     )
 }
 
 /// What `playlist rm` says: where the playlist went and how to get it back.
-pub(crate) fn binned_message(name: &PlaylistName, id: &BinId) -> String {
-    format!("Moved '{name}' to the bin (id {id}). Restore with: mdma playlist bin restore {id}")
+pub(crate) fn binned_message(name: &PlaylistName, id: &BinId, bin: &str) -> String {
+    format!("Moved '{name}' to the bin (id {id}). Restore with: {bin} restore {id}")
 }
 
 /// One line of `playlist bin ls`: id, name, binned time, track count. Plain text,
@@ -142,7 +156,11 @@ where
 #[hicli::command]
 pub(crate) fn ls(ctx: &Ctx) -> Result<()> {
     let library = ctx.node().library()?;
-    let entries = bin_answer(library.request(&LibraryRequest::BinList), accept_entries)?;
+    let entries = bin_answer(
+        library.request(&LibraryRequest::BinList),
+        accept_entries,
+        &bin_command(ctx),
+    )?;
     if entries.is_empty() {
         eprintln!("The bin is empty");
     }
@@ -167,7 +185,7 @@ pub(crate) fn ls(ctx: &Ctx) -> Result<()> {
 pub(crate) fn restore(as_name: RestoreAs, id: BinIdArg, ctx: &Ctx) -> Result<()> {
     let library = ctx.node().library()?;
     let as_name = as_name.0.map(|NewPlaylistArg(name)| name);
-    let name = restore_playlist(&library, id.0, as_name)?;
+    let name = restore_playlist(&library, id.0, as_name, &bin_command(ctx))?;
     eprintln!("Restored playlist '{name}'");
     Ok(())
 }
@@ -182,6 +200,7 @@ pub(crate) fn purge(id: BinIdArg, ctx: &Ctx) -> Result<()> {
     bin_answer(
         library.request(&LibraryRequest::BinPurge { id: id.clone() }),
         super::accept_pong,
+        &bin_command(ctx),
     )?;
     eprintln!("Purged '{id}'");
     Ok(())
@@ -212,6 +231,7 @@ pub(crate) fn empty(yes: Yes, ctx: &Ctx) -> hicli::Outcome {
     bin_answer(
         library.request(&LibraryRequest::BinEmpty),
         super::accept_pong,
+        &bin_command(ctx),
     )?;
     eprintln!("Emptied the bin");
     Ok(())
@@ -325,8 +345,36 @@ mod tests {
     #[test]
     fn rm_says_where_the_playlist_went_and_how_to_restore_it() {
         assert_eq!(
-            binned_message(&name("x"), &id("x.1763470000123")),
+            binned_message(&name("x"), &id("x.1763470000123"), BIN),
             "Moved 'x' to the bin (id x.1763470000123). Restore with: mdma playlist bin restore x.1763470000123"
+        );
+    }
+
+    /// The bin's command, as the hints repeat it.
+    const BIN: &str = "mdma playlist bin";
+
+    #[test]
+    fn the_bin_command_repeats_the_node_given_on_the_command_line() {
+        use crate::test_support::ctx_named;
+        assert_eq!(bin_command(&ctx_named(None)), BIN);
+        let named = bin_command(&ctx_named(Some("mdma-stage2.local")));
+        assert_eq!(named, "mdma --node mdma-stage2.local playlist bin");
+        assert_eq!(
+            binned_message(&name("x"), &id("x.1"), &named),
+            "Moved 'x' to the bin (id x.1). Restore with: \
+             mdma --node mdma-stage2.local playlist bin restore x.1"
+        );
+        let text = failure_text(bin_answer(
+            Ok(LibraryResponse::Error(ProtocolError::BinEntryNotFound {
+                id: "x.42".into(),
+            })),
+            super::super::accept_pong,
+            &named,
+        ));
+        assert_eq!(
+            text,
+            "'x.42' is not in the bin; list the bin with: \
+             mdma --node mdma-stage2.local playlist bin ls"
         );
     }
 
@@ -354,7 +402,7 @@ mod tests {
     }
 
     fn answer(reply: Result<LibraryResponse, ClientError>) -> Result<()> {
-        bin_answer(reply, super::super::accept_pong)
+        bin_answer(reply, super::super::accept_pong, BIN)
     }
 
     #[test]
@@ -392,7 +440,7 @@ mod tests {
     #[test]
     fn a_reply_that_is_not_accepted_is_unexpected() {
         assert_eq!(
-            failure_text(bin_answer(Ok(LibraryResponse::Pong), accept_entries)),
+            failure_text(bin_answer(Ok(LibraryResponse::Pong), accept_entries, BIN)),
             "Unexpected response from library"
         );
     }
@@ -403,6 +451,7 @@ mod tests {
         let got = bin_answer(
             Ok(LibraryResponse::BinEntries(sent.clone())),
             accept_entries,
+            BIN,
         );
         assert_eq!(got.unwrap(), sent);
     }
@@ -444,11 +493,12 @@ mod tests {
     #[test]
     fn rm_bins_the_playlist_and_gives_the_exact_id() {
         let (fake, _dir) = stub_fake();
-        let binned = bin_playlist(&fake.library, &name("x")).unwrap();
+        let binned = bin_playlist(&fake.library, &name("x"), BIN).unwrap();
         assert_eq!(binned.name(), &name("x"));
         let listed = bin_answer(
             fake.library.request(&LibraryRequest::BinList),
             accept_entries,
+            BIN,
         );
         assert_eq!(
             listed
@@ -464,7 +514,7 @@ mod tests {
     fn rm_of_a_missing_playlist_fails_as_usual() {
         let (fake, _dir) = stub_fake();
         assert_eq!(
-            failure_text(bin_playlist(&fake.library, &name("nope"))),
+            failure_text(bin_playlist(&fake.library, &name("nope"), BIN)),
             "playlist not found: nope"
         );
     }
@@ -492,7 +542,7 @@ mod tests {
             }
         });
         assert_eq!(
-            failure_text(bin_playlist(&fake.library, &name("x"))),
+            failure_text(bin_playlist(&fake.library, &name("x"), BIN)),
             "'x' changed while it was being removed; nothing was binned. Run the command again"
         );
         let asked = asked.lock().unwrap();
@@ -521,7 +571,7 @@ mod tests {
             }
         });
         assert_eq!(
-            failure_text(bin_playlist(&fake.library, &name("x"))),
+            failure_text(bin_playlist(&fake.library, &name("x"), BIN)),
             mdma_client::upgrade_node_text("CLI")
         );
         assert!(asked
@@ -534,14 +584,14 @@ mod tests {
     #[test]
     fn restore_puts_the_playlist_back_under_its_name_or_another() {
         let (fake, _dir) = stub_fake();
-        let first = bin_playlist(&fake.library, &name("x")).unwrap();
+        let first = bin_playlist(&fake.library, &name("x"), BIN).unwrap();
         assert_eq!(
-            restore_playlist(&fake.library, first, None).unwrap(),
+            restore_playlist(&fake.library, first, None, BIN).unwrap(),
             name("x")
         );
-        let second = bin_playlist(&fake.library, &name("x")).unwrap();
+        let second = bin_playlist(&fake.library, &name("x"), BIN).unwrap();
         assert_eq!(
-            restore_playlist(&fake.library, second, Some(name("y"))).unwrap(),
+            restore_playlist(&fake.library, second, Some(name("y")), BIN).unwrap(),
             name("y")
         );
     }
@@ -549,14 +599,14 @@ mod tests {
     #[test]
     fn restore_onto_a_taken_name_says_to_use_as() {
         let (fake, _dir) = stub_fake();
-        let binned = bin_playlist(&fake.library, &name("x")).unwrap();
+        let binned = bin_playlist(&fake.library, &name("x"), BIN).unwrap();
         let again = fake.library.request(&LibraryRequest::PlaylistNew {
             name: name("x"),
             content: String::new(),
         });
         assert!(again.is_ok(), "{again:?}");
         assert_eq!(
-            failure_text(restore_playlist(&fake.library, binned, None)),
+            failure_text(restore_playlist(&fake.library, binned, None, BIN)),
             "A playlist named 'x' already exists; restore under another name with --as <name>"
         );
     }
@@ -565,7 +615,7 @@ mod tests {
     fn restore_of_an_id_not_in_the_bin_says_so() {
         let (fake, _dir) = stub_fake();
         assert_eq!(
-            failure_text(restore_playlist(&fake.library, id("x.42"), None)),
+            failure_text(restore_playlist(&fake.library, id("x.42"), None, BIN)),
             "'x.42' is not in the bin; list the bin with: mdma playlist bin ls"
         );
     }

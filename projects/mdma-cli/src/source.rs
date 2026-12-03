@@ -754,7 +754,7 @@ pub(crate) fn check_updates(source: SourceArg, apply: Apply, ctx: &Ctx) -> Resul
     } else {
         println!("Run with --apply to resync stale items, or resync individually with:");
         for id in &stale_ids {
-            println!("  {}", resync_command(name.as_str(), id));
+            println!("  {}", resync_command(ctx, name.as_str(), id));
         }
     }
 
@@ -826,21 +826,21 @@ pub(crate) fn playlists(source: SourceArg, ctx: &Ctx) -> Result<()> {
 }
 
 /// The command hinted at to follow an import job (name first, as parsed).
-pub(crate) fn import_status_command(source: &str) -> String {
-    format!("mdma source {} import-status", source)
+pub(crate) fn import_status_command(ctx: &Ctx, source: &str) -> String {
+    ctx.command(&format!("source {source} import-status"))
 }
 
 /// The command hinted at to force-resync one item.
-fn resync_command(source: &str, identifier: &str) -> String {
-    format!("mdma source {} resync {}", source, identifier)
+fn resync_command(ctx: &Ctx, source: &str, identifier: &str) -> String {
+    ctx.command(&format!("source {source} resync {identifier}"))
 }
 
 /// Message for a refused import: another job holds the single import slot.
-fn import_not_started_message(source: &str, running_job_id: u64) -> String {
+fn import_not_started_message(ctx: &Ctx, source: &str, running_job_id: u64) -> String {
     format!(
         "Import NOT started: job {} is already running (see '{}')",
         running_job_id,
-        import_status_command(source)
+        import_status_command(ctx, source)
     )
 }
 
@@ -885,7 +885,7 @@ pub(crate) fn import_playlist(
             // The running job may be a different playlist or a dry run, so
             // following it would report someone else's result as ours.
             SourceError::ImportInProgress { job_id } => {
-                eyre!("{}", import_not_started_message(name.as_str(), job_id))
+                eyre!("{}", import_not_started_message(ctx, name.as_str(), job_id))
             }
             e => playlist_source_error(name.as_str(), "playlist import", &e),
         },
@@ -899,11 +899,11 @@ pub(crate) fn import_playlist(
     if no_wait {
         println!(
             "Check progress with '{}'",
-            import_status_command(name.as_str())
+            import_status_command(ctx, name.as_str())
         );
         return Ok(Success::OK);
     }
-    follow_import_job(&source, name, job_id)
+    follow_import_job(ctx, &source, name, job_id)
 }
 
 /// Show the current or last playlist import job, following it while running
@@ -931,7 +931,7 @@ pub(crate) fn import_status(source: SourceArg, ctx: &Ctx) -> Result<Success> {
         Some(status) if is_terminal_phase(&status.phase) => Ok(finish_import(&status)),
         Some(status) => {
             println!("Import job {} is running", status.job_id);
-            follow_import_job(&source, name, status.job_id)
+            follow_import_job(ctx, &source, name, status.job_id)
         }
     }
 }
@@ -940,7 +940,7 @@ pub(crate) fn import_status(source: SourceArg, ctx: &Ctx) -> Result<Success> {
 mod tests {
     use super::*;
 
-    use crate::test_support::{help, parses, run_arg, usage_error};
+    use crate::test_support::{ctx_named, help, parses, run_arg, usage_error};
 
     #[test]
     fn source_positional_arg_parsers_read_one_word() {
@@ -1208,9 +1208,20 @@ mod tests {
 
     #[test]
     fn refused_import_message_says_not_started_and_names_the_running_job() {
+        let short = ctx_named(None);
         assert_eq!(
-            import_not_started_message("bandcamp", 7),
+            import_not_started_message(&short, "bandcamp", 7),
             "Import NOT started: job 7 is already running (see 'mdma source bandcamp import-status')"
+        );
+        let named = ctx_named(Some("mdma-stage2.local"));
+        assert_eq!(
+            import_not_started_message(&named, "bandcamp", 7),
+            "Import NOT started: job 7 is already running \
+             (see 'mdma --node mdma-stage2.local source bandcamp import-status')"
+        );
+        assert_eq!(
+            resync_command(&named, "bandcamp", "p123"),
+            "mdma --node mdma-stage2.local source bandcamp resync p123"
         );
     }
 
@@ -1223,20 +1234,22 @@ mod tests {
 
     #[test]
     fn import_status_hint_parses_to_import_status_for_that_source() {
+        let ctx = ctx_named(None);
         for src in ["bandcamp", "beatport"] {
             assert_eq!(
-                hinted_path(&import_status_command(src)),
+                hinted_path(&import_status_command(&ctx, src)),
                 ["source", "import-status"]
             );
             // The refusal message embeds the same hint.
-            assert!(import_not_started_message(src, 1).contains(&import_status_command(src)));
+            assert!(import_not_started_message(&ctx, src, 1)
+                .contains(&import_status_command(&ctx, src)));
         }
     }
 
     #[test]
     fn resync_hint_parses_to_resync_for_that_source() {
         assert_eq!(
-            hinted_path(&resync_command("bandcamp", "p123")),
+            hinted_path(&resync_command(&ctx_named(None), "bandcamp", "p123")),
             ["source", "resync"]
         );
     }

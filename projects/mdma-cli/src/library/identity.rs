@@ -82,8 +82,12 @@ fn check_duration_honoured(
 }
 
 /// The failure for a backfill whose status could not be polled any more.
-fn lost_contact_with_library(cause: &dyn std::fmt::Display) -> color_eyre::Report {
-    lost_contact("the library service", cause, "mdma library identity status")
+fn lost_contact_with_library(ctx: &Ctx, cause: &dyn std::fmt::Display) -> color_eyre::Report {
+    lost_contact(
+        "the library service",
+        cause,
+        &ctx.command("library identity status"),
+    )
 }
 
 /// Compute identity hashes (and with --duration the exact length) for tracks that lack them
@@ -119,7 +123,10 @@ pub(crate) fn backfill(args: BackfillArgs, ctx: &Ctx) -> Result<()> {
         }
     }
     if no_wait {
-        println!("Check progress with 'mdma library identity status'");
+        println!(
+            "Check progress with '{}'",
+            ctx.command("library identity status")
+        );
         return Ok(());
     }
 
@@ -141,7 +148,7 @@ pub(crate) fn backfill(args: BackfillArgs, ctx: &Ctx) -> Result<()> {
             Err(e) => {
                 failures += 1;
                 if failures >= IDENTITY_POLL_MAX_FAILURES {
-                    return Err(lost_contact_with_library(&e));
+                    return Err(lost_contact_with_library(ctx, &e));
                 }
             }
         }
@@ -165,8 +172,8 @@ pub(crate) fn cancel(ctx: &Ctx) -> Result<()> {
     let library = ctx.node().library()?;
     match library.identity_backfill_cancel().map_err(display_error)? {
         IdentityBackfillStatus::Running(_) => println!(
-            "Cancelling after the current track; progress is kept. \
-             Run 'mdma library identity backfill' again to resume."
+            "Cancelling after the current track; progress is kept. Run '{}' again to resume.",
+            ctx.command("library identity backfill")
         ),
         s => println!("Nothing to cancel. {}", format_identity_status(&s)),
     }
@@ -177,16 +184,25 @@ pub(crate) fn cancel(ctx: &Ctx) -> Result<()> {
 mod tests {
     use super::*;
 
-    use crate::test_support::{failure_text, parses, run_arg};
+    use crate::test_support::{ctx_named, failure_text, parses, run_arg};
 
     use pretty_assertions::assert_eq;
 
     #[test]
     fn lost_contact_says_why_and_how_to_check() {
         assert_eq!(
-            failure_text::<()>(Err(lost_contact_with_library(&"timed out"))),
+            failure_text::<()>(Err(lost_contact_with_library(
+                &ctx_named(None),
+                &"timed out"
+            ))),
             "Lost contact with the library service (timed out); \
              check later with 'mdma library identity status'"
+        );
+        let named = ctx_named(Some("mdma-stage2.local"));
+        assert_eq!(
+            failure_text::<()>(Err(lost_contact_with_library(&named, &"timed out"))),
+            "Lost contact with the library service (timed out); check later with \
+             'mdma --node mdma-stage2.local library identity status'"
         );
     }
 

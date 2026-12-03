@@ -23,6 +23,22 @@ fn admin_call_ok(admin: &GatewayClient, request: &AdminRequest) -> Result<()> {
     admin_call(admin, request, accept_ok)
 }
 
+/// What `service-mode status` says when service mode is not armed, with the command that arms it.
+fn not_armed_line(ctx: &Ctx) -> String {
+    format!(
+        "Service mode:      not armed. Use `{}` to arm it.",
+        ctx.command("admin service-mode enable")
+    )
+}
+
+/// What `service-mode enable` says about entering service mode.
+fn reboot_line(ctx: &Ctx) -> String {
+    format!(
+        "Reboot the device with `{}` (or `sudo reboot`) to enter service mode.",
+        ctx.command("admin reboot")
+    )
+}
+
 /// Service mode subcommands (EEPROM boot order)
 #[hicli::group]
 mod service_mode {
@@ -59,10 +75,7 @@ mod service_mode {
         if service_mode_armed {
             println!("Service mode:      ARMED — next reboot will land on the beacon SD");
         } else {
-            println!(
-                "Service mode:      not armed. \
-                 Use `mdma admin service-mode enable` to arm it."
-            );
+            println!("{}", not_armed_line(ctx));
         }
         println!("PCIE_PROBE:        {}", pcie_probe);
         Ok(())
@@ -74,10 +87,7 @@ mod service_mode {
         let admin = ctx.node().admin()?;
         admin_call_ok(&admin, &AdminRequest::ServiceModeEnable)?;
         println!("Service mode armed.");
-        println!(
-            "Reboot the device with `mdma admin reboot` (or `sudo reboot`) \
-             to enter service mode."
-        );
+        println!("{}", reboot_line(ctx));
         Ok(())
     }
 
@@ -128,6 +138,32 @@ mod tests {
     use crate::test_support::{parses, run_arg};
 
     use super::Force;
+
+    #[test]
+    fn the_service_mode_hints_repeat_the_node_given_on_the_command_line() {
+        use super::{not_armed_line, reboot_line};
+        use crate::test_support::ctx_named;
+        let short = ctx_named(None);
+        let named = ctx_named(Some("mdma-stage2.local"));
+        assert_eq!(
+            not_armed_line(&short),
+            "Service mode:      not armed. Use `mdma admin service-mode enable` to arm it."
+        );
+        assert_eq!(
+            not_armed_line(&named),
+            "Service mode:      not armed. \
+             Use `mdma --node mdma-stage2.local admin service-mode enable` to arm it."
+        );
+        assert_eq!(
+            reboot_line(&short),
+            "Reboot the device with `mdma admin reboot` (or `sudo reboot`) to enter service mode."
+        );
+        assert_eq!(
+            reboot_line(&named),
+            "Reboot the device with `mdma --node mdma-stage2.local admin reboot` \
+             (or `sudo reboot`) to enter service mode."
+        );
+    }
 
     #[test]
     fn force_arg_parser_is_a_switch() {

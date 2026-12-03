@@ -1,81 +1,16 @@
 //! What is known about one kind of recorder: how it names takes, where it writes them, where it
 //! splits them and how far its clock can be trusted. A closed list; built in (ADR-039 §2.3).
 
-use chrono::{Duration, NaiveDate};
+use chrono::Duration;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::Path;
 use std::str::FromStr;
 use thiserror::Error;
 
-/// A recorder's running take number. It never resets, so it orders every take on every card the
-/// recorder has written, and a continuation is the next one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct Sequence(u32);
-
-impl Sequence {
-    pub const fn new(number: u32) -> Self {
-        Self(number)
-    }
-
-    pub const fn get(self) -> u32 {
-        self.0
-    }
-
-    /// The take that follows this one, if the counter has one.
-    pub fn next(self) -> Option<Self> {
-        self.0.checked_add(1).map(Self)
-    }
-}
-
-impl fmt::Display for Sequence {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:04}", self.0)
-    }
-}
-
-/// The name of a take file: `YYMMDD_NNNN.wav`. The date is the day the take was **started**, and
-/// a continuation is named with the day it began, so a take that crosses midnight continues
-/// under the next day's date (measured on a DR-40X card).
-///
-/// Takes are ordered by sequence number first (the derived order follows the field order, so
-/// `sequence` stays the first field): the dates of two takes can be out of step with it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct TakeName {
-    pub sequence: Sequence,
-    pub date: NaiveDate,
-}
-
-impl TakeName {
-    /// The file name this take has on the card.
-    pub fn file_name(&self) -> String {
-        format!("{}_{}.wav", self.date.format("%y%m%d"), self.sequence)
-    }
-
-    fn parse(name: &str) -> Option<Self> {
-        let stem = name.strip_suffix(".wav")?;
-        let (date, sequence) = stem.split_once('_')?;
-        let all_digits =
-            |text: &str, len: usize| text.len() == len && text.bytes().all(|b| b.is_ascii_digit());
-        if !all_digits(date, 6) || !all_digits(sequence, 4) {
-            return None;
-        }
-        let number = |range: std::ops::Range<usize>| date[range].parse::<u32>().ok();
-        let date =
-            NaiveDate::from_ymd_opt(2000 + number(0..2)? as i32, number(2..4)?, number(4..6)?)?;
-        Some(Self {
-            date,
-            sequence: Sequence::new(sequence.parse().ok()?),
-        })
-    }
-}
-
-impl fmt::Display for TakeName {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.file_name())
-    }
-}
+/// The take names live with the facts, which carry them; re-exported so the paths of this
+/// crate's callers are unchanged.
+pub use recordings_facts::{InvalidTakeName, Sequence, TakeName};
 
 /// Why a string is not a recorder profile.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -151,7 +86,7 @@ impl RecorderProfile {
     /// The take a file name on the card names, if it is one of this recorder's.
     pub fn parse_take_name(self, file_name: &str) -> Option<TakeName> {
         match self {
-            RecorderProfile::Dr40x => TakeName::parse(file_name),
+            RecorderProfile::Dr40x => TakeName::from_file_name(file_name),
         }
     }
 
@@ -189,6 +124,7 @@ impl fmt::Display for RecorderProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::NaiveDate;
     use pretty_assertions::assert_eq;
 
     fn dr40x(name: &str) -> Option<TakeName> {
@@ -196,44 +132,18 @@ mod tests {
     }
 
     #[test]
-    fn a_take_name_is_the_start_date_and_the_sequence() {
+    fn the_dr40x_names_its_takes_by_start_date_and_sequence() {
         let name = dr40x("260314_0099.wav").unwrap();
         assert_eq!(name.date, NaiveDate::from_ymd_opt(2026, 3, 14).unwrap());
         assert_eq!(name.sequence, Sequence::new(99));
-        assert_eq!(name.file_name(), "260314_0099.wav");
-    }
-
-    #[test]
-    fn what_is_not_a_take_name_is_not_one() {
         for not in [
             "dr-1.sys",
-            "260314_99.wav",
-            "260314_00999.wav",
             "260314_0099.WAV",
-            "260314_0099.wav.bak",
-            "261314_0099.wav",
+            "260314_0099",
             "260231_0099.wav",
-            "26031a_0099.wav",
-            "260314-0099.wav",
-            ".260314_0099.wav",
-            "",
         ] {
             assert_eq!(dr40x(not), None, "{not}");
         }
-    }
-
-    #[test]
-    fn takes_are_ordered_by_sequence_not_by_date() {
-        // 260309_0094 is dated before 260308_0095 would be: a later number, an earlier date.
-        let later_number = dr40x("260301_0095.wav").unwrap();
-        let later_date = dr40x("260309_0094.wav").unwrap();
-        assert!(later_date < later_number);
-    }
-
-    #[test]
-    fn the_sequence_that_follows_is_one_more() {
-        assert_eq!(Sequence::new(99).next(), Some(Sequence::new(100)));
-        assert_eq!(Sequence::new(u32::MAX).next(), None);
     }
 
     #[test]

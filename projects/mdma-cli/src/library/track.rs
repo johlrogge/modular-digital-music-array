@@ -40,10 +40,17 @@ pub(crate) fn delete(hash: HashInput, ctx: &Ctx) -> Result<hicli::Success> {
     let library = ctx.node().library()?;
     let hashes = dedup_hashes(hashes_of_input(hash)?);
     for_each_track(hashes, |ch| {
-        library
-            .track_delete(ch)
-            .map(|()| "soft-deleted; recover with `mdma library track restore`".to_string())
+        library.track_delete(ch).map(|()| soft_deleted_message(ctx))
     })
+}
+
+/// What a soft-deleted track says, with the command that undoes it (naming the node the user
+/// named).
+fn soft_deleted_message(ctx: &Ctx) -> String {
+    format!(
+        "soft-deleted; recover with `{}`",
+        ctx.command("library track restore")
+    )
 }
 
 /// Restore a soft-deleted track (retracts the Deleted fact)
@@ -135,6 +142,19 @@ mod tests {
 
     use crate::args::TrackArg;
     use library_ipc_client::ContentHash;
+
+    #[test]
+    fn the_soft_delete_hint_repeats_the_node_given_on_the_command_line() {
+        use crate::test_support::ctx_named;
+        assert_eq!(
+            super::soft_deleted_message(&ctx_named(None)),
+            "soft-deleted; recover with `mdma library track restore`"
+        );
+        assert_eq!(
+            super::soft_deleted_message(&ctx_named(Some("mdma-stage2.local"))),
+            "soft-deleted; recover with `mdma --node mdma-stage2.local library track restore`"
+        );
+    }
 
     #[test]
     fn replace_args_parser_reads_old_hash_and_new_file() {

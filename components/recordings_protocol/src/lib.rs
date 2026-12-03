@@ -8,11 +8,52 @@
 
 use chrono::{DateTime, Utc};
 use music_primitives::RecordingId;
-pub use recordings_facts::StoredAs;
+pub use recordings_facts::{StoredAs, TakeName};
 use serde::{Deserialize, Serialize};
 use storage_primitives::ByteSize;
 use thiserror::Error;
 pub use usb_protocol::{DeviceId, DeviceRef};
+
+/// A take goes over the wire as its file name (`260302_0090.wav`), like every other take
+/// reference of this protocol, and is read with or without `.wav`.
+mod take_name_text {
+    use super::TakeName;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(take: &TakeName, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(take)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<TakeName, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// [`take_name_text`] for a take that may be absent (`null`, or left out).
+mod optional_take_name_text {
+    use super::TakeName;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        take: &Option<TakeName>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match take {
+            Some(take) => serializer.collect_str(take),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<TakeName>, D::Error> {
+        Option::<String>::deserialize(deserializer)?
+            .map(|text| text.parse().map_err(serde::de::Error::custom))
+            .transpose()
+    }
+}
 
 /// Requests about importing recordings (`SourceRequest::Recordings`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,6 +65,17 @@ pub enum RecordingsRequest {
     StartImport {
         #[serde(default)]
         device: Option<DeviceRef>,
+    },
+    /// Start importing one recording of a recorder's card: the whole chain of files that has the
+    /// take `take` among its parts, and nothing else on the card. A request of its own, not a
+    /// field of `StartImport`: a node that does not know it refuses it (an unknown `op`) instead
+    /// of dropping the field and importing the whole card. Answered as `StartImport` is; a take
+    /// the card does not have ends the import with `ImportError::TakeNotOnCard`.
+    StartImportRecording {
+        #[serde(default)]
+        device: Option<DeviceRef>,
+        #[serde(with = "take_name_text")]
+        take: TakeName,
     },
     /// How the current or last import is going. Answer with `RecordingsResponse::ImportStatus`.
     GetImportStatus,
@@ -68,6 +120,20 @@ impl ImportStatus {
     pub fn is_running(&self) -> bool {
         matches!(self, ImportStatus::Running(_))
     }
+
+    /// The take that named the one recording the import is of, if it was not of the whole card.
+    pub fn selection(&self) -> Option<&TakeName> {
+        match self {
+            ImportStatus::Idle => None,
+            ImportStatus::Running(progress) | ImportStatus::Stopped(progress) => {
+                progress.selection.as_ref()
+            }
+            ImportStatus::Finished(summary) => summary.selection.as_ref(),
+            ImportStatus::Failed { progress, .. } => progress
+                .as_ref()
+                .and_then(|progress| progress.selection.as_ref()),
+        }
+    }
 }
 
 /// How far a running import has come.
@@ -85,8 +151,13 @@ pub struct ImportProgress {
     pub bytes_total: ByteSize,
     /// The bytes of those copied so far.
     pub bytes_done: ByteSize,
-    /// The take being worked on.
+    /// The take being copied, or copied and waiting to be taken by the finishing stage.
     pub current: Option<CurrentTake>,
+    /// The take being finished (encoded and stored) while the next is copied: `Encoding` or
+    /// `Storing` (`Verifying` is not reported, see ADR-039 3b.3c item 8). Absent from a node that
+    /// does not report it.
+    #[serde(default)]
+    pub finishing: Option<CurrentTake>,
     /// The takes that could not be imported; their recordings stop there for this run.
     pub failed: Vec<TakeFailure>,
     pub started_at: DateTime<Utc>,
@@ -94,6 +165,10 @@ pub struct ImportProgress {
     /// first take is done, and from a node that does not report it.
     #[serde(default)]
     pub last_done: Option<DoneTake>,
+    /// The take that named the one recording this import is of; none for the whole card. Absent
+    /// from a node that does not report it, and then read as the whole card.
+    #[serde(default, with = "optional_take_name_text")]
+    pub selection: Option<TakeName>,
 }
 
 /// A take that was imported: what it became and what it cost.
@@ -107,9 +182,27 @@ pub struct DoneTake {
     pub bytes: ByteSize,
     /// How long the take took from copying to its facts written, in whole seconds.
     pub seconds: u64,
+    /// How long the take was being finished (encoded, checked and stored), from the end of the
+    /// wait for it to its facts written, in whole seconds. Waiting is not counted.
+    #[serde(default)]
+    pub finish_seconds: Option<u64>,
+    /// The budget its encode ran with. Also set for a WAV kept as it is after its FLAC failed the
+    /// checks (the encode ran); `None` for a take that was never encoded.
+    #[serde(default)]
+    pub budget: Option<Budget>,
 }
 
-/// The take being worked on, and what is being done to it.
+/// How much of the machine an encode was given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Budget {
+    /// Every core but one: the node was idle.
+    Full,
+    /// One core: music was playing, or the player could not be asked.
+    Quiet,
+}
+
+/// A take being worked on, and what is being done to it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CurrentTake {
     /// 1-based position among the takes to copy.
@@ -117,6 +210,9 @@ pub struct CurrentTake {
     /// The file name on the card.
     pub name: String,
     pub phase: Phase,
+    /// The length of the card file, for the take's ETA.
+    #[serde(default)]
+    pub bytes: Option<ByteSize>,
 }
 
 /// What is being done to the current take.
@@ -169,6 +265,9 @@ pub struct ImportSummary {
     /// that saw the import go from running to finished still learns of its final take.
     #[serde(default)]
     pub last_done: Option<DoneTake>,
+    /// As [`ImportProgress::selection`].
+    #[serde(default, with = "optional_take_name_text")]
+    pub selection: Option<TakeName>,
 }
 
 /// Why an import did not start or did not end well.
@@ -186,6 +285,11 @@ pub enum ImportError {
     NotRegistered { device: String },
     #[error("an import is already running")]
     AlreadyRunning,
+    #[error("no take named {take} on the card; name the file of any part of the recording")]
+    TakeNotOnCard {
+        #[serde(with = "take_name_text")]
+        take: TakeName,
+    },
     #[error("not enough space for this import: it needs {need} and {free} is free")]
     NotEnoughSpace { need: ByteSize, free: ByteSize },
     #[error("the card was taken out")]
@@ -230,6 +334,13 @@ mod tests {
                     done: ByteSize::new(812_000_000),
                     total: ByteSize::new(2_100_000_000),
                 },
+                bytes: Some(ByteSize::new(2_100_000_000)),
+            }),
+            finishing: Some(CurrentTake {
+                number: 2,
+                name: "260314_0098.wav".into(),
+                phase: Phase::Encoding,
+                bytes: Some(ByteSize::new(2_000_000_000)),
             }),
             failed: vec![],
             started_at: "2026-12-02T10:00:00Z".parse().unwrap(),
@@ -238,7 +349,10 @@ mod tests {
                 stored: StoredAs::Flac,
                 bytes: ByteSize::new(2_100_000_000),
                 seconds: 331,
+                finish_seconds: Some(168),
+                budget: Some(Budget::Quiet),
             }),
+            selection: None,
         }
     }
 
@@ -272,6 +386,136 @@ mod tests {
         round_trip(&RecordingsRequest::StopImport);
     }
 
+    fn take_name(text: &str) -> TakeName {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn importing_one_recording_is_a_request_of_its_own_that_names_the_take() {
+        let one = RecordingsRequest::StartImportRecording {
+            device: Some("DR-40X".parse().unwrap()),
+            take: take_name("260302_0090"),
+        };
+        // The take is its file name, as every take reference of the protocol is.
+        let json = serde_json::to_value(&one).unwrap();
+        assert_eq!(
+            json,
+            json!({"op": "StartImportRecording", "device": "DR-40X", "take": "260302_0090.wav"})
+        );
+        // Read with or without the extension.
+        assert_eq!(
+            serde_json::from_value::<RecordingsRequest>(
+                json!({"op": "StartImportRecording", "take": "260302_0090"})
+            )
+            .unwrap(),
+            RecordingsRequest::StartImportRecording {
+                device: None,
+                take: take_name("260302_0090.wav"),
+            }
+        );
+        round_trip(&one);
+        round_trip(&RecordingsRequest::StartImportRecording {
+            device: None,
+            take: take_name("260302_0090.wav"),
+        });
+        // The take is what the request is about: without it there is nothing to import.
+        assert!(serde_json::from_value::<RecordingsRequest>(
+            json!({"op": "StartImportRecording", "device": "DR-40X"})
+        )
+        .is_err());
+        // A name that is not a take's is refused when it is read, not on the card.
+        let mut bad = json.clone();
+        for text in [
+            json!("nope"),
+            json!(90),
+            json!({"sequence": 90, "date": "2026-03-02"}),
+        ] {
+            bad["take"] = text;
+            assert!(
+                serde_json::from_value::<RecordingsRequest>(bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_selection_of_a_status_is_a_file_name_and_is_absent_from_an_older_node() {
+        let mut selected = progress();
+        selected.selection = Some(take_name("260302_0090"));
+        let json = serde_json::to_value(&selected).unwrap();
+        assert_eq!(json["selection"], json!("260302_0090.wav"));
+        round_trip(&selected);
+        assert_eq!(
+            serde_json::to_value(progress()).unwrap()["selection"],
+            json!(null)
+        );
+        // A node from before the field says nothing of it: the whole card.
+        let mut old = json;
+        old.as_object_mut().unwrap().remove("selection");
+        let read: ImportProgress = serde_json::from_value(old).unwrap();
+        assert_eq!(read.selection, None);
+        for (status, expected) in [
+            (ImportStatus::Idle, None),
+            (ImportStatus::Running(selected.clone()), Some("260302_0090")),
+            (ImportStatus::Stopped(selected.clone()), Some("260302_0090")),
+            (ImportStatus::Running(progress()), None),
+            (
+                ImportStatus::Failed {
+                    error: ImportError::CardRemoved,
+                    progress: Some(selected.clone()),
+                },
+                Some("260302_0090"),
+            ),
+            (
+                ImportStatus::Failed {
+                    error: ImportError::CardRemoved,
+                    progress: None,
+                },
+                None,
+            ),
+        ] {
+            assert_eq!(status.selection().copied(), expected.map(take_name));
+        }
+    }
+
+    /// The requests of a node from before `StartImportRecording`, as that node's serde reads them.
+    #[derive(Debug, Deserialize)]
+    #[serde(tag = "op")]
+    #[allow(dead_code)]
+    enum OlderRecordingsRequest {
+        StartImport {
+            #[serde(default)]
+            device: Option<DeviceRef>,
+        },
+        GetImportStatus,
+        StopImport,
+    }
+
+    #[test]
+    fn an_older_node_refuses_the_request_for_one_recording_and_never_runs_a_full_import() {
+        let one = serde_json::to_value(RecordingsRequest::StartImportRecording {
+            device: Some("DR-40X".parse().unwrap()),
+            take: take_name("260302_0090"),
+        })
+        .unwrap();
+        let error = serde_json::from_value::<OlderRecordingsRequest>(one).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("unknown variant `StartImportRecording`"),
+            "{error}"
+        );
+        // What it does read is unchanged, so the model is the node's.
+        for old in [
+            json!({"op": "StartImport"}),
+            json!({"op": "GetImportStatus"}),
+            json!({"op": "StopImport"}),
+        ] {
+            serde_json::from_value::<OlderRecordingsRequest>(old.clone()).unwrap();
+            serde_json::from_value::<RecordingsRequest>(old).unwrap();
+        }
+    }
+
     #[test]
     fn every_status_round_trips_with_its_state_tag() {
         let summary = ImportSummary {
@@ -294,7 +538,16 @@ mod tests {
             started_at: "2026-12-02T10:00:00Z".parse().unwrap(),
             finished_at: "2026-12-02T12:00:00Z".parse().unwrap(),
             last_done: None,
+            selection: Some(take_name("260314_0099")),
         };
+        assert_eq!(
+            serde_json::to_value(&summary).unwrap()["selection"],
+            json!("260314_0099.wav")
+        );
+        assert_eq!(
+            ImportStatus::Finished(summary.clone()).selection().copied(),
+            Some(take_name("260314_0099"))
+        );
         for status in [
             ImportStatus::Idle,
             ImportStatus::Running(progress()),
@@ -330,7 +583,9 @@ mod tests {
                 "name": "260302_0090.wav",
                 "stored": "flac",
                 "bytes": serde_json::to_value(ByteSize::new(2_100_000_000)).unwrap(),
-                "seconds": 331
+                "seconds": 331,
+                "finish_seconds": 168,
+                "budget": "quiet"
             })
         );
         round_trip(&with);
@@ -349,8 +604,65 @@ mod tests {
             stored: StoredAs::Wav,
             bytes: ByteSize::new(1),
             seconds: 0,
+            finish_seconds: None,
+            budget: None,
         };
         round_trip(&wav);
+    }
+
+    #[test]
+    fn the_second_slot_and_the_finish_figures_round_trip() {
+        let with = progress();
+        round_trip(&with);
+        let json = serde_json::to_value(&with).unwrap();
+        assert_eq!(json["finishing"]["phase"]["phase"], json!("encoding"));
+        assert_eq!(
+            json["finishing"]["bytes"],
+            serde_json::to_value(ByteSize::new(2_000_000_000)).unwrap()
+        );
+        assert_eq!(json["last_done"]["budget"], json!("quiet"));
+        assert_eq!(
+            serde_json::to_value(Budget::Full).unwrap(),
+            json!("full"),
+            "the budget is a snake_case word"
+        );
+    }
+
+    #[test]
+    fn a_0_48_0_status_without_the_new_fields_still_reads() {
+        let size = |n: u64| serde_json::to_value(ByteSize::new(n)).unwrap();
+        let old = json!({
+            "device": device(),
+            "device_name": "DR-40X",
+            "takes_new": 25,
+            "takes_known": 116,
+            "takes_done": 2,
+            "bytes_total": size(52_100_000_000),
+            "bytes_done": size(4_000_000_000),
+            "current": {
+                "number": 3,
+                "name": "260314_0099.wav",
+                "phase": {
+                    "phase": "copying",
+                    "done": size(812_000_000),
+                    "total": size(2_100_000_000)
+                }
+            },
+            "failed": [],
+            "started_at": "2026-12-02T10:00:00Z",
+            "last_done": {
+                "name": "260302_0090.wav",
+                "stored": "flac",
+                "bytes": size(2_100_000_000),
+                "seconds": 331
+            }
+        });
+        let read: ImportProgress = serde_json::from_value(old).unwrap();
+        assert_eq!(read.finishing, None);
+        assert_eq!(read.current.unwrap().bytes, None);
+        let done = read.last_done.unwrap();
+        assert_eq!((done.finish_seconds, done.budget), (None, None));
+        assert_eq!(done.seconds, 331);
     }
 
     #[test]
@@ -366,6 +678,7 @@ mod tests {
             started_at: "2026-12-02T10:00:00Z".parse().unwrap(),
             finished_at: "2026-12-02T12:00:00Z".parse().unwrap(),
             last_done: progress().last_done,
+            selection: None,
         };
         round_trip(&summary);
         let mut json = serde_json::to_value(&summary).unwrap();
@@ -390,6 +703,9 @@ mod tests {
                 device: "sda1".into(),
             },
             ImportError::AlreadyRunning,
+            ImportError::TakeNotOnCard {
+                take: take_name("260302_0090"),
+            },
             ImportError::NotEnoughSpace {
                 need: ByteSize::new(60_000_000_000),
                 free: ByteSize::new(10_000_000_000),
@@ -422,7 +738,15 @@ mod tests {
             "several recorders' cards are attached (sda1, sdb1); name one with --device"
         );
         assert_eq!(
+            serde_json::to_value(&errors[4]).unwrap(),
+            json!({"error": "take_not_on_card", "take": "260302_0090.wav"})
+        );
+        assert_eq!(
             errors[4].to_string(),
+            "no take named 260302_0090.wav on the card; name the file of any part of the recording"
+        );
+        assert_eq!(
+            errors[5].to_string(),
             "not enough space for this import: it needs 60.0 GB and 10.0 GB is free"
         );
         assert_eq!(errors[3].to_string(), "an import is already running");

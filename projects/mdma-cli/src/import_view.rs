@@ -7,11 +7,13 @@
 //! count, since the node reports bytes and not rates. The loop that polls takes its clock and its
 //! sleeper from the caller: the tests move a number and never wait.
 
+use crate::ctx::node_command;
 use crate::duration::Precision;
 use color_eyre::Result;
+use node_discovery::NodeSpec;
 use recordings_protocol::{
-    DoneTake, ImportError, ImportProgress, ImportStatus, ImportSummary, Phase, StoredAs,
-    TakeFailure,
+    Budget, CurrentTake, DeviceRef, DoneTake, ImportError, ImportProgress, ImportStatus,
+    ImportSummary, Phase, StoredAs, TakeFailure, TakeName,
 };
 use std::time::Duration;
 use storage_primitives::ByteSize;
@@ -22,9 +24,66 @@ pub(crate) const POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// A copy that is not on a terminal says how far it is at most this often.
 const QUIET_REPEAT: Duration = Duration::from_secs(30);
 
+/// The command the hints tell the user to run. A hint that is run as printed must reach the node
+/// the import is on, so it repeats the `--node` the user gave on the command line; a node that
+/// came from `MDMA_NODE` or discovery is reached the same way by the short form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ImportCommand {
+    command: String,
+    /// What running it again must repeat to be the same import: the card and the take of an
+    /// import of one recording, nothing for the whole card.
+    resume: String,
+}
+
+impl ImportCommand {
+    /// `node` is the `--node` of the command line, if it had one.
+    pub(crate) fn new(node: Option<&NodeSpec>) -> Self {
+        let command = node_command(node, "recordings import");
+        Self {
+            resume: command.clone(),
+            command,
+        }
+    }
+
+    /// For an import of the one recording that has `take` among its parts (on `device`, if one
+    /// was named): running it again must import that recording and not the whole card.
+    pub(crate) fn with_selection(mut self, device: Option<&DeviceRef>, take: &TakeName) -> Self {
+        self.resume = self.command.clone();
+        if let Some(device) = device {
+            self.resume.push_str(&format!(" --device {device}"));
+        }
+        self.resume.push_str(&format!(" --take {take}"));
+        self
+    }
+
+    /// `mdma [--node N] recordings import`: the command to ask how it goes (`--status`).
+    pub(crate) fn command(&self) -> &str {
+        &self.command
+    }
+
+    /// The command that imports again what this one imported: [`ImportCommand::command`] for the
+    /// whole card, with `--device` and `--take` for one recording.
+    pub(crate) fn resume_command(&self) -> &str {
+        &self.resume
+    }
+}
+
 /// What is said when the user lets go of an import that goes on.
-pub(crate) const DETACHED: &str =
-    "Detached: the import continues on the node; mdma recordings import --status";
+pub(crate) fn detached(hints: &ImportCommand) -> String {
+    format!(
+        "Detached: the import continues on the node; {} --status",
+        hints.command()
+    )
+}
+
+/// What `--stop` says: a copy is cut short between two buffers and its partial file is removed,
+/// an encode is not interrupted.
+pub(crate) fn stopping(hints: &ImportCommand) -> String {
+    format!(
+        "Stopping: a copy in progress is abandoned (the partial file is cleaned up), an encode in progress finishes; {} --status",
+        hints.command()
+    )
+}
 
 fn plural(count: usize, noun: &str) -> String {
     let s = if count == 1 { "" } else { "s" };
@@ -65,43 +124,68 @@ pub(crate) struct LiveKey {
     phase: &'static str,
 }
 
-/// The line for the take being worked on: `[ 3/25] 260314_0099.wav  copying 812 MB / 2.1 GB
-/// 20 MB/s  ETA 1h58m`. The speed is that of the copying (the card's speed), the time left is
-/// that of the whole import (what is left at the speed it has had so far, the encoding of each
-/// take between the copies included), both from `speeds` and left out while there are none.
-pub(crate) fn take_line(
-    progress: &ImportProgress,
-    speeds: Option<Speeds>,
-) -> Option<(LiveKey, String)> {
-    let current = progress.current.as_ref()?;
+/// The take being copied (or copied and waiting to be taken), if there is one.
+fn copying_take(progress: &ImportProgress) -> Option<&CurrentTake> {
+    progress
+        .current
+        .as_ref()
+        .filter(|current| matches!(current.phase, Phase::Copying { .. }))
+}
+
+/// The word for what is being done to a take: its line's word, and what the live line is keyed on.
+fn phase_word(phase: &Phase) -> &'static str {
+    match phase {
+        Phase::Copying { .. } => "copying",
+        Phase::Encoding => "encoding",
+        Phase::Verifying => "verifying",
+        Phase::Storing => "storing",
+    }
+}
+
+/// The line for the take being worked on: `[ 4/25] 260314_0100.wav  copying 812 MB / 2.1 GB
+/// 20 MB/s  (3 encoding)  take ~2m30s left · all ~16m40s left`. The take being copied is the
+/// one shown, with the take being finished in brackets; when nothing is being copied the take
+/// being finished is. The speed is that of the copying (the card's speed), the times left are
+/// `eta`'s: only what is known is said.
+pub(crate) fn take_line(progress: &ImportProgress, eta: &Eta) -> Option<(LiveKey, String)> {
+    let current = progress.current.as_ref().or(progress.finishing.as_ref())?;
     let width = progress.takes_new.to_string().len();
-    let (phase, doing) = match &current.phase {
-        Phase::Copying { done, total } => {
-            let mut text = format!("copying {done} / {total}");
-            if let Some(speeds) = speeds.filter(|s| s.copying > 0.0 && s.overall > 0.0) {
-                let left = progress
-                    .bytes_total
-                    .bytes()
-                    .saturating_sub(progress.bytes_done.bytes());
-                text.push_str(&format!(
-                    "  {}  ETA {}",
-                    rate_text(speeds.copying),
-                    duration_text((left as f64 / speeds.overall) as u64)
-                ));
-            }
-            ("copying", text)
-        }
-        Phase::Encoding => ("encoding", "encoding".to_string()),
-        Phase::Verifying => ("verifying", "verifying".to_string()),
-        Phase::Storing => ("storing", "storing".to_string()),
+    let phase = phase_word(&current.phase);
+    let mut text = match &current.phase {
+        Phase::Copying { done, total } => format!("copying {done} / {total}"),
+        _ => phase.to_string(),
     };
+    let mut says = |part: String| {
+        text.push_str("  ");
+        text.push_str(&part);
+    };
+    if let Some(speed) = eta.copying.filter(|speed| *speed > 0.0) {
+        says(rate_text(speed));
+    }
+    if let (Some(_), Some(finishing)) = (copying_take(progress), progress.finishing.as_ref()) {
+        says(format!(
+            "({} {})",
+            finishing.number,
+            phase_word(&finishing.phase)
+        ));
+    }
+    let left = |what: &str, seconds: Option<u64>| {
+        seconds.map(|seconds| format!("{what} ~{} left", duration_text(seconds)))
+    };
+    let times: Vec<String> = [left("take", eta.take), left("all", eta.all)]
+        .into_iter()
+        .flatten()
+        .collect();
+    if !times.is_empty() {
+        says(times.join(" · "));
+    }
     Some((
         LiveKey {
             number: current.number,
             phase,
         },
         format!(
-            "[{:>width$}/{}] {}  {doing}",
+            "[{:>width$}/{}] {}  {text}",
             current.number, progress.takes_new, current.name
         ),
     ))
@@ -130,12 +214,13 @@ fn new_takes_line(latest: &DoneTake, new: usize) -> String {
     }
 }
 
-fn failure_lines(failed: &[TakeFailure]) -> Vec<String> {
+fn failure_lines(failed: &[TakeFailure], hints: &ImportCommand) -> Vec<String> {
     let mut lines = Vec::new();
     if !failed.is_empty() {
         lines.push(format!(
-            "{} could not be imported (run the command again to retry):",
-            plural(failed.len(), "take")
+            "{} could not be imported (to retry, run {}):",
+            plural(failed.len(), "take"),
+            hints.resume_command()
         ));
         lines.extend(
             failed
@@ -147,7 +232,7 @@ fn failure_lines(failed: &[TakeFailure]) -> Vec<String> {
 }
 
 /// How an import that ended well ended.
-pub(crate) fn summary_lines(summary: &ImportSummary) -> Vec<String> {
+pub(crate) fn summary_lines(summary: &ImportSummary, hints: &ImportCommand) -> Vec<String> {
     let mut lines = Vec::new();
     if summary.takes_done == 0 && summary.failed.is_empty() {
         lines.push(format!(
@@ -168,7 +253,7 @@ pub(crate) fn summary_lines(summary: &ImportSummary) -> Vec<String> {
         ));
         lines.push(format!("{} already imported", summary.takes_known));
     }
-    lines.extend(failure_lines(&summary.failed));
+    lines.extend(failure_lines(&summary.failed, hints));
     if !summary.conflicts.is_empty() {
         lines.push(format!(
             "{} left alone, its takes are in several recordings:",
@@ -200,32 +285,38 @@ fn done_of(progress: &ImportProgress) -> String {
 }
 
 /// How an import that was stopped ended.
-pub(crate) fn stopped_lines(progress: &ImportProgress) -> Vec<String> {
+pub(crate) fn stopped_lines(progress: &ImportProgress, hints: &ImportCommand) -> Vec<String> {
     let mut lines = vec![format!(
-        "Import stopped after {}; run the command again to continue",
-        done_of(progress)
+        "Import stopped after {}; to continue, run {}",
+        done_of(progress),
+        hints.resume_command()
     )];
-    lines.extend(failure_lines(&progress.failed));
+    lines.extend(failure_lines(&progress.failed, hints));
     lines
 }
 
 /// How an import that failed ended, and what is left to do.
-pub(crate) fn failed_lines(error: &ImportError, progress: Option<&ImportProgress>) -> Vec<String> {
+pub(crate) fn failed_lines(
+    error: &ImportError,
+    progress: Option<&ImportProgress>,
+    hints: &ImportCommand,
+) -> Vec<String> {
     let mut lines = vec![format!("Import failed: {error}")];
     if let Some(progress) = progress.filter(|progress| progress.takes_done > 0) {
         lines.push(format!(
-            "{} imported before it stopped; run the command again to continue",
-            done_of(progress)
+            "{} imported before it stopped; to continue, run {}",
+            done_of(progress),
+            hints.resume_command()
         ));
     }
     if let Some(progress) = progress {
-        lines.extend(failure_lines(&progress.failed));
+        lines.extend(failure_lines(&progress.failed, hints));
     }
     lines
 }
 
 /// What `--status` prints: the node's answer once, with no rate (one look cannot tell a speed).
-pub(crate) fn status_lines(status: &ImportStatus) -> Vec<String> {
+pub(crate) fn status_lines(status: &ImportStatus, hints: &ImportCommand) -> Vec<String> {
     match status {
         ImportStatus::Idle => vec!["No import has run on the node since it started".to_string()],
         ImportStatus::Running(progress) => {
@@ -234,12 +325,12 @@ pub(crate) fn status_lines(status: &ImportStatus) -> Vec<String> {
                 lines.push(header_line(progress));
                 lines.push(format!("{} done", done_of(progress)));
             }
-            lines.extend(take_line(progress, None).map(|(_, text)| text));
+            lines.extend(take_line(progress, &Eta::default()).map(|(_, text)| text));
             lines
         }
-        ImportStatus::Finished(summary) => summary_lines(summary),
-        ImportStatus::Stopped(progress) => stopped_lines(progress),
-        ImportStatus::Failed { error, progress } => failed_lines(error, progress.as_ref()),
+        ImportStatus::Finished(summary) => summary_lines(summary, hints),
+        ImportStatus::Stopped(progress) => stopped_lines(progress, hints),
+        ImportStatus::Failed { error, progress } => failed_lines(error, progress.as_ref(), hints),
     }
 }
 
@@ -330,6 +421,207 @@ impl Rate {
         let copying = (!self.copy_time.is_zero())
             .then(|| self.copied as f64 / self.copy_time.as_secs_f64())?;
         Some(Speeds { copying, overall })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The time left
+
+/// What the line says besides how far: the speed of the copy and the times left, each only when
+/// it is known. `Eta::default()` knows nothing (one look at the node).
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub(crate) struct Eta {
+    /// The speed of the card, in bytes a second, while a take is being copied.
+    pub copying: Option<f64>,
+    /// Seconds until the take being copied is stored (or the last take finishing).
+    pub take: Option<u64>,
+    /// Seconds until the whole import is done.
+    pub all: Option<u64>,
+}
+
+/// Seconds spent finishing, over bytes finished.
+#[derive(Debug, Default, Clone, Copy)]
+struct FinishSum {
+    seconds: f64,
+    bytes: f64,
+}
+
+impl FinishSum {
+    fn rate(self) -> Option<f64> {
+        (self.bytes > 0.0).then(|| self.seconds / self.bytes)
+    }
+}
+
+/// How long finishing a byte takes, per budget: Σ `finish_seconds` over Σ bytes of the done takes
+/// seen in this run. The budget changes with what the node does beside the import (an encode
+/// while music plays takes much longer), so the rate that counts is the one of the budget the
+/// latest done take ran with.
+#[derive(Debug, Default)]
+struct FinishRates {
+    full: FinishSum,
+    quiet: FinishSum,
+    /// The budget of the latest done take seen.
+    latest_budget: Option<Budget>,
+    /// The budget of the latest done take that was reported with a time.
+    latest_timed_budget: Option<Budget>,
+    /// The take noted last, so one seen at every look is counted once.
+    counted: Option<String>,
+}
+
+impl FinishRates {
+    fn sum(&self, budget: Budget) -> FinishSum {
+        match budget {
+            Budget::Full => self.full,
+            Budget::Quiet => self.quiet,
+        }
+    }
+
+    fn sum_mut(&mut self, budget: Budget) -> &mut FinishSum {
+        match budget {
+            Budget::Full => &mut self.full,
+            Budget::Quiet => &mut self.quiet,
+        }
+    }
+
+    fn note(&mut self, done: &DoneTake) {
+        if self.counted.as_deref() == Some(done.name.as_str()) {
+            return;
+        }
+        self.counted = Some(done.name.clone());
+        let Some(budget) = done.budget else { return };
+        self.latest_budget = Some(budget);
+        let bytes = done.bytes.bytes();
+        if let Some(seconds) = done.finish_seconds.filter(|_| bytes > 0) {
+            let sum = self.sum_mut(budget);
+            sum.seconds += seconds as f64;
+            sum.bytes += bytes as f64;
+            self.latest_timed_budget = Some(budget);
+        }
+    }
+
+    /// Seconds a byte takes to finish: the latest budget's rate, else the most recent rate of
+    /// any budget, else unknown.
+    fn rate(&self) -> Option<f64> {
+        [self.latest_budget, self.latest_timed_budget]
+            .into_iter()
+            .flatten()
+            .find_map(|budget| self.sum(budget).rate())
+    }
+}
+
+/// The times left of an import, from what this command has seen of it: how long the node takes
+/// to finish a take, and since when the take it is finishing was seen being finished (on the
+/// clock the caller injects).
+#[derive(Debug, Default)]
+pub(crate) struct Estimator {
+    rates: FinishRates,
+    /// The number of the take being finished, and when it was first seen so.
+    finishing_since: Option<(usize, Duration)>,
+}
+
+impl Estimator {
+    /// Note what the node said at `now`.
+    pub(crate) fn observe(&mut self, now: Duration, progress: &ImportProgress) {
+        if let Some(done) = progress.last_done.as_ref() {
+            self.rates.note(done);
+        }
+        let number = progress
+            .finishing
+            .as_ref()
+            .map(|finishing| finishing.number);
+        match (number, self.finishing_since) {
+            (Some(number), Some((seen, _))) if number == seen => {}
+            (Some(number), _) => self.finishing_since = Some((number, now)),
+            (None, _) => self.finishing_since = None,
+        }
+    }
+
+    /// Seconds to finish `take`, if its length and a rate are known.
+    fn finish_time(&self, take: &CurrentTake) -> Option<f64> {
+        let bytes = take
+            .bytes
+            .map(|bytes| bytes.bytes())
+            .or(match &take.phase {
+                Phase::Copying { total, .. } => Some(total.bytes()),
+                _ => None,
+            })?;
+        Some(bytes as f64 * self.rates.rate()?)
+    }
+
+    /// Seconds until the take being finished is done: what is left of its estimate.
+    fn finishing_left(&self, now: Duration, finishing: &CurrentTake) -> Option<f64> {
+        let elapsed = self
+            .finishing_since
+            .filter(|(number, _)| *number == finishing.number)
+            .map_or(0.0, |(_, since)| now.saturating_sub(since).as_secs_f64());
+        Some((self.finish_time(finishing)? - elapsed).max(0.0))
+    }
+
+    /// The take being copied is stored when the copy is over and the finishing stage is free
+    /// (the later of the two), and its own finishing is done.
+    fn take_left_copying(
+        &self,
+        now: Duration,
+        copying: &CurrentTake,
+        finishing: Option<&CurrentTake>,
+        copy_speed: Option<f64>,
+    ) -> Option<f64> {
+        let Phase::Copying { done, total } = &copying.phase else {
+            return None;
+        };
+        let copy_left = total.bytes().saturating_sub(done.bytes()) as f64 / copy_speed?;
+        let free_in = match finishing {
+            Some(finishing) => self.finishing_left(now, finishing)?,
+            None => 0.0,
+        };
+        Some(copy_left.max(free_in) + self.finish_time(copying)?)
+    }
+
+    /// The speed and the times left at `now`.
+    pub(crate) fn eta(
+        &self,
+        now: Duration,
+        progress: &ImportProgress,
+        speeds: Option<Speeds>,
+    ) -> Eta {
+        let copying_now = copying_take(progress);
+        let copy_speed = copying_now
+            .and(speeds)
+            .map(|speeds| speeds.copying)
+            .filter(|speed| *speed > 0.0);
+        let take = match (
+            copying_now,
+            progress.current.as_ref(),
+            progress.finishing.as_ref(),
+        ) {
+            (Some(copying), _, finishing) => {
+                self.take_left_copying(now, copying, finishing, copy_speed)
+            }
+            (None, None, Some(finishing)) => self.finishing_left(now, finishing),
+            _ => None,
+        };
+        let bytes_left = progress
+            .bytes_total
+            .bytes()
+            .saturating_sub(progress.bytes_done.bytes());
+        let all = if bytes_left == 0 {
+            take
+        } else {
+            speeds
+                .filter(|speeds| speeds.overall > 0.0)
+                .map(|speeds| (bytes_left as f64 / speeds.overall).max(take.unwrap_or(0.0)))
+        };
+        // An estimate that is used up (overdue) says nothing: it is left out, not said as 0 s.
+        let left = |seconds: Option<f64>| {
+            seconds
+                .map(|seconds| seconds.round() as u64)
+                .filter(|seconds| *seconds > 0)
+        };
+        Eta {
+            copying: copy_speed,
+            take: left(take),
+            all: left(all),
+        }
     }
 }
 
@@ -427,9 +719,11 @@ pub(crate) fn follow(
     ask: &mut dyn FnMut() -> Result<ImportStatus>,
     clock: &dyn Clock,
     sleeper: &mut dyn Sleeper,
+    hints: &ImportCommand,
     out: &mut dyn FnMut(Output),
 ) -> Result<Followed> {
     let mut rate = Rate::default();
+    let mut estimator = Estimator::default();
     let mut header_said = false;
     // How many takes were done at the last look: what is new since then is said once.
     let mut takes_seen: Option<usize> = None;
@@ -450,26 +744,25 @@ pub(crate) fn follow(
                     out(Output::Line(header_line(progress)));
                 }
                 say_new(progress.takes_done, progress.last_done.as_ref(), out);
-                let copying = progress
-                    .current
-                    .as_ref()
-                    .filter(|c| matches!(c.phase, Phase::Copying { .. }))
-                    .map(|c| c.number);
-                let speeds = rate.observe(clock.now(), progress.bytes_done.bytes(), copying);
-                if let Some((key, text)) = take_line(progress, speeds) {
+                let copying = copying_take(progress).map(|c| c.number);
+                let now = clock.now();
+                let speeds = rate.observe(now, progress.bytes_done.bytes(), copying);
+                estimator.observe(now, progress);
+                let eta = estimator.eta(now, progress, speeds);
+                if let Some((key, text)) = take_line(progress, &eta) {
                     out(Output::Live { key, text });
                 }
             }
             ImportStatus::Finished(summary) => {
                 say_new(summary.takes_done, summary.last_done.as_ref(), out);
-                summary_lines(summary)
+                summary_lines(summary, hints)
                     .into_iter()
                     .for_each(|l| out(Output::Line(l)));
                 return Ok(Followed::Finished);
             }
             ImportStatus::Stopped(progress) => {
                 say_new(progress.takes_done, progress.last_done.as_ref(), out);
-                stopped_lines(progress)
+                stopped_lines(progress, hints)
                     .into_iter()
                     .for_each(|l| out(Output::Line(l)));
                 return Ok(Followed::Stopped);
@@ -478,20 +771,21 @@ pub(crate) fn follow(
                 if let Some(progress) = progress {
                     say_new(progress.takes_done, progress.last_done.as_ref(), out);
                 }
-                failed_lines(error, progress.as_ref())
+                failed_lines(error, progress.as_ref(), hints)
                     .into_iter()
                     .for_each(|l| out(Output::Line(l)));
                 return Ok(Followed::Failed);
             }
             ImportStatus::Idle => {
-                out(Output::Line(
-                    "The node has no import running any more (was it restarted?); run the command again to resume".to_string(),
-                ));
+                out(Output::Line(format!(
+                    "The node has no import running any more (was it restarted?); to resume, run {}",
+                    hints.resume_command()
+                )));
                 return Ok(Followed::Failed);
             }
         }
         if !sleeper.sleep(POLL_INTERVAL) {
-            out(Output::Line(DETACHED.to_string()));
+            out(Output::Line(detached(hints)));
             return Ok(Followed::Detached);
         }
         status = ask()?;
@@ -565,9 +859,11 @@ mod tests {
             bytes_total: ByteSize::new(52_100_000_000),
             bytes_done: ByteSize::new(4_000_000_000),
             current,
+            finishing: None,
             failed: vec![],
             started_at: "2026-12-02T10:00:00Z".parse().unwrap(),
             last_done: None,
+            selection: None,
         }
     }
 
@@ -579,6 +875,7 @@ mod tests {
                 done: ByteSize::new(done),
                 total: ByteSize::new(total),
             },
+            bytes: Some(ByteSize::new(total)),
         }
     }
 
@@ -587,6 +884,7 @@ mod tests {
             number,
             name: "260314_0099.wav".into(),
             phase,
+            bytes: None,
         }
     }
 
@@ -602,6 +900,7 @@ mod tests {
             started_at: "2026-12-02T10:00:00Z".parse().unwrap(),
             finished_at: "2026-12-02T11:58:10Z".parse().unwrap(),
             last_done: None,
+            selection: None,
         }
     }
 
@@ -637,21 +936,25 @@ mod tests {
     #[test]
     fn a_take_that_is_being_copied_says_how_far_and_how_fast() {
         let p = progress(Some(copying(3, 812_000_000, 2_100_000_000)));
-        let same = |speed| Speeds {
-            copying: speed,
-            overall: speed,
+        let eta = Eta {
+            copying: Some(9_800_000.0),
+            take: None,
+            all: Some(4_900),
         };
-        let (_, line) = take_line(&p, Some(same(9_800_000.0))).unwrap();
-        // 48.1 GB left at 9.8 MB/s.
+        let (_, line) = take_line(&p, &eta).unwrap();
         assert_eq!(
             line,
-            "[ 3/25] 260314_0099.wav  copying 812 MB / 2.1 GB  9 MB/s  ETA 1h21m"
+            "[ 3/25] 260314_0099.wav  copying 812 MB / 2.1 GB  9 MB/s  all ~1h21m left"
         );
-        // No speed yet: only how far.
-        let (_, line) = take_line(&p, None).unwrap();
+        // Nothing known yet: only how far.
+        let (_, line) = take_line(&p, &Eta::default()).unwrap();
         assert_eq!(line, "[ 3/25] 260314_0099.wav  copying 812 MB / 2.1 GB");
         // A speed of nothing is no speed.
-        let (_, line) = take_line(&p, Some(same(0.0))).unwrap();
+        let nothing = Eta {
+            copying: Some(0.0),
+            ..Eta::default()
+        };
+        let (_, line) = take_line(&p, &nothing).unwrap();
         assert_eq!(line, "[ 3/25] 260314_0099.wav  copying 812 MB / 2.1 GB");
     }
 
@@ -663,10 +966,11 @@ mod tests {
             overall: 7_000_000.0,
         };
         // 48.1 GB left at the 7 MB/s the import goes at, the encoding between copies included.
-        let (_, line) = take_line(&p, Some(speeds)).unwrap();
+        let eta = Estimator::default().eta(Duration::ZERO, &p, Some(speeds));
+        let (_, line) = take_line(&p, &eta).unwrap();
         assert_eq!(
             line,
-            "[ 3/25] 260314_0099.wav  copying 812 MB / 2.1 GB  20 MB/s  ETA 1h54m"
+            "[ 3/25] 260314_0099.wav  copying 812 MB / 2.1 GB  20 MB/s  all ~1h54m left"
         );
     }
 
@@ -677,26 +981,22 @@ mod tests {
             (phase(3, Phase::Verifying), "verifying"),
             (phase(3, Phase::Storing), "storing"),
         ] {
-            let speeds = Speeds {
-                copying: 1.0,
-                overall: 1.0,
-            };
-            let (_, line) = take_line(&progress(Some(current)), Some(speeds)).unwrap();
+            let (_, line) = take_line(&progress(Some(current)), &Eta::default()).unwrap();
             assert_eq!(line, format!("[ 3/25] 260314_0099.wav  {word}"));
         }
         let mut few = progress(Some(phase(7, Phase::Storing)));
         few.takes_new = 9;
         assert_eq!(
-            take_line(&few, None).unwrap().1,
+            take_line(&few, &Eta::default()).unwrap().1,
             "[7/9] 260314_0099.wav  storing"
         );
-        assert_eq!(take_line(&progress(None), None), None);
+        assert_eq!(take_line(&progress(None), &Eta::default()), None);
     }
 
     #[test]
     fn a_summary_says_what_was_imported_and_how_long_it_took() {
         assert_eq!(
-            summary_lines(&summary()),
+            summary_lines(&summary(), &ImportCommand::new(None)),
             [
                 "Imported 25 takes (52.1 GB) from DR-40X in 1h58m",
                 "116 already imported",
@@ -706,7 +1006,7 @@ mod tests {
         none.takes_done = 0;
         none.bytes_done = ByteSize::new(0);
         assert_eq!(
-            summary_lines(&none),
+            summary_lines(&none, &ImportCommand::new(None)),
             ["Nothing new to import from DR-40X (116 takes already imported)"]
         );
     }
@@ -724,11 +1024,11 @@ mod tests {
             recordings: vec![id(0x5ec0_d1d0), id(0x5ec0_d1d1)],
         }];
         assert_eq!(
-            summary_lines(&s),
+            summary_lines(&s, &ImportCommand::new(None)),
             [
                 "Imported 23 takes (52.1 GB) from DR-40X in 1h58m",
                 "116 already imported",
-                "1 take could not be imported (run the command again to retry):",
+                "1 take could not be imported (to retry, run mdma recordings import):",
                 "  260314_0100.wav: the file changed on the card after it was listed",
                 "1 recording left alone, its takes are in several recordings:",
                 "  260314_0098.wav is in 2 recordings (5ec0d1d0, 5ec0d1d1)",
@@ -738,41 +1038,42 @@ mod tests {
 
     #[test]
     fn a_stop_and_a_failure_say_how_far_it_got_and_what_to_do() {
+        let hints = ImportCommand::new(None);
         assert_eq!(
-            stopped_lines(&progress(None)),
-            ["Import stopped after 2 of 25 takes; run the command again to continue"]
+            stopped_lines(&progress(None), &hints),
+            ["Import stopped after 2 of 25 takes; to continue, run mdma recordings import"]
         );
         assert_eq!(
-            failed_lines(&ImportError::CardRemoved, Some(&progress(None))),
+            failed_lines(&ImportError::CardRemoved, Some(&progress(None)), &hints),
             [
                 "Import failed: the card was taken out",
-                "2 of 25 takes imported before it stopped; run the command again to continue",
+                "2 of 25 takes imported before it stopped; to continue, run mdma recordings import",
             ]
         );
         let mut none_done = progress(None);
         none_done.takes_done = 0;
         assert_eq!(
-            failed_lines(&ImportError::NoRecorderAttached, Some(&none_done)),
+            failed_lines(&ImportError::NoRecorderAttached, Some(&none_done), &hints),
             ["Import failed: no recorder's card is attached"]
         );
         assert_eq!(
-            failed_lines(&ImportError::AlreadyRunning, None),
+            failed_lines(&ImportError::AlreadyRunning, None, &hints),
             ["Import failed: an import is already running"]
         );
     }
 
     #[test]
     fn status_says_what_the_node_answered_once() {
+        let hints = ImportCommand::new(None);
         assert_eq!(
-            status_lines(&ImportStatus::Idle),
+            status_lines(&ImportStatus::Idle, &hints),
             ["No import has run on the node since it started"]
         );
         assert_eq!(
-            status_lines(&ImportStatus::Running(progress(Some(copying(
-                3,
-                812_000_000,
-                2_100_000_000
-            ))))),
+            status_lines(
+                &ImportStatus::Running(progress(Some(copying(3, 812_000_000, 2_100_000_000)))),
+                &hints,
+            ),
             [
                 "An import is running",
                 "Importing from DR-40X: 25 new takes (52.1 GB), 116 already imported",
@@ -786,10 +1087,13 @@ mod tests {
         starting.takes_known = 0;
         starting.bytes_total = ByteSize::new(0);
         assert_eq!(
-            status_lines(&ImportStatus::Running(starting)),
+            status_lines(&ImportStatus::Running(starting), &hints),
             ["An import is running"]
         );
-        assert_eq!(status_lines(&ImportStatus::Finished(summary())).len(), 2);
+        assert_eq!(
+            status_lines(&ImportStatus::Finished(summary()), &hints).len(),
+            2
+        );
     }
 
     // -----------------------------------------------------------------------------------------
@@ -941,6 +1245,14 @@ mod tests {
         statuses: Vec<ImportStatus>,
         patience: usize,
     ) -> (Followed, Vec<Output>, Vec<Duration>, usize) {
+        followed_hinted(statuses, patience, &ImportCommand::new(None))
+    }
+
+    fn followed_hinted(
+        statuses: Vec<ImportStatus>,
+        patience: usize,
+        hints: &ImportCommand,
+    ) -> (Followed, Vec<Output>, Vec<Duration>, usize) {
         let clock = FakeClock(Cell::new(0));
         let mut sleeper = FakeSleeper::new(&clock, patience);
         let mut queue: VecDeque<ImportStatus> = statuses.into();
@@ -955,7 +1267,7 @@ mod tests {
                 .expect("asked for more than there is"))
         };
         let mut outputs = Vec::new();
-        let how = follow(first, &mut ask, &clock, &mut sleeper, &mut |o| {
+        let how = follow(first, &mut ask, &clock, &mut sleeper, hints, &mut |o| {
             outputs.push(o)
         })
         .unwrap();
@@ -996,8 +1308,8 @@ mod tests {
                 // copy at 2 s: the copy goes at 20 MB in 2 s, 10 MB/s. The time left is that of
                 // the import so far: 20 MB in 4 s is 5 MB/s, and 40 MB in 6 s is 6.7 MB/s, so
                 // it shrinks as the average climbs.
-                "[ 1/25] 260314_0099.wav  copying 20 MB / 2.0 GB  10 MB/s  ETA 2h53m",
-                "[ 1/25] 260314_0099.wav  copying 40 MB / 2.0 GB  10 MB/s  ETA 2h10m",
+                "[ 1/25] 260314_0099.wav  copying 20 MB / 2.0 GB  10 MB/s  all ~2h53m left",
+                "[ 1/25] 260314_0099.wav  copying 40 MB / 2.0 GB  10 MB/s  all ~2h10m left",
                 "Imported 25 takes (52.1 GB) from DR-40X in 1h58m",
                 "116 already imported",
             ]
@@ -1012,6 +1324,8 @@ mod tests {
             stored,
             bytes: ByteSize::new(bytes),
             seconds,
+            finish_seconds: None,
+            budget: None,
         }
     }
 
@@ -1187,10 +1501,9 @@ mod tests {
         assert_eq!(how, Followed::Detached);
         assert_eq!(slept.len(), 2);
         assert_eq!(asked, 1);
-        assert_eq!(outputs.last(), Some(&Output::Line(DETACHED.to_string())));
         assert_eq!(
-            DETACHED,
-            "Detached: the import continues on the node; mdma recordings import --status"
+            outputs.last(),
+            Some(&Output::Line(detached(&ImportCommand::new(None))))
         );
     }
 
@@ -1226,8 +1539,501 @@ mod tests {
             &mut ask,
             &clock,
             &mut sleeper,
+            &ImportCommand::new(None),
             &mut |_| {},
         );
         assert_eq!(failed.unwrap_err().to_string(), "the node went away");
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // The two-part ETA (ADR-039, slice 3b.4e)
+
+    const GB: u64 = 1_000_000_000;
+    const MB: u64 = 1_000_000;
+
+    /// A take in `phase` whose card file is `bytes` long.
+    fn sized(number: usize, phase: Phase, bytes: u64) -> CurrentTake {
+        CurrentTake {
+            bytes: Some(ByteSize::new(bytes)),
+            ..self::phase(number, phase)
+        }
+    }
+
+    fn done_as(
+        name: &str,
+        bytes: u64,
+        finish_seconds: Option<u64>,
+        budget: Option<Budget>,
+    ) -> DoneTake {
+        DoneTake {
+            finish_seconds,
+            budget,
+            ..done_take(name, StoredAs::Flac, bytes, 999)
+        }
+    }
+
+    /// A progress with `bytes_left` bytes still to copy (the card holds 12 GB).
+    fn with_left(mut p: ImportProgress, bytes_left: u64) -> ImportProgress {
+        p.bytes_total = ByteSize::new(12 * GB);
+        p.bytes_done = ByteSize::new(12 * GB - bytes_left);
+        p
+    }
+
+    fn speeds(copying: f64, overall: f64) -> Option<Speeds> {
+        Some(Speeds { copying, overall })
+    }
+
+    /// What the take line says of `p` when the CLI saw it at 0 s and sees it again `later`
+    /// seconds on, with the speeds `speeds`.
+    fn line_after(
+        p: &ImportProgress,
+        later: u64,
+        speeds: Option<Speeds>,
+    ) -> Option<(LiveKey, String)> {
+        let clock = FakeClock(Cell::new(0));
+        let mut estimator = Estimator::default();
+        estimator.observe(clock.now(), p);
+        clock.0.set(later);
+        estimator.observe(clock.now(), p);
+        take_line(p, &estimator.eta(clock.now(), p, speeds))
+    }
+
+    fn idle_example() -> ImportProgress {
+        let mut p = with_left(progress(Some(copying(4, 400 * MB, 2 * GB))), 10 * GB);
+        p.finishing = Some(sized(3, Phase::Encoding, 2 * GB));
+        p.last_done = Some(done_as("a.wav", 2 * GB, Some(70), Some(Budget::Full)));
+        p
+    }
+
+    #[test]
+    fn idle_the_take_and_the_whole_import_each_say_what_is_left() {
+        // Copy: 1.6 GB at 20 MB/s is 80 s. The finishing take, first seen 30 s ago, is 70 s of
+        // work (35 s a GB): 40 s left. The later of the two, 80, plus the 70 of this take.
+        // All: 10 GB at 10 MB/s.
+        let p = idle_example();
+        let (key, line) = line_after(&p, 30, speeds(20e6, 10e6)).unwrap();
+        assert_eq!(
+            line,
+            "[ 4/25] 260314_0099.wav  copying 400 MB / 2.0 GB  20 MB/s  (3 encoding)  \
+             take ~2m30s left · all ~16m40s left"
+        );
+        assert_eq!(
+            key,
+            LiveKey {
+                number: 4,
+                phase: "copying"
+            }
+        );
+    }
+
+    #[test]
+    fn while_playing_the_finishing_stage_is_what_the_take_waits_for() {
+        // Quiet: 80 s a GB, so 160 s a take. The copy has 20 s left, the finishing take 100 s
+        // (seen 60 s ago): 100 + 160. No overall speed, no `all`.
+        let mut p = progress(Some(copying(4, 1_600 * MB, 2 * GB)));
+        p.finishing = Some(sized(3, Phase::Encoding, 2 * GB));
+        p.last_done = Some(done_as("a.wav", 2 * GB, Some(160), Some(Budget::Quiet)));
+        let (_, line) = line_after(&p, 60, speeds(20e6, 0.0)).unwrap();
+        assert_eq!(
+            line,
+            "[ 4/25] 260314_0099.wav  copying 1.6 GB / 2.0 GB  20 MB/s  (3 encoding)  \
+             take ~4m20s left"
+        );
+    }
+
+    #[test]
+    fn a_finishing_stage_that_is_free_by_the_time_the_copy_ends_adds_nothing_to_the_wait() {
+        // The finishing take is 70 s of work seen 100 s ago: free already. 80 s of copy + 70.
+        let mut p = progress(Some(copying(4, 400 * MB, 2 * GB)));
+        p.finishing = Some(sized(3, Phase::Storing, 2 * GB));
+        p.last_done = Some(done_as("a.wav", 2 * GB, Some(70), Some(Budget::Full)));
+        let (_, line) = line_after(&p, 100, speeds(20e6, 0.0)).unwrap();
+        assert!(line.contains("(3 storing)"), "{line}");
+        assert!(line.ends_with("take ~2m30s left"), "{line}");
+    }
+
+    #[test]
+    fn with_nothing_finishing_the_copy_and_the_take_after_it_are_the_wait() {
+        let mut p = progress(Some(copying(1, 400 * MB, 2 * GB)));
+        p.last_done = Some(done_as("a.wav", 2 * GB, Some(70), Some(Budget::Full)));
+        let (_, line) = line_after(&p, 0, speeds(20e6, 0.0)).unwrap();
+        assert_eq!(
+            line,
+            "[ 1/25] 260314_0099.wav  copying 400 MB / 2.0 GB  20 MB/s  take ~2m30s left"
+        );
+    }
+
+    #[test]
+    fn the_rate_is_that_of_the_budget_the_latest_done_take_ran_with() {
+        let mut p = progress(Some(copying(5, 0, 2 * GB)));
+        p.finishing = None;
+        p.last_done = Some(done_as("a.wav", GB, Some(35), Some(Budget::Full)));
+        let clock = FakeClock(Cell::new(0));
+        let mut estimator = Estimator::default();
+        estimator.observe(clock.now(), &p);
+        p.last_done = Some(done_as("b.wav", GB, Some(80), Some(Budget::Quiet)));
+        estimator.observe(clock.now(), &p);
+        // Quiet is 80 s a GB (the Full take is not averaged in): 2 GB is 160 s; the copy has
+        // 100 s to run (2 GB at 20 MB/s).
+        let eta = estimator.eta(clock.now(), &p, speeds(20e6, 0.0));
+        assert_eq!(eta.take, Some(260));
+        // Another Full take is done, so Full is the latest budget again.
+        p.last_done = Some(done_as("c.wav", GB, Some(40), Some(Budget::Full)));
+        estimator.observe(clock.now(), &p);
+        // Full is (35 + 40) s over 2 GB: 37.5 s a GB, 75 s for the take.
+        let eta = estimator.eta(clock.now(), &p, speeds(20e6, 0.0));
+        assert_eq!(eta.take, Some(175));
+    }
+
+    #[test]
+    fn a_budget_without_a_rate_yet_uses_the_most_recent_rate_of_the_other() {
+        let mut p = progress(Some(copying(5, 0, 2 * GB)));
+        p.last_done = Some(done_as("a.wav", GB, Some(35), Some(Budget::Full)));
+        let clock = FakeClock(Cell::new(0));
+        let mut estimator = Estimator::default();
+        estimator.observe(clock.now(), &p);
+        // The latest ran Quiet but was reported without a time: no Quiet rate yet.
+        p.last_done = Some(done_as("b.wav", GB, None, Some(Budget::Quiet)));
+        estimator.observe(clock.now(), &p);
+        let eta = estimator.eta(clock.now(), &p, speeds(20e6, 0.0));
+        assert_eq!(eta.take, Some(100 + 70));
+    }
+
+    #[test]
+    fn the_last_take_has_only_the_finishing_stage_left() {
+        let mut p = with_left(progress(None), 0);
+        p.finishing = Some(sized(25, Phase::Encoding, 2 * GB));
+        p.takes_done = 24;
+        p.last_done = Some(done_as("a.wav", 2 * GB, Some(70), Some(Budget::Full)));
+        // Seen 20 s ago, 70 s of work: 50 s. Nothing is left to copy, so all is the take.
+        let (key, line) = line_after(&p, 20, speeds(20e6, 10e6)).unwrap();
+        assert_eq!(
+            line,
+            "[25/25] 260314_0099.wav  encoding  take ~50s left · all ~50s left"
+        );
+        assert_eq!(
+            key,
+            LiveKey {
+                number: 25,
+                phase: "encoding"
+            }
+        );
+        // Overdue: the estimate is used up, so it is left out (not said as 0 s).
+        let (_, line) = line_after(&p, 500, None).unwrap();
+        assert_eq!(line, "[25/25] 260314_0099.wav  encoding");
+    }
+
+    #[test]
+    fn the_whole_import_is_never_sooner_than_the_take() {
+        let mut p = with_left(progress(Some(copying(4, 400 * MB, 2 * GB))), 1_600 * MB);
+        p.last_done = Some(done_as("a.wav", 2 * GB, Some(70), Some(Budget::Full)));
+        // The overall speed says 1.6 GB takes 16 s; the take alone is 80 + 70 s.
+        let (_, line) = line_after(&p, 0, speeds(20e6, 100e6)).unwrap();
+        assert!(
+            line.ends_with("take ~2m30s left · all ~2m30s left"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn only_what_is_known_is_said() {
+        // No take done yet: no rate, so only the whole import.
+        let p = with_left(progress(Some(copying(1, 400 * MB, 2 * GB))), 10 * GB);
+        let (_, line) = line_after(&p, 0, speeds(20e6, 10e6)).unwrap();
+        assert_eq!(
+            line,
+            "[ 1/25] 260314_0099.wav  copying 400 MB / 2.0 GB  20 MB/s  all ~16m40s left"
+        );
+        // No speeds: neither, and no `ETA` word anywhere.
+        let mut q = p.clone();
+        q.last_done = Some(done_as("a.wav", 2 * GB, Some(70), Some(Budget::Full)));
+        let (_, line) = line_after(&q, 0, None).unwrap();
+        assert_eq!(line, "[ 1/25] 260314_0099.wav  copying 400 MB / 2.0 GB");
+        // A finishing take whose length is not known cannot be estimated.
+        let mut r = q.clone();
+        r.finishing = Some(CurrentTake {
+            bytes: None,
+            ..sized(0, Phase::Encoding, 0)
+        });
+        let (_, line) = line_after(&r, 0, speeds(20e6, 0.0)).unwrap();
+        assert!(!line.contains("take ~"), "{line}");
+        assert!(!line.contains("ETA"), "{line}");
+    }
+
+    #[test]
+    fn what_is_finishing_is_said_inside_the_copy_line_and_the_key_follows_the_copy() {
+        let mut p = progress(Some(copying(4, 400 * MB, 2 * GB)));
+        for (phase, word) in [
+            (Phase::Encoding, "encoding"),
+            (Phase::Verifying, "verifying"),
+            (Phase::Storing, "storing"),
+        ] {
+            p.finishing = Some(sized(3, phase, 2 * GB));
+            let (key, line) = take_line(&p, &Eta::default()).unwrap();
+            assert_eq!(
+                line,
+                format!("[ 4/25] 260314_0099.wav  copying 400 MB / 2.0 GB  (3 {word})")
+            );
+            assert_eq!(key.number, 4);
+            assert_eq!(key.phase, "copying");
+        }
+        // Nothing copying: the line is the finishing take's, and keyed on it.
+        let mut last = progress(None);
+        last.finishing = Some(sized(25, Phase::Storing, 2 * GB));
+        let (key, line) = take_line(&last, &Eta::default()).unwrap();
+        assert_eq!(line, "[25/25] 260314_0099.wav  storing");
+        assert_eq!((key.number, key.phase), (25, "storing"));
+    }
+
+    #[test]
+    fn a_done_take_is_counted_once_however_often_it_is_seen() {
+        let mut p = progress(Some(copying(5, 0, 2 * GB)));
+        p.last_done = Some(done_as("a.wav", GB, Some(35), Some(Budget::Full)));
+        let clock = FakeClock(Cell::new(0));
+        let mut estimator = Estimator::default();
+        for _ in 0..3 {
+            estimator.observe(clock.now(), &p);
+        }
+        // 35 s a GB however often it was seen; 2 GB is 70 s, the copy 100 s.
+        let eta = estimator.eta(clock.now(), &p, speeds(20e6, 0.0));
+        assert_eq!(eta.take, Some(170));
+    }
+
+    #[test]
+    fn a_finishing_take_is_timed_from_when_it_was_first_seen_and_the_next_starts_again() {
+        let mut p = progress(None);
+        p.finishing = Some(sized(3, Phase::Encoding, 2 * GB));
+        p.last_done = Some(done_as("a.wav", 2 * GB, Some(70), Some(Budget::Full)));
+        let clock = FakeClock(Cell::new(0));
+        let mut estimator = Estimator::default();
+        estimator.observe(clock.now(), &p);
+        clock.0.set(10);
+        estimator.observe(clock.now(), &p);
+        clock.0.set(20);
+        assert_eq!(estimator.eta(clock.now(), &p, None).take, Some(50));
+        // The next take: its clock starts when it is first seen.
+        p.finishing = Some(sized(4, Phase::Encoding, 2 * GB));
+        estimator.observe(clock.now(), &p);
+        clock.0.set(30);
+        assert_eq!(estimator.eta(clock.now(), &p, None).take, Some(60));
+    }
+
+    #[test]
+    fn one_look_says_both_slots_and_no_time_left() {
+        let mut p = progress(Some(copying(4, 400 * MB, 2 * GB)));
+        p.finishing = Some(sized(3, Phase::Encoding, 2 * GB));
+        p.last_done = Some(done_as("a.wav", 2 * GB, Some(70), Some(Budget::Full)));
+        let lines = status_lines(&ImportStatus::Running(p), &ImportCommand::new(None));
+        assert_eq!(
+            lines.last().unwrap(),
+            "[ 4/25] 260314_0099.wav  copying 400 MB / 2.0 GB  (3 encoding)"
+        );
+        assert!(lines.iter().all(|l| !l.contains("left")), "{lines:?}");
+    }
+
+    #[test]
+    fn following_says_the_estimate_as_the_node_goes() {
+        let at = |bytes_done, take_done| {
+            let mut p = with_left(progress(Some(copying(2, take_done, 2 * GB))), 10 * GB);
+            p.bytes_done = ByteSize::new(2 * GB + bytes_done);
+            p.finishing = Some(sized(1, Phase::Encoding, 2 * GB));
+            p.last_done = Some(done_as("a.wav", 2 * GB, Some(70), Some(Budget::Full)));
+            ImportStatus::Running(p)
+        };
+        let (_, outputs, _, _) = followed(
+            vec![
+                at(0, 0),
+                at(40 * MB, 40 * MB),
+                ImportStatus::Finished(summary()),
+            ],
+            100,
+        );
+        let lines = said_lines(&outputs);
+        // At the second look: 40 MB of 2.0 GB in 2 s is 20 MB/s. The copy has 98 s to run, the
+        // finishing take 68 (70 s of work, 2 s ago): 98 + 70. All: 9.96 GB at 20 MB/s.
+        assert_eq!(
+            lines[lines.len() - 3],
+            "[ 2/25] 260314_0099.wav  copying 40 MB / 2.0 GB  20 MB/s  (1 encoding)  \
+             take ~2m48s left · all ~8m18s left"
+        );
+    }
+
+    #[test]
+    fn a_copy_waiting_to_be_taken_is_a_copy_not_the_last_take() {
+        // The copy is done (2.0 of 2.0 GB) and waits for the finishing stage, which has 20 s
+        // left of its 70 (seen 50 s ago): the take is stored 20 + 70 s from now. Nothing is left
+        // to copy, so all is the take, and the line stays the copy's.
+        let mut p = with_left(progress(Some(copying(4, 2 * GB, 2 * GB))), 0);
+        p.finishing = Some(sized(3, Phase::Encoding, 2 * GB));
+        p.last_done = Some(done_as("a.wav", 2 * GB, Some(70), Some(Budget::Full)));
+        let (key, line) = line_after(&p, 50, speeds(20e6, 10e6)).unwrap();
+        assert_eq!(
+            line,
+            "[ 4/25] 260314_0099.wav  copying 2.0 GB / 2.0 GB  20 MB/s  (3 encoding)  \
+             take ~1m30s left · all ~1m30s left"
+        );
+        assert_eq!(
+            key,
+            LiveKey {
+                number: 4,
+                phase: "copying"
+            }
+        );
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // The hints name the node the user named
+
+    fn named() -> ImportCommand {
+        ImportCommand::new(Some(&"mdma-stage2.local".parse().unwrap()))
+    }
+
+    #[test]
+    fn a_hint_repeats_the_node_given_on_the_command_line_and_is_short_otherwise() {
+        assert_eq!(ImportCommand::new(None).command(), "mdma recordings import");
+        assert_eq!(
+            named().command(),
+            "mdma --node mdma-stage2.local recordings import"
+        );
+        let with_port = ImportCommand::new(Some(&"h.local:5556".parse().unwrap()));
+        assert_eq!(
+            with_port.command(),
+            "mdma --node h.local:5556 recordings import"
+        );
+    }
+
+    #[test]
+    fn the_detached_and_stopping_hints_name_the_node() {
+        assert_eq!(
+            detached(&ImportCommand::new(None)),
+            "Detached: the import continues on the node; mdma recordings import --status"
+        );
+        assert_eq!(
+            detached(&named()),
+            "Detached: the import continues on the node; \
+             mdma --node mdma-stage2.local recordings import --status"
+        );
+        let short = stopping(&ImportCommand::new(None));
+        assert!(
+            short.ends_with("; mdma recordings import --status"),
+            "{short}"
+        );
+        let long = stopping(&named());
+        let command = "mdma --node mdma-stage2.local recordings import";
+        assert!(long.ends_with(&format!("; {command} --status")), "{long}");
+    }
+
+    #[test]
+    fn the_hints_to_run_it_again_name_the_node() {
+        let short = ImportCommand::new(None);
+        let long = named();
+        for (hints, command) in [
+            (&short, "mdma recordings import"),
+            (&long, "mdma --node mdma-stage2.local recordings import"),
+        ] {
+            assert_eq!(
+                stopped_lines(&progress(None), hints),
+                [format!(
+                    "Import stopped after 2 of 25 takes; to continue, run {command}"
+                )]
+            );
+            assert_eq!(
+                failed_lines(&ImportError::CardRemoved, Some(&progress(None)), hints)[1],
+                format!("2 of 25 takes imported before it stopped; to continue, run {command}")
+            );
+            let mut s = summary();
+            s.failed = vec![TakeFailure {
+                name: "a.wav".into(),
+                cause: "gone".into(),
+            }];
+            assert_eq!(
+                summary_lines(&s, hints)[2],
+                format!("1 take could not be imported (to retry, run {command}):")
+            );
+            let (_, outputs, _, _) = followed_hinted(vec![ImportStatus::Idle], 100, hints);
+            assert_eq!(
+                said_lines(&outputs),
+                [format!(
+                    "The node has no import running any more (was it restarted?); \
+                     to resume, run {command}"
+                )]
+            );
+            // A whole-card import resumes as itself.
+            assert_eq!(hints.resume_command(), hints.command());
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // The hints of an import of one recording keep what it is of
+
+    fn take() -> TakeName {
+        "260302_0090".parse().unwrap()
+    }
+
+    fn selective() -> ImportCommand {
+        ImportCommand::new(None).with_selection(None, &take())
+    }
+
+    #[test]
+    fn the_command_to_resume_one_recording_names_its_take_and_the_card_if_one_was_named() {
+        let hints = selective();
+        assert_eq!(hints.command(), "mdma recordings import");
+        assert_eq!(
+            hints.resume_command(),
+            "mdma recordings import --take 260302_0090.wav"
+        );
+        let on_card = ImportCommand::new(Some(&"mdma-stage2.local".parse().unwrap()))
+            .with_selection(Some(&"sda1".parse().unwrap()), &take());
+        assert_eq!(
+            on_card.resume_command(),
+            "mdma --node mdma-stage2.local recordings import --device sda1 --take 260302_0090.wav"
+        );
+        // `--status` asks about the import that runs, whatever it is of.
+        assert_eq!(
+            detached(&on_card),
+            "Detached: the import continues on the node; \
+             mdma --node mdma-stage2.local recordings import --status"
+        );
+    }
+
+    #[test]
+    fn every_hint_to_run_it_again_keeps_the_selection() {
+        let resume = "mdma recordings import --take 260302_0090.wav";
+        let hints = selective();
+        assert_eq!(
+            stopped_lines(&progress(None), &hints),
+            [format!(
+                "Import stopped after 2 of 25 takes; to continue, run {resume}"
+            )]
+        );
+        assert_eq!(
+            failed_lines(&ImportError::CardRemoved, Some(&progress(None)), &hints)[1],
+            format!("2 of 25 takes imported before it stopped; to continue, run {resume}")
+        );
+        let mut s = summary();
+        s.failed = vec![TakeFailure {
+            name: "a.wav".into(),
+            cause: "gone".into(),
+        }];
+        assert_eq!(
+            summary_lines(&s, &hints)[2],
+            format!("1 take could not be imported (to retry, run {resume}):")
+        );
+        let (_, outputs, _, _) = followed_hinted(vec![ImportStatus::Idle], 100, &hints);
+        assert_eq!(
+            said_lines(&outputs),
+            [format!(
+                "The node has no import running any more (was it restarted?); \
+                 to resume, run {resume}"
+            )]
+        );
+        // Followed to a stop, as the command does it.
+        let mut stopped = progress(None);
+        stopped.selection = Some(take());
+        let (_, outputs, _, _) = followed_hinted(vec![ImportStatus::Stopped(stopped)], 100, &hints);
+        assert_eq!(
+            said_lines(&outputs).last().unwrap(),
+            &format!("Import stopped after 2 of 25 takes; to continue, run {resume}")
+        );
     }
 }

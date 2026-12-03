@@ -20,6 +20,7 @@ use music_primitives::{CanonicalHash, RecordingId};
 use recordings_facts::RecorderTime;
 use std::collections::{BTreeSet, HashMap};
 use storage_primitives::ByteSize;
+use thiserror::Error;
 
 /// What identifies one file of a card from one import to the next: its name, its length and when
 /// it was last written. Not its content: telling a known take needs no read of the card.
@@ -206,14 +207,37 @@ pub fn plan_import(
     ImportPlan { chains }
 }
 
+/// No take of the card has this name: a selection of one recording found nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("no take named {take} on the card")]
+pub struct TakeNotOnCard {
+    pub take: TakeName,
+}
+
+/// Keep only the chain that has `take` among its parts, whichever part it is: the recording the
+/// take belongs to, every part of it in plan order. The chains are the planner's, so what joins
+/// files into a recording is unchanged. A take no chain has is [`TakeNotOnCard`], never an empty
+/// plan: a plan that copies nothing is what a recording that is imported already makes.
+pub fn select_recording(plan: ImportPlan, take: &TakeName) -> Result<ImportPlan, TakeNotOnCard> {
+    plan.chains
+        .into_iter()
+        .find(|chain| chain.parts.iter().any(|part| part.file.name == *take))
+        .map(|chain| ImportPlan {
+            chains: vec![chain],
+        })
+        .ok_or(TakeNotOnCard { take: *take })
+}
+
 /// Spare room on top of what the copies and the encode of the largest need.
 const SPARE: u64 = 1 << 30;
 
 /// The space an import needs, for the whole run to be refused up front when it is not there.
 ///
 /// Each copy ends up as a FLAC of about three quarters of its size (per file, rounded down); the
-/// largest copy is also in staging as a WAV, its FLAC and its rebuilt WAV at once (three times its
-/// length); and a GiB is kept spare. An import that copies nothing needs nothing.
+/// import is two stages with a rendezvous between them, so staging holds at most the take being
+/// finished (its WAV, its FLAC and its rebuilt WAV at once: 2.75 times its length) and one more
+/// copy of 1 times (taken as four times the largest file in all); and a GiB is kept spare. An
+/// import that copies nothing needs nothing.
 pub fn space_needed(plan: &ImportPlan) -> ByteSize {
     let mut flacs: u128 = 0;
     let mut largest: Option<u64> = None;
@@ -225,7 +249,7 @@ pub fn space_needed(plan: &ImportPlan) -> ByteSize {
         return ByteSize::new(0);
     };
     ByteSize::new(u64::try_from(flacs).unwrap_or(u64::MAX))
-        .saturating_add(ByteSize::new(largest).saturating_mul(3))
+        .saturating_add(ByteSize::new(largest).saturating_mul(4))
         .saturating_add(ByteSize::new(SPARE))
 }
 
@@ -503,23 +527,23 @@ mod tests {
     }
 
     #[test]
-    fn space_is_three_quarters_of_each_copy_three_times_the_largest_and_a_gib() {
+    fn space_is_three_quarters_of_each_copy_four_times_the_largest_and_a_gib() {
         let mut files = card(&[(false, false), (false, false)]);
         files[0].file_len = 400;
         files[1].file_len = 100;
         let plan = plan_import(&rules(), &files, &HashMap::new(), &HashMap::new());
         assert_eq!(
             space_needed(&plan),
-            ByteSize::new(300 + 75 + 3 * 400 + (1 << 30))
+            ByteSize::new(300 + 75 + 4 * 400 + (1 << 30))
         );
         // What is known is not copied, so it is not counted.
         let known = HashMap::from([known_of(&files[0], &[])]);
         let plan = plan_import(&rules(), &files, &known, &HashMap::new());
-        assert_eq!(space_needed(&plan), ByteSize::new(75 + 3 * 100 + (1 << 30)));
+        assert_eq!(space_needed(&plan), ByteSize::new(75 + 4 * 100 + (1 << 30)));
         // Rounded down per file.
         files[1].file_len = 7;
         let plan = plan_import(&rules(), &files[1..], &HashMap::new(), &HashMap::new());
-        assert_eq!(space_needed(&plan), ByteSize::new(5 + 21 + (1 << 30)));
+        assert_eq!(space_needed(&plan), ByteSize::new(5 + 28 + (1 << 30)));
     }
 
     #[test]
@@ -541,7 +565,156 @@ mod tests {
         assert_eq!(space_needed(&plan), ByteSize::new(u64::MAX));
     }
 
+    // ---- select_recording: one recording of the card
+
+    fn name_of(sequence: u32) -> TakeName {
+        file(sequence, false).name
+    }
+
+    /// Three parts (1, 2, 3), a take of its own (4, which the recorder restarted at once after the
+    /// short 3: nothing says it continues it), a full file and its tail (5, 6), and a lone take (8).
+    fn busy_card() -> Vec<CardFile> {
+        card(&[
+            (false, true),
+            (false, true),
+            (false, false),
+            (false, false),
+            (false, true),
+            (false, false),
+            (true, false),
+        ])
+    }
+
+    #[test]
+    fn the_middle_part_of_a_chain_selects_the_whole_recording() {
+        let plan = plan_import(&rules(), &busy_card(), &HashMap::new(), &HashMap::new());
+        let selected = select_recording(plan, &name_of(2)).unwrap();
+        assert_eq!(sequences(&selected), [vec![1, 2, 3]]);
+        assert_eq!(selected.copies().count(), 3);
+    }
+
+    #[test]
+    fn any_part_of_a_chain_selects_it_and_a_single_take_only_itself() {
+        let plan = plan_import(&rules(), &busy_card(), &HashMap::new(), &HashMap::new());
+        for part in [1, 2, 3] {
+            let selected = select_recording(plan.clone(), &name_of(part)).unwrap();
+            assert_eq!(sequences(&selected), [vec![1, 2, 3]], "part {part}");
+        }
+        let selected = select_recording(plan.clone(), &name_of(8)).unwrap();
+        assert_eq!(sequences(&selected), [vec![8]]);
+        let selected = select_recording(plan, &name_of(4)).unwrap();
+        assert_eq!(sequences(&selected), [vec![4]]);
+    }
+
+    #[test]
+    fn a_take_restarted_after_a_short_one_is_not_part_of_its_recording() {
+        // 3 is short, so the recorder did not split it: 4 is another recording, however soon it
+        // started. The selection leaves the chain rules as they are.
+        let plan = plan_import(&rules(), &busy_card(), &HashMap::new(), &HashMap::new());
+        assert_eq!(
+            sequences(&plan),
+            [vec![1, 2, 3], vec![4], vec![5, 6], vec![8]]
+        );
+        let selected = select_recording(plan, &name_of(3)).unwrap();
+        assert_eq!(sequences(&selected), [vec![1, 2, 3]]);
+    }
+
+    #[test]
+    fn a_take_that_is_not_on_the_card_is_an_error_that_names_it() {
+        let plan = plan_import(&rules(), &busy_card(), &HashMap::new(), &HashMap::new());
+        for missing in [7, 9, 100] {
+            let error = select_recording(plan.clone(), &name_of(missing)).unwrap_err();
+            assert_eq!(
+                error,
+                TakeNotOnCard {
+                    take: name_of(missing)
+                }
+            );
+        }
+        assert_eq!(
+            select_recording(ImportPlan::default(), &name_of(1)).unwrap_err(),
+            TakeNotOnCard { take: name_of(1) }
+        );
+        // The date is part of the name: the same number on another day is another take.
+        let mut other_day = name_of(1);
+        other_day.date = other_day.date.succ_opt().unwrap();
+        assert_eq!(
+            select_recording(plan, &other_day).unwrap_err().to_string(),
+            "no take named 260315_0001.wav on the card"
+        );
+    }
+
+    #[test]
+    fn a_recording_that_is_imported_already_selects_nothing_to_copy_and_needs_no_space() {
+        let files = busy_card();
+        let id = recording(5);
+        let known: HashMap<_, _> = files[..3].iter().map(|f| known_of(f, &[id])).collect();
+        let recordings = HashMap::from([(id, files[..3].iter().map(hash_of).collect())]);
+        let plan = plan_import(&rules(), &files, &known, &recordings);
+        assert!(plan.copies().count() > 0, "the rest of the card is new");
+        let selected = select_recording(plan, &name_of(2)).unwrap();
+        assert_eq!(sequences(&selected), [vec![1, 2, 3]]);
+        assert!(selected.chains[0]
+            .parts
+            .iter()
+            .all(|part| matches!(part.action, PartAction::Known(_))));
+        assert_eq!(selected.copies().count(), 0);
+        assert_eq!(space_needed(&selected), ByteSize::new(0));
+    }
+
+    #[test]
+    fn the_space_of_a_selection_is_that_of_its_recording_alone() {
+        let mut files = busy_card();
+        files[6].file_len = 10_000_000; // the lone take 8: the largest on the card
+        let plan = plan_import(&rules(), &files, &HashMap::new(), &HashMap::new());
+        let everything = space_needed(&plan);
+        let selected = select_recording(plan, &name_of(5)).unwrap();
+        let (a, b) = (&files[4], &files[5]);
+        assert_eq!(
+            space_needed(&selected),
+            ByteSize::new(
+                a.file_len * 3 / 4
+                    + b.file_len * 3 / 4
+                    + 4 * a.file_len.max(b.file_len)
+                    + (1 << 30)
+            )
+        );
+        assert!(space_needed(&selected) < everything);
+    }
+
+    #[test]
+    fn a_name_with_or_without_wav_selects_the_same_recording() {
+        let plan = plan_import(&rules(), &busy_card(), &HashMap::new(), &HashMap::new());
+        let with: TakeName = "260314_0002.wav".parse().unwrap();
+        let without: TakeName = "260314_0002".parse().unwrap();
+        assert_eq!(with, without);
+        assert_eq!(
+            select_recording(plan.clone(), &with).unwrap(),
+            select_recording(plan, &without).unwrap()
+        );
+    }
+
     proptest! {
+        #[test]
+        fn a_selection_is_exactly_the_one_chain_that_holds_the_take(
+            shape in shape(),
+            pick in 0usize..12,
+        ) {
+            let files = card(&shape);
+            prop_assume!(!files.is_empty());
+            let take = files[pick % files.len()].name;
+            let plan = plan_import(&rules(), &files, &HashMap::new(), &HashMap::new());
+            let selected = select_recording(plan.clone(), &take).unwrap();
+            prop_assert_eq!(selected.chains.len(), 1);
+            let holding: Vec<_> = plan
+                .chains
+                .iter()
+                .filter(|chain| chain.parts.iter().any(|part| part.file.name == take))
+                .collect();
+            prop_assert_eq!(holding.len(), 1);
+            prop_assert_eq!(&selected.chains[0], holding[0]);
+        }
+
         #[test]
         fn applying_a_plan_and_planning_again_has_nothing_to_copy_or_write(shape in shape()) {
             let files = card(&shape);
@@ -697,7 +870,7 @@ mod tests {
             // Distinct, non-adjoining numbers: each file is a chain of its own.
             let plan = plan_import(&rules(), &files, &HashMap::new(), &HashMap::new());
             let expected: u128 = lens.iter().map(|l| u128::from(*l) * 3 / 4).sum::<u128>()
-                + 3 * u128::from(*lens.iter().max().unwrap())
+                + 4 * u128::from(*lens.iter().max().unwrap())
                 + (1u128 << 30);
             prop_assert_eq!(u128::from(space_needed(&plan).bytes()), expected);
         }

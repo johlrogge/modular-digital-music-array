@@ -58,8 +58,9 @@ fn format_dedup_member(role: &str, m: &DedupMember) -> String {
 }
 
 /// The groups as the user sees them: automatic ones first, each member on a line
-/// (`keep` is the winner), and the command that confirms a group that needs it.
-fn format_dedup_groups(groups: &[DedupGroup]) -> String {
+/// (`keep` is the winner), and the command that confirms a group that needs it (`dedup` is
+/// the dedup command as the user can run it, naming the node they named).
+fn format_dedup_groups(groups: &[DedupGroup], dedup: &str) -> String {
     if groups.is_empty() {
         return "No duplicates found".to_string();
     }
@@ -83,7 +84,7 @@ fn format_dedup_groups(groups: &[DedupGroup]) -> String {
         if !g.is_automatic() {
             let losers: Vec<&str> = g.losers().map(|m| short_hash(&m.hash)).collect();
             out.push_str(&format!(
-                "  confirm with: mdma library dedup merge {} {}\n",
+                "  confirm with: {dedup} merge {} {}\n",
                 short_hash(&g.winner),
                 losers.join(" ")
             ));
@@ -202,7 +203,10 @@ pub(crate) fn scan(args: ScanArgs, ctx: &Ctx) -> Result<Success> {
     // holds only unfinished merges says nothing about duplicates.
     let say_groups = !report.groups.is_empty() || !(apply || unfinished);
     if say_groups {
-        println!("{}", format_dedup_groups(&report.groups));
+        println!(
+            "{}",
+            format_dedup_groups(&report.groups, &ctx.command("library dedup"))
+        );
         if unfinished {
             println!();
         }
@@ -235,7 +239,11 @@ pub(crate) fn merge(args: MergeArgs, ctx: &Ctx) -> hicli::Outcome<Success> {
                 shown = shown.or(group);
             }
             if let Some(group) = shown {
-                println!("{}\n", format_dedup_groups(std::slice::from_ref(group)));
+                let dedup = ctx.command("library dedup");
+                println!(
+                    "{}\n",
+                    format_dedup_groups(std::slice::from_ref(group), &dedup)
+                );
             }
         }
         let prompt = format!(
@@ -264,7 +272,7 @@ mod tests {
         DedupMember,
     };
 
-    use crate::test_support::{parse, parses, usage_error};
+    use crate::test_support::{ctx_named, parse, parses, usage_error};
 
     use pretty_assertions::assert_eq;
 
@@ -402,7 +410,13 @@ mod tests {
             ),
         ];
 
-        let text = format_dedup_groups(&groups);
+        let text = format_dedup_groups(&groups, "mdma library dedup");
+        let dedup = ctx_named(Some("h.local")).command("library dedup");
+        let named = format_dedup_groups(&groups, &dedup);
+        assert!(
+            named.contains("confirm with: mdma --node h.local library dedup merge bbbbbbbbbbbb"),
+            "{named}"
+        );
 
         let auto = text.find("Automatic").unwrap();
         let confirm = text
@@ -421,7 +435,7 @@ mod tests {
             1,
             "automatic groups need no confirmation: {text}"
         );
-        assert_eq!(format_dedup_groups(&[]), "No duplicates found");
+        assert_eq!(format_dedup_groups(&[], ""), "No duplicates found");
     }
 
     #[test]

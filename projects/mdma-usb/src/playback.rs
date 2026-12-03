@@ -15,7 +15,7 @@
 //!   for good when playback restarts. Nothing here dials and drops: a dial closed mid-handshake
 //!   can stop an nng 1.4 listener for good, cutting playback off from new clients (#168).
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use lossless_encoder::CpuBudget;
@@ -54,13 +54,19 @@ impl Verdict {
         }
     }
 
-    /// The line for the log when the verdict becomes this one.
-    fn announcement(self) -> &'static str {
-        match self {
-            Verdict::Idle => "playback idle: import back to full",
-            Verdict::Playing => "playback playing: import goes quiet",
-            Verdict::Unreachable => "playback unreachable: import goes quiet",
-        }
+    /// The line for the log when the verdict is decided: what playback does, and what the import
+    /// takes because of it (`budget`, the one this verdict gave).
+    fn announcement(self, budget: CpuBudget) -> String {
+        let (threads, checks) = match budget {
+            CpuBudget::Quiet => (1, "in turn"),
+            CpuBudget::Full { threads } => (threads.get(), "in parallel"),
+        };
+        let (what, import) = match self {
+            Verdict::Idle => ("idle", "import at full"),
+            Verdict::Playing => ("playing", "import goes quiet"),
+            Verdict::Unreachable => ("unreachable", "import goes quiet"),
+        };
+        format!("playback {what}: {import} (flac -j{threads}, checks {checks})")
     }
 }
 
@@ -82,24 +88,69 @@ fn verdict_for(answers: Result<Vec<TransportStatus>, Unreachable>) -> Verdict {
     }
 }
 
-/// Tells when the verdict changes, so that the log has one line per change and not one per take.
-/// The service starts as idle, and one `Changes` lives as long as it does.
+/// Tells when the verdict is worth a line in the log: the first one of a run, and every change
+/// after it, so that the log has one line per change and not one per take.
 #[derive(Debug, Default)]
 struct Changes {
-    last: Verdict,
+    /// `None`: nothing decided yet in this run.
+    last: Option<Verdict>,
 }
 
 impl Changes {
-    /// `verdict`, if it differs from the last one.
+    /// `verdict`, if it is the first or differs from the last one.
     fn observe(&mut self, verdict: Verdict) -> Option<Verdict> {
-        (verdict != std::mem::replace(&mut self.last, verdict)).then_some(verdict)
+        (self.last.replace(verdict) != Some(verdict)).then_some(verdict)
+    }
+}
+
+/// The budget of one import run: asks `verdict` per take, and logs the first answer of the run
+/// and each change after it. A fresh one per run, so that every run's first decision is logged.
+pub struct RunBudget {
+    verdict: Box<dyn Fn() -> Verdict + Send + Sync>,
+    changes: Mutex<Changes>,
+}
+
+impl RunBudget {
+    fn new(verdict: impl Fn() -> Verdict + Send + Sync + 'static) -> Self {
+        Self {
+            verdict: Box::new(verdict),
+            changes: Mutex::default(),
+        }
+    }
+
+    /// A budget for one run, over the one shared `probe`.
+    pub fn over(probe: Arc<PlaybackProbe>) -> Self {
+        Self::new(move || probe.verdict())
+    }
+
+    /// The budget for the next piece of work, with the verdict if it is worth logging. Logs
+    /// nothing itself.
+    fn decide(&self) -> (CpuBudget, Option<Verdict>) {
+        let verdict = (self.verdict)();
+        let changed = self
+            .changes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .observe(verdict);
+        (verdict.budget(), changed)
+    }
+
+    /// The budget for the next piece of work, from what the decks do now. The first decision of
+    /// the run and each change are logged: info, or warn when playback cannot be reached.
+    pub fn budget(&self) -> CpuBudget {
+        let (budget, changed) = self.decide();
+        match changed {
+            Some(v @ Verdict::Unreachable) => tracing::warn!("{}", v.announcement(budget)),
+            Some(changed) => tracing::info!("{}", changed.announcement(budget)),
+            None => {}
+        }
+        budget
     }
 }
 
 /// The playback service as the encoder's budget: asks every deck what it does.
 pub struct PlaybackProbe {
     slot: ReqSlot,
-    changes: Mutex<Changes>,
 }
 
 impl PlaybackProbe {
@@ -114,26 +165,12 @@ impl PlaybackProbe {
     fn with_timeout(address: &str, timeout: Duration) -> Result<Self, ClientError> {
         let slot = ReqSlot::new(address, timeout, timeout);
         slot.connect()?;
-        Ok(Self {
-            slot,
-            changes: Mutex::default(),
-        })
+        Ok(Self { slot })
     }
 
-    /// The budget for the next piece of work, from what the decks do now.
-    pub fn budget(&self) -> CpuBudget {
-        let verdict = verdict_for(self.answers());
-        let changed = self
-            .changes
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .observe(verdict);
-        match changed {
-            Some(Verdict::Unreachable) => tracing::warn!("{}", Verdict::Unreachable.announcement()),
-            Some(changed) => tracing::info!("{}", changed.announcement()),
-            None => {}
-        }
-        verdict.budget()
+    /// What the decks do now.
+    fn verdict(&self) -> Verdict {
+        verdict_for(self.answers())
     }
 
     /// What every deck answers, over the one connection; the first that cannot answer is the
@@ -159,6 +196,7 @@ fn unreachable(error: &ClientError) -> Unreachable {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::bounded;
     use media_client::{ContentHash, PreviewStatus, ResponseData};
     use rstest::rstest;
     use tempfile::TempDir;
@@ -223,7 +261,7 @@ mod tests {
         assert_eq!(
             seen,
             [
-                None,
+                Some(Idle),
                 None,
                 Some(Playing),
                 None,
@@ -234,41 +272,79 @@ mod tests {
         );
     }
 
+    fn full_with(threads: usize) -> CpuBudget {
+        CpuBudget::Full {
+            threads: std::num::NonZeroUsize::new(threads).unwrap(),
+        }
+    }
+
+    #[rstest]
+    #[case::idle(
+        Verdict::Idle,
+        full_with(3),
+        "playback idle: import at full (flac -j3, checks in parallel)"
+    )]
+    #[case::idle_two_threads(
+        Verdict::Idle,
+        full_with(2),
+        "playback idle: import at full (flac -j2, checks in parallel)"
+    )]
+    #[case::playing(
+        Verdict::Playing,
+        CpuBudget::Quiet,
+        "playback playing: import goes quiet (flac -j1, checks in turn)"
+    )]
+    #[case::unreachable(
+        Verdict::Unreachable,
+        CpuBudget::Quiet,
+        "playback unreachable: import goes quiet (flac -j1, checks in turn)"
+    )]
+    fn the_announcements_say_what_was_decided_and_with_how_many_threads(
+        #[case] verdict: Verdict,
+        #[case] budget: CpuBudget,
+        #[case] want: &str,
+    ) {
+        assert_eq!(verdict.announcement(budget), want);
+    }
+
+    fn run_over(verdicts: Vec<Verdict>) -> RunBudget {
+        let verdicts = Mutex::new(verdicts.into_iter());
+        RunBudget::new(move || verdicts.lock().unwrap().next().unwrap())
+    }
+
     #[test]
-    fn the_announcements_say_what_changed() {
+    fn a_run_reports_its_first_decision_and_then_only_changes() {
+        use Verdict::{Idle, Playing, Unreachable};
+        let run = run_over(vec![Idle, Idle, Playing, Playing, Unreachable, Idle]);
+        let decided: Vec<(CpuBudget, Option<Verdict>)> = (0..6).map(|_| run.decide()).collect();
+        let full = CpuBudget::full();
         assert_eq!(
-            Verdict::Playing.announcement(),
-            "playback playing: import goes quiet"
+            decided,
+            [
+                (full, Some(Idle)),
+                (full, None),
+                (CpuBudget::Quiet, Some(Playing)),
+                (CpuBudget::Quiet, None),
+                (CpuBudget::Quiet, Some(Unreachable)),
+                (full, Some(Idle)),
+            ]
         );
-        assert_eq!(
-            Verdict::Idle.announcement(),
-            "playback idle: import back to full"
-        );
-        assert_eq!(
-            Verdict::Unreachable.announcement(),
-            "playback unreachable: import goes quiet"
-        );
+    }
+
+    #[test]
+    fn every_run_reports_its_first_decision_again() {
+        // Two runs over the same playback: each starts a RunBudget, and each logs its first.
+        let first = run_over(vec![Verdict::Idle, Verdict::Idle]);
+        let second = run_over(vec![Verdict::Idle]);
+        assert_eq!(first.decide().1, Some(Verdict::Idle));
+        assert_eq!(first.decide().1, None);
+        assert_eq!(second.decide().1, Some(Verdict::Idle));
     }
 
     #[test]
     fn deck_all_is_every_deck() {
         let decks: Vec<Deck> = (0..=u8::MAX).filter_map(|n| Deck::new(n).ok()).collect();
         assert_eq!(Deck::ALL.to_vec(), decks);
-    }
-
-    /// Run `body` on a thread of its own and fail if it has not finished in two minutes: no test
-    /// blocks without bound. (A panic in `body` ends its thread without the send, so it is
-    /// reported here too.)
-    fn bounded(body: impl FnOnce() + Send + 'static) {
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            body();
-            let _ = tx.send(());
-        });
-        assert!(
-            rx.recv_timeout(Duration::from_secs(120)).is_ok(),
-            "the test body panicked or did not finish in two minutes"
-        );
     }
 
     /// A playback service that answers every request with an idle transport, until dropped.
@@ -334,8 +410,10 @@ mod tests {
     /// Short for an answer that never comes: the only wait a test cannot avoid.
     const IMPATIENT: Duration = Duration::from_millis(100);
 
-    fn probe(dir: &TempDir, timeout: Duration) -> PlaybackProbe {
-        PlaybackProbe::with_timeout(&address(dir), timeout).unwrap()
+    fn probe(dir: &TempDir, timeout: Duration) -> RunBudget {
+        RunBudget::over(Arc::new(
+            PlaybackProbe::with_timeout(&address(dir), timeout).unwrap(),
+        ))
     }
 
     #[test]

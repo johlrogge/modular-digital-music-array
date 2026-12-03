@@ -11,7 +11,7 @@ use crate::{
     ByteSize, DiskSeq, Filesystem, FsUuid, KernelName, RemovableDevice, UsbId, UsbSerial,
     VolumeLabel,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -154,68 +154,87 @@ fn partitions(disk: &Disk) -> io::Result<Vec<Partition>> {
     Ok(partitions)
 }
 
-/// What the udev database knows of a block device's filesystem.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct FsProps {
-    pub fs_type: Option<String>,
-    pub label: Option<String>,
-    pub uuid: Option<String>,
+/// What the udev database says of one partition (or of the disk, when it has none): filesystem,
+/// UUID and label. A medium is identified from these, so udev finishing its probe of a partition
+/// is something to look again for (see `Change::Probed`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UdevFacts {
+    pub fs: Option<Filesystem>,
+    pub uuid: Option<FsUuid>,
+    pub label: Option<VolumeLabel>,
 }
 
-/// The filesystem properties in the text of a udev database file (`E:ID_FS_TYPE=exfat` lines).
+impl From<&RemovableDevice> for UdevFacts {
+    fn from(device: &RemovableDevice) -> Self {
+        Self {
+            fs: device.fs.clone(),
+            uuid: device.uuid.clone(),
+            label: device.label.clone(),
+        }
+    }
+}
+
+/// The filesystem facts in the text of a udev database file (`E:ID_FS_TYPE=exfat` lines).
 /// `ID_FS_LABEL` is udev's own safe spelling of the label, which is what is shown.
-pub fn parse_udev_props(text: &str) -> FsProps {
-    let mut props = FsProps::default();
+pub fn parse_udev_props(text: &str) -> UdevFacts {
+    let mut facts = UdevFacts::default();
     for line in text.lines() {
         let Some((key, value)) = line.strip_prefix("E:").and_then(|l| l.split_once('=')) else {
             continue;
         };
-        let slot = match key {
-            "ID_FS_TYPE" => &mut props.fs_type,
-            "ID_FS_LABEL" => &mut props.label,
-            "ID_FS_UUID" => &mut props.uuid,
-            _ => continue,
-        };
-        if !value.is_empty() {
-            *slot = Some(value.to_string());
+        if value.is_empty() {
+            continue;
+        }
+        match key {
+            "ID_FS_TYPE" => facts.fs = Some(Filesystem::from_id_fs_type(value)),
+            "ID_FS_LABEL" => facts.label = Some(VolumeLabel::new(value)),
+            "ID_FS_UUID" => facts.uuid = Some(FsUuid::new(value)),
+            _ => {}
         }
     }
-    props
+    facts
 }
 
-fn fs_props(roots: &Roots, dev: Option<&str>) -> FsProps {
+fn udev_facts(roots: &Roots, dev: Option<&str>) -> UdevFacts {
     dev.and_then(|dev| fs::read_to_string(roots.udev_data.join(format!("b{dev}"))).ok())
         .map(|text| parse_udev_props(&text))
         .unwrap_or_default()
 }
 
-/// One entry of `ListRemovable`: a partition, or the disk itself when it has none. A device with
-/// no medium has nothing the database could know.
-fn device(
-    disk: &Disk,
-    name: KernelName,
-    sectors: u64,
-    dev: Option<&str>,
-    has_holders: bool,
-    roots: &Roots,
-) -> RemovableDevice {
-    let medium_present = sectors > 0;
-    let props = if medium_present {
-        fs_props(roots, dev)
+/// The block devices of `disk` that carry a filesystem: its partitions, or the disk itself when
+/// it has none.
+fn devices_of(disk: &Disk) -> io::Result<Vec<Partition>> {
+    let parts = partitions(disk)?;
+    if !parts.is_empty() {
+        return Ok(parts);
+    }
+    Ok(vec![Partition {
+        name: disk.name.clone(),
+        sectors: disk.sectors,
+        dev: disk.dev.clone(),
+        has_holders: disk.has_holders,
+    }])
+}
+
+/// One entry of `ListRemovable`. A device with no medium has nothing the database could know.
+fn device(disk: &Disk, part: Partition, roots: &Roots) -> RemovableDevice {
+    let medium_present = part.sectors > 0;
+    let facts = if medium_present {
+        udev_facts(roots, part.dev.as_deref())
     } else {
-        FsProps::default()
+        UdevFacts::default()
     };
     RemovableDevice {
-        device: name,
+        device: part.name,
         disk: disk.name.clone(),
         diskseq: disk.diskseq,
-        has_holders,
+        has_holders: part.has_holders,
         usb_id: disk.usb_id,
         usb_serial: disk.usb_serial.clone(),
-        fs: props.fs_type.as_deref().map(Filesystem::from_id_fs_type),
-        uuid: props.uuid.map(FsUuid::new),
-        label: props.label.map(VolumeLabel::new),
-        size: ByteSize::new(sectors.saturating_mul(SECTOR_BYTES)),
+        fs: facts.fs,
+        uuid: facts.uuid,
+        label: facts.label,
+        size: ByteSize::new(part.sectors.saturating_mul(SECTOR_BYTES)),
         medium_present,
         mounted: None,
     }
@@ -226,26 +245,8 @@ fn device(
 pub fn scan(roots: &Roots) -> io::Result<Vec<RemovableDevice>> {
     let mut found = Vec::new();
     for disk in disks(roots)? {
-        let parts = partitions(&disk)?;
-        if parts.is_empty() {
-            found.push(device(
-                &disk,
-                disk.name.clone(),
-                disk.sectors,
-                disk.dev.as_deref(),
-                disk.has_holders,
-                roots,
-            ));
-        }
-        for part in parts {
-            found.push(device(
-                &disk,
-                part.name,
-                part.sectors,
-                part.dev.as_deref(),
-                part.has_holders,
-                roots,
-            ));
+        for part in devices_of(&disk)? {
+            found.push(device(&disk, part, roots));
         }
     }
     found.sort_by(|a, b| a.device.cmp(&b.device));
@@ -253,15 +254,33 @@ pub fn scan(roots: &Roots) -> io::Result<Vec<RemovableDevice>> {
 }
 
 /// What tells one inserted medium from another, as far as sysfs alone can say: its size in
-/// sectors, the names of its partitions and its `diskseq`, which differs for every medium ever
-/// attached, so a card swapped for one of the same size is seen.
-pub(crate) type MediumFingerprint = (u64, BTreeSet<KernelName>, Option<DiskSeq>);
+/// sectors, its `diskseq` (which differs for every medium ever attached, so a card swapped for one
+/// of the same size is seen) and its devices (the partitions, or the disk itself without a
+/// table). What udev says of each device rides along, but is no part of which medium it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Medium {
+    pub(crate) sectors: u64,
+    pub(crate) diskseq: Option<DiskSeq>,
+    /// By device name.
+    pub(crate) facts: BTreeMap<KernelName, UdevFacts>,
+}
+
+impl Medium {
+    /// Whether `other` is the same medium as this one, laid out the same: the udev facts may
+    /// differ (udev may not have finished with it yet, or may probe it again).
+    pub(crate) fn is_same_medium(&self, other: &Self) -> bool {
+        self.sectors == other.sectors
+            && self.diskseq == other.diskseq
+            && self.facts.keys().eq(other.facts.keys())
+    }
+}
 
 /// The removable USB disks that have a medium in them, with what makes one medium differ from the
-/// next. Cheap to read and unprivileged: the poll loop takes one every couple of seconds and
-/// asks for a [`scan`] only when the diff of two says something changed.
+/// next, and what the udev database says of their devices. Cheap to read and unprivileged: the
+/// poll loop takes one every couple of seconds and asks for a [`scan`] only when the diff of two
+/// says something changed.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct Snapshot(pub(crate) BTreeMap<KernelName, MediumFingerprint>);
+pub struct Snapshot(pub(crate) BTreeMap<KernelName, Medium>);
 
 impl Snapshot {
     /// A snapshot of the given disks: name, size in sectors and partition names. For tests of
@@ -286,10 +305,40 @@ impl Snapshot {
             disks
                 .into_iter()
                 .map(|(disk, sectors, partitions, diskseq)| {
-                    (disk, (sectors, partitions.into_iter().collect(), diskseq))
+                    // A disk without partitions is its own device.
+                    let devices = if partitions.is_empty() {
+                        vec![disk.clone()]
+                    } else {
+                        partitions
+                    };
+                    let facts = devices
+                        .into_iter()
+                        .map(|device| (device, UdevFacts::default()))
+                        .collect();
+                    (
+                        disk,
+                        Medium {
+                            sectors,
+                            diskseq,
+                            facts,
+                        },
+                    )
                 })
                 .collect(),
         )
+    }
+
+    /// This snapshot with what udev says of `device`, a partition (or a disk with none) of one of
+    /// its disks. A device that is none of them changes nothing.
+    pub fn with_udev_facts(mut self, device: &KernelName, facts: UdevFacts) -> Self {
+        if let Some(known) = self
+            .0
+            .values_mut()
+            .find_map(|medium| medium.facts.get_mut(device))
+        {
+            *known = facts;
+        }
+        self
     }
 
     /// The disks with a medium, by name.
@@ -300,7 +349,7 @@ impl Snapshot {
     /// Which medium `disk` holds now: its `diskseq`, if the kernel reports one. `None` for a disk
     /// with no medium in this snapshot, and for one that reports no `diskseq`.
     pub fn diskseq_of(&self, disk: &KernelName) -> Option<DiskSeq> {
-        self.0.get(disk).and_then(|(_, _, diskseq)| *diskseq)
+        self.0.get(disk).and_then(|medium| medium.diskseq)
     }
 
     /// The disk `device` is, or is a partition of. A partition name is not told from a disk
@@ -308,7 +357,7 @@ impl Snapshot {
     pub fn disk_of(&self, device: &KernelName) -> Option<&KernelName> {
         self.0
             .iter()
-            .find(|(disk, (_, partitions, _))| *disk == device || partitions.contains(device))
+            .find(|(disk, medium)| *disk == device || medium.facts.contains_key(device))
             .map(|(disk, _)| disk)
     }
 }
@@ -321,11 +370,18 @@ pub fn snapshot(roots: &Roots) -> io::Result<Snapshot> {
         if disk.sectors == 0 {
             continue;
         }
-        let parts = partitions(&disk)?
+        let facts = devices_of(&disk)?
             .into_iter()
-            .map(|part| part.name)
+            .map(|part| (part.name, udev_facts(roots, part.dev.as_deref())))
             .collect();
-        media.insert(disk.name, (disk.sectors, parts, disk.diskseq));
+        media.insert(
+            disk.name,
+            Medium {
+                sectors: disk.sectors,
+                diskseq: disk.diskseq,
+                facts,
+            },
+        );
     }
     Ok(Snapshot(media))
 }
@@ -370,6 +426,7 @@ mod tests {
     fn the_disk_the_diskseq_and_the_holders_of_a_partition_are_read() {
         let sys = dr40x();
         let before = scan(&sys.roots()).unwrap().remove(0);
+        let snapshot_before = snapshot(&sys.roots()).unwrap();
         assert_eq!(before.disk, name("sda"));
         assert_eq!(before.diskseq, Some(DiskSeq::new(100)));
         assert!(!before.has_holders);
@@ -379,15 +436,10 @@ mod tests {
         let after = scan(&sys.roots()).unwrap().remove(0);
         assert!(after.has_holders);
         assert_eq!(after.diskseq, Some(DiskSeq::new(250)));
-        // The snapshot sees the new medium too.
-        assert_ne!(
-            snapshot(&sys.roots()).unwrap(),
-            Snapshot::from_disks([(
-                name("sda"),
-                62_333_952,
-                vec![name("sda1")],
-                Some(DiskSeq::new(100))
-            )])
+        // The snapshot sees the new medium too, and only that.
+        assert_eq!(
+            crate::diff(&snapshot_before, &snapshot(&sys.roots()).unwrap()),
+            [crate::Change::MediumChanged(name("sda"))]
         );
     }
 
@@ -455,7 +507,7 @@ mod tests {
     }
 
     #[test]
-    fn the_snapshot_holds_size_and_partitions() {
+    fn the_snapshot_holds_size_partitions_and_udev_facts() {
         let sys = dr40x();
         assert_eq!(
             snapshot(&sys.roots()).unwrap(),
@@ -465,7 +517,61 @@ mod tests {
                 vec![name("sda1")],
                 Some(DiskSeq::new(100))
             )])
+            .with_udev_facts(
+                &name("sda1"),
+                UdevFacts {
+                    fs: Some(Filesystem::Exfat),
+                    uuid: Some(FsUuid::new("0123-4567")),
+                    label: Some(VolumeLabel::new("DR-40X")),
+                }
+            )
         );
+    }
+
+    #[test]
+    fn udev_finishing_its_probe_of_a_partition_is_probed_and_not_a_change_of_the_medium() {
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sda", "058f:6335", Some("058F63356336"), true, 62_333_952);
+        let dev = sys.partition("sda", "sda1", 62_332_928);
+        let before = snapshot(&sys.roots()).unwrap();
+        // Nothing changed: the same facts read twice are the same snapshot.
+        assert_eq!(crate::diff(&before, &snapshot(&sys.roots()).unwrap()), []);
+
+        sys.filesystem(&dev, "exfat", Some("DR-40X"), Some("0123-4567"));
+        let after = snapshot(&sys.roots()).unwrap();
+        assert_eq!(
+            crate::diff(&before, &after),
+            [crate::Change::Probed(name("sda"))]
+        );
+        assert_eq!(
+            before.diskseq_of(&name("sda")),
+            after.diskseq_of(&name("sda"))
+        );
+        assert!(before.0[&name("sda")].is_same_medium(&after.0[&name("sda")]));
+        // And once settled, it stays settled.
+        assert_eq!(crate::diff(&after, &snapshot(&sys.roots()).unwrap()), []);
+    }
+
+    #[test]
+    fn the_facts_of_a_disk_without_a_partition_table_are_in_the_snapshot_too() {
+        let sys = FakeSysfs::new();
+        let dev = sys.usb_disk("sdb", "0781:5567", None, true, 1000);
+        let before = snapshot(&sys.roots()).unwrap();
+        sys.filesystem(&dev, "vfat", Some("USB"), Some("ABCD-1234"));
+        assert_eq!(
+            crate::diff(&before, &snapshot(&sys.roots()).unwrap()),
+            [crate::Change::Probed(name("sdb"))]
+        );
+    }
+
+    #[test]
+    fn facts_of_a_device_that_is_not_in_the_snapshot_change_nothing() {
+        let snap = Snapshot::of([("sda", 1, &["sda1"][..])]);
+        let facts = UdevFacts {
+            fs: Some(Filesystem::Vfat),
+            ..UdevFacts::default()
+        };
+        assert_eq!(snap.clone().with_udev_facts(&name("sdb1"), facts), snap);
     }
 
     #[test]
@@ -499,12 +605,12 @@ mod tests {
                     E:ID_FS_LABEL_ENC=DR-40X\nE:ID_FS_UUID=0123-4567\nE:ID_BUS=usb\nG:systemd\n";
         assert_eq!(
             parse_udev_props(text),
-            FsProps {
-                fs_type: Some("exfat".into()),
-                label: Some("DR-40X".into()),
-                uuid: Some("0123-4567".into()),
+            UdevFacts {
+                fs: Some(Filesystem::Exfat),
+                label: Some(VolumeLabel::new("DR-40X")),
+                uuid: Some(FsUuid::new("0123-4567")),
             }
         );
-        assert_eq!(parse_udev_props("E:ID_FS_LABEL=\n"), FsProps::default());
+        assert_eq!(parse_udev_props("E:ID_FS_LABEL=\n"), UdevFacts::default());
     }
 }

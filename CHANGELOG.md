@@ -4,6 +4,23 @@ All notable changes to MDMA are documented here.
 
 ---
 
+## [0.49.0] — 2026-12-03
+
+### Changed
+
+- **Faster recordings import.** The next take is copied from the card while the previous one is encoded and stored. On a full 2.1 GB part this is expected to drop from about 207 s to about 105 s with nothing playing, and from about 302 s to about 170 s while playing (measured before the change). Playback keeps priority: one flac thread and serial checks while a deck plays, full `-j` while idle, and back to full at the next take after pausing. The card is given back as soon as the last copy is done.
+- **CLI import view** shows "take ~X left · all ~Y left" ETAs and an "(N encoding)" count while copying. Every hint keeps an explicit `--node`.
+
+### Added
+
+- **`mdma recordings import --take <file>`** imports one recording, meaning every chained part of the recording that contains that take, without importing the rest of the card. An older node refuses the request instead of importing everything. Resume hints repeat `--take`.
+
+### Fixed
+
+- The card is re-identified after a re-insert or a USB mode toggle on the recorder, so imports are no longer refused afterwards (#170).
+
+---
+
 ## [0.48.0] — 2026-12-02
 
 ### Upgrade note

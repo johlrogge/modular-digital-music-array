@@ -17,9 +17,11 @@ pub use recordings_facts::time;
 pub use card::{list_card, scan_card, CardFile, CardListing, CardScan, Unreadable};
 pub use chains::{group_chains, Chain};
 pub use plan::{
-    decide_parts, plan_import, space_needed, Assignment, ImportPlan, KnownTake, PartAction,
-    PartsDecision, PlannedChain, PlannedPart, TakeKey,
+    decide_parts, plan_import, select_recording, space_needed, Assignment, ImportPlan, KnownTake,
+    PartAction, PartsDecision, PlannedChain, PlannedPart, TakeKey, TakeNotOnCard,
 };
-pub use profile::{ChainRules, RecorderProfile, Sequence, TakeName, UnknownProfile};
+pub use profile::{
+    ChainRules, InvalidTakeName, RecorderProfile, Sequence, TakeName, UnknownProfile,
+};
 pub use riff::{parse_wav, ChunkId, RiffError, StreamFormat, WavInfo};
 pub use time::RecorderTime;
