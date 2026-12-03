@@ -13,6 +13,7 @@ interface = "recording-render"
 audio-hash = { workspace = true }
 lossless-encoder = { workspace = true }
 music-primitives = { workspace = true }
+playback-primitives = { workspace = true }
 storage_primitives = { workspace = true }
 thiserror = { workspace = true }
 

@@ -7,8 +7,9 @@
 //! encodes them once with the `flac` program, fed raw PCM on stdin. Other formats (AIFF, WAV,
 //! MP3, tags, cover art) are made from the master afterwards, by `audio_transcoder`; nothing of
 //! that is here. The samples pass through the transform given to `render_through`: that is where
-//! a gain stage goes, and [`Plan::for_each_block`] is the pass before it (a peak, a loudness).
-//! Nothing here changes a sample.
+//! a gain stage goes ([`GainStage`], through [`Renderer::render_normalized`]), and
+//! [`Plan::for_each_block`] is the pass before it ([`measure`]: the sample peak). Only that
+//! stage changes a sample, and not at 0 dB.
 //!
 //! What is promised:
 //! - all parts share one sample rate, bit depth and channel count, or nothing is written
@@ -34,6 +35,7 @@ use audio_hash::{
 };
 use lossless_encoder::{raw_input_supported, EncodeError, Encoder};
 use music_primitives::PcmHash;
+use playback_primitives::{Gain, Measurements};
 use storage_primitives::ByteSize;
 
 /// Ends the name of a render that is not whole yet.
@@ -49,6 +51,11 @@ pub struct Rendered {
     pub bytes: ByteSize,
     /// PcmHash of the samples written, proved equal to that of the file.
     pub pcm_hash: PcmHash,
+    /// Samples a gain stage had to bring back into range (clipping): 0 unless a gain was applied
+    /// through [`Renderer::render_normalized`]. A job reports a non-zero count.
+    pub clamped: u64,
+    /// Samples a gain stage dithered: 0 at 0 dB and in a render without one.
+    pub dithered: u64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -276,6 +283,117 @@ impl Plan {
     }
 }
 
+impl Plan {
+    /// The pass before a gain: the sample peak of the parts as a fraction of full scale. The
+    /// parts are checked as in a render.
+    pub fn measure(&self) -> Result<Measurements, RenderError> {
+        let mut peak = 0u32;
+        self.for_each_block(|block| {
+            for sample in block {
+                peak = peak.max(sample.unsigned_abs());
+            }
+        })?;
+        // At most 2^(bits-1) over 2^(bits-1): finite and not negative.
+        Ok(Measurements::from_sample_peak(
+            f64::from(peak) / full_scale(self.format.bits_per_sample()),
+        )
+        .expect("a peak of samples is a finite, non-negative fraction"))
+    }
+}
+
+/// The size of one side of the range of a sample of `bits`: what a peak is a fraction of.
+fn full_scale(bits: u8) -> f64 {
+    f64::from(1u32 << (bits - 1))
+}
+
+/// The smallest and the largest sample of `bits`.
+fn sample_range(bits: u8) -> (i64, i64) {
+    let max = (1i64 << (bits - 1)) - 1;
+    (-max - 1, max)
+}
+
+/// A seeded generator (SplitMix64): the dither must be the same for the same seed, on every
+/// machine and in every version of this program, so it is not borrowed from a crate.
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Uniform in [0, 1).
+    fn next_unit(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+
+/// The gain stage of a render: multiplies each sample by a gain and requantizes to the master's
+/// depth with TPDF dither (the difference of two uniform draws, +-1 LSB) from a seeded
+/// generator, so that the same seed gives the same samples. A gain of exactly 0 dB is the
+/// identity: no dither, no change.
+///
+/// Every output is within 1.5 LSB of `sample * gain` (0.5 from rounding, under 1 from dither).
+/// The clamp to the depth's range is a guard, counted in [`clamped`](Self::clamped): a sample
+/// whose scaled value is at least 2 LSB inside the range is never clamped. A gain from
+/// `normalize_gain` with a `Dbfs` target puts the peak at least 0.1 dB below full scale, which is
+/// that much room from 16 bits up.
+pub struct GainStage {
+    gain: Gain,
+    factor: f64,
+    min: i64,
+    max: i64,
+    rng: SplitMix64,
+    clamped: u64,
+    dithered: u64,
+}
+
+impl GainStage {
+    /// For samples of `format`. The caller derives `seed` (the master's key, in a render job).
+    pub fn new(format: PcmShape, gain: Gain, seed: u64) -> Self {
+        let (min, max) = sample_range(format.bits_per_sample());
+        GainStage {
+            gain,
+            factor: gain.linear(),
+            min,
+            max,
+            rng: SplitMix64(seed),
+            clamped: 0,
+            dithered: 0,
+        }
+    }
+
+    /// Apply the gain to a block of interleaved samples.
+    pub fn apply(&mut self, block: &mut [i32]) {
+        if self.gain.is_unity() {
+            return;
+        }
+        for sample in block {
+            let dither = self.rng.next_unit() - self.rng.next_unit();
+            self.dithered += 1;
+            let scaled = (f64::from(*sample) * self.factor + dither).round() as i64;
+            let clamped = scaled.clamp(self.min, self.max);
+            if clamped != scaled {
+                self.clamped += 1;
+            }
+            *sample = clamped as i32;
+        }
+    }
+
+    /// How many samples the clamp had to bring back into range.
+    pub fn clamped(&self) -> u64 {
+        self.clamped
+    }
+
+    /// How many samples were dithered: none at 0 dB.
+    pub fn dithered(&self) -> u64 {
+        self.dithered
+    }
+}
+
 /// Why a block could not be passed on in a render.
 enum FeedError {
     /// The encoder's input broke: a `flac` that died shows so first.
@@ -311,6 +429,24 @@ impl Renderer {
 
     pub fn render(&self, plan: &Plan, out: &Path) -> Result<Rendered, RenderError> {
         self.render_through(plan, out, |_| {})
+    }
+
+    /// [`render`](Self::render) with `gain` applied by a [`GainStage`] seeded with `seed`. At
+    /// 0 dB the samples pass bit-exact.
+    pub fn render_normalized(
+        &self,
+        plan: &Plan,
+        out: &Path,
+        gain: Gain,
+        seed: u64,
+    ) -> Result<Rendered, RenderError> {
+        let mut stage = GainStage::new(plan.format, gain, seed);
+        let rendered = self.render_through(plan, out, |block| stage.apply(block))?;
+        Ok(Rendered {
+            clamped: stage.clamped(),
+            dithered: stage.dithered(),
+            ..rendered
+        })
     }
 
     /// [`render`](Self::render), with `transform` applied to each block of interleaved samples
@@ -392,6 +528,8 @@ impl Renderer {
             frames: fed.frames,
             bytes: ByteSize::new(size),
             pcm_hash: fed.hash,
+            clamped: 0,
+            dithered: 0,
         })
     }
 }
@@ -462,8 +600,7 @@ mod tests {
 
     /// Deterministic samples that stay within `shape`, and reach both ends of its range.
     fn samples(shape: PcmShape, frames: usize, seed: u32) -> Vec<i32> {
-        let max = (1i64 << (shape.bits_per_sample() - 1)) - 1;
-        let min = -max - 1;
+        let (min, max) = sample_range(shape.bits_per_sample());
         let mut state = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
         let mut out: Vec<i32> = (0..frames * usize::from(shape.channels()))
             .map(|_| {
@@ -560,14 +697,23 @@ mod tests {
         }
 
         fn with_frames(shape: PcmShape, frames: &[usize]) -> Self {
+            Self::from_samples(
+                shape,
+                frames
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &frames)| samples(shape, frames, i as u32 + 1))
+                    .collect(),
+            )
+        }
+
+        /// One part for each of `parts`.
+        fn from_samples(shape: PcmShape, parts: Vec<Vec<i32>>) -> Self {
             let dir = TempDir::new().unwrap();
-            let parts = frames
-                .iter()
+            let parts = parts
+                .into_iter()
                 .enumerate()
-                .map(|(i, &frames)| {
-                    let s = samples(shape, frames, i as u32 + 1);
-                    (part(dir.path(), &format!("part{i}.flac"), shape, &s), s)
-                })
+                .map(|(i, s)| (part(dir.path(), &format!("part{i}.flac"), shape, &s), s))
                 .collect();
             Parts { dir, parts, shape }
         }
@@ -668,6 +814,246 @@ mod tests {
             .unwrap();
 
         assert_eq!(seen, parts.all_samples());
+    }
+
+    mod normalize {
+        use super::*;
+        use playback_primitives::{normalize_gain, Normalize};
+        use pretty_assertions::assert_eq;
+
+        const SEED: u64 = 0x5EED;
+
+        /// One part, quiet noise with a single sample at 60% of full scale: the render's peak
+        /// is that sample, and no other sample is near it.
+        fn peaked(shape: PcmShape) -> Parts {
+            let full = 1i64 << (shape.bits_per_sample() - 1);
+            let mut s: Vec<i32> = samples(shape, 5_000, 3)
+                .iter()
+                .map(|s| s >> (shape.bits_per_sample() - 1 - 12))
+                .collect();
+            s[10] = (full * 6 / 10) as i32;
+            Parts::from_samples(shape, vec![s])
+        }
+
+        fn peak_at(db: f32) -> Normalize {
+            Normalize::peak(db).unwrap()
+        }
+
+        fn measured(peak: f64) -> Measurements {
+            Measurements::from_sample_peak(peak).unwrap()
+        }
+
+        fn render_gain(parts: &Parts, name: &str, gain: Gain, seed: u64) -> (PathBuf, Rendered) {
+            let out = parts.out_dir().join(name);
+            let rendered = Renderer::new()
+                .render_normalized(&parts.plan(), &out, gain, seed)
+                .unwrap();
+            (out, rendered)
+        }
+
+        #[rstest]
+        #[case::dr40x(shape(2, 96_000, 24))]
+        #[case::cd(shape(2, 44_100, 16))]
+        fn measure_finds_the_largest_sample_as_a_fraction_of_full_scale(#[case] format: PcmShape) {
+            let parts = Parts::of(format);
+            // `samples` reaches both ends of the range: the negative end is full scale.
+            assert_eq!(parts.plan().measure().unwrap().sample_peak, 1.0);
+
+            let peaked = peaked(format);
+            let measured = peaked.plan().measure().unwrap();
+            // The sample is 60% of full scale, to a whole number of LSBs.
+            let lsb = 1.0 / full_scale(format.bits_per_sample());
+            assert!((measured.sample_peak - 0.6).abs() < lsb, "{measured:?}");
+        }
+
+        #[test]
+        fn measure_refuses_parts_that_are_not_the_audio_recorded() {
+            let parts = Parts::of(shape(2, 44_100, 16));
+            let mut pairs = parts.pairs();
+            pairs[0].1 = pairs[1].1.clone();
+            let plan = Plan::of(&pairs).unwrap();
+            assert!(matches!(
+                plan.measure(),
+                Err(RenderError::PartHashMismatch { .. })
+            ));
+        }
+
+        #[rstest]
+        #[case::dr40x(shape(2, 96_000, 24))]
+        #[case::cd(shape(2, 44_100, 16))]
+        fn zero_db_is_bit_exact(#[case] format: PcmShape) {
+            let parts = Parts::of(format);
+
+            let (out, rendered) = render_gain(&parts, "all.flac", Gain::UNITY, SEED);
+
+            assert_eq!(rendered.pcm_hash, hash_of(format, &parts.all_samples()));
+            assert_eq!(decoded(&out), raw(format, &parts.all_samples()));
+            assert_eq!(pcm_hash(&out).unwrap(), rendered.pcm_hash);
+        }
+
+        #[test]
+        fn none_normalizes_to_a_bit_exact_copy() {
+            let format = shape(2, 44_100, 16);
+            let parts = Parts::of(format);
+            let gain = normalize_gain(&parts.plan().measure().unwrap(), Normalize::None);
+
+            let (_, rendered) = render_gain(&parts, "all.flac", gain, SEED);
+
+            assert_eq!(rendered.pcm_hash, hash_of(format, &parts.all_samples()));
+            assert_eq!((rendered.clamped, rendered.dithered), (0, 0));
+        }
+
+        #[test]
+        fn a_render_reports_what_its_gain_stage_clamped_and_dithered() {
+            let format = shape(2, 44_100, 16);
+            let parts = peaked(format);
+            let samples = parts.all_samples().len() as u64;
+
+            // 20 dB is more than the signal can take: its loudest samples are clamped.
+            let (_, loud) = render_gain(&parts, "loud.flac", Gain::new(20.0).unwrap(), SEED);
+            assert!(loud.clamped > 0);
+            assert_eq!(loud.dithered, samples);
+
+            let (_, quiet) = render_gain(&parts, "quiet.flac", Gain::new(-6.0).unwrap(), SEED);
+            assert_eq!((quiet.clamped, quiet.dithered), (0, samples));
+        }
+
+        #[rstest]
+        #[case::dr40x(shape(2, 96_000, 24))]
+        #[case::cd(shape(2, 44_100, 16))]
+        fn peak_minus_three_lands_within_the_stage_error_of_the_target(#[case] format: PcmShape) {
+            let parts = peaked(format);
+            let gain = normalize_gain(&parts.plan().measure().unwrap(), peak_at(-3.0));
+            assert!(gain.db() > 0.0, "the signal is quiet: {gain}");
+
+            let (out, rendered) = render_gain(&parts, "all.flac", gain, SEED);
+
+            let output_plan = Plan::of(&[(out, rendered.pcm_hash)]).unwrap();
+            let peak = output_plan.measure().unwrap().sample_peak;
+            let full = full_scale(format.bits_per_sample());
+            let target = 10f64.powf(-3.0 / 20.0);
+            // The stage's error is under 1.5 LSB (0.5 of rounding, under 1 of dither), and the
+            // peak sample is the only one near the peak: not 1 LSB, whatever the seed gives.
+            assert!(
+                (peak - target).abs() * full < 1.5,
+                "peak {peak} is {} LSB from {target}",
+                (peak - target).abs() * full
+            );
+        }
+
+        /// What a gain stage promises whatever the seed: every output is within 1.5 LSB of the
+        /// sample times the gain, and a sample at least 2 LSB inside the range is not clamped.
+        #[rstest]
+        #[case::cd(shape(2, 44_100, 16))]
+        #[case::dr40x(shape(2, 96_000, 24))]
+        fn every_output_is_within_one_and_a_half_lsb_of_the_scaled_sample(
+            #[case] format: PcmShape,
+        ) {
+            let (min, max) = sample_range(format.bits_per_sample());
+            for db in [-20.0, -6.0, -3.0, -0.5, 0.5, 3.0, 6.0] {
+                let gain = Gain::new(db).unwrap();
+                let factor = gain.linear();
+                // Only samples whose scaled value is 2 LSB or more inside the range.
+                let inside: Vec<i32> = samples(format, 4_000, 7)
+                    .into_iter()
+                    .filter(|&s| {
+                        let scaled = f64::from(s) * factor;
+                        scaled >= (min + 2) as f64 && scaled <= (max - 2) as f64
+                    })
+                    .collect();
+                assert!(
+                    inside.len() > 100,
+                    "{db} dB leaves {} samples",
+                    inside.len()
+                );
+                for seed in [0, 1, SEED, 0xDEAD_BEEF_CAFE_F00D, u64::MAX] {
+                    let mut block = inside.clone();
+                    let mut stage = GainStage::new(format, gain, seed);
+                    stage.apply(&mut block);
+                    for (out, s) in block.iter().zip(&inside) {
+                        let error = (f64::from(*out) - f64::from(*s) * factor).abs();
+                        assert!(error < 1.5, "{db} dB, seed {seed}: {s} gave {out}");
+                    }
+                    assert_eq!(stage.clamped(), 0, "{db} dB, seed {seed}");
+                }
+            }
+        }
+
+        #[test]
+        fn the_dither_is_pinned_by_its_generator() {
+            // SplitMix64's reference outputs for seed 0.
+            let mut rng = SplitMix64(0);
+            assert_eq!(rng.next_u64(), 0xE220_A839_7B1D_CDAF);
+            assert_eq!(rng.next_u64(), 0x6E78_9E6A_A1B9_65F4);
+            assert_eq!(rng.next_u64(), 0x06C4_5D18_8009_454F);
+            let mut rng = SplitMix64(0);
+            let unit = rng.next_unit();
+            assert_eq!(
+                unit,
+                (0xE220_A839_7B1D_CDAFu64 >> 11) as f64 / (1u64 << 53) as f64
+            );
+            assert!((0.0..1.0).contains(&unit));
+        }
+
+        #[test]
+        fn the_same_seed_gives_byte_identical_files_and_another_seed_does_not() {
+            let parts = peaked(shape(2, 96_000, 24));
+            let gain = Gain::new(-4.5).unwrap();
+
+            let (a, _) = render_gain(&parts, "a.flac", gain, SEED);
+            let (b, _) = render_gain(&parts, "b.flac", gain, SEED);
+            let (c, _) = render_gain(&parts, "c.flac", gain, SEED + 1);
+
+            assert_eq!(fs::read(&a).unwrap(), fs::read(&b).unwrap());
+            assert_ne!(fs::read(&a).unwrap(), fs::read(&c).unwrap());
+        }
+
+        #[test]
+        fn dither_never_runs_at_zero_db_and_always_does_otherwise() {
+            let format = shape(2, 44_100, 16);
+            let original = samples(format, 100, 1);
+
+            let mut unity = GainStage::new(format, Gain::UNITY, SEED);
+            let mut block = original.clone();
+            unity.apply(&mut block);
+            assert_eq!(block, original);
+            assert_eq!(unity.dithered(), 0);
+
+            let mut other = GainStage::new(format, Gain::new(-3.0).unwrap(), SEED);
+            let mut block = original.clone();
+            other.apply(&mut block);
+            assert_eq!(other.dithered(), original.len() as u64);
+        }
+
+        #[rstest]
+        #[case::sixteen(shape(2, 44_100, 16))]
+        #[case::twenty_four(shape(2, 96_000, 24))]
+        #[case::eight(shape(1, 22_050, 8))]
+        fn the_clamp_is_never_hit_by_a_normalizing_gain(#[case] format: PcmShape) {
+            let full = full_scale(format.bits_per_sample());
+            let (min, max) = sample_range(format.bits_per_sample());
+            for target in [-3.0f32, -1.0, -6.0] {
+                for peak in [1.0, 0.9, 0.5, 0.1, 0.01, 0.001] {
+                    let gain = normalize_gain(&measured(peak), peak_at(target));
+                    let top = (peak * full).round() as i64;
+                    // Both signs of the peak (the positive side stops at the range's end).
+                    let mut block = vec![top.min(max) as i32, (-top).max(min) as i32, 0];
+                    let mut stage = GainStage::new(format, gain, SEED);
+                    stage.apply(&mut block);
+                    assert_eq!(stage.clamped(), 0, "peak {peak}, target {target}, {gain}");
+                }
+            }
+        }
+
+        #[test]
+        fn the_clamp_guards_a_gain_that_does_not_fit() {
+            let format = shape(1, 44_100, 16);
+            let mut stage = GainStage::new(format, Gain::new(12.0).unwrap(), SEED);
+            let mut block = vec![32_767, -32_768, 100];
+            stage.apply(&mut block);
+            assert_eq!(block[..2], [32_767, -32_768]);
+            assert_eq!(stage.clamped(), 2);
+        }
     }
 
     #[test]
