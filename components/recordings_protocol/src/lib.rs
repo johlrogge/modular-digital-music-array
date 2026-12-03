@@ -242,6 +242,10 @@ pub struct RenderDone {
     pub bytes: ByteSize,
     /// The gain that was applied.
     pub gain: Gain,
+    /// The recording's sample peak as a fraction of full scale (0 is silence), when the
+    /// normalization measured it: absent for `Normalize::None`.
+    #[serde(default)]
+    pub sample_peak: Option<f64>,
     /// Samples the gain stage had to bring back into range, in the master it made now: 0 when
     /// no gain was applied, and for a master that was found, not made. A normalizing gain never
     /// clamps; a non-zero count says something is wrong.
@@ -1023,6 +1027,7 @@ mod tests {
             ),
             bytes: ByteSize::new(1_200_000_000),
             gain: Gain::new(-2.5).unwrap(),
+            sample_peak: Some(0.5),
             clamped: 0,
             cached: false,
         }
@@ -1037,7 +1042,7 @@ mod tests {
                 "op": "StartRender",
                 "recording": id,
                 "format": {"flac": {"rate": {"limit": 48000}, "depth": {"max": 24}}},
-                "normalize": {"peak": {"target": -3.0}}
+                "normalize": {"peak": {"target": -1.0}}
             })
         );
         round_trip(&render_request());
@@ -1147,7 +1152,7 @@ mod tests {
             ))
         );
         // What the request was, echoed.
-        assert_eq!(done["normalize"], json!({"peak": {"target": -3.0}}));
+        assert_eq!(done["normalize"], json!({"peak": {"target": -1.0}}));
         assert_eq!(
             done["format"],
             json!({"flac": {"rate": {"limit": 48000}, "depth": {"max": 24}}})

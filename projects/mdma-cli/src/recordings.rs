@@ -435,11 +435,11 @@ pub(crate) fn set(args: SetArgs, ctx: &Ctx) -> Result<()> {
 
 /// Export a recording as one normalized file for sharing
 ///
-/// The node joins the recording's parts, brings its level to a peak of -3 dBFS (--normalize),
-/// converts it (--format, --rate, --depth, --bitrate) and tags it with its title, artist, date,
-/// genre, description and cover (`mdma recordings set`); then the file is downloaded into DIR
-/// (default: the current directory) under a name made of the artist and title. Name the
-/// recording by the start of its id, as `mdma recordings list` shows it.
+/// The node joins the recording's parts, raises its level until the peak reaches -1 dBFS, never
+/// lowering it (--normalize), converts it (--format, --rate, --depth, --bitrate) and tags it with
+/// its title, artist, date, genre, description and cover (`mdma recordings set`); then the file
+/// is downloaded into DIR (default: the current directory) under a name made of the artist and
+/// title. Name the recording by the start of its id, as `mdma recordings list` shows it.
 /// The default is a FLAC of at most 48 kHz and 24 bits, which SoundCloud takes as it is. SoundCloud
 /// takes files of up to 4 GB: the command warns before it starts when the file will be bigger
 /// (WAV and AIFF grow fastest; FLAC and MP3 are smaller). MP3 is made at 320 kbps unless
@@ -456,7 +456,7 @@ pub(crate) fn set(args: SetArgs, ctx: &Ctx) -> Result<()> {
 /// ```sh
 /// mdma recordings export 1b2c3d4e
 /// mdma recordings export 1b2c3d4e --format mp3 --bitrate 192
-/// mdma recordings export 1b2c3d4e --format wav --depth 16 --normalize peak:-1
+/// mdma recordings export 1b2c3d4e --format wav --depth 16 --normalize peak:-0.5
 /// mdma recordings export 1b2c3d4e --format flac -o ~/soundcloud
 /// mdma recordings export 1b2c3d4e --format aiff --rate keep --depth keep --normalize none
 /// ```
