@@ -1,6 +1,6 @@
 //! Importing a recorder's card (ADR-039 §3, §4, §6.5; slices 3b.3c and 3b.4e).
 //!
-//! [`Importer::run_once`] is one import, synchronous: it plans what to copy from the card and
+//! [`Importer::run_selected`] is one import, synchronous: it plans what to copy from the card and
 //! what the library already holds, and then works through the plan with two stages that overlap:
 //!
 //! * the **copying** stage, a scoped thread called `usb-import-copy`, owns the card (a read-only
@@ -25,6 +25,10 @@
 //! [`space_needed`]. A take belongs to the finishing stage once it has taken it; before that it is
 //! only a copy, and a stop or a pulled card drops it. (A copy that was complete but never taken
 //! stays counted in `bytes_done` of the `Stopped` progress: only a copy that fails is taken back.)
+//!
+//! A run may be for one recording of the card ([`Importer::run_selected`]): the plan is cut to the
+//! chain that has the asked-for take among its parts, between planning and counting the space,
+//! and everything after that is the same code about that chain alone.
 //!
 //! A crash at any point leaves facts that the planner reads as "not done yet" and at most files
 //! in `staging/`, which the next run's sweep removes: re-running finishes the job. Nothing is
@@ -58,7 +62,8 @@ use finishing::{Finishing, Held, StoreCtx};
 use handoff::Handoff;
 use library::{LibraryError, RecordingsLibrary};
 use recorder_import::{
-    plan_import, scan_card, space_needed, CardFile, ChainRules, PartAction, PlannedChain,
+    plan_import, scan_card, select_recording, space_needed, CardFile, ChainRules, ImportPlan,
+    PartAction, PlannedChain, RecorderProfile, TakeName, TakeNotOnCard, Unreadable,
 };
 use recordings_facts::{SourceDevice, StoredAs};
 use recordings_protocol::{
@@ -474,6 +479,46 @@ fn library_error(e: LibraryError) -> Stop {
     })
 }
 
+/// The plan cut to the recording that has `take` among its parts, and the files of the card that
+/// could not be read, cut to those that are of that recording: from its first part to the number
+/// after its last (an unreadable part in the middle, or the continuation that is missing, is its
+/// business; another recording's file is not).
+///
+/// A take the card does not have is [`ImportError::TakeNotOnCard`], unless the card has a file by
+/// that name that could not be read: then that is the reason, [`ImportError::ReadFailed`].
+// `TakeNotOnCard` is the planner's and `ImportError` the protocol's: neither crate knows the
+// other, so the conversion is here.
+fn select(
+    plan: ImportPlan,
+    take: &TakeName,
+    unreadable: Vec<Unreadable>,
+    profile: RecorderProfile,
+) -> Result<(ImportPlan, Vec<Unreadable>), ImportError> {
+    let plan = select_recording(plan, take).map_err(|TakeNotOnCard { take }| {
+        match unreadable.iter().find(|file| file.name == take.file_name()) {
+            Some(file) => ImportError::ReadFailed {
+                name: file.name.clone(),
+                cause: file.cause.clone(),
+            },
+            None => ImportError::TakeNotOnCard { take },
+        }
+    })?;
+    let chain = &plan.chains[0];
+    let (first, last) = (
+        chain.parts[0].file.name.sequence.get(),
+        chain.parts[chain.parts.len() - 1].file.name.sequence.get(),
+    );
+    let unreadable = unreadable
+        .into_iter()
+        .filter(|file| {
+            profile
+                .parse_take_name(&file.name)
+                .is_some_and(|name| (first..=last.saturating_add(1)).contains(&name.sequence.get()))
+        })
+        .collect();
+    Ok((plan, unreadable))
+}
+
 /// How the two stages' endings make the run's: a test's `Aborted` from either is the run's (and
 /// nothing is swept); else the first error of the finishing stage, which is earlier in plan order;
 /// else the copying stage's. A stage that only stopped because the other did says nothing.
@@ -579,11 +624,26 @@ impl<H: Hardware> Importer<H> {
         self.mint.now()
     }
 
-    /// One import of the card `target` names, and how it ended. Leaves `staging/` empty (unless
-    /// an `observer` aborted the run, which is what a crash does) and the card's lease dropped.
+    /// The whole card; see [`Importer::run_selected`].
+    #[cfg(test)]
     pub fn run_once(
         &self,
         target: &ImportTarget,
+        control: &ImportControl,
+        observer: &dyn Observer,
+    ) -> ImportStatus {
+        self.run_selected(target, None, control, observer)
+    }
+
+    /// One import of the card `target` names, for the one recording that has the take
+    /// `selection` among its parts, or for the whole card without one. Leaves `staging/` empty
+    /// (unless an `observer` aborted the run, which is what a crash does) and the card's lease
+    /// dropped. The plan is cut to that recording before the space is counted, so the rest of
+    /// the run (total, progress, space) is about it alone.
+    pub fn run_selected(
+        &self,
+        target: &ImportTarget,
+        selection: Option<&TakeName>,
         control: &ImportControl,
         observer: &dyn Observer,
     ) -> ImportStatus {
@@ -603,7 +663,7 @@ impl<H: Hardware> Importer<H> {
             }
         };
         let mut run = Run::default();
-        let result = self.execute(target, control, observer, &mut run, &store);
+        let result = self.execute(target, selection, control, observer, &mut run, &store);
         let progress = run.progress;
         // A crash does not clean up after itself.
         if matches!(result, Err(Stop::Aborted)) {
@@ -631,6 +691,7 @@ impl<H: Hardware> Importer<H> {
                 started_at: progress.started_at,
                 finished_at: self.mint.now(),
                 last_done: progress.last_done,
+                selection: progress.selection,
             }),
             (Ok(()), None) => fail(
                 ImportError::Environment {
@@ -654,6 +715,7 @@ impl<H: Hardware> Importer<H> {
     fn execute(
         &self,
         target: &ImportTarget,
+        selection: Option<&TakeName>,
         control: &ImportControl,
         observer: &dyn Observer,
         run: &mut Run,
@@ -714,6 +776,12 @@ impl<H: Hardware> Importer<H> {
 
         let rules = self.rules.unwrap_or_else(|| profile.rules());
         let plan = plan_import(&rules, &scan.files, &known, &held.parts);
+        // The recording asked for, whole, or the card: a recording that is imported already is a
+        // plan that copies nothing, and a take the card does not have fails before any copy.
+        let (plan, unreadable) = match selection {
+            Some(take) => select(plan, take, scan.unreadable, profile).map_err(Stop::Error)?,
+            None => (plan, scan.unreadable),
+        };
         let need = space_needed(&plan);
         let free = store.available().map_err(|e| {
             Stop::Error(ImportError::Environment {
@@ -738,8 +806,7 @@ impl<H: Hardware> Importer<H> {
             current: None,
             finishing: None,
             // A file that looks like a take and cannot be read is not imported, and is said.
-            failed: scan
-                .unreadable
+            failed: unreadable
                 .iter()
                 .map(|file| TakeFailure {
                     name: file.name.clone(),
@@ -748,6 +815,7 @@ impl<H: Hardware> Importer<H> {
                 .collect(),
             started_at: self.mint.now(),
             last_done: None,
+            selection: selection.copied(),
         };
         observer.progress(&progress);
         run.progress = Some(progress.clone());

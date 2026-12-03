@@ -8,11 +8,52 @@
 
 use chrono::{DateTime, Utc};
 use music_primitives::{CanonicalHash, RecordingId};
-pub use recordings_facts::{RecordingMetadata, StoredAs};
+pub use recordings_facts::{RecordingMetadata, StoredAs, TakeName};
 use serde::{Deserialize, Serialize};
 use storage_primitives::ByteSize;
 use thiserror::Error;
 pub use usb_protocol::{DeviceId, DeviceRef};
+
+/// A take goes over the wire as its file name (`260302_0090.wav`), like every other take
+/// reference of this protocol, and is read with or without `.wav`.
+mod take_name_text {
+    use super::TakeName;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(take: &TakeName, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(take)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<TakeName, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// [`take_name_text`] for a take that may be absent (`null`, or left out).
+mod optional_take_name_text {
+    use super::TakeName;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        take: &Option<TakeName>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match take {
+            Some(take) => serializer.collect_str(take),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<TakeName>, D::Error> {
+        Option::<String>::deserialize(deserializer)?
+            .map(|text| text.parse().map_err(serde::de::Error::custom))
+            .transpose()
+    }
+}
 
 /// Requests about importing recordings (`SourceRequest::Recordings`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,6 +65,17 @@ pub enum RecordingsRequest {
     StartImport {
         #[serde(default)]
         device: Option<DeviceRef>,
+    },
+    /// Start importing one recording of a recorder's card: the whole chain of files that has the
+    /// take `take` among its parts, and nothing else on the card. A request of its own, not a
+    /// field of `StartImport`: a node that does not know it refuses it (an unknown `op`) instead
+    /// of dropping the field and importing the whole card. Answered as `StartImport` is; a take
+    /// the card does not have ends the import with `ImportError::TakeNotOnCard`.
+    StartImportRecording {
+        #[serde(default)]
+        device: Option<DeviceRef>,
+        #[serde(with = "take_name_text")]
+        take: TakeName,
     },
     /// How the current or last import is going. Answer with `RecordingsResponse::ImportStatus`.
     GetImportStatus,
@@ -103,6 +155,20 @@ impl ImportStatus {
     pub fn is_running(&self) -> bool {
         matches!(self, ImportStatus::Running(_))
     }
+
+    /// The take that named the one recording the import is of, if it was not of the whole card.
+    pub fn selection(&self) -> Option<&TakeName> {
+        match self {
+            ImportStatus::Idle => None,
+            ImportStatus::Running(progress) | ImportStatus::Stopped(progress) => {
+                progress.selection.as_ref()
+            }
+            ImportStatus::Finished(summary) => summary.selection.as_ref(),
+            ImportStatus::Failed { progress, .. } => progress
+                .as_ref()
+                .and_then(|progress| progress.selection.as_ref()),
+        }
+    }
 }
 
 /// How far a running import has come.
@@ -134,6 +200,10 @@ pub struct ImportProgress {
     /// first take is done, and from a node that does not report it.
     #[serde(default)]
     pub last_done: Option<DoneTake>,
+    /// The take that named the one recording this import is of; none for the whole card. Absent
+    /// from a node that does not report it, and then read as the whole card.
+    #[serde(default, with = "optional_take_name_text")]
+    pub selection: Option<TakeName>,
 }
 
 /// A take that was imported: what it became and what it cost.
@@ -230,6 +300,9 @@ pub struct ImportSummary {
     /// that saw the import go from running to finished still learns of its final take.
     #[serde(default)]
     pub last_done: Option<DoneTake>,
+    /// As [`ImportProgress::selection`].
+    #[serde(default, with = "optional_take_name_text")]
+    pub selection: Option<TakeName>,
 }
 
 /// Why an import did not start or did not end well.
@@ -247,6 +320,11 @@ pub enum ImportError {
     NotRegistered { device: String },
     #[error("an import is already running")]
     AlreadyRunning,
+    #[error("no take named {take} on the card; name the file of any part of the recording")]
+    TakeNotOnCard {
+        #[serde(with = "take_name_text")]
+        take: TakeName,
+    },
     #[error("not enough space for this import: it needs {need} and {free} is free")]
     NotEnoughSpace { need: ByteSize, free: ByteSize },
     #[error("the card was taken out")]
@@ -309,6 +387,7 @@ mod tests {
                 finish_seconds: Some(168),
                 budget: Some(Budget::Quiet),
             }),
+            selection: None,
         }
     }
 
@@ -347,6 +426,58 @@ mod tests {
             title: Some("Friday night".parse().unwrap()),
             date: Some("2026-03-14".parse().unwrap()),
             ..RecordingMetadata::default()
+        }
+    }
+
+    fn take_name(text: &str) -> TakeName {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn importing_one_recording_is_a_request_of_its_own_that_names_the_take() {
+        let one = RecordingsRequest::StartImportRecording {
+            device: Some("DR-40X".parse().unwrap()),
+            take: take_name("260302_0090"),
+        };
+        // The take is its file name, as every take reference of the protocol is.
+        let json = serde_json::to_value(&one).unwrap();
+        assert_eq!(
+            json,
+            json!({"op": "StartImportRecording", "device": "DR-40X", "take": "260302_0090.wav"})
+        );
+        // Read with or without the extension.
+        assert_eq!(
+            serde_json::from_value::<RecordingsRequest>(
+                json!({"op": "StartImportRecording", "take": "260302_0090"})
+            )
+            .unwrap(),
+            RecordingsRequest::StartImportRecording {
+                device: None,
+                take: take_name("260302_0090.wav"),
+            }
+        );
+        round_trip(&one);
+        round_trip(&RecordingsRequest::StartImportRecording {
+            device: None,
+            take: take_name("260302_0090.wav"),
+        });
+        // The take is what the request is about: without it there is nothing to import.
+        assert!(serde_json::from_value::<RecordingsRequest>(
+            json!({"op": "StartImportRecording", "device": "DR-40X"})
+        )
+        .is_err());
+        // A name that is not a take's is refused when it is read, not on the card.
+        let mut bad = json.clone();
+        for text in [
+            json!("nope"),
+            json!(90),
+            json!({"sequence": 90, "date": "2026-03-02"}),
+        ] {
+            bad["take"] = text;
+            assert!(
+                serde_json::from_value::<RecordingsRequest>(bad.clone()).is_err(),
+                "{bad}"
+            );
         }
     }
 
@@ -404,38 +535,58 @@ mod tests {
         );
     }
 
-    /// The requests of a node that predates `SetMetadata`: the same tag, the same variants.
+    #[test]
+    fn the_selection_of_a_status_is_a_file_name_and_is_absent_from_an_older_node() {
+        let mut selected = progress();
+        selected.selection = Some(take_name("260302_0090"));
+        let json = serde_json::to_value(&selected).unwrap();
+        assert_eq!(json["selection"], json!("260302_0090.wav"));
+        round_trip(&selected);
+        assert_eq!(
+            serde_json::to_value(progress()).unwrap()["selection"],
+            json!(null)
+        );
+        // A node from before the field says nothing of it: the whole card.
+        let mut old = json;
+        old.as_object_mut().unwrap().remove("selection");
+        let read: ImportProgress = serde_json::from_value(old).unwrap();
+        assert_eq!(read.selection, None);
+        for (status, expected) in [
+            (ImportStatus::Idle, None),
+            (ImportStatus::Running(selected.clone()), Some("260302_0090")),
+            (ImportStatus::Stopped(selected.clone()), Some("260302_0090")),
+            (ImportStatus::Running(progress()), None),
+            (
+                ImportStatus::Failed {
+                    error: ImportError::CardRemoved,
+                    progress: Some(selected.clone()),
+                },
+                Some("260302_0090"),
+            ),
+            (
+                ImportStatus::Failed {
+                    error: ImportError::CardRemoved,
+                    progress: None,
+                },
+                None,
+            ),
+        ] {
+            assert_eq!(status.selection().copied(), expected.map(take_name));
+        }
+    }
+
+    /// The requests of the last released node, from before `StartImportRecording` and
+    /// `SetMetadata`, as that node's serde reads them.
     #[derive(Debug, Deserialize)]
     #[serde(tag = "op")]
     #[allow(dead_code)]
-    enum RequestBeforeSetMetadata {
+    enum OlderRecordingsRequest {
         StartImport {
             #[serde(default)]
             device: Option<DeviceRef>,
         },
         GetImportStatus,
         StopImport,
-    }
-
-    #[test]
-    fn an_older_node_cannot_parse_set_metadata_so_it_refuses_it_and_never_misreads_it() {
-        let set = serde_json::to_value(RecordingsRequest::SetMetadata {
-            id: RecordingId::new(uuid_from(7)),
-            fields: the_metadata(),
-        })
-        .unwrap();
-        let error = serde_json::from_value::<RequestBeforeSetMetadata>(set).unwrap_err();
-        assert!(error.to_string().contains("SetMetadata"), "{error}");
-
-        // What it did know is still the same on the wire.
-        for request in [
-            RecordingsRequest::GetImportStatus,
-            RecordingsRequest::StopImport,
-            RecordingsRequest::StartImport { device: None },
-        ] {
-            let json = serde_json::to_value(&request).unwrap();
-            assert!(serde_json::from_value::<RequestBeforeSetMetadata>(json).is_ok());
-        }
     }
 
     #[test]
@@ -448,6 +599,42 @@ mod tests {
         ] {
             let request = json!({"op": "SetMetadata", "id": id, "fields": fields});
             assert!(serde_json::from_value::<RecordingsRequest>(request).is_err());
+        }
+    }
+
+    #[test]
+    fn an_older_node_refuses_the_new_requests_and_never_misreads_them() {
+        let set = serde_json::to_value(RecordingsRequest::SetMetadata {
+            id: RecordingId::new(uuid_from(7)),
+            fields: the_metadata(),
+        })
+        .unwrap();
+        let error = serde_json::from_value::<OlderRecordingsRequest>(set).unwrap_err();
+        assert!(
+            error.to_string().contains("unknown variant `SetMetadata`"),
+            "{error}"
+        );
+
+        let one = serde_json::to_value(RecordingsRequest::StartImportRecording {
+            device: Some("DR-40X".parse().unwrap()),
+            take: take_name("260302_0090"),
+        })
+        .unwrap();
+        let error = serde_json::from_value::<OlderRecordingsRequest>(one).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("unknown variant `StartImportRecording`"),
+            "{error}"
+        );
+        // What it does read is unchanged, so the model is the node's.
+        for old in [
+            json!({"op": "StartImport"}),
+            json!({"op": "GetImportStatus"}),
+            json!({"op": "StopImport"}),
+        ] {
+            serde_json::from_value::<OlderRecordingsRequest>(old.clone()).unwrap();
+            serde_json::from_value::<RecordingsRequest>(old).unwrap();
         }
     }
 
@@ -473,7 +660,16 @@ mod tests {
             started_at: "2026-12-02T10:00:00Z".parse().unwrap(),
             finished_at: "2026-12-02T12:00:00Z".parse().unwrap(),
             last_done: None,
+            selection: Some(take_name("260314_0099")),
         };
+        assert_eq!(
+            serde_json::to_value(&summary).unwrap()["selection"],
+            json!("260314_0099.wav")
+        );
+        assert_eq!(
+            ImportStatus::Finished(summary.clone()).selection().copied(),
+            Some(take_name("260314_0099"))
+        );
         for status in [
             ImportStatus::Idle,
             ImportStatus::Running(progress()),
@@ -604,6 +800,7 @@ mod tests {
             started_at: "2026-12-02T10:00:00Z".parse().unwrap(),
             finished_at: "2026-12-02T12:00:00Z".parse().unwrap(),
             last_done: progress().last_done,
+            selection: None,
         };
         round_trip(&summary);
         let mut json = serde_json::to_value(&summary).unwrap();
@@ -628,6 +825,9 @@ mod tests {
                 device: "sda1".into(),
             },
             ImportError::AlreadyRunning,
+            ImportError::TakeNotOnCard {
+                take: take_name("260302_0090"),
+            },
             ImportError::NotEnoughSpace {
                 need: ByteSize::new(60_000_000_000),
                 free: ByteSize::new(10_000_000_000),
@@ -660,7 +860,15 @@ mod tests {
             "several recorders' cards are attached (sda1, sdb1); name one with --device"
         );
         assert_eq!(
+            serde_json::to_value(&errors[4]).unwrap(),
+            json!({"error": "take_not_on_card", "take": "260302_0090.wav"})
+        );
+        assert_eq!(
             errors[4].to_string(),
+            "no take named 260302_0090.wav on the card; name the file of any part of the recording"
+        );
+        assert_eq!(
+            errors[5].to_string(),
             "not enough space for this import: it needs 60.0 GB and 10.0 GB is free"
         );
         assert_eq!(errors[3].to_string(), "an import is already running");

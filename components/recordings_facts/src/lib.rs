@@ -7,6 +7,7 @@
 
 pub mod facts;
 pub mod layout;
+pub mod take_name;
 pub mod time;
 
 pub use facts::{
@@ -16,4 +17,5 @@ pub use facts::{
     TextError,
 };
 pub use layout::{CoverKind, TakeLayout};
+pub use take_name::{InvalidTakeName, Sequence, TakeName};
 pub use time::RecorderTime;

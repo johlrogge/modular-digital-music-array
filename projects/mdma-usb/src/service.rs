@@ -500,25 +500,6 @@ mod tests {
     }
 
     #[test]
-    fn a_recordings_op_this_node_does_not_know_is_refused_as_unsupported_never_misread() {
-        // What a newer client's request looks like to this node, as this node's own looks to an
-        // older one: an op it has no variant for.
-        let rig = rig();
-        let id = uuid::Uuid::from_u128(7);
-        let future = serde_json::json!({
-            "type": "Recordings",
-            "op": "SetCoverCrop",
-            "id": id,
-        });
-        match rig.service.answer(future.to_string().as_bytes()) {
-            SourceResponse::Error(SourceError::Unsupported { request }) => {
-                assert!(request.starts_with("unparseable request"), "{request}")
-            }
-            other => panic!("unexpected answer: {other:?}"),
-        }
-    }
-
-    #[test]
     fn a_request_it_cannot_parse_is_answered_unsupported_not_dropped() {
         let rig = rig();
         for bytes in [&b"not json"[..], br#"{"type":"QuantumFlux","x":1}"#] {
@@ -529,6 +510,42 @@ mod tests {
                 other => panic!("unexpected answer: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn a_recordings_request_it_does_not_know_is_refused_and_starts_no_import() {
+        // What a node from before `StartImportRecording` makes of it: an `op` it has no variant
+        // for. The refusal is the answer, and nothing runs (least of all a full import).
+        let rig = rig();
+        let card = recorder_card();
+        rig.mounts.hardware().plug(
+            "sda",
+            "sda1",
+            Some("DR-40X"),
+            Filesystem::Exfat,
+            card.path(),
+        );
+        rig.poll();
+        assert!(matches!(
+            rig.devices(register_request("DR-40X")),
+            DevicesResponse::Registered { .. }
+        ));
+        let unknown =
+            br#"{"type":"Recordings","op":"StartImportSomethingNew","take":"260320_0106.wav"}"#;
+        match rig.service.answer(unknown) {
+            SourceResponse::Error(SourceError::Unsupported { request }) => {
+                assert!(request.starts_with("unparseable request"), "{request}");
+                assert!(request.contains("StartImportSomethingNew"), "{request}");
+            }
+            other => panic!("unexpected answer: {other:?}"),
+        }
+        assert!(!rig.control.is_running());
+        assert_eq!(
+            recordings(&rig, RecordingsRequest::GetImportStatus),
+            RecordingsResponse::ImportStatus {
+                status: ImportStatus::Idle
+            }
+        );
     }
 
     #[test]
