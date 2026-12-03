@@ -305,10 +305,21 @@ pub(crate) fn serve(address: &str, handler: impl Fn(&[u8]) -> Vec<u8> + Send + '
 
 /// A context whose sources directory is `dir`, where fake sources can listen.
 pub(crate) fn ctx_with_sources(dir: &std::path::Path) -> Ctx {
+    ctx_with_sources_on(dir, None)
+}
+
+/// A context that never talks to a node, with `--node` given on the command line as `node`:
+/// for what a hint says.
+pub(crate) fn ctx_named(node: Option<&str>) -> Ctx {
+    ctx_with_sources_on(std::path::Path::new("/nonexistent/mdma-test/sources"), node)
+}
+
+/// As [`ctx_with_sources`], with `--node` given on the command line as `node`.
+pub(crate) fn ctx_with_sources_on(dir: &std::path::Path, node: Option<&str>) -> Ctx {
     Ctx::with_target(
         Globals {
             facts: FactsFlag::given(Some(client_facts::FactsChoice::Node)),
-            node: NodeFlag(None),
+            node: NodeFlag(node.map(|node| node.parse().unwrap())),
             socket: LibrarySocket(Some("ipc:///nonexistent/mdma-test/library.sock".into())),
             playback_socket: PlaybackSocket(Some(
                 "ipc:///nonexistent/mdma-test/playback.sock".into(),

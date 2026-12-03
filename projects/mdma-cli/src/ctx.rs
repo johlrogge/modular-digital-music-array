@@ -56,6 +56,13 @@ impl Ctx {
         &self.node
     }
 
+    /// A command a hint tells the user to run, as the user can paste it: `mdma [--node N] rest`.
+    /// It repeats the `--node` this command was given, so that the hint reaches the same node;
+    /// a node from `MDMA_NODE` or discovery is reached by the short form.
+    pub(crate) fn command(&self, rest: &str) -> String {
+        node_command(self.node.node_flag(), rest)
+    }
+
     /// The facts to read from. The replica is folded now; the node is not touched
     /// until a read needs it.
     fn facts(&self) -> Result<Facts<&Node>, FactsError> {
@@ -75,6 +82,14 @@ impl Ctx {
         let outcome = read(&facts);
         note_source(&facts);
         outcome
+    }
+}
+
+/// `mdma [--node N] rest`: the command of a hint, naming the node the user named.
+pub(crate) fn node_command(node: Option<&NodeSpec>, rest: &str) -> String {
+    match node {
+        Some(node) => format!("mdma --node {node} {rest}"),
+        None => format!("mdma {rest}"),
     }
 }
 
@@ -245,6 +260,22 @@ mod tests {
         );
         assert_eq!(needed_by(Some(&["ping"])), NeededBy::new("mdma ping"));
         assert_eq!(needed_by(None), NeededBy::new("mdma"));
+    }
+
+    #[test]
+    fn a_hint_command_repeats_the_node_flag_and_is_short_without_one() {
+        let short = crate::test_support::ctx_named(None);
+        assert_eq!(short.command("status"), "mdma status");
+        let named = crate::test_support::ctx_named(Some("mdma-stage2.local"));
+        assert_eq!(
+            named.command("library identity status"),
+            "mdma --node mdma-stage2.local library identity status"
+        );
+        let port = "h.local:5556".parse().unwrap();
+        assert_eq!(
+            node_command(Some(&port), "status"),
+            "mdma --node h.local:5556 status"
+        );
     }
 
     // --- --facts ---------------------------------------------------------------

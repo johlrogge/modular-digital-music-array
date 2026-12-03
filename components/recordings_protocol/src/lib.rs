@@ -85,8 +85,13 @@ pub struct ImportProgress {
     pub bytes_total: ByteSize,
     /// The bytes of those copied so far.
     pub bytes_done: ByteSize,
-    /// The take being worked on.
+    /// The take being copied, or copied and waiting to be taken by the finishing stage.
     pub current: Option<CurrentTake>,
+    /// The take being finished (encoded and stored) while the next is copied: `Encoding` or
+    /// `Storing` (`Verifying` is not reported, see ADR-039 3b.3c item 8). Absent from a node that
+    /// does not report it.
+    #[serde(default)]
+    pub finishing: Option<CurrentTake>,
     /// The takes that could not be imported; their recordings stop there for this run.
     pub failed: Vec<TakeFailure>,
     pub started_at: DateTime<Utc>,
@@ -107,9 +112,27 @@ pub struct DoneTake {
     pub bytes: ByteSize,
     /// How long the take took from copying to its facts written, in whole seconds.
     pub seconds: u64,
+    /// How long the take was being finished (encoded, checked and stored), from the end of the
+    /// wait for it to its facts written, in whole seconds. Waiting is not counted.
+    #[serde(default)]
+    pub finish_seconds: Option<u64>,
+    /// The budget its encode ran with. Also set for a WAV kept as it is after its FLAC failed the
+    /// checks (the encode ran); `None` for a take that was never encoded.
+    #[serde(default)]
+    pub budget: Option<Budget>,
 }
 
-/// The take being worked on, and what is being done to it.
+/// How much of the machine an encode was given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Budget {
+    /// Every core but one: the node was idle.
+    Full,
+    /// One core: music was playing, or the player could not be asked.
+    Quiet,
+}
+
+/// A take being worked on, and what is being done to it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CurrentTake {
     /// 1-based position among the takes to copy.
@@ -117,6 +140,9 @@ pub struct CurrentTake {
     /// The file name on the card.
     pub name: String,
     pub phase: Phase,
+    /// The length of the card file, for the take's ETA.
+    #[serde(default)]
+    pub bytes: Option<ByteSize>,
 }
 
 /// What is being done to the current take.
@@ -230,6 +256,13 @@ mod tests {
                     done: ByteSize::new(812_000_000),
                     total: ByteSize::new(2_100_000_000),
                 },
+                bytes: Some(ByteSize::new(2_100_000_000)),
+            }),
+            finishing: Some(CurrentTake {
+                number: 2,
+                name: "260314_0098.wav".into(),
+                phase: Phase::Encoding,
+                bytes: Some(ByteSize::new(2_000_000_000)),
             }),
             failed: vec![],
             started_at: "2026-12-02T10:00:00Z".parse().unwrap(),
@@ -238,6 +271,8 @@ mod tests {
                 stored: StoredAs::Flac,
                 bytes: ByteSize::new(2_100_000_000),
                 seconds: 331,
+                finish_seconds: Some(168),
+                budget: Some(Budget::Quiet),
             }),
         }
     }
@@ -330,7 +365,9 @@ mod tests {
                 "name": "260302_0090.wav",
                 "stored": "flac",
                 "bytes": serde_json::to_value(ByteSize::new(2_100_000_000)).unwrap(),
-                "seconds": 331
+                "seconds": 331,
+                "finish_seconds": 168,
+                "budget": "quiet"
             })
         );
         round_trip(&with);
@@ -349,8 +386,65 @@ mod tests {
             stored: StoredAs::Wav,
             bytes: ByteSize::new(1),
             seconds: 0,
+            finish_seconds: None,
+            budget: None,
         };
         round_trip(&wav);
+    }
+
+    #[test]
+    fn the_second_slot_and_the_finish_figures_round_trip() {
+        let with = progress();
+        round_trip(&with);
+        let json = serde_json::to_value(&with).unwrap();
+        assert_eq!(json["finishing"]["phase"]["phase"], json!("encoding"));
+        assert_eq!(
+            json["finishing"]["bytes"],
+            serde_json::to_value(ByteSize::new(2_000_000_000)).unwrap()
+        );
+        assert_eq!(json["last_done"]["budget"], json!("quiet"));
+        assert_eq!(
+            serde_json::to_value(Budget::Full).unwrap(),
+            json!("full"),
+            "the budget is a snake_case word"
+        );
+    }
+
+    #[test]
+    fn a_0_48_0_status_without_the_new_fields_still_reads() {
+        let size = |n: u64| serde_json::to_value(ByteSize::new(n)).unwrap();
+        let old = json!({
+            "device": device(),
+            "device_name": "DR-40X",
+            "takes_new": 25,
+            "takes_known": 116,
+            "takes_done": 2,
+            "bytes_total": size(52_100_000_000),
+            "bytes_done": size(4_000_000_000),
+            "current": {
+                "number": 3,
+                "name": "260314_0099.wav",
+                "phase": {
+                    "phase": "copying",
+                    "done": size(812_000_000),
+                    "total": size(2_100_000_000)
+                }
+            },
+            "failed": [],
+            "started_at": "2026-12-02T10:00:00Z",
+            "last_done": {
+                "name": "260302_0090.wav",
+                "stored": "flac",
+                "bytes": size(2_100_000_000),
+                "seconds": 331
+            }
+        });
+        let read: ImportProgress = serde_json::from_value(old).unwrap();
+        assert_eq!(read.finishing, None);
+        assert_eq!(read.current.unwrap().bytes, None);
+        let done = read.last_done.unwrap();
+        assert_eq!((done.finish_seconds, done.budget), (None, None));
+        assert_eq!(done.seconds, 331);
     }
 
     #[test]

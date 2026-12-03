@@ -439,8 +439,9 @@ pub(crate) fn edit(name: PlaylistArg, ctx: &Ctx) -> Result<()> {
 pub(crate) fn remove(name: PlaylistArg, ctx: &Ctx) -> Result<()> {
     let library = ctx.node().library()?;
     let PlaylistArg(pname) = name;
-    let id = bin::bin_playlist(&library, &pname)?;
-    eprintln!("{}", bin::binned_message(&pname, &id));
+    let bin = bin::bin_command(ctx);
+    let id = bin::bin_playlist(&library, &pname, &bin)?;
+    eprintln!("{}", bin::binned_message(&pname, &id, &bin));
     println!("{id}");
     Ok(())
 }

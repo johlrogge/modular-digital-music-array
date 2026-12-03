@@ -9812,6 +9812,7 @@ dependencies = [
  "pretty_assertions",
  "recordings-facts",
  "retry",
+ "rstest",
  "sha2",
  "storage_primitives",
  "tempfile",

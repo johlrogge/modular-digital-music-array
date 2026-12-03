@@ -24,7 +24,7 @@ use storage_primitives::ByteSize;
 use tempfile::TempDir;
 
 use crate::{
-    CpuBudget, EncodeError, EncodeObserver, Encoder, EnvironmentError, Phase, Refusal,
+    BudgetPoint, CpuBudget, EncodeError, EncodeObserver, Encoder, EnvironmentError, Phase, Refusal,
     RefusalReason, Verified,
 };
 
@@ -1042,6 +1042,48 @@ fn a_real_wav_encode_reports_every_phase_in_order_each_started_and_ended() {
         .encode_observed(&run.src, run.staging(), &recorder)
         .expect("verified");
     assert_eq!(recorder.phases(), ALL_PHASES);
+}
+
+/// Writes down each budget the encoder was asked for, and where.
+#[derive(Default)]
+struct BudgetLog(std::sync::Mutex<Vec<(BudgetPoint, CpuBudget)>>);
+
+impl EncodeObserver for BudgetLog {
+    fn started(&self, _: Phase) {}
+
+    fn finished(&self, _: Phase, _: Option<&Path>) {}
+
+    fn budget(&self, at: BudgetPoint, budget: CpuBudget) {
+        self.0.lock().unwrap().push((at, budget));
+    }
+}
+
+#[test]
+fn the_observer_is_told_the_budget_of_the_encode_and_of_the_checks() {
+    let run = dr40x_wav();
+    let log = BudgetLog::default();
+    run.encode_observed(&log).expect("verified");
+    assert_eq!(
+        *log.0.lock().unwrap(),
+        [
+            (BudgetPoint::Encode, CpuBudget::Quiet),
+            (BudgetPoint::Checks, CpuBudget::Quiet)
+        ]
+    );
+}
+
+#[test]
+fn the_observer_is_told_the_budget_of_a_known_source_too() {
+    let run = dr40x_wav();
+    let log = BudgetLog::default();
+    Encoder::new()
+        .with_budget(|| FULL3)
+        .encode_known_observed(&run.src, run.staging(), known_of(&run), &log)
+        .expect("verified");
+    assert_eq!(
+        *log.0.lock().unwrap(),
+        [(BudgetPoint::Encode, FULL3), (BudgetPoint::Checks, FULL3)]
+    );
 }
 
 #[test]

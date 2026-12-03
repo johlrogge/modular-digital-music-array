@@ -18,8 +18,10 @@
 //! again, to the same hash, before it is synced and promoted.
 
 use audio_hash::{content_hash, pcm_hash, pcm_info, WavPcmStreamHasher};
+pub use lossless_encoder::CpuBudget;
 use lossless_encoder::{
-    EncodeError, EncodeObserver, Encoder, EnvironmentError, KnownSource, Phase, Refusal, Verified,
+    BudgetPoint, EncodeError, EncodeObserver, Encoder, EnvironmentError, KnownSource, Phase,
+    Refusal, Verified,
 };
 use music_primitives::{CanonicalHash, ContentHash, PcmHash};
 use recordings_facts::{StoredAs, TakeFormat, TakeInfo, TakeLayout};
@@ -31,12 +33,17 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard};
+use std::thread;
 use std::time::Duration;
 use storage_primitives::ByteSize;
 
-/// The size of one read, and the length of the head and the tail that are hashed on their own.
+/// The length of the head and the tail that are hashed on their own.
 const MIB: usize = 1024 * 1024;
+
+/// The size of one buffer of the copy: what the reader thread reads, and what is hashed and
+/// written, and reported as progress, in one go.
+const BUFFER: usize = 4 * MIB;
 
 /// Bytes available in the directory's file system.
 type FreeSpace = Box<dyn Fn(&Path) -> io::Result<ByteSize> + Send + Sync>;
@@ -79,6 +86,10 @@ pub struct StoredTake {
     /// order, the parallel checks overlapping), then `sync_flac` and `promote`; for a WAV kept as
     /// it is, `hash_staged`, `sync_wav`, `identify` and `promote`. On the store's clock.
     pub timings: Vec<PhaseTiming>,
+    /// The encode's decision, once the encoder asked for one (what `flac` ran with, also for a
+    /// WAV that is kept because the checks refused the FLAC); `None` when it never asked (a file
+    /// whose audio cannot be hashed, or one refused while its header was read).
+    pub budget: Option<CpuBudget>,
 }
 
 /// How long one phase of a take's copy or storing took, and how much it read or wrote.
@@ -127,6 +138,8 @@ struct PhaseClock<'a> {
     clock: &'a (dyn Clock + Send + Sync),
     started: Mutex<HashMap<Phase, Duration>>,
     done: Mutex<Vec<(Phase, Duration)>>,
+    /// The budget the encode ran with ([`BudgetPoint::Encode`]).
+    encode_budget: Mutex<Option<CpuBudget>>,
 }
 
 impl<'a> PhaseClock<'a> {
@@ -135,7 +148,12 @@ impl<'a> PhaseClock<'a> {
             clock,
             started: Mutex::new(HashMap::new()),
             done: Mutex::new(Vec::new()),
+            encode_budget: Mutex::new(None),
         }
+    }
+
+    fn encode_budget(&self) -> Option<CpuBudget> {
+        *locked(&self.encode_budget)
     }
 
     /// The encoder's phases as timings, in the order of [`Phase`] (that of the parallel ones
@@ -179,6 +197,12 @@ impl EncodeObserver for PhaseClock<'_> {
         let now = self.clock.elapsed();
         let started = locked(&self.started).remove(&phase).unwrap_or(now);
         locked(&self.done).push((phase, now.saturating_sub(started)));
+    }
+
+    fn budget(&self, at: BudgetPoint, budget: CpuBudget) {
+        if at == BudgetPoint::Encode {
+            *locked(&self.encode_budget) = Some(budget);
+        }
     }
 }
 
@@ -303,14 +327,16 @@ impl TakeStore {
     /// Copy `src` into `staging/`, hashing as it goes: the SHA-256 of the file, and the PcmHash of
     /// its audio, in this one pass.
     ///
-    /// Reads in 1 MiB buffers into `staging/copy-<pid>-<n>.partial` (created exclusively),
-    /// calling `progress` with the bytes copied so far, and `cancel` before each buffer. When the
+    /// A reader thread (`take-store-read`) reads 4 MiB buffers ahead, at most two waiting (about
+    /// 16 MiB in flight with the buffers being reused); this thread hashes and writes them into
+    /// `staging/copy-<pid>-<n>.partial` (created exclusively), calling `progress` with the bytes
+    /// copied so far once per buffer, and `cancel` before each buffer. When the
     /// stream ends the length must be `expected_len`; the file is then renamed to
     /// `staging/<hex>.wav`, not synced (it is proved against its hashes before it is trusted).
     /// On any error the partial stays for [`sweep`](Self::sweep).
     pub fn stage(
         &self,
-        src: impl Read,
+        src: impl Read + Send,
         expected_len: u64,
         cancel: &dyn Fn() -> bool,
         progress: &mut dyn FnMut(u64),
@@ -333,35 +359,48 @@ impl TakeStore {
 
         // One byte more than expected is enough to tell a file that grew, and no more is read of
         // one that is still being written.
-        let mut src = src.take(expected_len.saturating_add(1));
+        let src = src.take(expected_len.saturating_add(1));
         let mut whole = Sha256::new();
         let mut audio = WavPcmStreamHasher::new();
-        let mut head = None;
+        let mut head = Sha256::new();
+        let mut head_len = 0;
         let mut tail: Vec<u8> = Vec::new();
-        let mut buffer = vec![0u8; MIB];
         let mut copied = 0u64;
         let copy_started = self.clock.elapsed();
-        loop {
-            if cancel() {
-                return Err(StageError::Cancelled);
+        // The read waits on the card, the rest on this machine: they run side by side, so the
+        // copy goes at the speed of the slower and not at that of the two in turn.
+        thread::scope(|scope| {
+            let (filled_tx, filled) = mpsc::sync_channel::<io::Result<Vec<u8>>>(2);
+            let (spent_tx, spent) = mpsc::channel::<Vec<u8>>();
+            thread::Builder::new()
+                .name("take-store-read".to_string())
+                .spawn_scoped(scope, move || read_ahead(src, &filled_tx, &spent))
+                // No thread to read with is this machine's doing, not the card's.
+                .map_err(write_error)?;
+            // Returning drops `filled`, which ends the reader (its `send` fails): the scope
+            // joins it afterwards.
+            loop {
+                if cancel() {
+                    return Err(StageError::Cancelled);
+                }
+                let Ok(chunk) = filled.recv() else {
+                    break;
+                };
+                let chunk = chunk.map_err(StageError::Read)?;
+                file.write_all(&chunk).map_err(write_error)?;
+                whole.update(&chunk);
+                audio.update(&chunk);
+                let in_head = chunk.len().min(MIB - head_len);
+                head.update(&chunk[..in_head]);
+                head_len += in_head;
+                keep_last_mib(&mut tail, &chunk);
+                copied += chunk.len() as u64;
+                progress(copied);
+                // The reader may have ended, at the end of the stream: then it wants no buffer.
+                let _ = spent_tx.send(chunk);
             }
-            let read = read_full(&mut src, &mut buffer).map_err(StageError::Read)?;
-            if read == 0 {
-                break;
-            }
-            let chunk = &buffer[..read];
-            file.write_all(chunk).map_err(write_error)?;
-            whole.update(chunk);
-            audio.update(chunk);
-            head.get_or_insert_with(|| hex(Sha256::digest(chunk)));
-            keep_last_mib(&mut tail, chunk);
-            copied += read as u64;
-            progress(copied);
-            if read < MIB {
-                // `read_full` only falls short at the end of the stream.
-                break;
-            }
-        }
+            Ok(())
+        })?;
         let copy = PhaseTiming {
             phase: "copy",
             elapsed: self.clock.elapsed().saturating_sub(copy_started),
@@ -388,7 +427,7 @@ impl TakeStore {
             path,
             content_hash,
             pcm_hash: audio.finish(),
-            head_sha256: head.unwrap_or_else(|| hex(Sha256::digest([]))),
+            head_sha256: hex(head.finalize()),
             tail_sha256: hex(Sha256::digest(&tail)),
             bytes: copied,
             timings: vec![copy],
@@ -414,7 +453,7 @@ impl TakeStore {
             Ok(hash) => hash,
             Err(e) => {
                 let refusal = Refusal::from(&e);
-                return self.keep_wav(staged, refusal, None, Vec::new());
+                return self.keep_wav(staged, refusal, None, Vec::new(), None);
             }
         };
         let known = KnownSource {
@@ -432,11 +471,17 @@ impl TakeStore {
         match encoded {
             Ok(verified) => {
                 let timings = phases.timings(staged.bytes, Some(verified.flac_bytes));
-                self.promote_flac(staged, verified, timings)
+                self.promote_flac(staged, verified, timings, phases.encode_budget())
             }
             Err(EncodeError::Refused(refusal)) => {
                 let timings = phases.timings(staged.bytes, None);
-                self.keep_wav(staged, refusal, Some(pcm_hash), timings)
+                self.keep_wav(
+                    staged,
+                    refusal,
+                    Some(pcm_hash),
+                    timings,
+                    phases.encode_budget(),
+                )
             }
             Err(EncodeError::Environment(e)) => Err(e.into()),
         }
@@ -463,6 +508,7 @@ impl TakeStore {
         staged: &Staged,
         verified: Verified,
         mut timings: Vec<PhaseTiming>,
+        budget: Option<CpuBudget>,
     ) -> Result<StoredTake, StoreError> {
         // The FLAC rebuilt the staged WAV to the hash taken of the copy (it was given as known),
         // so the WAV it came from is that copy.
@@ -499,6 +545,7 @@ impl TakeStore {
             take,
             stored: StoredAs::Flac,
             path,
+            budget,
         })
     }
 
@@ -513,6 +560,7 @@ impl TakeStore {
         refusal: Refusal,
         identity: Option<PcmHash>,
         mut timings: Vec<PhaseTiming>,
+        budget: Option<CpuBudget>,
     ) -> Result<StoredTake, StoreError> {
         // The file's name is its hash, as for a FLAC (whose rebuild is proved against the stage
         // hash): read it again so that what is named by the stage hash is what is kept, and sync
@@ -571,6 +619,7 @@ impl TakeStore {
             take: staged.content_hash.clone(),
             stored: StoredAs::Wav,
             path,
+            budget,
         })
     }
 
@@ -601,6 +650,33 @@ impl TakeStore {
     }
 }
 
+/// The reader of a copy: fill buffers from `src` and send them on, until the end of the stream,
+/// an error, or the receiver is gone. Buffers that were spent come back on `spent` to be reused.
+fn read_ahead(
+    mut src: impl Read,
+    filled: &mpsc::SyncSender<io::Result<Vec<u8>>>,
+    spent: &mpsc::Receiver<Vec<u8>>,
+) {
+    loop {
+        let mut buffer = spent.try_recv().unwrap_or_default();
+        buffer.resize(BUFFER, 0);
+        match read_full(&mut src, &mut buffer) {
+            Ok(0) => return,
+            Ok(read) => {
+                buffer.truncate(read);
+                if filled.send(Ok(buffer)).is_err() || read < BUFFER {
+                    // `read_full` only falls short at the end of the stream.
+                    return;
+                }
+            }
+            Err(e) => {
+                let _ = filled.send(Err(e));
+                return;
+            }
+        }
+    }
+}
+
 /// Fill `buffer` from `src`, short only at the end of the stream.
 fn read_full(src: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
     let mut filled = 0;
@@ -617,7 +693,7 @@ fn read_full(src: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
 
 /// `tail` is the last MiB of what has been read, or all of it while that is less.
 fn keep_last_mib(tail: &mut Vec<u8>, chunk: &[u8]) {
-    tail.extend_from_slice(chunk);
+    tail.extend_from_slice(&chunk[chunk.len().saturating_sub(MIB)..]);
     if tail.len() > MIB {
         tail.drain(..tail.len() - MIB);
     }
@@ -632,6 +708,7 @@ mod tests {
     use super::*;
     use audio_fixtures::testkit::{WavBuilder, WavFormat};
     use pretty_assertions::assert_eq;
+    use rstest::rstest;
     use std::io::Cursor;
     use tempfile::TempDir;
 
@@ -743,8 +820,156 @@ mod tests {
             names(&store.layout().staging()),
             [format!("{}.wav", sha(&data))]
         );
-        // Progress counts the bytes copied so far, ending at the length.
-        assert_eq!(seen, [MIB as u64, 2 * MIB as u64, data.len() as u64]);
+        // Progress counts the bytes copied so far, once per buffer, ending at the length.
+        assert_eq!(seen, [data.len() as u64]);
+    }
+
+    #[test]
+    fn progress_is_once_per_4_mib_buffer_and_ends_at_the_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let data = bytes(9 * MIB + 12_345);
+        let mut seen = Vec::new();
+        // Whatever size the source gives, the buffers are the reader's 4 MiB.
+        store
+            .stage(
+                Chunked(Cursor::new(data.clone()), 777),
+                data.len() as u64,
+                &never,
+                &mut |n| seen.push(n),
+            )
+            .unwrap();
+        let buffer = BUFFER as u64;
+        assert_eq!(seen, [buffer, 2 * buffer, data.len() as u64]);
+    }
+
+    #[rstest]
+    fn chunking_makes_no_difference_to_the_copy_or_its_hashes(
+        #[values(0, 1, MIB - 1, MIB, MIB + 1, 4 * MIB - 1, 4 * MIB, 4 * MIB + 1, 9 * MIB + 12_345)]
+        len: usize,
+        #[values(1, 777, MIB, 5 * MIB)] chunk: usize,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let data = bytes(len);
+        let staged = store
+            .stage(
+                Chunked(Cursor::new(data.clone()), chunk),
+                len as u64,
+                &never,
+                &mut |_| {},
+            )
+            .unwrap();
+        let mut audio = WavPcmStreamHasher::new();
+        audio.update(&data);
+        assert_eq!(staged.content_hash.hex(), sha(&data));
+        assert_eq!(staged.pcm_hash, audio.finish());
+        assert_eq!(staged.head_sha256, sha(&data[..len.min(MIB)]));
+        assert_eq!(staged.tail_sha256, sha(&data[len.saturating_sub(MIB)..]));
+        assert_eq!(staged.bytes, len as u64);
+        assert_eq!(fs::read(&staged.path).unwrap(), data);
+    }
+
+    #[rstest]
+    fn the_pcm_hash_of_a_wav_is_the_same_whatever_the_chunking(
+        #[values(1, 777, MIB, 5 * MIB)] chunk: usize,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        // A little over 9 MiB of audio.
+        let wav = dr40x(1_572_864 + 2_057);
+        let staged = store
+            .stage(
+                Chunked(Cursor::new(wav.clone()), chunk),
+                wav.len() as u64,
+                &never,
+                &mut |_| {},
+            )
+            .unwrap();
+        assert!(staged.pcm_hash.is_some());
+        assert_eq!(staged.pcm_hash, Some(pcm_hash(&staged.path).unwrap()));
+        assert_eq!(staged.content_hash.hex(), sha(&wav));
+    }
+
+    /// Gives its data, then fails.
+    struct FailsAfter(Cursor<Vec<u8>>);
+
+    impl Read for FailsAfter {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.0.read(buf)? {
+                0 => Err(io::Error::other("card pulled")),
+                n => Ok(n),
+            }
+        }
+    }
+
+    #[test]
+    fn a_read_that_fails_after_some_buffers_is_a_read_error_and_the_partial_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        for buffers in [0, 1, 2] {
+            let data = bytes(buffers * BUFFER);
+            let mut seen = Vec::new();
+            let error = store
+                .stage(
+                    FailsAfter(Cursor::new(data)),
+                    10 * MIB as u64,
+                    &never,
+                    &mut |n| seen.push(n),
+                )
+                .unwrap_err();
+            assert!(matches!(error, StageError::Read(_)), "{buffers}: {error:?}");
+            let want: Vec<u64> = (1..=buffers).map(|i| (i * BUFFER) as u64).collect();
+            assert_eq!(seen, want, "{buffers}");
+        }
+        // `stage` returned, so the reader ended; what it left is partials, for the sweep.
+        let left = names(&store.layout().staging());
+        assert_eq!(left.len(), 3);
+        assert!(left.iter().all(|n| n.ends_with(".partial")), "{left:?}");
+        assert_eq!(store.sweep().unwrap(), 3);
+    }
+
+    /// Says on `started` that its second `read` has begun, before it reads.
+    struct SignalsSecondRead {
+        data: Cursor<Vec<u8>>,
+        reads: usize,
+        started: std::sync::mpsc::Sender<()>,
+    }
+
+    impl Read for SignalsSecondRead {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.reads += 1;
+            if self.reads == 2 {
+                let _ = self.started.send(());
+            }
+            self.data.read(buf)
+        }
+    }
+
+    #[test]
+    fn the_next_buffer_is_read_while_the_last_one_is_hashed_and_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let data = bytes(2 * BUFFER);
+        let (started, second_read) = std::sync::mpsc::channel();
+        let src = SignalsSecondRead {
+            data: Cursor::new(data.clone()),
+            reads: 0,
+            started,
+        };
+        // Handling buffer 1 (its progress) waits for the second read to have begun. A serial
+        // loop only starts that read after the progress call returns, so it would wait for ever:
+        // the timeout is only a hang guard. The pipeline's reader starts it on its own.
+        let staged = store
+            .stage(src, data.len() as u64, &never, &mut |n| {
+                if n == BUFFER as u64 {
+                    second_read.recv_timeout(Duration::from_secs(120)).expect(
+                        "the read did not start while buffer 1 was handled: no overlap, or a hang",
+                    );
+                }
+            })
+            .unwrap();
+        assert_eq!(staged.content_hash.hex(), sha(&data));
     }
 
     #[test]
@@ -820,9 +1045,9 @@ mod tests {
     fn cancel_is_checked_per_buffer_and_leaves_the_partial_for_the_sweep() {
         let dir = tempfile::tempdir().unwrap();
         let store = open(&dir);
-        let data = bytes(3 * MIB);
+        let data = bytes(9 * MIB);
         let copied = std::cell::Cell::new(0u64);
-        let cancel = || copied.get() >= MIB as u64;
+        let cancel = || copied.get() >= BUFFER as u64;
         let error = store
             .stage(
                 Cursor::new(data.clone()),
@@ -832,7 +1057,7 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(error, StageError::Cancelled), "{error:?}");
-        assert_eq!(copied.get(), MIB as u64, "stopped after one buffer");
+        assert_eq!(copied.get(), BUFFER as u64, "stopped after one buffer");
         let left = names(&store.layout().staging());
         assert_eq!(left.len(), 1);
         assert!(
@@ -899,6 +1124,50 @@ mod tests {
             taken.path.is_file(),
             "discarding the staging leaves the take"
         );
+    }
+
+    #[test]
+    fn a_flac_take_says_the_budget_its_encode_ran_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let taken = store.store(&stage_bytes(&store, &dr40x(2_000))).unwrap();
+        assert_eq!(taken.budget, Some(CpuBudget::Quiet));
+
+        let full = CpuBudget::full();
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_with(&dir, Encoder::new().with_budget(move || full));
+        let taken = store.store(&stage_bytes(&store, &dr40x(2_000))).unwrap();
+        assert_eq!(taken.budget, Some(full));
+    }
+
+    #[test]
+    fn a_wav_kept_because_the_checks_refused_the_flac_still_has_the_budget_of_its_encode() {
+        // The audio hash taken of the copy is another file's: the encoder is asked (the budget
+        // is decided), and its checks refuse the FLAC as not the audio that was hashed.
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let mut staged = stage_bytes(&store, &dr40x(2_000));
+        let other = stage_bytes(&store, &dr40x(3_000));
+        staged.pcm_hash = other.pcm_hash.clone();
+        let taken = store.store(&staged).unwrap();
+        assert_eq!(taken.stored, StoredAs::Wav);
+        assert!(taken.info.refusal.is_some());
+        assert_eq!(taken.budget, Some(CpuBudget::Quiet));
+    }
+
+    #[test]
+    fn a_wav_kept_before_the_encoder_was_asked_has_no_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        // Refused by depth while its header is read: before the budget is asked.
+        let wav = WavBuilder::new().bits(32).frames(2_000).build();
+        assert_eq!(
+            store.store(&stage_bytes(&store, &wav)).unwrap().budget,
+            None
+        );
+        // No audio hash: the encoder is not run at all.
+        let staged = stage_bytes(&store, b"not a wav file at all");
+        assert_eq!(store.store(&staged).unwrap().budget, None);
     }
 
     #[test]

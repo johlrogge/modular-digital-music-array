@@ -99,6 +99,7 @@ fn progress<'a>(conversions: &'a [InboxConversion], file: &InboxPath) -> Progres
 fn wait_for_conversion(
     conversions: impl Fn() -> Result<Vec<InboxConversion>>,
     file: &InboxPath,
+    list_command: &str,
 ) -> Result<()> {
     loop {
         let conversions = conversions()?;
@@ -112,14 +113,17 @@ fn wait_for_conversion(
                 return Ok(());
             }
             Progress::Ended(state) => return Err(eyre!("{}", state)),
-            Progress::Unknown => {
-                return Err(eyre!(
-                    "The library no longer reports {}; see `mdma inbox list`",
-                    file.as_str()
-                ))
-            }
+            Progress::Unknown => return Err(no_longer_reported(file, list_command)),
         }
     }
+}
+
+/// The failure for a file the library stopped reporting; `list_command` shows what it holds.
+fn no_longer_reported(file: &InboxPath, list_command: &str) -> color_eyre::Report {
+    eyre!(
+        "The library no longer reports {}; see `{list_command}`",
+        file.as_str()
+    )
 }
 
 /// Delete a file from inbox without ingesting
@@ -178,6 +182,7 @@ pub(crate) fn ingest(wait: Wait, file: InboxFileArg, ctx: &Ctx) -> Result<()> {
                 wait_for_conversion(
                     || Ok(library.status().map_err(library_error)?.conversions),
                     &path,
+                    &ctx.command("inbox list"),
                 )?;
             }
         }
@@ -238,6 +243,23 @@ mod tests {
     use super::InboxFileArg;
     use crate::test_support::{parse, run_arg, usage_error};
     use library_ipc_client::InboxPath;
+
+    #[test]
+    fn a_file_the_library_forgot_names_the_command_with_the_node_given() {
+        use super::no_longer_reported;
+        use crate::test_support::ctx_named;
+        let file = InboxPath::new("a.aiff").unwrap();
+        let said =
+            |node| no_longer_reported(&file, &ctx_named(node).command("inbox list")).to_string();
+        assert_eq!(
+            said(None),
+            "The library no longer reports a.aiff; see `mdma inbox list`"
+        );
+        assert_eq!(
+            said(Some("mdma-stage2.local")),
+            "The library no longer reports a.aiff; see `mdma --node mdma-stage2.local inbox list`"
+        );
+    }
 
     #[test]
     fn inbox_file_arg_parser_validates_the_path() {

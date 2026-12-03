@@ -2,7 +2,8 @@
 //!
 //! A card import takes hours, so the socket thread only starts it: [`ImportSupervisor::handle`]
 //! answers `StartImport` at once, with the import running, and the work is done by a thread called
-//! `usb-import`, at the lowest CPU and I/O priority. Every other request asks the supervisor how
+//! `usb-import` (and the `usb-import-copy` thread it starts, which inherits its priority), at the
+//! lowest CPU and I/O priority. Every other request asks the supervisor how
 //! it goes, or tells it to stop. One import runs at a time; the last one's status stays until the
 //! next starts, so a client that looks later still learns how it ended.
 
@@ -31,12 +32,12 @@ struct StatusObserver {
 }
 
 impl Observer for StatusObserver {
-    fn progress(&mut self, progress: &ImportProgress) {
+    fn progress(&self, progress: &ImportProgress) {
         *self.status.lock().unwrap_or_else(|p| p.into_inner()) =
             ImportStatus::Running(progress.clone());
     }
 
-    fn reached(&mut self, step: Step, take: &str) -> Result<(), Aborted> {
+    fn reached(&self, step: Step, take: &str) -> Result<(), Aborted> {
         match &self.hook {
             Some(hook) => hook.reached(step, take),
             None => Ok(()),
@@ -125,6 +126,7 @@ impl<H: Hardware + 'static> ImportSupervisor<H> {
             bytes_total: ByteSize::new(0),
             bytes_done: ByteSize::new(0),
             current: None,
+            finishing: None,
             failed: Vec::new(),
             started_at: self.importer.now(),
             last_done: None,
@@ -140,13 +142,13 @@ impl<H: Hardware + 'static> ImportSupervisor<H> {
             .name("usb-import".into())
             .spawn(move || {
                 lower();
-                let mut observer = StatusObserver {
+                let observer = StatusObserver {
                     status: Arc::clone(&status),
                     hook,
                 };
                 // The lease is dropped by the time `run_once` returns, even by a panic.
                 let result = catch_unwind(AssertUnwindSafe(|| {
-                    importer.run_once(&target, &control, &mut observer)
+                    importer.run_once(&target, &control, &observer)
                 }))
                 .unwrap_or_else(|_| ImportStatus::Failed {
                     error: ImportError::Environment {
@@ -268,12 +270,14 @@ mod tests {
     use super::*;
     use crate::hardware::fake::FakeHardware;
     use crate::hardware::Mounts;
+    use crate::import::control::Cancel;
     use crate::import::testing::{two_recordings, Rig};
     use crate::poller::Poller;
     use crate::priority::read;
     use device_registry::Registry;
     use pretty_assertions::assert_eq;
-    use removable_media::{DiskSeq, Filesystem};
+    use recordings_protocol::Phase;
+    use removable_media::{DiskSeq, Filesystem, KernelName};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
     use std::time::Duration;
@@ -301,17 +305,19 @@ mod tests {
         }
     }
 
-    /// Holds the import thread at a step of a take until the test lets it go.
+    /// Holds the import at a step of a take, the first time it gets there, until the test lets it
+    /// go. (The hook stays for a resumed import, which is not held.)
     struct Gate {
         at: Step,
         take: &'static str,
+        closed: AtomicBool,
         entered: Mutex<mpsc::Sender<()>>,
         release: Mutex<mpsc::Receiver<()>>,
     }
 
     impl StepHook for Gate {
         fn reached(&self, step: Step, take: &str) -> Result<(), Aborted> {
-            if step == self.at && take == self.take {
+            if step == self.at && take == self.take && !self.closed.swap(true, Ordering::SeqCst) {
                 self.entered.lock().unwrap().send(()).unwrap();
                 self.release.lock().unwrap().recv().unwrap();
             }
@@ -325,6 +331,7 @@ mod tests {
         let gate = Arc::new(Gate {
             at,
             take,
+            closed: AtomicBool::new(false),
             entered: Mutex::new(entered_tx),
             release: Mutex::new(release_rx),
         });
@@ -349,15 +356,30 @@ mod tests {
         assert_eq!(rig.takes_on_disk().len(), 4);
     }
 
-    #[test]
-    fn a_second_start_while_one_runs_is_refused_and_a_stop_ends_the_first_at_the_next_take() {
-        let rig = Rig::new(&two_recordings());
-        let (gate, entered, release) = gate(Step::Copied, "260314_0099.wav");
-        let supervisor = rig.supervisor().with_hook(gate);
-        running(start(&supervisor));
-        entered.recv().unwrap();
+    /// Holds the import at every gate it has: each stage at its own.
+    struct Gates(Vec<Arc<Gate>>);
 
-        // The second take is being worked on.
+    impl StepHook for Gates {
+        fn reached(&self, step: Step, take: &str) -> Result<(), Aborted> {
+            self.0.iter().try_for_each(|gate| gate.reached(step, take))
+        }
+    }
+
+    #[test]
+    fn a_second_start_while_one_runs_is_refused_and_a_stop_drops_the_copy_that_is_not_taken() {
+        let rig = Rig::new(&two_recordings());
+        // The finishing stage is encoding the first take while the copying stage has copied the
+        // second, which the finishing stage has not taken.
+        let (finishing, finishing_entered, finishing_release) =
+            gate(Step::Encoded, "260314_0098.wav");
+        let (copying, copying_entered, copying_release) = gate(Step::Copied, "260314_0099.wav");
+        let supervisor = rig
+            .supervisor()
+            .with_hook(Arc::new(Gates(vec![finishing, copying])));
+        running(start(&supervisor));
+        finishing_entered.recv().unwrap();
+        copying_entered.recv().unwrap();
+
         assert_eq!(
             start(&supervisor),
             RecordingsResponse::Error {
@@ -367,21 +389,24 @@ mod tests {
         let ImportStatus::Running(progress) = status(&supervisor) else {
             panic!("expected Running");
         };
-        assert_eq!(progress.takes_done, 1);
-        assert_eq!(progress.current.unwrap().name, "260314_0099.wav");
+        assert_eq!(progress.takes_done, 0);
+        assert_eq!(progress.finishing.unwrap().name, "260314_0098.wav");
 
         // A stop is a request: the import is still running until it sees it.
         assert!(status_is_running(
             &supervisor.handle(RecordingsRequest::StopImport)
         ));
-        release.send(()).unwrap();
+        finishing_release.send(()).unwrap();
+        copying_release.send(()).unwrap();
         assert!(rig.control.wait_until_idle(LONG));
         let ImportStatus::Stopped(progress) = status(&supervisor) else {
             panic!("expected Stopped, got {:?}", status(&supervisor));
         };
-        // The take that was being worked on is finished, not dropped; the next is not begun.
-        assert_eq!(progress.takes_done, 2);
-        assert_eq!(rig.library.projection().takes(None).len(), 2);
+        // The take that was being finished is finished, not dropped; the copy that nobody had
+        // taken is dropped, and the next is not begun.
+        assert_eq!(progress.takes_done, 1);
+        assert_eq!(rig.library.projection().takes(None).len(), 1);
+        assert_eq!(rig.takes_on_disk().len(), 1);
         assert_eq!(rig.staging_on_disk(), Vec::<String>::new());
 
         // A new import resumes where it stopped.
@@ -390,7 +415,173 @@ mod tests {
         let ImportStatus::Finished(summary) = status(&supervisor) else {
             panic!("expected Finished");
         };
-        assert_eq!((summary.takes_done, summary.takes_known), (2, 2));
+        assert_eq!((summary.takes_done, summary.takes_known), (3, 1));
+    }
+
+    #[test]
+    fn a_copy_waiting_to_be_taken_stays_the_take_being_copied_and_the_finished_one_the_finishing() {
+        let rig = Rig::new(&two_recordings());
+        // The finishing stage is held in the encode of the first take; the copying stage has
+        // staged the second and waits for the finishing stage to take it.
+        let (finishing, finishing_entered, finishing_release) =
+            gate(Step::Encoded, "260314_0098.wav");
+        let (copying, copying_entered, copying_release) = gate(Step::Staged, "260314_0099.wav");
+        let supervisor = rig
+            .supervisor()
+            .with_hook(Arc::new(Gates(vec![finishing, copying])));
+        running(start(&supervisor));
+        finishing_entered.recv().unwrap();
+        copying_entered.recv().unwrap();
+
+        // Whether the copying stage is before or in the hand-over, the board says the same.
+        let check = |supervisor: &ImportSupervisor<FakeHardware>| {
+            let ImportStatus::Running(progress) = status(supervisor) else {
+                panic!("expected Running");
+            };
+            let current = progress.current.expect("the staged copy is still current");
+            assert_eq!(current.name, "260314_0099.wav");
+            let total = current.bytes.expect("the length of the card file");
+            assert_eq!(current.phase, Phase::Copying { done: total, total });
+            assert_eq!(progress.finishing.unwrap().name, "260314_0098.wav");
+        };
+        check(&supervisor);
+        copying_release.send(()).unwrap();
+        check(&supervisor);
+
+        finishing_release.send(()).unwrap();
+        assert!(rig.control.wait_until_idle(LONG));
+        let ImportStatus::Finished(summary) = status(&supervisor) else {
+            panic!("expected Finished");
+        };
+        assert_eq!(summary.takes_done, 4);
+    }
+
+    /// An import that has the first take in the encoder (its gate closed) and the second copied
+    /// or staged; the card is then unplugged or a stop is asked for, which the test does through
+    /// `interrupt`.
+    fn interrupted_during_an_encode(
+        interrupt: impl FnOnce(&Rig, &ImportSupervisor<FakeHardware>),
+    ) -> (Rig, ImportStatus) {
+        let rig = Rig::new(&two_recordings());
+        let (gate, entered, release) = gate(Step::Encoded, "260314_0098.wav");
+        let supervisor = rig.supervisor().with_hook(gate);
+        running(start(&supervisor));
+        entered.recv().unwrap();
+
+        interrupt(&rig, &supervisor);
+        // The card was given back while the encode was held.
+        let disk = KernelName::new("sda").unwrap();
+        assert!(!rig.control.is_reading(&disk));
+        assert!(
+            rig.control.is_running(),
+            "the finishing stage is still at work"
+        );
+        assert_eq!(
+            rig.admin_log().last().map(String::as_str),
+            Some("unmount sda1")
+        );
+
+        release.send(()).unwrap();
+        assert!(rig.control.wait_until_idle(LONG));
+        let result = status(&supervisor);
+        (rig, result)
+    }
+
+    #[test]
+    fn a_card_pulled_during_an_encode_is_given_back_at_once_and_that_take_is_finished() {
+        let (rig, result) = interrupted_during_an_encode(|rig, _| {
+            rig.mounts.hardware().unplug("sda");
+            // The wait is for the card, not for the encode: it ends with the encode still held.
+            assert!(rig.control.cancel_and_wait(
+                &KernelName::new("sda").unwrap(),
+                Cancel::CardRemoved,
+                LONG
+            ));
+        });
+        let ImportStatus::Failed { error, progress } = result else {
+            panic!("expected Failed, got {result:?}");
+        };
+        assert_eq!(error, ImportError::CardRemoved);
+        assert_eq!(progress.unwrap().takes_done, 1);
+        // The take that was encoded is stored and stated; the copy behind it is swept.
+        assert_eq!(rig.library.projection().takes(None).len(), 1);
+        assert_eq!(rig.takes_on_disk().len(), 1);
+        assert_eq!(rig.staging_on_disk(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_card_is_given_back_once_the_last_take_is_copied_and_pulling_it_then_changes_nothing() {
+        let rig = Rig::new(&two_recordings());
+        // The finishing stage is held in the encode of the second to last take; the copying
+        // stage then copies the last one, and has nothing more to read from the card.
+        let (gate, entered, release) = gate(Step::Encoded, "260314_0100.wav");
+        let supervisor = rig.supervisor().with_hook(gate);
+        running(start(&supervisor));
+        entered.recv().unwrap();
+        let sda = KernelName::new("sda").unwrap();
+        assert!(rig.control.wait_until_given_back(&sda, LONG));
+        assert!(!rig.control.is_reading(&sda));
+        assert!(rig.control.is_running());
+
+        // The card was given back before the last take was handed over: pulling it is for
+        // the poll thread to deal with, and the import is not asked to stop.
+        rig.mounts.hardware().unplug("sda");
+        assert!(rig.control.cancel_and_wait(&sda, Cancel::CardRemoved, LONG));
+        assert_eq!(rig.control.cancelled(), None);
+
+        release.send(()).unwrap();
+        assert!(rig.control.wait_until_idle(LONG));
+        let ImportStatus::Finished(summary) = status(&supervisor) else {
+            panic!("expected Finished, got {:?}", status(&supervisor));
+        };
+        assert_eq!(summary.takes_done, 4);
+        assert_eq!(rig.takes_on_disk().len(), 4);
+        assert_eq!(rig.staging_on_disk(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_stop_during_an_encode_finishes_that_take_and_drops_the_copy_behind_it() {
+        let (rig, result) = interrupted_during_an_encode(|rig, supervisor| {
+            assert!(status_is_running(
+                &supervisor.handle(RecordingsRequest::StopImport)
+            ));
+            // The stop was first: it stays the reason. The wait is for the card.
+            assert!(rig.control.cancel_and_wait(
+                &KernelName::new("sda").unwrap(),
+                Cancel::CardRemoved,
+                LONG
+            ));
+        });
+        let ImportStatus::Stopped(progress) = result else {
+            panic!("expected Stopped, got {result:?}");
+        };
+        assert_eq!(progress.takes_done, 1);
+        // The copy that was dropped is no longer reported as the take being copied.
+        assert_eq!(progress.current, None);
+        assert_eq!(rig.library.projection().takes(None).len(), 1);
+        assert_eq!(rig.takes_on_disk().len(), 1);
+        assert_eq!(rig.staging_on_disk(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_stop_between_the_end_of_a_copy_and_its_hand_over_leaves_no_current_take() {
+        let rig = Rig::new(&two_recordings());
+        // The copying stage has staged 0099 and is held before it hands it over; the stop comes
+        // then, and is seen at the check after the copy, not in the hand-over.
+        let (copying, entered, release) = gate(Step::Staged, "260314_0099.wav");
+        let supervisor = rig.supervisor().with_hook(copying);
+        running(start(&supervisor));
+        entered.recv().unwrap();
+        assert!(status_is_running(
+            &supervisor.handle(RecordingsRequest::StopImport)
+        ));
+        release.send(()).unwrap();
+        assert!(rig.control.wait_until_idle(LONG));
+        let ImportStatus::Stopped(progress) = status(&supervisor) else {
+            panic!("expected Stopped, got {:?}", status(&supervisor));
+        };
+        assert_eq!(progress.current, None);
+        assert_eq!(rig.staging_on_disk(), Vec::<String>::new());
     }
 
     fn status_is_running(response: &RecordingsResponse) -> bool {
@@ -428,9 +619,17 @@ mod tests {
 
         let seen = reader.0.lock().unwrap();
         assert!(!seen.is_empty());
+        // Both stages: the copying stage inherits what the import thread lowered.
+        let mut threads: Vec<&str> = seen.iter().map(|(thread, _, _)| thread.as_str()).collect();
+        threads.sort();
+        threads.dedup();
+        assert_eq!(threads, ["usb-import", "usb-import-copy"]);
         for (thread, nice, ioprio) in seen.iter() {
-            assert_eq!(thread, "usb-import");
-            assert_eq!(*nice, 19);
+            assert!(
+                thread == "usb-import" || thread == "usb-import-copy",
+                "{thread}"
+            );
+            assert_eq!(*nice, 19, "{thread}");
             if let Some(ioprio) = ioprio {
                 assert_eq!(*ioprio, read::IDLE);
             }
@@ -475,9 +674,7 @@ mod tests {
                 && !self.waited.swap(true, Ordering::SeqCst)
             {
                 self.entered.lock().unwrap().send(()).unwrap();
-                while self.control.cancelled().is_none() {
-                    std::thread::yield_now();
-                }
+                assert!(self.control.wait_cancelled(LONG).is_some());
             }
             Ok(())
         }
@@ -503,10 +700,15 @@ mod tests {
         running(start(&supervisor));
         entered.recv().unwrap();
         rig.mounts.hardware().unplug("sda");
-        // This waits for the import to end, which it does when it sees the stop.
+        // This waits for the import to give the card back, which it does when it sees the stop.
         poller.tick(Duration::from_secs(2));
 
-        assert!(!rig.control.is_running(), "the lease was given back");
+        assert!(
+            !rig.control.is_reading(&KernelName::new("sda").unwrap()),
+            "the card was given back"
+        );
+        // The status is final once the import has ended, which is a moment after the card.
+        assert!(rig.control.wait_until_idle(LONG));
         let ImportStatus::Failed { error, progress } = status(&supervisor) else {
             panic!("expected Failed, got {:?}", status(&supervisor));
         };

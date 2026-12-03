@@ -172,9 +172,22 @@ impl Phase {
 /// `finished` is given the staged FLAC once there is one to name (from the phase that writes it
 /// on). Only a test has a use for it, to damage the file and see the checks catch it; the
 /// observer cannot stop the encode.
+///
+/// `budget` tells what the machine was asked to give at each of the two points the encoder asks
+/// ([`BudgetPoint`]); an observer that does not log or record it need not implement it.
 pub trait EncodeObserver: Sync {
     fn started(&self, phase: Phase);
     fn finished(&self, phase: Phase, staged_flac: Option<&Path>);
+    fn budget(&self, _at: BudgetPoint, _budget: CpuBudget) {}
+}
+
+/// Where the encoder asks how much of the machine it may take (see [`CpuBudget`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BudgetPoint {
+    /// Before `flac` encodes: its thread count.
+    Encode,
+    /// When the checks start: in parallel or in turn.
+    Checks,
 }
 
 /// The observer of [`Encoder::encode`]: tells nobody.
@@ -183,6 +196,17 @@ struct NoObserver;
 impl EncodeObserver for NoObserver {
     fn started(&self, _: Phase) {}
     fn finished(&self, _: Phase, _: Option<&Path>) {}
+}
+
+/// Ask `probe` how much of the machine the encode may take at `at`, and tell `observer`.
+fn ask_budget(
+    probe: &dyn Fn() -> CpuBudget,
+    at: BudgetPoint,
+    observer: &dyn EncodeObserver,
+) -> CpuBudget {
+    let budget = probe();
+    observer.budget(at, budget);
+    budget
 }
 
 /// Run `work` as `phase`.
@@ -316,7 +340,7 @@ impl Encoder {
         let src = absolute_source(src)?;
         let info = read_source(&src, observer)?;
         // The one ask before `flac` encodes: it also sizes the source hashing.
-        let budget = (self.budget)();
+        let budget = ask_budget(&*self.budget, BudgetPoint::Encode, observer);
         let known = timed(observer, Phase::HashSource, None, || {
             known_source(&src, budget)
         })?;
@@ -345,7 +369,7 @@ impl Encoder {
     ) -> Result<Verified, EncodeError> {
         let src = absolute_source(src)?;
         let info = read_source(&src, observer)?;
-        let budget = (self.budget)();
+        let budget = ask_budget(&*self.budget, BudgetPoint::Encode, observer);
         self.encode_checked(&src, staging_dir, info, known, budget, observer)
     }
 
@@ -655,7 +679,7 @@ fn accept(
             Ok::<_, EnvironmentError>((staged_hash(&staged.flac)?, staged_len(&staged.flac)?))
         })
     };
-    let (pcm, rebuild, hashed) = match budget() {
+    let (pcm, rebuild, hashed) = match ask_budget(budget, BudgetPoint::Checks, observer) {
         CpuBudget::Quiet => (pcm_check(), rebuild_check(), hash_flac()),
         CpuBudget::Full { .. } => std::thread::scope(|scope| {
             let pcm = scope.spawn(pcm_check);
