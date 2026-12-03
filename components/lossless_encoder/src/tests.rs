@@ -474,6 +474,28 @@ fn a_flac_side_encoder_software_the_aiff_does_not_state_is_ignored() {
     );
 }
 
+#[rstest]
+#[case(1)]
+#[case(12)]
+#[case(20)]
+#[case(32)]
+fn raw_input_of_other_than_whole_bytes_up_to_24_bits_is_refused_before_flac_runs(#[case] bits: u8) {
+    // No flac at this path: only a refusal that comes first can be the answer.
+    let encoder = crate::Encoder::with_flac_binary("/nonexistent/flac");
+    let shape = audio_hash::PcmShape::new(2, 44_100, bits).unwrap();
+
+    let error = encoder
+        .start_raw(shape, Path::new("/nonexistent/out.flac"))
+        .unwrap_err();
+
+    match error {
+        crate::EncodeError::Refused(refusal) => {
+            assert_eq!(refusal.reason, crate::RefusalReason::UnsupportedDepth)
+        }
+        other => panic!("{other}"),
+    }
+}
+
 #[test]
 fn the_flacs_own_vendor_string_is_not_a_tag_the_aiff_states() {
     // No encoder in the AIFF: the FLAC's libFLAC vendor must not count.

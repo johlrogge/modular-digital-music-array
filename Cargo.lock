@@ -6448,6 +6448,7 @@ dependencies = [
  "nng-transport",
  "pretty_assertions",
  "recorder-import",
+ "recording-render",
  "recordings-facts",
  "recordings-protocol",
  "removable-media",
@@ -8377,6 +8378,22 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "uuid",
+]
+
+[[package]]
+name = "recording-render"
+version = "0.48.0"
+dependencies = [
+ "audio-fixtures",
+ "audio-hash",
+ "lossless-encoder",
+ "music-primitives",
+ "playback-primitives",
+ "pretty_assertions",
+ "rstest",
+ "storage_primitives",
+ "tempfile",
+ "thiserror 1.0.69",
 ]
 
 [[package]]

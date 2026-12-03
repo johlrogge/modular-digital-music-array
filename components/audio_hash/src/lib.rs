@@ -13,9 +13,10 @@ use music_primitives::{AudioHash, CanonicalHash};
 use sha2::{Digest, Sha256};
 
 pub use pcm::{
-    aiff_pcm_layout, aiff_pcm_layout_lenient, pcm_hash, pcm_hash_reader, pcm_info, pcm_info_reader,
-    stream_info, stream_info_reader, AiffPcmLayout, ByteOrder, PcmHashError, PcmInfo,
-    SampleEncoding, Unsupported, WavPcmStreamHasher, FLAC_HASHABLE_BIT_DEPTHS,
+    aiff_pcm_layout, aiff_pcm_layout_lenient, decode_flac, pcm_hash, pcm_hash_reader, pcm_info,
+    pcm_info_reader, stream_info, stream_info_reader, AiffPcmLayout, ByteOrder, DecodeError,
+    PartDigest, PcmHashError, PcmInfo, PcmShape, PcmStreamHasher, SampleEncoding, StreamDigest,
+    Unsupported, WavPcmStreamHasher, FLAC_HASHABLE_BIT_DEPTHS,
 };
 
 mod aiff;

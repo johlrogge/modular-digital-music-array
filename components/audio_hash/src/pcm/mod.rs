@@ -21,6 +21,11 @@ mod raw;
 mod stream;
 mod wav;
 
+mod decode;
+mod shape;
+
+pub use decode::{decode_flac, DecodeError, PartDigest};
+pub use shape::{PcmShape, PcmStreamHasher, StreamDigest};
 pub use stream::WavPcmStreamHasher;
 
 #[cfg(test)]
@@ -46,6 +51,9 @@ pub enum PcmHashError {
     SampleCountMismatch { declared: u64, decoded: u64 },
     #[error("decoder panicked")]
     DecoderPanic,
+    /// Samples handed to a [`PcmStreamHasher`] that do not fit its bit depth.
+    #[error("a sample is outside {bits_per_sample} bits")]
+    SampleOutOfRange { bits_per_sample: u8 },
 }
 
 impl From<io::Error> for PcmHashError {
@@ -399,23 +407,6 @@ impl PcmHasher {
         }
     }
 
-    /// One slice per channel, all of equal length.
-    pub fn write_planar(&mut self, planes: &[&[i32]]) -> Result<(), PcmHashError> {
-        if planes.len() != self.channels.count() {
-            return Err(PcmHashError::Decode("wrong channel count"));
-        }
-        let len = planes.first().map_or(0, |p| p.len());
-        if planes.iter().any(|p| p.len() != len) {
-            return Err(PcmHashError::Decode("unequal channel lengths"));
-        }
-        for i in 0..len {
-            for p in planes {
-                self.push(p[i]);
-            }
-        }
-        Ok(())
-    }
-
     fn push(&mut self, s: i32) {
         // Callers guarantee this; it also keeps the left shift lossless.
         debug_assert!(self.bits.fits(s), "sample {s} exceeds {} bits", self.bits.0);
@@ -690,20 +681,6 @@ mod tests {
         let mut h24 = hasher(Channels::Stereo, 24);
         h24.write_interleaved(&v24);
         assert_eq!(h24.finish().unwrap().hash.as_str(), want);
-    }
-
-    #[test]
-    fn planar_equals_interleaved_and_is_validated() {
-        let mut a = hasher(Channels::Stereo, 16);
-        a.write_interleaved(&VALS);
-        let mut b = hasher(Channels::Stereo, 16);
-        b.write_planar(&[&[0, 32767, 1], &[-1, -32768, 256]])
-            .unwrap();
-        assert_eq!(a.finish().unwrap().hash, b.finish().unwrap().hash);
-
-        let mut c = hasher(Channels::Stereo, 16);
-        assert!(c.write_planar(&[&[1, 2]]).is_err());
-        assert!(c.write_planar(&[&[1, 2], &[1]]).is_err());
     }
 
     #[test]
@@ -1460,5 +1437,72 @@ mod tests {
             let res = pcm_hash_reader(Cursor::new(bytes));
             prop_assert!(!matches!(res, Err(PcmHashError::DecoderPanic)));
         }
+    }
+
+    #[test]
+    fn a_stream_hasher_gives_the_hash_of_the_file_with_the_same_samples_in_any_pieces() {
+        let wav = wav16(2, 44_100, &VALS);
+        let want = ok(&wav);
+        for piece in [1, 2, 3, VALS.len()] {
+            let mut hasher = PcmStreamHasher::new(PcmShape::new(2, 44_100, 16).unwrap());
+            for part in VALS.chunks(piece) {
+                hasher.write_interleaved(part).unwrap();
+            }
+            let digest = hasher.finish().unwrap();
+            assert_eq!(digest.hash, want, "pieces of {piece}");
+            assert_eq!(digest.frames, VALS.len() as u64 / 2);
+        }
+    }
+
+    #[test]
+    fn a_shape_refuses_what_pcm_hash_does_not_cover() {
+        assert!(PcmShape::new(0, 44_100, 16).is_err());
+        assert!(PcmShape::new(3, 44_100, 16).is_err());
+        assert!(PcmShape::new(2, 0, 16).is_err());
+        assert!(PcmShape::new(2, 44_100, 0).is_err());
+        assert!(PcmShape::new(2, 44_100, 33).is_err());
+    }
+
+    #[test]
+    fn the_shape_of_a_files_info_is_what_its_header_says() {
+        let info = pcm_info_reader(Cursor::new(wav16(2, 44_100, &VALS))).unwrap();
+        let shape = info.shape().unwrap();
+        assert_eq!(
+            (
+                shape.channels(),
+                shape.sample_rate(),
+                shape.bits_per_sample()
+            ),
+            (2, 44_100, 16)
+        );
+        assert_eq!(shape.sample_bytes(), 2);
+        assert_eq!(shape.to_string(), "2 ch, 44100 Hz, 16-bit");
+        assert!(shape.contains(32_767) && shape.contains(-32_768));
+        assert!(!shape.contains(32_768) && !shape.contains(-32_769));
+    }
+
+    #[test]
+    fn a_stream_that_ends_inside_a_frame_has_no_hash() {
+        let mut hasher = PcmStreamHasher::new(PcmShape::new(2, 44_100, 16).unwrap());
+        hasher.write_interleaved(&[1, 2, 3]).unwrap();
+        assert!(hasher.finish().is_err());
+    }
+
+    #[test]
+    fn a_sample_outside_the_depth_is_refused_and_none_of_its_block_is_hashed() {
+        let shape = PcmShape::new(2, 44_100, 16).unwrap();
+        let mut hasher = PcmStreamHasher::new(shape);
+        let error = hasher.write_interleaved(&[1, 2, 40_000, 4]).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                PcmHashError::SampleOutOfRange {
+                    bits_per_sample: 16
+                }
+            ),
+            "{error}"
+        );
+        hasher.write_interleaved(&VALS).unwrap();
+        assert_eq!(hasher.finish().unwrap().hash, ok(&wav16(2, 44_100, &VALS)));
     }
 }

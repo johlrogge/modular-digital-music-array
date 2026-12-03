@@ -2,10 +2,13 @@
 
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
+use std::io::Write;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, ChildStdin, Command, Output, Stdio};
 use std::sync::{Mutex, OnceLock};
+
+use audio_hash::PcmShape;
 
 use crate::refusal::{EncodeError, EnvironmentError, Refusal, RefusalReason};
 
@@ -110,6 +113,30 @@ impl FlacTool {
         self.run(decode_args(flac, out), RefusalReason::RebuildMismatch)
     }
 
+    /// Start `flac` on raw PCM that the caller writes to the returned [`RawEncode`].
+    pub fn start_raw(
+        &self,
+        shape: PcmShape,
+        out: &Path,
+        threads: NonZeroUsize,
+    ) -> Result<RawEncode, EncodeError> {
+        let mut command = Command::new(&self.binary);
+        command
+            .args(raw_encode_args(shape, out, threads))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        die_with_parent(&mut command);
+        let mut child = command
+            .spawn()
+            .map_err(|e| EnvironmentError::Spawn(format!("{}: {e}", self.binary.display())))?;
+        let stdin = child.stdin.take();
+        Ok(RawEncode {
+            child: Some(child),
+            stdin,
+        })
+    }
+
     /// Run flac to the end and report. `failure` is the refusal for a flac that
     /// ran and rejected the file. There is no timeout: this runs on the
     /// background conversion worker (ADR-037 decision 7), never on a request
@@ -127,15 +154,21 @@ impl FlacTool {
         let output = command
             .output()
             .map_err(|e| EnvironmentError::Spawn(format!("{}: {e}", self.binary.display())))?;
-        if output.status.success() {
-            return Ok(());
-        }
-        let detail = format!("flac {}: {}", output.status, tail(&output.stderr));
-        if output.status.code().is_none() {
-            return Err(EnvironmentError::FlacKilled(detail).into());
-        }
-        Err(Refusal::new(failure, detail).into())
+        outcome(&output, failure)
     }
+}
+
+/// How a finished `flac` ended: success, killed by a signal (the machine's), or an exit status
+/// that is `failure` (it ran and rejected its input).
+fn outcome(output: &Output, failure: RefusalReason) -> Result<(), EncodeError> {
+    if output.status.success() {
+        return Ok(());
+    }
+    let detail = format!("flac {}: {}", output.status, tail(&output.stderr));
+    if output.status.code().is_none() {
+        return Err(EnvironmentError::FlacKilled(detail).into());
+    }
+    Err(Refusal::new(failure, detail).into())
 }
 
 /// Always passes `-j`, `-j1` included: one path for every budget.
@@ -150,6 +183,76 @@ fn encode_args(src: &Path, out: &Path, threads: NonZeroUsize) -> [OsString; 8] {
         out.as_os_str().to_owned(),
         src.as_os_str().to_owned(),
     ]
+}
+
+/// `flac -8 -j<threads> -s -f <raw input flags> -o out -`: the PCM comes on stdin, interleaved,
+/// signed, little-endian, in the whole bytes of `shape` (flac takes 8, 16 or 24 bits).
+fn raw_encode_args(shape: PcmShape, out: &Path, threads: NonZeroUsize) -> Vec<OsString> {
+    let mut args: Vec<OsString> = [
+        "-8".to_string(),
+        format!("-j{threads}"),
+        "-s".to_string(),
+        "-f".to_string(),
+        "--force-raw-format".to_string(),
+        "--endian=little".to_string(),
+        "--sign=signed".to_string(),
+        format!("--channels={}", shape.channels()),
+        format!("--bps={}", shape.bits_per_sample()),
+        format!("--sample-rate={}", shape.sample_rate()),
+        "-o".to_string(),
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+    args.push(out.as_os_str().to_owned());
+    args.push(OsString::from("-"));
+    args
+}
+
+/// A running `flac` that reads raw PCM from what is written here. Call [`finish`](Self::finish)
+/// to close its input and learn how it ended; dropped without that, `flac` is killed.
+#[derive(Debug)]
+pub struct RawEncode {
+    child: Option<Child>,
+    stdin: Option<ChildStdin>,
+}
+
+impl RawEncode {
+    /// Close the input and wait for `flac` to end. A failed write, which is how a dead `flac`
+    /// first shows, is best explained by this result.
+    pub fn finish(mut self) -> Result<(), EncodeError> {
+        drop(self.stdin.take());
+        let child = self.child.take().expect("finish consumes the encode");
+        let output = child
+            .wait_with_output()
+            .map_err(|e| EnvironmentError::Spawn(format!("waiting for flac: {e}")))?;
+        outcome(&output, RefusalReason::EncoderFailed)
+    }
+}
+
+impl Write for RawEncode {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match &mut self.stdin {
+            Some(stdin) => stdin.write(buf),
+            None => Err(std::io::ErrorKind::BrokenPipe.into()),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match &mut self.stdin {
+            Some(stdin) => stdin.flush(),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for RawEncode {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 }
 
 fn decode_args<'a>(flac: &'a Path, out: &'a Path) -> [&'a OsStr; 7] {
@@ -185,9 +288,10 @@ fn die_with_parent(command: &mut Command) {
 #[cfg(not(target_os = "linux"))]
 fn die_with_parent(_command: &mut Command) {}
 
-/// Stand-ins for the `flac` program.
-#[cfg(test)]
-pub(crate) mod testing {
+/// Stand-ins for the `flac` program (feature `test-support`, for tests of crates that run an
+/// encoder).
+#[cfg(any(test, feature = "test-support"))]
+pub mod testing {
     use std::io::Write;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
@@ -291,6 +395,33 @@ mod tests {
                 "-o",
                 "/out/a.wav",
                 "/in/a.flac"
+            ]
+        );
+    }
+
+    #[test]
+    fn raw_encode_reads_signed_little_endian_pcm_of_the_given_shape_from_stdin() {
+        let args = strings(raw_encode_args(
+            PcmShape::new(2, 96_000, 24).unwrap(),
+            Path::new("/out/a.flac"),
+            NonZeroUsize::new(2).unwrap(),
+        ));
+        assert_eq!(
+            args,
+            [
+                "-8",
+                "-j2",
+                "-s",
+                "-f",
+                "--force-raw-format",
+                "--endian=little",
+                "--sign=signed",
+                "--channels=2",
+                "--bps=24",
+                "--sample-rate=96000",
+                "-o",
+                "/out/a.flac",
+                "-"
             ]
         );
     }

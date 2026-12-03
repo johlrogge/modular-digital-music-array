@@ -13,6 +13,10 @@
 //! - [`EncodeError::Environment`]: the machine failed (no `flac`, disk I/O);
 //!   the caller retries later.
 //!
+//! [`Encoder::start_raw`] is the unverified path: it starts `flac` on raw PCM that the caller
+//! streams (a render, whose samples come from decoded parts, not from a file). None of the
+//! checks above run; a caller that uses it proves what it wrote for itself.
+//!
 //! Home: a component of its own. `audio_transcoder` wraps ffmpeg for export, a
 //! lossy path that drops what this one keeps; this one needs libFLAC, `audio_hash`
 //! (the independent claxon decode) and the ingestion's tag facts, and nothing of
@@ -25,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use audio_hash::{
-    content_hash, pcm_hash, pcm_info, AudioHashError, Container, PcmHashError, PcmInfo,
+    content_hash, pcm_hash, pcm_info, AudioHashError, Container, PcmHashError, PcmInfo, PcmShape,
     Unsupported, FLAC_HASHABLE_BIT_DEPTHS,
 };
 use library_ingestion::fact_generator::tag_facts;
@@ -41,6 +45,10 @@ mod tags;
 mod tests;
 
 pub use refusal::{EncodeError, EnvironmentError, Refusal, RefusalReason};
+
+#[cfg(feature = "test-support")]
+pub use flac_tool::testing;
+pub use flac_tool::RawEncode;
 
 use flac_tool::FlacTool;
 
@@ -315,6 +323,24 @@ impl Encoder {
         self
     }
 
+    /// Start `flac` writing `out` from raw PCM that the caller streams to the result (a render:
+    /// the PCM does not come from a file). Nothing is verified here; the caller proves what it
+    /// wrote. Uses the thread count of the current [`CpuBudget`].
+    ///
+    /// `flac` reads raw PCM of whole bytes: a depth other than 8, 16 or 24 bits is refused
+    /// ([`RefusalReason::UnsupportedDepth`]) before `flac` runs.
+    pub fn start_raw(&self, shape: PcmShape, out: &Path) -> Result<RawEncode, EncodeError> {
+        if !raw_input_supported(shape) {
+            return Err(Refusal::new(
+                RefusalReason::UnsupportedDepth,
+                format!("{shape}: raw input is 8, 16 or 24 bits"),
+            )
+            .into());
+        }
+        self.tool.ensure_usable()?;
+        self.tool.start_raw(shape, out, (self.budget)().threads())
+    }
+
     /// Encode `src` into `staging_dir/<source hex>.flac` and verify it.
     ///
     /// Refusals that need no encoder (float, compressed, more than 2 channels,
@@ -480,6 +506,12 @@ impl Encoder {
     }
 }
 
+/// Whether [`Encoder::start_raw`] takes `shape`: `flac` reads raw PCM of whole bytes, 8, 16 or 24
+/// bits. For callers that want to know before they decode anything.
+pub fn raw_input_supported(shape: PcmShape) -> bool {
+    matches!(shape.bits_per_sample(), 8 | 16 | 24)
+}
+
 /// A name part that no other encode in this process or on this machine uses at
 /// the same time.
 fn unique_suffix() -> String {
@@ -607,6 +639,7 @@ impl From<&PcmHashError> for Refusal {
             | PcmHashError::Decode(_)
             | PcmHashError::Md5Mismatch
             | PcmHashError::SampleCountMismatch { .. }
+            | PcmHashError::SampleOutOfRange { .. }
             | PcmHashError::DecoderPanic => RefusalReason::UnreadableSource,
         };
         Refusal::new(reason, e)
