@@ -12,6 +12,7 @@ use super::{Aborted, ImportTarget, Importer, Observer, Step};
 use crate::hardware::Hardware;
 use crate::priority;
 use crate::table::DeviceTable;
+use recorder_import::TakeName;
 use recordings_protocol::{
     ImportError, ImportProgress, ImportStatus, RecordingsRequest, RecordingsResponse,
 };
@@ -93,7 +94,10 @@ impl<H: Hardware + 'static> ImportSupervisor<H> {
     /// The answer to one request.
     pub fn handle(&self, request: RecordingsRequest) -> RecordingsResponse {
         let result = match request {
-            RecordingsRequest::StartImport { device } => self.start(device),
+            RecordingsRequest::StartImport { device } => self.start(device, None),
+            RecordingsRequest::StartImportRecording { device, take } => {
+                self.start(device, Some(take))
+            }
             RecordingsRequest::GetImportStatus => Ok(self.status().clone()),
             RecordingsRequest::StopImport => {
                 self.control.stop();
@@ -107,8 +111,13 @@ impl<H: Hardware + 'static> ImportSupervisor<H> {
     }
 
     /// Start an import of the card `device` names (the one registered recorder's card if none is
-    /// named) and answer with it running.
-    fn start(&self, device: Option<DeviceRef>) -> Result<ImportStatus, ImportError> {
+    /// named) and answer with it running; for the one recording that has the take `selection`
+    /// among its parts, or the whole card without one.
+    fn start(
+        &self,
+        device: Option<DeviceRef>,
+        selection: Option<TakeName>,
+    ) -> Result<ImportStatus, ImportError> {
         // A running import is the answer whatever else is the matter.
         if self.control.is_running() {
             return Err(ImportError::AlreadyRunning);
@@ -130,6 +139,7 @@ impl<H: Hardware + 'static> ImportSupervisor<H> {
             failed: Vec::new(),
             started_at: self.importer.now(),
             last_done: None,
+            selection,
         });
         *self.status() = started.clone();
 
@@ -146,9 +156,9 @@ impl<H: Hardware + 'static> ImportSupervisor<H> {
                     status: Arc::clone(&status),
                     hook,
                 };
-                // The lease is dropped by the time `run_once` returns, even by a panic.
+                // The lease is dropped by the time `run_selected` returns, even by a panic.
                 let result = catch_unwind(AssertUnwindSafe(|| {
-                    importer.run_once(&target, &control, &observer)
+                    importer.run_selected(&target, selection.as_ref(), &control, &observer)
                 }))
                 .unwrap_or_else(|_| ImportStatus::Failed {
                     error: ImportError::Environment {
@@ -354,6 +364,53 @@ mod tests {
         // The status stays until the next import starts.
         assert!(matches!(status(&supervisor), ImportStatus::Finished(_)));
         assert_eq!(rig.takes_on_disk().len(), 4);
+    }
+
+    fn start_recording(
+        supervisor: &ImportSupervisor<FakeHardware>,
+        take: &str,
+    ) -> RecordingsResponse {
+        supervisor.handle(RecordingsRequest::StartImportRecording {
+            device: None,
+            take: take.parse().unwrap(),
+        })
+    }
+
+    #[test]
+    fn starting_one_recording_runs_an_import_of_that_recording_alone() {
+        let rig = Rig::new(&two_recordings());
+        let supervisor = rig.supervisor();
+        // The status that answers the start already says what the import is of.
+        let started = running(start_recording(&supervisor, "260314_0100"));
+        let take = "260314_0100".parse().ok();
+        assert_eq!(started.selection, take);
+
+        assert!(rig.control.wait_until_idle(LONG));
+        let ImportStatus::Finished(summary) = status(&supervisor) else {
+            panic!("expected Finished, got {:?}", status(&supervisor));
+        };
+        assert_eq!((summary.takes_done, summary.takes_known), (3, 0));
+        assert_eq!(summary.selection, take);
+        assert_eq!(rig.takes_on_disk().len(), 3);
+        assert_eq!(rig.library.projection().recordings().len(), 1);
+    }
+
+    #[test]
+    fn starting_a_take_the_card_does_not_have_ends_in_a_failed_status_naming_it() {
+        let rig = Rig::new(&two_recordings());
+        let supervisor = rig.supervisor();
+        running(start_recording(&supervisor, "260314_0101"));
+
+        assert!(rig.control.wait_until_idle(LONG));
+        assert_eq!(
+            status(&supervisor),
+            ImportStatus::Failed {
+                error: ImportError::TakeNotOnCard {
+                    take: "260314_0101".parse().unwrap()
+                },
+                progress: None
+            }
+        );
     }
 
     /// Holds the import at every gate it has: each stage at its own.

@@ -461,6 +461,42 @@ mod tests {
     }
 
     #[test]
+    fn a_recordings_request_it_does_not_know_is_refused_and_starts_no_import() {
+        // What a node from before `StartImportRecording` makes of it: an `op` it has no variant
+        // for. The refusal is the answer, and nothing runs (least of all a full import).
+        let rig = rig();
+        let card = recorder_card();
+        rig.mounts.hardware().plug(
+            "sda",
+            "sda1",
+            Some("DR-40X"),
+            Filesystem::Exfat,
+            card.path(),
+        );
+        rig.poll();
+        assert!(matches!(
+            rig.devices(register_request("DR-40X")),
+            DevicesResponse::Registered { .. }
+        ));
+        let unknown =
+            br#"{"type":"Recordings","op":"StartImportSomethingNew","take":"260320_0106.wav"}"#;
+        match rig.service.answer(unknown) {
+            SourceResponse::Error(SourceError::Unsupported { request }) => {
+                assert!(request.starts_with("unparseable request"), "{request}");
+                assert!(request.contains("StartImportSomethingNew"), "{request}");
+            }
+            other => panic!("unexpected answer: {other:?}"),
+        }
+        assert!(!rig.control.is_running());
+        assert_eq!(
+            recordings(&rig, RecordingsRequest::GetImportStatus),
+            RecordingsResponse::ImportStatus {
+                status: ImportStatus::Idle
+            }
+        );
+    }
+
+    #[test]
     fn with_nothing_attached_the_list_is_empty() {
         let rig = rig();
         rig.poll();

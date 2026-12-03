@@ -1832,3 +1832,268 @@ fn the_card_is_unmounted_before_the_poll_thread_is_told_it_is_given_back() {
         drop(running);
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// One recording of the card
+
+/// One run of the rig's importer for the recording that has the take `name` among its parts.
+fn run_recording(rig: &Rig, name: &str, probe: &Probe) -> ImportStatus {
+    let take: TakeName = name.parse().unwrap();
+    rig.importer
+        .run_selected(&rig.target, Some(&take), &rig.control, probe)
+}
+
+const FIRST_RECORDING_PARTS: [&str; 3] = ["260314_0098.wav", "260314_0099.wav", "260314_0100.wav"];
+
+#[test]
+fn a_selected_recording_is_imported_whole_and_nothing_else_of_the_card_is_touched() {
+    let rig = Rig::new(&two_recordings());
+    let probe = Probe::default();
+    // The middle part names the recording; with or without the extension is the same take.
+    let summary = finished(run_recording(&rig, "260314_0099", &probe));
+    assert_eq!(
+        (
+            summary.takes_done,
+            summary.takes_known,
+            summary.failed.len()
+        ),
+        (3, 0, 0)
+    );
+    assert_eq!(summary.conflicts, vec![]);
+
+    assert_eq!(
+        recordings_by_name(&rig),
+        [FIRST_RECORDING_PARTS.map(String::from).to_vec()]
+    );
+    assert_eq!(rig.library.projection().takes(None).len(), 3);
+    assert_eq!(
+        imports_by_device_and_name(&rig)
+            .into_iter()
+            .map(|((_, name), count)| (name, count))
+            .collect::<Vec<_>>(),
+        FIRST_RECORDING_PARTS.map(|name| (name.to_string(), 1))
+    );
+    assert_eq!(rig.takes_on_disk().len(), 3);
+    assert_eq!(rig.staging_on_disk(), Vec::<String>::new());
+    assert_eq!(
+        probe.steps_of("260314_0102.wav"),
+        vec![],
+        "the other recording was not copied"
+    );
+    // The plan the status was made from is the recording's alone.
+    let first = &probe.progress()[0];
+    assert_eq!((first.takes_new, first.takes_known), (3, 0));
+    let wavs: u64 = two_recordings()[..3]
+        .iter()
+        .map(|file| file.wav.len() as u64)
+        .sum();
+    assert_eq!(first.bytes_total, ByteSize::new(wavs));
+    assert_eq!(summary.bytes_done, ByteSize::new(wavs));
+    // The card was taken once, read once and given back, as for the whole card.
+    assert_eq!(rig.admin_log(), ["mount sda1", "unmount sda1"]);
+}
+
+#[test]
+fn a_selected_single_take_is_imported_alone() {
+    let rig = Rig::new(&two_recordings());
+    let summary = finished(run_recording(&rig, "260314_0102.wav", &Probe::default()));
+    assert_eq!(summary.takes_done, 1);
+    assert_eq!(
+        recordings_by_name(&rig),
+        [vec!["260314_0102.wav".to_string()]]
+    );
+    assert_eq!(rig.takes_on_disk().len(), 1);
+}
+
+#[test]
+fn a_full_import_after_a_selected_one_adds_the_rest_with_no_conflict_and_no_duplicates() {
+    let rig = Rig::new(&two_recordings());
+    finished(run_recording(&rig, "260314_0098", &Probe::default()));
+    let first_recording = rig.library.projection().recordings()[0].id;
+
+    let summary = finished(run(&rig));
+    assert_eq!(
+        (
+            summary.takes_done,
+            summary.takes_known,
+            summary.failed.len()
+        ),
+        (1, 3, 0)
+    );
+    assert_eq!(summary.conflicts, vec![]);
+
+    // As if the whole card had been imported at once.
+    let reference = Rig::new(&two_recordings());
+    finished(run(&reference));
+    assert_eq!(recordings_by_name(&rig), recordings_by_name(&reference));
+    assert_eq!(rig.library.projection().takes(None).len(), 4);
+    assert_eq!(rig.takes_on_disk().len(), 4);
+    assert_eq!(
+        imports_by_device_and_name(&rig),
+        imports_by_device_and_name(&reference)
+    );
+    assert!(imports_by_device_and_name(&rig)
+        .iter()
+        .all(|(_, count)| *count == 1));
+    assert_no_take_twice(&rig);
+    // The recording the selection made is the one that stands, with the parts it had.
+    let recordings = rig.library.projection().recordings();
+    assert_eq!(recordings.len(), 2);
+    assert!(recordings
+        .iter()
+        .any(|r| r.id == first_recording && r.parts.len() == FIRST_RECORDING_PARTS.len()));
+}
+
+#[test]
+fn a_selected_recording_that_is_imported_already_copies_nothing_and_says_how_many_it_has() {
+    let rig = Rig::new(&two_recordings());
+    finished(run(&rig));
+    let writes = rig.library.writes().len();
+    let lines = rig.library.lines();
+
+    let probe = Probe::default();
+    let summary = finished(run_recording(&rig, "260314_0100", &probe));
+    assert_eq!(
+        (summary.takes_done, summary.takes_known, summary.bytes_done),
+        (0, 3, ByteSize::new(0))
+    );
+    assert_eq!(probe.steps(), vec![], "nothing was copied");
+    assert_eq!(rig.library.writes().len(), writes);
+    assert_eq!(rig.library.lines(), lines);
+}
+
+#[test]
+fn a_take_that_is_not_on_the_card_fails_the_import_before_anything_is_copied() {
+    let rig = Rig::new(&two_recordings());
+    let probe = Probe::default();
+    // 0101 was never written: the recorder skipped it.
+    let (error, progress) = failed(run_recording(&rig, "260314_0101", &probe));
+    assert_eq!(
+        error,
+        ImportError::TakeNotOnCard {
+            take: "260314_0101".parse().unwrap()
+        }
+    );
+    assert_eq!(progress, None);
+    assert_eq!(probe.steps(), vec![]);
+    assert_eq!(rig.library.writes(), vec![]);
+    assert_eq!(rig.takes_on_disk(), Vec::<String>::new());
+    assert_eq!(rig.staging_on_disk(), Vec::<String>::new());
+    // The card is given back, as after any other end.
+    assert_eq!(rig.admin_log(), ["mount sda1", "unmount sda1"]);
+    assert!(!rig.control.is_reading(&rig.target.disk));
+}
+
+/// A file named like a take whose header is not a WAV's.
+fn corrupt_take(name: &'static str) -> CardFileSpec {
+    CardFileSpec {
+        name,
+        wav: b"this is not a RIFF file".to_vec(),
+        mtime: EVENING,
+    }
+}
+
+#[test]
+fn a_selected_take_that_cannot_be_read_is_that_and_not_missing_from_the_card() {
+    let mut files = two_recordings();
+    files.push(corrupt_take("260314_0101.wav"));
+    let rig = Rig::new(&files);
+    let probe = Probe::default();
+    let (error, progress) = failed(run_recording(&rig, "260314_0101", &probe));
+    let ImportError::ReadFailed { name, cause } = error else {
+        panic!("expected ReadFailed, got {error:?}");
+    };
+    assert_eq!(name, "260314_0101.wav");
+    assert!(!cause.is_empty());
+    assert_eq!(progress, None);
+    assert_eq!(probe.steps(), vec![]);
+    assert_eq!(rig.library.writes(), vec![]);
+    // Another name is still not on the card.
+    let (error, _) = failed(run_recording(&rig, "260314_0103", &Probe::default()));
+    assert!(
+        matches!(error, ImportError::TakeNotOnCard { .. }),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn a_selective_summary_names_only_the_unreadable_files_of_its_recording() {
+    // The recording is 0098 to 0100. Before it, after the next number and far away, are files that
+    // look like takes and cannot be read; only 0101, the number after its last part, is its.
+    let mut files = two_recordings();
+    for name in [
+        "260314_0097.wav",
+        "260314_0101.wav",
+        "260314_0103.wav",
+        "260314_0110.wav",
+    ] {
+        files.push(corrupt_take(name));
+    }
+    let rig = Rig::new(&files);
+    let summary = finished(run_recording(&rig, "260314_0099", &Probe::default()));
+    assert_eq!(summary.takes_done, 3);
+    assert_eq!(
+        summary
+            .failed
+            .iter()
+            .map(|failure| failure.name.as_str())
+            .collect::<Vec<_>>(),
+        ["260314_0101.wav"]
+    );
+
+    // The whole card says them all.
+    let whole = Rig::new(&files);
+    let summary = finished(run(&whole));
+    assert_eq!(
+        summary
+            .failed
+            .iter()
+            .map(|failure| failure.name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "260314_0097.wav",
+            "260314_0101.wav",
+            "260314_0103.wav",
+            "260314_0110.wav"
+        ]
+    );
+    assert_eq!(summary.selection, None);
+}
+
+#[test]
+fn the_selection_is_in_the_progress_and_the_summary() {
+    let rig = Rig::new(&two_recordings());
+    let probe = Probe::default();
+    let summary = finished(run_recording(&rig, "260314_0099", &probe));
+    let take: Option<TakeName> = "260314_0099".parse().ok();
+    assert_eq!(summary.selection, take);
+    assert!(probe.progress().iter().all(|p| p.selection == take));
+}
+
+#[test]
+fn the_space_of_a_selected_recording_is_that_of_its_chain_alone() {
+    let files = two_recordings();
+    let lens: Vec<u64> = files[..3].iter().map(|f| f.wav.len() as u64).collect();
+    let need = lens.iter().map(|len| len * 3 / 4).sum::<u64>()
+        + 4 * lens.iter().max().unwrap()
+        + (1 << 30);
+    let rig = Rig::new(&files);
+    let take: TakeName = "260314_0099".parse().unwrap();
+
+    let tight = rig.restarted_with_free(need - 1);
+    let (error, _) =
+        failed(tight.run_selected(&rig.target, Some(&take), &rig.control, &Probe::default()));
+    assert_eq!(
+        error,
+        ImportError::NotEnoughSpace {
+            need: ByteSize::new(need),
+            free: ByteSize::new(need - 1)
+        }
+    );
+    assert_eq!(rig.library.writes(), vec![]);
+
+    let exact = rig.restarted_with_free(need);
+    let summary =
+        finished(exact.run_selected(&rig.target, Some(&take), &rig.control, &Probe::default()));
+    assert_eq!(summary.takes_done, 3);
+}

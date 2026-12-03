@@ -18,7 +18,9 @@ use color_eyre::Result;
 use hicli::Arg;
 use library_ipc_client::{PartInfo, RecordedReading, RecordingInfo, StoredAs};
 use mdma_client::{LibraryBackend, SourceClient, SourceName};
-use recordings_protocol::{DeviceRef, ImportStatus, RecordingsRequest, RecordingsResponse};
+use recordings_protocol::{
+    DeviceRef, ImportStatus, RecordingsRequest, RecordingsResponse, TakeName,
+};
 use source_protocol::{Capability, SourceRequest, SourceResponse};
 use std::io::{IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -183,9 +185,18 @@ pub(crate) struct StatusArg(pub bool);
 #[arg(long = "stop")]
 pub(crate) struct StopArg(pub bool);
 
+/// Import only the recording that has this take among its parts (default: the whole card)
+///
+/// The file name of any part of the recording, with or without `.wav`: `260302_0090` or
+/// `260302_0090.wav`.
+#[derive(Debug, Clone, PartialEq, Eq, Arg)]
+#[arg(long = "take", metavar = "NAME")]
+pub(crate) struct ImportTakeArg(pub Option<TakeName>);
+
 #[derive(Debug, PartialEq, Arg)]
 pub(crate) struct ImportArgs {
     device: ImportDeviceArg,
+    take: ImportTakeArg,
     status: StatusArg,
     stop: StopArg,
 }
@@ -193,21 +204,25 @@ pub(crate) struct ImportArgs {
 /// What the command is asked to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ImportAction {
-    Start(Option<DeviceRef>),
+    /// Import the card, or with a `take` only the recording that has it among its parts.
+    Start {
+        device: Option<DeviceRef>,
+        take: Option<TakeName>,
+    },
     Status,
     Stop,
 }
 
 impl ImportArgs {
     fn action(self) -> Result<ImportAction> {
-        match (self.status.0, self.stop.0, self.device.0) {
-            (true, true, _) => Err(eyre!("--status and --stop cannot be used together")),
-            (true, false, None) => Ok(ImportAction::Status),
-            (false, true, None) => Ok(ImportAction::Stop),
-            (true, false, Some(_)) | (false, true, Some(_)) => Err(eyre!(
-                "--device names the card to import; --status and --stop are about the import that is running"
+        match (self.status.0, self.stop.0, self.device.0, self.take.0) {
+            (true, true, _, _) => Err(eyre!("--status and --stop cannot be used together")),
+            (true, false, None, None) => Ok(ImportAction::Status),
+            (false, true, None, None) => Ok(ImportAction::Stop),
+            (true, false, _, _) | (false, true, _, _) => Err(eyre!(
+                "--device names the card to import and --take the recording; --status and --stop are about the import that is running"
             )),
-            (false, false, device) => Ok(ImportAction::Start(device)),
+            (false, false, device, take) => Ok(ImportAction::Start { device, take }),
         }
     }
 }
@@ -284,6 +299,15 @@ impl Sleeper for Pace {
     }
 }
 
+/// The hints for an import the node reports on: to run it again is to import what it is of (the
+/// card is not reported, so it is not repeated).
+fn of_status(hints: ImportCommand, status: &ImportStatus) -> ImportCommand {
+    match status.selection() {
+        Some(take) => hints.with_selection(None, take),
+        None => hints,
+    }
+}
+
 /// Do what `action` says of the source that imports recorders' cards, writing through `out`.
 fn run_import(
     ctx: &Ctx,
@@ -301,11 +325,12 @@ fn run_import(
     match action {
         ImportAction::Status => {
             let status = ask_import(&source, &name, RecordingsRequest::GetImportStatus)?;
-            say(status_lines(&status, &hints), out);
+            say(status_lines(&status, &of_status(hints, &status)), out);
             Ok(Followed::Finished)
         }
         ImportAction::Stop => {
             let before = ask_import(&source, &name, RecordingsRequest::StopImport)?;
+            let hints = of_status(hints, &before);
             if before.is_running() {
                 out(Output::Line(stopping(&hints)));
             } else {
@@ -314,8 +339,21 @@ fn run_import(
             }
             Ok(Followed::Finished)
         }
-        ImportAction::Start(device) => {
-            let started = ask_import(&source, &name, RecordingsRequest::StartImport { device })?;
+        ImportAction::Start { device, take } => {
+            // One recording is a request of its own: a node that does not know it refuses it, and
+            // the refusal is the failure. It is never turned into `StartImport`, which would
+            // import the whole card. The hints to run it again repeat what it is of.
+            let (request, hints) = match take {
+                Some(take) => (
+                    RecordingsRequest::StartImportRecording {
+                        device: device.clone(),
+                        take,
+                    },
+                    hints.with_selection(device.as_ref(), &take),
+                ),
+                None => (RecordingsRequest::StartImport { device }, hints),
+            };
+            let started = ask_import(&source, &name, request)?;
             let mut ask = || ask_import(&source, &name, RecordingsRequest::GetImportStatus);
             follow(started, &mut ask, clock, sleeper, &hints, out)
         }
@@ -331,11 +369,17 @@ fn run_import(
 /// import (the copy in progress is abandoned); running the command again continues where it
 /// stopped.
 /// With no --device the one registered recorder's card that is attached is imported.
+/// With --take only one recording is imported: the take is the file name of any of its parts,
+/// with or without .wav, and the whole recording follows (every file a long recording was split
+/// into). The rest of the card is left for a later import without --take. A node too old to
+/// know --take refuses it; it never imports the whole card instead.
 ///
 /// # Examples
 ///
 /// ```sh
 /// mdma recordings import
+/// mdma recordings import --take 260302_0090
+/// mdma recordings import --device sda1 --take 260302_0090.wav
 /// mdma recordings import --device sda1
 /// mdma recordings import --status
 /// mdma recordings import --stop
@@ -646,8 +690,16 @@ mod tests {
     fn args(device: Option<&str>, status: bool, stop: bool) -> ImportArgs {
         ImportArgs {
             device: ImportDeviceArg(device.map(|d| d.parse().unwrap())),
+            take: ImportTakeArg(None),
             status: StatusArg(status),
             stop: StopArg(stop),
+        }
+    }
+
+    fn args_for_take(device: Option<&str>, take: &str) -> ImportArgs {
+        ImportArgs {
+            take: ImportTakeArg(Some(take.parse().unwrap())),
+            ..args(device, false, false)
         }
     }
 
@@ -677,6 +729,7 @@ mod tests {
             failed: vec![],
             started_at: "2026-12-02T10:00:00Z".parse().unwrap(),
             last_done: None,
+            selection: None,
         }
     }
 
@@ -692,6 +745,18 @@ mod tests {
             started_at: "2026-12-02T10:00:00Z".parse().unwrap(),
             finished_at: "2026-12-02T11:58:10Z".parse().unwrap(),
             last_done: None,
+            selection: None,
+        }
+    }
+
+    fn whole_card(device: Option<DeviceRef>) -> ImportAction {
+        ImportAction::Start { device, take: None }
+    }
+
+    fn one_recording(device: Option<&str>, take: &str) -> ImportAction {
+        ImportAction::Start {
+            device: device.map(|d| d.parse().unwrap()),
+            take: Some(take.parse().unwrap()),
         }
     }
 
@@ -784,6 +849,66 @@ mod tests {
     }
 
     #[test]
+    fn take_names_a_recording_by_the_file_of_any_part_with_or_without_wav() {
+        for take in ["260302_0090", "260302_0090.wav"] {
+            assert_eq!(
+                parses(&["recordings", "import", "--take", take]),
+                ["recordings", "import"],
+                "{take}"
+            );
+            assert_eq!(
+                run_arg::<ImportTakeArg>(&["--take", take]),
+                Ok(ImportTakeArg(Some("260302_0090.wav".parse().unwrap()))),
+                "{take}"
+            );
+        }
+        assert_eq!(
+            parses(&[
+                "recordings",
+                "import",
+                "--device",
+                "sda1",
+                "--take",
+                "260302_0090"
+            ]),
+            ["recordings", "import"]
+        );
+        assert_eq!(run_arg::<ImportTakeArg>(&[]), Ok(ImportTakeArg(None)));
+    }
+
+    #[test]
+    fn a_take_that_is_not_a_take_name_is_a_usage_error_that_says_what_one_is() {
+        for bad in ["nope", "260302_90", "260302_0090.flac", "261302_0090", ""] {
+            let message = usage_error(&["recordings", "import", "--take", bad]);
+            assert!(message.contains("--take"), "{bad}: {message}");
+            assert!(message.contains("is not a take name"), "{bad}: {message}");
+            assert!(message.contains("260302_0090.wav"), "{bad}: {message}");
+        }
+        usage_error(&["recordings", "import", "--take"]);
+    }
+
+    #[test]
+    fn the_help_says_what_take_does_and_that_the_rest_waits_for_a_later_import() {
+        // The help wraps its lines: look at the words.
+        let text = help(&["recordings", "import", "--help"]);
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(text.contains("--take=NAME"), "{text}");
+        assert!(
+            text.contains("any of its parts, with or without .wav"),
+            "{text}"
+        );
+        assert!(text.contains("a later import without --take"), "{text}");
+        assert!(
+            text.contains("never imports the whole card instead"),
+            "{text}"
+        );
+        assert!(
+            text.contains("mdma recordings import --take 260302_0090"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn the_help_says_it_goes_on_without_the_command_and_how_to_look() {
         let text = help(&["recordings", "import", "--help"]);
         assert!(text.contains("goes on without this command"), "{text}");
@@ -798,13 +923,10 @@ mod tests {
 
     #[test]
     fn what_the_arguments_ask_for_is_one_thing_or_a_usage_error() {
-        assert_eq!(
-            args(None, false, false).action().unwrap(),
-            ImportAction::Start(None)
-        );
+        assert_eq!(args(None, false, false).action().unwrap(), whole_card(None));
         assert_eq!(
             args(Some("sda1"), false, false).action().unwrap(),
-            ImportAction::Start(Some("sda1".parse().unwrap()))
+            whole_card(Some("sda1".parse().unwrap()))
         );
         assert_eq!(
             args(None, true, false).action().unwrap(),
@@ -820,6 +942,181 @@ mod tests {
         );
         assert!(failure_text(args(Some("sda1"), true, false).action())
             .contains("--device names the card to import"));
+        assert_eq!(
+            args_for_take(None, "260302_0090").action().unwrap(),
+            one_recording(None, "260302_0090")
+        );
+        assert_eq!(
+            args_for_take(Some("sda1"), "260302_0090.wav")
+                .action()
+                .unwrap(),
+            one_recording(Some("sda1"), "260302_0090")
+        );
+    }
+
+    #[test]
+    fn take_cannot_be_combined_with_status_or_stop() {
+        for (status, stop) in [(true, false), (false, true)] {
+            let mixed = ImportArgs {
+                take: ImportTakeArg(Some("260302_0090".parse().unwrap())),
+                ..args(None, status, stop)
+            };
+            assert!(failure_text(mixed.action()).contains("--take the recording"));
+        }
+        let both = ImportArgs {
+            take: ImportTakeArg(Some("260302_0090".parse().unwrap())),
+            ..args(None, true, true)
+        };
+        assert_eq!(
+            failure_text(both.action()),
+            "--status and --stop cannot be used together"
+        );
+    }
+
+    #[test]
+    fn one_recording_is_started_by_a_request_that_names_the_take_and_followed_to_its_summary() {
+        let (result, outputs, requests) = run(
+            one_recording(Some("sda1"), "260302_0090"),
+            100,
+            |request| match request {
+                RecordingsRequest::StartImportRecording { .. } => {
+                    status(ImportStatus::Running(progress(0)))
+                }
+                RecordingsRequest::GetImportStatus => status(ImportStatus::Finished(summary())),
+                other => panic!("unexpected {other:?}"),
+            },
+        );
+        assert_eq!(result.unwrap(), Followed::Finished);
+        assert_eq!(
+            requests,
+            [
+                RecordingsRequest::StartImportRecording {
+                    device: Some("sda1".parse().unwrap()),
+                    take: "260302_0090.wav".parse().unwrap(),
+                },
+                RecordingsRequest::GetImportStatus,
+            ]
+        );
+        assert!(lines(&outputs)
+            .iter()
+            .any(|line| line.starts_with("Imported 25 takes")));
+    }
+
+    #[test]
+    fn a_recording_that_is_imported_already_says_nothing_new_was_imported() {
+        let mut nothing = summary();
+        nothing.takes_done = 0;
+        nothing.takes_known = 3;
+        nothing.bytes_done = ByteSize::new(0);
+        let (result, outputs, _) =
+            run(
+                one_recording(None, "260302_0090"),
+                100,
+                move |request| match request {
+                    RecordingsRequest::StartImportRecording { .. } => {
+                        status(ImportStatus::Running(progress(0)))
+                    }
+                    _ => status(ImportStatus::Finished(nothing.clone())),
+                },
+            );
+        assert_eq!(result.unwrap(), Followed::Finished);
+        assert_eq!(
+            lines(&outputs).last().map(String::as_str),
+            Some("Nothing new to import from DR-40X (3 takes already imported)")
+        );
+    }
+
+    #[test]
+    fn a_take_the_card_does_not_have_is_said_and_is_a_failed_command() {
+        let take: TakeName = "260302_0090".parse().unwrap();
+        let (result, outputs, _) =
+            run(
+                one_recording(None, "260302_0090"),
+                100,
+                move |request| match request {
+                    RecordingsRequest::StartImportRecording { .. } => {
+                        status(ImportStatus::Running(progress(0)))
+                    }
+                    _ => status(ImportStatus::Failed {
+                        error: ImportError::TakeNotOnCard { take },
+                        progress: None,
+                    }),
+                },
+            );
+        assert_eq!(result.unwrap(), Followed::Failed);
+        assert!(
+            lines(&outputs).iter().any(|line| line
+                == "Import failed: no take named 260302_0090.wav on the card; name the file of any part of the recording"),
+            "{:?}",
+            lines(&outputs)
+        );
+    }
+
+    #[test]
+    fn a_stopped_import_of_one_recording_says_to_continue_with_the_same_card_and_take() {
+        let mut stopped = progress(0);
+        stopped.selection = Some("260302_0090".parse().unwrap());
+        let (_, outputs, _) = run(
+            one_recording(Some("sda1"), "260302_0090"),
+            100,
+            move |request| match request {
+                RecordingsRequest::StartImportRecording { .. } => {
+                    status(ImportStatus::Running(progress(0)))
+                }
+                _ => status(ImportStatus::Stopped(stopped.clone())),
+            },
+        );
+        assert_eq!(
+            lines(&outputs).last().unwrap(),
+            "Import stopped after 2 of 25 takes; to continue, run \
+             mdma recordings import --device sda1 --take 260302_0090.wav"
+        );
+    }
+
+    #[test]
+    fn status_of_a_stopped_import_of_one_recording_says_to_continue_with_its_take() {
+        let mut stopped = progress(0);
+        stopped.selection = Some("260302_0090".parse().unwrap());
+        let (_, outputs, _) = run(ImportAction::Status, 100, move |_| {
+            status(ImportStatus::Stopped(stopped.clone()))
+        });
+        assert_eq!(
+            lines(&outputs),
+            ["Import stopped after 2 of 25 takes; to continue, run \
+              mdma recordings import --take 260302_0090.wav"]
+        );
+        // The whole card's is the bare command, as before.
+        let (_, outputs, _) = run(ImportAction::Status, 100, |_| {
+            status(ImportStatus::Stopped(progress(0)))
+        });
+        assert_eq!(
+            lines(&outputs),
+            ["Import stopped after 2 of 25 takes; to continue, run mdma recordings import"]
+        );
+    }
+
+    #[test]
+    fn a_node_that_refuses_the_request_for_one_recording_fails_the_command_and_imports_nothing() {
+        // An older node does not know the request: its answer is a refusal, and the CLI shows it
+        // and asks for nothing else (above all not for `StartImport`, the whole card).
+        let (result, outputs, requests) = run(one_recording(None, "260302_0090"), 100, |_| {
+            SourceResponse::Error(source_protocol::SourceError::unsupported(
+                "unparseable request: unknown variant `StartImportRecording`",
+            ))
+        });
+        let text = failure_text(result);
+        assert!(
+            text.contains("unknown variant `StartImportRecording`"),
+            "{text}"
+        );
+        assert_eq!(outputs, vec![]);
+        assert_eq!(
+            requests,
+            [RecordingsRequest::StartImportRecording {
+                device: None,
+                take: "260302_0090.wav".parse().unwrap(),
+            }]
+        );
     }
 
     #[test]
@@ -827,7 +1124,7 @@ mod tests {
         let polls = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&polls);
         let (result, outputs, requests) = run(
-            ImportAction::Start(Some("sda1".parse().unwrap())),
+            whole_card(Some("sda1".parse().unwrap())),
             100,
             move |request| match request {
                 RecordingsRequest::StartImport { .. } => status(ImportStatus::Running(progress(0))),
@@ -865,11 +1162,10 @@ mod tests {
 
     #[test]
     fn letting_go_leaves_the_import_running_and_says_how_to_look() {
-        let (result, outputs, requests) =
-            run(ImportAction::Start(None), 1, |request| match request {
-                RecordingsRequest::StartImport { .. } => status(ImportStatus::Running(progress(0))),
-                other => panic!("unexpected {other:?}"),
-            });
+        let (result, outputs, requests) = run(whole_card(None), 1, |request| match request {
+            RecordingsRequest::StartImport { .. } => status(ImportStatus::Running(progress(0))),
+            other => panic!("unexpected {other:?}"),
+        });
         assert_eq!(result.unwrap(), Followed::Detached);
         assert_eq!(
             requests.len(),
@@ -891,7 +1187,7 @@ mod tests {
         let node = Some("mdma-stage2.local");
         let command = "mdma --node mdma-stage2.local recordings import";
         // Detached while following.
-        let (_, outputs, _) = run_on(node, ImportAction::Start(None), 1, |_| {
+        let (_, outputs, _) = run_on(node, whole_card(None), 1, |_| {
             status(ImportStatus::Running(progress(0)))
         });
         assert_eq!(
@@ -909,7 +1205,7 @@ mod tests {
         );
         // The line that says how to continue, followed and looked at once.
         let stopped = || status(ImportStatus::Stopped(progress(0)));
-        let (_, outputs, _) = run_on(node, ImportAction::Start(None), 100, move |_| stopped());
+        let (_, outputs, _) = run_on(node, whole_card(None), 100, move |_| stopped());
         assert_eq!(
             lines(&outputs).last().unwrap(),
             &format!("Import stopped after 2 of 25 takes; to continue, run {command}")
@@ -957,7 +1253,7 @@ mod tests {
             ),
             (ImportError::AlreadyRunning, "an import is already running"),
         ] {
-            let (result, outputs, _) = run(ImportAction::Start(None), 100, {
+            let (result, outputs, _) = run(whole_card(None), 100, {
                 let error = error.clone();
                 move |_| refusal(error.clone())
             });
@@ -968,7 +1264,7 @@ mod tests {
 
     #[test]
     fn an_import_that_fails_on_the_node_is_said_and_is_a_failed_command() {
-        let (result, outputs, _) = run(ImportAction::Start(None), 100, |request| match request {
+        let (result, outputs, _) = run(whole_card(None), 100, |request| match request {
             RecordingsRequest::StartImport { .. } => status(ImportStatus::Running(progress(0))),
             _ => status(ImportStatus::Failed {
                 error: ImportError::CardRemoved,

@@ -7,6 +7,7 @@
 
 pub mod facts;
 pub mod layout;
+pub mod take_name;
 pub mod time;
 
 pub use facts::{
@@ -14,4 +15,5 @@ pub use facts::{
     SourceDevice, StoredAs, TakeFormat, TakeInfo,
 };
 pub use layout::TakeLayout;
+pub use take_name::{InvalidTakeName, Sequence, TakeName};
 pub use time::RecorderTime;

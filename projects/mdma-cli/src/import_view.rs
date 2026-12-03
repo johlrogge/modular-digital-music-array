@@ -12,8 +12,8 @@ use crate::duration::Precision;
 use color_eyre::Result;
 use node_discovery::NodeSpec;
 use recordings_protocol::{
-    Budget, CurrentTake, DoneTake, ImportError, ImportProgress, ImportStatus, ImportSummary, Phase,
-    StoredAs, TakeFailure,
+    Budget, CurrentTake, DeviceRef, DoneTake, ImportError, ImportProgress, ImportStatus,
+    ImportSummary, Phase, StoredAs, TakeFailure, TakeName,
 };
 use std::time::Duration;
 use storage_primitives::ByteSize;
@@ -30,19 +30,41 @@ const QUIET_REPEAT: Duration = Duration::from_secs(30);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ImportCommand {
     command: String,
+    /// What running it again must repeat to be the same import: the card and the take of an
+    /// import of one recording, nothing for the whole card.
+    resume: String,
 }
 
 impl ImportCommand {
     /// `node` is the `--node` of the command line, if it had one.
     pub(crate) fn new(node: Option<&NodeSpec>) -> Self {
+        let command = node_command(node, "recordings import");
         Self {
-            command: node_command(node, "recordings import"),
+            resume: command.clone(),
+            command,
         }
     }
 
-    /// `mdma [--node N] recordings import`.
+    /// For an import of the one recording that has `take` among its parts (on `device`, if one
+    /// was named): running it again must import that recording and not the whole card.
+    pub(crate) fn with_selection(mut self, device: Option<&DeviceRef>, take: &TakeName) -> Self {
+        self.resume = self.command.clone();
+        if let Some(device) = device {
+            self.resume.push_str(&format!(" --device {device}"));
+        }
+        self.resume.push_str(&format!(" --take {take}"));
+        self
+    }
+
+    /// `mdma [--node N] recordings import`: the command to ask how it goes (`--status`).
     pub(crate) fn command(&self) -> &str {
         &self.command
+    }
+
+    /// The command that imports again what this one imported: [`ImportCommand::command`] for the
+    /// whole card, with `--device` and `--take` for one recording.
+    pub(crate) fn resume_command(&self) -> &str {
+        &self.resume
     }
 }
 
@@ -198,7 +220,7 @@ fn failure_lines(failed: &[TakeFailure], hints: &ImportCommand) -> Vec<String> {
         lines.push(format!(
             "{} could not be imported (to retry, run {}):",
             plural(failed.len(), "take"),
-            hints.command()
+            hints.resume_command()
         ));
         lines.extend(
             failed
@@ -267,7 +289,7 @@ pub(crate) fn stopped_lines(progress: &ImportProgress, hints: &ImportCommand) ->
     let mut lines = vec![format!(
         "Import stopped after {}; to continue, run {}",
         done_of(progress),
-        hints.command()
+        hints.resume_command()
     )];
     lines.extend(failure_lines(&progress.failed, hints));
     lines
@@ -284,7 +306,7 @@ pub(crate) fn failed_lines(
         lines.push(format!(
             "{} imported before it stopped; to continue, run {}",
             done_of(progress),
-            hints.command()
+            hints.resume_command()
         ));
     }
     if let Some(progress) = progress {
@@ -757,7 +779,7 @@ pub(crate) fn follow(
             ImportStatus::Idle => {
                 out(Output::Line(format!(
                     "The node has no import running any more (was it restarted?); to resume, run {}",
-                    hints.command()
+                    hints.resume_command()
                 )));
                 return Ok(Followed::Failed);
             }
@@ -841,6 +863,7 @@ mod tests {
             failed: vec![],
             started_at: "2026-12-02T10:00:00Z".parse().unwrap(),
             last_done: None,
+            selection: None,
         }
     }
 
@@ -877,6 +900,7 @@ mod tests {
             started_at: "2026-12-02T10:00:00Z".parse().unwrap(),
             finished_at: "2026-12-02T11:58:10Z".parse().unwrap(),
             last_done: None,
+            selection: None,
         }
     }
 
@@ -1934,6 +1958,82 @@ mod tests {
                      to resume, run {command}"
                 )]
             );
+            // A whole-card import resumes as itself.
+            assert_eq!(hints.resume_command(), hints.command());
         }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // The hints of an import of one recording keep what it is of
+
+    fn take() -> TakeName {
+        "260302_0090".parse().unwrap()
+    }
+
+    fn selective() -> ImportCommand {
+        ImportCommand::new(None).with_selection(None, &take())
+    }
+
+    #[test]
+    fn the_command_to_resume_one_recording_names_its_take_and_the_card_if_one_was_named() {
+        let hints = selective();
+        assert_eq!(hints.command(), "mdma recordings import");
+        assert_eq!(
+            hints.resume_command(),
+            "mdma recordings import --take 260302_0090.wav"
+        );
+        let on_card = ImportCommand::new(Some(&"mdma-stage2.local".parse().unwrap()))
+            .with_selection(Some(&"sda1".parse().unwrap()), &take());
+        assert_eq!(
+            on_card.resume_command(),
+            "mdma --node mdma-stage2.local recordings import --device sda1 --take 260302_0090.wav"
+        );
+        // `--status` asks about the import that runs, whatever it is of.
+        assert_eq!(
+            detached(&on_card),
+            "Detached: the import continues on the node; \
+             mdma --node mdma-stage2.local recordings import --status"
+        );
+    }
+
+    #[test]
+    fn every_hint_to_run_it_again_keeps_the_selection() {
+        let resume = "mdma recordings import --take 260302_0090.wav";
+        let hints = selective();
+        assert_eq!(
+            stopped_lines(&progress(None), &hints),
+            [format!(
+                "Import stopped after 2 of 25 takes; to continue, run {resume}"
+            )]
+        );
+        assert_eq!(
+            failed_lines(&ImportError::CardRemoved, Some(&progress(None)), &hints)[1],
+            format!("2 of 25 takes imported before it stopped; to continue, run {resume}")
+        );
+        let mut s = summary();
+        s.failed = vec![TakeFailure {
+            name: "a.wav".into(),
+            cause: "gone".into(),
+        }];
+        assert_eq!(
+            summary_lines(&s, &hints)[2],
+            format!("1 take could not be imported (to retry, run {resume}):")
+        );
+        let (_, outputs, _, _) = followed_hinted(vec![ImportStatus::Idle], 100, &hints);
+        assert_eq!(
+            said_lines(&outputs),
+            [format!(
+                "The node has no import running any more (was it restarted?); \
+                 to resume, run {resume}"
+            )]
+        );
+        // Followed to a stop, as the command does it.
+        let mut stopped = progress(None);
+        stopped.selection = Some(take());
+        let (_, outputs, _, _) = followed_hinted(vec![ImportStatus::Stopped(stopped)], 100, &hints);
+        assert_eq!(
+            said_lines(&outputs).last().unwrap(),
+            &format!("Import stopped after 2 of 25 takes; to continue, run {resume}")
+        );
     }
 }
