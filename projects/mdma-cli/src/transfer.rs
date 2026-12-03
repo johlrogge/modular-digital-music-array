@@ -817,10 +817,20 @@ pub(crate) enum ExportFormat {
 impl ExportFormat {
     /// Return the fixed file extension for converted formats, or `None` for `Original`.
     pub(crate) fn static_extension(&self) -> Option<&'static str> {
+        self.to_transcoder_format().map(|format| format.extension())
+    }
+
+    /// What the node's console converts to for this choice (CDJ-safe), or `None`
+    /// for `Original`.
+    pub(crate) fn to_transcoder_format(self) -> Option<audio_transcoder::ExportFormat> {
         match self {
             Self::Original => None,
-            Self::Aiff => Some("aiff"),
-            Self::Wav => Some("wav"),
+            Self::Aiff => Some(audio_transcoder::ExportFormat::Aiff(
+                audio_transcoder::PcmQuality::CDJ,
+            )),
+            Self::Wav => Some(audio_transcoder::ExportFormat::Wav(
+                audio_transcoder::PcmQuality::CDJ,
+            )),
         }
     }
 

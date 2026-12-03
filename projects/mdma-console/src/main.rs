@@ -954,8 +954,7 @@ impl ExportFormatParam {
     fn extension(&self) -> Option<&'static str> {
         match self {
             Self::Original => None,
-            Self::Aiff => Some(audio_transcoder::ExportFormat::Aiff.extension()),
-            Self::Wav => Some(audio_transcoder::ExportFormat::Wav.extension()),
+            Self::Aiff | Self::Wav => Some(self.to_transcoder_format().extension()),
         }
     }
 
@@ -965,8 +964,7 @@ impl ExportFormatParam {
     fn content_type(&self) -> Option<&'static str> {
         match self {
             Self::Original => None,
-            Self::Aiff => Some("audio/aiff"),
-            Self::Wav => Some("audio/wav"),
+            Self::Aiff | Self::Wav => Some(self.to_transcoder_format().content_type()),
         }
     }
 
@@ -979,8 +977,9 @@ impl ExportFormatParam {
     fn to_transcoder_format(&self) -> audio_transcoder::ExportFormat {
         match self {
             Self::Original => unreachable!("Original format must be handled via passthrough"),
-            Self::Aiff => audio_transcoder::ExportFormat::Aiff,
-            Self::Wav => audio_transcoder::ExportFormat::Wav,
+            // tracks are exported CDJ-safe: at most 48 kHz, 16 or 24 bits
+            Self::Aiff => audio_transcoder::ExportFormat::Aiff(audio_transcoder::PcmQuality::CDJ),
+            Self::Wav => audio_transcoder::ExportFormat::Wav(audio_transcoder::PcmQuality::CDJ),
         }
     }
 }
@@ -1017,7 +1016,7 @@ struct ExportPlan {
     serve_directly: bool,
 }
 
-use audio_transcoder::{canonical_ext, describe_source, ExportSource};
+use audio_transcoder::{content_type_for_ext, describe_source, ExportSource};
 
 /// Decide the export of a blob with extension `source_ext` as `req_format`.
 /// `source` is `None` for `original` (nothing was read from the file) and
@@ -1026,24 +1025,15 @@ use audio_transcoder::{canonical_ext, describe_source, ExportSource};
 /// `original` always serves the blob unchanged. A PCM export format (`aiff`,
 /// `wav`) serves it unchanged only when it already is what the export would
 /// produce: the same canonical extension, plain PCM, and its rate and depth are
-/// ones the export keeps (`SourceAudio::is_pcm_export_ready`, the transcoder's own
-/// rule). Everything else is transcoded.
+/// ones the export keeps (`SourceAudio::is_export_ready` under the CDJ quality, the
+/// transcoder's own rule). Everything else is transcoded.
 fn export_plan(
     req_format: &ExportFormatParam,
     source_ext: &str,
     source: Option<&ExportSource>,
 ) -> ExportPlan {
     let (ext, content_type) = if req_format.is_passthrough() {
-        let ct = match canonical_ext(source_ext) {
-            "flac" => "audio/flac",
-            "mp3" => "audio/mpeg",
-            "aiff" => "audio/aiff",
-            "wav" => "audio/wav",
-            "ogg" => "audio/ogg",
-            "opus" => "audio/opus",
-            _ => "application/octet-stream",
-        };
-        (source_ext, ct)
+        (source_ext, content_type_for_ext(source_ext))
     } else {
         (
             req_format.extension().unwrap_or("bin"),
@@ -1056,8 +1046,8 @@ fn export_plan(
         ExportFormatParam::Original => true,
         // PCM exports resample and re-depth: only a blob that needs neither is served
         ExportFormatParam::Aiff | ExportFormatParam::Wav => {
-            canonical_ext(source_ext) == ext
-                && source.is_some_and(|s| s.plain_pcm && s.audio.is_pcm_export_ready())
+            let format = req_format.to_transcoder_format();
+            source.is_some_and(|s| s.plain_pcm && s.audio.is_export_ready(&format))
         }
     };
     ExportPlan {
@@ -1176,6 +1166,7 @@ async fn export_track(
         bpm: track.bpm.map(|b| b.as_f32() as f64),
         // Short form (`Abm`, `C`): fits the ID3v2 TKEY frame's three characters.
         key: track.key.map(|k| k.to_short_flat()),
+        ..audio_transcoder::ExportMetadata::default()
     };
 
     let transcode_result = tokio::task::spawn_blocking(move || {
@@ -1193,6 +1184,7 @@ async fn export_track(
             &transcode_format,
             &metadata,
             &source_audio,
+            &audio_transcoder::Cover::FromSource,
         )
         .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
         std::fs::read(tmp.path())
@@ -1908,12 +1900,21 @@ mod tests {
         }
     }
 
+    /// `describe_source` records the blob's extension in the description; so does this.
     fn plan(fmt: &ExportFormatParam, ext: &str, source: &ExportSource) -> ExportPlan {
-        export_plan(fmt, ext, Some(source))
+        let described = ExportSource {
+            audio: audio_transcoder::SourceAudio {
+                ext: ext.to_string(),
+                ..source.audio.clone()
+            },
+            plain_pcm: source.plain_pcm,
+        };
+        export_plan(fmt, ext, Some(&described))
     }
 
     #[test]
     fn canonical_ext_maps_aif_to_aiff_only() {
+        use audio_transcoder::canonical_ext;
         assert_eq!(canonical_ext("aif"), "aiff");
         assert_eq!(canonical_ext("aiff"), "aiff");
         assert_eq!(canonical_ext("flac"), "flac");
