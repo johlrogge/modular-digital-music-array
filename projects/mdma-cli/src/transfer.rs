@@ -572,7 +572,12 @@ pub(crate) fn build_http_client(
     let addr = SocketAddr::new(ip, 80);
 
     reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(120))
+        .connect_timeout(std::time::Duration::from_secs(10))
+        // In blocking reqwest `timeout` bounds the wait for the response headers (which
+        // covers a server-side transcode) and each single read (which catches a stalled
+        // body). The transfer as a whole is unbounded: a long export streams as long
+        // as bytes keep arriving.
+        .timeout(std::time::Duration::from_secs(300))
         .resolve_to_addrs(node, &[addr])
         .build()
         .map_err(|e| color_eyre::eyre::eyre!("Failed to build HTTP client: {}", e))
@@ -627,61 +632,243 @@ pub(crate) fn download_tracks(
         eprint!("[{}/{}] Downloading {} ... ", idx + 1, total, full_hash);
         let _ = std::io::stderr().flush();
 
-        macro_rules! fail {
-            ($msg:expr) => {{
-                eprintln!("FAILED ({})", $msg);
-                results.push(DownloadAttempt {
-                    track: track.clone(),
-                    outcome: DownloadOutcome::Failure {
-                        error: $msg.to_string(),
-                    },
-                });
-                continue;
-            }};
-        }
-
-        let response = match http.get(&url).send() {
-            Ok(r) => r,
-            Err(e) => fail!(e.to_string()),
-        };
-
-        if !response.status().is_success() {
-            fail!(format!("HTTP {}", response.status()));
-        }
-
         // Determine extension: fixed for converted formats, derived from blob_path for Original.
         let ext = export_extension(&resolved_format, track);
 
         let dest = dest_for(track, &ext);
 
-        if let Some(parent) = dest.parent() {
-            if let Err(e) = std::fs::create_dir_all(parent) {
-                fail!(format!("mkdir: {}", e));
+        let outcome = match download_to(http, &url, &dest) {
+            Ok(size) => {
+                eprintln!("OK  {} ({} bytes)", dest.display(), size);
+                DownloadOutcome::Success {
+                    dest,
+                    size,
+                    ext: ext.to_string(),
+                }
             }
-        }
-
-        let body = match response.bytes() {
-            Ok(b) => b,
-            Err(e) => fail!(format!("read error: {}", e)),
+            Err(e) => {
+                eprintln!("FAILED ({})", e);
+                DownloadOutcome::Failure {
+                    error: e.to_string(),
+                }
+            }
         };
-
-        if let Err(e) = std::fs::write(&dest, &body) {
-            fail!(format!("write error: {}", e));
-        }
-
-        let size = body.len() as u64;
-        eprintln!("OK  {} ({} bytes)", dest.display(), size);
         results.push(DownloadAttempt {
             track: track.clone(),
-            outcome: DownloadOutcome::Success {
-                dest,
-                size,
-                ext: ext.to_string(),
-            },
+            outcome,
         });
     }
 
     results
+}
+
+/// `dest` with `suffix` appended to its file name (`a.flac` -> `a.flac.part`).
+fn sibling_path(dest: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut name = dest.as_os_str().to_owned();
+    name.push(suffix);
+    std::path::PathBuf::from(name)
+}
+
+/// Download `url` to `dest`, streaming into `dest.part` and renaming it into
+/// place once its length matches what the server promised.
+///
+/// A partial file from an earlier attempt is resumed with `Range` and `If-Range`
+/// (the ETag is kept in `dest.part.etag`): a 206 appends, a 200 (the file
+/// changed, or the server ignores ranges) restarts from empty. A body that ends
+/// short is a failure and keeps `dest.part` for the next attempt.
+///
+/// A partial file that cannot be resumed (the response carried no ETag) is
+/// removed on failure, so no stale bytes are left behind.
+pub(crate) fn download_to(
+    http: &reqwest::blocking::Client,
+    url: &str,
+    dest: &Path,
+) -> std::result::Result<u64, DownloadError> {
+    use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, ETAG, IF_RANGE, RANGE};
+    use reqwest::StatusCode;
+
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(DownloadError::Io)?;
+    }
+    let part = sibling_path(dest, ".part");
+    let etag_file = sibling_path(dest, ".part.etag");
+
+    let have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+    let saved_etag = std::fs::read_to_string(&etag_file)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut request = http.get(url);
+    // resume only a partial file whose version we can check
+    if let (true, Some(etag)) = (have > 0, &saved_etag) {
+        request = request
+            .header(RANGE, format!("bytes={}-", have))
+            .header(IF_RANGE, etag.as_str());
+    }
+    let mut response = request
+        .send()
+        .map_err(|e| DownloadError::Network(e.to_string()))?;
+
+    let discard = |reason: &'static str| {
+        let _ = std::fs::remove_file(&part);
+        let _ = std::fs::remove_file(&etag_file);
+        DownloadError::Discarded(reason)
+    };
+    // (append to the partial file, the length the server promised, the ETag of a fresh
+    // start, written once the partial file is truncated)
+    let (append, expected_total, new_etag) = match response.status() {
+        StatusCode::PARTIAL_CONTENT => {
+            let (start, total) = response
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range)
+                .ok_or_else(|| discard("206 without a usable Content-Range"))?;
+            if start != have {
+                return Err(discard("the server resumed at another byte than asked"));
+            }
+            (true, total, None)
+        }
+        StatusCode::OK => {
+            let length = response
+                .headers()
+                .get(CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<u64>().ok());
+            let etag = response
+                .headers()
+                .get(ETAG)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            // The old sidecar describes bytes that are about to be truncated: drop it
+            // now, and write the new one only once the file is truncated, so no
+            // moment (or crash) leaves old bytes labelled with the new ETag.
+            let _ = std::fs::remove_file(&etag_file);
+            (false, length, etag)
+        }
+        // the partial file is not part of what the server has now
+        StatusCode::RANGE_NOT_SATISFIABLE => return Err(discard("HTTP 416")),
+        other => return Err(DownloadError::Http(other)),
+    };
+
+    match receive(
+        &mut response,
+        &part,
+        append,
+        expected_total,
+        new_etag.as_deref().map(|etag| (etag_file.as_path(), etag)),
+    ) {
+        Ok(size) => {
+            std::fs::rename(&part, dest).map_err(DownloadError::Io)?;
+            let _ = std::fs::remove_file(&etag_file);
+            Ok(size)
+        }
+        Err(e) => {
+            // without a sidecar the partial file cannot be resumed
+            if !etag_file.exists() {
+                let _ = std::fs::remove_file(&part);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Write the response body to `part` (appending or from empty) and check its
+/// length against the promised `expected_total`. `sidecar` (path, ETag) is written
+/// right after a truncating open succeeds, before the first body byte.
+fn receive(
+    response: &mut impl std::io::Read,
+    part: &Path,
+    append: bool,
+    expected_total: Option<u64>,
+    sidecar: Option<(&Path, &str)>,
+) -> std::result::Result<u64, DownloadError> {
+    use std::io::Write;
+
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(append)
+        .truncate(!append)
+        .open(part)
+        .map_err(DownloadError::Io)?;
+    if let Some((path, etag)) = sidecar {
+        std::fs::write(path, etag).map_err(DownloadError::Io)?;
+    }
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut result = Ok(());
+    loop {
+        match response.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if let Err(e) = file.write_all(&buf[..n]) {
+                    result = Err(DownloadError::Io(e));
+                    break;
+                }
+            }
+            Err(e) => {
+                result = Err(DownloadError::Network(e.to_string()));
+                break;
+            }
+        }
+    }
+    result?;
+    file.sync_all().map_err(DownloadError::Io)?;
+    let have = file.metadata().map_err(DownloadError::Io)?.len();
+    match expected_total {
+        Some(total) if have != total => Err(DownloadError::Incomplete { have, total }),
+        _ => Ok(have),
+    }
+}
+
+/// Why a download did not finish.
+#[derive(Debug)]
+pub(crate) enum DownloadError {
+    /// The server answered with this status.
+    Http(reqwest::StatusCode),
+    /// The body ended short; the partial file is kept when it can be resumed.
+    Incomplete { have: u64, total: u64 },
+    /// The partial file did not fit the server's file and was deleted.
+    Discarded(&'static str),
+    /// Reading or writing a local file.
+    Io(std::io::Error),
+    /// Connecting, or reading the response.
+    Network(String),
+}
+
+impl std::fmt::Display for DownloadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Http(status) => write!(f, "HTTP {}", status),
+            Self::Incomplete { have, total } => {
+                write!(f, "incomplete download: {} of {} bytes", have, total)
+            }
+            Self::Discarded(why) => write!(f, "{}, the partial file was discarded", why),
+            Self::Io(e) => write!(f, "write error: {}", e),
+            Self::Network(e) => write!(f, "{}", e),
+        }
+    }
+}
+
+impl std::error::Error for DownloadError {}
+
+/// The first byte and, when stated, the total length of a
+/// `Content-Range: bytes <start>-<end>/<total>` value. A total that does not
+/// end at `end` is no usable range.
+fn parse_content_range(value: &str) -> Option<(u64, Option<u64>)> {
+    let range = value.trim().strip_prefix("bytes ")?;
+    let (span, total) = range.split_once('/')?;
+    let (start, end) = span.split_once('-')?;
+    let (start, end): (u64, u64) = (start.parse().ok()?, end.parse().ok()?);
+    let total = match total {
+        "*" => None,
+        n => Some(n.parse::<u64>().ok()?),
+    };
+    if total.is_some_and(|t| end.checked_add(1) != Some(t)) {
+        return None;
+    }
+    Some((start, total))
 }
 
 /// Resolve the export format for a track based on its source extension and CLI flags.
@@ -1596,5 +1783,395 @@ mod tests {
     #[test]
     fn export_format_rejects_unknown_name() {
         assert!("flac".parse::<ExportFormat>().is_err());
+    }
+}
+
+#[cfg(test)]
+mod download_tests {
+    use super::*;
+    use crate::test_support::track;
+    use pretty_assertions::assert_eq;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    /// A canned HTTP response; `declared_len` may exceed the body to cut it short.
+    fn response(
+        status: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+        declared_len: usize,
+    ) -> Vec<u8> {
+        let mut head =
+            format!("HTTP/1.1 {status}\r\nContent-Length: {declared_len}\r\nConnection: close\r\n");
+        for (name, value) in headers {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        head.push_str("\r\n");
+        let mut bytes = head.into_bytes();
+        bytes.extend_from_slice(body);
+        bytes
+    }
+
+    fn ok(etag: &str, body: &[u8]) -> Vec<u8> {
+        response("200 OK", &[("ETag", etag)], body, body.len())
+    }
+
+    /// Answers one connection per canned response, in order, on a local port.
+    struct TestServer {
+        addr: String,
+        expected: usize,
+        served: Arc<AtomicUsize>,
+        handle: std::thread::JoinHandle<Vec<String>>,
+    }
+
+    fn read_head(stream: &mut std::net::TcpStream) -> String {
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            if stream.read(&mut byte).unwrap() == 0 {
+                break;
+            }
+            head.push(byte[0]);
+        }
+        String::from_utf8_lossy(&head).to_lowercase()
+    }
+
+    fn serve(responses: Vec<Vec<u8>>) -> TestServer {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let expected = responses.len();
+        let served = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&served);
+        let handle = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for canned in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                requests.push(read_head(&mut stream));
+                stream.write_all(&canned).unwrap();
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+            requests
+        });
+        TestServer {
+            addr,
+            expected,
+            served,
+            handle,
+        }
+    }
+
+    impl TestServer {
+        /// The (lowercased) request heads it saw. Connections the client never made
+        /// are made here, so the server thread always ends and a test that failed
+        /// early cannot hang the suite.
+        fn finish(self) -> Vec<String> {
+            while self.served.load(Ordering::SeqCst) < self.expected {
+                let mut dummy = std::net::TcpStream::connect(&self.addr).unwrap();
+                dummy.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+                // the server closes after answering, so this returns once it has
+                let _ = dummy.read_to_end(&mut Vec::new());
+            }
+            self.handle.join().unwrap()
+        }
+    }
+
+    fn client() -> reqwest::blocking::Client {
+        reqwest::blocking::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+    }
+
+    fn url(server: &TestServer) -> String {
+        format!("http://{}/file", server.addr)
+    }
+
+    #[test]
+    fn a_full_download_lands_at_dest_without_leftovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("sub/a.flac");
+        let server = serve(vec![ok("\"v1\"", b"0123456789")]);
+
+        let outcome = download_to(&client(), &url(&server), &dest);
+
+        assert!(matches!(outcome, Ok(10)));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"0123456789");
+        assert!(!sibling_path(&dest, ".part").exists());
+        assert!(!sibling_path(&dest, ".part.etag").exists());
+        let requests = server.finish();
+        assert!(!requests[0].contains("range:"), "{}", requests[0]);
+    }
+
+    #[test]
+    fn a_partial_file_resumes_with_range_and_appends_a_206() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("a.flac");
+        std::fs::write(sibling_path(&dest, ".part"), b"01234").unwrap();
+        std::fs::write(sibling_path(&dest, ".part.etag"), "\"v1\"").unwrap();
+        let server = serve(vec![response(
+            "206 Partial Content",
+            &[("Content-Range", "bytes 5-9/10"), ("ETag", "\"v1\"")],
+            b"56789",
+            5,
+        )]);
+
+        let outcome = download_to(&client(), &url(&server), &dest);
+
+        assert!(matches!(outcome, Ok(10)));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"0123456789");
+        assert!(!sibling_path(&dest, ".part").exists());
+        assert!(!sibling_path(&dest, ".part.etag").exists());
+        let requests = server.finish();
+        assert!(
+            requests[0].contains("range: bytes=5-\r\n"),
+            "{}",
+            requests[0]
+        );
+        assert!(
+            requests[0].contains("if-range: \"v1\"\r\n"),
+            "{}",
+            requests[0]
+        );
+    }
+
+    #[test]
+    fn a_changed_etag_restarts_from_empty_on_a_200() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("a.flac");
+        std::fs::write(sibling_path(&dest, ".part"), b"01234").unwrap();
+        std::fs::write(sibling_path(&dest, ".part.etag"), "\"v1\"").unwrap();
+        let server = serve(vec![ok("\"v2\"", b"abcdefghij")]);
+
+        let outcome = download_to(&client(), &url(&server), &dest);
+
+        assert!(matches!(outcome, Ok(10)));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"abcdefghij");
+        let requests = server.finish();
+        assert!(
+            requests[0].contains("if-range: \"v1\"\r\n"),
+            "{}",
+            requests[0]
+        );
+    }
+
+    #[test]
+    fn a_partial_file_without_an_etag_is_not_resumed() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("a.flac");
+        std::fs::write(sibling_path(&dest, ".part"), b"01234").unwrap();
+        let server = serve(vec![ok("\"v1\"", b"0123456789")]);
+
+        let outcome = download_to(&client(), &url(&server), &dest);
+
+        assert!(matches!(outcome, Ok(10)));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"0123456789");
+        let requests = server.finish();
+        assert!(!requests[0].contains("range:"), "{}", requests[0]);
+    }
+
+    #[test]
+    fn a_200_without_an_etag_clears_a_stale_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("a.flac");
+        std::fs::write(sibling_path(&dest, ".part"), b"01234").unwrap();
+        std::fs::write(sibling_path(&dest, ".part.etag"), "\"old\"").unwrap();
+        let server = serve(vec![response("200 OK", &[], b"0123456789", 10)]);
+
+        let outcome = download_to(&client(), &url(&server), &dest);
+
+        assert!(matches!(outcome, Ok(10)));
+        assert!(!sibling_path(&dest, ".part.etag").exists());
+        server.finish();
+    }
+
+    #[test]
+    fn a_206_starting_elsewhere_discards_the_partial_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("a.flac");
+        std::fs::write(sibling_path(&dest, ".part"), b"01234").unwrap();
+        std::fs::write(sibling_path(&dest, ".part.etag"), "\"v1\"").unwrap();
+        let server = serve(vec![response(
+            "206 Partial Content",
+            &[("Content-Range", "bytes 3-9/10")],
+            b"3456789",
+            7,
+        )]);
+
+        let outcome = download_to(&client(), &url(&server), &dest);
+
+        assert!(matches!(outcome, Err(DownloadError::Discarded(_))));
+        assert!(!dest.exists());
+        assert!(!sibling_path(&dest, ".part").exists());
+        assert!(!sibling_path(&dest, ".part.etag").exists());
+        server.finish();
+    }
+
+    #[test]
+    fn a_short_body_without_an_etag_leaves_nothing_to_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("a.flac");
+        let server = serve(vec![response("200 OK", &[], b"01234", 10)]);
+
+        let outcome = download_to(&client(), &url(&server), &dest);
+
+        assert!(outcome.is_err());
+        assert!(!sibling_path(&dest, ".part").exists());
+        assert!(!sibling_path(&dest, ".part.etag").exists());
+        server.finish();
+    }
+
+    #[test]
+    fn a_server_that_never_answers_times_out_leaving_no_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("a.flac");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_head(&mut stream);
+            // no answer at all, until the test lets go
+            let _ = blocked.recv();
+        });
+        let impatient = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_millis(100))
+            .build()
+            .unwrap();
+
+        let outcome = download_to(&impatient, &url, &dest);
+
+        assert!(
+            matches!(outcome, Err(DownloadError::Network(_))),
+            "{outcome:?}"
+        );
+        assert!(!dest.exists());
+        assert!(!sibling_path(&dest, ".part").exists());
+        drop(release);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_new_etag_is_never_written_before_the_partial_file_is_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("a.flac");
+        // the partial file cannot be opened (it is a directory), so the restart fails
+        // between the 200 and the truncation
+        std::fs::create_dir(sibling_path(&dest, ".part")).unwrap();
+        std::fs::write(sibling_path(&dest, ".part.etag"), "\"old\"").unwrap();
+        let server = serve(vec![ok("\"new\"", b"0123456789")]);
+
+        let outcome = download_to(&client(), &url(&server), &dest);
+
+        assert!(matches!(outcome, Err(DownloadError::Io(_))), "{outcome:?}");
+        assert!(!sibling_path(&dest, ".part.etag").exists());
+        server.finish();
+    }
+
+    #[test]
+    fn a_short_body_fails_and_keeps_the_partial_file_for_resuming() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("a.flac");
+        let server = serve(vec![response(
+            "200 OK",
+            &[("ETag", "\"v1\"")],
+            b"01234",
+            10,
+        )]);
+
+        let outcome = download_to(&client(), &url(&server), &dest);
+
+        assert!(matches!(
+            outcome,
+            Err(DownloadError::Incomplete { have: 5, total: 10 }) | Err(DownloadError::Network(_))
+        ));
+        assert!(!dest.exists());
+        assert_eq!(
+            std::fs::read(sibling_path(&dest, ".part")).unwrap(),
+            b"01234"
+        );
+        assert_eq!(
+            std::fs::read_to_string(sibling_path(&dest, ".part.etag")).unwrap(),
+            "\"v1\""
+        );
+        server.finish();
+    }
+
+    #[test]
+    fn an_unsatisfiable_range_discards_the_stale_partial_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("a.flac");
+        std::fs::write(sibling_path(&dest, ".part"), b"0123456789ab").unwrap();
+        std::fs::write(sibling_path(&dest, ".part.etag"), "\"v1\"").unwrap();
+        let server = serve(vec![response(
+            "416 Range Not Satisfiable",
+            &[("Content-Range", "bytes */10")],
+            b"",
+            0,
+        )]);
+
+        let outcome = download_to(&client(), &url(&server), &dest);
+
+        assert!(matches!(outcome, Err(DownloadError::Discarded(_))));
+        assert!(!sibling_path(&dest, ".part").exists());
+        assert!(!sibling_path(&dest, ".part.etag").exists());
+        server.finish();
+    }
+
+    #[test]
+    fn an_http_error_is_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("a.flac");
+        let server = serve(vec![response("404 Not Found", &[], b"", 0)]);
+
+        let outcome = download_to(&client(), &url(&server), &dest);
+
+        assert!(matches!(
+            outcome,
+            Err(DownloadError::Http(reqwest::StatusCode::NOT_FOUND))
+        ));
+        assert_eq!(outcome.unwrap_err().to_string(), "HTTP 404 Not Found");
+        assert!(!dest.exists());
+        server.finish();
+    }
+
+    #[test]
+    fn content_range_values_parse() {
+        assert_eq!(parse_content_range("bytes 5-9/10"), Some((5, Some(10))));
+        assert_eq!(parse_content_range("bytes 5-9/*"), Some((5, None)));
+        assert_eq!(parse_content_range("bytes 5-9/12"), None);
+        assert_eq!(parse_content_range("bytes */10"), None);
+        assert_eq!(parse_content_range("items 5-9/10"), None);
+    }
+
+    #[test]
+    fn track_export_downloads_through_download_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = serve(vec![ok("\"v1\"", b"audio-bytes")]);
+        let tracks = [track("abcdef0123456789")];
+        let wanted = dir.path().join("exported.flac");
+
+        let results = download_tracks(
+            &server.addr,
+            &tracks,
+            &client(),
+            |_| ExportFormat::Original,
+            |_, _| wanted.clone(),
+        );
+
+        assert_eq!(results.len(), 1);
+        assert!(matches!(
+            results[0].outcome,
+            DownloadOutcome::Success { size: 11, .. }
+        ));
+        assert_eq!(std::fs::read(&wanted).unwrap(), b"audio-bytes");
+        let requests = server.finish();
+        let expected = format!(
+            "get /export/abcdef0123456789?format={} ",
+            ExportFormat::Original.format_param()
+        );
+        assert!(requests[0].starts_with(&expected), "{}", requests[0]);
     }
 }
