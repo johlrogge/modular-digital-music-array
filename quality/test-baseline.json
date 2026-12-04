@@ -1,6 +1,6 @@
 {
   "measured_at": "2026-12-04",
-  "commit": "2191126f",
+  "commit": "7ff8856b",
   "coverage_commit": "8bbaa06f",
   "console_js_tests": 273,
   "crates": {
@@ -249,7 +249,7 @@
       "line_coverage_pct": 98.05
     },
     "private-file": {
-      "tests": 6,
+      "tests": 8,
       "line_coverage_pct": 93.81
     },
     "recorder-import": {
@@ -330,6 +330,10 @@
     },
     "usb-protocol": {
       "tests": 18,
+      "line_coverage_pct": null
+    },
+    "wav-parts": {
+      "tests": 42,
       "line_coverage_pct": null
     },
     "wifi-config": {
