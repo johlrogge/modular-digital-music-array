@@ -11,8 +11,9 @@ use crate::duration::{duration_text, Precision};
 use crate::import_view::{
     follow, status_lines, stopping, with_stdout, Clock, Followed, ImportCommand, Output, Sleeper,
 };
+use crate::library::Yes;
 use crate::output::library_error;
-use crate::recording_bin::{self, DeleteRefArg, RestoreRefArg};
+use crate::recording_bin::{self, DeleteRefArg, PurgeRefArg, RestoreRefArg};
 use crate::recording_export::{self, ExportArgs};
 use crate::recording_set::{self, SetArgs};
 use crate::source::{expect, recordings_call, source_with};
@@ -93,8 +94,8 @@ fn recording_line(recording: &RecordingInfo) -> String {
         .title
         .as_ref()
         .map_or(String::new(), |title| format!("  {title}"));
-    // Only the bin lists a purged recording: its audio was deleted, and `restore` can bring it back
-    // from the card.
+    // Only the bin lists a purged recording: its audio was deleted for good (`restore` can only
+    // bring it back if the original card still holds the files).
     let purged = match recording.state {
         RecordingState::Purged => "  (purged: audio gone)",
         // A state a newer node reports: shown as it is, never guessed to be one of ours.
@@ -522,6 +523,49 @@ pub(crate) fn bin(json: JsonArg, ctx: &Ctx) -> Result<()> {
 #[hicli::command]
 pub(crate) fn restore(id: RestoreRefArg, ctx: &Ctx) -> Result<()> {
     recording_bin::restore(ctx, &id.0)
+}
+
+/// Delete the audio of a recording in the bin for good
+///
+/// This cannot be undone: the recording's audio files and its exports are deleted from the node.
+/// Its title, notes and cover stay, and so does the card's import record, so the card is not
+/// imported again. Only a recording in the bin can be purged (`mdma recordings delete` moves one
+/// there); name it by the start of its id, as `mdma recordings bin` shows it. A take that another
+/// recording still uses is kept. The command waits until the files are gone, and is refused
+/// while an import or a render runs. Run it again after a failure: it finishes what was left. The
+/// audio can only come back if the original card still holds the files (`mdma recordings
+/// restore`).
+///
+/// # Examples
+///
+/// ```sh
+/// mdma recordings purge 1b2c3d4e
+/// ```
+#[hicli::command]
+pub(crate) fn purge(id: PurgeRefArg, ctx: &Ctx) -> Result<()> {
+    recording_bin::purge(ctx, &id.0)
+}
+
+/// Delete the audio of every recording in the bin for good
+///
+/// This cannot be undone: the audio files and exports of every recording in the bin
+/// (`mdma recordings bin`) are deleted from the node, as `mdma recordings purge` does one by one.
+/// Without `--yes` nothing is deleted: the command says how many recordings and about how much it
+/// would delete. A take that a recording outside the bin still uses is kept.
+///
+/// # Arguments
+///
+/// * `yes` - Confirm: the audio of every recording in the bin is deleted for good
+///
+/// # Examples
+///
+/// ```sh
+/// mdma recordings empty
+/// mdma recordings empty --yes
+/// ```
+#[hicli::command]
+pub(crate) fn empty(yes: Yes, ctx: &Ctx) -> hicli::Outcome {
+    recording_bin::empty(ctx, yes)
 }
 
 #[cfg(test)]

@@ -237,7 +237,7 @@ pub(crate) mod expect {
     use super::another_kind;
     use color_eyre::eyre::eyre;
     use color_eyre::Result;
-    use recordings_protocol::{BinError, ImportStatus, RenderError, RenderStatus};
+    use recordings_protocol::{BinError, ImportStatus, PurgeTotals, RenderError, RenderStatus};
     use source_protocol::RecordingsResponse;
 
     /// The answer to an import request.
@@ -266,6 +266,33 @@ pub(crate) mod expect {
             RecordingsResponse::BinRefused { error } => Err(eyre!("{error}")),
             RecordingsResponse::Error { error } => Err(eyre!("{error}")),
             _ => Err(another_kind("a bin request")),
+        }
+    }
+
+    /// The answer to a purge of one recording. A refusal is the failure, as `refused` says it (a
+    /// busy node names a command to run, which only the caller knows).
+    pub(crate) fn purged(
+        response: RecordingsResponse,
+        refused: impl FnOnce(&BinError) -> String,
+    ) -> Result<PurgeTotals> {
+        match response {
+            RecordingsResponse::Purged { totals, .. } => Ok(totals),
+            RecordingsResponse::BinRefused { error } => Err(eyre!("{}", refused(&error))),
+            RecordingsResponse::Error { error } => Err(eyre!("{error}")),
+            _ => Err(another_kind("a purge request")),
+        }
+    }
+
+    /// The answer to an empty bin: how many recordings were purged, and what it came to.
+    pub(crate) fn emptied(
+        response: RecordingsResponse,
+        refused: impl FnOnce(&BinError) -> String,
+    ) -> Result<(usize, PurgeTotals)> {
+        match response {
+            RecordingsResponse::BinEmptied { recordings, totals } => Ok((recordings, totals)),
+            RecordingsResponse::BinRefused { error } => Err(eyre!("{}", refused(&error))),
+            RecordingsResponse::Error { error } => Err(eyre!("{error}")),
+            _ => Err(another_kind("an empty-the-bin request")),
         }
     }
 

@@ -146,11 +146,11 @@ impl<H: Hardware + 'static> ImportSupervisor<H> {
     ) -> RecordingsResponse {
         match self.launch(|table| select_origin(table, origin), Scope::Restore(id)) {
             Ok(status) => RecordingsResponse::ImportStatus { status },
-            Err(ImportError::AlreadyRunning | ImportError::RenderRunning) => {
-                RecordingsResponse::BinRefused {
-                    error: BinError::JobRunning,
-                }
-            }
+            Err(
+                ImportError::AlreadyRunning | ImportError::RenderRunning | ImportError::BinBusy,
+            ) => RecordingsResponse::BinRefused {
+                error: BinError::JobRunning,
+            },
             Err(ImportError::NoRecorderAttached | ImportError::NotRegistered { .. }) => {
                 RecordingsResponse::BinRefused {
                     error: BinError::PurgedNeedsCard { id, device_name },
@@ -177,6 +177,7 @@ impl<H: Hardware + 'static> ImportSupervisor<H> {
             .map_err(|running| match running {
                 Job::Import => ImportError::AlreadyRunning,
                 Job::Render => ImportError::RenderRunning,
+                Job::Delete => ImportError::BinBusy,
             })?;
         let target = choose(&self.table)?;
         let Some(running) = self.control.begin(&target.disk) else {
@@ -1056,7 +1057,7 @@ mod tests {
         let handlers = RecordingsHandlers {
             imports: supervisor,
             metadata: MetadataWriter::new(rig.library.clone(), rig.layout()),
-            bin: RecordingBin::new(rig.library.clone()),
+            bin: RecordingBin::new(rig.library.clone(), rig.layout(), Arc::clone(&rig.slot)),
             renders: RenderSupervisor::new(
                 Arc::new(crate::render::RenderJob::new(
                     rig.library.clone(),

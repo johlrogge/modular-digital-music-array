@@ -2,19 +2,24 @@
 //!
 //! The bin is facts, not file location: `Bin` writes one `library.lifecycle` fact (`Binned`) and
 //! a restore of a binned recording another (`Restored`), each as the user's source, like
-//! `SetMetadata`'s edits. No byte is touched, so neither waits for a running job. The fold that
-//! reads the state back is `library_projection::recordings`; nothing here folds a fact.
+//! `SetMetadata`'s edits. No byte is touched, so neither waits for a running import or render.
+//! The fold that reads the state back is `library_projection::recordings`; nothing here folds a
+//! fact.
 //!
-//! A restore is a *decision* first ([`RestoreDecision`]), which the caller carries out: a binned
-//! recording is restored by a fact, a purged one needs its audio back from the card (an import
-//! job, which the caller's job slot guards, slice D3).
+//! A restore is a *decision* first ([`RestoreDecision`]), which [`RecordingBin::restore`] carries
+//! out for a binned recording (by a fact, under the bin lock a purge holds, so that a restore
+//! never lands after a purge) and hands back for a purged one, which needs its audio back from
+//! the card (an import job, slice D3). A purge deletes the audio (`crate::purge`, slice D4).
 
+use crate::exclusion::JobSlot;
 use crate::import::library::{LibraryError, RecordingsLibrary};
+use crate::purge::{startup_backoff, try_hold, BinLock, Purger};
 use library_ipc_protocol::{RecordingInfo, RecordingState};
 use music_facts::{Lifecycle, Subject};
 use music_primitives::RecordingId;
-use recordings_facts::SourceDevice;
+use recordings_facts::{SourceDevice, TakeLayout};
 use recordings_protocol::{BinError, RecordingsResponse};
+use retry::{Clock, RealClock};
 use std::sync::Arc;
 
 /// What a `Restore` of a recording comes to.
@@ -30,15 +35,51 @@ pub enum RestoreDecision {
     },
 }
 
-/// Answers `Bin` and the facts of `Restore`. Not part of the import supervisor: it touches no
-/// import, and runs while one does.
+/// What a `Restore` of a recording came to in the bin's hands.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RestoreOutcome {
+    /// Answered: restored by a fact, or refused.
+    Answered(Box<RecordingsResponse>),
+    /// The recording is purged: the caller starts the import job that copies its audio back.
+    FromCard {
+        device: Option<SourceDevice>,
+        device_name: Option<String>,
+    },
+}
+
+fn answered(response: RecordingsResponse) -> RestoreOutcome {
+    RestoreOutcome::Answered(Box::new(response))
+}
+
+/// Answers `Bin`, the facts of `Restore`, `Purge` and `EmptyBin`. Not part of the import
+/// supervisor: a bin and a restore of a binned recording touch no import and run while one does;
+/// a purge holds the job slot and the bin lock and is refused while another job runs.
 pub struct RecordingBin {
     library: Arc<dyn RecordingsLibrary>,
+    purger: Arc<Purger>,
+    /// Held by a purge, an empty and the sweep for their whole run, and by a restore of a binned
+    /// recording while it reads the state and writes the fact: never two of them at once.
+    lock: BinLock,
 }
 
 impl RecordingBin {
-    pub fn new(library: Arc<dyn RecordingsLibrary>) -> Self {
-        Self { library }
+    pub fn new(
+        library: Arc<dyn RecordingsLibrary>,
+        layout: TakeLayout,
+        slot: Arc<JobSlot>,
+    ) -> Self {
+        let lock = BinLock::default();
+        let purger = Arc::new(Purger::new(
+            Arc::clone(&library),
+            layout,
+            slot,
+            Arc::clone(&lock),
+        ));
+        Self {
+            library,
+            purger,
+            lock,
+        }
     }
 
     /// The answer to a `Bin` of `id`.
@@ -49,22 +90,84 @@ impl RecordingBin {
         }
     }
 
-    /// What a `Restore` of `id` comes to: nothing is written.
-    pub fn decide_restore(&self, id: RecordingId) -> Result<RestoreDecision, BinError> {
-        decide_restore(&*self.library, id)
+    /// What a `Restore` of `id` comes to: a binned recording is restored here, by a fact.
+    ///
+    /// The state is read and the fact written **while holding the bin lock** that a purge, an
+    /// empty and the sweep hold for their whole run. Otherwise a restore that read `Binned`
+    /// could write `Restored` after a purge wrote `Purged` and deleted the takes, leaving an
+    /// active recording with no audio. The lock is what keeps them apart: it does not depend on
+    /// how many requests are answered at once. A purge in progress is `JobRunning`, never a
+    /// wait. The restore does not take the job slot, so it still runs beside an import or a
+    /// render.
+    pub fn restore(&self, id: RecordingId) -> RestoreOutcome {
+        let Some(_held) = try_hold(&self.lock) else {
+            return answered(RecordingsResponse::BinRefused {
+                error: BinError::JobRunning,
+            });
+        };
+        match decide_restore(&*self.library, id) {
+            Ok(RestoreDecision::WriteRestored) => {
+                answered(match state(&*self.library, id, Lifecycle::Restored) {
+                    Ok(()) => RecordingsResponse::Restored { id },
+                    Err(error) => RecordingsResponse::BinRefused { error },
+                })
+            }
+            Ok(RestoreDecision::ReimportFromCard {
+                device,
+                device_name,
+            }) => RestoreOutcome::FromCard {
+                device,
+                device_name,
+            },
+            Err(error) => answered(RecordingsResponse::BinRefused { error }),
+        }
     }
 
-    /// State `Restored` about `id`, and say so: the carrying out of
-    /// [`RestoreDecision::WriteRestored`].
-    pub fn write_restored(&self, id: RecordingId) -> RecordingsResponse {
-        match state(&*self.library, id, Lifecycle::Restored) {
-            Ok(()) => RecordingsResponse::Restored { id },
-            Err(error) => RecordingsResponse::BinRefused { error },
+    /// The answer to a `Purge` of `id`.
+    pub fn purge(&self, id: RecordingId) -> RecordingsResponse {
+        self.purger.purge(id)
+    }
+
+    /// The answer to an `EmptyBin`.
+    pub fn empty(&self) -> RecordingsResponse {
+        self.purger.empty()
+    }
+
+    /// At start: finish, on a thread of its own at the lowest priority, any purge a crash cut
+    /// short (every recording stated purged has its leftover files removed). The sweep takes
+    /// the job slot and the bin lock for each attempt only; when the library is not up yet (or a
+    /// job holds the slot) it waits, holding neither, and asks again a bounded number of times
+    /// (`Purger::sweep_with_retry`). The thread is returned for a test to wait for.
+    pub fn start_sweep(&self) -> Option<std::thread::JoinHandle<()>> {
+        self.start_sweep_with(Arc::new(RealClock::start()))
+    }
+
+    /// [`start_sweep`](Self::start_sweep) on `clock`.
+    pub fn start_sweep_with(
+        &self,
+        clock: Arc<dyn Clock + Send + Sync>,
+    ) -> Option<std::thread::JoinHandle<()>> {
+        let purger = Arc::clone(&self.purger);
+        let spawned = std::thread::Builder::new()
+            .name("usb-sweep".into())
+            .spawn(move || {
+                background_priority::lower_this_thread();
+                match purger.sweep_with_retry(&startup_backoff(), &*clock) {
+                    Ok(removed) => tracing::info!(?removed, "swept unfinished purges"),
+                    Err(error) => tracing::warn!(%error, "could not sweep unfinished purges"),
+                }
+            });
+        match spawned {
+            Ok(handle) => Some(handle),
+            Err(error) => {
+                tracing::error!(%error, "cannot start the sweep thread");
+                None
+            }
         }
     }
 }
 
-fn library_error(e: LibraryError) -> BinError {
+pub(crate) fn library_error(e: LibraryError) -> BinError {
     BinError::Library {
         message: e.to_string(),
     }
@@ -81,16 +184,23 @@ fn find(library: &dyn RecordingsLibrary, id: RecordingId) -> Result<RecordingInf
         .into_iter()
         .find(|recording| recording.id == id)
         .ok_or(BinError::NotFound { id })?;
-    if found.state == RecordingState::Unknown {
-        return Err(BinError::Library {
-            message: format!("the recording {id} is in a state this node does not know"),
-        });
-    }
+    known(id, found.state)?;
     Ok(found)
 }
 
+/// `state` of the recording `id`, unless it is one this node does not know (a newer node's): that
+/// is refused, never guessed.
+pub(crate) fn known(id: RecordingId, state: RecordingState) -> Result<RecordingState, BinError> {
+    match state {
+        RecordingState::Unknown => Err(BinError::Library {
+            message: format!("the recording {id} is in a state this node does not know"),
+        }),
+        state => Ok(state),
+    }
+}
+
 /// State `lifecycle` about the recording `id`, as the user's edit.
-fn state(
+pub(crate) fn state(
     library: &dyn RecordingsLibrary,
     id: RecordingId,
     lifecycle: Lifecycle,
@@ -133,6 +243,7 @@ mod tests {
     use super::*;
     use crate::import::library::fake::FakeLibrary;
     use pretty_assertions::assert_eq;
+    use recordings_facts::TakeLayout;
     use recordings_facts::{RecordingOrigin, RecordingParts, RecordingsFact};
     use uuid::Uuid;
 
@@ -364,20 +475,31 @@ mod tests {
         );
     }
 
+    fn bin_over(library: Arc<FakeLibrary>, slot: &Arc<JobSlot>) -> RecordingBin {
+        RecordingBin::new(
+            library,
+            TakeLayout::new(std::env::temp_dir().join("mdma-usb-bin-test-unused")),
+            Arc::clone(slot),
+        )
+    }
+
     #[test]
     fn the_answers_name_the_recording() {
-        let bin_writer = RecordingBin::new(Arc::new(library_with(1)));
+        let library = Arc::new(library_with(1));
+        let bin_writer = bin_over(library, &Arc::default());
+        assert_eq!(
+            bin_writer.restore(id(1)),
+            answered(RecordingsResponse::BinRefused {
+                error: BinError::NotBinned { id: id(1) }
+            })
+        );
         assert_eq!(
             bin_writer.bin(id(1)),
             RecordingsResponse::Binned { id: id(1) }
         );
         assert_eq!(
-            bin_writer.write_restored(id(1)),
-            RecordingsResponse::Restored { id: id(1) }
-        );
-        assert_eq!(
-            bin_writer.decide_restore(id(1)),
-            Err(BinError::NotBinned { id: id(1) })
+            bin_writer.restore(id(1)),
+            answered(RecordingsResponse::Restored { id: id(1) })
         );
         assert_eq!(
             bin_writer.bin(id(9)),
@@ -385,5 +507,88 @@ mod tests {
                 error: BinError::NotFound { id: id(9) }
             }
         );
+    }
+
+    #[test]
+    fn a_binned_restore_during_a_held_purge_is_refused_and_never_leaves_an_active_recording_without_audio(
+    ) {
+        let library = Arc::new(library_with(1));
+        let slot = Arc::<JobSlot>::default();
+        let bin_writer = bin_over(library.clone(), &slot);
+        bin(&*library, id(1)).unwrap();
+        let writes = library.writes().len();
+        // The purge holds the bin lock (as `Purger::purge` does for as long as it runs).
+        let purging = try_hold(&bin_writer.lock).unwrap();
+        assert_eq!(
+            bin_writer.restore(id(1)),
+            answered(RecordingsResponse::BinRefused {
+                error: BinError::JobRunning
+            })
+        );
+        assert_eq!(library.writes().len(), writes, "nothing was written");
+        assert_eq!(state_in(&library, 1), RecordingState::Binned);
+        // Nor does a second purge run beside the first.
+        assert_eq!(
+            bin_writer.purge(id(1)),
+            RecordingsResponse::BinRefused {
+                error: BinError::JobRunning
+            }
+        );
+        assert_eq!(library.writes().len(), writes);
+        // The purge goes on to state Purged; a restore after it finds a purged recording, which
+        // needs its card, and not a binned one it may state restored.
+        purge(&library, 1);
+        drop(purging);
+        assert_eq!(
+            bin_writer.restore(id(1)),
+            RestoreOutcome::FromCard {
+                device: None,
+                device_name: None
+            }
+        );
+        assert_eq!(state_in(&library, 1), RecordingState::Purged);
+        assert!(
+            try_hold(&bin_writer.lock).is_some(),
+            "the restore freed the lock"
+        );
+    }
+
+    #[test]
+    fn a_binned_restore_runs_beside_an_import_or_a_render() {
+        use crate::exclusion::Job;
+        for job in [Job::Import, Job::Render] {
+            let library = Arc::new(library_with(1));
+            let slot = Arc::<JobSlot>::default();
+            let bin_writer = bin_over(library.clone(), &slot);
+            bin(&*library, id(1)).unwrap();
+            let _job = slot.claim(job).unwrap();
+            assert_eq!(
+                bin_writer.restore(id(1)),
+                answered(RecordingsResponse::Restored { id: id(1) })
+            );
+            assert_eq!(state_in(&library, 1), RecordingState::Active);
+            assert_eq!(slot.running(), Some(job), "the job still holds the slot");
+        }
+    }
+
+    #[test]
+    fn a_purge_through_the_bin_is_the_purgers_answer() {
+        let library = Arc::new(library_with(1));
+        let bin_writer = bin_over(library.clone(), &Arc::default());
+        assert_eq!(
+            bin_writer.purge(id(1)),
+            RecordingsResponse::BinRefused {
+                error: BinError::NotBinned { id: id(1) }
+            }
+        );
+        bin(&*library, id(1)).unwrap();
+        assert!(matches!(
+            bin_writer.purge(id(1)),
+            RecordingsResponse::Purged { .. }
+        ));
+        assert!(matches!(
+            bin_writer.empty(),
+            RecordingsResponse::BinEmptied { .. }
+        ));
     }
 }

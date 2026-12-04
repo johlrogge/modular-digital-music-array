@@ -1,4 +1,5 @@
-//! `mdma recordings delete | bin | restore`: the recordings' bin (ADR-039 §11, slice D2).
+//! `mdma recordings delete | bin | restore | purge | empty`: the recordings' bin (ADR-039 §11,
+//! slices D2 and D4). `purge` and `empty` delete the audio of what is in the bin for good.
 //!
 //! The bin and its states are the library's: `bin` lists what `ListBinnedRecordings` answers, in
 //! the lines of `list`. A delete and a restore are requests to the source that has the
@@ -11,24 +12,32 @@
 
 use crate::ctx::Ctx;
 use crate::import_view::{follow, with_stdout, Clock, Followed, ImportCommand, Output, Sleeper};
+use crate::library::Yes;
 use crate::output::library_error;
 use crate::recording_set::{resolve, RecordingIdPrefix};
 use crate::recordings::{ask_import, list_lines, JsonArg, Pace, SHORT_ID_LEN};
 use crate::source::{expect, recordings_call, source_with};
 use color_eyre::eyre::eyre;
 use color_eyre::Result;
-use hicli::Arg;
+use hicli::{Arg, Failure};
 use library_ipc_client::{RecordingId, RecordingInfo, RecordingState};
 use mdma_client::{LibraryBackend, SourceClient, SourceName};
 use node_discovery::NodeSpec;
-use recordings_protocol::{BinError, ImportStatus, RecordingsRequest};
+use recordings_protocol::{BinError, ImportStatus, PurgeTotals, RecordingsRequest};
 use source_protocol::Capability;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
+use storage_primitives::ByteSize;
 
 /// How long the recordings source may take: it asks the library for both lists and then writes a
 /// fact, each a request that may take the library's 60 s. Asking again is harmless: a recording
 /// that is binned is not binned twice, and restoring one that is back says so.
 const BIN_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How long a purge may take: the node deletes the files, then answers (a bin of hours of audio
+/// is tens of gigabytes), after the library's reads and a fact write. Asking again finishes
+/// whatever a purge left behind.
+const PURGE_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// The recording to move to the bin: the start of its id, as `mdma recordings list` shows it
 #[derive(Debug, Clone, PartialEq, Eq, Arg)]
@@ -39,6 +48,11 @@ pub(crate) struct DeleteRefArg(pub RecordingIdPrefix);
 #[derive(Debug, Clone, PartialEq, Eq, Arg)]
 #[arg(positional = "ID")]
 pub(crate) struct RestoreRefArg(pub RecordingIdPrefix);
+
+/// The recording whose audio to delete for good: the start of its id, as `mdma recordings bin` shows it
+#[derive(Debug, Clone, PartialEq, Eq, Arg)]
+#[arg(positional = "ID")]
+pub(crate) struct PurgeRefArg(pub RecordingIdPrefix);
 
 /// What the user calls the recording: its title, else the date it is published under, else the
 /// start of its id.
@@ -152,7 +166,7 @@ fn refusal_text(error: &BinError, command: &dyn Fn(&str) -> String) -> String {
             command(&format!("recordings restore {id}"))
         ),
         BinError::JobRunning => format!(
-            "{error} (`{}` shows how an import goes)",
+            "{error} (`{}` shows an import's progress)",
             command("recordings import --status")
         ),
         other => other.to_string(),
@@ -207,6 +221,154 @@ pub(crate) fn follow_restore(
     let hints = ImportCommand::new(node).with_restoring(id, title);
     let mut ask = || ask_import(source, name, RecordingsRequest::GetImportStatus);
     follow(first, &mut ask, clock, sleeper, &hints, out)
+}
+
+/// "1 take", "3 takes".
+fn count(n: usize, noun: &str) -> String {
+    if n == 1 {
+        format!("1 {noun}")
+    } else {
+        format!("{n} {noun}s")
+    }
+}
+
+/// What a purge freed, as the node counted it: "freed 1.4 GB: 2 takes; 1 kept because other
+/// recordings use them".
+fn freed_text(totals: &PurgeTotals) -> String {
+    let kept = match totals.takes_kept_shared {
+        0 => String::new(),
+        n => format!("; {n} kept because other recordings use them"),
+    };
+    format!(
+        "freed {}: {}{kept}",
+        totals.freed,
+        count(totals.takes_deleted, "take")
+    )
+}
+
+/// Delete the audio of the recording `prefix` names, which is in the bin; the line to say. The
+/// node does it under its job slot and answers when it is done.
+pub(crate) fn purge_with(
+    library: &LibraryBackend,
+    source: &SourceClient,
+    name: &SourceName,
+    command: &dyn Fn(&str) -> String,
+    prefix: &RecordingIdPrefix,
+) -> Result<String> {
+    let all = everything(library)?;
+    let recording = find(&all, prefix)?;
+    if recording.state == RecordingState::Active {
+        return Err(eyre!(
+            "{} is not in the bin; move it there first with `{}`. Nothing was deleted",
+            name_of(recording),
+            command(&format!("recordings delete {}", recording.id))
+        ));
+    }
+    let response = recordings_call(source, name, RecordingsRequest::Purge { id: recording.id })?;
+    let totals = expect::purged(response, |error| refusal_text(error, command))?;
+    Ok(if recording.state == RecordingState::Purged {
+        // A second purge only finishes what a failed one left behind.
+        format!(
+            "{}'s audio was deleted already; freed {} of what was left",
+            name_of(recording),
+            totals.freed
+        )
+    } else {
+        format!(
+            "Deleted the audio of {} for good ({})",
+            name_of(recording),
+            freed_text(&totals)
+        )
+    })
+}
+
+/// The recordings an empty would delete the audio of (the binned ones; a purged one has none
+/// left), and about how many bytes that frees: the stored bytes of each distinct take of theirs,
+/// less the takes an active recording holds, which stay. (A take a purged recording also lists is
+/// counted as it is: whether its file is still there is the node's to know.)
+fn bin_weight(recordings: &[RecordingInfo]) -> (usize, ByteSize) {
+    let in_state = |state| recordings.iter().filter(move |r| r.state == state);
+    let held: HashSet<_> = in_state(RecordingState::Active)
+        .flat_map(|recording| recording.parts.iter().map(|part| &part.take))
+        .collect();
+    let mut sizes = HashMap::new();
+    let mut n = 0;
+    for recording in in_state(RecordingState::Binned) {
+        n += 1;
+        for part in &recording.parts {
+            if !held.contains(&part.take) {
+                sizes.insert(&part.take, part.stored_bytes.unwrap_or(0));
+            }
+        }
+    }
+    (n, ByteSize::new(sizes.values().sum()))
+}
+
+/// Purge everything in the bin, if `yes`; the line to say. With `yes` the node is asked whenever
+/// the bin holds anything (a recording that was purged already may have files a failed purge left
+/// behind, which an empty finishes). Without `yes` it is a usage failure that says what would be
+/// deleted (how many recordings, about how much), and nothing is asked of the node.
+pub(crate) fn empty_with(
+    library: &LibraryBackend,
+    source: &SourceClient,
+    name: &SourceName,
+    command: &dyn Fn(&str) -> String,
+    yes: Yes,
+) -> Result<String, Failure> {
+    let all = everything(library)?;
+    let in_bin = all.iter().any(|recording| {
+        matches!(
+            recording.state,
+            RecordingState::Binned | RecordingState::Purged
+        )
+    });
+    if !in_bin {
+        return Ok("The bin is empty; nothing to delete".to_string());
+    }
+    let add_yes = command("recordings empty --yes");
+    if !yes.0 {
+        let (n, size) = bin_weight(&all);
+        return Err(Failure::usage(if n == 0 {
+            format!(
+                "the audio of every recording in the bin is deleted already; nothing is left to \
+                 delete except what a failed purge left behind; add --yes to finish that (`{add_yes}`)"
+            )
+        } else {
+            format!(
+                "emptying the bin would delete the audio of {} (about {size}) for good; \
+                 add --yes to do it (`{add_yes}`)",
+                count(n, "recording"),
+            )
+        }));
+    }
+    let response = recordings_call(source, name, RecordingsRequest::EmptyBin)?;
+    let (recordings, totals) = expect::emptied(response, |error| refusal_text(error, command))?;
+    if recordings == 0 && !totals.removed_anything() {
+        return Ok("The bin had nothing left to delete".to_string());
+    }
+    Ok(format!(
+        "Deleted the audio of {} for good ({})",
+        count(recordings, "recording"),
+        freed_text(&totals)
+    ))
+}
+
+/// `mdma recordings purge`.
+pub(crate) fn purge(ctx: &Ctx, prefix: &RecordingIdPrefix) -> Result<()> {
+    let library = ctx.node().library()?;
+    let (name, source) = source_with(ctx, Capability::Recordings, Some(PURGE_TIMEOUT))?;
+    let line = purge_with(&library, &source, &name, &|rest| ctx.command(rest), prefix)?;
+    println!("{line}");
+    Ok(())
+}
+
+/// `mdma recordings empty`.
+pub(crate) fn empty(ctx: &Ctx, yes: Yes) -> Result<(), Failure> {
+    let library = ctx.node().library()?;
+    let (name, source) = source_with(ctx, Capability::Recordings, Some(PURGE_TIMEOUT))?;
+    let line = empty_with(&library, &source, &name, &|rest| ctx.command(rest), yes)?;
+    println!("{line}");
+    Ok(())
 }
 
 /// `mdma recordings delete`.
@@ -268,6 +430,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use recordings_protocol::{BinError, RecordingsResponse};
     use source_protocol::{SourceRequest, SourceResponse};
+    use storage_primitives::ByteSize;
 
     /// The recording `n` (below 16): its id starts with the digit `n`, as `n0000000`.
     fn id(n: u128) -> RecordingId {
@@ -329,17 +492,12 @@ mod tests {
 
     /// Run `with` against `services`' library and a node whose recordings source answers with
     /// `answer`; what it said, and the requests the source got.
-    fn run_against(
+    fn run_against<R>(
         services: &FakeServices,
         answer: impl Fn(RecordingsRequest) -> RecordingsResponse + Send + 'static,
         node: Option<&'static str>,
-        with: impl Fn(
-            &LibraryBackend,
-            &SourceClient,
-            &SourceName,
-            &dyn Fn(&str) -> String,
-        ) -> Result<String>,
-    ) -> (Result<String>, Vec<RecordingsRequest>) {
+        with: impl Fn(&LibraryBackend, &SourceClient, &SourceName, &dyn Fn(&str) -> String) -> R,
+    ) -> (R, Vec<RecordingsRequest>) {
         let dir = tempfile::tempdir().unwrap();
         let received = fake_source_answering(
             dir.path(),
@@ -714,7 +872,7 @@ mod tests {
         let (said, _) = restoring(&services, Some("mdma-stage2.local"), &short(1), busy);
         assert_eq!(
             failure_text(said),
-            "an import or a render is running; try again when it has ended (`mdma --node mdma-stage2.local recordings import --status` shows how an import goes)"
+            "an import, a render or a purge is running; try again when it has ended (`mdma --node mdma-stage2.local recordings import --status` shows an import's progress)"
         );
     }
 
@@ -917,6 +1075,395 @@ mod tests {
             "Restored Friday night; `mdma recordings list` shows it"
         );
         assert_eq!(requests, [RecordingsRequest::Restore { id: id(1) }]);
+    }
+
+    // ---- purge and empty ----------------------------------------------------------------
+
+    /// A recording of the library with one part, of its own take, of `bytes` bytes.
+    fn weighing(n: u128, state: &str, title: &str, bytes: u64) -> RecordingInfo {
+        weighing_take(n, n, state, title, bytes)
+    }
+
+    /// A recording of the library with one part, the take `take`, of `bytes` bytes.
+    fn weighing_take(n: u128, take: u128, state: &str, title: &str, bytes: u64) -> RecordingInfo {
+        let mut recording = recording(n, state, Some(title), None);
+        recording.parts = serde_json::from_value(serde_json::json!([{
+            "take": format!("sha256:{}", format!("{take:02x}").repeat(32)),
+            "original_name": null,
+            "duration_ms": null,
+            "stored": "flac",
+            "stored_bytes": bytes,
+            "format": null,
+        }]))
+        .unwrap();
+        recording
+    }
+
+    fn purging(
+        services: &FakeServices,
+        node: Option<&'static str>,
+        text: &str,
+        answer: impl Fn(RecordingsRequest) -> RecordingsResponse + Send + 'static,
+    ) -> (Result<String>, Vec<RecordingsRequest>) {
+        let prefix = prefix(text);
+        run_against(
+            services,
+            answer,
+            node,
+            move |library, source, name, command| {
+                purge_with(library, source, name, command, &prefix)
+            },
+        )
+    }
+
+    fn emptying(
+        services: &FakeServices,
+        node: Option<&'static str>,
+        yes: bool,
+        answer: impl Fn(RecordingsRequest) -> RecordingsResponse + Send + 'static,
+    ) -> (Result<String, Failure>, Vec<RecordingsRequest>) {
+        run_against(
+            services,
+            answer,
+            node,
+            move |library, source, name, command| {
+                empty_with(library, source, name, command, Yes(yes))
+            },
+        )
+    }
+
+    fn deleted(
+        request: RecordingsRequest,
+        freed: u64,
+        takes: usize,
+        kept: usize,
+    ) -> RecordingsResponse {
+        let totals = PurgeTotals {
+            freed: ByteSize::new(freed),
+            takes_deleted: takes,
+            takes_kept_shared: kept,
+        };
+        match request {
+            RecordingsRequest::Purge { id } => RecordingsResponse::Purged { id, totals },
+            RecordingsRequest::EmptyBin => RecordingsResponse::BinEmptied {
+                recordings: 2,
+                totals,
+            },
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn purge_and_empty_parse_and_the_group_lists_them() {
+        assert_eq!(
+            parses(&["recordings", "purge", "00000000"]),
+            ["recordings", "purge"]
+        );
+        usage_error(&["recordings", "purge"]);
+        let text = usage_error(&["recordings", "purge", "zzzzzzzz"]);
+        assert!(text.contains("recording's id"), "{text}");
+        assert_eq!(parses(&["recordings", "empty"]), ["recordings", "empty"]);
+        assert_eq!(
+            parses(&["recordings", "empty", "--yes"]),
+            ["recordings", "empty"]
+        );
+        assert_eq!(
+            parses(&["recordings", "empty", "-y"]),
+            ["recordings", "empty"]
+        );
+        assert_eq!(
+            run_arg::<PurgeRefArg>(&["1B2C3D4E"]),
+            Ok(PurgeRefArg(prefix("1b2c3d4e")))
+        );
+        let text = help(&["recordings", "--help"]);
+        for command in ["purge", "empty"] {
+            assert!(text.contains(command), "{command}: {text}");
+        }
+    }
+
+    #[test]
+    fn the_help_says_plainly_that_the_audio_is_deleted_for_good() {
+        let words = |text: String| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let text = words(help(&["recordings", "purge", "--help"]));
+        assert!(
+            text.contains("Delete the audio of a recording in the bin for good"),
+            "{text}"
+        );
+        assert!(text.contains("This cannot be undone"), "{text}");
+        assert!(
+            text.contains("ID The recording whose audio to delete for good: the start of its id, as `mdma recordings bin` shows it"),
+            "{text}"
+        );
+        assert!(text.contains("mdma recordings purge 1b2c3d4e"), "{text}");
+        // The way back is one clause, conditional on the card.
+        assert!(
+            text.contains("can only come back if the original card still holds the files"),
+            "{text}"
+        );
+        assert!(!text.contains("undo it with"), "{text}");
+        let text = words(help(&["recordings", "empty", "--help"]));
+        assert!(
+            text.contains("Delete the audio of every recording in the bin for good"),
+            "{text}"
+        );
+        assert!(text.contains("This cannot be undone"), "{text}");
+        assert!(text.contains("--yes"), "{text}");
+        assert!(
+            text.contains("Confirm: the audio of every recording in the bin is deleted for good"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn purge_says_what_was_deleted_for_good_and_what_was_kept() {
+        let services = library(
+            vec![],
+            vec![weighing(1, "binned", "Friday night", 3_000_000_000)],
+        );
+        let (said, requests) = purging(&services, None, &short(1), |request| {
+            deleted(request, 1_400_000_000, 2, 1)
+        });
+        assert_eq!(
+            said.unwrap(),
+            "Deleted the audio of Friday night for good (freed 1.4 GB: 2 takes; 1 kept because other recordings use them)"
+        );
+        assert_eq!(requests, [RecordingsRequest::Purge { id: id(1) }]);
+        // One take, none kept: the clause is left out.
+        let (said, _) = purging(&services, None, &short(1), |request| {
+            deleted(request, 50_000_000, 1, 0)
+        });
+        assert_eq!(
+            said.unwrap(),
+            "Deleted the audio of Friday night for good (freed 50 MB: 1 take)"
+        );
+    }
+
+    #[test]
+    fn purge_resolves_against_the_bin_and_finishes_one_that_is_purged_already() {
+        let services = library(
+            vec![recording(1, "active", None, None)],
+            vec![recording(2, "purged", Some("Friday night"), None)],
+        );
+        let (said, requests) = purging(&services, None, &short(2), |request| {
+            deleted(request, 0, 0, 0)
+        });
+        assert_eq!(
+            said.unwrap(),
+            "Friday night's audio was deleted already; freed 0 bytes of what was left"
+        );
+        assert_eq!(requests, [RecordingsRequest::Purge { id: id(2) }]);
+        let (said, _) = purging(&services, None, &short(2), |request| {
+            deleted(request, 1_400_000_000, 1, 0)
+        });
+        assert_eq!(
+            said.unwrap(),
+            "Friday night's audio was deleted already; freed 1.4 GB of what was left"
+        );
+    }
+
+    #[test]
+    fn purging_a_recording_that_is_not_in_the_bin_asks_the_node_for_nothing() {
+        let services = library(
+            vec![recording(1, "active", Some("Friday night"), None)],
+            vec![],
+        );
+        let (said, requests) = purging(&services, Some("mdma-stage2.local"), &short(1), |r| {
+            deleted(r, 0, 0, 0)
+        });
+        assert_eq!(
+            failure_text(said),
+            format!(
+                "Friday night is not in the bin; move it there first with `mdma --node mdma-stage2.local recordings delete {}`. Nothing was deleted",
+                id(1)
+            )
+        );
+        assert_eq!(requests, vec![]);
+        let (said, requests) = purging(&services, None, "ffff", |r| deleted(r, 0, 0, 0));
+        assert!(failure_text(said).contains("no recording has an id starting with ffff"));
+        assert_eq!(requests, vec![]);
+    }
+
+    #[test]
+    fn a_busy_node_refuses_the_purge_with_the_command_that_shows_it_and_the_node() {
+        let services = library(vec![], vec![recording(1, "binned", None, None)]);
+        let (said, _) = purging(&services, Some("mdma-stage2.local"), &short(1), |_| {
+            RecordingsResponse::BinRefused {
+                error: BinError::JobRunning,
+            }
+        });
+        assert_eq!(
+            failure_text(said),
+            "an import, a render or a purge is running; try again when it has ended (`mdma --node mdma-stage2.local recordings import --status` shows an import's progress)"
+        );
+        let (said, _) = purging(&services, None, &short(1), |_| {
+            RecordingsResponse::BinRefused {
+                error: BinError::PurgeFailed {
+                    recording: id(1),
+                    done: 0,
+                    message: "cannot delete a take: permission denied".into(),
+                },
+            }
+        });
+        assert_eq!(
+            failure_text(said),
+            format!(
+                "the purge of the recording {} did not finish: cannot delete a take: permission denied; run it again",
+                id(1)
+            )
+        );
+    }
+
+    #[test]
+    fn a_node_that_predates_the_purge_refuses_and_nothing_is_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let services = library(vec![], vec![weighing(1, "binned", "Friday night", 1_000)]);
+        let received = fake_source_answering(dir.path(), "usb", &[Capability::Recordings], |_| {
+            SourceResponse::Error(source_protocol::SourceError::unsupported(
+                "unparseable request: unknown variant `Purge`",
+            ))
+        });
+        let (name, source) =
+            source_with(&ctx_with_sources(dir.path()), Capability::Recordings, None).unwrap();
+        let command = |rest: &str| node_command(None, rest);
+        let said = purge_with(
+            &services.library,
+            &source,
+            &name,
+            &command,
+            &prefix(&short(1)),
+        );
+        let text = failure_text(said);
+        assert!(text.contains("unknown variant `Purge`"), "{text}");
+        let said = empty_with(&services.library, &source, &name, &command, Yes(true));
+        let text = said.unwrap_err().message().to_owned();
+        assert!(text.contains("unknown variant `Purge`"), "{text}");
+        assert_eq!(
+            received.try_iter().count(),
+            2,
+            "one request each, none retried"
+        );
+    }
+
+    #[test]
+    fn empty_without_yes_is_a_usage_failure_that_says_what_would_go_and_asks_for_nothing() {
+        let services = library(
+            vec![recording(9, "active", None, None)],
+            vec![
+                weighing(1, "binned", "Friday night", 1_500_000_000),
+                weighing(2, "binned", "Saturday", 500_000_000),
+                weighing(3, "purged", "Old", 7_000_000_000),
+            ],
+        );
+        let (said, requests) = emptying(&services, Some("mdma-stage2.local"), false, |r| {
+            deleted(r, 0, 0, 0)
+        });
+        let failure = said.unwrap_err();
+        assert_eq!(failure.code(), 2, "a usage error");
+        assert_eq!(
+            failure.message(),
+            "emptying the bin would delete the audio of 2 recordings (about 2.0 GB) for good; add --yes to do it (`mdma --node mdma-stage2.local recordings empty --yes`)"
+        );
+        assert_eq!(requests, vec![], "nothing was asked of the node");
+        // One recording says "1 recording".
+        let services = library(vec![], vec![weighing(1, "binned", "Friday night", 10)]);
+        let (said, _) = emptying(&services, None, false, |r| deleted(r, 0, 0, 0));
+        assert!(said.unwrap_err().message().starts_with(
+            "emptying the bin would delete the audio of 1 recording (about 10 bytes)"
+        ));
+    }
+
+    #[test]
+    fn empty_with_yes_asks_the_node_and_says_what_was_deleted_for_good() {
+        let services = library(
+            vec![],
+            vec![
+                weighing(1, "binned", "Friday night", 1_500_000_000),
+                weighing(2, "binned", "Saturday", 500_000_000),
+            ],
+        );
+        let (said, requests) = emptying(&services, None, true, |request| {
+            deleted(request, 2_000_000_000, 3, 1)
+        });
+        assert_eq!(
+            said.unwrap(),
+            "Deleted the audio of 2 recordings for good (freed 2.0 GB: 3 takes; 1 kept because other recordings use them)"
+        );
+        assert_eq!(requests, [RecordingsRequest::EmptyBin]);
+        let (said, _) = emptying(&services, Some("mdma-stage2.local"), true, |_| {
+            RecordingsResponse::BinRefused {
+                error: BinError::JobRunning,
+            }
+        });
+        assert!(said.unwrap_err().message().ends_with(
+            "(`mdma --node mdma-stage2.local recordings import --status` shows an import's progress)"
+        ));
+    }
+
+    #[test]
+    fn an_empty_bin_says_so_and_asks_for_nothing() {
+        let services = library(vec![recording(1, "active", None, None)], vec![]);
+        for yes in [false, true] {
+            let (said, requests) = emptying(&services, None, yes, |r| deleted(r, 0, 0, 0));
+            assert_eq!(said.unwrap(), "The bin is empty; nothing to delete");
+            assert_eq!(requests, vec![]);
+        }
+    }
+
+    #[test]
+    fn a_bin_of_purged_recordings_is_emptied_with_yes_to_finish_what_a_failed_purge_left() {
+        let services = library(vec![], vec![recording(3, "purged", Some("Old"), None)]);
+        // Without --yes: nothing is left but leftovers, and the way to finish them.
+        let (said, requests) = emptying(&services, Some("mdma-stage2.local"), false, |r| {
+            deleted(r, 0, 0, 0)
+        });
+        let failure = said.unwrap_err();
+        assert_eq!(failure.code(), 2);
+        assert_eq!(
+            failure.message(),
+            "the audio of every recording in the bin is deleted already; nothing is left to delete except what a failed purge left behind; add --yes to finish that (`mdma --node mdma-stage2.local recordings empty --yes`)"
+        );
+        assert_eq!(requests, vec![]);
+        // With --yes: the node is asked once, and says what it freed.
+        let (said, requests) =
+            emptying(&services, None, true, |_| RecordingsResponse::BinEmptied {
+                recordings: 1,
+                totals: PurgeTotals {
+                    freed: ByteSize::new(50_000_000),
+                    takes_deleted: 1,
+                    takes_kept_shared: 0,
+                },
+            });
+        assert_eq!(
+            said.unwrap(),
+            "Deleted the audio of 1 recording for good (freed 50 MB: 1 take)"
+        );
+        assert_eq!(requests, [RecordingsRequest::EmptyBin]);
+        // Nothing was left after all.
+        let (said, _) = emptying(&services, None, true, |_| RecordingsResponse::BinEmptied {
+            recordings: 0,
+            totals: PurgeTotals::none(),
+        });
+        assert_eq!(said.unwrap(), "The bin had nothing left to delete");
+    }
+
+    #[test]
+    fn the_size_an_empty_would_free_counts_each_take_once_and_leaves_out_what_stays() {
+        // 1 and 2 share the take 7 (1 GB); 3 holds the take 8 that the active recording 9 holds
+        // too; the purged recording 4 is not counted.
+        let services = library(
+            vec![weighing_take(9, 8, "active", "Active", 400_000_000)],
+            vec![
+                weighing_take(1, 7, "binned", "One", 1_000_000_000),
+                weighing_take(2, 7, "binned", "Two", 1_000_000_000),
+                weighing_take(3, 8, "binned", "Three", 400_000_000),
+                weighing_take(4, 6, "purged", "Four", 9_000_000_000),
+            ],
+        );
+        let (said, _) = emptying(&services, None, false, |r| deleted(r, 0, 0, 0));
+        assert!(said
+            .unwrap_err()
+            .message()
+            .starts_with("emptying the bin would delete the audio of 3 recordings (about 1.0 GB)"),);
     }
 
     // ---- an old library and a newer node ----------------------------------------------

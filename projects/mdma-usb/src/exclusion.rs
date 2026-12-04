@@ -13,6 +13,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 pub enum Job {
     Import,
     Render,
+    /// A purge or an empty of the bin, or the sweep that finishes a purge: it deletes audio, so
+    /// no import or render runs meanwhile (ADR-039 §11).
+    Delete,
 }
 
 /// The node's one slot for a background job.

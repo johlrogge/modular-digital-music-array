@@ -226,7 +226,11 @@ mod tests {
                         library.clone(),
                         TakeLayout::new(recordings_dir.path()),
                     ),
-                    bin: RecordingBin::new(library.clone()),
+                    bin: RecordingBin::new(
+                        library.clone(),
+                        TakeLayout::new(recordings_dir.path()),
+                        Arc::clone(&slot),
+                    ),
                     renders: RenderSupervisor::new(
                         Arc::new(RenderJob::new(
                             library.clone(),

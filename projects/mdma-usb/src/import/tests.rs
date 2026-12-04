@@ -1122,7 +1122,11 @@ fn a_status_request_during_the_import_asks_the_admin_service_for_no_mount() {
         crate::handlers::RecordingsHandlers {
             imports: rig.supervisor(),
             metadata: crate::metadata::MetadataWriter::new(rig.library.clone(), rig.layout()),
-            bin: crate::bin::RecordingBin::new(rig.library.clone()),
+            bin: crate::bin::RecordingBin::new(
+                rig.library.clone(),
+                rig.layout(),
+                Arc::clone(&rig.slot),
+            ),
             renders: crate::render::worker::RenderSupervisor::new(
                 Arc::new(crate::render::RenderJob::new(
                     rig.library.clone(),
