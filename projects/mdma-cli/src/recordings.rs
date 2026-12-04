@@ -11,18 +11,18 @@ use crate::duration::{duration_text, Precision};
 use crate::import_view::{
     follow, status_lines, stopping, with_stdout, Clock, Followed, ImportCommand, Output, Sleeper,
 };
+use crate::library::Yes;
 use crate::output::library_error;
+use crate::recording_bin::{self, DeleteRefArg, PurgeRefArg, RestoreRefArg};
 use crate::recording_export::{self, ExportArgs};
 use crate::recording_set::{self, SetArgs};
-use crate::source::{recordings_call, source_with};
+use crate::source::{expect, recordings_call, source_with};
 use color_eyre::eyre::eyre;
 use color_eyre::Result;
 use hicli::Arg;
-use library_ipc_client::{PartInfo, RecordedReading, RecordingInfo, StoredAs};
+use library_ipc_client::{PartInfo, RecordedReading, RecordingInfo, RecordingState, StoredAs};
 use mdma_client::{LibraryBackend, SourceClient, SourceName};
-use recordings_protocol::{
-    DeviceRef, ImportStatus, RecordingsRequest, RecordingsResponse, TakeName,
-};
+use recordings_protocol::{DeviceRef, ImportStatus, RecordingsRequest, TakeName};
 use source_protocol::Capability;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -34,7 +34,7 @@ use storage_primitives::ByteSize;
 pub(crate) struct JsonArg(pub bool);
 
 /// How many characters of a recording's id are shown.
-const SHORT_ID_LEN: usize = 8;
+pub(crate) const SHORT_ID_LEN: usize = 8;
 
 fn plural(count: usize, noun: &str) -> String {
     let s = if count == 1 { "" } else { "s" };
@@ -94,8 +94,16 @@ fn recording_line(recording: &RecordingInfo) -> String {
         .title
         .as_ref()
         .map_or(String::new(), |title| format!("  {title}"));
+    // Only the bin lists a purged recording: its audio was deleted for good (`restore` can only
+    // bring it back if the original card still holds the files).
+    let purged = match recording.state {
+        RecordingState::Purged => "  (purged: audio gone)",
+        // A state a newer node reports: shown as it is, never guessed to be one of ours.
+        RecordingState::Unknown => "  (unknown state)",
+        RecordingState::Active | RecordingState::Binned => "",
+    };
     format!(
-        "{}  {}  {}  {device}  id {}{cut_short}{title}",
+        "{}  {}  {}  {device}  id {}{cut_short}{title}{purged}",
         recorded_text(recording.recorded.as_ref()),
         length_text(recording.duration_ms),
         plural(recording.parts.len(), "part"),
@@ -235,21 +243,12 @@ impl ImportArgs {
 }
 
 /// Ask the source `name` `request` and read its answer: an error answer is the failure.
-fn ask_import(
+pub(crate) fn ask_import(
     source: &SourceClient,
     name: &SourceName,
     request: RecordingsRequest,
 ) -> Result<ImportStatus> {
-    match recordings_call(source, name, request)? {
-        RecordingsResponse::ImportStatus { status } => Ok(status),
-        RecordingsResponse::Error { error } => Err(eyre!("{error}")),
-        RecordingsResponse::MetadataSet { .. }
-        | RecordingsResponse::MetadataRefused { .. }
-        | RecordingsResponse::RenderStatus { .. }
-        | RecordingsResponse::RenderRefused { .. } => Err(eyre!(
-            "the node answered an import request with the answer to another kind of request"
-        )),
-    }
+    expect::import_status(recordings_call(source, name, request)?)
 }
 
 /// Set by SIGINT: the user lets go of the import.
@@ -316,6 +315,12 @@ impl Sleeper for Pace {
 /// The hints for an import the node reports on: to run it again is to import what it is of (the
 /// card is not reported, so it is not repeated).
 fn of_status(hints: ImportCommand, status: &ImportStatus) -> ImportCommand {
+    if let Some(id) = status.restoring() {
+        // The restore's own name is not reported: the start of its id stands for it.
+        let id_text = id.to_string();
+        let short: String = id_text.chars().take(SHORT_ID_LEN).collect();
+        return hints.with_restoring(id, &short);
+    }
     match status.selection() {
         Some(take) => hints.with_selection(None, take),
         None => hints,
@@ -387,6 +392,9 @@ fn run_import(
 /// with or without .wav, and the whole recording follows (every file a long recording was split
 /// into). The rest of the card is left for a later import without --take. A node too old to
 /// know --take refuses it; it never imports the whole card instead.
+/// A recording that is in the bin (moved there or purged) is left alone, with every file of it,
+/// new continuations included: the import lists such chains and the command that brings the
+/// recording back (`mdma recordings restore`).
 ///
 /// # Examples
 ///
@@ -465,6 +473,101 @@ pub(crate) fn export(args: ExportArgs, ctx: &Ctx) -> Result<hicli::Success> {
     recording_export::run(ctx, args.request())
 }
 
+/// Move a recording to the bin
+///
+/// The recording leaves `mdma recordings list` and waits in the bin (`mdma recordings bin`).
+/// Nothing is deleted: its audio, its facts and its card's import records stay, so the card is
+/// not imported again, and `mdma recordings restore` brings it back as it was. Name the recording
+/// by the start of its id, as `mdma recordings list` shows it. A recording that is in the bin
+/// already is left as it is.
+///
+/// # Examples
+///
+/// ```sh
+/// mdma recordings delete 1b2c3d4e
+/// ```
+#[hicli::command]
+pub(crate) fn delete(id: DeleteRefArg, ctx: &Ctx) -> Result<()> {
+    recording_bin::delete(ctx, &id.0)
+}
+
+/// List the recordings in the bin
+///
+/// The same lines as `mdma recordings list`, for the recordings that were moved to the bin with
+/// `mdma recordings delete`. A recording marked (purged: audio gone) has had its audio deleted; it
+/// can come back only if the original card still holds the files.
+///
+/// # Examples
+///
+/// ```sh
+/// mdma recordings bin
+/// mdma recordings bin --json
+/// ```
+#[hicli::command]
+pub(crate) fn bin(json: JsonArg, ctx: &Ctx) -> Result<()> {
+    recording_bin::list(ctx, json)
+}
+
+/// Bring a recording back from the bin
+///
+/// A recording that was moved to the bin with `mdma recordings delete` is listed again, as it
+/// was. Name it by the start of its id, as `mdma recordings bin` shows it. If its audio was
+/// purged, it can only come back if the original card still holds every file: attach the card
+/// and run restore.
+///
+/// # Examples
+///
+/// ```sh
+/// mdma recordings restore 1b2c3d4e
+/// ```
+#[hicli::command]
+pub(crate) fn restore(id: RestoreRefArg, ctx: &Ctx) -> Result<()> {
+    recording_bin::restore(ctx, &id.0)
+}
+
+/// Delete the audio of a recording in the bin for good
+///
+/// This cannot be undone: the recording's audio files and its exports are deleted from the node.
+/// Its title, notes and cover stay, and so does the card's import record, so the card is not
+/// imported again. Only a recording in the bin can be purged (`mdma recordings delete` moves one
+/// there); name it by the start of its id, as `mdma recordings bin` shows it. A take that another
+/// recording still uses is kept. The command waits until the files are gone, and is refused
+/// while an import or a render runs. Run it again after a failure: it finishes what was left. The
+/// audio can only come back if the original card still holds the files (`mdma recordings
+/// restore`).
+///
+/// # Examples
+///
+/// ```sh
+/// mdma recordings purge 1b2c3d4e
+/// ```
+#[hicli::command]
+pub(crate) fn purge(id: PurgeRefArg, ctx: &Ctx) -> Result<()> {
+    recording_bin::purge(ctx, &id.0)
+}
+
+/// Delete the audio of every recording in the bin for good
+///
+/// This cannot be undone: the audio files and exports of every recording in the bin
+/// (`mdma recordings bin`) are deleted from the node, as `mdma recordings purge` does one by one.
+/// Without `--yes` nothing is deleted: the command says how many recordings and about how much it
+/// would delete. A take that a recording outside the bin still uses is kept.
+///
+/// # Arguments
+///
+/// * `yes` - Confirm: the audio of every recording in the bin is deleted for good
+///
+/// # Examples
+///
+/// ```sh
+/// mdma recordings empty
+/// mdma recordings empty --yes
+/// ```
+#[hicli::command]
+pub(crate) fn empty(yes: Yes, ctx: &Ctx) -> hicli::Outcome {
+    recording_bin::empty(ctx, yes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -473,6 +576,7 @@ mod tests {
         CanonicalHash, ContentHash, LibraryRequest, LibraryResponse, ProtocolError, TakeFormat,
     };
     use pretty_assertions::assert_eq;
+    use recordings_protocol::RecordingsResponse;
 
     fn hash(byte: &str) -> CanonicalHash {
         CanonicalHash::try_from(ContentHash::new(format!("sha256:{}", byte.repeat(32)))).unwrap()
@@ -746,7 +850,9 @@ mod tests {
         let text = help(&["recordings", "--help"]);
         let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
-            flat.contains("`list` shows each recording's id, which `set` and `export` take"),
+            flat.contains(
+                "`list` shows each recording's id, which `set`, `export`, `delete` and `restore` take"
+            ),
             "{text}"
         );
     }
@@ -817,6 +923,8 @@ mod tests {
             started_at: "2026-12-02T10:00:00Z".parse().unwrap(),
             last_done: None,
             selection: None,
+            skipped: vec![],
+            restoring: None,
         }
     }
 
@@ -833,6 +941,8 @@ mod tests {
             finished_at: "2026-12-02T11:58:10Z".parse().unwrap(),
             last_done: None,
             selection: None,
+            skipped: vec![],
+            restoring: None,
         }
     }
 

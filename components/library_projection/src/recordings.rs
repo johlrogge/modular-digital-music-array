@@ -16,7 +16,8 @@
 //! Latest wins per (subject, key, source identity), ADR-035 §2.4. Each entity keeps its
 //! current values in stream order, one per key and source identity for `recordings.take`,
 //! `parts`, `origin`, `recorded`, `measurements` and the metadata (`title`, `artist`, `genre`,
-//! `date`, `description`, `cover`):
+//! `date`, `description`, `cover`) and the generic `library.lifecycle` (a recording's state,
+//! see below):
 //! - an assert replaces the current value of its key and source identity;
 //! - a retract equal to a current value clears it ([`remove_cancelled`], the owned fold's
 //!   retract rule: an equal value from the same source identity), and nothing comes back:
@@ -26,12 +27,19 @@
 //! `recordings.imported` is a set: an assert adds a record, a retract removes an equal one.
 //! An entity with nothing current is forgotten.
 //!
+//! ## The bin (ADR-039 §11)
+//! A recording's state is its latest current `library.lifecycle` value across sources, in stream
+//! order (`Binned`, `Restored`, `Purged`; none is the same as `Restored`). `recordings()` lists
+//! the active ones and `binned_recordings()` the binned and purged ones; `recording(id)` answers
+//! for any. Nothing else changes: the parts, the takes and their import records and owners stay,
+//! so `takes()` still says what an import already holds, which is what stops a re-import.
+//!
 //! The fold is pure: no I/O and no clock. Entities are folded apart from each other, so lines
 //! of different subjects can arrive in any interleaving.
 
 use crate::{push_unique, remove_cancelled};
-use library_ipc_protocol::{PartInfo, RecordingInfo, TakeRow};
-use music_facts::{ContentHash, FactSource, ServiceValue, Subject};
+use library_ipc_protocol::{PartInfo, RecordingInfo, RecordingState, TakeRow};
+use music_facts::{ContentHash, FactSource, Lifecycle, ServiceValue, Subject};
 use music_primitives::{CanonicalHash, RecordingId};
 use recordings_facts::{
     ImportRecord, RecordedReading, RecordingArtist, RecordingCover, RecordingDate,
@@ -57,6 +65,7 @@ enum Held {
     Description(RecordingDescription),
     Cover(RecordingCover),
     Measurements(RecordingMeasurements),
+    Lifecycle(Lifecycle),
 }
 
 impl Held {
@@ -88,7 +97,27 @@ fn decode_for(subject: &Subject, value: &ServiceValue) -> Option<Held> {
             .or_else(|| typed(value, Held::Date))
             .or_else(|| typed(value, Held::Description))
             .or_else(|| typed(value, Held::Cover))
-            .or_else(|| typed(value, Held::Measurements)),
+            .or_else(|| typed(value, Held::Measurements))
+            .or_else(|| lifecycle(value)),
+    }
+}
+
+/// The `library.lifecycle` value, if `value` is a well-formed one. A recording's only: the
+/// generic key is stated about subjects whose owner gives it meaning, and a take has none.
+fn lifecycle(value: &ServiceValue) -> Option<Held> {
+    Lifecycle::decode(value)?.ok().map(Held::Lifecycle)
+}
+
+/// Where a recording is in its life: the latest current `library.lifecycle` value across source
+/// identities, by stream order. None (never stated, or all retracted) and `Restored` are active.
+fn state_of(live: &Live) -> RecordingState {
+    match last_of(live, |h| match h {
+        Held::Lifecycle(state) => Some(state),
+        _ => None,
+    }) {
+        Some(Lifecycle::Binned) => RecordingState::Binned,
+        Some(Lifecycle::Purged) => RecordingState::Purged,
+        Some(Lifecycle::Restored) | None => RecordingState::Active,
     }
 }
 
@@ -143,6 +172,25 @@ fn parts_of(live: &Live) -> &[CanonicalHash] {
         _ => None,
     })
     .map_or(&[], |parts| parts.0.as_slice())
+}
+
+/// Whether an entity is a recording to list: one that states more than a name, a cover or a life
+/// state. Facts of a title or a bin state alone (about an id nobody imported, or whose facts were
+/// all retracted) make no recording, so they are listed by neither list; `recording(id)` still
+/// answers with them.
+fn is_listed(live: &Live) -> bool {
+    live.iter().any(|(held, _)| {
+        !matches!(
+            held,
+            Held::Title(_)
+                | Held::Artist(_)
+                | Held::Genre(_)
+                | Held::Date(_)
+                | Held::Description(_)
+                | Held::Cover(_)
+                | Held::Lifecycle(_)
+        )
+    })
 }
 
 /// What a recording's latest current metadata facts state, each field on its own.
@@ -236,12 +284,23 @@ impl RecordingsProjection {
         self.unreadable
     }
 
-    /// Every recording, the one recorded last first, then by id. A recording with no stated
-    /// time comes after the ones that have one.
+    /// Every active recording (not binned, not purged), the one recorded last first, then by id.
+    /// A recording with no stated time comes after the ones that have one.
     pub fn recordings(&self) -> Vec<RecordingInfo> {
+        self.recordings_where(RecordingState::is_active)
+    }
+
+    /// The recordings `recordings` hides: the binned and the purged, in the same order, each
+    /// with its `state`.
+    pub fn binned_recordings(&self) -> Vec<RecordingInfo> {
+        self.recordings_where(|state| !state.is_active())
+    }
+
+    fn recordings_where(&self, wanted: impl Fn(&RecordingState) -> bool) -> Vec<RecordingInfo> {
         let mut all: Vec<RecordingInfo> = self
             .recordings
             .iter()
+            .filter(|(_, live)| is_listed(live) && wanted(&state_of(live)))
             .map(|(id, live)| self.recording_info(*id, live))
             .collect();
         all.sort_by(|a, b| {
@@ -252,7 +311,7 @@ impl RecordingsProjection {
         all
     }
 
-    /// The recording `id`, if the layer holds a live fact about it.
+    /// The recording `id`, whatever its state, if the layer holds a live fact about it.
     pub fn recording(&self, id: &RecordingId) -> Option<RecordingInfo> {
         self.recordings
             .get(id)
@@ -334,6 +393,7 @@ impl RecordingsProjection {
                 _ => None,
             })
             .cloned(),
+            state: state_of(live),
         }
     }
 
@@ -1157,6 +1217,225 @@ mod tests {
         assert_eq!(p.takes(None), vec![]);
     }
 
+    // ---- lifecycle ----------------------------------------------------------------------
+
+    /// A `library.lifecycle` line about the entity of `subject`.
+    fn lifecycle_line(
+        subject: impl Into<Subject>,
+        state: Lifecycle,
+        by: &FactSource,
+        operation: Operation,
+    ) -> String {
+        let fact = Fact::new(
+            ContentHash::new(subject.into().entity()),
+            state.encode().unwrap(),
+            DateTime::from_timestamp(1_780_000_000, 0).unwrap(),
+            by.clone(),
+            operation,
+        );
+        serde_json::to_string(&fact).unwrap()
+    }
+
+    fn user() -> FactSource {
+        FactSource::new("mdma", "1.0.0", "User")
+    }
+
+    /// A recording with one take, as an import leaves it.
+    fn imported(id: RecordingId, take: &CanonicalHash) -> Vec<String> {
+        vec![
+            line(
+                take.clone(),
+                &take_info(96_000, 96_000),
+                &mdma_usb(),
+                Assert,
+            ),
+            line(
+                take.clone(),
+                &import_record(1, "a.wav"),
+                &mdma_usb(),
+                Assert,
+            ),
+            line(id, &parts([take.clone()]), &mdma_usb(), Assert),
+        ]
+    }
+
+    fn ids(recordings: Vec<RecordingInfo>) -> Vec<RecordingId> {
+        recordings.iter().map(|r| r.id).collect()
+    }
+
+    #[test]
+    fn a_recording_nobody_binned_is_active() {
+        let id = recording(1);
+        let p = project(&imported(id, &hash("01")));
+        assert_eq!(p.recording(&id).unwrap().state, RecordingState::Active);
+        assert_eq!(ids(p.recordings()), vec![id]);
+        assert_eq!(p.binned_recordings(), vec![]);
+    }
+
+    #[test]
+    fn bin_hides_a_recording_from_the_list_and_restore_shows_it_again() {
+        let (id, other) = (recording(1), recording(2));
+        let mut lines = imported(id, &hash("01"));
+        lines.extend(imported(other, &hash("02")));
+        lines.push(lifecycle_line(id, Lifecycle::Binned, &user(), Assert));
+        let p = project(&lines);
+        assert_eq!(ids(p.recordings()), vec![other], "binned is hidden");
+        let binned = p.binned_recordings();
+        assert_eq!(ids(binned.clone()), vec![id]);
+        assert_eq!(binned[0].state, RecordingState::Binned);
+        assert_eq!(binned[0].parts.len(), 1, "nothing of it is lost");
+        assert_eq!(p.recording(&id).unwrap().state, RecordingState::Binned);
+
+        lines.push(lifecycle_line(id, Lifecycle::Restored, &user(), Assert));
+        let p = project(&lines);
+        // Neither states a time, so they come by id.
+        assert_eq!(ids(p.recordings()), vec![id, other]);
+        assert_eq!(p.binned_recordings(), vec![]);
+        assert_eq!(p.recording(&id).unwrap().state, RecordingState::Active);
+    }
+
+    #[test]
+    fn purged_hides_a_recording_and_is_listed_with_the_binned_as_purged() {
+        let id = recording(1);
+        let mut lines = imported(id, &hash("01"));
+        lines.push(lifecycle_line(id, Lifecycle::Binned, &user(), Assert));
+        lines.push(lifecycle_line(id, Lifecycle::Purged, &user(), Assert));
+        let p = project(&lines);
+        assert_eq!(p.recordings(), vec![]);
+        let binned = p.binned_recordings();
+        assert_eq!(ids(binned.clone()), vec![id]);
+        assert_eq!(binned[0].state, RecordingState::Purged);
+        assert_eq!(p.recording(&id).unwrap().state, RecordingState::Purged);
+    }
+
+    #[test]
+    fn the_latest_lifecycle_wins_across_sources_in_stream_order() {
+        let id = recording(1);
+        let (console, cli) = (FactSource::new("console", "1.0.0", "User"), user());
+        let state = |extra: Vec<String>| {
+            let mut lines = imported(id, &hash("01"));
+            lines.extend(extra);
+            project(&lines).recording(&id).unwrap().state
+        };
+        // One source binned, another restored later: restored.
+        assert_eq!(
+            state(vec![
+                lifecycle_line(id, Lifecycle::Binned, &cli, Assert),
+                lifecycle_line(id, Lifecycle::Restored, &console, Assert),
+            ]),
+            RecordingState::Active
+        );
+        // And the other way round: binned.
+        assert_eq!(
+            state(vec![
+                lifecycle_line(id, Lifecycle::Restored, &console, Assert),
+                lifecycle_line(id, Lifecycle::Binned, &cli, Assert),
+            ]),
+            RecordingState::Binned
+        );
+        // The same source asserting again replaces its own value.
+        assert_eq!(
+            state(vec![
+                lifecycle_line(id, Lifecycle::Binned, &cli, Assert),
+                lifecycle_line(id, Lifecycle::Restored, &cli, Assert),
+                lifecycle_line(id, Lifecycle::Binned, &cli, Assert),
+            ]),
+            RecordingState::Binned
+        );
+        // Retracting the latest value shows the other source's value that is current.
+        assert_eq!(
+            state(vec![
+                lifecycle_line(id, Lifecycle::Binned, &cli, Assert),
+                lifecycle_line(id, Lifecycle::Binned, &console, Assert),
+                lifecycle_line(id, Lifecycle::Binned, &console, Retract),
+            ]),
+            RecordingState::Binned
+        );
+        assert_eq!(
+            state(vec![
+                lifecycle_line(id, Lifecycle::Binned, &cli, Assert),
+                lifecycle_line(id, Lifecycle::Binned, &cli, Retract),
+            ]),
+            RecordingState::Active
+        );
+    }
+
+    #[test]
+    fn a_binned_or_purged_recording_keeps_its_takes_and_their_owners_in_list_takes() {
+        // This is what stops a re-import: the takes' import records and owners stay.
+        let (binned, purged, active) = (recording(1), recording(2), recording(3));
+        let (a, b, c) = (hash("0a"), hash("0b"), hash("0c"));
+        let mut lines = imported(binned, &a);
+        lines.extend(imported(purged, &b));
+        lines.extend(imported(active, &c));
+        lines.push(lifecycle_line(binned, Lifecycle::Binned, &user(), Assert));
+        lines.push(lifecycle_line(purged, Lifecycle::Purged, &user(), Assert));
+        let p = project(&lines);
+        let rows = p.takes(None);
+        assert_eq!(rows.len(), 3);
+        for (row, owner) in rows.iter().zip([binned, purged, active]) {
+            assert_eq!(row.recordings, vec![owner], "{}", row.take.as_str());
+            assert_eq!(row.imports.len(), 1, "the import record stays");
+        }
+        let by_device = p.takes(Some(&device(1)));
+        assert_eq!(by_device.len(), 3);
+        assert_eq!(by_device[0].recordings, vec![binned]);
+        assert_eq!(by_device[1].recordings, vec![purged]);
+    }
+
+    #[test]
+    fn facts_of_a_name_or_a_life_state_alone_make_no_listed_recording() {
+        let (named, binned, real) = (recording(1), recording(2), recording(3));
+        let mut lines = vec![
+            line(named, &title("Ghost"), &mdma_usb(), Assert),
+            lifecycle_line(binned, Lifecycle::Binned, &user(), Assert),
+        ];
+        let p = project(&lines);
+        assert_eq!(p.recordings(), vec![]);
+        assert_eq!(p.binned_recordings(), vec![]);
+        // The entity still answers by id, with what it states.
+        assert_eq!(p.recording(&binned).unwrap().state, RecordingState::Binned);
+        assert_eq!(
+            p.recording(&named).unwrap().metadata.title,
+            Some(title("Ghost"))
+        );
+
+        // Once it states a part (or an origin) it is a recording, listed by its state.
+        lines.push(line(binned, &parts([hash("01")]), &mdma_usb(), Assert));
+        lines.push(line(real, &origin(1, false), &mdma_usb(), Assert));
+        let p = project(&lines);
+        assert_eq!(ids(p.recordings()), vec![real]);
+        assert_eq!(ids(p.binned_recordings()), vec![binned]);
+    }
+
+    #[test]
+    fn a_lifecycle_about_a_take_is_unreadable_there() {
+        let p = project(&[lifecycle_line(
+            hash("0a"),
+            Lifecycle::Binned,
+            &user(),
+            Assert,
+        )]);
+        assert_eq!(p.unreadable(), 1);
+        assert_eq!(p.takes(None), vec![]);
+    }
+
+    #[test]
+    fn a_malformed_lifecycle_is_counted_and_the_last_good_state_stands() {
+        let id = recording(1);
+        let mut lines = imported(id, &hash("01"));
+        lines.push(lifecycle_line(id, Lifecycle::Binned, &user(), Assert));
+        lines.push(raw(
+            &id.entity(),
+            "library.lifecycle",
+            serde_json::json!("shredded"),
+            Assert,
+        ));
+        let p = project(&lines);
+        assert_eq!(p.unreadable(), 1);
+        assert_eq!(p.recording(&id).unwrap().state, RecordingState::Binned);
+    }
+
     // ---- properties ---------------------------------------------------------------------
 
     /// A pool of lines over two recordings and two takes: asserts, retracts (live and not),
@@ -1191,13 +1470,24 @@ mod tests {
             line(r1, &measured(0.5, &[hash("01")]), &mdma_usb(), Assert),
             line(r1, &measured(0.5, &[hash("01")]), &mdma_usb(), Retract),
             line(r2, &measured(0.9, &[hash("02")]), &other, Assert),
+            lifecycle_line(r1, Lifecycle::Binned, &mdma_usb(), Assert),
+            lifecycle_line(r1, Lifecycle::Restored, &other, Assert),
+            lifecycle_line(r2, Lifecycle::Purged, &other, Assert),
+            lifecycle_line(r2, Lifecycle::Purged, &other, Retract),
             "{not json".to_string(),
         ]
     }
 
     /// What a reader sees of a projection, for comparing two that were built differently.
-    fn view(p: &RecordingsProjection) -> (Vec<RecordingInfo>, Vec<TakeRow>, usize) {
-        (p.recordings(), p.takes(None), p.unreadable())
+    fn view(
+        p: &RecordingsProjection,
+    ) -> (Vec<RecordingInfo>, Vec<RecordingInfo>, Vec<TakeRow>, usize) {
+        (
+            p.recordings(),
+            p.binned_recordings(),
+            p.takes(None),
+            p.unreadable(),
+        )
     }
 
     proptest! {

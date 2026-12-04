@@ -3,6 +3,7 @@
 
 use super::control::ImportControl;
 use super::library::fake::FakeLibrary;
+use super::library::RecordingsLibrary as _;
 use super::worker::ImportSupervisor;
 use super::{Aborted, ImportTarget, Importer, Observer, Step, StoreFactory, TakeRecord};
 use crate::exclusion::JobSlot;
@@ -14,9 +15,12 @@ use crate::table::DeviceTable;
 use audio_fixtures::le_samples;
 use audio_fixtures::testkit::WavBuilder;
 use device_registry::Registry;
+use library_ipc_protocol::{RecordingInfo, RecordingState};
 use lossless_encoder::Encoder;
+use music_facts::{Lifecycle, Subject};
+use music_primitives::{CanonicalHash, RecordingId};
 use recorder_import::ChainRules;
-use recordings_facts::TakeLayout;
+use recordings_facts::{StoredAs, TakeLayout};
 use recordings_protocol::ImportProgress;
 use removable_media::{DiskSeq, Filesystem, KernelName};
 use std::fs::{self, File};
@@ -255,6 +259,69 @@ impl Rig {
             .into_iter()
             .filter(|entry| entry != "snapshot")
             .collect()
+    }
+}
+
+/// State `lifecycle` about the recording `id`, as the user.
+pub fn state_fact(rig: &Rig, id: RecordingId, lifecycle: Lifecycle) {
+    rig.library
+        .write_user_edit(Subject::Recording(id), vec![lifecycle.encode().unwrap()])
+        .unwrap();
+}
+
+/// Every recording the library holds, whatever its state.
+pub fn all_recordings(rig: &Rig) -> Vec<RecordingInfo> {
+    rig.library.list_all_recordings().unwrap()
+}
+
+/// The recording whose first part came from the file `first_part`.
+pub fn recording_id(rig: &Rig, first_part: &str) -> RecordingId {
+    all_recordings(rig)
+        .into_iter()
+        .find(|recording| {
+            recording
+                .parts
+                .first()
+                .and_then(|part| part.original_name.as_deref())
+                == Some(first_part)
+        })
+        .expect("a recording that starts with that file")
+        .id
+}
+
+/// The takes of the recording `id`, in order.
+pub fn parts_of(rig: &Rig, id: RecordingId) -> Vec<CanonicalHash> {
+    all_recordings(rig)
+        .into_iter()
+        .find(|recording| recording.id == id)
+        .expect("the recording")
+        .parts
+        .into_iter()
+        .map(|part| part.take)
+        .collect()
+}
+
+pub fn state_of(rig: &Rig, id: RecordingId) -> RecordingState {
+    all_recordings(rig)
+        .into_iter()
+        .find(|recording| recording.id == id)
+        .expect("the recording")
+        .state
+}
+
+/// Remove the blob of `take` from the store, as a purge does.
+pub fn remove_blob(rig: &Rig, take: &CanonicalHash) {
+    for stored in [StoredAs::Flac, StoredAs::Wav] {
+        let _ = fs::remove_file(rig.layout().take(take, stored));
+    }
+}
+
+/// Purge the recording `id` as D4 will: `Purged` is stated first, then the blobs of its parts go.
+pub fn purge(rig: &Rig, id: RecordingId) {
+    let parts = parts_of(rig, id);
+    state_fact(rig, id, Lifecycle::Purged);
+    for take in parts {
+        remove_blob(rig, &take);
     }
 }
 

@@ -671,6 +671,10 @@ impl LibraryService {
                 recordings: self.recordings_projection().recordings(),
             },
 
+            LibraryRequest::ListBinnedRecordings => LibraryResponse::Recordings {
+                recordings: self.recordings_projection().binned_recordings(),
+            },
+
             LibraryRequest::GetRecording { id } => {
                 match self.recordings_projection().recording(&id) {
                     Some(recording) => LibraryResponse::Recording { recording },

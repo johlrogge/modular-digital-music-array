@@ -13,7 +13,7 @@ use library_ipc_protocol::TakeRow;
 use music_primitives::CanonicalHash;
 use recorder_import::{KnownTake, RecorderProfile, TakeKey};
 use recordings_facts::{SourceDevice, StoredAs};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// The imports of `device` in `rows`, keyed as the planner asks: a file of the card is known when
 /// the library has an import record with its name, length and modification time. An import whose
@@ -62,6 +62,23 @@ pub fn known_wavs(rows: &[TakeRow]) -> HashMap<CanonicalHash, CanonicalHash> {
         }
     }
     wavs
+}
+
+/// The takes the library states as stored whose file is not in the store: purged (ADR-039 §11),
+/// or lost. `holds` says whether the store has the file of a take stored `as`. A take whose
+/// storage is not stated is not counted: nothing says there is a file to miss.
+///
+/// A take without its blob is still *known* (its import record stays: that is what keeps a card
+/// from being imported again), but it is not stored: the dedup of a WAV by its hash never points
+/// at it, and a restore copies it again.
+pub fn missing_blobs(
+    rows: &[TakeRow],
+    holds: impl Fn(&CanonicalHash, StoredAs) -> bool,
+) -> HashSet<CanonicalHash> {
+    rows.iter()
+        .filter(|row| row.stored.is_some_and(|stored| !holds(&row.take, stored)))
+        .map(|row| row.take.clone())
+        .collect()
 }
 
 #[cfg(test)]
@@ -171,6 +188,31 @@ mod tests {
         let card = device(1);
         let rows = [row(1, vec![import(card, "holiday.wav", 1000)])];
         assert_eq!(known_takes(&rows, &card), HashMap::new());
+    }
+
+    #[test]
+    fn a_take_whose_file_the_store_does_not_hold_is_missing_and_one_without_storage_is_not() {
+        let kept = row(1, vec![]);
+        let gone = row(2, vec![]);
+        let gone_wav = TakeRow {
+            stored: Some(StoredAs::Wav),
+            ..row(3, vec![])
+        };
+        let unstated = TakeRow {
+            stored: None,
+            ..row(4, vec![])
+        };
+        // The store holds take 1 (as a FLAC) and a WAV of take 2 only: take 2 is stated as a
+        // FLAC, so that WAV is not its file.
+        let holds = |take: &CanonicalHash, stored: StoredAs| {
+            (*take == hash(1) && stored == StoredAs::Flac)
+                || (*take == hash(2) && stored == StoredAs::Wav)
+        };
+        assert_eq!(
+            missing_blobs(&[kept, gone, gone_wav, unstated], holds),
+            HashSet::from([hash(2), hash(3)])
+        );
+        assert_eq!(missing_blobs(&[], holds), HashSet::new());
     }
 
     #[test]

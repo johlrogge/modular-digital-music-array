@@ -1880,6 +1880,13 @@ impl LibraryService {
                 Err(e) => LibraryResponse::Error(e),
             },
 
+            LibraryRequest::ListBinnedRecordings => {
+                match self.read_recordings(|p| Ok(p.binned_recordings())) {
+                    Ok(recordings) => LibraryResponse::Recordings { recordings },
+                    Err(e) => LibraryResponse::Error(e),
+                }
+            }
+
             LibraryRequest::GetRecording { id } => {
                 let found = self.read_recordings(|p| {
                     p.recording(&id)
@@ -6459,6 +6466,57 @@ mod tests {
             assert!(takes(&service, Some(device("03"))).unwrap().is_empty());
         }
 
+        fn binned(service: &LibraryService) -> Result<Vec<RecordingInfo>, ProtocolError> {
+            match service.handle_request(LibraryRequest::ListBinnedRecordings) {
+                LibraryResponse::Recordings { recordings } => Ok(recordings),
+                LibraryResponse::Error(e) => Err(e),
+                other => panic!("expected Recordings, got {other:?}"),
+            }
+        }
+
+        /// The bin moves a recording from one list to the other and touches nothing else: its
+        /// takes and their owners are still listed, which is what stops a re-import.
+        #[test]
+        fn a_binned_recording_leaves_the_list_and_keeps_its_takes() {
+            use crate::ipc::RecordingState;
+            use music_facts::Lifecycle;
+            let (service, _metadata_dir, _acid) = make_empty_service();
+            write_import(&service, "0a", "01", "a.wav");
+            write_parts(&service, &["0a"]);
+            let lifecycle = |state: Lifecycle| {
+                let resp = write_subject_facts(
+                    &service,
+                    LayerName::Recordings,
+                    &recording_subject(),
+                    vec![state.encode().unwrap()],
+                );
+                assert!(
+                    matches!(resp, LibraryResponse::FactsWritten { count: 1 }),
+                    "{resp:?}"
+                );
+            };
+
+            lifecycle(Lifecycle::Binned);
+            assert_eq!(recordings(&service).unwrap(), vec![]);
+            let in_bin = binned(&service).unwrap();
+            assert_eq!(in_bin.len(), 1);
+            assert_eq!(in_bin[0].state, RecordingState::Binned);
+            let rows = takes(&service, None).unwrap();
+            assert_eq!(rows[0].recordings, vec![recording_id()]);
+            assert_eq!(rows[0].imports.len(), 1);
+            assert!(
+                matches!(
+                    service.handle_request(LibraryRequest::GetRecording { id: recording_id() }),
+                    LibraryResponse::Recording { recording } if recording.state == RecordingState::Binned
+                ),
+                "a binned recording is still found by its id"
+            );
+
+            lifecycle(Lifecycle::Restored);
+            assert_eq!(recordings(&service).unwrap().len(), 1);
+            assert_eq!(binned(&service).unwrap(), vec![]);
+        }
+
         /// Without the log (the package is not installed) every recordings read is
         /// `LayerAbsent`, not an empty answer.
         #[test]
@@ -6477,6 +6535,7 @@ mod tests {
                 )
             };
             absent(recordings(&service).unwrap_err());
+            absent(binned(&service).unwrap_err());
             absent(takes(&service, None).unwrap_err());
             match service.handle_request(LibraryRequest::GetRecording { id: recording_id() }) {
                 LibraryResponse::Error(e) => absent(e),

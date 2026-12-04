@@ -1,15 +1,12 @@
 //! What mdma-usb answers (ADR-039 §13, slices U1, R1 and U2): it describes itself, lists the
 //! attached media, shows what a recorder's card holds (read-only) and registers a medium.
 
+use crate::handlers::RecordingsHandlers;
 use crate::hardware::{Hardware, Mounts};
-use crate::import::worker::ImportSupervisor;
-use crate::metadata::MetadataWriter;
 use crate::register::{Mint, Registrar};
-use crate::render::worker::RenderSupervisor;
 use crate::table::DeviceTable;
 use device_registry::{Reading, RegistryStore};
 use recorder_import::list_card;
-use recordings_protocol::{RecordingsRequest, RecordingsResponse};
 use removable_media::KernelName;
 use source_protocol::{
     Capability, DevicesRequest, DevicesResponse, LayerName, SourceDescription, SourceError,
@@ -39,9 +36,7 @@ pub struct UsbService<H> {
     mounts: Arc<Mounts<H>>,
     table: DeviceTable,
     registrar: Registrar<H>,
-    imports: ImportSupervisor<H>,
-    metadata: MetadataWriter,
-    renders: RenderSupervisor,
+    recordings: RecordingsHandlers<H>,
 }
 
 impl<H: Hardware + 'static> UsbService<H> {
@@ -50,28 +45,13 @@ impl<H: Hardware + 'static> UsbService<H> {
         table: DeviceTable,
         store: RegistryStore,
         mint: Arc<dyn Mint>,
-        imports: ImportSupervisor<H>,
-        metadata: MetadataWriter,
-        renders: RenderSupervisor,
+        recordings: RecordingsHandlers<H>,
     ) -> Self {
         Self {
             registrar: Registrar::new(Arc::clone(&mounts), table.clone(), store, mint),
             mounts,
             table,
-            imports,
-            metadata,
-            renders,
-        }
-    }
-
-    /// The answer to a recordings request: a metadata edit is the writer's, which touches no
-    /// import; the render requests are the render supervisor's; everything else is about the
-    /// import.
-    fn recordings(&self, request: RecordingsRequest) -> RecordingsResponse {
-        match request {
-            RecordingsRequest::SetMetadata { id, fields } => self.metadata.handle(id, &fields),
-            request if request.is_render() => self.renders.handle(request),
-            other => self.imports.handle(other),
+            recordings,
         }
     }
 
@@ -98,7 +78,7 @@ impl<H: Hardware + 'static> UsbService<H> {
             SourceRequest::Describe => SourceResponse::Description(description),
             SourceRequest::Devices(request) => SourceResponse::Devices(self.devices(request)),
             SourceRequest::Recordings(request) => {
-                SourceResponse::Recordings(self.recordings(request))
+                SourceResponse::Recordings(self.recordings.handle(request))
             }
             // Allowed by a capability this service does not have.
             other => SourceResponse::Error(SourceError::unsupported(format!("{:?}", other.kind()))),
@@ -169,14 +149,18 @@ impl<H: Hardware + 'static> UsbService<H> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bin::RecordingBin;
     use crate::exclusion::JobSlot;
     use crate::hardware::fake::FakeHardware;
     use crate::import::control::ImportControl;
     use crate::import::library::fake::FakeLibrary;
     use crate::import::testing::roomy_store;
+    use crate::import::worker::ImportSupervisor;
     use crate::import::{Importer, StoreFactory};
+    use crate::metadata::MetadataWriter;
     use crate::poller::Poller;
     use crate::register::testing::FixedMint;
+    use crate::render::worker::RenderSupervisor;
     use crate::render::RenderJob;
     use pretty_assertions::assert_eq;
     use recorder_import::riff::testing::{take, DR40X_FORMAT};
@@ -199,6 +183,7 @@ mod tests {
         table: DeviceTable,
         control: Arc<ImportControl>,
         slot: Arc<JobSlot>,
+        library: Arc<FakeLibrary>,
         registry_dir: tempfile::TempDir,
         _recordings_dir: tempfile::TempDir,
     }
@@ -230,26 +215,37 @@ mod tests {
                 table.clone(),
                 RegistryStore::new(registry_dir.path().join("registry.json")),
                 mint,
-                ImportSupervisor::new(
-                    importer,
-                    table.clone(),
-                    Arc::clone(&control),
-                    Arc::clone(&slot),
-                ),
-                MetadataWriter::new(library.clone(), TakeLayout::new(recordings_dir.path())),
-                RenderSupervisor::new(
-                    Arc::new(RenderJob::new(
-                        library,
+                RecordingsHandlers {
+                    imports: ImportSupervisor::new(
+                        importer,
+                        table.clone(),
+                        Arc::clone(&control),
+                        Arc::clone(&slot),
+                    ),
+                    metadata: MetadataWriter::new(
+                        library.clone(),
                         TakeLayout::new(recordings_dir.path()),
-                        crate::render::testing::quiet(),
-                    )),
-                    Arc::clone(&slot),
-                ),
+                    ),
+                    bin: RecordingBin::new(
+                        library.clone(),
+                        TakeLayout::new(recordings_dir.path()),
+                        Arc::clone(&slot),
+                    ),
+                    renders: RenderSupervisor::new(
+                        Arc::new(RenderJob::new(
+                            library.clone(),
+                            TakeLayout::new(recordings_dir.path()),
+                            crate::render::testing::quiet(),
+                        )),
+                        Arc::clone(&slot),
+                    ),
+                },
             ),
             mounts,
             table,
             control,
             slot,
+            library,
             registry_dir,
             _recordings_dir: recordings_dir,
         }
@@ -521,6 +517,116 @@ mod tests {
                 error: recordings_protocol::MetadataError::NothingToSet
             }
         );
+    }
+
+    #[test]
+    fn bin_and_restore_are_answered_over_the_wire_and_write_the_users_facts() {
+        use crate::import::library::RecordingsLibrary as _;
+        use recordings_facts::{RecordingParts, RecordingsFact};
+        let rig = rig();
+        let id = music_primitives::RecordingId::new(uuid::Uuid::from_u128(7));
+        // The library holds no recording of that id.
+        for request in [
+            RecordingsRequest::Bin { id },
+            RecordingsRequest::Restore { id },
+        ] {
+            assert_eq!(
+                recordings(&rig, request),
+                RecordingsResponse::BinRefused {
+                    error: recordings_protocol::BinError::NotFound { id }
+                }
+            );
+        }
+        rig.library
+            .write(
+                music_facts::Subject::Recording(id),
+                vec![RecordingParts(vec![]).encode().unwrap()],
+            )
+            .unwrap();
+        assert_eq!(
+            recordings(&rig, RecordingsRequest::Bin { id }),
+            RecordingsResponse::Binned { id }
+        );
+        assert_eq!(rig.library.projection().recordings(), vec![]);
+        assert!(rig
+            .library
+            .sources()
+            .last()
+            .unwrap()
+            .same_source(&library_ipc_protocol::user_fact_source("0")));
+        assert_eq!(
+            recordings(&rig, RecordingsRequest::Restore { id }),
+            RecordingsResponse::Restored { id }
+        );
+        assert_eq!(rig.library.projection().recordings().len(), 1);
+        assert_eq!(
+            recordings(&rig, RecordingsRequest::Restore { id }),
+            RecordingsResponse::BinRefused {
+                error: recordings_protocol::BinError::NotBinned { id }
+            }
+        );
+    }
+
+    #[test]
+    fn a_running_job_does_not_stop_a_bin_or_the_restore_of_a_binned_recording() {
+        use crate::import::library::RecordingsLibrary as _;
+        use recordings_facts::{RecordingParts, RecordingsFact};
+        let rig = rig();
+        let id = music_primitives::RecordingId::new(uuid::Uuid::from_u128(7));
+        rig.library
+            .write(
+                music_facts::Subject::Recording(id),
+                vec![RecordingParts(vec![]).encode().unwrap()],
+            )
+            .unwrap();
+        // Neither touches a byte, so neither waits for the job that holds the slot.
+        let _lease = rig.slot.claim(crate::exclusion::Job::Import).unwrap();
+        assert_eq!(
+            recordings(&rig, RecordingsRequest::Bin { id }),
+            RecordingsResponse::Binned { id }
+        );
+        assert_eq!(
+            recordings(&rig, RecordingsRequest::Restore { id }),
+            RecordingsResponse::Restored { id }
+        );
+        assert_eq!(rig.library.projection().recordings().len(), 1);
+    }
+
+    #[test]
+    fn restoring_a_purged_recording_names_the_recorder_it_needs() {
+        use crate::import::library::RecordingsLibrary as _;
+        use recordings_facts::{RecordingOrigin, RecordingsFact, SourceDevice};
+        let rig = rig();
+        let id = music_primitives::RecordingId::new(uuid::Uuid::from_u128(7));
+        let origin = RecordingOrigin {
+            device: SourceDevice::new(uuid::Uuid::from_u128(9)),
+            device_name: "DR-40X".into(),
+            profile: "dr-40x".into(),
+            continuation_missing: false,
+        };
+        rig.library
+            .write(
+                music_facts::Subject::Recording(id),
+                vec![origin.encode().unwrap()],
+            )
+            .unwrap();
+        rig.library
+            .write_user_edit(
+                music_facts::Subject::Recording(id),
+                vec![music_facts::Lifecycle::Purged.encode().unwrap()],
+            )
+            .unwrap();
+        let writes = rig.library.writes().len();
+        assert_eq!(
+            recordings(&rig, RecordingsRequest::Restore { id }),
+            RecordingsResponse::BinRefused {
+                error: recordings_protocol::BinError::PurgedNeedsCard {
+                    id,
+                    device_name: Some("DR-40X".into())
+                }
+            }
+        );
+        assert_eq!(rig.library.writes().len(), writes, "nothing was written");
     }
 
     fn render_status(rig: &Rig) -> recordings_protocol::RenderStatus {
