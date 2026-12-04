@@ -4,6 +4,7 @@ import { SETTINGS_LINK, pageHead } from "./collections.js";
 import { emptyNote, failedNote } from "./lists.js";
 import { failure, reason } from "./errors.js";
 import { createPoller, lifetime } from "./poll.js";
+import { attempt, confirmIrreversible } from "./destructive.js";
 import { canActOn, doneRows, fileNote, inboxFiles, ingestSummary, ingestedOne, isConverting, uploadRows } from "./logic.js";
 
 const MAX_ROWS = 200; // the inbox list shows this many; the rest is a count
@@ -94,19 +95,23 @@ export function viewAddMusic(root) {
 
   function fileActions(f) {
     const act = (label, icn, cls, route, done, ask) => {
-      const run = async () => {
-        busy.add(f.path);
-        btn.disabled = true;
-        try {
-          toast(done(await api(route, { body: { path: f.path } })));
-        } catch (e) {
-          toast(failure(label.toLowerCase() + " " + f.path, e));
-        }
-        busy.delete(f.path);
-        if (!life.gone) poller.poke();
+      const doing = {
+        toast,
+        perform: () => api(route, { body: { path: f.path } }),
+        done,
+        failWhat: label.toLowerCase() + " " + f.path,
+        before: () => {
+          busy.add(f.path);
+          btn.disabled = true;
+        },
+        after: () => {
+          busy.delete(f.path);
+          if (!life.gone) poller.poke();
+        },
       };
       const name = label + " " + f.path;
-      const btn = h("button", { class: "btn " + cls, "aria-label": name, disabled: busy.has(f.path), onclick: ask ? () => confirmDlg(name + "?", "This deletes the file from the inbox. It can't be undone.", label, run) : run }, [icon(icn, "sm"), label]);
+      const onclick = ask ? () => confirmIrreversible({ ...doing, confirm: confirmDlg, title: name + "?", what: "the file from the inbox", okLabel: label }) : () => attempt(doing);
+      const btn = h("button", { class: "btn " + cls, "aria-label": name, disabled: busy.has(f.path), onclick }, [icon(icn, "sm"), label]);
       return btn;
     };
     return [act("Ingest", "download", "ghost", "/api/inbox/ingest", ingestedOne), act("Remove", "trash", "danger", "/api/inbox/delete", () => "Removed " + f.path, true)];

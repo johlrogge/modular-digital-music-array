@@ -15,6 +15,7 @@ const MODULES = {
   routeMatch: () => import("../static/js/routeMatch.js"),
   errors: () => import("../static/js/errors.js"),
   poll: () => import("../static/js/poll.js"),
+  destructive: () => import("../static/js/destructive.js"),
   art: () => import("../static/js/art.js"),
   player: () => import("../static/js/player.js"),
   narrow: () => import("../static/js/narrow.js"),

@@ -13,7 +13,8 @@ import { playlistRows, albumCovers } from "./logic.js";
 import { phaseText, reportText, songCounts } from "./format.js";
 import { failure, isConflict, isGone, nodeWords, reason } from "./errors.js";
 import { followJob, lifetime } from "./poll.js";
-import { restoreBinned } from "./bin.js";
+import { binWithUndo } from "./destructive.js";
+import { restoreRequest, RESTORE_OWN } from "./bin.js";
 import { collectionPage, missing, LIBRARY_LINK, NO_MUSIC, NONE } from "./collections.js";
 
 /** The page's state: "loading" until the fetch answers, then "ready", "notfound" or "failed", with the snapshot's `version` and `entries` when ready. */
@@ -49,29 +50,25 @@ export const notes = (name, state) => ({
  * restores it by the bin id the server answers. Then back to the playlist list. A stale version
  * (409) changes nothing and says so. Resolves true when the playlist was binned.
  */
-async function binPlaylist(name, version) {
-  const path = "/api/playlists/" + enc(name) + "?version=" + enc(version);
-  let binned;
-  try {
-    binned = await api(path, { method: "DELETE" });
-  } catch (e) {
-    toast(failure("delete", e, { 409: "This playlist changed elsewhere. Open it again to delete it." }));
-    return false;
-  }
-  await loadPlaylists();
-  location.hash = "#/library/playlists";
-  toast("Moved “" + name + "” to the bin", async () => {
-    const res = await restoreBinned(binned.id);
-    if (!res) return;
-    if (res.taken) {
-      const clash = "There is already a playlist called “" + name + "”. Restore it from the Bin under another name.";
-      toast(clash, () => (location.hash = "#/bin"), "Open Bin");
-    } else {
-      toast("Restored “" + res.name + "”");
-      location.hash = playlistHref(res.name);
-    }
+function binPlaylist(name, version) {
+  return binWithUndo({
+    toast,
+    failWhat: "delete",
+    own: { 409: "This playlist changed elsewhere. Open it again to delete it." },
+    bin: () => api("/api/playlists/" + enc(name) + "?version=" + enc(version), { method: "DELETE" }),
+    onBinned: async () => {
+      await loadPlaylists();
+      location.hash = "#/library/playlists";
+    },
+    binnedText: "Moved “" + name + "” to the bin",
+    restore: (binned) => restoreRequest(binned.id),
+    restoreOwn: RESTORE_OWN,
+    restoredText: (res) => "Restored “" + res.name + "”",
+    onRestored: (res) => (location.hash = playlistHref(res.name)),
+    takenText: "There is already a playlist called “" + name + "”. Restore it from the Bin under another name.",
+    takenLabel: "Open Bin",
+    onTaken: () => (location.hash = "#/bin"),
   });
-  return true;
 }
 
 /* ============================================================ Bandcamp link and sync (ADR-032) */
