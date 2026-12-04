@@ -35,6 +35,7 @@ use mdma_client::{SourceClient, SourceName};
 use recordings_facts::download_file_name;
 use recordings_protocol::{
     Normalize, RecordingsRequest, RenderDone, RenderError, RenderProgress, RenderStatus,
+    RENDER_TIMEOUT,
 };
 use recordings_view::{
     clamped_warning, format_text, found_note, level_text, normalize_text, phase_word,
@@ -47,10 +48,6 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 use storage_primitives::ByteSize;
-
-/// How long the recordings source may take to answer a render request. It answers at once, but
-/// the first look at a recording asks the library.
-const RENDER_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// What SoundCloud takes in one file.
 const SOUNDCLOUD_LIMIT_BYTES: u64 = 4_000_000_000;

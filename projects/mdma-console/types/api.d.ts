@@ -245,3 +245,28 @@ export interface RenderView {
   /** The name the file is downloaded under, once it is made. */
   download_name: string | null;
 }
+
+/** The body of POST /api/recordings/:id/export: the key of one of GET /api/recordings/presets. */
+export interface ExportBody {
+  preset: string;
+}
+
+/**
+ * The answer of POST /api/recordings/:id/export (202) and GET /api/recordings/:id/export
+ * (recordings/export.rs ExportStatus). eta_seconds is always null: the console keeps nothing
+ * between requests, so a page that wants a time left computes it from the percents it has seen.
+ * The GET is 404 (reason "no_render") when the node's render job is idle or of another recording.
+ * A refused start is a Refusal; 409 has reason "job_running".
+ */
+export type ExportStatus = RenderView & {
+  /**
+   * The key of the preset this render is of, or null for a render only the CLI asks for. The
+   * node has one job slot shared by every client: check it is the preset you asked for before
+   * offering download_url.
+   */
+  preset: string | null;
+  /** GET this to follow the render. */
+  status_url: string;
+  /** The file's route (it takes Range and If-Range), once the render has finished. */
+  download_url: string | null;
+};

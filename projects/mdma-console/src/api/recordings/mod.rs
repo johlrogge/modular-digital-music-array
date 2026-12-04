@@ -2,6 +2,7 @@
 //! (`render`), and the writes that state facts about a recording (`metadata`, `cover`).
 
 mod cover;
+mod export;
 mod list;
 mod metadata;
 mod render;
@@ -9,6 +10,7 @@ mod render;
 mod test_data;
 
 pub use cover::{put_cover, put_recording_cover, COVER_MAX_BYTES};
+pub use export::{start as start_export, status as export_status};
 pub use list::{bin, list, presets};
 pub use metadata::patch;
 pub use render::download_render;

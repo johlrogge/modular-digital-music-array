@@ -110,6 +110,11 @@ pub fn routes() -> Router<Arc<AppState>> {
             put(recordings::put_recording_cover)
                 .layer(DefaultBodyLimit::max(recordings::COVER_MAX_BYTES)),
         )
+        // Starting an export of one recording (a preset) and following the node's render job.
+        .route(
+            "/api/recordings/:id/export",
+            post(recordings::start_export).get(recordings::export_status),
+        )
         // The file of a finished render, by the key its status gave (ADR-039 §9.1).
         .route(
             "/api/recordings/:id/renders/:key",
@@ -159,7 +164,8 @@ pub fn error_reply(status: StatusCode, message: impl Into<String>) -> Reply {
 /// `BinError`, a `MetadataError`): `{error: <its sentence>, reason: <its tag, snake_case>,
 /// ...its fields}`. The tag moves to `reason` because `error` is, everywhere in this API, the
 /// sentence a person reads. What does not serialize to an object has no reason or fields and is
-/// answered with its sentence alone.
+/// answered with its sentence alone. The tag overrides any variant field named `reason`; that
+/// field's text is still in the sentence.
 pub fn refusal_reply(status: StatusCode, refusal: &(impl Serialize + std::fmt::Display)) -> Reply {
     let mut body = match serde_json::to_value(refusal) {
         Ok(serde_json::Value::Object(fields)) => fields,

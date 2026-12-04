@@ -29,6 +29,10 @@ pub use usb_protocol::{DeviceId, DeviceRef};
 /// timeout is harmless: each fact is latest-wins, so the same fields fold to what once did.
 pub const SET_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// How long the recordings source may take to answer a `StartRender`. It answers at once, but the
+/// first look at a recording asks the library.
+pub const RENDER_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// How long the recordings source may take to move a recording to the bin or restore it: it asks
 /// the library for both lists and then writes a fact, each a request that may take the library's
 /// 60 s. Asking again is harmless: a recording that is binned is not binned twice, and restoring

@@ -134,6 +134,15 @@ pub fn preset(key: &str) -> Option<ExportPreset> {
     presets().into_iter().find(|preset| preset.key == key)
 }
 
+/// The key of the preset that asks for exactly `format` at `normalize`; `None` for a render only
+/// the CLI can ask for (another rate, a bit rate, a level of its own).
+pub fn preset_for(format: &ExportFormat, normalize: &Normalize) -> Option<&'static str> {
+    presets()
+        .into_iter()
+        .find(|preset| preset.format == *format && preset.normalize == *normalize)
+        .map(|preset| preset.key)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -265,6 +274,30 @@ mod tests {
     fn a_preset_is_found_by_its_key() {
         assert_eq!(preset("mp3").map(|p| p.label), Some("MP3 (320 kbit/s)"));
         assert_eq!(preset("flac-24"), None);
+    }
+
+    #[test]
+    fn a_format_and_level_name_the_preset_that_asks_for_them_and_a_custom_one_none() {
+        for wanted in presets() {
+            assert_eq!(
+                preset_for(&wanted.format, &wanted.normalize),
+                Some(wanted.key)
+            );
+        }
+        // Another level, another rate, another bit rate: not a preset.
+        assert_eq!(
+            preset_for(&ExportFormat::RECORDING_DEFAULT, &Normalize::None),
+            None
+        );
+        assert_eq!(
+            preset_for(&ExportFormat::Wav(PcmQuality::SHARE), &Normalize::default()),
+            None
+        );
+        let k128 = ExportFormat::Mp3(Mp3Settings {
+            bitrate: Mp3Bitrate::K128,
+            rate: Mp3Rate::Auto,
+        });
+        assert_eq!(preset_for(&k128, &Normalize::default()), None);
     }
 
     #[test]

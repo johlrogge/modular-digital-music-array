@@ -10,8 +10,8 @@ mod render;
 mod row;
 
 pub use export::{
-    clamped_warning, format_text, found_note, level_text, normalize_text, preset, presets,
-    ExportPreset,
+    clamped_warning, format_text, found_note, level_text, normalize_text, preset, preset_for,
+    presets, ExportPreset,
 };
 pub use render::{percent, phase_word, progress_text, PhaseEta, RenderState, RenderView};
 pub use row::{
