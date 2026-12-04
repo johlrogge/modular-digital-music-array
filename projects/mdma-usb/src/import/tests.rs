@@ -1121,7 +1121,7 @@ fn a_status_request_during_the_import_asks_the_admin_service_for_no_mount() {
         Arc::<crate::register::testing::FixedMint>::default(),
         crate::handlers::RecordingsHandlers {
             imports: rig.supervisor(),
-            metadata: crate::metadata::MetadataWriter::new(rig.library.clone(), rig.layout()),
+            metadata: crate::metadata::MetadataWriter::new(rig.library.clone(), rig.covers()),
             bin: crate::bin::RecordingBin::new(
                 rig.library.clone(),
                 rig.layout(),
@@ -1131,6 +1131,7 @@ fn a_status_request_during_the_import_asks_the_admin_service_for_no_mount() {
                 Arc::new(crate::render::RenderJob::new(
                     rig.library.clone(),
                     rig.layout(),
+                    rig.covers(),
                     crate::render::testing::quiet(),
                 )),
                 Arc::clone(&rig.slot),

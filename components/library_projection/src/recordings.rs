@@ -981,7 +981,7 @@ mod tests {
     #[test]
     fn every_metadata_fact_is_folded_and_the_latest_of_each_wins() {
         let id = recording(1);
-        let cover = RecordingCover(hash("cd"));
+        let cover = RecordingCover(hash("cd").into());
         let p = project(&[
             line(id, &title("First"), &mdma_usb(), Assert),
             line(id, &title("Friday night"), &mdma_usb(), Assert),
@@ -1004,7 +1004,7 @@ mod tests {
                 &mdma_usb(),
                 Assert,
             ),
-            line(id, &RecordingCover(hash("ab")), &mdma_usb(), Assert),
+            line(id, &RecordingCover(hash("ab").into()), &mdma_usb(), Assert),
             line(id, &cover, &mdma_usb(), Assert),
         ]);
         assert_eq!(
@@ -1466,7 +1466,7 @@ mod tests {
             line(r1, &title("Two"), &other, Assert),
             line(r1, &title("One"), &mdma_usb(), Retract),
             line(r2, &date("2026-03-20"), &mdma_usb(), Assert),
-            line(r2, &RecordingCover(hash("cd")), &mdma_usb(), Assert),
+            line(r2, &RecordingCover(hash("cd").into()), &mdma_usb(), Assert),
             line(r1, &measured(0.5, &[hash("01")]), &mdma_usb(), Assert),
             line(r1, &measured(0.5, &[hash("01")]), &mdma_usb(), Retract),
             line(r2, &measured(0.9, &[hash("02")]), &other, Assert),

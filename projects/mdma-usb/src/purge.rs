@@ -9,7 +9,8 @@
 //!    recording holds its takes; so does an owner this node cannot place (never guessed away).
 //!
 //! What stays: the take facts and the import records (so a card import keeps skipping the
-//! recording), and the covers. Masters under the old naming (`cache/<master key>.flac`, which
+//! recording), and the covers (the shared cover store, ADR-042, is only ever pruned by the
+//! library). Masters under the old naming (`cache/<master key>.flac`, which
 //! belonged to no recording the name could tell) are deleted by the sweep at start, whatever
 //! state their recording is in.
 //!
@@ -459,7 +460,10 @@ mod tests {
         fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
             let layout = TakeLayout::new(dir.path());
-            for sub in [layout.takes(), layout.cache(), layout.covers()] {
+            // The temp dir stands for the music root too: its `covers/` is the shared cover
+            // store (ADR-042), which a purge leaves be.
+            let covers = cover_store::CoverStore::under_music(dir.path());
+            for sub in [layout.takes(), layout.cache(), covers.dir().to_path_buf()] {
                 fs::create_dir_all(sub).unwrap();
             }
             let library = Arc::new(FakeLibrary::new());
@@ -482,6 +486,11 @@ mod tests {
 
         fn layout(&self) -> TakeLayout {
             TakeLayout::new(self.dir.path())
+        }
+
+        /// The shared cover store of this fixture's node (see `new`).
+        fn covers(&self) -> cover_store::CoverStore {
+            cover_store::CoverStore::under_music(self.dir.path())
         }
 
         /// A purger over this fixture's store, slot and lock, asking `library`.
@@ -687,7 +696,7 @@ mod tests {
             f.master(1, 0xcd, 4),
         ];
         let others = [f.export(2, 0xaa, 3), f.master(2, 0xcd, 3)];
-        let cover = f.layout().covers().join("abc.jpg");
+        let cover = f.covers().dir().join("abc.jpg");
         fs::write(&cover, b"c").unwrap();
         let hidden = f.layout().cache().join(format!(".{}.tmp", id(1)));
         fs::write(&hidden, b"h").unwrap();
@@ -724,9 +733,7 @@ mod tests {
             cache.join(format!(".{}.flac", "ab".repeat(32))),
             cache.join(format!("{}.mp3", "ab".repeat(32))),
             cache.join(format!("{}.flac", "AB".repeat(32))),
-            f.layout()
-                .covers()
-                .join(format!("{}.flac", "ab".repeat(32))),
+            f.covers().dir().join(format!("{}.flac", "ab".repeat(32))),
             f.layout().takes().join(format!("{}.flac", "ee".repeat(32))),
         ];
         for path in &kept {

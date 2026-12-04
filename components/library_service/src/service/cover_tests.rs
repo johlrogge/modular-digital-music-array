@@ -1,7 +1,7 @@
 //! Tests of the cover heal: a cover is present when the track has a `CoverArtPath` fact
 //! and that file exists; the rest is repaired (fact, no file) or extracted (no fact).
 
-use super::tests::{make_empty_service, FIXTURE_S16_L8};
+use super::tests::{make_empty_service, new_acid, service_over, FIXTURE_S16_L8};
 use super::*;
 use lofty::{MimeType, Picture, PictureType, Tag, TagExt, TagType, TaggedFileExt};
 use pretty_assertions::assert_eq;
@@ -236,6 +236,38 @@ fn tracks_sharing_a_cover_path_are_one_repair_and_the_first_blob_with_art_wins()
         std::fs::read(service.music_dir.join("cover-art/shared.jpg")).unwrap(),
         ART
     );
+}
+
+#[test]
+fn the_start_adopts_the_recordings_covers_into_the_cover_store() {
+    let music = tempfile::tempdir().unwrap();
+    let (_acid, addrs) = new_acid();
+    let legacy = music.path().join("recordings/covers");
+    std::fs::create_dir_all(&legacy).unwrap();
+    let image = b"\x89PNG\r\n\x1a\n a recording's cover".to_vec();
+    let hash = audio_hash::content_hash_reader(&image[..]).unwrap();
+    let name = format!("{}.png", hash.hex());
+    std::fs::write(legacy.join(&name), &image).unwrap();
+    let odd = legacy.join(format!("{}.png", "ab".repeat(32)));
+    std::fs::write(&odd, &image).unwrap();
+
+    let _service = service_over(music.path(), &addrs, ConversionConfig::default());
+
+    // The matching file moved; the one that does not hash to its name stayed.
+    assert_eq!(file_names(&music.path().join("covers")), vec![name.clone()]);
+    assert_eq!(
+        std::fs::read(music.path().join("covers").join(&name)).unwrap(),
+        image
+    );
+    assert_eq!(
+        file_names(&legacy),
+        [odd.file_name().unwrap().to_string_lossy().into_owned()]
+    );
+
+    // A restart finds nothing more to do.
+    let _again = service_over(music.path(), &addrs, ConversionConfig::default());
+    assert_eq!(file_names(&music.path().join("covers")), [name]);
+    assert!(odd.is_file());
 }
 
 #[test]

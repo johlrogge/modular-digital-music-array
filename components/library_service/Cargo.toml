@@ -18,6 +18,7 @@ chrono = "0.4"
 thiserror = "1.0"
 
 # Internal components
+cover-store = { workspace = true }
 library-search = { workspace = true }
 library-projection = { workspace = true }
 playlist-edit = { workspace = true }

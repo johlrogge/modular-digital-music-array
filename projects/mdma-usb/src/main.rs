@@ -1,5 +1,6 @@
 use clap::Parser;
 use color_eyre::Result;
+use cover_store::CoverStore;
 use std::sync::Arc;
 
 mod bin;
@@ -75,6 +76,11 @@ struct Args {
     /// creates it). Outside `/music/blobs` and `/music/inbox`, so no library sweep sees it.
     #[arg(long, default_value = "/music/recordings")]
     recordings_root: PathBuf,
+
+    /// The shared cover store (ADR-042), where covers are found by their hash. The library adopts
+    /// the old `recordings/covers` into it at start; the package's INSTALL creates it.
+    #[arg(long, default_value = "/music/covers")]
+    covers_dir: PathBuf,
 }
 
 fn main() -> Result<()> {
@@ -110,7 +116,7 @@ fn main() -> Result<()> {
     // sweep of what an import that died left in `staging/`), so a store that cannot be opened
     // fails that import and not this service, which still lists and registers media.
     let layout = TakeLayout::new(args.recordings_root);
-    let covers_layout = layout.clone();
+    let covers = CoverStore::new(args.covers_dir);
     let render_layout = layout.clone();
     let bin_layout = layout.clone();
     // The encoder asks playback, per take, how much of the machine it may use.
@@ -168,6 +174,7 @@ fn main() -> Result<()> {
         Arc::new(RenderJob::new(
             Arc::clone(&library),
             render_layout,
+            covers.clone(),
             render_budget,
         )),
         Arc::clone(&slot),
@@ -178,7 +185,7 @@ fn main() -> Result<()> {
     bin.start_sweep();
     let recordings = RecordingsHandlers {
         bin,
-        metadata: MetadataWriter::new(library, covers_layout),
+        metadata: MetadataWriter::new(library, covers),
         renders,
         imports,
     };

@@ -162,6 +162,7 @@ mod tests {
     use crate::register::testing::FixedMint;
     use crate::render::worker::RenderSupervisor;
     use crate::render::RenderJob;
+    use cover_store::CoverStore;
     use pretty_assertions::assert_eq;
     use recorder_import::riff::testing::{take, DR40X_FORMAT};
     use recorder_import::RecorderProfile;
@@ -224,7 +225,7 @@ mod tests {
                     ),
                     metadata: MetadataWriter::new(
                         library.clone(),
-                        TakeLayout::new(recordings_dir.path()),
+                        CoverStore::under_music(recordings_dir.path()),
                     ),
                     bin: RecordingBin::new(
                         library.clone(),
@@ -235,6 +236,7 @@ mod tests {
                         Arc::new(RenderJob::new(
                             library.clone(),
                             TakeLayout::new(recordings_dir.path()),
+                            CoverStore::under_music(recordings_dir.path()),
                             crate::render::testing::quiet(),
                         )),
                         Arc::clone(&slot),

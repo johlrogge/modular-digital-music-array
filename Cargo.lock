@@ -3269,6 +3269,17 @@ version = "0.1.0"
 source = "git+https://github.com/johlrogge/corsett.git?rev=bf16c1aa2e8d6ba1f833e33009f2deecadc3ee26#bf16c1aa2e8d6ba1f833e33009f2deecadc3ee26"
 
 [[package]]
+name = "cover-store"
+version = "0.50.1"
+dependencies = [
+ "audio-hash",
+ "music-primitives",
+ "pretty_assertions",
+ "tempfile",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "cpal"
 version = "0.17.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5799,6 +5810,7 @@ dependencies = [
  "audio-hash",
  "audio-metadata",
  "chrono",
+ "cover-store",
  "event-protocol",
  "libc",
  "library-ingestion",
@@ -6243,6 +6255,7 @@ dependencies = [
  "client-facts",
  "color-eyre",
  "colored",
+ "cover-store",
  "dirs",
  "event-protocol",
  "fact-replica",
@@ -6319,6 +6332,7 @@ dependencies = [
  "axum",
  "clap",
  "color-eyre",
+ "cover-store",
  "event-protocol",
  "flate2",
  "futures",
@@ -6451,6 +6465,7 @@ dependencies = [
  "chrono",
  "clap",
  "color-eyre",
+ "cover-store",
  "device-registry",
  "libc",
  "library-ipc-client",

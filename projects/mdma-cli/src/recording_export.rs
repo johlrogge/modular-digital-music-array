@@ -1524,7 +1524,7 @@ mod tests {
             RenderError::NoParts,
             RenderError::RecordingNotFound { id: recording_id() },
             RenderError::CoverNotFound {
-                hash: library_ipc_client::CanonicalHash::from_sha256([2; 32]),
+                hash: library_ipc_client::CanonicalHash::from_sha256([2; 32]).into(),
             },
             RenderError::Unrenderable {
                 message: "the parts differ in format".into(),
@@ -2102,7 +2102,7 @@ mod tests {
             RenderError::RecordingNotFound { id: recording_id() },
             RenderError::NoParts,
             RenderError::CoverNotFound {
-                hash: library_ipc_client::CanonicalHash::from_sha256([2; 32]),
+                hash: library_ipc_client::CanonicalHash::from_sha256([2; 32]).into(),
             },
             RenderError::CoverUnsupported {
                 format: "wav".into(),

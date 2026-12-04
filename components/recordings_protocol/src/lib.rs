@@ -10,7 +10,7 @@
 // depending on the crates that define them.
 pub use audio_transcoder::ExportFormat;
 use chrono::{DateTime, Utc};
-use music_primitives::{CanonicalHash, RecordingId};
+use music_primitives::{CanonicalHash, CoverHash, RecordingId};
 pub use playback_primitives::{Gain, Normalize};
 pub use recordings_facts::{ExportKey, RecordingMetadata, StoredAs, TakeName};
 use serde::{Deserialize, Serialize};
@@ -368,7 +368,7 @@ pub enum RenderError {
     PartNotReady { take: CanonicalHash, reason: String },
     /// The recording's cover names an image the node does not hold.
     #[error("the node holds no cover image {hash}")]
-    CoverNotFound { hash: CanonicalHash },
+    CoverNotFound { hash: CoverHash },
     #[error(
         "{format} files cannot carry a cover image; take the cover off or choose another format"
     )]
@@ -470,7 +470,7 @@ pub enum MetadataError {
     NothingToSet,
     /// The cover's hash names no image the node holds: it was never uploaded, or is gone.
     #[error("the node holds no cover image {hash}; upload it first")]
-    CoverNotFound { hash: CanonicalHash },
+    CoverNotFound { hash: CoverHash },
     #[error("the library refused or could not be reached: {message}")]
     Library { message: String },
 }
@@ -934,7 +934,7 @@ mod tests {
             },
             RecordingsResponse::MetadataRefused {
                 error: MetadataError::CoverNotFound {
-                    hash: CanonicalHash::from_sha256([0xcd; 32]),
+                    hash: CoverHash::from(CanonicalHash::from_sha256([0xcd; 32])),
                 },
             },
             RecordingsResponse::MetadataRefused {
@@ -1441,7 +1441,9 @@ mod tests {
                 take: take.clone(),
                 reason: "it is stored as a WAV".into(),
             },
-            RenderError::CoverNotFound { hash: take },
+            RenderError::CoverNotFound {
+                hash: CoverHash::from(CanonicalHash::from_sha256([2; 32])),
+            },
             RenderError::CoverUnsupported {
                 format: "wav".into(),
             },

@@ -645,6 +645,28 @@ fn retry_while_unreachable<T>(
     )
 }
 
+/// Move `<music>/recordings/covers` into the cover store (`<music>/covers`) and log what was
+/// done (ADR-042). Files that do not hash to their name stay where they are and are warned of;
+/// nothing here fails the start. Running it again finds nothing to do.
+fn adopt_recordings_covers(music_dir: &Path) {
+    let legacy = music_dir.join("recordings").join("covers");
+    let report = cover_store::CoverStore::under_music(music_dir).adopt_dir(&legacy);
+    tracing::info!(
+        adopted = report.adopted,
+        deduplicated = report.deduplicated,
+        mismatched = report.mismatched.len(),
+        failed = report.failed.len(),
+        legacy = %legacy.display(),
+        "Adopted the recordings covers into the cover store"
+    );
+    for path in &report.mismatched {
+        tracing::warn!(path = %path.display(), "Cover does not hash to its name; left where it is");
+    }
+    for (path, error) in &report.failed {
+        tracing::warn!(path = %path.display(), %error, "Cover could not be adopted");
+    }
+}
+
 impl LibraryService {
     /// Create a new library service. `version` is the release version of the binary
     /// hosting it (ADR-020).
@@ -773,6 +795,11 @@ impl LibraryService {
             #[cfg(test)]
             duplicate_pre_write_hook: Mutex::new(None),
         });
+
+        // The covers of recordings now live in the shared cover store (ADR-042); the ones
+        // mdma-usb and the console kept under `recordings/covers` move in before anything is
+        // answered, so a `recordings.cover` fact never names a file that is in neither place.
+        adopt_recordings_covers(&service.music_dir);
 
         // Backfill Format facts for tracks that don't have one yet
         service.backfill_format_facts(&loaded.has_format);
