@@ -93,7 +93,7 @@ fn recording_line(recording: &RecordingInfo) -> String {
         .title
         .as_ref()
         .map_or(String::new(), |title| format!("  {title}"));
-    // Only the bin lists a purged recording: its audio was freed, and `restore` brings it back
+    // Only the bin lists a purged recording: its audio was deleted, and `restore` can bring it back
     // from the card.
     let purged = match recording.state {
         RecordingState::Purged => "  (purged: audio gone)",
@@ -242,7 +242,7 @@ impl ImportArgs {
 }
 
 /// Ask the source `name` `request` and read its answer: an error answer is the failure.
-fn ask_import(
+pub(crate) fn ask_import(
     source: &SourceClient,
     name: &SourceName,
     request: RecordingsRequest,
@@ -314,6 +314,12 @@ impl Sleeper for Pace {
 /// The hints for an import the node reports on: to run it again is to import what it is of (the
 /// card is not reported, so it is not repeated).
 fn of_status(hints: ImportCommand, status: &ImportStatus) -> ImportCommand {
+    if let Some(id) = status.restoring() {
+        // The restore's own name is not reported: the start of its id stands for it.
+        let id_text = id.to_string();
+        let short: String = id_text.chars().take(SHORT_ID_LEN).collect();
+        return hints.with_restoring(id, &short);
+    }
     match status.selection() {
         Some(take) => hints.with_selection(None, take),
         None => hints,
@@ -385,6 +391,9 @@ fn run_import(
 /// with or without .wav, and the whole recording follows (every file a long recording was split
 /// into). The rest of the card is left for a later import without --take. A node too old to
 /// know --take refuses it; it never imports the whole card instead.
+/// A recording that is in the bin (moved there or purged) is left alone, with every file of it,
+/// new continuations included: the import lists such chains and the command that brings the
+/// recording back (`mdma recordings restore`).
 ///
 /// # Examples
 ///
@@ -484,8 +493,8 @@ pub(crate) fn delete(id: DeleteRefArg, ctx: &Ctx) -> Result<()> {
 /// List the recordings in the bin
 ///
 /// The same lines as `mdma recordings list`, for the recordings that were moved to the bin with
-/// `mdma recordings delete`. A recording marked (purged: audio gone) has had its audio freed; it
-/// comes back from its card.
+/// `mdma recordings delete`. A recording marked (purged: audio gone) has had its audio deleted; it
+/// can come back only if the original card still holds the files.
 ///
 /// # Examples
 ///
@@ -501,10 +510,9 @@ pub(crate) fn bin(json: JsonArg, ctx: &Ctx) -> Result<()> {
 /// Bring a recording back from the bin
 ///
 /// A recording that was moved to the bin with `mdma recordings delete` is listed again, as it
-/// was. Name it by the start of its id, as `mdma recordings bin` shows it.
-///
-/// A recording whose audio was purged comes back from its card. Restoring it that way is not
-/// available yet: the node refuses it and says which card it came from.
+/// was. Name it by the start of its id, as `mdma recordings bin` shows it. If its audio was
+/// purged, it can only come back if the original card still holds every file: attach the card
+/// and run restore.
 ///
 /// # Examples
 ///
@@ -852,6 +860,8 @@ mod tests {
             started_at: "2026-12-02T10:00:00Z".parse().unwrap(),
             last_done: None,
             selection: None,
+            skipped: vec![],
+            restoring: None,
         }
     }
 
@@ -868,6 +878,8 @@ mod tests {
             finished_at: "2026-12-02T11:58:10Z".parse().unwrap(),
             last_done: None,
             selection: None,
+            skipped: vec![],
+            restoring: None,
         }
     }
 

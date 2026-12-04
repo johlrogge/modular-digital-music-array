@@ -692,7 +692,8 @@ pub enum RecordingState {
     Active,
     /// In the bin: hidden from `ListRecordings`, listed by `ListBinnedRecordings`; nothing deleted.
     Binned,
-    /// Its audio was freed: hidden like a binned one, and restorable from the card.
+    /// Its audio was deleted for good: hidden like a binned one; a restore can re-import it only
+    /// if the original card still holds the files.
     Purged,
     /// A state a newer node reports that this client does not know. Never treated as active:
     /// a client shows it as it is and writes nothing about the recording.

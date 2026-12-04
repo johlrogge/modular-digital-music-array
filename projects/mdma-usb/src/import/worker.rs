@@ -8,13 +8,15 @@
 //! next starts, so a client that looks later still learns how it ended.
 
 use super::control::ImportControl;
-use super::{Aborted, ImportTarget, Importer, Observer, Step};
+use super::{Aborted, ImportTarget, Importer, Observer, Scope, Step};
 use crate::exclusion::{spawn_job, Job, JobSlot};
 use crate::hardware::Hardware;
 use crate::table::DeviceTable;
+use music_primitives::RecordingId;
 use recorder_import::TakeName;
+use recordings_facts::SourceDevice;
 use recordings_protocol::{
-    ImportError, ImportProgress, ImportStatus, RecordingsRequest, RecordingsResponse,
+    BinError, ImportError, ImportProgress, ImportStatus, RecordingsRequest, RecordingsResponse,
 };
 use std::sync::{Arc, Mutex, MutexGuard};
 use storage_primitives::ByteSize;
@@ -127,6 +129,44 @@ impl<H: Hardware + 'static> ImportSupervisor<H> {
         device: Option<DeviceRef>,
         selection: Option<TakeName>,
     ) -> Result<ImportStatus, ImportError> {
+        let scope = selection.map_or(Scope::Card, Scope::Recording);
+        self.launch(|table| select(table, device.as_ref()), scope)
+    }
+
+    /// Restore the purged recording `id`: re-import its parts from the card it came from (the
+    /// card of the recorder `origin`, when the library states one), into the same recording. A
+    /// job like an import: it holds the job slot, answers with it running, and is followed through
+    /// the import status. Refused as `JobRunning` while a job runs, and as `PurgedNeedsCard`
+    /// (naming `device_name`) while the card is not attached.
+    pub fn restore(
+        &self,
+        id: RecordingId,
+        origin: Option<SourceDevice>,
+        device_name: Option<String>,
+    ) -> RecordingsResponse {
+        match self.launch(|table| select_origin(table, origin), Scope::Restore(id)) {
+            Ok(status) => RecordingsResponse::ImportStatus { status },
+            Err(ImportError::AlreadyRunning | ImportError::RenderRunning) => {
+                RecordingsResponse::BinRefused {
+                    error: BinError::JobRunning,
+                }
+            }
+            Err(ImportError::NoRecorderAttached | ImportError::NotRegistered { .. }) => {
+                RecordingsResponse::BinRefused {
+                    error: BinError::PurgedNeedsCard { id, device_name },
+                }
+            }
+            Err(error) => RecordingsResponse::Error { error },
+        }
+    }
+
+    /// Claim the job slot, choose the card with `choose`, and run the import (of one recording of
+    /// the card, or the restore of a purged recording, as `scope` says) in the background.
+    fn launch(
+        &self,
+        choose: impl FnOnce(&DeviceTable) -> Result<ImportTarget, ImportError>,
+        scope: Scope,
+    ) -> Result<ImportStatus, ImportError> {
         // A running import is the answer whatever else is the matter.
         if self.control.is_running() {
             return Err(ImportError::AlreadyRunning);
@@ -138,7 +178,7 @@ impl<H: Hardware + 'static> ImportSupervisor<H> {
                 Job::Import => ImportError::AlreadyRunning,
                 Job::Render => ImportError::RenderRunning,
             })?;
-        let target = select(&self.table, device.as_ref())?;
+        let target = choose(&self.table)?;
         let Some(running) = self.control.begin(&target.disk) else {
             return Err(ImportError::AlreadyRunning);
         };
@@ -155,7 +195,9 @@ impl<H: Hardware + 'static> ImportSupervisor<H> {
             failed: Vec::new(),
             started_at: self.importer.now(),
             last_done: None,
-            selection,
+            selection: scope.selection(),
+            skipped: Vec::new(),
+            restoring: scope.restoring(),
         });
         *self.status() = started.clone();
 
@@ -175,7 +217,7 @@ impl<H: Hardware + 'static> ImportSupervisor<H> {
                     status: observed,
                     hook,
                 };
-                importer.run_selected(&target, selection.as_ref(), &control, &observer)
+                importer.run(&target, scope, &control, &observer)
             },
             move |result| {
                 let result = result.unwrap_or_else(|| ImportStatus::Failed {
@@ -208,13 +250,6 @@ impl<H: Hardware + 'static> ImportSupervisor<H> {
 /// The card to import: the one `device` names, or the one registered recorder's card attached.
 fn select(table: &DeviceTable, device: Option<&DeviceRef>) -> Result<ImportTarget, ImportError> {
     let entries = table.entries();
-    let is_recorder = |entry: &DeviceEntry| {
-        matches!(
-            &entry.state,
-            DeviceState::Registered { registration }
-                if matches!(registration.role, Role::Recordings { .. })
-        )
-    };
     let entry = match device {
         Some(device) => {
             let entry = resolve(&entries, device).map_err(|e| match e {
@@ -269,6 +304,45 @@ fn select(table: &DeviceTable, device: Option<&DeviceRef>) -> Result<ImportTarge
             }
         }
     };
+    target_of(table, entry)
+}
+
+/// Whether the entry is a registered recorder's card.
+fn is_recorder(entry: &DeviceEntry) -> bool {
+    matches!(
+        &entry.state,
+        DeviceState::Registered { registration }
+            if matches!(registration.role, Role::Recordings { .. })
+    )
+}
+
+/// The card a purged recording came from: the attached, registered recorder whose marker is
+/// `origin`; the one registered recorder's card when the recording does not say. Another
+/// recorder's card is not it: with none attached the answer is `NoRecorderAttached`.
+fn select_origin(
+    table: &DeviceTable,
+    origin: Option<SourceDevice>,
+) -> Result<ImportTarget, ImportError> {
+    let Some(origin) = origin else {
+        return select(table, None);
+    };
+    let entries = table.entries();
+    let entry = entries.iter().find(|entry| {
+        is_recorder(entry)
+            && matches!(
+                &entry.state,
+                DeviceState::Registered { registration }
+                    if SourceDevice::from(registration.id) == origin
+            )
+    });
+    match entry {
+        Some(entry) => target_of(table, entry),
+        None => Err(ImportError::NoRecorderAttached),
+    }
+}
+
+/// The medium of a registered recorder's `entry`, as it is looked at now.
+fn target_of(table: &DeviceTable, entry: &DeviceEntry) -> Result<ImportTarget, ImportError> {
     let DeviceState::Registered { registration } = &entry.state else {
         unreachable!("is_recorder checked above");
     };
@@ -818,6 +892,198 @@ mod tests {
             panic!("expected Finished, got {:?}", status(&supervisor));
         };
         assert_eq!((summary.takes_done, summary.takes_known), (3, 1));
+    }
+
+    // ---- the restore of a purged recording is a job
+
+    use crate::import::testing::{parts_of, purge, recording_id, state_of};
+    use library_ipc_protocol::RecordingState;
+
+    /// Import the whole card and purge its first recording: the one a restore brings back.
+    fn rig_with_a_purged_recording() -> (Rig, ImportSupervisor<FakeHardware>, RecordingId) {
+        let rig = Rig::new(&two_recordings());
+        let supervisor = rig.supervisor();
+        running(start(&supervisor));
+        assert!(rig.control.wait_until_idle(LONG));
+        let id = recording_id(&rig, "260314_0098.wav");
+        purge(&rig, id);
+        (rig, supervisor, id)
+    }
+
+    /// The restore of `id` from the recorder the rig's card is.
+    fn restore(supervisor: &ImportSupervisor<FakeHardware>, id: RecordingId) -> RecordingsResponse {
+        supervisor.restore(
+            id,
+            Some(SourceDevice::from(crate::import::testing::device_id())),
+            Some("DR-40X".to_string()),
+        )
+    }
+
+    fn refused(error: BinError) -> RecordingsResponse {
+        RecordingsResponse::BinRefused { error }
+    }
+
+    #[test]
+    fn restoring_a_purged_recording_starts_a_job_that_the_import_status_follows() {
+        let (rig, supervisor, id) = rig_with_a_purged_recording();
+        let parts = parts_of(&rig, id);
+        let progress = running(restore(&supervisor, id));
+        assert_eq!(progress.restoring, Some(id));
+        assert_eq!(progress.device_name, "DR-40X");
+        // The status that answers the start already says what the job is of.
+        assert_eq!(ImportStatus::Running(progress).restoring(), Some(id));
+
+        assert!(rig.control.wait_until_idle(LONG));
+        let ImportStatus::Finished(summary) = status(&supervisor) else {
+            panic!("expected Finished, got {:?}", status(&supervisor));
+        };
+        assert_eq!((summary.takes_done, summary.restoring), (3, Some(id)));
+        assert_eq!(state_of(&rig, id), RecordingState::Active);
+        assert_eq!(parts_of(&rig, id), parts);
+        assert_eq!(rig.takes_on_disk().len(), 4);
+        // The slot is free again: the next job may start.
+        assert!(rig.slot.claim(Job::Render).is_ok());
+    }
+
+    #[test]
+    fn a_restore_without_its_card_is_refused_naming_the_recorder_and_starts_nothing() {
+        let (rig, _, id) = rig_with_a_purged_recording();
+        // A node that sees no card at all.
+        let blind = ImportSupervisor::new(
+            Arc::clone(&rig.importer),
+            DeviceTable::default(),
+            Arc::clone(&rig.control),
+            Arc::clone(&rig.slot),
+        );
+        let writes = rig.library.writes().len();
+        assert_eq!(
+            restore(&blind, id),
+            refused(BinError::PurgedNeedsCard {
+                id,
+                device_name: Some("DR-40X".into())
+            })
+        );
+        assert_eq!(status(&blind), ImportStatus::Idle);
+        assert!(!rig.control.is_running());
+        assert!(rig.slot.claim(Job::Render).is_ok(), "the slot was not kept");
+        assert_eq!(rig.library.writes().len(), writes);
+        assert_eq!(state_of(&rig, id), RecordingState::Purged);
+    }
+
+    #[test]
+    fn another_recorders_card_is_not_the_card_a_recording_came_from() {
+        let (rig, supervisor, id) = rig_with_a_purged_recording();
+        let elsewhere = SourceDevice::new(uuid::Uuid::from_u128(9));
+        assert_eq!(
+            supervisor.restore(id, Some(elsewhere), Some("Stage".into())),
+            refused(BinError::PurgedNeedsCard {
+                id,
+                device_name: Some("Stage".into())
+            })
+        );
+        assert!(!rig.control.is_running());
+        assert_eq!(state_of(&rig, id), RecordingState::Purged);
+    }
+
+    #[test]
+    fn a_restore_while_an_import_runs_is_refused_and_the_import_is_untouched() {
+        let rig = Rig::new(&two_recordings());
+        let (hold, held, go) = gate(Step::Encoded, "260314_0098.wav");
+        let supervisor = rig.supervisor().with_hook(hold);
+        running(start(&supervisor));
+        held.recv().unwrap();
+
+        let id = RecordingId::new(uuid::Uuid::from_u128(7));
+        assert_eq!(restore(&supervisor, id), refused(BinError::JobRunning));
+        let ImportStatus::Running(progress) = status(&supervisor) else {
+            panic!("expected the import to run on");
+        };
+        assert_eq!(progress.restoring, None);
+        go.send(()).unwrap();
+        assert!(rig.control.wait_until_idle(LONG));
+        let ImportStatus::Finished(summary) = status(&supervisor) else {
+            panic!("expected Finished, got {:?}", status(&supervisor));
+        };
+        assert_eq!((summary.takes_done, summary.restoring), (4, None));
+    }
+
+    #[test]
+    fn a_restore_while_a_restore_runs_is_refused_and_nothing_else_starts() {
+        let (rig, _, id) = rig_with_a_purged_recording();
+        let (hold, held, go) = gate(Step::Encoded, "260314_0098.wav");
+        let supervisor = rig.supervisor().with_hook(hold);
+        running(restore(&supervisor, id));
+        held.recv().unwrap();
+
+        assert_eq!(restore(&supervisor, id), refused(BinError::JobRunning));
+        assert_eq!(
+            start(&supervisor),
+            RecordingsResponse::Error {
+                error: ImportError::AlreadyRunning
+            }
+        );
+        let ImportStatus::Running(progress) = status(&supervisor) else {
+            panic!("expected the first restore to run on");
+        };
+        assert_eq!(progress.restoring, Some(id));
+        go.send(()).unwrap();
+        assert!(rig.control.wait_until_idle(LONG));
+        assert_eq!(state_of(&rig, id), RecordingState::Active);
+    }
+
+    #[test]
+    fn a_restore_while_a_render_runs_is_refused_and_writes_nothing() {
+        let (rig, supervisor, id) = rig_with_a_purged_recording();
+        let render = rig.slot.claim(Job::Render).unwrap();
+        let writes = rig.library.writes().len();
+        assert_eq!(restore(&supervisor, id), refused(BinError::JobRunning));
+        assert_eq!(rig.library.writes().len(), writes);
+        assert!(!rig.control.is_running(), "no import was begun");
+        drop(render);
+        // Once the render has ended the restore runs.
+        running(restore(&supervisor, id));
+        assert!(rig.control.wait_until_idle(LONG));
+        assert_eq!(state_of(&rig, id), RecordingState::Active);
+    }
+
+    #[test]
+    fn the_handlers_route_a_purged_restore_to_the_import_job_and_a_binned_one_to_the_bin() {
+        use crate::bin::RecordingBin;
+        use crate::handlers::RecordingsHandlers;
+        use crate::metadata::MetadataWriter;
+        use crate::render::worker::RenderSupervisor;
+        let (rig, supervisor, id) = rig_with_a_purged_recording();
+        let handlers = RecordingsHandlers {
+            imports: supervisor,
+            metadata: MetadataWriter::new(rig.library.clone(), rig.layout()),
+            bin: RecordingBin::new(rig.library.clone()),
+            renders: RenderSupervisor::new(
+                Arc::new(crate::render::RenderJob::new(
+                    rig.library.clone(),
+                    rig.layout(),
+                    crate::render::testing::quiet(),
+                )),
+                Arc::clone(&rig.slot),
+            ),
+        };
+        let RecordingsResponse::ImportStatus {
+            status: ImportStatus::Running(progress),
+        } = handlers.handle(RecordingsRequest::Restore { id })
+        else {
+            panic!("expected the restore to run as an import");
+        };
+        assert_eq!(progress.restoring, Some(id));
+        assert!(rig.control.wait_until_idle(LONG));
+        assert_eq!(state_of(&rig, id), RecordingState::Active);
+
+        // The other recording is binned and restored by facts alone, with no job.
+        let lone = recording_id(&rig, "260314_0102.wav");
+        crate::import::testing::state_fact(&rig, lone, music_facts::Lifecycle::Binned);
+        assert_eq!(
+            handlers.handle(RecordingsRequest::Restore { id: lone }),
+            RecordingsResponse::Restored { id: lone }
+        );
+        assert!(!rig.control.is_running());
     }
 
     /// Two registered recorders' cards, in readers `sda` and `sdb`, and a third that is not.

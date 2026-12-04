@@ -105,10 +105,13 @@ pub enum RecordingsRequest {
     /// A request of its own, and so is `Restore`: a node that predates the bin cannot parse it
     /// and refuses it as unsupported, so a delete is never read as another request.
     Bin { id: RecordingId },
-    /// Bring a recording back from the bin. A binned one is restored by one fact; restoring a
-    /// purged one (its audio is gone, and comes back from the card) is a later slice and is
-    /// refused as `BinError::PurgedNeedsCard`. Answered with `RecordingsResponse::Restored` or
-    /// `BinRefused`.
+    /// Bring a recording back from the bin. A binned one is restored by one fact, answered with
+    /// `RecordingsResponse::Restored`. A purged one (its audio is gone) is re-imported from the
+    /// card it came from, into the same recording: that is an import job, which holds the node's
+    /// one job slot, and the answer is `RecordingsResponse::ImportStatus` (the job then running)
+    /// that `GetImportStatus` goes on to report; the recording is stated `Restored` last, once
+    /// every part is back. Refused as `BinRefused`: `JobRunning` while another job runs,
+    /// `PurgedNeedsCard` when the recorder's card is not attached.
     Restore { id: RecordingId },
     /// Start rendering one recording to a file in `format`, its parts joined and `normalize`d
     /// (ADR-039 §7, §9): a FLAC master, then the export of it. One job runs at a time, and not
@@ -315,6 +318,12 @@ pub enum RenderError {
     Environment { message: String },
 }
 
+/// Why a part's audio cannot be stored as the take it was: the encoder is not the one that made
+/// the take, so the same WAV no longer comes out as the same FLAC. Running again cannot help.
+/// Said by the node in a part's failure, and recognised by the client to leave the "run again"
+/// hint out.
+pub const ENCODER_CHANGED: &str = "the encoder has changed since it was imported; this recording cannot be restored from the card";
+
 /// The card a purged recording comes back from, in words: the recorder's name when known.
 fn card_text(device_name: &Option<String>) -> String {
     match device_name {
@@ -333,17 +342,17 @@ pub enum BinError {
     #[error("the recording {id} is not in the bin")]
     NotBinned { id: RecordingId },
     /// A job that holds the node's one slot stops this (restoring a purged recording re-imports
-    /// it, and a purge frees disk; both come with the later slices). Binning, and restoring a
-    /// binned recording, touch no bytes and never wait for a job.
+    /// it, and a purge frees disk). Binning, and restoring a binned recording, touch no bytes and
+    /// never wait for a job.
     #[error("an import or a render is running; try again when it has ended")]
     JobRunning,
-    /// The recording's audio was purged: it comes back from its card, which restoring it will
-    /// re-import (a later slice; until then this is refused).
+    /// The recording's audio was purged: restoring it re-imports it from its card, which is not
+    /// attached.
     ///
     /// `device_name` is the recorder the recording came from (its origin's name), when the library
-    /// states one: "restoring it from <device> is not available yet" (D3 words it as "attach <device> and run restore again"). Absent from a node that does not say.
+    /// states one. Absent from a node that does not say.
     #[error(
-        "the audio of the recording {id} was purged; restoring it from {} is not available yet",
+        "the audio of the recording {id} was purged; attach {} and run restore again",
         card_text(.device_name)
     )]
     PurgedNeedsCard {
@@ -353,6 +362,11 @@ pub enum BinError {
     },
     #[error("the library refused or could not be reached: {message}")]
     Library { message: String },
+    /// A refusal a newer node reports that this client does not know: said as it is, never
+    /// guessed to be another.
+    #[serde(other)]
+    #[error("an error this mdma does not know; update it")]
+    Unknown,
 }
 
 /// Why a `SetMetadata` was not written.
@@ -407,6 +421,18 @@ impl ImportStatus {
                 .and_then(|progress| progress.selection.as_ref()),
         }
     }
+
+    /// The purged recording the job restores, if it is a restore and not an import.
+    pub fn restoring(&self) -> Option<RecordingId> {
+        match self {
+            ImportStatus::Idle => None,
+            ImportStatus::Running(progress) | ImportStatus::Stopped(progress) => progress.restoring,
+            ImportStatus::Finished(summary) => summary.restoring,
+            ImportStatus::Failed { progress, .. } => {
+                progress.as_ref().and_then(|progress| progress.restoring)
+            }
+        }
+    }
 }
 
 /// How far a running import has come.
@@ -442,6 +468,38 @@ pub struct ImportProgress {
     /// from a node that does not report it, and then read as the whole card.
     #[serde(default, with = "optional_take_name_text")]
     pub selection: Option<TakeName>,
+    /// The chains the import left alone because their recording is in the bin. Absent from a node
+    /// that does not report it.
+    #[serde(default)]
+    pub skipped: Vec<SkippedChain>,
+    /// The purged recording this import restores (a `Restore`), none for an import of the card.
+    /// Absent from a node that does not report it, and then read as an import.
+    #[serde(default)]
+    pub restoring: Option<RecordingId>,
+}
+
+/// Why a chain of the card was left alone: the state of the recording that holds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkipReason {
+    Binned,
+    /// Its audio was deleted for good; `restore` can re-import it only if the original card still
+    /// holds the files.
+    Purged,
+    /// A state this node does not know (or a reason a newer node reports that this client does
+    /// not).
+    #[serde(other)]
+    Unknown,
+}
+
+/// A chain of the card that an import did not touch, for its recording is in the bin: nothing was
+/// copied or stated of it, and no part was added to that recording. Only `restore` brings it back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedChain {
+    /// The file name of the chain's first part.
+    pub first_part: String,
+    pub recording: RecordingId,
+    pub reason: SkipReason,
 }
 
 /// A take that was imported: what it became and what it cost.
@@ -541,6 +599,12 @@ pub struct ImportSummary {
     /// As [`ImportProgress::selection`].
     #[serde(default, with = "optional_take_name_text")]
     pub selection: Option<TakeName>,
+    /// As [`ImportProgress::skipped`].
+    #[serde(default)]
+    pub skipped: Vec<SkippedChain>,
+    /// As [`ImportProgress::restoring`]: a finished restore says which recording is back.
+    #[serde(default)]
+    pub restoring: Option<RecordingId>,
 }
 
 /// Why an import did not start or did not end well.
@@ -577,10 +641,37 @@ pub enum ImportError {
     ReadFailed { name: String, cause: String },
     #[error("the copy of {name} does not match what was read from the staging area")]
     CopyMismatch { name: String },
+    /// A restore found the card without every part of the purged recording that needs it:
+    /// nothing was copied or stated, the recording is still purged.
+    #[error(
+        "the card does not hold every part of the recording {recording}; missing: {}; nothing was restored",
+        .missing.join(", ")
+    )]
+    RestorePartsMissing {
+        recording: RecordingId,
+        /// The files (or, for a part with no import record, the takes) the card lacks; a file
+        /// that is on the card but could not be read says why in brackets.
+        missing: Vec<String>,
+    },
+    /// A restore ended without the recording back: it is still purged, and running restore again
+    /// continues.
+    #[error("the recording {recording} was not restored: {}", .causes.join("; "))]
+    NotRestored {
+        recording: RecordingId,
+        causes: Vec<String>,
+    },
+    /// A restore of a recording that is not purged (any more): there is nothing to copy back.
+    #[error("the recording {recording} is not purged (any more); there is nothing to restore")]
+    NotPurged { recording: RecordingId },
     #[error("the library refused or could not be reached: {message}")]
     Library { message: String },
     #[error("{message}")]
     Environment { message: String },
+    /// An error a newer node reports that this client does not know: said as it is, never
+    /// guessed to be another.
+    #[serde(other)]
+    #[error("an error this mdma does not know; update it")]
+    Unknown,
 }
 
 #[cfg(test)]
@@ -628,6 +719,8 @@ mod tests {
                 budget: Some(Budget::Quiet),
             }),
             selection: None,
+            skipped: vec![],
+            restoring: None,
         }
     }
 
@@ -901,6 +994,8 @@ mod tests {
             finished_at: "2026-12-02T12:00:00Z".parse().unwrap(),
             last_done: None,
             selection: Some(take_name("260314_0099")),
+            skipped: vec![],
+            restoring: None,
         };
         assert_eq!(
             serde_json::to_value(&summary).unwrap()["selection"],
@@ -1041,6 +1136,8 @@ mod tests {
             finished_at: "2026-12-02T12:00:00Z".parse().unwrap(),
             last_done: progress().last_done,
             selection: None,
+            skipped: vec![],
+            restoring: None,
         };
         round_trip(&summary);
         let mut json = serde_json::to_value(&summary).unwrap();
@@ -1479,7 +1576,7 @@ mod tests {
         assert_eq!(
             named.to_string(),
             format!(
-                "the audio of the recording {id} was purged; restoring it from DR-40X is not available yet"
+                "the audio of the recording {id} was purged; attach DR-40X and run restore again"
             )
         );
         // Without a name (absent on the wire, or none known) it says what it can.
@@ -1494,8 +1591,189 @@ mod tests {
         );
         assert_eq!(
             unnamed.to_string(),
-            format!("the audio of the recording {id} was purged; restoring it from its card is not available yet")
+            format!(
+                "the audio of the recording {id} was purged; attach its card and run restore again"
+            )
         );
+    }
+
+    /// What a node from before the restore of a purged recording reads of an import's error: the
+    /// ones it has, and none of the restore's.
+    #[derive(Debug, Deserialize)]
+    #[serde(tag = "error", rename_all = "snake_case")]
+    #[allow(dead_code)]
+    enum PreRestoreImportError {
+        CardRemoved,
+        AlreadyRunning,
+        Environment { message: String },
+    }
+
+    #[test]
+    fn the_restore_errors_name_the_recording_and_an_older_reader_refuses_them() {
+        let id = the_id();
+        let missing = ImportError::RestorePartsMissing {
+            recording: id,
+            missing: vec!["260314_0098.wav".into(), "260314_0099.wav".into()],
+        };
+        let failed = ImportError::NotRestored {
+            recording: id,
+            causes: vec!["260314_0099.wav: the file is gone from the card".into()],
+        };
+        round_trip(&missing);
+        round_trip(&failed);
+        assert_eq!(
+            serde_json::to_value(&missing).unwrap(),
+            json!({
+                "error": "restore_parts_missing",
+                "recording": id,
+                "missing": ["260314_0098.wav", "260314_0099.wav"],
+            })
+        );
+        assert_eq!(
+            missing.to_string(),
+            format!("the card does not hold every part of the recording {id}; missing: 260314_0098.wav, 260314_0099.wav; nothing was restored")
+        );
+        assert_eq!(
+            failed.to_string(),
+            format!("the recording {id} was not restored: 260314_0099.wav: the file is gone from the card")
+        );
+        // A client from before them cannot read the status that carries one: it fails to parse
+        // and says so, and never takes it for another error.
+        for error in [&missing, &failed] {
+            let status = serde_json::to_value(ImportStatus::Failed {
+                error: error.clone(),
+                progress: None,
+            })
+            .unwrap();
+            let old = serde_json::from_value::<PreRestoreImportError>(status["error"].clone());
+            assert!(
+                old.unwrap_err().to_string().contains("unknown variant"),
+                "{status}"
+            );
+        }
+        // What it does read is unchanged.
+        for old in [
+            json!({"error": "card_removed"}),
+            json!({"error": "already_running"}),
+            json!({"error": "environment", "message": "x"}),
+        ] {
+            serde_json::from_value::<PreRestoreImportError>(old.clone()).unwrap();
+            serde_json::from_value::<ImportError>(old).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_tag_this_client_does_not_know_reads_as_unknown_and_says_to_update() {
+        let said = "an error this mdma does not know; update it";
+        let import: ImportError =
+            serde_json::from_value(json!({"error": "from_the_future"})).unwrap();
+        assert_eq!(import, ImportError::Unknown);
+        assert_eq!(import.to_string(), said);
+        let bin: BinError =
+            serde_json::from_value(json!({"error": "from_the_future", "extra": 1})).unwrap();
+        assert_eq!(bin, BinError::Unknown);
+        assert_eq!(bin.to_string(), said);
+        let reason: SkipReason = serde_json::from_value(json!("from_the_future")).unwrap();
+        assert_eq!(reason, SkipReason::Unknown);
+        // A whole status with such an error is still a status.
+        let status: ImportStatus = serde_json::from_value(json!({
+            "state": "failed",
+            "error": {"error": "from_the_future"},
+            "progress": null,
+        }))
+        .unwrap();
+        assert_eq!(
+            status,
+            ImportStatus::Failed {
+                error: ImportError::Unknown,
+                progress: None
+            }
+        );
+        // The tags it does know are not swallowed.
+        let known: BinError = serde_json::from_value(json!({"error": "job_running"})).unwrap();
+        assert_eq!(known, BinError::JobRunning);
+    }
+
+    #[test]
+    fn a_restore_of_what_is_not_purged_says_so_and_round_trips() {
+        let id = the_id();
+        let error = ImportError::NotPurged { recording: id };
+        round_trip(&error);
+        assert_eq!(
+            error.to_string(),
+            format!("the recording {id} is not purged (any more); there is nothing to restore")
+        );
+    }
+
+    #[test]
+    fn the_skipped_chains_and_the_restored_recording_ride_the_status_and_are_absent_from_an_older_node(
+    ) {
+        let id = the_id();
+        let skipped = vec![
+            SkippedChain {
+                first_part: "260314_0002.wav".into(),
+                recording: id,
+                reason: SkipReason::Binned,
+            },
+            SkippedChain {
+                first_part: "260314_0005.wav".into(),
+                recording: id,
+                reason: SkipReason::Purged,
+            },
+        ];
+        let mut busy = progress();
+        busy.skipped = skipped.clone();
+        busy.restoring = Some(id);
+        round_trip(&busy);
+        let json = serde_json::to_value(&busy).unwrap();
+        assert_eq!(
+            json["skipped"][1],
+            json!({"first_part": "260314_0005.wav", "recording": id, "reason": "purged"})
+        );
+        assert_eq!(json["restoring"], json!(id));
+        assert_eq!(ImportStatus::Running(busy.clone()).restoring(), Some(id));
+        assert_eq!(ImportStatus::Idle.restoring(), None);
+        assert_eq!(ImportStatus::Running(progress()).restoring(), None);
+        assert_eq!(
+            ImportStatus::Failed {
+                error: ImportError::CardRemoved,
+                progress: Some(busy.clone()),
+            }
+            .restoring(),
+            Some(id)
+        );
+        // A node from before both says nothing of them: no skip, an import.
+        let mut old = json;
+        old.as_object_mut().unwrap().remove("skipped");
+        old.as_object_mut().unwrap().remove("restoring");
+        let read: ImportProgress = serde_json::from_value(old).unwrap();
+        assert_eq!((read.skipped, read.restoring), (vec![], None));
+        // The same for a summary.
+        let summary = ImportSummary {
+            device: device(),
+            device_name: "DR-40X".into(),
+            takes_done: 2,
+            takes_known: 0,
+            bytes_done: ByteSize::new(1),
+            failed: vec![],
+            conflicts: vec![],
+            started_at: "2026-12-02T10:00:00Z".parse().unwrap(),
+            finished_at: "2026-12-02T12:00:00Z".parse().unwrap(),
+            last_done: None,
+            selection: None,
+            skipped,
+            restoring: Some(id),
+        };
+        round_trip(&summary);
+        assert_eq!(
+            ImportStatus::Finished(summary.clone()).restoring(),
+            Some(id)
+        );
+        let mut old = serde_json::to_value(&summary).unwrap();
+        old.as_object_mut().unwrap().remove("skipped");
+        old.as_object_mut().unwrap().remove("restoring");
+        let read: ImportSummary = serde_json::from_value(old).unwrap();
+        assert_eq!((read.skipped, read.restoring), (vec![], None));
     }
 
     #[test]

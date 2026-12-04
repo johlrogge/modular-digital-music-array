@@ -10,11 +10,12 @@ use super::{
 };
 use crate::known::known_wavs;
 use crate::register::Mint;
-use library_ipc_protocol::{RecordingInfo, TakeRow};
+use library_ipc_protocol::{RecordingInfo, RecordingState, TakeRow};
 use music_facts::{OpaqueValueError, ServiceValue, Subject};
 use music_primitives::{CanonicalHash, RecordingId};
 use recorder_import::{
-    decide_parts, Assignment, PartAction, PartsDecision, PlannedChain, PlannedPart, RecorderProfile,
+    decide_parts, Assignment, Hidden, PartAction, PartsDecision, PlannedChain, PlannedPart,
+    RecorderProfile,
 };
 use recordings_facts::{
     ImportRecord, RecordedReading, RecordingOrigin, RecordingParts, RecordingsFact, SourceDevice,
@@ -22,7 +23,7 @@ use recordings_facts::{
 };
 use recordings_protocol::{Budget, ChainConflict, CurrentTake, ImportError, Phase, TakeFailure};
 use retry::Clock;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use storage_primitives::ByteSize;
 use take_store::{timed, CpuBudget, PhaseTiming, Staged, StoreError, TakeStore};
@@ -40,15 +41,47 @@ pub(super) struct StoreCtx<'a> {
 /// What the library holds that the run keeps current as it writes: which take has each WAV's
 /// audio, which recordings hold each take, and each recording's parts.
 pub(super) struct Held {
-    wavs: HashMap<CanonicalHash, CanonicalHash>,
+    /// Every WAV the library holds a take of: the WAV's hash to the take, whether or not the
+    /// take's blob is in the store (`missing` says which are not).
+    all_wavs: HashMap<CanonicalHash, CanonicalHash>,
+    /// The WAV each encoded take came from (`encoded_from`), by take.
+    sources: HashMap<CanonicalHash, CanonicalHash>,
+    /// The takes the library states as stored whose blob is not in the store.
+    missing: HashSet<CanonicalHash>,
     owners: HashMap<CanonicalHash, Vec<RecordingId>>,
     pub(super) parts: HashMap<RecordingId, Vec<CanonicalHash>>,
+    /// The recordings in the bin (binned, purged, or in a state this node does not know): no
+    /// import adds to them (ADR-039 §11).
+    pub(super) hidden: HashMap<RecordingId, Hidden>,
+}
+
+/// Why a recording in `state` takes no import, if it does not.
+fn hidden_of(state: RecordingState) -> Option<Hidden> {
+    match state {
+        RecordingState::Active => None,
+        RecordingState::Binned => Some(Hidden::Binned),
+        RecordingState::Purged => Some(Hidden::Purged),
+        RecordingState::Unknown => Some(Hidden::Unknown),
+    }
 }
 
 impl Held {
-    pub(super) fn of(everything: &[TakeRow], recordings: &[RecordingInfo]) -> Self {
+    /// What the library holds: `everything` is every take, `recordings` every recording whatever
+    /// its state, and `missing` the takes whose blob is not in the store. The WAV a take was
+    /// encoded from is only a duplicate of a stored WAV while that take's blob is there
+    /// (ADR-039 §8.2); the take still says which recording the copy belongs to.
+    pub(super) fn of(
+        everything: &[TakeRow],
+        recordings: &[RecordingInfo],
+        missing: &HashSet<CanonicalHash>,
+    ) -> Self {
         Self {
-            wavs: known_wavs(everything),
+            all_wavs: known_wavs(everything),
+            sources: everything
+                .iter()
+                .filter_map(|row| Some((row.take.clone(), row.encoded_from.clone()?)))
+                .collect(),
+            missing: missing.clone(),
             owners: everything
                 .iter()
                 .map(|row| (row.take.clone(), row.recordings.clone()))
@@ -62,7 +95,37 @@ impl Held {
                     )
                 })
                 .collect(),
+            hidden: recordings
+                .iter()
+                .filter_map(|recording| Some((recording.id, hidden_of(recording.state)?)))
+                .collect(),
         }
+    }
+
+    /// A recording in the bin that holds `take`, other than `except` (the one a restore is
+    /// bringing back).
+    fn hidden_owner(
+        &self,
+        take: &CanonicalHash,
+        except: Option<RecordingId>,
+    ) -> Option<(RecordingId, Hidden)> {
+        self.owners.get(take)?.iter().find_map(|id| {
+            self.hidden
+                .get(id)
+                .filter(|_| Some(*id) != except)
+                .map(|why| (*id, *why))
+        })
+    }
+
+    /// The hash the WAV copied for `take` must have: the one it was encoded from, or itself when
+    /// it is kept as a WAV. `None` when nothing says (the take is not stated as encoded).
+    fn source_of(&self, take: &CanonicalHash) -> Option<CanonicalHash> {
+        self.sources.get(take).cloned().or_else(|| {
+            self.all_wavs
+                .get(take)
+                .filter(|kept| *kept == take)
+                .cloned()
+        })
     }
 
     /// `parts` were written as the parts of `id`.
@@ -83,8 +146,11 @@ struct Imported {
     take: CanonicalHash,
     /// What is left of it in `staging/`.
     staged: Staged,
-    /// Its audio was stored already, from another name or card.
-    deduped: bool,
+    /// The take that held this audio before this run (from another name or card), whether or
+    /// not its blob was there: it says which recording the chain belongs to.
+    preexisting: Option<CanonicalHash>,
+    /// A recording in the bin holds the take: nothing was stored, only the import stated.
+    hidden: Option<(RecordingId, Hidden)>,
     /// What it has cost so far: its recording's facts are still to come.
     cost: TakeRecord,
 }
@@ -101,8 +167,10 @@ struct Finished {
     take: CanonicalHash,
     /// What is left of it in `staging/`, if it was copied.
     staged: Option<Staged>,
-    /// Its audio was stored already, from another name or card.
-    deduped: bool,
+    /// As [`Imported::preexisting`].
+    preexisting: Option<CanonicalHash>,
+    /// As [`Imported::hidden`].
+    hidden: Option<(RecordingId, Hidden)>,
     /// What it cost, if it was copied.
     cost: Option<Costed>,
 }
@@ -202,6 +270,8 @@ pub(super) struct Finishing<'a> {
     pub(super) shared: &'a Shared<'a>,
     pub(super) held: &'a mut Held,
     pub(super) conflicts: &'a mut Vec<ChainConflict>,
+    /// The purged recording this run restores: the one recording in the bin that may take parts.
+    pub(super) restoring: Option<RecordingId>,
     /// What the copying stage hands over.
     pub(super) end: ConsumerEnd<'a, Handed>,
     /// The importer's clock, library and mint.
@@ -243,16 +313,18 @@ impl Finishing<'_> {
                 let Finished {
                     take,
                     staged,
-                    deduped,
+                    preexisting,
+                    hidden,
                     mut cost,
                 } = match &part.action {
                     PartAction::Known(take) => Finished {
                         take: take.clone(),
                         staged: None,
-                        deduped: false,
+                        preexisting: None,
+                        hidden: None,
                         cost: None,
                     },
-                    PartAction::Copy => {
+                    PartAction::Copy | PartAction::Recopy(_) => {
                         let at = shared.place(chain_at, part_at);
                         match self.finish_copy(&span, at, part, &name)? {
                             Some((finished, entered)) => {
@@ -265,9 +337,25 @@ impl Finishing<'_> {
                         }
                     }
                 };
-                // A take that is stored already says which recording the chain belongs to.
-                if deduped {
-                    if let Some(conflict) = state.adopt(&take, self.held) {
+                // The copy is a take that a recording in the bin holds: nothing is added to that
+                // recording, and the rest of the chain is left alone like a chain that was
+                // skipped by the plan. (The take's import record was written: the card file is
+                // imported.)
+                if let Some((recording, why)) = hidden {
+                    let skip = super::skipped_chain(first_part.clone(), recording, why);
+                    shared.stop_chain(chain_at);
+                    shared.update(|progress| {
+                        progress.skipped.push(skip);
+                        progress.finishing = None;
+                    });
+                    if let Some(staged) = staged {
+                        discard(self.ctx.store, &staged);
+                    }
+                    break;
+                }
+                // A take that was held before says which recording the chain belongs to.
+                if let Some(held_take) = &preexisting {
+                    if let Some(conflict) = state.adopt(held_take, self.held) {
                         self.conflicts.push(ChainConflict {
                             first_part: first_part.clone(),
                             recordings: conflict,
@@ -369,7 +457,8 @@ impl Finishing<'_> {
                 Finished {
                     take: imported.take,
                     staged: Some(imported.staged),
-                    deduped: imported.deduped,
+                    preexisting: imported.preexisting,
+                    hidden: imported.hidden,
                     cost: Some(Costed {
                         record: imported.cost,
                         began: copied.began,
@@ -465,36 +554,82 @@ impl Finishing<'_> {
             imported_at: self.mint.now(),
         };
         let encode_error = |e: OpaqueValueError| refuse(store, &staged, e);
-
-        // The same WAV, from this card under another name or from another card: its audio is
-        // stored. Only the import is new.
-        if let Some(take) = self.held.wavs.get(&staged.content_hash).cloned() {
-            let facts = vec![record.encode().map_err(encode_error)?];
-            shared.finish_take(current(Phase::Storing));
-            // The audio is stored already: as the WAV it is itself, else as the FLAC from it.
-            cost.stored = if take == staged.content_hash {
-                StoredAs::Wav
-            } else {
-                StoredAs::Flac
-            };
-            let (written, timing) = timed(self.clock, "take_facts", None, || {
-                self.library.write(Subject::Content(take.clone()), facts)
-            });
-            written.map_err(library_error)?;
-            cost.phases.push(timing);
-            shared.reached(Step::TakeFactsWritten, &name)?;
-            return Ok(Imported {
-                take,
-                staged,
-                deduped: true,
-                cost,
-            });
+        // A part that is copied again for a restore must come out as the take the recording
+        // names; anything else would leave the recording pointing at a blob that is not there.
+        let wrong_take = |took: &CanonicalHash| match &part.action {
+            PartAction::Recopy(expected) if expected != took => {
+                Some(refuse(store, &staged, recordings_protocol::ENCODER_CHANGED))
+            }
+            _ => None,
+        };
+        // A part that is copied again must be the file that was imported: its WAV is the one the
+        // take was encoded from. A card file that is not fails here, before any encoding.
+        if let PartAction::Recopy(expected) = &part.action {
+            if self
+                .held
+                .source_of(expected)
+                .is_some_and(|wav| wav != staged.content_hash)
+            {
+                return Err(refuse(
+                    store,
+                    &staged,
+                    "the file on the card is not the one that was imported (its audio differs)",
+                ));
+            }
         }
 
+        // The same WAV, from this card under another name or from another card: the library
+        // holds a take of its audio.
+        let existing = self.held.all_wavs.get(&staged.content_hash).cloned();
+        if let Some(take) = &existing {
+            if let Some(refused) = wrong_take(take) {
+                return Err(refused);
+            }
+            // A recording in the bin holds it: nothing is stored, no recording takes the copy.
+            // Only the import is stated, and the chain is skipped.
+            let hidden = self.held.hidden_owner(take, self.restoring);
+            // Its blob is there: the audio is stored already, and only the import is new.
+            if hidden.is_some() || !self.held.missing.contains(take) {
+                let facts = vec![record.encode().map_err(encode_error)?];
+                shared.finish_take(current(Phase::Storing));
+                // The audio is stored already: as the WAV it is itself, else as the FLAC.
+                cost.stored = if *take == staged.content_hash {
+                    StoredAs::Wav
+                } else {
+                    StoredAs::Flac
+                };
+                let (written, timing) = timed(self.clock, "take_facts", None, || {
+                    self.library.write(Subject::Content(take.clone()), facts)
+                });
+                written.map_err(library_error)?;
+                cost.phases.push(timing);
+                shared.reached(Step::TakeFactsWritten, &name)?;
+                return Ok(Imported {
+                    take: take.clone(),
+                    staged,
+                    preexisting: Some(take.clone()),
+                    hidden,
+                    cost,
+                });
+            }
+        }
+
+        // No blob to stand for it (or a new audio): it is stored. A take that was held without
+        // its blob still says which recording the copy belongs to.
         shared.finish_take(current(Phase::Encoding));
         let stored = store
             .store(&staged)
             .map_err(|e| self.store_failure(&name, e))?;
+        if let Some(refused) = wrong_take(&stored.take) {
+            return Err(refused);
+        }
+        // The library holds a take of this very audio, and it comes out as another: the encoder
+        // is not the one that made it. Adopting would leave the chain diverged, and the next run
+        // would make a recording of it: the part fails, and stays failed the same way.
+        if existing.as_ref().is_some_and(|held| *held != stored.take) {
+            return Err(refuse(store, &staged, recordings_protocol::ENCODER_CHANGED));
+        }
+        self.held.missing.remove(&stored.take);
         cost.stored = stored.stored;
         cost.budget = stored.budget.map(budget_of);
         cost.phases.extend(stored.timings.iter().copied());
@@ -504,11 +639,11 @@ impl Finishing<'_> {
         shared.reached(Step::Stored, &name)?;
         match (&stored.info.encoded_from, stored.stored) {
             (Some(wav), _) => {
-                self.held.wavs.insert(wav.clone(), stored.take.clone());
+                self.held.all_wavs.insert(wav.clone(), stored.take.clone());
             }
             (None, StoredAs::Wav) => {
                 self.held
-                    .wavs
+                    .all_wavs
                     .insert(stored.take.clone(), stored.take.clone());
             }
             (None, StoredAs::Flac) => {}
@@ -534,7 +669,8 @@ impl Finishing<'_> {
         Ok(Imported {
             take: stored.take,
             staged,
-            deduped: false,
+            preexisting: existing,
+            hidden: None,
             cost,
         })
     }

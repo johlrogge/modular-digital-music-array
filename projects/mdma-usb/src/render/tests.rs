@@ -844,6 +844,25 @@ fn a_part_that_cannot_be_rendered_from_is_named_with_the_reason() {
 }
 
 #[test]
+fn a_recording_whose_blob_is_missing_is_not_rendered_nor_served_from_its_cached_export() {
+    // A recording whose audio was freed (purged) and not yet restored: the render must refuse,
+    // and say which part, whether or not an export of it was made before.
+    let fixture = Fixture::new();
+    let job = fixture.job();
+    let first = run(&job, &request(SHARE, Normalize::None)).unwrap();
+    assert!(!first.cached);
+    assert!(fixture.cached(&first.file_name).is_file());
+
+    fs::remove_file(fixture.layout.take(&take_hash(1), StoredAs::Flac)).unwrap();
+    let error = failed(run(&job, &request(SHARE, Normalize::None)));
+    let RenderError::PartNotReady { take, reason } = error else {
+        panic!("expected PartNotReady, got {error:?}");
+    };
+    assert_eq!(take, take_hash(1));
+    assert!(reason.contains("not in the take store"), "{reason}");
+}
+
+#[test]
 fn parts_that_are_not_the_audio_recorded_for_them_are_unrenderable_and_nothing_is_written() {
     let fixture = Fixture::new();
     // The library holds the other part's audio hash for the first.

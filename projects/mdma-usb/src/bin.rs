@@ -22,7 +22,7 @@ use std::sync::Arc;
 pub enum RestoreDecision {
     /// The recording is binned: state `Restored`.
     WriteRestored,
-    /// The recording is purged: its audio comes back from the card it was imported from. The
+    /// The recording is purged: its audio can come back only from the card it was imported from. The
     /// recorder is named when the library knows it.
     ReimportFromCard {
         device: Option<SourceDevice>,

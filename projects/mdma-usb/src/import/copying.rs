@@ -5,7 +5,7 @@ use super::control::{Cancel, CardHold, ImportControl};
 use super::handoff::ProducerEnd;
 use super::{ImportTarget, Importer, PartError, Place, Shared, StageEnd, Step, Stop};
 use crate::hardware::{Hardware, MountLease};
-use recorder_import::{CardFile, PartAction, PlannedChain, PlannedPart, RecorderProfile};
+use recorder_import::{CardFile, PlannedChain, PlannedPart, RecorderProfile};
 use recordings_protocol::{CurrentTake, ImportError, Phase};
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -120,7 +120,7 @@ impl<H: Hardware> Importer<H> {
         let mut failed: HashSet<usize> = HashSet::new();
         for (chain, planned) in chains.iter().enumerate() {
             for (part, planned_part) in planned.parts.iter().enumerate() {
-                if planned_part.action != PartAction::Copy {
+                if !planned_part.action.copies() {
                     continue;
                 }
                 if failed.contains(&chain) || shared.is_stopped(chain) {

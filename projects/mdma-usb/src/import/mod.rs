@@ -52,7 +52,7 @@ pub(crate) mod testing;
 mod tests;
 
 use crate::hardware::{Hardware, MountError, Mounts};
-use crate::known::known_takes;
+use crate::known::{known_takes, missing_blobs};
 use crate::register::Mint;
 use crate::table::DeviceTable;
 use control::{Cancel, ImportControl};
@@ -61,14 +61,18 @@ use device_registry::read_marker;
 use finishing::{Finishing, Held, StoreCtx};
 use handoff::Handoff;
 use library::{LibraryError, RecordingsLibrary};
+use library_ipc_protocol::{RecordingInfo, RecordingState};
+use music_facts::{Lifecycle, Subject};
+use music_primitives::{CanonicalHash, RecordingId};
 use recorder_import::{
-    plan_import, scan_card, select_recording, space_needed, CardFile, ChainRules, ImportPlan,
-    PartAction, PlannedChain, RecorderProfile, TakeName, TakeNotOnCard, Unreadable,
+    plan_import, scan_card, select_recording, select_restore, space_needed, CardFile, ChainRules,
+    Hidden, ImportPlan, PartAction, PlanMode, PlannedChain, RecorderProfile, TakeName,
+    TakeNotOnCard, Unreadable,
 };
 use recordings_facts::{SourceDevice, StoredAs};
 use recordings_protocol::{
     Budget, ChainConflict, DoneTake, ImportError, ImportProgress, ImportStatus, ImportSummary,
-    TakeFailure,
+    SkipReason, TakeFailure,
 };
 use removable_media::{DiskSeq, KernelName};
 use retry::{Clock, RealClock};
@@ -291,6 +295,35 @@ impl From<Aborted> for PartError {
     }
 }
 
+/// What a run is for.
+#[derive(Debug, Clone, Copy)]
+enum Scope {
+    /// The whole card.
+    Card,
+    /// The one recording that has this take among its parts.
+    Recording(TakeName),
+    /// The restore of this purged recording: its parts, from the card they came from.
+    Restore(RecordingId),
+}
+
+impl Scope {
+    /// The take that names the one recording, for a run of one recording.
+    fn selection(&self) -> Option<TakeName> {
+        match self {
+            Scope::Recording(take) => Some(*take),
+            Scope::Card | Scope::Restore(_) => None,
+        }
+    }
+
+    /// The recording a restore brings back.
+    fn restoring(&self) -> Option<RecordingId> {
+        match self {
+            Scope::Restore(id) => Some(*id),
+            Scope::Card | Scope::Recording(_) => None,
+        }
+    }
+}
+
 /// What the run found out that the final status carries.
 #[derive(Default)]
 struct Run {
@@ -333,7 +366,7 @@ impl<'a> Shared<'a> {
                     .parts
                     .iter()
                     .map(|part| {
-                        if part.action == PartAction::Copy {
+                        if part.action.copies() {
                             number += 1;
                             number
                         } else {
@@ -451,7 +484,7 @@ impl<'a> Shared<'a> {
                     .parts
                     .iter()
                     .skip(skip)
-                    .any(|part| part.action == PartAction::Copy)
+                    .any(|part| part.action.copies())
         })
     }
 
@@ -479,6 +512,64 @@ fn library_error(e: LibraryError) -> Stop {
     })
 }
 
+/// A chain that was left alone, as the status says it.
+pub(super) fn skipped_chain(
+    first_part: String,
+    recording: RecordingId,
+    why: Hidden,
+) -> recordings_protocol::SkippedChain {
+    recordings_protocol::SkippedChain {
+        first_part,
+        recording,
+        reason: match why {
+            Hidden::Binned => SkipReason::Binned,
+            Hidden::Purged => SkipReason::Purged,
+            Hidden::Unknown => SkipReason::Unknown,
+        },
+    }
+}
+
+fn skipped_chains(plan: &ImportPlan) -> Vec<recordings_protocol::SkippedChain> {
+    plan.skipped
+        .iter()
+        .map(|skip| skipped_chain(skip.first_part.file_name(), skip.recording, skip.why))
+        .collect()
+}
+
+/// The plan cut to the parts of the purged recording `recording` (what a restore copies back).
+/// A card that lacks a part whose blob is also gone is [`ImportError::RestorePartsMissing`],
+/// naming the files (by the name of their first import) that it lacks, with why a file that is on
+/// the card could not be read: half a recording is not restored. A part whose blob survived does
+/// not need the card. `missing` is the takes whose blob is gone.
+fn select_restoration(
+    plan: ImportPlan,
+    recording: &RecordingInfo,
+    missing: &HashSet<CanonicalHash>,
+    unreadable: &[Unreadable],
+) -> Result<ImportPlan, ImportError> {
+    let parts: Vec<CanonicalHash> = recording.parts.iter().map(|p| p.take.clone()).collect();
+    select_restore(plan, recording.id, &parts, missing).map_err(|lacking| {
+        let name_of = |take: &CanonicalHash| {
+            let name = recording
+                .parts
+                .iter()
+                .find(|part| &part.take == take)
+                .and_then(|part| part.original_name.clone());
+            let Some(name) = name else {
+                return take.as_str().to_string();
+            };
+            match unreadable.iter().find(|file| file.name == name) {
+                Some(file) => format!("{name} (it cannot be read from the card: {})", file.cause),
+                None => name,
+            }
+        };
+        ImportError::RestorePartsMissing {
+            recording: recording.id,
+            missing: lacking.iter().map(name_of).collect(),
+        }
+    })
+}
+
 /// The plan cut to the recording that has `take` among its parts, and the files of the card that
 /// could not be read, cut to those that are of that recording: from its first part to the number
 /// after its last (an unreadable part in the middle, or the continuation that is missing, is its
@@ -503,7 +594,11 @@ fn select(
             None => ImportError::TakeNotOnCard { take },
         }
     })?;
-    let chain = &plan.chains[0];
+    // The take is of a chain that was skipped (its recording is in the bin): there is no chain to
+    // copy, and the plan says why.
+    let Some(chain) = plan.chains.first() else {
+        return Ok((plan, Vec::new()));
+    };
     let (first, last) = (
         chain.parts[0].file.name.sequence.get(),
         chain.parts[chain.parts.len() - 1].file.name.sequence.get(),
@@ -640,10 +735,41 @@ impl<H: Hardware> Importer<H> {
     /// (unless an `observer` aborted the run, which is what a crash does) and the card's lease
     /// dropped. The plan is cut to that recording before the space is counted, so the rest of
     /// the run (total, progress, space) is about it alone.
+    #[cfg(test)]
     pub fn run_selected(
         &self,
         target: &ImportTarget,
         selection: Option<&TakeName>,
+        control: &ImportControl,
+        observer: &dyn Observer,
+    ) -> ImportStatus {
+        let scope = selection.map_or(Scope::Card, |take| Scope::Recording(*take));
+        self.run(target, scope, control, observer)
+    }
+
+    /// The restore of the purged recording `recording` from the card `target` names: its parts
+    /// (every one, or none: a card that lacks one is refused) are copied back, encoded and
+    /// verified into the takes they were, their take facts are stated, and then, last,
+    /// `Restored`. A run that ends before that leaves the recording purged, and the same run
+    /// again finishes it. The rest of the card is not touched.
+    #[cfg(test)]
+    pub fn run_restore(
+        &self,
+        target: &ImportTarget,
+        recording: RecordingId,
+        control: &ImportControl,
+        observer: &dyn Observer,
+    ) -> ImportStatus {
+        self.run(target, Scope::Restore(recording), control, observer)
+    }
+
+    /// One run of `scope` (the supervisor's way in; [`Importer::run_selected`] and
+    /// [`Importer::run_restore`] are the tests'). Leaves `staging/` empty unless an `observer`
+    /// aborted the run, which is what a crash does, and the card's lease dropped.
+    fn run(
+        &self,
+        target: &ImportTarget,
+        scope: Scope,
         control: &ImportControl,
         observer: &dyn Observer,
     ) -> ImportStatus {
@@ -663,7 +789,7 @@ impl<H: Hardware> Importer<H> {
             }
         };
         let mut run = Run::default();
-        let result = self.execute(target, selection, control, observer, &mut run, &store);
+        let result = self.execute(target, scope, control, observer, &mut run, &store);
         let progress = run.progress;
         // A crash does not clean up after itself.
         if matches!(result, Err(Stop::Aborted)) {
@@ -692,6 +818,8 @@ impl<H: Hardware> Importer<H> {
                 finished_at: self.mint.now(),
                 last_done: progress.last_done,
                 selection: progress.selection,
+                skipped: progress.skipped,
+                restoring: progress.restoring,
             }),
             (Ok(()), None) => fail(
                 ImportError::Environment {
@@ -715,7 +843,7 @@ impl<H: Hardware> Importer<H> {
     fn execute(
         &self,
         target: &ImportTarget,
-        selection: Option<&TakeName>,
+        scope: Scope,
         control: &ImportControl,
         observer: &dyn Observer,
         run: &mut Run,
@@ -774,15 +902,49 @@ impl<H: Hardware> Importer<H> {
         // that has them is not new (ADR-039 §11). Skipping them is the planner's to decide.
         let recordings = self.library.list_all_recordings().map_err(library_error)?;
         let known = known_takes(&ours, &device);
-        let mut held = Held::of(&everything, &recordings);
+        // A take stated as stored whose file is not in the store (its recording was purged) is
+        // known but not held: a restore copies it again, nothing else does.
+        let layout = store.layout();
+        let missing = missing_blobs(&everything, |take, stored| {
+            layout.take(take, stored).exists()
+        });
+        let mut held = Held::of(&everything, &recordings, &missing);
 
         let rules = self.rules.unwrap_or_else(|| profile.rules());
-        let plan = plan_import(&rules, &scan.files, &known, &held.parts);
+        let mode = match scope {
+            Scope::Restore(recording) => PlanMode::Restore {
+                recording,
+                missing: &missing,
+            },
+            Scope::Card | Scope::Recording(_) => PlanMode::Import,
+        };
+        let plan = plan_import(
+            &rules,
+            &scan.files,
+            &known,
+            &held.parts,
+            &held.hidden,
+            &mode,
+        );
         // The recording asked for, whole, or the card: a recording that is imported already is a
-        // plan that copies nothing, and a take the card does not have fails before any copy.
-        let (plan, unreadable) = match selection {
-            Some(take) => select(plan, take, scan.unreadable, profile).map_err(Stop::Error)?,
-            None => (plan, scan.unreadable),
+        // plan that copies nothing, and a take the card does not have fails before any copy. A
+        // restore is for one purged recording, whose parts the card must all hold.
+        let (plan, unreadable) = match scope {
+            Scope::Restore(id) => {
+                let purged = recordings
+                    .iter()
+                    .find(|recording| {
+                        recording.id == id && recording.state == RecordingState::Purged
+                    })
+                    .ok_or(Stop::Error(ImportError::NotPurged { recording: id }))?;
+                let plan = select_restoration(plan, purged, &missing, &scan.unreadable)
+                    .map_err(Stop::Error)?;
+                (plan, Vec::new())
+            }
+            Scope::Recording(take) => {
+                select(plan, &take, scan.unreadable, profile).map_err(Stop::Error)?
+            }
+            Scope::Card => (plan, scan.unreadable),
         };
         let need = space_needed(&plan);
         let free = store.available().map_err(|e| {
@@ -817,7 +979,9 @@ impl<H: Hardware> Importer<H> {
                 .collect(),
             started_at: self.mint.now(),
             last_done: None,
-            selection: selection.copied(),
+            selection: scope.selection(),
+            skipped: skipped_chains(&plan),
+            restoring: scope.restoring(),
         };
         observer.progress(&progress);
         run.progress = Some(progress.clone());
@@ -845,6 +1009,7 @@ impl<H: Hardware> Importer<H> {
         };
         let chains = plan.chains.as_slice();
         let conflicts = &mut run.conflicts;
+        let restoring = scope.restoring();
 
         let result = std::thread::scope(|scope| {
             let (card, shared) = (&card, &shared);
@@ -869,6 +1034,7 @@ impl<H: Hardware> Importer<H> {
                 shared,
                 held: &mut held,
                 conflicts,
+                restoring,
                 end: handoff.consumer(),
                 clock: &*self.clock,
                 library: &*self.library,
@@ -886,6 +1052,47 @@ impl<H: Hardware> Importer<H> {
             combine(finished, copied)
         });
         run.progress = Some(shared.into_progress());
-        result
+        result?;
+        match scope {
+            Scope::Restore(id) => self.finish_restore(id, run),
+            Scope::Card | Scope::Recording(_) => Ok(()),
+        }
+    }
+
+    /// The restore of `recording` ended its plan: if every part is back, state `Restored`, and
+    /// only then. Anything short of that leaves the recording purged (the take facts that were
+    /// stated are right as they are), and running the restore again carries on.
+    fn finish_restore(&self, recording: RecordingId, run: &Run) -> Result<(), Stop> {
+        let mut causes: Vec<String> = Vec::new();
+        if let Some(progress) = &run.progress {
+            causes.extend(
+                progress
+                    .failed
+                    .iter()
+                    .map(|failure| format!("{}: {}", failure.name, failure.cause)),
+            );
+            if progress.takes_done != progress.takes_new && causes.is_empty() {
+                causes.push(format!(
+                    "{} of {} takes were copied",
+                    progress.takes_done, progress.takes_new
+                ));
+            }
+        }
+        causes.extend(
+            run.conflicts
+                .iter()
+                .map(|conflict| format!("{} is in several recordings", conflict.first_part)),
+        );
+        if !causes.is_empty() {
+            return Err(Stop::Error(ImportError::NotRestored { recording, causes }));
+        }
+        let fact = Lifecycle::Restored.encode().map_err(|e| {
+            Stop::Error(ImportError::Environment {
+                message: format!("cannot state the recording: {e}"),
+            })
+        })?;
+        self.library
+            .write_user_edit(Subject::Recording(recording), vec![fact])
+            .map_err(library_error)
     }
 }

@@ -7,6 +7,11 @@
 //! recording is found from its known parts, and a chain none of whose parts is in any recording
 //! is a new recording; the importer mints its id when the first part is stored.
 //!
+//! A chain with an owner in the bin (binned or purged) is skipped as a whole and reported
+//! ([`ImportPlan::skipped`]); the restore of a purged recording is the one plan that imports such
+//! a chain, and copies again the takes it knows whose blob is gone ([`PartAction::Recopy`],
+//! [`PlanMode`], ADR-039 §11 amendment).
+//!
 //! **Recordings only grow.** After a part is stored the importer writes the chain's parts, in
 //! order, if that extends what the recording has ([`PlannedChain::parts_to_write`]). Nothing is
 //! ever removed from a recording here: joining and unjoining are a person's decision. A part
@@ -18,7 +23,7 @@ use crate::chains::group_chains;
 use crate::profile::{ChainRules, TakeName};
 use music_primitives::{CanonicalHash, RecordingId};
 use recordings_facts::RecorderTime;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use storage_primitives::ByteSize;
 use thiserror::Error;
 
@@ -66,6 +71,75 @@ pub enum PartAction {
     Copy,
     /// Already stored as this take: nothing to copy.
     Known(CanonicalHash),
+    /// Imported before, as this take, but its blob is gone (the recording was purged) and a
+    /// restore is bringing it back: copy it again. It must come out as this very take, since the
+    /// recording's parts name it.
+    Recopy(CanonicalHash),
+}
+
+impl PartAction {
+    /// Whether the part is copied from the card in this run.
+    pub fn copies(&self) -> bool {
+        matches!(self, PartAction::Copy | PartAction::Recopy(_))
+    }
+
+    /// The take the library already knows the part as, if it does.
+    pub fn known_take(&self) -> Option<&CanonicalHash> {
+        match self {
+            PartAction::Known(take) | PartAction::Recopy(take) => Some(take),
+            PartAction::Copy => None,
+        }
+    }
+}
+
+/// Why a recording takes no more imports: it is in the bin (ADR-039 §11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Hidden {
+    Binned,
+    /// Its audio was deleted; only a restore can bring it back, and only from the original card.
+    Purged,
+    /// A state this node does not know: left alone, never guessed to be active.
+    Unknown,
+}
+
+/// What the plan is for.
+#[derive(Debug, Clone, Copy)]
+pub enum PlanMode<'a> {
+    /// A normal import: a chain of a hidden recording is skipped.
+    Import,
+    /// The restore of `recording` (purged): its chain is imported, and a part it has an import
+    /// record of whose blob is in `missing` is copied again ([`PartAction::Recopy`]).
+    Restore {
+        recording: RecordingId,
+        missing: &'a HashSet<CanonicalHash>,
+    },
+}
+
+impl PlanMode<'_> {
+    fn restores(&self, recording: &RecordingId) -> bool {
+        matches!(self, PlanMode::Restore { recording: id, .. } if id == recording)
+    }
+
+    fn recopies(&self, known: &KnownTake) -> bool {
+        match self {
+            PlanMode::Import => false,
+            PlanMode::Restore { recording, missing } => {
+                known.recordings.contains(recording) && missing.contains(&known.take)
+            }
+        }
+    }
+}
+
+/// A chain left out of the plan because a recording it belongs to is in the bin: nothing of it is
+/// copied or stated, and no new part is added to that recording.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedChain {
+    pub first_part: TakeName,
+    /// Every file of the chain, first to last.
+    pub parts: Vec<TakeName>,
+    /// The hidden recording that holds the chain.
+    pub recording: RecordingId,
+    pub why: Hidden,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,6 +220,8 @@ pub fn decide_parts(
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ImportPlan {
     pub chains: Vec<PlannedChain>,
+    /// The chains left out, each with the recording that hides it.
+    pub skipped: Vec<SkippedChain>,
 }
 
 impl ImportPlan {
@@ -154,38 +230,64 @@ impl ImportPlan {
         self.chains
             .iter()
             .flat_map(|chain| &chain.parts)
-            .filter(|part| part.action == PartAction::Copy)
+            .filter(|part| part.action.copies())
             .map(|part| &part.file)
     }
 }
 
 /// Plan the import of `files` under `rules`. `known` is what the library holds of this card's
-/// imports; `recordings` is every recording's parts as the library has them.
+/// imports; `recordings` is every recording's parts as the library has them; `hidden` is the
+/// recordings in the bin (binned or purged), whose chains `mode` decides about: a normal import
+/// skips each as a whole ([`ImportPlan::skipped`]), a restore of one imports that one's chain.
 pub fn plan_import(
     rules: &ChainRules,
     files: &[CardFile],
     known: &HashMap<TakeKey, KnownTake>,
     recordings: &HashMap<RecordingId, Vec<CanonicalHash>>,
+    hidden: &HashMap<RecordingId, Hidden>,
+    mode: &PlanMode<'_>,
 ) -> ImportPlan {
+    let mut skipped = Vec::new();
     let chains = group_chains(rules, files)
         .into_iter()
-        .map(|chain| {
-            let parts: Vec<PlannedPart> = chain
-                .parts()
-                .iter()
-                .map(|file| PlannedPart {
-                    action: match known.get(&TakeKey::of(file)) {
-                        Some(known) => PartAction::Known(known.take.clone()),
-                        None => PartAction::Copy,
-                    },
-                    file: file.clone(),
-                })
-                .collect();
+        .filter_map(|chain| {
             let owners: BTreeSet<RecordingId> = chain
                 .parts()
                 .iter()
                 .filter_map(|file| known.get(&TakeKey::of(file)))
                 .flat_map(|known| known.recordings.iter().copied())
+                .collect();
+            // A chain with an owner in the bin is not imported at all: not a copy, not a fact,
+            // not a new part for the recording that is hidden.
+            let blocked = owners.iter().find_map(|id| {
+                hidden
+                    .get(id)
+                    .filter(|_| !mode.restores(id))
+                    .map(|why| (*id, *why))
+            });
+            if let Some((recording, why)) = blocked {
+                let parts: Vec<TakeName> = chain.parts().iter().map(|file| file.name).collect();
+                skipped.push(SkippedChain {
+                    first_part: parts[0],
+                    parts,
+                    recording,
+                    why,
+                });
+                return None;
+            }
+            let parts: Vec<PlannedPart> = chain
+                .parts()
+                .iter()
+                .map(|file| PlannedPart {
+                    action: match known.get(&TakeKey::of(file)) {
+                        Some(known) if mode.recopies(known) => {
+                            PartAction::Recopy(known.take.clone())
+                        }
+                        Some(known) => PartAction::Known(known.take.clone()),
+                        None => PartAction::Copy,
+                    },
+                    file: file.clone(),
+                })
                 .collect();
             let assignment = match owners.len() {
                 0 => Assignment::New,
@@ -196,15 +298,15 @@ pub fn plan_import(
                 Assignment::Existing(id) => recordings.get(id).cloned().unwrap_or_default(),
                 Assignment::New | Assignment::Conflict(_) => Vec::new(),
             };
-            PlannedChain {
+            Some(PlannedChain {
                 assignment,
                 parts,
                 continuation_missing: chain.continuation_missing(),
                 current_parts,
-            }
+            })
         })
         .collect();
-    ImportPlan { chains }
+    ImportPlan { chains, skipped }
 }
 
 /// No take of the card has this name: a selection of one recording found nothing.
@@ -218,14 +320,77 @@ pub struct TakeNotOnCard {
 /// take belongs to, every part of it in plan order. The chains are the planner's, so what joins
 /// files into a recording is unchanged. A take no chain has is [`TakeNotOnCard`], never an empty
 /// plan: a plan that copies nothing is what a recording that is imported already makes.
+///
+/// A take of a chain that was skipped (its recording is in the bin) selects that chain's skip: no
+/// chain, and the skip to be said.
 pub fn select_recording(plan: ImportPlan, take: &TakeName) -> Result<ImportPlan, TakeNotOnCard> {
+    let skipped = plan
+        .skipped
+        .iter()
+        .find(|skip| skip.parts.contains(take))
+        .cloned();
     plan.chains
         .into_iter()
         .find(|chain| chain.parts.iter().any(|part| part.file.name == *take))
         .map(|chain| ImportPlan {
             chains: vec![chain],
+            skipped: Vec::new(),
+        })
+        .or_else(|| {
+            skipped.map(|skip| ImportPlan {
+                chains: Vec::new(),
+                skipped: vec![skip],
+            })
         })
         .ok_or(TakeNotOnCard { take: *take })
+}
+
+/// Keep only the chain of the purged recording `recording`, cut to the `parts` it has (its takes,
+/// in the order it lists them): what a restore copies back. A part the chain has beyond them (a
+/// take that is new, which the recording never held) is left out: a restore adds nothing.
+///
+/// `missing` is the takes whose blob is gone. Only a part that is absent from the card **and**
+/// whose blob is gone needs the card and is refused: the result is then those takes, and nothing
+/// is to be copied (half a recording is not restored). A part whose blob survived does not need
+/// the card. With nothing to copy and no chain, the plan is empty.
+// TODO(#176): a recording whose parts the card holds as several chains (one file gone from the
+// middle of a long recording) is judged by its first chain only; join (§6.3) will say which chains
+// are one recording.
+pub fn select_restore(
+    plan: ImportPlan,
+    recording: RecordingId,
+    parts: &[CanonicalHash],
+    missing: &HashSet<CanonicalHash>,
+) -> Result<ImportPlan, Vec<CanonicalHash>> {
+    let chain = plan
+        .chains
+        .into_iter()
+        .find(|chain| chain.assignment == Assignment::Existing(recording));
+    let present: HashSet<&CanonicalHash> = chain
+        .iter()
+        .flat_map(|chain| &chain.parts)
+        .filter_map(|part| part.action.known_take())
+        .collect();
+    let lacking: Vec<CanonicalHash> = parts
+        .iter()
+        .filter(|take| !present.contains(take) && missing.contains(take))
+        .cloned()
+        .collect();
+    if !lacking.is_empty() {
+        return Err(lacking);
+    }
+    let Some(mut chain) = chain else {
+        return Ok(ImportPlan::default());
+    };
+    chain.parts.retain(|part| {
+        part.action
+            .known_take()
+            .is_some_and(|take| parts.contains(take))
+    });
+    Ok(ImportPlan {
+        chains: vec![chain],
+        skipped: Vec::new(),
+    })
 }
 
 /// Spare room on top of what the copies and the encode of the largest need.
@@ -264,6 +429,23 @@ mod tests {
     use uuid::Uuid;
 
     const SPLIT: u64 = 28_800;
+
+    /// A normal import over recordings none of which is in the bin: what most tests are about.
+    fn plan_import(
+        rules: &ChainRules,
+        files: &[CardFile],
+        known: &HashMap<TakeKey, KnownTake>,
+        recordings: &HashMap<RecordingId, Vec<CanonicalHash>>,
+    ) -> ImportPlan {
+        super::plan_import(
+            rules,
+            files,
+            known,
+            recordings,
+            &HashMap::new(),
+            &PlanMode::Import,
+        )
+    }
 
     fn rules() -> ChainRules {
         ChainRules {
@@ -366,7 +548,8 @@ mod tests {
                         break;
                     }
                     let hash = match &part.action {
-                        PartAction::Known(hash) => hash.clone(),
+                        // The model has no purged recording: nothing is recopied.
+                        PartAction::Known(hash) | PartAction::Recopy(hash) => hash.clone(),
                         PartAction::Copy => {
                             let key = TakeKey::of(&part.file);
                             self.copies.push(key);
@@ -874,6 +1057,300 @@ mod tests {
                 + (1u128 << 30);
             prop_assert_eq!(u128::from(space_needed(&plan).bytes()), expected);
         }
+    }
+
+    // ---- recordings that are in the bin, and the restore of a purged one
+
+    /// A chain of three files (1 and 2 full, 3 the tail) of which 1 and 2 belong to `owner`, and
+    /// a lone take (5) that is new.
+    fn bin_card() -> (Vec<CardFile>, RecordingId, HashMap<TakeKey, KnownTake>) {
+        let files = card(&[(false, true), (false, true), (false, false), (true, false)]);
+        let owner = recording(7);
+        let known = HashMap::from([known_of(&files[0], &[owner]), known_of(&files[1], &[owner])]);
+        (files, owner, known)
+    }
+
+    fn plan_hidden(
+        files: &[CardFile],
+        known: &HashMap<TakeKey, KnownTake>,
+        hidden: &HashMap<RecordingId, Hidden>,
+    ) -> ImportPlan {
+        let recordings = hidden.keys().map(|id| (*id, Vec::new())).collect();
+        super::plan_import(
+            &rules(),
+            files,
+            known,
+            &recordings,
+            hidden,
+            &PlanMode::Import,
+        )
+    }
+
+    #[test]
+    fn a_chain_of_a_binned_or_purged_recording_is_skipped_whole_new_continuation_included() {
+        for why in [Hidden::Binned, Hidden::Purged, Hidden::Unknown] {
+            let (files, owner, known) = bin_card();
+            let plan = plan_hidden(&files, &known, &HashMap::from([(owner, why)]));
+            // The chain 1, 2, 3 is gone from the plan, with the new take 3 that continues it:
+            // only the lone take 5 is planned, and it is the only one to copy.
+            assert_eq!(sequences(&plan), [vec![5]], "{why:?}");
+            assert_eq!(plan.copies().count(), 1);
+            assert_eq!(
+                plan.skipped,
+                [SkippedChain {
+                    first_part: name_of(1),
+                    parts: vec![name_of(1), name_of(2), name_of(3)],
+                    recording: owner,
+                    why,
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn a_recording_that_is_not_hidden_is_imported_as_before() {
+        let (files, owner, known) = bin_card();
+        let recordings = HashMap::from([(owner, vec![hash_of(&files[0]), hash_of(&files[1])])]);
+        let plan = super::plan_import(
+            &rules(),
+            &files,
+            &known,
+            &recordings,
+            &HashMap::new(),
+            &PlanMode::Import,
+        );
+        assert_eq!(sequences(&plan), [vec![1, 2, 3], vec![5]]);
+        assert_eq!(plan.skipped, vec![]);
+        assert_eq!(plan.chains[0].assignment, Assignment::Existing(owner));
+    }
+
+    #[test]
+    fn a_chain_in_conflict_with_one_hidden_owner_is_skipped_too() {
+        let (files, owner, mut known) = bin_card();
+        let other = recording(8);
+        known.extend([known_of(&files[1], &[owner, other])]);
+        let plan = plan_hidden(&files, &known, &HashMap::from([(other, Hidden::Binned)]));
+        assert_eq!(sequences(&plan), [vec![5]]);
+        assert_eq!(plan.skipped[0].recording, other);
+    }
+
+    fn missing_of(files: &[&CardFile]) -> HashSet<CanonicalHash> {
+        files.iter().map(|file| hash_of(file)).collect()
+    }
+
+    fn restore_plan(
+        files: &[CardFile],
+        known: &HashMap<TakeKey, KnownTake>,
+        owner: RecordingId,
+        missing: &HashSet<CanonicalHash>,
+    ) -> ImportPlan {
+        let hidden = HashMap::from([(owner, Hidden::Purged)]);
+        let recordings = HashMap::from([(owner, files[..2].iter().map(hash_of).collect())]);
+        super::plan_import(
+            &rules(),
+            files,
+            known,
+            &recordings,
+            &hidden,
+            &PlanMode::Restore {
+                recording: owner,
+                missing,
+            },
+        )
+    }
+
+    #[test]
+    fn restoring_copies_the_known_takes_whose_blob_is_missing_and_only_those() {
+        let (files, owner, known) = bin_card();
+        // Both blobs gone: both are copied again, though the library has an import of each.
+        let missing = missing_of(&[&files[0], &files[1]]);
+        let plan = restore_plan(&files, &known, owner, &missing);
+        assert_eq!(
+            plan.skipped,
+            vec![],
+            "the restored recording's chain is not skipped"
+        );
+        let chain = &plan.chains[0];
+        assert_eq!(
+            chain.parts[0].action,
+            PartAction::Recopy(hash_of(&files[0]))
+        );
+        assert_eq!(
+            chain.parts[1].action,
+            PartAction::Recopy(hash_of(&files[1]))
+        );
+        assert_eq!(chain.parts[2].action, PartAction::Copy);
+        assert_eq!(
+            plan.copies().count(),
+            4,
+            "three of the chain and the lone take"
+        );
+        // One blob is still there: that one is only known.
+        let missing = missing_of(&[&files[1]]);
+        let plan = restore_plan(&files, &known, owner, &missing);
+        assert_eq!(
+            plan.chains[0].parts[0].action,
+            PartAction::Known(hash_of(&files[0]))
+        );
+        assert_eq!(
+            plan.chains[0].parts[1].action,
+            PartAction::Recopy(hash_of(&files[1]))
+        );
+    }
+
+    #[test]
+    fn a_missing_blob_is_copied_again_only_in_restore_mode_and_only_for_the_restored_recording() {
+        let (files, owner, known) = bin_card();
+        let missing = missing_of(&[&files[0], &files[1]]);
+        // A normal import with the same blobs missing copies nothing of a known take.
+        let recordings = HashMap::from([(owner, vec![hash_of(&files[0]), hash_of(&files[1])])]);
+        let plan = super::plan_import(
+            &rules(),
+            &files,
+            &known,
+            &recordings,
+            &HashMap::new(),
+            &PlanMode::Import,
+        );
+        assert!(plan.chains[0]
+            .parts
+            .iter()
+            .take(2)
+            .all(|part| matches!(part.action, PartAction::Known(_))));
+        // Restoring another recording leaves this one's takes alone.
+        let plan = super::plan_import(
+            &rules(),
+            &files,
+            &known,
+            &recordings,
+            &HashMap::new(),
+            &PlanMode::Restore {
+                recording: recording(99),
+                missing: &missing,
+            },
+        );
+        assert!(plan.chains[0]
+            .parts
+            .iter()
+            .take(2)
+            .all(|part| matches!(part.action, PartAction::Known(_))));
+    }
+
+    #[test]
+    fn restoring_still_skips_the_chains_of_other_hidden_recordings() {
+        let files = card(&[(false, false), (true, false)]);
+        let (restored, other) = (recording(1), recording(2));
+        let known = HashMap::from([
+            known_of(&files[0], &[restored]),
+            known_of(&files[1], &[other]),
+        ]);
+        let hidden = HashMap::from([(restored, Hidden::Purged), (other, Hidden::Binned)]);
+        let missing = missing_of(&[&files[0]]);
+        let plan = super::plan_import(
+            &rules(),
+            &files,
+            &known,
+            &HashMap::from([(restored, vec![hash_of(&files[0])])]),
+            &hidden,
+            &PlanMode::Restore {
+                recording: restored,
+                missing: &missing,
+            },
+        );
+        assert_eq!(sequences(&plan), [vec![1]]);
+        assert_eq!(plan.skipped.len(), 1);
+        assert_eq!(plan.skipped[0].recording, other);
+    }
+
+    #[test]
+    fn recopied_takes_are_copies_and_count_for_space() {
+        let (files, owner, known) = bin_card();
+        let missing = missing_of(&[&files[0], &files[1]]);
+        let plan = restore_plan(&files, &known, owner, &missing);
+        let selected = select_restore(
+            plan,
+            owner,
+            &[hash_of(&files[0]), hash_of(&files[1])],
+            &missing,
+        )
+        .unwrap();
+        assert_eq!(selected.copies().count(), 2);
+        let (a, b) = (&files[0], &files[1]);
+        assert_eq!(
+            space_needed(&selected),
+            ByteSize::new(
+                a.file_len * 3 / 4
+                    + b.file_len * 3 / 4
+                    + 4 * a.file_len.max(b.file_len)
+                    + (1 << 30)
+            )
+        );
+    }
+
+    #[test]
+    fn a_restore_selects_the_recordings_parts_and_leaves_a_new_continuation_out() {
+        let (files, owner, known) = bin_card();
+        let parts = [hash_of(&files[0]), hash_of(&files[1])];
+        let missing = missing_of(&[&files[0], &files[1]]);
+        let plan = restore_plan(&files, &known, owner, &missing);
+        let selected = select_restore(plan, owner, &parts, &missing).unwrap();
+        // The tail 3 is a new take: it is not part of what the recording had.
+        assert_eq!(sequences(&selected), [vec![1, 2]]);
+        assert_eq!(selected.chains.len(), 1);
+    }
+
+    #[test]
+    fn a_restore_with_parts_the_card_does_not_have_names_every_one_of_them() {
+        let (files, owner, known) = bin_card();
+        // The recording had three parts; the card has the first two of them.
+        let lost = take(200);
+        let parts = [hash_of(&files[0]), hash_of(&files[1]), lost.clone()];
+        let mut missing = missing_of(&[&files[0]]);
+        missing.insert(lost.clone());
+        let plan = restore_plan(&files, &known, owner, &missing);
+        assert_eq!(
+            select_restore(plan, owner, &parts, &missing),
+            Err(vec![lost])
+        );
+        // A card with no file of the recording at all misses every part whose blob is gone.
+        let missing = missing_of(&[&files[0], &files[1]]);
+        let plan = restore_plan(&files, &HashMap::new(), owner, &missing);
+        assert_eq!(
+            select_restore(plan, owner, &parts[..2], &missing),
+            Err(parts[..2].to_vec())
+        );
+    }
+
+    #[test]
+    fn a_part_that_is_off_the_card_but_whose_blob_survived_does_not_need_the_card() {
+        let (files, owner, known) = bin_card();
+        let (a, b) = (hash_of(&files[0]), hash_of(&files[1]));
+        // The recording had a third part, off the card, whose blob is still in the store.
+        let kept = take(201);
+        let parts = [a.clone(), b.clone(), kept];
+        let missing = missing_of(&[&files[0], &files[1]]);
+        let plan = restore_plan(&files, &known, owner, &missing);
+        let selected = select_restore(plan, owner, &parts, &missing).unwrap();
+        assert_eq!(sequences(&selected), [vec![1, 2]]);
+        // And with every blob there and no file on the card, there is nothing to copy at all.
+        let plan = restore_plan(&files, &HashMap::new(), owner, &HashSet::new());
+        let selected = select_restore(plan, owner, &parts, &HashSet::new()).unwrap();
+        assert_eq!(selected, ImportPlan::default());
+    }
+
+    #[test]
+    fn selecting_a_take_of_a_skipped_chain_selects_nothing_to_copy_and_reports_it() {
+        let (files, owner, known) = bin_card();
+        let plan = plan_hidden(&files, &known, &HashMap::from([(owner, Hidden::Binned)]));
+        for part in [1, 2, 3] {
+            let selected = select_recording(plan.clone(), &name_of(part)).unwrap();
+            assert_eq!(selected.chains, vec![], "part {part}");
+            assert_eq!(selected.skipped, plan.skipped);
+        }
+        // The lone take selects itself, and says nothing of the skipped chain.
+        let selected = select_recording(plan, &name_of(5)).unwrap();
+        assert_eq!(sequences(&selected), [vec![5]]);
+        assert_eq!(selected.skipped, vec![]);
     }
 
     // ---- decide_parts: the one rule for what a recording's parts become

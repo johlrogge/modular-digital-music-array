@@ -21,7 +21,8 @@ pub enum Lifecycle {
     /// Taken out of the bin again: as if never binned.
     Restored,
     /// Whatever the subject holds on disk was freed. What that means is the subject's owner's:
-    /// for a recording, "audio gone, restorable from the card" (ADR-039 §11).
+    /// for a recording, "audio deleted for good; a restore can re-import it only if the original
+    /// card still holds the files" (ADR-039 §11).
     Purged,
 }
 

@@ -2,8 +2,9 @@
 //!
 //! One place holds the parts that answer `RecordingsRequest`s and routes each request to its
 //! part, so the service holds one thing and a new request is routed here:
-//! - a metadata edit is the writer's, and a bin or restore the bin's, neither touching an
-//!   import (they run while one does);
+//! - a metadata edit is the writer's, and a bin or the restore of a binned recording the bin's,
+//!   neither touching an import (they run while one does); the restore of a purged recording is
+//!   an import job, the import supervisor's;
 //! - the render requests are the render supervisor's;
 //! - everything else is about the import.
 
@@ -12,7 +13,7 @@ use crate::hardware::Hardware;
 use crate::import::worker::ImportSupervisor;
 use crate::metadata::MetadataWriter;
 use crate::render::worker::RenderSupervisor;
-use recordings_protocol::{BinError, RecordingsRequest, RecordingsResponse};
+use recordings_protocol::{RecordingsRequest, RecordingsResponse};
 
 /// The parts that answer the recordings requests.
 pub struct RecordingsHandlers<H> {
@@ -38,13 +39,12 @@ impl<H: Hardware + 'static> RecordingsHandlers<H> {
     fn restore(&self, id: music_primitives::RecordingId) -> RecordingsResponse {
         match self.bin.decide_restore(id) {
             Ok(RestoreDecision::WriteRestored) => self.bin.write_restored(id),
-            // The re-import from the card is an import job that holds the job slot (slice D3,
-            // which routes it to `imports`); until then it is the refusal that names the card.
-            Ok(RestoreDecision::ReimportFromCard { device_name, .. }) => {
-                RecordingsResponse::BinRefused {
-                    error: BinError::PurgedNeedsCard { id, device_name },
-                }
-            }
+            // The re-import from the card is an import job: it holds the job slot, is refused
+            // while another job runs, and is followed through the import status.
+            Ok(RestoreDecision::ReimportFromCard {
+                device,
+                device_name,
+            }) => self.imports.restore(id, device, device_name),
             Err(error) => RecordingsResponse::BinRefused { error },
         }
     }

@@ -237,7 +237,7 @@ pub(crate) mod expect {
     use super::another_kind;
     use color_eyre::eyre::eyre;
     use color_eyre::Result;
-    use recordings_protocol::{ImportStatus, RenderError, RenderStatus};
+    use recordings_protocol::{BinError, ImportStatus, RenderError, RenderStatus};
     use source_protocol::RecordingsResponse;
 
     /// The answer to an import request.
@@ -266,6 +266,30 @@ pub(crate) mod expect {
             RecordingsResponse::BinRefused { error } => Err(eyre!("{error}")),
             RecordingsResponse::Error { error } => Err(eyre!("{error}")),
             _ => Err(another_kind("a bin request")),
+        }
+    }
+
+    /// What a restore was answered with.
+    #[derive(Debug, Clone, PartialEq)]
+    pub(crate) enum Restore {
+        /// A binned recording is out of the bin.
+        Back,
+        /// A purged recording is being re-imported from its card: the job's first status.
+        Job(Box<ImportStatus>),
+    }
+
+    /// The answer to a restore. A refusal is the failure, as `refused` says it (the restore's
+    /// refusals name a command to run, which only the caller knows).
+    pub(crate) fn restore(
+        response: RecordingsResponse,
+        refused: impl FnOnce(&BinError) -> String,
+    ) -> Result<Restore> {
+        match response {
+            RecordingsResponse::Restored { .. } => Ok(Restore::Back),
+            RecordingsResponse::ImportStatus { status } => Ok(Restore::Job(Box::new(status))),
+            RecordingsResponse::BinRefused { error } => Err(eyre!("{}", refused(&error))),
+            RecordingsResponse::Error { error } => Err(eyre!("{error}")),
+            _ => Err(another_kind("a restore request")),
         }
     }
 

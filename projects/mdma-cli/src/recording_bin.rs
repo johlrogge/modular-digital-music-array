@@ -5,18 +5,23 @@
 //! `Recordings` capability, which writes the facts as the user's; the CLI counts no fact. A
 //! recording is named by the start of its id and resolved against the active and the binned
 //! recordings together, so an id from `list` and one from `bin` both name it.
+//!
+//! The restore of a purged recording is a job on the node (an import from the card it came from,
+//! slice D3): the CLI follows it with the import's own live view ([`follow_restore`]).
 
 use crate::ctx::Ctx;
+use crate::import_view::{follow, with_stdout, Clock, Followed, ImportCommand, Output, Sleeper};
 use crate::output::library_error;
 use crate::recording_set::{resolve, RecordingIdPrefix};
-use crate::recordings::{list_lines, JsonArg, SHORT_ID_LEN};
+use crate::recordings::{ask_import, list_lines, JsonArg, Pace, SHORT_ID_LEN};
 use crate::source::{expect, recordings_call, source_with};
 use color_eyre::eyre::eyre;
 use color_eyre::Result;
 use hicli::Arg;
-use library_ipc_client::{RecordingInfo, RecordingState};
+use library_ipc_client::{RecordingId, RecordingInfo, RecordingState};
 use mdma_client::{LibraryBackend, SourceClient, SourceName};
-use recordings_protocol::RecordingsRequest;
+use node_discovery::NodeSpec;
+use recordings_protocol::{BinError, ImportStatus, RecordingsRequest};
 use source_protocol::Capability;
 use std::time::Duration;
 
@@ -125,22 +130,83 @@ pub(crate) fn delete_with(
     Ok(moved_line(recording, command))
 }
 
-/// Bring the recording `prefix` names back from the bin; the line to say.
+/// What a restore of a recording came to.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Restoration {
+    /// A binned recording is out of the bin: the line to say.
+    Back(String),
+    /// A purged recording is being re-imported from its card by a job on the node: the job's first
+    /// status, and the recording it restores, to follow it with.
+    Job {
+        status: Box<ImportStatus>,
+        id: RecordingId,
+        title: String,
+    },
+}
+
+/// What the node's refusal of a restore says, with the command to run again where there is one.
+fn refusal_text(error: &BinError, command: &dyn Fn(&str) -> String) -> String {
+    match error {
+        BinError::PurgedNeedsCard { id, .. } => format!(
+            "{error} (`{}`)",
+            command(&format!("recordings restore {id}"))
+        ),
+        BinError::JobRunning => format!(
+            "{error} (`{}` shows how an import goes)",
+            command("recordings import --status")
+        ),
+        other => other.to_string(),
+    }
+}
+
+/// Bring the recording `prefix` names back from the bin. A binned recording is out at once; a
+/// purged one is the job on the node that copies it back from its card, which is followed
+/// ([`follow_restore`]).
 pub(crate) fn restore_with(
     library: &LibraryBackend,
     source: &SourceClient,
     name: &SourceName,
     command: &dyn Fn(&str) -> String,
     prefix: &RecordingIdPrefix,
-) -> Result<String> {
+) -> Result<Restoration> {
     let all = everything(library)?;
     let recording = find(&all, prefix)?;
-    ask(
+    let response = recordings_call(
         source,
         name,
         RecordingsRequest::Restore { id: recording.id },
     )?;
-    Ok(restored_line(recording, command))
+    Ok(
+        match expect::restore(response, |error| refusal_text(error, command))? {
+            expect::Restore::Back => Restoration::Back(restored_line(recording, command)),
+            expect::Restore::Job(status) => Restoration::Job {
+                status,
+                id: recording.id,
+                title: name_of(recording),
+            },
+        },
+    )
+}
+
+/// Follow the restore job of the recording `id`, called `title`, with the same live view as an
+/// import: `first` is the status the restore was answered with. It ends with
+/// "Restored <title> (N takes copied)". `node` is the `--node` of the command line, which every
+/// hint repeats.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn follow_restore(
+    source: &SourceClient,
+    name: &SourceName,
+    node: Option<&NodeSpec>,
+    id: RecordingId,
+    title: &str,
+    first: ImportStatus,
+    clock: &dyn Clock,
+    sleeper: &mut dyn Sleeper,
+    out: &mut dyn FnMut(Output),
+) -> Result<Followed> {
+    let hints = ImportCommand::new(node).with_restoring(id, title);
+    let mut ask = || ask_import(source, name, RecordingsRequest::GetImportStatus);
+    follow(first, &mut ask, clock, sleeper, &hints, out)
 }
 
 /// `mdma recordings delete`.
@@ -156,8 +222,29 @@ pub(crate) fn delete(ctx: &Ctx, prefix: &RecordingIdPrefix) -> Result<()> {
 pub(crate) fn restore(ctx: &Ctx, prefix: &RecordingIdPrefix) -> Result<()> {
     let library = ctx.node().library()?;
     let (name, source) = source_with(ctx, Capability::Recordings, Some(BIN_TIMEOUT))?;
-    let line = restore_with(&library, &source, &name, &|rest| ctx.command(rest), prefix)?;
-    println!("{line}");
+    match restore_with(&library, &source, &name, &|rest| ctx.command(rest), prefix)? {
+        Restoration::Back(line) => println!("{line}"),
+        Restoration::Job { status, id, title } => {
+            let pace = Pace::new();
+            let mut sleeper = pace;
+            let followed = with_stdout(&pace, |out| {
+                follow_restore(
+                    &source,
+                    &name,
+                    ctx.node().node_flag(),
+                    id,
+                    &title,
+                    *status,
+                    &pace,
+                    &mut sleeper,
+                    out,
+                )
+            })?;
+            if followed == Followed::Failed {
+                return Err(eyre!("the restore did not finish"));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -308,7 +395,12 @@ mod tests {
             answer,
             node,
             move |library, source, name, command| {
-                restore_with(library, source, name, command, &prefix)
+                restore_with(library, source, name, command, &prefix).map(|restoration| {
+                    match restoration {
+                        Restoration::Back(line) => line,
+                        job @ Restoration::Job { .. } => panic!("not a restore by fact: {job:?}"),
+                    }
+                })
             },
         )
     }
@@ -577,10 +669,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn restoring_a_purged_recording_says_it_needs_its_card() {
-        let services = library(vec![], vec![recording(1, "purged", None, None)]);
-        let (said, _) = restoring(&services, None, &short(1), |request| match request {
+    fn needing_the_card(request: RecordingsRequest) -> RecordingsResponse {
+        match request {
             RecordingsRequest::Restore { id } => RecordingsResponse::BinRefused {
                 error: BinError::PurgedNeedsCard {
                     id,
@@ -588,14 +678,245 @@ mod tests {
                 },
             },
             other => panic!("unexpected {other:?}"),
-        });
+        }
+    }
+
+    #[test]
+    fn restoring_a_purged_recording_without_its_card_says_which_to_attach_and_what_to_run() {
+        let services = library(vec![], vec![recording(1, "purged", None, None)]);
+        let (said, _) = restoring(&services, None, &short(1), needing_the_card);
         assert_eq!(
             failure_text(said),
             format!(
-                "the audio of the recording {} was purged; restoring it from DR-40X is not available yet",
+                "the audio of the recording {0} was purged; attach DR-40X and run restore again (`mdma recordings restore {0}`)",
                 id(1)
             )
         );
+        // The hint reaches the same node.
+        let (said, _) = restoring(
+            &services,
+            Some("mdma-stage2.local"),
+            &short(1),
+            needing_the_card,
+        );
+        assert!(failure_text(said).ends_with(&format!(
+            "(`mdma --node mdma-stage2.local recordings restore {}`)",
+            id(1)
+        )));
+    }
+
+    #[test]
+    fn restoring_while_a_job_runs_is_refused_with_the_command_that_shows_it() {
+        let services = library(vec![], vec![recording(1, "purged", None, None)]);
+        let busy = |_| RecordingsResponse::BinRefused {
+            error: BinError::JobRunning,
+        };
+        let (said, _) = restoring(&services, Some("mdma-stage2.local"), &short(1), busy);
+        assert_eq!(
+            failure_text(said),
+            "an import or a render is running; try again when it has ended (`mdma --node mdma-stage2.local recordings import --status` shows how an import goes)"
+        );
+    }
+
+    // ---- restoring a purged recording follows the job -------------------------------------
+
+    fn device() -> recordings_protocol::DeviceId {
+        "5b1ce000-0000-4000-8000-000020261201".parse().unwrap()
+    }
+
+    fn restore_progress(n: u128, done: usize) -> recordings_protocol::ImportProgress {
+        recordings_protocol::ImportProgress {
+            device: device(),
+            device_name: "DR-40X".into(),
+            takes_new: 3,
+            takes_known: 0,
+            takes_done: done,
+            bytes_total: storage_primitives::ByteSize::new(3_000_000),
+            bytes_done: storage_primitives::ByteSize::new(1_000_000 * done as u64),
+            current: None,
+            finishing: None,
+            failed: vec![],
+            started_at: "2026-12-02T10:00:00Z".parse().unwrap(),
+            last_done: None,
+            selection: None,
+            skipped: vec![],
+            restoring: Some(id(n)),
+        }
+    }
+
+    fn restore_summary(n: u128) -> recordings_protocol::ImportSummary {
+        recordings_protocol::ImportSummary {
+            device: device(),
+            device_name: "DR-40X".into(),
+            takes_done: 3,
+            takes_known: 0,
+            bytes_done: storage_primitives::ByteSize::new(3_000_000),
+            failed: vec![],
+            conflicts: vec![],
+            started_at: "2026-12-02T10:00:00Z".parse().unwrap(),
+            finished_at: "2026-12-02T10:30:00Z".parse().unwrap(),
+            last_done: None,
+            selection: None,
+            skipped: vec![],
+            restoring: Some(id(n)),
+        }
+    }
+
+    /// Restore the purged recording 1 against a node that answers the restore with the job
+    /// running and each look with the next of `looks`; what was said, how it ended, and the
+    /// requests the source got.
+    fn restoring_and_following(
+        node: Option<&'static str>,
+        looks: Vec<ImportStatus>,
+    ) -> (Followed, Vec<String>, Vec<RecordingsRequest>) {
+        use crate::import_view::testing::{FakeClock, FakeSleeper};
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+
+        let services = library(
+            vec![],
+            vec![recording(1, "purged", Some("Friday night"), None)],
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let looks = Mutex::new(VecDeque::from(looks));
+        let received = fake_source_answering(
+            dir.path(),
+            "usb",
+            &[Capability::Recordings],
+            move |request| match request {
+                SourceRequest::Recordings(RecordingsRequest::Restore { .. }) => {
+                    SourceResponse::Recordings(RecordingsResponse::ImportStatus {
+                        status: ImportStatus::Running(restore_progress(1, 0)),
+                    })
+                }
+                SourceRequest::Recordings(RecordingsRequest::GetImportStatus) => {
+                    let status = looks.lock().unwrap().pop_front().expect("a look");
+                    SourceResponse::Recordings(RecordingsResponse::ImportStatus { status })
+                }
+                other => panic!("unexpected {other:?}"),
+            },
+        );
+        let (name, source) =
+            source_with(&ctx_with_sources(dir.path()), Capability::Recordings, None).unwrap();
+        let node: Option<NodeSpec> = node.map(|node| node.parse().unwrap());
+        let restoration = restore_with(
+            &services.library,
+            &source,
+            &name,
+            &|rest| node_command(node.as_ref(), rest),
+            &prefix(&short(1)),
+        )
+        .unwrap();
+        let Restoration::Job {
+            status,
+            id: restored,
+            title,
+        } = restoration
+        else {
+            panic!("a purged recording is a job, got {restoration:?}");
+        };
+        assert_eq!((restored, title.as_str()), (id(1), "Friday night"));
+        let clock = FakeClock(std::cell::Cell::new(0));
+        let mut sleeper = FakeSleeper::new(&clock, 100);
+        let mut said = Vec::new();
+        let followed = follow_restore(
+            &source,
+            &name,
+            node.as_ref(),
+            restored,
+            &title,
+            *status,
+            &clock,
+            &mut sleeper,
+            &mut |output| {
+                said.push(match output {
+                    Output::Line(text) | Output::Live { text, .. } => text,
+                })
+            },
+        )
+        .unwrap();
+        let requests = received
+            .try_iter()
+            .map(|bytes| match serde_json::from_slice(&bytes).unwrap() {
+                SourceRequest::Recordings(request) => request,
+                other => panic!("not a recordings request: {other:?}"),
+            })
+            .collect();
+        (followed, said, requests)
+    }
+
+    #[test]
+    fn restoring_a_purged_recording_follows_the_job_to_the_summary() {
+        let (followed, said, requests) = restoring_and_following(
+            None,
+            vec![
+                ImportStatus::Running(restore_progress(1, 2)),
+                ImportStatus::Finished(restore_summary(1)),
+            ],
+        );
+        assert_eq!(followed, Followed::Finished);
+        assert_eq!(
+            said.first().map(String::as_str),
+            Some("Restoring from DR-40X: 3 takes to copy back (3 MB)")
+        );
+        assert_eq!(
+            said.last().map(String::as_str),
+            Some("Restored Friday night (3 takes copied)")
+        );
+        // One request to restore, then a look at the import status for each status followed.
+        assert_eq!(
+            requests,
+            [
+                RecordingsRequest::Restore { id: id(1) },
+                RecordingsRequest::GetImportStatus,
+                RecordingsRequest::GetImportStatus,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_restore_that_failed_says_the_recording_is_still_purged_and_how_to_run_it_again() {
+        let (followed, said, _) = restoring_and_following(
+            Some("mdma-stage2.local"),
+            vec![ImportStatus::Failed {
+                error: recordings_protocol::ImportError::RestorePartsMissing {
+                    recording: id(1),
+                    missing: vec!["260314_0099.wav".into()],
+                },
+                progress: None,
+            }],
+        );
+        assert_eq!(followed, Followed::Failed);
+        assert_eq!(
+            said.last().map(String::as_str),
+            Some(
+                format!(
+                    "The recording is still purged; attach its card and run mdma --node mdma-stage2.local recordings restore {} again",
+                    id(1)
+                )
+                .as_str()
+            )
+        );
+        assert!(
+            said.iter().any(|line| line
+                .starts_with("Restore failed: the card does not hold every part")
+                && line.contains("260314_0099.wav")),
+            "{said:?}"
+        );
+    }
+
+    #[test]
+    fn restoring_a_binned_recording_is_still_one_request_and_no_following() {
+        let services = library(
+            vec![],
+            vec![recording(1, "binned", Some("Friday night"), None)],
+        );
+        let (said, requests) = restoring(&services, None, &short(1), binned);
+        assert_eq!(
+            said.unwrap(),
+            "Restored Friday night; `mdma recordings list` shows it"
+        );
+        assert_eq!(requests, [RecordingsRequest::Restore { id: id(1) }]);
     }
 
     // ---- an old library and a newer node ----------------------------------------------
