@@ -352,8 +352,7 @@ export function albumOrder(a, b) {
 
 /**
  * Group tracks into albums by album name (same-named albums by different artists merge, like
- * the old server route). Tracks are in album order; the cover is the first track in that order
- * that has one.
+ * the old server route). Tracks are in album order; the cover is the album's ([`albumCoverOf`]).
  * @param {Track[]} tracks
  */
 export function groupAlbums(tracks) {
@@ -371,7 +370,7 @@ export function groupAlbums(tracks) {
   const out = [...map.values()];
   for (const a of out) {
     a.tracks.sort(albumOrder);
-    a.cover = coverOf(a.tracks);
+    a.cover = albumCoverOf(a.tracks);
     a.artist = a.tracks[0].artist;
   }
   return out.sort((a, b) => collate(a.name, b.name));
@@ -442,25 +441,54 @@ export function placeholderTrack(hash) {
     energy: null,
     duration_secs: null,
     added: null,
-    has_cover: false,
+    cover_url: null,
     marks: [],
   };
 }
 
 /**
- * The hash of the first of `tracks` that has a cover, or null.
+ * The URL of `t`'s cover image, or null when it has none. The server builds it (the cover
+ * store's `/covers/<hex>`, or the legacy per-track route), so there is one rule for it.
+ * @param {Track} t
+ * @returns {string | null}
+ */
+export const coverUrlOf = (t) => t.cover_url;
+
+/**
+ * What a track's sleeve is drawn from: when it changes the sleeve is painted again, so a cover
+ * (or a name) that arrives with a later catalogue shows up. Empty for no track.
+ * @param {Track | null | undefined} t
+ */
+export const artKey = (t) => (t ? [t.hash, t.cover_url, t.album, t.title].join("\0") : "");
+
+/**
+ * The cover URL of the first of `tracks` that has a cover, or null.
  * @param {Track[]} tracks
  */
 export function coverOf(tracks) {
-  const t = tracks.find((x) => x.has_cover);
-  return t ? t.hash : null;
+  const t = tracks.find((x) => x.cover_url);
+  return t ? t.cover_url : null;
+}
+
+/**
+ * The cover of an album: that of the track with the smallest content hash among `tracks` (those
+ * of one album) that has one. The server's rule for the album cover it hands to a track without
+ * a cover of its own, so every client shows the same one.
+ * @param {Track[]} tracks
+ */
+export function albumCoverOf(tracks) {
+  let best = null;
+  for (const t of tracks) {
+    if (t.cover_url && (!best || t.hash < best.hash)) best = t;
+  }
+  return best ? best.cover_url : null;
 }
 
 /** Distinct album covers a 2x2 mosaic needs; with fewer, one cover shows alone. */
 export const MOSAIC = 4;
 
 /**
- * Up to `max` cover hashes of `tracks`, one per distinct album (a track without an album counts as
+ * Up to `max` cover URLs of `tracks`, one per distinct album (a track without an album counts as
  * its own), in the order of the tracks: the first track of each album that has a cover.
  * @param {Track[]} tracks
  * @param {number} [max]
@@ -472,11 +500,14 @@ export function albumCovers(tracks, max = MOSAIC) {
   const out = [];
   for (const t of tracks) {
     if (out.length >= max) break;
-    if (!t.has_cover) continue;
+    const url = coverUrlOf(t);
+    if (!url) continue;
     const key = t.album || "\0" + t.hash;
+    // One per album, and one per image: albums that share a cover show it once.
     if (seen.has(key)) continue;
     seen.add(key);
-    out.push(t.hash);
+    if (out.includes(url)) continue;
+    out.push(url);
   }
   return out;
 }

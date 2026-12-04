@@ -11,6 +11,7 @@ interface = "cover-store"
 
 [dependencies]
 audio-hash = { workspace = true }
+libc = { workspace = true }
 music-primitives = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }

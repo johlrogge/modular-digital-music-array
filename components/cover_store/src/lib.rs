@@ -12,7 +12,7 @@ use audio_hash::{content_hash, content_hash_reader};
 pub use music_primitives::CoverHash;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -221,6 +221,21 @@ impl CoverStore {
         CoverKind::ALL.into_iter().find_map(|kind| {
             let path = self.path(hash, kind);
             is_regular_file(&path).then_some((kind, path))
+        })
+    }
+
+    /// The held image `hash` names, opened for reading: what a server reads from. The file is
+    /// opened without following a symlink and checked to be a regular file on the opened handle,
+    /// so nothing swapped in between a lookup and the read can make it serve another file (as
+    /// [`find`](Self::find) followed by opening the path could).
+    pub fn open(&self, hash: &CoverHash) -> Option<(CoverKind, File)> {
+        CoverKind::ALL.into_iter().find_map(|kind| {
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(self.path(hash, kind))
+                .ok()?;
+            file.metadata().ok()?.is_file().then_some((kind, file))
         })
     }
 
@@ -573,6 +588,37 @@ mod tests {
         fs::create_dir_all(store.dir()).unwrap();
         std::os::unix::fs::symlink(&elsewhere, store.path(&hash, CoverKind::Png)).unwrap();
         assert_eq!(store.find(&hash), None);
+    }
+
+    #[test]
+    fn open_reads_the_held_image_of_any_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CoverStore::under_music(dir.path());
+        assert!(store.open(&hash_of(&png())).is_none());
+        for (image, kind) in [(jpeg(1), CoverKind::Jpeg), (webp(), CoverKind::Webp)] {
+            store.put(&image).unwrap();
+            let (found, mut file) = store.open(&hash_of(&image)).unwrap();
+            let mut read = Vec::new();
+            file.read_to_end(&mut read).unwrap();
+            assert_eq!((found, read), (kind, image));
+        }
+    }
+
+    #[test]
+    fn open_does_not_follow_a_symlink_or_open_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CoverStore::under_music(dir.path());
+        let image = png();
+        let hash = hash_of(&image);
+        let elsewhere = dir.path().join("elsewhere.png");
+        fs::write(&elsewhere, &image).unwrap();
+        fs::create_dir_all(store.dir()).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, store.path(&hash, CoverKind::Png)).unwrap();
+        assert!(store.open(&hash).is_none());
+
+        let other = gif();
+        fs::create_dir(store.path(&hash_of(&other), CoverKind::Gif)).unwrap();
+        assert!(store.open(&hash_of(&other)).is_none());
     }
 
     #[test]

@@ -5,23 +5,34 @@
 //! client holding a replica answers the same reads from its own fold, so the node and
 //! a local fold over the same lines cannot disagree.
 
-use crate::{parse_fact_line, IndexedTrackInfo};
+use crate::{parse_fact_line, CoverRef, IndexedTrackInfo};
 use acid_protocol::is_entity_match;
 use library_ipc_protocol::{
     BeatGridInfo, Bpm, CueInfo, DurationSeconds, FactType, TrackInfo, TrackQuery,
 };
 use library_search::{matches_query, TrackFields};
 use music_facts::{ContentHash, MarkFilter, MusicValue};
+use music_primitives::CoverHash;
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
-/// Album name -> cover art path, for tracks that have both.
+/// Album name -> cover, for tracks that have both.
 ///
 /// A track without cover art of its own shows the cover of its album. The cover of
 /// the track with the smallest content hash wins, whatever the order of the tracks.
-/// A track's cover is its effective one (`IndexedTrackInfo::effective_cover_art_path`):
-/// its own, else the one it inherits along its `Replaces` lineage.
+/// A track's cover is its effective one (`IndexedTrackInfo::effective_covers`): its own,
+/// else the one it inherits along its `Replaces` lineage. The album shows the covers (hash
+/// and legacy path together) of ONE representative track, so they never come from two
+/// different tracks.
 #[derive(Clone, Debug, Default)]
-pub struct AlbumCovers(HashMap<String, String>);
+pub struct AlbumCovers(HashMap<String, AlbumCover>);
+
+/// What an album shows: a cover by hash, a legacy cover by path, or both (at least one).
+#[derive(Clone, Debug, PartialEq)]
+struct AlbumCover {
+    hash: Option<CoverHash>,
+    path: Option<PathBuf>,
+}
 
 impl AlbumCovers {
     /// Build the cache from an indexed track list.
@@ -35,29 +46,46 @@ impl AlbumCovers {
         Self(
             by_album
                 .into_iter()
-                .filter_map(|(album, of_album)| Some((album.to_owned(), album_cover(of_album)?)))
+                .filter_map(|(album, of_album)| Some((album.to_owned(), album_cover(&of_album)?)))
                 .collect(),
         )
     }
 
-    /// The cover of `album`, if any track on it has one.
-    pub fn get(&self, album: &str) -> Option<&str> {
-        self.0.get(album).map(String::as_str)
+    /// The covers of `album`, if any track on it has one.
+    pub fn get(&self, album: &str) -> Option<CoverRef<'_>> {
+        let cover = self.0.get(album)?;
+        Some(CoverRef {
+            hash: cover.hash.as_ref(),
+            path: cover.path.as_deref(),
+        })
     }
 }
 
-/// The cover an album shows: the cover of the track with the smallest content hash
-/// among `of_album` (the tracks of one album) that has one, whatever their order.
-fn album_cover<'a>(of_album: impl IntoIterator<Item = &'a IndexedTrackInfo>) -> Option<String> {
+/// The cover an album shows: the effective covers of the representative track, the one
+/// with the smallest content hash among `of_album` (the tracks of one album) that has
+/// any, whatever their order.
+fn album_cover(of_album: &[&IndexedTrackInfo]) -> Option<AlbumCover> {
     of_album
-        .into_iter()
-        .filter_map(|t| Some((t.content_hash.as_str(), t.effective_cover_art_path()?)))
+        .iter()
+        .filter_map(|t| Some((t.content_hash.as_str(), t.effective_covers()?)))
         .min_by_key(|(hash, _)| *hash)
-        .map(|(_, cover)| cover.to_string_lossy().into_owned())
+        .map(|(_, cover)| AlbumCover {
+            hash: cover.hash.cloned(),
+            path: cover.path.map(Path::to_path_buf),
+        })
+}
+
+/// The covers a track shows: its own tier or the inherited one
+/// ([`IndexedTrackInfo::effective_covers`]), else those of its album. The one place
+/// the three tiers are ordered for display.
+fn shown_covers<'a>(t: &'a IndexedTrackInfo, covers: &'a AlbumCovers) -> Option<CoverRef<'a>> {
+    t.effective_covers()
+        .or_else(|| covers.get(t.album.as_deref()?))
 }
 
 /// Convert an indexed track to the protocol `TrackInfo`.
 pub fn track_info(t: &IndexedTrackInfo, covers: &AlbumCovers) -> TrackInfo {
+    let shown = shown_covers(t, covers);
     TrackInfo {
         content_hash: t.content_hash.clone(),
         title: t.title.clone(),
@@ -68,14 +96,10 @@ pub fn track_info(t: &IndexedTrackInfo, covers: &AlbumCovers) -> TrackInfo {
         bpm: t.bpm.and_then(|b| Bpm::from_f32(b).ok()),
         key: t.key,
         blob_path: Some(t.blob_path.to_string_lossy().to_string()),
-        cover_art_path: t
-            .effective_cover_art_path()
-            .map(|p| p.to_string_lossy().to_string())
-            .or_else(|| {
-                t.album
-                    .as_ref()
-                    .and_then(|album| covers.get(album).map(str::to_owned))
-            }),
+        cover_art_path: shown
+            .and_then(|c| c.path)
+            .map(|p| p.to_string_lossy().to_string()),
+        cover: shown.and_then(|c| c.hash).cloned(),
         track_number: t.track_number,
         disc_number: t.disc_number,
         added: t.added_at.map(|dt| dt.to_rfc3339()),
@@ -572,8 +596,14 @@ mod tests {
         let b = track("sha256:b", "cover-art/b.jpg");
         let forward = AlbumCovers::build(&[a.clone(), b.clone()]);
         let backward = AlbumCovers::build(&[b, a]);
-        assert_eq!(forward.get("Album"), Some("cover-art/a.jpg"));
-        assert_eq!(backward.get("Album"), Some("cover-art/a.jpg"));
+        let path = |covers: &AlbumCovers| {
+            covers
+                .get("Album")
+                .and_then(|c| c.path)
+                .map(Path::to_path_buf)
+        };
+        assert_eq!(path(&forward), Some(PathBuf::from("cover-art/a.jpg")));
+        assert_eq!(path(&backward), Some(PathBuf::from("cover-art/a.jpg")));
     }
 
     #[test]
@@ -585,10 +615,113 @@ mod tests {
         let mut a = indexed("sha256:a");
         a.cover_art_path = Some("cover-art/a.jpg".into());
         assert_eq!(
-            album_cover([&bare, &b, &a]).as_deref(),
-            Some("cover-art/a.jpg")
+            album_cover(&[&bare, &b, &a]).and_then(|c| c.path),
+            Some(PathBuf::from("cover-art/a.jpg"))
         );
-        assert_eq!(album_cover([&bare]), None);
+        assert_eq!(album_cover(&[&bare]), None);
+    }
+
+    fn cover_hash(byte: &str) -> CoverHash {
+        format!("sha256:{}", byte.repeat(32)).parse().unwrap()
+    }
+
+    #[test]
+    fn a_track_shows_its_cover_hash_and_keeps_the_legacy_path() {
+        let mut t = indexed("sha256:a");
+        t.cover = Some(cover_hash("ab"));
+        t.cover_art_path = Some("cover-art/a.jpg".into());
+        let shown = info(&t);
+        assert_eq!(shown.cover, Some(cover_hash("ab")));
+        assert_eq!(shown.cover_art_path.as_deref(), Some("cover-art/a.jpg"));
+    }
+
+    #[test]
+    fn a_legacy_only_track_shows_its_path_and_no_hash() {
+        let mut t = indexed("sha256:a");
+        t.cover_art_path = Some("cover-art/a.jpg".into());
+        let shown = info(&t);
+        assert_eq!(shown.cover, None);
+        assert_eq!(shown.cover_art_path.as_deref(), Some("cover-art/a.jpg"));
+    }
+
+    #[test]
+    fn an_inherited_hash_does_not_hide_a_legacy_cover_of_its_own() {
+        let mut t = indexed("sha256:a");
+        t.cover_art_path = Some("cover-art/a.jpg".into());
+        t.inherited_cover = Some(cover_hash("cd"));
+        let shown = info(&t);
+        assert_eq!(shown.cover, None);
+        assert_eq!(shown.cover_art_path.as_deref(), Some("cover-art/a.jpg"));
+    }
+
+    #[test]
+    fn a_track_inherits_a_cover_hash() {
+        let mut t = indexed("sha256:a");
+        t.inherited_cover = Some(cover_hash("cd"));
+        assert_eq!(info(&t).cover, Some(cover_hash("cd")));
+    }
+
+    #[test]
+    fn a_track_borrows_the_cover_hash_of_its_album() {
+        let mut with_cover = indexed("sha256:a");
+        with_cover.album = Some("Album".to_owned());
+        with_cover.cover = Some(cover_hash("ab"));
+        let mut without = indexed("sha256:b");
+        without.album = Some("Album".to_owned());
+        let tracks = vec![with_cover, without];
+        let found = visible(&tracks, &AlbumCovers::build(&tracks), None);
+        assert_eq!(found[1].cover, Some(cover_hash("ab")));
+        assert_eq!(found[1].cover_art_path, None);
+    }
+
+    #[test]
+    fn the_album_cover_hash_does_not_depend_on_track_order() {
+        let track = |hash: &str, cover: &str| {
+            let mut t = indexed(hash);
+            t.album = Some("Album".to_owned());
+            t.cover = Some(cover_hash(cover));
+            t
+        };
+        let a = track("sha256:a", "aa");
+        let b = track("sha256:b", "bb");
+        let forward = AlbumCovers::build(&[a.clone(), b.clone()]);
+        let backward = AlbumCovers::build(&[b, a]);
+        let hash = |covers: &AlbumCovers| covers.get("Album").and_then(|c| c.hash).cloned();
+        assert_eq!(hash(&forward), Some(cover_hash("aa")));
+        assert_eq!(hash(&backward), Some(cover_hash("aa")));
+    }
+
+    #[test]
+    fn an_album_takes_its_hash_and_path_from_one_track() {
+        // The smallest hash with any cover is `a`: legacy only. `b` has a hash and a
+        // path, but the album does not mix them with `a`'s.
+        let mut a = indexed("sha256:a");
+        a.cover_art_path = Some("cover-art/a.jpg".into());
+        let mut b = indexed("sha256:b");
+        b.cover = Some(cover_hash("bb"));
+        b.cover_art_path = Some("cover-art/b.jpg".into());
+        let cover = album_cover(&[&b, &a]).unwrap();
+        assert_eq!(cover.hash, None);
+        assert_eq!(cover.path, Some(PathBuf::from("cover-art/a.jpg")));
+
+        a.cover = Some(cover_hash("aa"));
+        let cover = album_cover(&[&b, &a]).unwrap();
+        assert_eq!(cover.hash, Some(cover_hash("aa")));
+        assert_eq!(cover.path, Some(PathBuf::from("cover-art/a.jpg")));
+    }
+
+    #[test]
+    fn a_track_with_its_own_cover_does_not_take_the_album_hash() {
+        let mut hashed = indexed("sha256:a");
+        hashed.album = Some("Album".to_owned());
+        hashed.cover = Some(cover_hash("aa"));
+        let mut legacy = indexed("sha256:b");
+        legacy.album = Some("Album".to_owned());
+        legacy.cover_art_path = Some("cover-art/b.jpg".into());
+        let tracks = vec![hashed, legacy];
+        let found = visible(&tracks, &AlbumCovers::build(&tracks), None);
+        assert_eq!(found[1].cover, None);
+        assert_eq!(found[1].cover_art_path.as_deref(), Some("cover-art/b.jpg"));
     }
 
     #[test]

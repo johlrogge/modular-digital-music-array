@@ -330,6 +330,10 @@ music_value_enum! {
     /// Relative path to extracted cover art image (e.g. "cover-art/<hash>.jpg")
     CoverArtPath(String),
 
+    /// A track's cover by the hash of the image's bytes (cover store, ADR-042).
+    /// Beside `CoverArtPath`, which stays readable.
+    CoverArt(music_primitives::CoverHash),
+
     // ========================================================================
     // Play History
     // ========================================================================
@@ -452,6 +456,7 @@ impl MusicValue {
         "EncoderSoftware",
         "EncodedBy",
         "CoverArtPath",
+        "CoverArt",
         "TrackStarted",
         "TrackStopped",
         "AddedAt",
@@ -506,6 +511,7 @@ impl MusicValue {
             MusicValue::EncoderSoftware(_) => "EncoderSoftware",
             MusicValue::EncodedBy(_) => "EncodedBy",
             MusicValue::CoverArtPath(_) => "CoverArtPath",
+            MusicValue::CoverArt(_) => "CoverArt",
             MusicValue::TrackStarted(_) => "TrackStarted",
             MusicValue::TrackStopped(_) => "TrackStopped",
             MusicValue::AddedAt(_) => "AddedAt",
@@ -612,6 +618,7 @@ impl fmt::Display for MusicValue {
             MusicValue::EncoderSoftware(s) => write!(f, "{}", s),
             MusicValue::EncodedBy(s) => write!(f, "{}", s),
             MusicValue::CoverArtPath(s) => write!(f, "{}", s),
+            MusicValue::CoverArt(h) => write!(f, "{}", h),
             MusicValue::TrackStarted(r) => write!(f, "{}", r),
             MusicValue::TrackStopped(r) => write!(f, "{}", r),
             MusicValue::AddedAt(dt) => write!(f, "{}", dt.to_rfc3339()),
@@ -704,6 +711,7 @@ mod tests {
             | MusicValue::EncoderSoftware(_)
             | MusicValue::EncodedBy(_)
             | MusicValue::CoverArtPath(_)
+            | MusicValue::CoverArt(_)
             | MusicValue::TrackStarted(_)
             | MusicValue::TrackStopped(_)
             | MusicValue::AddedAt(_)
@@ -769,6 +777,7 @@ mod tests {
             MusicValue::EncoderSoftware("e".into()),
             MusicValue::EncodedBy("e".into()),
             MusicValue::CoverArtPath("c.jpg".into()),
+            MusicValue::CoverArt(sample_cover()),
             MusicValue::TrackStarted(StartReason::OnRequest),
             MusicValue::TrackStopped(StopReason::OnSkip),
             MusicValue::AddedAt(now),
@@ -1103,6 +1112,39 @@ mod tests {
     #[test]
     fn cover_art_path_fact_value_format() {
         assert_fact_value_format!(MusicValue::CoverArtPath("cover-art/test.jpg".to_string()));
+    }
+
+    fn sample_cover() -> music_primitives::CoverHash {
+        format!("sha256:{}", "ab".repeat(32)).parse().unwrap()
+    }
+
+    #[test]
+    fn cover_art_roundtrip_uses_the_cover_art_key() {
+        let v = MusicValue::CoverArt(sample_cover());
+        let json = serde_json::to_string(&v).unwrap();
+        assert_eq!(
+            json,
+            format!(r#"{{"t":"CoverArt","v":"sha256:{}"}}"#, "ab".repeat(32))
+        );
+        assert_eq!(serde_json::from_str::<MusicValue>(&json).unwrap(), v);
+    }
+
+    #[test]
+    fn cover_art_refuses_a_short_hash() {
+        let short = r#"{"t":"CoverArt","v":"sha256:ab"}"#;
+        assert!(serde_json::from_str::<MusicValue>(short).is_err());
+    }
+
+    #[test]
+    fn cover_art_display_name_and_display() {
+        let v = MusicValue::CoverArt(sample_cover());
+        assert_eq!(v.display_name(), "CoverArt");
+        assert_eq!(v.to_string(), format!("sha256:{}", "ab".repeat(32)));
+    }
+
+    #[test]
+    fn cover_art_fact_value_format() {
+        assert_fact_value_format!(MusicValue::CoverArt(sample_cover()));
     }
 
     #[test]

@@ -1576,6 +1576,12 @@ fn cover_file(service: &LibraryService, name: &str) -> String {
     rel
 }
 
+/// The legacy cover path the album "A" shows, from the service's album cover cache.
+fn album_path(service: &LibraryService) -> Option<String> {
+    let covers = service.album_cover_cache.lock().unwrap();
+    Some(covers.get("A")?.path?.to_string_lossy().into_owned())
+}
+
 #[test]
 fn cover_art_that_only_the_merged_loser_held_is_kept_for_the_winner_and_the_album() {
     let (service, _d, _acid) = make_empty_service();
@@ -1595,10 +1601,7 @@ fn cover_art_that_only_the_merged_loser_held_is_kept_for_the_winner_and_the_albu
         [base(1, Some("p1"), 2), vec![src(album("A"))]].concat(),
     );
     // The album's cover is the old copy's.
-    assert_eq!(
-        service.album_cover_cache.lock().unwrap().get("A"),
-        Some(rel.as_str())
-    );
+    assert_eq!(album_path(&service).as_deref(), Some(rel.as_str()));
 
     apply(&service);
 
@@ -1607,10 +1610,7 @@ fn cover_art_that_only_the_merged_loser_held_is_kept_for_the_winner_and_the_albu
     // album keeps it (ADR-013, amendment 2026-11-17).
     assert!(service.music_dir.join(&rel).exists(), "still shown");
     assert!(!archived(&service, &service.music_dir.join(&rel)).exists());
-    assert_eq!(
-        service.album_cover_cache.lock().unwrap().get("A"),
-        Some(rel.as_str())
-    );
+    assert_eq!(album_path(&service).as_deref(), Some(rel.as_str()));
     assert_eq!(
         service.get_track(&hash("new")).unwrap().cover_art_path,
         Some(rel)
@@ -1642,10 +1642,7 @@ fn the_winners_own_cover_wins_and_the_losers_file_stays_as_its_fallback() {
         service.get_track(&hash("new")).unwrap().cover_art_path,
         Some(new_rel.clone())
     );
-    assert_eq!(
-        service.album_cover_cache.lock().unwrap().get("A"),
-        Some(new_rel.as_str())
-    );
+    assert_eq!(album_path(&service).as_deref(), Some(new_rel.as_str()));
 }
 
 #[test]
@@ -1671,10 +1668,7 @@ fn cover_art_that_another_track_of_the_album_holds_is_kept() {
 
     assert!(service.music_dir.join(&rel).exists(), "still shown");
     assert!(!archived(&service, &service.music_dir.join(&rel)).exists());
-    assert_eq!(
-        service.album_cover_cache.lock().unwrap().get("A"),
-        Some(rel.as_str())
-    );
+    assert_eq!(album_path(&service).as_deref(), Some(rel.as_str()));
     assert_eq!(
         service.get_track(&hash("other")).unwrap().cover_art_path,
         Some(rel)
@@ -1710,10 +1704,7 @@ fn an_album_cache_entry_is_repointed_to_the_winners_own_cover() {
         ]
         .concat(),
     );
-    assert_eq!(
-        service.album_cover_cache.lock().unwrap().get("A"),
-        Some(old_rel.as_str())
-    );
+    assert_eq!(album_path(&service).as_deref(), Some(old_rel.as_str()));
 
     apply(&service);
 
@@ -1722,7 +1713,7 @@ fn an_album_cache_entry_is_repointed_to_the_winners_own_cover() {
         "the loser's file is the winner's fallback"
     );
     assert_eq!(
-        service.album_cover_cache.lock().unwrap().get("A"),
+        album_path(&service).as_deref(),
         Some(new_rel.as_str()),
         "the winner's own cover wins the album"
     );
@@ -1763,20 +1754,11 @@ fn the_repointed_album_cover_does_not_depend_on_track_order() {
             "new",
             [base(1, Some("p1"), 2), vec![src(album("A"))]].concat(),
         );
-        assert_eq!(
-            service.album_cover_cache.lock().unwrap().get("A"),
-            Some(old_rel.as_str())
-        );
+        assert_eq!(album_path(&service).as_deref(), Some(old_rel.as_str()));
 
         apply(&service);
 
-        let cover = service
-            .album_cover_cache
-            .lock()
-            .unwrap()
-            .get("A")
-            .map(str::to_owned);
-        (cover, a_rel)
+        (album_path(&service), a_rel)
     };
     let (forward, a_rel) = repointed(false);
     let (backward, _) = repointed(true);

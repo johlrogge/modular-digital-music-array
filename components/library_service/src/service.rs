@@ -5101,6 +5101,10 @@ mod tests {
     // ADR-030 §7: the service and a local fold of the same log give the same reads
     // =========================================================================
 
+    fn eq_cover_hash(byte: &str) -> music_primitives::CoverHash {
+        format!("sha256:{}", byte.repeat(32)).parse().unwrap()
+    }
+
     /// One log with a replaced track, a deleted one, plays (one on the replaced
     /// track), two discs, a mark, a cover shared by an album and an untagged track.
     fn equivalence_fixture() -> NamedTempFile {
@@ -5138,6 +5142,7 @@ mod tests {
             MusicValue::CoverArtPath("cover-art/alpha.jpg".to_string()),
             1,
         );
+        put("sha256:eq_a1", MusicValue::CoverArt(eq_cover_hash("a1")), 1);
         put(
             "sha256:eq_a1",
             MusicValue::Bpm(BpmValue::from_f32(128.0).unwrap()),
@@ -5300,6 +5305,12 @@ mod tests {
             13,
             Operation::Assert,
         ));
+        facts.push((
+            ContentHash::new("sha256:eq_lost"),
+            MusicValue::CoverArt(eq_cover_hash("10")),
+            at(13),
+            Operation::Assert,
+        ));
         facts.extend(in_album("sha256:eq_heir", "Heir", "Gamma", 14));
         facts.push(replaces("sha256:eq_heir", "sha256:eq_lost", 14));
         facts.extend(retract_title("sha256:eq_lost", "Lost", "Gamma", 15));
@@ -5307,6 +5318,12 @@ mod tests {
             "sha256:eq_lost",
             "cover-art/lost.jpg",
             15,
+            Operation::Retract,
+        ));
+        facts.push((
+            ContentHash::new("sha256:eq_lost"),
+            MusicValue::CoverArt(eq_cover_hash("10")),
+            at(15),
             Operation::Retract,
         ));
         facts.extend(in_album("sha256:eq_user_lost", "User lost", "Delta", 16));
@@ -5473,6 +5490,16 @@ mod tests {
             by_hash("sha256:eq_heir").cover_art_path.as_deref(),
             Some("cover-art/lost.jpg"),
             "the heir shows the cover of the track it replaced, though the merge retracted it"
+        );
+        assert_eq!(
+            by_hash("sha256:eq_heir").cover,
+            Some(eq_cover_hash("10")),
+            "the heir shows the cover hash of the track it replaced"
+        );
+        assert_eq!(
+            by_hash("sha256:eq_a2").cover,
+            Some(eq_cover_hash("a1")),
+            "the album's cover hash"
         );
         assert_eq!(
             by_hash("sha256:eq_user_heir").cover_art_path,

@@ -7,7 +7,7 @@ import { $$, typing, h, icon, store, actions, setOf, enc, plural, openMenu, on, 
 import { conflictCurrent, failure, reason } from "./errors.js";
 import { art } from "./art.js";
 import { bpmText, fmt, fmtTotal, songCounts } from "./format.js";
-import { isIdle, groupAlbums, trackTitle, sortTracks, placeholderTrack, albumCovers, coverOf, LIKED, markLabel, appendOps, editOutcome, addedAndSkipped } from "./logic.js";
+import { isIdle, groupAlbums, trackTitle, sortTracks, placeholderTrack, albumCovers, coverOf, coverUrlOf, LIKED, markLabel, appendOps, editOutcome, addedAndSkipped } from "./logic.js";
 import { narrowedView, matchSet, setSort, searchFailedNote, FILTERS_EMPTY_NOTE } from "./narrow.js";
 
 const PAGE = 60;
@@ -323,7 +323,7 @@ function resolvedRow(t, opts, index) {
     [
       numbered
         ? h("span", { class: "no", text: current ? "▶" : String(opts.number(t)) })
-        : art(t.album || title, { cover: t.has_cover ? t.hash : null }),
+        : art(t.album || title, { cover: coverUrlOf(t) }),
       h("div", { style: "min-width:0" }, [
         h("div", { class: "t", text: title }),
         h("div", { class: "m" }, [opts.sub === "album" ? t.album || "" : t.artist || "", tech ? h("span", { class: "tech", text: tech }) : null, mks]),

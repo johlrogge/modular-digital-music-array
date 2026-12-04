@@ -10,7 +10,9 @@ pub use music_facts::{
     Mark, MarkFilter, MarkName, MarkNameError, MusicValue, OpaqueValue, RecordingId, SampleRate,
     ServiceKey, ServiceValue, Subject,
 };
-pub use music_primitives::{BeatGrid, CanonicalHash, EnergyLevel, Mode, PcmHash, TrackRole};
+pub use music_primitives::{
+    BeatGrid, CanonicalHash, CoverHash, EnergyLevel, Mode, PcmHash, TrackRole,
+};
 // The values of the recordings answers, so a client reads them without depending on the facts crate
 pub use recordings_facts::{
     ImportRecord, RecordedReading, RecordingDate, RecordingMeasurements, RecordingMetadata,
@@ -1421,6 +1423,7 @@ impl TrackInfo {
             key: None,
             blob_path: None,
             cover_art_path: None,
+            cover: None,
             track_number: None,
             disc_number: None,
             added: None,
@@ -1467,6 +1470,11 @@ pub struct TrackInfo {
     pub blob_path: Option<String>,
     /// Relative path to cover art image (e.g. "cover-art/<hash>.jpg"). No absolute paths.
     pub cover_art_path: Option<String>,
+    /// The cover by the hash of its image (cover store, ADR-042); served at
+    /// `/covers/<hex>`. `cover_art_path` stays the legacy fallback. Absent on the wire
+    /// when there is none, and from nodes that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover: Option<CoverHash>,
     /// Track number on album (from tags).
     pub track_number: Option<u32>,
     /// Disc number on a multi-disc release (from tags).
@@ -1912,6 +1920,26 @@ pub struct OrphanInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_track_without_a_cover_hash_omits_it_and_an_old_node_still_decodes() {
+        let mut json = serde_json::to_value(TrackInfo::new(ContentHash::new("sha256:a"))).unwrap();
+        assert!(json.get("cover").is_none(), "skipped when None");
+        json.as_object_mut().unwrap().remove("cover");
+        let info: TrackInfo = serde_json::from_value(json).unwrap();
+        assert_eq!(info.cover, None);
+    }
+
+    #[test]
+    fn a_cover_hash_travels_as_its_sha256_string() {
+        let hash: CoverHash = format!("sha256:{}", "ab".repeat(32)).parse().unwrap();
+        let mut track = TrackInfo::new(ContentHash::new("sha256:a"));
+        track.cover = Some(hash.clone());
+        let json = serde_json::to_value(&track).unwrap();
+        assert_eq!(json["cover"], hash.as_str());
+        let back: TrackInfo = serde_json::from_value(json).unwrap();
+        assert_eq!(back.cover, Some(hash));
+    }
     use pretty_assertions::assert_eq;
     use rstest::rstest;
 

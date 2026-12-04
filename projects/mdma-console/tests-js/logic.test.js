@@ -1,6 +1,6 @@
 // Run with `just console-js-test`. Kept out of static/, which is all served.
 import { barTarget, appendOps, editOutcome, insertedCount, addedAndSkipped, speakerRows, metaLine, bandcampSummary, bandcampLine, uploadRows, ingestSummary, inboxFiles, isConverting, fileNote, canActOn, ingestedOne, doneRows, packageRows, pluginRows, updatesSummary, updateProgress, UPDATE_JOB, installJob, jobName, jobBusy, pendingFor, shown, ownedLogEvent } from "../static/js/logic.js";
-import { trackComparator, sortTracks, albumOrder, groupAlbums, groupArtists, visiblePlaylists, removeAt, moveToNext, reorder, filterGroups, isNarrowedBy, rangeOn, RANGES, playlistRows, albumCovers, outputDown, isIdle, trackTitle, markLabel, fnv, initials, placeholderTrack, coverOf } from "../static/js/logic.js";
+import { trackComparator, sortTracks, albumOrder, groupAlbums, groupArtists, visiblePlaylists, removeAt, moveToNext, reorder, filterGroups, isNarrowedBy, rangeOn, RANGES, playlistRows, albumCovers, outputDown, isIdle, trackTitle, markLabel, fnv, initials, placeholderTrack, coverOf, coverUrlOf, artKey } from "../static/js/logic.js";
 
 import { fill } from "../static/js/core.js";
 
@@ -321,6 +321,8 @@ Deno.test("skipped duplicates come out as hashes", () => {
 
 /** A catalogue track: every ApiTrack key null except `hash` and the given fields. */
 const tr = (hash, fields = {}) => ({ ...placeholderTrack(hash), ...fields });
+/** The cover fields of a track with a legacy cover, as the server builds them. */
+const legacyCover = (hash) => ({ cover_url: "/cover/" + hash });
 /** The hashes of `tracks`, in order, comma-joined. */
 const order = (tracks) => tracks.map((t) => t.hash).join(",");
 
@@ -441,14 +443,14 @@ Deno.test("group albums: same-named albums by different artists merge; the artis
   eq(order(albums[0].tracks), "h2,h1");
 });
 
-Deno.test("group albums: the cover is the first track in album order that has one, or null", () => {
+Deno.test("group albums: the cover is that of the smallest content hash that has one (the server's rule), or null", () => {
   const albums = groupAlbums([
-    tr("h1", { album: "A", track_number: 3, has_cover: true }),
-    tr("h2", { album: "A", track_number: 1 }),
-    tr("h3", { album: "A", track_number: 2, has_cover: true }),
+    tr("h3", { album: "A", track_number: 1, ...legacyCover("h3") }),
+    tr("h2", { album: "A", track_number: 2 }),
+    tr("h1", { album: "A", track_number: 3, ...legacyCover("h1") }),
     tr("h4", { album: "B" }),
   ]);
-  eq(albums[0].cover, "h3");
+  eq(albums[0].cover, "/cover/h1");
   eq(albums[1].cover, null);
 });
 
@@ -638,24 +640,30 @@ Deno.test("playlist rows: a hash the catalogue lacks becomes a placeholder track
   eq(rows[0].kind, "track");
   eq(rows[0].hash, "hx");
   eq(rows[0].title, null);
-  eq(rows[0].has_cover, false);
+  eq(rows[0].cover_url, null);
   eq(playlistRows([], () => null).length, 0);
 });
 
 Deno.test("album covers: one per distinct album, in track order, the first with a cover", () => {
-  const ts = [tr("h1", { album: "A" }), tr("h2", { album: "A", has_cover: true }), tr("h3", { album: "A", has_cover: true }), tr("h4", { album: "B", has_cover: true })];
-  eq(albumCovers(ts).join(","), "h2,h4");
+  const ts = [tr("h1", { album: "A" }), tr("h2", { album: "A", ...legacyCover("h2") }), tr("h3", { album: "A", ...legacyCover("h3") }), tr("h4", { album: "B", ...legacyCover("h4") })];
+  eq(albumCovers(ts).join(","), "/cover/h2,/cover/h4");
 });
 
 Deno.test("album covers: tracks without an album each count as their own", () => {
-  const ts = [tr("h1", { has_cover: true }), tr("h2", { has_cover: true }), tr("h3", { album: "" , has_cover: true })];
-  eq(albumCovers(ts).join(","), "h1,h2,h3");
+  const ts = [tr("h1", legacyCover("h1")), tr("h2", legacyCover("h2")), tr("h3", { album: "", ...legacyCover("h3") })];
+  eq(albumCovers(ts).join(","), "/cover/h1,/cover/h2,/cover/h3");
+});
+
+Deno.test("album covers: albums that share one image show it once", () => {
+  const same = { cover_url: "/covers/" + "ef".repeat(32) };
+  const ts = [tr("h1", { album: "A", ...same }), tr("h2", { album: "B", ...same }), tr("h3", { album: "C", ...legacyCover("h3") })];
+  eq(albumCovers(ts).join(","), same.cover_url + ",/cover/h3");
 });
 
 Deno.test("album covers: at most `max`, four by default", () => {
-  const ts = ["a", "b", "c", "d", "e"].map((x) => tr("h" + x, { album: x, has_cover: true }));
-  eq(albumCovers(ts).join(","), "ha,hb,hc,hd");
-  eq(albumCovers(ts, 2).join(","), "ha,hb");
+  const ts = ["a", "b", "c", "d", "e"].map((x) => tr("h" + x, { album: x, ...legacyCover("h" + x) }));
+  eq(albumCovers(ts).join(","), "/cover/ha,/cover/hb,/cover/hc,/cover/hd");
+  eq(albumCovers(ts, 2).join(","), "/cover/ha,/cover/hb");
   eq(albumCovers([]).length, 0);
 });
 
@@ -718,15 +726,37 @@ Deno.test("initials: two leading letters upper-cased, punctuation ignored, ? whe
 
 Deno.test("placeholder track: every ApiTrack key present, null but the hash, no cover, no marks", () => {
   const t = placeholderTrack("sha256:x");
-  eq(Object.keys(t).join(","), "hash,title,artist,album,track_number,disc,bpm,key,energy,duration_secs,added,has_cover,marks");
+  eq(Object.keys(t).join(","), "hash,title,artist,album,track_number,disc,bpm,key,energy,duration_secs,added,cover_url,marks");
   eq(t.hash, "sha256:x");
-  eq(t.has_cover, false);
+  eq(t.cover_url, null);
   eq(t.marks.length, 0);
-  eq(Object.entries(t).filter(([k, v]) => !["hash", "has_cover", "marks"].includes(k) && v !== null).length, 0);
+  eq(Object.entries(t).filter(([k, v]) => !["hash", "marks"].includes(k) && v !== null).length, 0);
 });
 
 Deno.test("cover of: the first track with a cover, or null", () => {
-  eq(coverOf([tr("h1"), tr("h2", { has_cover: true }), tr("h3", { has_cover: true })]), "h2");
+  eq(coverOf([tr("h1"), tr("h2", legacyCover("h2")), tr("h3", legacyCover("h3"))]), "/cover/h2");
   eq(coverOf([tr("h1")]), null);
   eq(coverOf([]), null);
+});
+
+Deno.test("art key: changes with the cover or the name, so the sleeve is painted again; empty without a track", () => {
+  const t = tr("h1", { title: "T", album: "A" });
+  eq(artKey(t), artKey({ ...t }));
+  eq(artKey(t) === artKey({ ...t, cover_url: "/covers/x" }), false);
+  eq(artKey(t) === artKey({ ...t, album: "B" }), false);
+  eq(artKey(t) === artKey({ ...t, title: "U" }), false);
+  eq(artKey(null), "");
+});
+
+Deno.test("cover url of: what the server built, or null", () => {
+  const url = "/covers/" + "ab".repeat(32);
+  eq(coverUrlOf(tr("sha256:t1", { cover_url: url })), url);
+  eq(coverUrlOf(tr("sha256:t1", legacyCover("sha256%3At1"))), "/cover/sha256%3At1");
+  eq(coverUrlOf(tr("sha256:t1")), null);
+});
+
+Deno.test("album covers: a hash cover and a legacy cover each keep their own url", () => {
+  const url = "/covers/" + "cd".repeat(32);
+  const ts = [tr("h1", { album: "A", cover_url: url }), tr("h2", { album: "B", ...legacyCover("h2") })];
+  eq(albumCovers(ts).join(","), url + ",/cover/h2");
 });

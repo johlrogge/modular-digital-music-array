@@ -430,8 +430,10 @@ pub struct ApiTrack {
     pub duration_secs: Option<u32>,
     /// When the track was added, as the library stores it (ISO 8601 / RFC 3339), or null.
     pub added: Option<String>,
-    /// True when `/cover/<hash>` has an image. The browser requests covers only for these.
-    pub has_cover: bool,
+    /// Where the browser gets the track's cover, or null when it has none: `/covers/<hex>`
+    /// (cover store, ADR-042) when the library states the image's hash, else the legacy
+    /// `/cover/<url-encoded track hash>` when it only knows the old path.
+    pub cover_url: Option<String>,
     /// The marks the track carries live: "liked" for the default mark, then named marks.
     pub marks: Vec<String>,
 }
@@ -450,10 +452,35 @@ impl From<&TrackInfo> for ApiTrack {
             energy: t.energy.map(|e| e.value()),
             duration_secs: t.duration.map(|d| d.value()),
             added: t.added.clone(),
-            has_cover: t.cover_art_path.is_some(),
+            cover_url: cover_url(t),
             marks: t.marks.iter().map(Mark::to_string).collect(),
         }
     }
+}
+
+/// The URL of `t`'s cover: the cover store's when the image hash is known, else the legacy
+/// per-track route, else none. The one place the console picks between the two.
+fn cover_url(t: &TrackInfo) -> Option<String> {
+    match (&t.cover, &t.cover_art_path) {
+        (Some(cover), _) => Some(format!("/covers/{}", cover.hex())),
+        (None, Some(_)) => Some(format!(
+            "/cover/{}",
+            encode_segment(t.content_hash.as_str())
+        )),
+        (None, None) => None,
+    }
+}
+
+/// `s` as one URL path segment: everything but unreserved characters percent-encoded.
+fn encode_segment(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                char::from(b).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -461,6 +488,12 @@ mod tests {
     use super::*;
     use crate::test_support::bare_track as bare;
     use library_ipc_client::{Bpm, DurationSeconds};
+
+    #[test]
+    fn a_segment_keeps_unreserved_characters_and_encodes_the_rest() {
+        assert_eq!(encode_segment("sha256:ab-_.~Z9"), "sha256%3Aab-_.~Z9");
+        assert_eq!(encode_segment("a/b c"), "a%2Fb%20c");
+    }
 
     fn keys(v: &serde_json::Value) -> Vec<String> {
         let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
@@ -474,10 +507,10 @@ mod tests {
         "album",
         "artist",
         "bpm",
+        "cover_url",
         "disc",
         "duration_secs",
         "energy",
-        "has_cover",
         "hash",
         "key",
         "marks",
@@ -511,8 +544,30 @@ mod tests {
         assert_eq!(json["energy"], 7);
         assert_eq!(json["duration_secs"], 180);
         assert_eq!(json["added"], "2026-11-01T10:00:00+00:00");
-        assert_eq!(json["has_cover"], true);
+        assert_eq!(
+            json["cover_url"], "/cover/sha256%3Aabc123",
+            "a legacy cover is asked by the track hash, url-encoded"
+        );
         assert_eq!(json["marks"], json!(["liked", "banger"]));
+    }
+
+    #[test]
+    fn a_cover_hash_is_served_from_the_cover_store_even_beside_a_legacy_path() {
+        let hex = "ab".repeat(32);
+        let mut t = bare("sha256:abc123");
+        t.cover = Some(format!("sha256:{hex}").parse().unwrap());
+        let json = serde_json::to_value(ApiTrack::from(&t)).unwrap();
+        assert_eq!(json["cover_url"], format!("/covers/{hex}"));
+
+        t.cover_art_path = Some("cover-art/abc123.jpg".into());
+        let json = serde_json::to_value(ApiTrack::from(&t)).unwrap();
+        assert_eq!(json["cover_url"], format!("/covers/{hex}"));
+    }
+
+    #[test]
+    fn a_track_without_a_cover_has_a_null_cover_url() {
+        let json = serde_json::to_value(ApiTrack::from(&bare("sha256:abc123"))).unwrap();
+        assert!(json["cover_url"].is_null());
     }
 
     #[test]
@@ -534,13 +589,9 @@ mod tests {
     fn minimal_track_keeps_every_key_as_null_or_false() {
         let json = serde_json::to_value(ApiTrack::from(&bare("sha256:dead"))).unwrap();
         assert_eq!(keys(&json), KEYS);
-        for k in KEYS
-            .iter()
-            .filter(|k| !["hash", "has_cover", "marks"].contains(k))
-        {
+        for k in KEYS.iter().filter(|k| !["hash", "marks"].contains(k)) {
             assert!(json[*k].is_null(), "{k} should be null");
         }
-        assert_eq!(json["has_cover"], false);
         assert_eq!(json["marks"], json!([]));
     }
 

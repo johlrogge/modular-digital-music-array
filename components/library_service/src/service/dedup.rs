@@ -93,6 +93,8 @@ fn carry_rule(v: &MusicValue) -> CarryRule {
         | V::EncoderSoftware(_)
         | V::EncodedBy(_)
         | V::CoverArtPath(_)
+        // Inherited along `Replaces` like the path; heirs get it asserted in S2b (ADR-042).
+        | V::CoverArt(_)
         | V::BitDepth(_)
         | V::Channels(_)
         | V::SampleRate(_) => CarryRule::Skip,

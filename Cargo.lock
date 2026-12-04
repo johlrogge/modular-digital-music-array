@@ -3273,6 +3273,7 @@ name = "cover-store"
 version = "0.50.1"
 dependencies = [
  "audio-hash",
+ "libc",
  "music-primitives",
  "pretty_assertions",
  "tempfile",
