@@ -131,6 +131,7 @@ pub async fn download_render(
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_data::recording_id;
     use super::*;
     use crate::test_support::{body_json, send_get, test_app_in, test_state_in, FakeGateway};
     use gateway_client::{
@@ -146,10 +147,6 @@ mod tests {
     use tower::ServiceExt;
 
     const BODY: &[u8] = b"fLaC0123456789abcdefghij";
-
-    fn recording_id(n: u128) -> RecordingId {
-        format!("00000000-0000-4000-8000-{n:012x}").parse().unwrap()
-    }
 
     fn key() -> ExportKey {
         ExportKey::from_hex(&"ab".repeat(32)).unwrap()

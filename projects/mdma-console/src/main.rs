@@ -124,6 +124,11 @@ impl AppState {
     fn gateway_client(&self) -> Option<GatewayClient> {
         GatewayClient::connect(&self.gateway).ok()
     }
+
+    /// Like [`Self::gateway_client`], with a reply allowed to take `timeout`.
+    fn gateway_client_with_timeout(&self, timeout: std::time::Duration) -> Option<GatewayClient> {
+        GatewayClient::connect_with_request_timeout(&self.gateway, timeout).ok()
+    }
 }
 
 // =============================================================================

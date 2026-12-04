@@ -14,9 +14,31 @@ use music_primitives::{CanonicalHash, CoverHash, RecordingId};
 pub use playback_primitives::{Gain, Normalize};
 pub use recordings_facts::{ExportKey, RecordingMetadata, StoredAs, TakeName};
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 use storage_primitives::ByteSize;
 use thiserror::Error;
 pub use usb_protocol::{DeviceId, DeviceRef};
+
+// The three budgets below hold only where nothing in between waits less: the gateway currently
+// caps every source reply at 60 s (`SOURCE_RECV_TIMEOUT`, #182), so through it a longer wait ends
+// as an error from the gateway.
+
+/// How long the recordings source may take to write the facts of a `SetMetadata`. The source asks
+/// the library for the recordings and then writes the batch, each a request that may take the
+/// library's 60 s (`REQUEST_TIMEOUT` in mdma-usb), so this is twice that. Asking again after a
+/// timeout is harmless: each fact is latest-wins, so the same fields fold to what once did.
+pub const SET_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How long the recordings source may take to move a recording to the bin or restore it: it asks
+/// the library for both lists and then writes a fact, each a request that may take the library's
+/// 60 s. Asking again is harmless: a recording that is binned is not binned twice, and restoring
+/// one that is back says so.
+pub const BIN_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How long a purge may take: the node deletes the files, then answers (a bin of hours of audio
+/// is tens of gigabytes), after the library's reads and a fact write. Asking again finishes
+/// whatever a purge left behind.
+pub const PURGE_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// A take goes over the wire as its file name (`260302_0090.wav`), like every other take
 /// reference of this protocol, and is read with or without `.wav`.

@@ -9,7 +9,9 @@
 //! - 200: the updated row, as `GET /api/recordings` gives it (with `cover_url`);
 //! - 400: the id is not a recording id;
 //! - 422: nothing to set (`{error, reason: "nothing_to_set"}`), or a value that cannot be a fact
-//!   (`{error}` naming the field), or a field this route does not state; the source is not asked;
+//!   (`{error}` naming the field); the source is not asked. A field this route does not state, or
+//!   a value of the wrong type, is refused by axum's `Json` extractor before the route runs, also
+//!   as 422 but with a plain-text body, so not every 422 is JSON;
 //! - 404: no such recording, 502: the source or the library could not use the request (both
 //!   `{error, reason, ...}` by [`refusal_reply`]); 503: the node's recordings source, or its
 //!   gateway, cannot be reached; other failures by the library and source policies.
@@ -18,7 +20,7 @@ use super::list::ApiRecording;
 use super::parse_recording_id;
 use crate::api::sources::{ask_source, source_with};
 use crate::api::{
-    error_reply, fail, gw, json_or_failure, lib, refusal_reply, reply_response, Reply,
+    error_reply, fail, gw_with, json_or_failure, lib, refusal_reply, reply_response, Reply,
 };
 use crate::AppState;
 use axum::{
@@ -29,12 +31,20 @@ use axum::{
 use gateway_client::{SourceRequest, SourceResponse};
 use library_ipc_client::{RecordingId, RecordingMetadata};
 use recordings_facts::{RecordingArtist, RecordingDescription, RecordingGenre, RecordingTitle};
-use recordings_protocol::{MetadataError, RecordingsRequest, RecordingsResponse};
+use recordings_protocol::{MetadataError, RecordingsRequest, RecordingsResponse, SET_TIMEOUT};
 use serde::Deserialize;
 use source_protocol::Capability;
 use std::fmt::Display;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
+
+/// How long the statement of fields may take: the source's own work, as for the CLI's
+/// `mdma recordings set`. Every route that states fields (`PATCH` metadata, the cover `PUT`)
+/// goes through [`state_fields`], so they wait this long, not the transport's 5 s. Through the
+/// gateway the wait is also limited by the gateway's own source reply timeout (60 s today, #182):
+/// a source that takes longer than that surfaces as a 502, whatever this says.
+const STATEMENT_TIMEOUT: Duration = SET_TIMEOUT;
 
 /// The body of `PATCH /api/recordings/:id`: the fields to state.
 #[derive(Debug, Deserialize)]
@@ -114,7 +124,7 @@ pub(super) async fn state_fields(
         ));
     };
     let request = SourceRequest::Recordings(RecordingsRequest::SetMetadata { id, fields });
-    match gw(state, move |client| {
+    match gw_with(state, STATEMENT_TIMEOUT, move |client| {
         ask_source(client, &source, &request, outcome)
     })
     .await?
@@ -202,6 +212,14 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    /// The route waits as long as the CLI's `recordings set`, not the transport's 5 s: the source
+    /// asks the library twice before it answers.
+    #[test]
+    fn stating_fields_waits_the_set_timeout_not_the_transport_default() {
+        assert_eq!(super::STATEMENT_TIMEOUT, recordings_protocol::SET_TIMEOUT);
+        assert!(super::STATEMENT_TIMEOUT > std::time::Duration::from_secs(5));
     }
 
     #[tokio::test]

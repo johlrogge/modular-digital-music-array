@@ -23,21 +23,12 @@ use hicli::{Arg, Failure};
 use library_ipc_client::{RecordingId, RecordingInfo, RecordingState};
 use mdma_client::{LibraryBackend, SourceClient, SourceName};
 use node_discovery::NodeSpec;
-use recordings_protocol::{BinError, ImportStatus, PurgeTotals, RecordingsRequest};
+use recordings_protocol::{
+    BinError, ImportStatus, PurgeTotals, RecordingsRequest, BIN_TIMEOUT, PURGE_TIMEOUT,
+};
 use source_protocol::Capability;
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
 use storage_primitives::ByteSize;
-
-/// How long the recordings source may take: it asks the library for both lists and then writes a
-/// fact, each a request that may take the library's 60 s. Asking again is harmless: a recording
-/// that is binned is not binned twice, and restoring one that is back says so.
-const BIN_TIMEOUT: Duration = Duration::from_secs(120);
-
-/// How long a purge may take: the node deletes the files, then answers (a bin of hours of audio
-/// is tens of gigabytes), after the library's reads and a fact write. Asking again finishes
-/// whatever a purge left behind.
-const PURGE_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// The recording to move to the bin: the start of its id, as `mdma recordings list` shows it
 #[derive(Debug, Clone, PartialEq, Eq, Arg)]

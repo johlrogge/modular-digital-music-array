@@ -176,7 +176,7 @@ export interface RecordingRow {
 }
 
 /**
- * A recording as the console sends it (recordings.rs ApiRecording): an element of
+ * A recording as the console sends it (recordings/list.rs ApiRecording): an element of
  * GET /api/recordings and GET /api/recordings/bin, and the answer of the writes below.
  */
 export type ApiRecording = RecordingRow & {

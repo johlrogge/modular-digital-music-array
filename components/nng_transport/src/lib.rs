@@ -85,6 +85,23 @@ pub fn connect_with_timeout(
     Ok(socket)
 }
 
+/// Like [`connect`] (the dial waits, so an unreachable address fails here at once), but a reply
+/// may take `request_timeout` instead of [`DEFAULT_TIMEOUT`]. Sending keeps the default: it is
+/// the wait for a connection, which a slow operation does not lengthen.
+pub fn connect_with_request_timeout(
+    address: &str,
+    request_timeout: Duration,
+) -> Result<nng::Socket, ConnectionError> {
+    let socket = connect(address)?;
+    socket
+        .set_opt::<RecvTimeout>(Some(request_timeout))
+        .map_err(|cause| ConnectionError::SocketOption {
+            option: "recv",
+            cause,
+        })?;
+    Ok(socket)
+}
+
 /// The constructor of Req0 sockets for [`connect`] and [`connect_with_timeout`]
 /// (a [`ReqSlot`] adds its own options on top). `timeout` bounds send and receive
 /// on the socket itself; `None` leaves them to the caller (a slot sets them per
@@ -402,6 +419,14 @@ impl SharedSocket {
     /// [`connect_with_timeout`], shared.
     pub fn connect_with_timeout(address: &str, timeout: Duration) -> Result<Self, ConnectionError> {
         connect_with_timeout(address, timeout).map(Self::new)
+    }
+
+    /// [`connect_with_request_timeout`], shared.
+    pub fn connect_with_request_timeout(
+        address: &str,
+        request_timeout: Duration,
+    ) -> Result<Self, ConnectionError> {
+        connect_with_request_timeout(address, request_timeout).map(Self::new)
     }
 
     /// [`request_response`] with the socket locked from send to receive.
@@ -800,6 +825,39 @@ mod tests {
         let recv_timeout = client.get_opt::<RecvTimeout>().unwrap();
         assert_eq!(send_timeout, Some(DEFAULT_TIMEOUT));
         assert_eq!(recv_timeout, Some(DEFAULT_TIMEOUT));
+    }
+
+    #[test]
+    fn connect_with_request_timeout_waits_to_dial_and_bounds_the_reply() {
+        let addr = format!(
+            "ipc:///tmp/mdma-test-request-timeout-{}.sock",
+            std::process::id()
+        );
+        let server = nng::Socket::new(nng::Protocol::Rep0).unwrap();
+        server.listen(&addr).unwrap();
+
+        let request_timeout = Duration::from_secs(120);
+        let client = connect_with_request_timeout(&addr, request_timeout)
+            .expect("should connect to local server");
+
+        assert_eq!(
+            client.get_opt::<RecvTimeout>().unwrap(),
+            Some(request_timeout)
+        );
+        assert_eq!(
+            client.get_opt::<SendTimeout>().unwrap(),
+            Some(DEFAULT_TIMEOUT)
+        );
+    }
+
+    #[test]
+    fn connect_with_request_timeout_to_nothing_fails_at_once_like_connect() {
+        let addr = format!(
+            "ipc:///tmp/mdma-test-nobody-listens-{}.sock",
+            std::process::id()
+        );
+        let result = connect_with_request_timeout(&addr, Duration::from_secs(120));
+        assert!(matches!(result, Err(ConnectionError::Dial { .. })));
     }
 
     /// Integration test: requires avahi-daemon running and mdma-909.local reachable.

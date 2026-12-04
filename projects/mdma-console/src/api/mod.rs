@@ -349,7 +349,7 @@ pub fn json_or_failure<T: Serialize, E: Into<Failure>>(
 #[allow(clippy::result_large_err)]
 async fn blocking<C: 'static, T, F>(
     state: &Arc<AppState>,
-    connect: fn(&AppState) -> Result<C, Reply>,
+    connect: impl FnOnce(&AppState) -> Result<C, Reply> + Send + 'static,
     f: F,
 ) -> Result<T, Response>
 where
@@ -374,6 +374,30 @@ where
     blocking(
         state,
         |s| s.gateway_client().ok_or_else(gateway_unavailable),
+        f,
+    )
+    .await
+}
+
+/// [`gw`], for a request that is slow by nature: a reply may take `timeout` instead of the
+/// transport's default (a write the node answers after its own work, like `SET_TIMEOUT`).
+/// The dial waits as in `gw`, so an unreachable gateway is still a 503 at once.
+#[allow(clippy::result_large_err)]
+pub async fn gw_with<T, F>(
+    state: &Arc<AppState>,
+    timeout: std::time::Duration,
+    f: F,
+) -> Result<T, Response>
+where
+    T: Send + 'static,
+    F: FnOnce(&GatewayClient) -> T + Send + 'static,
+{
+    blocking(
+        state,
+        move |s| {
+            s.gateway_client_with_timeout(timeout)
+                .ok_or_else(gateway_unavailable)
+        },
         f,
     )
     .await

@@ -129,6 +129,18 @@ impl GatewayClient {
         Ok(Self { socket })
     }
 
+    /// Connect as [`GatewayClient::connect`] does (the dial waits, so an unreachable gateway
+    /// fails here at once), but let a reply take `request_timeout` instead of the default.
+    /// For a request that is slow by nature, like a write the node answers after its own work.
+    pub fn connect_with_request_timeout(
+        address: &str,
+        request_timeout: std::time::Duration,
+    ) -> Result<Self, ClientError> {
+        let socket =
+            nng_transport::SharedSocket::connect_with_request_timeout(address, request_timeout)?;
+        Ok(Self { socket })
+    }
+
     /// Whether `other` is a clone of this client, on the same connection.
     pub fn is_same_connection(&self, other: &Self) -> bool {
         self.socket.is_same_socket(&other.socket)
@@ -285,6 +297,16 @@ impl GatewayClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unreachable_gateway_fails_to_connect_whatever_the_request_timeout() {
+        let address = format!("ipc:///tmp/mdma-gw-nobody-{}.sock", std::process::id());
+        let result = GatewayClient::connect_with_request_timeout(
+            &address,
+            std::time::Duration::from_secs(120),
+        );
+        assert!(result.is_err());
+    }
 
     fn identity() -> NodeIdentity {
         NodeIdentity {

@@ -1,6 +1,8 @@
-//! `PUT /api/recordings/covers`: the cover image of a recording (ADR-039, slice E4).
+//! The cover image of a recording (ADR-039, slice E4): `PUT /api/recordings/covers` holds an
+//! image and answers its hash; `PUT /api/recordings/:id/cover` holds it and makes it the
+//! recording's cover in one request ([`put_recording_cover`]).
 //!
-//! The body is the image. It is accepted when its first bytes say JPEG or PNG and it is at most
+//! In both the body is the image. It is accepted when its first bytes say JPEG or PNG and it is at most
 //! [`COVER_MAX_BYTES`], and is held by the shared cover store (ADR-042, `cover_store`) as
 //! `<music>/covers/<sha256>.<ext>`: written whole by a temporary file and a rename, so a reader
 //! never sees half an image and the same bytes land on the same file. The answer is the hash; the
