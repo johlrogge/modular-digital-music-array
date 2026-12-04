@@ -59,6 +59,7 @@ rekordbox-roundtrip = "components/rekordbox_roundtrip"
 rekordbox-xml = "components/rekordbox_xml"
 track-formatter = "components/track_formatter"
 track-matcher = "components/track_matcher"
+wav-parts = "components/wav_parts"
 wifi-config = "components/wifi_config"
 
 [profile.release]
