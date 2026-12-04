@@ -234,7 +234,7 @@ where
 {
     FakeGateway::start(move |req| match req {
         GatewayRequest::DescribeSources => GatewayResponse::source_entries(entries.clone()),
-        GatewayRequest::Source { name, request } => {
+        GatewayRequest::Source { name, request, .. } => {
             if entries.iter().any(|e| e.name() == name) {
                 let request = serde_json::from_value(request.clone())
                     .expect("the console sends a request the fake source can read");
@@ -377,7 +377,7 @@ impl FakeGateway {
         self.requests()
             .into_iter()
             .filter_map(|r| match r {
-                GatewayRequest::Source { name, request } => Some((
+                GatewayRequest::Source { name, request, .. } => Some((
                     name,
                     serde_json::from_value(request)
                         .expect("the console sends a request the fake source can read"),

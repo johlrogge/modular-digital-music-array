@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use source_protocol::{SourceDescription, SourceRequest, SourceResponse};
 use std::fmt;
+use std::time::Duration;
 
 // ============================================================================
 // SourceName re-export
@@ -38,9 +39,23 @@ pub enum GatewayRequest {
 
     /// Route to a named music source. The gateway reads only `name`: `request` is
     /// a source request as JSON, relayed to the source as it is (ADR-039 §14).
-    /// Build one with [`GatewayRequest::source`].
+    /// Build one with [`GatewayRequest::source`] or [`GatewayRequest::source_within`].
+    ///
+    /// `reply_within_ms` is how long the client is willing to wait for the source's
+    /// reply; the gateway clamps it to [`MAX_SOURCE_REPLY`] and, when it is absent,
+    /// waits its own default. A gateway that predates the field ignores it, so it
+    /// keeps its fixed wait.
     #[serde(rename = "source")]
-    Source { name: SourceName, request: Value },
+    Source {
+        name: SourceName,
+        request: Value,
+        #[serde(
+            default,
+            rename = "reply_within_ms",
+            skip_serializing_if = "Option::is_none"
+        )]
+        reply_within: Option<ReplyBudget>,
+    },
 
     /// List available music sources (handled by gateway itself).
     #[serde(rename = "list_sources")]
@@ -74,13 +89,60 @@ pub enum GatewayRequest {
     Identify,
 }
 
+/// The most a gateway waits for a source's reply, whatever a client asks for.
+pub const MAX_SOURCE_REPLY: Duration = Duration::from_secs(600);
+
+/// How long a client is willing to wait for a source's reply. On the wire it is
+/// whole milliseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "u64", into = "u64")]
+pub struct ReplyBudget(Duration);
+
+impl ReplyBudget {
+    pub fn new(budget: Duration) -> Self {
+        Self(budget)
+    }
+
+    pub fn duration(self) -> Duration {
+        self.0
+    }
+}
+
+impl From<u64> for ReplyBudget {
+    fn from(millis: u64) -> Self {
+        Self(Duration::from_millis(millis))
+    }
+}
+
+impl From<ReplyBudget> for u64 {
+    fn from(budget: ReplyBudget) -> Self {
+        u64::try_from(budget.0.as_millis()).unwrap_or(u64::MAX)
+    }
+}
+
 impl GatewayRequest {
     /// A request to the source `name`: `request` as the JSON the gateway relays.
+    /// The gateway waits its default for the reply.
     pub fn source(name: SourceName, request: &SourceRequest) -> Self {
+        Self::source_with_budget(name, request, None)
+    }
+
+    /// Like [`GatewayRequest::source`], stating that the client waits `budget` for the
+    /// reply (the gateway clamps it to [`MAX_SOURCE_REPLY`]).
+    pub fn source_within(name: SourceName, request: &SourceRequest, budget: Duration) -> Self {
+        Self::source_with_budget(name, request, Some(ReplyBudget::new(budget)))
+    }
+
+    fn source_with_budget(
+        name: SourceName,
+        request: &SourceRequest,
+        reply_within: Option<ReplyBudget>,
+    ) -> Self {
         GatewayRequest::Source {
             name,
             request: serde_json::to_value(request)
                 .expect("request serialization must not fail for well-formed protocol types"),
+            reply_within,
         }
     }
 }
@@ -509,7 +571,7 @@ mod tests {
         assert!(json.contains("\"name\":\"bandcamp\""));
         let parsed: GatewayRequest = serde_json::from_str(&json).unwrap();
         match parsed {
-            GatewayRequest::Source { name, request } => {
+            GatewayRequest::Source { name, request, .. } => {
                 assert_eq!(name, SourceName::new("bandcamp").unwrap());
                 let request: SourceRequest = serde_json::from_value(request).unwrap();
                 assert!(matches!(request, SourceRequest::Sync));
@@ -532,6 +594,40 @@ mod tests {
             serde_json::to_string(&resp).unwrap(),
             r#"{"service":"source","name":"b","response":{"type":"Pong"}}"#
         );
+    }
+
+    /// An old client sends no budget: it reads as `None`, and is not written back.
+    #[test]
+    fn a_source_request_without_a_budget_parses_as_none() {
+        let json = r#"{"service":"source","name":"b","request":{"type":"Ping"}}"#;
+        match serde_json::from_str::<GatewayRequest>(json).unwrap() {
+            GatewayRequest::Source { reply_within, .. } => assert_eq!(reply_within, None),
+            _ => panic!("wrong variant"),
+        }
+    }
+
+    /// The budget is whole milliseconds on the wire, and survives a round trip.
+    #[test]
+    fn a_stated_budget_is_milliseconds_on_the_wire_and_roundtrips() {
+        let req = GatewayRequest::source_within(
+            SourceName::new("b").unwrap(),
+            &SourceRequest::Ping,
+            Duration::from_secs(90),
+        );
+        let json = serde_json::to_string(&req).unwrap();
+        assert_eq!(
+            json,
+            r#"{"service":"source","name":"b","request":{"type":"Ping"},"reply_within_ms":90000}"#
+        );
+        match serde_json::from_str::<GatewayRequest>(&json).unwrap() {
+            GatewayRequest::Source { reply_within, .. } => {
+                assert_eq!(
+                    reply_within.map(ReplyBudget::duration),
+                    Some(Duration::from_secs(90))
+                )
+            }
+            _ => panic!("wrong variant"),
+        }
     }
 
     #[test]

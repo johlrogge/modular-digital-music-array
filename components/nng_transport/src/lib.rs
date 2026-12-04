@@ -448,6 +448,32 @@ impl SharedSocket {
         result
     }
 
+    /// [`SharedSocket::request_response`], waiting `recv_timeout` for this one reply
+    /// instead of the socket's own. The socket's reply timeout is back as it was
+    /// afterwards, for every clone.
+    pub fn request_response_within<Req, Resp>(
+        &self,
+        request: &Req,
+        recv_timeout: Duration,
+    ) -> Result<Resp, NngClientError>
+    where
+        Req: serde::Serialize,
+        Resp: serde::de::DeserializeOwned,
+    {
+        let socket = self.socket.lock().unwrap_or_else(|p| p.into_inner());
+        let own = socket.get_opt::<RecvTimeout>()?;
+        socket.set_opt::<RecvTimeout>(Some(recv_timeout))?;
+        let result = request_response(&socket, request);
+        socket.set_opt::<RecvTimeout>(own)?;
+        if let Err(error) = &result {
+            if error.is_unreachable() {
+                *self.unreachable.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some(error.to_string());
+            }
+        }
+        result
+    }
+
     /// Why a request found the node unreachable since this was last asked, if one
     /// did. Asking clears it: the caller is expected to act on it (drop the
     /// connection), so it is told once.
@@ -725,6 +751,36 @@ mod tests {
         let started = Instant::now();
         assert!(socket.recv().is_err(), "no reply was ever sent");
         assert!(started.elapsed() < Duration::from_secs(1));
+        drop(server);
+    }
+
+    #[test]
+    fn a_request_within_a_budget_gives_up_at_the_budget_and_restores_the_socket_timeout() {
+        let addr = format!(
+            "ipc://{}/nng-transport-within-{}",
+            std::env::temp_dir().display(),
+            std::process::id()
+        );
+        let server = nng::Socket::new(nng::Protocol::Rep0).unwrap();
+        server.listen(&addr).unwrap();
+
+        let own = Duration::from_secs(120);
+        let shared = SharedSocket::connect_with_request_timeout(&addr, own).unwrap();
+        let started = Instant::now();
+        let result: Result<serde_json::Value, _> =
+            shared.request_response_within(&"ping", Duration::from_millis(100));
+        assert!(
+            matches!(result, Err(NngClientError::Nng(nng::Error::TimedOut))),
+            "{result:?}"
+        );
+        assert!(started.elapsed() < own / 2);
+        let restored = shared
+            .socket
+            .lock()
+            .unwrap()
+            .get_opt::<RecvTimeout>()
+            .unwrap();
+        assert_eq!(restored, Some(own));
         drop(server);
     }
 
