@@ -2,6 +2,7 @@
 //! CLI's list and the console's.
 
 use crate::duration::{duration_text, Precision};
+use crate::text::plural;
 use library_ipc_protocol::{PartInfo, RecordedReading, RecordingInfo, RecordingState, StoredAs};
 use music_primitives::CoverHash;
 use serde::Serialize;
@@ -13,11 +14,6 @@ pub const SHORT_ID_LEN: usize = 8;
 /// The start of an id, as shown: the first [`SHORT_ID_LEN`] characters.
 pub fn short_id(id: &str) -> &str {
     id.get(..SHORT_ID_LEN).unwrap_or(id)
-}
-
-fn plural(count: usize, noun: &str) -> String {
-    let s = if count == 1 { "" } else { "s" };
-    format!("{count} {noun}{s}")
 }
 
 /// `2h04m`, `8m19s`, `42s`: the length of a recording, `?` when a part is unknown.

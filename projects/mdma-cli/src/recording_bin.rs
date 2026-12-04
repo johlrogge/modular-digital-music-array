@@ -11,7 +11,7 @@
 //! slice D3): the CLI follows it with the import's own live view ([`follow_restore`]).
 
 use crate::ctx::Ctx;
-use crate::import_view::{follow, with_stdout, Clock, Followed, ImportCommand, Output, Sleeper};
+use crate::import_view::{follow, import_command, with_stdout, Clock, Followed, Output, Sleeper};
 use crate::library::Yes;
 use crate::output::library_error;
 use crate::recording_set::{resolve, RecordingIdPrefix};
@@ -209,7 +209,7 @@ pub(crate) fn follow_restore(
     sleeper: &mut dyn Sleeper,
     out: &mut dyn FnMut(Output),
 ) -> Result<Followed> {
-    let hints = ImportCommand::new(node).with_restoring(id, title);
+    let hints = import_command(node).with_restoring(id, title);
     let mut ask = || ask_import(source, name, RecordingsRequest::GetImportStatus);
     follow(first, &mut ask, clock, sleeper, &hints, out)
 }

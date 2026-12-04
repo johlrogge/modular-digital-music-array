@@ -248,27 +248,51 @@ export type BinConflictReason = "job_running" | "purged_needs_card";
 /**
  * The answer of POST /api/recordings/:id/restore: 200 with the row back in the list (`restoring`
  * false, `import_url` and `import` null), or 202 with `restoring: true` when the audio of a purged
- * recording is being copied back from its card: the row is still "purged", `import` is the status
- * the restore answered with, and `GET import_url` (/api/recordings/import) follows the job. That is
- * not GET /api/sources/:name/import, which is the playlist import.
+ * recording is being copied back from its card: the row is still "purged", `import` is how the job
+ * stood when the restore answered, and `GET import_url` (/api/recordings/import) follows the job.
+ * That is not GET /api/sources/:name/import, which is the playlist import.
  */
 export type RestoreAnswer = ApiRecording & {
   restoring: boolean;
   import_url: string | null;
-  import: ImportStatus | null;
+  import: ImportView | null;
 };
 
+export type ImportState = "idle" | "running" | "finished" | "stopped" | "failed";
+
 /**
- * The node's import job as it states it (recordings_protocol ImportStatus), the answer of
- * GET /api/recordings/import. `state` says which; the node keeps the last status until the next job
- * starts. A restore's job has `restoring` set to the recording's id in its progress and summary.
- * The page words it itself: the CLI's wording is not shared yet.
+ * How the node's import job goes, the answer of GET /api/recordings/import (recordings_view
+ * ImportView): null for what does not apply to the state. The node keeps the last status until the
+ * next job starts. The words are the CLI's, without the commands it tells a user to run.
+ * When `state` is "finished" the job is complete: percent, takes_total and bytes_total are null
+ * (the node reports no plan for a finished job), so treat it as 100% and do not divide by them.
  */
-export type ImportStatus =
-  | { state: "idle" }
-  | { state: "running" | "stopped"; takes_done: number; takes_new: number; takes_known: number; bytes_done: number; bytes_total: number; device_name: string; restoring?: string | null; [field: string]: unknown }
-  | { state: "finished"; takes_done: number; takes_known: number; bytes_done: number; device_name: string; restoring?: string | null; [field: string]: unknown }
-  | { state: "failed"; error: { error: string; [field: string]: unknown }; progress: Record<string, unknown> | null };
+export interface ImportView {
+  state: ImportState;
+  /** The job is a restore of a purged recording, not an import of a card. */
+  restoring: boolean;
+  /** What the take being worked on is doing: "copying", "encoding", "verifying" or "storing". */
+  phase: string | null;
+  /** How much of the bytes of the plan are copied, in whole percent. */
+  percent: number | null;
+  takes_done: number | null;
+  /** The new takes of the plan (not known for a finished job). */
+  takes_total: number | null;
+  bytes_done: number | null;
+  bytes_total: number | null;
+  /** Always null from the console: it keeps nothing between requests to tell a time left from. */
+  eta_seconds: number | null;
+  /** The line of the take being worked on while it runs: "[ 4/25] 260314_0100.wav  copying ...". */
+  text: string | null;
+  /** What a job that ended well did, the CLI's lines joined by "\n". */
+  finished: string | null;
+  /** How a job that was stopped ended, the CLI's lines joined by "\n". */
+  stopped: string | null;
+  /** Why a job that ended badly did. */
+  failed: string | null;
+  /** The takes that could not be imported, each "name: cause". */
+  failures: string[];
+}
 
 /** What a purge took off the node's disk; `freed` is in bytes. */
 export interface PurgeTotals {

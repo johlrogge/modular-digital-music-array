@@ -6,12 +6,19 @@
 
 pub mod duration;
 mod export;
+mod import;
 mod render;
 mod row;
+mod text;
 
 pub use export::{
     clamped_warning, format_text, found_note, level_text, normalize_text, preset, preset_for,
     presets, ExportPreset,
+};
+pub use import::{
+    copying_take, failed_lines, has_plan, header_line, new_takes_line, rate_text, status_lines,
+    stopped_lines, stored_line, summary_lines, take_line, Estimator, Eta, ImportCommand,
+    ImportState, ImportView, LiveKey, Rate, Speeds,
 };
 pub use render::{percent, phase_word, progress_text, PhaseEta, RenderState, RenderView};
 pub use row::{

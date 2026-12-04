@@ -8,7 +8,8 @@
 
 use crate::ctx::Ctx;
 use crate::import_view::{
-    follow, status_lines, stopping, with_stdout, Clock, Followed, ImportCommand, Output, Sleeper,
+    follow, import_command, status_lines, stopping, with_stdout, Clock, Followed, ImportCommand,
+    Output, Sleeper,
 };
 use crate::library::Yes;
 use crate::output::library_error;
@@ -235,7 +236,7 @@ fn run_import(
 ) -> Result<Followed> {
     let (name, source) = source_with(ctx, Capability::Recordings, Some(IMPORT_TIMEOUT))?;
     // The hints repeat the `--node` the user gave, so that running one reaches the same node.
-    let hints = ImportCommand::new(ctx.node().node_flag());
+    let hints = import_command(ctx.node().node_flag());
     let say = |lines: Vec<String>, out: &mut dyn FnMut(Output)| {
         lines.into_iter().for_each(|line| out(Output::Line(line)));
     };
@@ -1189,7 +1190,7 @@ mod tests {
         );
         assert_eq!(
             lines(&outputs).last(),
-            Some(&detached(&ImportCommand::new(None)))
+            Some(&detached(&import_command(None)))
         );
     }
 

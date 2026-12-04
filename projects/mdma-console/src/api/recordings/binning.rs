@@ -8,13 +8,14 @@
 //! - `POST /api/recordings/:id/restore`: bring it back. 200 with the row and `restoring: false`;
 //!   for a purged recording whose card is attached the node starts a job that copies its audio
 //!   back, and the answer is 202 with the row (still purged), `restoring: true`, `import_url`
-//!   (where to follow the job) and `import` (the status the restore answered with). On the 200
-//!   those two are null. The card not being attached is 409 `purged_needs_card` with
-//!   `device_name`;
-//! - `GET /api/recordings/import`: how that job goes, the node's import status as it states it
-//!   (`state`: `idle`, `running`, `finished`, `stopped`, `failed`). It is not the playlist-import
-//!   job of `/api/sources/:name/import`. The CLI's progress wording lives in the CLI and is not
-//!   shared yet, so the page words the status itself;
+//!   (where to follow the job) and `import` (how the job stood when the restore answered, an
+//!   [`ImportView`]). On the 200 those two are null. The card not being attached is 409
+//!   `purged_needs_card` with `device_name`;
+//! - `GET /api/recordings/import`: how that job goes, as an [`ImportView`] (`state`: `idle`,
+//!   `running`, `finished`, `stopped`, `failed`, with the words the CLI says, less the commands to
+//!   run: `text` while it runs, `finished`, `stopped`, `failed`). It is not the playlist-import job of
+//!   `/api/sources/:name/import`. The console keeps nothing between requests, so `eta_seconds` is
+//!   null: a page that wants a time left computes it from the percents it has seen;
 //! - `DELETE /api/recordings/bin/:id?confirm=true`: delete the audio of one recording in the bin
 //!   for good. 200 `{id, freed, takes_deleted, takes_kept_shared}` (`freed` in bytes);
 //! - `DELETE /api/recordings/bin?confirm=true`: the same for everything in the bin. 200
@@ -45,6 +46,7 @@ use recordings_protocol::{
     BinError, ImportStatus, PurgeTotals, RecordingsRequest, RecordingsResponse, BIN_TIMEOUT,
     PURGE_TIMEOUT,
 };
+use recordings_view::{Eta, ImportView};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
@@ -167,7 +169,13 @@ struct RestoreAnswer {
     row: ApiRecording,
     restoring: bool,
     import_url: Option<&'static str>,
-    import: Option<ImportStatus>,
+    import: Option<ImportView>,
+}
+
+/// The node's import status as the page shows it. The console keeps nothing between requests, so
+/// it has seen no looks to tell a speed or a time left from.
+fn import_view(status: &ImportStatus) -> ImportView {
+    ImportView::new(status, &Eta::default())
 }
 
 /// The answer of a purge: which recording, and what it freed.
@@ -227,7 +235,7 @@ pub async fn restore(State(state): State<Arc<AppState>>, Path(id): Path<String>)
                 row,
                 restoring: true,
                 import_url: Some(IMPORT_URL),
-                import: Some(*status),
+                import: Some(import_view(&status)),
             })
             .await
         }
@@ -245,8 +253,8 @@ fn import_answer(answer: SourceResponse) -> Option<ImportStatus> {
 
 /// `GET /api/recordings/import`: how the node's import job goes, the job a restore of a purged
 /// recording starts (and an import of a card, which the CLI starts). The node has one job slot and
-/// keeps the status of the last job until the next starts. The status as the node states it,
-/// tagged by `state` (`idle`, `running`, `finished`, `stopped`, `failed`).
+/// keeps the status of the last job until the next starts. The status as an [`ImportView`], whose
+/// `state` is `idle`, `running`, `finished`, `stopped` or `failed`.
 pub async fn import_status(State(state): State<Arc<AppState>>) -> Response {
     match ask_recordings(
         &state,
@@ -256,7 +264,7 @@ pub async fn import_status(State(state): State<Arc<AppState>>) -> Response {
     )
     .await
     {
-        Ok(status) => Json(status).into_response(),
+        Ok(status) => Json(import_view(&status)).into_response(),
         Err(response) => response,
     }
 }
@@ -303,6 +311,7 @@ pub async fn empty(State(state): State<Arc<AppState>>, Query(confirm): Query<Con
 #[cfg(test)]
 mod tests {
     use super::super::test_data::{node, recording, recording_id, usb};
+    use super::import_view;
     use crate::test_support::{body_json, send_json, test_app, test_app_with, FakeGateway};
     use axum::http::StatusCode;
     use gateway_client::{GatewayRequest, ReplyBudget, SourceRequest};
@@ -492,10 +501,16 @@ mod tests {
         assert_eq!(body["state"], "purged");
         assert_eq!(body["restoring"], true);
         assert_eq!(body["import_url"], "/api/recordings/import");
-        // The status the restore answered with, as the node states it.
-        assert_eq!(body["import"], serde_json::to_value(running(1)).unwrap());
+        // The status the restore answered with, as the CLI words it.
+        assert_eq!(
+            body["import"],
+            serde_json::to_value(import_view(&running(1))).unwrap()
+        );
         assert_eq!(body["import"]["state"], "running");
+        assert_eq!(body["import"]["restoring"], true);
         assert_eq!(body["import"]["takes_done"], 1);
+        assert_eq!(body["import"]["takes_total"], 3);
+        assert_eq!(body["import"]["percent"], 33);
         assert_eq!(budgets(&gw), vec![Some(ReplyBudget::new(BIN_TIMEOUT))]);
     }
 
@@ -514,7 +529,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_import_status_is_the_nodes_whether_running_finished_or_failed() {
+    async fn the_import_status_is_the_view_whether_running_finished_or_failed() {
         for (status, state) in [
             (running(2), "running"),
             (finished(), "finished"),
@@ -525,10 +540,31 @@ mod tests {
             let res = call(&gw, "GET", "/api/recordings/import").await;
             assert_eq!(res.status(), StatusCode::OK, "{state}");
             let body = body_json(res).await;
-            assert_eq!(body, serde_json::to_value(&status).unwrap(), "{state}");
+            assert_eq!(
+                body,
+                serde_json::to_value(import_view(&status)).unwrap(),
+                "{state}"
+            );
             assert_eq!(body["state"], state);
             assert_eq!(asked(&gw), vec![RecordingsRequest::GetImportStatus]);
         }
+    }
+
+    #[tokio::test]
+    async fn the_import_view_says_what_the_cli_says_of_how_the_job_ended() {
+        let gw = node(status_answer(finished()), library("purged"));
+        let body = body_json(call(&gw, "GET", "/api/recordings/import").await).await;
+        // No title is known to the console: the start of the recording's id stands for it.
+        assert_eq!(
+            body["finished"],
+            format!("Restored {} (3 takes copied)", &id()[..8])
+        );
+        assert_eq!(body["restoring"], true);
+        assert_eq!(body["eta_seconds"], json!(null));
+        let gw = node(status_answer(failed()), library("purged"));
+        let body = body_json(call(&gw, "GET", "/api/recordings/import").await).await;
+        let why = body["failed"].as_str().unwrap();
+        assert!(why.contains("260314_0099.wav"), "{why}");
     }
 
     #[tokio::test]
