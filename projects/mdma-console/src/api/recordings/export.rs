@@ -22,23 +22,18 @@
 //!   large); 500: the node's machine failed; 502: the library or the source could not use the
 //!   request; 503: the node's recordings source, or its gateway, cannot be reached.
 
-use super::parse_recording_id;
-use crate::api::sources::{ask_source, source_with};
-use crate::api::{fail, gw, gw_with, lib, refusal_reply, reply_response};
+use super::{ask_recordings, parse_recording_id, render_answer};
+use crate::api::{lib, refusal_reply, reply_response};
 use crate::AppState;
 use axum::{
     extract::{Path, State},
     http::StatusCode,
     response::{IntoResponse, Json, Response},
 };
-use gateway_client::{SourceRequest, SourceResponse};
 use library_ipc_client::RecordingId;
-use recordings_protocol::{
-    RecordingsRequest, RecordingsResponse, RenderError, RenderStatus, RENDER_TIMEOUT,
-};
+use recordings_protocol::{RecordingsRequest, RenderError, RenderStatus, RENDER_TIMEOUT};
 use recordings_view::{preset, presets, RenderView};
 use serde::{Deserialize, Serialize};
-use source_protocol::Capability;
 use std::sync::Arc;
 
 /// The body of `POST /api/recordings/:id/export`: the key of one of the presets.
@@ -103,23 +98,6 @@ fn refused(error: &RenderError) -> Response {
         body["reason"] = serde_json::Value::String("job_running".to_string());
     }
     reply_response((status, body))
-}
-
-/// The status in the source's answer, or the refusal; `None` for any other answer.
-fn render_answer(answer: SourceResponse) -> Option<Result<RenderStatus, RenderError>> {
-    match answer {
-        SourceResponse::Recordings(RecordingsResponse::RenderStatus { status }) => Some(Ok(status)),
-        SourceResponse::Recordings(RecordingsResponse::RenderRefused { error }) => Some(Err(error)),
-        _ => None,
-    }
-}
-
-/// The 503 for a node without a recordings source.
-fn no_source() -> Response {
-    fail(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "the node's recordings source cannot be reached".to_string(),
-    )
 }
 
 /// The recording a render status is of; `None` when it does not say (a render that failed before
@@ -194,30 +172,19 @@ pub async fn start(
             }),
         ));
     };
-    let Some(source) = source_with(&state, Capability::Recordings).await else {
-        return no_source();
-    };
-    let request = SourceRequest::Recordings(RecordingsRequest::StartRender {
+    let request = RecordingsRequest::StartRender {
         recording: id,
         format: wanted.format,
         normalize: wanted.normalize,
-    });
-    let answer = match gw_with(&state, RENDER_TIMEOUT, move |client| {
-        ask_source(client, &source, &request, render_answer)
-    })
-    .await
-    {
-        Ok(answer) => answer,
-        Err(response) => return response,
     };
-    match answer {
+    match ask_recordings(&state, Some(RENDER_TIMEOUT), request, render_answer).await {
         Ok(Ok(status)) => (
             StatusCode::ACCEPTED,
             Json(export_status(&state, id, &status).await),
         )
             .into_response(),
         Ok(Err(error)) => refused(&error),
-        Err(reply) => reply_response(reply),
+        Err(response) => response,
     }
 }
 
@@ -228,19 +195,14 @@ pub async fn status(State(state): State<Arc<AppState>>, Path(id): Path<String>) 
         Ok(id) => id,
         Err(response) => return response,
     };
-    let Some(source) = source_with(&state, Capability::Recordings).await else {
-        return no_source();
-    };
-    let request = SourceRequest::Recordings(RecordingsRequest::GetRenderStatus);
-    let answer = match gw(&state, move |client| {
-        ask_source(client, &source, &request, render_answer)
-    })
+    match ask_recordings(
+        &state,
+        None,
+        RecordingsRequest::GetRenderStatus,
+        render_answer,
+    )
     .await
     {
-        Ok(answer) => answer,
-        Err(response) => return response,
-    };
-    match answer {
         Ok(Ok(status)) => {
             // A render that failed before it made progress does not say whose it was: ours, then.
             let ours = !matches!(status, RenderStatus::Idle)
@@ -257,7 +219,7 @@ pub async fn status(State(state): State<Arc<AppState>>, Path(id): Path<String>) 
             Json(export_status(&state, id, &status).await).into_response()
         }
         Ok(Err(error)) => refused(&error),
-        Err(reply) => reply_response(reply),
+        Err(response) => response,
     }
 }
 

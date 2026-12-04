@@ -1,32 +1,31 @@
 //! `GET /api/recordings/:id/renders/:key`: the file of a finished render (ADR-039 §9.1).
 
-use crate::api::{fail, gw, lib, reply_response};
+use super::{ask_recordings, render_answer};
+use crate::api::{fail, lib, reply_response};
 use crate::AppState;
 use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
     response::Response,
 };
-use gateway_client::{SourceRequest, SourceResponse};
 use library_ipc_client::RecordingId;
 use recordings_facts::{download_file_name, ExportKey, TakeLayout};
-use recordings_protocol::{RecordingsRequest, RecordingsResponse, RenderStatus};
-use source_protocol::Capability;
+use recordings_protocol::{RecordingsRequest, RenderStatus};
 use std::sync::Arc;
 
 /// The render of `recording` that is running now, if the node's recordings source says one is.
 /// `None` when none runs, when it is of another recording, and when the source cannot be asked:
 /// a file that is not there is then simply not there.
 async fn running_render(state: &Arc<AppState>, recording: RecordingId) -> Option<RenderStatus> {
-    let name = crate::api::sources::source_with(state, Capability::Recordings).await?;
-    let request = SourceRequest::Recordings(RecordingsRequest::GetRenderStatus);
-    let answer = gw(state, move |client| client.source_request(&name, &request))
-        .await
-        .ok()?
-        .ok()?;
-    let SourceResponse::Recordings(RecordingsResponse::RenderStatus { status }) = answer else {
-        return None;
-    };
+    let status = ask_recordings(
+        state,
+        None,
+        RecordingsRequest::GetRenderStatus,
+        render_answer,
+    )
+    .await
+    .ok()?
+    .ok()?;
     matches!(&status, RenderStatus::Running(progress) if progress.recording == recording)
         .then_some(status)
 }

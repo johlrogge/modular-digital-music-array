@@ -17,23 +17,19 @@
 //!   gateway, cannot be reached; other failures by the library and source policies.
 
 use super::list::ApiRecording;
-use super::parse_recording_id;
-use crate::api::sources::{ask_source, source_with};
-use crate::api::{
-    error_reply, fail, gw_with, json_or_failure, lib, refusal_reply, reply_response, Reply,
-};
+use super::{ask_recordings, parse_recording_id};
+use crate::api::{error_reply, json_or_failure, lib, refusal_reply, reply_response, Reply};
 use crate::AppState;
 use axum::{
     extract::{Path, State},
     http::StatusCode,
     response::{Json, Response},
 };
-use gateway_client::{SourceRequest, SourceResponse};
+use gateway_client::SourceResponse;
 use library_ipc_client::{RecordingId, RecordingMetadata};
 use recordings_facts::{RecordingArtist, RecordingDescription, RecordingGenre, RecordingTitle};
 use recordings_protocol::{MetadataError, RecordingsRequest, RecordingsResponse, SET_TIMEOUT};
 use serde::Deserialize;
-use source_protocol::Capability;
 use std::fmt::Display;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -117,25 +113,10 @@ pub(super) async fn state_fields(
     id: RecordingId,
     fields: RecordingMetadata,
 ) -> Result<(), Response> {
-    let Some(source) = source_with(state, Capability::Recordings).await else {
-        return Err(fail(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "the node's recordings source cannot be reached".to_string(),
-        ));
-    };
-    let request = SourceRequest::Recordings(RecordingsRequest::SetMetadata { id, fields });
-    match gw_with(state, STATEMENT_TIMEOUT, move |client| {
-        ask_source(client, &source, &request, outcome)
-    })
-    .await?
-    {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(refusal)) => Err(reply_response(refusal_reply(
-            metadata_status(&refusal),
-            &refusal,
-        ))),
-        Err(reply) => Err(reply_response(reply)),
-    }
+    let request = RecordingsRequest::SetMetadata { id, fields };
+    ask_recordings(state, Some(STATEMENT_TIMEOUT), request, outcome)
+        .await?
+        .map_err(|refusal| reply_response(refusal_reply(metadata_status(&refusal), &refusal)))
 }
 
 /// The recording `id` as the row the console sends it, as the library has it now.
