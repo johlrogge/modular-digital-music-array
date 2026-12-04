@@ -3270,7 +3270,7 @@ source = "git+https://github.com/johlrogge/corsett.git?rev=bf16c1aa2e8d6ba1f833e
 
 [[package]]
 name = "cover-store"
-version = "0.50.1"
+version = "0.51.0"
 dependencies = [
  "audio-hash",
  "libc",
