@@ -3270,7 +3270,7 @@ source = "git+https://github.com/johlrogge/corsett.git?rev=bf16c1aa2e8d6ba1f833e
 
 [[package]]
 name = "cover-store"
-version = "0.50.1"
+version = "0.51.0"
 dependencies = [
  "audio-hash",
  "libc",
@@ -4893,9 +4893,9 @@ checksum = "dfa686283ad6dd069f105e5ab091b04c62850d3e4cf5d67debad1933f55023df"
 
 [[package]]
 name = "hicli"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "de931669e19d9500c6ec001a34a0762d67cb6777a878aa608d697e058ab7e864"
+checksum = "fd697ebbb2e76359b2be82e0d819e35fa6f4487887e228691f92439b0b07ebba"
 dependencies = [
  "bpaf",
  "hicli-macros",
@@ -4904,9 +4904,9 @@ dependencies = [
 
 [[package]]
 name = "hicli-macros"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "30fef62b353462bfaf9b8b891cbc9d46c0ece70bfac2a947186240c9488ef6cb"
+checksum = "126bc408c0f9a304eb24a56fc780352c54aa485c9bb886f6a626f55e956e2857"
 dependencies = [
  "proc-macro2",
  "quote",
