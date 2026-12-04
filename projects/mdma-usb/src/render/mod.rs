@@ -8,8 +8,9 @@
 //!    `recordings.measurements` says it and of which parts (`PartsKey`), so a later export reuses
 //!    it and a changed join measures again. Not taken at all for `Normalize::None`.
 //! 3. **Master.** The parts joined, with the gain `normalize_gain` asks for, as a FLAC named by
-//!    the [`MasterKey`] (the parts, the gain, the renderer's version). A master that is there is
-//!    not made again.
+//!    the recording and the [`MasterKey`] (the parts, the gain, the renderer's version). A master
+//!    that is there is not made again; once it is made or found, the recording's other masters
+//!    are deleted (one master per recording, #172).
 //! 4. **Export.** The master transcoded by `audio_transcoder` to the format, with the tags and
 //!    cover, as a file named by the [`ExportKey`] (the master, the format's resolved shape, the
 //!    tags, the cover, the transcoder's version). An export that is there ends the job at once.
@@ -224,7 +225,7 @@ impl RenderJob {
             return Ok(done(file_len(&export_path)?, 0, true));
         }
 
-        let master_path = self.layout.master(&master_key);
+        let master_path = self.layout.master(&id, &master_key);
         let mut clamped = 0;
         if !master_path.is_file() {
             check(cancel)?;
@@ -248,6 +249,8 @@ impl RenderJob {
                 );
             }
         }
+        // One master per recording: the older ones are of no use to the next render.
+        drop_superseded_masters(&cache, &id, &TakeLayout::master_file_name(&id, &master_key));
 
         check(cancel)?;
         report(RenderPhase::Transcoding, 0, total);
@@ -546,19 +549,42 @@ fn publish(staged: &Path, export_path: &Path) -> Result<(), RenderError> {
 }
 
 /// One export per recording: remove the other exports of `recording` from `cache/`, the ones the
-/// file `keep` replaces. The masters stay. A file that cannot be removed is a warning, not the
-/// render's failure: the export is made.
+/// file `keep` replaces. The masters stay (they have their own rule,
+/// [`drop_superseded_masters`]). A file that cannot be removed is a warning, not the render's
+/// failure: the export is made.
 fn drop_superseded(cache: &Path, recording: &RecordingId, keep: &str) {
-    let prefix = TakeLayout::export_prefix(recording);
+    let masters = TakeLayout::master_prefix(recording);
+    remove_others(
+        cache,
+        &TakeLayout::export_prefix(recording),
+        |name| name != keep && !name.starts_with(&masters),
+        "an export",
+    );
+}
+
+/// One master per recording: remove the other masters of `recording` from `cache/`, the ones the
+/// file `keep` replaces. An export that was made from one is a file of its own and stays.
+fn drop_superseded_masters(cache: &Path, recording: &RecordingId, keep: &str) {
+    remove_others(
+        cache,
+        &TakeLayout::master_prefix(recording),
+        |name| name != keep,
+        "a master",
+    );
+}
+
+/// Remove the files of `cache/` that start with `prefix` and that `superseded` says go. A file
+/// that cannot be removed is a warning.
+fn remove_others(cache: &Path, prefix: &str, superseded: impl Fn(&str) -> bool, what: &str) {
     let Ok(entries) = fs::read_dir(cache) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with(&prefix) && name != keep {
+        if name.starts_with(prefix) && superseded(&name) {
             if let Err(e) = fs::remove_file(entry.path()) {
-                tracing::warn!(file = %name, error = %e, "cannot remove a superseded export");
+                tracing::warn!(file = %name, error = %e, "cannot remove a superseded {what}");
             }
         }
     }

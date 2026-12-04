@@ -3,15 +3,15 @@
 //! A purge is *stated first*: `Purged` (a `library.lifecycle` fact, as the user's) is written
 //! before a byte goes, so a crash half-way leaves a recording that says it is purged and some
 //! files that remain, which the next purge of it, or the sweep at start, finishes. Then:
-//! 1. the recording's exports go (`cache/<recording uuid>.*`);
+//! 1. the recording's exports and masters go (`cache/<recording uuid>.*`; a master is
+//!    `cache/<recording uuid>.master.<key>.flac`);
 //! 2. each take file that no recording outside the purged ones holds goes. A binned or an active
 //!    recording holds its takes; so does an owner this node cannot place (never guessed away).
 //!
 //! What stays: the take facts and the import records (so a card import keeps skipping the
-//! recording), and the covers. The masters (`cache/<master key>.flac`) are not deleted here: slice
-//! D5 names them per recording (`cache/<recording uuid>.master.<key>.flac`) and the purge then
-//! deletes them with the exports. D4 and D5 ship together, so a released purge deletes the audio
-//! for good, masters included.
+//! recording), and the covers. Masters under the old naming (`cache/<master key>.flac`, which
+//! belonged to no recording the name could tell) are deleted by the sweep at start, whatever
+//! state their recording is in.
 //!
 //! A purge, an empty and the sweep each hold the node's one job slot ([`Job::Delete`], so that no
 //! import or render runs meanwhile) **and** the bin lock ([`BinLock`], which a restore of a binned
@@ -284,10 +284,19 @@ impl Purger {
     /// A restore of a purged recording that died after it recopied some takes (and before it
     /// stated the recording restored) leaves it purged, with those takes on disk: they are removed
     /// again. Running the restore again copies them back.
+    ///
+    /// It also deletes the masters under the old naming (`cache/<64 hex>.flac`), whatever state
+    /// their recording is in: they are derived, and the orphans of recordings purged before the
+    /// masters were named per recording would never be reached otherwise. That is best effort: a
+    /// file that cannot be deleted is a warning, and the next start tries again.
     pub fn sweep(&self) -> Result<PurgeTotals, BinError> {
         let _held = self.begin()?;
         let snapshot = Snapshot::load(&*self.library)?;
         let mut totals = PurgeTotals::none();
+        match self.remove_legacy_masters() {
+            Ok(bytes) => totals.freed = ByteSize::new(totals.freed.bytes() + bytes),
+            Err(message) => tracing::warn!(%message, "cannot sweep the masters of the old naming"),
+        }
         let mut swept = Vec::new();
         for (id, state) in snapshot.in_bin() {
             if state == RecordingState::Purged {
@@ -348,7 +357,7 @@ impl Purger {
             done: 0,
             message,
         };
-        let mut freed = self.remove_exports(id).map_err(failed)?;
+        let mut freed = self.remove_cached(id).map_err(failed)?;
         let mut takes_deleted = 0;
         for take in snapshot.takes_of(id) {
             if snapshot.is_held(&take) {
@@ -374,10 +383,23 @@ impl Purger {
         })
     }
 
-    /// Remove `cache/<recording uuid>.*`: the exports of the recording; the bytes freed. Other
-    /// recordings' exports, the masters and the hidden temporary files do not start with that.
-    fn remove_exports(&self, id: RecordingId) -> Result<u64, String> {
+    /// Remove `cache/<recording uuid>.*`: the exports and the masters of the recording
+    /// (`<uuid>.master.<key>.flac`); the bytes freed. Other recordings' files and the hidden
+    /// temporary files do not start with that.
+    fn remove_cached(&self, id: RecordingId) -> Result<u64, String> {
         let prefix = TakeLayout::export_prefix(&id);
+        self.remove_from_cache(|name| name.starts_with(&prefix))
+    }
+
+    /// Remove the masters under the old naming: the regular files of `cache/` named exactly
+    /// `<64 lower-case hex>.flac`. Exports, covers, takes, staging, hidden temporary files and
+    /// the per-recording masters never match.
+    fn remove_legacy_masters(&self) -> Result<u64, String> {
+        self.remove_from_cache(TakeLayout::is_legacy_master_name)
+    }
+
+    /// Remove the regular files of `cache/` whose name `matches`; the bytes freed.
+    fn remove_from_cache(&self, matches: impl Fn(&str) -> bool) -> Result<u64, String> {
         let cache = self.layout.cache();
         let entries = match std::fs::read_dir(&cache) {
             Ok(entries) => entries,
@@ -388,7 +410,7 @@ impl Purger {
         for entry in entries {
             let entry = entry.map_err(|e| format!("cannot read {}: {e}", cache.display()))?;
             let name = entry.file_name();
-            if name.to_str().is_some_and(|name| name.starts_with(&prefix)) {
+            if name.to_str().is_some_and(&matches) {
                 freed += remove_file(&entry.path())?.unwrap_or(0);
             }
         }
@@ -503,6 +525,15 @@ mod tests {
 
         fn export(&self, n: u128, key: u8, size: usize) -> std::path::PathBuf {
             let path = self.layout().cache().join(Self::export_name(n, key));
+            fs::write(&path, vec![0; size]).unwrap();
+            path
+        }
+
+        /// A master of recording `n` (the key is `key` repeated), of `size` bytes.
+        fn master(&self, n: u128, key: u8, size: usize) -> std::path::PathBuf {
+            let key =
+                recordings_facts::MasterKey::from_hex(&format!("{key:02x}").repeat(32)).unwrap();
+            let path = self.layout().master(&id(n), &key);
             fs::write(&path, vec![0; size]).unwrap();
             path
         }
@@ -645,24 +676,80 @@ mod tests {
     }
 
     #[test]
-    fn exports_of_the_recording_go_and_other_exports_masters_and_covers_stay() {
+    fn exports_and_masters_of_the_recording_go_and_other_recordings_files_and_covers_stay() {
         let f = Fixture::new();
         f.recording(1, &[1], 10);
         f.recording(2, &[2], 10);
         f.state(1, Lifecycle::Binned);
-        let mine = [f.export(1, 0xaa, 7), f.export(1, 0xbb, 5)];
-        let other = f.export(2, 0xaa, 3);
-        let master = f.layout().cache().join(format!("{}.flac", "cd".repeat(32)));
-        fs::write(&master, b"m").unwrap();
+        let mine = [
+            f.export(1, 0xaa, 7),
+            f.export(1, 0xbb, 5),
+            f.master(1, 0xcd, 4),
+        ];
+        let others = [f.export(2, 0xaa, 3), f.master(2, 0xcd, 3)];
         let cover = f.layout().covers().join("abc.jpg");
         fs::write(&cover, b"c").unwrap();
         let hidden = f.layout().cache().join(format!(".{}.tmp", id(1)));
         fs::write(&hidden, b"h").unwrap();
 
-        // 10 of the take and 12 of the exports.
-        assert_eq!(f.purger.purge(id(1)), purged(22, 1, 0, 1));
+        // 10 of the take, 12 of the exports and 4 of the master.
+        assert_eq!(f.purger.purge(id(1)), purged(26, 1, 0, 1));
         assert!(mine.iter().all(|path| !path.exists()));
-        assert!(other.exists() && master.exists() && cover.exists() && hidden.exists());
+        assert!(others.iter().all(|path| path.exists()) && cover.exists() && hidden.exists());
+        let left: Vec<String> = fs::read_dir(f.layout().cache())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(&TakeLayout::export_prefix(&id(1))))
+            .collect();
+        assert_eq!(left, Vec::<String>::new(), "no <uuid>.* file is left");
+    }
+
+    #[test]
+    fn the_sweep_removes_only_masters_of_the_old_naming_whatever_state_their_recording_has() {
+        use std::os::unix::fs::symlink;
+        let f = Fixture::new();
+        f.recording(1, &[1], 10);
+        f.state(1, Lifecycle::Binned);
+        let cache = f.layout().cache();
+        let legacy = |key: u8| cache.join(format!("{}.flac", format!("{key:02x}").repeat(32)));
+        // Old-named masters: of nobody, of a binned recording, and one more.
+        let gone = [legacy(0x01), legacy(0x02), legacy(0xfe)];
+        for path in &gone {
+            fs::write(path, b"master").unwrap();
+        }
+        let kept = [
+            f.export(1, 0xaa, 3),
+            f.master(1, 0xcd, 3),
+            cache.join(format!("{}.flac.part", "ab".repeat(32))),
+            cache.join(format!(".{}.flac", "ab".repeat(32))),
+            cache.join(format!("{}.mp3", "ab".repeat(32))),
+            cache.join(format!("{}.flac", "AB".repeat(32))),
+            f.layout()
+                .covers()
+                .join(format!("{}.flac", "ab".repeat(32))),
+            f.layout().takes().join(format!("{}.flac", "ee".repeat(32))),
+        ];
+        for path in &kept {
+            fs::write(path, b"keep").unwrap();
+        }
+        let outside = f.dir.path().join("outside.bin");
+        fs::write(&outside, b"outside").unwrap();
+        let link = legacy(0x03);
+        symlink(&outside, &link).unwrap();
+
+        let totals = f.purger.sweep().unwrap();
+
+        assert!(gone.iter().all(|path| !path.exists()));
+        assert!(kept.iter().all(|path| path.exists()), "{kept:?}");
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(&outside).unwrap(), b"outside");
+        assert_eq!(totals.freed, ByteSize::new(18), "3 masters of 6 bytes");
+        assert!(f.has_take(1), "a binned recording keeps its take");
+        // Nothing is left to sweep the second time.
+        assert_eq!(f.purger.sweep().unwrap(), PurgeTotals::none());
     }
 
     #[test]
