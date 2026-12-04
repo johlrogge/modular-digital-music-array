@@ -11,14 +11,13 @@ use crate::output::library_error;
 use crate::source::{expect, recordings_call, source_with};
 use color_eyre::eyre::eyre;
 use color_eyre::Result;
+use cover_store::{check_upload, CoverHash, CoverKind, UploadRefusal, MAX_UPLOAD_BYTES};
 use hicli::Arg;
-use library_ipc_client::{
-    CanonicalHash, ContentHash, RecordingId, RecordingInfo, RecordingMetadata,
-};
+use library_ipc_client::{RecordingId, RecordingInfo, RecordingMetadata};
 use mdma_client::{SourceClient, SourceName};
 use recordings_facts::{
-    CoverKind, RecordingArtist, RecordingCover, RecordingDate, RecordingDescription,
-    RecordingGenre, RecordingTitle,
+    RecordingArtist, RecordingCover, RecordingDate, RecordingDescription, RecordingGenre,
+    RecordingTitle,
 };
 use recordings_protocol::RecordingsRequest;
 use source_protocol::Capability;
@@ -117,8 +116,8 @@ impl CoverFile {
     fn read(&self) -> Result<Vec<u8>> {
         let bytes = std::fs::read(&self.path)
             .map_err(|e| eyre!("cannot read {}: {e}", self.path.display()))?;
-        match CoverKind::detect(&bytes) {
-            Some(kind) if kind == self.kind && bytes.len() <= CoverKind::MAX_BYTES => Ok(bytes),
+        match check_upload(bytes.len() as u64, &bytes) {
+            Ok(kind) if kind == self.kind => Ok(bytes),
             _ => Err(eyre!(
                 "{} changed while it was being read; run the command again",
                 self.path.display()
@@ -139,13 +138,7 @@ impl FromStr for CoverFile {
         if !metadata.is_file() {
             return Err("is not a file".to_string());
         }
-        if metadata.len() > CoverKind::MAX_BYTES as u64 {
-            return Err(format!(
-                "is larger than {} MB",
-                CoverKind::MAX_BYTES / (1024 * 1024)
-            ));
-        }
-        let mut signature = [0u8; 8];
+        let mut signature = [0u8; 16];
         let mut filled = 0;
         while filled < signature.len() {
             match file.read(&mut signature[filled..]) {
@@ -154,8 +147,15 @@ impl FromStr for CoverFile {
                 Err(e) => return Err(format!("cannot be read: {e}")),
             }
         }
-        let kind = CoverKind::detect(&signature[..filled])
-            .ok_or_else(|| "is not a JPEG or PNG image".to_string())?;
+        let kind =
+            check_upload(metadata.len(), &signature[..filled]).map_err(
+                |refusal| match refusal {
+                    UploadRefusal::TooLarge => {
+                        format!("is larger than {} MB", MAX_UPLOAD_BYTES / (1024 * 1024))
+                    }
+                    UploadRefusal::NotAnImage => "is not a JPEG or PNG image".to_string(),
+                },
+            )?;
         Ok(Self { path, kind })
     }
 }
@@ -279,7 +279,7 @@ pub(crate) fn upload_cover(
     let hash = body["hash"]
         .as_str()
         .ok_or_else(|| eyre!("the console's answer to the cover names no hash"))?;
-    CanonicalHash::try_from(ContentHash::new(hash))
+    hash.parse::<CoverHash>()
         .map(RecordingCover)
         .map_err(|e| eyre!("the console answered with {e}"))
 }
@@ -500,7 +500,7 @@ mod tests {
         let mut head = JPEG.to_vec();
         head.resize(8, 0);
         (&file).write_all(&head).unwrap();
-        file.set_len(CoverKind::MAX_BYTES as u64 + 1).unwrap();
+        file.set_len(MAX_UPLOAD_BYTES + 1).unwrap();
         let text = usage_error(&[
             "recordings",
             "set",
@@ -510,7 +510,7 @@ mod tests {
         ]);
         assert!(text.contains("is larger than 20 MB"), "{text}");
         // At the cap it is a cover.
-        file.set_len(CoverKind::MAX_BYTES as u64).unwrap();
+        file.set_len(MAX_UPLOAD_BYTES).unwrap();
         assert!(run_arg::<CoverArg>(&["--cover", path.to_str().unwrap()]).is_ok());
     }
 
@@ -636,8 +636,7 @@ mod tests {
         RecordingMetadata {
             title: Some("Friday".parse().unwrap()),
             cover: Some(RecordingCover(
-                CanonicalHash::try_from(ContentHash::new(format!("sha256:{}", "cd".repeat(32))))
-                    .unwrap(),
+                format!("sha256:{}", "cd".repeat(32)).parse().unwrap(),
             )),
             ..RecordingMetadata::default()
         }

@@ -1,14 +1,15 @@
 //! `PUT /api/recordings/covers`: the cover image of a recording (ADR-039, slice E4).
 //!
 //! The body is the image. It is accepted when its first bytes say JPEG or PNG and it is at most
-//! [`COVER_MAX_BYTES`], and is written to `<recordings>/covers/<sha256>.<ext>` (the path is
-//! `recordings_facts::TakeLayout::cover`), by a temporary file in the same directory and a rename,
-//! so a reader never sees half an image and the same bytes land on the same file. The answer is the
-//! hash; the client then states it as the recording's `recordings.cover` fact (a `SetMetadata` to
-//! the node's recordings source), which is not done here: the console only serves bytes.
+//! [`COVER_MAX_BYTES`], and is held by the shared cover store (ADR-042, `cover_store`) as
+//! `<music>/covers/<sha256>.<ext>`: written whole by a temporary file and a rename, so a reader
+//! never sees half an image and the same bytes land on the same file. The answer is the hash; the
+//! client then states it as the recording's `recordings.cover` fact (a `SetMetadata` to the
+//! node's recordings source), which is not done here: the console only serves bytes.
 //!
-//! The directory is made when it is missing. The console and mdma-usb both run as `mdma`, so the
-//! files are readable by the service that will render with them without a shared group.
+//! The store makes its directory when it is missing. The console, mdma-usb and the library all
+//! run as `mdma`, so the files are readable by the service that will use them without a shared
+//! group.
 
 use super::{error_reply, fail, gw, lib, reply_response, respond};
 use crate::AppState;
@@ -18,17 +19,18 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::Response,
 };
+use cover_store::{
+    check_upload, CoverStore, PutError, StoredCover, UploadRefusal, MAX_UPLOAD_BYTES,
+};
 use gateway_client::{SourceRequest, SourceResponse};
-use library_ipc_client::{CanonicalHash, RecordingId};
-use recordings_facts::{download_file_name, CoverKind, ExportKey, TakeLayout};
+use library_ipc_client::RecordingId;
+use recordings_facts::{download_file_name, ExportKey, TakeLayout};
 use recordings_protocol::{RecordingsRequest, RecordingsResponse, RenderStatus};
 use source_protocol::Capability;
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 
 /// The most bytes a cover may have.
-pub const COVER_MAX_BYTES: usize = CoverKind::MAX_BYTES;
+pub const COVER_MAX_BYTES: usize = MAX_UPLOAD_BYTES as usize;
 
 /// Why a cover was not stored.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -51,57 +53,23 @@ impl CoverError {
     }
 }
 
-/// A cover that is held under `covers/`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StoredCover {
-    pub hash: CanonicalHash,
-    pub kind: CoverKind,
-    /// Whether this call wrote the file: false when the same image was held already.
-    pub created: bool,
-}
-
-/// Hold `bytes` in the covers directory of `layout` (made when it is missing), if they are a
-/// cover. A refused cover leaves nothing behind, not even the directory.
-pub fn store_cover(layout: &TakeLayout, bytes: &[u8]) -> Result<StoredCover, CoverError> {
-    if bytes.len() > COVER_MAX_BYTES {
-        return Err(CoverError::TooLarge);
-    }
-    let kind = CoverKind::detect(bytes).ok_or(CoverError::NotAnImage)?;
-    let hash = audio_hash::content_hash_reader(bytes)
-        .map_err(|e| CoverError::Io(format!("cannot hash the cover: {e}")))?;
-    let covers = layout.covers();
-    let dest = layout.cover(&hash, kind);
-    let covers = covers.as_path();
-    let io = |e: std::io::Error| CoverError::Io(format!("{}: {e}", covers.display()));
-
-    // The name is the hash of the content: a file under it holds these bytes already.
-    if dest.is_file() {
-        return Ok(StoredCover {
-            hash,
-            kind,
-            created: false,
-        });
-    }
-    std::fs::create_dir_all(covers).map_err(io)?;
-    // Written whole beside its place and renamed into it, so no reader sees part of an image
-    // (a temporary file that is never renamed is removed when it is dropped).
-    let mut temporary = tempfile::NamedTempFile::new_in(covers).map_err(io)?;
-    temporary.write_all(bytes).map_err(io)?;
-    // A temporary file is private to its owner; a cover is for every service to read.
-    std::fs::set_permissions(temporary.path(), std::fs::Permissions::from_mode(0o644))
-        .map_err(io)?;
-    temporary.persist(&dest).map_err(|e| io(e.error))?;
-    Ok(StoredCover {
-        hash,
-        kind,
-        created: true,
+/// Hold `bytes` in `store`, if they are an image a person may upload (a JPEG or PNG of at most
+/// [`COVER_MAX_BYTES`]). A refused cover leaves nothing behind, not even the directory.
+pub fn store_cover(store: &CoverStore, bytes: &[u8]) -> Result<StoredCover, CoverError> {
+    check_upload(bytes.len() as u64, bytes).map_err(|refusal| match refusal {
+        UploadRefusal::TooLarge => CoverError::TooLarge,
+        UploadRefusal::NotAnImage => CoverError::NotAnImage,
+    })?;
+    store.put(bytes).map_err(|e| match e {
+        PutError::UnknownKind => CoverError::NotAnImage,
+        PutError::Io { path, source } => CoverError::Io(format!("{}: {source}", path.display())),
     })
 }
 
 /// `PUT /api/recordings/covers`: hold the image in the body, answer its hash.
 pub async fn put_cover(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
-    let layout = TakeLayout::under_music(&state.music_root);
-    let stored = tokio::task::spawn_blocking(move || store_cover(&layout, &body)).await;
+    let store = CoverStore::under_music(&state.music_root);
+    let stored = tokio::task::spawn_blocking(move || store_cover(&store, &body)).await;
     let reply = match stored {
         Ok(Ok(stored)) => {
             let status = if stored.created {
@@ -672,9 +640,9 @@ mod render_tests {
 mod tests {
     use super::*;
     use crate::test_support::{body_json, send_put_bytes, test_app_in};
+    use cover_store::{CoverHash, CoverKind};
     use pretty_assertions::assert_eq;
     use std::path::Path;
-    use std::time::{Duration, UNIX_EPOCH};
 
     fn jpeg(extra: usize) -> Vec<u8> {
         let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xE0];
@@ -688,8 +656,8 @@ mod tests {
         bytes
     }
 
-    fn sha256_hash(bytes: &[u8]) -> CanonicalHash {
-        audio_hash::content_hash_reader(bytes).unwrap()
+    fn sha256_hash(bytes: &[u8]) -> CoverHash {
+        CoverHash::from(audio_hash::content_hash_reader(bytes).unwrap())
     }
 
     fn names(dir: &Path) -> Vec<String> {
@@ -704,40 +672,41 @@ mod tests {
     #[test]
     fn a_jpeg_is_held_under_its_hash_and_a_png_under_its_own() {
         let dir = tempfile::tempdir().unwrap();
-        let layout = TakeLayout::new(dir.path());
+        let store = CoverStore::under_music(dir.path());
 
         let image = jpeg(100);
-        let stored = store_cover(&layout, &image).unwrap();
+        let stored = store_cover(&store, &image).unwrap();
         assert_eq!(stored.hash, sha256_hash(&image));
         assert_eq!(stored.kind, CoverKind::Jpeg);
         assert!(stored.created);
-        let path = layout.cover(&stored.hash, CoverKind::Jpeg);
+        let path = store.path(&stored.hash, CoverKind::Jpeg);
         assert_eq!(std::fs::read(&path).unwrap(), image);
 
         let image = png();
-        let stored = store_cover(&layout, &image).unwrap();
+        let stored = store_cover(&store, &image).unwrap();
         assert_eq!(stored.kind, CoverKind::Png);
         assert_eq!(
-            std::fs::read(layout.cover(&sha256_hash(&image), CoverKind::Png)).unwrap(),
+            std::fs::read(store.path(&sha256_hash(&image), CoverKind::Png)).unwrap(),
             image
         );
         // Nothing but the two covers: no temporary file is left.
-        assert_eq!(names(&layout.covers()).len(), 2);
+        assert_eq!(names(store.dir()).len(), 2);
     }
 
     #[test]
     fn what_is_not_a_jpeg_or_png_is_refused_and_nothing_is_written() {
         let dir = tempfile::tempdir().unwrap();
-        let layout = TakeLayout::new(dir.path());
+        let store = CoverStore::under_music(dir.path());
+        // The store holds a GIF or a WebP, but a person may not upload one.
         for bytes in [
             b"GIF89a...".to_vec(),
             b"<svg></svg>".to_vec(),
-            b"RIFF....WEBPVP8 ".to_vec(),
+            b"RIFF\0\0\0\0WEBPVP8 ".to_vec(),
             vec![],
             vec![0xFF, 0xD8],
         ] {
             assert_eq!(
-                store_cover(&layout, &bytes),
+                store_cover(&store, &bytes),
                 Err(CoverError::NotAnImage),
                 "{bytes:?}"
             );
@@ -748,61 +717,23 @@ mod tests {
     #[test]
     fn a_cover_over_the_cap_is_refused_and_one_at_the_cap_is_held() {
         let dir = tempfile::tempdir().unwrap();
-        let layout = TakeLayout::new(dir.path());
+        let store = CoverStore::under_music(dir.path());
         let at_cap = jpeg(COVER_MAX_BYTES - 4);
         assert_eq!(at_cap.len(), COVER_MAX_BYTES);
-        assert!(store_cover(&layout, &at_cap).is_ok());
+        assert!(store_cover(&store, &at_cap).is_ok());
         let over = jpeg(COVER_MAX_BYTES - 3);
-        assert_eq!(store_cover(&layout, &over), Err(CoverError::TooLarge));
-        assert_eq!(names(&layout.covers()).len(), 1);
+        assert_eq!(store_cover(&store, &over), Err(CoverError::TooLarge));
+        assert_eq!(names(store.dir()).len(), 1);
     }
 
     #[test]
-    fn the_same_bytes_give_the_same_hash_and_the_file_is_not_written_again() {
+    fn a_refused_cover_does_not_make_the_directory() {
         let dir = tempfile::tempdir().unwrap();
-        let layout = TakeLayout::new(dir.path());
-        let image = jpeg(64);
-        let first = store_cover(&layout, &image).unwrap();
-        assert!(first.created);
-        let path = layout.cover(&first.hash, CoverKind::Jpeg);
-
-        // An old modification time: a rewrite would change it.
-        let long_ago = UNIX_EPOCH + Duration::from_secs(1_000_000);
-        std::fs::File::options()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_modified(long_ago)
-            .unwrap();
-
-        let second = store_cover(&layout, &image).unwrap();
-        assert_eq!(second.hash, first.hash);
-        assert!(!second.created);
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().modified().unwrap(),
-            long_ago
-        );
-        assert_eq!(names(&layout.covers()).len(), 1);
-    }
-
-    #[test]
-    fn a_stored_cover_is_readable_by_others() {
-        let dir = tempfile::tempdir().unwrap();
-        let layout = TakeLayout::new(dir.path());
-        let stored = store_cover(&layout, &png()).unwrap();
-        let path = layout.cover(&stored.hash, CoverKind::Png);
-        let mode = std::fs::metadata(path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o644);
-    }
-
-    #[test]
-    fn a_missing_directory_is_made_and_a_refused_cover_does_not_make_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let layout = TakeLayout::new(dir.path().join("recordings"));
-        assert_eq!(store_cover(&layout, b"GIF89a"), Err(CoverError::NotAnImage));
-        assert!(!layout.covers().exists());
-        assert!(store_cover(&layout, &png()).unwrap().created);
-        assert_eq!(names(&layout.covers()).len(), 1);
+        let store = CoverStore::under_music(dir.path());
+        assert_eq!(store_cover(&store, b"GIF89a"), Err(CoverError::NotAnImage));
+        assert!(!store.dir().exists());
+        assert!(store_cover(&store, &png()).unwrap().created);
+        assert_eq!(names(store.dir()).len(), 1);
     }
 
     #[test]
@@ -811,8 +742,8 @@ mod tests {
         // A file where the store's directory should go.
         let blocked = dir.path().join("blocked");
         std::fs::write(&blocked, b"not a directory").unwrap();
-        let layout = TakeLayout::new(blocked);
-        let Err(CoverError::Io(message)) = store_cover(&layout, &png()) else {
+        let store = CoverStore::new(blocked);
+        let Err(CoverError::Io(message)) = store_cover(&store, &png()) else {
             panic!("expected an Io error");
         };
         assert!(message.contains("blocked"), "{message}");
@@ -838,13 +769,15 @@ mod tests {
                 "created": true,
             })
         );
-        let layout = TakeLayout::under_music(music.path());
+        let store = CoverStore::under_music(music.path());
+        assert_eq!(store.dir(), music.path().join("covers"));
         assert_eq!(
-            std::fs::read(layout.cover(&hash, CoverKind::Png)).unwrap(),
+            std::fs::read(store.path(&hash, CoverKind::Png)).unwrap(),
             image
         );
-        // The library's own cover-art is not touched.
+        // Neither the library's own cover-art nor the old recordings/covers is touched.
         assert!(!music.path().join("cover-art").exists());
+        assert!(!music.path().join("recordings").exists());
 
         // Again: the same hash, and 200 as nothing was written.
         let res = send_put_bytes(test_app_in(music.path()), "/api/recordings/covers", image).await;
@@ -874,9 +807,9 @@ mod tests {
         )
         .await;
         assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        let layout = TakeLayout::under_music(music.path());
+        let store = CoverStore::under_music(music.path());
         assert!(
-            !layout.covers().exists() || names(&layout.covers()).is_empty(),
+            !store.dir().exists() || names(store.dir()).is_empty(),
             "nothing was written for either"
         );
     }

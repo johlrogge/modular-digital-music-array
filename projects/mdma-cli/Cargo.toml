@@ -46,6 +46,7 @@ terminal_size = "0.4"
 unicode-normalization = { workspace = true }
 cli-base = { path = "../../bases/cli" }
 libc = { workspace = true }
+cover-store = { workspace = true }
 recorder-import = { workspace = true }
 recordings-facts = { workspace = true }
 recordings-protocol = { workspace = true }

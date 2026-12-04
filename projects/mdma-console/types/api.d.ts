@@ -26,7 +26,8 @@ export interface ApiTrack {
   duration_secs: number | null;
   /** ISO 8601 */
   added: string | null;
-  has_cover: boolean;
+  /** Where to get its cover: `/covers/<hex>`, or the legacy `/cover/<track hash>`; null for none. */
+  cover_url: string | null;
   /** The marks it carries live; "liked" for the default one. */
   marks: string[];
 }

@@ -2,6 +2,7 @@ mod audio_hash;
 mod beat_grid;
 mod bpm;
 mod content_hash;
+mod cover_hash;
 mod energy_level;
 mod key;
 mod pcm_hash;
@@ -14,6 +15,7 @@ pub use beat_grid::BeatGrid;
 pub use bpm::{Bpm, BpmError};
 // ContentHash is any form of hash; CanonicalHash only the full one.
 pub use content_hash::{CanonicalHash, ContentHash, NotCanonical};
+pub use cover_hash::CoverHash;
 pub use energy_level::{EnergyLevel, EnergyLevelError};
 pub use key::{Key, KeyError, Mode, PitchClass};
 pub use pcm_hash::PcmHash;

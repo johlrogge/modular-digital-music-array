@@ -1143,6 +1143,7 @@ fn app(state: Arc<AppState>) -> Router {
         .route("/player/events", get(player_events))
         // Cover art
         .route("/cover/:hash", get(cover_art))
+        .route("/covers/:hash", get(cover_by_hash))
         // Export
         .route("/export/:hash", get(export_track))
         // Admin routes
@@ -1664,9 +1665,163 @@ async fn cover_art(
     }
 }
 
+/// How long a cover by hash may be cached: for good. The name is the hash of the bytes, so
+/// the same URL is always the same image.
+const COVER_BY_HASH_CACHE: &str = "public, max-age=31536000, immutable";
+
+/// `GET /covers/:hash`: the image in the cover store (ADR-042) whose bytes have this SHA-256,
+/// given as its 64 lowercase hex digits. The type is the one the store's file is of
+/// (`CoverKind::media_type`), not a guess from a name. Images are never gzipped (the
+/// default predicate leaves them out).
+async fn cover_by_hash(State(state): State<Arc<AppState>>, Path(hex): Path<String>) -> Response {
+    use axum::http::header;
+
+    let Ok(hash) = format!("sha256:{hex}").parse::<cover_store::CoverHash>() else {
+        return (StatusCode::BAD_REQUEST, "Not a cover hash").into_response();
+    };
+    let store = cover_store::CoverStore::under_music(&state.music_root);
+    // Opened without following a symlink, and checked to be a regular file, in one step.
+    let opened = match tokio::task::spawn_blocking(move || store.open(&hash)).await {
+        Ok(opened) => opened,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let Some((kind, file)) = opened else {
+        return (StatusCode::NOT_FOUND, "Cover not found").into_response();
+    };
+    let len = file.metadata().map(|meta| meta.len()).ok();
+    let body = axum::body::Body::from_stream(tokio_util::io::ReaderStream::with_capacity(
+        tokio::fs::File::from_std(file),
+        64 * 1024,
+    ));
+    let mut res = body.into_response();
+    let headers = res.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static(kind.media_type()),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static(COVER_BY_HASH_CACHE),
+    );
+    if let Some(len) = len {
+        headers.insert(header::CONTENT_LENGTH, len.into());
+    }
+    res
+}
+
 // =============================================================================
 // Tests
 // =============================================================================
+
+#[cfg(test)]
+mod cover_by_hash_tests {
+    use crate::test_support::{body_text, send_get, test_app_in};
+    use axum::http::{header, StatusCode};
+    use cover_store::{CoverKind, CoverStore};
+
+    fn jpeg() -> Vec<u8> {
+        let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xE0];
+        bytes.extend(std::iter::repeat_n(7, 200));
+        bytes
+    }
+
+    fn gif() -> Vec<u8> {
+        let mut bytes = b"GIF89a".to_vec();
+        bytes.extend(std::iter::repeat_n(1, 200));
+        bytes
+    }
+
+    #[tokio::test]
+    async fn a_stored_cover_is_served_with_its_own_type_and_an_immutable_cache() {
+        let music = tempfile::tempdir().unwrap();
+        let stored = CoverStore::under_music(music.path()).put(&jpeg()).unwrap();
+        let path = format!("/covers/{}", stored.hash.hex());
+
+        let res = send_get(test_app_in(music.path()), &path, Some("gzip")).await;
+
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()[header::CONTENT_TYPE], "image/jpeg");
+        assert_eq!(
+            res.headers()[header::CACHE_CONTROL],
+            "public, max-age=31536000, immutable"
+        );
+        assert!(
+            res.headers().get(header::CONTENT_ENCODING).is_none(),
+            "an image is not gzipped"
+        );
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(bytes.to_vec(), jpeg());
+    }
+
+    #[tokio::test]
+    async fn the_type_is_the_kind_of_the_file_not_a_guess() {
+        let music = tempfile::tempdir().unwrap();
+        let stored = CoverStore::under_music(music.path()).put(&gif()).unwrap();
+        assert_eq!(stored.kind, CoverKind::Gif);
+
+        let res = send_get(
+            test_app_in(music.path()),
+            &format!("/covers/{}", stored.hash.hex()),
+            None,
+        )
+        .await;
+
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()[header::CONTENT_TYPE], "image/gif");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_hash_is_not_found() {
+        let music = tempfile::tempdir().unwrap();
+        CoverStore::under_music(music.path()).put(&jpeg()).unwrap();
+
+        let res = send_get(
+            test_app_in(music.path()),
+            &format!("/covers/{}", "ab".repeat(32)),
+            None,
+        )
+        .await;
+
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn a_hash_that_is_short_or_not_lowercase_hex_is_a_bad_request() {
+        let music = tempfile::tempdir().unwrap();
+        let short = "ab".repeat(31);
+        let upper = "AB".repeat(32);
+        let prefixed = format!("sha256:{}", "ab".repeat(32));
+        let not_hex = "zz".repeat(32);
+        for bad in ["abc", short.as_str(), &upper, &prefixed, &not_hex] {
+            let res = send_get(test_app_in(music.path()), &format!("/covers/{bad}"), None).await;
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{bad}");
+            assert_eq!(body_text(res).await, "Not a cover hash");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_symlink_in_the_store_is_not_served() {
+        let music = tempfile::tempdir().unwrap();
+        let store = CoverStore::under_music(music.path());
+        let stored = store.put(&jpeg()).unwrap();
+        let path = store.path(&stored.hash, CoverKind::Jpeg);
+        let secret = music.path().join("secret.jpg");
+        std::fs::write(&secret, jpeg()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&secret, &path).unwrap();
+
+        let res = send_get(
+            test_app_in(music.path()),
+            &format!("/covers/{}", stored.hash.hex()),
+            None,
+        )
+        .await;
+
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    }
+}
 
 #[cfg(test)]
 mod tests {

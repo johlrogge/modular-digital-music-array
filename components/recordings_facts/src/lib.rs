@@ -19,7 +19,7 @@ pub use facts::{
     RecordingMetadata, RecordingOrigin, RecordingParts, RecordingTitle, RecordingsFact, SamplePeak,
     SourceDevice, StoredAs, TakeFormat, TakeInfo, TextError,
 };
-pub use layout::{CoverKind, TakeLayout};
+pub use layout::TakeLayout;
 pub use render_key::{ExportKey, MasterKey, PartsKey};
 pub use take_name::{InvalidTakeName, Sequence, TakeName};
 pub use time::RecorderTime;

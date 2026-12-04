@@ -203,7 +203,7 @@ mod tests {
             genre: Some(RecordingGenre::new("Techno").unwrap()),
             date: Some("2026-03-14".parse::<RecordingDate>().unwrap()),
             description: Some(RecordingDescription::new("Two hours").unwrap()),
-            cover: Some(RecordingCover(take("cd"))),
+            cover: Some(RecordingCover(take("cd").into())),
         }
     }
 
@@ -302,7 +302,7 @@ mod tests {
                 ..metadata()
             },
             RecordingMetadata {
-                cover: Some(RecordingCover(take("ab"))),
+                cover: Some(RecordingCover(take("ab").into())),
                 ..metadata()
             },
             RecordingMetadata {

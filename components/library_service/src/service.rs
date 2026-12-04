@@ -645,6 +645,28 @@ fn retry_while_unreachable<T>(
     )
 }
 
+/// Move `<music>/recordings/covers` into the cover store (`<music>/covers`) and log what was
+/// done (ADR-042). Files that do not hash to their name stay where they are and are warned of;
+/// nothing here fails the start. Running it again finds nothing to do.
+fn adopt_recordings_covers(music_dir: &Path) {
+    let legacy = music_dir.join("recordings").join("covers");
+    let report = cover_store::CoverStore::under_music(music_dir).adopt_dir(&legacy);
+    tracing::info!(
+        adopted = report.adopted,
+        deduplicated = report.deduplicated,
+        mismatched = report.mismatched.len(),
+        failed = report.failed.len(),
+        legacy = %legacy.display(),
+        "Adopted the recordings covers into the cover store"
+    );
+    for path in &report.mismatched {
+        tracing::warn!(path = %path.display(), "Cover does not hash to its name; left where it is");
+    }
+    for (path, error) in &report.failed {
+        tracing::warn!(path = %path.display(), %error, "Cover could not be adopted");
+    }
+}
+
 impl LibraryService {
     /// Create a new library service. `version` is the release version of the binary
     /// hosting it (ADR-020).
@@ -773,6 +795,11 @@ impl LibraryService {
             #[cfg(test)]
             duplicate_pre_write_hook: Mutex::new(None),
         });
+
+        // The covers of recordings now live in the shared cover store (ADR-042); the ones
+        // mdma-usb and the console kept under `recordings/covers` move in before anything is
+        // answered, so a `recordings.cover` fact never names a file that is in neither place.
+        adopt_recordings_covers(&service.music_dir);
 
         // Backfill Format facts for tracks that don't have one yet
         service.backfill_format_facts(&loaded.has_format);
@@ -5074,6 +5101,10 @@ mod tests {
     // ADR-030 §7: the service and a local fold of the same log give the same reads
     // =========================================================================
 
+    fn eq_cover_hash(byte: &str) -> music_primitives::CoverHash {
+        format!("sha256:{}", byte.repeat(32)).parse().unwrap()
+    }
+
     /// One log with a replaced track, a deleted one, plays (one on the replaced
     /// track), two discs, a mark, a cover shared by an album and an untagged track.
     fn equivalence_fixture() -> NamedTempFile {
@@ -5111,6 +5142,7 @@ mod tests {
             MusicValue::CoverArtPath("cover-art/alpha.jpg".to_string()),
             1,
         );
+        put("sha256:eq_a1", MusicValue::CoverArt(eq_cover_hash("a1")), 1);
         put(
             "sha256:eq_a1",
             MusicValue::Bpm(BpmValue::from_f32(128.0).unwrap()),
@@ -5273,6 +5305,12 @@ mod tests {
             13,
             Operation::Assert,
         ));
+        facts.push((
+            ContentHash::new("sha256:eq_lost"),
+            MusicValue::CoverArt(eq_cover_hash("10")),
+            at(13),
+            Operation::Assert,
+        ));
         facts.extend(in_album("sha256:eq_heir", "Heir", "Gamma", 14));
         facts.push(replaces("sha256:eq_heir", "sha256:eq_lost", 14));
         facts.extend(retract_title("sha256:eq_lost", "Lost", "Gamma", 15));
@@ -5280,6 +5318,12 @@ mod tests {
             "sha256:eq_lost",
             "cover-art/lost.jpg",
             15,
+            Operation::Retract,
+        ));
+        facts.push((
+            ContentHash::new("sha256:eq_lost"),
+            MusicValue::CoverArt(eq_cover_hash("10")),
+            at(15),
             Operation::Retract,
         ));
         facts.extend(in_album("sha256:eq_user_lost", "User lost", "Delta", 16));
@@ -5446,6 +5490,16 @@ mod tests {
             by_hash("sha256:eq_heir").cover_art_path.as_deref(),
             Some("cover-art/lost.jpg"),
             "the heir shows the cover of the track it replaced, though the merge retracted it"
+        );
+        assert_eq!(
+            by_hash("sha256:eq_heir").cover,
+            Some(eq_cover_hash("10")),
+            "the heir shows the cover hash of the track it replaced"
+        );
+        assert_eq!(
+            by_hash("sha256:eq_a2").cover,
+            Some(eq_cover_hash("a1")),
+            "the album's cover hash"
         );
         assert_eq!(
             by_hash("sha256:eq_user_heir").cover_art_path,

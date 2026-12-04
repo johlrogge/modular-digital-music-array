@@ -2,7 +2,8 @@
 //! with the real `flac` and `ffmpeg`: no clock, no sleep, no retry.
 
 use super::testing::{
-    counting, decode, id, quiet, samples, take_hash, write_flac, Fixture, BITS, CHANNELS, RATE,
+    counting, cover_hash, decode, id, quiet, samples, take_hash, write_flac, Fixture, BITS,
+    CHANNELS, RATE,
 };
 use super::*;
 use audio_transcoder::{Mp3Bitrate, Mp3Settings, PcmQuality};
@@ -199,14 +200,17 @@ fn cover_in(path: &Path, dir: &Path) -> Option<Vec<u8>> {
 #[test]
 fn the_export_decodes_to_the_normalized_concatenation_and_carries_its_tags_and_cover() {
     let fixture = Fixture::new();
-    let cover_hash = CanonicalHash::from_sha256([0xcd; 32]);
-    let image = fixture.hold_cover(&cover_hash);
+    let cover = cover_hash(0xcd);
+    let image = fixture.hold_cover(&cover);
+    // The cover is in the shared store (ADR-042), not under the take store.
+    assert_eq!(image.parent(), Some(fixture.covers.dir()));
+    assert!(!fixture.layout.cache().join("covers").exists());
     fixture.state(&RecordingMetadata {
         title: Some(RecordingTitle::new("Friday night").unwrap()),
         artist: Some(RecordingArtist::new("DJ Roger").unwrap()),
         genre: Some(RecordingGenre::new("Techno").unwrap()),
         description: Some(RecordingDescription::new("Two hours live").unwrap()),
-        cover: Some(RecordingCover(cover_hash)),
+        cover: Some(RecordingCover(cover)),
         ..RecordingMetadata::default()
     });
     let (gain, master, normalized) = expected(&fixture, peak(-3.0));
@@ -565,7 +569,7 @@ fn each_input_of_the_keys_changes_them_and_nothing_else_does() {
         },
         true,
     );
-    let cover = CanonicalHash::from_sha256([0xcd; 32]);
+    let cover = cover_hash(0xcd);
     fixture.hold_cover(&cover);
     states(
         RecordingMetadata {
@@ -574,7 +578,7 @@ fn each_input_of_the_keys_changes_them_and_nothing_else_does() {
         },
         true,
     );
-    let other_cover = CanonicalHash::from_sha256([0xce; 32]);
+    let other_cover = cover_hash(0xce);
     fixture.hold_cover(&other_cover);
     states(
         RecordingMetadata {
@@ -797,7 +801,7 @@ fn a_cancel_before_any_work_does_nothing_but_prepare_the_cache() {
 #[test]
 fn a_wav_with_a_cover_is_a_typed_error_before_any_work() {
     let fixture = Fixture::new();
-    let cover = CanonicalHash::from_sha256([0xcd; 32]);
+    let cover = cover_hash(0xcd);
     fixture.hold_cover(&cover);
     fixture.state(&RecordingMetadata {
         cover: Some(RecordingCover(cover)),
@@ -976,7 +980,7 @@ fn parts_that_are_not_the_audio_recorded_for_them_are_unrenderable_and_nothing_i
 #[test]
 fn a_cover_the_node_does_not_hold_is_named() {
     let fixture = Fixture::new();
-    let cover = CanonicalHash::from_sha256([0xcd; 32]);
+    let cover = cover_hash(0xcd);
     fixture.state(&RecordingMetadata {
         cover: Some(RecordingCover(cover.clone())),
         ..RecordingMetadata::default()
