@@ -140,3 +140,71 @@ export interface LastUpdate {
   code?: number | null;
   log_tail?: string[];
 }
+
+/** Where a recording is: "unknown" is a state a newer node reports (recordings_view RecordingState). */
+export type RecordingState = "active" | "binned" | "purged" | "unknown";
+
+/** A part of a recording, said in words (recordings_view PartRow). */
+export interface PartRow {
+  name: string;
+  /** "1:02:06", "-" when unknown. */
+  duration: string;
+  /** "FLAC", "WAV", "?" when unknown. */
+  format: string;
+  /** "1.4 GB", "?" when unknown. */
+  size: string;
+}
+
+/** An element of GET /api/recordings and GET /api/recordings/bin (recordings_view RecordingRow). */
+export interface RecordingRow {
+  id: string;
+  /** The start of the id, which the CLI takes to name a recording. */
+  short_id: string;
+  title: string | null;
+  artist: string | null;
+  genre: string | null;
+  description: string | null;
+  /** On the recorder's own clock: "2026-03-14 23:11 (recorder clock)", "date unknown". */
+  recorded: string;
+  /** "2h04m", "?" when a part's length is unknown. */
+  length: string;
+  parts: PartRow[];
+  /** The recorder it came from, "unknown recorder" when no import says. */
+  device: string;
+  cut_short: boolean;
+  state: RecordingState;
+  /** "/covers/<hex>" when the recording states a cover, else null. */
+  cover_url: string | null;
+}
+
+/** An element of GET /api/recordings/presets (recordings_view ExportPreset). */
+export interface ExportPreset {
+  /** What a request for the export names the preset by. */
+  key: string;
+  /** What the choice shows. */
+  label: string;
+  /** The audio_transcoder format as the node reads it, e.g. { flac: { rate, depth } }. */
+  format: Record<string, unknown>;
+  /** The level, e.g. { peak: { target: -1 } } or "none". */
+  normalize: Record<string, unknown> | string;
+}
+
+export type RenderState = "idle" | "running" | "finished" | "stopped" | "failed";
+
+/** How a render goes: null for what does not apply to the state (recordings_view RenderView). */
+export interface RenderView {
+  state: RenderState;
+  /** What it is doing ("mastering"), once far enough along to say. */
+  phase: string | null;
+  percent: number | null;
+  /** Seconds left of the phase, when enough has been seen to tell. */
+  eta_seconds: number | null;
+  /** The whole line while it runs: "mastering 41%  ~3m10s left". */
+  text: string | null;
+  /** What a render that ended well made and did to the level. */
+  finished: string | null;
+  /** Why a render that ended badly did. */
+  failed: string | null;
+  /** The name the file is downloaded under, once it is made. */
+  download_name: string | null;
+}

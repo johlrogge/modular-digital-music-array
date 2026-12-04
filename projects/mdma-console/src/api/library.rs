@@ -458,11 +458,17 @@ impl From<&TrackInfo> for ApiTrack {
     }
 }
 
+/// Where the browser gets the image `cover` names: the cover store's route (ADR-042). The one
+/// rule for every cover the console shows, a track's or a recording's.
+pub fn cover_url_for(cover: &cover_store::CoverHash) -> String {
+    format!("/covers/{}", cover.hex())
+}
+
 /// The URL of `t`'s cover: the cover store's when the image hash is known, else the legacy
 /// per-track route, else none. The one place the console picks between the two.
 fn cover_url(t: &TrackInfo) -> Option<String> {
     match (&t.cover, &t.cover_art_path) {
-        (Some(cover), _) => Some(format!("/covers/{}", cover.hex())),
+        (Some(cover), _) => Some(cover_url_for(cover)),
         (None, Some(_)) => Some(format!(
             "/cover/{}",
             encode_segment(t.content_hash.as_str())

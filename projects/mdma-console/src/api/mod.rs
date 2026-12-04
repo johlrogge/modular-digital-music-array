@@ -97,6 +97,11 @@ pub fn routes() -> Router<Arc<AppState>> {
             "/api/recordings/covers",
             put(recordings::put_cover).layer(DefaultBodyLimit::max(recordings::COVER_MAX_BYTES)),
         )
+        // The recordings view's reads: the list, the bin, and the export presets. Static
+        // segments, so they sit beside `/api/recordings/:id/...` without shadowing it.
+        .route("/api/recordings", get(recordings::list))
+        .route("/api/recordings/bin", get(recordings::bin))
+        .route("/api/recordings/presets", get(recordings::presets))
         // The file of a finished render, by the key its status gave (ADR-039 §9.1).
         .route(
             "/api/recordings/:id/renders/:key",

@@ -6351,6 +6351,7 @@ dependencies = [
  "pretty_assertions",
  "recordings-facts",
  "recordings-protocol",
+ "recordings-view",
  "rstest",
  "serde",
  "serde_json",
@@ -8471,6 +8472,7 @@ version = "0.51.0"
 dependencies = [
  "audio-transcoder",
  "library-ipc-protocol",
+ "music-primitives",
  "pretty_assertions",
  "recordings-facts",
  "recordings-protocol",

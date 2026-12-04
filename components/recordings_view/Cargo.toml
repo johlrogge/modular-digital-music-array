@@ -12,6 +12,7 @@ interface = "recordings-view"
 [dependencies]
 audio-transcoder = { workspace = true }
 library-ipc-protocol = { workspace = true }
+music-primitives = { workspace = true }
 recordings-facts = { workspace = true }
 recordings-protocol = { workspace = true }
 serde = { workspace = true }

@@ -3,6 +3,7 @@
 
 use crate::duration::{duration_text, Precision};
 use library_ipc_protocol::{PartInfo, RecordedReading, RecordingInfo, RecordingState, StoredAs};
+use music_primitives::CoverHash;
 use serde::Serialize;
 use storage_primitives::ByteSize;
 
@@ -120,6 +121,10 @@ pub struct RecordingRow {
     /// The chain ends in a part whose continuation the card did not hold.
     pub cut_short: bool,
     pub state: RecordingState,
+    /// The image the metadata states as the cover. Not serialized: where a browser gets it is
+    /// the console's to say (a route this component knows nothing of), which wraps the row.
+    #[serde(skip)]
+    pub cover: Option<CoverHash>,
 }
 
 impl RecordingRow {
@@ -142,6 +147,7 @@ impl RecordingRow {
             ),
             cut_short: recording.continuation_missing,
             state: recording.state,
+            cover: metadata.cover.as_ref().map(|cover| cover.0.clone()),
         }
     }
 
@@ -183,6 +189,7 @@ impl RecordingRow {
 mod tests {
     use super::*;
     use library_ipc_protocol::{CanonicalHash, TakeFormat};
+    use music_primitives::CoverHash;
     use pretty_assertions::assert_eq;
     use serde_json::json;
 
@@ -351,6 +358,22 @@ mod tests {
         assert_eq!(clock_text(Some(0)), "0:00:00");
         assert_eq!(plural(1, "part"), "1 part");
         assert_eq!(plural(0, "part"), "0 parts");
+    }
+
+    #[test]
+    fn the_cover_is_the_hash_the_metadata_states_and_is_not_in_the_json() {
+        let hash = format!("sha256:{}", "cd".repeat(32));
+        let with = recording_from(json!({"metadata": {"cover": hash}}), two_parts());
+        let row = RecordingRow::new(&with);
+        assert_eq!(
+            row.cover.as_ref().map(CoverHash::as_str),
+            Some(hash.as_str())
+        );
+        // The hash is not the console's to send: it says where the browser gets the image.
+        assert!(serde_json::to_value(&row).unwrap().get("cover").is_none());
+
+        let without = recording_from(json!({}), two_parts());
+        assert_eq!(RecordingRow::new(&without).cover, None);
     }
 
     #[test]
