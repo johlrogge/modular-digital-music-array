@@ -117,6 +117,62 @@ export function createPoller({ fetch, onResult, onError, onGiveUp, intervalMs, m
   };
 }
 
+/**
+ * Follow a server job to its end, on a poller. Exactly one of onDone, onFailed, onLost, onStop is told, once, and nothing is fetched after.
+ * classify(answer) says "progress" (onProgress(answer)), "done" (onDone(answer)), "failed" (onFailed(answer)) or "lost"
+ * (the answer is of another job: onLost("replaced")). A failing fetch is lost as "missing" when lostOn(e) says so (a 404),
+ * and as "unreachable" after `maxFails` in a row. giveUp({ elapsed, silent }) is asked after each progress answer and each
+ * failure (silent: ms since the last progress answer, or since the start) and, when true, loses the job as "timeout".
+ * @param {{ fetch: () => Promise<any>, classify: (answer: any) => "progress" | "done" | "failed" | "lost", intervalMs: number, maxFails?: number, lostOn?: (e: any) => boolean, giveUp?: (t: { elapsed: number, silent: number }) => boolean, now?: () => number, env?: Env | null, onProgress?: (answer: any) => void, onDone?: (answer: any) => void, onFailed?: (answer: any) => void, onLost?: (why: "replaced" | "missing" | "unreachable" | "timeout") => void, onStop?: () => void }} opts
+ * @returns {{ stop: () => void, running: () => boolean }}
+ */
+export function followJob({ fetch, classify, intervalMs, maxFails = Infinity, lostOn = (e) => !!e && e.status === 404, giveUp, now = () => Date.now(), env = null, onProgress, onDone, onFailed, onLost, onStop }) {
+  let over = false;
+  const began = now();
+  let heard = began;
+  /** @param {() => void} tell */
+  const end = (tell) => {
+    if (over) return;
+    over = true;
+    poller.stop();
+    tell();
+  };
+  /** @param {"replaced" | "missing" | "unreachable" | "timeout"} why */
+  const lose = (why) => end(() => onLost && onLost(why));
+  const late = () => {
+    const t = now();
+    if (giveUp && giveUp({ elapsed: t - began, silent: t - heard })) lose("timeout");
+  };
+  const poller = createPoller({
+    fetch,
+    onResult: (answer) => {
+      const verdict = classify(answer);
+      if (verdict === "done") end(() => onDone && onDone(answer));
+      else if (verdict === "failed") end(() => onFailed && onFailed(answer));
+      else if (verdict === "lost") lose("replaced");
+      else {
+        heard = now();
+        if (onProgress) onProgress(answer);
+        late();
+      }
+      return !over;
+    },
+    onError: (e) => {
+      if (lostOn(e)) lose("missing");
+      else late();
+    },
+    onGiveUp: () => lose("unreachable"),
+    intervalMs,
+    maxFails,
+    env,
+  });
+  poller.start();
+  return {
+    stop: () => end(() => onStop && onStop()),
+    running: () => !over,
+  };
+}
+
 /** The life of a view: `gone` once its cleanup has run; `onEnd(fn)` registers what to stop. `end` is the cleanup the router calls. */
 export function lifetime() {
   let gone = false;

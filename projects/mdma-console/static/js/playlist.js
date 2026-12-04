@@ -12,7 +12,7 @@ import { h, icon, route, store, api, enc, plural, playlistHref, toast, loadPlayl
 import { playlistRows, albumCovers } from "./logic.js";
 import { phaseText, reportText, songCounts } from "./format.js";
 import { failure, isConflict, isGone, nodeWords, reason } from "./errors.js";
-import { createPoller, lifetime } from "./poll.js";
+import { followJob, lifetime } from "./poll.js";
 import { restoreBinned } from "./bin.js";
 import { collectionPage, missing, LIBRARY_LINK, NO_MUSIC, NONE } from "./collections.js";
 
@@ -135,38 +135,37 @@ function announce(text) {
   tell(follower.name, { busy: text });
 }
 
+/** The sync is over for the pages: clear their busy text and stop following. */
+function release() {
+  announce(null);
+  follower = null;
+}
+
 /** Follow the job until it ends, then say how it went; a poll that keeps failing is reported as lost, not as a failed sync. */
 function follow(mine) {
   const lost = () => {
-    announce(null);
-    follower = null;
+    release();
     toast("Lost track of the sync; it may still be running");
   };
-  createPoller({
+  followJob({
     fetch: () => api(SYNC_JOB),
-    onResult: (job) => {
-      if (!job || job.job_id !== mine.job_id) {
-        lost();
-        return false;
-      }
-      if (!finished(job)) {
-        announce(phaseText(job));
-        return true;
-      }
-      announce(null);
-      follower = null;
-      if (job.phase === "failed") toast("The sync failed: " + job.message);
-      else {
-        tell(mine.name, { reload: true });
-        const undo = job.report.undo;
-        toast(reportText(job.report), undo && (() => undoSync(mine.name, undo)));
-      }
-      return false;
+    classify: (job) => (!job || job.job_id !== mine.job_id ? "lost" : job.phase === "failed" ? "failed" : job.phase === "done" ? "done" : "progress"),
+    onProgress: (job) => announce(phaseText(job)),
+    onFailed: (job) => {
+      release();
+      toast("The sync failed: " + job.message);
     },
-    onGiveUp: lost,
+    onDone: (job) => {
+      release();
+      tell(mine.name, { reload: true });
+      const undo = job.report.undo;
+      toast(reportText(job.report), undo && (() => undoSync(mine.name, undo)));
+    },
+    onLost: lost,
     intervalMs: POLL_MS,
     maxFails: LOST_AFTER,
-  }).start();
+    lostOn: () => false, // as before: only a run of failures loses the job
+  });
 }
 
 /** Start the sync of `name`, unless one is being followed. A sync that does not start is told in a toast. */
@@ -181,8 +180,7 @@ async function startSync(name) {
   try {
     mine.job_id = (await api(playlistPath(name, "sync"), { method: "POST" })).job_id;
   } catch (e) {
-    announce(null);
-    follower = null;
+    release();
     // 409: a sync another client started, or a link that is gone. Show what is true now.
     if (isConflict(e)) {
       if (await resume(name)) return;

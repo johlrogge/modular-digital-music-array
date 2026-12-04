@@ -1,6 +1,6 @@
 // The one poller: interval, give up, pause while hidden, and no overlap.
 // Time, timers and page visibility are injected, so nothing here waits or needs a page.
-import { createPoller, lifetime } from "../static/js/poll.js";
+import { createPoller, followJob, lifetime } from "../static/js/poll.js";
 
 function same(actual, expected) {
   const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
@@ -480,4 +480,201 @@ Deno.test("lifetime: stops a poller that was given to it", async () => {
   await r.answer(0, "late");
   same(r.log.results, []);
   same(r.env.waits(), []);
+});
+
+/** A job followed on a fake env: answers are { id, phase }, job "j1" is ours. Every tell is logged in order. */
+function jobRig(extra = {}) {
+  const env = fakeEnv();
+  const fetch = fakeFetch();
+  const clock = { t: 1000 };
+  const log = [];
+  const handle = followJob({
+    fetch,
+    classify: (a) => (a.id !== "j1" ? "lost" : a.phase === "done" || a.phase === "failed" ? a.phase : "progress"),
+    onProgress: (a) => log.push(["progress", a.phase]),
+    onDone: (a) => log.push(["done", a.phase]),
+    onFailed: (a) => log.push(["failed", a.reason]),
+    onLost: (why) => log.push(["lost", why]),
+    onStop: () => log.push(["stop"]),
+    intervalMs: 1000,
+    now: () => clock.t,
+    env,
+    ...extra,
+  });
+  return {
+    env,
+    fetch,
+    log,
+    handle,
+    clock,
+    /** Let `ms` pass, firing what falls due. */
+    async wait(ms) {
+      clock.t += ms;
+      await env.advance(ms);
+    },
+    answer: async (i, v) => (fetch.calls[i].resolve(v), await flush()),
+    fail: async (i, s) => (fetch.calls[i].reject(status(s)), await flush()),
+  };
+}
+
+Deno.test("followJob: progress is told with each answer, and the job is asked again", async () => {
+  const j = jobRig();
+  await j.wait(1000);
+  await j.answer(0, { id: "j1", phase: "fetching" });
+  await j.wait(1000);
+  await j.answer(1, { id: "j1", phase: "writing" });
+  same(j.log, [["progress", "fetching"], ["progress", "writing"]]);
+  same(j.handle.running(), true);
+});
+
+Deno.test("followJob: done is told once, and nothing is fetched after it", async () => {
+  const j = jobRig();
+  await j.wait(1000);
+  await j.answer(0, { id: "j1", phase: "done" });
+  same(j.log, [["done", "done"]]);
+  same([j.handle.running(), j.env.waits()], [false, []]);
+  await j.wait(100000);
+  same(j.fetch.calls.length, 1);
+});
+
+Deno.test("followJob: failed is told with the answer's reason", async () => {
+  const j = jobRig();
+  await j.wait(1000);
+  await j.answer(0, { id: "j1", phase: "failed", reason: "disk full" });
+  same(j.log, [["failed", "disk full"]]);
+  await j.wait(100000);
+  same(j.fetch.calls.length, 1);
+});
+
+Deno.test("followJob: an answer of another job means lost, replaced", async () => {
+  const j = jobRig();
+  await j.wait(1000);
+  await j.answer(0, { id: "j2", phase: "running" });
+  same(j.log, [["lost", "replaced"]]);
+  await j.wait(100000);
+  same(j.fetch.calls.length, 1);
+});
+
+Deno.test("followJob: a 404 means lost, missing, at once", async () => {
+  const j = jobRig({ maxFails: 5 });
+  await j.wait(1000);
+  await j.fail(0, 404);
+  same(j.log, [["lost", "missing"]]);
+  await j.wait(100000);
+  same(j.fetch.calls.length, 1);
+});
+
+Deno.test("followJob: another failure is waited out, not lost", async () => {
+  const j = jobRig({ maxFails: 5 });
+  await j.wait(1000);
+  await j.fail(0, 500);
+  same(j.log, []);
+  await j.wait(1000);
+  same(j.fetch.calls.length, 2);
+});
+
+Deno.test("followJob: lostOn can say that a 404 is nothing special", async () => {
+  const j = jobRig({ lostOn: () => false, maxFails: 5 });
+  await j.wait(1000);
+  await j.fail(0, 404);
+  same(j.log, []);
+  await j.wait(1000);
+  same(j.fetch.calls.length, 2);
+});
+
+Deno.test("followJob: maxFails failures in a row lose the job as unreachable", async () => {
+  const j = jobRig({ maxFails: 3 });
+  await j.wait(1000);
+  await j.fail(0, 500);
+  await j.wait(1000);
+  await j.fail(1, 500);
+  await j.wait(1000);
+  same(j.log, []);
+  await j.fail(2, 502);
+  same(j.log, [["lost", "unreachable"]]);
+  await j.wait(100000);
+  same(j.fetch.calls.length, 3);
+});
+
+Deno.test("followJob: an answer in between starts the count of failures again", async () => {
+  const j = jobRig({ maxFails: 2 });
+  await j.wait(1000);
+  await j.fail(0, 500);
+  await j.wait(1000);
+  await j.answer(1, { id: "j1", phase: "busy" });
+  await j.wait(1000);
+  await j.fail(2, 500);
+  same(j.log, [["progress", "busy"]]);
+});
+
+Deno.test("followJob: giveUp is asked with the time since the start and since the last progress", async () => {
+  const seen = [];
+  const j = jobRig({ giveUp: (t) => (seen.push(t), false) });
+  await j.wait(1000);
+  await j.answer(0, { id: "j1", phase: "a" });
+  await j.wait(1000);
+  await j.fail(1, 500);
+  same(seen, [{ elapsed: 1000, silent: 0 }, { elapsed: 2000, silent: 1000 }]);
+});
+
+Deno.test("followJob: giveUp after the silence loses the job as timeout, and fetches no more", async () => {
+  const j = jobRig({ giveUp: ({ silent }) => silent > 2500 });
+  await j.wait(1000);
+  await j.fail(0, 500);
+  await j.wait(1000);
+  await j.fail(1, 500);
+  same(j.log, []);
+  await j.wait(1000);
+  await j.fail(2, 500);
+  same(j.log, [["lost", "timeout"]]);
+  await j.wait(100000);
+  same(j.fetch.calls.length, 3);
+});
+
+Deno.test("followJob: progress renews the silence", async () => {
+  const j = jobRig({ giveUp: ({ silent }) => silent > 1500 });
+  await j.wait(1000);
+  await j.answer(0, { id: "j1", phase: "a" });
+  await j.wait(1000);
+  await j.fail(1, 500);
+  await j.wait(1000);
+  await j.answer(2, { id: "j1", phase: "b" });
+  same(j.log, [["progress", "a"], ["progress", "b"]]);
+});
+
+Deno.test("followJob: stop halts the fetching and is told once", async () => {
+  const j = jobRig();
+  await j.wait(1000);
+  await j.answer(0, { id: "j1", phase: "a" });
+  j.handle.stop();
+  j.handle.stop();
+  same([j.handle.running(), j.env.waits()], [false, []]);
+  await j.wait(100000);
+  same(j.fetch.calls.length, 1);
+  same(j.log, [["progress", "a"], ["stop"]]);
+});
+
+Deno.test("followJob: an answer that arrives after stop is not told", async () => {
+  const j = jobRig();
+  await j.wait(1000);
+  j.handle.stop();
+  await j.answer(0, { id: "j1", phase: "done" });
+  same(j.log, [["stop"]]);
+});
+
+Deno.test("followJob: stop after the end tells nothing more", async () => {
+  const j = jobRig();
+  await j.wait(1000);
+  await j.answer(0, { id: "j1", phase: "done" });
+  j.handle.stop();
+  same(j.log, [["done", "done"]]);
+});
+
+Deno.test("followJob: the first fetch is an interval after the start", async () => {
+  const j = jobRig();
+  same(j.fetch.calls.length, 0);
+  await j.wait(999);
+  same(j.fetch.calls.length, 0);
+  await j.wait(1);
+  same(j.fetch.calls.length, 1);
 });
