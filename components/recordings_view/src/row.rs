@@ -383,7 +383,7 @@ mod tests {
     }
 
     #[test]
-    fn the_row_serializes_to_the_shape_the_console_reads() {
+    fn the_row_serializes_to_its_shared_shape() {
         let info = recording_from(
             json!({"metadata": {"title": "Friday night"}, "state": "binned"}),
             vec![part(

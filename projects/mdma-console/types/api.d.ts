@@ -155,7 +155,7 @@ export interface PartRow {
   size: string;
 }
 
-/** An element of GET /api/recordings and GET /api/recordings/bin (recordings_view RecordingRow). */
+/** The row of a recording, as the CLI and the console share it (recordings_view RecordingRow). */
 export interface RecordingRow {
   id: string;
   /** The start of the id, which the CLI takes to name a recording. */
@@ -173,8 +173,45 @@ export interface RecordingRow {
   device: string;
   cut_short: boolean;
   state: RecordingState;
+}
+
+/**
+ * A recording as the console sends it (recordings.rs ApiRecording): an element of
+ * GET /api/recordings and GET /api/recordings/bin, and the answer of the writes below.
+ */
+export type ApiRecording = RecordingRow & {
   /** "/covers/<hex>" when the recording states a cover, else null. */
   cover_url: string | null;
+};
+
+/**
+ * The body of PATCH /api/recordings/:id (metadata.rs MetadataBody). A field left out stays as it
+ * is; a value is a trimmed, non-empty text (title, artist and genre one line, up to 200, 200 and
+ * 100 characters; description up to 5000 and may run over lines), and there is no way to clear one.
+ * At least one is needed. Answers the updated ApiRecording.
+ */
+export interface RecordingMetadataBody {
+  title?: string;
+  artist?: string;
+  genre?: string;
+  description?: string;
+}
+
+/**
+ * PUT /api/recordings/:id/cover takes the image itself as the body (Content-Type image/jpeg or
+ * image/png; the bytes decide, at most 20 MB) and answers the updated ApiRecording. 415 for what
+ * is not a JPEG or PNG, 413 for a larger one.
+ */
+
+/**
+ * A refusal a service states (api/mod.rs refusal_reply): `error` is the sentence to show, `reason`
+ * the snake_case tag to decide on (e.g. "recording_not_found", "nothing_to_set", "library"); the
+ * variant's own fields sit beside them (e.g. `id`, `message`).
+ */
+export interface Refusal {
+  error: string;
+  reason: string;
+  [field: string]: unknown;
 }
 
 /** An element of GET /api/recordings/presets (recordings_view ExportPreset). */
