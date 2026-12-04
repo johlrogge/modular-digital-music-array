@@ -6,20 +6,10 @@
 //! [`request_sync`]); this module is the spawn and the rule for which commands ask.
 
 use std::io;
-use std::path::PathBuf;
 
-use client_facts::{replica_from_environment, request_sync, UnixSecs, Urgency};
-use mdma_client::{ClientEnv, Locations};
+use client_facts::{replica_from_environment, replicas_dir, request_sync, UnixSecs, Urgency};
+use mdma_client::ClientEnv;
 use node_discovery::NodeSpec;
-
-/// The directory the replicas live in. Under test it is `None` unless the test set
-/// `XDG_CACHE_HOME`, so no test can read or write the real cache of whoever runs it.
-pub(crate) fn replicas_dir(locations: &Locations) -> Option<PathBuf> {
-    if cfg!(test) && std::env::var_os("XDG_CACHE_HOME").is_none_or(|dir| dir.is_empty()) {
-        return None;
-    }
-    client_facts::replicas_dir(locations)
-}
 
 /// Start `mdma replica sync --quiet` detached (see
 /// [`client_facts::spawn_background_sync`]), and do not wait for it.
@@ -99,17 +89,15 @@ pub(crate) fn parse_command(args: &[String]) -> Option<Ran> {
 /// that name: the unresolved throttle, and no fallback to another node), else the
 /// one completion finds offline (`MDMA_NODE`, the remembered node, localhost on the
 /// node itself). The child is told the same `--node`.
-pub(crate) fn after_command(ran: &Ran) {
+pub(crate) fn after_command(ran: &Ran, env: &ClientEnv) {
     let Some(urgency) = refresh_after(&ran.path) else {
         return;
     };
-    // No `Node` here; slice 4 hands the environment down from `main`.
-    let env = ClientEnv::from_process();
     let Some(nodes_dir) = replicas_dir(&env.locations) else {
         return;
     };
     let node = ran.node.as_ref();
-    let id = replica_from_environment(&env, &nodes_dir, node.map(NodeSpec::host));
+    let id = replica_from_environment(env, &nodes_dir, node.map(NodeSpec::host));
     // A failed spawn is not the command's failure; the next attempt tries again.
     let mut spawn = || {
         let _ = spawn_background_sync(node);

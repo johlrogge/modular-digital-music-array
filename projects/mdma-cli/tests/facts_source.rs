@@ -47,6 +47,16 @@ impl Lab {
 
     /// [`Lab::mdma`] naming `node` (the replica is of 127.0.0.1 only).
     fn mdma_node(&self, node: &str, args: &[&str], env: &[(&str, &str)]) -> Output {
+        let args: Vec<&str> = ["--node", node]
+            .into_iter()
+            .chain(args.iter().copied())
+            .collect();
+        self.mdma_env(&args, env)
+    }
+
+    /// `mdma args...` as given (no `--node` added), with `env` set on top of a clean
+    /// environment and a cache holding the replica of 127.0.0.1.
+    fn mdma_env(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
         let dir = tempfile::tempdir().expect("temp dir");
         // Synced just now, so the throttle declines and no detached sync is spawned.
         let now = std::time::SystemTime::now()
@@ -56,7 +66,6 @@ impl Lab {
         replica_with_lines_at(&nodes_dir(dir.path()), "stage", "127.0.0.1", catalog(), now);
         let mut command = Command::new(env!("CARGO_BIN_EXE_mdma"));
         command
-            .args(["--node", node])
             .args(args)
             .env("XDG_CACHE_HOME", dir.path().join("cache"))
             .env("XDG_CONFIG_HOME", dir.path().join("config"))
@@ -101,6 +110,21 @@ fn search_get_and_facts_answer_from_the_replica_with_the_node_dead() {
         assert!(!stdout.contains("replica of"), "{args:?}: {stdout:?}");
         assert_one_replica_note(&stderr);
     }
+}
+
+#[test]
+fn mdma_node_picks_the_replica_with_no_flag() {
+    let lab = Lab::new();
+
+    let output = lab.mdma_env(
+        &["search", "--artist", "New Order"],
+        &[("MDMA_NODE", DEAD_NODE)],
+    );
+
+    let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
+    assert!(output.status.success(), "{stderr}");
+    assert!(stdout.contains("Blue Monday"), "{stdout:?}");
+    assert_one_replica_note(&stderr);
 }
 
 #[test]

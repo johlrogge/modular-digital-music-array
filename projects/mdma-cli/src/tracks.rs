@@ -752,10 +752,7 @@ mod tests {
     #[test]
     fn mark_commands_without_a_connection_fail_cleanly() {
         // `marked` reads facts from the node, and a failure to reach it looks for a
-        // replica to name as the alternative: not the one of whoever runs the tests.
-        let _lock = crate::test_support::env_lock();
-        let dir = tempfile::tempdir().expect("temp dir");
-        let _env = client_facts::test_support::offline_env(dir.path());
+        // replica to name as the alternative: the context's environment has none.
         let ctx = crate::test_support::local_ctx();
         for result in [
             marked(None, &ctx),

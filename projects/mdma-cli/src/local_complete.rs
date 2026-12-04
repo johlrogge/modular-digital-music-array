@@ -13,13 +13,13 @@
 use std::path::Path;
 
 use client_facts::{
-    replica_from_environment, request_sync, CompletionSnapshot, NodeId, Probed, Replica, UnixSecs,
-    Urgency,
+    replica_from_environment, replicas_dir, request_sync, CompletionSnapshot, NodeId, Probed,
+    Replica, UnixSecs, Urgency,
 };
 use hicli::Candidate;
 use mdma_client::ClientEnv;
 
-use crate::background::{replicas_dir, spawn_background_sync};
+use crate::background::spawn_background_sync;
 
 /// A list of names in the snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,12 +104,9 @@ fn snapshot_for(
 }
 
 /// The snapshot of the replica for the node in use, found offline.
-fn current_snapshot() -> Option<CompletionSnapshot> {
-    // A completion callback has no context to take the environment from; slice 4
-    // gives it one.
-    let env = ClientEnv::from_process();
+fn current_snapshot(env: &ClientEnv) -> Option<CompletionSnapshot> {
     let nodes_dir = replicas_dir(&env.locations)?;
-    let id = replica_from_environment(&env, &nodes_dir, None);
+    let id = replica_from_environment(env, &nodes_dir, None);
     // A failed spawn only means no refresh this time; completion must not fail.
     let mut spawn = || {
         let _ = spawn_background_sync(None);
@@ -117,10 +114,17 @@ fn current_snapshot() -> Option<CompletionSnapshot> {
     snapshot_for(&nodes_dir, id.as_ref(), UnixSecs::now(), &mut spawn)
 }
 
-fn complete(fields: &[Field], typed: &str) -> Vec<Candidate> {
-    current_snapshot()
+/// The candidates of `fields` for `typed`, in `env`.
+fn complete_in(env: &ClientEnv, fields: &[Field], typed: &str) -> Vec<Candidate> {
+    current_snapshot(env)
         .map(|snapshot| candidates(&snapshot, fields, typed))
         .unwrap_or_default()
+}
+
+/// A hicli completion callback is a plain `fn(&str)` with no context to carry the
+/// environment (hicli#47), so each callback reads the process environment once, here.
+fn complete(fields: &[Field], typed: &str) -> Vec<Candidate> {
+    complete_in(&ClientEnv::from_process(), fields, typed)
 }
 
 /// Mark names, `liked` included.
@@ -138,9 +142,14 @@ pub(crate) fn complete_sources(typed: &str) -> Vec<Candidate> {
     complete(&[Field::Sources], typed)
 }
 
-/// Origin kinds found in the facts.
-pub(crate) fn complete_origins(typed: &str) -> Vec<Candidate> {
-    complete(&[Field::Origins], typed)
+/// [`complete_sources`] in `env`.
+pub(crate) fn complete_sources_in(env: &ClientEnv, typed: &str) -> Vec<Candidate> {
+    complete_in(env, &[Field::Sources], typed)
+}
+
+/// Origin kinds found in the facts, in `env`.
+pub(crate) fn replica_origins_in(env: &ClientEnv, typed: &str) -> Vec<Candidate> {
+    complete_in(env, &[Field::Origins], typed)
 }
 
 /// `offered`, then the candidates of `more` whose value it does not have yet. How
@@ -423,6 +432,14 @@ mod tests {
         assert!(fresh.probe.playlists.is_some());
         assert_eq!(stale.probe, Probe::default());
         assert_eq!(stale.marks, fresh.marks, "the facts' names do not expire");
+    }
+
+    #[test]
+    fn in_an_environment_with_nowhere_a_completion_offers_nothing() {
+        let env = ClientEnv::nowhere();
+        assert_eq!(complete_in(&env, &[Field::Marks], ""), []);
+        assert_eq!(complete_sources_in(&env, ""), []);
+        assert_eq!(replica_origins_in(&env, ""), []);
     }
 
     // The completion through the command tree, with the environment it reads, runs on the

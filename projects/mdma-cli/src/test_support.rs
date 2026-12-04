@@ -56,46 +56,10 @@ pub(crate) fn run_arg<T: hicli::Arg>(args: &[&str]) -> Result<T, String> {
         .map_err(|failure| flat(&failure.unwrap_stderr()))
 }
 
-// The environment is process-wide, so one lock serves every test that sets a variable:
-// the one `client-facts` takes, whose tests set `XDG_CACHE_HOME`. Any new test that
-// starts a process, or takes a sync flock, must hold `env_lock` (#107: a forked child
-// inherits the flock until its exec).
+// Any test that starts a process, or takes a sync flock, must hold `env_lock` (#107: a
+// forked child inherits the flock until its exec). Tests never set environment variables;
+// a test that needs one runs the real binary and sets it on the child `Command`.
 pub(crate) use client_facts::test_support::env_lock;
-
-/// The variables the command line parser reads as fallbacks for the global options. Every
-/// parse in every test of this binary reads them, so none may be set here: a test that
-/// needs one runs the real binary and sets it on the child `Command` (`tests/*.rs`).
-const PARSER_VARIABLES: [&str; 5] = [
-    "MDMA_FACTS",
-    "MDMA_LIBRARY_SOCKET",
-    "MDMA_PLAYBACK_SOCKET",
-    "MDMA_SOURCES_DIR",
-    "MDMA_SSH_KEY",
-];
-
-/// [`client_facts::test_support::EnvVars`] that refuses the [`PARSER_VARIABLES`].
-#[derive(Default)]
-pub(crate) struct EnvVars(client_facts::test_support::EnvVars);
-
-impl EnvVars {
-    pub(crate) fn set(&mut self, name: &'static str, value: impl AsRef<std::ffi::OsStr>) {
-        refuse_parser_variable(name);
-        self.0.set(name, value);
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn unset(&mut self, name: &'static str) {
-        refuse_parser_variable(name);
-        self.0.unset(name);
-    }
-}
-
-fn refuse_parser_variable(name: &str) {
-    assert!(
-        !PARSER_VARIABLES.contains(&name),
-        "{name} is read by the parser; set it on a child Command"
-    );
-}
 
 /// Global options with nothing given: everything at its default. Build others with
 /// `Globals { socket: .., ..no_globals() }`.
@@ -435,21 +399,4 @@ pub(crate) fn recorded(command: &mdma_client::Command) -> serde_json::Value {
 /// `TrackInfo { .., ..track(hash) }`.
 pub(crate) fn track(hash: &str) -> TrackInfo {
     TrackInfo::new(ContentHash::new(hash))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    #[should_panic(expected = "read by the parser")]
-    fn a_variable_the_parser_reads_cannot_be_set() {
-        EnvVars::default().set("MDMA_SOURCES_DIR", "/tmp");
-    }
-
-    #[test]
-    #[should_panic(expected = "read by the parser")]
-    fn a_variable_the_parser_reads_cannot_be_unset() {
-        EnvVars::default().unset("MDMA_LIBRARY_SOCKET");
-    }
 }

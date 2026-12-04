@@ -175,7 +175,7 @@ fn main() -> std::process::ExitCode {
     // start a detached sync if the replica is stale or the command wrote. It never
     // waits, and never runs inside a command.
     if let (true, Some(command)) = (code != 2, command) {
-        background::after_command(&command);
+        background::after_command(&command, &env);
     }
     std::process::ExitCode::from(code)
 }
@@ -586,18 +586,16 @@ mod tests {
 
     #[test]
     fn fact_retract_origin_and_subscribe_topic_complete_their_known_values() {
-        // Origins also come from the replica, which no test may read.
-        let _lock = crate::test_support::env_lock();
-        let mut env = crate::test_support::EnvVars::default();
-        env.set("XDG_CACHE_HOME", "");
-        assert_eq!(
-            complete(&["fact", "retract", "--origin", ""]),
-            ["User", "Rekordbox", "Upload"]
-        );
-        assert_eq!(
-            complete(&["fact", "retract", "--origin", "Re"]),
-            ["Rekordbox"]
-        );
+        // Origins also come from the replica: none, in an environment with nowhere.
+        let env = mdma_client::ClientEnv::nowhere();
+        let origins = |typed: &str| -> Vec<String> {
+            fact::complete_origins_in(&env, typed)
+                .into_iter()
+                .map(|(origin, _)| origin)
+                .collect()
+        };
+        assert_eq!(origins(""), ["User", "Rekordbox", "Upload"]);
+        assert_eq!(origins("Re"), ["Rekordbox"]);
         assert_eq!(
             complete(&["subscribe", "--topic", "playback/track_s"]),
             ["playback/track_started", "playback/track_stopped"]
@@ -612,8 +610,12 @@ mod tests {
         }
         // Only the sources directory, as `MDMA_SOURCES_DIR` would name it: the
         // replica's sources are not read.
+        let env = mdma_client::ClientEnv {
+            sources_dir: Some(dir.path().into()),
+            ..mdma_client::ClientEnv::nowhere()
+        };
         let names = |typed: &str| -> Vec<String> {
-            crate::source::local_sources(Some(dir.path().into()), typed)
+            crate::source::local_sources(&env, typed)
                 .into_iter()
                 .map(|(name, _)| name)
                 .collect()

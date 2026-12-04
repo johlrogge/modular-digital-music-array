@@ -85,9 +85,12 @@ pub(crate) fn list(ctx: &Ctx) -> color_eyre::Result<()> {
 /// The remembered node's name, id and host that start with `typed`. Local state only
 /// (the node cache file, no network), and silent when there is none or it is unreadable.
 pub(crate) fn complete_nodes(typed: &str) -> Vec<hicli::Candidate> {
-    // A completion callback has no context to take the environment from; slice 4
-    // gives it one.
-    let env = ClientEnv::from_process();
+    // A hicli completion callback is a plain `fn(&str)` with no context to carry the
+    // environment (hicli#47), so it reads the process environment once, here.
+    complete_nodes_in(&ClientEnv::from_process(), typed)
+}
+
+fn complete_nodes_in(env: &ClientEnv, typed: &str) -> Vec<hicli::Candidate> {
     node_candidates(load_cache_quiet(&env.locations).as_ref(), typed)
 }
 
@@ -189,6 +192,11 @@ mod tests {
     use crate::test_support::run_arg;
     use mdma_client::test_support::{discovered_prod as prod, discovered_stage as stage};
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn with_no_config_directory_no_node_is_offered() {
+        assert_eq!(complete_nodes_in(&ClientEnv::nowhere(), ""), []);
+    }
 
     #[test]
     fn node_query_arg_parser_is_an_optional_positional() {
