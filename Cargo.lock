@@ -3276,6 +3276,7 @@ dependencies = [
  "libc",
  "music-primitives",
  "pretty_assertions",
+ "private-file",
  "tempfile",
  "thiserror 1.0.69",
 ]
