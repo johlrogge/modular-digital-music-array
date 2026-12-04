@@ -12,13 +12,14 @@ use acid_protocol::AcidRequest;
 use color_eyre::eyre::eyre;
 use color_eyre::Result;
 use fact_replica::{
-    default_nodes_dir, id_for_host, release_host_elsewhere, should_attempt, Host, Meta, NodeId,
+    id_for_host, nodes_dir_in, release_host_elsewhere, should_attempt, Host, Meta, NodeId,
     ReadFailure, Replica, ReplicaError, SyncLock, SyncReport, UnixSecs,
 };
 use gateway_client::{GatewayClient, NodeIdentity};
 use library_projection::{project_lines, Projection};
 use mdma_client::node::{self, connect_failed, library_connect_failed, NodeError};
-use mdma_client::{Answer, LibraryBackend, Node};
+use mdma_client::{Answer, ClientEnv, LibraryBackend, Locations, Node};
+use node_discovery::NodeSpec;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{FactsError, Missing, HOW_TO_GET_ONE};
@@ -279,27 +280,26 @@ fn sync_replica(
     Ok(Some(report))
 }
 
-/// The directory every replica lives in, `None` when there is no cache directory.
-///
-/// The same in every build. Tests that must not touch the real cache set
-/// `XDG_CACHE_HOME`, and a client's own tests guard the call (see mdma-cli).
-pub fn replicas_dir() -> Option<PathBuf> {
-    default_nodes_dir()
+/// The directory every replica lives in under `locations`, `None` when there is no
+/// cache directory.
+pub fn replicas_dir(locations: &Locations) -> Option<PathBuf> {
+    locations.cache.as_deref().map(nodes_dir_in)
 }
 
-fn nodes_dir() -> Result<PathBuf> {
-    replicas_dir().ok_or_else(|| eyre!("{}", FactsError::NoCacheDir))
+fn nodes_dir(locations: &Locations) -> Result<PathBuf> {
+    replicas_dir(locations).ok_or_else(|| eyre!("{}", FactsError::NoCacheDir))
 }
 
 /// Whether the local services are the node in use, as far as the environment says
 /// (completion has no `Node`): a library or playback socket is given by variable, or
 /// the library socket exists here. The same rule as `Node::new`, minus the flags.
-fn local_from_environment() -> bool {
-    let given = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
-    let library = given("MDMA_LIBRARY_SOCKET");
-    let sockets_given = library.is_some() || given("MDMA_PLAYBACK_SOCKET").is_some();
-    let library = library.unwrap_or_else(|| node::DEFAULT_LIBRARY_SOCKET.to_string());
-    node::local_ipc_for(&library, sockets_given)
+fn local_from_environment(env: &ClientEnv) -> bool {
+    let sockets_given = env.library_socket.is_some() || env.playback_socket.is_some();
+    let library = env
+        .library_socket
+        .as_deref()
+        .unwrap_or(node::DEFAULT_LIBRARY_SOCKET);
+    node::local_ipc_for(library, sockets_given)
 }
 
 /// The replica of the node in use, for completion and for the refresh after a
@@ -311,14 +311,18 @@ fn local_from_environment() -> bool {
 /// `named` is the host of a `--node` the command was given. Completion cannot see
 /// one (`None`); the refresh after a command can. As everywhere, a named node has no
 /// fallback: no replica of that name is `None`.
-pub fn replica_from_environment(nodes_dir: &Path, named: Option<&str>) -> Option<NodeId> {
-    let env = node::env_node().ok().flatten();
-    let remembered = node::load_cache_quiet();
+pub fn replica_from_environment(
+    env: &ClientEnv,
+    nodes_dir: &Path,
+    named: Option<&str>,
+) -> Option<NodeId> {
+    let env_node = env.node.as_ref().ok().and_then(Option::as_ref);
+    let remembered = node::load_cache_quiet(&env.locations);
     pick_replica(
         nodes_dir,
         named,
-        local_from_environment(),
-        env.as_ref().map(|spec| spec.host()),
+        local_from_environment(env),
+        env_node.map(NodeSpec::host),
         remembered
             .as_ref()
             .map(|c| (c.id.as_str(), c.host.as_str())),
@@ -331,9 +335,13 @@ type Chosen = std::result::Result<NodeId, Missing>;
 /// The replica commands act on, decided offline; or what was looked for.
 fn find_replica(node: &Node, nodes_dir: &Path) -> std::result::Result<Chosen, NodeError> {
     let explicit = node.node_flag().map(|spec| spec.host().to_string());
-    let env = node::env_node().map_err(NodeError::InvalidEnv)?;
-    let env_host = env.as_ref().map(|spec| spec.host());
-    let remembered = node::load_cache();
+    let env = node.env();
+    let env_node = env
+        .node
+        .as_ref()
+        .map_err(|e| NodeError::InvalidEnv(e.clone()))?;
+    let env_host = env_node.as_ref().map(NodeSpec::host);
+    let remembered = node::load_cache(&env.locations);
     let found = pick_replica(
         nodes_dir,
         explicit.as_deref(),
@@ -371,7 +379,7 @@ pub struct ReplicaFold {
 /// missing replica is an error that says how to get one, never an inline sync
 /// (ADR-021 §6; the client's `after_command` already starts one in the background).
 pub fn fold_current(node: &Node) -> std::result::Result<ReplicaFold, FactsError> {
-    let nodes_dir = replicas_dir().ok_or(FactsError::NoCacheDir)?;
+    let nodes_dir = replicas_dir(&node.env().locations).ok_or(FactsError::NoCacheDir)?;
     let id = find_replica(node, &nodes_dir)?.map_err(FactsError::NoReplica)?;
     fold_replica(&nodes_dir, id)
 }
@@ -401,7 +409,7 @@ fn fold_replica(nodes_dir: &Path, id: NodeId) -> std::result::Result<ReplicaFold
 /// unreachable node: how old it is. `None` when there is none (nothing is said about
 /// a replica that does not exist). Decided offline, like [`fold_current`].
 pub(crate) fn replica_hint(node: &Node, now: UnixSecs) -> Option<String> {
-    let nodes_dir = replicas_dir()?;
+    let nodes_dir = replicas_dir(&node.env().locations)?;
     let id = find_replica(node, &nodes_dir).ok()?.ok()?;
     let synced_at = Replica::new(&nodes_dir, &id).meta().ok()??.synced_at?;
     Some(format!(
@@ -539,14 +547,14 @@ fn probe_sources(node: &Node) -> Result<Vec<String>> {
 /// `quiet` silences the note about an implicitly chosen node and the warnings about
 /// failed probes.
 pub fn sync(node: &Node, quiet: bool) -> Result<(NodeId, Option<SyncReport>)> {
-    let nodes_dir = nodes_dir()?;
+    let nodes_dir = nodes_dir(&node.env().locations)?;
     let now = UnixSecs::now();
     // Resolving, connecting and identifying all happen before the store is reached,
     // so none of them counts a failure there. The replica the throttle ran on (the
     // one `after_command` and completion pick) takes the failure instead. Without
     // one, the unresolved record already counted this attempt as a failure.
     let named = node.node_flag().map(|spec| spec.host().to_string());
-    let throttled = replica_from_environment(&nodes_dir, named.as_deref());
+    let throttled = replica_from_environment(node.env(), &nodes_dir, named.as_deref());
     let NodeLink { id, host, mut read } = reach(&nodes_dir, throttled.as_ref(), now, || {
         // Resolve first, so `--quiet` also silences the note about an implicitly
         // chosen node; everything after reuses the cached target.
@@ -585,7 +593,7 @@ pub fn sync(node: &Node, quiet: bool) -> Result<(NodeId, Option<SyncReport>)> {
 /// as localhost; else `MDMA_NODE`; else the remembered node (when `MDMA_NODE` is
 /// unset or names it).
 pub fn status(node: &Node) -> Result<String> {
-    let nodes_dir = nodes_dir()?;
+    let nodes_dir = nodes_dir(&node.env().locations)?;
     let id = current_replica(node, &nodes_dir)?;
     let replica = Replica::new(&nodes_dir, &id);
     let Some(meta) = replica.meta().map_err(|e| eyre!("{e}"))? else {
@@ -601,7 +609,7 @@ pub fn status(node: &Node) -> Result<String> {
 /// the next sync rebuilds it from the node. A node that has no replica is not an
 /// error: a second reset says there is nothing to reset.
 pub fn reset(node: &Node) -> Result<String> {
-    let nodes_dir = nodes_dir()?;
+    let nodes_dir = nodes_dir(&node.env().locations)?;
     let chosen = find_replica(node, &nodes_dir)?;
     reset_replica(&nodes_dir, chosen)
 }
@@ -632,9 +640,7 @@ fn reset_replica(nodes_dir: &Path, chosen: Chosen) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{
-        asserted, env_lock, failure_text, nodes_dir, offline_env, replica_with_lines, EnvVars,
-    };
+    use crate::test_support::{asserted, failure_text, nodes_dir, replica_with_lines};
     use fact_replica::test_support::FakeNode;
     use mdma_client::NodeOptions;
     use pretty_assertions::assert_eq;
@@ -654,10 +660,12 @@ mod tests {
         }
     }
 
-    /// A node that is already resolved to the local services, named `--node host`.
-    fn node_named(host: &str) -> Node {
+    /// A node that is already resolved to the local services, named `--node host`,
+    /// whose directories are under `dir`.
+    fn node_named(dir: &Path, host: &str) -> Node {
         let options = NodeOptions {
             node: Some(host.parse().unwrap()),
+            env: ClientEnv::under(dir),
             ..NodeOptions::default()
         };
         Node::with_target(options, node_discovery::Target::LocalIpc)
@@ -901,12 +909,10 @@ mod tests {
 
     #[test]
     fn a_second_reset_of_the_same_node_exits_zero_and_status_still_reports_the_missing_replica() {
-        let _lock = env_lock();
         let dir = tempfile::tempdir().unwrap();
-        let _env = offline_env(dir.path());
         let nodes_dir = nodes_dir(dir.path());
         replica_with_host(&nodes_dir, "stage", "mdma-stage2.local");
-        let node = node_named("mdma-stage2.local");
+        let node = node_named(dir.path(), "mdma-stage2.local");
 
         reset(&node).expect("the first reset deletes the replica");
         reset(&node).expect("the second has nothing to do, and that is not a failure");
@@ -1213,17 +1219,15 @@ mod tests {
 
     #[test]
     fn the_current_replica_is_folded_from_the_cache_and_a_missing_one_is_an_error() {
-        let _lock = env_lock();
         let dir = tempfile::tempdir().unwrap();
-        let _env = offline_env(dir.path());
         let nodes_dir = nodes_dir(dir.path());
         replica_with_lines(&nodes_dir, "stage", "mdma-stage2.local", play_lines());
         // A replica directory that no sync has filled yet.
         let bare = Replica::new(&nodes_dir, &id("bare"));
         std::fs::create_dir_all(bare.dir()).unwrap();
 
-        let fold = fold_current(&node_named("mdma-stage2.local")).unwrap();
-        let unsynced = fold_current(&node_named("bare"));
+        let fold = fold_current(&node_named(dir.path(), "mdma-stage2.local")).unwrap();
+        let unsynced = fold_current(&node_named(dir.path(), "bare"));
 
         assert_eq!(fold.id, id("stage"));
         assert_eq!(fold.projection.tracks.len(), 1);
@@ -1235,20 +1239,90 @@ mod tests {
 
     #[test]
     fn an_explicit_node_picks_its_own_replica_with_no_fallback() {
-        let _lock = env_lock();
         let dir = tempfile::tempdir().unwrap();
-        let mut env = EnvVars::default();
-        env.set("XDG_CONFIG_HOME", dir.path().join("config"));
-        env.set("MDMA_NODE", "alpha.local");
-        env.set("MDMA_LIBRARY_SOCKET", "");
-        env.set("MDMA_PLAYBACK_SOCKET", "");
+        let env = ClientEnv::from_values(
+            ClientEnv::under(dir.path()).locations,
+            Some("alpha.local"),
+            None,
+            None,
+            None,
+        );
         replica_with_host(dir.path(), "alpha", "alpha.local");
         replica_with_host(dir.path(), "beta", "beta.local");
-        let pick = |named| replica_from_environment(dir.path(), named);
+        let pick = |named| replica_from_environment(&env, dir.path(), named);
 
         assert_eq!(pick(None), Some(id("alpha")), "MDMA_NODE decides");
         assert_eq!(pick(Some("beta.local")), Some(id("beta")), "--node wins");
         assert_eq!(pick(Some("gamma.local")), None, "and does not fall back");
+    }
+
+    #[test]
+    fn the_env_value_decides_between_two_replicas() {
+        let dir = tempfile::tempdir().unwrap();
+        replica_with_host(dir.path(), "alpha", "alpha.local");
+        replica_with_host(dir.path(), "beta", "beta.local");
+        let named = |node| {
+            ClientEnv::from_values(
+                ClientEnv::under(dir.path()).locations,
+                Some(node),
+                None,
+                None,
+                None,
+            )
+        };
+
+        let alpha = replica_from_environment(&named("alpha.local"), dir.path(), None);
+        let beta = replica_from_environment(&named("beta.local"), dir.path(), None);
+
+        assert_eq!((alpha, beta), (Some(id("alpha")), Some(id("beta"))));
+    }
+
+    #[test]
+    fn a_bad_env_node_is_unset_for_completion_and_an_error_for_a_command() {
+        let dir = tempfile::tempdir().unwrap();
+        replica_with_host(dir.path(), "alpha", "alpha.local");
+        let env = ClientEnv::from_values(
+            ClientEnv::under(dir.path()).locations,
+            Some("alpha.local:nope"),
+            None,
+            None,
+            None,
+        );
+
+        assert_eq!(replica_from_environment(&env, dir.path(), None), None);
+        let node = Node::with_target(
+            NodeOptions {
+                env,
+                ..NodeOptions::default()
+            },
+            node_discovery::Target::LocalIpc,
+        );
+        assert!(matches!(
+            find_replica(&node, dir.path()),
+            Err(NodeError::InvalidEnv(_))
+        ));
+    }
+
+    #[test]
+    fn local_from_environment_is_driven_by_the_env_sockets() {
+        let socket = tempfile::NamedTempFile::new().expect("temp file");
+        let existing = format!("ipc://{}", socket.path().display());
+        // Given, so local, though nothing is there; the existing one is local either way.
+        let missing = format!("ipc://{}.missing", socket.path().display());
+        let with = |library: Option<&str>, playback: Option<&str>| {
+            ClientEnv::from_values(
+                ClientEnv::nowhere().locations,
+                None,
+                library.map(String::from),
+                playback.map(String::from),
+                None,
+            )
+        };
+
+        // A socket given by variable makes the local services the node, even if absent.
+        assert!(local_from_environment(&with(Some(&missing), None)));
+        assert!(local_from_environment(&with(None, Some(&missing))));
+        assert!(local_from_environment(&with(Some(&existing), None)));
     }
 
     // --- reading the owned log ---------------------------------------------------
@@ -1327,10 +1401,8 @@ mod tests {
 
     #[test]
     fn the_hint_names_the_replica_and_its_age_and_is_silent_without_one() {
-        let _lock = env_lock();
         let dir = tempfile::tempdir().unwrap();
-        let _env = offline_env(dir.path());
-        let node = node_named("mdma-stage2.local");
+        let node = node_named(dir.path(), "mdma-stage2.local");
         assert_eq!(replica_hint(&node, secs(1)), None, "no replica yet");
 
         let nodes_dir = nodes_dir(dir.path());
@@ -1338,7 +1410,7 @@ mod tests {
         std::fs::create_dir_all(failed.dir()).unwrap();
         failed.note_failure(secs(2)).unwrap();
         assert_eq!(
-            replica_hint(&node_named("untouched"), secs(3)),
+            replica_hint(&node_named(dir.path(), "untouched"), secs(3)),
             None,
             "a replica that never synced has no age to name"
         );

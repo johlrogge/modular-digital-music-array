@@ -11,8 +11,8 @@
 
 use client_facts::{Facts, FactsChoice, FactsError, UnixSecs};
 use mdma_client::{
-    ContentHash, LibraryBackend, Node, NodeError, NodeSpec, PlaybackBackend, ProtocolError,
-    TrackInfo, TrackQuery,
+    ClientEnv, ContentHash, LibraryBackend, Node, NodeError, NodeSpec, PlaybackBackend,
+    ProtocolError, TrackInfo, TrackQuery,
 };
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -157,6 +157,11 @@ impl Link {
     /// The `--node` the TUI was given, if any.
     pub fn node_flag(&self) -> Option<&NodeSpec> {
         self.node.node_flag()
+    }
+
+    /// The environment the node was built with.
+    pub fn env(&self) -> &ClientEnv {
+        self.node.env()
     }
 
     /// Whether the node was last found to answer.
@@ -436,7 +441,6 @@ mod tests {
     /// or not: a subscriber does not wait for the node, so nothing is checked.
     #[test]
     fn the_address_of_events_is_there_whether_or_not_the_node_answers() {
-        let _world = World::new(Some(catalog()));
         let scripted = ScriptedNode::silent();
         let link = Link::new(Rc::clone(&scripted.node), FactsChoice::Replica);
         assert!(!link.node_reached(), "the node did not answer at startup");

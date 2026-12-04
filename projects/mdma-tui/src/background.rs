@@ -7,7 +7,7 @@
 
 use crate::link::Link;
 use client_facts::{replica_from_environment, request_sync, UnixSecs, Urgency};
-use mdma_client::NodeSpec;
+use mdma_client::{ClientEnv, NodeSpec};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Child;
@@ -44,15 +44,6 @@ fn mdma_binary() -> Option<PathBuf> {
     )
 }
 
-/// The directory the replicas live in. Under test it is `None` unless the test set
-/// `XDG_CACHE_HOME`, so no test can read or write the real cache of whoever runs it.
-fn replicas_dir() -> Option<PathBuf> {
-    if cfg!(test) && std::env::var_os("XDG_CACHE_HOME").is_none_or(|dir| dir.is_empty()) {
-        return None;
-    }
-    client_facts::replicas_dir()
-}
-
 /// Start `mdma replica sync --quiet` detached, for `node` if the TUI was given one.
 /// The child is the caller's to reap.
 fn spawn(mdma: &Path, node: Option<&NodeSpec>) -> Option<Child> {
@@ -69,13 +60,14 @@ fn spawn(mdma: &Path, node: Option<&NodeSpec>) -> Option<Child> {
 /// started. Also gives the text for the status line when one was due and `find`
 /// found no `mdma` to run.
 fn request_with(
+    env: &ClientEnv,
     nodes_dir: &Path,
     node: Option<&NodeSpec>,
     urgency: Urgency,
     find: impl FnOnce() -> Option<PathBuf>,
     spawn: impl FnOnce(&Path) -> Option<Child>,
 ) -> (Option<Child>, Option<String>) {
-    let id = replica_from_environment(nodes_dir, node.map(NodeSpec::host));
+    let id = replica_from_environment(env, nodes_dir, node.map(NodeSpec::host));
     // `request_sync` takes a `FnMut` that runs at most once: hand it the two once.
     let mut once = Some((find, spawn));
     let mut started = None;
@@ -96,11 +88,12 @@ fn request_with(
 /// `:refresh`. Gives the child that was started, if one was, and the text for the
 /// status line when `mdma` cannot be found.
 pub fn request(link: &Link, urgency: Urgency) -> (Option<Child>, Option<String>) {
-    let Some(nodes_dir) = replicas_dir() else {
+    let env = link.env();
+    let Some(nodes_dir) = client_facts::replicas_dir(&env.locations) else {
         return (None, None);
     };
     let node = link.node_flag();
-    request_with(&nodes_dir, node, urgency, mdma_binary, |mdma| {
+    request_with(env, &nodes_dir, node, urgency, mdma_binary, |mdma| {
         spawn(mdma, node)
     })
 }
@@ -176,7 +169,8 @@ mod tests {
     #[test]
     fn a_due_sync_spawns_mdma_or_says_it_cannot_be_found() {
         let world = World::new(Some(catalog()));
-        let nodes_dir = client_facts::replicas_dir().unwrap();
+        let env = world.options().env;
+        let nodes_dir = client_facts::replicas_dir(&env.locations).unwrap();
         let node: NodeSpec = client_facts::test_support::WORLD_HOST.parse().unwrap();
         let spawned = RefCell::new(None);
 
@@ -186,6 +180,7 @@ mod tests {
         };
 
         let (_, found) = request_with(
+            &env,
             &nodes_dir,
             Some(&node),
             Urgency::Now,
@@ -195,7 +190,8 @@ mod tests {
         assert_eq!(found, None);
         assert_eq!(spawned.take(), Some(PathBuf::from("/opt/mdma")));
 
-        let (_, missing) = request_with(&nodes_dir, Some(&node), Urgency::Now, || None, record);
+        let (_, missing) =
+            request_with(&env, &nodes_dir, Some(&node), Urgency::Now, || None, record);
         assert_eq!(missing.as_deref(), Some(MDMA_NOT_FOUND));
         assert_eq!(spawned.take(), None);
         drop(world);
@@ -206,10 +202,12 @@ mod tests {
     #[test]
     fn a_throttled_ask_neither_spawns_nor_complains() {
         let world = World::new(Some(catalog()));
-        let nodes_dir = client_facts::replicas_dir().unwrap();
+        let env = world.options().env;
+        let nodes_dir = client_facts::replicas_dir(&env.locations).unwrap();
         let node: NodeSpec = client_facts::test_support::WORLD_HOST.parse().unwrap();
         let ask = || {
             request_with(
+                &env,
                 &nodes_dir,
                 Some(&node),
                 Urgency::WhenStale,

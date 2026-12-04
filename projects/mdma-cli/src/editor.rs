@@ -55,11 +55,11 @@ pub(crate) fn keep_text(prefix: &str, text: &str) -> Option<std::path::PathBuf> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{env_lock, failure_text};
+    use crate::test_support::{failure_text, spawn_lock};
 
-    /// Edit `initial` with `editor`. It starts a process, so it holds `env_lock` (#107).
+    /// Edit `initial` with `editor`. It starts a process, so it holds `spawn_lock` (#107).
     fn edit_with(editor: &str, initial: &str) -> Result<String> {
-        let _lock = env_lock();
+        let _lock = spawn_lock();
         edit_text_with(Some(editor), "mdma-test-", initial)
     }
 

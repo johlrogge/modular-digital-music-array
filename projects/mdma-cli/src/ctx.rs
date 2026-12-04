@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use client_facts::{Facts, FactsChoice, FactsError, FactsWord, UnixSecs};
 use hicli::Arg;
 use mdma_client::node::DEFAULT_LIBRARY_SOCKET;
-use mdma_client::{NeededBy, Node, NodeOptions};
+use mdma_client::{ClientEnv, NeededBy, Node, NodeOptions};
 use node_discovery::NodeSpec;
 
 use crate::node;
@@ -25,20 +25,21 @@ pub(crate) struct Ctx {
 
 impl Ctx {
     /// A context whose node errors say `needed_by` needed it.
-    pub(crate) fn needed_by(needed_by: NeededBy, globals: Globals) -> Self {
+    pub(crate) fn needed_by(needed_by: NeededBy, globals: Globals, env: ClientEnv) -> Self {
         let facts = globals.facts.choice().unwrap_or_default();
         Self {
-            node: Node::needed_by(needed_by, globals.into()),
+            node: Node::needed_by(needed_by, node_options(globals, env)),
             facts,
         }
     }
 
-    /// A context for a node already resolved to `target`.
+    /// A context for a node already resolved to `target`, in an environment with
+    /// nothing in it.
     #[cfg(test)]
     pub(crate) fn with_target(globals: Globals, target: node_discovery::Target) -> Self {
         let facts = globals.facts.choice().unwrap_or_default();
         Self {
-            node: Node::with_target(globals.into(), target),
+            node: Node::with_target(node_options(globals, ClientEnv::nowhere()), target),
             facts,
         }
     }
@@ -132,6 +133,7 @@ pub struct FactsFlag(pub Option<FactsWord>);
 
 impl FactsFlag {
     /// The flag as given: `choice` is what it names, `None` when it was left out.
+    #[cfg(test)]
     pub fn given(choice: Option<FactsChoice>) -> Self {
         Self(choice.map(FactsWord::given))
     }
@@ -227,14 +229,14 @@ pub struct Globals {
     pub facts: FactsFlag,
 }
 
-impl From<Globals> for NodeOptions {
-    fn from(globals: Globals) -> Self {
-        Self {
-            node: globals.node.0,
-            library_socket: globals.socket.0,
-            playback_socket: globals.playback_socket.0,
-            sources_dir: globals.sources_dir.0,
-        }
+/// The node options the global options give, in the environment `env`.
+pub(crate) fn node_options(globals: Globals, env: ClientEnv) -> NodeOptions {
+    NodeOptions {
+        node: globals.node.0,
+        library_socket: globals.socket.0,
+        playback_socket: globals.playback_socket.0,
+        sources_dir: globals.sources_dir.0,
+        env,
     }
 }
 
@@ -351,12 +353,14 @@ mod tests {
 
     #[test]
     fn globals_become_node_options_unchanged() {
-        let options: NodeOptions = Globals {
-            socket: LibrarySocket(Some("ipc:///tmp/lib.sock".into())),
-            sources_dir: SourcesDir(Some(PathBuf::from("/tmp/sources"))),
-            ..no_globals()
-        }
-        .into();
+        let options = node_options(
+            Globals {
+                socket: LibrarySocket(Some("ipc:///tmp/lib.sock".into())),
+                sources_dir: SourcesDir(Some(PathBuf::from("/tmp/sources"))),
+                ..no_globals()
+            },
+            ClientEnv::nowhere(),
+        );
         assert_eq!(
             options.library_socket.as_deref(),
             Some("ipc:///tmp/lib.sock")

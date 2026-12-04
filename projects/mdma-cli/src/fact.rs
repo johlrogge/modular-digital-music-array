@@ -201,6 +201,15 @@ pub(crate) struct OriginArg(pub OriginKind);
 /// The origin kinds the CLI writes, that start with `typed`, then the others found in
 /// the replica's facts.
 fn complete_origins(typed: &str) -> Vec<hicli::Candidate> {
+    // A hicli completion callback is a plain `fn(&str)` with no context to carry the
+    // environment (hicli#47), so it reads the process environment once, here.
+    complete_origins_in(&mdma_client::ClientEnv::from_process(), typed)
+}
+
+pub(crate) fn complete_origins_in(
+    env: &mdma_client::ClientEnv,
+    typed: &str,
+) -> Vec<hicli::Candidate> {
     use crate::origins::UPLOAD_ORIGIN;
     use library_ipc_client::REKORDBOX_ORIGIN;
     let written = [
@@ -212,7 +221,7 @@ fn complete_origins(typed: &str) -> Vec<hicli::Candidate> {
     .filter(|(origin, _)| origin.starts_with(typed))
     .map(|(origin, what)| (origin.to_string(), Some(what.to_string())))
     .collect();
-    merge_unlisted(written, local_complete::complete_origins(typed))
+    merge_unlisted(written, local_complete::replica_origins_in(env, typed))
 }
 
 impl FromStr for OriginArg {

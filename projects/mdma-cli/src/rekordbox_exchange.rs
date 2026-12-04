@@ -14,7 +14,7 @@ use color_eyre::Result;
 use library_ipc_client::{
     rekordbox_source, ClientError, ContentHash, EnergyLevel, MusicValue, TrackInfo,
 };
-use mdma_client::LibraryBackend;
+use mdma_client::{LibraryBackend, Locations};
 use rekordbox_roundtrip::{decide, Decision, Stars};
 use rekordbox_xml::RekordboxTrack;
 use serde::{Deserialize, Serialize};
@@ -45,10 +45,12 @@ pub(crate) struct Exchange {
     state: NodeState,
 }
 
-/// `$XDG_STATE_HOME/mdma/rekordbox-exchange.json`, or `~/.local/state/mdma/...`.
-pub(crate) fn state_file() -> Result<PathBuf> {
-    dirs::state_dir()
-        .or_else(|| dirs::home_dir().map(|home| home.join(".local").join("state")))
+/// `mdma/rekordbox-exchange.json` in the state directory of `locations` (`$XDG_STATE_HOME`,
+/// else `~/.local/state`: `Locations` has already made that choice).
+pub(crate) fn state_file(locations: &Locations) -> Result<PathBuf> {
+    locations
+        .state
+        .as_ref()
         .map(|dir| dir.join("mdma").join(FILE_NAME))
         .ok_or_else(|| eyre!("cannot tell where to keep the exchange state: no home directory"))
 }
@@ -711,14 +713,14 @@ mod tests {
     }
 
     #[test]
-    fn the_state_file_follows_xdg_state_home() {
-        let _lock = crate::test_support::env_lock();
-        let dir = tempfile::tempdir().unwrap();
-        let mut env = crate::test_support::EnvVars::default();
-        env.set("XDG_STATE_HOME", dir.path());
+    fn the_state_file_is_in_the_state_directory_and_needs_one() {
+        let mut locations = mdma_client::ClientEnv::nowhere().locations;
+        let err = state_file(&locations).unwrap_err().to_string();
+        assert!(err.contains("no home directory"), "{err}");
+        locations.state = Some(PathBuf::from("/s"));
         assert_eq!(
-            state_file().unwrap(),
-            dir.path().join("mdma").join(FILE_NAME)
+            state_file(&locations).unwrap(),
+            PathBuf::from("/s").join("mdma").join(FILE_NAME)
         );
     }
 

@@ -4106,7 +4106,6 @@ name = "fact-replica"
 version = "0.1.0"
 dependencies = [
  "acid-protocol",
- "dirs",
  "pretty_assertions",
  "private-file",
  "serde",
@@ -6300,6 +6299,7 @@ dependencies = [
 name = "mdma-client"
 version = "0.2.0"
 dependencies = [
+ "dirs",
  "gateway-client",
  "libc",
  "library-ipc-client",
@@ -6823,7 +6823,6 @@ checksum = "b93853da6d84c2e3c7d730d6473e8817692dd89be387eb01b94d7f108ecb5b8c"
 name = "node-discovery"
 version = "0.1.0"
 dependencies = [
- "dirs",
  "mdns-sd",
  "private-file",
  "rstest",
