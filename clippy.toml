@@ -1,0 +1,4 @@
+disallowed-methods = [
+    { path = "std::env::set_var", reason = "the process environment is read once into mdma_client::ClientEnv; hand a value around, or set it on a child Command" },
+    { path = "std::env::remove_var", reason = "the process environment is read once into mdma_client::ClientEnv; hand a value around, or set it on a child Command" },
+]

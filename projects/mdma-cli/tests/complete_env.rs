@@ -5,14 +5,16 @@
 //! The cache, the config and the `MDMA_*` variables are given to the child only, so no
 //! test process sets one. The replica is built as just synced, so a completion asks for no
 //! refresh (a detached `mdma replica sync` would outlive the test); the case with no
-//! replica records a fresh first attempt for the same reason. Each spawn holds `env_lock`
+//! replica records a fresh first attempt for the same reason. Each spawn holds `spawn_lock`
 //! (#107: a child forked while another test holds a sync flock would inherit it).
 #![cfg(unix)]
 
 use std::path::Path;
 use std::process::Command;
 
-use client_facts::test_support::{decline_first_sync, env_lock, nodes_dir, replica_with_lines_at};
+use client_facts::test_support::{
+    decline_first_sync, nodes_dir, replica_with_lines_at, spawn_lock,
+};
 use client_facts::{CompletionSnapshot, NodeId, Probe, Probed, Replica, UnixSecs};
 use fact_replica::LineCount;
 
@@ -60,7 +62,7 @@ fn replica_in(dir: &Path) {
 /// dropped; a blank line is skipped), with the cache and config under `dir`, `node` as `MDMA_NODE`, no socket given
 /// and `env` on top.
 fn complete(dir: &Path, node: &str, env: &[(&str, &Path)], words: &[&str]) -> Vec<String> {
-    let _lock = env_lock();
+    let _lock = spawn_lock();
     let mut command = Command::new(env!("CARGO_BIN_EXE_mdma"));
     command
         .arg("--bpaf-complete-rev=1")

@@ -3,6 +3,7 @@
 //! Provides gateway-or-direct transport for library, playback, and source services.
 
 mod client_config;
+mod env;
 mod error;
 pub mod library;
 pub mod node;
@@ -14,6 +15,7 @@ pub mod source;
 pub mod test_support;
 
 pub use client_config::ClientConfig;
+pub use env::{ClientEnv, Locations};
 pub use error::{map_gw_to_lib_error, source_label, upgrade_node_text};
 pub use gateway_client::SourceRequestError;
 pub use library::LibraryBackend;
