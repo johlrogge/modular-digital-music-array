@@ -474,7 +474,7 @@ impl LibraryService {
 
         let mut report = self.merge_group_with(client, &winner, &losers);
         if report.merged > 0 {
-            self.cleanup_merge_orphans(client, &mut report);
+            self.cleanup_merge_orphans(&mut report);
         }
         if report.errors.is_empty() {
             tracing::info!(
@@ -659,7 +659,7 @@ impl LibraryService {
             report.blobs_archived += merged.blobs_archived;
             report.errors.extend(merged.errors);
         }
-        self.cleanup_merge_orphans(&self.acid_client, &mut report);
+        self.cleanup_merge_orphans(&mut report);
 
         DedupScanReport {
             groups: self.scan_duplicate_groups(),
@@ -799,7 +799,7 @@ impl LibraryService {
     // File archiving (a merge never deletes; only `archive_empty` does)
     // =====================================================================
 
-    /// Move `rel` (relative to `music_dir`, in `blobs` or `cover-art`) to the same
+    /// Move `rel` (relative to `music_dir`, in `blobs`) to the same
     /// place under `archive/`. `true` when a file was moved; a file that is already
     /// gone counts as nothing to do. A name already taken in the archive is never
     /// overwritten: the file gets a numbered name instead. The gate proves that the
@@ -811,7 +811,7 @@ impl LibraryService {
         rel: &Path,
         report: &mut DedupApplyReport,
     ) -> bool {
-        if !is_store_path(rel, "blobs") && !is_store_path(rel, "cover-art") {
+        if !is_store_path(rel, "blobs") {
             return false;
         }
         let src = self.music_dir.join(rel);
@@ -861,43 +861,10 @@ impl LibraryService {
         }
     }
 
-    /// Whether a live track holds the cover art `rel`: as its own cover or as the one
-    /// it inherits along `Replaces` (ADR-013, amendment 2026-11-17), so the file of the
-    /// nearest ancestor is not archived while it is a fallback of the track that
-    /// replaced it. An album's cover is always the effective cover of one of its
-    /// tracks, and `album_cover_cache` is rebuilt from the live tracks every time the
-    /// projection catches up or the lineage is refreshed, so it never names a cover
-    /// that no live track shows.
-    ///
-    /// A pure read. It needs the lineage refreshed after the facts that retired the
-    /// file (`merge_into` does, `cleanup_merge_orphans` does first), and when the last
-    /// refresh could not read the whole stream the lineage is not known to be
-    /// current, so every cover counts as in use and nothing is archived.
-    fn cover_art_in_use(&self, rel: &Path) -> bool {
-        let tracks = self.tracks.lock().unwrap();
-        !self.lineage_current.load(Ordering::Relaxed)
-            || tracks.iter().any(|t| {
-                t.cover_art_path.as_deref() == Some(rel)
-                    || t.inherited_cover_art_path.as_deref() == Some(rel)
-            })
-    }
-
-    /// Archive cover art that no live track references any more.
-    fn archive_cover_art_if_unused(
-        &self,
-        gate: &super::RetireGuard<'_>,
-        rel: &Path,
-        report: &mut DedupApplyReport,
-    ) {
-        if !is_store_path(rel, "cover-art") {
-            return;
-        }
-        if !self.cover_art_in_use(rel) {
-            self.archive_store_file(gate, rel, report);
-        }
-    }
-
-    /// Archive the files of a track whose facts are already retracted.
+    /// Archive the blob of a track whose facts are already retracted. Its cover files stay
+    /// where they are: in the shared cover store retiring one track says nothing about
+    /// whether its image is unused (ADR-042), and the `cover-art/` files are kept until
+    /// they are retired in S2c. The cover sweep (S3) archives what nothing refers to.
     pub(super) fn archive_retired_files(
         &self,
         gate: &super::RetireGuard<'_>,
@@ -912,9 +879,6 @@ impl LibraryService {
             if self.archive_store_file(gate, blob, report) {
                 report.blobs_archived += 1;
             }
-        }
-        if let Some(cover) = &retired.cover_art {
-            self.archive_cover_art_if_unused(gate, cover, report);
         }
     }
 
@@ -1148,12 +1112,11 @@ impl LibraryService {
             .collect()
     }
 
-    /// Archive the blob and cover art of every merge orphan. Idempotent, and it only
+    /// Archive the blob of every merge orphan (its cover files stay, see
+    /// [`archive_retired_files`](Self::archive_retired_files)). Idempotent, and it only
     /// ever touches hashes named by a live `Replaces` from `mdma-dedup`: other
     /// `NoLiveFacts` orphans (ADR-004 replace leftovers) are not its business.
-    pub(super) fn cleanup_merge_orphans(&self, client: &AcidClient, report: &mut DedupApplyReport) {
-        // The covers an orphan's files may still be shown as are read from the lineage.
-        self.refresh_lineage_with(client);
+    pub(super) fn cleanup_merge_orphans(&self, report: &mut DedupApplyReport) {
         for key in self.merge_orphan_candidates() {
             // Liveness is re-checked under the retire gate right before the files
             // move, so a track that came back since the candidate list was made
@@ -1179,9 +1142,6 @@ impl LibraryService {
             if self.archive_store_file(gate, &blob, report) {
                 report.blobs_archived += 1;
             }
-        }
-        for art in self.store_files_named("cover-art", None, key) {
-            self.archive_cover_art_if_unused(gate, &art, report);
         }
     }
 }

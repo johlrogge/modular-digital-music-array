@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted, 2026-12-04 (Joakim decided D1–D9 as recommended). Issue #173. Slices S0 (this ADR) and S1 (the component and the recordings move) are implemented; S2a, S2b, S2c and S3 are planned (§10).
+Accepted, 2026-12-04 (Joakim decided D1–D9 as recommended). Issue #173. Slices S0 (this ADR), S1 (the component and the recordings move), S2a (the fold and the protocol) and S2b (the writers and the backfill, §5) are implemented; S2c and S3 are planned.
 
 - **Amends:** ADR-039 §5.2 (recordings covers moved from `/music/recordings/covers/` to the shared store) and ADR-013 amendment 2026-11-17 (the inherited cover becomes a hash; §5 below).
 - **Builds on:** ADR-010 (content hashes), ADR-035 (service-owned facts), ADR-039 (recordings, `recordings.cover`), ADR-013 (cover follows the `Replaces` chain).
@@ -32,11 +32,24 @@ Accepted, 2026-12-04 (Joakim decided D1–D9 as recommended). Issue #173. Slices
 4. **Writing is atomic and idempotent.** `put(bytes)` detects the kind (an unknown kind is refused, leaving no file and no directory), hashes, writes to a temporary file in the store directory, syncs it, sets mode 0644, renames it and **then syncs the store directory**, so a power loss after the console answers 201 cannot leave a `recordings.cover` fact that names a cover that is gone (a recording's cover cannot be repaired, §7). If the file already exists with the length of the bytes it is not rewritten: its modification time is touched and `created` is false. The touch is what the sweep's grace period counts from (§7). A file of the right name but another length, or a symlink, is written again over (the rename replaces it); a file that cannot be touched is an error, not a silent "held".
 5. **A new fact key `CoverArt` with a backfill (D4, D5) — S2a, S2b.**
    - A new `MusicValue::CoverArt(CoverHash)` states a track's cover by the image's hash. `CoverArtPath` is never rewritten and stays readable, so old nodes and replicas are unaffected.
-   - A startup backfill puts each existing cover file in the store (or re-extracts it from the blob when the file is gone) and asserts `CoverArt`.
-   - **Heirs (D5).** A merge heir gets the inherited cover hash asserted as its own cover, so a cover no longer depends on walking the `Replaces` chain (ADR-013 amendment). `AlbumCovers` and `TrackInfo.cover` work on hashes. Dedup stops archiving covers.
+   - **Every writer states hashes (S2b).** Ingest and the cover heal put the image in the store and assert `CoverArt` together with `CoverArtPath` in the same write; a heal that finds another image than the track's own hash asserts the new one and then retracts the old, so a stale own hash never outranks a fresh path. The kind of an image is told by its first bytes (`CoverKind::detect`), not by the MIME type of the tag; a picture that is none of the four kinds gets no `CoverArt` and no `CoverArtPath` and is counted, never an abort. `CoverArtPath` and the `cover-art/` files are still written, for old replicas, until S2c.
+   - **The startup backfill (S2b)** runs before the library answers, after the cover heal's extraction (see "Order at start"), and is idempotent. It folds the lineage first, then looks at every live track that is not retired and whose **own** `cover` is none (the track's own field, not the effective cover):
+     - own `CoverArtPath` and the file exists: the bytes are put and `CoverArt` asserted (*migrated*);
+     - own `CoverArtPath` and the file is gone: the art is re-extracted from the blob, the file is repaired, the bytes put and `CoverArt` asserted (*re-extracted*); a blob with no picture asserts nothing (*no art*);
+     - no own cover but one inherited along `Replaces` (an heir): see below (*heirs*);
+     - an image of no cover kind: nothing is asserted (*unknown kind*);
+     - a cover fact that names a path outside `cover-art/` is never read (*failed*), as is anything that cannot be read, stored or written; it is tried again at the next start.
+     A track that has no cover fact at all is left to the cover heal, which extracts from its blob. The facts carry the library's own derived source (`mdma-library`, origin `Unknown`), as `CoverArtPath` always did. Retired tracks are never written to.
+   - **Order at start.** The cover heal's extraction (tracks that name no cover: path and hash stated together) runs first, then the backfill, so an heir with art of its own is stated once, by its own image, and never by its inherited hash first and then replaced. A cover file is "gone" only when it is missing or empty; any other read error (a directory, a permission error) counts `failed` and nothing is overwritten. An inherited path outside `cover-art/` counts `failed` with a warning, as an own one does. The heir's hash is checked against the store (`CoverStore::find`); when the store does not hold that image the bytes of the inherited path are used, else `no_art`. A track with no blob and a gone cover file is `no_art`.
+   - **The report** is one log line at the start: `migrated, heirs, re_extracted, unknown_kind, no_art, already_done, failed, deferred, unmigrated`. The second start finds every cover stated and writes nothing (`already_done`; only the tracks that still have no art are counted `no_art` or `unknown_kind` again). The cover heal's own summary (and `ReindexCovers`) gains an `unknown kind` count.
+   - **What must reach zero for S2c's "zero unmigrated" gate** is `failed` + `deferred` (logged as `unmigrated`): these are tried again at the next start (`deferred` is the heirs skipped because the lineage was not read to the end). `no_art` and `unknown_kind` are final states, not retried into a `CoverArt`; S2c must list them and decide (an `unknown_kind` track whose legacy file still shows an image would lose it when the legacy path is retired).
+   - **Heirs (D5).** A merge heir gets the inherited cover hash asserted as its own cover, so a cover no longer depends on walking the `Replaces` chain (ADR-013 amendment). The hash is the one the joint lineage fold gives with the inherited path (both from one lineage member); when the inherited cover has only a path, the hash is that of the file's bytes, put in the store. The heir shows the same image as before. It keeps showing the inherited legacy path as well (the path of the same image), so readers of `TrackInfo.cover_art_path` see no change. `AlbumCovers` and `TrackInfo.cover` work on hashes.
+   - **Dedup stops archiving covers (S2b).** In a shared store retiring one track says nothing about whether its image is unused. A merge archives the loser's blob only; the `cover-art/` files stay until S2c, and the sweep (S3) archives what nothing refers to.
+   - **Start cost.** The backfill reads the whole fact stream once more at start (the lineage fold), so the lineage (play times and inherited covers) is current from the start instead of from the first read that needs it.
 6. **References count in every lifecycle state (D6).** A cover is in use when it is the cover of any live track (its own, inherited, or the album cover shown for it), or the latest `recordings.cover` of any recording in any lifecycle state: active, binned or purged. A binned recording keeps its cover, so a restore never finds it gone.
 7. **Archive, never delete; a 24 h grace; manual first (D7) — S3.**
    - A sweep (`mdma library covers sweep [--apply]`) moves unreferenced covers to an archive. It never deletes a file. `--apply` is explicit; the default reports.
+   - **The reference set is the EFFECTIVE covers** (`effective_covers` of each live track, and the album covers), plus every recording's latest cover. It is not every live `CoverArt` assertion: an assertion that is not what any track shows (an inherited one that the track's own cover outranks, say) is not a reference, and counting every assertion would keep images nothing displays.
    - A cover younger than 24 hours (by the modification time `put` touches) is never archived, so an upload that has not yet been stated as a fact survives.
    - **The sweep fails closed:** if the reference set cannot be computed in full, nothing is archived.
    - A recording's cover that is missing cannot be repaired (no blob holds it); it is reported.
@@ -58,7 +71,7 @@ Accepted, 2026-12-04 (Joakim decided D1–D9 as recommended). Issue #173. Slices
 | S0 | This ADR. |
 | S1 | The `cover_store` component, `CoverHash`, `CoverKind` moved, callers switched, the library adopts `recordings/covers`, packaging. |
 | S2a | The fold and the protocol: `MusicValue::CoverArt`, heirs, `AlbumCovers` and `TrackInfo.cover` on hashes. |
-| S2b | The backfill. Risky: rehearse on stage2 and back up prod's fact log first. |
+| S2b | The writers state hashes, the startup backfill, dedup stops archiving covers. Risky: rehearse on stage2 and back up prod's fact log first. |
 | S2c | Retire the legacy paths once prod reports zero unmigrated tracks. |
 | S3 | `mdma library covers sweep [--apply]`. |
 

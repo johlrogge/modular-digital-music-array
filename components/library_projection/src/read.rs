@@ -662,6 +662,33 @@ mod tests {
     }
 
     #[test]
+    fn an_heir_with_its_own_hash_keeps_the_legacy_path_of_the_same_image() {
+        // The migration stated the heir's hash from the inherited path-only cover.
+        let mut from_path = indexed("sha256:a");
+        from_path.cover = Some(cover_hash("ab"));
+        from_path.inherited_cover_art_path = Some("cover-art/lost.jpg".into());
+        // ... or from the hash the inherited cover stated.
+        let mut from_hash = from_path.clone();
+        from_hash.inherited_cover = Some(cover_hash("ab"));
+        for t in [from_path, from_hash] {
+            let shown = info(&t);
+            assert_eq!(shown.cover, Some(cover_hash("ab")));
+            assert_eq!(shown.cover_art_path.as_deref(), Some("cover-art/lost.jpg"));
+        }
+    }
+
+    #[test]
+    fn an_own_hash_of_another_image_does_not_take_the_inherited_path() {
+        let mut t = indexed("sha256:a");
+        t.cover = Some(cover_hash("ab"));
+        t.inherited_cover = Some(cover_hash("cd"));
+        t.inherited_cover_art_path = Some("cover-art/lost.jpg".into());
+        let shown = info(&t);
+        assert_eq!(shown.cover, Some(cover_hash("ab")));
+        assert_eq!(shown.cover_art_path, None);
+    }
+
+    #[test]
     fn a_track_borrows_the_cover_hash_of_its_album() {
         let mut with_cover = indexed("sha256:a");
         with_cover.album = Some("Album".to_owned());

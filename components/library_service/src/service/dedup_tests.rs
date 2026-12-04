@@ -1215,7 +1215,7 @@ fn archived(service: &LibraryService, abs: &Path) -> std::path::PathBuf {
 }
 
 #[test]
-fn cover_art_is_kept_while_a_live_track_holds_it_as_its_own_or_inherited_cover() {
+fn cover_files_of_merged_tracks_are_kept_whoever_holds_them() {
     let (service, _d, _acid) = make_empty_service();
     let art = |name: &str| {
         let rel = format!("cover-art/{name}.jpg");
@@ -1268,7 +1268,7 @@ fn cover_art_is_kept_while_a_live_track_holds_it_as_its_own_or_inherited_cover()
 
     apply(&service);
 
-    // Every one of them is some live track's own or inherited cover.
+    // The covers are not archived: a merge says nothing about whether an image is unused.
     for abs in [&own_abs, &shared_abs, &winner_abs] {
         assert!(abs.exists(), "{abs:?} is kept");
         assert!(!archived(&service, abs).exists());
@@ -1792,7 +1792,6 @@ fn only_plain_paths_below_the_stores_may_be_archived() {
         &gate,
         &RetiredFiles {
             blob: Some("blobs/../secret.txt".into()),
-            cover_art: Some("cover-art/../secret.txt".into()),
         },
         &mut report,
     );
@@ -1801,28 +1800,16 @@ fn only_plain_paths_below_the_stores_may_be_archived() {
     assert!(!service.music_dir.join("archive").exists());
 }
 
-/// Ask the archiving to retire the cover file `rel`, as a merge does for a loser's.
-fn archive_cover(service: &LibraryService, rel: &str) {
-    let mut report = DedupApplyReport::default();
-    let gate = service.retire_gate.lock().unwrap();
-    service.archive_retired_files(
-        &gate,
-        &RetiredFiles {
-            blob: None,
-            cover_art: Some(rel.into()),
-        },
-        &mut report,
-    );
-    assert!(report.errors.is_empty(), "{report:?}");
-}
-
 #[test]
-fn a_cover_file_nobody_holds_is_archived_and_an_inherited_one_is_not() {
+fn dedup_no_longer_archives_cover_files_whether_or_not_a_track_holds_them() {
     let (service, _d, _acid) = make_empty_service();
     let (inherited, unheld) = (
         cover_file(&service, "inherited"),
         cover_file(&service, "unheld"),
     );
+    // The loser's cover, which the heir inherits, and the file of a merge orphan that
+    // is named like the orphan and that no track holds.
+    let orphan_cover = cover_file(&service, "aa11merged");
     seed(
         &service,
         "old",
@@ -1833,32 +1820,30 @@ fn a_cover_file_nobody_holds_is_archived_and_an_inherited_one_is_not() {
         .concat(),
     );
     seed(&service, "new", base(1, Some("p1"), 2));
+    seed(
+        &service,
+        "winner",
+        vec![
+            src(MusicValue::Title(Title::new("W"))),
+            (
+                MusicValue::Replaces(hash("aa11merged")),
+                test_sources().dedup,
+            ),
+        ],
+    );
+
     apply(&service);
-    service.refresh_lineage();
+    // A retired track's cover is archived by nothing, not even a direct retire.
+    let mut report = DedupApplyReport::default();
+    let gate = service.retire_gate.lock().unwrap();
+    service.archive_retired_files(&gate, &RetiredFiles { blob: None }, &mut report);
+    drop(gate);
 
-    archive_cover(&service, &inherited);
-    archive_cover(&service, &unheld);
-
-    assert!(service.music_dir.join(&inherited).exists(), "the heir's");
-    assert!(!archived(&service, &service.music_dir.join(&inherited)).exists());
-    assert!(!service.music_dir.join(&unheld).exists());
-    assert!(archived(&service, &service.music_dir.join(&unheld)).exists());
-}
-
-#[test]
-fn nothing_is_archived_while_the_lineage_is_not_known_to_be_current() {
-    let (service, _d, _acid) = make_empty_service();
-    let unheld = cover_file(&service, "unheld");
-    service.refresh_lineage();
-    // A refresh that could not read the whole stream.
-    service
-        .lineage_current
-        .store(false, std::sync::atomic::Ordering::Relaxed);
-
-    archive_cover(&service, &unheld);
-
-    assert!(service.music_dir.join(&unheld).exists());
-    assert!(!archived(&service, &service.music_dir.join(&unheld)).exists());
+    for rel in [&inherited, &unheld, &orphan_cover] {
+        assert!(service.music_dir.join(rel).exists(), "{rel} is kept");
+        assert!(!archived(&service, &service.music_dir.join(rel)).exists());
+    }
+    assert_eq!(report, DedupApplyReport::default());
 }
 
 #[test]
