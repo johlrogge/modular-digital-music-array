@@ -111,6 +111,7 @@ impl RenderSupervisor {
             .map_err(|running| match running {
                 Job::Render => RenderError::AlreadyRunning,
                 Job::Import => RenderError::ImportRunning,
+                Job::Delete => RenderError::BinBusy,
             })?;
         self.stop.store(false, Ordering::SeqCst);
         let started_at = Utc::now();

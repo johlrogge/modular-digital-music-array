@@ -4,6 +4,29 @@ All notable changes to MDMA are documented here.
 
 ---
 
+## [0.51.0] — 2026-12-04
+
+### Upgrade note
+
+mdma-usb now requires mdma-library 0.51.0. "Update all" keeps them together.
+
+### Added
+
+- **Delete a recording:** `mdma recordings delete <id>` moves it to the bin. `mdma recordings bin` lists the bin. `mdma recordings restore <id>` brings a binned recording back.
+- **Purge:** `mdma recordings purge <id>` and `mdma recordings empty --yes` delete the audio for good: the takes no other recording uses, the exports and the render masters. Covers and facts stay. Both print how much space was freed. Restoring a purged recording works only if the original card still holds the files.
+
+### Changed
+
+- **Import:** a card import skips binned and purged recordings and lists what it skipped.
+- **Ids:** `mdma recordings list` labels each recording's id (`id 23120632`), and the set/export help says where the id comes from.
+- **Docs:** measured import speed is recorded in ADR-039.
+
+### Fixed
+
+- Render masters are kept one per recording, and old ones are collected (#172).
+
+---
+
 ## [0.50.1] — 2026-12-03
 
 ### Changed

@@ -2,7 +2,9 @@ use clap::Parser;
 use color_eyre::Result;
 use std::sync::Arc;
 
+mod bin;
 mod exclusion;
+mod handlers;
 mod hardware;
 mod identify;
 mod import;
@@ -10,6 +12,7 @@ mod known;
 mod metadata;
 mod playback;
 mod poller;
+mod purge;
 mod register;
 mod render;
 mod service;
@@ -18,8 +21,10 @@ mod table;
 mod test_support;
 
 use ::service::{ServiceConfig, ServiceSockets};
+use bin::RecordingBin;
 use device_registry::RegistryStore;
 use exclusion::JobSlot;
+use handlers::RecordingsHandlers;
 use hardware::{Mounts, RealHardware};
 use import::control::ImportControl;
 use import::library::{IpcLibrary, LIBRARY_SOCKET};
@@ -107,6 +112,7 @@ fn main() -> Result<()> {
     let layout = TakeLayout::new(args.recordings_root);
     let covers_layout = layout.clone();
     let render_layout = layout.clone();
+    let bin_layout = layout.clone();
     // The encoder asks playback, per take, how much of the machine it may use.
     let playback = Arc::new(PlaybackProbe::connect(&args.playback_socket)?);
     let render_playback = Arc::clone(&playback);
@@ -164,11 +170,23 @@ fn main() -> Result<()> {
             render_layout,
             render_budget,
         )),
-        slot,
+        Arc::clone(&slot),
     );
-    let metadata = MetadataWriter::new(library, covers_layout);
-    let service = UsbService::new(mounts, table, store, mint, imports, metadata, renders);
+    let bin = RecordingBin::new(Arc::clone(&library), bin_layout, slot);
+    // A purge that a crash cut short is finished now, on a thread of its own: it waits for the
+    // library if that is not up yet, and holds the job slot and the bin lock only while it works.
+    bin.start_sweep();
+    let recordings = RecordingsHandlers {
+        bin,
+        metadata: MetadataWriter::new(library, covers_layout),
+        renders,
+        imports,
+    };
+    let service = UsbService::new(mounts, table, store, mint, recordings);
 
+    // This loop answers one request at a time, but nothing relies on that: what must not overlap
+    // (a purge, the sweep and the restore of a binned recording) is kept apart by the job slot
+    // and the bin lock (`purge.rs`), so answering requests on several threads would stay correct.
     loop {
         let request = match rep_socket.recv() {
             Ok(message) => message,

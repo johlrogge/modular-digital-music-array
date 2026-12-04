@@ -548,7 +548,14 @@ impl LibraryClient {
         interpret_recordings(self.request(&LibraryRequest::ListRecordings)?)
     }
 
-    /// One recording, or `RecordingNotFound`.
+    /// The binned and purged recordings, which `list_recordings` hides, each with its `state`. A
+    /// node that predates the bin cannot parse the request and fails, never answering with the
+    /// live recordings.
+    pub fn list_binned_recordings(&self) -> Result<Vec<RecordingInfo>, ClientError> {
+        interpret_recordings(self.request(&LibraryRequest::ListBinnedRecordings)?)
+    }
+
+    /// One recording, whatever its state, or `RecordingNotFound`.
     pub fn get_recording(&self, id: &RecordingId) -> Result<RecordingInfo, ClientError> {
         interpret_recording(self.request(&LibraryRequest::GetRecording { id: *id })?)
     }

@@ -48,9 +48,30 @@ impl TakeLayout {
         self.root.join("cache")
     }
 
-    /// `<cache>/<hex>.flac`: the FLAC master of a render.
-    pub fn master(&self, key: &MasterKey) -> PathBuf {
-        self.cache().join(format!("{}.flac", key.hex()))
+    /// `<cache>/<recording uuid>.master.<hex>.flac`: the FLAC master of a render of `recording`.
+    /// The recording is in the name so that a new master finds the ones it supersedes
+    /// ([`master_prefix`](Self::master_prefix)) and a purge finds all of them by the uuid.
+    pub fn master(&self, recording: &RecordingId, key: &MasterKey) -> PathBuf {
+        self.cache().join(Self::master_file_name(recording, key))
+    }
+
+    /// The name of a master in `cache/`.
+    pub fn master_file_name(recording: &RecordingId, key: &MasterKey) -> String {
+        format!("{}{}.flac", Self::master_prefix(recording), key.hex())
+    }
+
+    /// What the name of every master of `recording` starts with: `<recording uuid>.master.`.
+    pub fn master_prefix(recording: &RecordingId) -> String {
+        format!("{}master.", Self::export_prefix(recording))
+    }
+
+    /// Whether `name` is a master under the naming from before the masters were per recording:
+    /// exactly `<64 lower-case hex>.flac`, nothing before the hex. Such a file is derived and
+    /// re-renderable, and belongs to no recording the name can tell.
+    pub fn is_legacy_master_name(name: &str) -> bool {
+        name.strip_suffix(".flac").is_some_and(|hex| {
+            hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
     }
 
     /// `<cache>/<recording uuid>.<hex>.<extension>`: an exported file of `recording`, in the
@@ -247,12 +268,19 @@ mod tests {
         let parts = crate::PartsKey::of(&[hash()]);
         let master = MasterKey::of(&parts, 0.0, 1);
         let export = ExportKey::of(&master, "flac-48000-24", &Default::default(), 1);
-        assert_eq!(
-            layout.master(&master),
-            Path::new(&format!("/music/recordings/cache/{}.flac", master.hex()))
-        );
         let recording = RecordingId::new(uuid::Uuid::from_u128(7));
         let prefix = "00000000-0000-0000-0000-000000000007.";
+        assert_eq!(
+            layout.master(&recording, &master),
+            Path::new(&format!(
+                "/music/recordings/cache/{prefix}master.{}.flac",
+                master.hex()
+            ))
+        );
+        assert_eq!(
+            TakeLayout::master_prefix(&recording),
+            format!("{prefix}master.")
+        );
         assert_eq!(
             layout.export(&recording, &export, "mp3"),
             Path::new(&format!(
@@ -265,6 +293,25 @@ mod tests {
             TakeLayout::export_file_name(&recording, &export, "flac"),
             format!("{prefix}{}.flac", export.hex())
         );
+    }
+
+    #[test]
+    fn only_a_name_of_64_lower_case_hex_and_flac_is_a_legacy_master() {
+        let hex = "ab".repeat(32);
+        assert!(TakeLayout::is_legacy_master_name(&format!("{hex}.flac")));
+        for name in [
+            format!("{hex}.mp3"),
+            format!("{hex}.flac.part"),
+            format!(".{hex}.flac"),
+            format!("x{hex}.flac"),
+            format!("{}.flac", "AB".repeat(32)),
+            format!("{}.flac", "ab".repeat(31)),
+            format!("{hex}ab.flac"),
+            format!("{}.{hex}.flac", "00000000-0000-0000-0000-000000000007"),
+            format!("00000000-0000-0000-0000-000000000007.master.{hex}.flac"),
+        ] {
+            assert!(!TakeLayout::is_legacy_master_name(&name), "{name}");
+        }
     }
 
     #[test]

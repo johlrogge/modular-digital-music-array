@@ -108,13 +108,17 @@ fn expected(fixture: &Fixture, normalize: Normalize) -> (Gain, MasterKey, Vec<i3
     (gain, master, normalized)
 }
 
-/// The file names in `cache/` that are masters (named by a master key alone).
+/// The file names in `cache/` that are masters of the recording.
 fn masters(fixture: &Fixture) -> Vec<String> {
-    let prefix = TakeLayout::export_prefix(&id());
+    masters_of(fixture, &id())
+}
+
+fn masters_of(fixture: &Fixture, recording: &RecordingId) -> Vec<String> {
+    let prefix = TakeLayout::master_prefix(recording);
     fixture
         .cache_names()
         .into_iter()
-        .filter(|name| !name.starts_with(&prefix) && !name.starts_with('.'))
+        .filter(|name| name.starts_with(&prefix))
         .collect()
 }
 
@@ -223,7 +227,10 @@ fn the_export_decodes_to_the_normalized_concatenation_and_carries_its_tags_and_c
     let export = fixture.cached(&done.file_name);
     assert_eq!(done.bytes.bytes(), fs::metadata(&export).unwrap().len());
     // The master and the export, and nothing else: no staging file is left.
-    let mut names = vec![done.file_name.clone(), format!("{}.flac", master.hex())];
+    let mut names = vec![
+        done.file_name.clone(),
+        TakeLayout::master_file_name(&id(), &master),
+    ];
     names.sort();
     assert_eq!(fixture.cache_names(), names);
 
@@ -258,7 +265,7 @@ fn a_none_normalized_flac_export_at_the_master_shape_is_bit_exact_with_the_parts
     // The master is the parts too.
     let master = MasterKey::of(&PartsKey::of(&the_takes()), 0.0, RENDER_VERSION);
     assert_eq!(
-        decode(&fixture.layout.master(&master)),
+        decode(&fixture.layout.master(&id(), &master)),
         fixture.all_samples()
     );
 }
@@ -401,6 +408,82 @@ fn another_recordings_export_is_left_alone() {
 }
 
 #[test]
+fn a_new_master_replaces_the_recordings_older_one_and_leaves_other_recordings_masters() {
+    let fixture = Fixture::new();
+    let job = fixture.job();
+    let other = RecordingId::new(uuid::Uuid::from_u128(9));
+    let other_master = fixture.cached(&format!(
+        "{}{}.flac",
+        TakeLayout::master_prefix(&other),
+        "ab".repeat(32)
+    ));
+    fs::create_dir_all(fixture.layout.cache()).unwrap();
+    fs::write(&other_master, b"someone else's master").unwrap();
+
+    run(&job, &request(SHARE, peak(-3.0))).unwrap();
+    let (_, first, _) = expected(&fixture, peak(-3.0));
+    assert_eq!(
+        masters(&fixture),
+        [TakeLayout::master_file_name(&id(), &first)]
+    );
+
+    run(&job, &request(SHARE, peak(-6.0))).unwrap();
+    let (_, second, _) = expected(&fixture, peak(-6.0));
+    assert_ne!(first, second);
+    assert_eq!(
+        masters(&fixture),
+        [TakeLayout::master_file_name(&id(), &second)],
+        "the first master is gone, the one just made is kept"
+    );
+    assert_eq!(fs::read(&other_master).unwrap(), b"someone else's master");
+    assert_eq!(masters_of(&fixture, &other).len(), 1);
+}
+
+#[test]
+fn a_master_that_is_there_under_its_new_name_is_a_cache_hit() {
+    let fixture = Fixture::new();
+    let job = fixture.job();
+    let first = run(&job, &request(SHARE, peak(-3.0))).unwrap();
+    let master = masters(&fixture);
+    assert_eq!(master.len(), 1);
+    fs::remove_file(fixture.cached(&first.file_name)).unwrap();
+    let recorder = Recorder::default();
+
+    run_observed(&job, &request(SHARE, peak(-3.0)), &recorder).unwrap();
+
+    assert_eq!(
+        recorder.phases(),
+        [RenderPhase::Preparing, RenderPhase::Transcoding],
+        "found <uuid>.master.<key>.flac: not mastered again"
+    );
+    assert_eq!(masters(&fixture), master);
+}
+
+#[test]
+fn a_master_under_the_old_name_is_a_miss_and_is_rendered_again_under_the_new_one() {
+    let fixture = Fixture::new();
+    let (_, key, samples) = expected(&fixture, peak(-3.0));
+    fs::create_dir_all(fixture.layout.cache()).unwrap();
+    let legacy = fixture.cached(&format!("{}.flac", key.hex()));
+    fs::write(&legacy, b"not audio").unwrap();
+    let recorder = Recorder::default();
+
+    let done = run_observed(&fixture.job(), &request(SHARE, peak(-3.0)), &recorder).unwrap();
+
+    assert!(recorder.phases().contains(&RenderPhase::Mastering));
+    assert_eq!(
+        masters(&fixture),
+        [TakeLayout::master_file_name(&id(), &key)]
+    );
+    assert_eq!(decode(&fixture.layout.master(&id(), &key)), samples);
+    assert_eq!(decode(&fixture.cached(&done.file_name)), samples);
+    assert!(
+        legacy.exists(),
+        "the start-up sweep removes it, not a render"
+    );
+}
+
+#[test]
 fn each_input_of_the_keys_changes_them_and_nothing_else_does() {
     let fixture = Fixture::new();
     let job = fixture.job();
@@ -432,8 +515,9 @@ fn each_input_of_the_keys_changes_them_and_nothing_else_does() {
             assert_ne!(key, other, "{name} and {other_name}");
         }
     }
-    // The wav and the mp3 are made from the master of -3 dB: three masters, not seven.
-    assert_eq!(masters(&fixture).len(), 3);
+    // The wav and the mp3 are made from the master of -3 dB; the last render was of "none", so
+    // that is the one master the recording keeps.
+    assert_eq!(masters(&fixture).len(), 1);
 
     // The tags and the cover are in the key, one by one; the same ones again are not.
     let mut previous = key_of(SHARE, peak(-3.0));
@@ -499,7 +583,7 @@ fn each_input_of_the_keys_changes_them_and_nothing_else_does() {
         },
         true,
     );
-    assert_eq!(masters(&fixture).len(), 3, "the tags never touch a master");
+    assert_eq!(masters(&fixture).len(), 1, "the tags never touch a master");
 }
 
 // ---- the measurement -----------------------------------------------------------------------
@@ -587,7 +671,18 @@ fn a_changed_join_measures_again_and_makes_another_master() {
         measured(&fixture).unwrap().parts_key,
         PartsKey::of(&[take_hash(1)])
     );
-    assert_eq!(masters(&fixture).len(), 2);
+    assert_eq!(
+        masters(&fixture),
+        [TakeLayout::master_file_name(
+            &id(),
+            &MasterKey::of(
+                &PartsKey::of(&[take_hash(1)]),
+                after.gain.db(),
+                RENDER_VERSION
+            )
+        )],
+        "the master of the old join is gone"
+    );
     assert_eq!(
         decode(&fixture.cached(&after.file_name)).len(),
         fixture.parts[0].len()
@@ -841,6 +936,25 @@ fn a_part_that_cannot_be_rendered_from_is_named_with_the_reason() {
     let (take, reason) = reasons(&unstated);
     assert_eq!(take, take_hash(9));
     assert!(reason.contains("no facts"), "{reason}");
+}
+
+#[test]
+fn a_recording_whose_blob_is_missing_is_not_rendered_nor_served_from_its_cached_export() {
+    // A recording whose audio was freed (purged) and not yet restored: the render must refuse,
+    // and say which part, whether or not an export of it was made before.
+    let fixture = Fixture::new();
+    let job = fixture.job();
+    let first = run(&job, &request(SHARE, Normalize::None)).unwrap();
+    assert!(!first.cached);
+    assert!(fixture.cached(&first.file_name).is_file());
+
+    fs::remove_file(fixture.layout.take(&take_hash(1), StoredAs::Flac)).unwrap();
+    let error = failed(run(&job, &request(SHARE, Normalize::None)));
+    let RenderError::PartNotReady { take, reason } = error else {
+        panic!("expected PartNotReady, got {error:?}");
+    };
+    assert_eq!(take, take_hash(1));
+    assert!(reason.contains("not in the take store"), "{reason}");
 }
 
 #[test]

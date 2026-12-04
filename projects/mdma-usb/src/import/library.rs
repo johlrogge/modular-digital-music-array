@@ -21,8 +21,21 @@ pub trait RecordingsLibrary: Send + Sync {
     /// The takes of the recordings layer with their imports; with a `device`, only the takes it
     /// imported, each with that device's imports.
     fn list_takes(&self, device: Option<&SourceDevice>) -> Result<Vec<TakeRow>, LibraryError>;
-    /// Every recording, with its parts in chain order.
+    /// Every active recording (not binned, not purged), with its parts in chain order.
     fn list_recordings(&self) -> Result<Vec<RecordingInfo>, LibraryError>;
+    /// The recordings `list_recordings` hides: the binned and the purged ones, each with its
+    /// `state` (ADR-039 §11).
+    fn list_binned_recordings(&self) -> Result<Vec<RecordingInfo>, LibraryError>;
+    /// Every recording, whatever its state: the binned and purged ones first, then the active.
+    ///
+    /// The binned list is asked **first** on purpose: a library from before the bin cannot parse
+    /// that request and fails here, before anything is written on the strength of a list that
+    /// would show a binned recording as active.
+    fn list_all_recordings(&self) -> Result<Vec<RecordingInfo>, LibraryError> {
+        let mut all = self.list_binned_recordings()?;
+        all.extend(self.list_recordings()?);
+        Ok(all)
+    }
     /// Write `facts` about `subject` to the recordings layer, as one batch: all of them or none.
     fn write(&self, subject: Subject, facts: Vec<ServiceValue>) -> Result<(), LibraryError>;
     /// As [`write`](Self::write), for facts a person stated (a recording's title): written as
@@ -74,6 +87,12 @@ impl RecordingsLibrary for IpcLibrary {
             .map_err(|e| LibraryError(e.to_string()))
     }
 
+    fn list_binned_recordings(&self) -> Result<Vec<RecordingInfo>, LibraryError> {
+        self.client
+            .list_binned_recordings()
+            .map_err(|e| LibraryError(e.to_string()))
+    }
+
     fn write(&self, subject: Subject, facts: Vec<ServiceValue>) -> Result<(), LibraryError> {
         self.client
             .write_subject_facts(LayerName::Recordings, &subject, facts, &self.source)
@@ -119,6 +138,8 @@ pub mod fake {
         asks: Vec<String>,
         fail_writes: bool,
         fail_reads: bool,
+        /// A library from before the bin: it cannot parse `ListBinnedRecordings`.
+        fail_binned_reads: bool,
     }
 
     pub struct FakeLibrary {
@@ -191,6 +212,11 @@ pub mod fake {
         pub fn fail_reads(&self, fail: bool) {
             self.state().fail_reads = fail;
         }
+
+        /// Make only the binned list fail, as an old library's does.
+        pub fn fail_binned_reads(&self, fail: bool) {
+            self.state().fail_binned_reads = fail;
+        }
     }
 
     impl RecordingsLibrary for FakeLibrary {
@@ -217,6 +243,17 @@ pub mod fake {
                 }
             }
             Ok(self.projection().recordings())
+        }
+
+        fn list_binned_recordings(&self) -> Result<Vec<RecordingInfo>, LibraryError> {
+            {
+                let mut state = self.state();
+                state.asks.push("list_binned_recordings".to_string());
+                if state.fail_reads || state.fail_binned_reads {
+                    return Err(LibraryError("the library is down".into()));
+                }
+            }
+            Ok(self.projection().binned_recordings())
         }
 
         fn write(&self, subject: Subject, facts: Vec<ServiceValue>) -> Result<(), LibraryError> {

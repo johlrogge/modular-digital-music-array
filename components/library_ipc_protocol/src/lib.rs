@@ -677,6 +677,34 @@ pub struct RecordingInfo {
     /// (`recordings.measurements`). Absent from a node that does not fold it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub measurements: Option<RecordingMeasurements>,
+    /// Where it is in its life: active, in the bin, or purged (the folded `library.lifecycle`
+    /// fact, ADR-039 §11). Absent from a node that does not fold it, and then active.
+    #[serde(default, skip_serializing_if = "RecordingState::is_active")]
+    pub state: RecordingState,
+}
+
+/// Where a recording is in its life, as the fold of its `library.lifecycle` facts says.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordingState {
+    /// Listed and usable: never binned, or restored since.
+    #[default]
+    Active,
+    /// In the bin: hidden from `ListRecordings`, listed by `ListBinnedRecordings`; nothing deleted.
+    Binned,
+    /// Its audio was deleted for good: hidden like a binned one; a restore can re-import it only
+    /// if the original card still holds the files.
+    Purged,
+    /// A state a newer node reports that this client does not know. Never treated as active:
+    /// a client shows it as it is and writes nothing about the recording.
+    #[serde(other)]
+    Unknown,
+}
+
+impl RecordingState {
+    pub fn is_active(&self) -> bool {
+        *self == RecordingState::Active
+    }
 }
 
 impl RecordingInfo {
@@ -1054,11 +1082,18 @@ pub enum LibraryRequest {
         source: FactSource,
     },
 
-    /// Every recording of the recordings layer, newest recorded first, then by id.
+    /// Every active recording of the recordings layer (not binned, not purged), newest recorded
+    /// first, then by id.
     /// Answered with `Recordings`; a node without the layer answers `LayerAbsent`.
     ListRecordings,
 
-    /// One recording. Answered with `Recording`, or `RecordingNotFound`.
+    /// The recordings `ListRecordings` hides: the binned and the purged ones, each with its
+    /// `state` (ADR-039 §11), in the same order. A request of its own: a node that predates the
+    /// bin cannot parse it, so it never answers a bin view with the live recordings. Answered
+    /// with `Recordings`.
+    ListBinnedRecordings,
+
+    /// One recording, whatever its state. Answered with `Recording`, or `RecordingNotFound`.
     GetRecording { id: RecordingId },
 
     /// The takes of the recordings layer, by hash, each with its imports. With a `device`,
@@ -1961,6 +1996,71 @@ mod tests {
             }
             other => panic!("expected ListTakes with a device, got {other:?}"),
         }
+    }
+
+    /// The requests of the last released library, from before the bin, as its serde reads them.
+    #[derive(Debug, Deserialize)]
+    #[serde(tag = "type")]
+    #[allow(dead_code)]
+    enum PreBinLibraryRequest {
+        ListRecordings,
+        GetRecording { id: RecordingId },
+        ListTakes,
+    }
+
+    #[test]
+    fn list_binned_recordings_is_a_request_of_its_own_that_an_old_library_rejects() {
+        let wire = r#"{"type":"ListBinnedRecordings"}"#;
+        let parsed = parse_request(wire.as_bytes()).unwrap();
+        assert!(matches!(parsed, LibraryRequest::ListBinnedRecordings));
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), wire);
+        let error = serde_json::from_str::<PreBinLibraryRequest>(wire).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("unknown variant `ListBinnedRecordings`"),
+            "{error}"
+        );
+        // What that library does read is unchanged.
+        for old in [r#"{"type":"ListRecordings"}"#, r#"{"type":"ListTakes"}"#] {
+            serde_json::from_str::<PreBinLibraryRequest>(old).unwrap();
+            parse_request(old.as_bytes()).unwrap();
+        }
+    }
+
+    fn bare_recording(extra: &str) -> String {
+        format!(
+            r#"{{"id":"1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9","recorded":null,"origin":null,"parts":[],"duration_ms":null,"continuation_missing":false{extra}}}"#
+        )
+    }
+
+    #[test]
+    fn a_recordings_state_is_active_when_absent_and_left_out_when_active() {
+        let bare: RecordingInfo = serde_json::from_str(&bare_recording("")).unwrap();
+        assert_eq!(bare.state, RecordingState::Active);
+        let json = serde_json::to_value(&bare).unwrap();
+        assert!(json.get("state").is_none(), "{json}");
+        for (state, word) in [
+            (RecordingState::Binned, "binned"),
+            (RecordingState::Purged, "purged"),
+        ] {
+            let recording = RecordingInfo {
+                state,
+                ..bare.clone()
+            };
+            let json = serde_json::to_value(&recording).unwrap();
+            assert_eq!(json["state"], word);
+            let back: RecordingInfo = serde_json::from_value(json).unwrap();
+            assert_eq!(back.state, state);
+        }
+    }
+
+    #[test]
+    fn a_state_a_newer_node_reports_reads_as_unknown_and_is_not_active() {
+        let read: RecordingInfo =
+            serde_json::from_str(&bare_recording(r#","state":"archived""#)).unwrap();
+        assert_eq!(read.state, RecordingState::Unknown);
+        assert!(!read.state.is_active());
     }
 
     #[test]

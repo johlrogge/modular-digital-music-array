@@ -15,6 +15,7 @@ use pretty_assertions::assert_eq;
 use recordings_facts::{RecordedReading, RecordingParts, RecordingsFact};
 use recordings_protocol::{CurrentTake, Phase};
 use removable_media::Filesystem;
+use std::fs;
 use std::sync::mpsc;
 
 const ALL_STEPS: [Step; 7] = [
@@ -270,7 +271,12 @@ fn the_card_is_compared_with_this_cards_imports_and_the_wav_index_with_everyones
     finished(run(&rig));
     assert_eq!(
         rig.library.asks(),
-        ["list_takes device", "list_takes all", "list_recordings"]
+        [
+            "list_takes device",
+            "list_takes all",
+            "list_binned_recordings",
+            "list_recordings"
+        ]
     );
 }
 
@@ -293,6 +299,46 @@ fn running_it_again_copies_nothing_and_writes_nothing() {
     assert_eq!(rig.library.lines(), projection_lines);
     assert_eq!(rig.takes_on_disk().len(), 4);
     assert_eq!(rig.admin_log(), ["mount sda1", "unmount sda1"]);
+}
+
+#[test]
+fn a_card_whose_recordings_are_binned_or_purged_imports_nothing_and_says_which_it_left() {
+    // The bin touches no import record or take: the card is still imported, so it is not new,
+    // and the chains of the recordings in the bin are left alone, each reported.
+    let rig = Rig::new(&two_recordings());
+    finished(run(&rig));
+    let recordings = rig.library.projection().recordings();
+    for (recording, state) in recordings.iter().zip([
+        music_facts::Lifecycle::Binned,
+        music_facts::Lifecycle::Purged,
+    ]) {
+        rig.library
+            .write_user_edit(
+                Subject::Recording(recording.id),
+                vec![state.encode().unwrap()],
+            )
+            .unwrap();
+    }
+    assert_eq!(rig.library.projection().recordings(), vec![]);
+    let writes = rig.library.writes().len();
+
+    let probe = Probe::default();
+    let summary = finished(rig.importer.run_once(&rig.target, &rig.control, &probe));
+    assert_eq!(
+        (summary.takes_done, summary.takes_known, summary.bytes_done),
+        (0, 0, ByteSize::new(0))
+    );
+    // In the card's order: the first recording (purged), then the lone take (binned).
+    assert_eq!(
+        summary.skipped,
+        [
+            skipped("260314_0098.wav", recordings[1].id, SkipReason::Purged),
+            skipped("260314_0102.wav", recordings[0].id, SkipReason::Binned),
+        ]
+    );
+    assert_eq!(probe.steps(), vec![], "nothing was copied");
+    assert_eq!(rig.library.writes().len(), writes, "nothing was written");
+    assert_eq!(rig.library.projection().binned_recordings().len(), 2);
 }
 
 #[test]
@@ -1073,16 +1119,23 @@ fn a_status_request_during_the_import_asks_the_admin_service_for_no_mount() {
         rig.table.clone(),
         device_registry::RegistryStore::new(registry_dir.path().join("registry.json")),
         Arc::<crate::register::testing::FixedMint>::default(),
-        rig.supervisor(),
-        crate::metadata::MetadataWriter::new(rig.library.clone(), rig.layout()),
-        crate::render::worker::RenderSupervisor::new(
-            Arc::new(crate::render::RenderJob::new(
+        crate::handlers::RecordingsHandlers {
+            imports: rig.supervisor(),
+            metadata: crate::metadata::MetadataWriter::new(rig.library.clone(), rig.layout()),
+            bin: crate::bin::RecordingBin::new(
                 rig.library.clone(),
                 rig.layout(),
-                crate::render::testing::quiet(),
-            )),
-            Arc::clone(&rig.slot),
-        ),
+                Arc::clone(&rig.slot),
+            ),
+            renders: crate::render::worker::RenderSupervisor::new(
+                Arc::new(crate::render::RenderJob::new(
+                    rig.library.clone(),
+                    rig.layout(),
+                    crate::render::testing::quiet(),
+                )),
+                Arc::clone(&rig.slot),
+            ),
+        },
     );
     let answers: Arc<Mutex<Vec<Answer>>> = Arc::default();
     let seen = Arc::clone(&answers);
@@ -1245,6 +1298,10 @@ impl RecordingsLibrary for SlowLibrary {
 
     fn list_recordings(&self) -> Result<Vec<RecordingInfo>, LibraryError> {
         self.inner.list_recordings()
+    }
+
+    fn list_binned_recordings(&self) -> Result<Vec<RecordingInfo>, LibraryError> {
+        self.inner.list_binned_recordings()
     }
 
     fn write(&self, subject: Subject, facts: Vec<ServiceValue>) -> Result<(), LibraryError> {
@@ -1848,6 +1905,609 @@ fn the_card_is_unmounted_before_the_poll_thread_is_told_it_is_given_back() {
         assert!(rig.control.is_running(), "the run itself is not over");
         drop(running);
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Recordings in the bin, and the restore of a purged one (ADR-039 §11)
+
+fn restore(rig: &Rig, id: RecordingId, probe: &Probe) -> ImportStatus {
+    rig.importer
+        .run_restore(&rig.target, id, &rig.control, probe)
+}
+
+fn skipped(
+    first_part: &str,
+    recording: RecordingId,
+    reason: SkipReason,
+) -> recordings_protocol::SkippedChain {
+    recordings_protocol::SkippedChain {
+        first_part: first_part.into(),
+        recording,
+        reason,
+    }
+}
+
+/// What the library was told after the `from`th write: the kind of entity and the keys.
+fn writes_since(rig: &Rig, from: usize) -> Vec<(&'static str, Vec<String>)> {
+    rig.library.writes()[from..]
+        .iter()
+        .map(|write| (kind(&write.entity), write.keys.clone()))
+        .collect()
+}
+
+/// A card of the two full files of a recording; its tail is added by the test.
+fn two_full_files() -> Vec<CardFileSpec> {
+    vec![
+        CardFileSpec::new("260314_0098.wav", FULL_FRAMES, 1, 0),
+        CardFileSpec::new("260314_0099.wav", FULL_FRAMES, 2, 1),
+    ]
+}
+
+fn tail() -> CardFileSpec {
+    CardFileSpec::new("260314_0100.wav", 2_400, 3, 2)
+}
+
+#[test]
+fn a_binned_recordings_chain_is_not_imported_and_its_new_continuation_is_not_added() {
+    let rig = Rig::new(&two_full_files());
+    finished(run(&rig));
+    let id = recording_id(&rig, "260314_0098.wav");
+    assert_eq!(parts_of(&rig, id).len(), 2);
+    state_fact(&rig, id, music_facts::Lifecycle::Binned);
+    // The recorder's tail of the recording arrives on the card.
+    write_card_file(rig.card.path(), &tail());
+    let (writes, blobs) = (rig.library.writes().len(), rig.takes_on_disk());
+
+    let probe = Probe::default();
+    let summary = finished(rig.importer.run_once(&rig.target, &rig.control, &probe));
+    assert_eq!((summary.takes_done, summary.takes_known), (0, 0));
+    assert_eq!(
+        summary.skipped,
+        [skipped("260314_0098.wav", id, SkipReason::Binned)]
+    );
+    // Not a byte copied, not a fact written, and the hidden recording has the parts it had.
+    assert_eq!(probe.steps(), vec![]);
+    assert_eq!(rig.library.writes().len(), writes);
+    assert_eq!(rig.takes_on_disk(), blobs);
+    assert_eq!(parts_of(&rig, id).len(), 2);
+    assert!(imports_by_device_and_name(&rig)
+        .iter()
+        .all(|((_, name), _)| name != "260314_0100.wav"));
+    // The status said so while it ran, too.
+    assert_eq!(probe.progress()[0].skipped, summary.skipped);
+    assert_eq!(rig.staging_on_disk(), Vec::<String>::new());
+}
+
+#[test]
+fn a_purged_recordings_chain_is_not_imported_either_and_its_known_takes_are_not_copied_back() {
+    let rig = Rig::new(&two_recordings());
+    finished(run(&rig));
+    let id = recording_id(&rig, "260314_0098.wav");
+    purge(&rig, id);
+    let (writes, blobs) = (rig.library.writes().len(), rig.takes_on_disk());
+    assert_eq!(blobs.len(), 1, "only the other recording's take is left");
+
+    let probe = Probe::default();
+    let summary = finished(rig.importer.run_once(&rig.target, &rig.control, &probe));
+    // A normal import knows the purged takes by their import records and copies none of them.
+    assert_eq!((summary.takes_done, summary.takes_known), (0, 1));
+    assert_eq!(
+        summary.skipped,
+        [skipped("260314_0098.wav", id, SkipReason::Purged)]
+    );
+    assert_eq!(probe.steps(), vec![]);
+    assert_eq!(rig.library.writes().len(), writes);
+    assert_eq!(rig.takes_on_disk(), blobs);
+    assert_eq!(
+        state_of(&rig, id),
+        library_ipc_protocol::RecordingState::Purged
+    );
+}
+
+#[test]
+fn a_selected_take_of_a_skipped_chain_copies_nothing_and_says_why() {
+    let rig = Rig::new(&two_recordings());
+    finished(run(&rig));
+    let id = recording_id(&rig, "260314_0098.wav");
+    state_fact(&rig, id, music_facts::Lifecycle::Binned);
+    let writes = rig.library.writes().len();
+    let summary = finished(run_recording(&rig, "260314_0099", &Probe::default()));
+    assert_eq!(summary.takes_done, 0);
+    assert_eq!(
+        summary.skipped,
+        [skipped("260314_0098.wav", id, SkipReason::Binned)]
+    );
+    assert_eq!(rig.library.writes().len(), writes);
+}
+
+#[test]
+fn a_copy_of_a_take_of_a_binned_recording_is_not_added_to_it_or_made_a_recording_of_its_own() {
+    let rig = Rig::new(&two_recordings());
+    finished(run(&rig));
+    let lone = recording_id(&rig, "260314_0102.wav");
+    state_fact(&rig, lone, music_facts::Lifecycle::Binned);
+    // The very same audio under another name: no import record knows it, so the planner cannot
+    // tell, and only the copy shows it is a take that the bin holds.
+    write_card_file(
+        rig.card.path(),
+        &CardFileSpec::new("260314_0300.wav", 3_000, 4, 900),
+    );
+    let recordings = all_recordings(&rig).len();
+    let parts = parts_of(&rig, lone);
+
+    let probe = Probe::default();
+    let summary = finished(rig.importer.run_once(&rig.target, &rig.control, &probe));
+    // The lone take's own chain is skipped by the plan; the copy of it, by the finishing stage.
+    assert_eq!(
+        summary.skipped,
+        [
+            skipped("260314_0102.wav", lone, SkipReason::Binned),
+            skipped("260314_0300.wav", lone, SkipReason::Binned),
+        ]
+    );
+    assert_eq!(
+        all_recordings(&rig).len(),
+        recordings,
+        "no recording of its own"
+    );
+    assert_eq!(
+        parts_of(&rig, lone),
+        parts,
+        "and none added to the binned one"
+    );
+    // It was copied and found stored: nothing was encoded or stored again.
+    assert!(!probe.steps_of("260314_0300.wav").contains(&Step::Stored));
+    assert_eq!(rig.staging_on_disk(), Vec::<String>::new());
+    // The card file is imported all the same, so the next run knows it and skips it by the plan.
+    let again = finished(run(&rig));
+    assert_eq!(
+        again.skipped.len(),
+        2,
+        "both chains are skipped by the plan now"
+    );
+    assert_eq!(all_recordings(&rig).len(), recordings);
+}
+
+#[test]
+fn a_copy_of_a_purged_recordings_take_does_not_bring_its_audio_back_as_a_new_recording() {
+    let rig = Rig::new(&two_recordings());
+    finished(run(&rig));
+    let lone = recording_id(&rig, "260314_0102.wav");
+    purge(&rig, lone);
+    write_card_file(
+        rig.card.path(),
+        &CardFileSpec::new("260314_0300.wav", 3_000, 4, 900),
+    );
+    let (blobs, recordings) = (rig.takes_on_disk().len(), all_recordings(&rig).len());
+
+    let probe = Probe::default();
+    let summary = finished(rig.importer.run_once(&rig.target, &rig.control, &probe));
+    // The same audio under another name: the library knows the take of it, whose recording is
+    // purged. Nothing is encoded or stored, no recording is made, and the chain is reported.
+    assert_eq!(summary.takes_done, 0);
+    assert_eq!(
+        summary.skipped,
+        [
+            skipped("260314_0102.wav", lone, SkipReason::Purged),
+            skipped("260314_0300.wav", lone, SkipReason::Purged),
+        ]
+    );
+    let steps = probe.steps_of("260314_0300.wav");
+    assert!(!steps.contains(&Step::Encoded) && !steps.contains(&Step::Stored));
+    assert_eq!(rig.takes_on_disk().len(), blobs, "no blob came back");
+    assert_eq!(all_recordings(&rig).len(), recordings);
+    assert_eq!(
+        state_of(&rig, lone),
+        library_ipc_protocol::RecordingState::Purged
+    );
+    assert_eq!(rig.staging_on_disk(), Vec::<String>::new());
+}
+
+#[test]
+fn a_known_audio_that_comes_out_as_another_take_fails_the_part_instead_of_diverging() {
+    let lone = || CardFileSpec::new("260314_0300.wav", 3_000, 4, 900);
+    // The WAV's hash, as the encoder of this node states it.
+    let reference = Rig::new(&[lone()]);
+    finished(run(&reference));
+    let wav = reference.library.take_infos()[0]
+        .1
+        .encoded_from
+        .clone()
+        .expect("an encoded take names its WAV");
+
+    // A library that holds a take of that WAV, under a hash this encoder does not make (the
+    // encoder changed since), whose blob is not in the store.
+    let rig = Rig::new(&[lone()]);
+    let old = music_primitives::CanonicalHash::from_sha256([7; 32]);
+    let info = recordings_facts::TakeInfo {
+        stored: StoredAs::Flac,
+        stored_bytes: 1,
+        encoded_from: Some(wav),
+        pcm_hash: None,
+        format: None,
+        frames: None,
+        refusal: None,
+    };
+    rig.library
+        .write(Subject::Content(old), vec![info.encode().unwrap()])
+        .unwrap();
+
+    let summary = finished(run(&rig));
+    assert_eq!(summary.takes_done, 0);
+    assert_eq!(summary.failed.len(), 1, "{:?}", summary.failed);
+    assert_eq!(summary.failed[0].name, "260314_0300.wav");
+    assert!(
+        summary.failed[0]
+            .cause
+            .contains(recordings_protocol::ENCODER_CHANGED),
+        "{:?}",
+        summary.failed
+    );
+    // No recording was made of it, now or on the next run: the part fails the same way.
+    assert_eq!(all_recordings(&rig).len(), 0);
+    let again = finished(run(&rig));
+    assert_eq!(again.failed.len(), 1);
+    assert_eq!(all_recordings(&rig).len(), 0);
+    assert_eq!(rig.staging_on_disk(), Vec::<String>::new());
+}
+
+#[test]
+fn a_copy_of_an_active_recordings_lost_blob_is_stored_into_that_recording_not_a_duplicate() {
+    let rig = Rig::new(&two_recordings());
+    finished(run(&rig));
+    let lone = recording_id(&rig, "260314_0102.wav");
+    let parts = parts_of(&rig, lone);
+    // The blob is lost (the recording is still active): the same audio comes on the card again.
+    remove_blob(&rig, &parts[0]);
+    write_card_file(
+        rig.card.path(),
+        &CardFileSpec::new("260314_0300.wav", 3_000, 4, 900),
+    );
+    let (blobs, recordings) = (rig.takes_on_disk().len(), all_recordings(&rig).len());
+
+    let probe = Probe::default();
+    let summary = finished(rig.importer.run_once(&rig.target, &rig.control, &probe));
+    // The audio is not a duplicate of a stored take (there is no file), so it is stored; and the
+    // take it comes out as is the recording's, so the copy belongs to that recording.
+    assert_eq!((summary.takes_done, summary.skipped), (1, vec![]));
+    assert!(probe.steps_of("260314_0300.wav").contains(&Step::Stored));
+    assert_eq!(rig.takes_on_disk().len(), blobs + 1);
+    assert!(rig.layout().take(&parts[0], StoredAs::Flac).exists());
+    assert_eq!(
+        all_recordings(&rig).len(),
+        recordings,
+        "no duplicate recording"
+    );
+    assert_eq!(parts_of(&rig, lone), parts);
+    let owners: Vec<_> = rig
+        .library
+        .projection()
+        .takes(None)
+        .into_iter()
+        .filter(|row| row.take == parts[0])
+        .map(|row| row.recordings)
+        .collect();
+    assert_eq!(owners, [vec![lone]]);
+}
+
+#[test]
+fn a_purged_restore_copies_every_part_back_into_the_same_recording_and_states_restored_last() {
+    let rig = Rig::new(&two_recordings());
+    finished(run(&rig));
+    let id = recording_id(&rig, "260314_0098.wav");
+    let parts = parts_of(&rig, id);
+    purge(&rig, id);
+    assert_eq!(rig.takes_on_disk().len(), 1);
+    let before = rig.library.writes().len();
+
+    let probe = Probe::default();
+    let summary = finished(restore(&rig, id, &probe));
+    assert_eq!(
+        (summary.takes_done, summary.takes_known, summary.restoring),
+        (3, 0, Some(id))
+    );
+    assert_eq!(summary.selection, None);
+    assert_eq!(summary.failed, vec![]);
+    assert_eq!(summary.skipped, vec![]);
+    // The same recording, with the same takes, whose blobs are all there again.
+    assert_eq!(parts_of(&rig, id), parts);
+    for take in &parts {
+        assert!(rig.layout().take(take, StoredAs::Flac).exists(), "{take}");
+    }
+    assert_eq!(rig.takes_on_disk().len(), 4);
+    assert_eq!(
+        state_of(&rig, id),
+        library_ipc_protocol::RecordingState::Active
+    );
+    assert_eq!(all_recordings(&rig).len(), 2, "no recording was made");
+    // The take facts, then `Restored`, which is the last thing written and the only fact about
+    // the recording: its parts, origin and the rest were never removed.
+    let written = writes_since(&rig, before);
+    assert_eq!(
+        written.iter().map(|(kind, _)| *kind).collect::<Vec<_>>(),
+        ["take", "take", "take", "recording"]
+    );
+    assert_eq!(written[3].1, ["library.lifecycle".to_string()]);
+    // The rest of the card was not touched.
+    assert_eq!(probe.steps_of("260314_0102.wav"), vec![]);
+    assert_eq!(rig.staging_on_disk(), Vec::<String>::new());
+    // The card was taken once more, read once and given back.
+    assert_eq!(rig.admin_log()[2..], ["mount sda1", "unmount sda1"]);
+}
+
+#[test]
+fn a_restore_copies_only_the_takes_whose_blob_is_missing() {
+    let rig = Rig::new(&two_recordings());
+    finished(run(&rig));
+    let id = recording_id(&rig, "260314_0098.wav");
+    let parts = parts_of(&rig, id);
+    // Purged, with one blob that did not go (or came back by itself).
+    remove_blob(&rig, &parts[1]);
+    state_fact(&rig, id, music_facts::Lifecycle::Purged);
+
+    let summary = finished(restore(&rig, id, &Probe::default()));
+    assert_eq!((summary.takes_done, summary.takes_known), (1, 2));
+    assert!(rig.layout().take(&parts[1], StoredAs::Flac).exists());
+    assert_eq!(
+        state_of(&rig, id),
+        library_ipc_protocol::RecordingState::Active
+    );
+}
+
+#[test]
+fn a_restore_adds_nothing_to_the_recording_a_new_continuation_included() {
+    let rig = Rig::new(&two_full_files());
+    finished(run(&rig));
+    let id = recording_id(&rig, "260314_0098.wav");
+    purge(&rig, id);
+    write_card_file(rig.card.path(), &tail());
+
+    let summary = finished(restore(&rig, id, &Probe::default()));
+    assert_eq!(summary.takes_done, 2, "the tail is not one of its parts");
+    assert_eq!(parts_of(&rig, id).len(), 2);
+    assert!(imports_by_device_and_name(&rig)
+        .iter()
+        .all(|((_, name), _)| name != "260314_0100.wav"));
+    // A normal import now takes the tail into the restored (active) recording.
+    let summary = finished(run(&rig));
+    assert_eq!(summary.takes_done, 1);
+    assert_eq!(parts_of(&rig, id).len(), 3);
+}
+
+#[test]
+fn a_restore_stopped_anywhere_before_restored_leaves_the_recording_purged_and_a_rerun_completes() {
+    for crash_at in FIRST_RECORDING_PARTS {
+        let rig = Rig::new(&two_recordings());
+        finished(run(&rig));
+        let id = recording_id(&rig, "260314_0098.wav");
+        let parts = parts_of(&rig, id);
+        purge(&rig, id);
+
+        // The run ends as a crash does, after the take facts of `crash_at` are written.
+        let (status, _) = run_restore_aborting(&rig, id, crash_at);
+        assert_eq!(
+            failed(status).0.to_string(),
+            "the import was aborted by a test"
+        );
+        assert_eq!(
+            state_of(&rig, id),
+            library_ipc_protocol::RecordingState::Purged,
+            "{crash_at}"
+        );
+        // The facts stated so far agree with the store: a take whose facts were written (the
+        // takes up to the one the run ended at) has its blob, since the blob comes first.
+        let crashed = FIRST_RECORDING_PARTS
+            .iter()
+            .position(|name| *name == crash_at)
+            .unwrap();
+        for take in &parts[..=crashed] {
+            assert!(
+                rig.layout().take(take, StoredAs::Flac).exists(),
+                "{crash_at}"
+            );
+        }
+        assert_eq!(
+            parts_of(&rig, id),
+            parts,
+            "the recording's parts were never touched"
+        );
+
+        // Running restore again finishes it, copying what is still missing and nothing else.
+        let probe = Probe::default();
+        let summary = finished(restore(&rig, id, &probe));
+        assert_eq!(summary.restoring, Some(id));
+        assert_eq!(
+            state_of(&rig, id),
+            library_ipc_protocol::RecordingState::Active,
+            "{crash_at}"
+        );
+        for take in &parts {
+            assert!(
+                rig.layout().take(take, StoredAs::Flac).exists(),
+                "{crash_at}"
+            );
+        }
+        assert_eq!(parts_of(&rig, id), parts);
+        assert_eq!(rig.staging_on_disk(), Vec::<String>::new());
+    }
+}
+
+/// A restore that ends as a crash does when the take facts of the file `take` are written.
+fn run_restore_aborting(rig: &Rig, id: RecordingId, take: &'static str) -> (ImportStatus, Probe) {
+    let probe = Probe::aborting_at(Step::TakeFactsWritten, take);
+    let status = restore(rig, id, &probe);
+    (status, probe)
+}
+
+#[test]
+fn a_part_that_fails_to_be_stated_leaves_the_recording_purged_and_a_rerun_completes() {
+    let rig = Rig::new(&two_recordings());
+    finished(run(&rig));
+    let id = recording_id(&rig, "260314_0098.wav");
+    let parts = parts_of(&rig, id);
+    purge(&rig, id);
+
+    let faulty = rig
+        .restarted()
+        .with_take_fault(|name| name == "260314_0099.wav");
+    let status = faulty.run_restore(&rig.target, id, &rig.control, &Probe::default());
+    let (error, progress) = failed(status);
+    let ImportError::NotRestored { recording, causes } = error else {
+        panic!("expected NotRestored, got {error:?}");
+    };
+    assert_eq!(recording, id);
+    assert_eq!(causes.len(), 1);
+    assert!(
+        causes[0].starts_with("260314_0099.wav: cannot state the take"),
+        "{causes:?}"
+    );
+    assert_eq!(progress.unwrap().restoring, Some(id));
+    assert_eq!(
+        state_of(&rig, id),
+        library_ipc_protocol::RecordingState::Purged
+    );
+    assert_eq!(parts_of(&rig, id), parts);
+
+    let summary = finished(restore(&rig, id, &Probe::default()));
+    assert_eq!(summary.restoring, Some(id));
+    assert_eq!(
+        state_of(&rig, id),
+        library_ipc_protocol::RecordingState::Active
+    );
+    for take in &parts {
+        assert!(rig.layout().take(take, StoredAs::Flac).exists());
+    }
+}
+
+#[test]
+fn a_restore_of_a_card_that_lacks_a_part_is_refused_by_name_and_nothing_is_written() {
+    let rig = Rig::new(&two_recordings());
+    finished(run(&rig));
+    let id = recording_id(&rig, "260314_0098.wav");
+    purge(&rig, id);
+    // The middle file is gone from the card: the recording cannot be whole again.
+    fs::remove_file(rig.card.path().join("MUSIC/260314_0099.wav")).unwrap();
+    let (writes, blobs) = (rig.library.writes().len(), rig.takes_on_disk());
+
+    let (error, progress) = failed(restore(&rig, id, &Probe::default()));
+    assert_eq!(
+        error,
+        ImportError::RestorePartsMissing {
+            recording: id,
+            missing: vec!["260314_0099.wav".into(), "260314_0100.wav".into()],
+        }
+    );
+    assert_eq!(progress, None);
+    // Never a half restore: not a byte copied, not a fact written.
+    assert_eq!(rig.library.writes().len(), writes);
+    assert_eq!(rig.takes_on_disk(), blobs);
+    assert_eq!(rig.staging_on_disk(), Vec::<String>::new());
+    assert_eq!(
+        state_of(&rig, id),
+        library_ipc_protocol::RecordingState::Purged
+    );
+
+    // A card with none of its files misses all three.
+    for name in ["260314_0098.wav", "260314_0100.wav"] {
+        fs::remove_file(rig.card.path().join("MUSIC").join(name)).unwrap();
+    }
+    let (error, _) = failed(restore(&rig, id, &Probe::default()));
+    let ImportError::RestorePartsMissing { missing, .. } = error else {
+        panic!("expected RestorePartsMissing, got {error:?}");
+    };
+    assert_eq!(missing, FIRST_RECORDING_PARTS.map(String::from));
+    assert_eq!(rig.library.writes().len(), writes);
+}
+
+#[test]
+fn a_restore_of_a_recording_that_is_not_purged_any_more_is_refused_and_writes_nothing() {
+    let rig = Rig::new(&two_recordings());
+    finished(run(&rig));
+    let id = recording_id(&rig, "260314_0098.wav");
+    let writes = rig.library.writes().len();
+    let (error, _) = failed(restore(&rig, id, &Probe::default()));
+    assert_eq!(error, ImportError::NotPurged { recording: id });
+    assert_eq!(rig.library.writes().len(), writes);
+}
+
+#[test]
+fn a_restore_does_not_need_the_card_for_a_part_whose_blob_survived() {
+    let rig = Rig::new(&two_recordings());
+    finished(run(&rig));
+    let id = recording_id(&rig, "260314_0098.wav");
+    let parts = parts_of(&rig, id);
+    // Only the first two blobs are gone; the third is still in the store, and its file is gone
+    // from the card.
+    state_fact(&rig, id, music_facts::Lifecycle::Purged);
+    remove_blob(&rig, &parts[0]);
+    remove_blob(&rig, &parts[1]);
+    fs::remove_file(rig.card.path().join("MUSIC/260314_0100.wav")).unwrap();
+
+    let summary = finished(restore(&rig, id, &Probe::default()));
+    assert_eq!(summary.takes_done, 2);
+    assert_eq!(
+        state_of(&rig, id),
+        library_ipc_protocol::RecordingState::Active
+    );
+    for take in &parts {
+        assert!(rig.layout().take(take, StoredAs::Flac).exists());
+    }
+}
+
+#[test]
+fn a_part_that_is_on_the_card_but_cannot_be_read_says_why_it_counts_as_missing() {
+    let rig = Rig::new(&two_recordings());
+    finished(run(&rig));
+    let id = recording_id(&rig, "260314_0098.wav");
+    purge(&rig, id);
+    // The middle file is damaged: not a WAV any more.
+    fs::write(rig.card.path().join("MUSIC/260314_0099.wav"), b"damaged").unwrap();
+
+    let (error, _) = failed(restore(&rig, id, &Probe::default()));
+    let ImportError::RestorePartsMissing { missing, .. } = error else {
+        panic!("expected RestorePartsMissing, got {error:?}");
+    };
+    assert!(
+        missing[0].starts_with("260314_0099.wav (it cannot be read from the card: "),
+        "{missing:?}"
+    );
+}
+
+#[test]
+fn a_restore_whose_audio_comes_out_as_another_take_is_refused_before_any_fact() {
+    let rig = Rig::new(&two_recordings());
+    finished(run(&rig));
+    let id = recording_id(&rig, "260314_0098.wav");
+    purge(&rig, id);
+    // The second part's card file now holds the first part's audio (the same name, length and
+    // time, so the plan cannot tell): the recording names the take of the old audio, and the
+    // copy comes out as another.
+    write_card_file(
+        rig.card.path(),
+        &CardFileSpec {
+            name: "260314_0099.wav",
+            wav: sine_wav(FULL_FRAMES, 1),
+            mtime: EVENING + 1,
+        },
+    );
+    let writes = rig.library.writes().len();
+    let (error, _) = failed(restore(&rig, id, &Probe::default()));
+    assert!(
+        matches!(error, ImportError::NotRestored { .. }),
+        "{error:?}"
+    );
+    assert_eq!(
+        writes_since(&rig, writes)
+            .iter()
+            .filter(|(kind, _)| *kind == "take")
+            .count(),
+        1,
+        "only the take that was copied right is stated"
+    );
+    assert_eq!(
+        state_of(&rig, id),
+        library_ipc_protocol::RecordingState::Purged
+    );
 }
 
 // ---------------------------------------------------------------------------------------------

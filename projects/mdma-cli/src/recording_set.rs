@@ -8,7 +8,7 @@
 
 use crate::ctx::Ctx;
 use crate::output::library_error;
-use crate::source::{recordings_call, source_with};
+use crate::source::{expect, recordings_call, source_with};
 use color_eyre::eyre::eyre;
 use color_eyre::Result;
 use hicli::Arg;
@@ -20,7 +20,7 @@ use recordings_facts::{
     CoverKind, RecordingArtist, RecordingCover, RecordingDate, RecordingDescription,
     RecordingGenre, RecordingTitle,
 };
-use recordings_protocol::{RecordingsRequest, RecordingsResponse};
+use recordings_protocol::RecordingsRequest;
 use source_protocol::Capability;
 use std::io::Read;
 use std::path::PathBuf;
@@ -64,7 +64,7 @@ impl FromStr for RecordingIdPrefix {
     }
 }
 
-/// The recording to change: the start of its id, as `mdma recordings list` shows it
+/// The recording: its id from `mdma recordings list` (the 8 characters after `id`), or enough of its start to be unique
 #[derive(Debug, Clone, PartialEq, Eq, Arg)]
 #[arg(positional = "ID")]
 pub(crate) struct RecordingRefArg(pub RecordingIdPrefix);
@@ -206,29 +206,29 @@ impl SetArgs {
     }
 }
 
-/// The one recording whose id starts with `prefix`.
-pub(crate) fn resolve(
-    recordings: &[RecordingInfo],
+/// The one recording whose id starts with `prefix`: the way every `mdma recordings` command that
+/// names a recording finds it.
+pub(crate) fn resolve<'a>(
+    recordings: &'a [RecordingInfo],
     prefix: &RecordingIdPrefix,
-) -> Result<RecordingId> {
-    let matching: Vec<RecordingId> = recordings
+) -> Result<&'a RecordingInfo> {
+    let matching: Vec<&RecordingInfo> = recordings
         .iter()
-        .map(|recording| recording.id)
-        .filter(|id| id.to_string().starts_with(prefix.as_str()))
+        .filter(|recording| recording.id.to_string().starts_with(prefix.as_str()))
         .collect();
     match matching.as_slice() {
-        [only] => Ok(*only),
+        [only] => Ok(only),
         [] => Err(eyre!(
             "no recording has an id starting with {}; `mdma recordings list` shows them",
             prefix.as_str()
         )),
         several => Err(eyre!(
-            "{} starts {} recordings ({}); give more of the id",
+            "{} starts {} recordings ({}); give more of the id, as `mdma recordings list` shows it",
             prefix.as_str(),
             several.len(),
             several
                 .iter()
-                .map(ToString::to_string)
+                .map(|recording| recording.id.to_string())
                 .collect::<Vec<_>>()
                 .join(", ")
         )),
@@ -291,17 +291,11 @@ pub(crate) fn set_on_node(
     id: RecordingId,
     fields: RecordingMetadata,
 ) -> Result<()> {
-    let response = recordings_call(source, name, RecordingsRequest::SetMetadata { id, fields })?;
-    match response {
-        RecordingsResponse::MetadataSet { .. } => Ok(()),
-        RecordingsResponse::MetadataRefused { error } => Err(eyre!("{error}")),
-        RecordingsResponse::ImportStatus { .. }
-        | RecordingsResponse::Error { .. }
-        | RecordingsResponse::RenderStatus { .. }
-        | RecordingsResponse::RenderRefused { .. } => Err(eyre!(
-            "the node answered a metadata request with the answer to another kind of request"
-        )),
-    }
+    expect::metadata_set(recordings_call(
+        source,
+        name,
+        RecordingsRequest::SetMetadata { id, fields },
+    )?)
 }
 
 /// The fields a request states, by the name of their option: `title, genre, cover`.
@@ -314,7 +308,7 @@ pub(crate) fn stated(fields: &RecordingMetadata) -> String {
 pub(crate) fn run(ctx: &Ctx, request: SetRequest) -> Result<()> {
     let library = ctx.node().library()?;
     let recordings = library.list_recordings().map_err(library_error)?;
-    let id = resolve(&recordings, &request.recording)?;
+    let id = resolve(&recordings, &request.recording)?.id;
 
     let mut fields = request.fields;
     if let Some(cover) = &request.cover {
@@ -337,6 +331,7 @@ mod tests {
         ctx_with_sources, failure_text, fake_source_answering, help, parses, run_arg, usage_error,
     };
     use pretty_assertions::assert_eq;
+    use recordings_protocol::RecordingsResponse;
     use source_protocol::{SourceRequest, SourceResponse};
     use std::io::{Read, Write};
     use std::net::TcpListener;
@@ -535,7 +530,7 @@ mod tests {
             "--date=DATE The day it is published under, as YYYY-MM-DD",
             "--description=TEXT A description, which may run over lines",
             "--cover=FILE A cover image: a JPEG or PNG of at most 20 MB",
-            "ID The recording to change: the start of its id, as `mdma recordings list`",
+            "ID The recording: its id from `mdma recordings list` (the 8 characters after `id`), or enough of its start to be unique",
             "-h, --help",
         ] {
             assert!(rows.contains(wanted), "{wanted}: {text}");
@@ -600,14 +595,15 @@ mod tests {
             id(0xaa00_0000_0000_4000_8000_0000_0000_0002),
         );
         let recordings = [recording(one), recording(two)];
-        assert_eq!(resolve(&recordings, &prefix("1b2c3d4e")).unwrap(), one);
-        assert_eq!(resolve(&recordings, &prefix("1b2c")).unwrap(), one);
+        let found = |prefix: &RecordingIdPrefix| resolve(&recordings, prefix).unwrap().id;
+        assert_eq!(found(&prefix("1b2c3d4e")), one);
+        assert_eq!(found(&prefix("1b2c")), one);
         assert_eq!(
-            resolve(&recordings, &one.to_string().parse().unwrap()).unwrap(),
+            found(&one.to_string().parse().unwrap()),
             one,
             "the whole id"
         );
-        assert_eq!(resolve(&recordings, &prefix("aa00")).unwrap(), two);
+        assert_eq!(found(&prefix("aa00")), two);
     }
 
     #[test]
@@ -624,7 +620,9 @@ mod tests {
         let text = failure_text(resolve(&recordings, &prefix("1b2c")));
         assert_eq!(
             text,
-            format!("1b2c starts 2 recordings ({one}, {two}); give more of the id")
+            format!(
+                "1b2c starts 2 recordings ({one}, {two}); give more of the id, as `mdma recordings list` shows it"
+            )
         );
         assert_eq!(
             failure_text(resolve(&[], &prefix("1b2c"))),

@@ -17,8 +17,9 @@ pub use recordings_facts::time;
 pub use card::{list_card, scan_card, CardFile, CardListing, CardScan, Unreadable};
 pub use chains::{group_chains, Chain};
 pub use plan::{
-    decide_parts, plan_import, select_recording, space_needed, Assignment, ImportPlan, KnownTake,
-    PartAction, PartsDecision, PlannedChain, PlannedPart, TakeKey, TakeNotOnCard,
+    decide_parts, plan_import, select_recording, select_restore, space_needed, Assignment, Hidden,
+    ImportPlan, KnownTake, PartAction, PartsDecision, PlanMode, PlannedChain, PlannedPart,
+    SkippedChain, TakeKey, TakeNotOnCard,
 };
 pub use profile::{
     ChainRules, InvalidTakeName, RecorderProfile, Sequence, TakeName, UnknownProfile,

@@ -21,7 +21,7 @@ use crate::import_view::{
 use crate::output::library_error;
 use crate::recording_set::{self, RecordingRefArg};
 use crate::recordings::Pace;
-use crate::source::{recordings_call, source_with};
+use crate::source::{expect, recordings_call, source_with};
 use crate::transfer::{build_http_client, download_to, DownloadError};
 use audio_transcoder::{
     pcm_output_size, BitDepth, ExportFormat, Mp3Bitrate, Mp3Rate, Mp3Settings, PcmBits, PcmQuality,
@@ -35,8 +35,8 @@ use library_ipc_client::{RecordingId, RecordingInfo};
 use mdma_client::{SourceClient, SourceName};
 use recordings_facts::download_file_name;
 use recordings_protocol::{
-    Normalize, RecordingsRequest, RecordingsResponse, RenderDone, RenderError, RenderPhase,
-    RenderProgress, RenderStatus,
+    Normalize, RecordingsRequest, RenderDone, RenderError, RenderPhase, RenderProgress,
+    RenderStatus,
 };
 use reqwest::StatusCode;
 use source_protocol::Capability;
@@ -290,7 +290,7 @@ pub(crate) struct ExportArgs {
     shape: ExportShape,
     normalize: NormalizeOpt,
     output: DirOpt,
-    /// The recording to export: the start of its id, as `mdma recordings list` shows it
+    /// The recording: its id from `mdma recordings list` (the 8 characters after `id`), or enough of its start to be unique
     id: RecordingRefArg,
 }
 
@@ -674,18 +674,9 @@ impl Exporter<'_> {
     /// Ask the recordings source `request` and read its answer as a render status: a refusal is
     /// the failure, said as [`error_text`] says it.
     fn ask(&self, request: RecordingsRequest, hints: &ExportHints) -> Result<RenderStatus> {
-        match recordings_call(self.source, self.name, request)? {
-            RecordingsResponse::RenderStatus { status } => Ok(status),
-            RecordingsResponse::RenderRefused { error } => {
-                Err(eyre!("{}", error_text(&error, hints)))
-            }
-            RecordingsResponse::Error { error } => Err(eyre!("{error}")),
-            RecordingsResponse::ImportStatus { .. }
-            | RecordingsResponse::MetadataSet { .. }
-            | RecordingsResponse::MetadataRefused { .. } => Err(eyre!(
-                "the node answered a render request with the answer to another kind of request"
-            )),
-        }
+        expect::render_status(recordings_call(self.source, self.name, request)?, |error| {
+            error_text(error, hints)
+        })
     }
 
     /// The user let go of the render: ask the node to stop it, and say how to start again.
@@ -903,11 +894,8 @@ const INTERRUPTED_EXIT_CODE: u8 = 130;
 pub(crate) fn run(ctx: &Ctx, request: ExportRequest) -> Result<Success> {
     let library = ctx.node().library()?;
     let recordings = library.list_recordings().map_err(library_error)?;
-    let id = recording_set::resolve(&recordings, &request.recording)?;
-    let info = recordings
-        .iter()
-        .find(|recording| recording.id == id)
-        .ok_or_else(|| eyre!("no recording has the id {id}"))?;
+    let info = recording_set::resolve(&recordings, &request.recording)?;
+    let id = info.id;
 
     let (node, node_ip) = ctx.node().require_node()?;
     let http = build_http_client(&node, node_ip)?;
@@ -947,6 +935,7 @@ mod tests {
     };
     use pretty_assertions::assert_eq;
     use recordings_protocol::Gain;
+    use recordings_protocol::RecordingsResponse;
     use source_protocol::{SourceRequest, SourceResponse};
     use std::cell::Cell;
     use std::io::{Read, Write};
@@ -1231,7 +1220,7 @@ mod tests {
             "--bitrate=KBPS Bit rate of an MP3 in kbit/s (default: 320; only for --format mp3) [128, 192, 256, 320]",
             "--normalize=MODE How the level is set: none, peak or peak:<dBFS>",
             "-o, --output=DIR Directory to save the file in",
-            "ID The recording to export: the start of its id, as `mdma recordings list` shows it",
+            "ID The recording: its id from `mdma recordings list` (the 8 characters after `id`), or enough of its start to be unique",
             "-h, --help",
         ] {
             assert!(rows.contains(wanted), "{wanted}: {text}");

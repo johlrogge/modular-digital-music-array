@@ -10,10 +10,12 @@
 use crate::ctx::node_command;
 use crate::duration::Precision;
 use color_eyre::Result;
+use library_ipc_client::RecordingId;
 use node_discovery::NodeSpec;
 use recordings_protocol::{
     Budget, CurrentTake, DeviceRef, DoneTake, ImportError, ImportProgress, ImportStatus,
-    ImportSummary, Phase, StoredAs, TakeFailure, TakeName,
+    ImportSummary, Phase, SkipReason, SkippedChain, StoredAs, TakeFailure, TakeName,
+    ENCODER_CHANGED,
 };
 use std::ops::ControlFlow;
 use std::time::Duration;
@@ -32,8 +34,13 @@ const QUIET_REPEAT: Duration = Duration::from_secs(30);
 pub(crate) struct ImportCommand {
     command: String,
     /// What running it again must repeat to be the same import: the card and the take of an
-    /// import of one recording, nothing for the whole card.
+    /// import of one recording, nothing for the whole card; for a restore, the restore.
     resume: String,
+    /// `mdma [--node N] recordings restore`: the command that brings a recording out of the bin.
+    restore: String,
+    /// What the recording being restored is called, if this is a restore (see
+    /// [`ImportCommand::with_restoring`]).
+    restoring: Option<String>,
 }
 
 impl ImportCommand {
@@ -43,7 +50,22 @@ impl ImportCommand {
         Self {
             resume: command.clone(),
             command,
+            restore: node_command(node, "recordings restore"),
+            restoring: None,
         }
+    }
+
+    /// For the restore of the recording `id`, called `name`: running it again is running the
+    /// restore again (which continues where this one stopped).
+    pub(crate) fn with_restoring(mut self, id: RecordingId, name: &str) -> Self {
+        self.resume = self.restore_command(&id);
+        self.restoring = Some(name.to_string());
+        self
+    }
+
+    /// `mdma [--node N] recordings restore ID`: the command that restores the recording.
+    pub(crate) fn restore_command(&self, id: &RecordingId) -> String {
+        format!("{} {id}", self.restore)
     }
 
     /// For an import of the one recording that has `take` among its parts (on `device`, if one
@@ -103,6 +125,14 @@ fn duration_text(seconds: u64) -> String {
 
 /// The plan, said once it is known.
 pub(crate) fn header_line(progress: &ImportProgress) -> String {
+    if progress.restoring.is_some() {
+        return format!(
+            "Restoring from {}: {} to copy back ({})",
+            progress.device_name,
+            plural(progress.takes_new, "take"),
+            progress.bytes_total,
+        );
+    }
     format!(
         "Importing from {}: {} ({}), {} already imported",
         progress.device_name,
@@ -239,9 +269,45 @@ fn failure_lines(failed: &[TakeFailure], hints: &ImportCommand) -> Vec<String> {
     lines
 }
 
+/// The chains an import left alone, each with why and the command that brings it back: nothing of
+/// them was copied or stated, and no part was added to the recording that holds them.
+fn skipped_lines(skipped: &[SkippedChain], hints: &ImportCommand) -> Vec<String> {
+    let mut lines = Vec::new();
+    if !skipped.is_empty() {
+        lines.push(format!(
+            "{} left alone, their recordings are in the bin:",
+            plural(skipped.len(), "chain")
+        ));
+        for skip in skipped {
+            let restore = hints.restore_command(&skip.recording);
+            let why = match skip.reason {
+                SkipReason::Binned => format!("in the bin; restore it with `{restore}`"),
+                SkipReason::Purged => {
+                    format!("purged; restore it with `{restore}` (its card must be attached)")
+                }
+                SkipReason::Unknown => "in a state this mdma does not know; update it".to_string(),
+            };
+            lines.push(format!("  {}: {why}", skip.first_part));
+        }
+    }
+    lines
+}
+
 /// How an import that ended well ended.
 pub(crate) fn summary_lines(summary: &ImportSummary, hints: &ImportCommand) -> Vec<String> {
     let mut lines = Vec::new();
+    if let Some(id) = &summary.restoring {
+        let name = hints.restoring.clone().unwrap_or_else(|| {
+            let id = id.to_string();
+            id.chars().take(8).collect()
+        });
+        lines.push(format!(
+            "Restored {name} ({} copied)",
+            plural(summary.takes_done, "take")
+        ));
+        lines.extend(skipped_lines(&summary.skipped, hints));
+        return lines;
+    }
     if summary.takes_done == 0 && summary.failed.is_empty() {
         lines.push(format!(
             "Nothing new to import from {} ({} already imported)",
@@ -281,6 +347,7 @@ pub(crate) fn summary_lines(summary: &ImportSummary, hints: &ImportCommand) -> V
             ));
         }
     }
+    lines.extend(skipped_lines(&summary.skipped, hints));
     lines
 }
 
@@ -309,6 +376,31 @@ pub(crate) fn failed_lines(
     progress: Option<&ImportProgress>,
     hints: &ImportCommand,
 ) -> Vec<String> {
+    // Nothing to restore: no card is to be attached for that.
+    if matches!(error, ImportError::NotPurged { .. }) {
+        return vec![format!("Restore failed: {error}")];
+    }
+    let restoring = match error {
+        ImportError::RestorePartsMissing { recording, .. }
+        | ImportError::NotRestored { recording, .. } => Some(*recording),
+        _ => progress.and_then(|progress| progress.restoring),
+    };
+    if let Some(id) = restoring {
+        let mut lines = vec![format!("Restore failed: {error}")];
+        // Running again cannot help when the encoder is not the one that made the takes.
+        let encoder_changed = matches!(
+            error,
+            ImportError::NotRestored { causes, .. }
+                if causes.iter().any(|cause| cause.contains(ENCODER_CHANGED))
+        );
+        if !encoder_changed {
+            lines.push(format!(
+                "The recording is still purged; attach its card and run {} again",
+                hints.restore_command(&id)
+            ));
+        }
+        return lines;
+    }
     let mut lines = vec![format!("Import failed: {error}")];
     if let Some(progress) = progress.filter(|progress| progress.takes_done > 0) {
         lines.push(format!(
@@ -328,12 +420,18 @@ pub(crate) fn status_lines(status: &ImportStatus, hints: &ImportCommand) -> Vec<
     match status {
         ImportStatus::Idle => vec!["No import has run on the node since it started".to_string()],
         ImportStatus::Running(progress) => {
-            let mut lines = vec!["An import is running".to_string()];
+            let what = if progress.restoring.is_some() {
+                "A restore"
+            } else {
+                "An import"
+            };
+            let mut lines = vec![format!("{what} is running")];
             if has_plan(progress) {
                 lines.push(header_line(progress));
                 lines.push(format!("{} done", done_of(progress)));
             }
             lines.extend(take_line(progress, &Eta::default()).map(|(_, text)| text));
+            lines.extend(skipped_lines(&progress.skipped, hints));
             lines
         }
         ImportStatus::Finished(summary) => summary_lines(summary, hints),
@@ -931,6 +1029,8 @@ mod tests {
             started_at: "2026-12-02T10:00:00Z".parse().unwrap(),
             last_done: None,
             selection: None,
+            skipped: vec![],
+            restoring: None,
         }
     }
 
@@ -968,12 +1068,179 @@ mod tests {
             finished_at: "2026-12-02T11:58:10Z".parse().unwrap(),
             last_done: None,
             selection: None,
+            skipped: vec![],
+            restoring: None,
         }
     }
 
     /// A recording id that starts with `first` (eight hex digits).
     fn id(first: u32) -> music_primitives::RecordingId {
         music_primitives::RecordingId::new(uuid::Uuid::from_u128(u128::from(first) << 96))
+    }
+
+    fn skip(first: &str, reason: SkipReason) -> SkippedChain {
+        SkippedChain {
+            first_part: first.into(),
+            recording: id(0xaabbccdd),
+            reason,
+        }
+    }
+
+    #[test]
+    fn skipped_chains_are_listed_with_why_and_the_command_that_brings_them_back() {
+        let mut done = summary();
+        done.skipped = vec![
+            skip("260314_0002.wav", SkipReason::Binned),
+            skip("260314_0005.wav", SkipReason::Purged),
+            skip("260314_0009.wav", SkipReason::Unknown),
+        ];
+        let restore = format!("mdma recordings restore {}", id(0xaabbccdd));
+        assert_eq!(
+            summary_lines(&done, &ImportCommand::new(None))[2..],
+            [
+                "3 chains left alone, their recordings are in the bin:".to_string(),
+                format!("  260314_0002.wav: in the bin; restore it with `{restore}`"),
+                format!(
+                    "  260314_0005.wav: purged; restore it with `{restore}` (its card must be attached)"
+                ),
+                "  260314_0009.wav: in a state this mdma does not know; update it".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn every_restore_hint_of_a_skipped_chain_keeps_the_node_the_user_named() {
+        let node: NodeSpec = "mdma-stage2.local".parse().unwrap();
+        let hints = ImportCommand::new(Some(&node));
+        let mut done = summary();
+        done.skipped = vec![
+            skip("260314_0002.wav", SkipReason::Binned),
+            skip("260314_0005.wav", SkipReason::Purged),
+        ];
+        let text = summary_lines(&done, &hints).join("\n");
+        let restore = format!(
+            "mdma --node mdma-stage2.local recordings restore {}",
+            id(0xaabbccdd)
+        );
+        assert_eq!(text.matches(&restore).count(), 2, "{text}");
+        assert!(!text.contains("`mdma recordings"), "{text}");
+        // A status that is still running says them too.
+        let mut busy = progress(None);
+        busy.skipped = done.skipped.clone();
+        let text = status_lines(&ImportStatus::Running(busy), &hints).join("\n");
+        assert_eq!(text.matches(&restore).count(), 2, "{text}");
+    }
+
+    #[test]
+    fn a_card_with_nothing_but_skipped_chains_still_says_nothing_new_and_what_was_left() {
+        let mut done = summary();
+        done.takes_done = 0;
+        done.takes_known = 4;
+        done.skipped = vec![skip("260314_0002.wav", SkipReason::Binned)];
+        let lines = summary_lines(&done, &ImportCommand::new(None));
+        assert_eq!(
+            lines[0],
+            "Nothing new to import from DR-40X (4 takes already imported)"
+        );
+        assert!(lines[1].starts_with("1 chain left alone"), "{lines:?}");
+    }
+
+    #[test]
+    fn a_restore_is_followed_and_ends_with_the_title_and_the_takes_copied() {
+        let hints = ImportCommand::new(None).with_restoring(id(1), "Friday night");
+        let mut running = progress(None);
+        running.restoring = Some(id(1));
+        assert_eq!(
+            header_line(&running),
+            "Restoring from DR-40X: 25 takes to copy back (52.1 GB)"
+        );
+        assert_eq!(
+            status_lines(&ImportStatus::Running(running), &hints)[0],
+            "A restore is running"
+        );
+        let mut done = summary();
+        done.restoring = Some(id(1));
+        done.takes_done = 3;
+        assert_eq!(
+            summary_lines(&done, &hints),
+            ["Restored Friday night (3 takes copied)"]
+        );
+        done.takes_done = 1;
+        assert_eq!(
+            summary_lines(&done, &hints),
+            ["Restored Friday night (1 take copied)"]
+        );
+        // Asked for its status alone, the start of the id stands for the title.
+        assert_eq!(
+            summary_lines(&done, &ImportCommand::new(None))[0],
+            "Restored 00000001 (1 take copied)"
+        );
+    }
+
+    #[test]
+    fn a_stopped_restore_resumes_by_restoring_again_with_the_node() {
+        let node: NodeSpec = "mdma-stage2.local".parse().unwrap();
+        let hints = ImportCommand::new(Some(&node)).with_restoring(id(1), "Friday night");
+        let mut stopped = progress(None);
+        stopped.restoring = Some(id(1));
+        let lines = stopped_lines(&stopped, &hints);
+        assert!(
+            lines[0].ends_with(&format!(
+                "to continue, run mdma --node mdma-stage2.local recordings restore {}",
+                id(1)
+            )),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_failed_restore_says_it_is_still_purged_and_how_to_run_it_again() {
+        let hints = ImportCommand::new(None);
+        let error = ImportError::NotRestored {
+            recording: id(1),
+            causes: vec!["260314_0099.wav: the file changed on the card".into()],
+        };
+        assert_eq!(
+            failed_lines(&error, None, &hints),
+            [
+                format!(
+                    "Restore failed: the recording {} was not restored: 260314_0099.wav: the file changed on the card",
+                    id(1)
+                ),
+                format!(
+                    "The recording is still purged; attach its card and run mdma recordings restore {} again",
+                    id(1)
+                ),
+            ]
+        );
+        // Any other error of a restore job is a failed restore too.
+        let mut running = progress(None);
+        running.restoring = Some(id(1));
+        let lines = failed_lines(&ImportError::CardRemoved, Some(&running), &hints);
+        assert_eq!(lines[0], "Restore failed: the card was taken out");
+        // A restore that failed because the encoder changed cannot be helped by running it again.
+        let drift = ImportError::NotRestored {
+            recording: id(1),
+            causes: vec![format!(
+                "260314_0099.wav: cannot state the take: {ENCODER_CHANGED}"
+            )],
+        };
+        let lines = failed_lines(&drift, None, &hints);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("Restore failed: "), "{lines:?}");
+        assert!(!lines[0].contains("attach its card"), "{lines:?}");
+        // A recording that is not purged needs no card.
+        let lines = failed_lines(&ImportError::NotPurged { recording: id(1) }, None, &hints);
+        assert_eq!(
+            lines,
+            [format!(
+                "Restore failed: the recording {} is not purged (any more); there is nothing to restore",
+                id(1)
+            )]
+        );
+        // An import's failure is as it was.
+        let lines = failed_lines(&ImportError::CardRemoved, Some(&progress(None)), &hints);
+        assert_eq!(lines[0], "Import failed: the card was taken out");
     }
 
     #[test]
