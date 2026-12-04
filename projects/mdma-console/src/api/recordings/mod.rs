@@ -1,6 +1,8 @@
 //! The recordings view's routes (ADR-039): reads (`list`), the file of a finished render
-//! (`render`), and the writes that state facts about a recording (`metadata`, `cover`).
+//! (`render`), the writes that state facts about a recording (`metadata`, `cover`), and the bin
+//! (`binning`).
 
+mod binning;
 mod cover;
 mod export;
 mod list;
@@ -9,6 +11,7 @@ mod render;
 #[cfg(test)]
 mod test_data;
 
+pub use binning::{bin_recording, empty as empty_bin, import_status, purge, restore};
 pub use cover::{put_cover, put_recording_cover, COVER_MAX_BYTES};
 pub use export::{start as start_export, status as export_status};
 pub use list::{bin, list, presets};
@@ -16,12 +19,17 @@ pub use metadata::patch;
 pub use render::download_render;
 
 use super::sources::{ask_source, source_with};
-use super::{fail, gw, gw_with, reply_response};
+use super::{fail, gw, gw_with, json_or_failure, lib, reply_response};
 use crate::AppState;
-use axum::{http::StatusCode, response::Response};
+use axum::{
+    http::StatusCode,
+    response::{IntoResponse, Json, Response},
+};
 use gateway_client::{SourceRequest, SourceResponse};
 use library_ipc_client::RecordingId;
+use list::ApiRecording;
 use recordings_protocol::{RecordingsRequest, RecordingsResponse, RenderError, RenderStatus};
+use serde::Serialize;
 use source_protocol::Capability;
 use std::sync::Arc;
 use std::time::Duration;
@@ -62,6 +70,29 @@ fn render_answer(answer: SourceResponse) -> Option<Result<RenderStatus, RenderEr
         SourceResponse::Recordings(RecordingsResponse::RenderRefused { error }) => Some(Err(error)),
         _ => None,
     }
+}
+
+/// The recording `id` as the library has it now, as the row the console sends it, made into the
+/// answer `answer` gives (the row itself, for most routes) with `status`. The one way a write
+/// answers with the recording it changed.
+async fn row_answer<T: Serialize + Send + 'static>(
+    state: &Arc<AppState>,
+    id: RecordingId,
+    status: StatusCode,
+    answer: impl FnOnce(ApiRecording) -> T,
+) -> Response {
+    let found = lib(state, move |library| library.get_recording(&id))
+        .await
+        .map(|found| found.map(|info| answer(ApiRecording::from(&info))));
+    match found {
+        Ok(Ok(body)) => (status, Json(body)).into_response(),
+        other => json_or_failure(other),
+    }
+}
+
+/// The recording `id` as the row the console sends it: 200 with the row.
+async fn row_response(state: &Arc<AppState>, id: RecordingId) -> Response {
+    row_answer(state, id, StatusCode::OK, |row| row).await
 }
 
 /// The recording a path names, or the 400 response for an id that is not one.

@@ -100,11 +100,20 @@ pub fn routes() -> Router<Arc<AppState>> {
         // The recordings view's reads: the list, the bin, and the export presets. Static
         // segments, so they sit beside `/api/recordings/:id/...` without shadowing it.
         .route("/api/recordings", get(recordings::list))
-        .route("/api/recordings/bin", get(recordings::bin))
+        .route(
+            "/api/recordings/bin",
+            get(recordings::bin).delete(recordings::empty_bin),
+        )
+        .route("/api/recordings/bin/:id", delete(recordings::purge))
+        .route("/api/recordings/import", get(recordings::import_status))
         .route("/api/recordings/presets", get(recordings::presets))
         // The recordings view's writes, which state facts about one recording through the node's
         // recordings source: its words, and its cover (the image is held, then its hash stated).
-        .route("/api/recordings/:id", patch(recordings::patch))
+        .route(
+            "/api/recordings/:id",
+            patch(recordings::patch).delete(recordings::bin_recording),
+        )
+        .route("/api/recordings/:id/restore", post(recordings::restore))
         .route(
             "/api/recordings/:id/cover",
             put(recordings::put_recording_cover)

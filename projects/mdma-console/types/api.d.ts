@@ -214,6 +214,76 @@ export interface Refusal {
   [field: string]: unknown;
 }
 
+/**
+ * The recordings' bin (recordings/binning.rs). Every refusal is a Refusal; see BinRefusalReason.
+ *
+ * DELETE /api/recordings/:id moves the recording to the bin (no confirm: restoring is the undo) and
+ * answers the updated ApiRecording (state "binned").
+ * POST /api/recordings/:id/restore answers RestoreAnswer.
+ * DELETE /api/recordings/bin/:id?confirm=true answers PurgeAnswer; DELETE /api/recordings/bin?confirm=true
+ * answers EmptyAnswer. Both delete audio for good, so without `confirm=true` they are 422
+ * (reason "confirmation_required") and the node is not asked.
+ */
+
+/**
+ * Why a bin request was refused (the `reason` of the Refusal). Status 404: "not_found", "not_binned";
+ * 409 ONLY "job_running" (an import, a render or a purge holds the node) and "purged_needs_card"
+ * (restore needs the recorder's card attached: `device_name` names it, or is null); 500:
+ * "purge_failed" (carries `recording`, `done`, `message`; run it again, it finishes what was left)
+ * and "unknown"; 502: "library". 422 "confirmation_required" is the console's own.
+ */
+export type BinRefusalReason =
+  | "not_found"
+  | "not_binned"
+  | "job_running"
+  | "purged_needs_card"
+  | "purge_failed"
+  | "unknown"
+  | "library"
+  | "confirmation_required";
+
+/** The 409 reasons of the bin routes: the table of refusalsFrom must explain each. */
+export type BinConflictReason = "job_running" | "purged_needs_card";
+
+/**
+ * The answer of POST /api/recordings/:id/restore: 200 with the row back in the list (`restoring`
+ * false, `import_url` and `import` null), or 202 with `restoring: true` when the audio of a purged
+ * recording is being copied back from its card: the row is still "purged", `import` is the status
+ * the restore answered with, and `GET import_url` (/api/recordings/import) follows the job. That is
+ * not GET /api/sources/:name/import, which is the playlist import.
+ */
+export type RestoreAnswer = ApiRecording & {
+  restoring: boolean;
+  import_url: string | null;
+  import: ImportStatus | null;
+};
+
+/**
+ * The node's import job as it states it (recordings_protocol ImportStatus), the answer of
+ * GET /api/recordings/import. `state` says which; the node keeps the last status until the next job
+ * starts. A restore's job has `restoring` set to the recording's id in its progress and summary.
+ * The page words it itself: the CLI's wording is not shared yet.
+ */
+export type ImportStatus =
+  | { state: "idle" }
+  | { state: "running" | "stopped"; takes_done: number; takes_new: number; takes_known: number; bytes_done: number; bytes_total: number; device_name: string; restoring?: string | null; [field: string]: unknown }
+  | { state: "finished"; takes_done: number; takes_known: number; bytes_done: number; device_name: string; restoring?: string | null; [field: string]: unknown }
+  | { state: "failed"; error: { error: string; [field: string]: unknown }; progress: Record<string, unknown> | null };
+
+/** What a purge took off the node's disk; `freed` is in bytes. */
+export interface PurgeTotals {
+  freed: number;
+  takes_deleted: number;
+  /** Takes kept because a recording outside the bin still uses them. */
+  takes_kept_shared: number;
+}
+
+/** The answer of DELETE /api/recordings/bin/:id?confirm=true. */
+export type PurgeAnswer = PurgeTotals & { id: string };
+
+/** The answer of DELETE /api/recordings/bin?confirm=true: how many recordings were purged. */
+export type EmptyAnswer = PurgeTotals & { recordings: number };
+
 /** An element of GET /api/recordings/presets (recordings_view ExportPreset). */
 export interface ExportPreset {
   /** What a request for the export names the preset by. */

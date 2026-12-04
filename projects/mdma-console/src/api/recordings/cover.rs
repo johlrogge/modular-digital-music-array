@@ -133,7 +133,7 @@ pub async fn put_recording_cover(
     if let Err(response) = super::metadata::state_fields(&state, id, fields).await {
         return response;
     }
-    super::metadata::row_response(&state, id).await
+    super::row_response(&state, id).await
 }
 
 #[cfg(test)]

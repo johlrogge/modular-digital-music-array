@@ -16,9 +16,8 @@
 //!   `{error, reason, ...}` by [`refusal_reply`]); 503: the node's recordings source, or its
 //!   gateway, cannot be reached; other failures by the library and source policies.
 
-use super::list::ApiRecording;
-use super::{ask_recordings, parse_recording_id};
-use crate::api::{error_reply, json_or_failure, lib, refusal_reply, reply_response, Reply};
+use super::{ask_recordings, parse_recording_id, row_response};
+use crate::api::{error_reply, refusal_reply, reply_response, Reply};
 use crate::AppState;
 use axum::{
     extract::{Path, State},
@@ -117,15 +116,6 @@ pub(super) async fn state_fields(
     ask_recordings(state, Some(STATEMENT_TIMEOUT), request, outcome)
         .await?
         .map_err(|refusal| reply_response(refusal_reply(metadata_status(&refusal), &refusal)))
-}
-
-/// The recording `id` as the row the console sends it, as the library has it now.
-pub(super) async fn row_response(state: &Arc<AppState>, id: RecordingId) -> Response {
-    json_or_failure(
-        lib(state, move |library| library.get_recording(&id))
-            .await
-            .map(|found| found.map(|info| ApiRecording::from(&info))),
-    )
 }
 
 /// `PATCH /api/recordings/:id`: state the fields in the body, answer the updated row.
