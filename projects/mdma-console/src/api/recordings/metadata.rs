@@ -41,9 +41,9 @@ use std::time::Duration;
 
 /// How long the statement of fields may take: the source's own work, as for the CLI's
 /// `mdma recordings set`. Every route that states fields (`PATCH` metadata, the cover `PUT`)
-/// goes through [`state_fields`], so they wait this long, not the transport's 5 s. Through the
-/// gateway the wait is also limited by the gateway's own source reply timeout (60 s today, #182):
-/// a source that takes longer than that surfaces as a 502, whatever this says.
+/// goes through [`state_fields`], so they wait this long, not the transport's 5 s. [`gw_with`]'s
+/// client states it to the gateway as the request's budget, which the gateway clamps to
+/// `MAX_SOURCE_REPLY`.
 const STATEMENT_TIMEOUT: Duration = SET_TIMEOUT;
 
 /// The body of `PATCH /api/recordings/:id`: the fields to state.
@@ -253,6 +253,40 @@ mod tests {
                 ..Default::default()
             }]
         );
+    }
+
+    /// The console states its budget to the gateway, which would otherwise cut the write off at
+    /// its own default wait (#182).
+    #[tokio::test]
+    async fn the_statement_carries_the_set_timeout_as_its_reply_budget() {
+        let gw = node(set(), Ok(recording(1, json!({}))));
+        let res = patch(test_app_with(gw.addr()), &path(), json!({"title": "T"})).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let budgets: Vec<_> = gw
+            .requests()
+            .into_iter()
+            .filter_map(|r| match r {
+                gateway_client::GatewayRequest::Source { reply_within, .. } => Some(reply_within),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            budgets,
+            vec![Some(gateway_client::ReplyBudget::new(
+                recordings_protocol::SET_TIMEOUT
+            ))]
+        );
+    }
+
+    #[test]
+    fn the_recordings_budgets_fit_the_most_a_gateway_waits() {
+        for budget in [
+            recordings_protocol::SET_TIMEOUT,
+            recordings_protocol::BIN_TIMEOUT,
+            recordings_protocol::PURGE_TIMEOUT,
+        ] {
+            assert!(budget <= gateway_client::MAX_SOURCE_REPLY, "{budget:?}");
+        }
     }
 
     #[tokio::test]

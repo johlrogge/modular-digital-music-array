@@ -19,9 +19,9 @@ use storage_primitives::ByteSize;
 use thiserror::Error;
 pub use usb_protocol::{DeviceId, DeviceRef};
 
-// The three budgets below hold only where nothing in between waits less: the gateway currently
-// caps every source reply at 60 s (`SOURCE_RECV_TIMEOUT`, #182), so through it a longer wait ends
-// as an error from the gateway.
+// The three budgets below are stated to the gateway with the request (`reply_within_ms`), which
+// clamps them to `MAX_SOURCE_REPLY`. A client that gives up does not cancel the write, so every
+// write behind them must stay idempotent.
 
 /// How long the recordings source may take to write the facts of a `SetMetadata`. The source asks
 /// the library for the recordings and then writes the batch, each a request that may take the

@@ -211,7 +211,7 @@ mod tests {
             GatewayRequest::DescribeSources => {
                 GatewayResponse::source_entries(vec![SourceEntry::Described(usb_description())])
             }
-            GatewayRequest::Source { name, request } => {
+            GatewayRequest::Source { name, request, .. } => {
                 let request: SourceRequest = serde_json::from_value(request.clone()).unwrap();
                 assert!(
                     matches!(

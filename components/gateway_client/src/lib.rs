@@ -7,11 +7,16 @@ pub use acid_protocol::{AcidRequest, AcidResponse};
 pub use admin_ipc_protocol::{AdminRequest, AdminResponse};
 pub use gateway_protocol::{
     is_unsupported_request, GatewayRequest, GatewayResponse, NodeIdentity, RawSourceEntry,
-    SourceEntry, SourceName, UndescribedCause,
+    ReplyBudget, SourceEntry, SourceName, UndescribedCause, MAX_SOURCE_REPLY,
 };
 pub use library_ipc_protocol::{LibraryRequest, LibraryResponse};
 pub use media_protocol::{Command, Response};
 pub use source_protocol::{SourceRequest, SourceResponse};
+use std::time::Duration;
+
+/// What a client adds to a stated budget while waiting: the gateway's own time to
+/// send the reply back (its frontend send timeout is 5s).
+const GATEWAY_REPLY_SLACK: Duration = Duration::from_secs(5);
 
 /// Errors that can occur when communicating through the gateway.
 ///
@@ -118,6 +123,9 @@ fn too_old_entries(names: Vec<SourceName>) -> Vec<SourceEntry> {
 #[derive(Clone)]
 pub struct GatewayClient {
     socket: nng_transport::SharedSocket,
+    /// The reply budget this client states with every source request, when it was
+    /// connected with a request timeout of its own.
+    source_budget: Option<Duration>,
 }
 
 impl GatewayClient {
@@ -126,19 +134,28 @@ impl GatewayClient {
     /// Supports both IPC and TCP addresses.
     pub fn connect(address: &str) -> Result<Self, ClientError> {
         let socket = nng_transport::SharedSocket::connect(address)?;
-        Ok(Self { socket })
+        Ok(Self {
+            socket,
+            source_budget: None,
+        })
     }
 
     /// Connect as [`GatewayClient::connect`] does (the dial waits, so an unreachable gateway
     /// fails here at once), but let a reply take `request_timeout` instead of the default.
     /// For a request that is slow by nature, like a write the node answers after its own work.
+    ///
+    /// A source request then states `request_timeout` to the gateway as its budget (see
+    /// [`GatewayClient::source_request_within`]), so the gateway's own wait does not cut it off.
     pub fn connect_with_request_timeout(
         address: &str,
         request_timeout: std::time::Duration,
     ) -> Result<Self, ClientError> {
         let socket =
             nng_transport::SharedSocket::connect_with_request_timeout(address, request_timeout)?;
-        Ok(Self { socket })
+        Ok(Self {
+            socket,
+            source_budget: Some(request_timeout),
+        })
     }
 
     /// Whether `other` is a clone of this client, on the same connection.
@@ -161,7 +178,10 @@ impl GatewayClient {
         timeout: std::time::Duration,
     ) -> Result<Self, ClientError> {
         let socket = nng_transport::SharedSocket::connect_with_timeout(address, timeout)?;
-        Ok(Self { socket })
+        Ok(Self {
+            socket,
+            source_budget: None,
+        })
     }
 
     /// Send a raw gateway request and receive a response.
@@ -209,14 +229,37 @@ impl GatewayClient {
     // Source facade
     // =========================================================================
 
-    /// Send a source request through the gateway.
+    /// Send a source request through the gateway. A client connected with its own request
+    /// timeout ([`GatewayClient::connect_with_request_timeout`]) states it as the budget.
     pub fn source_request(
         &self,
         name: &SourceName,
         req: &SourceRequest,
     ) -> Result<SourceResponse, SourceRequestError> {
+        if let Some(budget) = self.source_budget {
+            return self.source_request_within(name, req, budget);
+        }
         let envelope = GatewayRequest::source(name.clone(), req);
         source_response_from(self.request(&envelope)?)
+    }
+
+    /// Like [`GatewayClient::source_request`], stating that this client waits `budget` for
+    /// the reply. The gateway waits that long for the source (clamped to
+    /// `MAX_SOURCE_REPLY`); this client waits `budget` plus the gateway's time to hand
+    /// the reply back, so the gateway's answer, not a local timeout, ends the wait.
+    /// A gateway that predates the budget waits its own 60s and answers an error then.
+    ///
+    /// The request is not cancelled when the wait ends: the source may still finish it.
+    pub fn source_request_within(
+        &self,
+        name: &SourceName,
+        req: &SourceRequest,
+        budget: Duration,
+    ) -> Result<SourceResponse, SourceRequestError> {
+        let envelope = GatewayRequest::source_within(name.clone(), req, budget);
+        let wait = budget.min(MAX_SOURCE_REPLY) + GATEWAY_REPLY_SLACK;
+        let response = self.socket.request_response_within(&envelope, wait)?;
+        source_response_from(response)
     }
 
     // =========================================================================

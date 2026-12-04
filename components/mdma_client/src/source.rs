@@ -6,7 +6,10 @@ use source_protocol::{SourceRequest, SourceResponse};
 
 /// Abstraction for sending source requests, works in both gateway and direct mode.
 pub enum SourceClient {
-    Gateway(gateway_client::GatewayClient),
+    /// Through the gateway. The budget, when there is one, is how long this client
+    /// waits for a reply: it is stated to the gateway, so a request that is slow by
+    /// nature is not cut off by the gateway's default wait.
+    Gateway(gateway_client::GatewayClient, Option<std::time::Duration>),
     Direct(nng::Socket),
 }
 
@@ -24,7 +27,7 @@ impl SourceClient {
     /// Connect to a source via gateway.
     pub fn connect_gateway(gateway: &str) -> Result<Self, NngClientError> {
         let gw = gateway_client::GatewayClient::connect(gateway)?;
-        Ok(SourceClient::Gateway(gw))
+        Ok(SourceClient::Gateway(gw, None))
     }
 
     /// Connect using gateway if provided, otherwise direct.
@@ -52,6 +55,7 @@ impl SourceClient {
         match gateway {
             Some(gw) => Ok(SourceClient::Gateway(
                 gateway_client::GatewayClient::connect_with_timeout(gw, timeout)?,
+                Some(timeout),
             )),
             None => {
                 let path = Self::socket_path(sources_dir, name);
@@ -69,7 +73,8 @@ impl SourceClient {
         req: &SourceRequest,
     ) -> Result<SourceResponse, SourceRequestError> {
         match self {
-            SourceClient::Gateway(gw) => gw.source_request(name, req),
+            SourceClient::Gateway(gw, None) => gw.source_request(name, req),
+            SourceClient::Gateway(gw, Some(budget)) => gw.source_request_within(name, req, *budget),
             SourceClient::Direct(socket) => Ok(nng_transport::request_response(socket, req)?),
         }
     }
