@@ -299,7 +299,7 @@ pub(crate) fn summary_lines(summary: &ImportSummary, hints: &ImportCommand) -> V
     if let Some(id) = &summary.restoring {
         let name = hints.restoring.clone().unwrap_or_else(|| {
             let id = id.to_string();
-            id.chars().take(8).collect()
+            recordings_view::short_id(&id).to_string()
         });
         lines.push(format!(
             "Restored {name} ({} copied)",
@@ -337,7 +337,7 @@ pub(crate) fn summary_lines(summary: &ImportSummary, hints: &ImportCommand) -> V
             let ids: Vec<String> = conflict
                 .recordings
                 .iter()
-                .map(|id| id.to_string().chars().take(8).collect())
+                .map(|id| recordings_view::short_id(&id.to_string()).to_string())
                 .collect();
             lines.push(format!(
                 "  {} is in {} ({})",

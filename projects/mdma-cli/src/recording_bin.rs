@@ -15,7 +15,7 @@ use crate::import_view::{follow, with_stdout, Clock, Followed, ImportCommand, Ou
 use crate::library::Yes;
 use crate::output::library_error;
 use crate::recording_set::{resolve, RecordingIdPrefix};
-use crate::recordings::{ask_import, list_lines, JsonArg, Pace, SHORT_ID_LEN};
+use crate::recordings::{ask_import, list_lines, JsonArg, Pace};
 use crate::source::{expect, recordings_call, source_with};
 use color_eyre::eyre::eyre;
 use color_eyre::Result;
@@ -64,7 +64,7 @@ fn name_of(recording: &RecordingInfo) -> String {
         return date.to_string();
     }
     let id = recording.id.to_string();
-    id.get(..SHORT_ID_LEN).unwrap_or(&id).to_string()
+    recordings_view::short_id(&id).to_string()
 }
 
 /// Every recording the library holds, the binned and purged ones and the active ones. The binned

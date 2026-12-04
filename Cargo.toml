@@ -53,6 +53,7 @@ members = [
     "components/recording_render",
     "components/recordings_facts",
     "components/recordings_protocol",
+    "components/recordings_view",
     "components/rekordbox_roundtrip",
     "components/rekordbox_xml",
     "components/removable_media",
@@ -149,6 +150,7 @@ recorder-import = { path = "components/recorder_import" }
 recording-render = { path = "components/recording_render" }
 recordings-facts = { path = "components/recordings_facts" }
 recordings-protocol = { path = "components/recordings_protocol" }
+recordings-view = { path = "components/recordings_view" }
 rekordbox-roundtrip = { path = "components/rekordbox_roundtrip" }
 rekordbox-xml = { path = "components/rekordbox_xml" }
 removable-media = { path = "components/removable_media" }

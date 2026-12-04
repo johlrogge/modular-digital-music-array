@@ -14,7 +14,6 @@
 //! sleeper from the caller, so the tests move a number and never wait.
 
 use crate::ctx::Ctx;
-use crate::duration::{duration_text, Precision};
 use crate::import_view::{
     poll, with_stdout, Clock, LiveKey, Output, Polled, Sleeper, POLL_INTERVAL,
 };
@@ -35,8 +34,11 @@ use library_ipc_client::{RecordingId, RecordingInfo};
 use mdma_client::{SourceClient, SourceName};
 use recordings_facts::download_file_name;
 use recordings_protocol::{
-    Normalize, RecordingsRequest, RenderDone, RenderError, RenderPhase, RenderProgress,
-    RenderStatus,
+    Normalize, RecordingsRequest, RenderDone, RenderError, RenderProgress, RenderStatus,
+};
+use recordings_view::{
+    clamped_warning, format_text, found_note, level_text, normalize_text, phase_word,
+    progress_text, short_id, PhaseEta,
 };
 use reqwest::StatusCode;
 use source_protocol::Capability;
@@ -400,107 +402,25 @@ impl ExportHints {
     }
 }
 
-/// `48 kHz`, `44.1 kHz`.
-fn khz_text(hz: u32) -> String {
-    format!("{} kHz", f64::from(hz) / 1000.0)
-}
-
-/// What the file will be, in words.
-fn format_text(format: &ExportFormat) -> String {
-    match format {
-        ExportFormat::Flac(q) | ExportFormat::Wav(q) | ExportFormat::Aiff(q) => {
-            let rate = match q.rate {
-                RateTarget::Keep => "at the recorded rate".to_string(),
-                RateTarget::Limit(rate) => format!("at most {}", khz_text(rate.hz())),
-            };
-            let depth = match q.depth {
-                BitDepth::Keep => "at the recorded depth".to_string(),
-                BitDepth::Max(bits) => format!("at most {} bits", bits.bits()),
-            };
-            format!("{}, {rate}, {depth}", format.extension().to_uppercase())
-        }
-        ExportFormat::Mp3(settings) => {
-            let rate = match settings.rate {
-                Mp3Rate::Auto => khz_text(48_000),
-                Mp3Rate::Hz44100 => khz_text(44_100),
-            };
-            format!("MP3, {} kbit/s, at most {rate}", settings.bitrate.kbps())
-        }
-    }
-}
-
-fn normalize_text(normalize: &Normalize) -> String {
-    match normalize {
-        Normalize::None => "level as recorded".to_string(),
-        Normalize::Peak { target } => format!("peak up to {} dBFS", target.db()),
-    }
-}
-
 /// The plan, said once it is known.
 fn header_line(recording: RecordingId, format: &ExportFormat, normalize: &Normalize) -> String {
     let id = recording.to_string();
     format!(
         "Exporting {} as {}, {}",
-        id.get(..8).unwrap_or(&id),
+        short_id(&id),
         format_text(format),
         normalize_text(normalize)
     )
 }
 
-/// The word for what the render is doing: its live line's word, and what the live line is keyed on.
-fn phase_word(phase: RenderPhase) -> &'static str {
-    match phase {
-        RenderPhase::Preparing => "preparing",
-        RenderPhase::Measuring => "measuring",
-        RenderPhase::Mastering => "mastering",
-        RenderPhase::Transcoding => "transcoding",
-    }
-}
-
-/// The line for the render as it is: `mastering 41%  ~3m10s left`. The transcoding is one step
-/// for ffmpeg, which reports no progress of its own, so it says no percentage.
+/// The line for the render as it is: `mastering 41%  ~3m10s left`, keyed on the phase. The words
+/// are the shared `recordings_view`'s.
 fn progress_line(progress: &RenderProgress, left: Option<u64>) -> (LiveKey, String) {
-    let word = phase_word(progress.phase);
-    let mut text = word.to_string();
-    if progress.phase != RenderPhase::Transcoding && progress.frames_total > 0 {
-        let percent =
-            (u128::from(progress.frames_done) * 100 / u128::from(progress.frames_total)).min(100);
-        text.push_str(&format!(" {percent}%"));
-    }
-    if let Some(seconds) = left {
-        text.push_str(&format!(
-            "  ~{} left",
-            duration_text(seconds, Precision::Minutes)
-        ));
-    }
     // One recording, so one line for each phase.
-    (LiveKey::new(1, word), text)
-}
-
-/// The time left of the phase the render is in, from what this command has seen of its frame
-/// count: an average over the looks since the phase began, which is steady enough not to jump.
-#[derive(Debug, Default)]
-struct PhaseEta {
-    /// The phase of the first look, and the frames done and the time then.
-    first: Option<(RenderPhase, u64, Duration)>,
-}
-
-impl PhaseEta {
-    /// Seconds left of the phase at `now`, once two looks tell a speed.
-    fn observe(&mut self, now: Duration, progress: &RenderProgress) -> Option<u64> {
-        if self.first.is_none_or(|(phase, ..)| phase != progress.phase) {
-            self.first = Some((progress.phase, progress.frames_done, now));
-        }
-        let (_, first_done, first_at) = self.first?;
-        let gained = progress
-            .frames_done
-            .checked_sub(first_done)
-            .filter(|gained| *gained > 0)?;
-        let took = now.checked_sub(first_at).filter(|took| !took.is_zero())?;
-        let left = progress.frames_total.saturating_sub(progress.frames_done);
-        let seconds = (took.as_secs_f64() * left as f64 / gained as f64).round() as u64;
-        (seconds > 0).then_some(seconds)
-    }
+    (
+        LiveKey::new(1, phase_word(progress.phase)),
+        progress_text(progress, left),
+    )
 }
 
 /// What a render that did not start or did not end well says, and what to do about it.
@@ -582,30 +502,13 @@ pub(crate) struct Exported {
 /// What is said of an export that was saved (or that replaced a file of the same name).
 fn summary_lines(exported: &Exported) -> Vec<String> {
     let done = &exported.done;
-    let found = if done.cached {
-        " (rendered before, found)"
-    } else {
-        ""
-    };
+    let found = found_note(done);
     let verb = if exported.replaced {
         "Replaced"
     } else {
         "Saved"
     };
-    let level = if done.gain.is_unity() {
-        match done.normalize {
-            Normalize::Peak { .. } if done.sample_peak == Some(0.0) => {
-                "Level unchanged (silent recording)".to_string()
-            }
-            Normalize::Peak { target } => format!(
-                "Level unchanged (peak already at or above {} dBFS)",
-                target.db()
-            ),
-            Normalize::None => "Level unchanged (as recorded)".to_string(),
-        }
-    } else {
-        format!("Gain applied: {}", done.gain)
-    };
+    let level = level_text(done);
     let mut lines = vec![
         format!(
             "{verb} {} ({}){found}",
@@ -614,12 +517,7 @@ fn summary_lines(exported: &Exported) -> Vec<String> {
         ),
         level,
     ];
-    if done.clamped > 0 {
-        lines.push(format!(
-            "Warning: {} samples had to be brought back into range; the file may be distorted, check it before sharing",
-            done.clamped
-        ));
-    }
+    lines.extend(clamped_warning(done));
     lines
 }
 
@@ -936,6 +834,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use recordings_protocol::Gain;
     use recordings_protocol::RecordingsResponse;
+    use recordings_protocol::RenderPhase;
     use source_protocol::{SourceRequest, SourceResponse};
     use std::cell::Cell;
     use std::io::{Read, Write};
@@ -1426,52 +1325,13 @@ mod tests {
     }
 
     #[test]
-    fn the_progress_line_says_the_phase_the_percent_and_the_time_left_when_known() {
+    fn the_progress_line_is_keyed_on_the_phase() {
         let (key, text) = progress_line(&progress(RenderPhase::Mastering, 41, 100), Some(190));
         assert_eq!(text, "mastering 41%  ~3m10s left");
         assert_eq!(key, LiveKey::new(1, "mastering"));
-        let (_, text) = progress_line(&progress(RenderPhase::Measuring, 0, 100), None);
-        assert_eq!(text, "measuring 0%");
-        let (_, text) = progress_line(&progress(RenderPhase::Preparing, 0, 0), None);
-        assert_eq!(text, "preparing");
-        // ffmpeg reports no progress: no percentage to be wrong about.
-        let (key, text) = progress_line(&progress(RenderPhase::Transcoding, 0, 100), None);
-        assert_eq!(text, "transcoding");
+        let (key, _) = progress_line(&progress(RenderPhase::Transcoding, 0, 100), None);
+        assert_eq!(key, LiveKey::new(1, "transcoding"));
         assert_ne!(key, LiveKey::new(1, "mastering"));
-        // A count past the total is whole, not more.
-        let (_, text) = progress_line(&progress(RenderPhase::Mastering, 150, 100), None);
-        assert_eq!(text, "mastering 100%");
-    }
-
-    #[test]
-    fn the_time_left_comes_from_the_frames_gained_since_the_phase_began() {
-        let mut eta = PhaseEta::default();
-        let at = Duration::from_secs;
-        assert_eq!(
-            eta.observe(at(0), &progress(RenderPhase::Mastering, 10, 100)),
-            None
-        );
-        // 40 frames in 2 s, 50 to go: 2.5 s, rounded.
-        assert_eq!(
-            eta.observe(at(2), &progress(RenderPhase::Mastering, 50, 100)),
-            Some(3)
-        );
-        // Another phase starts the average again.
-        assert_eq!(
-            eta.observe(at(4), &progress(RenderPhase::Transcoding, 0, 100)),
-            None
-        );
-        assert_eq!(
-            eta.observe(at(6), &progress(RenderPhase::Transcoding, 0, 100)),
-            None
-        );
-        // Nothing left is not said as "0 s".
-        let mut eta = PhaseEta::default();
-        eta.observe(at(0), &progress(RenderPhase::Mastering, 0, 100));
-        assert_eq!(
-            eta.observe(at(2), &progress(RenderPhase::Mastering, 100, 100)),
-            None
-        );
     }
 
     #[test]
@@ -1628,7 +1488,7 @@ mod tests {
     }
 
     #[test]
-    fn a_level_left_unchanged_says_so_instead_of_a_gain() {
+    fn the_level_line_comes_second_in_the_summary() {
         let mut exported = Exported {
             path: PathBuf::from("./mix.flac"),
             size: 1_200_000_000,
@@ -1644,19 +1504,6 @@ mod tests {
                 "Level unchanged (peak already at or above -1 dBFS)"
             ]
         );
-        exported.done.normalize = Normalize::peak(-3.0).unwrap();
-        assert_eq!(
-            summary_lines(&exported)[1],
-            "Level unchanged (peak already at or above -3 dBFS)"
-        );
-        exported.done.sample_peak = Some(0.0);
-        assert_eq!(
-            summary_lines(&exported)[1],
-            "Level unchanged (silent recording)"
-        );
-        exported.done.normalize = Normalize::None;
-        exported.done.sample_peak = None;
-        assert_eq!(summary_lines(&exported)[1], "Level unchanged (as recorded)");
     }
 
     #[test]
