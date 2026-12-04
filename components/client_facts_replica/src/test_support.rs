@@ -1,55 +1,15 @@
 //! Helpers for tests, here and in the clients, behind the `test-support` feature.
 
-/// Held by every test that sets an environment variable (`MDMA_NODE`, `EDITOR`,
-/// `COLUMNS`, `XDG_CACHE_HOME`): the environment is process-wide and tests run in
-/// parallel.
-pub fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+/// Held by every test that starts a child process or takes a replica file lock: a
+/// forked child inherits an open flock until its exec, so a spawn running beside a
+/// sync would hold the sync's lock (#107). It serializes those; it is not about the
+/// environment, which tests never change.
+pub fn spawn_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Environment variables set for the length of a test and put back when it ends,
-/// even if it panics. Hold [`env_lock`] first (declare it first, so it drops last).
-#[derive(Default)]
-pub struct EnvVars(Vec<(&'static str, Option<std::ffi::OsString>)>);
-
-impl EnvVars {
-    pub fn set(&mut self, name: &'static str, value: impl AsRef<std::ffi::OsStr>) {
-        self.0.push((name, std::env::var_os(name)));
-        std::env::set_var(name, value);
-    }
-}
-
-impl EnvVars {
-    /// Remove `name` from the environment until this is dropped.
-    pub fn unset(&mut self, name: &'static str) {
-        self.0.push((name, std::env::var_os(name)));
-        std::env::remove_var(name);
-    }
-}
-
-impl Drop for EnvVars {
-    fn drop(&mut self) {
-        for (name, original) in self.0.drain(..).rev() {
-            match original {
-                Some(value) => std::env::set_var(name, value),
-                None => std::env::remove_var(name),
-            }
-        }
-    }
-}
-
-/// An environment that reads nothing of the user's: the cache and the config are
-/// under `dir` and no node is named (`MDMA_NODE` is empty). Hold [`env_lock`] first.
-pub fn offline_env(dir: &std::path::Path) -> EnvVars {
-    let mut env = EnvVars::default();
-    env.set("XDG_CACHE_HOME", dir.join("cache"));
-    env.set("XDG_CONFIG_HOME", dir.join("config"));
-    env.set("MDMA_NODE", "");
-    env
-}
-
-/// Where the replicas are kept when [`offline_env`] is set for `dir`.
+/// Where the replicas are kept under the cache of `ClientEnv::under(dir)`.
 pub fn nodes_dir(dir: &std::path::Path) -> std::path::PathBuf {
     dir.join("cache").join("mdma").join("nodes")
 }
@@ -82,7 +42,7 @@ pub fn replica_with_lines_at(
 }
 
 /// Record, through the real throttle, a fresh attempt at a first sync (one for no
-/// replica) in the cache [`offline_env`] sets for `dir`, as a client that has just asked
+/// replica) in the cache of `ClientEnv::under(dir)`, as a client that has just asked
 /// for one would. Until the throttle's back-off has passed, a client run against that
 /// cache asks for no sync, so no scenario spawns a detached `mdma replica sync` that
 /// outlives it. Asking again is harmless: the second ask declines.
@@ -109,7 +69,7 @@ pub const WORLD_HOST: &str = "mdma-stage2.local";
 
 /// The cache and config in a temp dir, and the replica of some lines synced into it
 /// (none when there are none), for tests of the code that reads facts without a node.
-/// Holds [`env_lock`] for as long as it lives (a sync takes a file lock, #107). It
+/// Holds [`spawn_lock`] for as long as it lives (a sync takes a file lock, #107). It
 /// sets no environment variable: its [`ClientEnv`] is a value, handed out by
 /// [`World::options`].
 pub struct World {
@@ -122,7 +82,7 @@ impl World {
     /// A world whose replica (of node `stage`, synced from [`WORLD_HOST`]) holds
     /// `lines`; with `None` there is no replica.
     pub fn new(lines: Option<Vec<String>>) -> Self {
-        let lock = env_lock();
+        let lock = spawn_lock();
         let dir = tempfile::tempdir().unwrap();
         let world = World {
             env: mdma_client::ClientEnv::under(dir.path()),

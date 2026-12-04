@@ -3,10 +3,10 @@
 //! can see it (`std::env::set_var` is process-wide).
 //!
 //! Only runs that end at the parser are here (`--help`, a usage error): any other would
-//! start the TUI. Each spawn holds `env_lock` (#107).
+//! start the TUI. Each spawn holds `spawn_lock` (#107).
 #![cfg(unix)]
 
-use client_facts::test_support::env_lock;
+use client_facts::test_support::spawn_lock;
 use std::process::{Command, Output, Stdio};
 
 /// Every variable the parser reads; each is removed, then `env` is set.
@@ -15,7 +15,7 @@ const VARIABLES: [&str; 3] = ["MDMA_FACTS", "MDMA_LIBRARY_SOCKET", "MDMA_PLAYBAC
 /// `mdma-tui args...` with `env` set on top of an environment without any of
 /// [`VARIABLES`], and with the cache and the config in a temp dir.
 fn mdma_tui(args: &[&str], env: &[(&str, &str)]) -> Output {
-    let _lock = env_lock();
+    let _lock = spawn_lock();
     let dir = tempfile::tempdir().expect("temp dir");
     let mut command = Command::new(env!("CARGO_BIN_EXE_mdma-tui"));
     command

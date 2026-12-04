@@ -56,10 +56,10 @@ pub(crate) fn run_arg<T: hicli::Arg>(args: &[&str]) -> Result<T, String> {
         .map_err(|failure| flat(&failure.unwrap_stderr()))
 }
 
-// Any test that starts a process, or takes a sync flock, must hold `env_lock` (#107: a
+// Any test that starts a process, or takes a sync flock, must hold `spawn_lock` (#107: a
 // forked child inherits the flock until its exec). Tests never set environment variables;
 // a test that needs one runs the real binary and sets it on the child `Command`.
-pub(crate) use client_facts::test_support::env_lock;
+pub(crate) use client_facts::test_support::spawn_lock;
 
 /// Global options with nothing given: everything at its default. Build others with
 /// `Globals { socket: .., ..no_globals() }`.

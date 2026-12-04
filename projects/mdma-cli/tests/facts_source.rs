@@ -2,13 +2,13 @@
 //! node under `--facts=node`, and what each says on stdout and stderr.
 //!
 //! These run the real `mdma` against a replica in a temp cache and a node that is not
-//! there (`127.0.0.1:1` refuses at once). They spawn, so each holds `env_lock` (#107:
+//! there (`127.0.0.1:1` refuses at once). They spawn, so each holds `spawn_lock` (#107:
 //! a child forked while another test holds a sync flock would inherit it).
 #![cfg(unix)]
 
 use std::process::{Command, Output};
 
-use client_facts::test_support::{asserted, env_lock, nodes_dir, replica_with_lines_at};
+use client_facts::test_support::{asserted, nodes_dir, replica_with_lines_at, spawn_lock};
 
 const BLUE: &str = "sha256:aaaa000000000001";
 const ATOMIC: &str = "sha256:cccc000000000003";
@@ -37,7 +37,9 @@ struct Lab {
 
 impl Lab {
     fn new() -> Self {
-        Lab { _lock: env_lock() }
+        Lab {
+            _lock: spawn_lock(),
+        }
     }
 
     /// `mdma --node DEAD_NODE args...`, with `env` set on top of a clean environment.

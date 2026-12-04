@@ -195,7 +195,7 @@ pub(crate) fn complete_query(typed: &str) -> Vec<Candidate> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::env_lock;
+    use crate::test_support::spawn_lock;
     use client_facts::Probe;
     use fact_replica::test_support::FakeNode;
     use fact_replica::{Host, LineCount};
@@ -367,7 +367,7 @@ mod tests {
     /// would inherit the lock until its `exec`, and a released lock would read as busy:
     /// the throttle would answer "a sync is running" for one that is due (#107).
     fn no_process_starts() -> std::sync::MutexGuard<'static, ()> {
-        env_lock()
+        spawn_lock()
     }
 
     fn ask(

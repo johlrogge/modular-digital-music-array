@@ -12,7 +12,6 @@ license = "MIT"
 interface = "node-discovery"
 
 [dependencies]
-dirs = { workspace = true }
 mdns-sd = "0.13"
 private-file = { workspace = true }
 tracing = { workspace = true }

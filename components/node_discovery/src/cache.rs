@@ -35,11 +35,6 @@ pub struct NodeCache {
     pub port: u16,
 }
 
-/// `<config dir>/mdma/node.json`, if a config directory is known.
-pub fn default_path() -> Option<PathBuf> {
-    dirs::config_dir().map(|d| path_in(&d))
-}
-
 /// `<config>/mdma/node.json`: where the cache lives under the config directory `config`.
 pub fn path_in(config: &Path) -> PathBuf {
     config.join("mdma").join("node.json")
@@ -154,12 +149,5 @@ mod tests {
             path_in(Path::new("/cfg")),
             PathBuf::from("/cfg/mdma/node.json")
         );
-    }
-
-    #[test]
-    fn default_path_ends_with_mdma_node_json() {
-        if let Some(p) = default_path() {
-            assert!(p.ends_with("mdma/node.json"));
-        }
     }
 }

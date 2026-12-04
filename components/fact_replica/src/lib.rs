@@ -416,11 +416,6 @@ pub enum SyncOutcome {
 // The store
 // ---------------------------------------------------------------------------
 
-/// `dirs::cache_dir()/mdma/nodes`, where every node's replica lives.
-pub fn default_nodes_dir() -> Option<PathBuf> {
-    dirs::cache_dir().map(|d| nodes_dir_in(&d))
-}
-
 /// `<cache>/mdma/nodes`: where every node's replica lives under the cache directory `cache`.
 pub fn nodes_dir_in(cache: &Path) -> PathBuf {
     cache.join("mdma").join("nodes")
