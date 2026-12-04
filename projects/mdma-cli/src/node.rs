@@ -7,9 +7,10 @@
 use crate::ctx::Ctx;
 use color_eyre::eyre::{bail, eyre};
 use mdma_client::node::{
-    cache_path, identify_at, ips, is_tty, load_cache, load_cache_quiet_from_process,
-    pick_interactive, real_effects, request, resolve_error_message, select_error_message, NODE_ENV,
+    cache_path, identify_at, ips, is_tty, load_cache, load_cache_quiet, pick_interactive,
+    real_effects, request, resolve_error_message, select_error_message, NODE_ENV,
 };
+use mdma_client::ClientEnv;
 use node_discovery::{
     cache, resolve, DiscoveredNode, NodeCache, NodeKind, SelectEffects, Source, Target,
     BROWSE_TIMEOUT,
@@ -85,8 +86,9 @@ pub(crate) fn list(ctx: &Ctx) -> color_eyre::Result<()> {
 /// (the node cache file, no network), and silent when there is none or it is unreadable.
 pub(crate) fn complete_nodes(typed: &str) -> Vec<hicli::Candidate> {
     // A completion callback has no context to take the environment from; slice 4
-    // gives it one and removes this shim.
-    node_candidates(load_cache_quiet_from_process().as_ref(), typed)
+    // gives it one.
+    let env = ClientEnv::from_process();
+    node_candidates(load_cache_quiet(&env.locations).as_ref(), typed)
 }
 
 fn node_candidates(cached: Option<&NodeCache>, typed: &str) -> Vec<hicli::Candidate> {

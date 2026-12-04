@@ -19,10 +19,11 @@ use node_discovery::{NodeSpec, RemoteTarget, ResolveError, Target};
 use crate::error::{connect_failure, connect_failure_text};
 use crate::{source_label, ClientEnv, LibraryBackend, PlaybackBackend, SourceClient};
 
+pub use crate::env::NODE_ENV;
 pub use resolve::{
-    cache_path, env_node, identify_at, ips, is_tty, load_cache, load_cache_from_process,
-    load_cache_quiet, load_cache_quiet_from_process, pick_interactive, real_effects, request,
-    resolve_error_message, select_error_message, Interactive, Notes, Resolved, NODE_ENV,
+    cache_path, identify_at, ips, is_tty, load_cache, load_cache_quiet, pick_interactive,
+    real_effects, request, resolve_error_message, select_error_message, Interactive, Notes,
+    Resolved,
 };
 use resolve::{client_config, local_ipc_wanted, probe_node, remote_host, resolve_startup};
 
@@ -1344,7 +1345,7 @@ mod tests {
     }
 
     #[test]
-    fn a_node_reads_the_remembered_node_from_its_own_locations() {
+    fn a_node_keeps_the_env_it_was_built_with() {
         let dir = tempfile::tempdir().expect("temp dir");
         let node = Node::with_target(
             NodeOptions {
@@ -1353,19 +1354,7 @@ mod tests {
             },
             Target::LocalIpc,
         );
-        let locations = &node.env().locations;
-        assert_eq!(load_cache(locations), None);
-        let remembered = node_discovery::NodeCache {
-            id: "mdma-stage".to_string(),
-            name: "Stage".to_string(),
-            host: "mdma-stage.local".to_string(),
-            ip: Ipv4Addr::new(192, 168, 0, 238),
-            port: 5555,
-        };
-        let path = dir.path().join("config/mdma/node.json");
-        node_discovery::cache::save(&path, &remembered).expect("written");
-        assert_eq!(cache_path(locations), Some(path));
-        assert_eq!(load_cache(locations), Some(remembered));
+        assert_eq!(node.env().locations, ClientEnv::under(dir.path()).locations);
     }
 
     #[test]

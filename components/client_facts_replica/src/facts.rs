@@ -348,7 +348,7 @@ impl<N: Deref<Target = Node>> Facts<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{asserted, env_lock, failure_text, offline_env, World};
+    use crate::test_support::{asserted, failure_text, World};
     use fact_replica::{NodeId, Replica};
     use library_ipc_client::StringQuery;
     use mdma_client::node::NeededBy;
@@ -703,10 +703,11 @@ mod tests {
 
     #[test]
     fn with_no_node_known_at_all_the_error_says_how_to_choose_one() {
-        let _lock = env_lock();
         let dir = tempfile::tempdir().unwrap();
-        let _env = offline_env(dir.path());
-        let options = NodeOptions::default();
+        let options = NodeOptions {
+            env: ClientEnv::under(dir.path()),
+            ..NodeOptions::default()
+        };
         let node = Node::with_target(options, node_discovery::Target::LocalIpc);
 
         let refused = Facts::open(&node, FactsChoice::Replica)
@@ -721,19 +722,22 @@ mod tests {
 
     #[test]
     fn a_named_replica_directory_no_sync_has_filled_is_not_synced() {
-        with_world(None, |_| {
-            let nodes_dir = crate::replicas_dir().unwrap();
-            let id = NodeId::new("stage").unwrap();
-            std::fs::create_dir_all(Replica::new(&nodes_dir, &id).dir()).unwrap();
-            let node = dead_node_named(&nodes_dir, "stage");
+        let world = World::new(None);
+        let options = NodeOptions {
+            node: Some("stage".parse().unwrap()),
+            ..world.options()
+        };
+        let nodes_dir = crate::replicas_dir(&options.env.locations).unwrap();
+        let id = NodeId::new("stage").unwrap();
+        std::fs::create_dir_all(Replica::new(&nodes_dir, &id).dir()).unwrap();
+        let node = Node::with_target(options, node_discovery::Target::LocalIpc);
 
-            let refused = Facts::open(&node, FactsChoice::Replica);
+        let refused = Facts::open(&node, FactsChoice::Replica);
 
-            assert_eq!(
-                failure_text(refused),
-                "no replica of stage yet; a background sync creates it, or run `mdma replica sync`"
-            );
-        });
+        assert_eq!(
+            failure_text(refused),
+            "no replica of stage yet; a background sync creates it, or run `mdma replica sync`"
+        );
     }
 
     // --- the node arm -----------------------------------------------------------
@@ -758,13 +762,13 @@ mod tests {
 
     #[test]
     fn a_node_that_cannot_be_named_is_not_unreachable_and_gets_no_hint() {
-        let _world = World::new(Some(catalog()));
+        let world = World::new(Some(catalog()));
         let node = Node::needed_by(
             NeededBy::new("mdma"),
             NodeOptions {
                 env: ClientEnv {
                     node: Err("invalid MDMA_NODE: mdma.local:notaport".to_string()),
-                    ..ClientEnv::nowhere()
+                    ..world.options().env
                 },
                 ..NodeOptions::default()
             },

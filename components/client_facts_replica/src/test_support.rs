@@ -109,10 +109,11 @@ pub const WORLD_HOST: &str = "mdma-stage2.local";
 
 /// The cache and config in a temp dir, and the replica of some lines synced into it
 /// (none when there are none), for tests of the code that reads facts without a node.
-/// Holds [`env_lock`] for as long as it lives. Fields drop in order: the environment
-/// is put back before the lock is released.
+/// Holds [`env_lock`] for as long as it lives (a sync takes a file lock, #107). It
+/// sets no environment variable: its [`ClientEnv`] is a value, handed out by
+/// [`World::options`].
 pub struct World {
-    _env: EnvVars,
+    env: mdma_client::ClientEnv,
     dir: tempfile::TempDir,
     _lock: std::sync::MutexGuard<'static, ()>,
 }
@@ -123,9 +124,8 @@ impl World {
     pub fn new(lines: Option<Vec<String>>) -> Self {
         let lock = env_lock();
         let dir = tempfile::tempdir().unwrap();
-        let env = offline_env(dir.path());
         let world = World {
-            _env: env,
+            env: mdma_client::ClientEnv::under(dir.path()),
             dir,
             _lock: lock,
         };
@@ -145,14 +145,15 @@ impl World {
         self.dir.path()
     }
 
-    /// Options that name [`WORLD_HOST`] and put the library and playback sockets under
-    /// [`World::dir`] as `library.sock` and `playback.sock`.
+    /// Options that name [`WORLD_HOST`], put the library and playback sockets under
+    /// [`World::dir`] as `library.sock` and `playback.sock`, and carry the world's env.
     pub fn options(&self) -> mdma_client::NodeOptions {
         let socket = |name: &str| format!("ipc://{}/{name}.sock", self.dir.path().display());
         mdma_client::NodeOptions {
             node: Some(WORLD_HOST.parse().expect("a node name")),
             library_socket: Some(socket("library")),
             playback_socket: Some(socket("playback")),
+            env: self.env.clone(),
             ..mdma_client::NodeOptions::default()
         }
     }

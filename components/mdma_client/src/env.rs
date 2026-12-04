@@ -10,8 +10,9 @@ use std::path::PathBuf;
 
 use node_discovery::NodeSpec;
 
-use crate::node::NODE_ENV;
-
+/// Environment variable naming the node (split from `--node` so the two can be
+/// told apart).
+pub const NODE_ENV: &str = "MDMA_NODE";
 /// Library socket address, as given in the environment.
 const LIBRARY_SOCKET_ENV: &str = "MDMA_LIBRARY_SOCKET";
 /// Playback socket address, as given in the environment.

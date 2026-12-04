@@ -9,15 +9,16 @@ use std::io;
 use std::path::PathBuf;
 
 use client_facts::{replica_from_environment, request_sync, UnixSecs, Urgency};
+use mdma_client::{ClientEnv, Locations};
 use node_discovery::NodeSpec;
 
 /// The directory the replicas live in. Under test it is `None` unless the test set
 /// `XDG_CACHE_HOME`, so no test can read or write the real cache of whoever runs it.
-pub(crate) fn replicas_dir() -> Option<PathBuf> {
+pub(crate) fn replicas_dir(locations: &Locations) -> Option<PathBuf> {
     if cfg!(test) && std::env::var_os("XDG_CACHE_HOME").is_none_or(|dir| dir.is_empty()) {
         return None;
     }
-    client_facts::replicas_dir()
+    client_facts::replicas_dir(locations)
 }
 
 /// Start `mdma replica sync --quiet` detached (see
@@ -102,11 +103,13 @@ pub(crate) fn after_command(ran: &Ran) {
     let Some(urgency) = refresh_after(&ran.path) else {
         return;
     };
-    let Some(nodes_dir) = replicas_dir() else {
+    // No `Node` here; slice 4 hands the environment down from `main`.
+    let env = ClientEnv::from_process();
+    let Some(nodes_dir) = replicas_dir(&env.locations) else {
         return;
     };
     let node = ran.node.as_ref();
-    let id = replica_from_environment(&nodes_dir, node.map(NodeSpec::host));
+    let id = replica_from_environment(&env, &nodes_dir, node.map(NodeSpec::host));
     // A failed spawn is not the command's failure; the next attempt tries again.
     let mut spawn = || {
         let _ = spawn_background_sync(node);

@@ -17,6 +17,7 @@ use client_facts::{
     Urgency,
 };
 use hicli::Candidate;
+use mdma_client::ClientEnv;
 
 use crate::background::{replicas_dir, spawn_background_sync};
 
@@ -104,8 +105,11 @@ fn snapshot_for(
 
 /// The snapshot of the replica for the node in use, found offline.
 fn current_snapshot() -> Option<CompletionSnapshot> {
-    let nodes_dir = replicas_dir()?;
-    let id = replica_from_environment(&nodes_dir, None);
+    // A completion callback has no context to take the environment from; slice 4
+    // gives it one.
+    let env = ClientEnv::from_process();
+    let nodes_dir = replicas_dir(&env.locations)?;
+    let id = replica_from_environment(&env, &nodes_dir, None);
     // A failed spawn only means no refresh this time; completion must not fail.
     let mut spawn = || {
         let _ = spawn_background_sync(None);

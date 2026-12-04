@@ -22,10 +22,6 @@ use node_discovery::{
 /// How long to wait for a gateway to answer an identify request.
 const IDENTIFY_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Environment variable naming the node (split from `--node` so the two can be
-/// told apart).
-pub const NODE_ENV: &str = "MDMA_NODE";
-
 /// Whether resolving the node may print the note about an implicit choice
 /// ("Using <node>, discovered"). Commands that print nothing on success
 /// (`replica sync --quiet`) ask for `Silent`.
@@ -383,11 +379,6 @@ pub fn real_effects(locations: &Locations) -> Effects<'_> {
     }
 }
 
-/// `MDMA_NODE` as the process has it. Removed in slice 3, with its last readers.
-pub fn env_node() -> Result<Option<NodeSpec>, String> {
-    ClientEnv::from_process().node
-}
-
 /// Where the remembered node is kept under `locations`; `None` without a config directory.
 pub fn cache_path(locations: &Locations) -> Option<PathBuf> {
     locations.config.as_deref().map(cache::path_in)
@@ -417,16 +408,6 @@ fn save_cache(locations: &Locations, update: &NodeCache) {
 /// For completion and the background refresh, which must not print.
 pub fn load_cache_quiet(locations: &Locations) -> Option<NodeCache> {
     cache::load(&cache_path(locations)?).ok().flatten()
-}
-
-/// [`load_cache`] in the process's directories. Removed in slice 3.
-pub fn load_cache_from_process() -> Option<NodeCache> {
-    load_cache(&ClientEnv::from_process().locations)
-}
-
-/// [`load_cache_quiet`] in the process's directories. Removed in slice 3.
-pub fn load_cache_quiet_from_process() -> Option<NodeCache> {
-    load_cache_quiet(&ClientEnv::from_process().locations)
 }
 
 /// The resolution request; a bad `MDMA_NODE` in `env` is an error.
