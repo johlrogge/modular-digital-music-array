@@ -11,11 +11,11 @@
 //! slice D3): the CLI follows it with the import's own live view ([`follow_restore`]).
 
 use crate::ctx::Ctx;
-use crate::import_view::{follow, with_stdout, Clock, Followed, ImportCommand, Output, Sleeper};
+use crate::import_view::{follow, import_command, with_stdout, Clock, Followed, Output, Sleeper};
 use crate::library::Yes;
 use crate::output::library_error;
 use crate::recording_set::{resolve, RecordingIdPrefix};
-use crate::recordings::{ask_import, list_lines, JsonArg, Pace, SHORT_ID_LEN};
+use crate::recordings::{ask_import, list_lines, JsonArg, Pace};
 use crate::source::{expect, recordings_call, source_with};
 use color_eyre::eyre::eyre;
 use color_eyre::Result;
@@ -23,21 +23,11 @@ use hicli::{Arg, Failure};
 use library_ipc_client::{RecordingId, RecordingInfo, RecordingState};
 use mdma_client::{LibraryBackend, SourceClient, SourceName};
 use node_discovery::NodeSpec;
-use recordings_protocol::{BinError, ImportStatus, PurgeTotals, RecordingsRequest};
+use recordings_protocol::{BinError, ImportStatus, RecordingsRequest, BIN_TIMEOUT, PURGE_TIMEOUT};
+use recordings_view::{freed_text, plural};
 use source_protocol::Capability;
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
 use storage_primitives::ByteSize;
-
-/// How long the recordings source may take: it asks the library for both lists and then writes a
-/// fact, each a request that may take the library's 60 s. Asking again is harmless: a recording
-/// that is binned is not binned twice, and restoring one that is back says so.
-const BIN_TIMEOUT: Duration = Duration::from_secs(120);
-
-/// How long a purge may take: the node deletes the files, then answers (a bin of hours of audio
-/// is tens of gigabytes), after the library's reads and a fact write. Asking again finishes
-/// whatever a purge left behind.
-const PURGE_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// The recording to move to the bin: the start of its id, as `mdma recordings list` shows it
 #[derive(Debug, Clone, PartialEq, Eq, Arg)]
@@ -64,7 +54,7 @@ fn name_of(recording: &RecordingInfo) -> String {
         return date.to_string();
     }
     let id = recording.id.to_string();
-    id.get(..SHORT_ID_LEN).unwrap_or(&id).to_string()
+    recordings_view::short_id(&id).to_string()
 }
 
 /// Every recording the library holds, the binned and purged ones and the active ones. The binned
@@ -218,32 +208,9 @@ pub(crate) fn follow_restore(
     sleeper: &mut dyn Sleeper,
     out: &mut dyn FnMut(Output),
 ) -> Result<Followed> {
-    let hints = ImportCommand::new(node).with_restoring(id, title);
+    let hints = import_command(node).with_restoring(id, title);
     let mut ask = || ask_import(source, name, RecordingsRequest::GetImportStatus);
     follow(first, &mut ask, clock, sleeper, &hints, out)
-}
-
-/// "1 take", "3 takes".
-fn count(n: usize, noun: &str) -> String {
-    if n == 1 {
-        format!("1 {noun}")
-    } else {
-        format!("{n} {noun}s")
-    }
-}
-
-/// What a purge freed, as the node counted it: "freed 1.4 GB: 2 takes; 1 kept because other
-/// recordings use them".
-fn freed_text(totals: &PurgeTotals) -> String {
-    let kept = match totals.takes_kept_shared {
-        0 => String::new(),
-        n => format!("; {n} kept because other recordings use them"),
-    };
-    format!(
-        "freed {}: {}{kept}",
-        totals.freed,
-        count(totals.takes_deleted, "take")
-    )
 }
 
 /// Delete the audio of the recording `prefix` names, which is in the bin; the line to say. The
@@ -337,7 +304,7 @@ pub(crate) fn empty_with(
             format!(
                 "emptying the bin would delete the audio of {} (about {size}) for good; \
                  add --yes to do it (`{add_yes}`)",
-                count(n, "recording"),
+                plural(n, "recording"),
             )
         }));
     }
@@ -348,7 +315,7 @@ pub(crate) fn empty_with(
     }
     Ok(format!(
         "Deleted the audio of {} for good ({})",
-        count(recordings, "recording"),
+        plural(recordings, "recording"),
         freed_text(&totals)
     ))
 }
@@ -428,7 +395,7 @@ mod tests {
     };
     use library_ipc_client::{LibraryRequest, LibraryResponse, RecordingId};
     use pretty_assertions::assert_eq;
-    use recordings_protocol::{BinError, RecordingsResponse};
+    use recordings_protocol::{BinError, PurgeTotals, RecordingsResponse};
     use source_protocol::{SourceRequest, SourceResponse};
     use storage_primitives::ByteSize;
 

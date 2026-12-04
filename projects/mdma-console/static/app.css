@@ -504,6 +504,12 @@ button.bc-badge{cursor:pointer}
 .bin-row .ttl small{display:block;font-weight:400;font-size:var(--fs-sm);color:var(--text-2)}
 .bin-ask{flex:1 1 100%}
 .bin-ask:empty{display:none}
+/* Recordings: a bin row with a cover in front, and a panel (edit, export, restore progress) under it. */
+.rec-row .art{width:56px}
+.rec-panel{flex:1 1 100%}
+.rec-panel:empty{display:none}
+.rec-edit,.rec-export{display:flex;flex-direction:column;gap:var(--s-3)}
+.rec-edit textarea{border-radius:var(--r-sm);border:1px solid var(--line);background:var(--surface);padding:var(--s-2) 12px;color:var(--text);font:inherit;min-width:0}
 #rail-new-ask:not(:empty){padding:0 var(--s-3) var(--s-2)}
 /* == settings == */
 /* == workbench == */

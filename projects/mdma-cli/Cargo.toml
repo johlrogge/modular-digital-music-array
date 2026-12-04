@@ -50,6 +50,7 @@ cover-store = { workspace = true }
 recorder-import = { workspace = true }
 recordings-facts = { workspace = true }
 recordings-protocol = { workspace = true }
+recordings-view = { workspace = true }
 removable-media = { workspace = true }
 usb-protocol = { workspace = true }
 

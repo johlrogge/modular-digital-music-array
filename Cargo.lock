@@ -6278,6 +6278,7 @@ dependencies = [
  "recorder-import",
  "recordings-facts",
  "recordings-protocol",
+ "recordings-view",
  "rekordbox-roundtrip",
  "rekordbox-xml",
  "removable-media",
@@ -6350,6 +6351,7 @@ dependencies = [
  "pretty_assertions",
  "recordings-facts",
  "recordings-protocol",
+ "recordings-view",
  "rstest",
  "serde",
  "serde_json",
@@ -8461,6 +8463,21 @@ dependencies = [
  "thiserror 1.0.69",
  "usb-protocol",
  "uuid",
+]
+
+[[package]]
+name = "recordings-view"
+version = "0.51.0"
+dependencies = [
+ "audio-transcoder",
+ "library-ipc-protocol",
+ "music-primitives",
+ "pretty_assertions",
+ "recordings-facts",
+ "recordings-protocol",
+ "serde",
+ "serde_json",
+ "storage_primitives",
 ]
 
 [[package]]

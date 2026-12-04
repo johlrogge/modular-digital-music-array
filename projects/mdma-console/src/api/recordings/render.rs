@@ -1,110 +1,31 @@
-//! `PUT /api/recordings/covers`: the cover image of a recording (ADR-039, slice E4).
-//!
-//! The body is the image. It is accepted when its first bytes say JPEG or PNG and it is at most
-//! [`COVER_MAX_BYTES`], and is held by the shared cover store (ADR-042, `cover_store`) as
-//! `<music>/covers/<sha256>.<ext>`: written whole by a temporary file and a rename, so a reader
-//! never sees half an image and the same bytes land on the same file. The answer is the hash; the
-//! client then states it as the recording's `recordings.cover` fact (a `SetMetadata` to the
-//! node's recordings source), which is not done here: the console only serves bytes.
-//!
-//! The store makes its directory when it is missing. The console, mdma-usb and the library all
-//! run as `mdma`, so the files are readable by the service that will use them without a shared
-//! group.
+//! `GET /api/recordings/:id/renders/:key`: the file of a finished render (ADR-039 §9.1).
 
-use super::{error_reply, fail, gw, lib, reply_response, respond};
+use super::{ask_recordings, render_answer};
+use crate::api::{fail, lib, reply_response};
 use crate::AppState;
 use axum::{
-    body::Bytes,
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
     response::Response,
 };
-use cover_store::{
-    check_upload, CoverStore, PutError, StoredCover, UploadRefusal, MAX_UPLOAD_BYTES,
-};
-use gateway_client::{SourceRequest, SourceResponse};
 use library_ipc_client::RecordingId;
 use recordings_facts::{download_file_name, ExportKey, TakeLayout};
-use recordings_protocol::{RecordingsRequest, RecordingsResponse, RenderStatus};
-use source_protocol::Capability;
+use recordings_protocol::{RecordingsRequest, RenderStatus};
 use std::sync::Arc;
-
-/// The most bytes a cover may have.
-pub const COVER_MAX_BYTES: usize = MAX_UPLOAD_BYTES as usize;
-
-/// Why a cover was not stored.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum CoverError {
-    #[error("a cover may be at most 20 MB")]
-    TooLarge,
-    #[error("a cover must be a JPEG or a PNG image")]
-    NotAnImage,
-    #[error("cannot store the cover: {0}")]
-    Io(String),
-}
-
-impl CoverError {
-    fn status(&self) -> StatusCode {
-        match self {
-            CoverError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-            CoverError::NotAnImage => StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            CoverError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
-        }
-    }
-}
-
-/// Hold `bytes` in `store`, if they are an image a person may upload (a JPEG or PNG of at most
-/// [`COVER_MAX_BYTES`]). A refused cover leaves nothing behind, not even the directory.
-pub fn store_cover(store: &CoverStore, bytes: &[u8]) -> Result<StoredCover, CoverError> {
-    check_upload(bytes.len() as u64, bytes).map_err(|refusal| match refusal {
-        UploadRefusal::TooLarge => CoverError::TooLarge,
-        UploadRefusal::NotAnImage => CoverError::NotAnImage,
-    })?;
-    store.put(bytes).map_err(|e| match e {
-        PutError::UnknownKind => CoverError::NotAnImage,
-        PutError::Io { path, source } => CoverError::Io(format!("{}: {source}", path.display())),
-    })
-}
-
-/// `PUT /api/recordings/covers`: hold the image in the body, answer its hash.
-pub async fn put_cover(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
-    let store = CoverStore::under_music(&state.music_root);
-    let stored = tokio::task::spawn_blocking(move || store_cover(&store, &body)).await;
-    let reply = match stored {
-        Ok(Ok(stored)) => {
-            let status = if stored.created {
-                StatusCode::CREATED
-            } else {
-                StatusCode::OK
-            };
-            (
-                status,
-                serde_json::json!({
-                    "hash": stored.hash.as_str(),
-                    "kind": stored.kind.media_type(),
-                    "created": stored.created,
-                }),
-            )
-        }
-        Ok(Err(e)) => error_reply(e.status(), e.to_string()),
-        Err(e) => error_reply(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    };
-    respond(Ok(reply))
-}
 
 /// The render of `recording` that is running now, if the node's recordings source says one is.
 /// `None` when none runs, when it is of another recording, and when the source cannot be asked:
 /// a file that is not there is then simply not there.
 async fn running_render(state: &Arc<AppState>, recording: RecordingId) -> Option<RenderStatus> {
-    let name = super::sources::source_with(state, Capability::Recordings).await?;
-    let request = SourceRequest::Recordings(RecordingsRequest::GetRenderStatus);
-    let answer = gw(state, move |client| client.source_request(&name, &request))
-        .await
-        .ok()?
-        .ok()?;
-    let SourceResponse::Recordings(RecordingsResponse::RenderStatus { status }) = answer else {
-        return None;
-    };
+    let status = ask_recordings(
+        state,
+        None,
+        RecordingsRequest::GetRenderStatus,
+        render_answer,
+    )
+    .await
+    .ok()?
+    .ok()?;
     matches!(&status, RenderStatus::Running(progress) if progress.recording == recording)
         .then_some(status)
 }
@@ -158,11 +79,9 @@ pub async fn download_render(
     Path((id, key)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
-    let Ok(recording) = id.parse::<RecordingId>() else {
-        return fail(
-            StatusCode::BAD_REQUEST,
-            format!("{id:?} is not a recording id"),
-        );
+    let recording = match super::parse_recording_id(&id) {
+        Ok(recording) => recording,
+        Err(response) => return response,
     };
     let Some(key) = ExportKey::from_hex(&key) else {
         return fail(
@@ -210,7 +129,8 @@ pub async fn download_render(
 }
 
 #[cfg(test)]
-mod render_tests {
+mod tests {
+    use super::super::test_data::recording_id;
     use super::*;
     use crate::test_support::{body_json, send_get, test_app_in, test_state_in, FakeGateway};
     use gateway_client::{
@@ -226,10 +146,6 @@ mod render_tests {
     use tower::ServiceExt;
 
     const BODY: &[u8] = b"fLaC0123456789abcdefghij";
-
-    fn recording_id(n: u128) -> RecordingId {
-        format!("00000000-0000-4000-8000-{n:012x}").parse().unwrap()
-    }
 
     fn key() -> ExportKey {
         ExportKey::from_hex(&"ab".repeat(32)).unwrap()
@@ -294,7 +210,7 @@ mod render_tests {
             GatewayRequest::DescribeSources => {
                 GatewayResponse::source_entries(vec![SourceEntry::Described(usb_description())])
             }
-            GatewayRequest::Source { name, request } => {
+            GatewayRequest::Source { name, request, .. } => {
                 let request: SourceRequest = serde_json::from_value(request.clone()).unwrap();
                 assert!(
                     matches!(
@@ -633,196 +549,5 @@ mod render_tests {
             .to_str()
             .unwrap()
             .contains(&name));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::test_support::{body_json, send_put_bytes, test_app_in};
-    use cover_store::{CoverHash, CoverKind};
-    use pretty_assertions::assert_eq;
-    use std::path::Path;
-
-    fn jpeg(extra: usize) -> Vec<u8> {
-        let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xE0];
-        bytes.extend(std::iter::repeat_n(7, extra));
-        bytes
-    }
-
-    fn png() -> Vec<u8> {
-        let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
-        bytes.extend_from_slice(b"rest of the image");
-        bytes
-    }
-
-    fn sha256_hash(bytes: &[u8]) -> CoverHash {
-        CoverHash::from(audio_hash::content_hash_reader(bytes).unwrap())
-    }
-
-    fn names(dir: &Path) -> Vec<String> {
-        let mut names: Vec<String> = std::fs::read_dir(dir)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        names.sort();
-        names
-    }
-
-    #[test]
-    fn a_jpeg_is_held_under_its_hash_and_a_png_under_its_own() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = CoverStore::under_music(dir.path());
-
-        let image = jpeg(100);
-        let stored = store_cover(&store, &image).unwrap();
-        assert_eq!(stored.hash, sha256_hash(&image));
-        assert_eq!(stored.kind, CoverKind::Jpeg);
-        assert!(stored.created);
-        let path = store.path(&stored.hash, CoverKind::Jpeg);
-        assert_eq!(std::fs::read(&path).unwrap(), image);
-
-        let image = png();
-        let stored = store_cover(&store, &image).unwrap();
-        assert_eq!(stored.kind, CoverKind::Png);
-        assert_eq!(
-            std::fs::read(store.path(&sha256_hash(&image), CoverKind::Png)).unwrap(),
-            image
-        );
-        // Nothing but the two covers: no temporary file is left.
-        assert_eq!(names(store.dir()).len(), 2);
-    }
-
-    #[test]
-    fn what_is_not_a_jpeg_or_png_is_refused_and_nothing_is_written() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = CoverStore::under_music(dir.path());
-        // The store holds a GIF or a WebP, but a person may not upload one.
-        for bytes in [
-            b"GIF89a...".to_vec(),
-            b"<svg></svg>".to_vec(),
-            b"RIFF\0\0\0\0WEBPVP8 ".to_vec(),
-            vec![],
-            vec![0xFF, 0xD8],
-        ] {
-            assert_eq!(
-                store_cover(&store, &bytes),
-                Err(CoverError::NotAnImage),
-                "{bytes:?}"
-            );
-        }
-        assert_eq!(names(dir.path()), Vec::<String>::new());
-    }
-
-    #[test]
-    fn a_cover_over_the_cap_is_refused_and_one_at_the_cap_is_held() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = CoverStore::under_music(dir.path());
-        let at_cap = jpeg(COVER_MAX_BYTES - 4);
-        assert_eq!(at_cap.len(), COVER_MAX_BYTES);
-        assert!(store_cover(&store, &at_cap).is_ok());
-        let over = jpeg(COVER_MAX_BYTES - 3);
-        assert_eq!(store_cover(&store, &over), Err(CoverError::TooLarge));
-        assert_eq!(names(store.dir()).len(), 1);
-    }
-
-    #[test]
-    fn a_refused_cover_does_not_make_the_directory() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = CoverStore::under_music(dir.path());
-        assert_eq!(store_cover(&store, b"GIF89a"), Err(CoverError::NotAnImage));
-        assert!(!store.dir().exists());
-        assert!(store_cover(&store, &png()).unwrap().created);
-        assert_eq!(names(store.dir()).len(), 1);
-    }
-
-    #[test]
-    fn a_directory_that_cannot_be_made_is_an_error_naming_it_not_a_panic() {
-        let dir = tempfile::tempdir().unwrap();
-        // A file where the store's directory should go.
-        let blocked = dir.path().join("blocked");
-        std::fs::write(&blocked, b"not a directory").unwrap();
-        let store = CoverStore::new(blocked);
-        let Err(CoverError::Io(message)) = store_cover(&store, &png()) else {
-            panic!("expected an Io error");
-        };
-        assert!(message.contains("blocked"), "{message}");
-    }
-
-    #[tokio::test]
-    async fn the_route_makes_the_directory_stores_the_image_and_answers_its_hash() {
-        let music = tempfile::tempdir().unwrap();
-        let image = png();
-        let res = send_put_bytes(
-            test_app_in(music.path()),
-            "/api/recordings/covers",
-            image.clone(),
-        )
-        .await;
-        assert_eq!(res.status(), StatusCode::CREATED);
-        let hash = sha256_hash(&image);
-        assert_eq!(
-            body_json(res).await,
-            serde_json::json!({
-                "hash": hash.as_str(),
-                "kind": "image/png",
-                "created": true,
-            })
-        );
-        let store = CoverStore::under_music(music.path());
-        assert_eq!(store.dir(), music.path().join("covers"));
-        assert_eq!(
-            std::fs::read(store.path(&hash, CoverKind::Png)).unwrap(),
-            image
-        );
-        // Neither the library's own cover-art nor the old recordings/covers is touched.
-        assert!(!music.path().join("cover-art").exists());
-        assert!(!music.path().join("recordings").exists());
-
-        // Again: the same hash, and 200 as nothing was written.
-        let res = send_put_bytes(test_app_in(music.path()), "/api/recordings/covers", image).await;
-        assert_eq!(res.status(), StatusCode::OK);
-        assert_eq!(body_json(res).await["created"], serde_json::json!(false));
-    }
-
-    #[tokio::test]
-    async fn the_route_refuses_a_non_image_with_415_and_an_oversize_body_with_413() {
-        let music = tempfile::tempdir().unwrap();
-        let res = send_put_bytes(
-            test_app_in(music.path()),
-            "/api/recordings/covers",
-            b"GIF89a".to_vec(),
-        )
-        .await;
-        assert_eq!(res.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
-        assert_eq!(
-            body_json(res).await,
-            serde_json::json!({"error": "a cover must be a JPEG or a PNG image"})
-        );
-
-        let res = send_put_bytes(
-            test_app_in(music.path()),
-            "/api/recordings/covers",
-            jpeg(COVER_MAX_BYTES),
-        )
-        .await;
-        assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        let store = CoverStore::under_music(music.path());
-        assert!(
-            !store.dir().exists() || names(store.dir()).is_empty(),
-            "nothing was written for either"
-        );
-    }
-
-    #[tokio::test]
-    async fn only_put_is_allowed() {
-        let music = tempfile::tempdir().unwrap();
-        let res = crate::test_support::send_get(
-            test_app_in(music.path()),
-            "/api/recordings/covers",
-            None,
-        )
-        .await;
-        assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED);
     }
 }

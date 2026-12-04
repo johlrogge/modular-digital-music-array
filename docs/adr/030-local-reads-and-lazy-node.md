@@ -255,6 +255,7 @@ Where this conflicts with §4.1 ("connects and reconnects by itself"), the amend
   - the library client playback uses to migrate a persisted queue at startup (`LibraryClient::connect_with_timeout`);
   - `mdma-usb`'s connection to admin (`SharedSocket`);
   - **event subscribers** (SUB sockets, §4.1 and §4.5), including the Sub0 bridges in the gateway, which have the same exposure.
+- **The waiter states the budget, across the gateway too (issue #182).** A `Source` envelope may carry `reply_within_ms`; the gateway waits that long for the source (`ReqSlot::exchange_within`), clamped to `MAX_SOURCE_REPLY` (600 s), and 60 s when it is absent. The gateway never reads the payload (ADR-039 §14); the client states the budget. The client waits the budget plus 5 s for the gateway to hand the reply back. A gateway that predates the field ignores it, so a mixed deployment keeps the old 60 s (deploy the gateway with or before the console). A client that gives up does not cancel the write, so writes behind a budget stay idempotent.
 
 ## Related
 

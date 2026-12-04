@@ -25,6 +25,7 @@ source-protocol = { path = "../../components/source_protocol" }
 playlist-import = { workspace = true }
 recordings-facts = { workspace = true }
 recordings-protocol = { workspace = true }
+recordings-view = { workspace = true }
 event-protocol = { path = "../../components/event_protocol" }
 nng-transport = { path = "../../components/nng_transport" }
 media-protocol = { path = "../../components/media_protocol" }

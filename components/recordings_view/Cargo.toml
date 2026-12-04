@@ -1,0 +1,23 @@
+[package]
+name = "recordings-view"
+version.workspace = true
+edition = "2021"
+authors = ["MDMA Development Team"]
+repository = "https://github.com/johlrogge/modular-digital-music-array"
+license = "MIT"
+
+[package.metadata.polylith]
+interface = "recordings-view"
+
+[dependencies]
+audio-transcoder = { workspace = true }
+library-ipc-protocol = { workspace = true }
+music-primitives = { workspace = true }
+recordings-facts = { workspace = true }
+recordings-protocol = { workspace = true }
+serde = { workspace = true }
+storage_primitives = { workspace = true }
+
+[dev-dependencies]
+pretty_assertions = { workspace = true }
+serde_json = { workspace = true }

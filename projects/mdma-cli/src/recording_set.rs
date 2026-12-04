@@ -19,18 +19,11 @@ use recordings_facts::{
     RecordingArtist, RecordingCover, RecordingDate, RecordingDescription, RecordingGenre,
     RecordingTitle,
 };
-use recordings_protocol::RecordingsRequest;
+use recordings_protocol::{RecordingsRequest, SET_TIMEOUT};
 use source_protocol::Capability;
 use std::io::Read;
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::time::Duration;
-
-/// How long the recordings source may take to write the facts. The source asks the library for
-/// the recordings and then writes the batch, each a request that may take the library's 60 s
-/// (`REQUEST_TIMEOUT` in mdma-usb), so this is twice that. Asking again after a timeout is
-/// harmless: each fact is latest-wins, so the same fields fold to what once did.
-const SET_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The fewest characters of an id that name a recording.
 const MIN_ID_CHARS: usize = 4;
