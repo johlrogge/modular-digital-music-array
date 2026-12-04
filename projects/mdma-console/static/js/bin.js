@@ -4,7 +4,8 @@
 // with an input where the user types a name (core.js askName; the console never suggests one).
 // Purge and Empty bin cannot be undone, so they confirm.
 import { fill, h, icon, kicker, route, api, enc, plural, toast, confirmDlg, loadPlaylists, askName } from "./core.js";
-import { failure, isConflict, isGone } from "./errors.js";
+import { isGone } from "./errors.js";
+import { confirmIrreversible, runRestore } from "./destructive.js";
 import { lifetime } from "./poll.js";
 import { ago } from "./format.js";
 import { pageHead } from "./collections.js";
@@ -13,20 +14,26 @@ import { emptyNote, failedNote } from "./lists.js";
 /** The sentence for a restore whose name is taken, said once for every place that asks for another name. */
 const taken = (name) => "There is already a playlist called “" + name + "”. Type another name.";
 
+/** The sentences of the restore request's own failures, by status. */
+export const RESTORE_OWN = { 404: "That playlist is no longer in the bin" };
+
+/** Restore the binned playlist `id` under `as` when given, then reload the playlists: the library's answer ({ name }). A failure throws. */
+export async function restoreRequest(id, as) {
+  const done = await api("/api/bin/" + enc(id) + "/restore", { method: "POST", body: { as } });
+  await loadPlaylists();
+  return done;
+}
+
 /**
  * Restore the binned playlist `id`, under `as` when given. Resolves { name } (the playlists are
  * reloaded), { taken: true } when the name is taken (409), or undefined after toasting any other
  * failure.
  */
 export async function restoreBinned(id, as) {
-  try {
-    const done = await api("/api/bin/" + enc(id) + "/restore", { method: "POST", body: { as } });
-    await loadPlaylists();
-    return done;
-  } catch (e) {
-    if (isConflict(e)) return { taken: true };
-    toast(failure("restore", e, { 404: "That playlist is no longer in the bin" }));
-  }
+  const out = await runRestore(() => restoreRequest(id, as), { own: RESTORE_OWN });
+  if (out.kind === "restored") return out.value;
+  if (out.kind === "taken") return { taken: true };
+  toast(out.text);
 }
 
 function viewBin(root) {
@@ -50,25 +57,23 @@ function viewBin(root) {
     }
     if (life.gone) return;
     const count = h("h2", {}, ["Playlists ", kicker(entries.length)]);
-    const onEmpty = () => {
-      const text = "This permanently deletes " + plural(entries.length, "playlist") + ". It can't be undone.";
-      confirmDlg("Empty the bin?", text, "Empty bin", emptyIt);
-    };
+    const onEmpty = () =>
+      confirmIrreversible({
+        confirm: confirmDlg,
+        toast,
+        title: "Empty the bin?",
+        what: plural(entries.length, "playlist"),
+        okLabel: "Empty bin",
+        perform: () => api("/api/bin", { method: "DELETE" }),
+        done: () => "Bin emptied",
+        failWhat: "empty the bin",
+        after: () => draw(true),
+      });
     const empty = h("button", { class: "btn danger", onclick: onEmpty }, [icon("trash", "sm"), "Empty bin"]);
     fill(head, count, entries.length ? empty : null);
     if (entries.length) body.replaceChildren(h("div", { class: "list" }, entries.map(row)));
     else body.replaceChildren(emptyNote("The bin is empty", "Playlists you delete wait here until you purge them."));
     if (refocus) heading.focus();
-  }
-
-  async function emptyIt() {
-    try {
-      await api("/api/bin", { method: "DELETE" });
-      toast("Bin emptied");
-    } catch (e) {
-      toast(failure("empty the bin", e));
-    }
-    draw(true);
   }
 
   function row(e) {
@@ -98,13 +103,16 @@ function viewBin(root) {
       }
     };
     const purge = () =>
-      confirmDlg("Purge “" + e.name + "”?", "This permanently deletes the playlist. It can't be undone.", "Purge", async () => {
-        try {
-          await api("/api/bin/" + enc(e.id), { method: "DELETE" });
-        } catch (err) {
-          if (!isGone(err)) toast(failure("purge", err));
-        }
-        draw(true);
+      confirmIrreversible({
+        confirm: confirmDlg,
+        toast,
+        title: "Purge “" + e.name + "”?",
+        what: "the playlist",
+        okLabel: "Purge",
+        perform: () => api("/api/bin/" + enc(e.id), { method: "DELETE" }),
+        failWhat: "purge",
+        ignore: isGone,
+        after: () => draw(true),
       });
     const restoreBtn = h("button", { class: "btn", onclick: restore }, [icon("undo", "sm"), "Restore"]);
     return h("div", { class: "bin-row" }, [

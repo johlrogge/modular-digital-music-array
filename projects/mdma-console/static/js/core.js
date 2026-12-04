@@ -387,12 +387,17 @@ export class ApiError extends Error {
 
 /**
  * JSON fetch against the console. Resolves the parsed body of any 2xx response (a 207 partial
- * success resolves; read the body). Rejects with ApiError otherwise.
+ * success resolves; read the body). Rejects with ApiError otherwise. A FormData, Blob, File or ArrayBuffer body
+ * goes as it is (`contentType` overrides the Content-Type of a Blob or ArrayBuffer); anything else is JSON.
  */
 export async function api(path, opts = {}) {
   const init = { method: opts.method || (opts.body !== undefined ? "POST" : "GET"), headers: {} };
   if (opts.body instanceof FormData) {
     init.body = opts.body; // multipart: the browser sets the content type and boundary
+  } else if (opts.body instanceof Blob || opts.body instanceof ArrayBuffer) {
+    // Raw bytes (a File is a Blob): sent as they are, typed by the caller, else by the blob, else as plain bytes.
+    init.headers["content-type"] = opts.contentType || (opts.body instanceof Blob && opts.body.type) || "application/octet-stream";
+    init.body = opts.body;
   } else if (opts.body !== undefined) {
     init.headers["content-type"] = "application/json";
     init.body = JSON.stringify(opts.body);
