@@ -122,7 +122,7 @@ version = "0.10.1"
 dependencies = [
  "acid-protocol",
  "event-protocol",
- "fact-store-file",
+ "fact-store",
  "nng",
  "serde_json",
  "tempfile",
@@ -4116,7 +4116,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "fact-store-file"
+name = "fact-store"
 version = "0.10.1"
 dependencies = [
  "acid-protocol",
