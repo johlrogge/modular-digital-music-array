@@ -4,15 +4,15 @@ use crate::error::map_gw_to_lib_error;
 use crate::queue_resolve::{combine, queue_entries, resolve_queue_entry, Outcome};
 use library_ipc_client::{
     content_to_hashes, energy_sources, interpret_archive_emptied, interpret_archive_listing,
-    interpret_dedup_merged, interpret_dedup_scan, interpret_identity_backfill,
-    interpret_identity_backfill_status, interpret_playlist_entries, interpret_recording,
-    interpret_recordings, resolve_full_hash, resolve_full_hashes, ArchiveEmptyReport,
-    ArchiveListing, CanonicalHash, ClientError, ContentHash, DedupApplyReport, DedupScanReport,
-    EnergyLevel, FactSource, FactType, IdentityBackfillScope, IdentityBackfillStart,
-    IdentityBackfillStatus, InboxPath, IngestAllItem, IngestResult, IngestSource, LayerName,
-    LibraryClient, LibraryRequest, LibraryResponse, Mark, MarkFilter, MarkWrite, MusicValue,
-    OrphanInfo, PlaylistEntry, PlaylistName, ProtocolError, RecordingId, RecordingInfo,
-    ResolveError, ServiceStatus, TrackInfo, TrackQuery, Unmark,
+    interpret_cover_sweep, interpret_dedup_merged, interpret_dedup_scan,
+    interpret_identity_backfill, interpret_identity_backfill_status, interpret_playlist_entries,
+    interpret_recording, interpret_recordings, resolve_full_hash, resolve_full_hashes,
+    ArchiveEmptyReport, ArchiveListing, CanonicalHash, ClientError, ContentHash, CoverSweepReport,
+    DedupApplyReport, DedupScanReport, EnergyLevel, FactSource, FactType, IdentityBackfillScope,
+    IdentityBackfillStart, IdentityBackfillStatus, InboxPath, IngestAllItem, IngestResult,
+    IngestSource, LayerName, LibraryClient, LibraryRequest, LibraryResponse, Mark, MarkFilter,
+    MarkWrite, MusicValue, OrphanInfo, PlaylistEntry, PlaylistName, ProtocolError, RecordingId,
+    RecordingInfo, ResolveError, ServiceStatus, TrackInfo, TrackQuery, Unmark,
 };
 use playlist_import::PlaylistWriteOps;
 
@@ -551,6 +551,17 @@ impl LibraryBackend {
                 interpret_archive_emptied(self.request(&LibraryRequest::ArchiveEmpty {
                     up_to: up_to.map(str::to_owned),
                 })?)
+            }
+        }
+    }
+
+    /// Find the covers nothing refers to; with `apply`, archive the ones past the grace
+    /// period (ADR-042 §7).
+    pub fn cover_sweep(&self, apply: bool) -> Result<CoverSweepReport, ClientError> {
+        match self {
+            LibraryBackend::Direct(c) => c.cover_sweep(apply),
+            LibraryBackend::Gateway(_) => {
+                interpret_cover_sweep(self.request(&LibraryRequest::CoverSweep { apply })?)
             }
         }
     }

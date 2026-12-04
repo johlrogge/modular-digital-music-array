@@ -59,6 +59,13 @@ mod dedup;
 #[hicli::group]
 mod archive;
 
+/// The cover store: find the covers nothing uses and archive them
+///
+/// Covers are kept by the hash of their image in one store, shared by tracks and recordings.
+/// A sweep moves the ones nothing refers to into the archive (see `mdma library archive`).
+#[hicli::group]
+mod covers;
+
 /// Do not ask for confirmation
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Arg)]
 #[arg(long = "yes", short = 'y')]

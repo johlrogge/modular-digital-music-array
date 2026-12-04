@@ -43,8 +43,8 @@ mod read;
 pub mod recordings;
 
 pub use read::{
-    entity_facts, fact_values, format_fact_for_display, marked, search, search_fields,
-    sort_catalog, track_info, visible, AlbumCovers,
+    entity_facts, fact_values, format_fact_for_display, marked, referenced_covers, search,
+    search_fields, sort_catalog, track_info, visible, AlbumCovers,
 };
 
 use library_ipc_protocol::{CanonicalHash, EntryError, FactType, PlaylistEntry, ProtocolError};

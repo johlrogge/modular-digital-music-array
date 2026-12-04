@@ -7,7 +7,7 @@ use lofty::{MimeType, Picture, PictureType, Tag, TagExt, TagType, TaggedFileExt}
 use pretty_assertions::assert_eq;
 
 /// Not a decodable image; the heal moves bytes, it never decodes them.
-const ART: &[u8] = b"\xFF\xD8\xFF\xE0 pretend this is a jpeg";
+pub(super) const ART: &[u8] = b"\xFF\xD8\xFF\xE0 pretend this is a jpeg";
 
 fn summary_of(f: impl FnOnce(&mut CoverSummary)) -> CoverSummary {
     let mut s = CoverSummary::default();
@@ -46,7 +46,7 @@ fn index_track(service: &LibraryService, hash: &str, blob_rel: &str, cover_rel: 
     service.tracks.lock().unwrap().push(entry);
 }
 
-fn file_names(dir: &Path) -> Vec<String> {
+pub(super) fn file_names(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -307,11 +307,11 @@ fn reindex_covers_reports_the_heal_in_its_message() {
 // ---------------------------------------------------------------------------
 
 /// Another image, of another hash.
-const ART_B: &[u8] = b"\xFF\xD8\xFF\xE0 a second jpeg";
+pub(super) const ART_B: &[u8] = b"\xFF\xD8\xFF\xE0 a second jpeg";
 /// A bitmap: not one of the four kinds a cover may be.
 const BMP: &[u8] = b"BM\x36\x00\x00\x00 a bitmap, not a cover kind";
 
-fn image_hash(bytes: &[u8]) -> cover_store::CoverHash {
+pub(super) fn image_hash(bytes: &[u8]) -> cover_store::CoverHash {
     cover_store::CoverHash::from(audio_hash::content_hash_reader(bytes).unwrap())
 }
 
@@ -327,7 +327,7 @@ fn migrate(service: &LibraryService) -> CoverMigration {
 
 /// Write `values` for `hash` as the library's derived source, as ingest did before the
 /// store; the blob is where `blob` says, if given.
-fn state(
+pub(super) fn state(
     service: &LibraryService,
     hash: &str,
     blob: Option<&str>,
@@ -356,7 +356,7 @@ fn set_blob(service: &LibraryService, hash: &str, blob: &str) {
         .blob_path = PathBuf::from(blob);
 }
 
-fn title() -> MusicValue {
+pub(super) fn title() -> MusicValue {
     MusicValue::Title(music_facts::Title::new("t"))
 }
 
@@ -430,7 +430,11 @@ fn effective_cover(service: &LibraryService, hash: &str) -> Option<cover_store::
 
 /// `heir` replaced `old`, whose facts are retracted by the merge: the heir has no cover of its
 /// own and inherits the one `old` had.
-fn merge_into_heir(service: &LibraryService, old: &ContentHash, heir: &str) -> ContentHash {
+pub(super) fn merge_into_heir(
+    service: &LibraryService,
+    old: &ContentHash,
+    heir: &str,
+) -> ContentHash {
     let heir = state(
         service,
         heir,

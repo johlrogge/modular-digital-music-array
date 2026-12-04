@@ -220,6 +220,14 @@ pub struct LibraryService {
     /// takes the retire gate to write, to inject a concurrent merge in that window.
     #[cfg(test)]
     duplicate_pre_write_hook: Mutex<Option<IdentityWriteHook>>,
+    /// Test-only: called by the cover sweep with the archived path of a file right after it
+    /// was moved there and before it is looked at again, to inject a concurrent `put`.
+    #[cfg(test)]
+    cover_sweep_moved_hook: Mutex<Option<CoverSweepHook>>,
+    /// Test-only: called by the cover sweep after it refreshed the lineage and before it reads
+    /// the tracks, to inject a concurrent change in that window.
+    #[cfg(test)]
+    cover_sweep_refreshed_hook: Mutex<Option<CoverSweepRefreshedHook>>,
 }
 
 impl Drop for LibraryService {
@@ -366,12 +374,21 @@ fn commit_playlist(path: &std::path::Path, planned: playlist_edit::Planned) -> L
 type IdentityWriteHook = Box<dyn Fn(&LibraryService, &ContentHash) + Send + Sync>;
 
 #[cfg(test)]
+type CoverSweepHook = Box<dyn Fn(&Path) + Send + Sync>;
+
+#[cfg(test)]
+type CoverSweepRefreshedHook = Box<dyn Fn(&LibraryService) + Send + Sync>;
+
+#[cfg(test)]
 type CoverWriteHook = Box<dyn Fn(&LibraryService, &ContentHash) + Send + Sync>;
 
 mod backfill;
 mod conversion;
 #[cfg(test)]
 mod conversion_tests;
+mod cover_sweep;
+#[cfg(test)]
+mod cover_sweep_tests;
 #[cfg(test)]
 mod cover_tests;
 mod dedup;
@@ -947,6 +964,10 @@ impl LibraryService {
             merge_pre_archive_hook: Mutex::new(None),
             #[cfg(test)]
             duplicate_pre_write_hook: Mutex::new(None),
+            #[cfg(test)]
+            cover_sweep_moved_hook: Mutex::new(None),
+            #[cfg(test)]
+            cover_sweep_refreshed_hook: Mutex::new(None),
         });
 
         // The covers of recordings now live in the shared cover store (ADR-042); the ones
@@ -2460,6 +2481,10 @@ impl LibraryService {
 
             LibraryRequest::ArchiveEmpty { up_to } => {
                 LibraryResponse::ArchiveEmptied(self.archive_empty(up_to.as_deref()))
+            }
+
+            LibraryRequest::CoverSweep { apply } => {
+                LibraryResponse::CoverSweep(self.cover_sweep(apply))
             }
         }
     }
@@ -4689,6 +4714,13 @@ mod tests {
     pub(super) struct AcidGuard {
         _handle: acid_service::ServerHandle,
         _dir: tempfile::TempDir,
+    }
+
+    impl AcidGuard {
+        /// The directory the server keeps its logs in.
+        pub(super) fn dir(&self) -> &Path {
+            self._dir.path()
+        }
     }
 
     fn spawn_acid_server() -> (AcidGuard, String, String) {

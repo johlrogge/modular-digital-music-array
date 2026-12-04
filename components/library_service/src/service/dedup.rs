@@ -364,7 +364,7 @@ fn build_group(tracks: &[ScanTrack], component: &[usize]) -> DedupGroup {
 
 /// Where merged duplicates' files go, below `music_dir`. Only `archive_empty`
 /// deletes from it.
-const ARCHIVE_DIR: &str = "archive";
+pub(super) const ARCHIVE_DIR: &str = "archive";
 
 /// Only plain components below `dir` may be archived: a fact must never steer a
 /// move outside the blob and cover-art stores.
@@ -394,8 +394,48 @@ struct ArchiveWalk {
     problems: Vec<String>,
 }
 
+/// `Ok` when `path` is a real directory or does not exist: a symlink or a file in its place
+/// must never steer a move somewhere else.
+pub(super) fn plain_dir_or_absent(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(_) => Err(format!("{} is not a plain directory", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// Move `src` into the archive at `wanted` (the first free numbered name when it is taken,
+/// never overwriting). `Ok(Some(path))` is where it went; `Ok(None)` means the source was
+/// already gone. The directories from `archive/` down to `wanted`'s parent must each be a
+/// plain directory or absent (a symlink in their place would steer the move elsewhere); the
+/// missing ones are made.
+pub(super) fn move_into_archive(src: &Path, wanted: &Path) -> std::io::Result<Option<PathBuf>> {
+    let parent = wanted.parent().unwrap_or(Path::new(""));
+    for dir in parent.ancestors() {
+        plain_dir_or_absent(dir).map_err(std::io::Error::other)?;
+        if dir.file_name().is_some_and(|n| n == ARCHIVE_DIR) {
+            break;
+        }
+    }
+    let dst = free_archive_path(wanted);
+    let src_exists = || src.symlink_metadata().is_ok();
+    let try_move = || std::fs::create_dir_all(parent).and_then(|()| std::fs::rename(src, &dst));
+    let mut moved = try_move();
+    // `NotFound` can be the source or the destination directory (e.g. a concurrent
+    // `archive empty` pruned it): retry once while the source is there.
+    if matches!(&moved, Err(e) if e.kind() == std::io::ErrorKind::NotFound) && src_exists() {
+        moved = try_move();
+    }
+    match moved {
+        Ok(()) => Ok(Some(dst)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !src_exists() => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// `dst`, or the first of `stem.1.ext`, `stem.2.ext`, ... that does not exist yet.
-fn free_archive_path(dst: &Path) -> PathBuf {
+pub(super) fn free_archive_path(dst: &Path) -> PathBuf {
     if dst.symlink_metadata().is_err() {
         return dst.to_path_buf();
     }
@@ -815,8 +855,7 @@ impl LibraryService {
             return false;
         }
         let src = self.music_dir.join(rel);
-        let src_exists = || src.symlink_metadata().is_ok();
-        if !src_exists() {
+        if src.symlink_metadata().is_err() {
             return false;
         }
         // `rename` keeps the mtime and the archive lists when a file was archived, so
@@ -837,21 +876,8 @@ impl LibraryService {
                 "Could not set the archived time; archiving anyway"
             );
         }
-        let dst = free_archive_path(&self.music_dir.join(ARCHIVE_DIR).join(rel));
-        let try_move = || {
-            dst.parent()
-                .map_or(Ok(()), std::fs::create_dir_all)
-                .and_then(|()| std::fs::rename(&src, &dst))
-        };
-        let mut moved = try_move();
-        // `NotFound` can be the source or the destination directory (e.g. a
-        // concurrent `archive empty` pruned it): retry once while the source is there.
-        if matches!(&moved, Err(e) if e.kind() == std::io::ErrorKind::NotFound) && src_exists() {
-            moved = try_move();
-        }
-        match moved {
-            Ok(()) => true,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !src_exists() => false,
+        match move_into_archive(&src, &self.music_dir.join(ARCHIVE_DIR).join(rel)) {
+            Ok(moved) => moved.is_some(),
             Err(e) => {
                 report
                     .errors
