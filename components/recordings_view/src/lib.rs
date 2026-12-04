@@ -7,6 +7,7 @@
 pub mod duration;
 mod export;
 mod import;
+mod purge;
 mod render;
 mod row;
 mod text;
@@ -20,7 +21,9 @@ pub use import::{
     stopped_lines, stored_line, summary_lines, take_line, Estimator, Eta, ImportCommand,
     ImportState, ImportView, LiveKey, Rate, Speeds,
 };
+pub use purge::freed_text;
 pub use render::{percent, phase_word, progress_text, PhaseEta, RenderState, RenderView};
 pub use row::{
     clock_text, length_text, recorded_text, short_id, PartRow, RecordingRow, SHORT_ID_LEN,
 };
+pub use text::plural;

@@ -23,9 +23,8 @@ use hicli::{Arg, Failure};
 use library_ipc_client::{RecordingId, RecordingInfo, RecordingState};
 use mdma_client::{LibraryBackend, SourceClient, SourceName};
 use node_discovery::NodeSpec;
-use recordings_protocol::{
-    BinError, ImportStatus, PurgeTotals, RecordingsRequest, BIN_TIMEOUT, PURGE_TIMEOUT,
-};
+use recordings_protocol::{BinError, ImportStatus, RecordingsRequest, BIN_TIMEOUT, PURGE_TIMEOUT};
+use recordings_view::{freed_text, plural};
 use source_protocol::Capability;
 use std::collections::{HashMap, HashSet};
 use storage_primitives::ByteSize;
@@ -214,29 +213,6 @@ pub(crate) fn follow_restore(
     follow(first, &mut ask, clock, sleeper, &hints, out)
 }
 
-/// "1 take", "3 takes".
-fn count(n: usize, noun: &str) -> String {
-    if n == 1 {
-        format!("1 {noun}")
-    } else {
-        format!("{n} {noun}s")
-    }
-}
-
-/// What a purge freed, as the node counted it: "freed 1.4 GB: 2 takes; 1 kept because other
-/// recordings use them".
-fn freed_text(totals: &PurgeTotals) -> String {
-    let kept = match totals.takes_kept_shared {
-        0 => String::new(),
-        n => format!("; {n} kept because other recordings use them"),
-    };
-    format!(
-        "freed {}: {}{kept}",
-        totals.freed,
-        count(totals.takes_deleted, "take")
-    )
-}
-
 /// Delete the audio of the recording `prefix` names, which is in the bin; the line to say. The
 /// node does it under its job slot and answers when it is done.
 pub(crate) fn purge_with(
@@ -328,7 +304,7 @@ pub(crate) fn empty_with(
             format!(
                 "emptying the bin would delete the audio of {} (about {size}) for good; \
                  add --yes to do it (`{add_yes}`)",
-                count(n, "recording"),
+                plural(n, "recording"),
             )
         }));
     }
@@ -339,7 +315,7 @@ pub(crate) fn empty_with(
     }
     Ok(format!(
         "Deleted the audio of {} for good ({})",
-        count(recordings, "recording"),
+        plural(recordings, "recording"),
         freed_text(&totals)
     ))
 }
@@ -419,7 +395,7 @@ mod tests {
     };
     use library_ipc_client::{LibraryRequest, LibraryResponse, RecordingId};
     use pretty_assertions::assert_eq;
-    use recordings_protocol::{BinError, RecordingsResponse};
+    use recordings_protocol::{BinError, PurgeTotals, RecordingsResponse};
     use source_protocol::{SourceRequest, SourceResponse};
     use storage_primitives::ByteSize;
 

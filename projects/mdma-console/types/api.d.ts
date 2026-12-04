@@ -302,11 +302,17 @@ export interface PurgeTotals {
   takes_kept_shared: number;
 }
 
+/**
+ * `freed_text` is what a purge freed in the CLI's words (recordings_view freed_text), e.g.
+ * "freed 1.4 GB: 2 takes; 1 kept because other recordings use them": show it, do not format `freed`.
+ */
+export type PurgeFreed = PurgeTotals & { freed_text: string };
+
 /** The answer of DELETE /api/recordings/bin/:id?confirm=true. */
-export type PurgeAnswer = PurgeTotals & { id: string };
+export type PurgeAnswer = PurgeFreed & { id: string };
 
 /** The answer of DELETE /api/recordings/bin?confirm=true: how many recordings were purged. */
-export type EmptyAnswer = PurgeTotals & { recordings: number };
+export type EmptyAnswer = PurgeFreed & { recordings: number };
 
 /** An element of GET /api/recordings/presets (recordings_view ExportPreset). */
 export interface ExportPreset {

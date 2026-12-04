@@ -184,6 +184,8 @@ struct PurgeAnswer {
     id: RecordingId,
     #[serde(flatten)]
     totals: PurgeTotals,
+    /// What it freed in the CLI's words (ADR-040), so the page does not count bytes itself.
+    freed_text: String,
 }
 
 /// The answer of an empty: how many recordings were purged, and what it freed.
@@ -192,6 +194,8 @@ struct EmptyAnswer {
     recordings: usize,
     #[serde(flatten)]
     totals: PurgeTotals,
+    /// What it freed in the CLI's words (ADR-040).
+    freed_text: String,
 }
 
 /// `DELETE /api/recordings/:id`: move the recording to the bin; 200 with its row.
@@ -291,7 +295,12 @@ pub async fn purge(
     )
     .await
     {
-        Ok(totals) => Json(PurgeAnswer { id, totals }).into_response(),
+        Ok(totals) => Json(PurgeAnswer {
+            id,
+            freed_text: recordings_view::freed_text(&totals),
+            totals,
+        })
+        .into_response(),
         Err(response) => response,
     }
 }
@@ -303,7 +312,12 @@ pub async fn empty(State(state): State<Arc<AppState>>, Query(confirm): Query<Con
         return response;
     }
     match ask_bin(&state, PURGE_TIMEOUT, RecordingsRequest::EmptyBin, emptied).await {
-        Ok((recordings, totals)) => Json(EmptyAnswer { recordings, totals }).into_response(),
+        Ok((recordings, totals)) => Json(EmptyAnswer {
+            recordings,
+            freed_text: recordings_view::freed_text(&totals),
+            totals,
+        })
+        .into_response(),
         Err(response) => response,
     }
 }
@@ -604,6 +618,7 @@ mod tests {
                 "freed": 1_400_000_000u64,
                 "takes_deleted": 2,
                 "takes_kept_shared": 1,
+                "freed_text": "freed 1.4 GB: 2 takes; 1 kept because other recordings use them",
             })
         );
         assert_eq!(
@@ -633,6 +648,7 @@ mod tests {
                 "freed": 1_400_000_000u64,
                 "takes_deleted": 2,
                 "takes_kept_shared": 1,
+                "freed_text": "freed 1.4 GB: 2 takes; 1 kept because other recordings use them",
             })
         );
         assert_eq!(asked(&gw), vec![RecordingsRequest::EmptyBin]);
