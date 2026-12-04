@@ -3276,6 +3276,7 @@ dependencies = [
  "libc",
  "music-primitives",
  "pretty_assertions",
+ "private-file",
  "tempfile",
  "thiserror 1.0.69",
 ]
@@ -6502,6 +6503,7 @@ dependencies = [
  "tracing-subscriber",
  "usb-protocol",
  "uuid",
+ "wav-parts",
 ]
 
 [[package]]
@@ -10868,6 +10870,20 @@ dependencies = [
  "hashbrown 0.15.5",
  "indexmap",
  "semver",
+]
+
+[[package]]
+name = "wav-parts"
+version = "0.51.0"
+dependencies = [
+ "chrono",
+ "pretty_assertions",
+ "private-file",
+ "recorder-import",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
 ]
 
 [[package]]

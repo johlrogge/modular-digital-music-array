@@ -14,8 +14,9 @@ use std::path::Path;
 /// fsynced, and is renamed over `path`. Concurrent writers each use their own
 /// temp file, so the final content is always one writer's complete payload.
 /// A symlink at `path` itself is replaced, not followed; symlinks in parent
-/// directories are followed. The parent directory is fsynced best-effort. The
-/// temp file is removed on error.
+/// directories are followed. The parent directory is fsynced after the rename,
+/// and a failure to do so is an error (the new name is not yet durable). The
+/// temp file is removed on error before the rename.
 pub fn write_file_atomic(path: &Path, contents: &[u8], mode: u32) -> io::Result<()> {
     let name = path.file_name().ok_or_else(|| {
         io::Error::new(
@@ -37,9 +38,7 @@ pub fn write_file_atomic(path: &Path, contents: &[u8], mode: u32) -> io::Result<
     tmp.as_file().sync_all()?;
     tmp.persist(path).map_err(|e| e.error)?;
 
-    if let Ok(dir) = std::fs::File::open(parent) {
-        let _ = dir.sync_all();
-    }
+    std::fs::File::open(parent)?.sync_all()?;
     Ok(())
 }
 
