@@ -7,7 +7,7 @@
 
 use crate::link::Link;
 use client_facts::{replica_from_environment, request_sync, UnixSecs, Urgency};
-use mdma_client::{ClientEnv, Locations, NodeSpec};
+use mdma_client::{ClientEnv, NodeSpec};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Child;
@@ -42,15 +42,6 @@ fn mdma_binary() -> Option<PathBuf> {
         exe.as_deref().and_then(Path::parent),
         std::env::var_os("PATH").as_deref(),
     )
-}
-
-/// The directory the replicas live in. Under test it is `None` unless the test set
-/// `XDG_CACHE_HOME`, so no test can read or write the real cache of whoever runs it.
-fn replicas_dir(locations: &Locations) -> Option<PathBuf> {
-    if cfg!(test) && std::env::var_os("XDG_CACHE_HOME").is_none_or(|dir| dir.is_empty()) {
-        return None;
-    }
-    client_facts::replicas_dir(locations)
 }
 
 /// Start `mdma replica sync --quiet` detached, for `node` if the TUI was given one.
@@ -97,13 +88,12 @@ fn request_with(
 /// `:refresh`. Gives the child that was started, if one was, and the text for the
 /// status line when `mdma` cannot be found.
 pub fn request(link: &Link, urgency: Urgency) -> (Option<Child>, Option<String>) {
-    // Slice 5 takes the environment from the link's node.
-    let env = ClientEnv::from_process();
-    let Some(nodes_dir) = replicas_dir(&env.locations) else {
+    let env = link.env();
+    let Some(nodes_dir) = client_facts::replicas_dir(&env.locations) else {
         return (None, None);
     };
     let node = link.node_flag();
-    request_with(&env, &nodes_dir, node, urgency, mdma_binary, |mdma| {
+    request_with(env, &nodes_dir, node, urgency, mdma_binary, |mdma| {
         spawn(mdma, node)
     })
 }
