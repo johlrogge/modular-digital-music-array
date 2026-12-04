@@ -1,0 +1,51 @@
+//! Who answers which recordings request (ADR-039 §8, §9, §11).
+//!
+//! One place holds the parts that answer `RecordingsRequest`s and routes each request to its
+//! part, so the service holds one thing and a new request is routed here:
+//! - a metadata edit is the writer's, and a bin or restore the bin's, neither touching an
+//!   import (they run while one does);
+//! - the render requests are the render supervisor's;
+//! - everything else is about the import.
+
+use crate::bin::{RecordingBin, RestoreDecision};
+use crate::hardware::Hardware;
+use crate::import::worker::ImportSupervisor;
+use crate::metadata::MetadataWriter;
+use crate::render::worker::RenderSupervisor;
+use recordings_protocol::{BinError, RecordingsRequest, RecordingsResponse};
+
+/// The parts that answer the recordings requests.
+pub struct RecordingsHandlers<H> {
+    pub metadata: MetadataWriter,
+    pub bin: RecordingBin,
+    pub renders: RenderSupervisor,
+    pub imports: ImportSupervisor<H>,
+}
+
+impl<H: Hardware + 'static> RecordingsHandlers<H> {
+    /// The answer to a recordings request.
+    pub fn handle(&self, request: RecordingsRequest) -> RecordingsResponse {
+        match request {
+            RecordingsRequest::SetMetadata { id, fields } => self.metadata.handle(id, &fields),
+            RecordingsRequest::Bin { id } => self.bin.bin(id),
+            RecordingsRequest::Restore { id } => self.restore(id),
+            request if request.is_render() => self.renders.handle(request),
+            other => self.imports.handle(other),
+        }
+    }
+
+    /// Carry out what a restore of `id` comes to.
+    fn restore(&self, id: music_primitives::RecordingId) -> RecordingsResponse {
+        match self.bin.decide_restore(id) {
+            Ok(RestoreDecision::WriteRestored) => self.bin.write_restored(id),
+            // The re-import from the card is an import job that holds the job slot (slice D3,
+            // which routes it to `imports`); until then it is the refusal that names the card.
+            Ok(RestoreDecision::ReimportFromCard { device_name, .. }) => {
+                RecordingsResponse::BinRefused {
+                    error: BinError::PurgedNeedsCard { id, device_name },
+                }
+            }
+            Err(error) => RecordingsResponse::BinRefused { error },
+        }
+    }
+}

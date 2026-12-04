@@ -224,6 +224,65 @@ pub(crate) fn recordings_call(
     )
 }
 
+/// The failure of an answer that is to another kind of request than the one `asked` (an import,
+/// a metadata edit, a bin request, a render).
+fn another_kind(asked: &str) -> color_eyre::Report {
+    eyre!("the node answered {asked} with the answer to another kind of request")
+}
+
+/// The answers to a request, read one kind at a time: the one place that knows which
+/// `RecordingsResponse` answers which request, so that a new variant is placed here and nowhere
+/// else. A refusal is the failure, in the node's words; an answer of another kind is a failure too.
+pub(crate) mod expect {
+    use super::another_kind;
+    use color_eyre::eyre::eyre;
+    use color_eyre::Result;
+    use recordings_protocol::{ImportStatus, RenderError, RenderStatus};
+    use source_protocol::RecordingsResponse;
+
+    /// The answer to an import request.
+    pub(crate) fn import_status(response: RecordingsResponse) -> Result<ImportStatus> {
+        match response {
+            RecordingsResponse::ImportStatus { status } => Ok(status),
+            RecordingsResponse::Error { error } => Err(eyre!("{error}")),
+            _ => Err(another_kind("an import request")),
+        }
+    }
+
+    /// The answer to a metadata edit.
+    pub(crate) fn metadata_set(response: RecordingsResponse) -> Result<()> {
+        match response {
+            RecordingsResponse::MetadataSet { .. } => Ok(()),
+            RecordingsResponse::MetadataRefused { error } => Err(eyre!("{error}")),
+            RecordingsResponse::Error { error } => Err(eyre!("{error}")),
+            _ => Err(another_kind("a metadata request")),
+        }
+    }
+
+    /// The answer to a bin or restore.
+    pub(crate) fn bin(response: RecordingsResponse) -> Result<()> {
+        match response {
+            RecordingsResponse::Binned { .. } | RecordingsResponse::Restored { .. } => Ok(()),
+            RecordingsResponse::BinRefused { error } => Err(eyre!("{error}")),
+            RecordingsResponse::Error { error } => Err(eyre!("{error}")),
+            _ => Err(another_kind("a bin request")),
+        }
+    }
+
+    /// The answer to a render request; a refusal is said as `refused` says it.
+    pub(crate) fn render_status(
+        response: RecordingsResponse,
+        refused: impl FnOnce(&RenderError) -> String,
+    ) -> Result<RenderStatus> {
+        match response {
+            RecordingsResponse::RenderStatus { status } => Ok(status),
+            RecordingsResponse::RenderRefused { error } => Err(eyre!("{}", refused(&error))),
+            RecordingsResponse::Error { error } => Err(eyre!("{error}")),
+            _ => Err(another_kind("a render request")),
+        }
+    }
+}
+
 /// Like [`source_call`], with `on_error` deciding how an error response is reported.
 /// A source that is not installed reads "source 'x' is not installed"
 /// (`SourceRequestError::NotInstalled`), whichever command asked.

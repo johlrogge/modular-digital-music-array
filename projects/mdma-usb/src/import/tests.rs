@@ -270,7 +270,12 @@ fn the_card_is_compared_with_this_cards_imports_and_the_wav_index_with_everyones
     finished(run(&rig));
     assert_eq!(
         rig.library.asks(),
-        ["list_takes device", "list_takes all", "list_recordings"]
+        [
+            "list_takes device",
+            "list_takes all",
+            "list_binned_recordings",
+            "list_recordings"
+        ]
     );
 }
 
@@ -293,6 +298,37 @@ fn running_it_again_copies_nothing_and_writes_nothing() {
     assert_eq!(rig.library.lines(), projection_lines);
     assert_eq!(rig.takes_on_disk().len(), 4);
     assert_eq!(rig.admin_log(), ["mount sda1", "unmount sda1"]);
+}
+
+#[test]
+fn a_card_whose_recordings_are_binned_or_purged_is_known_and_imports_nothing() {
+    // The bin touches no import record or take: the card is still imported, so it is not new.
+    let rig = Rig::new(&two_recordings());
+    finished(run(&rig));
+    let recordings = rig.library.projection().recordings();
+    for (recording, state) in recordings.iter().zip([
+        music_facts::Lifecycle::Binned,
+        music_facts::Lifecycle::Purged,
+    ]) {
+        rig.library
+            .write_user_edit(
+                Subject::Recording(recording.id),
+                vec![state.encode().unwrap()],
+            )
+            .unwrap();
+    }
+    assert_eq!(rig.library.projection().recordings(), vec![]);
+    let writes = rig.library.writes().len();
+
+    let probe = Probe::default();
+    let summary = finished(rig.importer.run_once(&rig.target, &rig.control, &probe));
+    assert_eq!(
+        (summary.takes_done, summary.takes_known, summary.bytes_done),
+        (0, 4, ByteSize::new(0))
+    );
+    assert_eq!(probe.steps(), vec![], "nothing was copied");
+    assert_eq!(rig.library.writes().len(), writes, "nothing was written");
+    assert_eq!(rig.library.projection().binned_recordings().len(), 2);
 }
 
 #[test]
@@ -1073,16 +1109,19 @@ fn a_status_request_during_the_import_asks_the_admin_service_for_no_mount() {
         rig.table.clone(),
         device_registry::RegistryStore::new(registry_dir.path().join("registry.json")),
         Arc::<crate::register::testing::FixedMint>::default(),
-        rig.supervisor(),
-        crate::metadata::MetadataWriter::new(rig.library.clone(), rig.layout()),
-        crate::render::worker::RenderSupervisor::new(
-            Arc::new(crate::render::RenderJob::new(
-                rig.library.clone(),
-                rig.layout(),
-                crate::render::testing::quiet(),
-            )),
-            Arc::clone(&rig.slot),
-        ),
+        crate::handlers::RecordingsHandlers {
+            imports: rig.supervisor(),
+            metadata: crate::metadata::MetadataWriter::new(rig.library.clone(), rig.layout()),
+            bin: crate::bin::RecordingBin::new(rig.library.clone()),
+            renders: crate::render::worker::RenderSupervisor::new(
+                Arc::new(crate::render::RenderJob::new(
+                    rig.library.clone(),
+                    rig.layout(),
+                    crate::render::testing::quiet(),
+                )),
+                Arc::clone(&rig.slot),
+            ),
+        },
     );
     let answers: Arc<Mutex<Vec<Answer>>> = Arc::default();
     let seen = Arc::clone(&answers);
@@ -1245,6 +1284,10 @@ impl RecordingsLibrary for SlowLibrary {
 
     fn list_recordings(&self) -> Result<Vec<RecordingInfo>, LibraryError> {
         self.inner.list_recordings()
+    }
+
+    fn list_binned_recordings(&self) -> Result<Vec<RecordingInfo>, LibraryError> {
+        self.inner.list_binned_recordings()
     }
 
     fn write(&self, subject: Subject, facts: Vec<ServiceValue>) -> Result<(), LibraryError> {

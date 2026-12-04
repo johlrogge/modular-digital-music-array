@@ -2,7 +2,9 @@ use clap::Parser;
 use color_eyre::Result;
 use std::sync::Arc;
 
+mod bin;
 mod exclusion;
+mod handlers;
 mod hardware;
 mod identify;
 mod import;
@@ -18,8 +20,10 @@ mod table;
 mod test_support;
 
 use ::service::{ServiceConfig, ServiceSockets};
+use bin::RecordingBin;
 use device_registry::RegistryStore;
 use exclusion::JobSlot;
+use handlers::RecordingsHandlers;
 use hardware::{Mounts, RealHardware};
 use import::control::ImportControl;
 use import::library::{IpcLibrary, LIBRARY_SOCKET};
@@ -166,8 +170,13 @@ fn main() -> Result<()> {
         )),
         slot,
     );
-    let metadata = MetadataWriter::new(library, covers_layout);
-    let service = UsbService::new(mounts, table, store, mint, imports, metadata, renders);
+    let recordings = RecordingsHandlers {
+        bin: RecordingBin::new(Arc::clone(&library)),
+        metadata: MetadataWriter::new(library, covers_layout),
+        renders,
+        imports,
+    };
+    let service = UsbService::new(mounts, table, store, mint, recordings);
 
     loop {
         let request = match rep_socket.recv() {

@@ -435,6 +435,7 @@ mod tests {
             "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9".parse().unwrap();
         for request in [
             LibraryRequest::ListRecordings,
+            LibraryRequest::ListBinnedRecordings,
             LibraryRequest::GetRecording { id },
             LibraryRequest::ListTakes { device: None },
         ] {

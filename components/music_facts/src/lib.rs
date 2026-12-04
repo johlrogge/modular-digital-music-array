@@ -1,3 +1,4 @@
+mod lifecycle;
 mod mark;
 mod primitives;
 pub mod service;
@@ -5,6 +6,7 @@ mod source;
 mod subject;
 mod value;
 
+pub use lifecycle::{Lifecycle, LifecycleDecodeError, LIFECYCLE_KEY};
 pub use mark::{Mark, MarkFilter, MarkName, MarkNameError, StoredMark};
 pub use music_primitives::{
     Bpm, BpmError, CanonicalHash, EnergyLevel, EnergyLevelError, Key, KeyError, Mode, PitchClass,

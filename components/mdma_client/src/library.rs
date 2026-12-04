@@ -512,7 +512,17 @@ impl LibraryBackend {
         }
     }
 
-    /// One recording, or `RecordingNotFound`.
+    /// The binned and purged recordings, which `list_recordings` hides.
+    pub fn list_binned_recordings(&self) -> Result<Vec<RecordingInfo>, ClientError> {
+        match self {
+            LibraryBackend::Direct(c) => c.list_binned_recordings(),
+            LibraryBackend::Gateway(_) => {
+                interpret_recordings(self.request(&LibraryRequest::ListBinnedRecordings)?)
+            }
+        }
+    }
+
+    /// One recording, whatever its state, or `RecordingNotFound`.
     pub fn get_recording(&self, id: &RecordingId) -> Result<RecordingInfo, ClientError> {
         match self {
             LibraryBackend::Direct(c) => c.get_recording(id),

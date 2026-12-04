@@ -770,7 +770,9 @@ impl<H: Hardware> Importer<H> {
             .list_takes(Some(&device))
             .map_err(library_error)?;
         let everything = self.library.list_takes(None).map_err(library_error)?;
-        let recordings = self.library.list_recordings().map_err(library_error)?;
+        // Every recording, the binned and purged ones too: their takes are held, and a card
+        // that has them is not new (ADR-039 §11). Skipping them is the planner's to decide.
+        let recordings = self.library.list_all_recordings().map_err(library_error)?;
         let known = known_takes(&ours, &device);
         let mut held = Held::of(&everything, &recordings);
 

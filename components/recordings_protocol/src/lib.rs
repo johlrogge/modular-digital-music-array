@@ -98,6 +98,18 @@ pub enum RecordingsRequest {
         id: RecordingId,
         fields: RecordingMetadata,
     },
+    /// Move one recording to the bin (ADR-039 §11): one `library.lifecycle` fact stated as the
+    /// user's, no byte touched. Binning a recording that is binned or purged already succeeds and
+    /// writes nothing. Answered with `RecordingsResponse::Binned` or `BinRefused`.
+    ///
+    /// A request of its own, and so is `Restore`: a node that predates the bin cannot parse it
+    /// and refuses it as unsupported, so a delete is never read as another request.
+    Bin { id: RecordingId },
+    /// Bring a recording back from the bin. A binned one is restored by one fact; restoring a
+    /// purged one (its audio is gone, and comes back from the card) is a later slice and is
+    /// refused as `BinError::PurgedNeedsCard`. Answered with `RecordingsResponse::Restored` or
+    /// `BinRefused`.
+    Restore { id: RecordingId },
     /// Start rendering one recording to a file in `format`, its parts joined and `normalize`d
     /// (ADR-039 §7, §9): a FLAC master, then the export of it. One job runs at a time, and not
     /// while an import does. Answered at once with `RecordingsResponse::RenderStatus` (the job
@@ -133,7 +145,9 @@ impl RecordingsRequest {
             | RecordingsRequest::StartImportRecording { .. }
             | RecordingsRequest::GetImportStatus
             | RecordingsRequest::StopImport
-            | RecordingsRequest::SetMetadata { .. } => false,
+            | RecordingsRequest::SetMetadata { .. }
+            | RecordingsRequest::Bin { .. }
+            | RecordingsRequest::Restore { .. } => false,
         }
     }
 }
@@ -157,6 +171,18 @@ pub enum RecordingsResponse {
     /// A `SetMetadata` that was not written.
     MetadataRefused {
         error: MetadataError,
+    },
+    /// The recording is in the bin (to a `Bin`).
+    Binned {
+        id: RecordingId,
+    },
+    /// The recording is out of the bin (to a `Restore`).
+    Restored {
+        id: RecordingId,
+    },
+    /// A `Bin` or `Restore` that did nothing.
+    BinRefused {
+        error: BinError,
     },
     /// How the render is going, to a `StartRender`, `GetRenderStatus` or `StopRender`.
     RenderStatus {
@@ -287,6 +313,46 @@ pub enum RenderError {
     /// The machine failed (no flac or ffmpeg, a full disk): asking again may work.
     #[error("{message}")]
     Environment { message: String },
+}
+
+/// The card a purged recording comes back from, in words: the recorder's name when known.
+fn card_text(device_name: &Option<String>) -> String {
+    match device_name {
+        Some(name) => name.clone(),
+        None => "its card".to_string(),
+    }
+}
+
+/// Why a `Bin` or `Restore` did nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)]
+#[serde(tag = "error", rename_all = "snake_case")]
+pub enum BinError {
+    #[error("no recording has the id {id}")]
+    NotFound { id: RecordingId },
+    /// A `Restore` of a recording that is not in the bin.
+    #[error("the recording {id} is not in the bin")]
+    NotBinned { id: RecordingId },
+    /// A job that holds the node's one slot stops this (restoring a purged recording re-imports
+    /// it, and a purge frees disk; both come with the later slices). Binning, and restoring a
+    /// binned recording, touch no bytes and never wait for a job.
+    #[error("an import or a render is running; try again when it has ended")]
+    JobRunning,
+    /// The recording's audio was purged: it comes back from its card, which restoring it will
+    /// re-import (a later slice; until then this is refused).
+    ///
+    /// `device_name` is the recorder the recording came from (its origin's name), when the library
+    /// states one: "restoring it from <device> is not available yet" (D3 words it as "attach <device> and run restore again"). Absent from a node that does not say.
+    #[error(
+        "the audio of the recording {id} was purged; restoring it from {} is not available yet",
+        card_text(.device_name)
+    )]
+    PurgedNeedsCard {
+        id: RecordingId,
+        #[serde(default)]
+        device_name: Option<String>,
+    },
+    #[error("the library refused or could not be reached: {message}")]
+    Library { message: String },
 }
 
 /// Why a `SetMetadata` was not written.
@@ -1274,6 +1340,192 @@ mod tests {
                    "fields": {"title": "Friday night"}}),
         ] {
             serde_json::from_value::<PreRenderRecordingsRequest>(old.clone()).unwrap();
+            serde_json::from_value::<RecordingsRequest>(old).unwrap();
+        }
+    }
+
+    /// The requests of the last released node, from before the bin, as that node's serde reads
+    /// them.
+    #[derive(Debug, Deserialize)]
+    #[serde(tag = "op")]
+    #[allow(dead_code)]
+    enum PreBinRecordingsRequest {
+        StartImport {
+            #[serde(default)]
+            device: Option<DeviceRef>,
+        },
+        StartImportRecording {
+            #[serde(default)]
+            device: Option<DeviceRef>,
+            take: String,
+        },
+        GetImportStatus,
+        StopImport,
+        SetMetadata {
+            id: RecordingId,
+            fields: RecordingMetadata,
+        },
+        StartRender {
+            recording: RecordingId,
+            format: ExportFormat,
+            normalize: Normalize,
+        },
+        GetRenderStatus,
+        StopRender,
+    }
+
+    fn the_id() -> RecordingId {
+        RecordingId::new(uuid_from(7))
+    }
+
+    #[test]
+    fn bin_and_restore_are_requests_of_their_own_that_name_the_recording() {
+        let id = the_id();
+        assert_eq!(
+            serde_json::to_value(RecordingsRequest::Bin { id }).unwrap(),
+            json!({"op": "Bin", "id": id})
+        );
+        assert_eq!(
+            serde_json::to_value(RecordingsRequest::Restore { id }).unwrap(),
+            json!({"op": "Restore", "id": id})
+        );
+        round_trip(&RecordingsRequest::Bin { id });
+        round_trip(&RecordingsRequest::Restore { id });
+        // Without the recording there is nothing to bin.
+        assert!(serde_json::from_value::<RecordingsRequest>(json!({"op": "Bin"})).is_err());
+        assert!(serde_json::from_value::<RecordingsRequest>(
+            json!({"op": "Restore", "id": "nope"})
+        )
+        .is_err());
+        // Neither is about the render job.
+        assert!(!RecordingsRequest::Bin { id }.is_render());
+        assert!(!RecordingsRequest::Restore { id }.is_render());
+    }
+
+    #[test]
+    fn the_answers_to_bin_and_restore_round_trip_with_their_error_tags() {
+        let id = the_id();
+        for response in [
+            RecordingsResponse::Binned { id },
+            RecordingsResponse::Restored { id },
+            RecordingsResponse::BinRefused {
+                error: BinError::NotFound { id },
+            },
+            RecordingsResponse::BinRefused {
+                error: BinError::NotBinned { id },
+            },
+            RecordingsResponse::BinRefused {
+                error: BinError::JobRunning,
+            },
+            RecordingsResponse::BinRefused {
+                error: BinError::PurgedNeedsCard {
+                    id,
+                    device_name: Some("DR-40X".into()),
+                },
+            },
+            RecordingsResponse::BinRefused {
+                error: BinError::PurgedNeedsCard {
+                    id,
+                    device_name: None,
+                },
+            },
+            RecordingsResponse::BinRefused {
+                error: BinError::Library {
+                    message: "timed out".into(),
+                },
+            },
+        ] {
+            round_trip(&response);
+        }
+        assert_eq!(
+            serde_json::to_value(RecordingsResponse::Binned { id }).unwrap(),
+            json!({"op": "Binned", "id": id})
+        );
+        assert_eq!(
+            serde_json::to_value(RecordingsResponse::BinRefused {
+                error: BinError::NotBinned { id }
+            })
+            .unwrap(),
+            json!({"op": "BinRefused", "error": {"error": "not_binned", "id": id}})
+        );
+        assert_eq!(
+            serde_json::to_value(RecordingsResponse::BinRefused {
+                error: BinError::JobRunning
+            })
+            .unwrap(),
+            json!({"op": "BinRefused", "error": {"error": "job_running"}})
+        );
+        assert_eq!(
+            BinError::NotFound { id }.to_string(),
+            format!("no recording has the id {id}")
+        );
+        assert_eq!(
+            BinError::NotBinned { id }.to_string(),
+            format!("the recording {id} is not in the bin")
+        );
+    }
+
+    #[test]
+    fn a_purged_refusal_names_the_recorder_and_reads_without_it_from_an_older_node() {
+        let id = the_id();
+        let named = BinError::PurgedNeedsCard {
+            id,
+            device_name: Some("DR-40X".into()),
+        };
+        assert_eq!(
+            serde_json::to_value(&named).unwrap(),
+            json!({"error": "purged_needs_card", "id": id, "device_name": "DR-40X"})
+        );
+        assert_eq!(
+            named.to_string(),
+            format!(
+                "the audio of the recording {id} was purged; restoring it from DR-40X is not available yet"
+            )
+        );
+        // Without a name (absent on the wire, or none known) it says what it can.
+        let unnamed: BinError =
+            serde_json::from_value(json!({"error": "purged_needs_card", "id": id})).unwrap();
+        assert_eq!(
+            unnamed,
+            BinError::PurgedNeedsCard {
+                id,
+                device_name: None
+            }
+        );
+        assert_eq!(
+            unnamed.to_string(),
+            format!("the audio of the recording {id} was purged; restoring it from its card is not available yet")
+        );
+    }
+
+    #[test]
+    fn an_older_node_refuses_bin_and_restore_and_never_misreads_them() {
+        let id = the_id();
+        for (request, name) in [
+            (RecordingsRequest::Bin { id }, "Bin"),
+            (RecordingsRequest::Restore { id }, "Restore"),
+        ] {
+            let json = serde_json::to_value(&request).unwrap();
+            let error = serde_json::from_value::<PreBinRecordingsRequest>(json).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("unknown variant `{name}`")),
+                "{error}"
+            );
+        }
+        // What that node does read is unchanged, so the model is the node's.
+        for old in [
+            json!({"op": "StartImport"}),
+            json!({"op": "StartImportRecording", "take": "260302_0090.wav"}),
+            json!({"op": "GetImportStatus"}),
+            json!({"op": "StopImport"}),
+            json!({"op": "SetMetadata", "id": id, "fields": {"title": "Friday night"}}),
+            serde_json::to_value(render_request()).unwrap(),
+            json!({"op": "GetRenderStatus"}),
+            json!({"op": "StopRender"}),
+        ] {
+            serde_json::from_value::<PreBinRecordingsRequest>(old.clone()).unwrap();
             serde_json::from_value::<RecordingsRequest>(old).unwrap();
         }
     }
