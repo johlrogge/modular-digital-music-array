@@ -313,7 +313,7 @@ fn local_from_environment() -> bool {
 /// fallback: no replica of that name is `None`.
 pub fn replica_from_environment(nodes_dir: &Path, named: Option<&str>) -> Option<NodeId> {
     let env = node::env_node().ok().flatten();
-    let remembered = node::load_cache_quiet();
+    let remembered = node::load_cache_quiet_from_process();
     pick_replica(
         nodes_dir,
         named,
@@ -333,7 +333,7 @@ fn find_replica(node: &Node, nodes_dir: &Path) -> std::result::Result<Chosen, No
     let explicit = node.node_flag().map(|spec| spec.host().to_string());
     let env = node::env_node().map_err(NodeError::InvalidEnv)?;
     let env_host = env.as_ref().map(|spec| spec.host());
-    let remembered = node::load_cache();
+    let remembered = node::load_cache_from_process();
     let found = pick_replica(
         nodes_dir,
         explicit.as_deref(),

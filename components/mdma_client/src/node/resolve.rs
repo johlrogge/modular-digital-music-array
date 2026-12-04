@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use super::{Answer, NodeError};
 use crate::error::connect_failure;
-use crate::ClientConfig;
+use crate::{ClientConfig, ClientEnv, Locations};
 use gateway_client::{GatewayClient, IdentifyError, NodeIdentity};
 use node_discovery::{
     cache, resolve, DiscoveredNode, Effects, IdentityCheck, NodeCache, NodeSpec, RemoteTarget,
@@ -371,42 +371,30 @@ pub fn is_tty() -> bool {
     std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
 }
 
-pub fn real_effects() -> Effects<'static> {
+/// The effects of resolving for real; the remembered node is read from `locations`.
+pub fn real_effects(locations: &Locations) -> Effects<'_> {
     Effects {
         identify_at: Box::new(identify_at),
         resolve_name_fresh: Box::new(resolve_name_fresh),
         browse: Box::new(node_discovery::browse_for),
         pick: Box::new(pick_interactive),
-        load_cache: Box::new(load_cache),
+        load_cache: Box::new(|| load_cache(locations)),
         is_tty: is_tty(),
     }
 }
 
-/// How the error for a bad `MDMA_NODE` starts.
-const INVALID_ENV_NODE: &str = "invalid MDMA_NODE";
-
-/// `MDMA_NODE`. Empty counts as unset, so `MDMA_NODE= mdma ...` overrides a
-/// value exported by the environment (devenv sets one).
-fn parse_env_node(value: Option<&str>) -> Result<Option<NodeSpec>, String> {
-    match value.filter(|v| !v.is_empty()) {
-        None => Ok(None),
-        Some(v) => v
-            .parse()
-            .map(Some)
-            .map_err(|e| format!("{INVALID_ENV_NODE}: {e}")),
-    }
-}
-
+/// `MDMA_NODE` as the process has it. Removed in slice 3, with its last readers.
 pub fn env_node() -> Result<Option<NodeSpec>, String> {
-    parse_env_node(std::env::var(NODE_ENV).ok().as_deref())
+    ClientEnv::from_process().node
 }
 
-pub fn cache_path() -> Option<PathBuf> {
-    cache::default_path()
+/// Where the remembered node is kept under `locations`; `None` without a config directory.
+pub fn cache_path(locations: &Locations) -> Option<PathBuf> {
+    locations.config.as_deref().map(cache::path_in)
 }
 
-pub fn load_cache() -> Option<NodeCache> {
-    let path = cache_path()?;
+pub fn load_cache(locations: &Locations) -> Option<NodeCache> {
+    let path = cache_path(locations)?;
     match cache::load(&path) {
         Ok(cached) => cached,
         Err(e) => {
@@ -416,8 +404,10 @@ pub fn load_cache() -> Option<NodeCache> {
     }
 }
 
-fn save_cache(update: &NodeCache) {
-    let Some(path) = cache_path() else { return };
+fn save_cache(locations: &Locations, update: &NodeCache) {
+    let Some(path) = cache_path(locations) else {
+        return;
+    };
     if let Err(e) = cache::save(&path, update) {
         eprintln!("warning: could not remember node: {e}");
     }
@@ -425,22 +415,27 @@ fn save_cache(update: &NodeCache) {
 
 /// The remembered node, read silently: `None` when there is none or it is unreadable.
 /// For completion and the background refresh, which must not print.
-pub fn load_cache_quiet() -> Option<NodeCache> {
-    cache::load(&cache_path()?).ok().flatten()
+pub fn load_cache_quiet(locations: &Locations) -> Option<NodeCache> {
+    cache::load(&cache_path(locations)?).ok().flatten()
 }
 
-/// The resolution request; a bad `MDMA_NODE` is an error.
-pub fn request(explicit: Option<&NodeSpec>, local_ipc: bool) -> Result<Request, NodeError> {
-    request_with(env_node(), explicit, local_ipc)
+/// [`load_cache`] in the process's directories. Removed in slice 3.
+pub fn load_cache_from_process() -> Option<NodeCache> {
+    load_cache(&ClientEnv::from_process().locations)
 }
 
-/// [`request`] with `MDMA_NODE` as [`env_node`] read it.
-fn request_with(
-    env_node: Result<Option<NodeSpec>, String>,
+/// [`load_cache_quiet`] in the process's directories. Removed in slice 3.
+pub fn load_cache_quiet_from_process() -> Option<NodeCache> {
+    load_cache_quiet(&ClientEnv::from_process().locations)
+}
+
+/// The resolution request; a bad `MDMA_NODE` in `env` is an error.
+pub fn request(
+    env: &ClientEnv,
     explicit: Option<&NodeSpec>,
     local_ipc: bool,
 ) -> Result<Request, NodeError> {
-    let env = env_node.map_err(NodeError::InvalidEnv)?;
+    let env = env.node.clone().map_err(NodeError::InvalidEnv)?;
     Ok(Request {
         explicit: explicit.cloned(),
         env,
@@ -465,15 +460,16 @@ pub enum Interactive {
 /// is a node that has been reached: its answer comes back with the target, so
 /// the reachability check does not ask again.
 pub(super) fn resolve_startup(
+    env: &ClientEnv,
     explicit: Option<&NodeSpec>,
     local_ipc: bool,
     notes: Notes,
     interactive: Interactive,
 ) -> Result<Resolved, NodeError> {
-    let request = request(explicit, local_ipc)?;
+    let request = request(env, explicit, local_ipc)?;
     // The effects outlive this scope's borrows, so the answers go through a shared cell.
     let heard: Arc<Mutex<Option<(Ipv4Addr, u16, NodeIdentity)>>> = Arc::new(Mutex::new(None));
-    let mut effects = real_effects();
+    let mut effects = real_effects(&env.locations);
     if interactive == Interactive::No {
         effects.is_tty = false;
     }
@@ -488,7 +484,7 @@ pub(super) fn resolve_startup(
     match resolve(request, &mut effects) {
         Ok(resolution) => {
             if let Some(update) = &resolution.cache_update {
-                save_cache(update);
+                save_cache(&env.locations, update);
             }
             if let Some(note) = note_to_print(&resolution.target, notes) {
                 eprintln!("{note}");
@@ -525,39 +521,62 @@ mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
 
-    #[test]
-    fn env_node_unset_or_empty_is_not_given() {
-        assert_eq!(parse_env_node(None), Ok(None));
-        assert_eq!(parse_env_node(Some("")), Ok(None));
-    }
-
-    #[test]
-    fn env_node_is_parsed_as_host_and_port() {
-        let spec = parse_env_node(Some("mdma.local:6000")).unwrap().unwrap();
-        assert_eq!((spec.host(), spec.port()), ("mdma.local", Some(6000)));
-        let spec = parse_env_node(Some("mdma.local")).unwrap().unwrap();
-        assert_eq!((spec.host(), spec.port()), ("mdma.local", None));
-    }
-
-    #[test]
-    fn bad_env_node_names_the_variable() {
-        assert_eq!(
-            parse_env_node(Some("mdma.local:nope")),
-            Err(
-                "invalid MDMA_NODE: invalid port 'nope' in node 'mdma.local:nope', \
-                 expected 1-65535"
-                    .to_string()
-            )
-        );
+    fn env_with_node(node: &str) -> ClientEnv {
+        ClientEnv::from_values(ClientEnv::nowhere().locations, Some(node), None, None, None)
     }
 
     #[test]
     fn resolving_with_a_bad_env_node_fails_naming_the_variable() {
-        let result = request_with(parse_env_node(Some("mdma.local:nope")), None, false);
+        let result = request(&env_with_node("mdma.local:nope"), None, false);
         assert_eq!(
             result.unwrap_err().to_string(),
             "invalid MDMA_NODE: invalid port 'nope' in node 'mdma.local:nope', expected 1-65535"
         );
+    }
+
+    #[test]
+    fn the_env_node_beats_local_ipc_through_the_real_request() {
+        let request = request(&env_with_node("mdma.local:6000"), None, true).unwrap();
+        let mut effects = Effects {
+            identify_at: Box::new(|_, _| panic!("a named node is not asked")),
+            resolve_name_fresh: Box::new(|_| panic!("a named node is not resolved")),
+            browse: Box::new(|_, _| panic!("a named node is not browsed for")),
+            pick: Box::new(|_| panic!("a named node is not picked")),
+            load_cache: Box::new(|| panic!("a named node is not looked up")),
+            is_tty: false,
+        };
+        let resolution = resolve(request, &mut effects).unwrap();
+        assert_eq!(
+            resolution.target,
+            Target::Remote(RemoteTarget {
+                host: "mdma.local".to_string(),
+                ip: None,
+                port: 6000,
+                source: Source::Env,
+            })
+        );
+    }
+
+    #[test]
+    fn the_remembered_node_is_read_from_the_given_locations() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let locations = ClientEnv::under(dir.path()).locations;
+        assert_eq!(load_cache(&locations), None);
+        let remembered = NodeCache {
+            id: "mdma-stage".to_string(),
+            name: "Stage".to_string(),
+            host: "mdma-stage.local".to_string(),
+            ip: Ipv4Addr::new(192, 168, 0, 238),
+            port: 5555,
+        };
+        save_cache(&locations, &remembered);
+        assert_eq!(
+            cache_path(&locations),
+            Some(dir.path().join("config/mdma/node.json"))
+        );
+        assert_eq!(load_cache(&locations), Some(remembered.clone()));
+        assert_eq!(load_cache_quiet(&locations), Some(remembered));
+        assert_eq!(cache_path(&ClientEnv::nowhere().locations), None);
     }
 
     use crate::test_support::{discovered_prod as prod, discovered_stage as stage};

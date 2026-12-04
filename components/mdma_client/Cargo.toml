@@ -24,6 +24,7 @@ source-protocol = { workspace = true }
 nng-transport = { workspace = true }
 playlist-import = { workspace = true }
 node-discovery = { workspace = true }
+dirs = { workspace = true }
 
 # NNG + serialization
 nng = "1.0"

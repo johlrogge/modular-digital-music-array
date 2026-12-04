@@ -6300,6 +6300,7 @@ dependencies = [
 name = "mdma-client"
 version = "0.2.0"
 dependencies = [
+ "dirs",
  "gateway-client",
  "libc",
  "library-ipc-client",

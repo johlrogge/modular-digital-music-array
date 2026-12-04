@@ -26,7 +26,7 @@ use clap::Parser;
 use client_facts::{FactsChoice, FactsWord, Urgency};
 use color_eyre::Result;
 use link::Link;
-use mdma_client::{NeededBy, Node, NodeOptions, NodeSpec};
+use mdma_client::{ClientEnv, NeededBy, Node, NodeOptions, NodeSpec};
 use std::rc::Rc;
 use tracing_subscriber::EnvFilter;
 
@@ -76,21 +76,26 @@ impl Cli {
     }
 }
 
-impl From<Cli> for NodeOptions {
-    fn from(cli: Cli) -> Self {
-        Self {
-            node: cli.node,
-            library_socket: cli.library_socket,
-            playback_socket: cli.playback_socket,
-            sources_dir: None,
-        }
+/// The node options the command line gives, in the environment `env`.
+fn node_options(cli: Cli, env: ClientEnv) -> NodeOptions {
+    NodeOptions {
+        node: cli.node,
+        library_socket: cli.library_socket,
+        playback_socket: cli.playback_socket,
+        sources_dir: None,
+        env,
     }
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let facts = cli.facts_choice();
-    let node = Rc::new(Node::needed_by(NeededBy::new("mdma-tui"), cli.into()));
+    // The environment is read once, here.
+    let env = ClientEnv::from_process();
+    let node = Rc::new(Node::needed_by(
+        NeededBy::new("mdma-tui"),
+        node_options(cli, env),
+    ));
 
     // Resolve the node, probe it once (at most 2 s for a remote node) and open the
     // facts before raw mode, so the pick prompt and notes print on the normal
@@ -155,7 +160,7 @@ mod tests {
     ];
 
     fn options(vars: &[(&'static str, Option<&str>)], args: &[&str]) -> NodeOptions {
-        parsed(vars, args, NodeOptions::from).unwrap()
+        parsed(vars, args, |cli| node_options(cli, ClientEnv::nowhere())).unwrap()
     }
 
     /// The source asked for with `MDMA_FACTS` as `env` (unset when `None`) and `args`.
@@ -186,7 +191,7 @@ mod tests {
         let bad = parsed(
             &NO_SOCKETS,
             &["mdma-tui", "--node", "mdma.local:nope"],
-            NodeOptions::from,
+            |cli| node_options(cli, ClientEnv::nowhere()),
         );
 
         let spec = good.node.unwrap();
@@ -199,13 +204,16 @@ mod tests {
     /// panes show, and the facts are read from the replica all the same.
     #[test]
     fn invalid_mdma_node_is_a_node_error_not_a_reason_to_exit() {
-        // Declared before `env`, so the environment is put back before the lock goes.
         let _world = World::new(None);
-        let mut env = EnvVars::default();
-        env.set("MDMA_NODE", "mdma.local:nope");
         let node = Rc::new(Node::needed_by(
             NeededBy::new("mdma-tui"),
-            NodeOptions::default(),
+            NodeOptions {
+                env: ClientEnv {
+                    node: Err("invalid MDMA_NODE: mdma.local:nope".to_string()),
+                    ..ClientEnv::nowhere()
+                },
+                ..NodeOptions::default()
+            },
         ));
 
         let link = Link::new(node, FactsChoice::default());

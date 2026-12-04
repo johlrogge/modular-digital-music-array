@@ -198,7 +198,7 @@ impl ScriptedNode {
                 let clock = Arc::clone(&clock);
                 Box::new(move || *clock.lock().unwrap())
             },
-            resolve: Box::new(|_, _, _, _| unreachable!("the node is resolved")),
+            resolve: Box::new(|_, _, _, _, _| unreachable!("the node is resolved")),
             probe: {
                 let answers = Arc::clone(&answers);
                 Box::new(move |_| {

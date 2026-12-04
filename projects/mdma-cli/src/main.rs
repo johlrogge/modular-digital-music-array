@@ -166,8 +166,10 @@ fn main() -> std::process::ExitCode {
     let needed_by = ctx::needed_by(command.as_ref().map(|ran| ran.path.as_slice()));
     // The node is resolved once, on first use, so only commands that talk to
     // one resolve it.
+    // The environment is read once, here.
+    let env = mdma_client::ClientEnv::from_process();
     let code = app().run_with_args(args, |globals| {
-        Ok(Ctx::needed_by(needed_by.clone(), globals))
+        Ok(Ctx::needed_by(needed_by.clone(), globals, env.clone()))
     });
     // Once, here, for every command that ran (any exit code but 2, a usage error):
     // start a detached sync if the replica is stale or the command wrote. It never

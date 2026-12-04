@@ -348,11 +348,11 @@ impl<N: Deref<Target = Node>> Facts<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{asserted, env_lock, failure_text, offline_env, EnvVars, World};
+    use crate::test_support::{asserted, env_lock, failure_text, offline_env, World};
     use fact_replica::{NodeId, Replica};
     use library_ipc_client::StringQuery;
     use mdma_client::node::NeededBy;
-    use mdma_client::NodeOptions;
+    use mdma_client::{ClientEnv, NodeOptions};
     use music_facts::{Album, Artist, Mark, MusicValue, Title};
     use pretty_assertions::assert_eq;
     use std::path::Path;
@@ -759,9 +759,16 @@ mod tests {
     #[test]
     fn a_node_that_cannot_be_named_is_not_unreachable_and_gets_no_hint() {
         let _world = World::new(Some(catalog()));
-        let mut env = EnvVars::default();
-        env.set("MDMA_NODE", "mdma.local:notaport");
-        let node = Node::needed_by(NeededBy::new("mdma"), NodeOptions::default());
+        let node = Node::needed_by(
+            NeededBy::new("mdma"),
+            NodeOptions {
+                env: ClientEnv {
+                    node: Err("invalid MDMA_NODE: mdma.local:notaport".to_string()),
+                    ..ClientEnv::nowhere()
+                },
+                ..NodeOptions::default()
+            },
+        );
         let facts = Facts::open(&node, FactsChoice::Node).expect("lazy: nothing resolves");
 
         let refused = facts.search(&TrackQuery::default()).unwrap_err();

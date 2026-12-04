@@ -166,7 +166,7 @@ impl World {
     /// A node whose pick prompt the user cancelled.
     pub fn cancelled_node(&self) -> mdma_client::Node {
         let mut effects = mdma_client::node::NodeEffects::real();
-        effects.resolve = Box::new(|_, _, _, _| {
+        effects.resolve = Box::new(|_, _, _, _, _| {
             Err(mdma_client::NodeError::Resolve(
                 node_discovery::ResolveError::Cancelled,
             ))

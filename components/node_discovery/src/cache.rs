@@ -37,7 +37,12 @@ pub struct NodeCache {
 
 /// `<config dir>/mdma/node.json`, if a config directory is known.
 pub fn default_path() -> Option<PathBuf> {
-    dirs::config_dir().map(|d| d.join("mdma").join("node.json"))
+    dirs::config_dir().map(|d| path_in(&d))
+}
+
+/// `<config>/mdma/node.json`: where the cache lives under the config directory `config`.
+pub fn path_in(config: &Path) -> PathBuf {
+    config.join("mdma").join("node.json")
 }
 
 /// Load the cache. A missing file is `Ok(None)`; a corrupt one is an error.
@@ -141,6 +146,14 @@ mod tests {
         forget(&path).unwrap();
         assert_eq!(load(&path).unwrap(), None);
         forget(&path).unwrap();
+    }
+
+    #[test]
+    fn path_in_puts_the_cache_under_mdma_in_the_config_directory() {
+        assert_eq!(
+            path_in(Path::new("/cfg")),
+            PathBuf::from("/cfg/mdma/node.json")
+        );
     }
 
     #[test]
