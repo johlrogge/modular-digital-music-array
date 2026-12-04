@@ -24,11 +24,16 @@ fn create_temp(prefix: &str, initial: &str) -> std::io::Result<tempfile::NamedTe
 /// Fails when the file cannot be written or read back, the editor cannot be
 /// launched, or it exits with a non-zero status.
 pub(crate) fn edit_text(prefix: &str, initial: &str) -> Result<String> {
+    edit_text_with(std::env::var("EDITOR").ok().as_deref(), prefix, initial)
+}
+
+/// [`edit_text`] with the editor given (`None`: vi), so no caller needs the environment.
+fn edit_text_with(editor: Option<&str>, prefix: &str, initial: &str) -> Result<String> {
     let file = create_temp(prefix, initial).map_err(|e| eyre!("Failed to write temp file: {e}"))?;
     let path = file.path();
 
-    let editor = std::env::var("EDITOR").unwrap_or_else(|_| "vi".to_string());
-    let status = std::process::Command::new(&editor)
+    let editor = editor.unwrap_or("vi");
+    let status = std::process::Command::new(editor)
         .arg(path)
         .status()
         .map_err(|e| eyre!("Failed to launch editor '{editor}': {e}"))?;
@@ -52,35 +57,21 @@ mod tests {
     use super::*;
     use crate::test_support::{env_lock, failure_text};
 
-    /// Puts `$EDITOR` back to what it was when dropped, even if the test panics.
-    struct RestoreEditor(Option<String>);
-
-    impl Drop for RestoreEditor {
-        fn drop(&mut self) {
-            match self.0.take() {
-                Some(value) => std::env::set_var("EDITOR", value),
-                None => std::env::remove_var("EDITOR"),
-            }
-        }
-    }
-
-    /// Run `f` with `$EDITOR` set to `editor`, restoring the previous value afterwards.
-    fn with_editor<T>(editor: &str, f: impl FnOnce() -> T) -> T {
+    /// Edit `initial` with `editor`. It starts a process, so it holds `env_lock` (#107).
+    fn edit_with(editor: &str, initial: &str) -> Result<String> {
         let _lock = env_lock();
-        let _restore = RestoreEditor(std::env::var("EDITOR").ok());
-        std::env::set_var("EDITOR", editor);
-        f()
+        edit_text_with(Some(editor), "mdma-test-", initial)
     }
 
     #[test]
     fn editor_failing_is_an_error() {
-        let result = with_editor("false", || edit_text("mdma-test-", "x"));
+        let result = edit_with("false", "x");
         assert_eq!(failure_text(result), "Editor exited with non-zero status");
     }
 
     #[test]
     fn editor_that_cannot_launch_is_an_error() {
-        let result = with_editor("mdma-no-such-editor", || edit_text("mdma-test-", "x"));
+        let result = edit_with("mdma-no-such-editor", "x");
         let text = failure_text(result);
         assert!(
             text.starts_with("Failed to launch editor 'mdma-no-such-editor': "),
@@ -90,7 +81,7 @@ mod tests {
 
     #[test]
     fn unchanged_text_comes_back_when_the_editor_succeeds() {
-        let result = with_editor("true", || edit_text("mdma-test-", "hello\n"));
+        let result = edit_with("true", "hello\n");
         assert_eq!(result.unwrap(), "hello\n");
     }
 

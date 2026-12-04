@@ -1790,23 +1790,12 @@ mod tests {
         assert_eq!(id.name, None);
     }
 
-    // Single test touching the process environment, to avoid races between tests.
+    // A flag wins over the variable, so the environment cannot change this. What the
+    // variables give is tested on the real binary, in `tests/node_identity_env.rs`.
     #[test]
-    fn args_parse_node_flags_and_env() {
-        std::env::remove_var("MDMA_NODE_ID");
-        std::env::remove_var("MDMA_NODE_NAME");
+    fn args_parse_node_flags() {
         let args = Args::parse_from(["mdma-gateway", "--node-id", "a", "--node-name", "b"]);
         assert_eq!(args.node_id.as_deref(), Some("a"));
         assert_eq!(args.node_name.as_deref(), Some("b"));
-        let args = Args::parse_from(["mdma-gateway"]);
-        assert!(args.node_id.is_none() && args.node_name.is_none());
-
-        std::env::set_var("MDMA_NODE_ID", "mdma-stage");
-        std::env::set_var("MDMA_NODE_NAME", "Stage");
-        let args = Args::parse_from(["mdma-gateway"]);
-        std::env::remove_var("MDMA_NODE_ID");
-        std::env::remove_var("MDMA_NODE_NAME");
-        assert_eq!(args.node_id.as_deref(), Some("mdma-stage"));
-        assert_eq!(args.node_name.as_deref(), Some("Stage"));
     }
 }

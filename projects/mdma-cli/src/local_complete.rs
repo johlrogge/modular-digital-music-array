@@ -182,7 +182,7 @@ pub(crate) fn complete_query(typed: &str) -> Vec<Candidate> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{env_lock, EnvVars};
+    use crate::test_support::env_lock;
     use client_facts::Probe;
     use fact_replica::test_support::FakeNode;
     use fact_replica::{Host, LineCount};
@@ -421,83 +421,6 @@ mod tests {
         assert_eq!(stale.marks, fresh.marks, "the facts' names do not expire");
     }
 
-    // --- the real thing: through the command tree ------------------------------------------
-
-    fn complete_words(words: &[&str]) -> Vec<String> {
-        crate::app().complete(words.iter().copied())
-    }
-
-    /// A cache with one replica for `mdma-test.local`, and an environment that points
-    /// completion at it and at nothing else (the real cache and node file are not read).
-    fn offline_environment(dir: &Path) -> EnvVars {
-        let nodes_dir = dir.join("cache").join("mdma").join("nodes");
-        std::fs::create_dir_all(&nodes_dir).unwrap();
-        let fresh = snapshot_probed_at(UnixSecs::now().get());
-        replica_with_snapshot(&nodes_dir, "n", &fresh);
-        let mut env = EnvVars::default();
-        env.set("XDG_CACHE_HOME", dir.join("cache"));
-        env.set("XDG_CONFIG_HOME", dir.join("config"));
-        env.set("MDMA_NODE", "mdma-test.local");
-        env.set("MDMA_LIBRARY_SOCKET", "");
-        env.set("MDMA_PLAYBACK_SOCKET", "");
-        env
-    }
-
-    #[test]
-    fn the_arguments_complete_from_the_local_replica() {
-        let _lock = env_lock();
-        let dir = tempfile::tempdir().unwrap();
-        let _env = offline_environment(dir.path());
-
-        let cases: [(&[&str], &[&str]); 22] = [
-            // marks
-            (&["mark", ""], &["banger", "liked", "opener"]),
-            (&["mark", "BA"], &["banger"]),
-            (&["unmark", "o"], &["opener"]),
-            (&["marked", "l"], &["liked"]),
-            // playlists
-            (&["playlist", "get", "f"], &["friday"]),
-            (&["playlist", "append", "sat"], &["saturday"]),
-            (&["playlist", "rename", "f"], &["friday"]),
-            // TO names a new playlist: nothing to offer
-            (&["playlist", "rename", "friday", "s"], &[]),
-            (&["playlist", "new", "s"], &[]),
-            // search filters
-            (&["search", "--artist", "ca"], &["Carbon Based Lifeforms"]),
-            (&["search", "--title", "bl"], &["Blue Monday"]),
-            (&["search", "--album", "po"], &["Power"]),
-            (&["search", "--label", "fa"], &["Factory"]),
-            (&["search", "--genre", "te"], &["Techno"]),
-            (&["search", "--style", "ac"], &["Acid"]),
-            // the free-text query: titles and artists
-            (&["search", "ca"], &["carbon", "Carbon Based Lifeforms"]),
-            (&["search", "dead"], &["deadmau5"]),
-            // sources
-            (&["search", "--source", "bea"], &["beatport"]),
-            (&["search", "--source", "up"], &["upload"]),
-            (&["source", "bandc"], &["bandcamp"]),
-            (&["--node", "x", "mark", "ban"], &["banger"]),
-            // origins: the ones the CLI writes, then the ones found
-            (&["fact", "retract", "--origin", "b"], &["Bandcamp"]),
-        ];
-        for (words, expected) in cases {
-            assert_eq!(complete_words(words), expected, "{words:?}");
-        }
-    }
-
-    #[test]
-    fn without_a_replica_the_arguments_complete_to_nothing() {
-        let _lock = env_lock();
-        let dir = tempfile::tempdir().unwrap();
-        let mut env = EnvVars::default();
-        env.set("XDG_CACHE_HOME", dir.path().join("cache"));
-        env.set("XDG_CONFIG_HOME", dir.path().join("config"));
-        env.set("MDMA_NODE", "nobody.local");
-        env.set("MDMA_LIBRARY_SOCKET", "");
-        env.set("MDMA_PLAYBACK_SOCKET", "");
-
-        assert!(complete_words(&["mark", ""]).is_empty());
-        assert!(complete_words(&["playlist", "get", ""]).is_empty());
-        assert!(complete_words(&["search", "--artist", ""]).is_empty());
-    }
+    // The completion through the command tree, with the environment it reads, runs on the
+    // real binary: `tests/complete_env.rs`.
 }

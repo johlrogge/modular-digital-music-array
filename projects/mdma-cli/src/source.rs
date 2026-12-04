@@ -25,13 +25,22 @@ pub(crate) struct SourceArg(pub mdma_client::SourceName);
 /// the default), then those the replica's last probe found, that start with `typed`.
 /// Never asks the gateway: that would be a network call per keystroke.
 fn complete_local_sources(typed: &str) -> Vec<hicli::Candidate> {
-    let dir = std::env::var_os("MDMA_SOURCES_DIR")
-        .filter(|dir| !dir.is_empty())
-        .unwrap_or_else(|| mdma_client::node::DEFAULT_SOURCES_DIR.into());
-    let local = sources_in(std::path::Path::new(&dir), typed);
+    let local = local_sources(std::env::var_os("MDMA_SOURCES_DIR"), typed);
     let mut offered = merge_unlisted(local, complete_sources(typed));
     offered.sort();
     offered
+}
+
+/// The sources in the sources directory `configured` (`MDMA_SOURCES_DIR`; empty is unset,
+/// as is none: the default) that start with `typed`.
+pub(crate) fn local_sources(
+    configured: Option<std::ffi::OsString>,
+    typed: &str,
+) -> Vec<hicli::Candidate> {
+    let dir = configured
+        .filter(|dir| !dir.is_empty())
+        .unwrap_or_else(|| mdma_client::node::DEFAULT_SOURCES_DIR.into());
+    sources_in(std::path::Path::new(&dir), typed)
 }
 
 fn sources_in(dir: &std::path::Path, typed: &str) -> Vec<hicli::Candidate> {

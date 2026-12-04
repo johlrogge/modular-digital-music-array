@@ -241,7 +241,7 @@ impl From<Globals> for NodeOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{failure_text, local_ctx};
+    use crate::test_support::{failure_text, local_ctx, no_globals};
     use pretty_assertions::assert_eq;
 
     #[test]
@@ -317,27 +317,44 @@ mod tests {
 
     #[test]
     fn the_choice_defaults_to_the_replica() {
-        let ctx = Ctx::with_target(
-            Globals {
-                node: NodeFlag(None),
-                socket: LibrarySocket(None),
-                playback_socket: PlaybackSocket(None),
-                sources_dir: SourcesDir(None),
-                facts: FactsFlag(None),
-            },
-            node_discovery::Target::LocalIpc,
-        );
+        let ctx = Ctx::with_target(no_globals(), node_discovery::Target::LocalIpc);
         assert_eq!(ctx.facts_choice(), FactsChoice::Replica);
+    }
+
+    /// Whether a context with these options sees a library or playback socket as given.
+    /// The options are built here, not parsed, so the process environment (which the
+    /// parser reads for the `MDMA_*` fallbacks) cannot change the answer. What the
+    /// variables become is tested on the real binary, in `tests/env_globals.rs`.
+    fn given(library: Option<&str>, playback: Option<&str>, sources_dir: Option<&str>) -> bool {
+        let globals = Globals {
+            socket: LibrarySocket(library.map(String::from)),
+            playback_socket: PlaybackSocket(playback.map(String::from)),
+            sources_dir: SourcesDir(sources_dir.map(Into::into)),
+            ..no_globals()
+        };
+        Ctx::with_target(globals, node_discovery::Target::LocalIpc)
+            .node()
+            .sockets_given()
+    }
+
+    #[test]
+    fn explicit_sockets_are_detected_from_options() {
+        assert!(!given(None, None, None), "defaults are not explicit");
+        assert!(given(Some("ipc:///tmp/lib.sock"), None, None));
+        assert!(given(None, Some("ipc:///tmp/pb.sock"), None));
+        // The sources directory says nothing about library/playback.
+        assert!(!given(None, None, Some("/tmp/sources")));
+        // An empty value (an empty variable, as parsed) is unset, like MDMA_NODE.
+        assert!(!given(Some(""), None, None));
+        assert!(!given(None, Some(""), None));
     }
 
     #[test]
     fn globals_become_node_options_unchanged() {
         let options: NodeOptions = Globals {
-            facts: FactsFlag(None),
-            node: NodeFlag(None),
             socket: LibrarySocket(Some("ipc:///tmp/lib.sock".into())),
-            playback_socket: PlaybackSocket(None),
             sources_dir: SourcesDir(Some(PathBuf::from("/tmp/sources"))),
+            ..no_globals()
         }
         .into();
         assert_eq!(

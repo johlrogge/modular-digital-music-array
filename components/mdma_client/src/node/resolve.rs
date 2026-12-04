@@ -431,7 +431,16 @@ pub fn load_cache_quiet() -> Option<NodeCache> {
 
 /// The resolution request; a bad `MDMA_NODE` is an error.
 pub fn request(explicit: Option<&NodeSpec>, local_ipc: bool) -> Result<Request, NodeError> {
-    let env = env_node().map_err(NodeError::InvalidEnv)?;
+    request_with(env_node(), explicit, local_ipc)
+}
+
+/// [`request`] with `MDMA_NODE` as [`env_node`] read it.
+fn request_with(
+    env_node: Result<Option<NodeSpec>, String>,
+    explicit: Option<&NodeSpec>,
+    local_ipc: bool,
+) -> Result<Request, NodeError> {
+    let env = env_node.map_err(NodeError::InvalidEnv)?;
     Ok(Request {
         explicit: explicit.cloned(),
         env,
@@ -544,19 +553,7 @@ mod tests {
 
     #[test]
     fn resolving_with_a_bad_env_node_fails_naming_the_variable() {
-        // One test, because it touches a process-wide environment variable (which
-        // devenv sets, so it is put back).
-        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _env = ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let original = std::env::var_os(NODE_ENV);
-        std::env::set_var(NODE_ENV, "mdma.local:nope");
-        let result = resolve_startup(None, false, Notes::Print, Interactive::Yes);
-        match original {
-            Some(value) => std::env::set_var(NODE_ENV, value),
-            None => std::env::remove_var(NODE_ENV),
-        }
+        let result = request_with(parse_env_node(Some("mdma.local:nope")), None, false);
         assert_eq!(
             result.unwrap_err().to_string(),
             "invalid MDMA_NODE: invalid port 'nope' in node 'mdma.local:nope', expected 1-65535"

@@ -190,6 +190,36 @@ mod tests {
         );
     }
 
+    // --- completion --------------------------------------------------------
+
+    #[test]
+    fn the_remembered_node_is_offered_by_name_id_and_host() {
+        let candidates = |cached: Option<&NodeCache>, typed: &str| -> Vec<String> {
+            node_candidates(cached, typed)
+                .into_iter()
+                .map(|(value, _)| value)
+                .collect()
+        };
+        let node = NodeCache {
+            id: "abc123".into(),
+            name: "mdma-johlyroger".into(),
+            host: "mdma-johlyroger.local".into(),
+            ip: std::net::Ipv4Addr::new(192, 168, 0, 9),
+            port: 5555,
+        };
+        assert!(candidates(None, "").is_empty(), "no remembered node");
+        let all = candidates(Some(&node), "");
+        for offered in ["mdma-johlyroger", "abc123", "mdma-johlyroger.local"] {
+            assert!(all.iter().any(|c| c == offered), "{offered} in {all:?}");
+        }
+        assert_eq!(candidates(Some(&node), "mdma-j").len(), 2);
+        assert!(candidates(Some(&node), "zzz").is_empty());
+        assert_eq!(
+            candidates(Some(&node), "mdma-johlyroger.l"),
+            ["mdma-johlyroger.local"]
+        );
+    }
+
     // --- table -------------------------------------------------------------
 
     #[test]
