@@ -1,6 +1,6 @@
 {
-  "measured_at": "2026-12-04",
-  "commit": "7ff8856b",
+  "measured_at": "2026-12-05",
+  "commit": "262dbcec",
   "coverage_commit": "8bbaa06f",
   "console_js_tests": 273,
   "crates": {
@@ -41,7 +41,7 @@
       "line_coverage_pct": 79.83
     },
     "audio-output": {
-      "tests": 71,
+      "tests": 76,
       "line_coverage_pct": 79.92
     },
     "audio-resampler": {
@@ -72,6 +72,18 @@
       "tests": 29,
       "line_coverage_pct": 85.24
     },
+    "capture-input": {
+      "tests": 6,
+      "line_coverage_pct": null
+    },
+    "capture-protocol": {
+      "tests": 9,
+      "line_coverage_pct": null
+    },
+    "capture-session": {
+      "tests": 35,
+      "line_coverage_pct": null
+    },
     "cli-base": {
       "tests": 2,
       "line_coverage_pct": 100
@@ -81,7 +93,7 @@
       "line_coverage_pct": 94.4
     },
     "cover-store": {
-      "tests": 21,
+      "tests": 24,
       "line_coverage_pct": null
     },
     "date-expression": {
@@ -129,11 +141,11 @@
       "line_coverage_pct": 54.14
     },
     "library-ipc-protocol": {
-      "tests": 147,
+      "tests": 149,
       "line_coverage_pct": 97.2
     },
     "library-projection": {
-      "tests": 148,
+      "tests": 159,
       "line_coverage_pct": 98.81
     },
     "library-search": {
@@ -141,7 +153,7 @@
       "line_coverage_pct": 95.66
     },
     "library-service": {
-      "tests": 412,
+      "tests": 464,
       "line_coverage_pct": 95.81
     },
     "library-service-stub": {
@@ -176,8 +188,12 @@
       "tests": 397,
       "line_coverage_pct": 63.02
     },
+    "mdma-capture": {
+      "tests": 9,
+      "line_coverage_pct": null
+    },
     "mdma-cli": {
-      "tests": 752,
+      "tests": 773,
       "line_coverage_pct": 77.37
     },
     "mdma-client": {
@@ -232,6 +248,10 @@
       "tests": 89,
       "line_coverage_pct": 94.06
     },
+    "pipewire-dump": {
+      "tests": 22,
+      "line_coverage_pct": null
+    },
     "playback-engine": {
       "tests": 130,
       "line_coverage_pct": 94.85
@@ -269,7 +289,7 @@
       "line_coverage_pct": null
     },
     "recordings-view": {
-      "tests": 79,
+      "tests": 85,
       "line_coverage_pct": null
     },
     "rekordbox-roundtrip": {
@@ -301,7 +321,7 @@
       "line_coverage_pct": 86.11
     },
     "source-protocol": {
-      "tests": 64,
+      "tests": 67,
       "line_coverage_pct": 97.05
     },
     "storage_primitives": {
