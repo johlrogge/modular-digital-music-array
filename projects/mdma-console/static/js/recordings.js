@@ -9,6 +9,8 @@ import { followJob, lifetime } from "./poll.js";
 import { art } from "./art.js";
 import { topbar, emptyNote, failedNote } from "./lists.js";
 import { binPage } from "./bin.js";
+import { capturePanel } from "./capture.js";
+import { LIST_POLL_MS, hasAppeared, listGiveUp } from "./captureLogic.js";
 import {
   REFUSALS,
   RESTORE_OWN,
@@ -73,8 +75,23 @@ function viewRecordings(root) {
   const stops = []; // the exports being followed; a redraw drops them
   const body = h("div");
   const bin = h("a", { class: "btn ghost", href: "#/recordings/bin", style: "text-decoration:none" }, [icon("trash", "sm"), "Bin"]);
-  root.append(topbar("Recordings", "", bin), body);
+  let listed = 0; // how many recordings the list showed last
+  let awaiting = null; // reads the list until it has the recording that was just stopped
+  const awaitRecording = () => {
+    if (awaiting) awaiting.stop();
+    const before = listed;
+    awaiting = followJob({
+      fetch: () => api(BASE),
+      classify: (list) => (hasAppeared(before, list) ? "done" : "progress"),
+      intervalMs: LIST_POLL_MS,
+      giveUp: listGiveUp,
+      onDone: () => ((awaiting = null), draw()),
+      onLost: () => (awaiting = null),
+    });
+  };
+  root.append(topbar("Recordings", "", bin), capturePanel(life, { onStopped: awaitRecording }), body);
   life.onEnd(() => stops.splice(0).forEach((stop) => stop()));
+  life.onEnd(() => awaiting && awaiting.stop());
 
   let presets = null; // the node's presets, read once the first export panel opens
   const loadPresets = () => (presets = presets || api(BASE + "/presets").catch((e) => ((presets = null), Promise.reject(e))));
@@ -90,6 +107,7 @@ function viewRecordings(root) {
       return;
     }
     if (life.gone) return;
+    listed = list.length;
     if (!list.length) return body.replaceChildren(emptyNote(...NO_RECORDINGS));
     body.replaceChildren(h("div", { class: "section-head" }, [h("h2", {}, ["Recordings ", kicker(list.length)])]), h("div", { class: "list" }, list.map(row)));
   }

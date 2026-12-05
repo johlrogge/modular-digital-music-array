@@ -6405,6 +6405,7 @@ dependencies = [
  "audio-metadata",
  "audio-transcoder",
  "axum",
+ "capture-protocol",
  "clap",
  "color-eyre",
  "cover-store",
