@@ -5,8 +5,13 @@ use std::ffi::CString;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::ByteSize;
+
+/// Bytes available in the directory's file system: [`available_bytes`] in production, an
+/// injected probe in tests.
+pub type FreeSpace = Arc<dyn Fn(&Path) -> io::Result<ByteSize> + Send + Sync>;
 
 /// Bytes available to an unprivileged writer in the file system holding `path`
 /// (`statvfs`).

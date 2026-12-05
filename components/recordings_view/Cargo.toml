@@ -11,6 +11,7 @@ interface = "recordings-view"
 
 [dependencies]
 audio-transcoder = { workspace = true }
+capture-protocol = { workspace = true }
 library-ipc-protocol = { workspace = true }
 music-primitives = { workspace = true }
 recordings-facts = { workspace = true }

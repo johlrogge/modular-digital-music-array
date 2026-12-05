@@ -28,6 +28,22 @@ use source_protocol::Capability;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+/// Record a live input on the node
+///
+/// Starts recording an input as WAV parts on the node, shows how it goes and stops it. The
+/// session runs on the node without the command. The parts wait in the node's capture spool.
+///
+/// # Examples
+///
+/// ```sh
+/// mdma recordings record start
+/// mdma recordings record status
+/// mdma recordings record stop
+/// mdma recordings record inputs
+/// ```
+#[hicli::group]
+mod record;
+
 /// Print the recordings as JSON, for scripts
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Arg)]
 #[arg(long = "json")]

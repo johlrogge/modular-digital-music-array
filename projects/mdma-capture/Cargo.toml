@@ -1,0 +1,37 @@
+[package]
+name = "mdma-capture"
+version.workspace = true
+edition = "2021"
+authors = ["MDMA Development Team"]
+license = "MIT"
+
+[[bin]]
+name = "mdma-capture"
+path = "src/main.rs"
+
+[features]
+# The tests drive the fake `capture-input` (the dev profile's). Only they need it: a build of
+# the binary does not. Test the production profile with `--no-default-features`, which leaves
+# those tests out (that profile's `capture-input` is the PipeWire one, which cannot be fed).
+default = ["fake-input"]
+fake-input = []
+
+[dependencies]
+capture-input = { workspace = true }
+capture-protocol = { workspace = true }
+capture-session = { workspace = true }
+chrono = { workspace = true }
+clap = { workspace = true }
+color-eyre = { workspace = true }
+nng = { workspace = true }
+serde_json = { workspace = true }
+service = { workspace = true }
+source-protocol = { workspace = true }
+storage_primitives = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+wav-parts = { workspace = true }
+
+[dev-dependencies]
+pretty_assertions = { workspace = true }
+tempfile = { workspace = true }

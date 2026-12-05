@@ -6,6 +6,12 @@ pub enum AudioOutputError {
     AudioDevice(String),
 }
 
+impl From<pipewire_dump::DumpError> for AudioOutputError {
+    fn from(error: pipewire_dump::DumpError) -> Self {
+        AudioOutputError::AudioDevice(error.to_string())
+    }
+}
+
 pub mod pipewire_devices;
 pub mod pipewire_output;
 pub mod sink_rates;

@@ -15,6 +15,7 @@
 # Phase 1g: mdma-admin
 # Phase 1h: mdma-usb (optional plugin)
 # Phase 2:  mdma-playback with PipeWire sysroot env vars (separate target suffix)
+# Phase 3:  mdma-capture via production profile (PipeWire capture input, not the fake)
 #
 # Requires aarch64 PipeWire sysroot at .cross/aarch64-sysroot/ for Phase 2
 # (see scripts/ci/setup-cross-sysroot.sh to create it)
@@ -91,8 +92,13 @@ cargo polylith cargo --profile dev zigbuild --release --target aarch64-unknown-l
     --bin mdma-audio
 
 echo ""
+echo "=== Phase 3: Building capture (production profile: the PipeWire capture input) ==="
+cargo polylith cargo --profile production zigbuild --release --target aarch64-unknown-linux-gnu.2.38 \
+    --bin mdma-capture
+
+echo ""
 echo "=== All binaries built ==="
-for bin in beacon mdma-library mdma-console mdma-gateway mdma-bandcamp mdma-acid mdma-admin mdma-usb mdma-playback mdma-audio; do
+for bin in beacon mdma-library mdma-console mdma-gateway mdma-bandcamp mdma-acid mdma-admin mdma-usb mdma-playback mdma-audio mdma-capture; do
     file "$PROJECT_ROOT/target/aarch64-unknown-linux-gnu/release/$bin"
     ls -lh "$PROJECT_ROOT/target/aarch64-unknown-linux-gnu/release/$bin"
 done

@@ -19,6 +19,9 @@ members = [
     "components/background_priority",
     "components/bandcamp_api",
     "components/boot_health",
+    "components/capture_input_fake",
+    "components/capture_protocol",
+    "components/capture_session",
     "components/client_facts_replica",
     "components/cover_store",
     "components/date_expression",
@@ -44,6 +47,7 @@ members = [
     "components/music_primitives",
     "components/nng_transport",
     "components/node_discovery",
+    "components/pipewire_dump",
     "components/playback_engine",
     "components/playback_primitives",
     "components/playlist_edit",
@@ -80,6 +84,7 @@ members = [
     "projects/mdma-admin",
     "projects/mdma-audio",
     "projects/mdma-bandcamp",
+    "projects/mdma-capture",
     "projects/bdd",
     "projects/mdma-beacon",
     "projects/mdma-cli",
@@ -116,6 +121,9 @@ audio-types = { path = "components/audio_types" }
 background-priority = { path = "components/background_priority" }
 bandcamp-api = { path = "components/bandcamp_api" }
 boot-health = { path = "components/boot_health" }
+capture-input = { path = "components/capture_input_fake" }
+capture-protocol = { path = "components/capture_protocol" }
+capture-session = { path = "components/capture_session" }
 client-facts = { path = "components/client_facts_replica" }
 cover-store = { path = "components/cover_store" }
 date-expression = { path = "components/date_expression" }
@@ -142,6 +150,7 @@ music-facts = { path = "components/music_facts" }
 music-primitives = { path = "components/music_primitives" }
 nng-transport = { path = "components/nng_transport" }
 node-discovery = { path = "components/node_discovery" }
+pipewire-dump = { path = "components/pipewire_dump" }
 playback-engine = { path = "components/playback_engine" }
 playback-primitives = { path = "components/playback_primitives" }
 playlist-edit = { path = "components/playlist_edit" }

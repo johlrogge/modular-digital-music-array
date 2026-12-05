@@ -11,6 +11,7 @@ name = "mdma"
 path = "src/main.rs"
 
 [dependencies]
+capture-protocol = { workspace = true }
 client-facts = { workspace = true }
 hicli = "0.8.0"
 bpaf = { version = "0.9", features = ["derive"] }
