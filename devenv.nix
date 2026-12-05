@@ -274,7 +274,7 @@ in
              "ci-build-console" "ci-build-playback" "ci-build-gateway"
              "ci-build-bandcamp" "ci-simulate" "ci-check-deps" "ci-clean"
              "pkg-build-all" "pkg-beacon" "pkg-library" "pkg-console"
-             "pkg-playback" "pkg-gateway" "pkg-bandcamp" "pkg-usb" "pkg-audio" "pkg-acid"
+             "pkg-playback" "pkg-gateway" "pkg-bandcamp" "pkg-usb" "pkg-audio" "pkg-capture" "pkg-acid"
              "pkg-cli" "pkg-tui" "pkg-repository"
              "pkg-serve" "pkg-version" "pkg-bump-revision" "pkg-clean"
              "pkg-verify-static" ];
@@ -286,7 +286,7 @@ in
     args = [ "${inputs.metadev}/tools/just/server.bb"
              "--allow"
              "deploy-library" "deploy-console" "deploy-playback" "deploy-gateway"
-             "deploy-bandcamp" "deploy-audio" "deploy-acid" "deploy-cli" "deploy-tui"
+             "deploy-bandcamp" "deploy-audio" "deploy-acid" "deploy-cli" "deploy-tui" "deploy-capture"
              "deploy-dev" ];
   };
 
