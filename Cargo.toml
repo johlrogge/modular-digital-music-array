@@ -19,6 +19,9 @@ members = [
     "components/background_priority",
     "components/bandcamp_api",
     "components/boot_health",
+    "components/capture_input_fake",
+    "components/capture_protocol",
+    "components/capture_session",
     "components/client_facts_replica",
     "components/cover_store",
     "components/date_expression",
@@ -80,6 +83,7 @@ members = [
     "projects/mdma-admin",
     "projects/mdma-audio",
     "projects/mdma-bandcamp",
+    "projects/mdma-capture",
     "projects/bdd",
     "projects/mdma-beacon",
     "projects/mdma-cli",
@@ -116,6 +120,9 @@ audio-types = { path = "components/audio_types" }
 background-priority = { path = "components/background_priority" }
 bandcamp-api = { path = "components/bandcamp_api" }
 boot-health = { path = "components/boot_health" }
+capture-input = { path = "components/capture_input_fake" }
+capture-protocol = { path = "components/capture_protocol" }
+capture-session = { path = "components/capture_session" }
 client-facts = { path = "components/client_facts_replica" }
 cover-store = { path = "components/cover_store" }
 date-expression = { path = "components/date_expression" }

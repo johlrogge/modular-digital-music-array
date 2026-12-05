@@ -1,0 +1,30 @@
+[package]
+name = "mdma-capture"
+version.workspace = true
+edition = "2021"
+authors = ["MDMA Development Team"]
+license = "MIT"
+
+[[bin]]
+name = "mdma-capture"
+path = "src/main.rs"
+
+[dependencies]
+capture-input = { workspace = true }
+capture-protocol = { workspace = true }
+capture-session = { workspace = true }
+chrono = { workspace = true }
+clap = { workspace = true }
+color-eyre = { workspace = true }
+nng = { workspace = true }
+serde_json = { workspace = true }
+service = { workspace = true }
+source-protocol = { workspace = true }
+storage_primitives = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+wav-parts = { workspace = true }
+
+[dev-dependencies]
+pretty_assertions = { workspace = true }
+tempfile = { workspace = true }

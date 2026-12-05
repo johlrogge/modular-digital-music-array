@@ -2708,6 +2708,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "capture-input"
+version = "0.51.0"
+dependencies = [
+ "capture-protocol",
+ "capture-session",
+ "pretty_assertions",
+]
+
+[[package]]
+name = "capture-protocol"
+version = "0.51.0"
+dependencies = [
+ "pretty_assertions",
+ "serde",
+ "serde_json",
+ "storage_primitives",
+ "thiserror 1.0.69",
+]
+
+[[package]]
+name = "capture-session"
+version = "0.51.0"
+dependencies = [
+ "capture-protocol",
+ "chrono",
+ "pretty_assertions",
+ "private-file",
+ "recorder-import",
+ "ringbuf",
+ "serde",
+ "serde_json",
+ "storage_primitives",
+ "tempfile",
+ "wav-parts",
+]
+
+[[package]]
 name = "cassowary"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6245,12 +6282,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "mdma-capture"
+version = "0.51.0"
+dependencies = [
+ "capture-input",
+ "capture-protocol",
+ "capture-session",
+ "chrono",
+ "clap",
+ "color-eyre",
+ "nng",
+ "pretty_assertions",
+ "serde_json",
+ "service",
+ "source-protocol",
+ "storage_primitives",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
+ "wav-parts",
+]
+
+[[package]]
 name = "mdma-cli"
 version = "0.51.0"
 dependencies = [
  "audio-metadata",
  "audio-transcoder",
  "bpaf",
+ "capture-protocol",
  "chrono",
  "cli-base",
  "client-facts",
@@ -8472,6 +8532,7 @@ name = "recordings-view"
 version = "0.51.0"
 dependencies = [
  "audio-transcoder",
+ "capture-protocol",
  "library-ipc-protocol",
  "music-primitives",
  "pretty_assertions",
@@ -9362,6 +9423,7 @@ dependencies = [
 name = "source-protocol"
 version = "0.10.1"
 dependencies = [
+ "capture-protocol",
  "library-ipc-protocol",
  "playback-primitives",
  "pretty_assertions",

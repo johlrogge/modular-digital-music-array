@@ -12,6 +12,7 @@ license = "MIT"
 interface = "source-protocol"
 
 [dependencies]
+capture-protocol = { workspace = true }
 library-ipc-protocol = { workspace = true }
 playback-primitives = { workspace = true }
 recordings-protocol = { workspace = true }

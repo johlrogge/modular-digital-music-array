@@ -1,0 +1,19 @@
+[package]
+name = "capture-protocol"
+version.workspace = true
+edition = "2021"
+authors = ["MDMA Development Team"]
+repository = "https://github.com/johlrogge/modular-digital-music-array"
+license = "MIT"
+
+[package.metadata.polylith]
+interface = "capture-protocol"
+
+[dependencies]
+serde = { workspace = true }
+storage_primitives = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+pretty_assertions = { workspace = true }
+serde_json = { workspace = true }

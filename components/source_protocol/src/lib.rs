@@ -4,6 +4,7 @@
 //! Authentication is an internal concern of each source. Its configuration
 //! goes through `GetConfig` and `SetConfig`, described by its `ConfigPage`.
 
+pub use capture_protocol::{CaptureRequest, CaptureResponse};
 pub use library_ipc_protocol::LayerName;
 use library_ipc_protocol::{PlaylistName, PlaylistVersion, StoredPlaylist};
 pub use playback_primitives::SourceName;
@@ -179,6 +180,10 @@ pub enum SourceRequest {
     /// A request about importing a recorder's card (ADR-039 §8). Needs
     /// `Capability::Recordings`. Answer with `SourceResponse::Recordings`.
     Recordings(RecordingsRequest),
+
+    /// A request about recording a live input on the node (#177). Needs `Capability::Capture`.
+    /// Answer with `SourceResponse::Capture`.
+    Capture(CaptureRequest),
 }
 
 /// What a `SourceRequest` is, without its arguments.
@@ -213,11 +218,12 @@ pub enum RequestKind {
     SetConfig,
     Devices,
     Recordings,
+    Capture,
 }
 
 impl RequestKind {
     /// Every kind, in declaration order.
-    pub const ALL: [RequestKind; 25] = [
+    pub const ALL: [RequestKind; 26] = [
         RequestKind::Describe,
         RequestKind::Ping,
         RequestKind::GetQueueStatus,
@@ -243,6 +249,7 @@ impl RequestKind {
         RequestKind::SetConfig,
         RequestKind::Devices,
         RequestKind::Recordings,
+        RequestKind::Capture,
     ];
 
     /// Requests every source answers whatever its capabilities: describing and
@@ -281,6 +288,7 @@ impl SourceRequest {
             SourceRequest::SetConfig { .. } => RequestKind::SetConfig,
             SourceRequest::Devices(_) => RequestKind::Devices,
             SourceRequest::Recordings(_) => RequestKind::Recordings,
+            SourceRequest::Capture(_) => RequestKind::Capture,
         }
     }
 }
@@ -315,6 +323,8 @@ pub enum Capability {
     Devices,
     /// Importing a recorder's card (`SourceRequest::Recordings`).
     Recordings,
+    /// Recording a live input on the node (`SourceRequest::Capture`).
+    Capture,
     /// A capability this build does not know.
     #[serde(other)]
     Unknown,
@@ -322,7 +332,7 @@ pub enum Capability {
 
 impl Capability {
     /// Every capability this build knows. Not `Unknown`: that is what a build does not know.
-    pub const ALL: [Capability; 9] = [
+    pub const ALL: [Capability; 10] = [
         Capability::Purchases,
         Capability::PlaylistImport,
         Capability::PlaylistSync,
@@ -332,6 +342,7 @@ impl Capability {
         Capability::Fetch,
         Capability::Devices,
         Capability::Recordings,
+        Capability::Capture,
     ];
 
     /// The requests this capability allows. The only definition of that mapping.
@@ -365,6 +376,7 @@ impl Capability {
             Capability::Config => &[RequestKind::GetConfig, RequestKind::SetConfig],
             Capability::Devices => &[RequestKind::Devices],
             Capability::Recordings => &[RequestKind::Recordings],
+            Capability::Capture => &[RequestKind::Capture],
             // Their requests are defined by a follow-up ADR.
             Capability::Resolve | Capability::Search | Capability::Fetch => &[],
             Capability::Unknown => &[],
@@ -697,6 +709,9 @@ pub enum SourceResponse {
 
     /// Result of a `Recordings` request.
     Recordings(RecordingsResponse),
+
+    /// Result of a `Capture` request.
+    Capture(CaptureResponse),
 
     /// Error response.
     Error(SourceError),
@@ -2199,6 +2214,7 @@ mod tests {
             SetConfig => 22,
             Devices => 23,
             Recordings => 24,
+            Capture => 25,
         }
     }
 
@@ -2239,11 +2255,12 @@ mod tests {
             | Capability::Search
             | Capability::Fetch
             | Capability::Devices
-            | Capability::Recordings => 1,
+            | Capability::Recordings
+            | Capability::Capture => 1,
             // Not listed: it stands for what this build does not know.
             Capability::Unknown => 0,
         };
-        assert_eq!(Capability::ALL.iter().map(|c| count(*c)).sum::<usize>(), 9);
+        assert_eq!(Capability::ALL.iter().map(|c| count(*c)).sum::<usize>(), 10);
         assert!(!Capability::ALL.contains(&Capability::Unknown));
         let distinct: BTreeSet<_> = Capability::ALL.iter().collect();
         assert_eq!(distinct.len(), Capability::ALL.len());
@@ -2302,6 +2319,7 @@ mod tests {
             },
             SourceRequest::Devices(DevicesRequest::ListDevices),
             SourceRequest::Recordings(RecordingsRequest::GetImportStatus),
+            SourceRequest::Capture(CaptureRequest::Status),
         ];
         // The variant name is the Debug text up to its first non-letter.
         let variant_name = |request: &SourceRequest| {
@@ -2377,6 +2395,70 @@ mod tests {
             serde_json::to_value(Capability::Recordings).unwrap(),
             serde_json::json!("recordings")
         );
+    }
+
+    #[test]
+    fn a_capture_request_travels_in_the_source_envelope_and_needs_the_capture_capability() {
+        let request = SourceRequest::Capture(CaptureRequest::Status);
+        let json = serde_json::to_string(&request).unwrap();
+        assert_eq!(json, r#"{"type":"Capture","op":"Status"}"#);
+        let parsed: SourceRequest = serde_json::from_str(&json).unwrap();
+        assert!(matches!(
+            parsed,
+            SourceRequest::Capture(CaptureRequest::Status)
+        ));
+
+        let with = |capabilities: &[Capability]| SourceDescription {
+            capabilities: capabilities.iter().copied().collect(),
+            ..sample_description()
+        };
+        assert!(with(&[Capability::Capture]).allows(&request));
+        assert!(!with(&[Capability::Recordings, Capability::Devices]).allows(&request));
+        assert!(!with(&[]).allows(&request));
+        assert_eq!(
+            serde_json::to_value(Capability::Capture).unwrap(),
+            serde_json::json!("capture")
+        );
+    }
+
+    #[test]
+    fn the_capture_capability_allows_only_capture_requests() {
+        assert_eq!(Capability::Capture.requests(), [RequestKind::Capture]);
+        for other in Capability::ALL {
+            if other != Capability::Capture {
+                assert!(
+                    !other.requests().contains(&RequestKind::Capture),
+                    "{other:?}"
+                );
+            }
+        }
+        let description = SourceDescription {
+            capabilities: [Capability::Capture].into(),
+            ..sample_description()
+        };
+        for kind in RequestKind::ALL {
+            let expected = kind.is_core() || kind == RequestKind::Capture;
+            assert_eq!(description.allows_kind(kind), expected, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_capture_response_roundtrips_in_the_source_envelope() {
+        let response = SourceResponse::Capture(CaptureResponse::Status {
+            status: capture_protocol::CaptureStatus::Idle { last: None },
+        });
+        let json = serde_json::to_string(&response).unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"Capture","data":{"op":"Status","status":{"state":"idle","last":null}}}"#
+        );
+        let parsed: SourceResponse = serde_json::from_str(&json).unwrap();
+        assert!(matches!(
+            parsed,
+            SourceResponse::Capture(CaptureResponse::Status {
+                status: capture_protocol::CaptureStatus::Idle { last: None }
+            })
+        ));
     }
 
     #[test]

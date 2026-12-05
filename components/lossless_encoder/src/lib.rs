@@ -23,10 +23,10 @@
 //! the library service, the fact store or the network.
 
 use std::fs;
-use std::io;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use audio_hash::{
     content_hash, pcm_hash, pcm_info, AudioHashError, Container, PcmHashError, PcmInfo, PcmShape,
@@ -35,6 +35,7 @@ use audio_hash::{
 use library_ingestion::fact_generator::tag_facts;
 use music_facts::{ContentHash, FactSource, MusicValue};
 use music_primitives::{CanonicalHash, PcmHash};
+use storage_primitives::fs::FreeSpace;
 use storage_primitives::ByteSize;
 
 mod flac_tool;
@@ -230,9 +231,6 @@ fn timed<T>(
     result
 }
 
-/// Bytes available to an unprivileged writer in the directory's file system.
-type FreeSpace = Box<dyn Fn(&Path) -> io::Result<ByteSize> + Send + Sync>;
-
 /// Spare space on top of twice the source (the FLAC, the rebuilt source and
 /// tag rewrites), and what must still be free after a failure for it not to be
 /// blamed on a full disk.
@@ -301,7 +299,7 @@ impl Encoder {
     fn with_tool(tool: FlacTool) -> Self {
         Encoder {
             tool,
-            free_space: Box::new(storage_primitives::fs::available_bytes),
+            free_space: Arc::new(storage_primitives::fs::available_bytes),
             // Quiet unless told otherwise: the library's conversions run while music may play.
             budget: Box::new(|| CpuBudget::Quiet),
         }
@@ -318,9 +316,9 @@ impl Encoder {
     #[cfg(test)]
     pub(crate) fn with_free_space(
         mut self,
-        probe: impl Fn(&Path) -> io::Result<ByteSize> + Send + Sync + 'static,
+        probe: impl Fn(&Path) -> std::io::Result<ByteSize> + Send + Sync + 'static,
     ) -> Self {
-        self.free_space = Box::new(probe);
+        self.free_space = Arc::new(probe);
         self
     }
 
