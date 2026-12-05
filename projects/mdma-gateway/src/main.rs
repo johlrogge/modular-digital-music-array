@@ -2,8 +2,8 @@ use acid_protocol::{AcidRequest, AcidResponse};
 use clap::Parser;
 use color_eyre::Result;
 use gateway_protocol::{
-    GatewayRequest, GatewayResponse, NodeIdentity, RawSourceEntry, SourceName, UndescribedCause,
-    IDENTITY_PROTO,
+    GatewayRequest, GatewayResponse, NodeIdentity, RawSourceEntry, ReplyBudget, SourceName,
+    UndescribedCause, IDENTITY_PROTO, MAX_SOURCE_REPLY,
 };
 use nng::options::Options;
 use nng_transport::{BlockingContext, ExchangeError, ReqSlot};
@@ -109,17 +109,19 @@ const WORKER_STACK_SIZE: usize = 256 * 1024;
 /// How long the gateway waits for a reply from the library, playback, ACID and admin.
 const SERVICE_RECV_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How long the gateway waits for a reply from a source; sources do slow work
-/// (downloads, scans) and the CLI allows them 60s.
+/// How long the gateway waits for a reply from a source when the client states no
+/// budget; sources do slow work (downloads, scans) and the CLI allows them 60s. A
+/// client that states one (`reply_within_ms`) is waited for up to `MAX_SOURCE_REPLY`.
 const SOURCE_RECV_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How many requests the gateway serves at the same time.
 ///
 /// Each slot is one Rep0 context on the frontend plus one thread that blocks while
-/// its request is in flight. A slow source call (up to 60s) occupies one slot, so
-/// the limit is how many such calls can overlap before further clients queue inside
-/// NNG. A node has a handful of clients (TUI, CLI, web console, sync jobs), so 16
-/// leaves ample headroom while bounding threads and contexts on the Pi.
+/// its request is in flight. A slow source call (60s by default, up to
+/// `MAX_SOURCE_REPLY` when the client asks) occupies one slot, so the limit is how
+/// many such calls can overlap before further clients queue inside NNG. A node has
+/// a handful of clients (TUI, CLI, web console, sync jobs), so 16 leaves ample
+/// headroom while bounding threads and contexts on the Pi.
 const MAX_CONCURRENT_REQUESTS: usize = 16;
 
 /// The connection to one backend service: a [`ReqSlot`] with the gateway's
@@ -150,13 +152,24 @@ impl BackendSlot {
     }
 }
 
-/// Serialize a request, forward it through `slot` (waiting its reply timeout),
-/// and wrap the typed response with `wrap`. A failure becomes the error envelope
-/// for the client. The one forwarding path for every backend.
+/// How long the gateway waits for a source's reply: what the client `requested`,
+/// or `default` when it stated nothing, never more than `cap`.
+fn source_reply_budget(
+    requested: Option<ReplyBudget>,
+    default: Duration,
+    cap: Duration,
+) -> Duration {
+    requested.map_or(default, ReplyBudget::duration).min(cap)
+}
+
+/// Serialize a request, forward it through `slot` (waiting `recv_timeout` for the
+/// reply), and wrap the typed response with `wrap`. A failure becomes the error
+/// envelope for the client. The one forwarding path for every backend.
 fn forward_via<Req, Resp>(
     slot: &BackendSlot,
     request: &Req,
     service_name: &str,
+    recv_timeout: Duration,
     wrap: impl FnOnce(Resp) -> GatewayResponse,
 ) -> GatewayResponse
 where
@@ -166,7 +179,7 @@ where
     let request_bytes = serde_json::to_vec(request)
         .expect("request serialization must not fail for well-formed protocol types");
 
-    let resp_bytes = match slot.exchange(&request_bytes) {
+    let resp_bytes = match slot.exchange_within(&request_bytes, recv_timeout) {
         Ok(reply) => reply,
         Err(e) => {
             return GatewayResponse::Error {
@@ -496,30 +509,39 @@ impl Gateway {
         };
 
         match envelope {
-            GatewayRequest::Library { request } => {
-                forward_via(&self.library, &request, "library", |response| {
-                    GatewayResponse::Library { response }
-                })
-            }
+            GatewayRequest::Library { request } => forward_via(
+                &self.library,
+                &request,
+                "library",
+                SERVICE_RECV_TIMEOUT,
+                |response| GatewayResponse::Library { response },
+            ),
 
-            GatewayRequest::Playback { request } => {
-                forward_via(&self.playback, &request, "playback", |response| {
-                    GatewayResponse::Playback { response }
-                })
-            }
+            GatewayRequest::Playback { request } => forward_via(
+                &self.playback,
+                &request,
+                "playback",
+                SERVICE_RECV_TIMEOUT,
+                |response| GatewayResponse::Playback { response },
+            ),
 
             // The payload and the reply are relayed as JSON, never read (ADR-039 §14).
-            GatewayRequest::Source { name, request } => {
-                match get_or_connect_source(&self.sources_dir, &name, &self.source_cache) {
-                    Some(slot) => {
-                        let svc = format!("source '{}'", name);
-                        forward_via::<_, serde_json::Value>(&slot, &request, &svc, |response| {
-                            GatewayResponse::Source { name, response }
-                        })
-                    }
-                    None => GatewayResponse::SourceNotInstalled { name },
+            // The client states how long it waits; the gateway only clamps it.
+            GatewayRequest::Source {
+                name,
+                request,
+                reply_within,
+            } => match get_or_connect_source(&self.sources_dir, &name, &self.source_cache) {
+                Some(slot) => {
+                    let svc = format!("source '{}'", name);
+                    let budget =
+                        source_reply_budget(reply_within, SOURCE_RECV_TIMEOUT, MAX_SOURCE_REPLY);
+                    forward_via::<_, serde_json::Value>(&slot, &request, &svc, budget, |response| {
+                        GatewayResponse::Source { name, response }
+                    })
                 }
-            }
+                None => GatewayResponse::SourceNotInstalled { name },
+            },
 
             GatewayRequest::DescribeSources => GatewayResponse::SourceEntries {
                 entries: self
@@ -530,16 +552,18 @@ impl Gateway {
             },
 
             GatewayRequest::Acid { request } => guard_acid(&request, |req| {
-                forward_via(&self.acid, req, "acid", |response| GatewayResponse::Acid {
-                    response,
+                forward_via(&self.acid, req, "acid", SERVICE_RECV_TIMEOUT, |response| {
+                    GatewayResponse::Acid { response }
                 })
             }),
 
-            GatewayRequest::Admin { request } => {
-                forward_via(&self.admin, &request, "admin", |response| {
-                    GatewayResponse::Admin { response }
-                })
-            }
+            GatewayRequest::Admin { request } => forward_via(
+                &self.admin,
+                &request,
+                "admin",
+                SERVICE_RECV_TIMEOUT,
+                |response| GatewayResponse::Admin { response },
+            ),
 
             GatewayRequest::Identify => GatewayResponse::Identity {
                 identity: self.identity.clone(),
@@ -1772,6 +1796,50 @@ mod tests {
     }
 
     #[test]
+    fn a_source_reply_budget_is_the_request_clamped_or_the_default_when_unstated() {
+        let secs = Duration::from_secs;
+        let stated = |s| Some(ReplyBudget::new(secs(s)));
+        let (default, cap) = (secs(60), secs(600));
+        assert_eq!(source_reply_budget(None, default, cap), default);
+        assert_eq!(source_reply_budget(stated(5), default, cap), secs(5));
+        assert_eq!(source_reply_budget(stated(300), default, cap), secs(300));
+        assert_eq!(source_reply_budget(stated(9_000), default, cap), cap);
+    }
+
+    #[test]
+    fn the_default_source_wait_is_within_the_cap() {
+        assert!(SOURCE_RECV_TIMEOUT <= MAX_SOURCE_REPLY);
+    }
+
+    /// A client that states a short budget is answered with an error at that budget,
+    /// not after the gateway's default wait.
+    #[test]
+    fn a_stated_budget_bounds_the_wait_for_a_source_that_never_answers() {
+        let _deadline = Deadline::start();
+        let dir = temp_dir("budget");
+        let gate = Gate::new(false);
+        spawn_fake_source(&dir, "silent", &gate, 1);
+        let address = start_gateway(&dir);
+
+        let request = GatewayRequest::source_within(
+            SourceName::new("silent").unwrap(),
+            &SourceRequest::Ping,
+            Duration::from_millis(50),
+        );
+        let started = std::time::Instant::now();
+        let reply = ask(&address, &request);
+        gate.open();
+
+        match reply {
+            GatewayResponse::Error { message } => {
+                assert!(message.contains("source 'silent'"), "{message}")
+            }
+            other => panic!("unexpected reply: {other:?}"),
+        }
+        assert!(started.elapsed() < SOURCE_RECV_TIMEOUT / 2);
+    }
+
+    #[test]
     fn identity_uses_given_id_and_name() {
         let id = build_identity(Some("mdma-stage"), Some("Stage Pi"));
         assert_eq!(id.id.as_deref(), Some("mdma-stage"));
@@ -1790,23 +1858,12 @@ mod tests {
         assert_eq!(id.name, None);
     }
 
-    // Single test touching the process environment, to avoid races between tests.
+    // A flag wins over the variable, so the environment cannot change this. What the
+    // variables give is tested on the real binary, in `tests/node_identity_env.rs`.
     #[test]
-    fn args_parse_node_flags_and_env() {
-        std::env::remove_var("MDMA_NODE_ID");
-        std::env::remove_var("MDMA_NODE_NAME");
+    fn args_parse_node_flags() {
         let args = Args::parse_from(["mdma-gateway", "--node-id", "a", "--node-name", "b"]);
         assert_eq!(args.node_id.as_deref(), Some("a"));
         assert_eq!(args.node_name.as_deref(), Some("b"));
-        let args = Args::parse_from(["mdma-gateway"]);
-        assert!(args.node_id.is_none() && args.node_name.is_none());
-
-        std::env::set_var("MDMA_NODE_ID", "mdma-stage");
-        std::env::set_var("MDMA_NODE_NAME", "Stage");
-        let args = Args::parse_from(["mdma-gateway"]);
-        std::env::remove_var("MDMA_NODE_ID");
-        std::env::remove_var("MDMA_NODE_NAME");
-        assert_eq!(args.node_id.as_deref(), Some("mdma-stage"));
-        assert_eq!(args.node_name.as_deref(), Some("Stage"));
     }
 }

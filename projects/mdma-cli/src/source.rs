@@ -2,13 +2,13 @@ mod import;
 
 use crate::args::{Apply, DryRun, NoWait, SanitizedPlaylistName};
 use crate::ctx::Ctx;
-use crate::local_complete::{complete_sources, merge_unlisted};
+use crate::local_complete::{complete_sources_in, merge_unlisted};
 use crate::output::{display_error, interpret_library, interpret_source, source_label};
 use crate::source::import::{finish_import, follow_import_job, is_terminal_phase};
 use color_eyre::eyre::eyre;
 use color_eyre::Result;
 use hicli::{Arg, Success};
-use mdma_client::{SourceClient, SourceName, SourceRequestError};
+use mdma_client::{ClientEnv, SourceClient, SourceName, SourceRequestError};
 use source_protocol::{
     Capability, CheckPhase, ItemCheckOutcome, ItemCheckResult, QueueState, QueueStatus,
     RequestKind, SourceConfig, SourceDescription, SourceError, SourceRequest, SourceResponse,
@@ -25,13 +25,26 @@ pub(crate) struct SourceArg(pub mdma_client::SourceName);
 /// the default), then those the replica's last probe found, that start with `typed`.
 /// Never asks the gateway: that would be a network call per keystroke.
 fn complete_local_sources(typed: &str) -> Vec<hicli::Candidate> {
-    let dir = std::env::var_os("MDMA_SOURCES_DIR")
-        .filter(|dir| !dir.is_empty())
-        .unwrap_or_else(|| mdma_client::node::DEFAULT_SOURCES_DIR.into());
-    let local = sources_in(std::path::Path::new(&dir), typed);
-    let mut offered = merge_unlisted(local, complete_sources(typed));
+    // A hicli completion callback is a plain `fn(&str)` with no context to carry the
+    // environment (hicli#47), so it reads the process environment once, here.
+    complete_local_sources_in(&ClientEnv::from_process(), typed)
+}
+
+fn complete_local_sources_in(env: &ClientEnv, typed: &str) -> Vec<hicli::Candidate> {
+    let local = local_sources(env, typed);
+    let mut offered = merge_unlisted(local, complete_sources_in(env, typed));
     offered.sort();
     offered
+}
+
+/// The sources in the sources directory of `env` (`MDMA_SOURCES_DIR`, else the default)
+/// that start with `typed`.
+pub(crate) fn local_sources(env: &ClientEnv, typed: &str) -> Vec<hicli::Candidate> {
+    let dir = env
+        .sources_dir
+        .clone()
+        .unwrap_or_else(|| mdma_client::node::DEFAULT_SOURCES_DIR.into());
+    sources_in(&dir, typed)
 }
 
 fn sources_in(dir: &std::path::Path, typed: &str) -> Vec<hicli::Candidate> {

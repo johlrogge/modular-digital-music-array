@@ -849,6 +849,18 @@ mod tests {
     }
 
     #[test]
+    fn a_cover_value_that_is_no_image_hash_is_an_error_not_none_when_decoded() {
+        let not_hex = format!("sha256:{}", "zz".repeat(32));
+        for bad in [json!(3), json!(null), json!(""), json!(not_hex)] {
+            let value = with_value(RecordingCover::KEY, bad.clone());
+            assert!(
+                matches!(RecordingCover::decode(&value), Some(Err(_))),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
     fn a_date_is_written_year_month_day_and_nothing_else() {
         let date: RecordingDate = "2026-03-14".parse().unwrap();
         assert_eq!(date.date(), NaiveDate::from_ymd_opt(2026, 3, 14).unwrap());

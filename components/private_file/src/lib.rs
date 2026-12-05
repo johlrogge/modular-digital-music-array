@@ -14,9 +14,26 @@ use std::path::Path;
 /// fsynced, and is renamed over `path`. Concurrent writers each use their own
 /// temp file, so the final content is always one writer's complete payload.
 /// A symlink at `path` itself is replaced, not followed; symlinks in parent
-/// directories are followed. The parent directory is fsynced best-effort. The
-/// temp file is removed on error.
+/// directories are followed. The parent directory is fsynced after the rename,
+/// and a failure to do so is an error (the new name is not yet durable). The
+/// temp file is removed on error before the rename.
 pub fn write_file_atomic(path: &Path, contents: &[u8], mode: u32) -> io::Result<()> {
+    write_file_atomic_with(path, contents, mode, sync_dir)
+}
+
+/// Fsync a directory so a rename inside it is durable.
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()
+}
+
+/// `write_file_atomic` with the directory sync as a parameter, so tests can
+/// make it fail.
+fn write_file_atomic_with(
+    path: &Path,
+    contents: &[u8],
+    mode: u32,
+    sync_parent: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
     let name = path.file_name().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -37,10 +54,7 @@ pub fn write_file_atomic(path: &Path, contents: &[u8], mode: u32) -> io::Result<
     tmp.as_file().sync_all()?;
     tmp.persist(path).map_err(|e| e.error)?;
 
-    if let Ok(dir) = std::fs::File::open(parent) {
-        let _ = dir.sync_all();
-    }
-    Ok(())
+    sync_parent(parent)
 }
 
 /// Write `contents` to `path` atomically with mode 0600 (owner only).
@@ -146,6 +160,34 @@ mod tests {
             .map(|e| e.expect("entry").file_name())
             .collect();
         assert_eq!(entries, vec![std::ffi::OsString::from("f")]);
+    }
+
+    #[test]
+    fn directory_sync_failure_is_an_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("f");
+
+        let err = write_file_atomic_with(&path, b"data", 0o600, |_| {
+            Err(io::Error::other("dir sync failed"))
+        })
+        .expect_err("a failed directory sync must propagate");
+
+        assert_eq!(err.to_string(), "dir sync failed");
+    }
+
+    #[test]
+    fn directory_sync_is_given_the_parent_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("f");
+        let mut seen = None;
+
+        write_file_atomic_with(&path, b"data", 0o600, |p| {
+            seen = Some(p.to_path_buf());
+            Ok(())
+        })
+        .expect("write");
+
+        assert_eq!(seen.as_deref(), Some(dir.path()));
     }
 
     #[test]

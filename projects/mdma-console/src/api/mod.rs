@@ -5,7 +5,7 @@ use axum::{
     extract::DefaultBodyLimit,
     http::StatusCode,
     response::{IntoResponse, Json, Response},
-    routing::{delete, get, post, put},
+    routing::{delete, get, patch, post, put},
     Router,
 };
 use gateway_client::Response as PlaybackResponse;
@@ -97,6 +97,33 @@ pub fn routes() -> Router<Arc<AppState>> {
             "/api/recordings/covers",
             put(recordings::put_cover).layer(DefaultBodyLimit::max(recordings::COVER_MAX_BYTES)),
         )
+        // The recordings view's reads: the list, the bin, and the export presets. Static
+        // segments, so they sit beside `/api/recordings/:id/...` without shadowing it.
+        .route("/api/recordings", get(recordings::list))
+        .route(
+            "/api/recordings/bin",
+            get(recordings::bin).delete(recordings::empty_bin),
+        )
+        .route("/api/recordings/bin/:id", delete(recordings::purge))
+        .route("/api/recordings/import", get(recordings::import_status))
+        .route("/api/recordings/presets", get(recordings::presets))
+        // The recordings view's writes, which state facts about one recording through the node's
+        // recordings source: its words, and its cover (the image is held, then its hash stated).
+        .route(
+            "/api/recordings/:id",
+            patch(recordings::patch).delete(recordings::bin_recording),
+        )
+        .route("/api/recordings/:id/restore", post(recordings::restore))
+        .route(
+            "/api/recordings/:id/cover",
+            put(recordings::put_recording_cover)
+                .layer(DefaultBodyLimit::max(recordings::COVER_MAX_BYTES)),
+        )
+        // Starting an export of one recording (a preset) and following the node's render job.
+        .route(
+            "/api/recordings/:id/export",
+            post(recordings::start_export).get(recordings::export_status),
+        )
         // The file of a finished render, by the key its status gave (ADR-039 §9.1).
         .route(
             "/api/recordings/:id/renders/:key",
@@ -140,6 +167,27 @@ pub fn respond(reply: Result<Reply, Response>) -> Response {
 /// The one source of error JSON: `{"error": message}`.
 pub fn error_reply(status: StatusCode, message: impl Into<String>) -> Reply {
     (status, serde_json::json!({ "error": message.into() }))
+}
+
+/// The one source of JSON for a refusal a service states as an enum tagged `error` (a
+/// `BinError`, a `MetadataError`): `{error: <its sentence>, reason: <its tag, snake_case>,
+/// ...its fields}`. The tag moves to `reason` because `error` is, everywhere in this API, the
+/// sentence a person reads. What does not serialize to an object has no reason or fields and is
+/// answered with its sentence alone. The tag overrides any variant field named `reason`; that
+/// field's text is still in the sentence.
+pub fn refusal_reply(status: StatusCode, refusal: &(impl Serialize + std::fmt::Display)) -> Reply {
+    let mut body = match serde_json::to_value(refusal) {
+        Ok(serde_json::Value::Object(fields)) => fields,
+        _ => serde_json::Map::new(),
+    };
+    if let Some(reason) = body.remove("error") {
+        body.insert("reason".to_string(), reason);
+    }
+    body.insert(
+        "error".to_string(),
+        serde_json::Value::String(refusal.to_string()),
+    );
+    (status, serde_json::Value::Object(body))
 }
 
 /// A JSON error response: `{"error": message}`.
@@ -316,7 +364,7 @@ pub fn json_or_failure<T: Serialize, E: Into<Failure>>(
 #[allow(clippy::result_large_err)]
 async fn blocking<C: 'static, T, F>(
     state: &Arc<AppState>,
-    connect: fn(&AppState) -> Result<C, Reply>,
+    connect: impl FnOnce(&AppState) -> Result<C, Reply> + Send + 'static,
     f: F,
 ) -> Result<T, Response>
 where
@@ -341,6 +389,30 @@ where
     blocking(
         state,
         |s| s.gateway_client().ok_or_else(gateway_unavailable),
+        f,
+    )
+    .await
+}
+
+/// [`gw`], for a request that is slow by nature: a reply may take `timeout` instead of the
+/// transport's default (a write the node answers after its own work, like `SET_TIMEOUT`).
+/// The dial waits as in `gw`, so an unreachable gateway is still a 503 at once.
+#[allow(clippy::result_large_err)]
+pub async fn gw_with<T, F>(
+    state: &Arc<AppState>,
+    timeout: std::time::Duration,
+    f: F,
+) -> Result<T, Response>
+where
+    T: Send + 'static,
+    F: FnOnce(&GatewayClient) -> T + Send + 'static,
+{
+    blocking(
+        state,
+        move |s| {
+            s.gateway_client_with_timeout(timeout)
+                .ok_or_else(gateway_unavailable)
+        },
         f,
     )
     .await
@@ -516,4 +588,55 @@ pub fn unexpected_library_response() -> ClientError {
     ClientError::Protocol(ProtocolError::Internal {
         message: "Unexpected library response".to_string(),
     })
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+    use pretty_assertions::assert_eq;
+    use serde_json::json;
+
+    /// A refusal as the services state them: an enum tagged `error`, with a sentence of its own.
+    #[derive(Debug, serde::Serialize, thiserror::Error)]
+    #[serde(tag = "error", rename_all = "snake_case")]
+    enum Refusal {
+        #[error("no thing has the id {id}")]
+        NoThing { id: u32 },
+        #[error("try again later")]
+        NotNow,
+    }
+
+    #[test]
+    fn a_refusal_is_its_sentence_its_reason_and_its_fields() {
+        assert_eq!(
+            refusal_reply(StatusCode::NOT_FOUND, &Refusal::NoThing { id: 7 }),
+            (
+                StatusCode::NOT_FOUND,
+                json!({"error": "no thing has the id 7", "reason": "no_thing", "id": 7})
+            )
+        );
+    }
+
+    #[test]
+    fn a_refusal_without_fields_is_the_sentence_and_the_reason() {
+        assert_eq!(
+            refusal_reply(StatusCode::CONFLICT, &Refusal::NotNow),
+            (
+                StatusCode::CONFLICT,
+                json!({"error": "try again later", "reason": "not_now"})
+            )
+        );
+    }
+
+    /// Something that cannot be a JSON object still answers with its sentence.
+    #[test]
+    fn a_refusal_that_is_not_an_object_is_still_answered_with_its_sentence() {
+        #[derive(serde::Serialize, thiserror::Error, Debug)]
+        #[error("plain")]
+        struct Plain;
+        assert_eq!(
+            refusal_reply(StatusCode::BAD_GATEWAY, &Plain),
+            (StatusCode::BAD_GATEWAY, json!({"error": "plain"}))
+        );
+    }
 }

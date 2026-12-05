@@ -66,6 +66,11 @@ const ASSETS: &[Asset] = &[
         content_type: JS,
         body: include_str!("../static/js/poll.js"),
     },
+    Asset {
+        path: "js/destructive.js",
+        content_type: JS,
+        body: include_str!("../static/js/destructive.js"),
+    },
     // Feature modules. Each phase owns whole files; each registers its own routes in its init(), which app.js calls.
     Asset {
         path: "js/player.js",
@@ -106,6 +111,16 @@ const ASSETS: &[Asset] = &[
         path: "js/playlist.js",
         content_type: JS,
         body: include_str!("../static/js/playlist.js"),
+    },
+    Asset {
+        path: "js/recordingsLogic.js",
+        content_type: JS,
+        body: include_str!("../static/js/recordingsLogic.js"),
+    },
+    Asset {
+        path: "js/recordings.js",
+        content_type: JS,
+        body: include_str!("../static/js/recordings.js"),
     },
     Asset {
         path: "js/bin.js",

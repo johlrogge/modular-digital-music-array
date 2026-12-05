@@ -12,8 +12,9 @@ import { h, icon, route, store, api, enc, plural, playlistHref, toast, loadPlayl
 import { playlistRows, albumCovers } from "./logic.js";
 import { phaseText, reportText, songCounts } from "./format.js";
 import { failure, isConflict, isGone, nodeWords, reason } from "./errors.js";
-import { createPoller, lifetime } from "./poll.js";
-import { restoreBinned } from "./bin.js";
+import { followJob, lifetime } from "./poll.js";
+import { binWithUndo } from "./destructive.js";
+import { restoreRequest, RESTORE_OWN } from "./bin.js";
 import { collectionPage, missing, LIBRARY_LINK, NO_MUSIC, NONE } from "./collections.js";
 
 /** The page's state: "loading" until the fetch answers, then "ready", "notfound" or "failed", with the snapshot's `version` and `entries` when ready. */
@@ -49,29 +50,25 @@ export const notes = (name, state) => ({
  * restores it by the bin id the server answers. Then back to the playlist list. A stale version
  * (409) changes nothing and says so. Resolves true when the playlist was binned.
  */
-async function binPlaylist(name, version) {
-  const path = "/api/playlists/" + enc(name) + "?version=" + enc(version);
-  let binned;
-  try {
-    binned = await api(path, { method: "DELETE" });
-  } catch (e) {
-    toast(failure("delete", e, { 409: "This playlist changed elsewhere. Open it again to delete it." }));
-    return false;
-  }
-  await loadPlaylists();
-  location.hash = "#/library/playlists";
-  toast("Moved “" + name + "” to the bin", async () => {
-    const res = await restoreBinned(binned.id);
-    if (!res) return;
-    if (res.taken) {
-      const clash = "There is already a playlist called “" + name + "”. Restore it from the Bin under another name.";
-      toast(clash, () => (location.hash = "#/bin"), "Open Bin");
-    } else {
-      toast("Restored “" + res.name + "”");
-      location.hash = playlistHref(res.name);
-    }
+function binPlaylist(name, version) {
+  return binWithUndo({
+    toast,
+    failWhat: "delete",
+    own: { 409: "This playlist changed elsewhere. Open it again to delete it." },
+    bin: () => api("/api/playlists/" + enc(name) + "?version=" + enc(version), { method: "DELETE" }),
+    onBinned: async () => {
+      await loadPlaylists();
+      location.hash = "#/library/playlists";
+    },
+    binnedText: "Moved “" + name + "” to the bin",
+    restore: (binned) => restoreRequest(binned.id),
+    restoreOwn: RESTORE_OWN,
+    restoredText: (res) => "Restored “" + res.name + "”",
+    onRestored: (res) => (location.hash = playlistHref(res.name)),
+    takenText: "There is already a playlist called “" + name + "”. Restore it from the Bin under another name.",
+    takenLabel: "Open Bin",
+    onTaken: () => (location.hash = "#/bin"),
   });
-  return true;
 }
 
 /* ============================================================ Bandcamp link and sync (ADR-032) */
@@ -135,38 +132,37 @@ function announce(text) {
   tell(follower.name, { busy: text });
 }
 
+/** The sync is over for the pages: clear their busy text and stop following. */
+function release() {
+  announce(null);
+  follower = null;
+}
+
 /** Follow the job until it ends, then say how it went; a poll that keeps failing is reported as lost, not as a failed sync. */
 function follow(mine) {
   const lost = () => {
-    announce(null);
-    follower = null;
+    release();
     toast("Lost track of the sync; it may still be running");
   };
-  createPoller({
+  followJob({
     fetch: () => api(SYNC_JOB),
-    onResult: (job) => {
-      if (!job || job.job_id !== mine.job_id) {
-        lost();
-        return false;
-      }
-      if (!finished(job)) {
-        announce(phaseText(job));
-        return true;
-      }
-      announce(null);
-      follower = null;
-      if (job.phase === "failed") toast("The sync failed: " + job.message);
-      else {
-        tell(mine.name, { reload: true });
-        const undo = job.report.undo;
-        toast(reportText(job.report), undo && (() => undoSync(mine.name, undo)));
-      }
-      return false;
+    classify: (job) => (!job || job.job_id !== mine.job_id ? "lost" : job.phase === "failed" ? "failed" : job.phase === "done" ? "done" : "progress"),
+    onProgress: (job) => announce(phaseText(job)),
+    onFailed: (job) => {
+      release();
+      toast("The sync failed: " + job.message);
     },
-    onGiveUp: lost,
+    onDone: (job) => {
+      release();
+      tell(mine.name, { reload: true });
+      const undo = job.report.undo;
+      toast(reportText(job.report), undo && (() => undoSync(mine.name, undo)));
+    },
+    onLost: lost,
     intervalMs: POLL_MS,
     maxFails: LOST_AFTER,
-  }).start();
+    lostOn: () => false, // as before: only a run of failures loses the job
+  });
 }
 
 /** Start the sync of `name`, unless one is being followed. A sync that does not start is told in a toast. */
@@ -181,8 +177,7 @@ async function startSync(name) {
   try {
     mine.job_id = (await api(playlistPath(name, "sync"), { method: "POST" })).job_id;
   } catch (e) {
-    announce(null);
-    follower = null;
+    release();
     // 409: a sync another client started, or a link that is gone. Show what is true now.
     if (isConflict(e)) {
       if (await resume(name)) return;

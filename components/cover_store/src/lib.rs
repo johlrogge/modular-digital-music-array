@@ -11,8 +11,8 @@
 use audio_hash::{content_hash, content_hash_reader};
 pub use music_primitives::CoverHash;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -210,18 +210,10 @@ impl CoverStore {
             }
         }
         fs::create_dir_all(&self.dir).map_err(io(&self.dir))?;
-        // A temporary file that is never renamed is removed when it is dropped.
-        let mut temporary = tempfile::NamedTempFile::new_in(&self.dir).map_err(io(&self.dir))?;
-        temporary.write_all(bytes).map_err(io(&dest))?;
-        // A temporary file is private to its owner; a cover is for every service to read.
-        fs::set_permissions(temporary.path(), fs::Permissions::from_mode(0o644))
-            .map_err(io(&dest))?;
-        temporary.as_file().sync_all().map_err(io(&dest))?;
-        temporary.persist(&dest).map_err(|e| io(&dest)(e.error))?;
-        // The rename is only durable once the directory is: a fact may name this file next.
-        File::open(&self.dir)
-            .and_then(|dir| dir.sync_all())
-            .map_err(io(&self.dir))?;
+        // Written whole beside its place, synced, renamed (replacing a symlink, never following
+        // it) and the directory synced, a failure of which is an error: a fact may name this
+        // file next. A cover is for every service to read, hence 0644.
+        private_file::write_file_atomic(&dest, bytes, 0o644).map_err(io(&dest))?;
         Ok(StoredCover {
             hash,
             kind,
@@ -364,6 +356,7 @@ fn touch(path: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
+    use std::os::unix::fs::PermissionsExt;
     use std::time::{Duration, UNIX_EPOCH};
 
     fn jpeg(extra: usize) -> Vec<u8> {

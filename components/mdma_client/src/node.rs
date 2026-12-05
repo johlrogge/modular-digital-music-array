@@ -17,12 +17,13 @@ use nng_transport::NngClientError;
 use node_discovery::{NodeSpec, RemoteTarget, ResolveError, Target};
 
 use crate::error::{connect_failure, connect_failure_text};
-use crate::{source_label, LibraryBackend, PlaybackBackend, SourceClient};
+use crate::{source_label, ClientEnv, LibraryBackend, PlaybackBackend, SourceClient};
 
+pub use crate::env::NODE_ENV;
 pub use resolve::{
-    cache_path, env_node, identify_at, ips, is_tty, load_cache, load_cache_quiet, pick_interactive,
+    cache_path, identify_at, ips, is_tty, load_cache, load_cache_quiet, pick_interactive,
     real_effects, request, resolve_error_message, select_error_message, Interactive, Notes,
-    Resolved, NODE_ENV,
+    Resolved,
 };
 use resolve::{client_config, local_ipc_wanted, probe_node, remote_host, resolve_startup};
 
@@ -87,12 +88,29 @@ impl NodeError {
 /// empty value counts as not given, like `MDMA_NODE`.
 // The socket addresses stay `String`: the clients take the address text
 // (`ipc://<path>` or `tcp://<host>:<port>`) and no address type exists to parse it into.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct NodeOptions {
     pub node: Option<NodeSpec>,
     pub library_socket: Option<String>,
     pub playback_socket: Option<String>,
     pub sources_dir: Option<PathBuf>,
+    /// The process environment, read once: `MDMA_NODE` and the user's directories.
+    pub env: ClientEnv,
+}
+
+/// Nothing given, in an environment with nothing in it. Not for production, which
+/// must say what its environment is (`ClientEnv::from_process`).
+#[cfg(any(test, feature = "test-support"))]
+impl Default for NodeOptions {
+    fn default() -> Self {
+        Self {
+            node: None,
+            library_socket: None,
+            playback_socket: None,
+            sources_dir: None,
+            env: ClientEnv::nowhere(),
+        }
+    }
 }
 
 /// What needed the node, as the user would name it ("mdma queue append",
@@ -151,10 +169,10 @@ pub struct NodeEffects {
     pub probe: Probe,
 }
 
-/// Resolve the node: the `--node` flag, whether the local services are in use,
-/// whether a note may be printed, and whether the user may be asked to pick.
+/// Resolve the node: the environment, the `--node` flag, whether the local services
+/// are in use, whether a note may be printed, and whether the user may be asked to pick.
 pub type ResolveFn = Box<
-    dyn Fn(Option<&NodeSpec>, bool, Notes, Interactive) -> Result<Resolved, NodeError>
+    dyn Fn(&ClientEnv, Option<&NodeSpec>, bool, Notes, Interactive) -> Result<Resolved, NodeError>
         + Send
         + Sync,
 >;
@@ -376,6 +394,7 @@ impl Node {
         };
         resolution.attempted = true;
         match (self.effects.resolve)(
+            &self.options.env,
             self.options.node.as_ref(),
             self.local_ipc,
             notes,
@@ -397,6 +416,11 @@ impl Node {
             }
             Err(other) => Err(self.labelled(other)),
         }
+    }
+
+    /// The process environment this node was built with.
+    pub fn env(&self) -> &ClientEnv {
+        &self.options.env
     }
 
     /// The `--node` flag, as given.
@@ -724,7 +748,7 @@ mod tests {
             let resolve_error = Arc::clone(&fake.resolve_error);
             let effects = NodeEffects {
                 now: Box::new(move || *clock.lock().unwrap()),
-                resolve: Box::new(move |_, _, notes, interactive| {
+                resolve: Box::new(move |_, _, _, notes, interactive| {
                     resolutions.lock().unwrap().push((notes, interactive));
                     Err(NodeError::Resolve(resolve_error.lock().unwrap().clone()))
                 }),
@@ -1219,6 +1243,7 @@ mod tests {
                 library_socket: Some(format!("ipc://{dir}/none.sock")),
                 playback_socket: Some(format!("ipc://{dir}/none-playback.sock")),
                 sources_dir: Some(PathBuf::from(dir)),
+                env: ClientEnv::nowhere(),
             },
             Target::LocalIpc,
         )
@@ -1238,6 +1263,7 @@ mod tests {
                 library_socket: Some(String::new()),
                 playback_socket: Some(String::new()),
                 sources_dir: Some(PathBuf::new()),
+                env: ClientEnv::nowhere(),
             },
             Target::LocalIpc,
         );
@@ -1316,6 +1342,19 @@ mod tests {
             node.library().err().unwrap().to_string(),
             "mdma queue list needs the node: localhost (127.0.0.1) did not answer in time"
         );
+    }
+
+    #[test]
+    fn a_node_keeps_the_env_it_was_built_with() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let node = Node::with_target(
+            NodeOptions {
+                env: ClientEnv::under(dir.path()),
+                ..NodeOptions::default()
+            },
+            Target::LocalIpc,
+        );
+        assert_eq!(node.env().locations, ClientEnv::under(dir.path()).locations);
     }
 
     #[test]

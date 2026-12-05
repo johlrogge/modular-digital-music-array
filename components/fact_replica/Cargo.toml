@@ -11,7 +11,6 @@ interface = "fact-replica"
 
 [dependencies]
 acid-protocol = { workspace = true }
-dirs = { workspace = true }
 private-file = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0"
