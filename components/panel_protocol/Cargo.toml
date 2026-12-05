@@ -1,0 +1,20 @@
+[package]
+name = "panel-protocol"
+version.workspace = true
+edition = "2021"
+authors = ["MDMA Development Team"]
+repository = "https://github.com/johlrogge/modular-digital-music-array"
+license = "MIT"
+
+[package.metadata.polylith]
+interface = "panel-protocol"
+
+# no_std, and path-depended on by the firmware workspace (firmware/pico-panel, outside this
+# workspace). A `workspace = true` dependency would resolve against the firmware's own workspace
+# and fail, so every dependency here carries an explicit version. The versions match Cargo.lock.
+[dependencies]
+cobs = { version = "0.3", default-features = false }
+crc = { version = "3.4", default-features = false }
+heapless = { version = "0.9", default-features = false, features = ["serde"] }
+postcard = { version = "1.1", default-features = false }
+serde = { version = "1.0", default-features = false, features = ["derive"] }
