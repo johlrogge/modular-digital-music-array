@@ -4,6 +4,26 @@ All notable changes to MDMA are documented here.
 
 ---
 
+## [0.52.0] — 2026-12-05
+
+### Upgrade note
+
+Use "Update all": gateway, library and console must update together. The package pins enforce it: mdma-usb requires mdma-library >= 0.52.0, and mdma-console, mdma-library and mdma-capture require mdma-gateway >= 0.52.0. Back up `/metadata` first: the library migrates covers on its first start.
+
+### Added
+
+- **Recordings page in the console:** lists recordings with cover and metadata. Edit details and cover, export with a preset and download, bin with Undo, restore (also from the card), purge and empty (#174).
+- **mdma-capture (new optional plugin):** records a USB audio interface on the node as WAV parts at the Tascam's 2 GB cap, with a bit-exact clock verdict. `mdma recordings record start|stop|status|inputs` (ADR-044, #177). Adopting a capture into the library comes later.
+- **Beacon:** provisioning takes several SSH public keys, one per line, strictly validated. The serial console works on the Pi 5 debug connector (ttyAMA10, 115200) with a login prompt (#186). An optional local console password for admin (serial console and screen only; stored as a SHA-512 crypt hash). sshd is enforced key-only: PermitRootLogin, PasswordAuthentication and KbdInteractiveAuthentication are set to no at the top of sshd_config.
+
+### Changed
+
+- **Covers:** one content-addressed store under `/music/covers`. Existing covers are migrated when the library starts. `mdma library covers sweep` archives unused ones (ADR-042, #173).
+- **Long writes:** recordings writes (metadata, bin, purge) that take longer than 60 s no longer fail through the gateway. Clients state a reply budget and the gateway honours it up to 10 minutes (#181, #182).
+- **CLI and TUI** read their environment once (ADR-043); hicli 0.8.1.
+
+---
+
 ## [0.51.0] — 2026-12-04
 
 ### Upgrade note
