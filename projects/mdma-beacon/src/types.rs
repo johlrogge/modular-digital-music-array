@@ -47,6 +47,15 @@ pub enum ValidationError {
     #[error("at least one SSH public key is required")]
     SshKeysEmpty,
 
+    #[error("the console password and its repeat do not match")]
+    ConsolePasswordMismatch,
+
+    #[error("the console password must be at least {min} characters, got {got}")]
+    ConsolePasswordTooShort { min: usize, got: usize },
+
+    #[error("the console password cannot contain control characters")]
+    ConsolePasswordControlChars,
+
     #[error("device path must start with /dev/, got: {0}")]
     DevicePathInvalidPrefix(String),
 
@@ -573,6 +582,59 @@ impl std::str::FromStr for UnitType {
 // Provisioning Configuration
 // ============================================================================
 
+/// Minimum length (in characters) of the local console password.
+pub const CONSOLE_PASSWORD_MIN_LEN: usize = 8;
+
+/// The optional local console password for the `admin` user. A secret: `Debug`
+/// is redacted, there is no `Display`/`Serialize`, and the memory is zeroed on
+/// drop. Read it with [`ConsolePassword::expose`] only where it is applied.
+#[derive(Clone)]
+pub struct ConsolePassword(zeroize::Zeroizing<String>);
+
+impl ConsolePassword {
+    /// Validate the two submitted fields. Both empty means no password; else
+    /// they must match, be at least [`CONSOLE_PASSWORD_MIN_LEN`] characters and
+    /// contain no control characters (a newline would corrupt `chpasswd` input).
+    pub fn parse(password: &str, repeat: &str) -> Result<Option<Self>, ValidationError> {
+        if password.is_empty() && repeat.is_empty() {
+            return Ok(None);
+        }
+        if password != repeat {
+            return Err(ValidationError::ConsolePasswordMismatch);
+        }
+        let got = password.chars().count();
+        if got < CONSOLE_PASSWORD_MIN_LEN {
+            return Err(ValidationError::ConsolePasswordTooShort {
+                min: CONSOLE_PASSWORD_MIN_LEN,
+                got,
+            });
+        }
+        if password.chars().any(char::is_control) {
+            return Err(ValidationError::ConsolePasswordControlChars);
+        }
+        Ok(Some(ConsolePassword(zeroize::Zeroizing::new(
+            password.to_owned(),
+        ))))
+    }
+
+    /// The plaintext. Never log it or put it on a command line.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for ConsolePassword {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ConsolePassword(<redacted>)")
+    }
+}
+
+impl PartialEq for ConsolePassword {
+    fn eq(&self, other: &Self) -> bool {
+        self.expose() == other.expose()
+    }
+}
+
 /// Provisioning configuration submitted by user
 ///
 /// All fields use validated newtypes to ensure correctness.
@@ -581,6 +643,8 @@ pub struct ProvisionConfig {
     pub unit_type: UnitType,
     pub hostname: Hostname,
     pub ssh_keys: SshPublicKeys,
+    /// Local console password for `admin`; `None` leaves the account without one.
+    pub console_password: Option<ConsolePassword>,
     /// What to do with data already on the drive. Defaults to `Preserve`.
     pub existing_data: ExistingDataPolicy,
     /// What wifi the installed system gets.
@@ -846,5 +910,57 @@ mod tests {
     #[case(UnitType::Mdma303, false)]
     fn unit_type_requires_dual_nvme(#[case] unit: UnitType, #[case] expected: bool) {
         assert_eq!(unit.requires_dual_nvme(), expected);
+    }
+
+    #[test]
+    fn console_password_both_empty_means_none() {
+        assert_eq!(ConsolePassword::parse("", ""), Ok(None));
+    }
+
+    #[test]
+    fn console_password_mismatch_is_refused() {
+        assert_eq!(
+            ConsolePassword::parse("longenough1", "longenough2"),
+            Err(ValidationError::ConsolePasswordMismatch)
+        );
+        assert_eq!(
+            ConsolePassword::parse("longenough1", ""),
+            Err(ValidationError::ConsolePasswordMismatch)
+        );
+    }
+
+    #[test]
+    fn console_password_too_short_is_refused() {
+        assert_eq!(
+            ConsolePassword::parse("short77", "short77"),
+            Err(ValidationError::ConsolePasswordTooShort { min: 8, got: 7 })
+        );
+    }
+
+    #[test]
+    fn console_password_control_characters_are_refused() {
+        assert_eq!(
+            ConsolePassword::parse("longenough\nroot:x", "longenough\nroot:x"),
+            Err(ValidationError::ConsolePasswordControlChars)
+        );
+    }
+
+    #[test]
+    fn console_password_of_minimum_length_is_accepted() {
+        let pw = ConsolePassword::parse("12345678", "12345678")
+            .unwrap()
+            .unwrap();
+        assert_eq!(pw.expose(), "12345678");
+        // Length counts characters, not bytes.
+        assert!(ConsolePassword::parse("åäöåäöåä", "åäöåäöåä").is_ok());
+    }
+
+    #[test]
+    fn console_password_debug_is_redacted_everywhere() {
+        let pw = ConsolePassword::parse("hunter2-hunter2", "hunter2-hunter2")
+            .unwrap()
+            .unwrap();
+        assert!(!format!("{pw:?}").contains("hunter2"));
+        assert!(!format!("{:?}", Some(pw)).contains("hunter2"));
     }
 }

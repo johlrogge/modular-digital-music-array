@@ -286,6 +286,7 @@ mod tests {
             hostname: Hostname::new("test-909".to_string()).unwrap(),
             unit_type: UnitType::Mdma909,
             ssh_keys: SshPublicKeys::parse("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA96k1y1Y1326DtI4csBGXSqu57wjNuBYEkyjUQ3uS7x mdma-pi-access").unwrap(),
+            console_password: None,
             existing_data: crate::types::ExistingDataPolicy::Preserve,
             wifi: crate::types::WifiSetup::None,
         }

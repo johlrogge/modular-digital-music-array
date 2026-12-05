@@ -6280,6 +6280,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "wifi-config",
+ "zeroize",
 ]
 
 [[package]]

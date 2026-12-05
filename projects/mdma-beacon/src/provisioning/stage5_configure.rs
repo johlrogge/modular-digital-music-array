@@ -29,7 +29,7 @@ use crate::error::{BeaconError, Result};
 use crate::provisioning::types::{
     ConfiguredFstab, ConfiguredSystem, MountPoint, Partition, WifiAction, WifiWrite,
 };
-use crate::types::SshPublicKeys;
+use crate::types::{ConsolePassword, SshPublicKeys};
 use rpi_eeprom::{
     apply_eeprom_config, find_staged_eeprom_file, read_current_eeprom_config,
     verify_staged_eeprom_boot_order, EepromError, BOOT_ORDER_NVME_FIRST,
@@ -81,6 +81,7 @@ impl Action<ConfiguredFstab, ConfiguredSystem, ConfiguredSystem> for ConfigureSy
 
         // 3. Create users
         create_users(mount_root).await?;
+        set_admin_console_password(mount_root, config.console_password.as_ref()).await?;
 
         // 4. Set up SSH for admin user
         setup_ssh_for_admin(mount_root, &config.ssh_keys).await?;
@@ -359,6 +360,70 @@ async fn create_users(mount_root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Arguments for `chpasswd` in the target: hash with SHA-512 crypt whatever
+/// the target's `ENCRYPT_METHOD` says. The password itself is never an argument.
+const CHPASSWD_ARGS: [&str; 2] = ["-c", "SHA512"];
+
+/// What is written to `chpasswd`'s stdin (never a command line, so never in the
+/// process list). Zeroed on drop.
+fn chpasswd_input(password: &ConsolePassword) -> zeroize::Zeroizing<String> {
+    zeroize::Zeroizing::new(format!("admin:{}\n", password.expose()))
+}
+
+/// The `chpasswd` invocation inside the target root.
+fn chpasswd_command(mount_root: &Path) -> Command {
+    let mut command = Command::new("chroot");
+    command.arg(mount_root).arg("chpasswd").args(CHPASSWD_ARGS);
+    command
+}
+
+/// Give `admin` its local console password (serial console or screen login).
+/// `None` leaves the account as it is. SSH stays key-only regardless
+/// ([`SSHD_ENFORCED`]). The password goes in on stdin and is never logged.
+async fn set_admin_console_password(
+    mount_root: &Path,
+    password: Option<&ConsolePassword>,
+) -> Result<()> {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
+    let Some(password) = password else {
+        tracing::info!("No console password requested; admin keeps no local password");
+        return Ok(());
+    };
+    tracing::info!("Setting local console password for admin (SHA-512 crypt, via stdin)");
+
+    let mut child = chpasswd_command(mount_root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| BeaconError::command_failed("chroot chpasswd", e))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| BeaconError::Provisioning("chpasswd stdin unavailable".into()))?;
+    let input = chpasswd_input(password);
+    stdin
+        .write_all(input.as_bytes())
+        .await
+        .map_err(|e| BeaconError::command_failed("chroot chpasswd", e))?;
+    drop(stdin);
+
+    let output = child
+        .wait_with_output()
+        .await
+        .map_err(|e| BeaconError::command_failed("chroot chpasswd", e))?;
+    if !output.status.success() {
+        return Err(BeaconError::Provisioning(format!(
+            "Failed to set the admin console password: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    tracing::info!("✅ admin console password set");
+    Ok(())
+}
+
 /// Set up SSH authorized_keys for admin user
 async fn setup_ssh_for_admin(mount_root: &Path, ssh_keys: &SshPublicKeys) -> Result<()> {
     tracing::info!("Setting up SSH for admin user ({})", ssh_keys.summary());
@@ -458,7 +523,77 @@ async fn setup_ssh_for_admin(mount_root: &Path, ssh_keys: &SshPublicKeys) -> Res
     Ok(())
 }
 
-/// Configure sshd to disable root login
+/// sshd settings MDMA enforces: no root login, and SSH stays key-only even
+/// when the admin has a local console password.
+const SSHD_ENFORCED: [(&str, &str); 3] = [
+    ("PermitRootLogin", "no"),
+    ("PasswordAuthentication", "no"),
+    ("KbdInteractiveAuthentication", "no"),
+];
+
+/// Marks the block of enforced settings at the top of sshd_config.
+const SSHD_BLOCK_MARKER: &str = "# MDMA enforced";
+
+/// The enforced `key value` lines, in order.
+fn sshd_enforced_lines() -> Vec<String> {
+    SSHD_ENFORCED
+        .iter()
+        .map(|(key, value)| format!("{key} {value}"))
+        .collect()
+}
+
+/// The sshd_config text with all [`SSHD_ENFORCED`] settings applied.
+///
+/// sshd takes the first value it sees and settings after a `Match` apply only
+/// inside it, so the enforced settings go in a `# MDMA enforced` block at the
+/// very top, before any `Include` or `Match`. Any earlier copy of the block is
+/// removed first, and every other active or commented-out line for these keys
+/// (Match blocks included) is rewritten to the enforced value so nothing
+/// contradicts the block. Other keys are untouched. Idempotent.
+fn harden_sshd_config(content: &str) -> String {
+    let enforced = sshd_enforced_lines();
+    let mut lines = content.lines().peekable();
+    let mut rest: Vec<&str> = Vec::new();
+    while let Some(line) = lines.next() {
+        if line == SSHD_BLOCK_MARKER {
+            for wanted in &enforced {
+                if lines.peek() == Some(&wanted.as_str()) {
+                    lines.next();
+                }
+            }
+            if lines.peek() == Some(&"") {
+                lines.next();
+            }
+        } else {
+            rest.push(line);
+        }
+    }
+
+    let enforced_for = |line: &str| {
+        let line = line.trim();
+        let line = line.strip_prefix('#').unwrap_or(line);
+        let first = line.split_whitespace().next();
+        SSHD_ENFORCED
+            .iter()
+            .position(|(key, _)| Some(*key) == first)
+            .map(|i| enforced[i].as_str())
+    };
+
+    let mut out = String::from(SSHD_BLOCK_MARKER);
+    out.push('\n');
+    for line in &enforced {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.push('\n');
+    for line in rest {
+        out.push_str(enforced_for(line).unwrap_or(line));
+        out.push('\n');
+    }
+    out
+}
+
+/// Configure sshd: no root login, key-only authentication
 async fn configure_sshd(mount_root: &Path) -> Result<()> {
     tracing::info!("Configuring sshd (disable root login)");
 
@@ -479,26 +614,7 @@ async fn configure_sshd(mount_root: &Path) -> Result<()> {
         String::new()
     };
 
-    // Check if PermitRootLogin is already configured
-    let mut new_content = content.clone();
-    if content.contains("PermitRootLogin") {
-        // Replace existing setting
-        let lines: Vec<&str> = content.lines().collect();
-        let mut new_lines: Vec<String> = Vec::new();
-        for line in lines {
-            if line.trim().starts_with("PermitRootLogin")
-                || line.trim().starts_with("#PermitRootLogin")
-            {
-                new_lines.push("PermitRootLogin no".to_string());
-            } else {
-                new_lines.push(line.to_string());
-            }
-        }
-        new_content = new_lines.join("\n") + "\n";
-    } else {
-        // Append setting
-        new_content.push_str("\n# MDMA: Disable root SSH login\nPermitRootLogin no\n");
-    }
+    let new_content = harden_sshd_config(&content);
 
     if new_content != content {
         tokio::fs::write(&sshd_config_path, new_content)
@@ -1757,6 +1873,134 @@ mod tests {
         assert!(dir.path().join("etc/sv/agetty-ttyAMA10/run").is_symlink());
     }
 
+    // ── console password and key-only sshd ───────────────────────────────────
+
+    #[test]
+    fn sshd_config_is_key_only_when_the_file_is_empty() {
+        let out = super::harden_sshd_config("");
+        for line in [
+            "PermitRootLogin no",
+            "PasswordAuthentication no",
+            "KbdInteractiveAuthentication no",
+        ] {
+            assert!(out.lines().any(|l| l == line), "{line} missing in {out}");
+        }
+    }
+
+    #[test]
+    fn sshd_config_overrides_enabled_and_commented_settings() {
+        let input = "Port 22\n#PermitRootLogin prohibit-password\nPasswordAuthentication yes\n#KbdInteractiveAuthentication yes\nUsePAM yes\n";
+        let out = super::harden_sshd_config(input);
+        assert!(!out.contains("PasswordAuthentication yes"), "{out}");
+        assert!(!out.contains("Authentication yes"), "{out}");
+        assert!(out.contains("Port 22\n"), "{out}");
+        assert!(out.contains("UsePAM yes\n"), "{out}");
+        assert!(out.starts_with("# MDMA enforced\n"), "{out}");
+        assert!(!out.contains("prohibit-password"), "{out}");
+    }
+
+    fn pos(out: &str, needle: &str) -> usize {
+        out.find(needle)
+            .unwrap_or_else(|| panic!("{needle} missing in {out}"))
+    }
+
+    #[test]
+    fn sshd_enforced_block_goes_before_match() {
+        let out = super::harden_sshd_config("Port 22\nMatch User x\n  X11Forwarding no\n");
+        let match_at = pos(&out, "Match User x");
+        for line in [
+            "PermitRootLogin no",
+            "PasswordAuthentication no",
+            "KbdInteractiveAuthentication no",
+        ] {
+            assert!(pos(&out, line) < match_at, "{line} after Match in {out}");
+        }
+        assert!(out.contains("  X11Forwarding no\n"), "{out}");
+    }
+
+    #[test]
+    fn sshd_password_yes_only_inside_match_still_gets_global_no_first() {
+        let out = super::harden_sshd_config("Match User x\n  PasswordAuthentication yes\n");
+        assert!(
+            pos(&out, "PasswordAuthentication no") < pos(&out, "Match User x"),
+            "{out}"
+        );
+        assert!(!out.contains("PasswordAuthentication yes"), "{out}");
+    }
+
+    #[test]
+    fn sshd_enforced_block_goes_before_include() {
+        let out = super::harden_sshd_config("Include sshd_config.d/*.conf\nPort 22\n");
+        assert!(
+            pos(&out, "PasswordAuthentication no") < pos(&out, "Include"),
+            "{out}"
+        );
+        assert!(
+            pos(&out, "KbdInteractiveAuthentication no") < pos(&out, "Include"),
+            "{out}"
+        );
+        assert!(
+            pos(&out, "PermitRootLogin no") < pos(&out, "Include"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn sshd_hardening_twice_has_one_block() {
+        let input = "Include x\nPasswordAuthentication yes\nMatch User x\n  PermitRootLogin yes\n";
+        let once = super::harden_sshd_config(input);
+        let twice = super::harden_sshd_config(&once);
+        assert_eq!(once, twice);
+        assert_eq!(once.matches("# MDMA enforced").count(), 1, "{once}");
+    }
+
+    #[test]
+    fn sshd_hardening_is_idempotent() {
+        let once = super::harden_sshd_config("Port 22\n");
+        assert_eq!(super::harden_sshd_config(&once), once);
+    }
+
+    #[tokio::test]
+    async fn configure_sshd_writes_password_authentication_no() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("etc/ssh")).expect("mkdir");
+        std::fs::write(
+            dir.path().join("etc/ssh/sshd_config"),
+            "#PasswordAuthentication yes\n",
+        )
+        .expect("write");
+        super::configure_sshd(dir.path()).await.expect("configure");
+        let out = std::fs::read_to_string(dir.path().join("etc/ssh/sshd_config")).expect("read");
+        assert!(out.contains("PasswordAuthentication no"), "{out}");
+        assert!(out.contains("KbdInteractiveAuthentication no"), "{out}");
+    }
+
+    #[test]
+    fn chpasswd_gets_the_password_on_stdin_only() {
+        let pw = crate::types::ConsolePassword::parse("s3cret-pass", "s3cret-pass")
+            .expect("valid")
+            .expect("some");
+        assert_eq!(super::chpasswd_input(&pw).as_str(), "admin:s3cret-pass\n");
+
+        let command = super::chpasswd_command(std::path::Path::new("/mnt/target"));
+        let std_command = command.as_std();
+        assert_eq!(std_command.get_program(), "chroot");
+        let args: Vec<String> = std_command
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, ["/mnt/target", "chpasswd", "-c", "SHA512"]);
+        assert!(args.iter().all(|a| !a.contains("s3cret")));
+    }
+
+    #[tokio::test]
+    async fn no_console_password_touches_nothing() {
+        // No chroot is attempted for `None`: this succeeds on a nonexistent root.
+        super::set_admin_console_password(std::path::Path::new("/nonexistent-root"), None)
+            .await
+            .expect("no-op");
+    }
+
     // ── wifi (#41) ───────────────────────────────────────────────────────────
 
     use super::{
@@ -1811,6 +2055,7 @@ mod tests {
                 "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA96k1y1Y1326DtI4csBGXSqu57wjNuBYEkyjUQ3uS7x t",
             )
             .expect("key"),
+            console_password: None,
             existing_data,
             wifi,
         };

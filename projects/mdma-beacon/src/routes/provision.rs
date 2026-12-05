@@ -4,7 +4,7 @@ use crate::provisioning;
 use crate::provisioning::types::{ProvisionConfig, UnitType};
 use crate::provisioning::{ExistingDrive, LayoutError};
 use crate::server::AppState;
-use crate::types::{ExistingDataPolicy, Hostname, SshPublicKeys, WifiSetup};
+use crate::types::{ConsolePassword, ExistingDataPolicy, Hostname, SshPublicKeys, WifiSetup};
 use askama::Template;
 use axum::{
     extract::State,
@@ -275,16 +275,33 @@ pub(crate) struct ProvisionForm {
     /// Two-letter regulatory country code for wifi.
     #[serde(default)]
     wifi_country: String,
+    /// Optional local console password for admin, and its repeat. Secrets:
+    /// never logged (see the manual `Debug`) and never rendered back.
+    #[serde(default)]
+    console_password: String,
+    #[serde(default)]
+    console_password_repeat: String,
 }
 
-// Hand-written so the passphrase can never reach the log (shown at /logs).
+/// Shown for any console password validation failure: the password is never
+/// echoed back, so the user has to type it again.
+fn console_password_error(err: &crate::types::ValidationError) -> String {
+    format!("{err}. Nothing was changed. The password is never kept on the page: go back and type it again.")
+}
+
+/// Redacted stand-in for a secret field in `Debug` output.
+fn redacted(secret: &str) -> &'static str {
+    if secret.is_empty() {
+        "<empty>"
+    } else {
+        "<redacted>"
+    }
+}
+
+// Hand-written so the passphrases can never reach the log (shown at /logs).
 impl std::fmt::Debug for ProvisionForm {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let psk = if self.wifi_psk.is_empty() {
-            "<empty>"
-        } else {
-            "<redacted>"
-        };
+        let psk = redacted(&self.wifi_psk);
         f.debug_struct("ProvisionForm")
             .field("unit_type", &self.unit_type)
             .field("hostname", &self.hostname)
@@ -295,6 +312,14 @@ impl std::fmt::Debug for ProvisionForm {
             .field("wifi_ssid", &self.wifi_ssid)
             .field("wifi_psk", &format_args!("{psk}"))
             .field("wifi_country", &self.wifi_country)
+            .field(
+                "console_password",
+                &format_args!("{}", redacted(&self.console_password)),
+            )
+            .field(
+                "console_password_repeat",
+                &format_args!("{}", redacted(&self.console_password_repeat)),
+            )
             .finish()
     }
 }
@@ -368,9 +393,22 @@ pub async fn provision(
     )
     .map_err(AppError::Validation)?;
 
+    let console_password =
+        ConsolePassword::parse(&form.console_password, &form.console_password_repeat)
+            .map_err(|e| AppError::Validation(console_password_error(&e)))?;
+    info!(
+        "Local console password for admin: {}",
+        if console_password.is_some() {
+            "set"
+        } else {
+            "not set"
+        }
+    );
+
     let config = ProvisionConfig {
         wifi,
         ssh_keys,
+        console_password,
         unit_type,
         hostname,
         // Validated here, server-side: a wipe needs the typed confirmation.
@@ -860,7 +898,76 @@ mod tests {
             wifi_ssid: "net".into(),
             wifi_psk: psk,
             wifi_country: "SE".into(),
+            console_password: String::new(),
+            console_password_repeat: String::new(),
         }
+    }
+
+    const CONSOLE_PW: &str = "Zq9-console-pw-never-echo";
+
+    #[test]
+    fn form_debug_redacts_console_password() {
+        let mut form = form_with_psk(String::new());
+        form.console_password = CONSOLE_PW.into();
+        form.console_password_repeat = CONSOLE_PW.into();
+        let debug = format!("{form:?}");
+        assert!(!debug.contains(CONSOLE_PW), "{debug}");
+        assert!(debug.contains("console_password: <redacted>"), "{debug}");
+        assert!(
+            debug.contains("console_password_repeat: <redacted>"),
+            "{debug}"
+        );
+    }
+
+    #[test]
+    fn console_password_error_says_to_retype_and_never_echoes() {
+        let err = ConsolePassword::parse(CONSOLE_PW, "different-repeat").unwrap_err();
+        let message = console_password_error(&err);
+        assert!(message.contains("type it again"), "{message}");
+        assert!(!message.contains(CONSOLE_PW), "{message}");
+        assert!(!message.contains("different-repeat"), "{message}");
+    }
+
+    #[test]
+    fn main_form_has_console_password_fields_without_values() {
+        let html = render(None, Vec::new());
+        for name in ["console_password", "console_password_repeat"] {
+            let marker = format!("name=\"{name}\"");
+            let start = html
+                .find(&marker)
+                .unwrap_or_else(|| panic!("{name} missing"));
+            let tag_start = html[..start].rfind('<').unwrap();
+            let tag_end = start + html[start..].find('>').unwrap();
+            let tag = &html[tag_start..tag_end];
+            assert!(tag.contains("type=\"password\""), "{tag}");
+            assert!(tag.contains("autocomplete=\"new-password\""), "{tag}");
+            assert!(!tag.contains("value="), "{tag}");
+        }
+        assert!(html.contains("SSH stays key-only."));
+    }
+
+    #[test]
+    fn override_page_asks_for_the_console_password_again_without_echo() {
+        let html = render(
+            Some(LayoutErrorContext {
+                message: "m".into(),
+                can_wipe: true,
+                unit_type: "mdma-909".into(),
+                hostname: "h".into(),
+                ssh_keys: "k".into(),
+                wifi_ssid: String::new(),
+                wifi_country: String::new(),
+            }),
+            Vec::new(),
+        );
+        let start = html
+            .find("name=\"console_password\" id=\"override_console_password\"")
+            .expect("override console password input");
+        let end = start + html[start..].find('>').unwrap();
+        assert!(!html[start..end].contains("value="));
+        assert!(html
+            .contains("name=\"console_password_repeat\" id=\"override_console_password_repeat\""));
+        assert!(!html.contains("type=\"hidden\" name=\"console_password"));
     }
 
     #[test]
