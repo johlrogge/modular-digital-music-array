@@ -1,7 +1,7 @@
 use event_protocol::PlaybackEvent;
 use media_protocol::{CanonicalHash, Transport};
 use music_facts::{MusicValue, StartReason, StopReason};
-use playback_primitives::{PositionMs, SessionId, SourceName};
+use playback_primitives::{Deck, PositionMs, SessionId, SourceName};
 
 // Playback state and play facts hold only canonical hashes (ADR-026); events
 // carry the wire `ContentHash`, converted from them at the point of emission.
@@ -121,14 +121,28 @@ pub enum PlaybackEffect {
 pub struct PlaybackStateMachine {
     state: PlaybackState,
     session_id: Option<SessionId>,
+    /// The deck this machine plays on: stamped on every deck-scoped event it emits.
+    deck: Deck,
 }
 
 impl PlaybackStateMachine {
+    /// A machine for deck A, the only deck played today.
     pub fn new() -> Self {
+        Self::on_deck(Deck::A)
+    }
+
+    /// A machine whose events name `deck`.
+    pub fn on_deck(deck: Deck) -> Self {
         Self {
             state: PlaybackState::Idle,
             session_id: None,
+            deck,
         }
+    }
+
+    /// The deck this machine's events name.
+    pub fn deck(&self) -> Deck {
+        self.deck
     }
 
     pub fn state(&self) -> &PlaybackState {
@@ -204,6 +218,7 @@ impl PlaybackStateMachine {
             });
             effects.push(PlaybackEffect::EmitEvent(PlaybackEvent::TrackStopped {
                 hash: h.into(),
+                deck: self.deck,
             }));
         }
 
@@ -223,6 +238,7 @@ impl PlaybackStateMachine {
         });
         effects.push(PlaybackEffect::EmitEvent(PlaybackEvent::TrackStarted {
             hash: hash.into(),
+            deck: self.deck,
         }));
 
         Ok(effects)
@@ -244,12 +260,14 @@ impl PlaybackStateMachine {
             });
             effects.push(PlaybackEffect::EmitEvent(PlaybackEvent::TrackStopped {
                 hash: hash.into(),
+                deck: self.deck,
             }));
         }
         if let Some(hash) = preview {
             effects.push(PlaybackEffect::EmitEvent(PlaybackEvent::PreviewEnded {
                 hash: hash.into(),
                 resumed: None,
+                deck: self.deck,
             }));
         }
         self.maybe_end_session(&mut effects);
@@ -297,6 +315,7 @@ impl PlaybackStateMachine {
             PlaybackEffect::EmitEvent(PlaybackEvent::PreviewStarted {
                 hash: hash.into(),
                 back_to: held,
+                deck: self.deck,
             }),
         ])
     }
@@ -331,6 +350,7 @@ impl PlaybackStateMachine {
         effects.push(PlaybackEffect::EmitEvent(PlaybackEvent::PreviewEnded {
             hash: hash.into(),
             resumed,
+            deck: self.deck,
         }));
         effects
     }
@@ -369,6 +389,7 @@ impl PlaybackStateMachine {
                 });
                 effects.push(PlaybackEffect::EmitEvent(PlaybackEvent::TrackStopped {
                     hash: h.into(),
+                    deck: self.deck,
                 }));
 
                 match next {
@@ -387,6 +408,7 @@ impl PlaybackStateMachine {
                         });
                         effects.push(PlaybackEffect::EmitEvent(PlaybackEvent::TrackStarted {
                             hash: next_hash.into(),
+                            deck: self.deck,
                         }));
                     }
                     None => {
@@ -411,6 +433,7 @@ impl PlaybackStateMachine {
                     });
                     effects.push(PlaybackEffect::EmitEvent(PlaybackEvent::TrackStarted {
                         hash: next_hash.into(),
+                        deck: self.deck,
                     }));
                 }
                 // Idle + None => no-op
@@ -427,7 +450,10 @@ impl PlaybackStateMachine {
                 self.state = PlaybackState::Paused { hash: hash.clone() };
                 vec![
                     PlaybackEffect::PauseEngine,
-                    PlaybackEffect::EmitEvent(PlaybackEvent::TrackPaused { hash: hash.into() }),
+                    PlaybackEffect::EmitEvent(PlaybackEvent::TrackPaused {
+                        hash: hash.into(),
+                        deck: self.deck,
+                    }),
                 ]
             }
             PlaybackState::Previewing {
@@ -442,7 +468,10 @@ impl PlaybackStateMachine {
                 };
                 vec![
                     PlaybackEffect::PauseEngine,
-                    PlaybackEffect::EmitEvent(PlaybackEvent::TrackPaused { hash: hash.into() }),
+                    PlaybackEffect::EmitEvent(PlaybackEvent::TrackPaused {
+                        hash: hash.into(),
+                        deck: self.deck,
+                    }),
                 ]
             }
             PlaybackState::Paused { .. }
@@ -458,7 +487,10 @@ impl PlaybackStateMachine {
                 self.state = PlaybackState::Playing { hash: hash.clone() };
                 vec![
                     PlaybackEffect::PlayEngine,
-                    PlaybackEffect::EmitEvent(PlaybackEvent::TrackResumed { hash: hash.into() }),
+                    PlaybackEffect::EmitEvent(PlaybackEvent::TrackResumed {
+                        hash: hash.into(),
+                        deck: self.deck,
+                    }),
                 ]
             }
             PlaybackState::Previewing {
@@ -473,7 +505,10 @@ impl PlaybackStateMachine {
                 };
                 vec![
                     PlaybackEffect::PlayEngine,
-                    PlaybackEffect::EmitEvent(PlaybackEvent::TrackResumed { hash: hash.into() }),
+                    PlaybackEffect::EmitEvent(PlaybackEvent::TrackResumed {
+                        hash: hash.into(),
+                        deck: self.deck,
+                    }),
                 ]
             }
             PlaybackState::Playing { .. }
@@ -505,6 +540,7 @@ impl PlaybackStateMachine {
             });
             effects.push(PlaybackEffect::EmitEvent(PlaybackEvent::TrackStopped {
                 hash: hash.into(),
+                deck: self.deck,
             }));
             self.state = PlaybackState::Playing { hash: next.clone() };
             // Session continues.
@@ -514,6 +550,7 @@ impl PlaybackStateMachine {
             });
             effects.push(PlaybackEffect::EmitEvent(PlaybackEvent::TrackStarted {
                 hash: next.into(),
+                deck: self.deck,
             }));
         }
 
@@ -539,6 +576,7 @@ impl PlaybackStateMachine {
                 });
                 effects.push(PlaybackEffect::EmitEvent(PlaybackEvent::TrackStopped {
                     hash: hash.into(),
+                    deck: self.deck,
                 }));
 
                 match next {
@@ -557,6 +595,7 @@ impl PlaybackStateMachine {
                         });
                         effects.push(PlaybackEffect::EmitEvent(PlaybackEvent::TrackStarted {
                             hash: next_hash.into(),
+                            deck: self.deck,
                         }));
                     }
                     None => {
@@ -616,6 +655,47 @@ mod tests {
         SourceName::audio()
     }
 
+    #[test]
+    fn a_machine_on_deck_b_stamps_deck_b_on_every_deck_event() {
+        let mut m = PlaybackStateMachine::on_deck(Deck::B);
+        let mut effects = m.play_queue(queued(hash_a())).unwrap();
+        effects.extend(m.pause());
+        effects.extend(m.resume());
+        effects.extend(m.skip(queued(hash_b())).unwrap());
+        effects.extend(m.track_advanced(&hash_b(), hash_c()));
+        effects.extend(
+            m.preview(
+                hash_a(),
+                Some(Observed {
+                    hash: hash_c(),
+                    at: PositionMs::new(5),
+                }),
+            )
+            .unwrap(),
+        );
+        effects.extend(m.end_preview());
+        effects.extend(m.stop());
+        let decks: Vec<Option<Deck>> = effects
+            .iter()
+            .filter_map(|e| match e {
+                PlaybackEffect::EmitEvent(ev) => Some(ev.deck()),
+                _ => None,
+            })
+            .collect();
+        assert!(decks.contains(&None), "session events are deckless");
+        assert!(
+            decks.iter().flatten().count() >= 8,
+            "deck events were emitted: {decks:?}"
+        );
+        assert!(decks.iter().flatten().all(|d| *d == Deck::B), "{decks:?}");
+        assert_eq!(m.deck(), Deck::B);
+    }
+
+    #[test]
+    fn a_default_machine_is_on_deck_a() {
+        assert_eq!(PlaybackStateMachine::new().deck(), Deck::A);
+    }
+
     fn source_b() -> SourceName {
         SourceName::audio()
     }
@@ -658,7 +738,7 @@ mod tests {
             if *hash == hash_a()
         )));
         assert!(effects.iter().any(|e| matches!(e,
-            PlaybackEffect::EmitEvent(PlaybackEvent::TrackStarted { hash })
+            PlaybackEffect::EmitEvent(PlaybackEvent::TrackStarted { hash, .. })
             if *hash == hash_a()
         )));
     }
@@ -732,7 +812,7 @@ mod tests {
             if *hash == hash_a()
         )));
         assert!(effects.iter().any(|e| matches!(e,
-            PlaybackEffect::EmitEvent(PlaybackEvent::TrackStopped { hash })
+            PlaybackEffect::EmitEvent(PlaybackEvent::TrackStopped { hash, .. })
             if *hash == hash_a()
         )));
     }
@@ -897,7 +977,7 @@ mod tests {
             .iter()
             .any(|e| matches!(e, PlaybackEffect::StopEngine)));
         assert!(effects.iter().any(|e| matches!(e,
-            PlaybackEffect::EmitEvent(PlaybackEvent::TrackPaused { hash })
+            PlaybackEffect::EmitEvent(PlaybackEvent::TrackPaused { hash, .. })
             if *hash == hash_a()
         )));
     }
@@ -942,7 +1022,7 @@ mod tests {
             .iter()
             .any(|e| matches!(e, PlaybackEffect::PlayEngine)));
         assert!(effects.iter().any(|e| matches!(e,
-            PlaybackEffect::EmitEvent(PlaybackEvent::TrackResumed { hash })
+            PlaybackEffect::EmitEvent(PlaybackEvent::TrackResumed { hash, .. })
             if *hash == hash_a()
         )));
     }
@@ -1006,7 +1086,7 @@ mod tests {
             if *hash == hash_a()
         )));
         assert!(effects.iter().any(|e| matches!(e,
-            PlaybackEffect::EmitEvent(PlaybackEvent::TrackStopped { hash })
+            PlaybackEffect::EmitEvent(PlaybackEvent::TrackStopped { hash, .. })
             if *hash == hash_a()
         )));
     }
@@ -1359,6 +1439,7 @@ mod tests {
         PlaybackEffect::EmitEvent(PlaybackEvent::PreviewStarted {
             hash: hash.into(),
             back_to: back_to.map(Into::into),
+            deck: Deck::A,
         })
     }
 
@@ -1366,6 +1447,7 @@ mod tests {
         PlaybackEffect::EmitEvent(PlaybackEvent::PreviewEnded {
             hash: hash.into(),
             resumed: resumed.map(Into::into),
+            deck: Deck::A,
         })
     }
 
@@ -1600,7 +1682,8 @@ mod tests {
         }));
         assert!(
             effects.contains(&PlaybackEffect::EmitEvent(PlaybackEvent::TrackStopped {
-                hash: hash_a().into()
+                hash: hash_a().into(),
+                deck: Deck::A,
             }))
         );
         assert!(effects.contains(&ended(hash_b(), None)));

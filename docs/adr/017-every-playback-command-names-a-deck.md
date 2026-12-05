@@ -128,6 +128,11 @@ Points marked **Decided** were decided by Joakim. Everything else is **Proposed*
 11. **Decided: reasons are not guessed.** `StartReason` and `StopReason` gain a variant `NotRecorded`, meaning no reason was recorded. Only the migration writes it (§6.5); nothing new ever does. Both enums are read through the same tolerant pattern as the deck (§5.3): an unrecognised name is kept as unknown, never turned into `OnRequest`. Writers emit only known reasons.
 12. **No legacy play shape survives.** The migration (§6) rewrites every legacy play line, so readers handle only the new shapes.
 13. `PlaybackEvent::TrackStarted`, `TrackStopped`, `TrackPaused`, `TrackResumed` and `TrackEnded` gain `deck` (optional, with a serde default). Old subscribers ignore the extra field. Events carry no id.
+    - *Amendment (2026-12-05), as implemented.* The deck-scoped events are eight: `TrackStarted`, `TrackEnded`, `TrackStopped`, `TrackPaused`, `TrackResumed`, `PositionUpdate`, `PreviewStarted` and `PreviewEnded`. Each carries `#[serde(default = "Deck::legacy")] deck: Deck`. The deckless events are four: `QueueChanged` (the queue is shared), `OutputChanged` (ADR-028 §4) and `SessionStarted`/`SessionEnded` (a session is per node).
+    - On the wire a message without `deck` (from a playback that predates it) reads as deck A: `Deck::legacy()`, a `const fn`. There is deliberately no `Default` for `Deck`. Topics do not change (`playback/…`), so the gateway, which forwards bytes, needs no change, and an old consumer ignores the extra field.
+    - `PlaybackEvent::deck()` returns `Some(deck)` for the eight and `None` for the four. The state machine holds the deck it plays on and stamps it on every event it emits; the position publisher takes it from the state machine, so no publish site names a deck literally.
+    - Consumers: the TUI now-playing panel ignores events for another deck; `mdma subscribe` prefixes deck events with `[A]`/`[B]` in human output.
+    - Deferred to the tolerant enum of §5.3: a deck unknown to an old parser (a future "C") fails that parser's decode. With two decks that cannot happen yet.
 
 ### 4. Future work (record, don't build)
 
@@ -245,7 +250,7 @@ Points marked **Decided** were decided by Joakim. Everything else is **Proposed*
 - **Protocol:**
   - `Command` gains an optional `deck` on QueueNext, PlayQueue, Skip and NowPlaying. The queue-mutation, QueueList, GetSession and audio-output commands do not change.
   - It accepts legacy bare strings.
-  - `PlaybackEvent` gains an optional `deck`.
+  - `PlaybackEvent` gains a `deck` on eight deck-scoped events (absent on the wire reads as A); `QueueChanged`, `OutputChanged` and `Session*` stay deckless. Topics are unchanged. An unknown future deck would break old parsers until §5.3's tolerant enum.
 - **Queue file:** entries gain an optional `deck`. Old queue files load with no deck on any entry. An older playback reading a newer queue file ignores the field (serde ignores unknown fields), so it treats every entry as having no deck.
 - **Fact schema:** adds `PlayStarted { deck, via, at }`, `PlayStopped { deck, reason, at }`, `NotRecorded` reasons, and tolerant read types for deck and reasons. `TrackStarted`, `TrackStopped` and the `Played`/`Skipped` rewrite are removed after the migration. No new dependency.
 - **Readers of the new shapes**, which ship in the same node release as the writer and the migration:

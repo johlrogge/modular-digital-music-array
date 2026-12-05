@@ -83,6 +83,7 @@ mod tests {
     fn started() -> Vec<u8> {
         to_topic_message(&PlaybackEvent::TrackStarted {
             hash: mdma_client::ContentHash::new("sha256:aaaa000000000001"),
+            deck: mdma_client::Deck::A,
         })
     }
 

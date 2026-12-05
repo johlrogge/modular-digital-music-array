@@ -9,7 +9,7 @@ use crate::queue_pane::QueuePane;
 use crate::search_pane::SearchPane;
 use crate::theme::ColorMode;
 use event_protocol::PlaybackEvent;
-use mdma_client::{ContentHash, Deck, PlaylistName, TransportStatus};
+use mdma_client::{ContentHash, PlaylistName, TransportStatus};
 use std::process::Child;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
@@ -327,7 +327,10 @@ impl App {
                         }
                     }
                     // Resolve track metadata when a new track starts.
-                    if let PlaybackEvent::TrackStarted { hash } = &pe {
+                    // Only for the deck shown: another deck's start is not what is playing here.
+                    if let (PlaybackEvent::TrackStarted { hash, .. }, true) =
+                        (&pe, self.now_playing.shows(&pe))
+                    {
                         let meta = self.link.node_track(hash);
                         let (title, artist) = match meta {
                             Ok(t) => (t.title, t.artist),
@@ -338,10 +341,13 @@ impl App {
                     self.now_playing.apply(&pe);
                     // A preview starting or ending changes the audible track
                     // without a TrackStarted: ask the node what is audible.
-                    if matches!(
-                        pe,
-                        PlaybackEvent::PreviewStarted { .. } | PlaybackEvent::PreviewEnded { .. }
-                    ) {
+                    if self.now_playing.shows(&pe)
+                        && matches!(
+                            pe,
+                            PlaybackEvent::PreviewStarted { .. }
+                                | PlaybackEvent::PreviewEnded { .. }
+                        )
+                    {
                         self.reread_transport();
                     }
                 }
@@ -365,7 +371,7 @@ impl App {
         let Ok(playback) = self.link.playback() else {
             return;
         };
-        let Ok(status) = playback.get_transport(Deck::A) else {
+        let Ok(status) = playback.get_transport(self.now_playing.deck()) else {
             return;
         };
         let (title, artist) = match &status {
