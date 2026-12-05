@@ -601,6 +601,10 @@ impl Server {
                 info!("Queue replaced with {} entries", queue.len());
                 self.ok_response()
             }
+            Command::QueueNow { deck: _, entries } => {
+                info!("Queue now: {} entries", entries.len());
+                self.queue_now(entries).await
+            }
             Command::PlayQueue => {
                 info!("Play from queue");
 
@@ -683,6 +687,51 @@ impl Server {
                 }
             }
         }
+    }
+
+    /// Play `entries` now, whatever is going on. Under the state and queue
+    /// locks, in one request: [`PlaybackStateMachine::play_now`] the first
+    /// entry (ending a preview without going back, cutting off what is loaded)
+    /// and put the rest in front of Up next, which is kept. An empty set or a
+    /// prefix is refused before anything changes.
+    async fn queue_now(&self, entries: Vec<(ContentHash, SourceName)>) -> Response {
+        let entries = match entries
+            .into_iter()
+            .map(|(hash, source)| require_canonical(hash).map(|hash| QueueEntry { hash, source }))
+            .collect::<Result<Vec<_>, _>>()
+        {
+            Ok(entries) if entries.is_empty() => {
+                return Response::Err {
+                    message: "nothing to play".to_string(),
+                };
+            }
+            Ok(entries) => entries,
+            Err(refusal) => return refusal,
+        };
+
+        // Validated above; from here on nothing can refuse.
+        let mut entries = entries.into_iter();
+        let first = entries.next().expect("the set is not empty");
+        let (effects, previewed) = {
+            let mut sm = self.state.lock().await;
+            let mut queue = self.queue.lock().await;
+            let previewed = matches!(sm.state(), PlaybackState::Previewing { .. });
+            let effects = sm.play_now((first.hash, first.source));
+            // The rest of the set plays next, in order, in front of Up next.
+            for entry in entries.rev() {
+                queue.push_front(entry);
+            }
+            self.queue_changed(&queue);
+            (effects, previewed)
+        };
+
+        let result =
+            execute_effects(effects, &self.audio, &self.event_pub, &self.acid_client).await;
+        if previewed {
+            // The preview's load dropped the source's preload; see `run_preview_effects`.
+            self.seek_epoch.bump();
+        }
+        self.create_response(result, None)
     }
 
     /// Seek the audible track. The transport is not touched: the source keeps
@@ -3200,6 +3249,132 @@ mod tests {
         );
 
         assert_eq!(queued(&harness.server).await, vec![full("c")]);
+    }
+
+    // -------------------------------------------------------------------------
+    // QueueNow: play now, whatever is going on
+    // -------------------------------------------------------------------------
+
+    fn queue_now(labels: &[&str]) -> Command {
+        Command::QueueNow {
+            deck: media_protocol::Deck::A,
+            entries: labels
+                .iter()
+                .map(|l| (full(l), SourceName::audio()))
+                .collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn queue_now_while_playing_cuts_to_the_set_and_keeps_up_next() {
+        let harness = make_harness(source_playing_a);
+        start(&harness.server, "a").await;
+        harness.server.queue.lock().await.push_back(entry("z"));
+
+        assert_ok(harness.server.handle_command(queue_now(&["x", "y"])).await);
+
+        assert_eq!(
+            harness.server.state.lock().await.state(),
+            &PlaybackState::Playing { hash: h("x") }
+        );
+        assert_eq!(queued(&harness.server).await, vec![full("y"), full("z")]);
+        assert!(harness.sent().contains(&load_of("x")));
+    }
+
+    #[tokio::test]
+    async fn queue_now_while_paused_plays_the_set() {
+        let harness = make_harness(source_playing_a);
+        start(&harness.server, "a").await;
+        harness.server.state.lock().await.pause();
+        harness.server.queue.lock().await.push_back(entry("z"));
+
+        assert_ok(harness.server.handle_command(queue_now(&["x"])).await);
+
+        assert_eq!(
+            harness.server.state.lock().await.state(),
+            &PlaybackState::Playing { hash: h("x") }
+        );
+        assert_eq!(queued(&harness.server).await, vec![full("z")]);
+    }
+
+    #[tokio::test]
+    async fn queue_now_while_idle_plays_the_set() {
+        let harness = make_harness(source_playing_a);
+        harness.server.queue.lock().await.push_back(entry("z"));
+
+        assert_ok(harness.server.handle_command(queue_now(&["x", "y"])).await);
+
+        assert_eq!(
+            harness.server.state.lock().await.state(),
+            &PlaybackState::Playing { hash: h("x") }
+        );
+        assert_eq!(queued(&harness.server).await, vec![full("y"), full("z")]);
+        assert!(harness.sent().contains(&load_of("x")));
+    }
+
+    #[tokio::test]
+    async fn queue_now_while_previewing_ends_the_preview_and_plays_the_set() {
+        let harness = make_harness(source_playing_a);
+        previewing_b_over_a(&harness).await;
+        harness.server.queue.lock().await.push_back(entry("z"));
+
+        assert_ok(harness.server.handle_command(queue_now(&["x"])).await);
+
+        assert_eq!(
+            harness.server.state.lock().await.state(),
+            &PlaybackState::Playing { hash: h("x") }
+        );
+        assert_eq!(queued(&harness.server).await, vec![full("z")]);
+        assert!(harness.sent().contains(&load_of("x")));
+        // The held track is never loaded: the preview does not go back first.
+        assert!(
+            !harness.sent().contains(&load_of("a")),
+            "{:?}",
+            harness.sent()
+        );
+    }
+
+    #[tokio::test]
+    async fn queue_now_with_nothing_to_play_changes_nothing() {
+        let harness = make_harness(source_playing_a);
+        previewing_b_over_a(&harness).await;
+        harness.server.queue.lock().await.push_back(entry("z"));
+        let before = harness.sent().len();
+
+        let response = harness.server.handle_command(queue_now(&[])).await;
+
+        assert!(matches!(response, Response::Err { .. }), "{response:?}");
+        assert_eq!(harness.sent().len(), before, "the source is not touched");
+        assert_eq!(queued(&harness.server).await, vec![full("z")]);
+        assert!(matches!(
+            harness.server.state.lock().await.state(),
+            PlaybackState::Previewing { hash, .. } if *hash == h("b")
+        ));
+    }
+
+    #[tokio::test]
+    async fn queue_now_refuses_a_prefix_and_changes_nothing() {
+        let harness = make_harness(source_playing_a);
+        start(&harness.server, "a").await;
+        harness.server.queue.lock().await.push_back(entry("z"));
+
+        let response = harness
+            .server
+            .handle_command(Command::QueueNow {
+                deck: media_protocol::Deck::A,
+                entries: vec![
+                    (full("x"), SourceName::audio()),
+                    (short(), SourceName::audio()),
+                ],
+            })
+            .await;
+
+        assert_refused(response);
+        assert_eq!(queued(&harness.server).await, vec![full("z")]);
+        assert_eq!(
+            harness.server.state.lock().await.state(),
+            &PlaybackState::Playing { hash: h("a") }
+        );
     }
 
     #[tokio::test]

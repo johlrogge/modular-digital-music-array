@@ -1,13 +1,13 @@
 // Album, artist and playlist pages. A collection page is three parts: a back link, a header
 // (collectionHeader: art, title, buttons) and a track pane (lists.js narrowedTracks: the narrowing
 // bar and the rows). collectionPage() composes them; the album and artist pages are
-// configurations of it, and so is the playlist page (playlist.js). Clicks never interrupt playback:
-// the buttons come from lists.js queueButtons, where Play now exists only while idle. NO_MUSIC and
+// configurations of it, and so is the playlist page (playlist.js). Browsing never changes playback;
+// only Play now does. The buttons come from lists.js queueButtons. NO_MUSIC and
 // missing() are the notes shared by every page that needs the catalogue (playlist.js too).
 import { h, icon, route, store, catalogue, enc, plural, setOf } from "./core.js";
 import { fmtTotal } from "./format.js";
 import { art } from "./art.js";
-import { albumOrder, groupAlbums, isIdle, coverOf } from "./logic.js";
+import { albumOrder, groupAlbums, coverOf } from "./logic.js";
 import { queueButtons, narrowedTracks, albumCard, topbar } from "./lists.js";
 
 export const LIBRARY_LINK = { href: "#/library", text: "Back to Library" };
@@ -20,7 +20,6 @@ export const LIBRARY_LINK = { href: "#/library", text: "Back to Library" };
  * The buttons act on `queueSet(rows, narrowed)`, by default exactly the displayed rows.
  */
 export function collectionHeader(cfg, all, rows, narrowed) {
-  const idle = isIdle(store.player);
   const subject = narrowed ? plural(rows.length, "song") + " from " + cfg.name : cfg.name;
   const set = (cfg.queueSet || setOf)(rows, narrowed);
   const btns = rows.length ? queueButtons(set, subject, { suffix: narrowed ? " · " + rows.length : "" }) : h("div", { class: "btn-row" });
@@ -33,7 +32,6 @@ export function collectionHeader(cfg, all, rows, narrowed) {
       h("h1", { text: cfg.name }),
       h("div", { class: "sub" }, [byline, byline ? " · " : null, cfg.stats(all)]),
       btns,
-      rows.length && !idle ? h("div", { class: "idle-note", text: "Something is playing, so these add to Up next" }) : null,
     ]),
   ]);
 }

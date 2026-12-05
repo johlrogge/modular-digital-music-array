@@ -207,8 +207,42 @@ impl PlaybackStateMachine {
         };
         let (hash, source) = next.ok_or(Refusal::QueueEmpty)?;
         let mut effects = Vec::new();
+        self.cut_to(stopped, hash, source, &mut effects);
+        Ok(effects)
+    }
 
-        // Record the stop of whatever is currently playing/paused.
+    /// Play `next` now, whatever is going on (a deliberate Play now): it cannot
+    /// be refused. A preview ends without going back (`resumed: None`, the held
+    /// track is never reloaded) and the track it held is stopped; a playing or
+    /// paused track is stopped; idle starts a session.
+    pub fn play_now(&mut self, next: (CanonicalHash, SourceName)) -> Vec<PlaybackEffect> {
+        let mut effects = Vec::new();
+        let stopped = match self.state.clone() {
+            PlaybackState::Idle => None,
+            PlaybackState::Playing { hash } | PlaybackState::Paused { hash } => Some(hash),
+            PlaybackState::Previewing { hash, back_to, .. } => {
+                effects.push(PlaybackEffect::EmitEvent(PlaybackEvent::PreviewEnded {
+                    hash: hash.into(),
+                    resumed: None,
+                    deck: self.deck,
+                }));
+                back_to.into_hash()
+            }
+        };
+        let (hash, source) = next;
+        self.cut_to(stopped, hash, source, &mut effects);
+        effects
+    }
+
+    /// Record the stop of `stopped`, then start `hash` from the queue: Playing,
+    /// a session if there is none, load and the start's fact and event.
+    fn cut_to(
+        &mut self,
+        stopped: Option<CanonicalHash>,
+        hash: CanonicalHash,
+        source: SourceName,
+        effects: &mut Vec<PlaybackEffect>,
+    ) {
         if let Some(h) = stopped {
             // No StopEngine: LoadAndPlay below cuts immediately, and an
             // explicit stop would discard the preloaded next track.
@@ -222,11 +256,8 @@ impl PlaybackStateMachine {
             }));
         }
 
-        // Transition to Playing.
         self.state = PlaybackState::Playing { hash: hash.clone() };
-
-        // Start a session if this is the first track (Idle -> Playing).
-        self.maybe_start_session(&mut effects);
+        self.maybe_start_session(effects);
 
         effects.push(PlaybackEffect::LoadAndPlay {
             hash: hash.clone(),
@@ -240,8 +271,6 @@ impl PlaybackStateMachine {
             hash: hash.into(),
             deck: self.deck,
         }));
-
-        Ok(effects)
     }
 
     /// Stop everything explicitly (user request). While previewing that drops
@@ -787,6 +816,140 @@ mod tests {
         assert!(effects
             .iter()
             .any(|e| matches!(e, PlaybackEffect::LoadAndPlay { hash, .. } if *hash == hash_b())));
+    }
+
+    // -------------------------------------------------------------------------
+    // play_now transitions
+    // -------------------------------------------------------------------------
+
+    fn stopped_by_request(hash: CanonicalHash) -> [PlaybackEffect; 2] {
+        [
+            PlaybackEffect::WriteFact {
+                hash: hash.clone(),
+                value: MusicValue::TrackStopped(StopReason::OnRequest),
+            },
+            PlaybackEffect::EmitEvent(PlaybackEvent::TrackStopped {
+                hash: hash.into(),
+                deck: Deck::A,
+            }),
+        ]
+    }
+
+    /// What starting `hash` from the queue does after the stop and the session.
+    fn started_by_queue(hash: CanonicalHash, source: SourceName) -> [PlaybackEffect; 3] {
+        [
+            PlaybackEffect::LoadAndPlay {
+                hash: hash.clone(),
+                source,
+            },
+            PlaybackEffect::WriteFact {
+                hash: hash.clone(),
+                value: MusicValue::TrackStarted(StartReason::ByQueue),
+            },
+            PlaybackEffect::EmitEvent(PlaybackEvent::TrackStarted {
+                hash: hash.into(),
+                deck: Deck::A,
+            }),
+        ]
+    }
+
+    fn without_session_events(effects: Vec<PlaybackEffect>) -> Vec<PlaybackEffect> {
+        effects
+            .into_iter()
+            .filter(|e| {
+                !matches!(
+                    e,
+                    PlaybackEffect::EmitEvent(
+                        PlaybackEvent::SessionStarted { .. } | PlaybackEvent::SessionEnded { .. }
+                    )
+                )
+            })
+            .collect()
+    }
+
+    fn has_session_started(effects: &[PlaybackEffect]) -> bool {
+        effects.iter().any(|e| {
+            matches!(
+                e,
+                PlaybackEffect::EmitEvent(PlaybackEvent::SessionStarted { .. })
+            )
+        })
+    }
+
+    #[test]
+    fn play_now_from_idle_starts_a_session_and_loads() {
+        let mut sm = PlaybackStateMachine::new();
+
+        let effects = sm.play_now(queued(hash_b()).unwrap());
+
+        assert!(has_session_started(&effects));
+        assert!(sm.session_id().is_some());
+        assert_eq!(sm.state(), &PlaybackState::Playing { hash: hash_b() });
+        assert_eq!(
+            without_session_events(effects),
+            started_by_queue(hash_b(), source_b()).to_vec()
+        );
+    }
+
+    #[test]
+    fn play_now_from_playing_or_paused_stops_the_track_on_request_and_loads() {
+        for pause in [false, true] {
+            let mut sm = PlaybackStateMachine::new();
+            sm.play_queue(queued(hash_a())).unwrap();
+            if pause {
+                sm.pause();
+            }
+
+            let effects = sm.play_now(queued(hash_b()).unwrap());
+
+            assert!(!has_session_started(&effects), "the session goes on");
+            assert_eq!(sm.state(), &PlaybackState::Playing { hash: hash_b() });
+            let expected: Vec<_> = stopped_by_request(hash_a())
+                .into_iter()
+                .chain(started_by_queue(hash_b(), source_b()))
+                .collect();
+            assert_eq!(effects, expected, "paused: {pause}");
+        }
+    }
+
+    #[test]
+    fn play_now_over_a_preview_of_a_held_track_ends_it_without_going_back() {
+        let mut sm = previewing_over_a(Transport::Playing);
+
+        let effects = sm.play_now(queued(hash_c()).unwrap());
+
+        assert_eq!(sm.state(), &PlaybackState::Playing { hash: hash_c() });
+        let expected: Vec<_> = [ended(hash_b(), None)]
+            .into_iter()
+            .chain(stopped_by_request(hash_a()))
+            .chain(started_by_queue(hash_c(), source_b()))
+            .collect();
+        assert_eq!(effects, expected);
+        assert!(
+            !effects.iter().any(|e| matches!(
+                e,
+                PlaybackEffect::LoadAt { .. } | PlaybackEffect::StopEngine
+            )),
+            "the held track is never reloaded"
+        );
+    }
+
+    #[test]
+    fn play_now_over_a_preview_of_nothing_ends_it_and_starts_a_session() {
+        let mut sm = PlaybackStateMachine::new();
+        sm.preview(hash_b(), None).unwrap();
+        assert_eq!(sm.session_id(), None);
+
+        let effects = sm.play_now(queued(hash_c()).unwrap());
+
+        assert!(has_session_started(&effects));
+        assert!(sm.session_id().is_some());
+        assert_eq!(sm.state(), &PlaybackState::Playing { hash: hash_c() });
+        let expected: Vec<_> = [ended(hash_b(), None)]
+            .into_iter()
+            .chain(started_by_queue(hash_c(), source_b()))
+            .collect();
+        assert_eq!(without_session_events(effects), expected);
     }
 
     // -------------------------------------------------------------------------
