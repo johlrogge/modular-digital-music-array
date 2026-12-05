@@ -308,7 +308,7 @@
                 <form action="/provision" method="post">
                     <input type="hidden" name="unit_type" value="{{ err.unit_type }}">
                     <input type="hidden" name="hostname" value="{{ err.hostname }}">
-                    <input type="hidden" name="ssh_key" value="{{ err.ssh_key }}">
+                    <input type="hidden" name="ssh_keys" value="{{ err.ssh_keys }}">
                     <input type="hidden" name="wifi_ssid" value="{{ err.wifi_ssid }}">
                     <input type="hidden" name="wifi_country" value="{{ err.wifi_country }}">
                     <label for="override_wifi_psk">Wifi password (re-enter; it is never kept on this page)</label>
@@ -365,14 +365,15 @@
             </div>
 
             <div class="section">
-                <label for="ssh_key">SSH Public Key (required)</label>
+                <label for="ssh_keys">SSH public keys (one per line; at least one required)</label>
                 <textarea
-                    name="ssh_key"
-                    id="ssh_key"
+                    name="ssh_keys"
+                    id="ssh_keys"
+                    rows="4"
                     placeholder="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5..."
                     required
                 ></textarea>
-                <div class="help-text">Paste your public key from ~/.ssh/id_ed25519.pub or ~/.ssh/id_rsa.pub</div>
+                <div class="help-text">Paste one or more public keys, e.g. from ~/.ssh/id_ed25519.pub. Add a helper's key on its own line so they can log in too.</div>
             </div>
 
             <div class="section">

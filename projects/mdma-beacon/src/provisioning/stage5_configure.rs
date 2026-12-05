@@ -29,6 +29,7 @@ use crate::error::{BeaconError, Result};
 use crate::provisioning::types::{
     ConfiguredFstab, ConfiguredSystem, MountPoint, Partition, WifiAction, WifiWrite,
 };
+use crate::types::SshPublicKeys;
 use rpi_eeprom::{
     apply_eeprom_config, find_staged_eeprom_file, read_current_eeprom_config,
     verify_staged_eeprom_boot_order, EepromError, BOOT_ORDER_NVME_FIRST,
@@ -82,7 +83,7 @@ impl Action<ConfiguredFstab, ConfiguredSystem, ConfiguredSystem> for ConfigureSy
         create_users(mount_root).await?;
 
         // 4. Set up SSH for admin user
-        setup_ssh_for_admin(mount_root, config.ssh_key.as_str()).await?;
+        setup_ssh_for_admin(mount_root, &config.ssh_keys).await?;
 
         // 5. Configure sshd (disable root login)
         configure_sshd(mount_root).await?;
@@ -353,8 +354,8 @@ async fn create_users(mount_root: &Path) -> Result<()> {
 }
 
 /// Set up SSH authorized_keys for admin user
-async fn setup_ssh_for_admin(mount_root: &Path, ssh_key: &str) -> Result<()> {
-    tracing::info!("Setting up SSH for admin user");
+async fn setup_ssh_for_admin(mount_root: &Path, ssh_keys: &SshPublicKeys) -> Result<()> {
+    tracing::info!("Setting up SSH for admin user ({})", ssh_keys.summary());
 
     let ssh_dir = mount_root.join("home/admin/.ssh");
     tokio::fs::create_dir_all(&ssh_dir).await.map_err(|e| {
@@ -377,7 +378,7 @@ async fn setup_ssh_for_admin(mount_root: &Path, ssh_key: &str) -> Result<()> {
 
     // Write authorized_keys
     let auth_keys_path = ssh_dir.join("authorized_keys");
-    tokio::fs::write(&auth_keys_path, format!("{}\n", ssh_key))
+    tokio::fs::write(&auth_keys_path, ssh_keys.authorized_keys_content())
         .await
         .map_err(|e| {
             BeaconError::Provisioning(format!(
@@ -1502,7 +1503,7 @@ mod tests {
         ValidatedHardware,
     };
     use crate::types::{
-        ByteSize, DevicePath, ExistingDataPolicy, Hostname, ProvisionConfig, SshPublicKey,
+        ByteSize, DevicePath, ExistingDataPolicy, Hostname, ProvisionConfig, SshPublicKeys,
         UnitType, WifiSetup,
     };
     use wifi_config::{
@@ -1539,9 +1540,8 @@ mod tests {
         let config = ProvisionConfig {
             hostname: Hostname::new("test-909".to_string()).expect("hostname"),
             unit_type: UnitType::Mdma909,
-            ssh_key: SshPublicKey::new(
-                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA96k1y1Y1326DtI4csBGXSqu57wjNuBYEkyjUQ3uS7x t"
-                    .to_string(),
+            ssh_keys: SshPublicKeys::parse(
+                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA96k1y1Y1326DtI4csBGXSqu57wjNuBYEkyjUQ3uS7x t",
             )
             .expect("key"),
             existing_data,
