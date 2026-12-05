@@ -24,6 +24,8 @@ chrono = { workspace = true }
 clap = { workspace = true }
 color-eyre = { workspace = true }
 nng = { workspace = true }
+nng-transport = { workspace = true }
+recordings-protocol = { workspace = true }
 serde_json = { workspace = true }
 service = { workspace = true }
 source-protocol = { workspace = true }

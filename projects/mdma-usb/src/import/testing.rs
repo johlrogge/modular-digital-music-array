@@ -237,6 +237,20 @@ impl Rig {
         )
     }
 
+    /// A supervisor of capture adoptions over this rig's library, store and job slot.
+    pub fn adopts(&self) -> Arc<crate::adopt::worker::AdoptSupervisor> {
+        Arc::new(crate::adopt::worker::AdoptSupervisor::new(
+            Arc::new(crate::adopt::Adopter::new(
+                self.dir.path().join("spool"),
+                self.dir.path().join("metadata/capture/inputs.json"),
+                roomy_store(self.dir.path().join("recordings"), None),
+                self.library.clone(),
+                self.mint.clone(),
+            )),
+            Arc::clone(&self.slot),
+        ))
+    }
+
     pub fn layout(&self) -> TakeLayout {
         TakeLayout::new(self.dir.path().join("recordings"))
     }

@@ -31,6 +31,9 @@ post)
     make_dir 0755 /metadata/layers/recordings
     # The device registry (settings, ADR-039 §2.5): private to the service
     make_dir 0700 /metadata/usb
+    # The capture inputs registry (ADR-044 §3, settings): which recording device each capture
+    # input is. Written by mdma-usb when it adopts a capture session.
+    make_dir 0755 /metadata/capture
     make_dir 0755 /music
     make_dir 0755 /music/recordings
     # The shared cover store (ADR-042): written by the console and the library, read by mdma-usb.

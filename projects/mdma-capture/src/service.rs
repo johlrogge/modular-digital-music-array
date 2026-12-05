@@ -6,6 +6,7 @@ use source_protocol::{
     Capability, SourceDescription, SourceError, SourceName, SourceRequest, SourceResponse,
     DESCRIBE_PROTO,
 };
+use std::sync::Arc;
 
 /// What this service answers to `Describe`: the source `capture`, which records an input. It
 /// states no facts: what it records is parts in a spool, and a later step imports them.
@@ -21,11 +22,11 @@ pub fn description() -> SourceDescription {
 }
 
 pub struct CaptureService {
-    capture: Capture,
+    capture: Arc<Capture>,
 }
 
 impl CaptureService {
-    pub fn new(capture: Capture) -> Self {
+    pub fn new(capture: Arc<Capture>) -> Self {
         Self { capture }
     }
 
@@ -78,7 +79,7 @@ mod tests {
     use std::num::NonZeroU32;
     use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::Arc;
+    use std::sync::Mutex;
     use storage_primitives::ByteSize;
     use tempfile::TempDir;
     use wav_parts::PartCap;
@@ -87,6 +88,8 @@ mod tests {
         dir: TempDir,
         service: CaptureService,
         free: Arc<AtomicU64>,
+        /// The sessions announced as finished, in order.
+        announced: Arc<Mutex<Vec<String>>>,
     }
 
     fn rig() -> Rig {
@@ -99,10 +102,16 @@ mod tests {
         config.free_space =
             Arc::new(move |_: &Path| Ok(ByteSize::new(probe.load(Ordering::SeqCst))));
         config.now = Arc::new(|| "2026-12-05T10:15:00Z".parse().unwrap());
+        let announced = Arc::new(Mutex::new(Vec::new()));
+        let told = Arc::clone(&announced);
+        config.on_finished = Arc::new(move |summary| {
+            told.lock().unwrap().push(summary.session.to_string());
+        });
         Rig {
             dir,
-            service: CaptureService::new(Capture::new(config)),
+            service: CaptureService::new(Arc::new(Capture::new(config))),
             free,
+            announced,
         }
     }
 
@@ -351,6 +360,42 @@ mod tests {
             Rig::error(rig.start()),
             CaptureError::AlreadyRecording
         ));
+    }
+
+    #[test]
+    fn a_stopped_session_is_announced_once_its_manifest_is_final() {
+        let rig = rig();
+        rig.start();
+        assert_eq!(*rig.announced.lock().unwrap(), Vec::<String>::new());
+        rig.ask(CaptureRequest::Stop);
+        assert_eq!(*rig.announced.lock().unwrap(), ["20261205T101500Z"]);
+        // The manifest it was announced with is final.
+        let manifest = std::fs::read_to_string(rig.session_dir().join("manifest.json")).unwrap();
+        assert!(manifest.contains("\"state\": \"finished\""), "{manifest}");
+        // A refused stop announces nothing more.
+        rig.ask(CaptureRequest::Stop);
+        assert_eq!(rig.announced.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_session_that_ends_by_itself_is_closed_and_announced_without_a_client() {
+        let rig = rig();
+        rig.start();
+        rig.free.store(1024, Ordering::SeqCst);
+        let input = rig.service.capture().input().unwrap();
+        input.produce(240_000);
+        rig.service.capture().pump_now();
+        // The writer ended it, but nobody has asked: the manifest is not final yet.
+        assert_eq!(*rig.announced.lock().unwrap(), Vec::<String>::new());
+
+        rig.service.capture().tidy();
+        assert_eq!(*rig.announced.lock().unwrap(), ["20261205T101500Z"]);
+        let manifest = std::fs::read_to_string(rig.session_dir().join("manifest.json")).unwrap();
+        assert!(manifest.contains("\"state\": \"finished\""), "{manifest}");
+        assert!(manifest.contains("\"end\": \"disk_full\""), "{manifest}");
+        // Tidying again finds nothing to close.
+        rig.service.capture().tidy();
+        assert_eq!(rig.announced.lock().unwrap().len(), 1);
     }
 
     #[test]

@@ -15,6 +15,7 @@
 //!   for good when playback restarts. Nothing here dials and drops: a dial closed mid-handshake
 //!   can stop an nng 1.4 listener for good, cutting playback off from new clients (#168).
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -43,6 +44,9 @@ enum Verdict {
     Idle,
     Playing,
     Unreachable,
+    /// A capture session is recording: its real-time path is as much music as a deck's
+    /// (ADR-044 §3), and a dropped frame cannot be got back.
+    Capturing,
 }
 
 impl Verdict {
@@ -50,7 +54,7 @@ impl Verdict {
     fn budget(self) -> CpuBudget {
         match self {
             Verdict::Idle => CpuBudget::full(),
-            Verdict::Playing | Verdict::Unreachable => CpuBudget::Quiet,
+            Verdict::Playing | Verdict::Unreachable | Verdict::Capturing => CpuBudget::Quiet,
         }
     }
 
@@ -65,6 +69,7 @@ impl Verdict {
             Verdict::Idle => ("idle", "import at full"),
             Verdict::Playing => ("playing", "import goes quiet"),
             Verdict::Unreachable => ("unreachable", "import goes quiet"),
+            Verdict::Capturing => ("idle, a capture records", "import goes quiet"),
         };
         format!("playback {what}: {import} (flac -j{threads}, checks {checks})")
     }
@@ -121,6 +126,22 @@ impl RunBudget {
     /// A budget for one run, over the one shared `probe`.
     pub fn over(probe: Arc<PlaybackProbe>) -> Self {
         Self::new(move || probe.verdict())
+    }
+
+    /// Count a capture session that records in `spool` as playing: the budget is quiet while
+    /// one does, whatever playback says (and playback is not asked).
+    pub fn watching_capture(self, spool: PathBuf) -> Self {
+        let playback = self.verdict;
+        Self {
+            verdict: Box::new(move || {
+                if capture_recording(&spool) {
+                    Verdict::Capturing
+                } else {
+                    playback()
+                }
+            }),
+            changes: self.changes,
+        }
     }
 
     /// The budget for the next piece of work, with the verdict if it is worth logging. Logs
@@ -186,6 +207,19 @@ impl PlaybackProbe {
             })
             .collect()
     }
+}
+
+/// Whether a session of `spool` is recording: one whose manifest says so. Cheap (a listing and a
+/// few small files), and conservative: a session whose recorder died and was not repaired yet
+/// counts too, which only keeps the import quiet.
+fn capture_recording(spool: &std::path::Path) -> bool {
+    let Ok(sessions) = std::fs::read_dir(spool) else {
+        return false;
+    };
+    sessions.filter_map(Result::ok).any(|session| {
+        wav_parts::SessionManifest::read(&session.path().join("manifest.json"))
+            .is_ok_and(|manifest| manifest.state == wav_parts::SessionState::Recording)
+    })
 }
 
 fn unreachable(error: &ClientError) -> Unreachable {
@@ -339,6 +373,49 @@ mod tests {
         assert_eq!(first.decide().1, Some(Verdict::Idle));
         assert_eq!(first.decide().1, None);
         assert_eq!(second.decide().1, Some(Verdict::Idle));
+    }
+
+    fn session_manifest(state: wav_parts::SessionState) -> wav_parts::SessionManifest {
+        wav_parts::SessionManifest {
+            format: wav_parts::PcmFormat::new(48_000, 2, 24).unwrap(),
+            cap: wav_parts::PartCap::default(),
+            parts: vec![],
+            state,
+            started_at: None,
+        }
+    }
+
+    #[test]
+    fn a_recording_capture_session_counts_as_playing_and_a_finished_one_does_not() {
+        use wav_parts::SessionState::{Finished, Interrupted, Recording};
+        let spool = TempDir::new().unwrap();
+        let manifest = spool.path().join("20261205T101500Z");
+        std::fs::create_dir(&manifest).unwrap();
+        let manifest = manifest.join("manifest.json");
+        // Playback is idle throughout: only the capture speaks.
+        let run =
+            run_over(vec![Verdict::Idle, Verdict::Idle]).watching_capture(spool.path().into());
+
+        session_manifest(Recording).write_atomic(&manifest).unwrap();
+        assert_eq!(
+            run.decide(),
+            (CpuBudget::Quiet, Some(Verdict::Capturing)),
+            "playback is not even asked"
+        );
+        session_manifest(Finished).write_atomic(&manifest).unwrap();
+        assert_eq!(run.decide(), (CpuBudget::full(), Some(Verdict::Idle)));
+        session_manifest(Interrupted)
+            .write_atomic(&manifest)
+            .unwrap();
+        assert_eq!(run.decide(), (CpuBudget::full(), None));
+    }
+
+    #[test]
+    fn a_spool_that_is_missing_or_holds_no_manifest_does_not_count() {
+        let spool = TempDir::new().unwrap();
+        std::fs::create_dir(spool.path().join("junk")).unwrap();
+        assert!(!capture_recording(spool.path()));
+        assert!(!capture_recording(&spool.path().join("no-such-spool")));
     }
 
     #[test]

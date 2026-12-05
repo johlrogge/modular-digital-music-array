@@ -175,7 +175,7 @@ impl<H: Hardware + 'static> ImportSupervisor<H> {
             .slot
             .claim(Job::Import)
             .map_err(|running| match running {
-                Job::Import => ImportError::AlreadyRunning,
+                Job::Import | Job::Adopt => ImportError::AlreadyRunning,
                 Job::Render => ImportError::RenderRunning,
                 Job::Delete => ImportError::BinBusy,
             })?;
@@ -1055,6 +1055,7 @@ mod tests {
         use crate::render::worker::RenderSupervisor;
         let (rig, supervisor, id) = rig_with_a_purged_recording();
         let handlers = RecordingsHandlers {
+            adopts: rig.adopts(),
             imports: supervisor,
             metadata: MetadataWriter::new(rig.library.clone(), rig.covers()),
             bin: RecordingBin::new(rig.library.clone(), rig.layout(), Arc::clone(&rig.slot)),

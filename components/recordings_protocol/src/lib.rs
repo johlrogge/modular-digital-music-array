@@ -9,6 +9,8 @@
 // The formats and the normalization a render is asked for, so a client builds a request without
 // depending on the crates that define them.
 pub use audio_transcoder::ExportFormat;
+// A client names a capture session to adopt without depending on the capture crates.
+pub use capture_protocol::SessionId;
 use chrono::{DateTime, Utc};
 use music_primitives::{CanonicalHash, CoverHash, RecordingId};
 pub use playback_primitives::{Gain, Normalize};
@@ -172,6 +174,15 @@ pub enum RecordingsRequest {
     /// Answer with `RecordingsResponse::RenderStatus`, which is still `Running` until the job
     /// has seen the request.
     StopRender,
+    /// Take a finished (or interrupted) capture session of the spool into the recordings layer
+    /// (ADR-044 §3): its WAV parts become verified takes of one recording, and the spool's
+    /// copies are deleted once they are proved. The adoption holds the node's one job slot and
+    /// runs in the background: it is answered at once with `RecordingsResponse::CaptureAdopting`,
+    /// or refused as `AdoptRefused`. Asking again is harmless: a session that is adopted is
+    /// answered `AlreadyAdopted`, and one that a crash cut short carries on.
+    ///
+    /// A request of its own: a node that predates it refuses it as unsupported.
+    AdoptCapture { session: SessionId },
 }
 
 impl RecordingsRequest {
@@ -191,7 +202,8 @@ impl RecordingsRequest {
             | RecordingsRequest::Bin { .. }
             | RecordingsRequest::Restore { .. }
             | RecordingsRequest::Purge { .. }
-            | RecordingsRequest::EmptyBin => false,
+            | RecordingsRequest::EmptyBin
+            | RecordingsRequest::AdoptCapture { .. } => false,
         }
     }
 }
@@ -250,6 +262,41 @@ pub enum RecordingsResponse {
     RenderRefused {
         error: RenderError,
     },
+    /// The adoption of the capture session has started (to an `AdoptCapture`): it runs on in the
+    /// background, and the recording shows up once its takes are proved.
+    CaptureAdopting {
+        session: SessionId,
+    },
+    /// An `AdoptCapture` that did not start.
+    AdoptRefused {
+        error: AdoptError,
+    },
+}
+
+/// Why a capture session was not adopted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)]
+#[serde(tag = "error", rename_all = "snake_case")]
+pub enum AdoptError {
+    /// The spool holds no such session.
+    #[error("no capture session {session} in the spool")]
+    NotFound { session: SessionId },
+    /// The session is still recording (or its recorder died and has not repaired it yet).
+    #[error("the capture session {session} is still recording; adopt it once it has ended")]
+    StillRecording { session: SessionId },
+    /// The session's takes and recording are stated already: nothing is left to do but what the
+    /// answer did (clearing the spool's copies).
+    #[error("the capture session {session} is adopted already, as recording {recording}")]
+    AlreadyAdopted {
+        session: SessionId,
+        recording: RecordingId,
+    },
+    /// Another background job (an import, a render, a purge, another adoption) holds the slot.
+    #[error("another job is running; adopt when it has ended")]
+    JobRunning,
+    /// The session cannot be adopted now (its manifest or parts cannot be read, the node's
+    /// registry cannot be written, the library cannot be reached): asking again may work.
+    #[error("{message}")]
+    Failed { message: String },
 }
 
 /// What a purge took off the node's disk.
@@ -1987,6 +2034,55 @@ mod tests {
         ] {
             serde_json::from_value::<PrePurgeRecordingsRequest>(old.clone()).unwrap();
             serde_json::from_value::<RecordingsRequest>(old).unwrap();
+        }
+    }
+
+    #[test]
+    fn adopting_a_capture_names_the_session_and_every_refusal_round_trips() {
+        let session: SessionId = "20261205T101500Z".parse().unwrap();
+        let request = RecordingsRequest::AdoptCapture {
+            session: session.clone(),
+        };
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            json!({"op": "AdoptCapture", "session": "20261205T101500Z"})
+        );
+        round_trip(&request);
+        assert!(!request.is_render());
+        // A node from before it cannot parse it, and refuses it instead of reading another.
+        let error = serde_json::from_value::<PrePurgeRecordingsRequest>(
+            serde_json::to_value(&request).unwrap(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("unknown variant `AdoptCapture`"));
+        assert!(serde_json::from_value::<RecordingsRequest>(
+            json!({"op": "AdoptCapture", "session": "../etc"})
+        )
+        .is_err());
+
+        round_trip(&RecordingsResponse::CaptureAdopting {
+            session: session.clone(),
+        });
+        for error in [
+            AdoptError::NotFound {
+                session: session.clone(),
+            },
+            AdoptError::StillRecording {
+                session: session.clone(),
+            },
+            AdoptError::AlreadyAdopted {
+                session: session.clone(),
+                recording: the_id(),
+            },
+            AdoptError::JobRunning,
+            AdoptError::Failed {
+                message: "no manifest".into(),
+            },
+        ] {
+            round_trip(&RecordingsResponse::AdoptRefused {
+                error: error.clone(),
+            });
+            assert!(!error.to_string().is_empty());
         }
     }
 
