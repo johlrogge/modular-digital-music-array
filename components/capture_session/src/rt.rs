@@ -4,7 +4,7 @@
 
 use crate::format::Layout;
 use ringbuf::{HeapConsumer, HeapProducer, HeapRb};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// What the callback and the driver report, as atomics: read by the writer thread and the
@@ -18,6 +18,8 @@ pub struct RtCounters {
     missing_buffers: AtomicU64,
     driver_id: AtomicU32,
     graph_rate: AtomicU32,
+    /// The device went away (or stopped delivering): set by the input, read by the writer.
+    device_lost: AtomicBool,
 }
 
 impl RtCounters {
@@ -39,6 +41,17 @@ impl RtCounters {
     pub fn set_driver(&self, id: u32, graph_rate: u32) {
         self.driver_id.store(id, Ordering::Relaxed);
         self.graph_rate.store(graph_rate, Ordering::Relaxed);
+    }
+
+    /// The input lost its device: nothing more will arrive. The writer ends the session with
+    /// what it has. Once set, it stays set.
+    pub fn set_device_lost(&self) {
+        // Release: the frames pushed before the loss are in the ring before the flag is seen.
+        self.device_lost.store(true, Ordering::Release);
+    }
+
+    pub fn device_lost(&self) -> bool {
+        self.device_lost.load(Ordering::Acquire)
     }
 
     fn dropped(&self, at: u64, frames: u64) {

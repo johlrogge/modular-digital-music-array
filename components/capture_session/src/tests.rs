@@ -242,6 +242,39 @@ fn what_the_input_loses_after_the_session_ended_is_not_the_sessions() {
 }
 
 #[test]
+fn a_lost_device_ends_the_session_after_what_it_delivered_is_written() {
+    let mut rig = rig(layout(SampleFormat::S16Le, 4), 4000, 40);
+    rig.producer.push(&counting(4 * 7));
+    // The frames pushed before the loss are written, and the session ends with it.
+    rig.counters.set_device_lost();
+    let pumped = rig.recorder.pump();
+    assert_eq!(
+        (pumped.frames, pumped.ended),
+        (7, Some(StopReason::DeviceLost))
+    );
+    assert_eq!(rig.recorder.pump().frames, 0, "nothing more is written");
+
+    // Stopping afterwards says how it ended, not that it was asked.
+    let summary = rig
+        .recorder
+        .finish(&rig.session, StopReason::Requested)
+        .unwrap();
+    assert_eq!((summary.end, summary.frames), (StopReason::DeviceLost, 7));
+    assert_eq!(part_data(&rig.spool, 1), counting(4 * 7));
+    let done = manifest(&rig.spool);
+    assert_eq!(done.session.state, SessionState::Finished);
+    assert_eq!(done.end, Some(StopReason::DeviceLost));
+}
+
+#[test]
+fn a_device_that_is_not_lost_does_not_end_the_session() {
+    let mut rig = rig(layout(SampleFormat::S16Le, 4), 4000, 40);
+    rig.producer.push(&counting(4 * 7));
+    assert_eq!(rig.recorder.pump().ended, None);
+    assert!(!rig.counters.device_lost());
+}
+
+#[test]
 fn a_session_is_refused_without_room_for_two_hours_and_the_floor_and_leaves_nothing() {
     let wanted = required_space(&layout(SampleFormat::S16Le, 4), ByteSize::new(FLOOR));
     // 4 frames a second of 4 bytes, for two hours, and the floor.

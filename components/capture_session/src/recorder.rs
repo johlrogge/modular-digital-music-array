@@ -167,6 +167,9 @@ impl Recorder {
                 ended: self.ended,
             };
         }
+        // Read before the ring is drained: everything pushed before the loss was flagged is
+        // then in the ring this round, and what comes after is nothing.
+        let lost = self.counters.device_lost();
         let mut frames = 0;
         loop {
             let read = self.consumer.pop(&mut self.ring_buf);
@@ -194,6 +197,9 @@ impl Recorder {
                     break;
                 }
             }
+        }
+        if lost && self.ended.is_none() {
+            self.end(StopReason::DeviceLost, None);
         }
         Pumped {
             frames,

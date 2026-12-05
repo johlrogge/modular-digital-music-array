@@ -243,7 +243,7 @@ impl Capture {
                 // Nothing was recorded: the session leaves no trace.
                 drop(recorder);
                 let _ = fs::remove_dir_all(&dir);
-                return Err(CaptureError::failed(error));
+                return Err(CaptureError::from(error));
             }
         };
         let _ = input_slot.set(Arc::clone(&opened));
@@ -315,7 +315,7 @@ impl Capture {
     }
 
     /// The fake input of the session, for a test to deliver audio through.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "fake-input"))]
     pub fn input(&self) -> Option<Arc<CaptureInput>> {
         match &*lock(&self.state) {
             State::Recording(active) => Some(Arc::clone(&active.input)),
@@ -324,7 +324,7 @@ impl Capture {
     }
 
     /// Write what the ring holds now, as the writer thread would at its next turn.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "fake-input"))]
     pub fn pump_now(&self) {
         if let State::Recording(active) = &*lock(&self.state) {
             lock(&active.recorder).pump();

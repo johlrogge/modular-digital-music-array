@@ -388,6 +388,29 @@ mod tests {
     }
 
     #[test]
+    fn a_start_refused_for_the_sink_rate_says_which_sink_and_what_to_do() {
+        let (text, _) = against(
+            |_| CaptureResponse::Error {
+                error: CaptureError::SinkAtOtherRate {
+                    sink: "alsa_output.dac".into(),
+                    sink_rate: 44_100,
+                    rate: 48_000,
+                },
+            },
+            |source, name| {
+                start_text(source, name, CaptureRequest::Status, &|rest| {
+                    rest.to_string()
+                })
+            },
+        );
+        assert_eq!(
+            failure_text(text),
+            "cannot record at 48000 Hz: the device's playback sink alsa_output.dac is open at \
+             44100 Hz; stop playback on it first"
+        );
+    }
+
+    #[test]
     fn stop_says_how_the_session_went() {
         let (text, requests) = against(
             |_| CaptureResponse::Stopped { summary: summary() },

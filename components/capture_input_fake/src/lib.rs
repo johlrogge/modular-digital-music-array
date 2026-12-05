@@ -1,5 +1,5 @@
 //! A capture input that is not there: the fake of the `capture-input` interface, for the dev
-//! profile (#177, ADR-043). The PipeWire one has the same free functions, [`list_inputs`] and
+//! profile (#177, ADR-044). The PipeWire one has the same free functions, [`list_inputs`] and
 //! [`open`], and the same [`CaptureInput`] with `clock` and `stop`.
 //!
 //! The fake delivers a counting pattern, and only when told to: [`CaptureInput::produce`]
@@ -102,6 +102,13 @@ impl CaptureInput {
         feed.producer.push(&bytes)
     }
 
+    /// Simulate the device going away, as the PipeWire input reports it: nothing more is
+    /// delivered, and the counters say the device is lost. The fake's own.
+    pub fn lose_device(&self) {
+        *self.feed() = None;
+        self.counters.set_device_lost();
+    }
+
     /// Whether `stop` was called.
     pub fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::SeqCst)
@@ -163,6 +170,18 @@ mod tests {
         let (input, _consumer, counters) = opened(4);
         assert_eq!(input.produce(6), 4);
         assert_eq!(counters.dropped_frames(), 2);
+    }
+
+    #[test]
+    fn a_lost_device_delivers_nothing_more_and_is_flagged_but_is_not_stopped() {
+        let (input, mut consumer, counters) = opened(8);
+        input.produce(2);
+        input.lose_device();
+        assert!(counters.device_lost());
+        assert_eq!(input.produce(1), 0);
+        assert!(!input.is_stopped());
+        let mut out = [0u8; 32];
+        assert_eq!(consumer.pop(&mut out), 8, "what came before is still there");
     }
 
     #[test]

@@ -1,0 +1,25 @@
+[package]
+name = "pipewire-dump"
+version.workspace = true
+edition = "2021"
+authors = ["MDMA Development Team"]
+repository = "https://github.com/johlrogge/modular-digital-music-array"
+license = "MIT"
+
+# What `pw-dump` says about the graph: parsed without PipeWire running, and the one place that
+# runs the command (#177). Shared by audio-output (sinks) and the capture input (sources).
+[package.metadata.polylith]
+interface = "pipewire-dump"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+pretty_assertions = { workspace = true }
+
+[features]
+# `SinkRates::discrete` / `SinkRates::range` and `test_support::hz`, for the tests of the
+# crates that plan with rates.
+test-support = []

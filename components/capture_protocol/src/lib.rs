@@ -1,4 +1,4 @@
-//! The capture source's protocol (#177, ADR-043): recording a live input on the node as WAV
+//! The capture source's protocol (#177, ADR-044): recording a live input on the node as WAV
 //! parts. A session is started, watched and stopped; it runs on the node without the client.
 //!
 //! [`CaptureRequest`] and [`CaptureResponse`] are tagged `op`, like the devices and recordings
@@ -397,6 +397,17 @@ pub enum CaptureError {
     UnsupportedFormat { message: String },
     #[error("not enough free space: {free} free, {needed} needed to start")]
     NotEnoughSpace { free: ByteSize, needed: ByteSize },
+    /// The capture device is also a playback sink, and it is open at another rate: a recording
+    /// at `rate` would have the graph run on the wrong clock (ADR-044 §7, until S2c).
+    #[error(
+        "cannot record at {rate} Hz: the device's playback sink {sink} is open at {sink_rate} Hz; \
+         stop playback on it first"
+    )]
+    SinkAtOtherRate {
+        sink: String,
+        sink_rate: u32,
+        rate: u32,
+    },
     #[error("capture failed: {message}")]
     Failed { message: String },
 }
@@ -594,6 +605,19 @@ mod tests {
         let json = serde_json::to_value(&error).unwrap();
         assert_eq!(json["kind"], "not_enough_space");
         assert_eq!(serde_json::from_value::<CaptureError>(json).unwrap(), error);
+        let busy = CaptureError::SinkAtOtherRate {
+            sink: "alsa_output.dac".into(),
+            sink_rate: 44_100,
+            rate: 48_000,
+        };
+        let json = serde_json::to_value(&busy).unwrap();
+        assert_eq!(json["kind"], "sink_at_other_rate");
+        assert_eq!(serde_json::from_value::<CaptureError>(json).unwrap(), busy);
+        assert_eq!(
+            busy.to_string(),
+            "cannot record at 48000 Hz: the device's playback sink alsa_output.dac is open at \
+             44100 Hz; stop playback on it first"
+        );
         let several = CaptureError::SeveralInputs {
             names: vec![name("a"), name("b")],
         };

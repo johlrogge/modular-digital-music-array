@@ -47,6 +47,7 @@ members = [
     "components/music_primitives",
     "components/nng_transport",
     "components/node_discovery",
+    "components/pipewire_dump",
     "components/playback_engine",
     "components/playback_primitives",
     "components/playlist_edit",
@@ -149,6 +150,7 @@ music-facts = { path = "components/music_facts" }
 music-primitives = { path = "components/music_primitives" }
 nng-transport = { path = "components/nng_transport" }
 node-discovery = { path = "components/node_discovery" }
+pipewire-dump = { path = "components/pipewire_dump" }
 playback-engine = { path = "components/playback_engine" }
 playback-primitives = { path = "components/playback_primitives" }
 playlist-edit = { path = "components/playlist_edit" }

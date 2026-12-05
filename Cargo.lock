@@ -721,6 +721,7 @@ version = "0.1.0"
 dependencies = [
  "libspa-sys",
  "pipewire",
+ "pipewire-dump",
  "ringbuf",
  "serde",
  "serde_json",
@@ -7816,6 +7817,16 @@ dependencies = [
  "nix 0.27.1",
  "once_cell",
  "pipewire-sys",
+ "thiserror 1.0.69",
+]
+
+[[package]]
+name = "pipewire-dump"
+version = "0.51.0"
+dependencies = [
+ "pretty_assertions",
+ "serde",
+ "serde_json",
  "thiserror 1.0.69",
 ]
 

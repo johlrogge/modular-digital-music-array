@@ -1,0 +1,11 @@
+#!/bin/sh
+exec 2>&1
+sv check pipewire || exit 1
+mkdir -p /run/mdma/sources
+chown mdma:mdma /run/mdma/sources
+rm -f /run/mdma/sources/capture.sock
+export PIPEWIRE_RUNTIME_DIR=/run/pipewire
+export RUST_LOG=info
+exec chpst -u mdma:mdma:audio:_pipewire /usr/bin/mdma-capture \
+	--socket ipc:///run/mdma/sources/capture.sock \
+	--spool /music/capture

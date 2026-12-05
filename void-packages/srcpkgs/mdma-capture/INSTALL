@@ -1,0 +1,54 @@
+#!/bin/sh
+# INSTALL script for mdma-capture package
+# $1 = action (pre/post), $2 = pkgname, $3 = version, $4 = "yes" if upgrade
+case "$1" in
+post)
+    # Create log directory for svlogd
+    mkdir -p /var/log/mdma-capture
+
+    # The gateway discovers sources by their sockets here
+    mkdir -p /run/mdma/sources
+
+    # Create mdma user if doesn't exist
+    if ! id mdma >/dev/null 2>&1; then
+        useradd -r -s /sbin/nologin -d /music -c "MDMA Service User" mdma || true
+    fi
+
+    # Add mdma user to audio and _pipewire groups for PipeWire access (no video: it only
+    # records)
+    usermod -a -G audio,_pipewire mdma 2>/dev/null || true
+
+    # Enable the stock pipewire service if not already enabled (mdma-audio does the same, and
+    # sets up WirePlumber and the rates drop-in; a node with only mdma-capture still needs
+    # the daemon)
+    if [ -d /etc/sv/pipewire ] && [ ! -e /var/service/pipewire ]; then
+        ln -sf /etc/sv/pipewire /var/service/pipewire
+        echo "pipewire service enabled"
+    fi
+
+    # The spool: one directory per session, written by mdma, readable by everyone
+    mkdir -p /music/capture
+    chown mdma:mdma /music/capture
+    chmod 0755 /music/capture
+
+    # Set ownership
+    chown -R mdma:mdma /run/mdma/sources 2>/dev/null || true
+
+    # Enable service on first install
+    if [ ! -d /var/service ]; then
+        mkdir -p /var/service
+    fi
+    if [ ! -e /var/service/mdma-capture ]; then
+        ln -sf /etc/sv/mdma-capture /var/service/mdma-capture
+        echo "mdma-capture service enabled"
+    fi
+
+    # On upgrade, restart only if the service is currently running
+    if [ "$4" = "yes" ]; then
+        if sv check mdma-capture >/dev/null 2>&1; then
+            sv restart mdma-capture
+            echo "mdma-capture service restarted"
+        fi
+    fi
+    ;;
+esac

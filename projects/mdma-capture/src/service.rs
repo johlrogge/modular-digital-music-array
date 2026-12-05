@@ -1,4 +1,4 @@
-//! What mdma-capture answers (#177, ADR-043): it describes itself as the source that can
+//! What mdma-capture answers (#177, ADR-044): it describes itself as the source that can
 //! `Capture`, and starts, watches and stops the one session.
 
 use crate::session::Capture;
@@ -58,13 +58,15 @@ impl CaptureService {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "fake-input"))]
     pub fn capture(&self) -> &Capture {
         &self.capture
     }
 }
 
-#[cfg(test)]
+// These tests drive the fake input (`produce`, `lose_device`, `counting_bytes`), which only the
+// dev profile has. A production build tests with `--no-default-features`.
+#[cfg(all(test, feature = "fake-input"))]
 mod tests {
     use super::*;
     use crate::session::Config;
@@ -321,6 +323,33 @@ mod tests {
         assert!(matches!(
             Rig::error(rig.start()),
             CaptureError::NotEnoughSpace { .. }
+        ));
+    }
+
+    #[test]
+    fn a_session_whose_device_goes_away_ends_by_itself_as_device_lost() {
+        let rig = rig();
+        assert!(matches!(rig.start(), CaptureResponse::Status { .. }));
+        let input = rig.service.capture().input().unwrap();
+        assert_eq!(input.produce(100), 100);
+        input.lose_device();
+        rig.service.capture().pump_now();
+
+        // What arrived before the loss is in the parts, and the session says how it ended.
+        let CaptureStatus::Idle { last: Some(last) } = rig.status() else {
+            panic!("the session did not end");
+        };
+        assert_eq!(last.end, StopReason::DeviceLost);
+        assert_eq!(last.frames, 100);
+        let manifest = std::fs::read_to_string(rig.session_dir().join("manifest.json")).unwrap();
+        assert!(manifest.contains("\"end\": \"device_lost\""), "{manifest}");
+        assert!(manifest.contains("\"state\": \"finished\""), "{manifest}");
+        assert!(input.is_stopped(), "the lost input is stopped");
+
+        // The source is free for a new session (the id is taken, but not by a recording).
+        assert!(!matches!(
+            Rig::error(rig.start()),
+            CaptureError::AlreadyRecording
         ));
     }
 
