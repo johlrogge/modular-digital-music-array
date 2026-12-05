@@ -4,6 +4,26 @@ All notable changes to MDMA are documented here.
 
 ---
 
+## [0.53.0] — 2026-12-05
+
+### Upgrade note
+
+Use "Update all". To record on the node, install mdma-capture from the optional plugins; it now pulls in mdma-usb >= 0.53.0.
+
+### Added
+
+- **Recording on the node:** finished mdma-capture sessions are taken into the recordings library by mdma-usb automatically: one recording with its parts. The spool is removed only after every take is verified. A sweep runs at start and every minute.
+- **Console Record panel:** input, rate and depth, meters, clips, clock verdict and Stop. Shown when the mdma-capture plugin is installed.
+- **Console Listen:** play a recording in the browser with seeking. Near-gapless joins between parts; no transcoding on the node.
+- **Panel protocol:** the ADR-023 v1 panel protocol and the no_std `panel_protocol` component.
+
+### Changed
+
+- **Playback events name their deck** (ADR-017); `mdma subscribe` shows it.
+- **hicli 0.9.0:** usage errors end with the command's usage line and a did-you-mean.
+
+---
+
 ## [0.52.0] — 2026-12-05
 
 ### Upgrade note
