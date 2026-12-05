@@ -13,7 +13,7 @@ path = "src/main.rs"
 [dependencies]
 capture-protocol = { workspace = true }
 client-facts = { workspace = true }
-hicli = "0.8.0"
+hicli = "0.8.1"
 bpaf = { version = "0.9", features = ["derive"] }
 color-eyre = "0.6"
 event-protocol = { path = "../../components/event_protocol" }
