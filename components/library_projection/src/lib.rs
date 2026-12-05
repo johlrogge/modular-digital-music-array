@@ -43,8 +43,8 @@ mod read;
 pub mod recordings;
 
 pub use read::{
-    entity_facts, fact_values, format_fact_for_display, marked, search, search_fields,
-    sort_catalog, track_info, visible, AlbumCovers,
+    entity_facts, fact_values, format_fact_for_display, marked, referenced_covers, search,
+    search_fields, sort_catalog, track_info, visible, AlbumCovers,
 };
 
 use library_ipc_protocol::{CanonicalHash, EntryError, FactType, PlaylistEntry, ProtocolError};
@@ -155,17 +155,33 @@ impl IndexedTrackInfo {
     /// `Replaces` lineage; within the tier that wins, both the image hash and the legacy
     /// path are given (the hash is what is shown, the path the fallback). A track with
     /// neither shows its album's cover, which the caller adds ([`AlbumCovers`]).
+    ///
+    /// An heir whose own cover is a hash with no path of its own (the migration states the
+    /// hash of the inherited cover as the heir's own, ADR-042 §5) keeps the legacy path of
+    /// that same image: the inherited path is used when the inherited cover has no hash
+    /// (the heir's hash was made from the file it names) or the same hash. Readers of the
+    /// legacy path (old clients, the legacy `/cover/:track_hash` route) see no change.
+    ///
+    /// **Invariant:** this pairing is right only while the migration is the only writer of a
+    /// `CoverArt` without a `CoverArtPath` of the same image. Any other writer of an own
+    /// cover (#174, say) must write both or neither, or an heir may show the inherited path
+    /// of another image next to its own hash.
     pub fn effective_covers(&self) -> Option<CoverRef<'_>> {
-        [
+        let inherited_path = self.inherited_cover_art_path.as_deref();
+        let mut shown = [
             (self.cover.as_ref(), self.cover_art_path.as_deref()),
-            (
-                self.inherited_cover.as_ref(),
-                self.inherited_cover_art_path.as_deref(),
-            ),
+            (self.inherited_cover.as_ref(), inherited_path),
         ]
         .into_iter()
         .find(|(hash, path)| hash.is_some() || path.is_some())
-        .map(|(hash, path)| CoverRef { hash, path })
+        .map(|(hash, path)| CoverRef { hash, path })?;
+        if shown.path.is_none()
+            && shown.hash.is_some()
+            && (self.inherited_cover.is_none() || self.inherited_cover.as_ref() == shown.hash)
+        {
+            shown.path = inherited_path;
+        }
+        Some(shown)
     }
 
     /// The legacy cover path of [`effective_covers`](Self::effective_covers).

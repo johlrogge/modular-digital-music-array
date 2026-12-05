@@ -364,7 +364,7 @@ fn build_group(tracks: &[ScanTrack], component: &[usize]) -> DedupGroup {
 
 /// Where merged duplicates' files go, below `music_dir`. Only `archive_empty`
 /// deletes from it.
-const ARCHIVE_DIR: &str = "archive";
+pub(super) const ARCHIVE_DIR: &str = "archive";
 
 /// Only plain components below `dir` may be archived: a fact must never steer a
 /// move outside the blob and cover-art stores.
@@ -394,8 +394,48 @@ struct ArchiveWalk {
     problems: Vec<String>,
 }
 
+/// `Ok` when `path` is a real directory or does not exist: a symlink or a file in its place
+/// must never steer a move somewhere else.
+pub(super) fn plain_dir_or_absent(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(_) => Err(format!("{} is not a plain directory", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// Move `src` into the archive at `wanted` (the first free numbered name when it is taken,
+/// never overwriting). `Ok(Some(path))` is where it went; `Ok(None)` means the source was
+/// already gone. The directories from `archive/` down to `wanted`'s parent must each be a
+/// plain directory or absent (a symlink in their place would steer the move elsewhere); the
+/// missing ones are made.
+pub(super) fn move_into_archive(src: &Path, wanted: &Path) -> std::io::Result<Option<PathBuf>> {
+    let parent = wanted.parent().unwrap_or(Path::new(""));
+    for dir in parent.ancestors() {
+        plain_dir_or_absent(dir).map_err(std::io::Error::other)?;
+        if dir.file_name().is_some_and(|n| n == ARCHIVE_DIR) {
+            break;
+        }
+    }
+    let dst = free_archive_path(wanted);
+    let src_exists = || src.symlink_metadata().is_ok();
+    let try_move = || std::fs::create_dir_all(parent).and_then(|()| std::fs::rename(src, &dst));
+    let mut moved = try_move();
+    // `NotFound` can be the source or the destination directory (e.g. a concurrent
+    // `archive empty` pruned it): retry once while the source is there.
+    if matches!(&moved, Err(e) if e.kind() == std::io::ErrorKind::NotFound) && src_exists() {
+        moved = try_move();
+    }
+    match moved {
+        Ok(()) => Ok(Some(dst)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !src_exists() => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// `dst`, or the first of `stem.1.ext`, `stem.2.ext`, ... that does not exist yet.
-fn free_archive_path(dst: &Path) -> PathBuf {
+pub(super) fn free_archive_path(dst: &Path) -> PathBuf {
     if dst.symlink_metadata().is_err() {
         return dst.to_path_buf();
     }
@@ -474,7 +514,7 @@ impl LibraryService {
 
         let mut report = self.merge_group_with(client, &winner, &losers);
         if report.merged > 0 {
-            self.cleanup_merge_orphans(client, &mut report);
+            self.cleanup_merge_orphans(&mut report);
         }
         if report.errors.is_empty() {
             tracing::info!(
@@ -659,7 +699,7 @@ impl LibraryService {
             report.blobs_archived += merged.blobs_archived;
             report.errors.extend(merged.errors);
         }
-        self.cleanup_merge_orphans(&self.acid_client, &mut report);
+        self.cleanup_merge_orphans(&mut report);
 
         DedupScanReport {
             groups: self.scan_duplicate_groups(),
@@ -799,7 +839,7 @@ impl LibraryService {
     // File archiving (a merge never deletes; only `archive_empty` does)
     // =====================================================================
 
-    /// Move `rel` (relative to `music_dir`, in `blobs` or `cover-art`) to the same
+    /// Move `rel` (relative to `music_dir`, in `blobs`) to the same
     /// place under `archive/`. `true` when a file was moved; a file that is already
     /// gone counts as nothing to do. A name already taken in the archive is never
     /// overwritten: the file gets a numbered name instead. The gate proves that the
@@ -811,12 +851,11 @@ impl LibraryService {
         rel: &Path,
         report: &mut DedupApplyReport,
     ) -> bool {
-        if !is_store_path(rel, "blobs") && !is_store_path(rel, "cover-art") {
+        if !is_store_path(rel, "blobs") {
             return false;
         }
         let src = self.music_dir.join(rel);
-        let src_exists = || src.symlink_metadata().is_ok();
-        if !src_exists() {
+        if src.symlink_metadata().is_err() {
             return false;
         }
         // `rename` keeps the mtime and the archive lists when a file was archived, so
@@ -837,21 +876,8 @@ impl LibraryService {
                 "Could not set the archived time; archiving anyway"
             );
         }
-        let dst = free_archive_path(&self.music_dir.join(ARCHIVE_DIR).join(rel));
-        let try_move = || {
-            dst.parent()
-                .map_or(Ok(()), std::fs::create_dir_all)
-                .and_then(|()| std::fs::rename(&src, &dst))
-        };
-        let mut moved = try_move();
-        // `NotFound` can be the source or the destination directory (e.g. a
-        // concurrent `archive empty` pruned it): retry once while the source is there.
-        if matches!(&moved, Err(e) if e.kind() == std::io::ErrorKind::NotFound) && src_exists() {
-            moved = try_move();
-        }
-        match moved {
-            Ok(()) => true,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !src_exists() => false,
+        match move_into_archive(&src, &self.music_dir.join(ARCHIVE_DIR).join(rel)) {
+            Ok(moved) => moved.is_some(),
             Err(e) => {
                 report
                     .errors
@@ -861,43 +887,10 @@ impl LibraryService {
         }
     }
 
-    /// Whether a live track holds the cover art `rel`: as its own cover or as the one
-    /// it inherits along `Replaces` (ADR-013, amendment 2026-11-17), so the file of the
-    /// nearest ancestor is not archived while it is a fallback of the track that
-    /// replaced it. An album's cover is always the effective cover of one of its
-    /// tracks, and `album_cover_cache` is rebuilt from the live tracks every time the
-    /// projection catches up or the lineage is refreshed, so it never names a cover
-    /// that no live track shows.
-    ///
-    /// A pure read. It needs the lineage refreshed after the facts that retired the
-    /// file (`merge_into` does, `cleanup_merge_orphans` does first), and when the last
-    /// refresh could not read the whole stream the lineage is not known to be
-    /// current, so every cover counts as in use and nothing is archived.
-    fn cover_art_in_use(&self, rel: &Path) -> bool {
-        let tracks = self.tracks.lock().unwrap();
-        !self.lineage_current.load(Ordering::Relaxed)
-            || tracks.iter().any(|t| {
-                t.cover_art_path.as_deref() == Some(rel)
-                    || t.inherited_cover_art_path.as_deref() == Some(rel)
-            })
-    }
-
-    /// Archive cover art that no live track references any more.
-    fn archive_cover_art_if_unused(
-        &self,
-        gate: &super::RetireGuard<'_>,
-        rel: &Path,
-        report: &mut DedupApplyReport,
-    ) {
-        if !is_store_path(rel, "cover-art") {
-            return;
-        }
-        if !self.cover_art_in_use(rel) {
-            self.archive_store_file(gate, rel, report);
-        }
-    }
-
-    /// Archive the files of a track whose facts are already retracted.
+    /// Archive the blob of a track whose facts are already retracted. Its cover files stay
+    /// where they are: in the shared cover store retiring one track says nothing about
+    /// whether its image is unused (ADR-042), and the `cover-art/` files are kept until
+    /// they are retired in S2c. The cover sweep (S3) archives what nothing refers to.
     pub(super) fn archive_retired_files(
         &self,
         gate: &super::RetireGuard<'_>,
@@ -912,9 +905,6 @@ impl LibraryService {
             if self.archive_store_file(gate, blob, report) {
                 report.blobs_archived += 1;
             }
-        }
-        if let Some(cover) = &retired.cover_art {
-            self.archive_cover_art_if_unused(gate, cover, report);
         }
     }
 
@@ -1148,12 +1138,11 @@ impl LibraryService {
             .collect()
     }
 
-    /// Archive the blob and cover art of every merge orphan. Idempotent, and it only
+    /// Archive the blob of every merge orphan (its cover files stay, see
+    /// [`archive_retired_files`](Self::archive_retired_files)). Idempotent, and it only
     /// ever touches hashes named by a live `Replaces` from `mdma-dedup`: other
     /// `NoLiveFacts` orphans (ADR-004 replace leftovers) are not its business.
-    pub(super) fn cleanup_merge_orphans(&self, client: &AcidClient, report: &mut DedupApplyReport) {
-        // The covers an orphan's files may still be shown as are read from the lineage.
-        self.refresh_lineage_with(client);
+    pub(super) fn cleanup_merge_orphans(&self, report: &mut DedupApplyReport) {
         for key in self.merge_orphan_candidates() {
             // Liveness is re-checked under the retire gate right before the files
             // move, so a track that came back since the candidate list was made
@@ -1179,9 +1168,6 @@ impl LibraryService {
             if self.archive_store_file(gate, &blob, report) {
                 report.blobs_archived += 1;
             }
-        }
-        for art in self.store_files_named("cover-art", None, key) {
-            self.archive_cover_art_if_unused(gate, &art, report);
         }
     }
 }

@@ -13,7 +13,7 @@ use library_ipc_protocol::{
 use library_search::{matches_query, TrackFields};
 use music_facts::{ContentHash, MarkFilter, MusicValue};
 use music_primitives::CoverHash;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Album name -> cover, for tracks that have both.
@@ -73,6 +73,37 @@ fn album_cover(of_album: &[&IndexedTrackInfo]) -> Option<AlbumCover> {
             hash: cover.hash.cloned(),
             path: cover.path.map(Path::to_path_buf),
         })
+}
+
+impl AlbumCovers {
+    /// The image hashes the albums show.
+    fn hashes(&self) -> impl Iterator<Item = &CoverHash> {
+        self.0.values().filter_map(|cover| cover.hash.as_ref())
+    }
+}
+
+/// The cover images the library's tracks refer to, by hash: what the cover store's sweep
+/// must keep (ADR-042 §6, §7). The one place that says which covers are in use, built from
+/// the same rule as the display ([`IndexedTrackInfo::effective_covers`] and
+/// [`AlbumCovers`]), never from the raw `CoverArt` assertions: an assertion no track shows
+/// is not a reference.
+///
+/// - Every live track's effective cover: its own, else the one it inherits along its
+///   `Replaces` lineage. That includes the hash of a retired loser that a live heir inherits,
+///   which is a reference of the heir, though the loser itself is not read. A hidden
+///   (deleted) track counts: it can be restored.
+/// - The albums' covers, which tracks without one of their own show.
+///
+/// `tracks` must have the lineage applied ([`LineageLog::apply_to`](crate::LineageLog::apply_to))
+/// and `albums` be built from them; a caller whose lineage is not current must not use the
+/// answer to remove anything. A track retired by a merge is not read for its own cover.
+pub fn referenced_covers(tracks: &[IndexedTrackInfo], albums: &AlbumCovers) -> BTreeSet<CoverHash> {
+    tracks
+        .iter()
+        .filter(|t| t.is_live() && !t.is_retired())
+        .filter_map(|t| t.effective_cover().cloned())
+        .chain(albums.hashes().cloned())
+        .collect()
 }
 
 /// The covers a track shows: its own tier or the inherited one
@@ -382,6 +413,81 @@ mod tests {
         assert_eq!(info(&t).audio.sample_rate, None);
     }
 
+    // ---- referenced covers ---------------------------------------------------------
+
+    fn cover(byte: &str) -> CoverHash {
+        format!("sha256:{}", byte.repeat(32)).parse().unwrap()
+    }
+
+    /// A live track (it holds one assertion) of `album`, with its own cover.
+    fn live(hash: &str, album: Option<&str>, own: Option<&str>) -> IndexedTrackInfo {
+        let mut t = indexed(hash);
+        crate::apply_fact_to_track(
+            &mut t,
+            &MusicValue::Title(Title::new("t")),
+            chrono::Utc::now(),
+            Operation::Assert,
+            &FactSource::new("test", "1.0.0", "Unknown"),
+        );
+        t.album = album.map(str::to_owned);
+        t.cover = own.map(cover);
+        t
+    }
+
+    fn referenced(tracks: &[IndexedTrackInfo]) -> Vec<CoverHash> {
+        referenced_covers(tracks, &AlbumCovers::build(tracks))
+            .into_iter()
+            .collect()
+    }
+
+    #[test]
+    fn a_track_refers_to_its_own_cover_and_an_inherited_one_it_shows() {
+        let own = live("sha256:a", None, Some("aa"));
+        let mut heir = live("sha256:b", None, None);
+        heir.inherited_cover = Some(cover("bb"));
+        assert_eq!(referenced(&[own, heir]), vec![cover("aa"), cover("bb")]);
+    }
+
+    #[test]
+    fn an_inherited_cover_the_track_does_not_show_is_not_referenced() {
+        let mut heir = live("sha256:b", None, Some("aa"));
+        heir.inherited_cover = Some(cover("bb"));
+        assert_eq!(referenced(&[heir]), vec![cover("aa")]);
+    }
+
+    #[test]
+    fn a_retired_track_refers_to_nothing_and_a_hidden_one_still_does() {
+        let mut retired = live("sha256:a", None, Some("aa"));
+        retired.retired_by = Some("sha256:b".to_owned());
+        let mut hidden = live("sha256:c", None, Some("cc"));
+        hidden.deleted_at = Some(chrono::Utc::now());
+        assert_eq!(referenced(&[retired, hidden]), vec![cover("cc")]);
+    }
+
+    #[test]
+    fn an_albums_cover_is_referenced_even_when_its_track_is_retired() {
+        // The retired track is not read for its own cover, but the album it represents
+        // shows it on the track without one.
+        let mut retired = live("sha256:a", Some("Album"), Some("aa"));
+        retired.retired_by = Some("sha256:b".to_owned());
+        let bare = live("sha256:c", Some("Album"), None);
+        assert_eq!(referenced(&[retired, bare]), vec![cover("aa")]);
+    }
+
+    #[test]
+    fn a_track_that_is_not_live_refers_to_nothing() {
+        let mut ghost = indexed("sha256:c");
+        ghost.cover = Some(cover("ee"));
+        assert_eq!(referenced(&[ghost]), vec![]);
+    }
+
+    #[test]
+    fn a_path_only_cover_refers_to_no_stored_image() {
+        let mut t = live("sha256:a", None, None);
+        t.cover_art_path = Some(PathBuf::from("cover-art/a.jpg"));
+        assert_eq!(referenced(&[t]), vec![]);
+    }
+
     // ---- marks ------------------------------------------------------------------
 
     fn apply_mark(t: &mut IndexedTrackInfo, scope: Option<&str>, op: Operation) {
@@ -659,6 +765,33 @@ mod tests {
         let mut t = indexed("sha256:a");
         t.inherited_cover = Some(cover_hash("cd"));
         assert_eq!(info(&t).cover, Some(cover_hash("cd")));
+    }
+
+    #[test]
+    fn an_heir_with_its_own_hash_keeps_the_legacy_path_of_the_same_image() {
+        // The migration stated the heir's hash from the inherited path-only cover.
+        let mut from_path = indexed("sha256:a");
+        from_path.cover = Some(cover_hash("ab"));
+        from_path.inherited_cover_art_path = Some("cover-art/lost.jpg".into());
+        // ... or from the hash the inherited cover stated.
+        let mut from_hash = from_path.clone();
+        from_hash.inherited_cover = Some(cover_hash("ab"));
+        for t in [from_path, from_hash] {
+            let shown = info(&t);
+            assert_eq!(shown.cover, Some(cover_hash("ab")));
+            assert_eq!(shown.cover_art_path.as_deref(), Some("cover-art/lost.jpg"));
+        }
+    }
+
+    #[test]
+    fn an_own_hash_of_another_image_does_not_take_the_inherited_path() {
+        let mut t = indexed("sha256:a");
+        t.cover = Some(cover_hash("ab"));
+        t.inherited_cover = Some(cover_hash("cd"));
+        t.inherited_cover_art_path = Some("cover-art/lost.jpg".into());
+        let shown = info(&t);
+        assert_eq!(shown.cover, Some(cover_hash("ab")));
+        assert_eq!(shown.cover_art_path, None);
     }
 
     #[test]
