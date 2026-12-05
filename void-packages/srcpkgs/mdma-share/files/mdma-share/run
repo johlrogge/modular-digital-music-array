@@ -1,0 +1,14 @@
+#!/bin/sh
+exec 2>&1
+# Never serve (or create) an empty mountpoint: the library lives on the /music mount
+mountpoint -q /music || { echo "/music not mounted"; exit 1; }
+# smbd runs as root (it switches to mdma per connection). Its state is kept out of the samba
+# package's directories, and it never reads /etc/samba/smb.conf.
+mkdir -p /var/lib/mdma-share/private /run/mdma-share/ncalrpc
+chmod 0700 /var/lib/mdma-share/private
+# smbd's corepath; without it smbd logs "Unable to setup corepath"
+mkdir -p /var/log/samba/cores
+chmod 0700 /var/log/samba/cores
+# Low priority, so playback never competes with a file copy
+exec chpst -n 10 ionice -c 2 -n 7 smbd --foreground --no-process-group --debug-stdout \
+	-s /etc/mdma/smb.conf

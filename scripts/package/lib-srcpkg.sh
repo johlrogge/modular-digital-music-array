@@ -34,6 +34,8 @@ normalize_deps() {
 #   TPL_PKGNAME TPL_VERSION TPL_REVISION (default 1) TPL_SHORT_DESC
 #   TPL_DEPENDS_RAW TPL_DEPENDS (normalised) TPL_CONF_FILES (whitespace-normalised)
 #   TPL_TAGS (whitespace-normalised; "mdma-plugin" marks an optional package)
+#   TPL_CONFIG_ONLY ("yes" for a package with no binary, e.g. mdma-share; its version is the
+#   workspace version in the root Cargo.toml)
 srcpkg_load() {
     local dir="$1" tpl out
     tpl="$dir/template"
@@ -51,6 +53,7 @@ srcpkg_load() {
         printf 'TPL_DEPENDS_RAW=%q\n' "${depends-}"
         printf 'TPL_CONF_FILES=%q\n' "${conf_files-}"
         printf 'TPL_TAGS=%q\n' "${tags-}"
+        printf 'TPL_CONFIG_ONLY=%q\n' "${config_only-}"
     )" || {
         echo "Error: failed to source $tpl" >&2
         return 1
@@ -96,15 +99,35 @@ cargo_toml_for() {
     return 1
 }
 
+# srcpkg_manifest PKGNAME -> manifest that owns the version: the crate's, or for a config-only
+# package (call srcpkg_load first) the root Cargo.toml's workspace version.
+srcpkg_manifest() {
+    if [[ "${TPL_CONFIG_ONLY-}" = yes ]]; then
+        echo "Cargo.toml"
+    else
+        cargo_toml_for "$1"
+    fi
+}
+
+# workspace_version -> the `version` under [workspace.package] in the root Cargo.toml
+workspace_version() {
+    awk '/^\[workspace\.package\]/{flag=1; next} /^\[/{flag=0} flag && /^version/{gsub(/[" ]/,""); split($0,a,"="); print a[2]; exit}' "$LIB_REPO_ROOT/Cargo.toml"
+}
+
 # cargo_version CARGO_TOML (path relative to the repo root, or absolute)
-# Prints the package version, following `version.workspace = true`.
+# Prints the package version, following `version.workspace = true`. The root Cargo.toml (what a
+# config-only package uses) gives the workspace version.
 cargo_version() {
     local toml="$1" raw
+    if [[ "$toml" = Cargo.toml || "$toml" = "$LIB_REPO_ROOT/Cargo.toml" ]]; then
+        workspace_version
+        return
+    fi
     [[ "$toml" = /* ]] || toml="$LIB_REPO_ROOT/$toml"
     [[ -f "$toml" ]] || return 1
     raw="$(grep '^version[. =]' "$toml" | head -1)"
     if echo "$raw" | grep -q 'workspace = true'; then
-        awk '/^\[workspace\.package\]/{flag=1; next} /^\[/{flag=0} flag && /^version/{gsub(/[" ]/,""); split($0,a,"="); print a[2]; exit}' "$LIB_REPO_ROOT/Cargo.toml"
+        workspace_version
     else
         echo "$raw" | sed 's/version *= *"\(.*\)"/\1/'
     fi

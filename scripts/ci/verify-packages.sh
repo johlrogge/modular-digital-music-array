@@ -18,7 +18,9 @@
 #   - version == template version == Cargo.toml version, props pkgver matches
 #   - every files/rootfs/** file is present
 #   - revision == template revision, short_desc == template short_desc
-#   - usr/bin/<pkgname> is an executable aarch64 ELF (every binary is named like its package)
+#   - usr/bin/<pkgname> is an executable aarch64 ELF (every binary is named like its package),
+#     except a config-only package (template config_only=yes, e.g. mdma-share), which ships none
+#     and takes its version from the root Cargo.toml workspace version
 #   - run, log/run, finish, check, control/* are 0755; other files (and rootfs
 #     files) are 0755 iff the source has the x-bit, else 0644; etc/sudoers.d/* is 0440
 #     (and must pass visudo -cf where visudo exists); mdma-pkg refuses bad arguments (exit 2)
@@ -102,6 +104,13 @@ static_check() {
     [[ "$TPL_PKGNAME" = "$name" ]] || fail "template pkgname '$TPL_PKGNAME' != directory name '$name'"
     [[ -n "$TPL_SHORT_DESC" ]] || fail "template short_desc is empty"
     [[ -n "$TPL_VERSION" ]] || fail "template version is empty"
+
+    # config_only: empty or yes; yes means no binary, so no crate of that name may exist
+    [[ -z "$TPL_CONFIG_ONLY" || "$TPL_CONFIG_ONLY" = yes ]] ||
+        fail "config_only '$TPL_CONFIG_ONLY' must be empty or 'yes'"
+    if [[ "$TPL_CONFIG_ONLY" = yes ]] && cargo_toml_for "$name" >/dev/null; then
+        fail "config_only=yes but a crate exists ($(cargo_toml_for "$name")); remove config_only"
+    fi
 
     [[ "$TPL_REVISION" =~ ^[0-9]+$ ]] || fail "template revision '$TPL_REVISION' is not a number"
 
@@ -233,7 +242,7 @@ static_check() {
     fi
 
     # version: template == Cargo.toml
-    if cargo_toml="$(cargo_toml_for "$name")"; then
+    if cargo_toml="$(srcpkg_manifest "$name")"; then
         cargo_ver="$(cargo_version "$cargo_toml")"
         if [[ "$TPL_VERSION" != "$cargo_ver" ]]; then
             fail "template version '$TPL_VERSION' != $cargo_toml version '$cargo_ver'"
@@ -272,7 +281,7 @@ package_check() {
     [[ -f "$x/props.plist" ]] || { fail "props.plist missing in package"; return; }
 
     # versions
-    cargo_toml="$(cargo_toml_for "$name" || true)"
+    cargo_toml="$(srcpkg_manifest "$name" || true)"
     cargo_ver=""
     [[ -n "$cargo_toml" ]] && cargo_ver="$(cargo_version "$cargo_toml")"
     [[ "$ver" = "$TPL_VERSION" ]] || fail "package version '$ver' != template version '$TPL_VERSION'"
@@ -286,7 +295,9 @@ package_check() {
     [[ "$act" = "$TPL_SHORT_DESC" ]] || fail "short_desc '$act' != template '$TPL_SHORT_DESC'"
 
     # binary: exactly usr/bin/<pkgname>, an aarch64 ELF
-    if [[ ! -f "$x/usr/bin/$name" ]]; then
+    if [[ "$TPL_CONFIG_ONLY" = yes ]]; then
+        [[ ! -e "$x/usr/bin/$name" ]] || fail "config-only package ships usr/bin/$name"
+    elif [[ ! -f "$x/usr/bin/$name" ]]; then
         fail "usr/bin/$name missing from package"
     else
         [[ -x "$x/usr/bin/$name" ]] || fail "usr/bin/$name is not executable"

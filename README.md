@@ -179,6 +179,27 @@ mdma subscribe
 
 ---
 
+## Mac network drive (optional `mdma-share` plugin)
+
+Install `mdma-share` from the console's Updates page (Optional plugins). It runs a small Samba
+server of its own (`/etc/mdma/smb.conf`; the system `/etc/samba/smb.conf` is not used) at low CPU and
+disk priority, and advertises the node with Avahi.
+
+On a Mac: Finder, Network, pick the node (or Go, Connect to Server, `smb://<node>.local`), and
+connect as Guest. Two shares:
+
+- **inbox** (read and write): drop music files here. They appear in Settings, Add music, exactly like
+  an upload from the console; press Ingest all there. Nothing is ingested automatically, and only the
+  top level of the inbox is scanned, so drop files, not folders.
+- **music** (read only): the library tree `Artist/Album/NN - Title.flac` (the `by-artist` folder), to
+  browse and open tracks in other apps. Nothing can be changed or deleted through it.
+
+Access is guest only: anyone on the LAN can write to the inbox, with no size limit. That is the same
+trust as console upload and the gateway; a password is later work. SMB1 is off (SMB 2.1 and newer). Check the config on a node with
+`testparm -s /etc/mdma/smb.conf`.
+
+---
+
 ## Architecture
 
 ```
