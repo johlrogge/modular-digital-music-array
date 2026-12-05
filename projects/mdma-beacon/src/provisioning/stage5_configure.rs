@@ -107,6 +107,12 @@ impl Action<ConfiguredFstab, ConfiguredSystem, ConfiguredSystem> for ConfigureSy
             .await
             .map_err(|e| BeaconError::Provisioning(format!("wifi configuration task: {e}")))??;
 
+        // 10a. Serial getty service dir on the debug connector (#186), enabled below.
+        let root = mount_root.to_path_buf();
+        tokio::task::spawn_blocking(move || setup_serial_getty(&root))
+            .await
+            .map_err(|e| BeaconError::Provisioning(format!("serial getty task: {e}")))??;
+
         // 10. Enable services
         enable_services(mount_root, &planned_output.wifi_action()).await?;
 
@@ -746,7 +752,9 @@ exec chpst -P -u _pipewire:_pipewire:audio:video pipewire
 /// `acpid` is installed via mdma-admin's `depends` and `pipewire` via
 /// mdma-audio's. They are enabled here but deliberately not listed in
 /// `install_packages`, so there is one source of truth for packages.
-const BASE_SERVICES: [&str; 7] = [
+const BASE_SERVICES: [&str; 8] = [
+    // Login prompt on the Pi 5 debug connector (#186); dir made by `setup_serial_getty`.
+    SERIAL_GETTY_SERVICE,
     // Owns /dev/log; logs land in /var/log/socklog/<facility>/ (#89).
     "socklog-unix",
     "sshd",
@@ -871,6 +879,71 @@ const NVME_STABILITY_PARAMS: [&str; 3] = [
     "pcie_port_pm=off",
 ];
 
+/// Serial debug console (#186). On a Pi 5 the only serial device without
+/// config.txt changes is `/dev/ttyAMA10`, the dedicated 3-pin debug connector.
+/// The Pi 5 device tree has no `serial0` alias, so `console=serial0` goes nowhere.
+const SERIAL_CONSOLE: &str = "console=ttyAMA10,115200";
+const TTY1_CONSOLE: &str = "console=tty1";
+
+/// Name of the runit service running a getty on the debug connector.
+const SERIAL_GETTY_SERVICE: &str = "agetty-ttyAMA10";
+
+/// The shared files Void's `agetty-<tty>` service dirs link to.
+const SERIAL_GETTY_SHARED: [&str; 3] = ["run", "conf", "finish"];
+
+/// Create `/etc/sv/agetty-ttyAMA10` in the target rootfs (#186).
+///
+/// Mirrors `agetty-ttyAMA0` (files copied, symlinks recreated) with `supervise`
+/// pointed at `/run/runit/supervise.agetty-ttyAMA10`. If `agetty-ttyAMA0` is
+/// missing, links `run`/`conf`/`finish` to the shared `agetty-serial` files,
+/// as Void's runit-void does. Replaces any previous `agetty-ttyAMA10`.
+fn setup_serial_getty(mount_root: &Path) -> Result<()> {
+    let io_err = |what: &str, e: std::io::Error| {
+        BeaconError::Provisioning(format!("serial getty: {what}: {e}"))
+    };
+    let sv = mount_root.join("etc/sv");
+    let src = sv.join("agetty-ttyAMA0");
+    let dst = sv.join(SERIAL_GETTY_SERVICE);
+
+    if std::fs::symlink_metadata(&dst).is_ok() {
+        std::fs::remove_dir_all(&dst).map_err(|e| io_err("remove old dir", e))?;
+    }
+    std::fs::create_dir_all(&dst).map_err(|e| io_err("create dir", e))?;
+
+    if src.is_dir() {
+        for entry in std::fs::read_dir(&src).map_err(|e| io_err("read agetty-ttyAMA0", e))? {
+            let entry = entry.map_err(|e| io_err("read entry", e))?;
+            let name = entry.file_name();
+            if name == "supervise" {
+                continue;
+            }
+            let to = dst.join(&name);
+            let is_link = entry
+                .file_type()
+                .map_err(|e| io_err("file type", e))?
+                .is_symlink();
+            if is_link {
+                let target = std::fs::read_link(entry.path()).map_err(|e| io_err("readlink", e))?;
+                std::os::unix::fs::symlink(target, &to).map_err(|e| io_err("symlink", e))?;
+            } else {
+                std::fs::copy(entry.path(), &to).map_err(|e| io_err("copy", e))?;
+            }
+        }
+    } else {
+        for name in SERIAL_GETTY_SHARED {
+            std::os::unix::fs::symlink(format!("/etc/sv/agetty-serial/{name}"), dst.join(name))
+                .map_err(|e| io_err("symlink shared file", e))?;
+        }
+    }
+
+    std::os::unix::fs::symlink(
+        format!("/run/runit/supervise.{SERIAL_GETTY_SERVICE}"),
+        dst.join("supervise"),
+    )
+    .map_err(|e| io_err("symlink supervise", e))?;
+    Ok(())
+}
+
 /// The key of a kernel parameter: the part before `=`, or the whole token.
 fn param_key(tok: &str) -> &str {
     tok.split_once('=').map_or(tok, |(k, _)| k)
@@ -894,7 +967,7 @@ fn rewrite_cmdline(current_cmdline: &str, root_partuuid: &str) -> String {
     let base = if trimmed.is_empty() {
         // No existing cmdline — generate a minimal one.
         format!(
-            "console=serial0,115200 console=tty1 {} rootfstype=ext4 rootwait",
+            "{SERIAL_CONSOLE} {TTY1_CONSOLE} {} rootfstype=ext4 rootwait",
             new_root
         )
     } else {
@@ -916,14 +989,31 @@ fn rewrite_cmdline(current_cmdline: &str, root_partuuid: &str) -> String {
         tokens.join(" ")
     };
 
+    // Consoles: the serial debug console first, any unrelated consoles next,
+    // console=tty1 last (the last console= becomes /dev/console).
+    let mut consoles = vec![SERIAL_CONSOLE];
+    let mut rest: Vec<&str> = Vec::new();
+    for tok in base.split_whitespace() {
+        if param_key(tok) == "console" {
+            let dev = tok
+                .strip_prefix("console=")
+                .and_then(|v| v.split(',').next())
+                .unwrap_or("");
+            if !matches!(dev, "serial0" | "ttyAMA0" | "ttyAMA10" | "tty1") {
+                consoles.push(tok);
+            }
+        } else {
+            rest.push(tok);
+        }
+    }
+    consoles.push(TTY1_CONSOLE);
+
     // Drop any existing occurrence (any value) of our params, then append once.
-    let mut out: Vec<&str> = base
-        .split_whitespace()
-        .filter(|tok| {
-            let key = param_key(tok);
-            !NVME_STABILITY_PARAMS.iter().any(|p| param_key(p) == key)
-        })
-        .collect();
+    let mut out: Vec<&str> = consoles;
+    out.extend(rest.into_iter().filter(|tok| {
+        let key = param_key(tok);
+        !NVME_STABILITY_PARAMS.iter().any(|p| param_key(p) == key)
+    }));
     out.extend(NVME_STABILITY_PARAMS);
     format!("{}\n", out.join(" "))
 }
@@ -1414,7 +1504,7 @@ mod tests {
         let input = "console=serial0,115200 console=tty1 root=PARTUUID=old-uuid rootfstype=ext4 rootwait quiet splash\n";
         let out = rewrite_cmdline(input, "new-uuid");
         for param in &[
-            "console=serial0,115200",
+            "console=ttyAMA10,115200",
             "console=tty1",
             "rootfstype=ext4",
             "rootwait",
@@ -1488,6 +1578,183 @@ mod tests {
     fn rewrite_cmdline_always_ends_with_newline() {
         let out = rewrite_cmdline("console=tty1 root=PARTUUID=x rootfstype=ext4 rootwait", "y");
         assert!(out.ends_with('\n'));
+    }
+
+    // ── #186: serial console on the Pi 5 debug connector ─────────────────────
+
+    fn consoles(cmdline: &str) -> Vec<&str> {
+        cmdline
+            .split_whitespace()
+            .filter(|t| t.starts_with("console="))
+            .collect()
+    }
+
+    #[test]
+    fn rewrite_cmdline_default_uses_ttyama10_then_tty1() {
+        let out = rewrite_cmdline("", "aa-01");
+        assert_eq!(
+            consoles(&out),
+            ["console=ttyAMA10,115200", "console=tty1"],
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn rewrite_cmdline_replaces_serial0_console() {
+        let out = rewrite_cmdline(
+            "console=serial0,115200 console=tty1 root=/dev/x rootwait quiet",
+            "aa-01",
+        );
+        assert_eq!(
+            consoles(&out),
+            ["console=ttyAMA10,115200", "console=tty1"],
+            "{out}"
+        );
+        assert!(out.contains("quiet"), "{out}");
+    }
+
+    #[test]
+    fn rewrite_cmdline_replaces_ttyama0_console() {
+        let out = rewrite_cmdline(
+            "console=ttyAMA0,9600 console=tty1 root=/dev/x rootwait",
+            "aa-01",
+        );
+        assert_eq!(
+            consoles(&out),
+            ["console=ttyAMA10,115200", "console=tty1"],
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn rewrite_cmdline_keeps_single_ttyama10_and_tty1_last() {
+        let out = rewrite_cmdline(
+            "console=tty1 console=ttyAMA10,115200 root=/dev/x rootwait",
+            "aa-01",
+        );
+        assert_eq!(
+            consoles(&out),
+            ["console=ttyAMA10,115200", "console=tty1"],
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn rewrite_cmdline_adds_serial_console_when_none_present() {
+        let out = rewrite_cmdline("root=/dev/x rootwait", "aa-01");
+        assert_eq!(
+            consoles(&out),
+            ["console=ttyAMA10,115200", "console=tty1"],
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn rewrite_cmdline_keeps_other_consoles_before_tty1() {
+        let out = rewrite_cmdline("console=ttyS0,9600 root=/dev/x rootwait", "aa-01");
+        assert_eq!(
+            consoles(&out),
+            [
+                "console=ttyAMA10,115200",
+                "console=ttyS0,9600",
+                "console=tty1"
+            ],
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn rewrite_cmdline_tolerates_bare_console_token() {
+        let out = rewrite_cmdline("console root=/dev/x rootwait", "aa-01");
+        assert!(out.split_whitespace().any(|t| t == "console"), "{out}");
+        assert_eq!(
+            consoles(&out),
+            ["console=ttyAMA10,115200", "console=tty1"],
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn rewrite_cmdline_console_handling_is_idempotent() {
+        let once = rewrite_cmdline("console=serial0,115200 console=tty1 root=/dev/x", "aa-01");
+        assert_eq!(rewrite_cmdline(&once, "aa-01"), once);
+    }
+
+    #[test]
+    fn serial_getty_is_enabled_by_default() {
+        assert!(services_to_enable(&WifiAction::Nothing).contains(&"agetty-ttyAMA10"));
+    }
+
+    fn sv_dir(root: &std::path::Path) -> std::path::PathBuf {
+        let sv = root.join("etc/sv");
+        std::fs::create_dir_all(&sv).expect("mkdir sv");
+        sv
+    }
+
+    #[test]
+    fn serial_getty_mirrors_ttyama0_files_and_symlinks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = sv_dir(dir.path()).join("agetty-ttyAMA0");
+        std::fs::create_dir_all(&src).expect("mkdir");
+        std::os::unix::fs::symlink("/etc/sv/agetty-serial/run", src.join("run")).expect("ln");
+        std::os::unix::fs::symlink("/etc/sv/agetty-serial/conf", src.join("conf")).expect("ln");
+        std::os::unix::fs::symlink("/etc/sv/agetty-serial/finish", src.join("finish")).expect("ln");
+        std::os::unix::fs::symlink("/run/runit/supervise.agetty-ttyAMA0", src.join("supervise"))
+            .expect("ln");
+        std::fs::write(src.join("extra"), "x").expect("write");
+
+        super::setup_serial_getty(dir.path()).expect("setup");
+
+        let dst = dir.path().join("etc/sv/agetty-ttyAMA10");
+        for (name, target) in [
+            ("run", "/etc/sv/agetty-serial/run"),
+            ("conf", "/etc/sv/agetty-serial/conf"),
+            ("finish", "/etc/sv/agetty-serial/finish"),
+            ("supervise", "/run/runit/supervise.agetty-ttyAMA10"),
+        ] {
+            assert_eq!(
+                std::fs::read_link(dst.join(name)).expect(name),
+                std::path::Path::new(target),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(dst.join("extra")).expect("extra"),
+            "x"
+        );
+        // The source dir is untouched.
+        assert!(src.join("run").is_symlink());
+    }
+
+    #[test]
+    fn serial_getty_created_from_shared_files_when_ttyama0_missing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        sv_dir(dir.path());
+
+        super::setup_serial_getty(dir.path()).expect("setup");
+
+        let dst = dir.path().join("etc/sv/agetty-ttyAMA10");
+        for (name, target) in [
+            ("run", "/etc/sv/agetty-serial/run"),
+            ("conf", "/etc/sv/agetty-serial/conf"),
+            ("finish", "/etc/sv/agetty-serial/finish"),
+            ("supervise", "/run/runit/supervise.agetty-ttyAMA10"),
+        ] {
+            assert_eq!(
+                std::fs::read_link(dst.join(name)).expect(name),
+                std::path::Path::new(target),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn serial_getty_setup_is_idempotent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        sv_dir(dir.path());
+        super::setup_serial_getty(dir.path()).expect("first");
+        super::setup_serial_getty(dir.path()).expect("second");
+        assert!(dir.path().join("etc/sv/agetty-ttyAMA10/run").is_symlink());
     }
 
     // ── wifi (#41) ───────────────────────────────────────────────────────────
