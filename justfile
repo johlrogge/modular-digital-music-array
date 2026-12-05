@@ -35,9 +35,11 @@ bdd:
 # Run the tests of the crates that sit on the file-backed fact store (production profile).
 # The dev profile swaps in the in-memory store, which keeps no log files, so tests of
 # what lands in which file (acid-service) are only complete here.
+# Also covers production-only crates that the dev profile never builds, such as
+# capture-input-pipewire.
 [group('test')]
 test-file-store:
-    cargo polylith cargo --profile production test -p acid-service -p acid-client -p fact-store-file -p library-service
+    cargo polylith cargo --profile production test -p acid-service -p acid-client -p fact-store-file -p library-service -p capture-input-pipewire
 
 # Run the console's JS unit tests (deno)
 [group('test')]
