@@ -37,6 +37,10 @@ pub struct Config {
     pub ring_seconds: u32,
     pub free_space: FreeSpace,
     pub now: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
+    /// Told of every session once its final manifest is written (ADR-044 §8: the adoption is
+    /// asked for from here, as `DiskFull` and `DeviceLost` end a session with no client). It
+    /// must neither block nor fail: a session is recorded whether or not anyone hears.
+    pub on_finished: Arc<dyn Fn(&SessionSummary) + Send + Sync>,
 }
 
 impl Config {
@@ -48,6 +52,7 @@ impl Config {
             ring_seconds: RING_SECONDS,
             free_space: Arc::new(available_bytes),
             now: Arc::new(Utc::now),
+            on_finished: Arc::new(|_| {}),
         }
     }
 }
@@ -291,7 +296,18 @@ impl Capture {
         *state = State::Idle {
             last: Some(summary.clone()),
         };
+        // The manifest is final: whoever adopts sessions may take this one in.
+        (self.config.on_finished)(&summary);
         Ok(summary)
+    }
+
+    /// End a session the writer ended on its own (disk full, device lost, a failed write), if
+    /// there is one: its manifest is then final, and it is announced like any other. The writer
+    /// cannot do this itself (it would join its own thread), and no client may be there to ask
+    /// for the status that does; so the service calls this now and then.
+    pub fn tidy(&self) {
+        let mut state = lock(&self.state);
+        self.reap(&mut state);
     }
 
     fn stop(&self) -> Result<SessionSummary, CaptureError> {

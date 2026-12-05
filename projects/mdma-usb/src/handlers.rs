@@ -7,14 +7,17 @@
 //!   an import job, the import supervisor's; a purge and an empty bin are the bin's too, under
 //!   the job slot;
 //! - the render requests are the render supervisor's;
+//! - the adoption of a capture session is the adopt supervisor's (a job, like an import);
 //! - everything else is about the import.
 
+use crate::adopt::worker::AdoptSupervisor;
 use crate::bin::{RecordingBin, RestoreOutcome};
 use crate::hardware::Hardware;
 use crate::import::worker::ImportSupervisor;
 use crate::metadata::MetadataWriter;
 use crate::render::worker::RenderSupervisor;
 use recordings_protocol::{RecordingsRequest, RecordingsResponse};
+use std::sync::Arc;
 
 /// The parts that answer the recordings requests.
 pub struct RecordingsHandlers<H> {
@@ -22,6 +25,7 @@ pub struct RecordingsHandlers<H> {
     pub bin: RecordingBin,
     pub renders: RenderSupervisor,
     pub imports: ImportSupervisor<H>,
+    pub adopts: Arc<AdoptSupervisor>,
 }
 
 impl<H: Hardware + 'static> RecordingsHandlers<H> {
@@ -33,6 +37,7 @@ impl<H: Hardware + 'static> RecordingsHandlers<H> {
             RecordingsRequest::Restore { id } => self.restore(id),
             RecordingsRequest::Purge { id } => self.bin.purge(id),
             RecordingsRequest::EmptyBin => self.bin.empty(),
+            RecordingsRequest::AdoptCapture { session } => self.adopts.handle(session),
             request if request.is_render() => self.renders.handle(request),
             other => self.imports.handle(other),
         }

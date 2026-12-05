@@ -3,12 +3,19 @@ use clap::Parser;
 use color_eyre::Result;
 use std::path::PathBuf;
 
+mod notify;
 mod service;
 mod session;
 
 use ::service::{ServiceConfig, ServiceSockets};
+use notify::{Notifier, RECORDINGS_SOCKET};
 use service::CaptureService;
 use session::{Capture, Config};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// How often a session that ended by itself (disk full, device lost) is closed and announced.
+const TIDY_PERIOD: Duration = Duration::from_secs(2);
 
 #[derive(Parser, Debug)]
 #[command(
@@ -24,6 +31,11 @@ struct Args {
     /// Where sessions are recorded, one directory each (the package's INSTALL creates it)
     #[arg(long, default_value = "/music/capture")]
     spool: PathBuf,
+
+    /// The recordings source, asked to adopt each session once it has ended (it also looks at
+    /// the spool itself, so a session is taken in even when this is not heard)
+    #[arg(long, default_value = RECORDINGS_SOCKET)]
+    recordings_socket: String,
 }
 
 /// Repair what a run that died left in the spool, and say what was found.
@@ -64,7 +76,28 @@ fn main() -> Result<()> {
         socket_address: args.socket,
         event_address: None,
     })?;
-    let service = CaptureService::new(Capture::new(Config::new(args.spool)));
+    let mut config = Config::new(args.spool);
+    // The adoption is asked for when a session ends, without waiting for the answer. A source
+    // that cannot be dialled leaves the session to its own look at the spool.
+    match Notifier::connect(&args.recordings_socket) {
+        Ok(notifier) => {
+            config.on_finished = Arc::new(move |summary| notifier.adopt(summary.session.clone()))
+        }
+        Err(error) => tracing::warn!(
+            %error, socket = %args.recordings_socket,
+            "cannot reach the recordings source; sessions are adopted when it looks at the spool"
+        ),
+    }
+    let capture = Arc::new(Capture::new(config));
+    // A session the writer ends on its own is closed (and announced) here, with no client asking.
+    let tidying = Arc::clone(&capture);
+    std::thread::Builder::new()
+        .name("capture-tidy".into())
+        .spawn(move || loop {
+            std::thread::sleep(TIDY_PERIOD);
+            tidying.tidy();
+        })?;
+    let service = CaptureService::new(capture);
 
     loop {
         let request = match rep_socket.recv() {

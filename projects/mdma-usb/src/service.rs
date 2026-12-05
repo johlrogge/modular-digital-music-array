@@ -210,6 +210,16 @@ mod tests {
             library.clone(),
             mint.clone(),
         ));
+        let adopts = Arc::new(crate::adopt::worker::AdoptSupervisor::new(
+            Arc::new(crate::adopt::Adopter::new(
+                recordings_dir.path().join("spool"),
+                recordings_dir.path().join("inputs.json"),
+                roomy_store(recordings_dir.path().join("recordings"), None),
+                library.clone(),
+                mint.clone(),
+            )),
+            Arc::clone(&slot),
+        ));
         Rig {
             service: UsbService::new(
                 Arc::clone(&mounts),
@@ -217,6 +227,7 @@ mod tests {
                 RegistryStore::new(registry_dir.path().join("registry.json")),
                 mint,
                 RecordingsHandlers {
+                    adopts,
                     imports: ImportSupervisor::new(
                         importer,
                         table.clone(),
@@ -519,6 +530,24 @@ mod tests {
                 error: recordings_protocol::MetadataError::NothingToSet
             }
         );
+    }
+
+    #[test]
+    fn adopting_a_capture_that_the_spool_does_not_hold_is_a_typed_refusal_over_the_wire() {
+        let rig = rig();
+        let session: recordings_protocol::SessionId = "20261205T101500Z".parse().unwrap();
+        assert_eq!(
+            recordings(
+                &rig,
+                RecordingsRequest::AdoptCapture {
+                    session: session.clone()
+                }
+            ),
+            RecordingsResponse::AdoptRefused {
+                error: recordings_protocol::AdoptError::NotFound { session }
+            }
+        );
+        assert_eq!(rig.library.writes(), vec![]);
     }
 
     #[test]

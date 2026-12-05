@@ -16,6 +16,9 @@ pub enum Job {
     /// A purge or an empty of the bin, or the sweep that finishes a purge: it deletes audio, so
     /// no import or render runs meanwhile (ADR-039 §11).
     Delete,
+    /// The adoption of a capture session: its WAV parts become takes (ADR-044 §3). It reads and
+    /// writes the take store's file system like an import.
+    Adopt,
 }
 
 /// The node's one slot for a background job.

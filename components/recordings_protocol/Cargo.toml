@@ -11,6 +11,7 @@ interface = "recordings-protocol"
 
 [dependencies]
 audio-transcoder = { workspace = true }
+capture-protocol = { workspace = true }
 chrono = { workspace = true, features = ["serde"] }
 music-primitives = { workspace = true }
 playback-primitives = { workspace = true }
