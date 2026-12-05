@@ -404,6 +404,49 @@ mod tests {
     }
 
     #[test]
+    fn a_default_sink_item_without_a_string_name_is_skipped_for_the_next() {
+        let json = r#"[{"id": 30, "type": "PipeWire:Interface:Metadata", "metadata": [
+            {"subject": 0, "key": "default.audio.sink", "value": {"name": 5}},
+            {"subject": 0, "key": "default.audio.sink", "value": "plain"},
+            {"subject": 0, "key": "default.audio.sink", "value": {"name": "good"}}
+        ]}]"#;
+        assert_eq!(parse_default_sink(json).unwrap().as_deref(), Some("good"));
+    }
+
+    #[test]
+    fn the_wire_form_of_a_sink_leaves_the_rates_out() {
+        let sinks = parse_sinks(two_sinks_fixture()).expect("parse");
+        let usb = sinks.into_iter().find(|s| s.id == 42).unwrap();
+        let text = serde_json::to_string(&usb).unwrap();
+        assert!(!text.contains("rates\""), "{text}");
+        let back: AudioSink = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.max_sample_rate, 384_000);
+        assert_eq!(back.name, "alsa_output.usb-1");
+        assert_eq!(back.rates, SinkRates::Unknown);
+    }
+
+    #[test]
+    fn a_malformed_dump_is_an_error_when_finding_a_sink() {
+        assert!(find_sink("not json", Some("x")).is_err());
+        assert!(find_sink("not json", None).is_err());
+        assert!(parse_sinks("not json").is_err());
+    }
+
+    #[test]
+    fn nodes_without_info_or_props_are_not_sinks() {
+        let json = r#"[{"id": 1}, {"id": 2, "info": {}}]"#;
+        assert!(parse_sinks(json).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_sink_without_name_or_description_has_empty_ones() {
+        let json = r#"[{"id": 3, "info": {"props": {"media.class": "Audio/Sink"}}}]"#;
+        let sinks = parse_sinks(json).unwrap();
+        assert_eq!(sinks[0].name, "");
+        assert_eq!(sinks[0].description, "");
+    }
+
+    #[test]
     fn an_entry_without_a_usable_rate_leaves_the_rates_unknown() {
         let json = sink_with_formats(r#"{"mediaSubtype": "raw", "format": "S16LE"}"#);
         let sinks = parse_sinks(&json).expect("parse");
