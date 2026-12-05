@@ -19,6 +19,10 @@
 #     [--cargo-toml PATH]   manifest holding the version (relative to project
 #                           root); default: projects/<pkg> or projects/mdma-<pkg>
 #
+# A config-only package (template config_only=yes, e.g. mdma-share) ships no binary: --bin is
+# ignored, nothing is required under target/, and the version is the workspace version in the
+# root Cargo.toml (--cargo-toml is not needed).
+#
 # Always runs from the project root, whatever the caller's cwd.
 
 set -euo pipefail
@@ -72,7 +76,7 @@ fi
 # Paths — all relative to the project root
 # ---------------------------------------------------------------------------
 BIN="${BIN:-$SVC}"
-if [[ "$BIN" != "$SVC" ]]; then
+if [[ "$TPL_CONFIG_ONLY" != yes && "$BIN" != "$SVC" ]]; then
     echo "Error: binary '$BIN' must be named like the package '$SVC' (shipped as usr/bin/$SVC)" >&2
     exit 1
 fi
@@ -82,7 +86,10 @@ PACKAGES_DIR="build/packages"
 
 echo "Creating ${SVC} Void package..."
 
-if [[ ! -f "$BINARY" ]]; then
+CONFIG_ONLY=0
+[[ "$TPL_CONFIG_ONLY" = yes ]] && CONFIG_ONLY=1
+
+if (( CONFIG_ONLY == 0 )) && [[ ! -f "$BINARY" ]]; then
     echo "Error: Binary not found at $BINARY" >&2
     exit 1
 fi
@@ -96,14 +103,17 @@ fi
 # Package directory structure
 # ---------------------------------------------------------------------------
 rm -rf "$PACKAGE_DIR"
-mkdir -p "$PACKAGE_DIR/usr/bin"
+mkdir -p "$PACKAGE_DIR"
 
 # ---------------------------------------------------------------------------
-# Binary
+# Binary (none in a config-only package: config_only=yes in the template)
 # ---------------------------------------------------------------------------
-echo "  -> Copying ${BIN} binary..."
-cp "$BINARY" "$PACKAGE_DIR/usr/bin/"
-chmod +x "$PACKAGE_DIR/usr/bin/${BIN}"
+if (( CONFIG_ONLY == 0 )); then
+    echo "  -> Copying ${BIN} binary..."
+    mkdir -p "$PACKAGE_DIR/usr/bin"
+    cp "$BINARY" "$PACKAGE_DIR/usr/bin/"
+    chmod +x "$PACKAGE_DIR/usr/bin/${BIN}"
+fi
 
 # ---------------------------------------------------------------------------
 # rootfs overlay (files/rootfs/** -> package root)
@@ -166,7 +176,7 @@ done
 # ---------------------------------------------------------------------------
 # Version from Cargo.toml
 # ---------------------------------------------------------------------------
-CARGO_TOML="${CARGO_TOML:-$(cargo_toml_for "$SVC" || true)}"
+CARGO_TOML="${CARGO_TOML:-$(srcpkg_manifest "$SVC" || true)}"
 if [[ -z "$CARGO_TOML" || ! -f "$CARGO_TOML" ]]; then
     echo "Error: Cargo.toml for ${SVC} not found (got '${CARGO_TOML}'); pass --cargo-toml" >&2
     exit 1
