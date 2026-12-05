@@ -4,7 +4,7 @@ use crate::provisioning;
 use crate::provisioning::types::{ProvisionConfig, UnitType};
 use crate::provisioning::{ExistingDrive, LayoutError};
 use crate::server::AppState;
-use crate::types::{ExistingDataPolicy, Hostname, SshPublicKey, WifiSetup};
+use crate::types::{ExistingDataPolicy, Hostname, SshPublicKeys, WifiSetup};
 use askama::Template;
 use axum::{
     extract::State,
@@ -67,7 +67,8 @@ struct LayoutErrorContext {
     /// The submitted form, re-posted by the wipe override.
     unit_type: String,
     hostname: String,
-    ssh_key: String,
+    /// The submitted keys, one per line (multi-line), re-posted as-is.
+    ssh_keys: String,
     /// Wifi network name and country, re-posted by the override. The
     /// passphrase is deliberately absent: it is never echoed back into a page.
     wifi_ssid: String,
@@ -248,7 +249,9 @@ struct ProvisionPageTemplate {
 pub(crate) struct ProvisionForm {
     unit_type: String,
     hostname: String,
-    ssh_key: String,
+    /// SSH public keys, one per line. `ssh_key` is the older single-key name.
+    #[serde(alias = "ssh_key")]
+    ssh_keys: String,
     /// Radio group, one exclusive choice: `preserve` (default), `reinstall_os`
     /// (reformat boot, root and var; music and metadata are never touched) or
     /// `wipe_all` (destroys ALL data including music and metadata; honoured
@@ -285,7 +288,7 @@ impl std::fmt::Debug for ProvisionForm {
         f.debug_struct("ProvisionForm")
             .field("unit_type", &self.unit_type)
             .field("hostname", &self.hostname)
-            .field("ssh_key", &self.ssh_key)
+            .field("ssh_keys", &self.ssh_keys)
             .field("existing_data", &self.existing_data)
             .field("wipe_confirmation", &self.wipe_confirmation)
             .field("wipe_fingerprint", &self.wipe_fingerprint)
@@ -354,7 +357,8 @@ pub async fn provision(
     // Parse and validate inputs using newtype constructors
     let unit_type = form.unit_type.parse::<UnitType>().map_err(AppError::from)?;
     let hostname = Hostname::new(form.hostname.clone())?;
-    let ssh_key = SshPublicKey::new(form.ssh_key.clone())?;
+    let ssh_keys = SshPublicKeys::parse(&form.ssh_keys)?;
+    info!("SSH access for admin: {}", ssh_keys.summary());
 
     let wifi = resolve_wifi(
         &form.wifi_ssid,
@@ -366,7 +370,7 @@ pub async fn provision(
 
     let config = ProvisionConfig {
         wifi,
-        ssh_key,
+        ssh_keys,
         unit_type,
         hostname,
         // Validated here, server-side: a wipe needs the typed confirmation.
@@ -433,7 +437,7 @@ pub async fn provision(
                     can_wipe: wipe_can_resolve(layout_err),
                     unit_type: form.unit_type.clone(),
                     hostname: form.hostname.clone(),
-                    ssh_key: form.ssh_key.clone(),
+                    ssh_keys: form.ssh_keys.clone(),
                     wifi_ssid: form.wifi_ssid.trim().to_string(),
                     wifi_country: form.wifi_country.trim().to_string(),
                 }),
@@ -687,7 +691,7 @@ mod tests {
             can_wipe: true,
             unit_type: "mdma-909".into(),
             hostname: "h".into(),
-            ssh_key: "k".into(),
+            ssh_keys: "k".into(),
             wifi_ssid: String::new(),
             wifi_country: String::new(),
         };
@@ -706,7 +710,7 @@ mod tests {
                 can_wipe: true,
                 unit_type: "mdma-909".into(),
                 hostname: evil.into(),
-                ssh_key: evil.into(),
+                ssh_keys: evil.into(),
                 wifi_ssid: evil_ssid.into(),
                 wifi_country: evil.into(),
             }),
@@ -747,7 +751,7 @@ mod tests {
             can_wipe,
             unit_type: "mdma-909".into(),
             hostname: "h".into(),
-            ssh_key: "k".into(),
+            ssh_keys: "k".into(),
             wifi_ssid: String::new(),
             wifi_country: String::new(),
         };
@@ -763,7 +767,7 @@ mod tests {
                 can_wipe: true,
                 unit_type: "mdma-909".into(),
                 hostname: "h".into(),
-                ssh_key: "k".into(),
+                ssh_keys: "k".into(),
                 wifi_ssid: String::new(),
                 wifi_country: String::new(),
             }),
@@ -849,7 +853,7 @@ mod tests {
         ProvisionForm {
             unit_type: "mdma-909".into(),
             hostname: "h".into(),
-            ssh_key: "k".into(),
+            ssh_keys: "k".into(),
             existing_data: ExistingDataPolicy::Preserve,
             wipe_confirmation: String::new(),
             wipe_fingerprint: String::new(),
@@ -888,7 +892,7 @@ mod tests {
                 can_wipe: true,
                 unit_type: form.unit_type.clone(),
                 hostname: form.hostname.clone(),
-                ssh_key: form.ssh_key.clone(),
+                ssh_keys: form.ssh_keys.clone(),
                 wifi_ssid: form.wifi_ssid.clone(),
                 wifi_country: form.wifi_country.clone(),
             }),
@@ -1058,6 +1062,65 @@ mod tests {
     }
 
     #[test]
+    fn ssh_keys_with_comments_round_trip_through_the_override_form() {
+        let keys = "ssh-ed25519 AAAAC3Nza owner@laptop\nssh-rsa AAAAB3Nza helper \"q\" <x>";
+        let html = render(
+            Some(LayoutErrorContext {
+                message: "m".into(),
+                can_wipe: true,
+                unit_type: "mdma-909".into(),
+                hostname: "h".into(),
+                ssh_keys: keys.into(),
+                wifi_ssid: String::new(),
+                wifi_country: String::new(),
+            }),
+            Vec::new(),
+        );
+        let marker = "name=\"ssh_keys\" value=\"";
+        let start = html.find(marker).expect("hidden ssh_keys field") + marker.len();
+        let end = start + html[start..].find('"').expect("closing quote");
+        let escaped = &html[start..end];
+        assert!(escaped.contains("owner@laptop"), "got: {escaped}");
+        assert!(escaped.contains('\n'), "newline kept: {escaped}");
+        assert!(!escaped.contains('<'), "unescaped markup: {escaped}");
+        // Un-escaping what the browser would post back gives the original text.
+        let posted = escaped
+            .replace("&#60;", "<")
+            .replace("&#62;", ">")
+            .replace("&#38;", "&");
+        assert!(posted.starts_with("ssh-ed25519 AAAAC3Nza owner@laptop\nssh-rsa"));
+    }
+
+    #[tokio::test]
+    async fn form_accepts_multi_line_ssh_keys_and_the_old_field_name() {
+        use axum::extract::FromRequest;
+        let post = |body: &'static str| async move {
+            let request = axum::http::Request::builder()
+                .method("POST")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(axum::body::Body::from(body))
+                .unwrap();
+            Form::<ProvisionForm>::from_request(request, &())
+                .await
+                .ok()
+                .map(|Form(f)| f)
+                .expect("form parses")
+        };
+        let many =
+            post("unit_type=mdma-909&hostname=h&ssh_keys=ssh-rsa+AAAA+a%0D%0Assh-rsa+BBBB+b").await;
+        assert_eq!(many.ssh_keys, "ssh-rsa AAAA a\r\nssh-rsa BBBB b");
+        assert_eq!(
+            SshPublicKeys::parse(&many.ssh_keys)
+                .unwrap()
+                .as_slice()
+                .len(),
+            2
+        );
+        let old = post("unit_type=mdma-909&hostname=h&ssh_key=ssh-rsa+AAAA+a").await;
+        assert_eq!(old.ssh_keys, "ssh-rsa AAAA a");
+    }
+
+    #[test]
     fn override_psk_not_required_without_ssid() {
         let html = render(
             Some(LayoutErrorContext {
@@ -1065,7 +1128,7 @@ mod tests {
                 can_wipe: true,
                 unit_type: "mdma-909".into(),
                 hostname: "h".into(),
-                ssh_key: "k".into(),
+                ssh_keys: "k".into(),
                 wifi_ssid: String::new(),
                 wifi_country: String::new(),
             }),
