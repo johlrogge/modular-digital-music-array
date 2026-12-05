@@ -185,6 +185,16 @@ export type ApiRecording = RecordingRow & {
 };
 
 /**
+ * GET /api/recordings/:id/listen (recordings/listen.rs): the parts to play in order. Each `url`
+ * is a Range-served take (GET /api/recordings/:id/parts/:n). 404 when the audio is not on the node.
+ */
+export interface ListenAnswer {
+  parts: { url: string; duration_ms: number | null }[];
+  /** The sum of the parts; null unless every one is known. */
+  duration_ms: number | null;
+}
+
+/**
  * The body of PATCH /api/recordings/:id (metadata.rs MetadataBody). A field left out stays as it
  * is; a value is a trimmed, non-empty text (title, artist and genre one line, up to 200, 200 and
  * 100 characters; description up to 5000 and may run over lines), and there is no way to clear one.

@@ -1,11 +1,12 @@
 //! The recordings view's routes (ADR-039): reads (`list`), the file of a finished render
-//! (`render`), the writes that state facts about a recording (`metadata`, `cover`), and the bin
+//! (`render`), listening to the takes (`listen`), the writes that state facts about a recording (`metadata`, `cover`), and the bin
 //! (`binning`).
 
 mod binning;
 mod cover;
 mod export;
 mod list;
+mod listen;
 mod metadata;
 mod render;
 #[cfg(test)]
@@ -15,6 +16,7 @@ pub use binning::{bin_recording, empty as empty_bin, import_status, purge, resto
 pub use cover::{put_cover, put_recording_cover, COVER_MAX_BYTES};
 pub use export::{start as start_export, status as export_status};
 pub use list::{bin, list, presets};
+pub use listen::{listen, part};
 pub use metadata::patch;
 pub use render::download_render;
 

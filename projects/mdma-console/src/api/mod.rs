@@ -129,6 +129,9 @@ pub fn routes() -> Router<Arc<AppState>> {
             "/api/recordings/:id/renders/:key",
             get(recordings::download_render),
         )
+        // Listening without exporting: the parts to play, and each part's take with `Range`.
+        .route("/api/recordings/:id/listen", get(recordings::listen))
+        .route("/api/recordings/:id/parts/:n", get(recordings::part))
         .route("/api/inbox", get(system::inbox))
         .route("/api/inbox/delete", post(inbox::delete))
         .route("/api/inbox/ingest", post(inbox::ingest))
