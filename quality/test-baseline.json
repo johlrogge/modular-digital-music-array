@@ -1,8 +1,8 @@
 {
   "measured_at": "2026-12-05",
-  "commit": "d961df81",
+  "commit": "fa550acd",
   "coverage_commit": "8bbaa06f",
-  "console_js_tests": 273,
+  "console_js_tests": 315,
   "crates": {
     "acid-client": {
       "tests": 21,
@@ -189,7 +189,7 @@
       "line_coverage_pct": 63.02
     },
     "mdma-capture": {
-      "tests": 9,
+      "tests": 13,
       "line_coverage_pct": null
     },
     "mdma-cli": {
@@ -201,7 +201,7 @@
       "line_coverage_pct": 81.47
     },
     "mdma-console": {
-      "tests": 532,
+      "tests": 554,
       "line_coverage_pct": 91.09
     },
     "mdma-gateway": {
@@ -213,7 +213,7 @@
       "line_coverage_pct": 0
     },
     "mdma-playback": {
-      "tests": 169,
+      "tests": 179,
       "line_coverage_pct": 92.22
     },
     "mdma-tui": {
@@ -221,7 +221,7 @@
       "line_coverage_pct": 70.93
     },
     "mdma-usb": {
-      "tests": 327,
+      "tests": 346,
       "line_coverage_pct": null
     },
     "media-client": {
@@ -229,7 +229,7 @@
       "line_coverage_pct": 52.05
     },
     "media-protocol": {
-      "tests": 29,
+      "tests": 30,
       "line_coverage_pct": 96.6
     },
     "music-facts": {
@@ -289,7 +289,7 @@
       "line_coverage_pct": null
     },
     "recordings-protocol": {
-      "tests": 30,
+      "tests": 31,
       "line_coverage_pct": null
     },
     "recordings-view": {

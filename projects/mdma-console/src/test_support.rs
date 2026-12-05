@@ -258,7 +258,7 @@ pub fn bandcamp_gateway(answer: SourceResponse) -> FakeGateway {
 }
 
 /// Short form of a playback command for asserting on recorded traffic: `now`, `list`,
-/// `next <hash>`, `append <hash>`, `play`, `replace <hash>,<hash>`; anything else as `{:?}`.
+/// `next <hash>`, `append <hash>`, `play`, `replace <hash>,<hash>`, `play_now <hash>,<hash>`; anything else as `{:?}`.
 pub fn describe(command: &Command) -> String {
     match command {
         Command::NowPlaying => "now".into(),
@@ -268,6 +268,14 @@ pub fn describe(command: &Command) -> String {
         Command::QueueAppend { hash, .. } => format!("append {}", hash.as_str()),
         Command::QueueReplace { entries } => format!(
             "replace {}",
+            entries
+                .iter()
+                .map(|(h, _)| h.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        Command::QueueNow { entries, .. } => format!(
+            "play_now {}",
             entries
                 .iter()
                 .map(|(h, _)| h.as_str())

@@ -1,9 +1,12 @@
-//! The idle guard for "play now" and "start".
+//! The idle guard for "start", and the queue commands.
 //!
 //! `PlayQueue` on a playing deck pops the next track and cuts off the current one; on a paused
-//! deck it resumes. The new UI must never do either by accident, so the only way to build the
-//! commands that end in `PlayQueue` is to hold an [`Idle`], and the only way to get an [`Idle`]
+//! deck it resumes. "Start" must never do either by accident, so the only way to build the
+//! command that ends in `PlayQueue` is to hold an [`Idle`], and the only way to get an [`Idle`]
 //! is [`require_idle`] on what the playback service reported as loaded.
+//!
+//! "Play now" is not guarded: it is a deliberate click and always plays (the console sends one
+//! `QueueNow`, which playback runs atomically). Opening a row never plays anything.
 
 use media_protocol::{CanonicalHash, Command, ContentHash, SourceName};
 

@@ -30,7 +30,7 @@
 import { LIKED, markLabel, ownedLogEvent, shown, trackTitle } from "./logic.js";
 import { paddedCount, plural } from "./format.js";
 import { match, parseHash } from "./routeMatch.js";
-import { failure, isConflict, isDown, nodeSaid, nodeWords, reason } from "./errors.js";
+import { failure, isConflict, isDown, nodeWords } from "./errors.js";
 
 /* ============================================================ store + events */
 
@@ -654,8 +654,9 @@ export function startRouter() {
 
 // The ONLY ways a click may change what is heard. Each one calls the API, applies the returned
 // { queue } with applyQueue(), and shows a toast (with Undo where a queue change can be undone).
-// playNow and start go through the server's idle guard (/api/start, /api/queue); there is no
-// unguarded play route. Each action resolves true when the server did what was asked, false otherwise.
+// start goes through the server's idle guard (/api/start). playNow is a deliberate click and always
+// plays, whatever is loaded or previewing (one atomic /api/queue "now"); merely opening a row or menu
+// never changes playback. Each action resolves true when the server did what was asked, false otherwise.
 
 // What a queue action acts on is a "set": a function from the action ("next", "last", "replace",
 // "now") to the request that does it. The server holds every rule about which tracks can play.
@@ -673,24 +674,14 @@ export const setOf = (tracks) => {
   return ofHashes(tracks.map((t) => t.hash));
 };
 
-/** Run a queue mutation. Returns the body of a 2xx answer, or null after toasting the failure; `stale` is the toast for a 409 that is not "busy". */
+/** Run a queue mutation. Returns the body of a 2xx answer, or null after toasting the failure; `stale` is the toast for a 409. */
 async function queueCall(path, body, stale = "Up next changed, try again") {
   try {
     return await api(path, { body });
   } catch (e) {
     const b = e instanceof ApiError ? e.body : null;
     if (b && Array.isArray(b.queue)) applyQueue(b.queue);
-    const queued = b && b.queued > 0 ? b.queued : 0;
-    if (b && b.stage === "start") {
-      toast("Queued, but couldn't start: " + reason(e));
-      refreshPlayer();
-    } else if (isConflict(e) && nodeSaid(e) === "busy" && queued) {
-      toast("Queued " + queued + "; something else started playing");
-      refreshPlayer();
-    } else if (isConflict(e) && nodeSaid(e) === "busy") {
-      toast("Something is already playing. Use Queue next or Queue last.");
-      refreshPlayer();
-    } else if (isConflict(e)) {
+    if (isConflict(e)) {
       toast(stale);
     } else {
       toast(failure("change Up next", e));
@@ -704,7 +695,7 @@ async function queueCall(path, body, stale = "Up next changed, try again") {
 function settle(body, done) {
   if (Array.isArray(body.queue)) applyQueue(body.queue);
   if (body.error) {
-    toast(body.stage === "start" ? "Queued, but couldn't start: " + body.error : "Queued " + body.queued + ", then stopped: " + body.error);
+    toast("Queued " + body.queued + ", then stopped: " + body.error);
     return false;
   }
   return done();
@@ -920,7 +911,7 @@ export const actions = {
   queueLast: (set, subject) => queueAction("last", set, subject, (what) => what + " added to Up next"),
   /** Make the set the whole of Up next; what plays keeps playing. Toast says "Up next replaced with <subject>". */
   replaceQueue: (set, subject) => queueAction("replace", set, subject, (what) => "Up next replaced with " + what),
-  /** Idle only: queue the set and start. The server answers 409 when something is loaded. Toast says "Playing <subject>"; no Undo (it would not stop the track). */
+  /** Play the set now, whether idle, playing, paused or previewing; Up next is kept behind it. Toast says "Playing <subject>"; no Undo (it could not un-cut the track). */
   async playNow(set, subject) {
     const ok = await queueAction("now", set, subject, (what) => "Playing " + what);
     refreshPlayer();
@@ -928,7 +919,7 @@ export const actions = {
   },
   /** Idle with a non-empty queue: start the queue. */
   async start() {
-    const body = await queueCall("/api/start", {});
+    const body = await queueCall("/api/start", {}, "Already playing");
     if (!body) return false;
     if (Array.isArray(body.queue)) applyQueue(body.queue);
     refreshPlayer();

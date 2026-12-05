@@ -88,6 +88,15 @@ pub enum Command {
     QueueReplace {
         entries: Vec<(ContentHash, SourceName)>,
     },
+    /// Play `entries` now on `deck`, in the order given, in one atomic request.
+    /// The deliberate exception that ends a preview (without going back); the
+    /// entries go in front of Up next (which is kept) and the first one cuts
+    /// off whatever is loaded, or starts playback when idle. An empty set is
+    /// refused before anything changes.
+    QueueNow {
+        deck: Deck,
+        entries: Vec<(ContentHash, SourceName)>,
+    },
     /// Pop from queue head, load on deck A, and start playing. Resumes a
     /// paused track instead; refused while previewing, whatever the queue
     /// holds ("Previewing: go back first").
@@ -126,7 +135,9 @@ impl Command {
             Command::Preview { hash, .. } => vec![hash],
             Command::QueueAppend { hash, .. } | Command::QueueNext { hash, .. } => vec![hash],
             Command::QueueRemove { hashes } => hashes.iter().collect(),
-            Command::QueueReplace { entries } => entries.iter().map(|(h, _)| h).collect(),
+            Command::QueueReplace { entries } | Command::QueueNow { entries, .. } => {
+                entries.iter().map(|(h, _)| h).collect()
+            }
             _ => Vec::new(),
         }
     }
@@ -253,6 +264,26 @@ mod tests {
         assert!(Command::QueueClear.check_canonical().is_ok());
         assert!(remove.check_canonical().is_err());
         assert!(Command::GetOutputStatus.hashes_held().is_empty());
+        let now = Command::QueueNow {
+            deck: Deck::A,
+            entries: vec![(a.clone(), SourceName::audio())],
+        };
+        assert_eq!(now.hashes_held(), vec![&a]);
+        assert!(now.check_canonical().is_err());
+    }
+
+    #[test]
+    fn queue_now_roundtrips() {
+        let now = Command::QueueNow {
+            deck: Deck::B,
+            entries: vec![(ContentHash::new("a"), SourceName::audio())],
+        };
+        let json = serde_json::to_string(&now).unwrap();
+        let decoded: Command = serde_json::from_str(&json).unwrap();
+        assert!(matches!(
+            decoded,
+            Command::QueueNow { deck: Deck::B, entries } if entries.len() == 1
+        ));
     }
 
     #[test]
