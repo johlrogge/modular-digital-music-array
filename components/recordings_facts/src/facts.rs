@@ -12,7 +12,7 @@ use crate::render_key::PartsKey;
 use crate::time::RecorderTime;
 use chrono::{DateTime, NaiveDate, Utc};
 use music_facts::{OpaqueValue, OpaqueValueError, ServiceKey, ServiceValue};
-use music_primitives::{CanonicalHash, PcmHash};
+use music_primitives::{CanonicalHash, CoverHash, PcmHash};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -365,11 +365,12 @@ impl RecordingsFact for RecordingDate {
     const KEY: &'static str = "recordings.date";
 }
 
-/// `recordings.cover`, about a recording: the hash of its cover image, a JPEG or PNG held under
-/// `covers/` (see `TakeLayout::cover`). Latest wins.
+/// `recordings.cover`, about a recording: the hash of its cover image, of any kind the cover
+/// store holds (ADR-042, `cover_store::CoverStore`). Latest wins. On the wire it is the plain
+/// `"sha256:…"` string it always was.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct RecordingCover(pub CanonicalHash);
+pub struct RecordingCover(pub CoverHash);
 
 impl RecordingsFact for RecordingCover {
     const KEY: &'static str = "recordings.cover";
@@ -745,7 +746,7 @@ mod tests {
             genre: Some(RecordingGenre::new("Techno").unwrap()),
             date: Some("2026-03-14".parse().unwrap()),
             description: Some(RecordingDescription::new("Two hours\nlive").unwrap()),
-            cover: Some(RecordingCover(hash("cd"))),
+            cover: Some(RecordingCover(hash("cd").into())),
         }
     }
 
@@ -835,6 +836,28 @@ mod tests {
         }
         let short = with_value(RecordingCover::KEY, json!("sha256:9fb4105e"));
         assert!(matches!(RecordingCover::decode(&short), Some(Err(_))));
+    }
+
+    #[test]
+    fn a_recordings_cover_fact_written_before_the_cover_store_still_decodes() {
+        // The value as prod holds it: the plain "sha256:" string of the image.
+        let written = format!("sha256:{}", "cd".repeat(32));
+        let line = with_value(RecordingCover::KEY, json!(written));
+        let decoded = RecordingCover::decode(&line).unwrap().unwrap();
+        assert_eq!(decoded, RecordingCover(hash("cd").into()));
+        assert_eq!(decoded.encode().unwrap().value.as_json(), &json!(written));
+    }
+
+    #[test]
+    fn a_cover_value_that_is_no_image_hash_is_an_error_not_none_when_decoded() {
+        let not_hex = format!("sha256:{}", "zz".repeat(32));
+        for bad in [json!(3), json!(null), json!(""), json!(not_hex)] {
+            let value = with_value(RecordingCover::KEY, bad.clone());
+            assert!(
+                matches!(RecordingCover::decode(&value), Some(Err(_))),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

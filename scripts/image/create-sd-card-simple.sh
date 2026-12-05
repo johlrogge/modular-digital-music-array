@@ -170,7 +170,9 @@ else
 fi
 
 # The beacon package must ship the xbps repo conf; fail loudly if it does not.
-if ! tar -tJf "$PLATFORMFS_TAR" | grep -q 'etc/xbps.d/10-mdma.conf'; then
+# Do not use grep -q here: it exits at the first match, tar dies of SIGPIPE,
+# and pipefail then fails the pipeline even though the file is present.
+if ! tar -tJf "$PLATFORMFS_TAR" | grep 'etc/xbps.d/10-mdma.conf' >/dev/null; then
     echo "Error: $PLATFORMFS_TAR does not contain etc/xbps.d/10-mdma.conf"
     echo "The beacon package installed into the platformfs is missing the repo conf."
     echo "Rebuild packages ('just pkg-build-all') and delete the cached platformfs tarball."

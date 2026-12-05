@@ -28,8 +28,13 @@ pub fn format_track_line(track: &TrackInfo) -> String {
 /// 2. ioctl via `terminal_size` — reads the actual PTY/terminal dimensions.
 /// 3. Hard-coded fallback of 80 — used in CI / piped contexts.
 pub fn terminal_width() -> usize {
+    terminal_width_given(std::env::var("COLUMNS").ok().as_deref())
+}
+
+/// [`terminal_width`] with the value of `$COLUMNS` given.
+fn terminal_width_given(columns: Option<&str>) -> usize {
     // Prefer $COLUMNS if explicitly set (e.g. in BDD tests)
-    if let Some(w) = std::env::var("COLUMNS").ok().and_then(|s| s.parse().ok()) {
+    if let Some(w) = columns.and_then(|s| s.parse().ok()) {
         return w;
     }
     // Query the actual terminal via ioctl
@@ -302,7 +307,7 @@ mod tests {
     use library_ipc_client::TrackInfo;
     use mdma_client::{Mark, MarkFilter, MarkWrite, Unmark};
 
-    use crate::output::terminal_width;
+    use crate::output::terminal_width_given;
 
     use track_formatter::render_for_user;
 
@@ -515,11 +520,7 @@ mod tests {
     #[test]
     fn terminal_width_reads_columns_env_var() {
         // When $COLUMNS is set to a valid integer, terminal_width() must return it.
-        // Hold the lock for the entire test to avoid racing with the fallback test.
-        let _guard = crate::test_support::env_lock();
-        std::env::set_var("COLUMNS", "75");
-        let w = terminal_width();
-        std::env::remove_var("COLUMNS");
+        let w = terminal_width_given(Some("75"));
         assert_eq!(
             w, 75,
             "terminal_width() should return the value of $COLUMNS"
@@ -530,9 +531,7 @@ mod tests {
     fn terminal_width_fallback_is_80_not_100() {
         // When $COLUMNS is absent and there is no real TTY (CI / piped),
         // terminal_width() must fall back to 80, not 100.
-        let _guard = crate::test_support::env_lock();
-        std::env::remove_var("COLUMNS");
-        let w = terminal_width();
+        let w = terminal_width_given(None);
         // In a CI environment there is no TTY, so terminal_size() returns None
         // and we must fall back to 80.  If there happens to be a TTY (rare in
         // tests) the result will be the actual terminal width, which is fine —

@@ -28,11 +28,6 @@ export function artBg(name) {
   return `${pat}, ${base}`;
 }
 
-/** URL of a track's cover. Only request it when the track has_cover. */
-export function coverUrl(hash) {
-  return `/cover/${encodeURIComponent(hash)}`;
-}
-
 /** Paint the placeholder onto an existing element. */
 export function setArt(el, name) {
   el.style.backgroundImage = artBg(name);
@@ -40,26 +35,26 @@ export function setArt(el, name) {
 }
 
 /**
- * Layer the real cover (track hash, or null for none) onto a sleeve element, replacing any cover
- * already there. If the image fails to load it removes itself and the placeholder shows.
+ * Layer the real cover (its URL, `coverUrlOf`, or null for none) onto a sleeve element, replacing
+ * any cover already there. If the image fails to load it removes itself and the placeholder shows.
  */
-export function setCover(el, hash) {
+export function setCover(el, url) {
   const old = el.querySelector("img");
   if (old) old.remove();
-  if (!hash) return;
-  el.appendChild(coverImg(hash, false));
+  if (!url) return;
+  el.appendChild(coverImg(url, false));
 }
 
 /** A cover <img> that removes itself if it fails to load, so the placeholder shows. */
-function coverImg(hash, lazy) {
-  const img = h("img", { src: coverUrl(hash), alt: "", loading: lazy ? "lazy" : null });
+function coverImg(url, lazy) {
+  const img = h("img", { src: url, alt: "", loading: lazy ? "lazy" : null });
   img.onerror = () => img.remove();
   return img;
 }
 
 /**
- * A sleeve element for `name`. With `opts.cover` (a track hash) a lazy <img> is layered on top;
- * with `opts.covers` (hashes of distinct albums) a 2x2 mosaic when there are MOSAIC of them, else
+ * A sleeve element for `name`. With `opts.cover` (a cover URL, `coverUrlOf`) a lazy <img> is layered on top;
+ * with `opts.covers` (URLs of distinct albums) a 2x2 mosaic when there are MOSAIC of them, else
  * the first alone. An image that fails to load removes itself and the placeholder shows.
  */
 export function art(name, opts = {}) {
@@ -68,8 +63,8 @@ export function art(name, opts = {}) {
   const e = h("div", { class: "art" + (opts.round ? " round" : "") + (mosaic ? " mosaic" : ""), "aria-hidden": "true" });
   setArt(e, name);
   // A mosaic cell keeps its place (class q1..q4, see app.css) if another fails and removes itself.
-  (mosaic ? covers.slice(0, MOSAIC) : covers.slice(0, 1)).forEach((hash, i) => {
-    const img = coverImg(hash, true);
+  (mosaic ? covers.slice(0, MOSAIC) : covers.slice(0, 1)).forEach((url, i) => {
+    const img = coverImg(url, true);
     if (mosaic) img.className = "q" + (i + 1);
     e.appendChild(img);
   });

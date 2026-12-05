@@ -416,9 +416,9 @@ pub enum SyncOutcome {
 // The store
 // ---------------------------------------------------------------------------
 
-/// `dirs::cache_dir()/mdma/nodes`, where every node's replica lives.
-pub fn default_nodes_dir() -> Option<PathBuf> {
-    dirs::cache_dir().map(|d| d.join("mdma").join("nodes"))
+/// `<cache>/mdma/nodes`: where every node's replica lives under the cache directory `cache`.
+pub fn nodes_dir_in(cache: &Path) -> PathBuf {
+    cache.join("mdma").join("nodes")
 }
 
 /// Held for the duration of a sync or reset; dropping it releases the lock.
@@ -887,6 +887,14 @@ mod tests {
     use super::*;
     use crate::test_support::{FakeNode, Request};
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn nodes_dir_in_puts_the_replicas_under_mdma_in_the_cache_directory() {
+        assert_eq!(
+            nodes_dir_in(Path::new("/cache")),
+            PathBuf::from("/cache/mdma/nodes")
+        );
+    }
 
     trait SyncFrom {
         fn sync(&self, replica: &Replica, now: u64) -> Result<SyncOutcome, ReplicaError>;

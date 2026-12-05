@@ -10,13 +10,39 @@
 // depending on the crates that define them.
 pub use audio_transcoder::ExportFormat;
 use chrono::{DateTime, Utc};
-use music_primitives::{CanonicalHash, RecordingId};
+use music_primitives::{CanonicalHash, CoverHash, RecordingId};
 pub use playback_primitives::{Gain, Normalize};
 pub use recordings_facts::{ExportKey, RecordingMetadata, StoredAs, TakeName};
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 use storage_primitives::ByteSize;
 use thiserror::Error;
 pub use usb_protocol::{DeviceId, DeviceRef};
+
+// The three budgets below are stated to the gateway with the request (`reply_within_ms`), which
+// clamps them to `MAX_SOURCE_REPLY`. A client that gives up does not cancel the write, so every
+// write behind them must stay idempotent.
+
+/// How long the recordings source may take to write the facts of a `SetMetadata`. The source asks
+/// the library for the recordings and then writes the batch, each a request that may take the
+/// library's 60 s (`REQUEST_TIMEOUT` in mdma-usb), so this is twice that. Asking again after a
+/// timeout is harmless: each fact is latest-wins, so the same fields fold to what once did.
+pub const SET_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How long the recordings source may take to answer a `StartRender`. It answers at once, but the
+/// first look at a recording asks the library.
+pub const RENDER_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long the recordings source may take to move a recording to the bin or restore it: it asks
+/// the library for both lists and then writes a fact, each a request that may take the library's
+/// 60 s. Asking again is harmless: a recording that is binned is not binned twice, and restoring
+/// one that is back says so.
+pub const BIN_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How long a purge may take: the node deletes the files, then answers (a bin of hours of audio
+/// is tens of gigabytes), after the library's reads and a fact write. Asking again finishes
+/// whatever a purge left behind.
+pub const PURGE_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// A take goes over the wire as its file name (`260302_0090.wav`), like every other take
 /// reference of this protocol, and is read with or without `.wav`.
@@ -368,7 +394,7 @@ pub enum RenderError {
     PartNotReady { take: CanonicalHash, reason: String },
     /// The recording's cover names an image the node does not hold.
     #[error("the node holds no cover image {hash}")]
-    CoverNotFound { hash: CanonicalHash },
+    CoverNotFound { hash: CoverHash },
     #[error(
         "{format} files cannot carry a cover image; take the cover off or choose another format"
     )]
@@ -470,7 +496,7 @@ pub enum MetadataError {
     NothingToSet,
     /// The cover's hash names no image the node holds: it was never uploaded, or is gone.
     #[error("the node holds no cover image {hash}; upload it first")]
-    CoverNotFound { hash: CanonicalHash },
+    CoverNotFound { hash: CoverHash },
     #[error("the library refused or could not be reached: {message}")]
     Library { message: String },
 }
@@ -934,7 +960,7 @@ mod tests {
             },
             RecordingsResponse::MetadataRefused {
                 error: MetadataError::CoverNotFound {
-                    hash: CanonicalHash::from_sha256([0xcd; 32]),
+                    hash: CoverHash::from(CanonicalHash::from_sha256([0xcd; 32])),
                 },
             },
             RecordingsResponse::MetadataRefused {
@@ -1441,7 +1467,9 @@ mod tests {
                 take: take.clone(),
                 reason: "it is stored as a WAV".into(),
             },
-            RenderError::CoverNotFound { hash: take },
+            RenderError::CoverNotFound {
+                hash: CoverHash::from(CanonicalHash::from_sha256([2; 32])),
+            },
             RenderError::CoverUnsupported {
                 format: "wav".into(),
             },

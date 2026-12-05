@@ -1056,12 +1056,13 @@ mod tests {
         let (rig, supervisor, id) = rig_with_a_purged_recording();
         let handlers = RecordingsHandlers {
             imports: supervisor,
-            metadata: MetadataWriter::new(rig.library.clone(), rig.layout()),
+            metadata: MetadataWriter::new(rig.library.clone(), rig.covers()),
             bin: RecordingBin::new(rig.library.clone(), rig.layout(), Arc::clone(&rig.slot)),
             renders: RenderSupervisor::new(
                 Arc::new(crate::render::RenderJob::new(
                     rig.library.clone(),
                     rig.layout(),
+                    rig.covers(),
                     crate::render::testing::quiet(),
                 )),
                 Arc::clone(&rig.slot),

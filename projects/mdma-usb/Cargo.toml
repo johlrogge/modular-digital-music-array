@@ -14,6 +14,7 @@ admin-ipc-protocol = { workspace = true }
 audio-transcoder = { workspace = true }
 background-priority = { workspace = true }
 chrono = { workspace = true }
+cover-store = { workspace = true }
 device-registry = { workspace = true }
 libc = { workspace = true }
 library-ipc-client = { workspace = true }
@@ -43,6 +44,8 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 usb-protocol = { workspace = true }
+# used from S3 (AdoptCapture); listed early so dev builds/tests it
+wav-parts = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]

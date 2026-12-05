@@ -166,14 +166,16 @@ fn main() -> std::process::ExitCode {
     let needed_by = ctx::needed_by(command.as_ref().map(|ran| ran.path.as_slice()));
     // The node is resolved once, on first use, so only commands that talk to
     // one resolve it.
+    // The environment is read once, here.
+    let env = mdma_client::ClientEnv::from_process();
     let code = app().run_with_args(args, |globals| {
-        Ok(Ctx::needed_by(needed_by.clone(), globals))
+        Ok(Ctx::needed_by(needed_by.clone(), globals, env.clone()))
     });
     // Once, here, for every command that ran (any exit code but 2, a usage error):
     // start a detached sync if the replica is stale or the command wrote. It never
     // waits, and never runs inside a command.
     if let (true, Some(command)) = (code != 2, command) {
-        background::after_command(&command);
+        background::after_command(&command, &env);
     }
     std::process::ExitCode::from(code)
 }
@@ -251,63 +253,24 @@ mod tests {
         assert!(!text.contains("[<HASH|->]"), "{text}");
     }
 
-    fn given(args: &[&str]) -> bool {
-        let (globals, _) = parse_cli(args).expect("valid args");
-        Ctx::with_target(globals, node_discovery::Target::LocalIpc)
-            .node()
-            .sockets_given()
-    }
-
     #[test]
-    fn explicit_sockets_are_detected_from_flags_and_environment() {
-        // One test, because it touches process-wide environment variables.
-        let _env = crate::test_support::env_lock();
-        std::env::remove_var("MDMA_LIBRARY_SOCKET");
-        std::env::remove_var("MDMA_PLAYBACK_SOCKET");
-
-        assert!(!given(&["ping"]), "defaults are not explicit");
-        assert!(given(&["--socket", "ipc:///tmp/lib.sock", "ping"]));
-        assert!(given(&["--playback-socket", "ipc:///tmp/pb.sock", "ping"]));
-
-        // The sources directory says nothing about library/playback.
-        assert!(!given(&["--sources-dir", "/tmp/sources", "ping"]));
-        std::env::set_var("MDMA_SOURCES_DIR", "/tmp/sources");
-        assert!(!given(&["ping"]));
-        std::env::remove_var("MDMA_SOURCES_DIR");
-
-        std::env::set_var("MDMA_LIBRARY_SOCKET", "ipc:///tmp/lib.sock");
-        assert!(given(&["ping"]), "an environment override counts");
-        std::env::set_var("MDMA_LIBRARY_SOCKET", "");
-        assert!(
-            !given(&["ping"]),
-            "an empty variable is unset, like MDMA_NODE"
-        );
-        std::env::remove_var("MDMA_LIBRARY_SOCKET");
-
-        std::env::set_var("MDMA_PLAYBACK_SOCKET", "ipc:///tmp/pb.sock");
-        assert!(given(&["ping"]));
-        std::env::set_var("MDMA_PLAYBACK_SOCKET", "");
-        assert!(
-            !given(&["ping"]),
-            "an empty variable is unset, like MDMA_NODE"
-        );
-        std::env::remove_var("MDMA_PLAYBACK_SOCKET");
-    }
-
-    #[test]
-    fn node_flag_does_not_read_the_environment() {
-        // MDMA_NODE is read separately so --node and the env var can be told apart.
-        // One test, because it touches a process-wide environment variable (which
-        // devenv sets, so it is put back).
-        let _env = crate::test_support::env_lock();
-        let original = std::env::var_os("MDMA_NODE");
-        std::env::set_var("MDMA_NODE", "envhost");
-        let (globals, _) = parse_cli(&["node", "show"]).expect("valid args");
-        match original {
-            Some(value) => std::env::set_var("MDMA_NODE", value),
-            None => std::env::remove_var("MDMA_NODE"),
-        }
-        assert!(globals.node.0.is_none());
+    fn socket_flags_are_parsed_as_options() {
+        // A flag wins over any variable, so the environment cannot change these.
+        let socket = parse_cli(&["--socket", "ipc:///tmp/lib.sock", "ping"])
+            .expect("valid args")
+            .0
+            .socket;
+        assert_eq!(socket.0.as_deref(), Some("ipc:///tmp/lib.sock"));
+        let playback = parse_cli(&["--playback-socket", "ipc:///tmp/pb.sock", "ping"])
+            .expect("valid args")
+            .0
+            .playback_socket;
+        assert_eq!(playback.0.as_deref(), Some("ipc:///tmp/pb.sock"));
+        let sources = parse_cli(&["--sources-dir", "/tmp/sources", "ping"])
+            .expect("valid args")
+            .0
+            .sources_dir;
+        assert_eq!(sources.0, Some(std::path::PathBuf::from("/tmp/sources")));
     }
 
     #[test]
@@ -622,55 +585,17 @@ mod tests {
     }
 
     #[test]
-    fn node_select_completes_the_remembered_node() {
-        use node_discovery::{cache, NodeCache};
-        // One test, because it touches a process-wide environment variable.
-        let _env = crate::test_support::env_lock();
-        let config = tempfile::tempdir().expect("temp dir");
-        let original = std::env::var_os("XDG_CONFIG_HOME");
-        std::env::set_var("XDG_CONFIG_HOME", config.path());
-
-        let empty = complete(&["node", "select", ""]);
-        let node = NodeCache {
-            id: "abc123".into(),
-            name: "mdma-johlyroger".into(),
-            host: "mdma-johlyroger.local".into(),
-            ip: std::net::Ipv4Addr::new(192, 168, 0, 9),
-            port: 5555,
-        };
-        cache::save(&cache::default_path().expect("config dir"), &node).expect("saved");
-        let all = complete(&["node", "select", ""]);
-        let by_prefix = complete(&["node", "select", "mdma-j"]);
-        let none = complete(&["node", "select", "zzz"]);
-        let flag = complete(&["--node", "mdma-johlyroger.l"]);
-
-        match original {
-            Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
-            None => std::env::remove_var("XDG_CONFIG_HOME"),
-        }
-        assert!(empty.is_empty(), "no remembered node: {empty:?}");
-        for offered in ["mdma-johlyroger", "abc123", "mdma-johlyroger.local"] {
-            assert!(all.iter().any(|c| c == offered), "{offered} in {all:?}");
-        }
-        assert_eq!(by_prefix.len(), 2, "{by_prefix:?}");
-        assert!(none.is_empty(), "{none:?}");
-        assert_eq!(flag, ["mdma-johlyroger.local"]);
-    }
-
-    #[test]
     fn fact_retract_origin_and_subscribe_topic_complete_their_known_values() {
-        // Origins also come from the replica, which no test may read.
-        let _lock = crate::test_support::env_lock();
-        let mut env = crate::test_support::EnvVars::default();
-        env.set("XDG_CACHE_HOME", "");
-        assert_eq!(
-            complete(&["fact", "retract", "--origin", ""]),
-            ["User", "Rekordbox", "Upload"]
-        );
-        assert_eq!(
-            complete(&["fact", "retract", "--origin", "Re"]),
-            ["Rekordbox"]
-        );
+        // Origins also come from the replica: none, in an environment with nowhere.
+        let env = mdma_client::ClientEnv::nowhere();
+        let origins = |typed: &str| -> Vec<String> {
+            fact::complete_origins_in(&env, typed)
+                .into_iter()
+                .map(|(origin, _)| origin)
+                .collect()
+        };
+        assert_eq!(origins(""), ["User", "Rekordbox", "Upload"]);
+        assert_eq!(origins("Re"), ["Rekordbox"]);
         assert_eq!(
             complete(&["subscribe", "--topic", "playback/track_s"]),
             ["playback/track_started", "playback/track_stopped"]
@@ -679,25 +604,25 @@ mod tests {
 
     #[test]
     fn source_names_complete_from_the_local_sources_directory() {
-        let _lock = crate::test_support::env_lock();
         let dir = tempfile::tempdir().expect("temp dir");
         for file in ["bandcamp.sock", "beatport.sock", "notes.txt"] {
             std::fs::write(dir.path().join(file), b"").expect("file");
         }
-        // An empty cache and node file, so the user's own replica is not read.
-        let empty = tempfile::tempdir().expect("temp dir");
-        let (by_prefix, narrowed) = {
-            let mut env = crate::test_support::EnvVars::default();
-            env.set("MDMA_SOURCES_DIR", dir.path());
-            env.set("XDG_CACHE_HOME", empty.path().join("cache"));
-            env.set("XDG_CONFIG_HOME", empty.path().join("config"));
-            (complete(&["source", "b"]), complete(&["source", "ban"]))
+        // Only the sources directory, as `MDMA_SOURCES_DIR` would name it: the
+        // replica's sources are not read.
+        let env = mdma_client::ClientEnv {
+            sources_dir: Some(dir.path().into()),
+            ..mdma_client::ClientEnv::nowhere()
         };
-        assert!(by_prefix.contains(&"bandcamp".to_string()), "{by_prefix:?}");
-        assert!(by_prefix.contains(&"beatport".to_string()), "{by_prefix:?}");
-        assert!(!by_prefix.contains(&"notes".to_string()), "{by_prefix:?}");
-        assert!(narrowed.contains(&"bandcamp".to_string()), "{narrowed:?}");
-        assert!(!narrowed.contains(&"beatport".to_string()), "{narrowed:?}");
+        let names = |typed: &str| -> Vec<String> {
+            crate::source::local_sources(&env, typed)
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect()
+        };
+        let (by_prefix, narrowed) = (names("b"), names("ban"));
+        assert_eq!(by_prefix, ["bandcamp", "beatport"]);
+        assert_eq!(narrowed, ["bandcamp"]);
     }
 
     #[test]

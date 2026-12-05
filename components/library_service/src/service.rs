@@ -101,10 +101,9 @@ pub struct LibraryService {
     ///
     /// Lock order: `retire_gate` -> `cursor` -> `tracks` -> `fact_index` ->
     /// `content_hashes`; `event_cursor` -> `tracks` -> `lineage`
-    /// (`refresh_lineage`). The archiving of a retired file asks whether a cover is
-    /// still shown (`cover_art_in_use`) while it holds `retire_gate`, so
-    /// `retire_gate` -> `event_cursor` -> `tracks` -> `lineage` is an edge too: no
-    /// path takes `retire_gate` inside `event_cursor` or `tracks`.
+    /// (`refresh_lineage`). The cover hash migration refreshes the lineage before it
+    /// takes `retire_gate`, per write, and never inside `event_cursor` or `tracks`, so
+    /// no path takes `retire_gate` inside either.
     ///
     /// Covers: `tracks` -> `album_cover_cache` (nothing taken while holding it;
     /// `drop_non_live` takes it inside `content_hashes`, `refresh_lineage` takes it
@@ -134,7 +133,9 @@ pub struct LibraryService {
     /// Whether the last `refresh_lineage` read to the end of the stream. False until the
     /// first one: the lineage is then not known to be current. It says nothing about
     /// facts written since: a caller that needs the lineage to include a write
-    /// (`cover_art_in_use`) must have refreshed after it. Stored with `tracks` held and
+    /// must have refreshed after it. Its one consumer is the cover hash migration's heir
+    /// gate (`migrate_cover_hashes_with`): heirs are stated from the inherited covers only
+    /// while it is true, and counted `deferred` otherwise. Stored with `tracks` held and
     /// loaded with `tracks` held, so it is read together with the tracks it describes.
     lineage_current: AtomicBool,
     /// Address of the ACID request socket (used by background subscriber thread).
@@ -206,6 +207,10 @@ pub struct LibraryService {
     /// winner's facts, to inject a concurrent change at that point.
     #[cfg(test)]
     merge_pre_write_hook: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// Test-only: called by `extract_missing_covers` with each track after the scan and
+    /// before the retire gate is taken for its extraction, to inject a concurrent retire.
+    #[cfg(test)]
+    cover_pre_write_hook: Mutex<Option<CoverWriteHook>>,
     /// Test-only: called by `merge_group` with the loser after its merge and before
     /// the retire gate is taken to archive the loser's files, to inject a concurrent
     /// change (a re-ingest) in that window.
@@ -215,6 +220,14 @@ pub struct LibraryService {
     /// takes the retire gate to write, to inject a concurrent merge in that window.
     #[cfg(test)]
     duplicate_pre_write_hook: Mutex<Option<IdentityWriteHook>>,
+    /// Test-only: called by the cover sweep with the archived path of a file right after it
+    /// was moved there and before it is looked at again, to inject a concurrent `put`.
+    #[cfg(test)]
+    cover_sweep_moved_hook: Mutex<Option<CoverSweepHook>>,
+    /// Test-only: called by the cover sweep after it refreshed the lineage and before it reads
+    /// the tracks, to inject a concurrent change in that window.
+    #[cfg(test)]
+    cover_sweep_refreshed_hook: Mutex<Option<CoverSweepRefreshedHook>>,
 }
 
 impl Drop for LibraryService {
@@ -360,10 +373,22 @@ fn commit_playlist(path: &std::path::Path, planned: playlist_edit::Planned) -> L
 #[cfg(test)]
 type IdentityWriteHook = Box<dyn Fn(&LibraryService, &ContentHash) + Send + Sync>;
 
+#[cfg(test)]
+type CoverSweepHook = Box<dyn Fn(&Path) + Send + Sync>;
+
+#[cfg(test)]
+type CoverSweepRefreshedHook = Box<dyn Fn(&LibraryService) + Send + Sync>;
+
+#[cfg(test)]
+type CoverWriteHook = Box<dyn Fn(&LibraryService, &ContentHash) + Send + Sync>;
+
 mod backfill;
 mod conversion;
 #[cfg(test)]
 mod conversion_tests;
+mod cover_sweep;
+#[cfg(test)]
+mod cover_sweep_tests;
 #[cfg(test)]
 mod cover_tests;
 mod dedup;
@@ -398,11 +423,12 @@ type RetireGuard<'a> = std::sync::MutexGuard<'a, RetireToken>;
 type PlaylistsGuard<'a> = std::sync::MutexGuard<'a, PlaylistsToken>;
 
 /// The files a retired track owned, relative to `music_dir`. Captured before the
-/// retire removes the track's index entry.
+/// retire removes the track's index entry. Its cover files are not among them: a cover
+/// may be the image of any number of tracks (ADR-042), so retiring one says nothing about
+/// whether it is unused.
 #[derive(Debug, Default)]
 struct RetiredFiles {
     blob: Option<PathBuf>,
-    cover_art: Option<PathBuf>,
 }
 
 /// What `merge_into` did.
@@ -429,6 +455,16 @@ impl BatchWriter<'_> {
         let written = self.client.write_music_facts(hash, facts)?;
         self.wrote.set(true);
         Ok(written)
+    }
+
+    fn retract_music_facts(
+        &self,
+        hash: &ContentHash,
+        facts: &[(MusicValue, music_facts::FactSource)],
+    ) -> Result<usize, acid_client::ClientError> {
+        let retracted = self.client.retract_music_facts(hash, facts)?;
+        self.wrote.set(true);
+        Ok(retracted)
     }
 }
 
@@ -478,6 +514,8 @@ struct CoverSummary {
     extracted: usize,
     /// The blob has no usable picture; nothing changed
     no_art: usize,
+    /// The blob's picture is not a JPEG, PNG, GIF or WebP by its first bytes; nothing changed
+    unknown_kind: usize,
     failed: usize,
 }
 
@@ -488,16 +526,146 @@ impl CoverSummary {
             repaired = self.repaired,
             extracted = self.extracted,
             no_art = self.no_art,
+            unknown_kind = self.unknown_kind,
             failed = self.failed,
             "Cover heal complete"
         );
     }
 }
 
+/// What the cover hash migration (ADR-042 §5) did, per live track.
+#[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
+struct CoverMigration {
+    /// Own cover file read, put in the store, `CoverArt` asserted
+    migrated: usize,
+    /// No cover of its own: the hash of the cover inherited along `Replaces` asserted as its own
+    heirs: usize,
+    /// Own cover file gone: re-extracted from the blob, put, `CoverArt` asserted
+    re_extracted: usize,
+    /// An image that is not a JPEG, PNG, GIF or WebP by its first bytes: no `CoverArt`
+    unknown_kind: usize,
+    /// No image to be found for a track that names one (or its blob is unknown): nothing
+    /// written. A final state, reported for people: there is nothing to migrate.
+    no_art: usize,
+    /// Tracks that state their cover by hash already
+    already_done: usize,
+    /// Could not be read, stored or written; tried again at the next start
+    failed: usize,
+    /// Heirs left for the next start because the lineage was not read to the end
+    deferred: usize,
+}
+
+impl CoverMigration {
+    /// The tracks a next start will try again: what S2c's "zero unmigrated" gate asks to be
+    /// zero (`failed` and `deferred`). `no_art` and `unknown_kind` are final, not retried
+    /// into a `CoverArt`: they are listed for people to decide on.
+    fn unmigrated(&self) -> usize {
+        self.failed + self.deferred
+    }
+
+    fn log(&self) {
+        tracing::info!(
+            migrated = self.migrated,
+            heirs = self.heirs,
+            re_extracted = self.re_extracted,
+            unknown_kind = self.unknown_kind,
+            no_art = self.no_art,
+            already_done = self.already_done,
+            failed = self.failed,
+            deferred = self.deferred,
+            unmigrated = self.unmigrated(),
+            "Cover hash migration complete"
+        );
+    }
+
+    fn count(&mut self, outcome: &MigrationOutcome) {
+        match outcome {
+            MigrationOutcome::AlreadyDone => self.already_done += 1,
+            MigrationOutcome::Nothing => {}
+            MigrationOutcome::Deferred => self.deferred += 1,
+            MigrationOutcome::State(_, MigrationKind::Migrated) => self.migrated += 1,
+            MigrationOutcome::State(_, MigrationKind::ReExtracted) => self.re_extracted += 1,
+            MigrationOutcome::State(_, MigrationKind::Heir) => self.heirs += 1,
+            MigrationOutcome::NoArt => self.no_art += 1,
+            MigrationOutcome::UnknownKind => self.unknown_kind += 1,
+            MigrationOutcome::Failed => self.failed += 1,
+        }
+    }
+}
+
+/// A live track as the cover hash migration sees it.
+struct MigrationCandidate {
+    hash: ContentHash,
+    blob: PathBuf,
+    own_path: Option<PathBuf>,
+    inherited_path: Option<PathBuf>,
+    inherited: Option<cover_store::CoverHash>,
+    /// The track states its cover by hash already.
+    stated: bool,
+}
+
+/// How a track's `CoverArt` came to be stated.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum MigrationKind {
+    Migrated,
+    ReExtracted,
+    Heir,
+}
+
+/// What the migration decided for one track (the facts are written by the caller).
+#[derive(Debug, PartialEq, Eq)]
+enum MigrationOutcome {
+    AlreadyDone,
+    /// No cover of its own and none inherited: the cover heal's business.
+    Nothing,
+    /// An heir, and the lineage is not known: left for the next start.
+    Deferred,
+    /// State this image as the track's own cover.
+    State(cover_store::CoverHash, MigrationKind),
+    NoArt,
+    UnknownKind,
+    Failed,
+}
+
+/// A cover file of a fact, read.
+enum CoverFile {
+    Bytes(Vec<u8>),
+    /// Not there or empty: the only states in which an image may be extracted again.
+    Gone,
+    /// Anything else (not a file, a read error): left alone.
+    Unreadable,
+}
+
+/// The cover picture of a blob.
+enum CoverImage {
+    Found(cover_store::CoverKind, Vec<u8>),
+    /// The blob has no picture.
+    NoArt,
+    /// The picture is not a JPEG, PNG, GIF or WebP by its first bytes.
+    UnknownKind,
+}
+
+/// A cover image that was put in the cover store and written to the legacy `cover-art/`.
+struct StoredCoverArt {
+    /// Relative to the music dir: the `CoverArtPath` fact's value.
+    path: PathBuf,
+    hash: cover_store::CoverHash,
+}
+
+/// What looking for the cover of a blob came to.
+enum CoverExtraction {
+    Stored(StoredCoverArt),
+    /// The blob has no picture.
+    NoArt,
+    /// The picture is of no kind a cover may be: it is not stored.
+    UnknownKind,
+}
+
 /// The outcome of repairing one cover file.
 enum CoverRepair {
     Repaired,
     NoArt,
+    UnknownKind,
     Failed,
 }
 
@@ -645,6 +813,28 @@ fn retry_while_unreachable<T>(
     )
 }
 
+/// Move `<music>/recordings/covers` into the cover store (`<music>/covers`) and log what was
+/// done (ADR-042). Files that do not hash to their name stay where they are and are warned of;
+/// nothing here fails the start. Running it again finds nothing to do.
+fn adopt_recordings_covers(music_dir: &Path) {
+    let legacy = music_dir.join("recordings").join("covers");
+    let report = cover_store::CoverStore::under_music(music_dir).adopt_dir(&legacy);
+    tracing::info!(
+        adopted = report.adopted,
+        deduplicated = report.deduplicated,
+        mismatched = report.mismatched.len(),
+        failed = report.failed.len(),
+        legacy = %legacy.display(),
+        "Adopted the recordings covers into the cover store"
+    );
+    for path in &report.mismatched {
+        tracing::warn!(path = %path.display(), "Cover does not hash to its name; left where it is");
+    }
+    for (path, error) in &report.failed {
+        tracing::warn!(path = %path.display(), %error, "Cover could not be adopted");
+    }
+}
+
 impl LibraryService {
     /// Create a new library service. `version` is the release version of the binary
     /// hosting it (ADR-020).
@@ -769,10 +959,21 @@ impl LibraryService {
             #[cfg(test)]
             merge_pre_write_hook: Mutex::new(None),
             #[cfg(test)]
+            cover_pre_write_hook: Mutex::new(None),
+            #[cfg(test)]
             merge_pre_archive_hook: Mutex::new(None),
             #[cfg(test)]
             duplicate_pre_write_hook: Mutex::new(None),
+            #[cfg(test)]
+            cover_sweep_moved_hook: Mutex::new(None),
+            #[cfg(test)]
+            cover_sweep_refreshed_hook: Mutex::new(None),
         });
+
+        // The covers of recordings now live in the shared cover store (ADR-042); the ones
+        // mdma-usb and the console kept under `recordings/covers` move in before anything is
+        // answered, so a `recordings.cover` fact never names a file that is in neither place.
+        adopt_recordings_covers(&service.music_dir);
 
         // Backfill Format facts for tracks that don't have one yet
         service.backfill_format_facts(&loaded.has_format);
@@ -784,18 +985,18 @@ impl LibraryService {
         // may rely on those facts existing once the service is up. Repairing the files
         // that went missing writes no fact and opens one blob per cover (some hundreds
         // after a lost cover dir), so it runs on a thread and needs no ACID client.
-        let scan = service.scan_covers();
-        let mut summary = CoverSummary {
-            present: scan.present,
-            failed: scan.failed,
-            ..CoverSummary::default()
-        };
-        service.extract_missing_covers(&service.acid_client, &scan.missing, &mut summary);
+        //
+        // After the extraction, every track's cover is stated by hash (ADR-042 §5): the
+        // migration runs after it, so an heir that has art of its own is stated once, by
+        // the extraction, and not first by the inherited hash and then replaced.
+        let (mut summary, migration, dangling) =
+            service.state_covers_at_start(&service.acid_client);
+        migration.log();
         let worker = Arc::clone(&service);
         let spawned = std::thread::Builder::new()
             .name("cover-repair".into())
             .spawn(move || {
-                worker.repair_dangling_covers(&scan.dangling, &mut summary);
+                worker.repair_dangling_covers(&dangling, &mut summary);
                 summary.log();
             });
         if let Err(e) = spawned {
@@ -1043,15 +1244,9 @@ impl LibraryService {
         tracing::info!(backfilled, "Format fact backfill complete");
     }
 
-    /// Map MIME type to file extension for cover art images.
-    fn mime_to_ext(mime: &str) -> Option<&'static str> {
-        match mime {
-            "image/jpeg" => Some("jpg"),
-            "image/png" => Some("png"),
-            "image/gif" => Some("gif"),
-            "image/webp" => Some("webp"),
-            _ => None,
-        }
+    /// The cover store of this library: `<music>/covers`.
+    fn cover_store(&self) -> cover_store::CoverStore {
+        cover_store::CoverStore::under_music(&self.music_dir)
     }
 
     /// The picture to show for an audio file: the front cover, else the first one.
@@ -1065,6 +1260,27 @@ impl LibraryService {
             .position(|p| p.picture_type == PictureType::CoverFront)
             .unwrap_or(0);
         Ok((best < pictures.len()).then(|| pictures.swap_remove(best)))
+    }
+
+    /// The image to use as the cover of an audio file, of the kind its first bytes say (not
+    /// the MIME type of the tag). The one place a picture is taken out of a blob: the
+    /// extraction at ingest and in the heal, the file repair and the migration all use it.
+    /// `Err` when the blob cannot be read.
+    fn extract_cover_image(blob_path: &Path) -> Result<CoverImage, String> {
+        let Some(picture) = Self::best_cover_picture(blob_path)? else {
+            return Ok(CoverImage::NoArt);
+        };
+        Ok(match cover_store::CoverKind::detect(&picture.data) {
+            Some(kind) => CoverImage::Found(kind, picture.data),
+            None => {
+                tracing::warn!(
+                    blob = %blob_path.display(),
+                    mime = %picture.mime_type,
+                    "Embedded picture is not a JPEG, PNG, GIF or WebP; no cover"
+                );
+                CoverImage::UnknownKind
+            }
+        })
     }
 
     /// Store a cover image at `path` (directory created if need be). Atomic with a
@@ -1083,18 +1299,19 @@ impl LibraryService {
     /// its type does not match the extension (the blob is what the original was
     /// extracted from, so it does not in practice): a new path would need a new fact.
     fn repair_cover_file(blob_abs: &Path, cover_abs: &Path) -> CoverRepair {
-        match Self::best_cover_picture(blob_abs) {
-            Ok(Some(picture)) => match Self::store_cover_file(cover_abs, &picture.data) {
+        match Self::extract_cover_image(blob_abs) {
+            Ok(CoverImage::Found(_, data)) => match Self::store_cover_file(cover_abs, &data) {
                 Ok(()) => CoverRepair::Repaired,
                 Err(e) => {
                     tracing::warn!(error = %e, path = %cover_abs.display(), "Failed to write repaired cover");
                     CoverRepair::Failed
                 }
             },
-            Ok(None) => {
+            Ok(CoverImage::NoArt) => {
                 tracing::info!(blob = %blob_abs.display(), cover = %cover_abs.display(), "Cover file is missing and the blob has no embedded picture; fact left alone");
                 CoverRepair::NoArt
             }
+            Ok(CoverImage::UnknownKind) => CoverRepair::UnknownKind,
             Err(e) => {
                 tracing::warn!(error = %e, blob = %blob_abs.display(), "Cannot read the blob to repair its cover");
                 CoverRepair::Failed
@@ -1102,55 +1319,108 @@ impl LibraryService {
         }
     }
 
-    /// Extract the best available picture from an audio file and write it to cover-art storage.
-    ///
-    /// Returns the relative path (e.g. `cover-art/<hash>.jpg`) on success, or `None` if no
-    /// picture is present or writing fails.
-    fn extract_and_store_cover_art(
-        &self,
-        blob_path: &Path,
-        content_hash: &ContentHash,
-    ) -> Option<PathBuf> {
-        self.try_extract_and_store_cover_art(blob_path, content_hash)
-            .ok()
-            .flatten()
-    }
-
-    /// [`extract_and_store_cover_art`](Self::extract_and_store_cover_art) telling "no
-    /// (usable) picture" (`Ok(None)`) from a failure (`Err`).
+    /// Extract the best available picture from an audio file, put it in the cover store
+    /// and write it to the legacy cover-art storage (`cover-art/<track hash>.<ext>`, which
+    /// old replicas read until ADR-042 step S2c). The kind of the image is told by its first
+    /// bytes, not by the MIME type the tag claims. A failure to read or write is `Err`; a
+    /// picture of no cover kind is [`CoverExtraction::UnknownKind`] and nothing is stored.
     fn try_extract_and_store_cover_art(
         &self,
         blob_path: &Path,
         content_hash: &ContentHash,
-    ) -> Result<Option<PathBuf>, ()> {
-        let picture = match Self::best_cover_picture(blob_path) {
-            Ok(Some(p)) => p,
-            Ok(None) => return Ok(None),
+    ) -> Result<CoverExtraction, ()> {
+        let (kind, data) = match Self::extract_cover_image(blob_path) {
+            Ok(CoverImage::Found(kind, data)) => (kind, data),
+            Ok(CoverImage::NoArt) => return Ok(CoverExtraction::NoArt),
+            Ok(CoverImage::UnknownKind) => return Ok(CoverExtraction::UnknownKind),
             Err(e) => {
                 tracing::debug!(error = %e, "Failed to extract pictures from blob");
                 return Err(());
             }
         };
 
-        let Some(ext) = Self::mime_to_ext(&picture.mime_type) else {
-            return Ok(None);
-        };
+        let stored = self.cover_store().put(&data).map_err(|e| {
+            tracing::warn!(error = %e, "Failed to put cover art in the cover store");
+        })?;
 
         let hash_clean = content_hash
             .as_str()
             .strip_prefix("sha256:")
             .unwrap_or(content_hash.as_str());
-        let filename = format!("{}.{}", hash_clean, ext);
+        let filename = format!("{}.{}", hash_clean, kind.extension());
         let rel_path = PathBuf::from("cover-art").join(&filename);
         let abs_path = self.music_dir.join(&rel_path);
 
-        if let Err(e) = Self::store_cover_file(&abs_path, &picture.data) {
+        if let Err(e) = Self::store_cover_file(&abs_path, &data) {
             tracing::warn!(error = %e, path = %abs_path.display(), "Failed to write cover art");
             return Err(());
         }
 
         tracing::debug!(path = %rel_path.display(), "Stored cover art");
-        Ok(Some(rel_path))
+        Ok(CoverExtraction::Stored(StoredCoverArt {
+            path: rel_path,
+            hash: stored.hash,
+        }))
+    }
+
+    /// The facts that state a stored cover, for one write so a reader never sees the path
+    /// without the hash: its legacy path, and its image hash unless `state_hash` is false
+    /// (the track states that hash already).
+    fn cover_facts(
+        &self,
+        cover: &StoredCoverArt,
+        state_hash: bool,
+    ) -> Vec<(MusicValue, music_facts::FactSource)> {
+        let source = self.sources.derived.clone();
+        let mut facts = vec![(
+            MusicValue::CoverArtPath(cover.path.to_string_lossy().to_string()),
+            source.clone(),
+        )];
+        if state_hash {
+            facts.push((MusicValue::CoverArt(cover.hash.clone()), source));
+        }
+        facts
+    }
+
+    /// The `CoverArt` assertions of the indexed track `hash`, split into whether `new` is
+    /// among them and the others (with the sources they were asserted by), which a new
+    /// cover replaces: a stale own hash would outrank a fresh path.
+    fn own_cover_assertions(
+        &self,
+        hash: &ContentHash,
+        new: &cover_store::CoverHash,
+    ) -> (bool, Vec<(MusicValue, music_facts::FactSource)>) {
+        let key = hash_key(hash.as_str());
+        let tracks = self.tracks.lock().unwrap();
+        let Some(track) = tracks
+            .iter()
+            .find(|t| hash_key(t.content_hash.as_str()) == key)
+        else {
+            return (false, Vec::new());
+        };
+        let mut has_new = false;
+        let mut stale = Vec::new();
+        for (value, source) in &track.provenance {
+            if let MusicValue::CoverArt(held) = value {
+                if held == new {
+                    has_new = true;
+                } else {
+                    stale.push((value.clone(), source.clone()));
+                }
+            }
+        }
+        (has_new, stale)
+    }
+
+    /// Whether `hash` is an indexed track that no `Replaces` has retired. Call under
+    /// `retire_gate`, so that nothing is retired between the check and the write.
+    fn is_unretired(&self, _gate: &RetireGuard<'_>, hash: &ContentHash) -> bool {
+        let key = hash_key(hash.as_str());
+        self.tracks
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|t| hash_key(t.content_hash.as_str()) == key && !t.is_retired())
     }
 
     /// Sort the live tracks that have a blob by the state of their cover. A cover is
@@ -1251,7 +1521,9 @@ impl LibraryService {
                 let done = matches!(result, CoverRepair::Repaired);
                 // A failure outranks "no art" when no later owner repairs it.
                 outcome = match (outcome, result) {
-                    (Some(CoverRepair::Failed), CoverRepair::NoArt) => Some(CoverRepair::Failed),
+                    (Some(CoverRepair::Failed), CoverRepair::NoArt | CoverRepair::UnknownKind) => {
+                        Some(CoverRepair::Failed)
+                    }
                     (_, r) => Some(r),
                 };
                 if done {
@@ -1261,6 +1533,7 @@ impl LibraryService {
             match outcome {
                 Some(CoverRepair::Repaired) => summary.repaired += 1,
                 Some(CoverRepair::NoArt) => summary.no_art += 1,
+                Some(CoverRepair::UnknownKind) => summary.unknown_kind += 1,
                 Some(CoverRepair::Failed) => summary.failed += 1,
                 None => {}
             }
@@ -1268,7 +1541,9 @@ impl LibraryService {
     }
 
     /// Extract the art of every `missing` track (no cover fact) and assert its
-    /// `CoverArtPath`, through `client`.
+    /// `CoverArtPath` and `CoverArt` in one write, through `client`. An own `CoverArt` of
+    /// another image (the heir's inherited one, say) is retracted after the new one is
+    /// asserted, so a stale own hash never outranks the fresh cover.
     fn extract_missing_covers(
         &self,
         client: &AcidClient,
@@ -1278,25 +1553,274 @@ impl LibraryService {
         if missing.is_empty() {
             return;
         }
-        let fact_source = self.sources.derived.clone();
         // Written facts are projected through the single path when the batch ends.
         self.write_batch_and_project_with(client, |w| {
             for (hash, blob_rel) in missing {
+                #[cfg(test)]
+                if let Some(hook) = self.cover_pre_write_hook.lock().unwrap().as_ref() {
+                    hook(self, hash);
+                }
+                // `ReindexCovers` runs while requests are served: a merge may retire the track
+                // after the scan. The gate is held across the extraction and both writes, so
+                // a retired track gets neither a file nor a fact.
+                let gate = self.retire_gate.lock().unwrap();
+                if !self.is_unretired(&gate, hash) {
+                    tracing::debug!(hash = %hash.as_str(), "Track retired since the scan; not extracting its cover");
+                    continue;
+                }
                 let blob_abs = self.music_dir.join(blob_rel);
                 match self.try_extract_and_store_cover_art(&blob_abs, hash) {
-                    Ok(Some(rel_path)) => {
-                        let value =
-                            MusicValue::CoverArtPath(rel_path.to_string_lossy().to_string());
-                        match w.write_music_facts(hash, &[(value, fact_source.clone())]) {
-                            Ok(_) => summary.extracted += 1,
-                            Err(_) => summary.failed += 1,
+                    Ok(CoverExtraction::Stored(cover)) => {
+                        let (has_new, stale) = self.own_cover_assertions(hash, &cover.hash);
+                        let facts = self.cover_facts(&cover, !has_new);
+                        let done = w.write_music_facts(hash, &facts).is_ok()
+                            && (stale.is_empty() || w.retract_music_facts(hash, &stale).is_ok());
+                        if done {
+                            summary.extracted += 1;
+                        } else {
+                            summary.failed += 1;
                         }
                     }
-                    Ok(None) => summary.no_art += 1,
+                    Ok(CoverExtraction::NoArt) => summary.no_art += 1,
+                    Ok(CoverExtraction::UnknownKind) => summary.unknown_kind += 1,
                     Err(()) => summary.failed += 1,
                 }
             }
         });
+    }
+
+    /// The cover hash migration (ADR-042 §5): every live, unretired track that does not
+    /// state its cover by hash gets a `CoverArt`, with the image in the cover store.
+    /// Idempotent: a second run finds every cover stated and writes nothing.
+    ///
+    /// * A track with its own `CoverArtPath` whose file is there: the file is put.
+    /// * Its file gone: the art is re-extracted from the blob, put and the file repaired.
+    /// * A track with no cover of its own that inherits one along `Replaces` (an heir): the
+    ///   hash of the inherited cover, which comes with its path from one lineage member,
+    ///   is asserted as the heir's own. A cover that has only a path gets the hash of the
+    ///   file's bytes. Without a lineage read to the end, heirs are `deferred` to the next
+    ///   start.
+    /// * No art, an image of no cover kind, or no cover at all: nothing is written (the cover
+    ///   heal extracts for a track that names none).
+    ///
+    /// What a next start tries again is `failed` and `deferred` (`CoverMigration::unmigrated`).
+    ///
+    /// The facts are the library's derived ones; the original files stay (old replicas
+    /// read them until S2c). Retired tracks are never written to.
+    fn migrate_cover_hashes_with(&self, client: &AcidClient) -> CoverMigration {
+        // The inherited covers come from the lineage, which a start has not folded yet.
+        self.refresh_lineage_with(client);
+        let lineage_known = self.lineage_current.load(Ordering::Relaxed);
+        if !lineage_known {
+            tracing::warn!(
+                "The lineage was not read to the end; heirs are left for the next start"
+            );
+        }
+        let candidates: Vec<MigrationCandidate> = self
+            .tracks
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|t| !t.is_retired())
+            .map(|t| MigrationCandidate {
+                hash: t.content_hash.clone(),
+                blob: t.blob_path.clone(),
+                own_path: t.cover_art_path.clone(),
+                inherited_path: t.inherited_cover_art_path.clone(),
+                inherited: t.inherited_cover.clone(),
+                stated: t.cover.is_some(),
+            })
+            .collect();
+
+        let mut summary = CoverMigration::default();
+        let source = self.sources.derived.clone();
+        self.write_batch_and_project_with(client, |w| {
+            for c in &candidates {
+                // Held from the check to the write, so a track is never written once retired.
+                let gate = self.retire_gate.lock().unwrap();
+                if !self.is_unretired(&gate, &c.hash) {
+                    continue;
+                }
+                let outcome = self.decide_cover_migration(c, lineage_known);
+                match outcome {
+                    MigrationOutcome::State(hash, kind) => {
+                        let fact = (MusicValue::CoverArt(hash.clone()), source.clone());
+                        match w.write_music_facts(&c.hash, &[fact]) {
+                            Ok(_) => summary.count(&MigrationOutcome::State(hash, kind)),
+                            Err(e) => {
+                                tracing::warn!(error = %e, hash = %c.hash.as_str(), "CoverArt could not be written");
+                                summary.count(&MigrationOutcome::Failed);
+                            }
+                        }
+                    }
+                    other => summary.count(&other),
+                }
+            }
+        });
+        summary
+    }
+
+    /// What the migration does for one track. Writes no fact: it puts the image in the cover
+    /// store and repairs a legacy cover file that is gone, and says which `CoverArt` to state.
+    ///
+    /// Only a cover file that is not there, or empty, is "gone" and re-extracted from the blob;
+    /// any other failure to read it is `Failed`, and nothing is overwritten. A cover fact that
+    /// names a path outside `cover-art/` is never read.
+    fn decide_cover_migration(
+        &self,
+        c: &MigrationCandidate,
+        lineage_known: bool,
+    ) -> MigrationOutcome {
+        use MigrationOutcome as O;
+        if c.stated {
+            return O::AlreadyDone;
+        }
+        let store = self.cover_store();
+        if let Some(path) = &c.own_path {
+            if !Self::is_cover_art_path(&c.hash, path) {
+                return O::Failed;
+            }
+            return match self.read_cover_file(path) {
+                CoverFile::Bytes(bytes) => {
+                    Self::put_outcome(&store, &bytes, MigrationKind::Migrated)
+                }
+                CoverFile::Gone => self.re_extract_own_cover(&store, c, path),
+                CoverFile::Unreadable => O::Failed,
+            };
+        }
+        if c.inherited.is_none() && c.inherited_path.is_none() {
+            return O::Nothing;
+        }
+        if !lineage_known {
+            return O::Deferred;
+        }
+        // An heir: the hash of the inherited cover, when the store holds that image,
+        if let Some(hash) = &c.inherited {
+            if store.find(hash).is_some() {
+                return O::State(hash.clone(), MigrationKind::Heir);
+            }
+        }
+        // else the image the inherited path holds.
+        let Some(path) = &c.inherited_path else {
+            return O::NoArt;
+        };
+        if !Self::is_cover_art_path(&c.hash, path) {
+            return O::Failed;
+        }
+        match self.read_cover_file(path) {
+            CoverFile::Bytes(bytes) => Self::put_outcome(&store, &bytes, MigrationKind::Heir),
+            CoverFile::Gone => {
+                tracing::warn!(hash = %c.hash.as_str(), cover = %path.display(), "The inherited cover has no image; no CoverArt");
+                O::NoArt
+            }
+            CoverFile::Unreadable => O::Failed,
+        }
+    }
+
+    /// Whether a cover fact of `hash` may be read: `path` is under `cover-art/`.
+    fn is_cover_art_path(hash: &ContentHash, path: &Path) -> bool {
+        let ok = dedup::is_store_path(path, "cover-art");
+        if !ok {
+            tracing::warn!(
+                hash = %hash.as_str(), cover = %path.display(),
+                "Cover fact names a path outside cover-art/; not migrating"
+            );
+        }
+        ok
+    }
+
+    /// The cover file `rel` (under `cover-art/`, checked by the caller), read.
+    fn read_cover_file(&self, rel: &Path) -> CoverFile {
+        let abs = self.music_dir.join(rel);
+        let unreadable = |e: std::io::Error| {
+            tracing::warn!(error = %e, path = %abs.display(), "Cover file cannot be read");
+            CoverFile::Unreadable
+        };
+        match std::fs::metadata(&abs) {
+            Ok(m) if m.is_file() && m.len() == 0 => CoverFile::Gone,
+            Ok(m) if m.is_file() => match std::fs::read(&abs) {
+                Ok(bytes) if bytes.is_empty() => CoverFile::Gone,
+                Ok(bytes) => CoverFile::Bytes(bytes),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => CoverFile::Gone,
+                Err(e) => unreadable(e),
+            },
+            Ok(_) => unreadable(std::io::Error::other("not a regular file")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => CoverFile::Gone,
+            Err(e) => unreadable(e),
+        }
+    }
+
+    /// `bytes` put in the store, as the outcome of a migration of `kind`.
+    fn put_outcome(
+        store: &cover_store::CoverStore,
+        bytes: &[u8],
+        kind: MigrationKind,
+    ) -> MigrationOutcome {
+        match store.put(bytes) {
+            Ok(stored) => MigrationOutcome::State(stored.hash, kind),
+            Err(cover_store::PutError::UnknownKind) => MigrationOutcome::UnknownKind,
+            Err(e) => {
+                tracing::warn!(error = %e, "Cover could not be put in the cover store");
+                MigrationOutcome::Failed
+            }
+        }
+    }
+
+    /// The cover file `path` of `c` is gone: take the image out of the blob, repair the file
+    /// and put the image in the store. A track with no blob has nothing to take it from.
+    fn re_extract_own_cover(
+        &self,
+        store: &cover_store::CoverStore,
+        c: &MigrationCandidate,
+        path: &Path,
+    ) -> MigrationOutcome {
+        if c.blob.as_os_str().is_empty() {
+            return MigrationOutcome::NoArt;
+        }
+        let blob = self.music_dir.join(&c.blob);
+        match Self::extract_cover_image(&blob) {
+            Ok(CoverImage::Found(_, data)) => {
+                let target = self.music_dir.join(path);
+                if let Err(e) = Self::store_cover_file(&target, &data) {
+                    tracing::warn!(error = %e, path = %target.display(), "Failed to write repaired cover");
+                    return MigrationOutcome::Failed;
+                }
+                Self::put_outcome(store, &data, MigrationKind::ReExtracted)
+            }
+            Ok(CoverImage::NoArt) => {
+                tracing::info!(hash = %c.hash.as_str(), "Cover file is missing and the blob has no embedded picture; no CoverArt");
+                MigrationOutcome::NoArt
+            }
+            Ok(CoverImage::UnknownKind) => MigrationOutcome::UnknownKind,
+            Err(e) => {
+                tracing::warn!(error = %e, blob = %blob.display(), "Cannot read the blob to re-extract its cover");
+                MigrationOutcome::Failed
+            }
+        }
+    }
+
+    /// The startup's cover work, in this order: extract the art of tracks that name no cover
+    /// (path and hash stated together), then migrate the covers still not stated by hash. The
+    /// order keeps an heir with art of its own from being stated by its inherited hash first
+    /// and replaced at once. Returns the extraction's summary, the migration's and the cover
+    /// files left to repair (a thread does that: it writes no fact).
+    fn state_covers_at_start(
+        &self,
+        client: &AcidClient,
+    ) -> (
+        CoverSummary,
+        CoverMigration,
+        Vec<(ContentHash, PathBuf, PathBuf)>,
+    ) {
+        let scan = self.scan_covers();
+        let mut summary = CoverSummary {
+            present: scan.present,
+            failed: scan.failed,
+            ..CoverSummary::default()
+        };
+        self.extract_missing_covers(client, &scan.missing, &mut summary);
+        let migration = self.migrate_cover_hashes_with(client);
+        (summary, migration, scan.dangling)
     }
 
     /// Make every live track's cover present (see [`scan_covers`](Self::scan_covers)):
@@ -1811,8 +2335,8 @@ impl LibraryService {
                 LibraryResponse::IngestResult(IngestResult::Success {
                     hash: None,
                     message: format!(
-                        "Cover art: {} present, {} repaired, {} extracted, {} without art, {} failed",
-                        s.present, s.repaired, s.extracted, s.no_art, s.failed
+                        "Cover art: {} present, {} repaired, {} extracted, {} without art, {} of unknown kind, {} failed",
+                        s.present, s.repaired, s.extracted, s.no_art, s.unknown_kind, s.failed
                     ),
                     warnings: Vec::new(),
                 })
@@ -1957,6 +2481,10 @@ impl LibraryService {
 
             LibraryRequest::ArchiveEmpty { up_to } => {
                 LibraryResponse::ArchiveEmptied(self.archive_empty(up_to.as_deref()))
+            }
+
+            LibraryRequest::CoverSweep { apply } => {
+                LibraryResponse::CoverSweep(self.cover_sweep(apply))
             }
         }
     }
@@ -2616,7 +3144,7 @@ impl LibraryService {
             .any(|t| hash_key(t.content_hash.as_str()) == key)
     }
 
-    /// The blob and cover art of the indexed track `hash` (paths relative to `music_dir`).
+    /// The blob of the indexed track `hash` (path relative to `music_dir`).
     fn retired_files(&self, hash: &ContentHash) -> RetiredFiles {
         let key = hash_key(hash.as_str());
         self.tracks
@@ -2626,7 +3154,6 @@ impl LibraryService {
             .find(|t| hash_key(t.content_hash.as_str()) == key)
             .map(|t| RetiredFiles {
                 blob: (!t.blob_path.as_os_str().is_empty()).then(|| t.blob_path.clone()),
-                cover_art: t.cover_art_path.clone(),
             })
             .unwrap_or_default()
     }
@@ -3016,8 +3543,8 @@ impl LibraryService {
     /// When a page cannot be read, the pages read before it are still applied and the
     /// cursor stays after the last of them, so the next refresh goes on from there.
     /// `lineage_current` records whether the last refresh read to the end of the
-    /// stream, so that what must not act on a stale lineage (the archiving of a cover)
-    /// can tell; it must also have refreshed after the writes it depends on.
+    /// stream, so that what must not act on a stale lineage (the cover hash migration's
+    /// heirs) can tell; it must also have refreshed after the writes it depends on.
     fn refresh_lineage(&self) {
         self.refresh_lineage_with(&self.acid_client);
     }
@@ -3448,12 +3975,12 @@ impl LibraryService {
 
         // Stage 5: Extract cover art from blob and store it
         let blob_path = self.music_dir.join(&indexed.blob_path);
-        let cover_art_path = self.extract_and_store_cover_art(&blob_path, &content_hash);
-        if let Some(ref rel_path) = cover_art_path {
-            facts.push((
-                MusicValue::CoverArtPath(rel_path.to_string_lossy().to_string()),
-                self.sources.derived.clone(),
-            ));
+        // The path and the image hash are stated together, in the one write below. A
+        // picture that is no cover kind or cannot be stored leaves the track without.
+        if let Ok(CoverExtraction::Stored(cover)) =
+            self.try_extract_and_store_cover_art(&blob_path, &content_hash)
+        {
+            facts.extend(self.cover_facts(&cover, true));
         }
 
         // Identity: AudioHash v1 (PcmHash is left to the explicit backfill, unless the
@@ -4187,6 +4714,13 @@ mod tests {
     pub(super) struct AcidGuard {
         _handle: acid_service::ServerHandle,
         _dir: tempfile::TempDir,
+    }
+
+    impl AcidGuard {
+        /// The directory the server keeps its logs in.
+        pub(super) fn dir(&self) -> &Path {
+            self._dir.path()
+        }
     }
 
     fn spawn_acid_server() -> (AcidGuard, String, String) {
@@ -5074,6 +5608,10 @@ mod tests {
     // ADR-030 §7: the service and a local fold of the same log give the same reads
     // =========================================================================
 
+    fn eq_cover_hash(byte: &str) -> music_primitives::CoverHash {
+        format!("sha256:{}", byte.repeat(32)).parse().unwrap()
+    }
+
     /// One log with a replaced track, a deleted one, plays (one on the replaced
     /// track), two discs, a mark, a cover shared by an album and an untagged track.
     fn equivalence_fixture() -> NamedTempFile {
@@ -5111,6 +5649,7 @@ mod tests {
             MusicValue::CoverArtPath("cover-art/alpha.jpg".to_string()),
             1,
         );
+        put("sha256:eq_a1", MusicValue::CoverArt(eq_cover_hash("a1")), 1);
         put(
             "sha256:eq_a1",
             MusicValue::Bpm(BpmValue::from_f32(128.0).unwrap()),
@@ -5273,6 +5812,12 @@ mod tests {
             13,
             Operation::Assert,
         ));
+        facts.push((
+            ContentHash::new("sha256:eq_lost"),
+            MusicValue::CoverArt(eq_cover_hash("10")),
+            at(13),
+            Operation::Assert,
+        ));
         facts.extend(in_album("sha256:eq_heir", "Heir", "Gamma", 14));
         facts.push(replaces("sha256:eq_heir", "sha256:eq_lost", 14));
         facts.extend(retract_title("sha256:eq_lost", "Lost", "Gamma", 15));
@@ -5280,6 +5825,12 @@ mod tests {
             "sha256:eq_lost",
             "cover-art/lost.jpg",
             15,
+            Operation::Retract,
+        ));
+        facts.push((
+            ContentHash::new("sha256:eq_lost"),
+            MusicValue::CoverArt(eq_cover_hash("10")),
+            at(15),
             Operation::Retract,
         ));
         facts.extend(in_album("sha256:eq_user_lost", "User lost", "Delta", 16));
@@ -5446,6 +5997,16 @@ mod tests {
             by_hash("sha256:eq_heir").cover_art_path.as_deref(),
             Some("cover-art/lost.jpg"),
             "the heir shows the cover of the track it replaced, though the merge retracted it"
+        );
+        assert_eq!(
+            by_hash("sha256:eq_heir").cover,
+            Some(eq_cover_hash("10")),
+            "the heir shows the cover hash of the track it replaced"
+        );
+        assert_eq!(
+            by_hash("sha256:eq_a2").cover,
+            Some(eq_cover_hash("a1")),
+            "the album's cover hash"
         );
         assert_eq!(
             by_hash("sha256:eq_user_heir").cover_art_path,
@@ -5819,9 +6380,10 @@ mod tests {
     /// `None` for what a writer states (the tags and the client's own facts).
     fn expected_library_origin(value: &MusicValue) -> Option<&'static str> {
         match value {
-            MusicValue::CoverArtPath(_) | MusicValue::AudioHash(_) | MusicValue::PcmHash(_) => {
-                Some(sources::UNKNOWN_ORIGIN)
-            }
+            MusicValue::CoverArtPath(_)
+            | MusicValue::CoverArt(_)
+            | MusicValue::AudioHash(_)
+            | MusicValue::PcmHash(_) => Some(sources::UNKNOWN_ORIGIN),
             MusicValue::FilePath(_)
             | MusicValue::Format(_)
             | MusicValue::AddedAt(_)
@@ -11357,10 +11919,11 @@ mod tests {
     }
 
     /// After a bulk bootstrap containing TrackStarted/TrackStopped facts,
-    /// last_started and last_stopped must be None (not a bootstrap wall-clock
-    /// value). refresh_lineage is the sole source of truth.
+    /// last_started and last_stopped must be the facts' own timestamps (not a
+    /// bootstrap wall-clock value). refresh_lineage is the sole source of truth; the
+    /// startup cover migration refreshes it, as heirs need the lineage.
     #[test]
-    fn bulk_bootstrap_does_not_set_timestamps_from_placeholder() {
+    fn bootstrap_takes_play_times_from_the_facts() {
         let hash = ContentHash::new("sha256:bulk_ts_placeholder");
         let source = FactSource::new("test-playback", "1.0.0", "Unknown");
         let play_ts = Utc.with_ymd_and_hms(2025, 6, 1, 0, 0, 0).unwrap();
@@ -11408,15 +11971,17 @@ mod tests {
             .expect("track must be indexed after bulk bootstrap");
 
         // The bulk path must NOT populate last_started/last_stopped with Utc::now().
-        // refresh_lineage (triggered by a date-filtered search) is the sole
-        // source of truth for these fields after bootstrap.
+        // refresh_lineage is the sole source of truth for these fields after bootstrap,
+        // and the startup cover migration has run it: the timestamps are the facts'.
         assert_eq!(
-            track.last_started, None,
-            "last_started must be None after bulk bootstrap (not a wall-clock placeholder)"
+            track.last_started,
+            Some(play_ts),
+            "last_started must be the fact's time (not a wall-clock placeholder)"
         );
         assert_eq!(
-            track.last_stopped, None,
-            "last_stopped must be None after bulk bootstrap (not a wall-clock placeholder)"
+            track.last_stopped,
+            Some(play_ts),
+            "last_stopped must be the fact's time (not a wall-clock placeholder)"
         );
     }
 

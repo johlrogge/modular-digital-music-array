@@ -85,6 +85,23 @@ pub fn connect_with_timeout(
     Ok(socket)
 }
 
+/// Like [`connect`] (the dial waits, so an unreachable address fails here at once), but a reply
+/// may take `request_timeout` instead of [`DEFAULT_TIMEOUT`]. Sending keeps the default: it is
+/// the wait for a connection, which a slow operation does not lengthen.
+pub fn connect_with_request_timeout(
+    address: &str,
+    request_timeout: Duration,
+) -> Result<nng::Socket, ConnectionError> {
+    let socket = connect(address)?;
+    socket
+        .set_opt::<RecvTimeout>(Some(request_timeout))
+        .map_err(|cause| ConnectionError::SocketOption {
+            option: "recv",
+            cause,
+        })?;
+    Ok(socket)
+}
+
 /// The constructor of Req0 sockets for [`connect`] and [`connect_with_timeout`]
 /// (a [`ReqSlot`] adds its own options on top). `timeout` bounds send and receive
 /// on the socket itself; `None` leaves them to the caller (a slot sets them per
@@ -404,6 +421,14 @@ impl SharedSocket {
         connect_with_timeout(address, timeout).map(Self::new)
     }
 
+    /// [`connect_with_request_timeout`], shared.
+    pub fn connect_with_request_timeout(
+        address: &str,
+        request_timeout: Duration,
+    ) -> Result<Self, ConnectionError> {
+        connect_with_request_timeout(address, request_timeout).map(Self::new)
+    }
+
     /// [`request_response`] with the socket locked from send to receive.
     pub fn request_response<Req, Resp>(&self, request: &Req) -> Result<Resp, NngClientError>
     where
@@ -414,6 +439,32 @@ impl SharedSocket {
         // which the next send cancels.
         let socket = self.socket.lock().unwrap_or_else(|p| p.into_inner());
         let result = request_response(&socket, request);
+        if let Err(error) = &result {
+            if error.is_unreachable() {
+                *self.unreachable.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some(error.to_string());
+            }
+        }
+        result
+    }
+
+    /// [`SharedSocket::request_response`], waiting `recv_timeout` for this one reply
+    /// instead of the socket's own. The socket's reply timeout is back as it was
+    /// afterwards, for every clone.
+    pub fn request_response_within<Req, Resp>(
+        &self,
+        request: &Req,
+        recv_timeout: Duration,
+    ) -> Result<Resp, NngClientError>
+    where
+        Req: serde::Serialize,
+        Resp: serde::de::DeserializeOwned,
+    {
+        let socket = self.socket.lock().unwrap_or_else(|p| p.into_inner());
+        let own = socket.get_opt::<RecvTimeout>()?;
+        socket.set_opt::<RecvTimeout>(Some(recv_timeout))?;
+        let result = request_response(&socket, request);
+        socket.set_opt::<RecvTimeout>(own)?;
         if let Err(error) = &result {
             if error.is_unreachable() {
                 *self.unreachable.lock().unwrap_or_else(|p| p.into_inner()) =
@@ -704,6 +755,36 @@ mod tests {
     }
 
     #[test]
+    fn a_request_within_a_budget_gives_up_at_the_budget_and_restores_the_socket_timeout() {
+        let addr = format!(
+            "ipc://{}/nng-transport-within-{}",
+            std::env::temp_dir().display(),
+            std::process::id()
+        );
+        let server = nng::Socket::new(nng::Protocol::Rep0).unwrap();
+        server.listen(&addr).unwrap();
+
+        let own = Duration::from_secs(120);
+        let shared = SharedSocket::connect_with_request_timeout(&addr, own).unwrap();
+        let started = Instant::now();
+        let result: Result<serde_json::Value, _> =
+            shared.request_response_within(&"ping", Duration::from_millis(100));
+        assert!(
+            matches!(result, Err(NngClientError::Nng(nng::Error::TimedOut))),
+            "{result:?}"
+        );
+        assert!(started.elapsed() < own / 2);
+        let restored = shared
+            .socket
+            .lock()
+            .unwrap()
+            .get_opt::<RecvTimeout>()
+            .unwrap();
+        assert_eq!(restored, Some(own));
+        drop(server);
+    }
+
+    #[test]
     fn fresh_resolve_ipv4_address_passes_through() {
         assert_eq!(
             resolve_hostname_to_ipv4_fresh("192.168.0.1").unwrap(),
@@ -800,6 +881,39 @@ mod tests {
         let recv_timeout = client.get_opt::<RecvTimeout>().unwrap();
         assert_eq!(send_timeout, Some(DEFAULT_TIMEOUT));
         assert_eq!(recv_timeout, Some(DEFAULT_TIMEOUT));
+    }
+
+    #[test]
+    fn connect_with_request_timeout_waits_to_dial_and_bounds_the_reply() {
+        let addr = format!(
+            "ipc:///tmp/mdma-test-request-timeout-{}.sock",
+            std::process::id()
+        );
+        let server = nng::Socket::new(nng::Protocol::Rep0).unwrap();
+        server.listen(&addr).unwrap();
+
+        let request_timeout = Duration::from_secs(120);
+        let client = connect_with_request_timeout(&addr, request_timeout)
+            .expect("should connect to local server");
+
+        assert_eq!(
+            client.get_opt::<RecvTimeout>().unwrap(),
+            Some(request_timeout)
+        );
+        assert_eq!(
+            client.get_opt::<SendTimeout>().unwrap(),
+            Some(DEFAULT_TIMEOUT)
+        );
+    }
+
+    #[test]
+    fn connect_with_request_timeout_to_nothing_fails_at_once_like_connect() {
+        let addr = format!(
+            "ipc:///tmp/mdma-test-nobody-listens-{}.sock",
+            std::process::id()
+        );
+        let result = connect_with_request_timeout(&addr, Duration::from_secs(120));
+        assert!(matches!(result, Err(ConnectionError::Dial { .. })));
     }
 
     /// Integration test: requires avahi-daemon running and mdma-909.local reachable.

@@ -1534,6 +1534,105 @@ mod tests {
     }
 
     #[test]
+    fn start_error_debug_shows_the_error_and_whether_the_consumer_is_home() {
+        let (_p, c) = ring_with(1);
+        let with = StartError {
+            error: crate::AudioOutputError::AudioDevice("x".into()),
+            consumer: Some(c),
+        };
+        let text = format!("{with:?}");
+        assert!(text.contains("StartError") && text.contains("AudioDevice(\"x\")"));
+        assert!(text.contains("consumer: true"), "{text}");
+        let without = StartError {
+            error: crate::AudioOutputError::AudioDevice("y".into()),
+            consumer: None,
+        };
+        assert!(format!("{without:?}").contains("consumer: false"));
+    }
+
+    #[test]
+    fn consumer_home_sends_the_consumer_home_once_when_dropped() {
+        let (_p, c) = ring_with(4);
+        let (home, arrived) = mpsc::sync_channel(1);
+        let guard = ConsumerHome {
+            consumer: Some(c),
+            home,
+        };
+        assert!(
+            arrived.try_recv().is_err(),
+            "nothing is sent before the drop"
+        );
+        drop(guard);
+        assert_eq!(arrived.try_recv().expect("home").len(), 4);
+        assert!(arrived.try_recv().is_err());
+    }
+
+    #[test]
+    fn consumer_home_without_a_consumer_sends_nothing() {
+        let (home, arrived) = mpsc::sync_channel(1);
+        drop(ConsumerHome {
+            consumer: None,
+            home,
+        });
+        assert!(arrived.try_recv().is_err());
+    }
+
+    #[test]
+    fn fresh_output_shared_is_unpaused_unity_and_uncounted() {
+        let s = OutputShared::new(Arc::new(AtomicBool::new(true)));
+        assert!(s.paused.load(Ordering::Acquire));
+        assert_eq!(s.consumed_total.load(Ordering::Acquire), 0);
+        assert_eq!(f32::from_bits(s.gain.load(Ordering::Acquire)), 1.0);
+        assert_eq!(s.callbacks.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn the_monitor_reports_the_numbers_of_the_underrun_it_warned_of() {
+        let m = PlayoutMonitor::new();
+        assert_eq!(m.last_underrun(), UnderrunReport::default());
+        assert!(!m.record(3, 10));
+        assert!(m.record(10, 10));
+        assert_eq!(
+            m.last_underrun(),
+            UnderrunReport {
+                streak: 1,
+                samples_provided: 3,
+                samples_requested: 10
+            }
+        );
+    }
+
+    #[test]
+    fn a_flush_command_carries_its_acknowledgement_channel() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let StreamCommand::Flush(sender) = StreamCommand::Flush(tx) else {
+            panic!("a flush");
+        };
+        sender.send(()).unwrap();
+        assert!(rx.try_recv().is_ok());
+        assert_eq!(format!("{:?}", StreamCommand::Shutdown), "Shutdown");
+    }
+
+    #[test]
+    fn a_named_device_and_a_high_rate_still_fail_cleanly_without_a_daemon() {
+        let (_p, c) = ring_with(2);
+        let err = PipewireOutput::new_with_remote(
+            c,
+            shared(),
+            384_000,
+            Some("some.device"),
+            Some("mdma-test-no-such-remote"),
+        )
+        .err()
+        .expect("connecting to a missing remote must fail");
+        assert!(matches!(
+            err.error,
+            crate::AudioOutputError::AudioDevice(ref m) if !m.is_empty()
+        ));
+        assert_eq!(err.consumer.expect("home").len(), 2);
+    }
+
+    #[test]
     fn new_without_daemon_returns_err_with_the_consumer() {
         let (_p, c) = ring_with(10);
         let err = PipewireOutput::new_with_remote(

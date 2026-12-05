@@ -1,0 +1,16 @@
+# Package metadata for mdma-capture (not an xbps-src build template; see
+# void-packages/srcpkgs/beacon/template for the contract).
+#
+# An optional plugin (ADR-038, ADR-039, ADR-044): provisioning does not install it, and the
+# console offers it under "Optional plugins" because of its tag. `tags` is one space-separated
+# string.
+pkgname=mdma-capture
+version=0.52.0
+revision=1
+archs="aarch64"
+depends="pipewire wireplumber libspa-alsa mdma-gateway>=0.52.0"
+tags="mdma-plugin"
+short_desc="MDMA live input capture (optional plugin)"
+maintainer="Joakim Ohlrogge <joakim.ohlrogge@agical.se>"
+license="MIT"
+homepage="https://github.com/johlrogge/modular-digital-music-array"

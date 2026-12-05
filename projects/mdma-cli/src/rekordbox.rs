@@ -638,7 +638,7 @@ pub(crate) fn export(args: RekordboxExportArgs, ctx: &Ctx) -> Result<()> {
 
     // The ratings just written are what was last exchanged (ADR-034).
     rekordbox_exchange::record_export(
-        &rekordbox_exchange::state_file()?,
+        &rekordbox_exchange::state_file(&ctx.node().env().locations)?,
         &rekordbox_exchange::node_key(ctx.node())?,
         &exported,
     )
@@ -861,7 +861,7 @@ pub(crate) fn import(args: RekordboxImportArgs, ctx: &Ctx) -> Result<()> {
     // stops the import before it has changed anything (ADR-034).
     let mut energy = if enrich {
         Some(rekordbox_exchange::EnergySync::load(
-            &rekordbox_exchange::state_file()?,
+            &rekordbox_exchange::state_file(&ctx.node().env().locations)?,
             &rekordbox_exchange::node_key(ctx.node())?,
             dry_run,
         )?)

@@ -35,9 +35,11 @@ bdd:
 # Run the tests of the crates that sit on the file-backed fact store (production profile).
 # The dev profile swaps in the in-memory store, which keeps no log files, so tests of
 # what lands in which file (acid-service) are only complete here.
+# Also covers production-only crates that the dev profile never builds, such as
+# capture-input-pipewire.
 [group('test')]
 test-file-store:
-    cargo polylith cargo --profile production test -p acid-service -p acid-client -p fact-store-file -p library-service
+    cargo polylith cargo --profile production test -p acid-service -p acid-client -p fact-store-file -p library-service -p capture-input-pipewire
 
 # Run the console's JS unit tests (deno)
 [group('test')]
@@ -431,6 +433,11 @@ pkg-usb:
 pkg-audio:
     ./scripts/package/create-audio-package.sh
 
+# Build mdma-capture Void package
+[group('package')]
+pkg-capture:
+    bash ./scripts/package/create-capture-package.sh
+
 # Build mdma-acid Void package (uses production profile for file-backed fact-store)
 [group('package')]
 pkg-acid:
@@ -443,7 +450,7 @@ pkg-admin:
 
 # Create repository structure and index (all packages)
 [group('package')]
-pkg-repository: ci-build-all pkg-beacon pkg-library pkg-console pkg-playback pkg-audio pkg-acid pkg-admin pkg-gateway pkg-bandcamp pkg-usb
+pkg-repository: ci-build-all pkg-beacon pkg-library pkg-console pkg-playback pkg-audio pkg-capture pkg-acid pkg-admin pkg-gateway pkg-bandcamp pkg-usb
     ./scripts/package/create-repository.sh
 
 # Full package build pipeline (what CI runs!)
@@ -453,7 +460,7 @@ pkg-build-all: check-prereqs pkg-repository
     @echo "🎉 Package build complete!"
     @echo ""
     @echo "Repository ready at: build/repository/"
-    @echo "Packages: beacon, mdma-library, mdma-console, mdma-playback, mdma-audio, mdma-acid, mdma-admin, mdma-gateway, mdma-bandcamp, mdma-usb (optional plugin)"
+    @echo "Packages: beacon, mdma-library, mdma-console, mdma-playback, mdma-audio, mdma-capture, mdma-acid, mdma-admin, mdma-gateway, mdma-bandcamp, mdma-usb (optional plugin)"
     @echo ""
     @echo "To test locally:"
     @echo "  1. Serve repository: just pkg-serve"
@@ -852,6 +859,11 @@ playback-cross: setup-playback-sysroot
 audio-cross: setup-playback-sysroot
     ./scripts/ci/build-audio.sh
 
+# Cross-compile capture source for aarch64 (production profile; needs the PipeWire sysroot)
+[group('build')]
+capture-cross: setup-playback-sysroot
+    bash ./scripts/ci/build-capture.sh
+
 # Cross-compile library service for aarch64 (dev profile workspace)
 [group('build')]
 library-cross:
@@ -925,6 +937,11 @@ deploy-playback host=env_var_or_default("PI_HOST", "mdma-johlyroger.local"): pla
 [group('dev')]
 deploy-audio host=env_var_or_default("PI_HOST", "mdma-johlyroger.local"): audio-cross
     @just _deploy-svc mdma-audio mdma-audio {{host}} "void-packages/srcpkgs/mdma-audio/files/rootfs/usr/share/pipewire/pipewire.conf.d/10-mdma-rates.conf" "void-packages/srcpkgs/mdma-audio/files/rootfs/usr/libexec/mdma/apply-pipewire-rates"
+
+# Deploy capture source to Pi
+[group('dev')]
+deploy-capture host=env_var_or_default("PI_HOST", "mdma-johlyroger.local"): capture-cross
+    @just _deploy-svc mdma-capture mdma-capture {{host}}
 
 # Cross-compile gateway for aarch64 (dev profile workspace)
 [group('build')]

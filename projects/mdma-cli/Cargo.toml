@@ -11,8 +11,9 @@ name = "mdma"
 path = "src/main.rs"
 
 [dependencies]
+capture-protocol = { workspace = true }
 client-facts = { workspace = true }
-hicli = "0.7.0"
+hicli = "0.8.1"
 bpaf = { version = "0.9", features = ["derive"] }
 color-eyre = "0.6"
 event-protocol = { path = "../../components/event_protocol" }
@@ -46,9 +47,11 @@ terminal_size = "0.4"
 unicode-normalization = { workspace = true }
 cli-base = { path = "../../bases/cli" }
 libc = { workspace = true }
+cover-store = { workspace = true }
 recorder-import = { workspace = true }
 recordings-facts = { workspace = true }
 recordings-protocol = { workspace = true }
+recordings-view = { workspace = true }
 removable-media = { workspace = true }
 usb-protocol = { workspace = true }
 

@@ -814,6 +814,14 @@ impl LibraryService {
                 LibraryResponse::ArchiveEmptied(library_ipc_protocol::ArchiveEmptyReport::default())
             }
 
+            // The stub holds no cover store, so a sweep finds nothing.
+            LibraryRequest::CoverSweep { apply } => {
+                LibraryResponse::CoverSweep(library_ipc_protocol::CoverSweepReport {
+                    applied: apply,
+                    outcome: library_ipc_protocol::CoverSweepOutcome::Swept(Default::default()),
+                })
+            }
+
             LibraryRequest::TrackOrphans => {
                 let tracks = self.tracks.lock().unwrap();
                 let orphans: Vec<OrphanInfo> = tracks

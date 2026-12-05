@@ -3,7 +3,7 @@ import { api, confirmDlg, h, toast } from "./core.js";
 import { SETTINGS_LINK, pageHead } from "./collections.js";
 import { emptyNote, failedNote } from "./lists.js";
 import { failure } from "./errors.js";
-import { createPoller, lifetime } from "./poll.js";
+import { followJob, lifetime } from "./poll.js";
 import { UPDATE_JOB, installJob, jobBusy, jobName, packageRows, pendingFor, pluginRows, updateProgress, updatesSummary } from "./logic.js";
 
 const UPDATE_POLL_MS = 1500;
@@ -138,33 +138,25 @@ export function viewUpdates(root) {
     hold(true);
     summary.textContent = jobBusy(job);
     const pending = pendingFor(job, rows);
-    const start = Date.now();
-    let heard = start;
     const end = (said, tail) => {
-      poller.stop();
       hold(false);
       fail(job, said, tail);
       load();
     };
-    const late = (answered) => {
-      const now = Date.now();
-      if (answered) heard = now;
-      if (now - heard > UPDATE_SILENT_MS || now - start > UPDATE_GIVE_UP_MS) end("taking too long, see " + UPDATE_LOG);
-    };
-    const poller = createPoller({
-      fetch: async () => [await api("/api/packages"), await api("/api/update-status")],
-      onResult: ([list, last]) => {
-        const said = updateProgress(pending, packageRows(list), last);
-        if (said === null) return void late(true);
-        if (said) end(said, last.log_tail);
-        else location.reload();
-        return false;
+    const follow = followJob({
+      fetch: async () => {
+        const [list, last] = [await api("/api/packages"), await api("/api/update-status")];
+        return { last, said: updateProgress(pending, packageRows(list), last) };
       },
-      onError: () => late(false),
+      classify: ({ said }) => (said === null ? "progress" : said ? "failed" : "done"),
+      onFailed: ({ said, last }) => end(said, last.log_tail),
+      onDone: () => location.reload(),
+      onLost: () => end("taking too long, see " + UPDATE_LOG),
+      giveUp: ({ elapsed, silent }) => silent > UPDATE_SILENT_MS || elapsed > UPDATE_GIVE_UP_MS,
+      lostOn: () => false, // the asks fail while the console restarts
       intervalMs: UPDATE_POLL_MS,
     });
-    life.onEnd(poller.stop);
-    poller.start();
+    life.onEnd(follow.stop);
   }
 
   load()

@@ -10,6 +10,7 @@ use mdma_client::node::{
     cache_path, identify_at, ips, is_tty, load_cache, load_cache_quiet, pick_interactive,
     real_effects, request, resolve_error_message, select_error_message, NODE_ENV,
 };
+use mdma_client::ClientEnv;
 use node_discovery::{
     cache, resolve, DiscoveredNode, NodeCache, NodeKind, SelectEffects, Source, Target,
     BROWSE_TIMEOUT,
@@ -67,13 +68,13 @@ pub fn render_node_table(nodes: &[DiscoveredNode], cached_id: Option<&str>) -> S
 
 /// List MDMA nodes on the network (* marks the remembered node)
 #[hicli::command]
-pub(crate) fn list(_ctx: &Ctx) -> color_eyre::Result<()> {
+pub(crate) fn list(ctx: &Ctx) -> color_eyre::Result<()> {
     let nodes = node_discovery::browse(BROWSE_TIMEOUT);
     if nodes.is_empty() {
         println!("No MDMA nodes found on the network.");
         return Ok(());
     }
-    let cached = load_cache();
+    let cached = load_cache(&ctx.node().env().locations);
     println!(
         "{}",
         render_node_table(&nodes, cached.as_ref().map(|c| c.id.as_str()))
@@ -84,7 +85,13 @@ pub(crate) fn list(_ctx: &Ctx) -> color_eyre::Result<()> {
 /// The remembered node's name, id and host that start with `typed`. Local state only
 /// (the node cache file, no network), and silent when there is none or it is unreadable.
 pub(crate) fn complete_nodes(typed: &str) -> Vec<hicli::Candidate> {
-    node_candidates(load_cache_quiet().as_ref(), typed)
+    // A hicli completion callback is a plain `fn(&str)` with no context to carry the
+    // environment (hicli#47), so it reads the process environment once, here.
+    complete_nodes_in(&ClientEnv::from_process(), typed)
+}
+
+fn complete_nodes_in(env: &ClientEnv, typed: &str) -> Vec<hicli::Candidate> {
+    node_candidates(load_cache_quiet(&env.locations).as_ref(), typed)
 }
 
 fn node_candidates(cached: Option<&NodeCache>, typed: &str) -> Vec<hicli::Candidate> {
@@ -108,7 +115,7 @@ pub(crate) struct NodeQueryArg(pub Option<String>);
 
 /// Remember a node (by name or id; prompts when omitted)
 #[hicli::command]
-pub(crate) fn select(query: NodeQueryArg, _ctx: &Ctx) -> color_eyre::Result<()> {
+pub(crate) fn select(query: NodeQueryArg, ctx: &Ctx) -> color_eyre::Result<()> {
     let NodeQueryArg(query) = query;
     let nodes = node_discovery::browse(BROWSE_TIMEOUT);
     let mut effects = SelectEffects {
@@ -118,7 +125,7 @@ pub(crate) fn select(query: NodeQueryArg, _ctx: &Ctx) -> color_eyre::Result<()> 
     };
     let entry = node_discovery::select(nodes, query.as_deref(), &mut effects)
         .map_err(|e| eyre!("{}", select_error_message(&e)))?;
-    let Some(path) = cache_path() else {
+    let Some(path) = cache_path(&ctx.node().env().locations) else {
         bail!("No config directory is available to remember the node in.");
     };
     cache::save(&path, &entry).map_err(|e| eyre!("Could not remember node: {e}"))?;
@@ -135,12 +142,13 @@ pub(crate) fn select(query: NodeQueryArg, _ctx: &Ctx) -> color_eyre::Result<()> 
 
 /// Forget the remembered node
 #[hicli::command]
-pub(crate) fn forget(_ctx: &Ctx) -> color_eyre::Result<()> {
-    let Some(path) = cache_path() else {
+pub(crate) fn forget(ctx: &Ctx) -> color_eyre::Result<()> {
+    let locations = &ctx.node().env().locations;
+    let Some(path) = cache_path(locations) else {
         println!("No config directory; nothing to forget.");
         return Ok(());
     };
-    let previous = load_cache();
+    let previous = load_cache(locations);
     cache::forget(&path).map_err(|e| eyre!("Could not forget node: {e}"))?;
     match previous {
         Some(c) => println!("Forgot {} ({})", c.name, c.id),
@@ -155,8 +163,12 @@ pub(crate) fn forget(_ctx: &Ctx) -> color_eyre::Result<()> {
 #[hicli::command]
 pub(crate) fn show(ctx: &Ctx) -> color_eyre::Result<()> {
     let resolution = resolve(
-        request(ctx.node().node_flag(), ctx.node().local_ipc())?,
-        &mut real_effects(),
+        request(
+            ctx.node().env(),
+            ctx.node().node_flag(),
+            ctx.node().local_ipc(),
+        )?,
+        &mut real_effects(&ctx.node().env().locations),
     )
     .map_err(|e| eyre!("{}", resolve_error_message(&e)))?;
     match &resolution.target {
@@ -182,11 +194,46 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     #[test]
+    fn with_no_config_directory_no_node_is_offered() {
+        assert_eq!(complete_nodes_in(&ClientEnv::nowhere(), ""), []);
+    }
+
+    #[test]
     fn node_query_arg_parser_is_an_optional_positional() {
         assert_eq!(run_arg::<NodeQueryArg>(&[]), Ok(NodeQueryArg(None)));
         assert_eq!(
             run_arg::<NodeQueryArg>(&["johlyroger"]),
             Ok(NodeQueryArg(Some("johlyroger".to_string())))
+        );
+    }
+
+    // --- completion --------------------------------------------------------
+
+    #[test]
+    fn the_remembered_node_is_offered_by_name_id_and_host() {
+        let candidates = |cached: Option<&NodeCache>, typed: &str| -> Vec<String> {
+            node_candidates(cached, typed)
+                .into_iter()
+                .map(|(value, _)| value)
+                .collect()
+        };
+        let node = NodeCache {
+            id: "abc123".into(),
+            name: "mdma-johlyroger".into(),
+            host: "mdma-johlyroger.local".into(),
+            ip: std::net::Ipv4Addr::new(192, 168, 0, 9),
+            port: 5555,
+        };
+        assert!(candidates(None, "").is_empty(), "no remembered node");
+        let all = candidates(Some(&node), "");
+        for offered in ["mdma-johlyroger", "abc123", "mdma-johlyroger.local"] {
+            assert!(all.iter().any(|c| c == offered), "{offered} in {all:?}");
+        }
+        assert_eq!(candidates(Some(&node), "mdma-j").len(), 2);
+        assert!(candidates(Some(&node), "zzz").is_empty());
+        assert_eq!(
+            candidates(Some(&node), "mdma-johlyroger.l"),
+            ["mdma-johlyroger.local"]
         );
     }
 

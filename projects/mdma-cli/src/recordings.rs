@@ -7,9 +7,9 @@
 //! the import on the node, which goes on without the CLI, and follows it until it ends.
 
 use crate::ctx::Ctx;
-use crate::duration::{duration_text, Precision};
 use crate::import_view::{
-    follow, status_lines, stopping, with_stdout, Clock, Followed, ImportCommand, Output, Sleeper,
+    follow, import_command, status_lines, stopping, with_stdout, Clock, Followed, ImportCommand,
+    Output, Sleeper,
 };
 use crate::library::Yes;
 use crate::output::library_error;
@@ -20,128 +20,44 @@ use crate::source::{expect, recordings_call, source_with};
 use color_eyre::eyre::eyre;
 use color_eyre::Result;
 use hicli::Arg;
-use library_ipc_client::{PartInfo, RecordedReading, RecordingInfo, RecordingState, StoredAs};
+use library_ipc_client::RecordingInfo;
 use mdma_client::{LibraryBackend, SourceClient, SourceName};
 use recordings_protocol::{DeviceRef, ImportStatus, RecordingsRequest, TakeName};
+use recordings_view::{short_id, RecordingRow};
 use source_protocol::Capability;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use storage_primitives::ByteSize;
+
+/// Record a live input on the node
+///
+/// Starts recording an input as WAV parts on the node, shows how it goes and stops it. The
+/// session runs on the node without the command. The parts wait in the node's capture spool.
+///
+/// # Examples
+///
+/// ```sh
+/// mdma recordings record start
+/// mdma recordings record status
+/// mdma recordings record stop
+/// mdma recordings record inputs
+/// ```
+#[hicli::group]
+mod record;
 
 /// Print the recordings as JSON, for scripts
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Arg)]
 #[arg(long = "json")]
 pub(crate) struct JsonArg(pub bool);
 
-/// How many characters of a recording's id are shown.
-pub(crate) const SHORT_ID_LEN: usize = 8;
-
-fn plural(count: usize, noun: &str) -> String {
-    let s = if count == 1 { "" } else { "s" };
-    format!("{count} {noun}{s}")
-}
-
-/// `2h04m`, `8m19s`, `42s`: the length of a recording, `?` when a part is unknown.
-fn length_text(duration_ms: Option<u64>) -> String {
-    let Some(ms) = duration_ms else {
-        return "?".to_string();
-    };
-    duration_text(ms / 1000, Precision::Minutes)
-}
-
-/// `1:02:06`: the length of a part, `-` when unknown.
-fn clock_text(duration_ms: Option<u64>) -> String {
-    let Some(ms) = duration_ms else {
-        return "-".to_string();
-    };
-    let seconds = ms / 1000;
-    format!(
-        "{}:{:02}:{:02}",
-        seconds / 3600,
-        seconds / 60 % 60,
-        seconds % 60
-    )
-}
-
-/// When it was made, as the recorder's clock said: the minute, or only the day when the
-/// first part was edited. The clock is the recorder's own, which may be wrong or on another
-/// zone, so the text says so.
-fn recorded_text(recorded: Option<&RecordedReading>) -> String {
-    match recorded {
-        Some(RecordedReading::At(time)) => {
-            format!("{} (recorder clock)", time.naive().format("%Y-%m-%d %H:%M"))
-        }
-        Some(RecordedReading::Date(date)) => format!("{date} (recorder clock)"),
-        None => "date unknown".to_string(),
-    }
-}
-
-/// The recording line: when, how long, how many parts, from which recorder, which recording.
-fn recording_line(recording: &RecordingInfo) -> String {
-    let device = recording
-        .origin
-        .as_ref()
-        .map_or("unknown recorder", |origin| origin.device_name.as_str());
-    let id = recording.id.to_string();
-    let cut_short = if recording.continuation_missing {
-        " (cut short)"
-    } else {
-        ""
-    };
-    // What it was called, when someone said (`mdma recordings set --title`).
-    let title = recording
-        .metadata
-        .title
-        .as_ref()
-        .map_or(String::new(), |title| format!("  {title}"));
-    // Only the bin lists a purged recording: its audio was deleted for good (`restore` can only
-    // bring it back if the original card still holds the files).
-    let purged = match recording.state {
-        RecordingState::Purged => "  (purged: audio gone)",
-        // A state a newer node reports: shown as it is, never guessed to be one of ours.
-        RecordingState::Unknown => "  (unknown state)",
-        RecordingState::Active | RecordingState::Binned => "",
-    };
-    format!(
-        "{}  {}  {}  {device}  id {}{cut_short}{title}{purged}",
-        recorded_text(recording.recorded.as_ref()),
-        length_text(recording.duration_ms),
-        plural(recording.parts.len(), "part"),
-        id.get(..SHORT_ID_LEN).unwrap_or(&id),
-    )
-}
-
-/// A part, indented under its recording: the file it came from, its length, how it is
-/// stored and how big that is. A part whose facts are missing says what it can.
-fn part_line(part: &PartInfo) -> String {
-    let name = part.original_name.clone().unwrap_or_else(|| {
-        let hash = part.take.as_str();
-        format!("{} (no import record)", hash.get(..19).unwrap_or(hash))
-    });
-    let stored = match part.stored {
-        Some(StoredAs::Flac) => "FLAC",
-        Some(StoredAs::Wav) => "WAV",
-        None => "?",
-    };
-    let size = part
-        .stored_bytes
-        .map_or("?".to_string(), |bytes| ByteSize::new(bytes).to_string());
-    format!(
-        "  {name}  {}  {stored}  {size}",
-        clock_text(part.duration_ms)
-    )
-}
-
 /// The lines of `list`: each recording, then its parts; a friendly line when there are none.
+/// The words are the shared `recordings_view`'s, which the console shows too.
 pub(crate) fn list_lines(recordings: &[RecordingInfo]) -> Vec<String> {
     if recordings.is_empty() {
         return vec!["No recordings yet".to_string()];
     }
     recordings
         .iter()
-        .flat_map(|recording| {
-            std::iter::once(recording_line(recording)).chain(recording.parts.iter().map(part_line))
-        })
+        .flat_map(|recording| RecordingRow::new(recording).lines())
         .collect()
 }
 
@@ -318,8 +234,7 @@ fn of_status(hints: ImportCommand, status: &ImportStatus) -> ImportCommand {
     if let Some(id) = status.restoring() {
         // The restore's own name is not reported: the start of its id stands for it.
         let id_text = id.to_string();
-        let short: String = id_text.chars().take(SHORT_ID_LEN).collect();
-        return hints.with_restoring(id, &short);
+        return hints.with_restoring(id, short_id(&id_text));
     }
     match status.selection() {
         Some(take) => hints.with_selection(None, take),
@@ -337,7 +252,7 @@ fn run_import(
 ) -> Result<Followed> {
     let (name, source) = source_with(ctx, Capability::Recordings, Some(IMPORT_TIMEOUT))?;
     // The hints repeat the `--node` the user gave, so that running one reaches the same node.
-    let hints = ImportCommand::new(ctx.node().node_flag());
+    let hints = import_command(ctx.node().node_flag());
     let say = |lines: Vec<String>, out: &mut dyn FnMut(Output)| {
         lines.into_iter().for_each(|line| out(Output::Line(line)));
     };
@@ -573,10 +488,12 @@ mod tests {
     use super::*;
     use crate::test_support::{help, parses, run_arg, usage_error, FakeServices, Setup};
     use library_ipc_client::{
-        CanonicalHash, ContentHash, LibraryRequest, LibraryResponse, ProtocolError, TakeFormat,
+        CanonicalHash, ContentHash, LibraryRequest, LibraryResponse, PartInfo, ProtocolError,
+        StoredAs, TakeFormat,
     };
     use pretty_assertions::assert_eq;
     use recordings_protocol::RecordingsResponse;
+    use storage_primitives::ByteSize;
 
     fn hash(byte: &str) -> CanonicalHash {
         CanonicalHash::try_from(ContentHash::new(format!("sha256:{}", byte.repeat(32)))).unwrap()
@@ -659,114 +576,28 @@ mod tests {
     }
 
     #[test]
-    fn a_part_of_unknown_length_is_listed_with_a_dash_and_the_recording_with_a_question_mark() {
-        let at = serde_json::json!({"At": "2026-03-14 23:11:37".replace(' ', "T")});
-        let parts = vec![
-            part(
-                Some("260314_0099.wav"),
-                Some(3_726_000),
-                Some(StoredAs::Flac),
-            ),
-            part(Some("260314_0100.wav"), None, Some(StoredAs::Wav)),
-        ];
-        let lines = list_lines(&[recording(at, true, false, parts)]);
-        assert_eq!(
-            lines,
-            [
-                "2026-03-14 23:11 (recorder clock)  ?  2 parts  DR-40X  id 1b2c3d4e",
-                "  260314_0099.wav  1:02:06  FLAC  1.4 GB",
-                "  260314_0100.wav  -  WAV  1.4 GB",
-            ]
-        );
-    }
-
-    #[test]
-    fn a_recording_with_a_title_shows_it_at_the_end_of_its_line() {
-        let at = serde_json::json!({"At": "2026-03-14T23:11:37"});
-        let mut titled = recording(at, true, true, three_parts());
-        titled.metadata.title = Some("Friday night".parse().unwrap());
-        let lines = list_lines(&[titled]);
-        assert_eq!(
-            lines[0],
-            "2026-03-14 23:11 (recorder clock)  2h20m  3 parts  DR-40X  id 1b2c3d4e (cut short)  Friday night"
-        );
-    }
-
-    #[test]
-    fn a_recording_that_was_cut_short_says_so() {
+    fn each_recording_line_is_followed_by_its_own_parts() {
         let at = serde_json::json!({"At": "2026-03-14T23:11:37"});
         let one = vec![part(
             Some("260329_0118.wav"),
             Some(3_726_000),
             Some(StoredAs::Flac),
         )];
-        let lines = list_lines(&[recording(at, true, true, one)]);
-        assert_eq!(
-            lines[0],
-            "2026-03-14 23:11 (recorder clock)  1h02m  1 part  DR-40X  id 1b2c3d4e (cut short)"
-        );
-    }
-
-    #[test]
-    fn a_recording_with_only_a_date_reads_the_date() {
-        let date = serde_json::json!({"Date": "2026-03-14"});
-        let lines = list_lines(&[recording(date, true, false, three_parts())]);
-        assert_eq!(
-            lines[0],
-            "2026-03-14 (recorder clock)  2h20m  3 parts  DR-40X  id 1b2c3d4e"
-        );
-    }
-
-    #[test]
-    fn what_is_not_known_is_said_not_made_up() {
-        let unknown = part(None, None, None);
-        let lines = list_lines(&[recording(
-            serde_json::Value::Null,
-            false,
-            false,
-            vec![unknown],
-        )]);
+        let lines = list_lines(&[
+            recording(at.clone(), true, false, one),
+            recording(at, true, true, three_parts()),
+        ]);
         assert_eq!(
             lines,
             [
-                "date unknown  ?  1 part  unknown recorder  id 1b2c3d4e",
-                format!(
-                    "  sha256:{} (no import record)  -  ?  ?",
-                    &"ab".repeat(32)[..12]
-                )
-                .as_str(),
+                "2026-03-14 23:11 (recorder clock)  1h02m  1 part  DR-40X  id 1b2c3d4e",
+                "  260329_0118.wav  1:02:06  FLAC  1.4 GB",
+                "2026-03-14 23:11 (recorder clock)  2h20m  3 parts  DR-40X  id 1b2c3d4e (cut short)",
+                "  260314_0099.wav  1:02:06  FLAC  1.4 GB",
+                "  260314_0100.wav  1:02:06  FLAC  1.4 GB",
+                "  260314_0101.wav  0:16:40  WAV  1.4 GB",
             ]
         );
-    }
-
-    #[test]
-    fn lengths_are_whole_units_and_parts_count_in_the_singular() {
-        for (ms, text) in [
-            (0, "0s"),
-            (42_999, "42s"),
-            (499_000, "8m19s"),
-            (3_726_000, "1h02m"),
-            (8_640_000, "2h24m"),
-        ] {
-            assert_eq!(length_text(Some(ms)), text);
-        }
-        assert_eq!(length_text(None), "?");
-        assert_eq!(clock_text(Some(3_726_999)), "1:02:06");
-        assert_eq!(clock_text(Some(0)), "0:00:00");
-        assert_eq!(plural(1, "part"), "1 part");
-        assert_eq!(plural(0, "part"), "0 parts");
-    }
-
-    #[test]
-    fn sizes_are_a_byte_size() {
-        let lines = list_lines(&[recording(
-            serde_json::Value::Null,
-            false,
-            false,
-            vec![part(Some("a.wav"), Some(1000), Some(StoredAs::Flac))],
-        )]);
-        assert_eq!(lines[1], "  a.wav  0:00:01  FLAC  1.4 GB");
-        assert_eq!(ByteSize::new(1_400_000_000).to_string(), "1.4 GB");
     }
 
     #[test]
@@ -1375,7 +1206,7 @@ mod tests {
         );
         assert_eq!(
             lines(&outputs).last(),
-            Some(&detached(&ImportCommand::new(None)))
+            Some(&detached(&import_command(None)))
         );
     }
 

@@ -19,7 +19,11 @@ members = [
     "components/background_priority",
     "components/bandcamp_api",
     "components/boot_health",
+    "components/capture_input_fake",
+    "components/capture_protocol",
+    "components/capture_session",
     "components/client_facts_replica",
+    "components/cover_store",
     "components/date_expression",
     "components/device_registry",
     "components/event_protocol",
@@ -43,6 +47,7 @@ members = [
     "components/music_primitives",
     "components/nng_transport",
     "components/node_discovery",
+    "components/pipewire_dump",
     "components/playback_engine",
     "components/playback_primitives",
     "components/playlist_edit",
@@ -52,6 +57,7 @@ members = [
     "components/recording_render",
     "components/recordings_facts",
     "components/recordings_protocol",
+    "components/recordings_view",
     "components/rekordbox_roundtrip",
     "components/rekordbox_xml",
     "components/removable_media",
@@ -65,6 +71,7 @@ members = [
     "components/track_formatter",
     "components/track_matcher",
     "components/usb_protocol",
+    "components/wav_parts",
     "components/wifi_config",
     "bases/bdd-runner",
     "bases/bevy-app",
@@ -77,6 +84,7 @@ members = [
     "projects/mdma-admin",
     "projects/mdma-audio",
     "projects/mdma-bandcamp",
+    "projects/mdma-capture",
     "projects/bdd",
     "projects/mdma-beacon",
     "projects/mdma-cli",
@@ -90,7 +98,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.51.0"
+version = "0.52.0"
 edition = "2021"
 authors = ["MDMA Development Team"]
 license = "MIT"
@@ -113,7 +121,11 @@ audio-types = { path = "components/audio_types" }
 background-priority = { path = "components/background_priority" }
 bandcamp-api = { path = "components/bandcamp_api" }
 boot-health = { path = "components/boot_health" }
+capture-input = { path = "components/capture_input_fake" }
+capture-protocol = { path = "components/capture_protocol" }
+capture-session = { path = "components/capture_session" }
 client-facts = { path = "components/client_facts_replica" }
+cover-store = { path = "components/cover_store" }
 date-expression = { path = "components/date_expression" }
 device-registry = { path = "components/device_registry" }
 event-protocol = { path = "components/event_protocol" }
@@ -138,6 +150,7 @@ music-facts = { path = "components/music_facts" }
 music-primitives = { path = "components/music_primitives" }
 nng-transport = { path = "components/nng_transport" }
 node-discovery = { path = "components/node_discovery" }
+pipewire-dump = { path = "components/pipewire_dump" }
 playback-engine = { path = "components/playback_engine" }
 playback-primitives = { path = "components/playback_primitives" }
 playlist-edit = { path = "components/playlist_edit" }
@@ -147,6 +160,7 @@ recorder-import = { path = "components/recorder_import" }
 recording-render = { path = "components/recording_render" }
 recordings-facts = { path = "components/recordings_facts" }
 recordings-protocol = { path = "components/recordings_protocol" }
+recordings-view = { path = "components/recordings_view" }
 rekordbox-roundtrip = { path = "components/rekordbox_roundtrip" }
 rekordbox-xml = { path = "components/rekordbox_xml" }
 removable-media = { path = "components/removable_media" }
@@ -161,6 +175,7 @@ take-store = { path = "components/take_store" }
 track-formatter = { path = "components/track_formatter" }
 track-matcher = { path = "components/track_matcher" }
 usb-protocol = { path = "components/usb_protocol" }
+wav-parts = { path = "components/wav_parts" }
 wifi-config = { path = "components/wifi_config" }
 askama = "0.12"
 assert_matches = "1.5"

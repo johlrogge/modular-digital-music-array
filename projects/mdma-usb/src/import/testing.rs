@@ -241,6 +241,11 @@ impl Rig {
         TakeLayout::new(self.dir.path().join("recordings"))
     }
 
+    /// The shared cover store of this rig's node.
+    pub fn covers(&self) -> cover_store::CoverStore {
+        cover_store::CoverStore::under_music(self.dir.path())
+    }
+
     /// The names in `takes/`, sorted.
     pub fn takes_on_disk(&self) -> Vec<String> {
         names(&self.layout().takes())

@@ -1,0 +1,21 @@
+[package]
+name = "cover-store"
+version.workspace = true
+edition = "2021"
+authors = ["MDMA Development Team"]
+repository = "https://github.com/johlrogge/modular-digital-music-array"
+license = "MIT"
+
+[package.metadata.polylith]
+interface = "cover-store"
+
+[dependencies]
+audio-hash = { workspace = true }
+libc = { workspace = true }
+music-primitives = { workspace = true }
+private-file = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+pretty_assertions = { workspace = true }

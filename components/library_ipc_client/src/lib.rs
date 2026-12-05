@@ -714,6 +714,12 @@ impl LibraryClient {
         })?)
     }
 
+    /// Find the covers nothing refers to; with `apply`, archive the ones past the grace
+    /// period (ADR-042 §7).
+    pub fn cover_sweep(&self, apply: bool) -> Result<CoverSweepReport, ClientError> {
+        interpret_cover_sweep(self.request(&LibraryRequest::CoverSweep { apply })?)
+    }
+
     /// Start the identity-hash backfill (or learn that one is already running).
     pub fn identity_backfill(
         &self,
@@ -742,6 +748,17 @@ pub fn interpret_dedup_scan(response: LibraryResponse) -> Result<DedupScanReport
         LibraryResponse::Error(e) => Err(ClientError::Protocol(e)),
         _ => Err(ClientError::Protocol(ProtocolError::Internal {
             message: "Unexpected response to DedupScan".to_string(),
+        })),
+    }
+}
+
+/// Interpret the answer to `CoverSweep`.
+pub fn interpret_cover_sweep(response: LibraryResponse) -> Result<CoverSweepReport, ClientError> {
+    match response {
+        LibraryResponse::CoverSweep(report) => Ok(report),
+        LibraryResponse::Error(e) => Err(ClientError::Protocol(e)),
+        _ => Err(ClientError::Protocol(ProtocolError::Internal {
+            message: "Unexpected response to CoverSweep".to_string(),
         })),
     }
 }

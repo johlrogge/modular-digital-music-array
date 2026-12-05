@@ -6,6 +6,7 @@ use crate::import::library::fake::FakeLibrary;
 use crate::import::library::RecordingsLibrary;
 use audio_fixtures::le_samples;
 use chrono::NaiveDate;
+use cover_store::{CoverHash, CoverKind, CoverStore};
 use lossless_encoder::CpuBudget;
 use music_facts::Subject;
 use music_primitives::{CanonicalHash, RecordingId};
@@ -33,6 +34,11 @@ pub fn id() -> RecordingId {
 /// PcmHash the library holds, and the name only has to be a take's).
 pub fn take_hash(n: u8) -> CanonicalHash {
     CanonicalHash::from_sha256([n; 32])
+}
+
+/// A cover hash for the tests (no image hashes to it: a render only looks the name up).
+pub fn cover_hash(n: u8) -> CoverHash {
+    CoverHash::from(CanonicalHash::from_sha256([n; 32]))
 }
 
 /// Quiet, noise-like samples for `frames` frames, seeded, with one sample at `peak` (a sixth of
@@ -117,6 +123,7 @@ pub struct Fixture {
     /// Holds the take store and the covers for as long as the fixture lives.
     _dir: TempDir,
     pub layout: TakeLayout,
+    pub covers: CoverStore,
     pub library: Arc<FakeLibrary>,
     /// The samples of each part, in chain order.
     pub parts: Vec<Vec<i32>>,
@@ -131,10 +138,12 @@ impl Fixture {
     pub fn with_parts(parts: Vec<Vec<i32>>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let layout = TakeLayout::new(dir.path().join("recordings"));
+        let covers = CoverStore::under_music(dir.path());
         let library = Arc::new(FakeLibrary::new());
         let fixture = Fixture {
             _dir: dir,
             layout,
+            covers,
             library,
             parts,
         };
@@ -188,6 +197,7 @@ impl Fixture {
         RenderJob::new(
             Arc::clone(&self.library) as Arc<dyn RecordingsLibrary>,
             self.layout.clone(),
+            self.covers.clone(),
             budget,
         )
     }
@@ -226,8 +236,8 @@ impl Fixture {
     }
 
     /// A small PNG made by ffmpeg itself, held as the cover whose hash is `hash`.
-    pub fn hold_cover(&self, hash: &CanonicalHash) -> PathBuf {
-        let path = self.layout.cover_paths(hash)[1].1.clone();
+    pub fn hold_cover(&self, hash: &CoverHash) -> PathBuf {
+        let path = self.covers.path(hash, CoverKind::Png);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let status = Command::new("ffmpeg")
             .args([

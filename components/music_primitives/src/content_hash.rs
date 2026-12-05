@@ -3,7 +3,7 @@ use std::fmt::Display;
 use serde::{Deserialize, Serialize};
 
 /// Content hash of audio file — THE cross-service track identifier.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ContentHash(String);
 
@@ -36,7 +36,7 @@ const CANONICAL_HEX_LEN: usize = 64;
 /// lowercase hex digits. Holds no prefix, so what carries one cannot be a
 /// short form. Services that record or compare hashes (playback state, play
 /// facts) hold this; resolving a prefix to it is the library's job.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "ContentHash", into = "ContentHash")]
 pub struct CanonicalHash(ContentHash);
 

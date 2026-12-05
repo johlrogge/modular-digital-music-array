@@ -4,7 +4,7 @@
 // Every edit goes through actions.editQueue(expect, next, label) where `expect` is the snapshot the
 // rendered rows were built from and `next` is computed with logic.js by INDEX (the same track may
 // be queued twice). Nothing here touches playback.
-import { moveToNext, removeAt, reorder, isIdle, trackTitle } from "./logic.js";
+import { moveToNext, removeAt, reorder, isIdle, trackTitle, coverUrlOf } from "./logic.js";
 import { art } from "./art.js";
 import { $, $$, actions, confirmDlg, enc, h, icon, on, onView, openMenu, plural, route, store } from "./core.js";
 import { subOf } from "./format.js";
@@ -39,7 +39,7 @@ function rowMenu(anchor, snap, i) {
 }
 
 function trackArt(t) {
-  return art(t ? t.album || t.title || "?" : "?", { cover: t && t.has_cover ? t.hash : null });
+  return art(t ? t.album || t.title || "?" : "?", { cover: t ? coverUrlOf(t) : null });
 }
 
 /** One row of `snap`. `drag`: the drag scope of its box (dragList), or null while reordering is off. */

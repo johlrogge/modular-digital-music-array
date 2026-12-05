@@ -10,7 +10,9 @@ pub use music_facts::{
     Mark, MarkFilter, MarkName, MarkNameError, MusicValue, OpaqueValue, RecordingId, SampleRate,
     ServiceKey, ServiceValue, Subject,
 };
-pub use music_primitives::{BeatGrid, CanonicalHash, EnergyLevel, Mode, PcmHash, TrackRole};
+pub use music_primitives::{
+    BeatGrid, CanonicalHash, CoverHash, EnergyLevel, Mode, PcmHash, TrackRole,
+};
 // The values of the recordings answers, so a client reads them without depending on the facts crate
 pub use recordings_facts::{
     ImportRecord, RecordedReading, RecordingDate, RecordingMeasurements, RecordingMetadata,
@@ -1182,6 +1184,15 @@ pub enum LibraryRequest {
         #[serde(default)]
         up_to: Option<String>,
     },
+
+    // -------------------------------------------------------------------------
+    // The cover store's sweep (ADR-042 §7)
+    // -------------------------------------------------------------------------
+    /// Find the covers in the cover store that nothing refers to. With `apply`, the ones
+    /// older than the grace period are moved to the archive (never deleted); without it,
+    /// the answer only says what would be moved. Fails closed: if what refers to covers
+    /// cannot be read in full, nothing is moved and the answer says why.
+    CoverSweep { apply: bool },
 }
 
 // ============================================================================
@@ -1345,6 +1356,9 @@ pub enum LibraryResponse {
     /// Answer to `ArchiveEmpty`.
     ArchiveEmptied(ArchiveEmptyReport),
 
+    /// Answer to `CoverSweep`.
+    CoverSweep(CoverSweepReport),
+
     /// Error response.
     Error(ProtocolError),
 }
@@ -1421,6 +1435,7 @@ impl TrackInfo {
             key: None,
             blob_path: None,
             cover_art_path: None,
+            cover: None,
             track_number: None,
             disc_number: None,
             added: None,
@@ -1467,6 +1482,11 @@ pub struct TrackInfo {
     pub blob_path: Option<String>,
     /// Relative path to cover art image (e.g. "cover-art/<hash>.jpg"). No absolute paths.
     pub cover_art_path: Option<String>,
+    /// The cover by the hash of its image (cover store, ADR-042); served at
+    /// `/covers/<hex>`. `cover_art_path` stays the legacy fallback. Absent on the wire
+    /// when there is none, and from nodes that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover: Option<CoverHash>,
     /// Track number on album (from tags).
     pub track_number: Option<u32>,
     /// Disc number on a multi-disc release (from tags).
@@ -1886,6 +1906,51 @@ pub struct ArchiveEmptyReport {
     pub errors: Vec<String>,
 }
 
+/// Answer to `CoverSweep` (ADR-042 §7): what the cover store holds that nothing refers to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoverSweepReport {
+    /// Whether the sweep was asked to archive (`apply`); false is a dry run.
+    pub applied: bool,
+    pub outcome: CoverSweepOutcome,
+}
+
+/// What a sweep came to. A refusal has no counts: the two cannot both be stated.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome")]
+pub enum CoverSweepOutcome {
+    /// Nothing was archived and nothing was counted, because the sweep could not tell
+    /// which covers are in use (it fails closed) or could not do its work.
+    Refused { reason: String },
+    /// The sweep ran (a dry run, or an apply).
+    Swept(CoverSweepCounts),
+}
+
+/// What a sweep that ran found and did.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoverSweepCounts {
+    /// Files in the store that something refers to.
+    pub referenced: usize,
+    /// Unreferenced files younger than the grace period: kept for now.
+    pub in_grace: usize,
+    /// Files moved to the archive, and their size.
+    pub archived: usize,
+    pub archived_bytes: u64,
+    /// In a dry run: the files that `apply` would move, and their size.
+    pub would_archive: usize,
+    pub would_archive_bytes: u64,
+    /// Files that were touched while the sweep moved them, and so are in use: they were
+    /// moved back, or the store holds the image again already (a copy may then also remain
+    /// in the archive).
+    pub returned: usize,
+    /// One message per file that could not be moved or moved back.
+    pub failed: Vec<String>,
+    /// Covers a recording names that the store does not hold. Nothing can repair them.
+    pub missing_recording_covers: Vec<CoverHash>,
+    /// The recordings layer does not exist on this node (its package is not installed), so no
+    /// recording refers to a cover.
+    pub recordings_layer_absent: bool,
+}
+
 /// Why a track is an orphan (shown in orphan/GC workflows).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "reason")]
@@ -1912,6 +1977,26 @@ pub struct OrphanInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_track_without_a_cover_hash_omits_it_and_an_old_node_still_decodes() {
+        let mut json = serde_json::to_value(TrackInfo::new(ContentHash::new("sha256:a"))).unwrap();
+        assert!(json.get("cover").is_none(), "skipped when None");
+        json.as_object_mut().unwrap().remove("cover");
+        let info: TrackInfo = serde_json::from_value(json).unwrap();
+        assert_eq!(info.cover, None);
+    }
+
+    #[test]
+    fn a_cover_hash_travels_as_its_sha256_string() {
+        let hash: CoverHash = format!("sha256:{}", "ab".repeat(32)).parse().unwrap();
+        let mut track = TrackInfo::new(ContentHash::new("sha256:a"));
+        track.cover = Some(hash.clone());
+        let json = serde_json::to_value(&track).unwrap();
+        assert_eq!(json["cover"], hash.as_str());
+        let back: TrackInfo = serde_json::from_value(json).unwrap();
+        assert_eq!(back.cover, Some(hash));
+    }
     use pretty_assertions::assert_eq;
     use rstest::rstest;
 
@@ -2748,6 +2833,74 @@ mod tests {
         match serde_json::from_str::<LibraryResponse>(&json).unwrap() {
             LibraryResponse::ArchiveEmptied(back) => assert_eq!(back, emptied),
             other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    /// The requests of the last released library, from before the cover sweep, as its serde
+    /// reads them.
+    #[derive(Debug, Deserialize)]
+    #[serde(tag = "type")]
+    #[allow(dead_code)]
+    enum PreSweepLibraryRequest {
+        ArchiveList,
+        ArchiveEmpty {
+            #[serde(default)]
+            up_to: Option<String>,
+        },
+    }
+
+    #[test]
+    fn cover_sweep_is_a_request_of_its_own_that_an_old_library_rejects() {
+        let wire = r#"{"type":"CoverSweep","apply":false}"#;
+        let parsed = parse_request(wire.as_bytes()).unwrap();
+        assert!(matches!(
+            parsed,
+            LibraryRequest::CoverSweep { apply: false }
+        ));
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), wire);
+        let error = serde_json::from_str::<PreSweepLibraryRequest>(wire).unwrap_err();
+        assert!(
+            error.to_string().contains("unknown variant `CoverSweep`"),
+            "{error}"
+        );
+        // What that library does read is unchanged.
+        for old in [r#"{"type":"ArchiveList"}"#, r#"{"type":"ArchiveEmpty"}"#] {
+            serde_json::from_str::<PreSweepLibraryRequest>(old).unwrap();
+            parse_request(old.as_bytes()).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_cover_sweep_report_roundtrips() {
+        let swept = CoverSweepReport {
+            applied: true,
+            outcome: CoverSweepOutcome::Swept(CoverSweepCounts {
+                referenced: 3,
+                in_grace: 1,
+                archived: 2,
+                archived_bytes: 40,
+                would_archive: 0,
+                would_archive_bytes: 0,
+                returned: 1,
+                failed: vec!["boom".into()],
+                missing_recording_covers: vec![format!("sha256:{}", "cd".repeat(32))
+                    .parse()
+                    .unwrap()],
+                recordings_layer_absent: true,
+            }),
+        };
+        let refused = CoverSweepReport {
+            applied: false,
+            outcome: CoverSweepOutcome::Refused {
+                reason: "no".into(),
+            },
+        };
+        for report in [swept, refused] {
+            let json = serde_json::to_string(&LibraryResponse::CoverSweep(report.clone())).unwrap();
+            match serde_json::from_str::<LibraryResponse>(&json).unwrap() {
+                LibraryResponse::CoverSweep(back) => assert_eq!(back, report),
+                other => panic!("unexpected {other:?}"),
+            }
         }
     }
 

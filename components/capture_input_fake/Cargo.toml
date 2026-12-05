@@ -1,0 +1,19 @@
+[package]
+name = "capture-input"
+version.workspace = true
+edition = "2021"
+authors = ["MDMA Development Team"]
+repository = "https://github.com/johlrogge/modular-digital-music-array"
+license = "MIT"
+
+# The fake of the `capture-input` interface (dev profile). The PipeWire one (production) has the
+# same free functions: `list_inputs` and `open`.
+[package.metadata.polylith]
+interface = "capture-input"
+
+[dependencies]
+capture-protocol = { workspace = true }
+capture-session = { workspace = true }
+
+[dev-dependencies]
+pretty_assertions = { workspace = true }

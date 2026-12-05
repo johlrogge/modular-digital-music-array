@@ -148,7 +148,14 @@ impl std::str::FromStr for SshKeyArg {
     type Err = &'static str;
 
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
-        let ExistingFileArg(path) = ExistingFileArg::new(expand_tilde(s))?;
+        Self::parse_with_home(s, std::env::var("HOME").ok().as_deref())
+    }
+}
+
+impl SshKeyArg {
+    /// Parse `s` with the home directory given, so no caller needs the environment.
+    fn parse_with_home(s: &str, home: Option<&str>) -> std::result::Result<Self, &'static str> {
+        let ExistingFileArg(path) = ExistingFileArg::new(expand_tilde_with(s, home))?;
         Ok(Self(path))
     }
 }
@@ -180,12 +187,7 @@ impl Arg for SshKeyArg {
     }
 }
 
-/// Expand `~` to the user's home directory.
-fn expand_tilde(path: &str) -> std::path::PathBuf {
-    expand_tilde_with(path, std::env::var("HOME").ok().as_deref())
-}
-
-/// [`expand_tilde`] with the home directory given. An unset or empty home
+/// Expand a leading `~/` to the home directory given. An unset or empty home
 /// leaves `~/` as typed (it never becomes a path relative to the working
 /// directory).
 fn expand_tilde_with(path: &str, home: Option<&str>) -> std::path::PathBuf {
@@ -1246,17 +1248,10 @@ mod tests {
 
     #[test]
     fn ssh_key_expands_a_leading_tilde() {
-        let _env = crate::test_support::env_lock();
         let home = tempfile::tempdir().expect("temp dir");
         let key = home.path().join("key");
         std::fs::write(&key, b"key").expect("write key");
-        let original = std::env::var_os("HOME");
-        std::env::set_var("HOME", home.path());
-        let parsed = "~/key".parse::<SshKeyArg>();
-        match original {
-            Some(value) => std::env::set_var("HOME", value),
-            None => std::env::remove_var("HOME"),
-        }
+        let parsed = SshKeyArg::parse_with_home("~/key", home.path().to_str());
         assert_eq!(parsed, Ok(SshKeyArg(key)));
     }
 

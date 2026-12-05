@@ -40,7 +40,7 @@
 use crate::{push_unique, remove_cancelled};
 use library_ipc_protocol::{PartInfo, RecordingInfo, RecordingState, TakeRow};
 use music_facts::{ContentHash, FactSource, Lifecycle, ServiceValue, Subject};
-use music_primitives::{CanonicalHash, RecordingId};
+use music_primitives::{CanonicalHash, CoverHash, RecordingId};
 use recordings_facts::{
     ImportRecord, RecordedReading, RecordingArtist, RecordingCover, RecordingDate,
     RecordingDescription, RecordingGenre, RecordingMeasurements, RecordingMetadata,
@@ -239,6 +239,9 @@ pub struct RecordingsProjection {
     takes: HashMap<CanonicalHash, Live>,
     recordings: HashMap<RecordingId, Live>,
     unreadable: usize,
+    /// Lines that state a recording's cover in a form this fold cannot read. They are part of
+    /// `unreadable`; what they name may still be in use, so the cover sweep reads them apart.
+    unreadable_covers: Vec<RecordingId>,
 }
 
 impl RecordingsProjection {
@@ -268,6 +271,11 @@ impl RecordingsProjection {
             return false;
         };
         let Some(held) = decode_for(&subject, fact.value()) else {
+            if let Subject::Recording(id) = subject {
+                if fact.value().key.as_str() == RecordingCover::KEY {
+                    self.unreadable_covers.push(id);
+                }
+            }
             return false;
         };
         let (source, operation) = (fact.source(), fact.operation());
@@ -282,6 +290,32 @@ impl RecordingsProjection {
     /// fold does not know.
     pub fn unreadable(&self) -> usize {
         self.unreadable
+    }
+
+    /// The recordings that have a `recordings.cover` line that was not read (a value that is
+    /// not a cover hash), each once, in id order. Each may name an image that is in use, so
+    /// whoever decides which covers are unused must not decide while this is not empty. A
+    /// line that is not even valid JSON cannot be told to be a cover line, and is not here.
+    pub fn unreadable_covers(&self) -> Vec<RecordingId> {
+        let mut ids = self.unreadable_covers.clone();
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
+    /// The latest cover of every recording, in ANY state (active, binned or purged): the
+    /// images the layer refers to, each once, in hash order. A recording that states nothing
+    /// but a cover is included (it is not listed, but it refers to the image all the same).
+    pub fn referenced_covers(&self) -> Vec<CoverHash> {
+        let mut covers: Vec<CoverHash> = self
+            .recordings
+            .values()
+            .filter_map(|live| metadata_of(live).cover)
+            .map(|RecordingCover(hash)| hash)
+            .collect();
+        covers.sort();
+        covers.dedup();
+        covers
     }
 
     /// Every active recording (not binned, not purged), the one recorded last first, then by id.
@@ -981,7 +1015,7 @@ mod tests {
     #[test]
     fn every_metadata_fact_is_folded_and_the_latest_of_each_wins() {
         let id = recording(1);
-        let cover = RecordingCover(hash("cd"));
+        let cover = RecordingCover(hash("cd").into());
         let p = project(&[
             line(id, &title("First"), &mdma_usb(), Assert),
             line(id, &title("Friday night"), &mdma_usb(), Assert),
@@ -1004,7 +1038,7 @@ mod tests {
                 &mdma_usb(),
                 Assert,
             ),
-            line(id, &RecordingCover(hash("ab")), &mdma_usb(), Assert),
+            line(id, &RecordingCover(hash("ab").into()), &mdma_usb(), Assert),
             line(id, &cover, &mdma_usb(), Assert),
         ]);
         assert_eq!(
@@ -1082,6 +1116,75 @@ mod tests {
         assert_eq!(metadata.title, Some(title("Good")));
         assert_eq!(metadata.date, None);
         assert_eq!(metadata.cover, None);
+    }
+
+    fn cover_hash(byte: &str) -> CoverHash {
+        hash(byte).into()
+    }
+
+    #[test]
+    fn the_referenced_covers_are_the_latest_of_every_recording_in_any_state() {
+        let (active, binned) = (recording(1), recording(2));
+        let (purged, bare) = (recording(3), recording(4));
+        let cover =
+            |id, byte: &str| line(id, &RecordingCover(cover_hash(byte)), &mdma_usb(), Assert);
+        let p = project(&[
+            line(active, &parts([hash("01")]), &mdma_usb(), Assert),
+            line(binned, &parts([hash("02")]), &mdma_usb(), Assert),
+            line(purged, &parts([hash("03")]), &mdma_usb(), Assert),
+            cover(active, "aa"),
+            cover(binned, "bb"),
+            cover(purged, "cc"),
+            // The cover of an entity that states nothing else.
+            cover(bare, "dd"),
+            // A replaced cover is not referenced; the same cover twice counts once.
+            cover(active, "ee"),
+            cover(bare, "ee"),
+            lifecycle_line(binned, Lifecycle::Binned, &user(), Assert),
+            lifecycle_line(purged, Lifecycle::Purged, &user(), Assert),
+        ]);
+        assert_eq!(
+            p.referenced_covers(),
+            vec![cover_hash("bb"), cover_hash("cc"), cover_hash("ee")]
+        );
+    }
+
+    #[test]
+    fn a_retracted_cover_is_not_referenced() {
+        let id = recording(1);
+        let cover = RecordingCover(cover_hash("aa"));
+        let p = project(&[
+            line(id, &cover, &mdma_usb(), Assert),
+            line(id, &cover, &mdma_usb(), Retract),
+        ]);
+        assert_eq!(p.referenced_covers(), vec![]);
+    }
+
+    #[test]
+    fn an_unreadable_cover_of_a_recording_is_counted_apart() {
+        let id = recording(1);
+        let entity = id.entity();
+        let p = project(&[
+            raw(
+                &entity,
+                "recordings.cover",
+                serde_json::json!("sha256:9fb4105e"),
+                Assert,
+            ),
+            raw(&entity, "recordings.title", serde_json::json!(7), Assert),
+            // Not a recording, and not a cover: neither is a recording's cover.
+            raw(
+                &Subject::from(hash("0a")).entity(),
+                "recordings.cover",
+                serde_json::json!("sha256:9fb4105e"),
+                Assert,
+            ),
+            // Corrupt JSON cannot be told to be a cover line: unreadable, but not counted here.
+            "{ \"entity\": \"recording:".to_owned(),
+        ]);
+        assert_eq!(p.unreadable(), 4);
+        assert_eq!(p.unreadable_covers(), vec![id]);
+        assert_eq!(project(&[]).unreadable_covers(), vec![]);
     }
 
     #[test]
@@ -1466,7 +1569,7 @@ mod tests {
             line(r1, &title("Two"), &other, Assert),
             line(r1, &title("One"), &mdma_usb(), Retract),
             line(r2, &date("2026-03-20"), &mdma_usb(), Assert),
-            line(r2, &RecordingCover(hash("cd")), &mdma_usb(), Assert),
+            line(r2, &RecordingCover(hash("cd").into()), &mdma_usb(), Assert),
             line(r1, &measured(0.5, &[hash("01")]), &mdma_usb(), Assert),
             line(r1, &measured(0.5, &[hash("01")]), &mdma_usb(), Retract),
             line(r2, &measured(0.9, &[hash("02")]), &other, Assert),

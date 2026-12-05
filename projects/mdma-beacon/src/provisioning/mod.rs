@@ -264,7 +264,7 @@ mod tests {
     use super::*;
     use crate::hardware::NvmeDrive;
     use crate::provisioning::types::UnitType;
-    use crate::types::{DevicePath, Hostname, SshPublicKey};
+    use crate::types::{DevicePath, Hostname, SshPublicKeys};
     use storage_primitives::StorageCapacity;
 
     fn mock_hardware() -> HardwareInfo {
@@ -285,7 +285,8 @@ mod tests {
         ProvisionConfig {
             hostname: Hostname::new("test-909".to_string()).unwrap(),
             unit_type: UnitType::Mdma909,
-            ssh_key: SshPublicKey::new("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA96k1y1Y1326DtI4csBGXSqu57wjNuBYEkyjUQ3uS7x mdma-pi-access".to_string()).unwrap(),
+            ssh_keys: SshPublicKeys::parse("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA96k1y1Y1326DtI4csBGXSqu57wjNuBYEkyjUQ3uS7x mdma-pi-access").unwrap(),
+            console_password: None,
             existing_data: crate::types::ExistingDataPolicy::Preserve,
             wifi: crate::types::WifiSetup::None,
         }

@@ -4,7 +4,7 @@
 // store.tracks by hash. Nothing here starts or stops audio except an explicit click on a transport
 // button: play/pause toggles pause/resume, and Play while idle goes through actions.start() (the
 // server's idle guard). While previewing, Back (button or B) takes Next's place.
-import { isIdle, outputDown, trackTitle, metaLine, LIKED, markLabel } from "./logic.js";
+import { isIdle, outputDown, trackTitle, metaLine, coverUrlOf, artKey, LIKED, markLabel } from "./logic.js";
 import { artBg, setArt, setCover } from "./art.js";
 import { fmt } from "./format.js";
 import { failure, isConflict, nodeSaid } from "./errors.js";
@@ -67,11 +67,11 @@ function durationMs() {
 
 /** Paint a sleeve element for a track (placeholder plus the lazy real cover). Repaints only on change. */
 function paintArt(el, track) {
-  const key = track ? track.hash : "";
+  const key = artKey(track);
   if (el._key === key) return;
   el._key = key;
   setArt(el, track ? track.album || track.title || "?" : "?");
-  setCover(el, track && track.has_cover ? track.hash : null);
+  setCover(el, track ? coverUrlOf(track) : null);
 }
 
 /* ------------------------------------------------------------ render */

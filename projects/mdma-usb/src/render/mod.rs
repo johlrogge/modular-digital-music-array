@@ -37,6 +37,7 @@ use audio_transcoder::{
     TranscodeOptions, TranscoderError, OUTPUT_VERSION,
 };
 use chrono::{DateTime, Utc};
+use cover_store::CoverStore;
 use lossless_encoder::{CpuBudget, Encoder};
 use music_facts::Subject;
 use music_primitives::{CanonicalHash, PcmHash, RecordingId};
@@ -93,6 +94,8 @@ impl From<RenderError> for Ended {
 pub struct RenderJob {
     library: Arc<dyn RecordingsLibrary>,
     layout: TakeLayout,
+    /// The shared cover store (ADR-042), where a recording's cover is found by its hash.
+    covers: CoverStore,
     budget: BudgetFactory,
     /// The `flac` to encode with; the one on PATH if none.
     flac: Option<PathBuf>,
@@ -114,11 +117,13 @@ impl RenderJob {
     pub fn new(
         library: Arc<dyn RecordingsLibrary>,
         layout: TakeLayout,
+        covers: CoverStore,
         budget: BudgetFactory,
     ) -> Self {
         Self {
             library,
             layout,
+            covers,
             budget,
             flac: None,
         }
@@ -314,22 +319,14 @@ impl RenderJob {
             parts.push((path, pcm_hash));
         }
         let cover = match &info.metadata.cover {
-            Some(cover) => {
-                let held = self
-                    .layout
-                    .cover_paths(&cover.0)
-                    .into_iter()
-                    .map(|(_, path)| path)
-                    .find(|path| path.is_file());
-                match held {
-                    Some(path) => Cover::File(path),
-                    None => {
-                        return Err(RenderError::CoverNotFound {
-                            hash: cover.0.clone(),
-                        })
-                    }
+            Some(cover) => match self.covers.find(&cover.0) {
+                Some((_, path)) => Cover::File(path),
+                None => {
+                    return Err(RenderError::CoverNotFound {
+                        hash: cover.0.clone(),
+                    })
                 }
-            }
+            },
             None => Cover::None,
         };
         let mut metadata = info.metadata.clone();

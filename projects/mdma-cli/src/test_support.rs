@@ -56,11 +56,22 @@ pub(crate) fn run_arg<T: hicli::Arg>(args: &[&str]) -> Result<T, String> {
         .map_err(|failure| flat(&failure.unwrap_stderr()))
 }
 
-// The environment is process-wide, so one lock serves every test that sets a variable
-// (`MDMA_NODE`, `EDITOR`, `COLUMNS`): the one `client-facts` takes, whose tests set
-// `XDG_CACHE_HOME`. Any new test that starts a process, or takes a sync flock, must
-// hold `env_lock` (#107: a forked child inherits the flock until its exec).
-pub(crate) use client_facts::test_support::{env_lock, EnvVars};
+// Any test that starts a process, or takes a sync flock, must hold `spawn_lock` (#107: a
+// forked child inherits the flock until its exec). Tests never set environment variables;
+// a test that needs one runs the real binary and sets it on the child `Command`.
+pub(crate) use client_facts::test_support::spawn_lock;
+
+/// Global options with nothing given: everything at its default. Build others with
+/// `Globals { socket: .., ..no_globals() }`.
+pub(crate) fn no_globals() -> Globals {
+    Globals {
+        facts: FactsFlag(None),
+        node: NodeFlag(None),
+        socket: LibrarySocket(None),
+        playback_socket: PlaybackSocket(None),
+        sources_dir: SourcesDir(None),
+    }
+}
 
 /// A context for the local services (IPC), with no node to resolve. Its sockets
 /// and sources directory do not exist, so no test can reach a real local service.
@@ -71,10 +82,10 @@ pub(crate) fn local_ctx() -> Ctx {
     Ctx::with_target(
         Globals {
             facts: FactsFlag::given(Some(client_facts::FactsChoice::Node)),
-            node: NodeFlag(None),
             socket: LibrarySocket(Some(format!("ipc://{nowhere}/library.sock"))),
             playback_socket: PlaybackSocket(Some(format!("ipc://{nowhere}/playback.sock"))),
             sources_dir: SourcesDir(Some(std::path::PathBuf::from(format!("{nowhere}/sources")))),
+            ..no_globals()
         },
         node_discovery::Target::LocalIpc,
     )

@@ -36,6 +36,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
+use storage_primitives::fs::FreeSpace;
 use storage_primitives::ByteSize;
 
 /// The length of the head and the tail that are hashed on their own.
@@ -44,9 +45,6 @@ const MIB: usize = 1024 * 1024;
 /// The size of one buffer of the copy: what the reader thread reads, and what is hashed and
 /// written, and reported as progress, in one go.
 const BUFFER: usize = 4 * MIB;
-
-/// Bytes available in the directory's file system.
-type FreeSpace = Box<dyn Fn(&Path) -> io::Result<ByteSize> + Send + Sync>;
 
 /// A complete copy of a file in `staging/`, with what was learned of it while it was read. Not
 /// synced: it is not trusted until [`TakeStore::store`] has proved it against these hashes.
@@ -269,7 +267,7 @@ impl TakeStore {
         Ok(Self {
             layout,
             encoder,
-            free_space: Box::new(storage_primitives::fs::available_bytes),
+            free_space: Arc::new(storage_primitives::fs::available_bytes),
             clock: Arc::new(RealClock::start()),
         })
     }
@@ -295,7 +293,7 @@ impl TakeStore {
         mut self,
         probe: impl Fn(&Path) -> io::Result<ByteSize> + Send + Sync + 'static,
     ) -> Self {
-        self.free_space = Box::new(probe);
+        self.free_space = Arc::new(probe);
         self
     }
 

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use client_facts::{Facts, FactsChoice, FactsError, FactsWord, UnixSecs};
 use hicli::Arg;
 use mdma_client::node::DEFAULT_LIBRARY_SOCKET;
-use mdma_client::{NeededBy, Node, NodeOptions};
+use mdma_client::{ClientEnv, NeededBy, Node, NodeOptions};
 use node_discovery::NodeSpec;
 
 use crate::node;
@@ -25,20 +25,21 @@ pub(crate) struct Ctx {
 
 impl Ctx {
     /// A context whose node errors say `needed_by` needed it.
-    pub(crate) fn needed_by(needed_by: NeededBy, globals: Globals) -> Self {
+    pub(crate) fn needed_by(needed_by: NeededBy, globals: Globals, env: ClientEnv) -> Self {
         let facts = globals.facts.choice().unwrap_or_default();
         Self {
-            node: Node::needed_by(needed_by, globals.into()),
+            node: Node::needed_by(needed_by, node_options(globals, env)),
             facts,
         }
     }
 
-    /// A context for a node already resolved to `target`.
+    /// A context for a node already resolved to `target`, in an environment with
+    /// nothing in it.
     #[cfg(test)]
     pub(crate) fn with_target(globals: Globals, target: node_discovery::Target) -> Self {
         let facts = globals.facts.choice().unwrap_or_default();
         Self {
-            node: Node::with_target(globals.into(), target),
+            node: Node::with_target(node_options(globals, ClientEnv::nowhere()), target),
             facts,
         }
     }
@@ -132,6 +133,7 @@ pub struct FactsFlag(pub Option<FactsWord>);
 
 impl FactsFlag {
     /// The flag as given: `choice` is what it names, `None` when it was left out.
+    #[cfg(test)]
     pub fn given(choice: Option<FactsChoice>) -> Self {
         Self(choice.map(FactsWord::given))
     }
@@ -227,21 +229,21 @@ pub struct Globals {
     pub facts: FactsFlag,
 }
 
-impl From<Globals> for NodeOptions {
-    fn from(globals: Globals) -> Self {
-        Self {
-            node: globals.node.0,
-            library_socket: globals.socket.0,
-            playback_socket: globals.playback_socket.0,
-            sources_dir: globals.sources_dir.0,
-        }
+/// The node options the global options give, in the environment `env`.
+pub(crate) fn node_options(globals: Globals, env: ClientEnv) -> NodeOptions {
+    NodeOptions {
+        node: globals.node.0,
+        library_socket: globals.socket.0,
+        playback_socket: globals.playback_socket.0,
+        sources_dir: globals.sources_dir.0,
+        env,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{failure_text, local_ctx};
+    use crate::test_support::{failure_text, local_ctx, no_globals};
     use pretty_assertions::assert_eq;
 
     #[test]
@@ -317,29 +319,48 @@ mod tests {
 
     #[test]
     fn the_choice_defaults_to_the_replica() {
-        let ctx = Ctx::with_target(
-            Globals {
-                node: NodeFlag(None),
-                socket: LibrarySocket(None),
-                playback_socket: PlaybackSocket(None),
-                sources_dir: SourcesDir(None),
-                facts: FactsFlag(None),
-            },
-            node_discovery::Target::LocalIpc,
-        );
+        let ctx = Ctx::with_target(no_globals(), node_discovery::Target::LocalIpc);
         assert_eq!(ctx.facts_choice(), FactsChoice::Replica);
+    }
+
+    /// Whether a context with these options sees a library or playback socket as given.
+    /// The options are built here, not parsed, so the process environment (which the
+    /// parser reads for the `MDMA_*` fallbacks) cannot change the answer. What the
+    /// variables become is tested on the real binary, in `tests/env_globals.rs`.
+    fn given(library: Option<&str>, playback: Option<&str>, sources_dir: Option<&str>) -> bool {
+        let globals = Globals {
+            socket: LibrarySocket(library.map(String::from)),
+            playback_socket: PlaybackSocket(playback.map(String::from)),
+            sources_dir: SourcesDir(sources_dir.map(Into::into)),
+            ..no_globals()
+        };
+        Ctx::with_target(globals, node_discovery::Target::LocalIpc)
+            .node()
+            .sockets_given()
+    }
+
+    #[test]
+    fn explicit_sockets_are_detected_from_options() {
+        assert!(!given(None, None, None), "defaults are not explicit");
+        assert!(given(Some("ipc:///tmp/lib.sock"), None, None));
+        assert!(given(None, Some("ipc:///tmp/pb.sock"), None));
+        // The sources directory says nothing about library/playback.
+        assert!(!given(None, None, Some("/tmp/sources")));
+        // An empty value (an empty variable, as parsed) is unset, like MDMA_NODE.
+        assert!(!given(Some(""), None, None));
+        assert!(!given(None, Some(""), None));
     }
 
     #[test]
     fn globals_become_node_options_unchanged() {
-        let options: NodeOptions = Globals {
-            facts: FactsFlag(None),
-            node: NodeFlag(None),
-            socket: LibrarySocket(Some("ipc:///tmp/lib.sock".into())),
-            playback_socket: PlaybackSocket(None),
-            sources_dir: SourcesDir(Some(PathBuf::from("/tmp/sources"))),
-        }
-        .into();
+        let options = node_options(
+            Globals {
+                socket: LibrarySocket(Some("ipc:///tmp/lib.sock".into())),
+                sources_dir: SourcesDir(Some(PathBuf::from("/tmp/sources"))),
+                ..no_globals()
+            },
+            ClientEnv::nowhere(),
+        );
         assert_eq!(
             options.library_socket.as_deref(),
             Some("ipc:///tmp/lib.sock")

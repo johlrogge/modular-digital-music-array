@@ -91,6 +91,7 @@ Packages to check:
 void-packages/srcpkgs/beacon/template
 void-packages/srcpkgs/mdma-library/template
 void-packages/srcpkgs/mdma-audio/template
+void-packages/srcpkgs/mdma-capture/template
 void-packages/srcpkgs/mdma-playback/template
 void-packages/srcpkgs/mdma-gateway/template
 void-packages/srcpkgs/mdma-bandcamp/template

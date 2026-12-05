@@ -29,6 +29,7 @@ use crate::error::{BeaconError, Result};
 use crate::provisioning::types::{
     ConfiguredFstab, ConfiguredSystem, MountPoint, Partition, WifiAction, WifiWrite,
 };
+use crate::types::{ConsolePassword, SshPublicKeys};
 use rpi_eeprom::{
     apply_eeprom_config, find_staged_eeprom_file, read_current_eeprom_config,
     verify_staged_eeprom_boot_order, EepromError, BOOT_ORDER_NVME_FIRST,
@@ -80,9 +81,10 @@ impl Action<ConfiguredFstab, ConfiguredSystem, ConfiguredSystem> for ConfigureSy
 
         // 3. Create users
         create_users(mount_root).await?;
+        set_admin_console_password(mount_root, config.console_password.as_ref()).await?;
 
         // 4. Set up SSH for admin user
-        setup_ssh_for_admin(mount_root, config.ssh_key.as_str()).await?;
+        setup_ssh_for_admin(mount_root, &config.ssh_keys).await?;
 
         // 5. Configure sshd (disable root login)
         configure_sshd(mount_root).await?;
@@ -105,6 +107,12 @@ impl Action<ConfiguredFstab, ConfiguredSystem, ConfiguredSystem> for ConfigureSy
         tokio::task::spawn_blocking(move || configure_wifi(&system))
             .await
             .map_err(|e| BeaconError::Provisioning(format!("wifi configuration task: {e}")))??;
+
+        // 10a. Serial getty service dir on the debug connector (#186), enabled below.
+        let root = mount_root.to_path_buf();
+        tokio::task::spawn_blocking(move || setup_serial_getty(&root))
+            .await
+            .map_err(|e| BeaconError::Provisioning(format!("serial getty task: {e}")))??;
 
         // 10. Enable services
         enable_services(mount_root, &planned_output.wifi_action()).await?;
@@ -352,9 +360,73 @@ async fn create_users(mount_root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Arguments for `chpasswd` in the target: hash with SHA-512 crypt whatever
+/// the target's `ENCRYPT_METHOD` says. The password itself is never an argument.
+const CHPASSWD_ARGS: [&str; 2] = ["-c", "SHA512"];
+
+/// What is written to `chpasswd`'s stdin (never a command line, so never in the
+/// process list). Zeroed on drop.
+fn chpasswd_input(password: &ConsolePassword) -> zeroize::Zeroizing<String> {
+    zeroize::Zeroizing::new(format!("admin:{}\n", password.expose()))
+}
+
+/// The `chpasswd` invocation inside the target root.
+fn chpasswd_command(mount_root: &Path) -> Command {
+    let mut command = Command::new("chroot");
+    command.arg(mount_root).arg("chpasswd").args(CHPASSWD_ARGS);
+    command
+}
+
+/// Give `admin` its local console password (serial console or screen login).
+/// `None` leaves the account as it is. SSH stays key-only regardless
+/// ([`SSHD_ENFORCED`]). The password goes in on stdin and is never logged.
+async fn set_admin_console_password(
+    mount_root: &Path,
+    password: Option<&ConsolePassword>,
+) -> Result<()> {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
+    let Some(password) = password else {
+        tracing::info!("No console password requested; admin keeps no local password");
+        return Ok(());
+    };
+    tracing::info!("Setting local console password for admin (SHA-512 crypt, via stdin)");
+
+    let mut child = chpasswd_command(mount_root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| BeaconError::command_failed("chroot chpasswd", e))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| BeaconError::Provisioning("chpasswd stdin unavailable".into()))?;
+    let input = chpasswd_input(password);
+    stdin
+        .write_all(input.as_bytes())
+        .await
+        .map_err(|e| BeaconError::command_failed("chroot chpasswd", e))?;
+    drop(stdin);
+
+    let output = child
+        .wait_with_output()
+        .await
+        .map_err(|e| BeaconError::command_failed("chroot chpasswd", e))?;
+    if !output.status.success() {
+        return Err(BeaconError::Provisioning(format!(
+            "Failed to set the admin console password: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    tracing::info!("✅ admin console password set");
+    Ok(())
+}
+
 /// Set up SSH authorized_keys for admin user
-async fn setup_ssh_for_admin(mount_root: &Path, ssh_key: &str) -> Result<()> {
-    tracing::info!("Setting up SSH for admin user");
+async fn setup_ssh_for_admin(mount_root: &Path, ssh_keys: &SshPublicKeys) -> Result<()> {
+    tracing::info!("Setting up SSH for admin user ({})", ssh_keys.summary());
 
     let ssh_dir = mount_root.join("home/admin/.ssh");
     tokio::fs::create_dir_all(&ssh_dir).await.map_err(|e| {
@@ -377,7 +449,7 @@ async fn setup_ssh_for_admin(mount_root: &Path, ssh_key: &str) -> Result<()> {
 
     // Write authorized_keys
     let auth_keys_path = ssh_dir.join("authorized_keys");
-    tokio::fs::write(&auth_keys_path, format!("{}\n", ssh_key))
+    tokio::fs::write(&auth_keys_path, ssh_keys.authorized_keys_content())
         .await
         .map_err(|e| {
             BeaconError::Provisioning(format!(
@@ -451,7 +523,77 @@ async fn setup_ssh_for_admin(mount_root: &Path, ssh_key: &str) -> Result<()> {
     Ok(())
 }
 
-/// Configure sshd to disable root login
+/// sshd settings MDMA enforces: no root login, and SSH stays key-only even
+/// when the admin has a local console password.
+const SSHD_ENFORCED: [(&str, &str); 3] = [
+    ("PermitRootLogin", "no"),
+    ("PasswordAuthentication", "no"),
+    ("KbdInteractiveAuthentication", "no"),
+];
+
+/// Marks the block of enforced settings at the top of sshd_config.
+const SSHD_BLOCK_MARKER: &str = "# MDMA enforced";
+
+/// The enforced `key value` lines, in order.
+fn sshd_enforced_lines() -> Vec<String> {
+    SSHD_ENFORCED
+        .iter()
+        .map(|(key, value)| format!("{key} {value}"))
+        .collect()
+}
+
+/// The sshd_config text with all [`SSHD_ENFORCED`] settings applied.
+///
+/// sshd takes the first value it sees and settings after a `Match` apply only
+/// inside it, so the enforced settings go in a `# MDMA enforced` block at the
+/// very top, before any `Include` or `Match`. Any earlier copy of the block is
+/// removed first, and every other active or commented-out line for these keys
+/// (Match blocks included) is rewritten to the enforced value so nothing
+/// contradicts the block. Other keys are untouched. Idempotent.
+fn harden_sshd_config(content: &str) -> String {
+    let enforced = sshd_enforced_lines();
+    let mut lines = content.lines().peekable();
+    let mut rest: Vec<&str> = Vec::new();
+    while let Some(line) = lines.next() {
+        if line == SSHD_BLOCK_MARKER {
+            for wanted in &enforced {
+                if lines.peek() == Some(&wanted.as_str()) {
+                    lines.next();
+                }
+            }
+            if lines.peek() == Some(&"") {
+                lines.next();
+            }
+        } else {
+            rest.push(line);
+        }
+    }
+
+    let enforced_for = |line: &str| {
+        let line = line.trim();
+        let line = line.strip_prefix('#').unwrap_or(line);
+        let first = line.split_whitespace().next();
+        SSHD_ENFORCED
+            .iter()
+            .position(|(key, _)| Some(*key) == first)
+            .map(|i| enforced[i].as_str())
+    };
+
+    let mut out = String::from(SSHD_BLOCK_MARKER);
+    out.push('\n');
+    for line in &enforced {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.push('\n');
+    for line in rest {
+        out.push_str(enforced_for(line).unwrap_or(line));
+        out.push('\n');
+    }
+    out
+}
+
+/// Configure sshd: no root login, key-only authentication
 async fn configure_sshd(mount_root: &Path) -> Result<()> {
     tracing::info!("Configuring sshd (disable root login)");
 
@@ -472,26 +614,7 @@ async fn configure_sshd(mount_root: &Path) -> Result<()> {
         String::new()
     };
 
-    // Check if PermitRootLogin is already configured
-    let mut new_content = content.clone();
-    if content.contains("PermitRootLogin") {
-        // Replace existing setting
-        let lines: Vec<&str> = content.lines().collect();
-        let mut new_lines: Vec<String> = Vec::new();
-        for line in lines {
-            if line.trim().starts_with("PermitRootLogin")
-                || line.trim().starts_with("#PermitRootLogin")
-            {
-                new_lines.push("PermitRootLogin no".to_string());
-            } else {
-                new_lines.push(line.to_string());
-            }
-        }
-        new_content = new_lines.join("\n") + "\n";
-    } else {
-        // Append setting
-        new_content.push_str("\n# MDMA: Disable root SSH login\nPermitRootLogin no\n");
-    }
+    let new_content = harden_sshd_config(&content);
 
     if new_content != content {
         tokio::fs::write(&sshd_config_path, new_content)
@@ -745,7 +868,9 @@ exec chpst -P -u _pipewire:_pipewire:audio:video pipewire
 /// `acpid` is installed via mdma-admin's `depends` and `pipewire` via
 /// mdma-audio's. They are enabled here but deliberately not listed in
 /// `install_packages`, so there is one source of truth for packages.
-const BASE_SERVICES: [&str; 7] = [
+const BASE_SERVICES: [&str; 8] = [
+    // Login prompt on the Pi 5 debug connector (#186); dir made by `setup_serial_getty`.
+    SERIAL_GETTY_SERVICE,
     // Owns /dev/log; logs land in /var/log/socklog/<facility>/ (#89).
     "socklog-unix",
     "sshd",
@@ -870,6 +995,71 @@ const NVME_STABILITY_PARAMS: [&str; 3] = [
     "pcie_port_pm=off",
 ];
 
+/// Serial debug console (#186). On a Pi 5 the only serial device without
+/// config.txt changes is `/dev/ttyAMA10`, the dedicated 3-pin debug connector.
+/// The Pi 5 device tree has no `serial0` alias, so `console=serial0` goes nowhere.
+const SERIAL_CONSOLE: &str = "console=ttyAMA10,115200";
+const TTY1_CONSOLE: &str = "console=tty1";
+
+/// Name of the runit service running a getty on the debug connector.
+const SERIAL_GETTY_SERVICE: &str = "agetty-ttyAMA10";
+
+/// The shared files Void's `agetty-<tty>` service dirs link to.
+const SERIAL_GETTY_SHARED: [&str; 3] = ["run", "conf", "finish"];
+
+/// Create `/etc/sv/agetty-ttyAMA10` in the target rootfs (#186).
+///
+/// Mirrors `agetty-ttyAMA0` (files copied, symlinks recreated) with `supervise`
+/// pointed at `/run/runit/supervise.agetty-ttyAMA10`. If `agetty-ttyAMA0` is
+/// missing, links `run`/`conf`/`finish` to the shared `agetty-serial` files,
+/// as Void's runit-void does. Replaces any previous `agetty-ttyAMA10`.
+fn setup_serial_getty(mount_root: &Path) -> Result<()> {
+    let io_err = |what: &str, e: std::io::Error| {
+        BeaconError::Provisioning(format!("serial getty: {what}: {e}"))
+    };
+    let sv = mount_root.join("etc/sv");
+    let src = sv.join("agetty-ttyAMA0");
+    let dst = sv.join(SERIAL_GETTY_SERVICE);
+
+    if std::fs::symlink_metadata(&dst).is_ok() {
+        std::fs::remove_dir_all(&dst).map_err(|e| io_err("remove old dir", e))?;
+    }
+    std::fs::create_dir_all(&dst).map_err(|e| io_err("create dir", e))?;
+
+    if src.is_dir() {
+        for entry in std::fs::read_dir(&src).map_err(|e| io_err("read agetty-ttyAMA0", e))? {
+            let entry = entry.map_err(|e| io_err("read entry", e))?;
+            let name = entry.file_name();
+            if name == "supervise" {
+                continue;
+            }
+            let to = dst.join(&name);
+            let is_link = entry
+                .file_type()
+                .map_err(|e| io_err("file type", e))?
+                .is_symlink();
+            if is_link {
+                let target = std::fs::read_link(entry.path()).map_err(|e| io_err("readlink", e))?;
+                std::os::unix::fs::symlink(target, &to).map_err(|e| io_err("symlink", e))?;
+            } else {
+                std::fs::copy(entry.path(), &to).map_err(|e| io_err("copy", e))?;
+            }
+        }
+    } else {
+        for name in SERIAL_GETTY_SHARED {
+            std::os::unix::fs::symlink(format!("/etc/sv/agetty-serial/{name}"), dst.join(name))
+                .map_err(|e| io_err("symlink shared file", e))?;
+        }
+    }
+
+    std::os::unix::fs::symlink(
+        format!("/run/runit/supervise.{SERIAL_GETTY_SERVICE}"),
+        dst.join("supervise"),
+    )
+    .map_err(|e| io_err("symlink supervise", e))?;
+    Ok(())
+}
+
 /// The key of a kernel parameter: the part before `=`, or the whole token.
 fn param_key(tok: &str) -> &str {
     tok.split_once('=').map_or(tok, |(k, _)| k)
@@ -893,7 +1083,7 @@ fn rewrite_cmdline(current_cmdline: &str, root_partuuid: &str) -> String {
     let base = if trimmed.is_empty() {
         // No existing cmdline — generate a minimal one.
         format!(
-            "console=serial0,115200 console=tty1 {} rootfstype=ext4 rootwait",
+            "{SERIAL_CONSOLE} {TTY1_CONSOLE} {} rootfstype=ext4 rootwait",
             new_root
         )
     } else {
@@ -915,14 +1105,31 @@ fn rewrite_cmdline(current_cmdline: &str, root_partuuid: &str) -> String {
         tokens.join(" ")
     };
 
+    // Consoles: the serial debug console first, any unrelated consoles next,
+    // console=tty1 last (the last console= becomes /dev/console).
+    let mut consoles = vec![SERIAL_CONSOLE];
+    let mut rest: Vec<&str> = Vec::new();
+    for tok in base.split_whitespace() {
+        if param_key(tok) == "console" {
+            let dev = tok
+                .strip_prefix("console=")
+                .and_then(|v| v.split(',').next())
+                .unwrap_or("");
+            if !matches!(dev, "serial0" | "ttyAMA0" | "ttyAMA10" | "tty1") {
+                consoles.push(tok);
+            }
+        } else {
+            rest.push(tok);
+        }
+    }
+    consoles.push(TTY1_CONSOLE);
+
     // Drop any existing occurrence (any value) of our params, then append once.
-    let mut out: Vec<&str> = base
-        .split_whitespace()
-        .filter(|tok| {
-            let key = param_key(tok);
-            !NVME_STABILITY_PARAMS.iter().any(|p| param_key(p) == key)
-        })
-        .collect();
+    let mut out: Vec<&str> = consoles;
+    out.extend(rest.into_iter().filter(|tok| {
+        let key = param_key(tok);
+        !NVME_STABILITY_PARAMS.iter().any(|p| param_key(p) == key)
+    }));
     out.extend(NVME_STABILITY_PARAMS);
     format!("{}\n", out.join(" "))
 }
@@ -1413,7 +1620,7 @@ mod tests {
         let input = "console=serial0,115200 console=tty1 root=PARTUUID=old-uuid rootfstype=ext4 rootwait quiet splash\n";
         let out = rewrite_cmdline(input, "new-uuid");
         for param in &[
-            "console=serial0,115200",
+            "console=ttyAMA10,115200",
             "console=tty1",
             "rootfstype=ext4",
             "rootwait",
@@ -1489,6 +1696,311 @@ mod tests {
         assert!(out.ends_with('\n'));
     }
 
+    // ── #186: serial console on the Pi 5 debug connector ─────────────────────
+
+    fn consoles(cmdline: &str) -> Vec<&str> {
+        cmdline
+            .split_whitespace()
+            .filter(|t| t.starts_with("console="))
+            .collect()
+    }
+
+    #[test]
+    fn rewrite_cmdline_default_uses_ttyama10_then_tty1() {
+        let out = rewrite_cmdline("", "aa-01");
+        assert_eq!(
+            consoles(&out),
+            ["console=ttyAMA10,115200", "console=tty1"],
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn rewrite_cmdline_replaces_serial0_console() {
+        let out = rewrite_cmdline(
+            "console=serial0,115200 console=tty1 root=/dev/x rootwait quiet",
+            "aa-01",
+        );
+        assert_eq!(
+            consoles(&out),
+            ["console=ttyAMA10,115200", "console=tty1"],
+            "{out}"
+        );
+        assert!(out.contains("quiet"), "{out}");
+    }
+
+    #[test]
+    fn rewrite_cmdline_replaces_ttyama0_console() {
+        let out = rewrite_cmdline(
+            "console=ttyAMA0,9600 console=tty1 root=/dev/x rootwait",
+            "aa-01",
+        );
+        assert_eq!(
+            consoles(&out),
+            ["console=ttyAMA10,115200", "console=tty1"],
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn rewrite_cmdline_keeps_single_ttyama10_and_tty1_last() {
+        let out = rewrite_cmdline(
+            "console=tty1 console=ttyAMA10,115200 root=/dev/x rootwait",
+            "aa-01",
+        );
+        assert_eq!(
+            consoles(&out),
+            ["console=ttyAMA10,115200", "console=tty1"],
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn rewrite_cmdline_adds_serial_console_when_none_present() {
+        let out = rewrite_cmdline("root=/dev/x rootwait", "aa-01");
+        assert_eq!(
+            consoles(&out),
+            ["console=ttyAMA10,115200", "console=tty1"],
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn rewrite_cmdline_keeps_other_consoles_before_tty1() {
+        let out = rewrite_cmdline("console=ttyS0,9600 root=/dev/x rootwait", "aa-01");
+        assert_eq!(
+            consoles(&out),
+            [
+                "console=ttyAMA10,115200",
+                "console=ttyS0,9600",
+                "console=tty1"
+            ],
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn rewrite_cmdline_tolerates_bare_console_token() {
+        let out = rewrite_cmdline("console root=/dev/x rootwait", "aa-01");
+        assert!(out.split_whitespace().any(|t| t == "console"), "{out}");
+        assert_eq!(
+            consoles(&out),
+            ["console=ttyAMA10,115200", "console=tty1"],
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn rewrite_cmdline_console_handling_is_idempotent() {
+        let once = rewrite_cmdline("console=serial0,115200 console=tty1 root=/dev/x", "aa-01");
+        assert_eq!(rewrite_cmdline(&once, "aa-01"), once);
+    }
+
+    #[test]
+    fn serial_getty_is_enabled_by_default() {
+        assert!(services_to_enable(&WifiAction::Nothing).contains(&"agetty-ttyAMA10"));
+    }
+
+    fn sv_dir(root: &std::path::Path) -> std::path::PathBuf {
+        let sv = root.join("etc/sv");
+        std::fs::create_dir_all(&sv).expect("mkdir sv");
+        sv
+    }
+
+    #[test]
+    fn serial_getty_mirrors_ttyama0_files_and_symlinks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = sv_dir(dir.path()).join("agetty-ttyAMA0");
+        std::fs::create_dir_all(&src).expect("mkdir");
+        std::os::unix::fs::symlink("/etc/sv/agetty-serial/run", src.join("run")).expect("ln");
+        std::os::unix::fs::symlink("/etc/sv/agetty-serial/conf", src.join("conf")).expect("ln");
+        std::os::unix::fs::symlink("/etc/sv/agetty-serial/finish", src.join("finish")).expect("ln");
+        std::os::unix::fs::symlink("/run/runit/supervise.agetty-ttyAMA0", src.join("supervise"))
+            .expect("ln");
+        std::fs::write(src.join("extra"), "x").expect("write");
+
+        super::setup_serial_getty(dir.path()).expect("setup");
+
+        let dst = dir.path().join("etc/sv/agetty-ttyAMA10");
+        for (name, target) in [
+            ("run", "/etc/sv/agetty-serial/run"),
+            ("conf", "/etc/sv/agetty-serial/conf"),
+            ("finish", "/etc/sv/agetty-serial/finish"),
+            ("supervise", "/run/runit/supervise.agetty-ttyAMA10"),
+        ] {
+            assert_eq!(
+                std::fs::read_link(dst.join(name)).expect(name),
+                std::path::Path::new(target),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(dst.join("extra")).expect("extra"),
+            "x"
+        );
+        // The source dir is untouched.
+        assert!(src.join("run").is_symlink());
+    }
+
+    #[test]
+    fn serial_getty_created_from_shared_files_when_ttyama0_missing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        sv_dir(dir.path());
+
+        super::setup_serial_getty(dir.path()).expect("setup");
+
+        let dst = dir.path().join("etc/sv/agetty-ttyAMA10");
+        for (name, target) in [
+            ("run", "/etc/sv/agetty-serial/run"),
+            ("conf", "/etc/sv/agetty-serial/conf"),
+            ("finish", "/etc/sv/agetty-serial/finish"),
+            ("supervise", "/run/runit/supervise.agetty-ttyAMA10"),
+        ] {
+            assert_eq!(
+                std::fs::read_link(dst.join(name)).expect(name),
+                std::path::Path::new(target),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn serial_getty_setup_is_idempotent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        sv_dir(dir.path());
+        super::setup_serial_getty(dir.path()).expect("first");
+        super::setup_serial_getty(dir.path()).expect("second");
+        assert!(dir.path().join("etc/sv/agetty-ttyAMA10/run").is_symlink());
+    }
+
+    // ── console password and key-only sshd ───────────────────────────────────
+
+    #[test]
+    fn sshd_config_is_key_only_when_the_file_is_empty() {
+        let out = super::harden_sshd_config("");
+        for line in [
+            "PermitRootLogin no",
+            "PasswordAuthentication no",
+            "KbdInteractiveAuthentication no",
+        ] {
+            assert!(out.lines().any(|l| l == line), "{line} missing in {out}");
+        }
+    }
+
+    #[test]
+    fn sshd_config_overrides_enabled_and_commented_settings() {
+        let input = "Port 22\n#PermitRootLogin prohibit-password\nPasswordAuthentication yes\n#KbdInteractiveAuthentication yes\nUsePAM yes\n";
+        let out = super::harden_sshd_config(input);
+        assert!(!out.contains("PasswordAuthentication yes"), "{out}");
+        assert!(!out.contains("Authentication yes"), "{out}");
+        assert!(out.contains("Port 22\n"), "{out}");
+        assert!(out.contains("UsePAM yes\n"), "{out}");
+        assert!(out.starts_with("# MDMA enforced\n"), "{out}");
+        assert!(!out.contains("prohibit-password"), "{out}");
+    }
+
+    fn pos(out: &str, needle: &str) -> usize {
+        out.find(needle)
+            .unwrap_or_else(|| panic!("{needle} missing in {out}"))
+    }
+
+    #[test]
+    fn sshd_enforced_block_goes_before_match() {
+        let out = super::harden_sshd_config("Port 22\nMatch User x\n  X11Forwarding no\n");
+        let match_at = pos(&out, "Match User x");
+        for line in [
+            "PermitRootLogin no",
+            "PasswordAuthentication no",
+            "KbdInteractiveAuthentication no",
+        ] {
+            assert!(pos(&out, line) < match_at, "{line} after Match in {out}");
+        }
+        assert!(out.contains("  X11Forwarding no\n"), "{out}");
+    }
+
+    #[test]
+    fn sshd_password_yes_only_inside_match_still_gets_global_no_first() {
+        let out = super::harden_sshd_config("Match User x\n  PasswordAuthentication yes\n");
+        assert!(
+            pos(&out, "PasswordAuthentication no") < pos(&out, "Match User x"),
+            "{out}"
+        );
+        assert!(!out.contains("PasswordAuthentication yes"), "{out}");
+    }
+
+    #[test]
+    fn sshd_enforced_block_goes_before_include() {
+        let out = super::harden_sshd_config("Include sshd_config.d/*.conf\nPort 22\n");
+        assert!(
+            pos(&out, "PasswordAuthentication no") < pos(&out, "Include"),
+            "{out}"
+        );
+        assert!(
+            pos(&out, "KbdInteractiveAuthentication no") < pos(&out, "Include"),
+            "{out}"
+        );
+        assert!(
+            pos(&out, "PermitRootLogin no") < pos(&out, "Include"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn sshd_hardening_twice_has_one_block() {
+        let input = "Include x\nPasswordAuthentication yes\nMatch User x\n  PermitRootLogin yes\n";
+        let once = super::harden_sshd_config(input);
+        let twice = super::harden_sshd_config(&once);
+        assert_eq!(once, twice);
+        assert_eq!(once.matches("# MDMA enforced").count(), 1, "{once}");
+    }
+
+    #[test]
+    fn sshd_hardening_is_idempotent() {
+        let once = super::harden_sshd_config("Port 22\n");
+        assert_eq!(super::harden_sshd_config(&once), once);
+    }
+
+    #[tokio::test]
+    async fn configure_sshd_writes_password_authentication_no() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("etc/ssh")).expect("mkdir");
+        std::fs::write(
+            dir.path().join("etc/ssh/sshd_config"),
+            "#PasswordAuthentication yes\n",
+        )
+        .expect("write");
+        super::configure_sshd(dir.path()).await.expect("configure");
+        let out = std::fs::read_to_string(dir.path().join("etc/ssh/sshd_config")).expect("read");
+        assert!(out.contains("PasswordAuthentication no"), "{out}");
+        assert!(out.contains("KbdInteractiveAuthentication no"), "{out}");
+    }
+
+    #[test]
+    fn chpasswd_gets_the_password_on_stdin_only() {
+        let pw = crate::types::ConsolePassword::parse("s3cret-pass", "s3cret-pass")
+            .expect("valid")
+            .expect("some");
+        assert_eq!(super::chpasswd_input(&pw).as_str(), "admin:s3cret-pass\n");
+
+        let command = super::chpasswd_command(std::path::Path::new("/mnt/target"));
+        let std_command = command.as_std();
+        assert_eq!(std_command.get_program(), "chroot");
+        let args: Vec<String> = std_command
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, ["/mnt/target", "chpasswd", "-c", "SHA512"]);
+        assert!(args.iter().all(|a| !a.contains("s3cret")));
+    }
+
+    #[tokio::test]
+    async fn no_console_password_touches_nothing() {
+        // No chroot is attempted for `None`: this succeeds on a nonexistent root.
+        super::set_admin_console_password(std::path::Path::new("/nonexistent-root"), None)
+            .await
+            .expect("no-op");
+    }
+
     // ── wifi (#41) ───────────────────────────────────────────────────────────
 
     use super::{
@@ -1502,7 +2014,7 @@ mod tests {
         ValidatedHardware,
     };
     use crate::types::{
-        ByteSize, DevicePath, ExistingDataPolicy, Hostname, ProvisionConfig, SshPublicKey,
+        ByteSize, DevicePath, ExistingDataPolicy, Hostname, ProvisionConfig, SshPublicKeys,
         UnitType, WifiSetup,
     };
     use wifi_config::{
@@ -1539,11 +2051,11 @@ mod tests {
         let config = ProvisionConfig {
             hostname: Hostname::new("test-909".to_string()).expect("hostname"),
             unit_type: UnitType::Mdma909,
-            ssh_key: SshPublicKey::new(
-                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA96k1y1Y1326DtI4csBGXSqu57wjNuBYEkyjUQ3uS7x t"
-                    .to_string(),
+            ssh_keys: SshPublicKeys::parse(
+                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA96k1y1Y1326DtI4csBGXSqu57wjNuBYEkyjUQ3uS7x t",
             )
             .expect("key"),
+            console_password: None,
             existing_data,
             wifi,
         };

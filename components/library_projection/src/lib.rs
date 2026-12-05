@@ -35,17 +35,21 @@
 //! a cover of its own shows the one the lineage member replaced last had live when it
 //! was replaced ([`IndexedTrackInfo::effective_cover_art_path`]). The [`LineageLog`]
 //! keeps what that needs, and [`LineageLog::apply_to`] sets it with the play times.
+//! The same holds for a cover stated by the hash of its image (`CoverArt`, ADR-042,
+//! [`IndexedTrackInfo::effective_cover`]); the legacy `CoverArtPath` stays as the
+//! fallback for display.
 
 mod read;
 pub mod recordings;
 
 pub use read::{
-    entity_facts, fact_values, format_fact_for_display, marked, search, search_fields,
-    sort_catalog, track_info, visible, AlbumCovers,
+    entity_facts, fact_values, format_fact_for_display, marked, referenced_covers, search,
+    search_fields, sort_catalog, track_info, visible, AlbumCovers,
 };
 
 use library_ipc_protocol::{CanonicalHash, EntryError, FactType, PlaylistEntry, ProtocolError};
 use music_facts::{ContentHash, Mark, MarkFilter, MusicValue, StartReason, StopReason, StoredMark};
+use music_primitives::CoverHash;
 use stainless_facts::{aggregate_facts, Fact, Operation};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -63,6 +67,13 @@ pub struct IndexedCue {
     pub kind: music_facts::CueKind,
     pub label: Option<String>,
     pub index: Option<u8>,
+}
+
+/// The covers of one precedence tier: an image hash and/or a legacy path (at least one).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CoverRef<'a> {
+    pub hash: Option<&'a CoverHash>,
+    pub path: Option<&'a Path>,
 }
 
 /// Track info stored in memory for search
@@ -130,16 +141,57 @@ pub struct IndexedTrackInfo {
     /// assertions the log remembers along the `Replaces` lineage (ADR-013, amendment
     /// 2026-11-17). `cover_art_path` stays the file's own fact.
     pub inherited_cover_art_path: Option<PathBuf>,
+    /// The track's own cover by the hash of its image (`CoverArt`, ADR-042). It is
+    /// preferred over the legacy `cover_art_path`, which stays as the fallback.
+    pub cover: Option<CoverHash>,
+    /// The image hash of the same lineage member `inherited_cover_art_path` comes from:
+    /// the two are always set together, from that one member.
+    pub inherited_cover: Option<CoverHash>,
 }
 
 impl IndexedTrackInfo {
-    /// The cover this track shows by itself: its own, else the nearest one up its
-    /// `Replaces` lineage. The one rule that the read side, the album covers and the
-    /// archiving of cover files all use.
+    /// The covers this track shows by itself: the one rule of precedence that the read
+    /// side and the album covers use. Its own covers win over the ones inherited along its
+    /// `Replaces` lineage; within the tier that wins, both the image hash and the legacy
+    /// path are given (the hash is what is shown, the path the fallback). A track with
+    /// neither shows its album's cover, which the caller adds ([`AlbumCovers`]).
+    ///
+    /// An heir whose own cover is a hash with no path of its own (the migration states the
+    /// hash of the inherited cover as the heir's own, ADR-042 §5) keeps the legacy path of
+    /// that same image: the inherited path is used when the inherited cover has no hash
+    /// (the heir's hash was made from the file it names) or the same hash. Readers of the
+    /// legacy path (old clients, the legacy `/cover/:track_hash` route) see no change.
+    ///
+    /// **Invariant:** this pairing is right only while the migration is the only writer of a
+    /// `CoverArt` without a `CoverArtPath` of the same image. Any other writer of an own
+    /// cover (#174, say) must write both or neither, or an heir may show the inherited path
+    /// of another image next to its own hash.
+    pub fn effective_covers(&self) -> Option<CoverRef<'_>> {
+        let inherited_path = self.inherited_cover_art_path.as_deref();
+        let mut shown = [
+            (self.cover.as_ref(), self.cover_art_path.as_deref()),
+            (self.inherited_cover.as_ref(), inherited_path),
+        ]
+        .into_iter()
+        .find(|(hash, path)| hash.is_some() || path.is_some())
+        .map(|(hash, path)| CoverRef { hash, path })?;
+        if shown.path.is_none()
+            && shown.hash.is_some()
+            && (self.inherited_cover.is_none() || self.inherited_cover.as_ref() == shown.hash)
+        {
+            shown.path = inherited_path;
+        }
+        Some(shown)
+    }
+
+    /// The legacy cover path of [`effective_covers`](Self::effective_covers).
     pub fn effective_cover_art_path(&self) -> Option<&Path> {
-        self.cover_art_path
-            .as_deref()
-            .or(self.inherited_cover_art_path.as_deref())
+        self.effective_covers()?.path
+    }
+
+    /// The cover hash of [`effective_covers`](Self::effective_covers).
+    pub fn effective_cover(&self) -> Option<&CoverHash> {
+        self.effective_covers()?.hash
     }
 
     /// Whether a `Replaces` fact has retired this track while it was live (see
@@ -196,6 +248,8 @@ impl IndexedTrackInfo {
             raw_file_path: None,
             retired_by: None,
             inherited_cover_art_path: None,
+            cover: None,
+            inherited_cover: None,
         }
     }
 }
@@ -577,6 +631,7 @@ fn apply_assert_scalar(
         MusicValue::CoverArtPath(p) => {
             entry.cover_art_path = Some(PathBuf::from(p));
         }
+        MusicValue::CoverArt(h) => entry.cover = Some(h.clone()),
         // Latest AddedAt value wins (order-independent, so every projection path agrees).
         MusicValue::AddedAt(dt) => update_if_more_recent(&mut entry.added_at, *dt),
         MusicValue::ItemId(v) => entry.item_id = Some(v.clone()),
@@ -741,6 +796,12 @@ fn apply_retract_scalar(entry: &mut IndexedTrackInfo, retracted: &MusicValue) {
         MusicValue::CoverArtPath(_) => {
             entry.cover_art_path = last_surviving_map(&entry.provenance, |v| match v {
                 MusicValue::CoverArtPath(p) => Some(PathBuf::from(p)),
+                _ => None,
+            });
+        }
+        MusicValue::CoverArt(_) => {
+            entry.cover = last_surviving_map(&entry.provenance, |v| match v {
+                MusicValue::CoverArt(h) => Some(h.clone()),
                 _ => None,
             });
         }
@@ -1363,8 +1424,9 @@ pub struct LineageLog {
 /// recorded under the replaced hash when a `Replaces` of it is asserted: both merge
 /// paths write that before they retract the loser's facts, so a cover retracted
 /// before it was the user's intent and the merge's own retracts come after it. The
-/// values are `MusicValue::CoverArtPath`s, so the ADR-018 retract rule applies to them
-/// as it does to a track's provenance.
+/// values are `MusicValue::CoverArtPath`s and `MusicValue::CoverArt`s (both kinds of
+/// cover, folded together), so the ADR-018 retract rule applies to them as it does to a
+/// track's provenance.
 #[derive(Clone, Debug)]
 enum CoverEvent {
     Asserted {
@@ -1380,19 +1442,34 @@ enum CoverEvent {
     },
 }
 
+/// The covers a key had live when it was last replaced: its legacy path and its image
+/// hash, either of which may be absent (never both).
+#[derive(Clone, Copy, Debug)]
+struct RetiredCover<'a> {
+    at: chrono::DateTime<chrono::Utc>,
+    path: Option<&'a str>,
+    hash: Option<&'a CoverHash>,
+}
+
+/// What a track inherits along its lineage: the covers of the ONE member replaced last.
+#[derive(Clone, Debug, Default)]
+struct InheritedCover {
+    path: Option<PathBuf>,
+    hash: Option<CoverHash>,
+}
+
 impl CoverEvent {
-    /// When the key was last replaced and the cover it had live then, or `None` if it
+    /// When the key was last replaced and the covers it had live then, or `None` if it
     /// was never replaced or had no cover.
     ///
-    /// The key is *open* until a `Retired` closes it, and the cover live at that moment
-    /// is the snapshot (the last surviving assertion, which is the cover the entity fold
-    /// shows too). While it is closed the merge's own retracts and the `Replaces`
-    /// forward-inherited by later winners change nothing. An assertion after it reopens
-    /// the key, as a re-ingested track starts clean: what was live is dropped, the
-    /// retracts count again, and the next `Retired` takes a fresh snapshot.
-    fn cover_when_retired(
-        events: &[CoverEvent],
-    ) -> Option<(chrono::DateTime<chrono::Utc>, &MusicValue)> {
+    /// The key is *open* until a `Retired` closes it, and the covers live at that moment
+    /// are the snapshot (the last surviving assertion of each kind, which is what the
+    /// entity fold shows too). While it is closed the merge's own retracts and the
+    /// `Replaces` forward-inherited by later winners change nothing. A cover assertion
+    /// of either kind after it reopens the key, as a re-ingested track starts clean:
+    /// what was live, of both kinds, is dropped, the retracts count again, and the next
+    /// `Retired` takes a fresh snapshot.
+    fn cover_when_retired(events: &[CoverEvent]) -> Option<RetiredCover<'_>> {
         let mut live: Vec<(&MusicValue, &music_facts::FactSource)> = Vec::new();
         let mut snapshot = None;
         let mut open = true;
@@ -1410,7 +1487,19 @@ impl CoverEvent {
                 }
                 CoverEvent::Retracted { .. } => {}
                 CoverEvent::Retired { at } if open => {
-                    snapshot = live.last().map(|(v, _)| (*at, *v));
+                    let path = live.iter().rev().find_map(|(v, _)| match v {
+                        MusicValue::CoverArtPath(p) => Some(p.as_str()),
+                        _ => None,
+                    });
+                    let hash = live.iter().rev().find_map(|(v, _)| match v {
+                        MusicValue::CoverArt(h) => Some(h),
+                        _ => None,
+                    });
+                    snapshot = (path.is_some() || hash.is_some()).then_some(RetiredCover {
+                        at: *at,
+                        path,
+                        hash,
+                    });
                     open = false;
                 }
                 CoverEvent::Retired { .. } => {}
@@ -1448,7 +1537,10 @@ impl LineageLog {
                     reason: *reason,
                 })
             }
-            (Operation::Assert, value @ MusicValue::CoverArtPath(_)) => self
+            (
+                Operation::Assert,
+                value @ (MusicValue::CoverArtPath(_) | MusicValue::CoverArt(_)),
+            ) => self
                 .covers
                 .entry(key)
                 .or_default()
@@ -1456,7 +1548,10 @@ impl LineageLog {
                     value: value.clone(),
                     source,
                 }),
-            (Operation::Retract, value @ MusicValue::CoverArtPath(_)) => self
+            (
+                Operation::Retract,
+                value @ (MusicValue::CoverArtPath(_) | MusicValue::CoverArt(_)),
+            ) => self
                 .covers
                 .entry(key)
                 .or_default()
@@ -1495,12 +1590,14 @@ impl LineageLog {
     /// Set every track's `last_started` / `last_stopped` to the latest over its
     /// lineage: itself and every hash it transitively replaces. A time already set
     /// stays unless a later one is found. Also sets every track's
-    /// `inherited_cover_art_path` ([`ResolvedLineage::inherited_cover`]), always, so
-    /// that it is there for a track whose own cover is retracted later.
+    /// `inherited_cover_art_path` and `inherited_cover` ([`ResolvedLineage::inherited_cover`]),
+    /// always, so that they are there for a track whose own cover is retracted later.
     pub fn apply_to(&self, tracks: &mut [IndexedTrackInfo]) {
         let resolved = self.resolved(tracks);
         for track in tracks.iter_mut() {
-            track.inherited_cover_art_path = resolved.inherited_cover(track);
+            let inherited = resolved.inherited_cover(track);
+            track.inherited_cover_art_path = inherited.path;
+            track.inherited_cover = inherited.hash;
             for event in resolved.events_of(track) {
                 match event {
                     PlayEvent::Started { at, .. } => {
@@ -1557,20 +1654,15 @@ impl LineageLog {
                 .collect::<HashSet<_>>()
                 .into_iter(),
         );
-        // For each key that was replaced while it had a cover: when, and which cover.
+        // For each key that was replaced while it had a cover: when, and which covers.
         // Keys never replaced are not folded.
         let covers_when_retired = self
             .covers
             .iter()
             .filter(|(_, events)| CoverEvent::is_retired(events))
-            .filter_map(
-                |(key, events)| match CoverEvent::cover_when_retired(events)? {
-                    (at, MusicValue::CoverArtPath(path)) => {
-                        Some((key.as_str(), (at, path.as_str())))
-                    }
-                    _ => None,
-                },
-            )
+            .filter_map(|(key, events)| {
+                Some((key.as_str(), CoverEvent::cover_when_retired(events)?))
+            })
             .collect();
         ResolvedLineage {
             log: self,
@@ -1590,8 +1682,8 @@ pub struct ResolvedLineage<'a> {
     replaces: HashMap<String, Vec<String>>,
     /// For every 8- and 12-character prefix, how many full keys start with it.
     prefix_counts: HashMap<String, usize>,
-    /// A key -> when it was last replaced and the cover it had live then.
-    covers_when_retired: HashMap<&'a str, (chrono::DateTime<chrono::Utc>, &'a str)>,
+    /// A key -> when it was last replaced and the covers (path and hash) it had live then.
+    covers_when_retired: HashMap<&'a str, RetiredCover<'a>>,
 }
 
 impl ResolvedLineage<'_> {
@@ -1618,20 +1710,26 @@ impl ResolvedLineage<'_> {
         seen
     }
 
-    /// The cover `track` inherits: the one the lineage member that was replaced last
-    /// had live when it was replaced (never `track`'s own, which is its
-    /// `cover_art_path`). Each member's cover is read before the merge's own retracts,
-    /// so one retracted before it stays gone; a member that came back after its merge
-    /// and was replaced again is read afresh ([`CoverEvent::cover_when_retired`]). The merges write `Replaces` in the
-    /// order the files were replaced, so the member retired last is the nearest
-    /// ancestor, whatever the quality order that picked the winners.
-    fn inherited_cover(&self, track: &IndexedTrackInfo) -> Option<PathBuf> {
+    /// The covers `track` inherits (its path and its hash, from ONE member): those the
+    /// lineage member that was replaced last, among the members that had any cover, had
+    /// live when it was replaced (never `track`'s own, which are its `cover_art_path` and
+    /// `cover`). The member is chosen by when it was replaced, then by its key, never by a
+    /// cover's value. Each member's covers are read before the merge's own retracts, so
+    /// one retracted before stays gone; a member that came back after its merge and was
+    /// replaced again is read afresh ([`CoverEvent::cover_when_retired`]). The merges
+    /// write `Replaces` in the order the files were replaced, so the member retired last
+    /// is the nearest ancestor, whatever the quality order that picked the winners.
+    fn inherited_cover(&self, track: &IndexedTrackInfo) -> InheritedCover {
         self.lineage(track)
             .iter()
             .skip(1)
-            .filter_map(|k| self.covers_when_retired.get(k.as_str()))
-            .max()
-            .map(|(_, path)| PathBuf::from(path))
+            .filter_map(|k| Some((self.covers_when_retired.get(k.as_str())?, k)))
+            .max_by_key(|(cover, key)| (cover.at, *key))
+            .map(|(cover, _)| InheritedCover {
+                path: cover.path.map(PathBuf::from),
+                hash: cover.hash.cloned(),
+            })
+            .unwrap_or_default()
     }
 
     /// The events that belong to `track`, in [`PlayEvent::order`]: those recorded
@@ -2435,6 +2533,184 @@ mod tests {
 
     fn cover(path: &str) -> MusicValue {
         MusicValue::CoverArtPath(path.to_owned())
+    }
+
+    fn hash_of(byte: &str) -> CoverHash {
+        format!("sha256:{}", byte.repeat(32)).parse().unwrap()
+    }
+
+    fn cover_hash(byte: &str) -> MusicValue {
+        MusicValue::CoverArt(hash_of(byte))
+    }
+
+    /// The effective cover hash of `entity` after the whole `facts` log is folded.
+    fn effective_cover_hash(facts: &[MusicFact], entity: &str) -> Option<CoverHash> {
+        let mut projection = project(facts.to_vec());
+        LineageLog::from_facts(facts).apply_to(&mut projection.tracks);
+        projection
+            .tracks
+            .iter()
+            .find(|t| t.content_hash.as_str() == entity)
+            .and_then(|t| t.effective_cover().cloned())
+    }
+
+    #[test]
+    fn the_fold_keeps_the_cover_hash_beside_the_legacy_path() {
+        let s = ingest();
+        let facts = vec![
+            assert_fact("sha256:a1", title("A"), 1, &s),
+            assert_fact("sha256:a1", cover("cover-art/a.jpg"), 2, &s),
+            assert_fact("sha256:a1", cover_hash("aa"), 3, &s),
+        ];
+        let tracks = project(facts).tracks;
+        assert_eq!(tracks[0].cover, Some(hash_of("aa")));
+        assert_eq!(
+            tracks[0].cover_art_path,
+            Some(PathBuf::from("cover-art/a.jpg"))
+        );
+    }
+
+    #[test]
+    fn retracting_a_cover_hash_brings_back_the_earlier_one() {
+        let s = ingest();
+        let facts = vec![
+            assert_fact("sha256:a1", title("A"), 1, &s),
+            assert_fact("sha256:a1", cover_hash("aa"), 2, &s),
+            assert_fact("sha256:a1", cover_hash("bb"), 3, &s),
+            retract_fact("sha256:a1", cover_hash("bb"), 4, &s),
+        ];
+        assert_eq!(project(facts).tracks[0].cover, Some(hash_of("aa")));
+    }
+
+    #[test]
+    fn a_replacing_track_inherits_the_cover_hash_of_the_one_it_replaced() {
+        let s = ingest();
+        let mut facts = merged("sha256:new1", "sha256:old1", None);
+        facts.insert(1, assert_fact("sha256:old1", cover_hash("aa"), 1, &s));
+        facts.push(retract_fact("sha256:old1", cover_hash("aa"), 4, &s));
+        assert_eq!(
+            effective_cover_hash(&facts, "sha256:new1"),
+            Some(hash_of("aa"))
+        );
+        // Its own fact stays its own.
+        assert_eq!(project(facts).tracks[0].cover, None);
+    }
+
+    #[test]
+    fn the_replacing_tracks_own_cover_hash_wins_over_the_inherited_one() {
+        let s = ingest();
+        let mut facts = merged("sha256:new1", "sha256:old1", None);
+        facts.insert(1, assert_fact("sha256:old1", cover_hash("aa"), 1, &s));
+        facts.push(retract_fact("sha256:old1", cover_hash("aa"), 4, &s));
+        facts.push(assert_fact("sha256:new1", cover_hash("bb"), 5, &s));
+        assert_eq!(
+            effective_cover_hash(&facts, "sha256:new1"),
+            Some(hash_of("bb"))
+        );
+    }
+
+    /// The inherited path and hash of `entity` after the whole `facts` log is folded: both
+    /// come from the one lineage member, never one from each.
+    fn inherited_covers(facts: &[MusicFact], entity: &str) -> (Option<PathBuf>, Option<CoverHash>) {
+        let mut projection = project(facts.to_vec());
+        LineageLog::from_facts(facts).apply_to(&mut projection.tracks);
+        let track = projection
+            .tracks
+            .iter()
+            .find(|t| t.content_hash.as_str() == entity)
+            .unwrap();
+        (
+            track.inherited_cover_art_path.clone(),
+            track.inherited_cover.clone(),
+        )
+    }
+
+    fn replaces_value(old: &str) -> MusicValue {
+        MusicValue::Replaces(ContentHash::new(old))
+    }
+
+    #[test]
+    fn a_later_path_only_member_beats_an_earlier_hash_member() {
+        let s = ingest();
+        let facts = vec![
+            assert_fact("sha256:old1", title("O"), 1, &s),
+            assert_fact("sha256:old1", cover_hash("aa"), 1, &s),
+            assert_fact("sha256:mid1", title("M"), 2, &s),
+            assert_fact("sha256:mid1", cover("cover-art/mid.jpg"), 2, &s),
+            assert_fact("sha256:mid1", replaces_value("sha256:old1"), 3, &s),
+            retract_fact("sha256:old1", title("O"), 4, &s),
+            retract_fact("sha256:old1", cover_hash("aa"), 4, &s),
+            assert_fact("sha256:new1", title("N"), 5, &s),
+            assert_fact("sha256:new1", replaces_value("sha256:mid1"), 6, &s),
+            assert_fact("sha256:new1", replaces_value("sha256:old1"), 6, &s),
+            retract_fact("sha256:mid1", title("M"), 7, &s),
+            retract_fact("sha256:mid1", cover("cover-art/mid.jpg"), 7, &s),
+            retract_fact("sha256:mid1", replaces_value("sha256:old1"), 7, &s),
+        ];
+        assert_eq!(
+            inherited_covers(&facts, "sha256:new1"),
+            (Some(PathBuf::from("cover-art/mid.jpg")), None)
+        );
+        assert_eq!(effective_cover_hash(&facts, "sha256:new1"), None);
+    }
+
+    #[test]
+    fn a_member_re_ingested_with_a_path_only_leaves_no_stale_hash() {
+        let s = ingest();
+        let facts = vec![
+            assert_fact("sha256:old1", title("O"), 1, &s),
+            assert_fact("sha256:old1", cover("cover-art/p1.jpg"), 1, &s),
+            assert_fact("sha256:old1", cover_hash("aa"), 1, &s),
+            assert_fact("sha256:new1", title("N"), 2, &s),
+            assert_fact("sha256:new1", replaces_value("sha256:old1"), 3, &s),
+            retract_fact("sha256:old1", title("O"), 4, &s),
+            retract_fact("sha256:old1", cover("cover-art/p1.jpg"), 4, &s),
+            retract_fact("sha256:old1", cover_hash("aa"), 4, &s),
+            // The same file comes back with a path only, and is merged again.
+            assert_fact("sha256:old1", title("O"), 5, &s),
+            assert_fact("sha256:old1", cover("cover-art/re.jpg"), 5, &s),
+            assert_fact("sha256:new2", title("N2"), 6, &s),
+            assert_fact("sha256:new2", replaces_value("sha256:old1"), 7, &s),
+            retract_fact("sha256:old1", title("O"), 8, &s),
+            retract_fact("sha256:old1", cover("cover-art/re.jpg"), 8, &s),
+        ];
+        assert_eq!(
+            inherited_covers(&facts, "sha256:new2"),
+            (Some(PathBuf::from("cover-art/re.jpg")), None)
+        );
+    }
+
+    #[test]
+    fn members_replaced_at_the_same_moment_give_both_kinds_from_one_of_them() {
+        let s = ingest();
+        // By path `b` is the smaller, by hash `a` is: a value order would mix them.
+        let facts = vec![
+            assert_fact("sha256:a1", title("A"), 1, &s),
+            assert_fact("sha256:a1", cover("cover-art/z.jpg"), 1, &s),
+            assert_fact("sha256:a1", cover_hash("01"), 1, &s),
+            assert_fact("sha256:b1", title("B"), 1, &s),
+            assert_fact("sha256:b1", cover("cover-art/a.jpg"), 1, &s),
+            assert_fact("sha256:b1", cover_hash("ff"), 1, &s),
+            assert_fact("sha256:c1", title("C"), 2, &s),
+            assert_fact("sha256:c1", replaces_value("sha256:a1"), 3, &s),
+            assert_fact("sha256:c1", replaces_value("sha256:b1"), 3, &s),
+            retract_fact("sha256:a1", title("A"), 4, &s),
+            retract_fact("sha256:b1", title("B"), 4, &s),
+        ];
+        let (path, hash) = inherited_covers(&facts, "sha256:c1");
+        // The member with the larger key is chosen, and gives its own path and hash.
+        assert_eq!(path, Some(PathBuf::from("cover-art/a.jpg")));
+        assert_eq!(hash, Some(hash_of("ff")));
+    }
+
+    #[test]
+    fn a_legacy_only_lineage_still_shows_its_path_and_no_hash() {
+        let facts = merged("sha256:new1", "sha256:old1", Some("cover-art/old.jpg"));
+        assert_eq!(effective_cover_hash(&facts, "sha256:new1"), None);
+        assert_eq!(
+            effective_cover(&facts, "sha256:new1"),
+            Some(PathBuf::from("cover-art/old.jpg"))
+        );
     }
 
     /// The effective cover of `entity` after the whole `facts` log is folded.
@@ -3416,21 +3692,27 @@ mod tests {
         vec![
             assert_fact(qa, title("QA"), 10, &ingest1),
             assert_fact(qa, cover("cover-art/qa.jpg"), 10, &ingest1),
+            assert_fact(qa, cover_hash("aa"), 10, &ingest1),
             assert_fact(qb, title("QB"), 11, &ingest1),
             assert_fact(qb, cover("cover-art/qb.jpg"), 11, &ingest1),
+            assert_fact(qb, cover_hash("bb"), 11, &ingest1),
             assert_fact(qa, MusicValue::Replaces(ContentHash::new(qb)), 12, &ingest1),
             retract_fact(qb, title("QB"), 13, &ingest1),
             retract_fact(qb, cover("cover-art/qb.jpg"), 13, &ingest1),
+            retract_fact(qb, cover_hash("bb"), 13, &ingest1),
             assert_fact(qc, title("QC"), 14, &ingest1),
             assert_fact(qc, MusicValue::Replaces(ContentHash::new(qa)), 15, &ingest1),
             assert_fact(qc, MusicValue::Replaces(ContentHash::new(qb)), 15, &ingest1),
             retract_fact(qa, title("QA"), 16, &ingest1),
             retract_fact(qa, cover("cover-art/qa.jpg"), 16, &ingest1),
+            retract_fact(qa, cover_hash("aa"), 16, &ingest1),
             retract_fact(qa, MusicValue::Replaces(ContentHash::new(qb)), 16, &ingest1),
             // A cover retracted before the `Replaces`.
             assert_fact(qd, title("QD"), 17, &ingest1),
             assert_fact(qd, cover("cover-art/qd.jpg"), 17, &ingest1),
+            assert_fact(qd, cover_hash("dd"), 17, &ingest1),
             retract_fact(qd, cover("cover-art/qd.jpg"), 18, &ingest1),
+            retract_fact(qd, cover_hash("dd"), 18, &ingest1),
             assert_fact(qe, title("QE"), 19, &ingest1),
             assert_fact(qe, MusicValue::Replaces(ContentHash::new(qd)), 20, &ingest1),
             retract_fact(qd, title("QD"), 21, &ingest1),
@@ -3452,7 +3734,8 @@ mod tests {
                      duration={:?} audio={:?} bpm={:?} key={:?} year={:?} source={:?} blob={:?} cover={:?} \
                      track={:?} disc={:?} started={:?} stopped={:?} added={:?} item={:?} \
                      deleted={:?} role={:?} energy={:?} grid={:?} cues={:?} raw={:?} \
-                     retired_by={:?} inherited_cover={:?} prov={:?}",
+                     retired_by={:?} inherited_cover={:?} cover_hash={:?} \
+                     inherited_cover_hash={:?} prov={:?}",
                     t.content_hash.as_str(),
                     t.title,
                     t.artist,
@@ -3482,6 +3765,8 @@ mod tests {
                     t.raw_file_path,
                     t.retired_by,
                     t.inherited_cover_art_path,
+                    t.cover,
+                    t.inherited_cover,
                     t.provenance
                         .iter()
                         .map(|(v, s)| format!("{v}|{:?}", s.identity()))
@@ -3669,6 +3954,12 @@ mod tests {
             by("sha256:cececececececece").effective_cover_art_path(),
             None
         );
+        // The hash covers follow the same lineage, apart from the paths.
+        assert_eq!(
+            by("sha256:9999999999999999").effective_cover(),
+            Some(&hash_of("aa"))
+        );
+        assert_eq!(by("sha256:cececececececece").effective_cover(), None);
         // C was reset on retract-to-empty, then re-asserted.
         let c = by("sha256:cccccccccccccccc");
         assert_eq!(c.title.as_deref(), Some("C again"));

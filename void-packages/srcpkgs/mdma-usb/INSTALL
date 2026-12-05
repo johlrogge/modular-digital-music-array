@@ -33,10 +33,11 @@ post)
     make_dir 0700 /metadata/usb
     make_dir 0755 /music
     make_dir 0755 /music/recordings
-    # Cover images of recordings (ADR-039): written by the console, read by mdma-usb. Both run as
-    # mdma (chpst -u mdma), so no shared group is needed; the console makes this directory itself
-    # when it is missing.
-    make_dir 0755 /music/recordings/covers
+    # The shared cover store (ADR-042): written by the console and the library, read by mdma-usb.
+    # All run as mdma (chpst -u mdma), so no shared group is needed; the store makes this
+    # directory itself when it is missing. The old /music/recordings/covers (ADR-039) is moved
+    # into it by the library at start.
+    make_dir 0755 /music/covers
 
     chown mdma:mdma /run/mdma/sources 2>/dev/null || true
 

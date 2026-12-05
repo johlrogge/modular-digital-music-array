@@ -369,7 +369,7 @@ type SourceInterpret = fn(SourceResponse) -> Option<Reply>;
 /// One request to the source: what `read` makes of its answer, or the reply that says why there is
 /// none (a refusal by `source_failure_status`, a failure by `source_request_failure_status`, 502
 /// for an answer that is not the one asked for).
-fn ask_source<T>(
+pub(super) fn ask_source<T>(
     client: &GatewayClient,
     source: &SourceName,
     request: &SourceRequest,
