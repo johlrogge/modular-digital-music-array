@@ -428,6 +428,12 @@ impl Deck {
     /// Every deck.
     pub const ALL: [Deck; 2] = [Deck::A, Deck::B];
 
+    /// The deck an event names when it predates decks on the wire (ADR-017 section 3.13).
+    /// Deliberately not a `Default` impl: a default deck would be a guess everywhere else.
+    pub const fn legacy() -> Self {
+        Deck::A
+    }
+
     pub fn new(deck: u8) -> Result<Self, PlaybackError> {
         match deck {
             0 => Ok(Self::A),
@@ -789,6 +795,11 @@ mod tests {
         #[test]
         fn creates_channel_b() {
             assert!(matches!(Deck::new(1), Ok(Deck::B)));
+        }
+
+        #[test]
+        fn legacy_deck_is_a() {
+            assert_eq!(Deck::legacy(), Deck::A);
         }
 
         #[test]

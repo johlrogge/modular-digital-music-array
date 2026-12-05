@@ -111,9 +111,25 @@ fn listen(
     }
 }
 
+/// The deck an event is about as a line prefix, `[A] `; empty for node-scoped events.
+fn deck_prefix(event: &PlaybackEvent) -> String {
+    event
+        .deck()
+        .map(|deck| format!("[{deck}] "))
+        .unwrap_or_default()
+}
+
 fn print_event_human(event: &PlaybackEvent, library: Option<&LibraryBackend>) {
-    match event {
-        PlaybackEvent::TrackStarted { hash } => {
+    if let Some(line) = human_line(event, library) {
+        println!("{}{}", deck_prefix(event).bright_black(), line);
+    }
+}
+
+/// The human-readable line for an event, or `None` for one that is not shown
+/// (position updates are high-frequency).
+fn human_line(event: &PlaybackEvent, library: Option<&LibraryBackend>) -> Option<String> {
+    let line = match event {
+        PlaybackEvent::TrackStarted { hash, .. } => {
             let track_info = library.and_then(|lib| lib.get_track(hash).ok());
             match track_info {
                 Some(track) => {
@@ -123,110 +139,129 @@ fn print_event_human(event: &PlaybackEvent, library: Option<&LibraryBackend>) {
                         .duration
                         .map(|d| format!(" [{}]", d))
                         .unwrap_or_default();
-                    println!(
+                    format!(
                         "{} {} {} - {}{}",
                         "▶".green().bold(),
                         short_hash(&track.content_hash).bright_black(),
                         artist.green(),
                         title.bold(),
                         duration.bright_black()
-                    );
+                    )
                 }
-                None => {
-                    println!(
-                        "{} {}",
-                        "▶ started".green().bold(),
-                        hash.as_str().bright_black()
-                    );
-                }
+                None => format!(
+                    "{} {}",
+                    "▶ started".green().bold(),
+                    hash.as_str().bright_black()
+                ),
             }
         }
-        PlaybackEvent::TrackEnded { hash } => {
-            println!(
-                "{} {}",
-                "■ ended".yellow().bold(),
-                hash.as_str().bright_black()
-            );
-        }
-        PlaybackEvent::TrackStopped { hash } => {
-            println!(
-                "{} {}",
-                "⏹ stopped".red().bold(),
-                hash.as_str().bright_black()
-            );
-        }
-        PlaybackEvent::TrackPaused { hash } => {
-            println!(
-                "{} {}",
-                "⏸ paused".yellow().bold(),
-                hash.as_str().bright_black()
-            );
-        }
-        PlaybackEvent::TrackResumed { hash } => {
-            println!(
-                "{} {}",
-                "▶ resumed".green().bold(),
-                hash.as_str().bright_black()
-            );
-        }
-        PlaybackEvent::QueueChanged { length } => {
-            println!(
-                "{} {} track(s)",
-                "♫ queue".blue().bold(),
-                length.to_string().bold()
-            );
-        }
-        PlaybackEvent::PositionUpdate { .. } => {
-            // Position updates are high-frequency; suppress from the human-readable event stream.
-        }
-        PlaybackEvent::SessionStarted { id } => {
-            println!(
-                "{} {}",
-                "◉ session started".cyan().bold(),
-                id.to_string().bright_black()
-            );
-        }
-        PlaybackEvent::SessionEnded { id } => {
-            println!(
-                "{} {}",
-                "◎ session ended".cyan().bold(),
-                id.to_string().bright_black()
-            );
-        }
+        PlaybackEvent::TrackEnded { hash, .. } => format!(
+            "{} {}",
+            "■ ended".yellow().bold(),
+            hash.as_str().bright_black()
+        ),
+        PlaybackEvent::TrackStopped { hash, .. } => format!(
+            "{} {}",
+            "⏹ stopped".red().bold(),
+            hash.as_str().bright_black()
+        ),
+        PlaybackEvent::TrackPaused { hash, .. } => format!(
+            "{} {}",
+            "⏸ paused".yellow().bold(),
+            hash.as_str().bright_black()
+        ),
+        PlaybackEvent::TrackResumed { hash, .. } => format!(
+            "{} {}",
+            "▶ resumed".green().bold(),
+            hash.as_str().bright_black()
+        ),
+        PlaybackEvent::QueueChanged { length } => format!(
+            "{} {} track(s)",
+            "♫ queue".blue().bold(),
+            length.to_string().bold()
+        ),
+        PlaybackEvent::PositionUpdate { .. } => return None,
+        PlaybackEvent::SessionStarted { id } => format!(
+            "{} {}",
+            "◉ session started".cyan().bold(),
+            id.to_string().bright_black()
+        ),
+        PlaybackEvent::SessionEnded { id } => format!(
+            "{} {}",
+            "◎ session ended".cyan().bold(),
+            id.to_string().bright_black()
+        ),
         PlaybackEvent::OutputChanged { health } => {
-            println!("{} {}", "◈ output".cyan().bold(), health);
+            format!("{} {}", "◈ output".cyan().bold(), health)
         }
-        PlaybackEvent::PreviewStarted { hash, back_to } => {
-            println!(
-                "{} {} {}",
-                "◐ preview".magenta().bold(),
-                hash.as_str().bright_black(),
-                match back_to {
-                    Some(held) => format!("(back to {})", held.as_str()),
-                    None => "(back stops)".to_string(),
-                }
-                .bright_black()
-            );
-        }
-        PlaybackEvent::PreviewEnded { hash, resumed } => {
-            println!(
-                "{} {} {}",
-                "◑ preview ended".magenta().bold(),
-                hash.as_str().bright_black(),
-                match resumed {
-                    Some(held) => format!("(back to {})", held.as_str()),
-                    None => "(stopped)".to_string(),
-                }
-                .bright_black()
-            );
-        }
-    }
+        PlaybackEvent::PreviewStarted { hash, back_to, .. } => format!(
+            "{} {} {}",
+            "◐ preview".magenta().bold(),
+            hash.as_str().bright_black(),
+            match back_to {
+                Some(held) => format!("(back to {})", held.as_str()),
+                None => "(back stops)".to_string(),
+            }
+            .bright_black()
+        ),
+        PlaybackEvent::PreviewEnded { hash, resumed, .. } => format!(
+            "{} {} {}",
+            "◑ preview ended".magenta().bold(),
+            hash.as_str().bright_black(),
+            match resumed {
+                Some(held) => format!("(back to {})", held.as_str()),
+                None => "(stopped)".to_string(),
+            }
+            .bright_black()
+        ),
+    };
+    Some(line)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{subscribe, TopicArg};
+    use super::{deck_prefix, human_line, subscribe, TopicArg};
     use crate::test_support::{failure_text, local_ctx, run_arg};
+    use event_protocol::PlaybackEvent;
+    use mdma_client::{ContentHash, Deck};
+
+    #[test]
+    fn human_output_names_the_deck_of_deck_events_only() {
+        let hash = ContentHash::new("sha256:aaaa");
+        assert_eq!(
+            deck_prefix(&PlaybackEvent::TrackPaused {
+                hash,
+                deck: Deck::B
+            }),
+            "[B] "
+        );
+        assert_eq!(deck_prefix(&PlaybackEvent::QueueChanged { length: 1 }), "");
+    }
+
+    #[test]
+    fn human_output_hides_position_updates_and_shows_the_rest() {
+        let hash = ContentHash::new("sha256:aaaa");
+        assert_eq!(
+            human_line(
+                &PlaybackEvent::PositionUpdate {
+                    hash: hash.clone(),
+                    position_ms: 1,
+                    duration_ms: 2,
+                    deck: Deck::A,
+                },
+                None
+            ),
+            None
+        );
+        assert!(human_line(
+            &PlaybackEvent::TrackPaused {
+                hash,
+                deck: Deck::A
+            },
+            None
+        )
+        .is_some());
+    }
 
     #[test]
     fn subscribe_needs_a_remote_node() {
