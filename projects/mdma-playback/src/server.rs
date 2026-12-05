@@ -12,7 +12,7 @@ use media_protocol::{
 };
 use music_facts::{FactSource, MusicValue};
 use nng::Socket;
-use playback_primitives::PositionMs;
+use playback_primitives::{Deck, PositionMs};
 use retry::{retry_while, Backoff, Clock, RealClock};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -692,7 +692,10 @@ impl Server {
     /// Answers where the track is now, which is not always where it was asked
     /// to go: the source keeps a position within the track.
     async fn seek(&self, position: PositionMs) -> Response {
-        let state = self.state.lock().await.state().clone();
+        let (state, deck) = {
+            let sm = self.state.lock().await;
+            (sm.state().clone(), sm.deck())
+        };
         let Some(hash) = state_hash(&state) else {
             return Response::Err {
                 message: "nothing loaded".to_string(),
@@ -711,7 +714,7 @@ impl Server {
         self.seek_epoch.bump();
         // Let UIs rebase their clocks now rather than at the next tick.
         let info = self.ask_source(&state).await;
-        if let Some(event) = info.as_ref().and_then(|i| position_update(hash, i)) {
+        if let Some(event) = info.as_ref().and_then(|i| position_update(deck, hash, i)) {
             publish_event_on_socket(&self.event_pub, &event);
         }
         Response::Ok {
@@ -1247,22 +1250,28 @@ fn finished_current(
 
 /// The `PositionUpdate` for `hash` from what the source reported, if it
 /// reported both position and duration.
-fn position_update(hash: &CanonicalHash, info: &StreamTrackInfo) -> Option<PlaybackEvent> {
+fn position_update(
+    deck: Deck,
+    hash: &CanonicalHash,
+    info: &StreamTrackInfo,
+) -> Option<PlaybackEvent> {
     Some(PlaybackEvent::PositionUpdate {
         hash: hash.clone().into(),
         position_ms: info.position_ms?,
         duration_ms: info.duration_ms?,
+        deck,
     })
 }
 
-/// Ask the source where it is and publish one `PositionUpdate` for `hash`.
+/// Ask the source where it is and publish one `PositionUpdate` for `hash` on `deck`.
 async fn publish_position(
     audio: &Mutex<StreamClient>,
     event_pub: &nng::Socket,
+    deck: Deck,
     hash: &CanonicalHash,
 ) {
     if let Ok(Some(info)) = audio.lock().await.loaded() {
-        if let Some(event) = position_update(hash, &info) {
+        if let Some(event) = position_update(deck, hash, &info) {
             publish_event_on_socket(event_pub, &event);
         }
     }
@@ -1388,8 +1397,9 @@ async fn poll_once(task: &PollTask, poll: &mut PollState) {
     if tick.is_multiple_of(5) {
         let current_state = state.lock().await;
         if let Some(h) = playing_hash(current_state.state()).cloned() {
+            let deck = current_state.deck();
             drop(current_state);
-            publish_position(audio, event_pub, &h).await;
+            publish_position(audio, event_pub, deck, &h).await;
         }
     }
 
@@ -2788,6 +2798,7 @@ mod tests {
                 hash: full("a"),
                 position_ms: 90_000,
                 duration_ms: 240_000,
+                deck: Deck::A,
             }
         );
     }
@@ -3449,7 +3460,7 @@ mod tests {
         let mut seen = Vec::new();
         while let Ok(msg) = events.recv() {
             let (_, event) = event_protocol::from_topic_message(msg.as_slice()).unwrap();
-            if let PlaybackEvent::PreviewEnded { hash, resumed } = event {
+            if let PlaybackEvent::PreviewEnded { hash, resumed, .. } = event {
                 assert_eq!((hash, resumed), (full("b"), Some(full("a"))));
                 return;
             }

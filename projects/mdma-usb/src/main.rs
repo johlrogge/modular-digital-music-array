@@ -3,6 +3,7 @@ use color_eyre::Result;
 use cover_store::CoverStore;
 use std::sync::Arc;
 
+mod adopt;
 mod bin;
 mod exclusion;
 mod handlers;
@@ -22,6 +23,8 @@ mod table;
 mod test_support;
 
 use ::service::{ServiceConfig, ServiceSockets};
+use adopt::worker::AdoptSupervisor;
+use adopt::Adopter;
 use bin::RecordingBin;
 use device_registry::RegistryStore;
 use exclusion::JobSlot;
@@ -81,6 +84,16 @@ struct Args {
     /// the old `recordings/covers` into it at start; the package's INSTALL creates it.
     #[arg(long, default_value = "/music/covers")]
     covers_dir: PathBuf,
+
+    /// The capture spool (ADR-044): finished sessions of mdma-capture are adopted from here, and
+    /// a session that records counts as playing for the encoder's budget
+    #[arg(long, default_value = "/music/capture")]
+    capture_spool: PathBuf,
+
+    /// Which recording device each capture input is (settings, ADR-044 §3; the package's INSTALL
+    /// creates its directory)
+    #[arg(long, default_value = "/metadata/capture/inputs.json")]
+    capture_inputs: PathBuf,
 }
 
 fn main() -> Result<()> {
@@ -119,19 +132,27 @@ fn main() -> Result<()> {
     let covers = CoverStore::new(args.covers_dir);
     let render_layout = layout.clone();
     let bin_layout = layout.clone();
-    // The encoder asks playback, per take, how much of the machine it may use.
+    // The encoder asks playback, per take, how much of the machine it may use. A capture that
+    // records counts as playing.
     let playback = Arc::new(PlaybackProbe::connect(&args.playback_socket)?);
     let render_playback = Arc::clone(&playback);
-    let open_store: import::StoreFactory = Box::new(move || {
-        // Called once per run: a fresh budget, so each run's first decision is logged.
-        let run = RunBudget::over(Arc::clone(&playback));
-        let encoder = Encoder::new().with_budget(move || run.budget());
-        TakeStore::open(layout.clone(), encoder)
-    });
+    let render_spool = args.capture_spool.clone();
+    let store_factory = |layout: TakeLayout| -> import::StoreFactory {
+        let (playback, spool) = (Arc::clone(&playback), args.capture_spool.clone());
+        Box::new(move || {
+            // Called once per run: a fresh budget, so each run's first decision is logged.
+            let run = RunBudget::over(Arc::clone(&playback)).watching_capture(spool.clone());
+            let encoder = Encoder::new().with_budget(move || run.budget());
+            TakeStore::open(layout.clone(), encoder)
+        })
+    };
+    let open_store = store_factory(layout.clone());
+    let adopt_store = store_factory(layout);
     // The render job asks playback the same, once per run: its flac and ffmpeg take one core
     // while music plays.
     let render_budget: BudgetFactory = Box::new(move || {
-        let run = RunBudget::over(Arc::clone(&render_playback));
+        let run =
+            RunBudget::over(Arc::clone(&render_playback)).watching_capture(render_spool.clone());
         let budget: Budget = Arc::new(move || run.budget());
         budget
     });
@@ -179,6 +200,19 @@ fn main() -> Result<()> {
         )),
         Arc::clone(&slot),
     );
+    // Finished capture sessions are taken in: on request (mdma-capture asks when a session
+    // ends), and by looking at the spool now and then, which catches what a request missed.
+    let adopts = Arc::new(AdoptSupervisor::new(
+        Arc::new(Adopter::new(
+            args.capture_spool,
+            args.capture_inputs,
+            adopt_store,
+            Arc::clone(&library),
+            Arc::clone(&mint),
+        )),
+        Arc::clone(&slot),
+    ));
+    Arc::clone(&adopts).spawn_sweep()?;
     let bin = RecordingBin::new(Arc::clone(&library), bin_layout, slot);
     // A purge that a crash cut short is finished now, on a thread of its own: it waits for the
     // library if that is not up yet, and holds the job slot and the bin lock only while it works.
@@ -188,6 +222,7 @@ fn main() -> Result<()> {
         metadata: MetadataWriter::new(library, covers),
         renders,
         imports,
+        adopts,
     };
     let service = UsbService::new(mounts, table, store, mint, recordings);
 

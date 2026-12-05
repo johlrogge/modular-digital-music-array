@@ -92,7 +92,8 @@ mdma recordings purge 1b2c3d4e      # deletes the audio for good: unshared takes
 mdma recordings empty --yes         # purges everything in the bin; both print the space freed
 
 # Record a USB audio interface on the node (needs the optional mdma-capture plugin) — new in 0.52.0
-# WAV parts at the Tascam's 2 GB cap, with a bit-exact clock verdict. Adopting into the library comes later.
+# WAV parts at the Tascam's 2 GB cap, with a bit-exact clock verdict. After stop, mdma-usb takes the
+# finished session into the recordings library (one recording with its parts); it appears once taken in.
 mdma recordings record inputs
 mdma recordings record start
 mdma recordings record status
@@ -225,7 +226,7 @@ This is a [Polylith](https://polylith.gitbook.io/polylith/) workspace. Deployabl
 | `mdma-capture` | Live capture (optional plugin, `tags="mdma-plugin"`, installed from the console Updates page like `mdma-usb`) — records a USB audio interface on the node as WAV parts at the Tascam's 2 GB cap, with a bit-exact clock verdict; `mdma recordings record start\|stop\|status\|inputs` (ADR-044) |
 | `mdma-tui` | Terminal UI — multi-pane tabs (nnn-style, `1`–`5`/`6`–`0`), field-aware search grammar (`:artist`, `:bpm`, `:added`, …), DJ shortcuts (`A`, `P`, `d`/`p`, `u`), modal keybindings, command palette, live queue sync, intelligent column compression, own theme colours on every terminal (`MDMA_TUI_COLORS=truecolor\|24bit\|256` overrides detection) |
 | `mdma-bandcamp` | Bandcamp source — collection sync into the library inbox, fan playlist listing/fetching, and background playlist import jobs for `mdma source bandcamp` |
-| `mdma-console` | Web management console — player controls, search with mix-well key filter, queue, playlist workbench with preview timeline and seek, marks/hearts, energy filter/column/editing, playlist bin, Bandcamp playlist picker and sync, "Add to playlist", Settings pages (speakers, theme, key notation), upload, export, Recordings page (cover and metadata, edit, export and download, bin with Undo, restore, purge) |
+| `mdma-console` | Web management console — player controls, search with mix-well key filter, queue, playlist workbench with preview timeline and seek, marks/hearts, energy filter/column/editing, playlist bin, Bandcamp playlist picker and sync, "Add to playlist", Settings pages (speakers, theme, key notation), upload, export, Recordings page (cover and metadata, edit, export and download, bin with Undo, restore, purge, Listen in the browser with seeking, Record panel when mdma-capture is installed) |
 | `mdma-cli` | CLI — search, queue, playlists, playback, export, subscribe, marks, Bandcamp playlist import, play history, local fact replica, offline shell completions |
 | `dj-workspace` | Bevy GUI app (laptop-only, not packaged for Pi) — playlist browser and BPM/Key/Role/Energy candidate finder with sortable results; connects via gateway (`dj-workspace --node <host>`) |
 
@@ -334,7 +335,7 @@ Quick install is at the [top](#install). Every `vX.Y.Z` release publishes `mdma-
 
 ```bash
 # Install a specific release
-curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s v0.52.0
+curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s v0.53.0
 
 # Install to a user-writable location (no sudo)
 curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | MDMA_INSTALL_DIR=~/.local/bin bash

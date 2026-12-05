@@ -1,6 +1,6 @@
 {
   "measured_at": "2026-12-05",
-  "commit": "262dbcec",
+  "commit": "d961df81",
   "coverage_commit": "8bbaa06f",
   "console_js_tests": 273,
   "crates": {
@@ -105,7 +105,7 @@
       "line_coverage_pct": null
     },
     "event-protocol": {
-      "tests": 27,
+      "tests": 40,
       "line_coverage_pct": 98.02
     },
     "fact-replica": {
@@ -185,7 +185,7 @@
       "line_coverage_pct": 74.55
     },
     "mdma-beacon": {
-      "tests": 397,
+      "tests": 453,
       "line_coverage_pct": 63.02
     },
     "mdma-capture": {
@@ -193,7 +193,7 @@
       "line_coverage_pct": null
     },
     "mdma-cli": {
-      "tests": 773,
+      "tests": 775,
       "line_coverage_pct": 77.37
     },
     "mdma-client": {
@@ -213,11 +213,11 @@
       "line_coverage_pct": 0
     },
     "mdma-playback": {
-      "tests": 167,
+      "tests": 169,
       "line_coverage_pct": 92.22
     },
     "mdma-tui": {
-      "tests": 252,
+      "tests": 254,
       "line_coverage_pct": 70.93
     },
     "mdma-usb": {
@@ -248,6 +248,10 @@
       "tests": 89,
       "line_coverage_pct": 94.06
     },
+    "panel-protocol": {
+      "tests": 30,
+      "line_coverage_pct": null
+    },
     "pipewire-dump": {
       "tests": 22,
       "line_coverage_pct": null
@@ -257,7 +261,7 @@
       "line_coverage_pct": 94.85
     },
     "playback-primitives": {
-      "tests": 51,
+      "tests": 52,
       "line_coverage_pct": 92.61
     },
     "playlist-edit": {

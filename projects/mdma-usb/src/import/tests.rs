@@ -1120,6 +1120,7 @@ fn a_status_request_during_the_import_asks_the_admin_service_for_no_mount() {
         device_registry::RegistryStore::new(registry_dir.path().join("registry.json")),
         Arc::<crate::register::testing::FixedMint>::default(),
         crate::handlers::RecordingsHandlers {
+            adopts: rig.adopts(),
             imports: rig.supervisor(),
             metadata: crate::metadata::MetadataWriter::new(rig.library.clone(), rig.covers()),
             bin: crate::bin::RecordingBin::new(

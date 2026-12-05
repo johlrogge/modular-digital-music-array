@@ -185,6 +185,16 @@ export type ApiRecording = RecordingRow & {
 };
 
 /**
+ * GET /api/recordings/:id/listen (recordings/listen.rs): the parts to play in order. Each `url`
+ * is a Range-served take (GET /api/recordings/:id/parts/:n). 404 when the audio is not on the node.
+ */
+export interface ListenAnswer {
+  parts: { url: string; duration_ms: number | null }[];
+  /** The sum of the parts; null unless every one is known. */
+  duration_ms: number | null;
+}
+
+/**
  * The body of PATCH /api/recordings/:id (metadata.rs MetadataBody). A field left out stays as it
  * is; a value is a trimmed, non-empty text (title, artist and genre one line, up to 200, 200 and
  * 100 characters; description up to 5000 and may run over lines), and there is no way to clear one.
@@ -370,3 +380,74 @@ export type ExportStatus = RenderView & {
   /** The file's route (it takes Range and If-Range), once the render has finished. */
   download_url: string | null;
 };
+
+/**
+ * Recording a live input on the node (api/capture.rs, ADR-044). Every route is 503 without a
+ * capture source: `reason` "no_capture_source" when the plugin is not installed or not running
+ * (no `reason` when the gateway cannot be reached).
+ */
+
+/** A sample format a device offers; only the first four can be recorded. */
+export type CaptureSampleFormat = "s16le" | "s24le" | "s24_32le" | "s32le" | "f32le";
+
+/** One entry of GET /api/capture/inputs. Every offered rate comes with every offered format. */
+export interface CaptureInput {
+  /** What to send as `device`. */
+  name: string;
+  /** What the user knows it as ("Tascam DR-40X"). */
+  description: string;
+  channels: number;
+  offered: { rates: number[]; formats: (CaptureSampleFormat | string)[] };
+}
+
+/**
+ * The answer of GET /api/capture, POST /api/capture/start and POST /api/capture/stop
+ * (recordings_view CaptureView, with `last`). What does not apply to the state is null. `lines` are
+ * the node's words, as `mdma recordings record status` prints them.
+ */
+export interface CaptureReply {
+  state: "idle" | "recording";
+  session: string | null;
+  device: string | null;
+  elapsed_seconds: number | null;
+  /** The part being written (from 1) and how many there are. */
+  part: number | null;
+  parts: number | null;
+  free_bytes: number | null;
+  dropped_frames: number | null;
+  /** The peak of each channel in dBFS to one decimal; null for a silent channel. */
+  peaks_dbfs: (number | null)[];
+  clips: number | null;
+  /** true or false once the clock is known, else null. */
+  bit_exact: boolean | null;
+  lines: string[];
+  /** The lines that say how the session that has just ended went; only the stop's answer has it. */
+  last: string[] | null;
+}
+
+/**
+ * The body of POST /api/capture/start. Leave out what is to be the node's default: the only input,
+ * the highest rate it offers up to 96 kHz, the deepest format.
+ */
+export interface CaptureStartBody {
+  device?: string;
+  rate?: number;
+  /** 16, 24 or 32. */
+  bits?: number;
+}
+
+/**
+ * The `reason` of a refusal (a Refusal): 409 "already_recording", "not_recording",
+ * "sink_at_other_rate" (playback holds the device at another rate); 422 "no_input", "several_inputs",
+ * "no_such_input", "unsupported_format"; 507 "not_enough_space"; 502 "failed".
+ */
+export type CaptureRefusalReason =
+  | "already_recording"
+  | "not_recording"
+  | "sink_at_other_rate"
+  | "no_input"
+  | "several_inputs"
+  | "no_such_input"
+  | "unsupported_format"
+  | "not_enough_space"
+  | "failed";

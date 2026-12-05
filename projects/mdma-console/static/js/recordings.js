@@ -9,6 +9,8 @@ import { followJob, lifetime } from "./poll.js";
 import { art } from "./art.js";
 import { topbar, emptyNote, failedNote } from "./lists.js";
 import { binPage } from "./bin.js";
+import { capturePanel } from "./capture.js";
+import { LIST_POLL_MS, hasAppeared, listGiveUp } from "./captureLogic.js";
 import {
   REFUSALS,
   RESTORE_OWN,
@@ -23,6 +25,13 @@ import {
   titleOf,
   subLine,
   partLines,
+  partLengths,
+  locate,
+  globalPosition,
+  progressText,
+  nextPart,
+  preloadPart,
+  handoffDelay,
   binSub,
   metadataPlan,
   clearedText,
@@ -66,14 +75,30 @@ function viewRecordings(root) {
   const stops = []; // the exports being followed; a redraw drops them
   const body = h("div");
   const bin = h("a", { class: "btn ghost", href: "#/recordings/bin", style: "text-decoration:none" }, [icon("trash", "sm"), "Bin"]);
-  root.append(topbar("Recordings", "", bin), body);
+  let listed = 0; // how many recordings the list showed last
+  let awaiting = null; // reads the list until it has the recording that was just stopped
+  const awaitRecording = () => {
+    if (awaiting) awaiting.stop();
+    const before = listed;
+    awaiting = followJob({
+      fetch: () => api(BASE),
+      classify: (list) => (hasAppeared(before, list) ? "done" : "progress"),
+      intervalMs: LIST_POLL_MS,
+      giveUp: listGiveUp,
+      onDone: () => ((awaiting = null), draw()),
+      onLost: () => (awaiting = null),
+    });
+  };
+  root.append(topbar("Recordings", "", bin), capturePanel(life, { onStopped: awaitRecording }), body);
   life.onEnd(() => stops.splice(0).forEach((stop) => stop()));
+  life.onEnd(() => awaiting && awaiting.stop());
 
   let presets = null; // the node's presets, read once the first export panel opens
   const loadPresets = () => (presets = presets || api(BASE + "/presets").catch((e) => ((presets = null), Promise.reject(e))));
 
   async function draw() {
     stops.splice(0).forEach((stop) => stop());
+    if (stopPlaying) stopPlaying(); // its row is about to be drawn again
     let list;
     try {
       list = await api(BASE);
@@ -82,22 +107,181 @@ function viewRecordings(root) {
       return;
     }
     if (life.gone) return;
+    listed = list.length;
     if (!list.length) return body.replaceChildren(emptyNote(...NO_RECORDINGS));
     body.replaceChildren(h("div", { class: "section-head" }, [h("h2", {}, ["Recordings ", kicker(list.length)])]), h("div", { class: "list" }, list.map(row)));
   }
 
   /** The row `rec` becomes (an answer of a write): drawn in place of `el`. */
-  const replace = (el, rec) => el.replaceWith(row(rec));
+  const replace = (el, rec) => {
+    if (stopPlaying) stopPlaying();
+    el.replaceWith(row(rec));
+  };
+
+  let stopPlaying = null; // closes the player that is open; one recording plays at a time
+  let asked = 0; // the newest press of a Listen button: an older one still waiting for its answer gives way
+  life.onEnd(() => stopPlaying && stopPlaying());
+
+  /**
+   * Play `rec` in `slot`: its parts one after the other, one seek bar over all of them. A second
+   * press on the same button closes the player.
+   *
+   * Two audio elements take turns: while one plays a part, the other holds the next part, loaded
+   * ahead. A timer starts it a few ms before the part ends (the `ended` event is the fallback for
+   * a background tab, where timers are slowed), and then the two swap roles. Two elements, not a
+   * playlist on one, because setting `src` always drops the decoder and the buffered data; that
+   * is the gap. It is the best an <audio> element can do (a few ms), short of decoding the
+   * recording into the Web Audio API, which a multi-gigabyte FLAC rules out.
+   */
+  async function listen(rec, slot, button) {
+    const mine = ++asked;
+    const wasOpen = slot.childNodes.length > 0;
+    if (stopPlaying) stopPlaying();
+    if (wasOpen) return;
+    let answer;
+    try {
+      answer = await api(at(rec.id, "listen"));
+    } catch (e) {
+      if (mine === asked) toast(failure("play the recording", e));
+      return;
+    }
+    // Another press came while we waited, the page went, or this row was drawn again.
+    if (mine !== asked || life.gone || !slot.isConnected) return;
+    if (stopPlaying) stopPlaying();
+    const lengths = partLengths(answer.parts);
+    const count = lengths.length;
+    let index = 0; // the part `audio` holds
+    let pending = 0; // ms to seek to once the part's metadata is in
+    let loaded = null; // the part `spare` holds, if any
+    let timer = 0;
+    let audio = player();
+    let spare = player();
+    function player() {
+      const a = new Audio();
+      a.preload = "auto";
+      return a;
+    }
+    const seek = h("input", { type: "range", min: 0, max: 0, step: 1, value: 0, "aria-label": "Seek", style: "flex:1" });
+    const time = h("span", { class: "idle-note", role: "timer" });
+    const toggle = h("button", { class: "btn" });
+    const position = () => globalPosition(lengths, index, audio.currentTime * 1000);
+    const draw = () => {
+      const now = position();
+      seek.max = lengths.reduce((a, b) => a + b, 0);
+      seek.value = now;
+      time.textContent = progressText(lengths, now);
+      fill(toggle, icon(audio.paused ? "play" : "pause", "sm"), audio.paused ? "Play" : "Pause");
+    };
+    const empty = (a) => {
+      a.pause();
+      a.removeAttribute("src");
+      a.load();
+    };
+    const remaining = () => lengths[index] - audio.currentTime * 1000;
+    /** Load part `part` into the playing element, from `offset` ms; the spare is loaded again. */
+    const load = (part, offset) => {
+      clearTimeout(timer);
+      index = part;
+      pending = offset;
+      empty(spare); // also ends a tail that is still playing out
+      loaded = null;
+      audio.src = answer.parts[part].url;
+    };
+    /** Keep the spare loaded with the part that follows, once the end is near; time its start. */
+    const prepare = () => {
+      // A spare still playing out the tail of the part before is not free to load.
+      const free = spare.ended || !spare.getAttribute("src");
+      const part = free ? preloadPart(count, index, loaded, remaining()) : null;
+      if (part !== null) {
+        spare.src = answer.parts[part].url;
+        loaded = part;
+      }
+      clearTimeout(timer);
+      if (loaded === index + 1 && !audio.paused) timer = setTimeout(next, handoffDelay(remaining()));
+    };
+    /**
+     * The end of the part: the spare takes over where it is loaded, else the element loads the next one.
+     * The spare starts HANDOFF_LEAD_MS early, so the join overlaps by up to that; the outgoing element
+     * plays out its tail and is emptied on its own `ended`. Nothing is cut.
+     */
+    function next() {
+      clearTimeout(timer);
+      const to = nextPart(count, index);
+      if (to === null) {
+        // The end of the recording: back to the start, paused.
+        load(0, 0);
+        return draw();
+      }
+      if (loaded === to) {
+        const done = audio;
+        audio = spare;
+        spare = done;
+        index = to;
+        loaded = null;
+        audio.play().catch(() => {});
+      } else {
+        load(to, 0);
+        audio.play().catch(() => {});
+      }
+      draw();
+    }
+    // Both elements are listened to; only what the playing one says counts.
+    const playing = (e) => e.target === audio;
+    for (const a of [audio, spare]) {
+      a.addEventListener("loadedmetadata", (e) => {
+        const part = playing(e) ? index : loaded;
+        if (part !== null && Number.isFinite(a.duration)) lengths[part] = Math.round(a.duration * 1000);
+        if (playing(e)) {
+          if (pending) a.currentTime = pending / 1000;
+          pending = 0;
+        }
+        draw();
+      });
+      a.addEventListener("timeupdate", (e) => {
+        if (!playing(e)) return;
+        draw();
+        prepare();
+      });
+      a.addEventListener("play", (e) => playing(e) && (draw(), prepare()));
+      a.addEventListener("pause", (e) => playing(e) && (clearTimeout(timer), draw()));
+      a.addEventListener("ended", (e) => (playing(e) ? next() : empty(a)));
+      a.addEventListener("error", (e) => playing(e) && audio.getAttribute("src") && toast("Couldn't play that recording"));
+    }
+    seek.oninput = () => {
+      const where = locate(lengths, Number(seek.value));
+      if (where.index === index && audio.readyState > 0) audio.currentTime = where.offset / 1000;
+      else load(where.index, where.offset);
+    };
+    toggle.onclick = () => (audio.paused ? audio.play().catch(() => {}) : audio.pause());
+    const stop = () => {
+      clearTimeout(timer);
+      empty(audio);
+      empty(spare);
+      slot.replaceChildren();
+      fill(button, icon("play", "sm"), "Listen");
+      if (stopPlaying === stop) stopPlaying = null;
+    };
+    stopPlaying = stop;
+    fill(button, icon("pause", "sm"), "Close");
+    slot.replaceChildren(h("div", { class: "btn-row", style: "align-items:center;gap:.75rem" }, [toggle, seek, time]));
+    load(0, 0);
+    draw();
+    audio.play().catch(() => {});
+  }
 
   function row(rec) {
     const panel = h("div", { class: "rec-panel" });
+    const player = h("div", { class: "rec-player" });
+    const listenBtn = h("button", { class: "btn", onclick: () => listen(rec, player, listenBtn) }, [icon("play", "sm"), "Listen"]);
     const el = h("div", { class: "bin-row rec-row" }, [
       ...rowHead(rec, subLine(rec)),
       h("div", { class: "btn-row" }, [
+        listenBtn,
         h("button", { class: "btn", onclick: () => editPanel(panel, rec, (saved) => replace(el, saved)) }, [icon("wrench", "sm"), "Edit"]),
         h("button", { class: "btn", onclick: () => exportPanel(panel, rec) }, [icon("download", "sm"), "Export"]),
         h("button", { class: "btn danger", onclick: () => remove(rec) }, [icon("trash", "sm"), "Delete"]),
       ]),
+      player,
       panel,
     ]);
     return el;

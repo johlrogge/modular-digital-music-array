@@ -1,19 +1,20 @@
 //! Test helpers shared by several modules' tests.
 
 use crate::ctx::{Ctx, FactsFlag, Globals, LibrarySocket, NodeFlag, PlaybackSocket, SourcesDir};
-use bpaf::{ParseFailure, Parser as _};
+use bpaf::Parser as _;
+use hicli::Stop;
 use library_ipc_client::{ContentHash, TrackInfo};
 use source_protocol::{
     Capability, SourceDescription, SourceName, SourceRequest, SourceResponse, DESCRIBE_PROTO,
 };
 
 /// Parse `args` (without the program name) as an `mdma` command line.
-pub(crate) fn parse_cli(args: &[&str]) -> Result<(Globals, hicli::Invocation<Ctx>), ParseFailure> {
+pub(crate) fn parse_cli(args: &[&str]) -> Result<(Globals, hicli::Invocation<Ctx>), Stop> {
     crate::app().parse(args.iter().copied())
 }
 
 /// Parse `args` (without the program name), keeping only the command.
-pub(crate) fn parse(args: &[&str]) -> Result<hicli::Invocation<Ctx>, ParseFailure> {
+pub(crate) fn parse(args: &[&str]) -> Result<hicli::Invocation<Ctx>, Stop> {
     parse_cli(args).map(|(_, invocation)| invocation)
 }
 
@@ -30,7 +31,7 @@ pub(crate) fn usage_error(args: &[&str]) -> String {
     match parse(args) {
         Ok(invocation) => panic!("{args:?} should be rejected, got {:?}", invocation.path()),
         Err(failure) => {
-            assert_eq!(hicli::exit_code_for(&failure), 2, "{args:?}");
+            assert_eq!(failure.exit_code(), 2, "{args:?}");
             flat(&failure.unwrap_stderr())
         }
     }
@@ -41,7 +42,7 @@ pub(crate) fn help(args: &[&str]) -> String {
     match parse(args) {
         Ok(invocation) => panic!("{args:?} should show help, got {:?}", invocation.path()),
         Err(failure) => {
-            assert_eq!(hicli::exit_code_for(&failure), 0, "{args:?}");
+            assert_eq!(failure.exit_code(), 0, "{args:?}");
             failure.unwrap_stdout()
         }
     }

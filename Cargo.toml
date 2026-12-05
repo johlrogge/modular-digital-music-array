@@ -52,6 +52,7 @@ members = [
     "components/playback_primitives",
     "components/playlist_edit",
     "components/playlist_import",
+    "components/panel_protocol",
     "components/private_file",
     "components/recorder_import",
     "components/recording_render",
@@ -98,7 +99,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.52.0"
+version = "0.53.0"
 edition = "2021"
 authors = ["MDMA Development Team"]
 license = "MIT"
@@ -150,6 +151,7 @@ music-facts = { path = "components/music_facts" }
 music-primitives = { path = "components/music_primitives" }
 nng-transport = { path = "components/nng_transport" }
 node-discovery = { path = "components/node_discovery" }
+panel-protocol = { path = "components/panel_protocol" }
 pipewire-dump = { path = "components/pipewire_dump" }
 playback-engine = { path = "components/playback_engine" }
 playback-primitives = { path = "components/playback_primitives" }

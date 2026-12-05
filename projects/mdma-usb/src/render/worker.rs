@@ -110,7 +110,7 @@ impl RenderSupervisor {
             .claim(Job::Render)
             .map_err(|running| match running {
                 Job::Render => RenderError::AlreadyRunning,
-                Job::Import => RenderError::ImportRunning,
+                Job::Import | Job::Adopt => RenderError::ImportRunning,
                 Job::Delete => RenderError::BinBusy,
             })?;
         self.stop.store(false, Ordering::SeqCst);

@@ -126,7 +126,13 @@ fn start_text(
 /// What `stop` prints: how the session went.
 fn stop_text(source: &SourceClient, name: &SourceName) -> Result<String> {
     let summary = summary_of(capture_call(source, name, CaptureRequest::Stop)?)?;
-    Ok(session_lines(&summary).join("\n"))
+    let mut lines = session_lines(&summary);
+    lines.push(
+        "The node takes the recording in by itself: it shows up under recordings once its \
+         takes are proved, which takes a while for a long session."
+            .to_string(),
+    );
+    Ok(lines.join("\n"))
 }
 
 /// What `status` prints: the lines, or with `--json` the view the console shows.
@@ -170,7 +176,8 @@ pub(crate) fn start(args: StartArgs, ctx: &Ctx) -> Result<()> {
 /// Stop the recording
 ///
 /// What the node holds of the audio is written first, then the last part is closed. Shows how
-/// the session went: its length, parts, frames lost and samples at full scale.
+/// the session went: its length, parts, frames lost and samples at full scale. The node then
+/// takes the session in as a recording by itself.
 ///
 /// # Examples
 ///
@@ -425,6 +432,10 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("dropped frames: 0"), "{text}");
+        assert!(
+            text.contains("shows up under recordings once its takes are proved"),
+            "{text}"
+        );
     }
 
     #[test]

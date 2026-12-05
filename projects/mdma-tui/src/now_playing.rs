@@ -1,5 +1,5 @@
 use event_protocol::PlaybackEvent;
-use mdma_client::{ContentHash, PositionMs, Transport, TransportStatus};
+use mdma_client::{ContentHash, Deck, PositionMs, Transport, TransportStatus};
 
 /// Represents the current playback state as a proper enum,
 /// eliminating the illegal state of (None, is_paused=true).
@@ -39,6 +39,8 @@ pub struct NowPlaying {
     pub queue_length: usize,
     pub title: Option<String>,
     pub artist: Option<String>,
+    /// The deck shown; events for other decks are ignored.
+    deck: Deck,
 }
 
 impl Default for NowPlaying {
@@ -54,7 +56,13 @@ impl NowPlaying {
             queue_length: 0,
             title: None,
             artist: None,
+            deck: Deck::A,
         }
+    }
+
+    /// The deck shown: the one source for which deck the TUI follows.
+    pub fn deck(&self) -> Deck {
+        self.deck
     }
 
     pub fn set_track_metadata(&mut self, title: Option<String>, artist: Option<String>) {
@@ -102,19 +110,28 @@ impl NowPlaying {
         self.status.track().is_some_and(|shown| shown != hash)
     }
 
+    /// Whether the event is about the deck shown: deckless (node-scoped) events
+    /// are about every deck. Events for another deck must not change what is shown.
+    pub fn shows(&self, event: &PlaybackEvent) -> bool {
+        event.deck().is_none_or(|deck| deck == self.deck)
+    }
+
     /// Apply a playback event, returning `true` if a redraw is warranted.
     pub fn apply(&mut self, event: &PlaybackEvent) -> bool {
+        if !self.shows(event) {
+            return false;
+        }
         match event {
-            PlaybackEvent::TrackEnded { hash }
-            | PlaybackEvent::TrackStopped { hash }
-            | PlaybackEvent::TrackPaused { hash }
-            | PlaybackEvent::TrackResumed { hash }
+            PlaybackEvent::TrackEnded { hash, .. }
+            | PlaybackEvent::TrackStopped { hash, .. }
+            | PlaybackEvent::TrackPaused { hash, .. }
+            | PlaybackEvent::TrackResumed { hash, .. }
             | PlaybackEvent::PositionUpdate { hash, .. }
                 if self.names_other_track(hash) =>
             {
                 false
             }
-            PlaybackEvent::TrackStarted { hash } => {
+            PlaybackEvent::TrackStarted { hash, .. } => {
                 self.status = PlaybackStatus::Playing {
                     track: hash.clone(),
                     position_ms: 0,
@@ -231,7 +248,10 @@ mod tests {
     fn track_started_sets_playing() {
         let mut np = NowPlaying::new();
         let hash = make_hash("sha256:abc");
-        let redraw = np.apply(&PlaybackEvent::TrackStarted { hash: hash.clone() });
+        let redraw = np.apply(&PlaybackEvent::TrackStarted {
+            hash: hash.clone(),
+            deck: Deck::A,
+        });
         assert_eq!(
             np.status,
             PlaybackStatus::Playing {
@@ -247,8 +267,14 @@ mod tests {
     fn track_ended_sets_stopped() {
         let mut np = NowPlaying::new();
         let hash = make_hash("sha256:abc");
-        np.apply(&PlaybackEvent::TrackStarted { hash: hash.clone() });
-        let redraw = np.apply(&PlaybackEvent::TrackEnded { hash });
+        np.apply(&PlaybackEvent::TrackStarted {
+            hash: hash.clone(),
+            deck: Deck::A,
+        });
+        let redraw = np.apply(&PlaybackEvent::TrackEnded {
+            hash,
+            deck: Deck::A,
+        });
         assert_eq!(np.status, PlaybackStatus::Stopped);
         assert!(redraw);
     }
@@ -257,8 +283,14 @@ mod tests {
     fn track_stopped_sets_stopped() {
         let mut np = NowPlaying::new();
         let hash = make_hash("sha256:abc");
-        np.apply(&PlaybackEvent::TrackStarted { hash: hash.clone() });
-        let redraw = np.apply(&PlaybackEvent::TrackStopped { hash });
+        np.apply(&PlaybackEvent::TrackStarted {
+            hash: hash.clone(),
+            deck: Deck::A,
+        });
+        let redraw = np.apply(&PlaybackEvent::TrackStopped {
+            hash,
+            deck: Deck::A,
+        });
         assert_eq!(np.status, PlaybackStatus::Stopped);
         assert!(redraw);
     }
@@ -267,8 +299,14 @@ mod tests {
     fn paused_transitions_to_paused() {
         let mut np = NowPlaying::new();
         let hash = make_hash("sha256:abc");
-        np.apply(&PlaybackEvent::TrackStarted { hash: hash.clone() });
-        let redraw = np.apply(&PlaybackEvent::TrackPaused { hash: hash.clone() });
+        np.apply(&PlaybackEvent::TrackStarted {
+            hash: hash.clone(),
+            deck: Deck::A,
+        });
+        let redraw = np.apply(&PlaybackEvent::TrackPaused {
+            hash: hash.clone(),
+            deck: Deck::A,
+        });
         assert!(matches!(&np.status, PlaybackStatus::Paused { track, .. } if track == &hash));
         assert!(redraw);
     }
@@ -277,9 +315,18 @@ mod tests {
     fn resumed_transitions_to_playing() {
         let mut np = NowPlaying::new();
         let hash = make_hash("sha256:abc");
-        np.apply(&PlaybackEvent::TrackStarted { hash: hash.clone() });
-        np.apply(&PlaybackEvent::TrackPaused { hash: hash.clone() });
-        let redraw = np.apply(&PlaybackEvent::TrackResumed { hash: hash.clone() });
+        np.apply(&PlaybackEvent::TrackStarted {
+            hash: hash.clone(),
+            deck: Deck::A,
+        });
+        np.apply(&PlaybackEvent::TrackPaused {
+            hash: hash.clone(),
+            deck: Deck::A,
+        });
+        let redraw = np.apply(&PlaybackEvent::TrackResumed {
+            hash: hash.clone(),
+            deck: Deck::A,
+        });
         assert!(matches!(&np.status, PlaybackStatus::Playing { track, .. } if track == &hash));
         assert!(redraw);
     }
@@ -288,11 +335,15 @@ mod tests {
     fn position_update_returns_false() {
         let mut np = NowPlaying::new();
         let hash = make_hash("sha256:abc");
-        np.apply(&PlaybackEvent::TrackStarted { hash: hash.clone() });
+        np.apply(&PlaybackEvent::TrackStarted {
+            hash: hash.clone(),
+            deck: Deck::A,
+        });
         let redraw = np.apply(&PlaybackEvent::PositionUpdate {
             hash,
             position_ms: 5000,
             duration_ms: 200_000,
+            deck: Deck::A,
         });
         assert!(matches!(
             &np.status,
@@ -310,18 +361,37 @@ mod tests {
         let mut np = NowPlaying::new();
         let shown = make_hash("sha256:preview");
         let held = make_hash("sha256:held");
+        let deck = Deck::A;
         np.apply(&PlaybackEvent::TrackStarted {
             hash: shown.clone(),
+            deck,
         });
 
-        assert!(!np.apply(&PlaybackEvent::TrackPaused { hash: held.clone() }));
-        assert!(!np.apply(&PlaybackEvent::TrackResumed { hash: held.clone() }));
-        assert!(!np.apply(&PlaybackEvent::TrackStopped { hash: held.clone() }));
-        assert!(!np.apply(&PlaybackEvent::TrackEnded { hash: held.clone() }));
+        for event in [
+            PlaybackEvent::TrackPaused {
+                hash: held.clone(),
+                deck,
+            },
+            PlaybackEvent::TrackResumed {
+                hash: held.clone(),
+                deck,
+            },
+            PlaybackEvent::TrackStopped {
+                hash: held.clone(),
+                deck,
+            },
+            PlaybackEvent::TrackEnded {
+                hash: held.clone(),
+                deck,
+            },
+        ] {
+            assert!(!np.apply(&event));
+        }
         np.apply(&PlaybackEvent::PositionUpdate {
             hash: held,
             position_ms: 9,
             duration_ms: 99,
+            deck,
         });
 
         assert_eq!(
@@ -332,6 +402,64 @@ mod tests {
                 duration_ms: 0
             }
         );
+    }
+
+    #[test]
+    fn the_shown_deck_is_what_events_are_matched_against() {
+        let np = NowPlaying::new();
+        let event = |deck| PlaybackEvent::TrackPaused {
+            hash: make_hash("sha256:abc"),
+            deck,
+        };
+        assert!(np.shows(&event(np.deck())));
+        assert!(Deck::ALL
+            .into_iter()
+            .filter(|d| *d != np.deck())
+            .all(|d| !np.shows(&event(d))));
+    }
+
+    #[test]
+    fn events_for_another_deck_are_ignored() {
+        let mut np = NowPlaying::new();
+        let mine = make_hash("sha256:mine");
+        let other = make_hash("sha256:other");
+        np.apply(&PlaybackEvent::TrackStarted {
+            hash: mine.clone(),
+            deck: Deck::A,
+        });
+        np.set_track_metadata(Some("Mine".into()), None);
+        let shown = np.status.clone();
+
+        for event in [
+            PlaybackEvent::TrackStarted {
+                hash: other.clone(),
+                deck: Deck::B,
+            },
+            PlaybackEvent::TrackPaused {
+                hash: other.clone(),
+                deck: Deck::B,
+            },
+            PlaybackEvent::TrackStopped {
+                hash: mine.clone(),
+                deck: Deck::B,
+            },
+            PlaybackEvent::TrackEnded {
+                hash: mine.clone(),
+                deck: Deck::B,
+            },
+            PlaybackEvent::PositionUpdate {
+                hash: mine.clone(),
+                position_ms: 9,
+                duration_ms: 99,
+                deck: Deck::B,
+            },
+        ] {
+            assert!(!np.shows(&event));
+            assert!(!np.apply(&event), "{event:?}");
+            assert_eq!(np.status, shown, "{event:?}");
+        }
+        assert_eq!(np.title.as_deref(), Some("Mine"));
+        assert!(np.shows(&PlaybackEvent::QueueChanged { length: 1 }));
     }
 
     #[test]
@@ -373,7 +501,10 @@ mod tests {
         let mut np = NowPlaying::new();
         let hash = make_hash("sha256:abc");
         np.set_track_metadata(Some("Init".into()), Some("CBL".into()));
-        np.apply(&PlaybackEvent::TrackEnded { hash });
+        np.apply(&PlaybackEvent::TrackEnded {
+            hash,
+            deck: Deck::A,
+        });
         assert!(np.title.is_none());
         assert!(np.artist.is_none());
     }
@@ -383,7 +514,10 @@ mod tests {
         let mut np = NowPlaying::new();
         let hash = make_hash("sha256:abc");
         np.set_track_metadata(Some("Init".into()), Some("CBL".into()));
-        np.apply(&PlaybackEvent::TrackStopped { hash });
+        np.apply(&PlaybackEvent::TrackStopped {
+            hash,
+            deck: Deck::A,
+        });
         assert!(np.title.is_none());
         assert!(np.artist.is_none());
     }
@@ -398,7 +532,10 @@ mod tests {
     fn progress_ratio_zero_when_no_duration() {
         let mut np = NowPlaying::new();
         let hash = make_hash("sha256:abc");
-        np.apply(&PlaybackEvent::TrackStarted { hash });
+        np.apply(&PlaybackEvent::TrackStarted {
+            hash,
+            deck: Deck::A,
+        });
         assert_eq!(np.progress_ratio(), 0.0);
     }
 
@@ -406,11 +543,15 @@ mod tests {
     fn progress_ratio_midpoint() {
         let mut np = NowPlaying::new();
         let hash = make_hash("sha256:abc");
-        np.apply(&PlaybackEvent::TrackStarted { hash: hash.clone() });
+        np.apply(&PlaybackEvent::TrackStarted {
+            hash: hash.clone(),
+            deck: Deck::A,
+        });
         np.apply(&PlaybackEvent::PositionUpdate {
             hash,
             position_ms: 100,
             duration_ms: 200,
+            deck: Deck::A,
         });
         assert!((np.progress_ratio() - 0.5).abs() < f64::EPSILON);
     }
