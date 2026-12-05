@@ -428,7 +428,7 @@ mod tests {
             "--field", "year", "--value", "2024", "--origin", "", "abcd1234",
         ])
         .unwrap_err();
-        assert!(err.ends_with("`--origin`: must not be empty"), "{err}");
+        assert!(err.ends_with("`--origin \"\"`: must not be empty"), "{err}");
     }
 
     #[test]

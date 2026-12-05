@@ -4931,9 +4931,9 @@ checksum = "dfa686283ad6dd069f105e5ab091b04c62850d3e4cf5d67debad1933f55023df"
 
 [[package]]
 name = "hicli"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd697ebbb2e76359b2be82e0d819e35fa6f4487887e228691f92439b0b07ebba"
+checksum = "7db6442c37345a7b9e6f256c8ab8881d97f48bf2a068a65d78607284119212c5"
 dependencies = [
  "bpaf",
  "hicli-macros",
@@ -4942,9 +4942,9 @@ dependencies = [
 
 [[package]]
 name = "hicli-macros"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "126bc408c0f9a304eb24a56fc780352c54aa485c9bb886f6a626f55e956e2857"
+checksum = "5cbd376f56a180c868f8fd62360fe855207f0fe28a7ad14332deea30ef5de7b9"
 dependencies = [
  "proc-macro2",
  "quote",
