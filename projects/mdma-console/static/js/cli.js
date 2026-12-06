@@ -1,28 +1,8 @@
 // Settings > System > Command line: install mdma and mdma-tui on the computer the browser runs on.
-import { appInfo, h, toast } from "./core.js";
+import { appInfo, h } from "./core.js";
 import { SETTINGS_LINK, pageHead } from "./collections.js";
+import { copyWithToast } from "./clipboard.js";
 import { SCOPES, pageModel, platform, scopeNote } from "./cliLogic.js";
-
-/** Copy text to the clipboard; falls back to a hidden textarea where the clipboard API is missing (plain http). */
-async function copyText(text) {
-  try {
-    await navigator.clipboard.writeText(text);
-    return true;
-  } catch (e) {
-    const area = h("textarea", { "aria-hidden": "true", style: "position:fixed;opacity:0" });
-    area.value = text;
-    document.body.appendChild(area);
-    area.select();
-    let ok = false;
-    try {
-      ok = document.execCommand("copy");
-    } catch (err) {
-      ok = false;
-    }
-    area.remove();
-    return ok;
-  }
-}
 
 function card(scope, command, platformId) {
   return h("div", { class: "section" }, [
@@ -32,7 +12,7 @@ function card(scope, command, platformId) {
     h("button", {
       class: "btn",
       text: "Copy command",
-      onclick: async () => toast((await copyText(command)) ? "Command copied" : "Couldn't copy, select the command and copy it by hand"),
+      onclick: () => copyWithToast(command, "Command copied"),
     }),
   ]);
 }
