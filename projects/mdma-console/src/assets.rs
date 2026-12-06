@@ -158,6 +158,21 @@ const ASSETS: &[Asset] = &[
         body: include_str!("../static/js/bandcamp.js"),
     },
     Asset {
+        path: "js/clipboard.js",
+        content_type: JS,
+        body: include_str!("../static/js/clipboard.js"),
+    },
+    Asset {
+        path: "js/rekordboxLogic.js",
+        content_type: JS,
+        body: include_str!("../static/js/rekordboxLogic.js"),
+    },
+    Asset {
+        path: "js/rekordbox.js",
+        content_type: JS,
+        body: include_str!("../static/js/rekordbox.js"),
+    },
+    Asset {
         path: "js/updates.js",
         content_type: JS,
         body: include_str!("../static/js/updates.js"),

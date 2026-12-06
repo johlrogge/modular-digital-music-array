@@ -35,6 +35,9 @@ const MODULES = {
   about: () => import("../static/js/about.js"),
   addmusic: () => import("../static/js/addmusic.js"),
   bandcamp: () => import("../static/js/bandcamp.js"),
+  clipboard: () => import("../static/js/clipboard.js"),
+  rekordboxLogic: () => import("../static/js/rekordboxLogic.js"),
+  rekordbox: () => import("../static/js/rekordbox.js"),
   updates: () => import("../static/js/updates.js"),
   settings: () => import("../static/js/settings.js"),
 };

@@ -8,6 +8,7 @@ import { speakerRows } from "./logic.js";
 import { viewAbout } from "./about.js";
 import { viewAddMusic } from "./addmusic.js";
 import { viewBandcamp } from "./bandcamp.js";
+import { viewRekordbox } from "./rekordbox.js";
 import { viewUpdates } from "./updates.js";
 
 /* ------------------------------------------------------------ theme */
@@ -160,6 +161,7 @@ const SECTIONS = [
     [
       { id: "add", icon: "upload", title: "Add music", sub: "Upload tracks", view: viewAddMusic },
       { id: "bandcamp", icon: "cloud", title: "Bandcamp", sub: "Your collection and playlists", view: viewBandcamp },
+      { id: "rekordbox", icon: "tag", title: "Rekordbox", sub: "Import and export with rekordbox", view: viewRekordbox },
     ],
   ],
   [
