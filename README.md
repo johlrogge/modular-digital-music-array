@@ -18,7 +18,7 @@ mdma ping          # check the node answers
 
 If you installed an old version with cargo, remove it first with `cargo uninstall mdma-cli`. An old `~/.cargo/bin/mdma` would shadow the new one on PATH.
 
-You can also install from the console: Settings → System → Command line shows a copy-paste command for your node and version, with a choice of "Just for me" (`~/.local/bin`, no password) or "For all users" (`/usr/local/bin`, asks for your Mac password).
+You can also install from the console: Settings → System → Command line shows a copy-paste command for your node and version, with a choice of "Just for me" (`~/.local/bin`, no password) or "For all users" (`/usr/local/bin`, asks for your Mac password). It uses the installer's `--prefix` and `--node`, so the node is remembered. To update later, run `mdma self-update` (see [Updating the CLI and the TUI](#updating-the-cli-and-the-tui)).
 
 For a specific version, `--prefix DIR`, `--node NAME` or a user-writable install dir, see [Installing on macOS (arm64) and Linux (x86_64)](#installing-on-macos-arm64-and-linux-x86_64). The installer prints shell completion setup for your shell; see also [Help, errors and completions](#help-errors-and-completions).
 
@@ -151,6 +151,9 @@ mdma rekordbox import --enrich --report import-report.tsv rekordbox.xml
 # Export to Rekordbox (cues, and the stored MDMA beat grid as TEMPO)
 mdma rekordbox export --output rekordbox-out.xml
 
+# The console's Settings > Library > Rekordbox page walks through both directions
+# (export from rekordbox, import into MDMA, read MDMA's export in rekordbox) — new in 0.55.0
+
 # List your Bandcamp playlists and import one (preview with --dry-run)
 # Import runs as a background job on the node — new in 0.33.0
 mdma source bandcamp playlists
@@ -195,7 +198,8 @@ connect as Guest. Two shares:
   `Artist/Album/01 Track.flac`); press Ingest all there. Nothing is ingested automatically. Hidden
   files (`.DS_Store`, `._*`) and files that are not audio (a folder's cover picture) are ignored. A
   folder is removed once its audio is ingested or removed and nothing is left in it; a folder that
-  still holds a cover, an `.nfo` or other non-audio files stays.
+  still holds a cover, an `.nfo` or other non-audio files stays. Known issue (#195): a folder is not
+  removed when you delete its last non-audio file afterwards; delete the empty folder by hand.
 - **music** (read only): the library tree `Artist/Album/NN - Title.flac` (the `by-artist` folder), to
   browse and open tracks in other apps. Nothing can be changed or deleted through it.
 
@@ -253,7 +257,7 @@ This is a [Polylith](https://polylith.gitbook.io/polylith/) workspace. Deployabl
 | `mdma-share` | Mac network drive (optional plugin, `tags="mdma-plugin"`, installed from the console Updates page) — its own Samba server (SMB 2.1+, guest) with an `inbox` share that takes files like a console upload and a read-only `music` share of the Artist/Album tree; see [Mac network drive](#mac-network-drive-optional-mdma-share-plugin) (#189) |
 | `mdma-tui` | Terminal UI — multi-pane tabs (nnn-style, `1`–`5`/`6`–`0`), field-aware search grammar (`:artist`, `:bpm`, `:added`, …), DJ shortcuts (`A`, `P`, `d`/`p`, `u`), modal keybindings, command palette, live queue sync, intelligent column compression, own theme colours on every terminal (`MDMA_TUI_COLORS=truecolor\|24bit\|256` overrides detection) |
 | `mdma-bandcamp` | Bandcamp source — collection sync into the library inbox, fan playlist listing/fetching, and background playlist import jobs for `mdma source bandcamp` |
-| `mdma-console` | Web management console — player controls, Play now from any state (row quick button, Shift+Enter; atomic QueueNow), search with mix-well key filter, queue, playlist workbench with preview timeline and seek, marks/hearts, energy filter/column/editing, playlist bin, Bandcamp playlist picker and sync, "Add to playlist", Settings pages (speakers, theme, key notation), upload, export, Recordings page (cover and metadata, edit, export and download, bin with Undo, restore, purge, Listen in the browser with seeking, Record panel when mdma-capture is installed) |
+| `mdma-console` | Web management console — player controls, Play now from any state (row quick button, Shift+Enter; atomic QueueNow), search with mix-well key filter, queue, playlist workbench with preview timeline and seek, marks/hearts, energy filter/column/editing, playlist bin, Bandcamp playlist picker and sync, "Add to playlist", Settings pages (speakers, theme, key notation), upload, export, Recordings page (cover and metadata, edit, export and download, bin with Undo, restore, purge, Listen in the browser with seeking, Record panel when mdma-capture is installed), Settings > Library > Rekordbox guide (export from rekordbox, import into MDMA, read MDMA's export in rekordbox), Settings > System > Command line (installs `mdma` and `mdma-tui`) |
 | `mdma-cli` | CLI — search, queue, playlists, playback, export, subscribe, marks, Bandcamp playlist import, play history, local fact replica, offline shell completions |
 | `dj-workspace` | Bevy GUI app (laptop-only, not packaged for Pi) — playlist browser and BPM/Key/Role/Energy candidate finder with sortable results; connects via gateway (`dj-workspace --node <host>`) |
 
@@ -375,7 +379,7 @@ Quick install is at the [top](#install). Every `vX.Y.Z` release publishes `mdma-
 
 ```bash
 # Install a specific release
-curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s v0.54.1
+curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s v0.55.0
 
 # Install to a user-writable location (no sudo), and remember your node
 curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s -- --prefix "$HOME/.local/bin" --node mynode
