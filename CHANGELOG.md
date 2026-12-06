@@ -4,6 +4,18 @@ All notable changes to MDMA are documented here.
 
 ---
 
+## [0.54.1] — 2026-12-06
+
+### Hotfix — 0.54.0 never published
+
+0.54.0 was tagged but never published: CI's test baseline caught a coverage drop in mdma-bdd, because the new `QueueNow` arm of the playback simulator was untested. 0.54.1 adds simulator tests and carries all of 0.54.0 unchanged.
+
+### Upgrade note
+
+As for 0.54.0: use "Update all". The console needs mdma-gateway and mdma-playback 0.54; Update all installs them together. To get the network drive, install mdma-share from the console's optional plugins.
+
+---
+
 ## [0.54.0] — 2026-12-06
 
 ### Upgrade note
