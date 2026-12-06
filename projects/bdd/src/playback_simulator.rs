@@ -143,3 +143,60 @@ fn handle_command(cmd: Command, state: &Arc<Mutex<PlaybackState>>) -> Response {
 fn ok_response() -> Response {
     Response::Ok { data: None }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use media_protocol::Deck;
+
+    fn hash(n: u64) -> ContentHash {
+        ContentHash::new(format!("sha256:{:064x}", n))
+    }
+
+    fn entry(n: u64) -> (ContentHash, SourceName) {
+        (hash(n), SourceName::audio())
+    }
+
+    fn play_now(entries: Vec<(ContentHash, SourceName)>) -> Command {
+        Command::QueueNow {
+            deck: Deck::A,
+            entries,
+        }
+    }
+
+    #[test]
+    fn play_now_when_idle_starts_the_first_and_queues_the_rest() {
+        let state = Arc::new(Mutex::new(PlaybackState::default()));
+        let resp = handle_command(play_now(vec![entry(1), entry(2)]), &state);
+        assert!(matches!(resp, Response::Ok { .. }));
+        let s = state.lock().unwrap();
+        assert_eq!(s.now_playing, Some(hash(1)));
+        assert_eq!(s.queue, VecDeque::from(vec![entry(2)]));
+    }
+
+    #[test]
+    fn play_now_while_playing_cuts_current_and_keeps_up_next() {
+        let state = Arc::new(Mutex::new(PlaybackState {
+            queue: VecDeque::from(vec![entry(9)]),
+            now_playing: Some(hash(8)),
+        }));
+        let resp = handle_command(play_now(vec![entry(1), entry(2)]), &state);
+        assert!(matches!(resp, Response::Ok { .. }));
+        let s = state.lock().unwrap();
+        assert_eq!(s.now_playing, Some(hash(1)));
+        assert_eq!(s.queue, VecDeque::from(vec![entry(2), entry(9)]));
+    }
+
+    #[test]
+    fn play_now_with_nothing_is_refused_and_changes_nothing() {
+        let state = Arc::new(Mutex::new(PlaybackState {
+            queue: VecDeque::from(vec![entry(9)]),
+            now_playing: Some(hash(8)),
+        }));
+        let resp = handle_command(play_now(Vec::new()), &state);
+        assert!(matches!(resp, Response::Err { .. }));
+        let s = state.lock().unwrap();
+        assert_eq!(s.now_playing, Some(hash(8)));
+        assert_eq!(s.queue, VecDeque::from(vec![entry(9)]));
+    }
+}

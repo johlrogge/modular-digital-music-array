@@ -1,6 +1,6 @@
 {
-  "measured_at": "2026-12-05",
-  "commit": "fa550acd",
+  "measured_at": "2026-12-06",
+  "commit": "33416178",
   "coverage_commit": "8bbaa06f",
   "console_js_tests": 315,
   "crates": {
@@ -181,7 +181,7 @@
       "line_coverage_pct": 86.53
     },
     "mdma-bdd": {
-      "tests": 0,
+      "tests": 3,
       "line_coverage_pct": 74.55
     },
     "mdma-beacon": {
