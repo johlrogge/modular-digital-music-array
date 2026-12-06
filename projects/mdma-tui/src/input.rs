@@ -71,6 +71,13 @@ fn transport<R>(app: &mut App, done: &str, send: impl FnOnce(&PlaybackBackend) -
     }
 }
 
+/// End the TUI to update mdma: `main` runs `mdma self-update` once the terminal is given
+/// back, and starts the TUI again.
+fn request_update(app: &mut App) {
+    app.update_requested = true;
+    app.should_quit = true;
+}
+
 /// Dispatch a key event to the application based on the current input mode.
 pub fn handle_key(app: &mut App, key: KeyEvent) {
     match app.mode {
@@ -284,6 +291,7 @@ fn handle_normal(app: &mut App, key: KeyEvent) {
             let action = app.active_pane_mut().undo();
             dispatch_pane_action(app, action);
         }
+        KeyCode::Char('U') => request_update(app),
         _ => {
             let action = app.active_pane_mut().handle_key(key);
             dispatch_pane_action(app, action);
@@ -504,6 +512,7 @@ fn execute_command(cmd: &Command, app: &mut App) {
         "q" | "quit" => {
             app.should_quit = true;
         }
+        "update" => request_update(app),
         "search" => {
             let p = app.make_search_pane();
             app.switch_active_pane(p);
@@ -664,9 +673,58 @@ fn dispatch_pane_action(app: &mut App, action: PaneAction) {
 #[cfg(test)]
 mod tests {
     use super::mark_status;
+    use crate::app::{App, InputMode};
     use crate::selection::SelectionState;
+    use crate::test_support::{catalog, World};
+    use crate::theme::ColorMode;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use mdma_client::upgrade_node_text;
     use mdma_client::{LibraryClientError, Mark, MarkWrite, ProtocolError};
+
+    fn press(app: &mut App, key: char) {
+        super::handle_key(app, KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE));
+    }
+
+    /// `U` ends the TUI so that `main` can run the update with the terminal given back.
+    #[test]
+    fn capital_u_asks_to_update_and_to_leave_the_terminal() {
+        let world = World::new(Some(catalog()));
+        let mut app = App::start(world.link(), ColorMode::TrueColor);
+        assert!(!app.update_requested && !app.should_quit);
+
+        press(&mut app, 'U');
+
+        assert!(app.update_requested);
+        assert!(app.should_quit);
+    }
+
+    /// Only in normal mode: typed into the filter, `U` is a letter.
+    #[test]
+    fn capital_u_typed_into_the_filter_is_a_letter() {
+        let world = World::new(Some(catalog()));
+        let mut app = App::start(world.link(), ColorMode::TrueColor);
+        app.mode = InputMode::FilterInput;
+
+        press(&mut app, 'U');
+
+        assert!(!app.update_requested && !app.should_quit);
+        assert_eq!(app.filter_input, "U");
+    }
+
+    /// The palette has it too: `:update`.
+    #[test]
+    fn the_update_command_is_in_the_palette_and_asks_to_update() {
+        let world = World::new(Some(catalog()));
+        let mut app = App::start(world.link(), ColorMode::TrueColor);
+        let update = crate::commands::COMMANDS
+            .iter()
+            .find(|command| command.name == "update")
+            .expect("an update command");
+
+        super::execute_command(update, &mut app);
+
+        assert!(app.update_requested && app.should_quit);
+    }
 
     #[test]
     fn mark_status_written_names_the_mark() {

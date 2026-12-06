@@ -314,6 +314,19 @@ mdma ping
 
 `--node` and `MDMA_NODE` take `host[:port]` (port 1-65535). A bad `--node` is a usage error (exit 2). A bad `MDMA_NODE` is reported only when a command needs a node; it exits 1 and names the variable.
 
+### Updating the CLI and the TUI
+
+`mdma self-update` replaces the `mdma` and `mdma-tui` installed next to the running `mdma` with the release that matches your node (macOS arm64 and Linux x86_64). It downloads the release's tarball and `SHA256SUMS` from GitHub and refuses to change anything if the checksum does not match.
+
+```bash
+mdma self-update            # the version of the connected node
+mdma self-update --check    # only say: mdma 0.54.1 → 0.55.0
+mdma self-update --latest   # the latest release
+mdma self-update 0.55.0     # a given release
+```
+
+Without a node that answers, the latest release is used, and it says so. Already at the target version, it says so and exits 0. If the install directory is not writable (for example `/usr/local/bin`), it tells you to run `sudo mdma self-update <version>`; it never runs sudo itself. In `mdma-tui`, `U` (or `:update`) does the same: it leaves the screen, runs `mdma self-update`, waits for Enter and starts the TUI again.
+
 ### Help, errors and completions
 
 ```bash

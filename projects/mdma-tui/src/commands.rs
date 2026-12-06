@@ -59,6 +59,10 @@ pub static COMMANDS: &[Command] = &[
         description: "Read the facts again and refresh every pane",
     },
     Command {
+        name: "update",
+        description: "Update mdma and mdma-tui (runs mdma self-update)",
+    },
+    Command {
         name: "history",
         description: "Show recent play history  :history [days]",
     },

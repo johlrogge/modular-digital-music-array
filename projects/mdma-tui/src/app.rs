@@ -77,6 +77,9 @@ pub struct App {
     pub live_filter_active: bool,
     pub name_input: String,
     pub should_quit: bool,
+    /// Whether the TUI is ending to update mdma: `main` runs `mdma self-update` once the
+    /// terminal is given back, then starts the TUI again.
+    pub update_requested: bool,
     /// The node and the facts, shared with every pane; used for opening new panes
     /// and for the transport.
     pub link: Link,
@@ -142,6 +145,7 @@ impl App {
             live_filter_active: false,
             name_input: String::new(),
             should_quit: false,
+            update_requested: false,
             link,
             palette_query: String::new(),
             palette_matches: Vec::new(),
