@@ -4,6 +4,29 @@ All notable changes to MDMA are documented here.
 
 ---
 
+## [0.55.0] — 2026-12-06
+
+### Upgrade note
+
+Use "Update all". Then install the CLI from Settings > System > Command line in the console.
+
+### Added
+
+- **Folders in the inbox (#189):** the inbox reads subfolders, so you can drag whole Artist/Album folders onto the mdma-share network drive. Tracks show with their path (`Artist/Album/01 Track.flac`); hidden files and links are skipped, and emptied folders are removed after ingest.
+- **CLI from the console:** Settings > System > Command line installs `mdma` and `mdma-tui` on your Mac or Linux machine with one command, just for you (no password) or for all users. It is pinned to the node's version and remembers the node.
+- **`mdma self-update`:** updates `mdma` and `mdma-tui` to the node's version (or `--latest`), verified against the release's SHA256SUMS. In the TUI, press `U` or type `:update`.
+- **Rekordbox page:** Settings > Library > Rekordbox walks through exporting your collection from rekordbox, importing it into MDMA (cues, beat grids, ratings as energy, playlists) and reading MDMA's export in rekordbox.
+
+### Changed
+
+- **Installer:** `install-mdma.sh` takes `--prefix DIR` and `--node NAME`.
+
+### Known issues
+
+- #195: a folder in the inbox is left behind when you delete its last non-audio file (such as a cover) after the audio is gone.
+
+---
+
 ## [0.54.1] — 2026-12-06
 
 ### Hotfix — 0.54.0 never published
