@@ -29,10 +29,11 @@ pub(crate) fn spawn_background_sync(node: Option<&NodeSpec>) -> io::Result<()> {
 ///
 /// - `replica ...`: `sync` is the refresh itself (it would start itself), and `reset`
 ///   would be undone at once;
-/// - `node ...` and `generate-completions`: no node is involved.
+/// - `node ...` and `generate-completions`: no node is involved;
+/// - `self-update`: it replaces the binary a sync would be started from.
 fn refresh_after(path: &[&str]) -> Option<Urgency> {
     match path {
-        ["replica", ..] | ["node", ..] | ["generate-completions"] => None,
+        ["replica", ..] | ["node", ..] | ["generate-completions"] | ["self-update"] => None,
         path if writes(path) => Some(Urgency::Now),
         _ => Some(Urgency::WhenStale),
     }
@@ -185,6 +186,7 @@ mod tests {
             "node select host",
             "node list",
             "generate-completions bash",
+            "self-update --check",
         ];
         for line in none {
             assert_eq!(urgency_of(line), None, "{line}");

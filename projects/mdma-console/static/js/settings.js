@@ -8,6 +8,8 @@ import { speakerRows } from "./logic.js";
 import { viewAbout } from "./about.js";
 import { viewAddMusic } from "./addmusic.js";
 import { viewBandcamp } from "./bandcamp.js";
+import { viewCli } from "./cli.js";
+import { viewRekordbox } from "./rekordbox.js";
 import { viewUpdates } from "./updates.js";
 
 /* ------------------------------------------------------------ theme */
@@ -160,12 +162,14 @@ const SECTIONS = [
     [
       { id: "add", icon: "upload", title: "Add music", sub: "Upload tracks", view: viewAddMusic },
       { id: "bandcamp", icon: "cloud", title: "Bandcamp", sub: "Your collection and playlists", view: viewBandcamp },
+      { id: "rekordbox", icon: "tag", title: "Rekordbox", sub: "Import and export with rekordbox", view: viewRekordbox },
     ],
   ],
   [
     "System",
     [
       { id: "updates", icon: "download", title: "Updates", sub: "Software on this node", view: viewUpdates },
+      { id: "cli", icon: "download", title: "Command line", sub: "Install mdma and mdma-tui on your computer", view: viewCli },
       { id: "about", icon: "info", title: "About", sub: "Versions and status", view: viewAbout },
       { id: "advanced", icon: "wrench", title: "Advanced", sub: "For tinkering", view: viewAdvanced },
     ],

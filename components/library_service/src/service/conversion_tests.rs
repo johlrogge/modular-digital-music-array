@@ -62,9 +62,25 @@ impl Rig {
     }
 
     fn put(&self, name: &str, bytes: &[u8]) -> PathBuf {
-        std::fs::create_dir_all(self.inbox()).unwrap();
         let path = self.inbox().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    /// The inbox listing, as the relative paths clients see.
+    fn listed(&self) -> Vec<String> {
+        self.service
+            .get_inbox_queue()
+            .iter()
+            .map(|p| p.as_str().to_string())
+            .collect()
+    }
+
+    fn put_wav(&self, name: &str, seed: i16) -> PathBuf {
+        let path = self.inbox().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        super::tests::write_test_wav(&path, seed);
         path
     }
 
@@ -1025,14 +1041,57 @@ fn deleting_a_missing_inbox_file_fails() {
 }
 
 #[test]
-fn deleting_refuses_a_subpath() {
+fn deleting_a_nested_file_removes_its_emptied_folders_but_not_the_inbox() {
     let rig = Rig::new(config());
-    std::fs::create_dir_all(rig.inbox().join("sub")).unwrap();
-    let inner = rig.inbox().join("sub").join("a.mp3");
-    std::fs::write(&inner, b"mp3").unwrap();
-    let message = refusal(rig.delete("sub/a.mp3"));
-    assert!(message.contains("top level"), "{message}");
-    assert!(inner.exists());
+    let inner = rig.put("Artist/Album/a.mp3", b"mp3");
+    assert!(matches!(
+        rig.delete("Artist/Album/a.mp3"),
+        IngestResult::Success { .. }
+    ));
+    assert!(!inner.exists());
+    assert!(!rig.inbox().join("Artist").exists());
+    assert!(rig.inbox().is_dir());
+}
+
+#[test]
+fn deleting_a_nested_file_keeps_a_folder_that_still_holds_something() {
+    let rig = Rig::new(config());
+    rig.put("Artist/Album/a.mp3", b"mp3");
+    let cover = rig.put("Artist/Album/cover.jpg", b"jpg");
+    assert!(matches!(
+        rig.delete("Artist/Album/a.mp3"),
+        IngestResult::Success { .. }
+    ));
+    assert!(cover.exists());
+}
+
+#[test]
+fn deleting_through_a_symlinked_folder_is_refused_and_leaves_the_target() {
+    let rig = Rig::new(config());
+    let outside = rig.music.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    let victim = outside.join("a.mp3");
+    std::fs::write(&victim, b"mp3").unwrap();
+    std::fs::create_dir_all(rig.inbox()).unwrap();
+    std::os::unix::fs::symlink(&outside, rig.inbox().join("Link")).unwrap();
+    let message = refusal(rig.delete("Link/a.mp3"));
+    assert!(message.contains("symlink"), "{message}");
+    assert!(victim.exists());
+}
+
+#[test]
+fn ingesting_through_a_symlinked_folder_is_refused() {
+    let rig = Rig::new(config());
+    let outside = rig.music.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    let victim = outside.join("a.wav");
+    super::tests::write_test_wav(&victim, 3);
+    std::fs::create_dir_all(rig.inbox()).unwrap();
+    std::os::unix::fs::symlink(&outside, rig.inbox().join("Link")).unwrap();
+    let message = refusal(rig.ingest("Link/a.wav"));
+    assert!(message.contains("symlink"), "{message}");
+    assert!(victim.exists());
+    assert_eq!(rig.service.tracks_count(), 0);
 }
 
 #[test]
@@ -1118,6 +1177,183 @@ fn a_symlink_in_the_inbox_is_not_listed() {
         .map(|p| p.as_str().to_string())
         .collect();
     assert_eq!(listed, ["real.mp3"]);
+}
+
+// --- subfolders of the inbox (#189) ----------------------------------------------
+
+#[test]
+fn the_inbox_lists_files_in_subfolders_by_relative_path() {
+    let rig = Rig::new(config());
+    rig.put("top.mp3", b"mp3");
+    rig.put("Artist/Album/01 Track.flac", b"flac");
+    rig.put("Artist/Album/02 Track.flac", b"flac");
+    rig.put("Artist/single.wav", b"wav");
+    assert_eq!(
+        rig.listed(),
+        [
+            "Artist/Album/01 Track.flac",
+            "Artist/Album/02 Track.flac",
+            "Artist/single.wav",
+            "top.mp3"
+        ]
+    );
+}
+
+#[test]
+fn the_listing_skips_hidden_appledouble_links_and_what_is_not_audio() {
+    let rig = Rig::new(config());
+    rig.put("Album/01 Track.flac", b"flac");
+    rig.put(".hidden/x.flac", b"flac");
+    rig.put("Album/.secret.flac", b"flac");
+    rig.put("Album/._01 Track.flac", b"apple");
+    rig.put("Album/.DS_Store", b"ds");
+    rig.put(".DS_Store", b"ds");
+    rig.put("Album/cover.jpg", b"jpg");
+    // A symlinked folder and a symlinked file, nested and not.
+    let elsewhere = rig.music.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::write(elsewhere.join("far.flac"), b"flac").unwrap();
+    std::os::unix::fs::symlink(&elsewhere, rig.inbox().join("LinkedDir")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, rig.inbox().join("Album/LinkedDir")).unwrap();
+    std::os::unix::fs::symlink(
+        rig.inbox().join("Album/01 Track.flac"),
+        rig.inbox().join("Album/link.flac"),
+    )
+    .unwrap();
+    assert_eq!(rig.listed(), ["Album/01 Track.flac"]);
+}
+
+#[test]
+fn ingesting_a_nested_file_removes_its_emptied_folders_but_not_the_inbox() {
+    let rig = Rig::new(config());
+    let file = rig.put_wav("Artist/Album/a.wav", 3);
+    assert!(matches!(
+        rig.ingest("Artist/Album/a.wav"),
+        IngestResult::Success { .. }
+    ));
+    assert!(!file.exists());
+    assert!(!rig.inbox().join("Artist").exists());
+    assert!(rig.inbox().is_dir());
+    assert_eq!(rig.service.tracks_count(), 1);
+}
+
+#[test]
+fn ingesting_a_nested_file_keeps_a_folder_that_still_holds_something() {
+    let rig = Rig::new(config());
+    rig.put_wav("Artist/Album/a.wav", 3);
+    let cover = rig.put("Artist/Album/cover.jpg", b"jpg");
+    assert!(matches!(
+        rig.ingest("Artist/Album/a.wav"),
+        IngestResult::Success { .. }
+    ));
+    assert!(cover.exists());
+}
+
+#[test]
+fn a_nested_duplicate_is_removed_with_its_emptied_folder() {
+    let rig = Rig::new(config());
+    rig.put_wav("a.wav", 3);
+    rig.ingest("a.wav");
+    let dup = rig.put_wav("Album/same.wav", 3);
+    assert!(matches!(
+        rig.ingest("Album/same.wav"),
+        IngestResult::Success { .. }
+    ));
+    assert!(!dup.exists());
+    assert!(!rig.inbox().join("Album").exists());
+    assert_eq!(rig.service.tracks_count(), 1);
+}
+
+#[test]
+fn files_of_the_same_name_in_different_folders_are_both_ingested() {
+    let rig = Rig::new(config());
+    rig.put_wav("Album A/01 Track.wav", 3);
+    rig.put_wav("Album B/01 Track.wav", 5);
+    assert_eq!(
+        rig.listed(),
+        ["Album A/01 Track.wav", "Album B/01 Track.wav"]
+    );
+    let items = rig.service.ingest_all();
+    assert_eq!(items.len(), 2);
+    for item in &items {
+        assert!(
+            matches!(item.result, IngestResult::Success { .. }),
+            "{item:?}"
+        );
+    }
+    assert_eq!(rig.service.tracks_count(), 2);
+    assert_eq!(rig.listed(), Vec::<String>::new());
+    assert!(rig.inbox().is_dir());
+    assert_eq!(
+        std::fs::read_dir(rig.inbox()).unwrap().count(),
+        0,
+        "the emptied folders are gone"
+    );
+}
+
+#[test]
+fn ingesting_a_symlink_is_refused_and_leaves_its_target() {
+    let rig = Rig::new(config());
+    let outside = rig.music.path().join("outside.mp3");
+    std::fs::write(&outside, b"mp3").unwrap();
+    std::fs::create_dir_all(rig.inbox()).unwrap();
+    let link = rig.inbox().join("link.mp3");
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    let message = refusal(rig.ingest("link.mp3"));
+    assert!(message.contains("regular file"), "{message}");
+    assert!(link.symlink_metadata().is_ok(), "the link is left in place");
+    assert!(outside.exists());
+    assert_eq!(rig.service.tracks_count(), 0);
+}
+
+#[test]
+fn a_nested_aiff_the_encoder_refuses_is_stored_and_its_folder_goes() {
+    let rig = Rig::new(config());
+    let bytes = AiffBuilder::new().frames(3_003).aifc(Codec::Fl32).build();
+    let source = rig.put("Album/x.aiff", &bytes);
+    let end = rig
+        .service
+        .convert_job(&Job::new(source.clone(), Some(client()), Vec::new()));
+    assert!(matches!(end, JobEnd::Stored { .. }), "{end:?}");
+    assert!(!source.exists());
+    assert!(!rig.inbox().join("Album").exists());
+    assert!(rig.inbox().is_dir());
+}
+
+#[test]
+fn the_walk_stops_at_a_depth_cap() {
+    let rig = Rig::new(config());
+    let nest = |depth: usize| {
+        let mut name = String::new();
+        for i in 0..depth {
+            name.push_str(&format!("d{i}/"));
+        }
+        name.push_str("deep.flac");
+        name
+    };
+    let at_cap = nest(16);
+    let too_deep = nest(17);
+    rig.put(&at_cap, b"flac");
+    rig.put(&too_deep, b"flac");
+    assert_eq!(rig.listed(), [at_cap]);
+}
+
+#[test]
+fn a_nested_aiff_is_converted_and_its_folders_go() {
+    let rig = Rig::new(config());
+    let source = rig.put("Artist/Album/a.aiff", &tagged_aiff());
+    assert!(matches!(
+        rig.ingest("Artist/Album/a.aiff"),
+        IngestResult::Pending { .. }
+    ));
+    // The status names the file by its relative path while it waits or is done.
+    wait_for("the conversion to be done", || {
+        done_hash(&rig, "Artist/Album/a.aiff").is_some()
+    });
+    wait_for("the folders to go", || !rig.inbox().join("Artist").exists());
+    assert!(!source.exists());
+    assert!(rig.inbox().is_dir());
+    assert_eq!(rig.service.tracks_count(), 1);
 }
 
 // --- startup ---------------------------------------------------------------------

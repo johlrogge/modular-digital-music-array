@@ -126,8 +126,10 @@ impl From<AttributeList> for Vec<FactType> {
 
 /// Validated inbox path - prevents path traversal attacks.
 ///
-/// Only allows relative paths within the inbox directory.
-/// Rejects: absolute paths, "..", null bytes, empty strings.
+/// A relative path within the inbox directory: a file name, or a subpath of `/`-separated
+/// folders and a file name (`Artist/Album/01 Track.flac`).
+/// Rejects: absolute paths, ".." components, null bytes, empty strings, empty components
+/// (`a//b`, a trailing `/`) and hidden components (a leading `.`, as `.DS_Store` or `._x`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct InboxPath(String);
@@ -143,10 +145,15 @@ pub enum InboxPathError {
     PathTraversal,
     #[error("inbox path cannot contain null bytes")]
     NullByte,
+    #[error("inbox path cannot contain empty components")]
+    EmptyComponent,
+    #[error("inbox path cannot contain hidden components (starting with '.')")]
+    HiddenComponent,
 }
 
 impl InboxPath {
-    /// Create a new InboxPath after validation.
+    /// Create a new InboxPath after validation: a relative path of `/`-separated
+    /// components, each a plain, visible name.
     pub fn new(name: &str) -> Result<Self, InboxPathError> {
         if name.is_empty() {
             return Err(InboxPathError::Empty);
@@ -154,14 +161,19 @@ impl InboxPath {
         if name.starts_with('/') {
             return Err(InboxPathError::AbsolutePath);
         }
-        let has_parent_dir = std::path::Path::new(name)
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir));
-        if has_parent_dir {
-            return Err(InboxPathError::PathTraversal);
-        }
         if name.contains('\0') {
             return Err(InboxPathError::NullByte);
+        }
+        for component in name.split('/') {
+            if component == ".." {
+                return Err(InboxPathError::PathTraversal);
+            }
+            if component.is_empty() {
+                return Err(InboxPathError::EmptyComponent);
+            }
+            if component.starts_with('.') {
+                return Err(InboxPathError::HiddenComponent);
+            }
         }
         Ok(Self(name.to_string()))
     }
@@ -2948,6 +2960,34 @@ mod tests {
         assert!(matches!(
             InboxPath::new(path),
             Err(InboxPathError::PathTraversal)
+        ));
+    }
+
+    #[test]
+    fn inbox_path_accepts_a_nested_subpath() {
+        assert_eq!(InboxPath::new("a/b/c.flac").unwrap().as_str(), "a/b/c.flac");
+    }
+
+    #[rstest]
+    #[case("a//b")]
+    #[case("a/")]
+    fn inbox_path_rejects_empty_components(#[case] path: &str) {
+        assert!(matches!(
+            InboxPath::new(path),
+            Err(InboxPathError::EmptyComponent)
+        ));
+    }
+
+    #[rstest]
+    #[case(".hidden/x")]
+    #[case("a/.hidden")]
+    #[case("a/._x.flac")]
+    #[case("./a")]
+    #[case(".DS_Store")]
+    fn inbox_path_rejects_hidden_components(#[case] path: &str) {
+        assert!(matches!(
+            InboxPath::new(path),
+            Err(InboxPathError::HiddenComponent)
         ));
     }
 

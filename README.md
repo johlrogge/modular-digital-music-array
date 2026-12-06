@@ -18,7 +18,9 @@ mdma ping          # check the node answers
 
 If you installed an old version with cargo, remove it first with `cargo uninstall mdma-cli`. An old `~/.cargo/bin/mdma` would shadow the new one on PATH.
 
-For a specific version or a user-writable install dir, see [Installing on macOS (arm64) and Linux (x86_64)](#installing-on-macos-arm64-and-linux-x86_64). The installer prints shell completion setup for your shell; see also [Help, errors and completions](#help-errors-and-completions).
+You can also install from the console: Settings → System → Command line shows a copy-paste command for your node and version, with a choice of "Just for me" (`~/.local/bin`, no password) or "For all users" (`/usr/local/bin`, asks for your Mac password). It uses the installer's `--prefix` and `--node`, so the node is remembered. To update later, run `mdma self-update` (see [Updating the CLI and the TUI](#updating-the-cli-and-the-tui)).
+
+For a specific version, `--prefix DIR`, `--node NAME` or a user-writable install dir, see [Installing on macOS (arm64) and Linux (x86_64)](#installing-on-macos-arm64-and-linux-x86_64). The installer prints shell completion setup for your shell; see also [Help, errors and completions](#help-errors-and-completions).
 
 ---
 
@@ -149,6 +151,9 @@ mdma rekordbox import --enrich --report import-report.tsv rekordbox.xml
 # Export to Rekordbox (cues, and the stored MDMA beat grid as TEMPO)
 mdma rekordbox export --output rekordbox-out.xml
 
+# The console's Settings > Library > Rekordbox page walks through both directions
+# (export from rekordbox, import into MDMA, read MDMA's export in rekordbox) — new in 0.55.0
+
 # List your Bandcamp playlists and import one (preview with --dry-run)
 # Import runs as a background job on the node — new in 0.33.0
 mdma source bandcamp playlists
@@ -188,9 +193,13 @@ disk priority, and advertises the node with Avahi.
 On a Mac: Finder, Network, pick the node (or Go, Connect to Server, `smb://<node>.local`), and
 connect as Guest. Two shares:
 
-- **inbox** (read and write): drop music files here. They appear in Settings, Add music, exactly like
-  an upload from the console; press Ingest all there. Nothing is ingested automatically, and only the
-  top level of the inbox is scanned, so drop files, not folders.
+- **inbox** (read and write): drop music files or whole album folders here. They appear in Settings,
+  Add music, exactly like an upload from the console (a file in a folder is listed as
+  `Artist/Album/01 Track.flac`); press Ingest all there. Nothing is ingested automatically. Hidden
+  files (`.DS_Store`, `._*`) and files that are not audio (a folder's cover picture) are ignored. A
+  folder is removed once its audio is ingested or removed and nothing is left in it; a folder that
+  still holds a cover, an `.nfo` or other non-audio files stays. Known issue (#195): a folder is not
+  removed when you delete its last non-audio file afterwards; delete the empty folder by hand.
 - **music** (read only): the library tree `Artist/Album/NN - Title.flac` (the `by-artist` folder), to
   browse and open tracks in other apps. Nothing can be changed or deleted through it.
 
@@ -248,7 +257,7 @@ This is a [Polylith](https://polylith.gitbook.io/polylith/) workspace. Deployabl
 | `mdma-share` | Mac network drive (optional plugin, `tags="mdma-plugin"`, installed from the console Updates page) — its own Samba server (SMB 2.1+, guest) with an `inbox` share that takes files like a console upload and a read-only `music` share of the Artist/Album tree; see [Mac network drive](#mac-network-drive-optional-mdma-share-plugin) (#189) |
 | `mdma-tui` | Terminal UI — multi-pane tabs (nnn-style, `1`–`5`/`6`–`0`), field-aware search grammar (`:artist`, `:bpm`, `:added`, …), DJ shortcuts (`A`, `P`, `d`/`p`, `u`), modal keybindings, command palette, live queue sync, intelligent column compression, own theme colours on every terminal (`MDMA_TUI_COLORS=truecolor\|24bit\|256` overrides detection) |
 | `mdma-bandcamp` | Bandcamp source — collection sync into the library inbox, fan playlist listing/fetching, and background playlist import jobs for `mdma source bandcamp` |
-| `mdma-console` | Web management console — player controls, Play now from any state (row quick button, Shift+Enter; atomic QueueNow), search with mix-well key filter, queue, playlist workbench with preview timeline and seek, marks/hearts, energy filter/column/editing, playlist bin, Bandcamp playlist picker and sync, "Add to playlist", Settings pages (speakers, theme, key notation), upload, export, Recordings page (cover and metadata, edit, export and download, bin with Undo, restore, purge, Listen in the browser with seeking, Record panel when mdma-capture is installed) |
+| `mdma-console` | Web management console — player controls, Play now from any state (row quick button, Shift+Enter; atomic QueueNow), search with mix-well key filter, queue, playlist workbench with preview timeline and seek, marks/hearts, energy filter/column/editing, playlist bin, Bandcamp playlist picker and sync, "Add to playlist", Settings pages (speakers, theme, key notation), upload, export, Recordings page (cover and metadata, edit, export and download, bin with Undo, restore, purge, Listen in the browser with seeking, Record panel when mdma-capture is installed), Settings > Library > Rekordbox guide (export from rekordbox, import into MDMA, read MDMA's export in rekordbox), Settings > System > Command line (installs `mdma` and `mdma-tui`) |
 | `mdma-cli` | CLI — search, queue, playlists, playback, export, subscribe, marks, Bandcamp playlist import, play history, local fact replica, offline shell completions |
 | `dj-workspace` | Bevy GUI app (laptop-only, not packaged for Pi) — playlist browser and BPM/Key/Role/Energy candidate finder with sortable results; connects via gateway (`dj-workspace --node <host>`) |
 
@@ -314,6 +323,19 @@ mdma ping
 
 `--node` and `MDMA_NODE` take `host[:port]` (port 1-65535). A bad `--node` is a usage error (exit 2). A bad `MDMA_NODE` is reported only when a command needs a node; it exits 1 and names the variable.
 
+### Updating the CLI and the TUI
+
+`mdma self-update` replaces the `mdma` and `mdma-tui` installed next to the running `mdma` with the release that matches your node (macOS arm64 and Linux x86_64). It downloads the release's tarball and `SHA256SUMS` from GitHub and refuses to change anything if the checksum does not match.
+
+```bash
+mdma self-update            # the version of the connected node
+mdma self-update --check    # only say: mdma 0.54.1 → 0.55.0
+mdma self-update --latest   # the latest release
+mdma self-update 0.55.0     # a given release
+```
+
+Without a node that answers, the latest release is used, and it says so. Already at the target version, it says so and exits 0. If the install directory is not writable (for example `/usr/local/bin`), it tells you to run `sudo mdma self-update <version>`; it never runs sudo itself. In `mdma-tui`, `U` (or `:update`) does the same: it leaves the screen, runs `mdma self-update`, waits for Enter and starts the TUI again.
+
 ### Help, errors and completions
 
 ```bash
@@ -357,11 +379,13 @@ Quick install is at the [top](#install). Every `vX.Y.Z` release publishes `mdma-
 
 ```bash
 # Install a specific release
-curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s v0.54.1
+curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s v0.55.0
 
-# Install to a user-writable location (no sudo)
-curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | MDMA_INSTALL_DIR=~/.local/bin bash
+# Install to a user-writable location (no sudo), and remember your node
+curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s -- --prefix "$HOME/.local/bin" --node mynode
 ```
+
+Options: `[vX.Y.Z]` (default: latest), `--prefix DIR` (default `/usr/local/bin`, created if missing, sudo only when needed; `MDMA_INSTALL_DIR` still works) and `--node NAME` (runs `mdma node select NAME` afterwards; a failure only warns). For a `--prefix` under your home directory that is not on PATH, the installer appends one line marked `# added by mdma installer` to `~/.zprofile` (once) on macOS or zsh; open a new terminal afterwards. Intel Macs are not supported yet.
 
 `scripts/install-mdma-macos.sh` still works and forwards to `install-mdma.sh`. The Linux binaries are built against glibc 2.31, so they run on current distributions and not only on Nix systems.
 
