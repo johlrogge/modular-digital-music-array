@@ -2047,11 +2047,6 @@ impl LibraryService {
         self.facts_count.load(Ordering::Relaxed)
     }
 
-    /// Resolve an InboxPath to an absolute filesystem path
-    fn resolve_inbox_path(&self, inbox_path: &InboxPath) -> PathBuf {
-        self.music_dir.join("inbox").join(inbox_path.as_str())
-    }
-
     /// Handle a single request
     pub fn handle_request(&self, request: LibraryRequest) -> LibraryResponse {
         tracing::debug!(?request, "Handling request");
@@ -3361,43 +3356,111 @@ impl LibraryService {
             .join(format!("{}.plist", name.as_str()))
     }
 
-    /// Get files in inbox directory (internal, returns PathBuf)
+    /// The audio files in the inbox and its subfolders (internal, absolute paths), in
+    /// path order.
+    ///
+    /// Regular files only (a symlink, to a file or a folder, is followed nowhere: delete
+    /// refuses it too). Hidden files and folders are skipped: that covers the AppleDouble
+    /// sidecars (`._<name>`) macOS Finder leaves over SMB, and `.DS_Store`.
+    ///
+    /// The walk is iterative and reads each folder's entries fully before going down,
+    /// so it holds no directory handle across levels; it goes no deeper than
+    /// `MAX_INBOX_DEPTH` folders (a guest on the share must not be able to exhaust
+    /// anything with a deep tree). Names that are not UTF-8 cannot be an `InboxPath`
+    /// and are left out here, so the count matches the list.
     fn get_inbox_queue_internal(&self) -> Vec<PathBuf> {
-        let inbox_dir = self.music_dir.join("inbox");
-        if !inbox_dir.exists() {
-            return vec![];
+        let mut files = Vec::new();
+        let mut folders = vec![(self.inbox_dir(), 0usize)];
+        while let Some((dir, depth)) = folders.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let entries: Vec<_> = entries.filter_map(|e| e.ok()).collect();
+            for entry in entries {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else {
+                    tracing::warn!(name = ?entry.file_name(), "Skipping an inbox name that is not UTF-8");
+                    continue;
+                };
+                if name.starts_with('.') {
+                    continue;
+                }
+                let Ok(kind) = entry.file_type() else {
+                    continue;
+                };
+                let path = entry.path();
+                if kind.is_dir() {
+                    if depth < MAX_INBOX_DEPTH {
+                        folders.push((path, depth + 1));
+                    } else {
+                        tracing::warn!(folder = %path.display(), "Not reading an inbox folder this deep");
+                    }
+                } else if kind.is_file() && is_ingestible_name(&path) {
+                    files.push(path);
+                }
+            }
         }
-
-        std::fs::read_dir(&inbox_dir)
-            .ok()
-            .map(|entries| {
-                entries
-                    .filter_map(|e| e.ok())
-                    .map(|e| e.path())
-                    // Regular files only: a symlink is not one (delete refuses it too).
-                    .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file()))
-                    .filter(|p| {
-                        // Exclude AppleDouble sidecar files created by macOS Finder/SMB.
-                        // These are named ._<filename> and contain HFS+ metadata, not audio.
-                        !p.file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|n| n.starts_with("._"))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+        files.sort();
+        files
     }
 
-    /// Get files in inbox directory as InboxPath values
+    /// Get files in the inbox as InboxPath values: the paths relative to the inbox
     fn get_inbox_queue(&self) -> Vec<InboxPath> {
+        let inbox = self.inbox_dir();
         self.get_inbox_queue_internal()
-            .into_iter()
-            .filter_map(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .and_then(|s| InboxPath::new(s).ok())
-            })
+            .iter()
+            .filter_map(|p| inbox_relative(&inbox, p))
             .collect()
+    }
+
+    fn inbox_dir(&self) -> PathBuf {
+        self.music_dir.join("inbox")
+    }
+
+    /// The absolute path of the regular file `inbox_path` names, or why it cannot be
+    /// acted on. Every component is looked at without following links: the folders on
+    /// the way must be real folders (a symlinked one leads out of the inbox) and the
+    /// last must be a regular file (a symlink there would be moved into the library,
+    /// or its target removed). The one resolver for ingest and delete.
+    fn checked_inbox_file(&self, inbox_path: &InboxPath) -> Result<PathBuf, String> {
+        let name = inbox_path.as_str();
+        let mut path = self.inbox_dir();
+        let mut components = name.split('/').peekable();
+        while let Some(component) = components.next() {
+            path.push(component);
+            let kind = std::fs::symlink_metadata(&path)
+                .map_err(|e| match e.kind() {
+                    std::io::ErrorKind::NotFound => format!("File not found: {name}"),
+                    _ => format!("Cannot read {name}: {e}"),
+                })?
+                .file_type();
+            if components.peek().is_some() {
+                if kind.is_symlink() {
+                    return Err(format!(
+                        "Not inside the inbox (a folder is a symlink): {name}"
+                    ));
+                }
+                if !kind.is_dir() {
+                    return Err(format!("Not a folder on the way to {name}"));
+                }
+            } else if !kind.is_file() {
+                return Err(format!("Not a regular file: {name}"));
+            }
+        }
+        Ok(path)
+    }
+
+    /// Remove the folders `file` leaves empty, up to but not including the inbox.
+    /// Never removes a folder that holds anything, and nothing outside the inbox.
+    fn remove_emptied_inbox_folders(&self, file: &Path) {
+        let inbox = self.inbox_dir();
+        let mut dir = file.parent();
+        while let Some(d) = dir {
+            if d == inbox || !d.starts_with(&inbox) || std::fs::remove_dir(d).is_err() {
+                break;
+            }
+            dir = d.parent();
+        }
     }
 
     /// Convert internal track to protocol TrackInfo
@@ -3619,7 +3682,10 @@ impl LibraryService {
         writer: Option<&music_facts::FactSource>,
         facts: &[MusicValue],
     ) -> IngestResult {
-        let path = self.resolve_inbox_path(inbox_path);
+        let path = match self.checked_inbox_file(inbox_path) {
+            Ok(path) => path,
+            Err(message) => return IngestResult::Failure { message },
+        };
 
         match self.ingest_file_reporting(&path, writer, facts) {
             Ok(IngestOutcome::Stored { hash, warnings }) => {
@@ -3646,22 +3712,10 @@ impl LibraryService {
         let name = inbox_path.as_str();
         let failure = |message: String| IngestResult::Failure { message };
 
-        // Only the files the inbox queue lists: top level, no subpaths.
-        if name.contains('/') {
-            return failure(format!("Only top level inbox files can be deleted: {name}"));
-        }
-        let path = self.resolve_inbox_path(inbox_path);
-
-        let metadata = match std::fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return failure(format!("File not found: {name}"));
-            }
-            Err(e) => return failure(format!("Failed to delete: {e}")),
+        let path = match self.checked_inbox_file(inbox_path) {
+            Ok(path) => path,
+            Err(message) => return failure(message),
         };
-        if !metadata.file_type().is_file() {
-            return failure(format!("Not a regular file: {name}"));
-        }
         if self.conversions.holds(&path) {
             return failure(format!(
                 "Cannot delete {name} while it is waiting to be converted or converting"
@@ -3672,6 +3726,7 @@ impl LibraryService {
             Ok(()) => {
                 // A job context left behind would give a new file of this name the old writer and facts.
                 self.remove_job_context(&path);
+                self.remove_emptied_inbox_folders(&path);
                 IngestResult::Success {
                     hash: None,
                     message: format!("Deleted: {name}"),
@@ -3843,6 +3898,7 @@ impl LibraryService {
             Vec::new()
         };
         let _ = std::fs::remove_file(&path);
+        self.remove_emptied_inbox_folders(&path);
 
         // Append source facts that don't exist yet for this track
         let mut new_facts = provenance;
@@ -3970,8 +4026,12 @@ impl LibraryService {
         let mut facts = extracted.facts.clone();
         let warnings = extracted.warnings.clone();
 
-        // Stage 4: Import to blob storage
+        // Stage 4: Import to blob storage. This moves the file out of where it was: of
+        // the inbox, its folders may be left empty (a file from anywhere else, staging
+        // or a replacement, is no inbox file and this does nothing).
+        let source = extracted.path.clone();
         let indexed = extracted.import(&self.music_dir)?;
+        self.remove_emptied_inbox_folders(&source);
 
         // Stage 5: Extract cover art from blob and store it
         let blob_path = self.music_dir.join(&indexed.blob_path);
@@ -4005,6 +4065,28 @@ impl LibraryService {
         self.write_and_project_with(client, &content_hash, &facts)?;
         Ok((content_hash, warnings))
     }
+}
+
+/// How many folders deep the inbox is read: a folder an album sits in is a few deep.
+const MAX_INBOX_DEPTH: usize = 16;
+
+/// The path of `file` relative to `inbox`, as an `InboxPath`; `None` for a file outside
+/// it or a name that is not one.
+fn inbox_relative(inbox: &Path, file: &Path) -> Option<InboxPath> {
+    file.strip_prefix(inbox)
+        .ok()
+        .and_then(|relative| relative.to_str())
+        .and_then(|s| InboxPath::new(s).ok())
+}
+
+/// Whether the file name says audio the ingest takes (`AudioFormat::is_ingestible` is
+/// the one policy). A folder dropped into the inbox brings its cover and notes along;
+/// they are not listed, so they are not ingested (and not failed) with the music.
+fn is_ingestible_name(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .and_then(AudioFormat::from_extension)
+        .is_some_and(|f| f.is_ingestible())
 }
 
 /// How an ingest of one file ended.

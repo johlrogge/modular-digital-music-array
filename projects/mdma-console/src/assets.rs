@@ -178,6 +178,16 @@ const ASSETS: &[Asset] = &[
         body: include_str!("../static/js/updates.js"),
     },
     Asset {
+        path: "js/cliLogic.js",
+        content_type: JS,
+        body: include_str!("../static/js/cliLogic.js"),
+    },
+    Asset {
+        path: "js/cli.js",
+        content_type: JS,
+        body: include_str!("../static/js/cli.js"),
+    },
+    Asset {
         path: "js/about.js",
         content_type: JS,
         body: include_str!("../static/js/about.js"),
@@ -551,8 +561,19 @@ mod tests {
             .iter()
             .map(|a| (a.path, a.body))
             .chain(std::iter::once(("app.html", shell.as_str())));
+        // The two GitHub address prefixes js/cliLogic.js prints as text to copy and as links to
+        // click; nothing is fetched from them. Spelled as the JS template has them.
+        const CLI_LINK_PREFIXES: &[&str] = &[
+            "https://raw.githubusercontent.com/${REPO}/",
+            "https://github.com/${REPO}/releases",
+        ];
         for (path, body) in everything {
-            let scrubbed = body.replace(SVG_NS, "");
+            let mut scrubbed = body.replace(SVG_NS, "");
+            if path == "js/cliLogic.js" {
+                for prefix in CLI_LINK_PREFIXES {
+                    scrubbed = scrubbed.replace(prefix, "");
+                }
+            }
             assert!(
                 !scrubbed.contains("http://") && !scrubbed.contains("https://"),
                 "{path} references an external URL"

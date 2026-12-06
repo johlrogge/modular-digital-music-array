@@ -22,7 +22,7 @@ post)
         chown -h mdma:mdma "$2" 2>/dev/null || true
     }
 
-    # The inbox the console also uploads to; the library scans its top level
+    # The inbox the console also uploads to; the library reads it and its subfolders
     make_dir 0755 /music
     make_dir 0755 /music/inbox
 

@@ -143,8 +143,13 @@ installs from the latest release. A tag containing `-` (for example `v0.39.0-rc.
 is published as a prerelease. On a tag run CI also checks that `mdma --version`
 equals `Version: <tag without v>`.
 
-**Installer compatibility contract.** Users run `scripts/install-mdma.sh` from
-`master`, so the master version must install every published tag. Keep the asset names
+**Installer compatibility contract.** `scripts/install-mdma.sh` is fetched two ways. The
+README uses `master`, so the master version must install every published tag. The console's
+Settings → System → Command line page prints a command that fetches the script from the
+console's own tag (`.../v<version>/scripts/install-mdma.sh`), so the script at a tag must
+accept every flag that tag's console passes (`--prefix`, `--node`). A dev deploy made before
+the version bump shows the previous version, whose script lacks the new flags: bump first, or
+test with the master command. Keep the asset names
 `mdma-<os>-<arch>.tar.gz` (`mdma-macos-arm64`, `mdma-linux-x86_64`) plus `SHA256SUMS`
 (`<sha256>  <asset>` lines), and the binaries `mdma` and `mdma-tui` at the tarball root.
 If any of that changes, update the installer to handle both the old and new layout in

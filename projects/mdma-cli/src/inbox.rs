@@ -274,9 +274,25 @@ mod tests {
     }
 
     #[test]
+    fn inbox_file_arg_takes_a_path_in_a_subfolder() {
+        assert_eq!(
+            run_arg::<InboxFileArg>(&["Artist/Album/01 Track.flac"]),
+            Ok(InboxFileArg(
+                InboxPath::new("Artist/Album/01 Track.flac").unwrap()
+            ))
+        );
+    }
+
+    #[test]
     fn invalid_inbox_file_is_a_usage_error() {
         for sub in ["delete", "ingest"] {
-            for bad in ["/abs/file.mp3", "../escape.mp3"] {
+            for bad in [
+                "/abs/file.mp3",
+                "../escape.mp3",
+                "a/../b.mp3",
+                "a//b.mp3",
+                ".hidden/x.mp3",
+            ] {
                 usage_error(&["inbox", sub, bad]);
             }
         }

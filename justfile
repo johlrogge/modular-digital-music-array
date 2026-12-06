@@ -51,6 +51,12 @@ console-js-test:
 console-js-check:
     deno check --config projects/mdma-console/deno.json projects/mdma-console/static/js/*.js
 
+# Test scripts/install-mdma.sh: argument parsing, the ~/.zprofile line, a whole install from stub binaries (no network)
+[group('test')]
+installer-test:
+    bash -n scripts/install-mdma.sh
+    deno test --no-check --allow-run --allow-read --allow-write --allow-env scripts/install-mdma.test.ts
+
 # Fail if any crate's test count or line coverage dropped below quality/test-baseline.json
 [group('test')]
 test-baseline-check:
@@ -310,6 +316,7 @@ ci-simulate:
     just console-js-test
     just console-js-check
     just test-baseline-script-test
+    just installer-test
     just pkg-verify-static
     just pkg-build-all
     just pkg-verify --require-all
