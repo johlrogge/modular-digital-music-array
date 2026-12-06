@@ -255,6 +255,26 @@ mod tests {
         );
     }
 
+    /// A file in a subfolder is matched with its conversion by its relative path.
+    #[tokio::test]
+    async fn a_nested_file_carries_the_state_of_its_own_path() {
+        let gw = inbox_gateway_with_status(
+            ["A/01.aiff", "B/01.aiff"]
+                .map(|n| InboxPath::new(n).unwrap())
+                .to_vec(),
+            vec![held("B/01.aiff", ConversionState::Queued)],
+        );
+        let res = send_json(test_app_with(gw.addr()), "GET", "/api/inbox", None).await;
+        let body = body_json(res).await;
+        assert_eq!(
+            body["files"],
+            json!([
+                {"path": "A/01.aiff", "state": "idle"},
+                {"path": "B/01.aiff", "state": "queued"},
+            ])
+        );
+    }
+
     /// The upload's file input takes what ingest takes, AIFF in both spellings
     /// included, and ZIP archives.
     #[tokio::test]

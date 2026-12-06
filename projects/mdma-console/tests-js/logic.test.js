@@ -247,6 +247,16 @@ Deno.test("inbox: recent outcomes show their warnings, or that the file was adde
   eq(doneRows({ files: [] }).length, 0);
 });
 
+Deno.test("inbox: a file in a subfolder is shown and named by its relative path, whole", () => {
+  const nested = "Artist/Album/01 Track & more.flac";
+  eq(inboxFiles({ files: [{ path: nested, state: "idle" }] })[0].path, nested);
+  eq(ingestedOne({ path: nested, success: true, pending: false }), "Ingested " + nested);
+  eq(ingestedOne({ path: "A/b.aiff", success: true, pending: true }), "Converting A/b.aiff to FLAC");
+  eq(doneRows({ done: [{ path: "A/b.aiff", warnings: [] }] })[0].name, "A/b.aiff");
+  // The request carries the path in a JSON body, where "/" needs no encoding.
+  eq(JSON.parse(JSON.stringify({ path: nested })).path, nested);
+});
+
 Deno.test("speakers: anything but a list is no devices", () => {
   eq(speakerRows(null, null).length, 0);
 });
