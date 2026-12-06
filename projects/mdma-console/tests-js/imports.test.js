@@ -35,6 +35,8 @@ const MODULES = {
   about: () => import("../static/js/about.js"),
   addmusic: () => import("../static/js/addmusic.js"),
   bandcamp: () => import("../static/js/bandcamp.js"),
+  cliLogic: () => import("../static/js/cliLogic.js"),
+  cli: () => import("../static/js/cli.js"),
   updates: () => import("../static/js/updates.js"),
   settings: () => import("../static/js/settings.js"),
 };
