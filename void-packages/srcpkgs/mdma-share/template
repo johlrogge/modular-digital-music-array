@@ -1,0 +1,19 @@
+# Package metadata for mdma-share (not an xbps-src build template; see
+# void-packages/srcpkgs/beacon/template for the contract).
+#
+# An optional plugin (ADR-038), config only: it ships no binary, just an smbd service, its own
+# smb.conf and an Avahi service file (#189). `config_only=yes` tells the packaging scripts there
+# is no usr/bin/<pkgname> and that the version is the workspace version in the root Cargo.toml.
+# `tags` is one space-separated string.
+pkgname=mdma-share
+version=0.54.0
+revision=1
+archs="aarch64"
+config_only=yes
+depends="samba avahi mdma-library>=0.53.0"
+conf_files="/etc/mdma/smb.conf"
+tags="mdma-plugin"
+short_desc="MDMA network drive for Macs over SMB (optional plugin)"
+maintainer="Joakim Ohlrogge <joakim.ohlrogge@agical.se>"
+license="MIT"
+homepage="https://github.com/johlrogge/modular-digital-music-array"

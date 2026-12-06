@@ -1,0 +1,62 @@
+#!/bin/sh
+# INSTALL script for mdma-share package
+# $1 = action (pre/post), $2 = pkgname, $3 = version, $4 = "yes" if upgrade
+#
+# Only creates what is missing. Never deletes, and never changes the owner or mode of /music or a
+# directory under it that exists. There is no REMOVE script: the inbox holds the user's files.
+case "$1" in
+post)
+    # Create log directory for svlogd
+    mkdir -p /var/log/mdma-share
+
+    # Create mdma user if doesn't exist (the share maps every guest to it)
+    if ! id mdma >/dev/null 2>&1; then
+        useradd -r -s /sbin/nologin -d /music -c "MDMA Service User" mdma || true
+    fi
+
+    # make_dir MODE DIR: create DIR owned by mdma when it is missing; leave an existing one alone.
+    # mkdir -m sets the mode atomically, and chown -h never follows a symlink.
+    make_dir() {
+        [ -d "$2" ] && return 0
+        mkdir -m "$1" "$2" || return 0
+        chown -h mdma:mdma "$2" 2>/dev/null || true
+    }
+
+    # The inbox the console also uploads to; the library scans its top level
+    make_dir 0755 /music
+    make_dir 0755 /music/inbox
+
+    # State directories, so testparm works before the first start (the run script recreates
+    # them at every start, since /run is tmpfs)
+    make_dir 0755 /var/lib/mdma-share
+    make_dir 0700 /var/lib/mdma-share/private
+    make_dir 0755 /run/mdma-share
+
+    # The stock samba package's smbd service would clash with ours on port 445
+    if [ -e /var/service/smbd ]; then
+        echo "warning: /var/service/smbd is enabled and will clash with mdma-share on port 445" >&2
+    fi
+
+    # Let avahi pick up the new service file (it watches the directory, this is belt and braces)
+    if sv check avahi-daemon >/dev/null 2>&1; then
+        sv reload avahi-daemon >/dev/null 2>&1 || true
+    fi
+
+    # Enable service on first install
+    if [ ! -d /var/service ]; then
+        mkdir -p /var/service
+    fi
+    if [ ! -e /var/service/mdma-share ]; then
+        ln -sf /etc/sv/mdma-share /var/service/mdma-share
+        echo "mdma-share service enabled"
+    fi
+
+    # On upgrade, restart only if the service is currently running
+    if [ "$4" = "yes" ]; then
+        if sv check mdma-share >/dev/null 2>&1; then
+            sv restart mdma-share
+            echo "mdma-share service restarted"
+        fi
+    fi
+    ;;
+esac

@@ -104,6 +104,19 @@ fn handle_command(cmd: Command, state: &Arc<Mutex<PlaybackState>>) -> Response {
             s.queue = entries.into_iter().collect();
             ok_response()
         }
+        Command::QueueNow { entries, .. } => {
+            if entries.is_empty() {
+                return Response::Err {
+                    message: "nothing to play".to_string(),
+                };
+            }
+            for entry in entries.into_iter().rev() {
+                s.queue.push_front(entry);
+            }
+            let (hash, _source) = s.queue.pop_front().expect("entries were just queued");
+            s.now_playing = Some(hash);
+            ok_response()
+        }
         Command::PlayQueue => {
             if let Some((hash, _source)) = s.queue.pop_front() {
                 s.now_playing = Some(hash);

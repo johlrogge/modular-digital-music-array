@@ -2,7 +2,8 @@
 // Every click that can change what is heard goes through core's `actions`; nothing here calls a
 // playback route. A plain tap on a row or card opens a menu or a page and NEVER plays; the one
 // exception is a preview row (opts.preview, the playlist workbench), which can always go Back.
-// Play now is offered only when logic.isIdle(store.player) (paused counts as playing).
+// Play now is always offered (idle, playing, paused or previewing): a deliberate click on it plays,
+// the server cuts to the set and keeps Up next. Opening a row, a menu or a card never plays.
 import { $$, typing, h, icon, store, actions, setOf, enc, plural, openMenu, on, onView, playlistHref, marksOf, macroForKey, keyText, api, toast, loadPlaylists, editPlaylist, revertPlaylist } from "./core.js";
 import { conflictCurrent, failure, reason } from "./errors.js";
 import { art } from "./art.js";
@@ -118,10 +119,17 @@ export function dragList() {
  * `opts` goes to openMenu (opts.onClose).
  */
 export function trackMenu(anchor, track, extra, opts) {
+  const label = trackTitle(track);
+  const tech = [track.artist, bpmText(track, " BPM"), keyText(track.key)].filter(Boolean);
+  openMenu(anchor, trackMenuItems(anchor, track, extra), [label, tech.join(" · ")], opts);
+}
+
+/** The items of trackMenu. Building them sends nothing: only choosing one can change what is heard. */
+export function trackMenuItems(anchor, track, extra) {
   const items = [];
   const label = trackTitle(track);
   const set = setOf([track]);
-  if (isIdle(store.player)) items.push(["play", "Play now", () => actions.playNow(set, label), "primary"]);
+  items.push(["play", "Play now", () => actions.playNow(set, label), "primary"]);
   items.push(["next-up", "Queue next", () => actions.queueNext(set, label)]);
   items.push(["plus", "Queue last", () => actions.queueLast(set, label)]);
   items.push(["queue", "Replace queue", () => actions.replaceQueue(set, label)]);
@@ -137,8 +145,7 @@ export function trackMenu(anchor, track, extra, opts) {
   if (track.album) nav.push(["disc", "Go to album", () => (location.hash = "#/album/" + enc(track.album))]);
   if (track.artist) nav.push(["user", "Go to artist", () => (location.hash = "#/artist/" + enc(track.artist))]);
   if (nav.length) items.push("-", ...nav);
-  const tech = [track.artist, bpmText(track, " BPM"), keyText(track.key)].filter(Boolean);
-  openMenu(anchor, items, [label, tech.join(" · ")], opts);
+  return items;
 }
 
 /**
@@ -226,16 +233,27 @@ export function playlistMenu(anchor, tracks, label) {
   openMenu(anchor, items, ["Add to playlist", label]);
 }
 
-/** Menu for a set of tracks (a card or a collection): Play now only when idle, Queue next, Queue last, Replace queue. */
+/** Menu for a set of tracks (a card or a collection): Play now, Queue next, Queue last, Replace queue. */
 export function collMenu(anchor, tracks, label) {
-  const items = [];
-  const set = setOf(tracks);
-  if (isIdle(store.player)) items.push(["play", "Play now", () => actions.playNow(set, label), "primary"]);
-  items.push(["next-up", "Queue next", () => actions.queueNext(set, label)]);
-  items.push(["plus", "Queue last", () => actions.queueLast(set, label)]);
-  items.push(["queue", "Replace queue", () => actions.replaceQueue(set, label)]);
-  openMenu(anchor, items, [label, plural(tracks.length, "song") + " · " + fmtTotal(tracks)]);
+  openMenu(anchor, collMenuItems(tracks, label), [label, plural(tracks.length, "song") + " · " + fmtTotal(tracks)]);
 }
+
+/** The items of collMenu. Building them sends nothing. */
+export function collMenuItems(tracks, label) {
+  const set = setOf(tracks);
+  return [
+    ["play", "Play now", () => actions.playNow(set, label), "primary"],
+    ["next-up", "Queue next", () => actions.queueNext(set, label)],
+    ["plus", "Queue last", () => actions.queueLast(set, label)],
+    ["queue", "Replace queue", () => actions.replaceQueue(set, label)],
+  ];
+}
+
+/** What Enter does on a focused row: Shift+Enter plays it now (deliberate); plain Enter only opens the menu. */
+export const enterAction = (shiftKey) => (shiftKey ? "play-now" : "open");
+
+/** The Play now quick button of a row: what it says and its hint. */
+export const PLAY_NOW_QUICK = { label: "Play now", title: "Play now (Shift+Enter)" };
 
 /* ============================================================ track row */
 
@@ -270,7 +288,8 @@ function unavailableRow(t, opts, index) {
  * number(t): a playlist's line number, an album's track number) or "art" (default); sub "artist"
  * (default) or "album" under the title; extra(t, i): menu items
  * spliced in after Queue last, where `i` is the row's index (a list may hold a track twice).
- * Tap/click opens the action menu; N / L queue next / last from the keyboard, M likes and
+ * Tap/click or Enter opens the action menu and never plays; Shift+Enter (and the Play now quick button)
+ * plays the track now, over whatever plays; N / L queue next / last from the keyboard, M likes and
  * Shift+1..9 sets the node's macro marks (a heart and mark chips show what it carries); on phones swipe
  * right past ~96px runs opts.quick ({ label, run(t, i) }), by default Queue last.
  * More opts: end(t, i) -> nodes shown first in the row's button area (an unavailable line gets
@@ -296,6 +315,7 @@ function resolvedRow(t, opts, index) {
   const title = trackTitle(t);
   const tech = [bpmText(t), keyText(t.key)].filter(Boolean).join(" · ");
   const more = h("button", { class: "icon-btn more-btn", "aria-label": "Actions for " + title, tabindex: "-1" }, [icon("more", "sm")]);
+  const pn = h("button", { class: "qa play-now", title: PLAY_NOW_QUICK.title, tabindex: "-1" }, [icon("play", "fill sm"), PLAY_NOW_QUICK.label]);
   const qn = h("button", { class: "qa", title: "Queue next (N)", tabindex: "-1" }, [icon("next-up", "sm"), "Queue next"]);
   const ql = h("button", { class: "qa", title: "Queue last (L)", tabindex: "-1" }, [icon("plus", "sm"), "Queue last"]);
   const heart = h("button", { class: "icon-btn more-btn heart-btn", tabindex: "-1" });
@@ -316,7 +336,7 @@ function resolvedRow(t, opts, index) {
       "data-mid": t.hash,
       tabindex: "-1", // pagedList makes one row per list the Tab stop (setRove)
       role: "button",
-      "aria-keyshortcuts": ROW_KEYS,
+      "aria-keyshortcuts": ROW_KEYS + " " + ROW_ACTION_KEYS,
       "aria-haspopup": start ? null : "menu",
       "aria-label": title + (t.artist ? " by " + t.artist : "") + (start ? (previewing ? ". Previewing. Click to " + (playing ? "pause" : "resume") + "." : ". Click to preview.") : ". Opens actions."),
     },
@@ -334,7 +354,7 @@ function resolvedRow(t, opts, index) {
       energyCell,
       h("span", { class: "c num", text: dateOf(t.added) }),
       h("span", { class: "c num", text: t.duration_secs ? fmt(t.duration_secs) : "" }),
-      h("div", { class: "end" }, [pv, ...(opts.end ? opts.end(t, index) : []), qn, ql, heart, more]),
+      h("div", { class: "end" }, [pv, ...(opts.end ? opts.end(t, index) : []), pn, qn, ql, heart, more]),
     ],
   );
   row._preview = activate;
@@ -366,8 +386,13 @@ function resolvedRow(t, opts, index) {
     e.stopPropagation();
     flip(LIKED);
   });
+  const playNow = () => actions.playNow(setOf([t]), title);
   const queueNext = () => actions.queueNext(setOf([t]), title);
   const queueLast = () => actions.queueLast(setOf([t]), title);
+  pn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    playNow();
+  });
   qn.addEventListener("click", (e) => {
     e.stopPropagation();
     queueNext();
@@ -395,8 +420,12 @@ function resolvedRow(t, opts, index) {
   });
   row.addEventListener("keydown", (e) => {
     if (e.target !== row || e.ctrlKey || e.metaKey || e.altKey) return;
-    // Space on a preview row is the page's (it plays or pauses, see player.js), not the menu's.
-    if (e.key === "Enter" || (e.key === " " && !activate)) {
+    // Shift+Enter is the one key that plays: a deliberate Play now. Enter only opens the menu.
+    if (e.key === "Enter" && enterAction(e.shiftKey) === "play-now") {
+      e.preventDefault();
+      if (!e.repeat) playNow();
+    } else if (e.key === "Enter" || (e.key === " " && !activate)) {
+      // Space on a preview row is the page's (it plays or pauses, see player.js), not the menu's.
       e.preventDefault();
       open(e);
     } else if (activate && (e.key === "p" || e.key === "P") && !e.shiftKey) {
@@ -542,19 +571,16 @@ export function pagedList(container, tracks, opts = {}) {
 /* ============================================================ bulk bar */
 
 /**
- * The one set of buttons that act on a set of tracks (setOf, or core's ofPlaylist): Play now ONLY
- * while idle (a click never interrupts playback), Queue next, Queue last (primary while something
- * plays) and Replace queue (Up next only; what plays keeps playing). `subject` names the set in
- * the toasts; opts.suffix is appended to the labels (e.g. " · 5"). Which entries can play, and
- * how many were skipped, is the server's answer.
+ * The one set of buttons that act on a set of tracks (setOf, or core's ofPlaylist): Play now
+ * (primary, always offered: a deliberate click plays), Queue next, Queue last and Replace queue
+ * (Up next only; what plays keeps playing). `subject` names the set in the toasts; opts.suffix is
+ * appended to the labels (e.g. " · 5"). Which entries can play, and how many were skipped, is the
+ * server's answer.
  */
 export function queueButtons(set, subject, { suffix = "" } = {}) {
-  const idle = isIdle(store.player);
   const row = h("div", { class: "btn-row" });
-  if (idle) {
-    row.appendChild(h("button", { class: "btn primary", onclick: () => actions.playNow(set, subject) }, [icon("play", "fill sm"), "Play now" + suffix]));
-  }
-  row.appendChild(h("button", { class: "btn" + (idle ? "" : " primary"), onclick: () => actions.queueNext(set, subject) }, [icon("next-up", "sm"), "Queue next" + suffix]));
+  row.appendChild(h("button", { class: "btn primary", onclick: () => actions.playNow(set, subject) }, [icon("play", "fill sm"), "Play now" + suffix]));
+  row.appendChild(h("button", { class: "btn", onclick: () => actions.queueNext(set, subject) }, [icon("next-up", "sm"), "Queue next" + suffix]));
   row.appendChild(h("button", { class: "btn", onclick: () => actions.queueLast(set, subject) }, [icon("plus", "sm"), "Queue last" + suffix]));
   row.appendChild(h("button", { class: "btn", onclick: () => actions.replaceQueue(set, subject) }, [icon("queue", "sm"), "Replace queue" + suffix]));
   return row;
@@ -590,6 +616,9 @@ export const failedNote = (title, e, retry) => [emptyNote(title, reason(e)), h("
 
 /** What every track row answers to for moving between rows (aria-keyshortcuts). */
 export const ROW_KEYS = "ArrowUp ArrowDown j k Home End g Shift+G";
+
+/** What a track row's keys do to its track: Shift+Enter plays now, N / L queue next / last, M likes (aria-keyshortcuts). */
+export const ROW_ACTION_KEYS = "Shift+Enter N L M";
 
 /** Up/Down as a step along a list: shared with the workbench's Alt+Up/Down move. */
 export const STEP = { ArrowUp: -1, ArrowDown: 1 };
@@ -818,20 +847,16 @@ export function narrowedTracks(o) {
 
 /**
  * A collection card. Tapping the card follows `href` (the collection's page) and never plays.
- * The corner button is a play button only when idle; otherwise it opens the Queue next / last
- * menu. artOpts goes to art() (round, cover); tracksFn returns the collection's tracks lazily.
+ * The corner button is always a play button: a deliberate click plays the collection now.
+ * artOpts goes to art() (round, cover); tracksFn returns the collection's tracks lazily.
  * `subject` names the collection in toasts and the menu (default: its name).
  */
 export function card(name, meta, artOpts, tracksFn, href, subject = name) {
-  const idle = isIdle(store.player);
-  const fab = idle
-    ? h("button", { class: "play-fab", "aria-label": "Play " + name }, [icon("play", "fill sm")])
-    : h("button", { class: "play-fab queue", "aria-label": "Queue " + name }, [icon("plus", "sm")]);
+  const fab = h("button", { class: "play-fab", "aria-label": "Play " + name }, [icon("play", "fill sm")]);
   fab.addEventListener("click", (e) => {
     e.stopPropagation();
     e.preventDefault(); // the card is a link
-    if (idle) actions.playNow(setOf(tracksFn()), subject);
-    else collMenu(fab, tracksFn(), subject);
+    actions.playNow(setOf(tracksFn()), subject);
   });
   return h("a", { class: "card", href, style: "text-decoration:none;color:inherit" }, [
     h("div", { class: "art-wrap" }, [art(name, artOpts || {}), fab]),

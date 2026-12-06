@@ -197,21 +197,6 @@ fn run_batch(client: &GatewayClient, commands: &[Command]) -> Reply {
     batch_reply(client, done, failure)
 }
 
-/// Everything was queued but the track could not be started: the failure's status
-/// ([`playback_failure_status`]) with `{error, queued, stage: "start", queue}`.
-fn start_failed_reply(client: &GatewayClient, queued: usize, failure: PlaybackFailure) -> Reply {
-    let queue = queue_of(client).map(|q| strings(&q)).unwrap_or_default();
-    (
-        playback_failure_status(&failure),
-        serde_json::json!({
-            "error": failure.to_string(),
-            "queued": queued,
-            "stage": "start",
-            "queue": queue
-        }),
-    )
-}
-
 /// The player as `GET /api/player` reports it.
 fn api_player(snapshot: Snapshot) -> ApiPlayer {
     let queue = strings(&snapshot.queue);
@@ -519,54 +504,34 @@ fn changing(client: &GatewayClient, then: impl FnOnce() -> Reply) -> Reply {
     }
 }
 
-/// `QueueReplace` with `hashes`: one atomic command, so a refusal leaves Up next as it was. What
-/// plays is not touched: the playback service replaces its queue only, and nothing here stops or
-/// starts a track.
-fn replace_reply(client: &GatewayClient, set: &TrackSet) -> Reply {
-    let command = Command::QueueReplace {
-        entries: queue_entries(set.as_slice().to_vec()),
-    };
-    match send(client, &command) {
-        Ok(_) => batch_reply(client, set.as_slice().len(), None),
+/// Send one atomic command that carries the whole set, so a refusal leaves Up next as it was, and
+/// report it: `n` queued, or the failure with none.
+fn send_set_reply(client: &GatewayClient, command: &Command, n: usize) -> Reply {
+    match send(client, command) {
+        Ok(_) => batch_reply(client, n, None),
         Err(failure) => batch_reply(client, 0, Some(failure)),
     }
 }
 
-/// Queue the set at the front, then start it, but only while nothing is loaded; the guard is
-/// checked before resolving and queueing and again before `PlayQueue` (something may have
-/// started in between). See [`queue`] for the replies.
-fn play_now_reply(client: &GatewayClient, resolve: impl FnOnce() -> Resolved) -> Reply {
-    let now = match now_of(client) {
-        Ok(now) => now,
-        Err(failure) => return playback_failed(&failure),
+/// `QueueReplace` with the set. What plays is not touched: the playback service replaces its
+/// queue only, and nothing here stops or starts a track.
+fn replace_reply(client: &GatewayClient, set: &TrackSet) -> Reply {
+    let command = Command::QueueReplace {
+        entries: queue_entries(set.as_slice().to_vec()),
     };
-    if require_idle(now).is_err() {
-        return busy_reply();
-    }
-    // No `previous`: an Undo could put the queue back but not stop the track this starts.
-    resolved(resolve, |set| {
-        let (queued, failure) = send_all(client, &queue_next_commands(set.as_slice()));
-        if failure.is_some() {
-            return batch_reply(client, queued, failure);
-        }
-        let again = match now_of(client) {
-            Ok(now) => now,
-            Err(failure) => return start_failed_reply(client, queued, failure),
-        };
-        match require_idle(again) {
-            Ok(idle) => match send(client, &start_command(idle)) {
-                Ok(_) => batch_reply(client, queued, None),
-                Err(failure) => start_failed_reply(client, queued, failure),
-            },
-            Err(Busy::Loaded(_)) => {
-                let queue = queue_of(client).map(|q| strings(&q)).unwrap_or_default();
-                (
-                    StatusCode::CONFLICT,
-                    serde_json::json!({ "error": "busy", "queued": queued, "queue": queue }),
-                )
-            }
-        }
-    })
+    send_set_reply(client, &command, set.as_slice().len())
+}
+
+/// Play the set now, whatever is going on: one `QueueNow`, which playback runs atomically (ends a
+/// preview, puts the set in front of Up next, cuts to it or starts). A deliberate Play now is
+/// never refused for what is playing. No `previous`: an Undo cannot un-cut a track. See [`queue`]
+/// for the replies.
+fn play_now_reply(client: &GatewayClient, set: &TrackSet) -> Reply {
+    let command = Command::QueueNow {
+        deck: Deck::A,
+        entries: queue_entries(set.as_slice().to_vec()),
+    };
+    send_set_reply(client, &command, set.as_slice().len())
 }
 
 /// What a queue request does with the tracks it names: the one list of queue actions, whether
@@ -580,7 +545,7 @@ pub enum QueueAction {
     Last,
     /// The set becomes the whole of Up next; what plays keeps playing.
     Replace,
-    /// The set goes to the front and starts, but only while nothing is loaded.
+    /// The set goes to the front and plays now, whatever is loaded or previewing.
     Now,
 }
 
@@ -604,7 +569,7 @@ impl QueueAction {
             QueueAction::Replace => resolved(resolve, |set| {
                 changing(client, || replace_reply(client, set))
             }),
-            QueueAction::Now => play_now_reply(client, resolve),
+            QueueAction::Now => resolved(resolve, |set| play_now_reply(client, set)),
         }
     }
 }
@@ -622,19 +587,14 @@ pub struct QueueRequest {
 /// - last: the set goes to the end of Up next, in the order given;
 /// - replace: the set becomes the whole of Up next, unconditionally (`/api/queue/edit` is the
 ///   guarded edit), in one atomic `QueueReplace`; the track that plays keeps playing;
-/// - now: the set goes to the front and starts, but only while nothing is loaded; the guard is
-///   checked before resolving and queueing and again before `PlayQueue` (something may have
-///   started in between).
+/// - now: the set plays now, in one atomic `QueueNow`, whatever is loaded or previewing: a
+///   deliberate click is honoured. Up next is kept behind the set.
 ///
 /// Replies: 200 `{queued, queue}`, with `previous` (Up next as it was just before, for Undo) for
-/// next, last and replace, and none for `now`: an Undo cannot stop the track it started; 207
-/// `{queued, error, queue}` when queueing stopped partway; 409
-/// `{error: "busy"}` (nothing sent) or `{error: "busy", queued, queue}` (became busy
-/// after queueing, so not started); `{error, queued, stage: "start", queue}` with the
-/// failure's status (502/503) when everything was queued but the start failed; the failure's
+/// next, last and replace, and none for `now`: an Undo cannot un-cut the track it replaced; 207
+/// `{queued, error, queue}` when queueing stopped partway; the failure's
 /// status (502/503) with `{error, queued: 0}` when playback refuses or cannot be reached; 422/503
 /// when a hash can't be resolved (nothing sent); 400 without hashes; 422 for an unknown action.
-/// A busy player answers `now` with 409 before any lookup.
 pub async fn queue(State(state): State<Arc<AppState>>, Json(req): Json<QueueRequest>) -> Response {
     let hashes = match parse_hashes(req.hashes) {
         Ok(h) => h,
@@ -1032,12 +992,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn play_now_while_something_is_loaded_is_409_and_sends_nothing_else() {
-        let gw = playback_script(Some(X), &[], never);
+    async fn play_now_while_something_is_loaded_sends_the_set_in_one_command_and_keeps_up_next() {
+        let gw = playback_script(Some(X), &[A, B, C], never);
         let res = queue_call(&gw, "now", json!([A, B])).await;
-        assert_eq!(res.status(), StatusCode::CONFLICT);
-        assert_eq!(body_json(res).await, json!({"error": "busy"}));
-        assert_eq!(described(&gw), ["now"]);
+        assert_eq!(res.status(), StatusCode::OK);
+        // No `previous`: an Undo cannot un-cut the track.
+        assert_eq!(
+            body_json(res).await,
+            json!({"queued": 2, "queue": [A, B, C]})
+        );
+        assert_eq!(described(&gw), [format!("play_now {A},{B}"), "list".into()]);
+    }
+
+    #[tokio::test]
+    async fn play_now_while_previewing_plays_the_set() {
+        let gw = FakeGateway::start(|req| match req {
+            GatewayRequest::Playback {
+                request: Command::GetTransport { .. },
+            } => playback_ok(Some(ResponseData::Transport(loaded(
+                X,
+                Transport::Playing,
+                Some(PreviewStatus { back_to: None }),
+            )))),
+            GatewayRequest::Playback {
+                request: Command::QueueList,
+            } => playback_ok(Some(ResponseData::Queue(vec![hash(B)]))),
+            GatewayRequest::Library {
+                request: LibraryRequest::GetTrack { hash },
+            } => track_ok(hash.as_str()),
+            _ => playback_ok(None),
+        });
+        let res = queue_call(&gw, "now", json!([A])).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(described(&gw), [format!("play_now {A}"), "list".into()]);
     }
 
     #[tokio::test]
@@ -1058,66 +1045,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn play_now_when_idle_queues_the_set_in_order_then_plays() {
+    async fn play_now_when_idle_sends_the_set_in_one_command() {
         let gw = playback_script(None, &[A, B, C], never);
         let res = queue_call(&gw, "now", json!([A, B, C])).await;
         assert_eq!(res.status(), StatusCode::OK);
         let body = body_json(res).await;
         assert_eq!(body["queue"], json!([A, B, C]));
-        // An Undo cannot stop the track `now` starts, so there is nothing to undo to.
         assert!(body.get("previous").is_none());
         assert_eq!(body["queued"], 3);
         assert_eq!(
             described(&gw),
-            [
-                "now",
-                &format!("next {C}"),
-                &format!("next {B}"),
-                &format!("next {A}"),
-                "now",
-                "play",
-                "list"
-            ]
+            [format!("play_now {A},{B},{C}"), "list".into()]
         );
     }
 
     #[tokio::test]
-    async fn play_now_that_becomes_busy_while_queueing_is_409_and_never_plays() {
-        let mut nows = 0;
-        let gw = FakeGateway::start(move |req| match req {
-            GatewayRequest::Playback {
-                request: Command::NowPlaying,
-            } => {
-                nows += 1;
-                let now = (nows > 1).then(|| hash(X));
-                playback_ok(Some(ResponseData::NowPlaying(now)))
-            }
-            GatewayRequest::Playback {
-                request: Command::QueueList,
-            } => playback_ok(Some(ResponseData::Queue(vec![hash(A)]))),
-            GatewayRequest::Library {
-                request: LibraryRequest::GetTrack { hash },
-            } => track_ok(hash.as_str()),
-            _ => playback_ok(None),
-        });
-        let res = queue_call(&gw, "now", json!([A])).await;
-        assert_eq!(res.status(), StatusCode::CONFLICT);
-        assert_eq!(
-            body_json(res).await,
-            json!({"error": "busy", "queued": 1, "queue": [A]})
-        );
-        assert_eq!(described(&gw), ["now", &format!("next {A}"), "now", "list"]);
-    }
-
-    #[tokio::test]
-    async fn play_now_whose_start_fails_says_so_with_what_was_queued() {
-        let gw = playback_script(None, &[A], |c| matches!(c, Command::PlayQueue));
+    async fn play_now_that_playback_refuses_is_502_and_changes_nothing() {
+        let gw = playback_script(None, &[A], |c| matches!(c, Command::QueueNow { .. }));
         let res = queue_call(&gw, "now", json!([A])).await;
         assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
-        assert_eq!(
-            body_json(res).await,
-            json!({"error": "boom", "queued": 1, "stage": "start", "queue": [A]})
-        );
+        assert_eq!(body_json(res).await, json!({"error": "boom", "queued": 0}));
     }
 
     #[tokio::test]
@@ -1237,7 +1184,7 @@ mod tests {
         let sent: Vec<String> = described(&gw)
             .into_iter()
             .filter(|c| {
-                ["append", "next", "replace"]
+                ["append", "play_now", "replace"]
                     .iter()
                     .any(|verb| c.starts_with(verb))
             })
@@ -1246,7 +1193,7 @@ mod tests {
             sent,
             [
                 format!("append {A}"),
-                format!("next {A}"),
+                format!("play_now {A}"),
                 format!("replace {A}")
             ]
         );
@@ -1257,11 +1204,10 @@ mod tests {
         // The unknown hash sits in the middle, so every route (including the reversed ones)
         // would have sent a resolved neighbour before reaching it if it did not resolve first.
         for (action, playback) in [
-            ("next", vec![]),
+            ("next", Vec::<String>::new()),
             ("last", vec![]),
             ("replace", vec![]),
-            // Play-now's idle guard is the only playback command.
-            ("now", vec!["now"]),
+            ("now", vec![]),
         ] {
             let gw = playback_script(None, &[], never);
             let res = queue_call(&gw, action, json!([A, "sha256:dead", B])).await;
@@ -1299,17 +1245,6 @@ mod tests {
         let res = queue_call(&gw, "next", json!([SHORT_A])).await;
         assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(gw.commands().is_empty());
-    }
-
-    #[tokio::test]
-    async fn play_now_on_a_busy_player_is_409_before_any_hash_is_resolved() {
-        let gw = playback_script(Some(X), &[], never);
-        let res = queue_call(&gw, "now", json!([SHORT_A])).await;
-        assert_eq!(res.status(), StatusCode::CONFLICT);
-        assert!(gw
-            .requests()
-            .iter()
-            .all(|r| !matches!(r, GatewayRequest::Library { .. })));
     }
 
     #[tokio::test]
@@ -1358,7 +1293,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_empty_set_is_a_400_and_sends_nothing() {
-        // Also on a busy player: the 400 comes before the 409 of `now`.
+        // Idle or loaded alike.
         for now in [None, Some(X)] {
             let gw = playback_script(now, &[], never);
             for action in ["next", "last", "replace", "now"] {
@@ -2200,7 +2135,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn playing_a_playlist_now_queues_the_playable_entries_at_the_front_then_starts() {
+    async fn playing_a_playlist_now_sends_the_playable_entries_in_one_command() {
         let gw = playback_script(None, &[A, B], never);
         let res = queue_playlist(&gw, "set", "now").await;
         assert_eq!(res.status(), StatusCode::OK);
@@ -2209,24 +2144,19 @@ mod tests {
         assert_eq!(body["skipped"], set_skipped());
         assert_eq!(
             described(&gw),
-            [
-                "now".to_string(),
-                format!("next {B}"),
-                format!("next {A}"),
-                "now".into(),
-                "play".into(),
-                "list".into()
-            ]
+            [format!("play_now {A},{B}"), "list".to_string()]
         );
     }
 
     #[tokio::test]
-    async fn playing_a_playlist_now_while_something_plays_is_409_and_changes_nothing() {
+    async fn playing_a_playlist_now_while_something_plays_plays_it() {
         let gw = playback_script(Some(X), &[C], never);
         let res = queue_playlist(&gw, "set", "now").await;
-        assert_eq!(res.status(), StatusCode::CONFLICT);
-        assert_eq!(body_json(res).await["error"], "busy");
-        assert_eq!(described(&gw), ["now"]);
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            described(&gw),
+            [format!("play_now {A},{B}"), "list".to_string()]
+        );
     }
 
     #[tokio::test]

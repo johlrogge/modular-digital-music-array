@@ -4,6 +4,22 @@ All notable changes to MDMA are documented here.
 
 ---
 
+## [0.54.0] — 2026-12-06
+
+### Upgrade note
+
+Use "Update all". The console needs mdma-gateway and mdma-playback 0.54; Update all installs them together. To get the network drive, install mdma-share from the console's optional plugins.
+
+### Added
+
+- **mdma-share (new optional plugin):** the node as a network drive for Macs (SMB2.1+, shown in Finder's sidebar). The "inbox" share takes files like a console upload (then Ingest all); "music" serves the Artist/Album tree read-only. Guest access on the local network (#189).
+
+### Changed
+
+- **Play now anytime:** the console always offers Play now and it always plays, also while a track plays, is paused or a preview runs. The set goes first in Up next and the rest stays. A plain click or Enter never plays; use the row quick button or Shift+Enter. Playback gets an atomic QueueNow command (amends ADR-031).
+
+---
+
 ## [0.53.0] — 2026-12-05
 
 ### Upgrade note
