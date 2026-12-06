@@ -245,9 +245,10 @@ This is a [Polylith](https://polylith.gitbook.io/polylith/) workspace. Deployabl
 | `mdma-audio` | Audio playback source — wraps PlaybackEngine (Symphonia + rubato + PipeWire), speaks `stream_source_protocol` over NNG; the package ships a PipeWire allowed-rates config |
 | `mdma-usb` | USB source (optional plugin, `tags="mdma-plugin"`, not installed by provisioning; install it from the console Updates page, "Optional plugins") — answers `Describe` as the source `usb` and lists the removable media attached to the node (`mdma usb devices`, `mdma usb show`), read-only; `mdma usb register --profile` registers a card (DR-40X is the default profile), and `mdma recordings import|list` imports a registered DR-40X card as verified FLAC under `/music/recordings/takes` (ADR-039); playback of recordings follows. Needs `mdma-admin` to list, mount and unmount media, and `flac` >= 1.4 |
 | `mdma-capture` | Live capture (optional plugin, `tags="mdma-plugin"`, installed from the console Updates page like `mdma-usb`) — records a USB audio interface on the node as WAV parts at the Tascam's 2 GB cap, with a bit-exact clock verdict; `mdma recordings record start\|stop\|status\|inputs` (ADR-044) |
+| `mdma-share` | Mac network drive (optional plugin, `tags="mdma-plugin"`, installed from the console Updates page) — its own Samba server (SMB 2.1+, guest) with an `inbox` share that takes files like a console upload and a read-only `music` share of the Artist/Album tree; see [Mac network drive](#mac-network-drive-optional-mdma-share-plugin) (#189) |
 | `mdma-tui` | Terminal UI — multi-pane tabs (nnn-style, `1`–`5`/`6`–`0`), field-aware search grammar (`:artist`, `:bpm`, `:added`, …), DJ shortcuts (`A`, `P`, `d`/`p`, `u`), modal keybindings, command palette, live queue sync, intelligent column compression, own theme colours on every terminal (`MDMA_TUI_COLORS=truecolor\|24bit\|256` overrides detection) |
 | `mdma-bandcamp` | Bandcamp source — collection sync into the library inbox, fan playlist listing/fetching, and background playlist import jobs for `mdma source bandcamp` |
-| `mdma-console` | Web management console — player controls, search with mix-well key filter, queue, playlist workbench with preview timeline and seek, marks/hearts, energy filter/column/editing, playlist bin, Bandcamp playlist picker and sync, "Add to playlist", Settings pages (speakers, theme, key notation), upload, export, Recordings page (cover and metadata, edit, export and download, bin with Undo, restore, purge, Listen in the browser with seeking, Record panel when mdma-capture is installed) |
+| `mdma-console` | Web management console — player controls, Play now from any state (row quick button, Shift+Enter; atomic QueueNow), search with mix-well key filter, queue, playlist workbench with preview timeline and seek, marks/hearts, energy filter/column/editing, playlist bin, Bandcamp playlist picker and sync, "Add to playlist", Settings pages (speakers, theme, key notation), upload, export, Recordings page (cover and metadata, edit, export and download, bin with Undo, restore, purge, Listen in the browser with seeking, Record panel when mdma-capture is installed) |
 | `mdma-cli` | CLI — search, queue, playlists, playback, export, subscribe, marks, Bandcamp playlist import, play history, local fact replica, offline shell completions |
 | `dj-workspace` | Bevy GUI app (laptop-only, not packaged for Pi) — playlist browser and BPM/Key/Role/Energy candidate finder with sortable results; connects via gateway (`dj-workspace --node <host>`) |
 
@@ -356,7 +357,7 @@ Quick install is at the [top](#install). Every `vX.Y.Z` release publishes `mdma-
 
 ```bash
 # Install a specific release
-curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s v0.53.0
+curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s v0.54.0
 
 # Install to a user-writable location (no sudo)
 curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | MDMA_INSTALL_DIR=~/.local/bin bash
