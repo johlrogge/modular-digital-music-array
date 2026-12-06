@@ -188,9 +188,12 @@ disk priority, and advertises the node with Avahi.
 On a Mac: Finder, Network, pick the node (or Go, Connect to Server, `smb://<node>.local`), and
 connect as Guest. Two shares:
 
-- **inbox** (read and write): drop music files here. They appear in Settings, Add music, exactly like
-  an upload from the console; press Ingest all there. Nothing is ingested automatically, and only the
-  top level of the inbox is scanned, so drop files, not folders.
+- **inbox** (read and write): drop music files or whole album folders here. They appear in Settings,
+  Add music, exactly like an upload from the console (a file in a folder is listed as
+  `Artist/Album/01 Track.flac`); press Ingest all there. Nothing is ingested automatically. Hidden
+  files (`.DS_Store`, `._*`) and files that are not audio (a folder's cover picture) are ignored. A
+  folder is removed once its audio is ingested or removed and nothing is left in it; a folder that
+  still holds a cover, an `.nfo` or other non-audio files stays.
 - **music** (read only): the library tree `Artist/Album/NN - Title.flac` (the `by-artist` folder), to
   browse and open tracks in other apps. Nothing can be changed or deleted through it.
 

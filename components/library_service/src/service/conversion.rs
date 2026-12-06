@@ -377,9 +377,8 @@ impl Conversions {
         self.expire_outcomes(Instant::now());
         let queue = self.lock();
         let entry = |path: &Path, state: ConversionState| {
-            let relative = path.strip_prefix(inbox).ok()?.to_str()?;
             Some(InboxConversion {
-                path: InboxPath::new(relative).ok()?,
+                path: inbox_relative(inbox, path)?,
                 state,
             })
         };
@@ -474,7 +473,7 @@ impl LibraryService {
 
     /// The conversion worker's view of the inbox, for the status.
     pub(super) fn conversion_status(&self) -> Vec<InboxConversion> {
-        self.conversions.status(&self.music_dir.join("inbox"))
+        self.conversions.status(&self.inbox_dir())
     }
 
     /// Startup: remove what a crashed conversion left in staging, never promoting any
@@ -811,11 +810,12 @@ impl LibraryService {
             hook(path);
         }
         match crate::pipeline::compute_hash(path) {
-            Ok(now) if now == *converted => {
-                if let Err(e) = std::fs::remove_file(path) {
+            Ok(now) if now == *converted => match std::fs::remove_file(path) {
+                Ok(()) => self.remove_emptied_inbox_folders(path),
+                Err(e) => {
                     tracing::warn!(file = %path.display(), error = %e, "Could not remove a converted source");
                 }
-            }
+            },
             Ok(_) => tracing::warn!(
                 file = %path.display(),
                 "The source changed after its conversion was verified; keeping it"

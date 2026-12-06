@@ -237,6 +237,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_nested_path_is_forwarded_whole_and_answered_by_its_relative_path() {
+        let nested = "Artist/Album/01 Track.flac";
+        let gw = inbox_gateway(LibraryResponse::IngestResult(success("Ingested")));
+        for route in ["/api/inbox/delete", "/api/inbox/ingest"] {
+            let res = send_json(test_app_with(gw.addr()), "POST", route, Some(&body(nested))).await;
+            assert_eq!(res.status(), StatusCode::OK, "{route}");
+            assert_eq!(body_json(res).await["path"], json!(nested), "{route}");
+        }
+        match &gw.requests()[..] {
+            [GatewayRequest::Library {
+                request: LibraryRequest::DeleteInboxFile { path: deleted },
+            }, GatewayRequest::Library {
+                request: LibraryRequest::IngestFile { path: ingested, .. },
+            }] => {
+                assert_eq!(*deleted, path(nested));
+                assert_eq!(*ingested, path(nested));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
     async fn a_file_queued_for_conversion_is_200_pending() {
         let gw = inbox_gateway(LibraryResponse::IngestResult(IngestResult::Pending {
             message: "Converting".into(),
@@ -279,7 +301,15 @@ mod tests {
     async fn an_invalid_path_is_400_and_the_library_is_not_asked() {
         let gw = inbox_gateway(LibraryResponse::IngestResult(success("x")));
         for route in ["/api/inbox/delete", "/api/inbox/ingest"] {
-            for bad in ["", "/etc/passwd", "../x.mp3", "a/../b.mp3"] {
+            for bad in [
+                "",
+                "/etc/passwd",
+                "../x.mp3",
+                "a/../b.mp3",
+                "a//b.mp3",
+                ".hidden/x.mp3",
+                "a/._x.mp3",
+            ] {
                 let res =
                     send_json(test_app_with(gw.addr()), "POST", route, Some(&body(bad))).await;
                 assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{route} {bad:?}");
