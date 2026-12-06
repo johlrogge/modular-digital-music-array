@@ -608,6 +608,7 @@ fn render_help_overlay(f: &mut Frame, area: Rect) {
             desc("  new playlist (in playlists pane)"),
         ]),
         Line::from(vec![key("  d     "), desc("  remove from queue/playlist")]),
+        Line::from(vec![key("  U     "), desc("  update mdma (self-update)")]),
         Line::from(vec![key("  ?     "), desc("  this help")]),
         Line::from(vec![key("  :q    "), desc("  quit")]),
         gap.clone(),

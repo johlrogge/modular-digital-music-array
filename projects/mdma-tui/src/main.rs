@@ -20,6 +20,7 @@ mod test_support;
 mod theme;
 mod track_list;
 mod ui;
+mod update;
 
 use app::App;
 use clap::Parser;
@@ -90,6 +91,11 @@ fn node_options(cli: Cli, env: ClientEnv) -> NodeOptions {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let facts = cli.facts_choice();
+    // What an update needs once the TUI is over, taken before an update replaces the file:
+    // where this TUI is (symlinks resolved, so `mdma` is found next to the real one) and
+    // the node it was told to use.
+    let this_exe = std::env::current_exe().and_then(std::fs::canonicalize);
+    let node_flag = cli.node.clone();
     // The environment is read once, here.
     let env = ClientEnv::from_process();
     let node = Rc::new(Node::needed_by(
@@ -123,6 +129,16 @@ fn main() -> Result<()> {
     }
 
     tui_base::run(&mut app, &tui_base::TuiConfig::default())?;
+
+    // The terminal is back: the update can print and ask on it. The app (and the link it
+    // holds to the node) is gone first, so nothing of it is open while the binaries change.
+    let update = app.update_requested;
+    drop(app);
+    if update {
+        let exe = this_exe.map_err(|e| color_eyre::eyre::eyre!("could not find mdma-tui: {e}"))?;
+        let args = std::env::args_os().skip(1).collect();
+        update::update_and_restart(&exe, node_flag.as_ref(), args)?;
+    }
 
     Ok(())
 }

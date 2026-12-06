@@ -99,6 +99,7 @@ mod replica;
 #[hicli::group]
 mod search;
 mod seek;
+mod self_update;
 /// Music source management
 ///
 /// Per-source commands: mdma source <SOURCE-NAME> <COMMAND>
@@ -145,7 +146,7 @@ fn app() -> hicli::App<ctx::Globals, ctx::Ctx> {
             transfer::upload, transfer::export, rekordbox, playlist, library,
             tracks::mark, tracks::unmark, tracks::marked, fact, tracks::view,
             completions::generate_completions, admin, node, replica, plays::plays, usb,
-            recordings,
+            recordings, self_update::self_update,
         ]
     }
     // Fixed, so usage reads `mdma ...` however the binary was invoked (a
@@ -492,6 +493,11 @@ mod tests {
             (
                 vec!["recordings", "list", "--json"],
                 vec!["recordings", "list"],
+            ),
+            (vec!["self-update"], vec!["self-update"]),
+            (
+                vec!["self-update", "--check", "0.55.0"],
+                vec!["self-update"],
             ),
             (vec!["plays", "abcd1234"], vec!["plays"]),
             (vec!["plays", "-"], vec!["plays"]),
