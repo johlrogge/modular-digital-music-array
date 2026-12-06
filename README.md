@@ -18,7 +18,9 @@ mdma ping          # check the node answers
 
 If you installed an old version with cargo, remove it first with `cargo uninstall mdma-cli`. An old `~/.cargo/bin/mdma` would shadow the new one on PATH.
 
-For a specific version or a user-writable install dir, see [Installing on macOS (arm64) and Linux (x86_64)](#installing-on-macos-arm64-and-linux-x86_64). The installer prints shell completion setup for your shell; see also [Help, errors and completions](#help-errors-and-completions).
+You can also install from the console: Settings → System → Command line shows a copy-paste command for your node and version, with a choice of "Just for me" (`~/.local/bin`, no password) or "For all users" (`/usr/local/bin`, asks for your Mac password).
+
+For a specific version, `--prefix DIR`, `--node NAME` or a user-writable install dir, see [Installing on macOS (arm64) and Linux (x86_64)](#installing-on-macos-arm64-and-linux-x86_64). The installer prints shell completion setup for your shell; see also [Help, errors and completions](#help-errors-and-completions).
 
 ---
 
@@ -362,9 +364,11 @@ Quick install is at the [top](#install). Every `vX.Y.Z` release publishes `mdma-
 # Install a specific release
 curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s v0.54.1
 
-# Install to a user-writable location (no sudo)
-curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | MDMA_INSTALL_DIR=~/.local/bin bash
+# Install to a user-writable location (no sudo), and remember your node
+curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s -- --prefix "$HOME/.local/bin" --node mynode
 ```
+
+Options: `[vX.Y.Z]` (default: latest), `--prefix DIR` (default `/usr/local/bin`, created if missing, sudo only when needed; `MDMA_INSTALL_DIR` still works) and `--node NAME` (runs `mdma node select NAME` afterwards; a failure only warns). For a `--prefix` under your home directory that is not on PATH, the installer appends one line marked `# added by mdma installer` to `~/.zprofile` (once) on macOS or zsh; open a new terminal afterwards. Intel Macs are not supported yet.
 
 `scripts/install-mdma-macos.sh` still works and forwards to `install-mdma.sh`. The Linux binaries are built against glibc 2.31, so they run on current distributions and not only on Nix systems.
 
