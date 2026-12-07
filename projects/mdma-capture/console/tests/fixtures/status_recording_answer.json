@@ -1,0 +1,30 @@
+{
+  "type": "Capture",
+  "data": {
+    "op": "Status",
+    "status": {
+      "state": "recording",
+      "session": "s1",
+      "device": "alsa_input.tascam",
+      "format": { "rate": 48000, "channels": 2, "bits": 24 },
+      "frames": 3408000,
+      "part": 1,
+      "parts": 1,
+      "free": 5000000000,
+      "dropped_frames": 0,
+      "peaks": [0.5, 0.0],
+      "clips": 2,
+      "clock": { "verdict": "bit_exact", "driver": "tascam" }
+    },
+    "lines": [
+      "Recording s1 from alsa_input.tascam (48000 Hz, 24-bit, 2 channels)",
+      "  elapsed: 1m11s",
+      "  part: 1 of 1",
+      "  free space: 5.0 GB",
+      "  dropped frames: 0",
+      "  peak: ch1 -6.0 dBFS, ch2 silent",
+      "  clips: 2",
+      "  bit-exact: yes (driver = tascam)"
+    ]
+  }
+}

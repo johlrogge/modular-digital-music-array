@@ -2746,6 +2746,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "capture-view"
+version = "0.55.0"
+dependencies = [
+ "capture-protocol",
+ "pretty_assertions",
+ "serde",
+ "serde_json",
+ "storage_primitives",
+]
+
+[[package]]
 name = "cassowary"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6337,13 +6348,16 @@ dependencies = [
  "capture-input",
  "capture-protocol",
  "capture-session",
+ "capture-view",
  "chrono",
  "clap",
  "color-eyre",
+ "console-extension",
  "nng",
  "nng-transport",
  "pretty_assertions",
  "recordings-protocol",
+ "serde",
  "serde_json",
  "service",
  "source-protocol",
@@ -6456,7 +6470,6 @@ dependencies = [
  "audio-transcoder",
  "axum",
  "base64",
- "capture-protocol",
  "clap",
  "color-eyre",
  "console-extension",
@@ -8657,7 +8670,7 @@ name = "recordings-view"
 version = "0.55.0"
 dependencies = [
  "audio-transcoder",
- "capture-protocol",
+ "capture-view",
  "library-ipc-protocol",
  "music-primitives",
  "pretty_assertions",

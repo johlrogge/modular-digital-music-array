@@ -25,12 +25,26 @@ import {
   nextPart,
   preloadPart,
   handoffDelay,
+  hasAppeared,
+  listGiveUp,
+  LIST_GIVE_UP_MS,
 } from "../static/js/recordingsLogic.js";
 
 function same(actual, expected) {
   const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
   if (a !== e) throw new Error("expected " + e + ", got " + a);
 }
+
+Deno.test("the list has the recording once it is longer than it was at the stop", () => {
+  same(hasAppeared(3, [1, 2, 3]), false);
+  same(hasAppeared(3, [1, 2, 3, 4]), true);
+  same(hasAppeared(0, []), false);
+});
+
+Deno.test("the list is given up on after the allowed time, not before", () => {
+  same(listGiveUp({ elapsed: LIST_GIVE_UP_MS - 1 }), false);
+  same(listGiveUp({ elapsed: LIST_GIVE_UP_MS }), true);
+});
 
 const apiError = (status, body) => Object.assign(new Error("api"), { status, body });
 const preset = (key) => ({ key, label: key.toUpperCase(), format: {}, normalize: "none" });

@@ -373,10 +373,25 @@ pub enum CaptureRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op")]
 pub enum CaptureResponse {
-    Status { status: CaptureStatus },
-    Stopped { summary: SessionSummary },
-    Inputs { inputs: Vec<InputInfo> },
-    Error { error: CaptureError },
+    /// `lines` are the words for the status, as `mdma recordings record status` prints them (the
+    /// source words them, so every client says the same; an answer of an older source has none).
+    Status {
+        status: CaptureStatus,
+        #[serde(default)]
+        lines: Vec<String>,
+    },
+    /// `lines` are the words for the session that ended, as `record stop` prints them.
+    Stopped {
+        summary: SessionSummary,
+        #[serde(default)]
+        lines: Vec<String>,
+    },
+    Inputs {
+        inputs: Vec<InputInfo>,
+    },
+    Error {
+        error: CaptureError,
+    },
 }
 
 /// Why a request was refused or failed.
@@ -540,14 +555,49 @@ mod tests {
         });
         let json = serde_json::to_value(CaptureResponse::Status {
             status: status.clone(),
+            lines: vec!["Recording s1".into()],
         })
         .unwrap();
         assert_eq!(json["op"], "Status");
         assert_eq!(json["status"]["state"], "recording");
         assert_eq!(json["status"]["format"]["bits"], 24);
         assert_eq!(json["status"]["clock"]["verdict"], "bit_exact");
+        assert_eq!(json["lines"], json!(["Recording s1"]));
         let back: CaptureResponse = serde_json::from_value(json).unwrap();
-        assert_eq!(back, CaptureResponse::Status { status });
+        assert_eq!(
+            back,
+            CaptureResponse::Status {
+                status,
+                lines: vec!["Recording s1".into()]
+            }
+        );
+    }
+
+    #[test]
+    fn an_answer_of_a_source_from_before_lines_still_reads_with_none() {
+        let status: CaptureResponse = serde_json::from_value(
+            json!({"op": "Status", "status": {"state": "idle", "last": null}}),
+        )
+        .unwrap();
+        assert_eq!(
+            status,
+            CaptureResponse::Status {
+                status: CaptureStatus::Idle { last: None },
+                lines: vec![]
+            }
+        );
+        let summary = json!({
+            "session": "s1", "device": "tascam",
+            "format": {"rate": 48000, "channels": 2, "bits": 24},
+            "frames": 10, "parts": 1, "dropped_frames": 0, "clips": 0,
+            "end": "requested", "ever_not_exact": false
+        });
+        let stopped: CaptureResponse =
+            serde_json::from_value(json!({"op": "Stopped", "summary": summary})).unwrap();
+        assert!(matches!(
+            stopped,
+            CaptureResponse::Stopped { lines, .. } if lines.is_empty()
+        ));
     }
 
     #[test]

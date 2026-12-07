@@ -9,9 +9,11 @@ import { followJob, lifetime } from "./poll.js";
 import { art } from "./art.js";
 import { topbar, emptyNote, failedNote } from "./lists.js";
 import { binPage } from "./bin.js";
-import { capturePanel } from "./capture.js";
-import { LIST_POLL_MS, hasAppeared, listGiveUp } from "./captureLogic.js";
+import { mountPanels } from "./extensionsUi.js";
 import {
+  LIST_POLL_MS,
+  hasAppeared,
+  listGiveUp,
   REFUSALS,
   RESTORE_OWN,
   RESTORE_REFUSED,
@@ -89,7 +91,11 @@ function viewRecordings(root) {
       onLost: () => (awaiting = null),
     });
   };
-  root.append(topbar("Recordings", "", bin), capturePanel(life, { onStopped: awaitRecording }), body);
+  // `recordings.top` (ADR-049): the panels extensions bring (the Record panel of mdma-capture). The page
+  // documents one event for them: `recordingEnded()`, after which the list is read until it has the recording.
+  const top = h("div", { class: "ext-panels" });
+  root.append(topbar("Recordings", "", bin), top, body);
+  mountPanels("recordings.top", top, { recordingEnded: awaitRecording }, life);
   life.onEnd(() => stops.splice(0).forEach((stop) => stop()));
   life.onEnd(() => awaiting && awaiting.stop());
 

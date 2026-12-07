@@ -3,6 +3,8 @@ use clap::Parser;
 use color_eyre::Result;
 use std::path::PathBuf;
 
+#[cfg(test)]
+mod console_part;
 mod notify;
 mod service;
 mod session;
