@@ -1641,8 +1641,9 @@ impl std::fmt::Display for ConversionState {
 pub enum IngestWarning {
     /// The file's tags could not be read; it is stored without tag facts.
     TagsUnreadable { detail: String },
-    /// An AIFF that could not be converted to FLAC and verified is stored as an AIFF
-    /// blob (ADR-037).
+    /// A lossless file (AIFF or WAV) that could not be converted to FLAC and verified
+    /// is stored as it was, in its own format (ADR-037). The name is kept for wire
+    /// compatibility; it covers WAV too, and the text does not name a format.
     StoredAsAiff { reason: String },
 }
 
@@ -1653,7 +1654,10 @@ impl std::fmt::Display for IngestWarning {
                 write!(f, "tags unreadable, stored without them ({detail})")
             }
             Self::StoredAsAiff { reason } => {
-                write!(f, "not converted to FLAC, stored as AIFF ({reason})")
+                write!(
+                    f,
+                    "not converted to FLAC, kept in its original format ({reason})"
+                )
             }
         }
     }
@@ -4161,7 +4165,7 @@ mod tests {
         };
         assert_eq!(
             warned.to_string(),
-            "done, not converted to FLAC, stored as AIFF (r)"
+            "done, not converted to FLAC, kept in its original format (r)"
         );
     }
 

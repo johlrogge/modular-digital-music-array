@@ -3,7 +3,7 @@
 use super::dedup::{live_facts, same_member};
 use super::tests::{
     identity_facts_in_acid, make_empty_service, make_service_with_playlists_dir, replaces_targets,
-    retire, run_backfill, test_sources, user_source, write_test_wav, FIXTURE_S16_L8,
+    retire, run_backfill, test_sources, user_source, write_test_flac, FIXTURE_S16_L8,
     FIXTURE_S16_L8_TAGS,
 };
 use super::*;
@@ -793,8 +793,8 @@ fn track_replace_keeps_the_plays_of_the_replaced_track() {
     let (service, _d, _acid) = make_empty_service();
     let inbox = service.music_dir.join("inbox");
     std::fs::create_dir_all(&inbox).unwrap();
-    let old_wav = inbox.join("Old Artist - Old Song.wav");
-    write_test_wav(&old_wav, 5);
+    let old_wav = inbox.join("Old Artist - Old Song.flac");
+    write_test_flac(&old_wav, 5);
     let old = service.ingest_file_internal(&old_wav, None, &[]).unwrap();
     write(
         &service,
@@ -802,8 +802,8 @@ fn track_replace_keeps_the_plays_of_the_replaced_track() {
         vec![usr(MusicValue::TrackStarted(StartReason::OnRequest))],
     );
     let started = play_times(&service, &old)[0].1;
-    let new_wav = inbox.join("New Artist - New Song.wav");
-    write_test_wav(&new_wav, 7);
+    let new_wav = inbox.join("New Artist - New Song.flac");
+    write_test_flac(&new_wav, 7);
 
     let resp = service.handle_request(LibraryRequest::TrackReplace {
         old_hash: old,
@@ -1009,12 +1009,12 @@ fn a_mark_on_both_loser_and_winner_is_listed_once() {
 fn replace_with_facts(service: &LibraryService, extra: Facts) -> (ContentHash, ContentHash) {
     let inbox = service.music_dir.join("inbox");
     std::fs::create_dir_all(&inbox).unwrap();
-    let old_wav = inbox.join("Old Artist - Old Song.wav");
-    write_test_wav(&old_wav, 5);
+    let old_wav = inbox.join("Old Artist - Old Song.flac");
+    write_test_flac(&old_wav, 5);
     let old = service.ingest_file_internal(&old_wav, None, &[]).unwrap();
     write(service, &old, extra);
-    let new_wav = inbox.join("New Artist - New Song.wav");
-    write_test_wav(&new_wav, 7);
+    let new_wav = inbox.join("New Artist - New Song.flac");
+    write_test_flac(&new_wav, 7);
 
     let resp = service.handle_request(LibraryRequest::TrackReplace {
         old_hash: old.clone(),
@@ -2961,13 +2961,13 @@ fn a_replaced_track_with_a_realistic_fact_set_is_not_a_ghost() {
 fn replace_with_ghost_traces(service: &LibraryService) -> (ContentHash, ContentHash) {
     let inbox = service.music_dir.join("inbox");
     std::fs::create_dir_all(&inbox).unwrap();
-    let old_wav = inbox.join("Old Artist - Old Song.wav");
-    write_test_wav(&old_wav, 5);
+    let old_wav = inbox.join("Old Artist - Old Song.flac");
+    write_test_flac(&old_wav, 5);
     let old = service.ingest_file_internal(&old_wav, None, &[]).unwrap();
     write(service, &old, ghost_loser_facts());
     add_stage2_traces(service, &old);
-    let new_wav = inbox.join("New Artist - New Song.wav");
-    write_test_wav(&new_wav, 7);
+    let new_wav = inbox.join("New Artist - New Song.flac");
+    write_test_flac(&new_wav, 7);
     let resp = service.handle_request(LibraryRequest::TrackReplace {
         old_hash: old.clone(),
         new_file_path: new_wav.to_string_lossy().to_string(),

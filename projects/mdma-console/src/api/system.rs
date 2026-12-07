@@ -345,7 +345,7 @@ mod tests {
                 ],
                 "done": [
                     {"path": "f.aiff", "hash": "sha256:abc",
-                     "warnings": ["not converted to FLAC, stored as AIFF (r)"]},
+                     "warnings": ["not converted to FLAC, kept in its original format (r)"]},
                     {"path": "g.aiff", "hash": "sha256:def", "warnings": []},
                 ],
                 "accept": inbox_utils::upload_accept(),

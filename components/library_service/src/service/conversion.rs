@@ -478,7 +478,7 @@ impl LibraryService {
 
     /// Startup: remove what a crashed conversion left in staging, never promoting any
     /// of it (the sweep runs before the worker starts, so nothing in staging is in
-    /// use), and queue the AIFFs still in the inbox. Their jobs dedup first, so one
+    /// use), and queue the AIFFs and WAVs still in the inbox. Their jobs dedup first, so one
     /// that was converted but not removed is only cleaned up.
     ///
     /// A job comes back with the writer and facts of the request that queued it (its
@@ -487,12 +487,12 @@ impl LibraryService {
         self.sweep_staging();
         let mut jobs = self.load_job_contexts();
         for path in self.get_inbox_queue_internal() {
-            let is_aiff = path
+            let converts = path
                 .extension()
                 .and_then(|e| e.to_str())
                 .and_then(AudioFormat::from_extension)
-                == Some(AudioFormat::Aiff);
-            if is_aiff {
+                .is_some_and(|f| f.stores_as_flac());
+            if converts {
                 jobs.push(Job::new(path, None, Vec::new()));
             }
         }
@@ -704,7 +704,7 @@ impl LibraryService {
         {
             Ok(verified) => self.store_converted(&client, job, &validated, verified),
             Err(EncodeError::Refused(refusal)) => {
-                tracing::warn!(file = %job.path.display(), %refusal, "Not converted; storing the AIFF as it is");
+                tracing::warn!(file = %job.path.display(), %refusal, "Not converted; storing the file as it is");
                 match self.store_validated(&client, validated, job.writer.as_ref(), &job.facts) {
                     Ok((hash, mut warnings)) => {
                         warnings.push(IngestWarning::StoredAsAiff {
