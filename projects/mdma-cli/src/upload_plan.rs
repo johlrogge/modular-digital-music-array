@@ -16,9 +16,8 @@ use color_eyre::Result;
 use hicli::Success;
 use library_ipc_client::{CanonicalHash, ContentHash, FileIdentity};
 use library_scan::{
-    ask_known, hash_all, hash_file, plan, scan_folder, scan_single_file, summary_lines, Audience,
-    HashCache, HashProgress, Hashed, KeyScheme, Label, Links, Outcome, Planned, Scan, ScanFile,
-    Summary,
+    ask_known, hash_all, hash_file, plan, scan_folder, scan_single_file, summary_lines, HashCache,
+    HashProgress, Hashed, KeyScheme, Label, Links, Outcome, Planned, Scan, ScanFile, Summary,
 };
 use mdma_client::LibraryBackend;
 use std::io::Write;
@@ -269,7 +268,7 @@ pub(crate) fn dry_run_on(
     };
     if scan.files.is_empty() {
         say_skipped(out)?;
-        for line in summary_lines(&Summary::of(&[], scan), Audience::Terminal) {
+        for line in summary_lines(&Summary::of(&[], scan)) {
             writeln!(out, "{line}")?;
         }
         bail!("no audio files to upload in {}", path.display());
@@ -298,7 +297,7 @@ pub(crate) fn dry_run_on(
         }
         say_skipped(out)?;
     }
-    for line in summary_lines(&Summary::of(&planned, scan), Audience::Terminal) {
+    for line in summary_lines(&Summary::of(&planned, scan)) {
         writeln!(out, "{line}")?;
     }
     Ok(())
@@ -476,7 +475,7 @@ mod tests {
                 },
             ),
         ];
-        let lines = summary_lines(&Summary::of(&planned, &Scan::default()), Audience::Terminal);
+        let lines = summary_lines(&Summary::of(&planned, &Scan::default()));
         assert_eq!(
             lines.last().unwrap(),
             "0 unreadable or unsupported (skipped)"

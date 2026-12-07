@@ -318,6 +318,16 @@ Deno.test("page: a plan that waits shows the node's lines and Start import sends
   cleanup();
 });
 
+Deno.test("page: the plan's words are one block, the headline first and each detail on its own line", async () => {
+  const words = ["6 new tracks to copy (590 MB) into usb/MUSIC in the inbox", "1 duplicate on the drive, copied once", "2 unreadable or unsupported, skipped"];
+  const { root, cleanup } = await mount(node({ status: planned(), lines: words }));
+  const said = [...walk(root.kids)].find((n) => n.attrs?.class === "said");
+  const parts = said.kids.filter(Boolean);
+  same(parts.map((k) => [k.attrs.class, k.attrs.text]), [["said-head", words[0]], ["said-line", words[1]], ["said-line", words[2]]]);
+  same(parts.some((k) => k.attrs.style !== undefined), false);
+  cleanup();
+});
+
 Deno.test("page: copying shows progress and Cancel import; the plugin's text never becomes markup", async () => {
   const { host, root, cleanup } = await mount(node({ status: copying(), lines: ["<img src=x onerror=alert(1)>"] }));
   same(labels(root), ["Cancel import", "Eject"]);

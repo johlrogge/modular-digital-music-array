@@ -152,6 +152,16 @@ export function driveStates(devices, status, { formatBytes = String, lines = [] 
 }
 
 /**
+ * How the node's words for a job are laid out: the first line is the headline (what will happen, how
+ * it goes, how it ended), the rest are details, one under the other.
+ * @param {string[]} lines
+ * @returns {{ head: string | null, details: string[] }}
+ */
+export function sayParts(lines) {
+  return { head: lines.length ? lines[0] : null, details: lines.slice(1) };
+}
+
+/**
  * The menu entry's status (ADR-049 3.1): a line per drive, `ok` while connected and idle, `busy` while
  * the node works, `attention` when a plan waits for OK or an import failed; asks for a poll every 2 s
  * while busy and says nothing of it otherwise (the manifest's interval then holds). It gives no
