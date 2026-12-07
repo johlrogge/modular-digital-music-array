@@ -526,6 +526,203 @@ fn a_file_without_tags_is_verified() {
     assert_verified(&run, &v);
 }
 
+/// An AIFF whose ID3 tag has a title and the given `TBPM` text.
+fn run_with_bpm(version: Id3Version, bpm: &str) -> Run {
+    let frames = [
+        id3::text_frame(version, b"TIT2", "Has a BPM"),
+        id3::text_frame(version, b"TBPM", bpm),
+    ];
+    Run::new(
+        &AiffBuilder::new()
+            .frames(3_000)
+            .id3(id3::tag(version, &frames)),
+    )
+}
+
+#[rstest]
+#[case("80")]
+#[case("120")]
+#[case("134")]
+#[case("120.00")]
+#[case("123.45")]
+#[case("128.5")]
+fn a_bpm_of_the_aiff_is_verified_and_kept_in_the_flac(
+    #[values(Id3Version::V23, Id3Version::V24)] version: Id3Version,
+    #[case] bpm: &str,
+) {
+    let run = run_with_bpm(version, bpm);
+    let v = run.encode().expect("verified");
+    assert_verified(&run, &v);
+    assert!(
+        v.tag_facts.iter().any(|f| matches!(f, MusicValue::Bpm(_))),
+        "the source states a BPM"
+    );
+}
+
+#[rstest]
+#[case(Id3Version::V23, 0u8, b"120".to_vec())]
+#[case(Id3Version::V24, 0u8, b"120".to_vec())]
+#[case(Id3Version::V23, 0u8, b"120\0".to_vec())]
+#[case(Id3Version::V24, 3u8, b"120\0".to_vec())]
+#[case(Id3Version::V23, 0u8, b"120.00".to_vec())]
+fn a_latin1_or_terminated_bpm_is_verified(
+    #[case] version: Id3Version,
+    #[case] encoding: u8,
+    #[case] text: Vec<u8>,
+) {
+    let mut body = vec![encoding];
+    body.extend(text);
+    let frames = [
+        id3::text_frame(version, b"TIT2", "Has a BPM"),
+        id3::frame(version, b"TBPM", &body),
+    ];
+    let run = Run::new(
+        &AiffBuilder::new()
+            .frames(3_000)
+            .id3(id3::tag(version, &frames)),
+    );
+    let v = run.encode().expect("verified");
+    assert_verified(&run, &v);
+}
+
+#[rstest]
+#[case("BPM", "120")]
+#[case("BPM", "123.45")]
+#[case("TBPM", "120")]
+fn a_user_text_bpm_of_the_aiff_is_verified_and_kept_in_the_flac(
+    #[values(Id3Version::V23, Id3Version::V24)] version: Id3Version,
+    #[case] description: &str,
+    #[case] bpm: &str,
+) {
+    let frames = [
+        id3::text_frame(version, b"TIT2", "Has a BPM"),
+        id3::txxx_frame(version, description, bpm),
+    ];
+    let run = Run::new(
+        &AiffBuilder::new()
+            .frames(3_000)
+            .id3(id3::tag(version, &frames)),
+    );
+    let v = run.encode().expect("verified");
+    assert_verified(&run, &v);
+    assert!(v.tag_facts.iter().any(|f| matches!(f, MusicValue::Bpm(_))));
+}
+
+/// The facts `fact_generator` reads from tag fields by name (`Isrc`, `Label`,
+/// `EncodedBy`) round-trip through the FLAC. Their TXXX forms are unknown keys
+/// the fact generator does not read by those names, so they state no fact.
+#[rstest]
+#[case(b"TSRC", "USRC17607839", "Isrc")]
+#[case(b"TPUB", "Fixture Label", "Label")]
+#[case(b"TENC", "Fixture Encoder", "EncodedBy")]
+fn a_named_field_of_the_aiff_is_verified_and_kept_in_the_flac(
+    #[values(Id3Version::V23, Id3Version::V24)] version: Id3Version,
+    #[case] frame_id: &[u8; 4],
+    #[case] text: &str,
+    #[case] fact: &str,
+) {
+    let frames = [
+        id3::text_frame(version, b"TIT2", "Has a field"),
+        id3::text_frame(version, frame_id, text),
+    ];
+    let run = Run::new(
+        &AiffBuilder::new()
+            .frames(3_000)
+            .id3(id3::tag(version, &frames)),
+    );
+    let v = run.encode().expect("verified");
+    assert_verified(&run, &v);
+    assert!(
+        v.tag_facts
+            .iter()
+            .any(|f| format!("{f:?}").starts_with(fact)),
+        "the source states {fact}"
+    );
+}
+
+#[rstest]
+#[case("ISRC")]
+#[case("LABEL")]
+#[case("ENCODEDBY")]
+fn a_user_text_named_field_of_the_aiff_is_verified(
+    #[values(Id3Version::V23, Id3Version::V24)] version: Id3Version,
+    #[case] description: &str,
+) {
+    let frames = [
+        id3::text_frame(version, b"TIT2", "Has a field"),
+        id3::txxx_frame(version, description, "x"),
+    ];
+    let run = Run::new(
+        &AiffBuilder::new()
+            .frames(3_000)
+            .id3(id3::tag(version, &frames)),
+    );
+    let v = run.encode().expect("verified");
+    assert_verified(&run, &v);
+}
+
+/// The frame layout of the AIFFs the first real import refused (written by the
+/// exporter of that time through ffmpeg, ID3v2.3): the BPM and the key are `TXXX`
+/// frames described `BPM` and `INITIALKEY` (with two decimals, and the key in the
+/// long form), next to the standard text frames, a cover and `TXXX` frames for
+/// the Beatport fields. There is no `TBPM` and no `TKEY`.
+#[test]
+fn an_aiff_with_txxx_bpm_and_initialkey_as_exported_by_ffmpeg_is_verified() {
+    let version = Id3Version::V23;
+    let frames = [
+        id3::text_frame(version, b"TALB", "Fixture Album"),
+        id3::text_frame(version, b"TENC", "Beatport"),
+        id3::text_frame(version, b"TSSE", "Lavf60.16.101"),
+        id3::text_frame(version, b"TCON", "Indie Dance"),
+        id3::text_frame(version, b"TYER", "2023"),
+        id3::text_frame(version, b"TPE1", "Fixture Artist"),
+        id3::text_frame(version, b"TRCK", "1"),
+        id3::text_frame(version, b"TIT2", "Fixture Title (Original Mix)"),
+        id3::txxx_frame(version, "BPM", "120.00"),
+        id3::txxx_frame(version, "INITIALKEY", "G# Minor"),
+        id3::txxx_frame(version, "initial_key", "Ab Major"),
+        id3::txxx_frame(version, "comment", "Purchased at Beatport.com"),
+        id3::txxx_frame(version, "isrc", "US83Z2314590"),
+        id3::txxx_frame(version, "label", "Fixture Music"),
+        id3::txxx_frame(version, "recording_date", "2023-05-05"),
+        id3::apic_frame(version, "image/png", 3, id3::TINY_PNG),
+    ];
+    let run = Run::new(
+        &AiffBuilder::new()
+            .frames(3_000)
+            .id3(id3::tag(version, &frames)),
+    );
+
+    let v = run.encode().expect("verified");
+
+    assert_verified(&run, &v);
+    let fact = |is: fn(&MusicValue) -> bool| v.tag_facts.iter().any(is);
+    assert!(fact(|f| matches!(f, MusicValue::Bpm(_))), "the BPM is kept");
+    assert!(fact(|f| matches!(f, MusicValue::Key(_))), "the key is kept");
+}
+
+#[rstest]
+#[case("KEY")]
+#[case("INITIALKEY")]
+#[case("TKEY")]
+fn a_user_text_key_of_the_aiff_is_verified_and_kept_in_the_flac(
+    #[values(Id3Version::V23, Id3Version::V24)] version: Id3Version,
+    #[case] description: &str,
+) {
+    let frames = [
+        id3::text_frame(version, b"TIT2", "Has a key"),
+        id3::txxx_frame(version, description, "Am"),
+    ];
+    let run = Run::new(
+        &AiffBuilder::new()
+            .frames(3_000)
+            .id3(id3::tag(version, &frames)),
+    );
+    let v = run.encode().expect("verified");
+    assert_verified(&run, &v);
+    assert!(v.tag_facts.iter().any(|f| matches!(f, MusicValue::Key(_))));
+}
+
 #[test]
 fn a_missing_staging_directory_is_created_and_a_stale_file_replaced() {
     let run = Run::new(&AiffBuilder::new().frames(3_000));
