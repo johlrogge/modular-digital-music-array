@@ -11,6 +11,9 @@
 #                         log/run is generated only when absent
 #   files/rootfs/**       copied verbatim into the package root
 #
+# projects/<pkg>/console/ (ADR-049): extension.json and *.js (not tests/) go to
+# usr/share/mdma/console/extensions/<pkg>/.
+#
 # Usage:
 #   create-service-package.sh \
 #     --srcpkg DIR          void-packages/srcpkgs/<pkg> (relative to the project root)
@@ -157,6 +160,14 @@ while read -r name; do
         fi
     done < <(cd "$dest" && find . -type f -printf '%P\0')
 done < <(srcpkg_service_dirs "$SRCPKG")
+
+# ---------------------------------------------------------------------------
+# Console extension (projects/<pkg>/console/ -> usr/share/mdma/console/extensions/<pkg>/)
+# ---------------------------------------------------------------------------
+if CONSOLE_DIR="$(console_dir_for "$SVC")"; then
+    echo "  -> Copying console extension $CONSOLE_DIR"
+    install_console_extension "$CONSOLE_DIR" "$PACKAGE_DIR/usr/share/mdma/console/extensions/$SVC"
+fi
 
 # Every directory in the package is 0755, whatever the umask or the source checkout had (xbps
 # applies the recorded mode to a directory the package creates, e.g. /etc/sudoers.d).

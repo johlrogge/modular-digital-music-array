@@ -133,6 +133,30 @@ cargo_version() {
     fi
 }
 
+# console_dir_for PKGNAME -> projects/<pkg>/console (relative to the repo root) when the package
+# ships a console extension (ADR-049 section 9). Fails when it has none.
+console_dir_for() {
+    [[ -d "$LIB_REPO_ROOT/projects/$1/console" ]] || return 1
+    echo "projects/$1/console"
+}
+
+# console_extension_files DIR -> the files of an extension that a package ships, NUL-separated
+# names relative to DIR: extension.json and the top-level *.js. tests/ and anything else stay out.
+console_extension_files() {
+    (cd "$1" && find . -maxdepth 1 -type f \( -name extension.json -o -name '*.js' \) -printf '%P\0' | sort -z)
+}
+
+# install_console_extension SRC_DIR DEST_DIR -> copy the shipped files of an extension into
+# DEST_DIR (the package's usr/share/mdma/console/extensions/<pkg>): files 0644, directories 0755.
+install_console_extension() {
+    local src="$1" dest="$2" rel
+    mkdir -p "$dest"
+    chmod 755 "$dest"
+    while IFS= read -r -d '' rel; do
+        install -m 644 "$src/$rel" "$dest/$rel"
+    done < <(console_extension_files "$src")
+}
+
 # srcpkg_service_dirs DIR -> names of files/<d> directories that are runit
 # service directories (everything under files/ except the rootfs overlay).
 srcpkg_service_dirs() {

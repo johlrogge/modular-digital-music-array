@@ -422,9 +422,10 @@ class HostRequestError extends Error {
   - `extension.json`, `main.js`, `*Logic.js`;
   - `tests/*.test.js`, which are not shipped.
 - **Packaging:** `create-service-package.sh` copies `projects/<pkg>/console/{extension.json,*.js}` into `usr/share/mdma/console/extensions/<pkg>/`. Removing the package removes it.
-  - `pkg-verify-static` checks that every `projects/*/console/` is shipped by its package.
-- **Validation in the plugin's own tests:** each plugin project runs a Rust `#[test]` that passes its `console/` directory through `console_extension::validate`.
-- **JS recipes:** `just console-js-test` and `console-js-check` also cover `projects/*/console/`.
+  - Files are 0644 and directories 0755. The helpers (`console_dir_for`, `console_extension_files`, `install_console_extension`) live in `scripts/package/lib-srcpkg.sh`, shared with the verifier; `just console-ext-package-test` tests them on a fixture.
+  - `pkg-verify-static` checks that every `projects/*/console/` belongs to a package (`void-packages/srcpkgs/<pkg>` exists). `pkg-verify` (needs the built packages, so CI) checks that the package holds the same file set with identical content and mode 0644, and its "nothing else is in the package" check knows the extension files.
+- **Validation in the plugin's own tests:** each plugin project runs a Rust `#[test]` that passes its `console/` directory through `console_extension::validate_dir(dir, "mdma-<pkg>")` (a `&str` front for `validate`).
+- **JS recipes:** `just console-js-test` and `console-js-check` also cover `projects/*/console/` (`tests/*.test.js` and `*.js`). They are bash recipes with `nullglob`, so they work while no project has a `console/` directory.
 
 ### 10. Updates: optional plugins are marked (Decided)
 
@@ -501,7 +502,7 @@ class HostRequestError extends Error {
 - **E1:** the console backend: discovery, `/ext/...`, `/api/extensions`, `/api/source-request`.
 - **E2:** the loader, the host object, the page and settings slots.
 - **E2n:** the nav slot (`navLogic.js`, `navUi.js`; built, see "As built" below).
-- **E3:** packaging.
+- **E3:** packaging (built: see section 9).
 - **E4:** the USB drives UI in mdma-usb, plus `usb_view`.
 - **E7:** the "Optional" badge on Updates.
 

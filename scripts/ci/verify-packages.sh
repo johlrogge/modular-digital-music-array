@@ -92,7 +92,7 @@ sorted_words() {
 # Static checks for one srcpkg dir
 # ---------------------------------------------------------------------------
 static_check() {
-    local dir="$1" name entry d cargo_toml cargo_ver hook re
+    local dir="$1" name entry d cargo_toml cargo_ver hook re console_src
     name="$(basename "$dir")"
     echo "[$name] srcpkg"
 
@@ -241,6 +241,12 @@ static_check() {
         done
     fi
 
+    # console extension (ADR-049 section 9): a manifest, and nothing but what a package may ship
+    if console_src="$(console_dir_for "$name")"; then
+        [[ -f "$console_src/extension.json" ]] || fail "$console_src/extension.json missing"
+        [[ ! -L "$console_src" ]] || fail "$console_src is a symlink"
+    fi
+
     # version: template == Cargo.toml
     if cargo_toml="$(srcpkg_manifest "$name")"; then
         cargo_ver="$(cargo_version "$cargo_toml")"
@@ -256,7 +262,7 @@ static_check() {
 # Package checks for one .xbps
 # ---------------------------------------------------------------------------
 package_check() {
-    local pkg="$1" base rev nv ver name dir x d rel src exp act mode hook cargo_toml cargo_ver pkgver
+    local pkg="$1" base rev nv ver name dir x d rel src exp act mode hook cargo_toml cargo_ver pkgver console_src
     base="$(basename "${pkg%.aarch64.xbps}")"
     rev="${base##*_}"
     nv="${base%_*}"
@@ -388,10 +394,31 @@ package_check() {
             known["$rel"]=1
         done < <(cd "$dir/files/rootfs" && find . \( -type f -o -type l \) -printf '%P\0')
     fi
+    if console_src="$(console_dir_for "$name")"; then
+        while IFS= read -r -d '' rel; do
+            known["usr/share/mdma/console/extensions/$name/$rel"]=1
+        done < <(console_extension_files "$console_src")
+    fi
     while IFS= read -r -d '' f; do
         [[ "$f" = "usr/bin/$name" ]] && continue   # the binary
         [[ -n "${known[$f]:-}" ]] || fail "unexpected file in package, not declared by the srcpkg: $f"
     done < <(cd "$x" && find . \( -type f -o -type l \) -printf '%P\0')
+
+    # console extension: the same file set, identical content, 0644
+    local ext_dest="usr/share/mdma/console/extensions/$name"
+    if console_src="$(console_dir_for "$name")"; then
+        while IFS= read -r -d '' rel; do
+            if [[ ! -f "$x/$ext_dest/$rel" ]]; then
+                fail "console extension file $ext_dest/$rel missing from package"
+                continue
+            fi
+            cmp -s "$console_src/$rel" "$x/$ext_dest/$rel" || fail "$ext_dest/$rel differs from $console_src/$rel"
+            mode="$(stat -c %a "$x/$ext_dest/$rel")"
+            [[ "$mode" = 644 ]] || fail "$ext_dest/$rel mode is $mode, expected 644"
+        done < <(console_extension_files "$console_src")
+    elif [[ -e "$x/$ext_dest" ]]; then
+        fail "package ships $ext_dest but projects/$name has no console/"
+    fi
 
     # rootfs overlay
     if [[ -d "$dir/files/rootfs" ]]; then
@@ -443,6 +470,14 @@ fi
 
 for d in "${SRCPKG_DIRS[@]}"; do
     static_check "${d%/}"
+done
+
+# Every projects/*/console/ must belong to a package that ships it.
+for d in projects/*/console; do
+    [[ -d "$d" ]] || continue
+    pname="$(basename "$(dirname "$d")")"
+    echo "[$pname] console extension"
+    [[ -d "$SRCPKGS_DIR/$pname" ]] || fail "$d has no package: $SRCPKGS_DIR/$pname does not exist"
 done
 
 # Verify the freshly built packages and, when present, the indexed repository
