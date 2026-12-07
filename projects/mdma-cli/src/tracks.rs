@@ -649,7 +649,7 @@ mod tests {
         let text = format_status(&status);
         assert!(
             text.contains(
-                "Conversion:      a.aiff (done, not converted to FLAC, stored as AIFF (r))"
+                "Conversion:      a.aiff (done, not converted to FLAC, kept in its original format (r))"
             ),
             "{text}"
         );

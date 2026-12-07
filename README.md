@@ -480,7 +480,7 @@ See [ROADMAP.md](ROADMAP.md) for detailed status and planned work.
 ### Bit-perfect playback, AIFF ingest, self-describing sources
 
 - **Bit-perfect playback (ADR-041):** a track plays at its own sample rate when the output supports it, and is resampled otherwise. Switching outputs no longer plays at the wrong speed. `mdma playback get-output` shows the stream rate and whether it is bit-perfect or resampled, for example `44100 Hz (bit-perfect)`. The mdma-audio package ships a PipeWire allowed-rates config.
-- **AIFF ingest:** AIFF files are converted in the background to verified lossless FLAC, keeping their metadata. Conversion outcomes are reported.
+- **AIFF ingest:** AIFF files are converted in the background to verified lossless FLAC, keeping their metadata. Conversion outcomes are reported. Since 2026-12-07 WAV files are converted the same way (ADR-037): everything lossless is stored as FLAC, and a WAV that cannot be verified (float, for example) is stored as a WAV.
 - **Self-describing sources:** sources answer Describe with their capabilities and config. Bandcamp owns its config through Get/SetConfig, and the console has generic `/api/sources` routes. The gateway relays source requests and replies raw.
 - **Console:** one error wording and one poller across all views (ADR-040 step 1), and Swedish sort order.
 - **Playback:** restoring the queue drops entries with invalid sources instead of rejecting the whole queue.

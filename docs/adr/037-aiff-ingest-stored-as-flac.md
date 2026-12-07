@@ -7,6 +7,16 @@ Accepted, 2026-11-20 (Joakim decided). Implemented on develop (merged 2026-11-21
 - **Builds on:** ADR-003 (ContentHash entity key), ADR-004 (redeploy together), ADR-010 (AudioHash), ADR-012 (PcmHash), ADR-013 (duplicate merges).
 - **Related:** ADR-034 (POPM rating stays in the `aiff` block until mapped), ADR-036 (waveforms).
 
+## Amendment, 2026-12-07: WAV is stored as FLAC too (Joakim decided)
+
+"Everything lossless should be stored as FLAC." The policy is one predicate, `AudioFormat::stores_as_flac()` (`components/audio_format`), true for AIFF and WAV. Ingest (`ingest_file_reporting`) and the startup recovery of pending conversions (`recover_conversions`) ask only that predicate; no other format check decides conversion.
+
+- **Decision 1** covers WAV: a WAV that passes the acceptance check (5) is stored as a FLAC blob, otherwise as a WAV blob, unchanged. It uses the same worker, checks 5.1 to 5.4, refusal codes and warning as AIFF. The encoder keeps the non-audio RIFF chunks in the FLAC APPLICATION block `riff` (as it keeps `aiff` for AIFF), and `flac -d --keep-foreign-metadata` rebuilds the WAV byte for byte.
+- **Still refused, so stored as WAV:** float WAV, WAVE_FORMAT_EXTENSIBLE with a non-PCM subformat or fewer valid bits than its container, containers over 4 bytes, and truncated or unreadable files. RF64 is not ingestible (PcmHash and the sniffer do not read it). The encoder's tests pin these refusals.
+- **"A refusal is final"** (decision 5 and the AIFF-C notes) now means final at ingest only. A later reconvert (ADR-051, planned) retries it, for instance with a newer libFLAC.
+- **Not affected:** the recordings layer (ADR-039: `mdma-usb`, capture, `wav_parts`) keeps its WAV parts as they are; this is the owned-library ingest only.
+- Where the text above says AIFF about the conversion path, read "AIFF or WAV".
+
 ## Context
 
 - **AIFF matters to the first end user, whose library is AIFF.** AIFF is export-only today:

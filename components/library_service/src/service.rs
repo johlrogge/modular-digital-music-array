@@ -53,7 +53,9 @@ pub enum ServiceError {
     /// An AIFF is converted in the background, so there is no hash to answer yet. It
     /// was queued; only the callers that need the track at once (`track replace`) see
     /// this.
-    #[error("the file is an AIFF, converted in the background: it was queued, not stored yet")]
+    #[error(
+        "the file is an AIFF or WAV, converted in the background: it was queued, not stored yet"
+    )]
     ConversionPending,
 }
 
@@ -3788,10 +3790,10 @@ impl LibraryService {
             });
         }
 
-        // The format decision: an AIFF converts in the background. Two requests for
-        // the same new AIFF may both get here, which is fine: the job dedups itself
-        // before it encodes, and the queue holds a path once.
-        if validated.format == AudioFormat::Aiff {
+        // The format decision: a lossless file (AIFF, WAV) converts in the background.
+        // Two requests for the same new file may both get here, which is fine: the job
+        // dedups itself before it encodes, and the queue holds a path once.
+        if validated.format.stores_as_flac() {
             self.enqueue_conversion(conversion::Job::new(
                 path.to_path_buf(),
                 writer.cloned(),
@@ -6447,8 +6449,8 @@ mod tests {
         let (service, _metadata_dir, _acid) = make_empty_service();
         let inbox = service.music_dir.join("inbox");
         std::fs::create_dir_all(&inbox).unwrap();
-        let path = inbox.join("03 - Real Artist - Real Title.wav");
-        write_test_wav(&path, 3);
+        let path = inbox.join("03 - Real Artist - Real Title.flac");
+        write_test_flac(&path, 3);
         let hash = service
             .ingest_file_internal(&path, Some(&client_source()), &client_facts())
             .unwrap();
@@ -7362,8 +7364,8 @@ mod tests {
     fn ingest_client_wav(service: &LibraryService) -> ContentHash {
         let inbox = service.music_dir.join("inbox");
         std::fs::create_dir_all(&inbox).unwrap();
-        let path = inbox.join("03 - Real Artist - Real Title.wav");
-        write_test_wav(&path, 3);
+        let path = inbox.join("03 - Real Artist - Real Title.flac");
+        write_test_flac(&path, 3);
         service
             .ingest_file_internal(&path, Some(&client_source()), &client_facts())
             .unwrap()
@@ -7451,8 +7453,8 @@ mod tests {
         let (service, _metadata_dir, _acid) = make_empty_service();
         let inbox = service.music_dir.join("inbox");
         std::fs::create_dir_all(&inbox).unwrap();
-        let plain_path = inbox.join("04 - Other Artist - Other Title.wav");
-        write_test_wav(&plain_path, 5);
+        let plain_path = inbox.join("04 - Other Artist - Other Title.flac");
+        write_test_flac(&plain_path, 5);
         let plain = service
             .ingest_file_internal(&plain_path, None, &[])
             .unwrap();
@@ -12337,9 +12339,25 @@ mod tests {
     // catch_up: single projection path (read-your-writes, exactly-once)
     // =========================================================================
 
-    /// Minimal valid 16-bit mono PCM WAV (0.1 s). `seed` varies the samples so
-    /// every test file has a distinct content hash.
-    pub(super) fn write_test_wav(path: &std::path::Path, seed: i16) {
+    /// Minimal valid 16-bit mono FLAC (0.1 s), which ingests synchronously (a WAV or
+    /// AIFF converts in the background). `seed` varies the samples so every test file
+    /// has a distinct content hash. Encoded with the real `flac`, as the conversion
+    /// tests do.
+    pub(super) fn write_test_flac(path: &std::path::Path, seed: i16) {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("in.wav");
+        write_test_wav(&wav, seed);
+        let status = std::process::Command::new("flac")
+            .args(["-s", "-f", "-o"])
+            .arg(path)
+            .arg(&wav)
+            .status()
+            .expect("flac runs");
+        assert!(status.success());
+    }
+
+    /// Minimal valid 16-bit mono PCM WAV (0.1 s), the input of `write_test_flac`.
+    fn write_test_wav(path: &std::path::Path, seed: i16) {
         let samples: Vec<i16> = (0..4410i32)
             .map(|i| ((i % 100) as i16).wrapping_mul(seed))
             .collect();
@@ -12854,8 +12872,8 @@ mod tests {
         let (service, _metadata_dir, _acid) = make_empty_service();
         let inbox = service.music_dir.join("inbox");
         std::fs::create_dir_all(&inbox).unwrap();
-        let wav = inbox.join("Test Artist - Exactly Once.wav");
-        write_test_wav(&wav, 3);
+        let wav = inbox.join("Test Artist - Exactly Once.flac");
+        write_test_flac(&wav, 3);
 
         let hash = service
             .ingest_file_internal(&wav, None, &[])
@@ -13225,12 +13243,12 @@ mod tests {
         let inbox = service.music_dir.join("inbox");
         std::fs::create_dir_all(&inbox).unwrap();
 
-        let old_wav = inbox.join("Old Artist - Old Song.wav");
-        write_test_wav(&old_wav, 5);
+        let old_wav = inbox.join("Old Artist - Old Song.flac");
+        write_test_flac(&old_wav, 5);
         let old_hash = service.ingest_file_internal(&old_wav, None, &[]).unwrap();
 
-        let new_wav = inbox.join("New Artist - New Song.wav");
-        write_test_wav(&new_wav, 7);
+        let new_wav = inbox.join("New Artist - New Song.flac");
+        write_test_flac(&new_wav, 7);
 
         std::fs::write(
             metadata_dir.path().join("playlists").join("set.plist"),

@@ -63,6 +63,16 @@ impl AudioFormat {
         )
     }
 
+    /// Whether the owned-library ingest stores this format as FLAC (ADR-037: "everything
+    /// lossless is stored as FLAC"). True for AIFF and WAV: the conversion worker
+    /// verifies the conversion and stores the original as it is when it is refused.
+    ///
+    /// The one predicate ingest and startup recovery ask; no other format check decides
+    /// conversion. Recordings-layer WAV parts (ADR-039) do not go through this ingest.
+    pub fn stores_as_flac(&self) -> bool {
+        matches!(self, Self::Aiff | Self::Wav)
+    }
+
     /// Every file extension (lower case) that names an ingestible format, aliases
     /// included (`aif` for AIFF). Derived from `extensions` and `is_ingestible`, so it
     /// cannot drift from them.
@@ -97,6 +107,24 @@ mod tests {
         }
         assert!(seen.iter().all(|s| *s), "ALL misses a variant: {seen:?}");
         assert_eq!(AudioFormat::ALL.len(), seen.len());
+    }
+
+    #[test]
+    fn stores_as_flac_for_each_format() {
+        for (format, expected) in [
+            (AudioFormat::Flac, false),
+            (AudioFormat::Mp3, false),
+            (AudioFormat::Aiff, true),
+            (AudioFormat::Wav, true),
+            (AudioFormat::M4a, false),
+        ] {
+            assert_eq!(format.stores_as_flac(), expected, "{format:?}");
+        }
+        for f in AudioFormat::ALL {
+            if f.stores_as_flac() {
+                assert!(f.is_ingestible(), "{f:?}");
+            }
+        }
     }
 
     #[test]
