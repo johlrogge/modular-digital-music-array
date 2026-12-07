@@ -30,8 +30,12 @@ export interface HostRequestError extends Error {
   retryAfter: number | null;
 }
 
-/** The activity of an entry or a line. Anything else counts as "idle". */
-export type Activity = "idle" | "ok" | "busy" | "attention";
+/**
+ * The activity of an entry or a line. Anything else counts as "idle". `waiting` is normal flow that
+ * waits for the person (an "i" indicator); `attention` is something wrong (a "!"). An entry's overall
+ * activity is the plugin's to derive; the convention is attention > waiting > busy > ok > idle.
+ */
+export type Activity = "idle" | "ok" | "busy" | "waiting" | "attention";
 
 /** One line of a nav entry (what `nav.<id>.status()` resolves to, `lines`). */
 export interface NavLine {
@@ -108,6 +112,12 @@ export interface Host {
   formatDuration(seconds: number): string;
   /** Go to a hash route, "#/ext/mdma-usb/drives". */
   navigate(hash: string): void;
+  /**
+   * Ask the console to poll this extension's nav entries now, instead of at their interval. Call it
+   * after an action that changes what the entry shows. Coalesced by the entries' pollers; does nothing
+   * once the extension is over. (Added within host_api 1.)
+   */
+  refreshNav(): void;
 }
 
 /** What a view of a `page` contribution is given. */

@@ -13,7 +13,8 @@
           "label": "MUSIC",
           "size": 32000000000
         },
-        "state": { "state": "unregistered", "marker": null, "suggestion": null }
+        "state": { "state": "unregistered", "marker": null, "suggestion": null },
+        "ejected": false
       }
     ]
   }

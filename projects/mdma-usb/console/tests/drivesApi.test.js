@@ -5,7 +5,7 @@ import { BUSY_MS, IDLE_MS, drivesPage } from "../drivesPage.js";
 import { init } from "../main.js";
 import { fakeHost, refusal } from "../../../mdma-console/tests-js/fixtures/fakeHost.js";
 import { navStatusOf } from "../../../mdma-console/static/js/navLogic.js";
-import { copying, devicesAnswer, devicesAnswerJson, entry, job, planned, statusAnswer, statusAnswerJson } from "./fixtures.js";
+import { copying, devicesAnswer, devicesAnswerJson, ejected, entry, job, planned, statusAnswer, statusAnswerJson } from "./fixtures.js";
 
 function same(actual, expected) {
   const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
@@ -244,6 +244,30 @@ Deno.test("perform: eject of a drive that works asks, and a no sends nothing", a
   same([r.ok, r.notice, host.calls.length, host.confirmed[0].destructive], [false, null, 0, true]);
 });
 
+Deno.test("perform: every state-changing action asks the menu to look at once, once", async () => {
+  for (const [id, d] of [["plan", drive], ["start", { ...drive, planId: 3 }], ["cancel", drive], ["dismiss", drive], ["eject", drive]]) {
+    const host = fakeHost({ script: node() });
+    await perform(host, d, id);
+    same([id, host.refreshed], [id, 1]);
+  }
+});
+
+Deno.test("perform: the menu looks again after a refusal too, but not when nothing was sent", async () => {
+  const refused = fakeHost({ script: node({ others: { "Import:Start": refusal("conflict", { message: "plan 3 is not the plan that was made (7); plan again" }) } }) });
+  await perform(refused, { ...drive, planId: 3 }, "start");
+  same(refused.refreshed, 1);
+  const declined = fakeHost({ script: node(), confirms: [false] });
+  await perform(declined, { ...drive, running: true }, "eject");
+  await perform(declined, drive, "start"); // no plan to start
+  same(declined.refreshed, 0);
+});
+
+Deno.test("an eject from the menu asks the menu to look at once too", async () => {
+  const host = fakeHost({ script: node() });
+  await createDrives(host).navAction("eject", "sda1");
+  same(host.refreshed, 1);
+});
+
 // ---- the page ---------------------------------------------------------------------------------------
 
 /** The timers a poller and the page ask for, to be fired by hand; the clock is theirs too. */
@@ -359,6 +383,30 @@ Deno.test("page: a failed import offers Dismiss, which tells the node; once seen
   same(asked(host).filter((r) => r.op === "Dismiss"), [dismissJob(4)]);
   same(labels(root), ["Import again", "Eject"]);
   same(textsOf(root).includes("failed to mount sda1: no driver"), false);
+  cleanup();
+});
+
+Deno.test("page: every button that changes something asks the menu to look at once", async () => {
+  for (const [script, label] of [
+    [node(), "Import into inbox"],
+    [node({ status: planned() }), "Start import"],
+    [node({ status: planned() }), "Not now"],
+    [node({ status: copying() }), "Cancel import"],
+    [node({ status: job("failed", { error: "x", job: 4 }) }), "Dismiss"],
+    [node(), "Eject"],
+  ]) {
+    const { host, root, cleanup } = await mount(script);
+    press(root, label);
+    await tick();
+    same([label, host.refreshed], [label, 1]);
+    cleanup();
+  }
+});
+
+Deno.test("page: an ejected drive says it is safe to remove and offers no button", async () => {
+  const { root, cleanup } = await mount(node({ devices: [ejected("sda1")] }));
+  same(textsOf(root).includes("Ejected, safe to remove"), true);
+  same(labels(root), []);
   cleanup();
 });
 

@@ -526,6 +526,8 @@ details.more summary{cursor:pointer;min-height:44px;display:flex;align-items:cen
 .nav-ind[data-a="idle"]{background:var(--line);transform:scale(.5)}
 .nav-ind[data-a="ok"]{background:var(--ok)}
 .nav-ind[data-a="ok"]::after{content:"\2713"}
+.nav-ind[data-a="waiting"]{background:var(--accent-strong);color:var(--accent-ink)}
+.nav-ind[data-a="waiting"]::after{content:"i";font-style:italic}
 .nav-ind[data-a="attention"]{background:var(--warn)}
 .nav-ind[data-a="attention"]::after{content:"!"}
 .nav-ind[data-a="busy"]{border:2px solid var(--line);background:conic-gradient(var(--accent-strong) var(--p,0%),transparent 0)}

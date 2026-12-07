@@ -143,6 +143,7 @@ export function hostFailure(what, e) {
  * @property {(n: number) => string} formatBytes
  * @property {(s: number) => string} formatDuration
  * @property {(hash: string) => unknown} navigate
+ * @property {(pkg: string) => unknown} refreshNav ask the nav entries of extension `pkg` to poll now (navUi.js)
  */
 
 /**
@@ -155,7 +156,9 @@ export function hostFailure(what, e) {
 export function createHost({ pkg, core, fetch, life }) {
   /** What is still running: each item's stop. @type {Set<() => void>} */
   const live = new Set();
+  let over = false;
   life.onEnd(() => {
+    over = true;
     for (const stop of [...live]) stop();
     live.clear();
   });
@@ -230,5 +233,9 @@ export function createHost({ pkg, core, fetch, life }) {
     formatBytes: core.formatBytes,
     formatDuration: core.formatDuration,
     navigate: core.navigate,
+    /** Poll this extension's nav entries now (coalesced by their pollers); nothing once the extension is over. */
+    refreshNav: () => {
+      if (!over) core.refreshNav(pkg);
+    },
   });
 }

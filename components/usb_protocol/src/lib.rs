@@ -256,6 +256,10 @@ pub struct DeviceEntry {
     pub device: KernelName,
     pub fingerprint: DeviceFingerprint,
     pub state: DeviceState,
+    /// The medium was ejected and is still in: it is safe to unplug, and nothing is mounted from it
+    /// until it is out and in again. Absent in an answer of an older node (then `false`).
+    #[serde(default)]
+    pub ejected: bool,
 }
 
 impl DeviceEntry {
@@ -529,7 +533,17 @@ mod tests {
                 size: ByteSize::new(31_914_983_424),
             },
             state,
+            ejected: false,
         }
+    }
+
+    #[test]
+    fn an_entry_of_an_older_node_has_no_ejected_and_reads_as_not_ejected() {
+        let mut json = serde_json::to_value(entry("sda1", Some("MUSIC"), suggested())).unwrap();
+        assert_eq!(json["ejected"], false);
+        json.as_object_mut().unwrap().remove("ejected");
+        let read: DeviceEntry = serde_json::from_value(json).unwrap();
+        assert!(!read.ejected);
     }
 
     fn suggested() -> DeviceState {
