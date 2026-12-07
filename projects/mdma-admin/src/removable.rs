@@ -174,10 +174,22 @@ pub fn mount_data(fs_type: MountType, uid: u32, gid: u32, mode: MountMode) -> Op
     })
 }
 
-/// The mount flags for `mode`: never `exec`, never a device or a setuid file; read-only unless
-/// read-write was asked for.
+/// Whether the mount at `target` in the mount table `text` has `option` (`nosymfollow`).
+///
+/// A kernel before Linux 5.10 ignores the `MS_NOSYMFOLLOW` bit, and the table then does not show
+/// the option: an import mount is refused for that (ADR-048 §4), the walk's never following a link
+/// being the other lock, not the only one.
+fn mount_has_option(text: &str, target: &Path, option: &str) -> bool {
+    parse_mounts(text)
+        .iter()
+        .any(|entry| entry.target == target && entry.options.iter().any(|o| o == option))
+}
+
+/// The mount flags for `mode`: never `exec`, never a device or a setuid file, never a followed
+/// symlink (an import mount, and so every mount: FAT and exFAT have no links to follow);
+/// read-only unless read-write was asked for.
 fn mount_flags(mode: MountMode) -> libc::c_ulong {
-    let base = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
+    let base = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC | libc::MS_NOSYMFOLLOW;
     match mode {
         MountMode::ReadOnly => base | libc::MS_RDONLY,
         MountMode::ReadWrite => base,
@@ -248,8 +260,12 @@ fn error(message: impl Into<String>) -> AdminResponse {
     }
 }
 
+fn read_mounts_text(env: &RemovableEnv) -> io::Result<String> {
+    fs::read_to_string(&env.proc_mounts)
+}
+
 fn read_mounts(env: &RemovableEnv) -> io::Result<Vec<MountEntry>> {
-    fs::read_to_string(&env.proc_mounts).map(|text| parse_mounts(&text))
+    read_mounts_text(env).map(|text| parse_mounts(&text))
 }
 
 fn source_of(env: &RemovableEnv, name: &KernelName) -> PathBuf {
@@ -520,6 +536,22 @@ fn mount_validated(
         let _ = fs::remove_dir(&point);
         return error(format!("the medium in {name} changed during the mount"));
     }
+    // An import walks a drive nobody trusts: without `nosymfollow` on the mount it is not made.
+    if purpose == Purpose::Import {
+        let followed = read_mounts_text(env)
+            .map(|text| !mount_has_option(&text, &point, "nosymfollow"))
+            .unwrap_or(true);
+        if followed {
+            if let Err(e) = teardown(mounter, &point) {
+                tracing::error!(device = %name, error = %e, "could not unmount a mount without nosymfollow");
+            }
+            let _ = fs::remove_dir(&point);
+            return error(format!(
+                "{name} was not mounted for the import: this kernel does not keep symbolic \
+                 links on the drive from being followed (nosymfollow needs Linux 5.10)"
+            ));
+        }
+    }
     if let Some(diskseq) = pinned {
         pins.pin(name, diskseq);
     }
@@ -667,6 +699,8 @@ mod tests {
         unmount_fails: Cell<bool>,
         /// Run while a mount is in progress: what happens to the card meanwhile.
         during_mount: RefCell<Option<Box<dyn Fn()>>>,
+        /// The kernel ignores `MS_NOSYMFOLLOW`: the mount table does not show it.
+        old_kernel: Cell<bool>,
     }
 
     impl Mounter for FakeMounter {
@@ -699,9 +733,15 @@ mod tests {
             }
             let mut table = fs::read_to_string(&self.proc_mounts).unwrap_or_default();
             table.push_str(&format!(
-                "{} {} {fs_type} {access},nosuid,nodev,noexec 0 0\n",
+                "{} {} {fs_type} {access},nosuid,nodev,noexec{} 0 0\n",
                 source.display(),
-                target.display()
+                target.display(),
+                // what a kernel before 5.10 does not show: it ignores the flag
+                if self.old_kernel.get() {
+                    ""
+                } else {
+                    ",nosymfollow"
+                }
             ));
             fs::write(&self.proc_mounts, table).unwrap();
             Ok(())
@@ -780,6 +820,7 @@ mod tests {
             unmount_busy: Cell::new(false),
             unmount_fails: Cell::new(false),
             during_mount: RefCell::new(None),
+            old_kernel: Cell::new(false),
         };
         Fixture {
             sys: Rc::new(sys),
@@ -1172,6 +1213,51 @@ mod tests {
             mount_data(MountType::Vfat, 976, 977, ro).unwrap(),
             "uid=0,gid=977,fmask=0337,dmask=0227,utf8,time_offset=0"
         );
+    }
+
+    #[test]
+    fn every_mount_follows_no_symlink_and_is_never_exec_suid_or_a_device() {
+        for mode in [MountMode::ReadOnly, MountMode::ReadWrite] {
+            let flags = mount_flags(mode);
+            for flag in [
+                libc::MS_NOSYMFOLLOW,
+                libc::MS_NOSUID,
+                libc::MS_NODEV,
+                libc::MS_NOEXEC,
+            ] {
+                assert_eq!(flags & flag, flag, "{mode:?}");
+            }
+        }
+        assert_ne!(mount_flags(MountMode::ReadOnly) & libc::MS_RDONLY, 0);
+        assert_eq!(mount_flags(MountMode::ReadWrite) & libc::MS_RDONLY, 0);
+    }
+
+    #[test]
+    fn nosymfollow_is_found_in_the_mount_table_for_that_mount_only() {
+        let table = "/dev/sda1 /run/mdma/usb/sda1 ntfs3 ro,nosuid,nodev,noexec,nosymfollow 0 0\n\
+                     /dev/sdb1 /run/mdma/usb/sdb1 exfat ro,nosuid,nodev,noexec 0 0\n";
+        let at = |p: &str| mount_has_option(table, Path::new(p), "nosymfollow");
+        assert!(at("/run/mdma/usb/sda1"));
+        assert!(!at("/run/mdma/usb/sdb1"));
+        assert!(!at("/run/mdma/usb/sdc1"), "no such mount");
+        assert!(!mount_has_option("", Path::new("/x"), "nosymfollow"));
+    }
+
+    #[test]
+    fn an_import_mount_the_kernel_does_not_keep_from_following_links_is_refused_and_given_back() {
+        let fx = fixture(false);
+        drive_with(&fx, "ntfs");
+        fx.mounter.old_kernel.set(true);
+        let message = refused(import(&fx, "sdg"));
+        assert!(message.contains("nosymfollow"), "{message}");
+        assert!(
+            fx.calls().last().unwrap().starts_with("unmount"),
+            "{:?}",
+            fx.calls()
+        );
+        assert!(!fx.point("sdg").exists());
+        // Another mount is not asked for it.
+        assert!(matches!(fx.mount("sda1"), AdminResponse::Mounted { .. }));
     }
 
     #[test]
@@ -1661,7 +1747,7 @@ mod tests {
 
     #[test]
     fn mounts_are_read_only_unless_read_write_was_asked_for() {
-        let base = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
+        let base = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC | libc::MS_NOSYMFOLLOW;
         assert_eq!(mount_flags(MountMode::ReadOnly), base | libc::MS_RDONLY);
         assert_eq!(mount_flags(MountMode::ReadWrite), base);
         // Whatever the mode, nothing executes and no device or setuid file is honoured.
