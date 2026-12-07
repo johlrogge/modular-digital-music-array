@@ -207,7 +207,12 @@ mdma cdj stick friday-set --to /run/media/me/CDJ --replace
   grid is worse than none). Hot cues 0 to 2 are the players' A to C, higher ones become memory
   cues, loops stay loops, and a cue at or past the end of the file is dropped. The report counts
   them all.
-- **Waveforms and artwork:** flat placeholders for now; no artwork yet.
+- **Waveforms:** computed from the AIFF written to the stick (150 entries a second: peak and
+  low, mid and high bands), which reads each file once more. `--no-waveforms` keeps them flat
+  and is faster. A track whose analysis fails gets a flat waveform, and the summary says how many
+  tracks got a real one and how many fell back. The players' colour mapping gets calibrated with
+  cdj-media 0.1.1.
+- **Artwork:** none yet.
 - **Existing sticks:** a stick that has `PIONEER/` or `Contents/` is refused unless you give
   `--replace`, and then only those two folders are replaced. The players' history on the stick
   is lost. Everything is downloaded to `.mdma-cdj-staging/` on the stick and the export is built
