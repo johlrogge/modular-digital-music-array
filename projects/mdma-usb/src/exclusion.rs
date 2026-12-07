@@ -19,6 +19,22 @@ pub enum Job {
     /// The adoption of a capture session: its WAV parts become takes (ADR-044 §3). It reads and
     /// writes the take store's file system like an import.
     Adopt,
+    /// The plan or the copy of an import of a drive's music (ADR-048): it reads a whole drive and
+    /// writes the inbox, and blocks renders and adoptions meanwhile (ADR-048 §7).
+    DriveImport,
+}
+
+impl Job {
+    /// What holds the slot, as a refusal says it (`busy: <this> is running`).
+    pub fn describe(self) -> &'static str {
+        match self {
+            Job::Import => "an import of a recorder's card",
+            Job::Render => "a render",
+            Job::Delete => "a purge of the bin",
+            Job::Adopt => "the adoption of a capture",
+            Job::DriveImport => "an import of a drive",
+        }
+    }
 }
 
 /// The node's one slot for a background job.

@@ -4,6 +4,13 @@
 //! A medium is acted on only when it is [`DeviceState::Registered`]. `Rebind`, `Forget` and
 //! `MakeDistinct` come later.
 
+mod import;
+
+pub use import::{
+    FileFailure, ImportPhase, ImportPlan, ImportProgress, ImportRefusal, ImportRequest,
+    ImportResponse, ImportSummary, PlanId, Skipped, Tally, UsbImportStatus, MAX_LISTED,
+};
+
 use chrono::{DateTime, Utc};
 use recorder_import::{CardListing, RecorderProfile};
 use removable_media::{
@@ -394,6 +401,11 @@ pub enum DevicesError {
     MarkerNotWritten { device: KernelName, message: String },
     #[error("cannot save the registry: {message}")]
     RegistryNotSaved { message: String },
+    /// A job on the medium would not stop in time: nothing was unmounted under it.
+    #[error("cannot eject {device} now: {what} is still running; try again in a moment")]
+    Busy { device: KernelName, what: String },
+    #[error("cannot eject {device}: {message}")]
+    EjectFailed { device: KernelName, message: String },
 }
 
 /// The one attached medium `device` names, or why none does.
@@ -440,6 +452,11 @@ pub enum DevicesRequest {
         #[serde(default)]
         name: Option<DisplayName>,
     },
+    /// Make one medium safe to unplug (ADR-039 §1): stop what runs on it (an import is cancelled,
+    /// and resumes as a new plan later), release every mount of it, flush and unmount. Answer
+    /// with `DevicesResponse::Ejected`, or `DevicesError::Busy` if a job would not stop. The
+    /// USB port is not powered down (later work).
+    Eject { device: DeviceRef },
 }
 
 /// What a medium holds, as far as the suggestion tells how to look.
@@ -476,6 +493,12 @@ pub enum DevicesResponse {
     /// The registration that now holds (the answer to `Register`).
     Registered {
         registration: Registration,
+    },
+    /// The medium is unmounted and flushed: safe to unplug. `name` is what the person knows it by
+    /// (its label, else the kernel name).
+    Ejected {
+        device: KernelName,
+        name: String,
     },
     Error {
         error: DevicesError,
@@ -938,6 +961,52 @@ mod tests {
             let json = serde_json::to_string(&error).unwrap();
             assert_eq!(serde_json::from_str::<DevicesError>(&json).unwrap(), error);
         }
+    }
+
+    #[test]
+    fn eject_travels_and_its_answers_and_refusals_roundtrip() {
+        let request = DevicesRequest::Eject {
+            device: reference("MUSIC"),
+        };
+        let json = serde_json::to_string(&request).unwrap();
+        assert_eq!(json, r#"{"op":"Eject","device":"MUSIC"}"#);
+        assert_eq!(
+            serde_json::from_str::<DevicesRequest>(&json).unwrap(),
+            request
+        );
+        let answers = [
+            DevicesResponse::Ejected {
+                device: KernelName::new("sda1").unwrap(),
+                name: "MUSIC".into(),
+            },
+            DevicesResponse::Error {
+                error: DevicesError::Busy {
+                    device: KernelName::new("sda1").unwrap(),
+                    what: "an import of a drive".into(),
+                },
+            },
+            DevicesResponse::Error {
+                error: DevicesError::EjectFailed {
+                    device: KernelName::new("sda1").unwrap(),
+                    message: "target is busy".into(),
+                },
+            },
+        ];
+        for answer in answers {
+            let json = serde_json::to_string(&answer).unwrap();
+            assert_eq!(
+                serde_json::from_str::<DevicesResponse>(&json).unwrap(),
+                answer
+            );
+        }
+        assert_eq!(
+            DevicesError::Busy {
+                device: KernelName::new("sda1").unwrap(),
+                what: "an import of a drive".into()
+            }
+            .to_string(),
+            "cannot eject sda1 now: an import of a drive is still running; try again in a moment"
+        );
     }
 
     #[test]

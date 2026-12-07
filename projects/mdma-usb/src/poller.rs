@@ -5,6 +5,7 @@
 //! Time is injected. [`Poller::tick`] is told what time it is and decides whether a poll is due;
 //! the real loop is a sleep around it ([`run`]), so tests move a [`Duration`] and never wait.
 
+use crate::drive_import::DriveImporter;
 use crate::hardware::{Hardware, HardwareError, Mounts};
 use crate::identify::{observe, Seen};
 use crate::import::control::{Cancel, ImportControl, CANCEL_WAIT};
@@ -104,7 +105,7 @@ fn observe_and_report<H: Hardware>(mounts: &Arc<Mounts<H>>, device: &RemovableDe
 }
 
 /// Keeps a [`DeviceTable`] in step with the machine.
-pub struct Poller<H> {
+pub struct Poller<H: Hardware> {
     mounts: Arc<Mounts<H>>,
     table: DeviceTable,
     interval: Duration,
@@ -114,9 +115,11 @@ pub struct Poller<H> {
     health: Health,
     /// The import that may be reading a card that goes away.
     control: Option<Arc<ImportControl>>,
+    /// The import of a drive's music, which may be reading a drive that goes away.
+    drive_import: Option<DriveImporter<H>>,
 }
 
-impl<H: Hardware> Poller<H> {
+impl<H: Hardware + 'static> Poller<H> {
     /// A poller that has seen nothing: the first poll finds everything attached as inserted, so
     /// a medium plugged in before the service started is identified too.
     pub fn new(mounts: Arc<Mounts<H>>, table: DeviceTable, interval: Duration) -> Self {
@@ -128,7 +131,15 @@ impl<H: Hardware> Poller<H> {
             last: Snapshot::default(),
             health: Health::default(),
             control: None,
+            drive_import: None,
         }
+    }
+
+    /// Tell `importer`, the import of a drive, when the drive it reads goes or changes: it ends as
+    /// cancelled, instead of failing a file at a time on a medium that is not there.
+    pub fn with_drive_import(mut self, importer: DriveImporter<H>) -> Self {
+        self.drive_import = Some(importer);
+        self
     }
 
     /// Tell `control`'s import when the card it reads goes or changes, and wait for it to let go
@@ -143,11 +154,21 @@ impl<H: Hardware> Poller<H> {
     /// end. A wait that runs out is a warning: the import is in a step that cannot be
     /// interrupted, and the new card is identified when it lets go (`identify_pending`).
     fn release_disk(&self, disk: &removable_media::KernelName, why: Cancel) {
-        let Some(control) = &self.control else {
-            return;
-        };
-        if !control.cancel_and_wait(disk, why, CANCEL_WAIT) {
-            tracing::warn!(%disk, ?why, "the import still holds the card; going on without it");
+        // What was ejected there may be leased again once the medium is out or another is in.
+        for entry in self.table.entries() {
+            if self.table.disk_of(&entry.device).as_ref() == Some(disk) {
+                self.mounts.clear_ejected(&entry.device);
+            }
+        }
+        if let Some(control) = &self.control {
+            if !control.cancel_and_wait(disk, why, CANCEL_WAIT) {
+                tracing::warn!(%disk, ?why, "the import still holds the card; going on without it");
+            }
+        }
+        if let Some(importer) = &self.drive_import {
+            if !importer.release_disk(disk, CANCEL_WAIT) {
+                tracing::warn!(%disk, ?why, "the import of a drive still holds it; going on without it");
+            }
         }
     }
 
@@ -285,7 +306,7 @@ pub fn unmount_leftovers<H: Hardware>(mounts: &Mounts<H>) {
 }
 
 /// Poll forever, sleeping a quarter of the interval between looks at the clock.
-pub fn run<H: Hardware>(mut poller: Poller<H>, clock: &impl Clock) {
+pub fn run<H: Hardware + 'static>(mut poller: Poller<H>, clock: &impl Clock) {
     let nap = POLL_INTERVAL / 4;
     loop {
         poller.tick(clock.now());

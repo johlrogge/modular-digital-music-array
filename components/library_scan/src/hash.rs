@@ -86,6 +86,39 @@ pub fn hash_file_strict(file: &ScanFile) -> std::io::Result<Hashes> {
     audio_hash::hashes_reader(open_strict(file)?).map(hashes_of)
 }
 
+/// A file that stops being read, with an error, once `cancel` is set: checked at each read, so a
+/// cancel does not wait for the end of a multi-gigabyte file. (Not `ErrorKind::Interrupted`,
+/// which readers retry.)
+struct CancelReader<'a> {
+    file: File,
+    cancel: &'a AtomicBool,
+}
+
+impl std::io::Read for CancelReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(std::io::Error::other("cancelled"));
+        }
+        self.file.read(buf)
+    }
+}
+
+impl std::io::Seek for CancelReader<'_> {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.file.seek(to)
+    }
+}
+
+/// [`hash_file_strict`] that gives up with the error "cancelled" as soon as `cancel` is set,
+/// in the middle of the file too.
+pub fn hash_file_cancellable(file: &ScanFile, cancel: &AtomicBool) -> std::io::Result<Hashes> {
+    let reader = CancelReader {
+        file: open_strict(file)?,
+        cancel,
+    };
+    audio_hash::hashes_reader(reader).map(hashes_of)
+}
+
 /// Why a file could not be hashed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HashFailure {
@@ -405,6 +438,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = scan_file(dir.path(), "a.flac", b"abc");
         assert_eq!(hash_file_strict(&file).unwrap(), hash_file(&file).unwrap());
+    }
+
+    #[test]
+    fn a_cancellable_hash_is_the_strict_one_until_the_cancel_comes_and_then_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = scan_file(dir.path(), "a.flac", &vec![7u8; 100_000]);
+        let cancel = AtomicBool::new(false);
+        assert_eq!(
+            hash_file_cancellable(&file, &cancel).unwrap(),
+            hash_file_strict(&file).unwrap()
+        );
+        cancel.store(true, Ordering::SeqCst);
+        let err = hash_file_cancellable(&file, &cancel).unwrap_err();
+        assert_eq!(err.to_string(), "cancelled");
+        assert_ne!(err.kind(), ErrorKind::Interrupted);
     }
 
     #[test]

@@ -30,7 +30,7 @@ Proposed, 2026-12-07.
 4. **The inbox path is `<name>/<rel>`; both are untrusted input from the drive** (an obligation on I3). A registered import keeps `<device-id>` (ADR-039 §12.2); a session import has no id and uses `<name>`.
    - `<name>` is the volume label, sanitized to one path component: no `/`, not `.` or `..`, no NUL or control character, a length cap. With no label it is the kernel name.
    - `<rel>` is normalized and rejected if absolute or if it contains `..`.
-   - Drives collide on `<name>` (NO NAME, Untitled, a bare `sda1`). The same `<name>/<rel>` with different content must never overwrite: the later drive gets a suffix, or its file system UUID, in `<name>`. The same drive again lands on the same files.
+   - Drives collide on `<name>` (NO NAME, Untitled, a bare `sda1`). The same `<name>/<rel>` with different content must never overwrite: a name taken by other content gets ` (n)` before the extension (`a (2).flac`); a name holding the same content is reused (the same drive again lands on the same files); nothing is ever replaced (the copy is put in place with a hard link, never a rename). *(Decided in I3: the suffix is per file, not on `<name>`.)*
    - **The walk never follows symlinks.** It uses `symlink_metadata`, opens files with `O_NOFOLLOW`, skips and reports symlinks (ntfs3 reparse points, HFS+ symlinks), and accepts only regular files and directories. The copy re-checks with `fstat` that the opened fd is a regular file.
 5. **Deleted on the node is skipped and reported.** A file the library knows by hash and the person bin-deleted is not brought back; the plan lists them.
 6. **Resume is re-plan.** A cancelled or failed import keeps no state of its own: the next plan sees what is in the library and the inbox and offers the rest.
@@ -48,6 +48,8 @@ Proposed, 2026-12-07.
 
    - plain HFS ("hfs") is refused too: "Mac OS Standard (HFS) is too old to read; copy over the network".
    - mdma-admin takes a new request, `MountForImport`, the only way to the widened set. `Mount` (identify, recordings, sync) stays vfat and exfat. The classification (`mount_type_for`, returning a closed `MountType`) is a pure function in `removable_media`, its options a pure function in mdma-admin; a read-write mount of ntfs3 or hfsplus cannot be built.
+   - **Import and Eject through the usb source are deliberately reachable over the LAN** (the gateway forwards `Import` and `Devices::Eject`): they are read-only on the drive, a plan comes before an OK, they write only to the inbox, and they unmount only what mdma mounted. The raw admin requests below are not reachable; a per-service ACL (#199) remains the fix for the admin socket itself.
+   - An import mount must show `nosymfollow` in the mount table (Linux 5.10): mdma-admin unmounts and refuses the import mount when it does not.
    - **Removable-media admin requests are local-socket only.** The gateway refuses `ListRemovable`, `Mount`, `MountForImport`, `Unmount` and `WriteMarker` from port 5555; mdma-usb reaches mdma-admin directly. A per-service `SO_PEERCRED` ACL on the admin socket is later work (issue #199).
 10. **Power.** Recommend a powered drive or a powered hub: a bus-powered disk on the Pi's ports is the #145 lesson (undervoltage while importing).
 11. **Reuse.** `KnownFiles` and the plan logic of ADR-046's upload plan move to a shared `library_scan` component (planned) so the upload and the USB import answer "what is new" the same way. Retag facts (what to fix in tags found on the drive) come later with ADR-046 S3b.
@@ -59,9 +61,19 @@ Proposed, 2026-12-07.
 - **I2:** ntfs3 and hfsplus read-only on `MountForImport`; the APFS and Linux refusals (this ADR's amendment).
 - **I3:** session import: `ImportRequest` Plan / Start / Cancel / Status and `mdma usb import [--dry-run]`. The minimum for the tester.
 - **I4:** console Devices.
-- **I5:** node hash cache.
+- **I5:** node hash cache. *(Shipped in I3: `/metadata/usb/hash-cache.json`, keyed by file system UUID; a file whose copy did not match its cached hash is forgotten.)*
 - **I6:** `Role::Import` registration (ADR-039 §12.2).
 - **I7:** retag facts (ADR-046 S3b).
+
+## Eject (added in I3)
+
+`DevicesRequest::Eject { device }` (ADR-039 §4, implemented ahead of U2) makes a medium safe to unplug, from the CLI (`mdma usb eject`) and later the console (I4).
+
+- **Order:** stop the jobs on the medium, release every mount lease, then flush and unmount it through mdma-admin (`Unmount`, local socket only). The answer `Ejected { device, name }` means it is safe to unplug.
+- **Jobs:** a recorder import of that disk is cancelled (`cancel_and_wait`, the `CardHold` pattern); a drive import on it is cancelled (a waiting plan is given up, a running plan or copy stops at the next file or chunk), and eject waits for it to give the drive back. An import cancelled by eject ends as `Cancelled`, with nothing half-copied; resume is a new plan.
+- **Busy:** a job that does not let go within the wait (a step that cannot be interrupted, or a reader of the medium) is the typed `DevicesError::Busy { device, what }`; nothing is unmounted under it.
+- **Not done:** the USB port is not powered down after eject (later work).
+- **An import's end:** when an import ends (done, cancelled or failed) it has already unmounted the drive, and the CLI says "you can unplug <label>"; `eject` is for a drive left mounted by a plan that waits, or any other medium.
 
 ## Why
 

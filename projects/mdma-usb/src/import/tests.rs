@@ -1138,6 +1138,15 @@ fn a_status_request_during_the_import_asks_the_admin_service_for_no_mount() {
                 Arc::clone(&rig.slot),
             ),
         },
+        crate::drive_import::DriveImporter::new(
+            Arc::clone(&rig.mounts),
+            rig.table.clone(),
+            Arc::new(crate::drive_import::library::fake::FakeImportLibrary::default()),
+            Arc::clone(&rig.slot),
+            registry_dir.path().join("inbox"),
+            None,
+        ),
+        Arc::clone(&rig.control),
     );
     let answers: Arc<Mutex<Vec<Answer>>> = Arc::default();
     let seen = Arc::clone(&answers);

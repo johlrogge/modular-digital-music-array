@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use thiserror::Error;
-pub use usb_protocol::{DevicesRequest, DevicesResponse};
+pub use usb_protocol::{DevicesRequest, DevicesResponse, ImportRequest, ImportResponse};
 
 // ============================================================================
 // DownloadId newtype
@@ -184,6 +184,10 @@ pub enum SourceRequest {
     /// A request about recording a live input on the node (#177). Needs `Capability::Capture`.
     /// Answer with `SourceResponse::Capture`.
     Capture(CaptureRequest),
+
+    /// A request about importing the music of a drive (ADR-048). Needs `Capability::Import`.
+    /// Answer with `SourceResponse::Import`.
+    Import(ImportRequest),
 }
 
 /// What a `SourceRequest` is, without its arguments.
@@ -219,11 +223,12 @@ pub enum RequestKind {
     Devices,
     Recordings,
     Capture,
+    Import,
 }
 
 impl RequestKind {
     /// Every kind, in declaration order.
-    pub const ALL: [RequestKind; 26] = [
+    pub const ALL: [RequestKind; 27] = [
         RequestKind::Describe,
         RequestKind::Ping,
         RequestKind::GetQueueStatus,
@@ -250,6 +255,7 @@ impl RequestKind {
         RequestKind::Devices,
         RequestKind::Recordings,
         RequestKind::Capture,
+        RequestKind::Import,
     ];
 
     /// Requests every source answers whatever its capabilities: describing and
@@ -289,6 +295,7 @@ impl SourceRequest {
             SourceRequest::Devices(_) => RequestKind::Devices,
             SourceRequest::Recordings(_) => RequestKind::Recordings,
             SourceRequest::Capture(_) => RequestKind::Capture,
+            SourceRequest::Import(_) => RequestKind::Import,
         }
     }
 }
@@ -325,6 +332,8 @@ pub enum Capability {
     Recordings,
     /// Recording a live input on the node (`SourceRequest::Capture`).
     Capture,
+    /// Importing the music of a drive (`SourceRequest::Import`).
+    Import,
     /// A capability this build does not know.
     #[serde(other)]
     Unknown,
@@ -332,7 +341,7 @@ pub enum Capability {
 
 impl Capability {
     /// Every capability this build knows. Not `Unknown`: that is what a build does not know.
-    pub const ALL: [Capability; 10] = [
+    pub const ALL: [Capability; 11] = [
         Capability::Purchases,
         Capability::PlaylistImport,
         Capability::PlaylistSync,
@@ -343,6 +352,7 @@ impl Capability {
         Capability::Devices,
         Capability::Recordings,
         Capability::Capture,
+        Capability::Import,
     ];
 
     /// The requests this capability allows. The only definition of that mapping.
@@ -377,6 +387,7 @@ impl Capability {
             Capability::Devices => &[RequestKind::Devices],
             Capability::Recordings => &[RequestKind::Recordings],
             Capability::Capture => &[RequestKind::Capture],
+            Capability::Import => &[RequestKind::Import],
             // Their requests are defined by a follow-up ADR.
             Capability::Resolve | Capability::Search | Capability::Fetch => &[],
             Capability::Unknown => &[],
@@ -712,6 +723,9 @@ pub enum SourceResponse {
 
     /// Result of a `Capture` request.
     Capture(CaptureResponse),
+
+    /// Result of an `Import` request.
+    Import(ImportResponse),
 
     /// Error response.
     Error(SourceError),
@@ -2215,6 +2229,7 @@ mod tests {
             Devices => 23,
             Recordings => 24,
             Capture => 25,
+            Import => 26,
         }
     }
 
@@ -2256,11 +2271,12 @@ mod tests {
             | Capability::Fetch
             | Capability::Devices
             | Capability::Recordings
-            | Capability::Capture => 1,
+            | Capability::Capture
+            | Capability::Import => 1,
             // Not listed: it stands for what this build does not know.
             Capability::Unknown => 0,
         };
-        assert_eq!(Capability::ALL.iter().map(|c| count(*c)).sum::<usize>(), 10);
+        assert_eq!(Capability::ALL.iter().map(|c| count(*c)).sum::<usize>(), 11);
         assert!(!Capability::ALL.contains(&Capability::Unknown));
         let distinct: BTreeSet<_> = Capability::ALL.iter().collect();
         assert_eq!(distinct.len(), Capability::ALL.len());
@@ -2320,6 +2336,7 @@ mod tests {
             SourceRequest::Devices(DevicesRequest::ListDevices),
             SourceRequest::Recordings(RecordingsRequest::GetImportStatus),
             SourceRequest::Capture(CaptureRequest::Status),
+            SourceRequest::Import(ImportRequest::Status),
         ];
         // The variant name is the Debug text up to its first non-letter.
         let variant_name = |request: &SourceRequest| {

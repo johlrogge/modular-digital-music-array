@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 mod adopt;
 mod bin;
+mod drive_import;
 mod exclusion;
 mod handlers;
 mod hardware;
@@ -27,6 +28,7 @@ use adopt::worker::AdoptSupervisor;
 use adopt::Adopter;
 use bin::RecordingBin;
 use device_registry::RegistryStore;
+use drive_import::{DriveImporter, IpcImportLibrary};
 use exclusion::JobSlot;
 use handlers::RecordingsHandlers;
 use hardware::{Mounts, RealHardware};
@@ -94,6 +96,16 @@ struct Args {
     /// creates its directory)
     #[arg(long, default_value = "/metadata/capture/inputs.json")]
     capture_inputs: PathBuf,
+
+    /// The library's inbox: the music of an imported drive is copied to `usb/<label>/` in it,
+    /// where the library ingests it
+    #[arg(long, default_value = "/music/inbox")]
+    inbox: PathBuf,
+
+    /// The hashes of the files of drives read before (keyed by the drive's file system id), so a
+    /// drive imported again is not read in full for its plan (ADR-048 §8)
+    #[arg(long, default_value = "/metadata/usb/hash-cache.json")]
+    hash_cache: PathBuf,
 }
 
 fn main() -> Result<()> {
@@ -177,8 +189,19 @@ fn main() -> Result<()> {
         Arc::clone(&slot),
     );
 
+    // The import of a drive's music: its own connection to the library (known files, ingest), and
+    // the same job slot as every other job. The poll thread tells it when its drive goes.
+    let drive_imports = DriveImporter::new(
+        Arc::clone(&mounts),
+        table.clone(),
+        Arc::new(IpcImportLibrary::connect(&args.library_socket)?),
+        Arc::clone(&slot),
+        args.inbox,
+        Some(args.hash_cache),
+    );
     let poller = Poller::new(Arc::clone(&mounts), table.clone(), POLL_INTERVAL)
-        .with_control(Arc::clone(&control));
+        .with_control(Arc::clone(&control))
+        .with_drive_import(drive_imports.clone());
     let polling = std::thread::Builder::new()
         .name("usb-poll".into())
         .spawn(move || poller::run(poller, &SystemClock::new()))?;
@@ -213,7 +236,7 @@ fn main() -> Result<()> {
         Arc::clone(&slot),
     ));
     Arc::clone(&adopts).spawn_sweep()?;
-    let bin = RecordingBin::new(Arc::clone(&library), bin_layout, slot);
+    let bin = RecordingBin::new(Arc::clone(&library), bin_layout, Arc::clone(&slot));
     // A purge that a crash cut short is finished now, on a thread of its own: it waits for the
     // library if that is not up yet, and holds the job slot and the bin lock only while it works.
     bin.start_sweep();
@@ -224,7 +247,15 @@ fn main() -> Result<()> {
         imports,
         adopts,
     };
-    let service = UsbService::new(mounts, table, store, mint, recordings);
+    let service = UsbService::new(
+        mounts,
+        table,
+        store,
+        mint,
+        recordings,
+        drive_imports,
+        control,
+    );
 
     // This loop answers one request at a time, but nothing relies on that: what must not overlap
     // (a purge, the sweep and the restore of a binned recording) is kept apart by the job slot
