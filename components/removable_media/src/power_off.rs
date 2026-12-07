@@ -405,4 +405,161 @@ mod tests {
         let error = power_off(&paths).unwrap_err().to_string();
         assert!(error.starts_with("removing the USB device ("), "{error}");
     }
+
+    #[test]
+    fn a_usb_device_that_is_not_the_parent_of_the_remove_file_is_refused() {
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sda", "0781:5567", None, true, 1000);
+        // `remove` is a link to a file that is in the tree, but of another directory.
+        let elsewhere = sys.roots().sys.join("elsewhere-remove");
+        fs::write(&elsewhere, "").unwrap();
+        let remove = sys.remove_file("sda");
+        fs::remove_file(&remove).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &remove).unwrap();
+        match paths(&sys, "sda") {
+            Err(PowerOffRefusal::Misplaced { disk, file }) => {
+                assert_eq!(disk, name("sda"));
+                assert!(file.ends_with("elsewhere-remove"), "{file:?}");
+            }
+            other => panic!("expected Misplaced, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_remove_file_outside_sysfs_is_refused() {
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sda", "0781:5567", None, true, 1000);
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("remove");
+        fs::write(&target, "").unwrap();
+        let remove = sys.remove_file("sda");
+        fs::remove_file(&remove).unwrap();
+        std::os::unix::fs::symlink(&target, &remove).unwrap();
+        assert!(matches!(
+            paths(&sys, "sda"),
+            Err(PowerOffRefusal::Misplaced { .. })
+        ));
+    }
+
+    #[test]
+    fn a_disk_with_events_that_are_not_media_change_is_not_a_reader() {
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sda", "0781:5567", None, true, 1000);
+        // No events file at all.
+        assert!(paths(&sys, "sda").is_ok());
+        sys.set_events("sda", "eject_request");
+        assert!(paths(&sys, "sda").is_ok());
+    }
+
+    #[test]
+    fn a_missing_or_unreadable_interface_class_does_not_make_a_device_composite() {
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sda", "0781:5567", None, true, 1000);
+        let usb = sys.usb_dir("sda");
+        let name = usb.file_name().unwrap().to_string_lossy().to_string();
+        // An interface directory without a bInterfaceClass, and a plain file of the other kind.
+        fs::create_dir_all(usb.join(format!("{name}:1.1"))).unwrap();
+        fs::write(usb.join("power_note"), "x").unwrap();
+        assert!(paths(&sys, "sda").is_ok());
+    }
+
+    #[test]
+    fn a_usb_device_without_a_product_id_is_not_the_disks_own_and_the_hub_above_refuses() {
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sda", "0781:5567", None, true, 1000);
+        fs::remove_file(sys.usb_dir("sda").join("idProduct")).unwrap();
+        // The nearest complete USB device is now the root hub.
+        match paths(&sys, "sda") {
+            Err(PowerOffRefusal::Composite { class, .. }) => assert_eq!(class, "a hub"),
+            other => panic!("expected Composite, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_dangling_block_entry_does_not_keep_a_disk_from_being_powered_off() {
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sda", "0781:5567", None, true, 1000);
+        std::os::unix::fs::symlink("../devices/gone", sys.roots().sys.join("block/sdgone"))
+            .unwrap();
+        assert!(paths(&sys, "sda").is_ok());
+    }
+
+    #[test]
+    fn a_missing_scsi_delete_names_the_file_in_the_refusal() {
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sda", "0781:5567", None, true, 1000);
+        fs::remove_file(sys.delete_file("sda")).unwrap();
+        match paths(&sys, "sda") {
+            Err(PowerOffRefusal::NoSwitch { disk, file }) => {
+                assert_eq!(disk, name("sda"));
+                assert!(file.ends_with("device/delete"), "{file:?}");
+            }
+            other => panic!("expected NoSwitch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn every_refusal_says_what_is_wrong() {
+        let disk = name("sda");
+        let cases = [
+            (
+                PowerOffRefusal::NotRemovableUsb(disk.clone()),
+                "sda is not a removable USB disk",
+                false,
+            ),
+            (
+                PowerOffRefusal::NoSwitch {
+                    disk: disk.clone(),
+                    file: PathBuf::from("/x/delete"),
+                },
+                "sda has no /x/delete to write to",
+                false,
+            ),
+            (
+                PowerOffRefusal::Composite {
+                    disk: disk.clone(),
+                    class: "a hub".into(),
+                },
+                "the USB device of sda is not only a storage drive (a hub)",
+                false,
+            ),
+            (
+                PowerOffRefusal::InUse {
+                    device: disk.clone(),
+                },
+                "sda is in use by another block device",
+                false,
+            ),
+            (
+                PowerOffRefusal::Misplaced {
+                    disk: disk.clone(),
+                    file: PathBuf::from("/x/remove"),
+                },
+                "sda's /x/remove is not under its own USB device",
+                false,
+            ),
+            (
+                PowerOffRefusal::Scan("boom".into()),
+                "failed to read the removable media: boom",
+                false,
+            ),
+            (
+                PowerOffRefusal::Reader { disk: disk.clone() },
+                "sda is a card reader; it stays on the bus for the next card",
+                true,
+            ),
+            (
+                PowerOffRefusal::OtherSlot {
+                    disk: disk.clone(),
+                    other: name("sdb"),
+                },
+                "sda shares its USB device with sdb, which holds a medium",
+                true,
+            ),
+        ];
+        for (refusal, text, skip) in cases {
+            assert_eq!(refusal.to_string(), text);
+            assert_eq!(refusal.is_skip(), skip, "{text}");
+        }
+    }
 }
