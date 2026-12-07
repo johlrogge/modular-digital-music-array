@@ -11,7 +11,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -35,6 +35,9 @@ pub const STAGING_DIR: &str = ".mdma-cdj-staging";
 
 /// Written to the stick's root before the first destructive step and removed after the last.
 pub const INCOMPLETE_MARKER: &str = ".mdma-cdj-incomplete";
+/// The exact bytes of the marker; a file of that name with other content is not ours.
+const INCOMPLETE_MARKER_CONTENT: &[u8] =
+    b"MDMA is writing a CDJ export here; run again with --replace\n";
 
 /// What `build_stick` replaces, and nothing else.
 const OWNED_DIRS: [&str; 2] = ["PIONEER", "Contents"];
@@ -325,6 +328,13 @@ fn is_there(path: &Path) -> bool {
     path.symlink_metadata().is_ok()
 }
 
+/// Whether `path` is the marker MDMA writes: a regular file (not a directory, a symlink or a
+/// dangling link) with exactly [`INCOMPLETE_MARKER_CONTENT`].
+fn is_incomplete_marker(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|meta| meta.is_file())
+        && fs::read(path).is_ok_and(|bytes| bytes == INCOMPLETE_MARKER_CONTENT)
+}
+
 /// Warn when `root` is not a mount point: it is on the same device as its parent.
 fn not_a_mount_point(root: &Path) -> bool {
     let Ok(root) = root.canonicalize() else {
@@ -394,7 +404,7 @@ pub fn plan<'a>(
             .collect::<Vec<_>>()
             .join(" and ");
         let is_export = export_pdb_path().under(root).is_file();
-        let incomplete = is_there(&root.join(INCOMPLETE_MARKER));
+        let incomplete = is_incomplete_marker(&root.join(INCOMPLETE_MARKER));
         if !is_export && !incomplete {
             return Err(StickError::NotAnExport(names));
         }
@@ -457,8 +467,13 @@ pub fn plan<'a>(
     }
 
     if is_there(&root.join(STAGING_DIR)) {
+        let tense = if options.dry_run {
+            "would be removed"
+        } else {
+            "is removed"
+        };
         report.warnings.push(format!(
-            "a leftover {STAGING_DIR}/ from an earlier run is removed"
+            "a leftover {STAGING_DIR}/ from an earlier run {tense}"
         ));
     }
     Ok(Plan {
@@ -646,16 +661,30 @@ fn execute(
         .map_err(|e| StickError::Build(e.to_string()))?;
 
     // Only now does the stick change. The marker says so, until the last step is done.
+    with_marker(root, || write_stick(root, &export, &staged, report))
+}
+
+/// Write the marker and make it durable, then run `destructive`, then remove the marker.
+/// A failure of `destructive` leaves the marker and is reported as [`StickError::Incomplete`].
+fn with_marker<T>(
+    root: &Path,
+    destructive: impl FnOnce() -> Result<T, StickError>,
+) -> Result<T, StickError> {
     let marker = root.join(INCOMPLETE_MARKER);
-    fs::write(
-        &marker,
-        b"MDMA is writing a CDJ export here; run again with --replace\n",
-    )
-    .map_err(io_error(format!("cannot write {}", marker.display())))?;
-    write_stick(root, &export, &staged, report)
-        .and_then(|()| {
+    // Durable before the first deletion: a power loss must not leave a half-deleted export
+    // without the marker that says so.
+    let write = || -> io::Result<()> {
+        let file = File::create(&marker)?;
+        (&file).write_all(INCOMPLETE_MARKER_CONTENT)?;
+        file.sync_all()?;
+        sync_dir(root)
+    };
+    write().map_err(io_error(format!("cannot write {}", marker.display())))?;
+    destructive()
+        .and_then(|value| {
             fs::remove_file(&marker)
-                .map_err(io_error(format!("cannot remove {}", marker.display())))
+                .map_err(io_error(format!("cannot remove {}", marker.display())))?;
+            Ok(value)
         })
         .map_err(|e| StickError::Incomplete(Box::new(e)))
 }
@@ -705,15 +734,39 @@ fn write_stick(
     }
     // The directory entries too: a rename or a new file is not durable until its directory is.
     for dir in &synced_dirs {
-        sync_path(dir)?;
+        sync_dir(dir).map_err(io_error(format!("cannot sync {}", dir.display())))?;
     }
     Ok(())
 }
 
+/// A strict sync of a file.
 fn sync_path(path: &Path) -> Result<(), StickError> {
     File::open(path)
         .and_then(|file| file.sync_all())
         .map_err(io_error(format!("cannot sync {}", path.display())))
+}
+
+#[cfg(target_vendor = "apple")]
+const ENOTSUP: i32 = 45;
+#[cfg(not(target_vendor = "apple"))]
+const ENOTSUP: i32 = 95;
+const EINVAL: i32 = 22;
+
+/// On Apple targets `sync_all` is `F_FULLFSYNC`, which a directory on msdosfs may refuse.
+/// Refusing to sync a directory is then not a failure; anything else is.
+fn dir_sync_error_is_tolerable(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+    ) || matches!(error.raw_os_error(), Some(ENOTSUP | EINVAL))
+}
+
+/// Sync a directory, tolerating a file system that cannot. Files use the strict [`sync_path`].
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    match File::open(dir).and_then(|handle| handle.sync_all()) {
+        Err(e) if dir_sync_error_is_tolerable(&e) => Ok(()),
+        other => other,
+    }
 }
 
 #[cfg(test)]
@@ -1190,6 +1243,122 @@ mod tests {
         assert!(report.replaced);
         assert!(!root.path().join(INCOMPLETE_MARKER).exists());
         assert_eq!(read_db(root.path()).tracks().len(), 1);
+    }
+
+    #[test]
+    fn directory_sync_tolerates_only_what_a_fat_directory_may_refuse() {
+        assert!(dir_sync_error_is_tolerable(&io::Error::from(
+            io::ErrorKind::Unsupported
+        )));
+        assert!(dir_sync_error_is_tolerable(&io::Error::from(
+            io::ErrorKind::InvalidInput
+        )));
+        assert!(dir_sync_error_is_tolerable(&io::Error::from_raw_os_error(
+            ENOTSUP
+        )));
+        assert!(dir_sync_error_is_tolerable(&io::Error::from_raw_os_error(
+            EINVAL
+        )));
+        assert!(!dir_sync_error_is_tolerable(&io::Error::from(
+            io::ErrorKind::PermissionDenied
+        )));
+        assert!(!dir_sync_error_is_tolerable(&io::Error::from_raw_os_error(
+            5 // EIO
+        )));
+    }
+
+    fn not_an_export_with_marker(set_up: impl FnOnce(&Path)) {
+        let root = tempfile::tempdir().unwrap();
+        put(root.path(), &[("PIONEER/mine.txt", "users own")]);
+        set_up(&root.path().join(INCOMPLETE_MARKER));
+        let replace = StickOptions {
+            replace: true,
+            ..options()
+        };
+        let err = plan(&[], root.path(), &replace).err().unwrap();
+        assert!(matches!(err, StickError::NotAnExport(_)), "{err}");
+    }
+
+    #[test]
+    fn a_directory_named_like_the_marker_is_not_a_marker() {
+        not_an_export_with_marker(|marker| fs::create_dir(marker).unwrap());
+    }
+
+    #[test]
+    fn a_symlink_named_like_the_marker_is_not_a_marker() {
+        let target = tempfile::tempdir().unwrap();
+        let real = target.path().join("real");
+        fs::write(&real, INCOMPLETE_MARKER_CONTENT).unwrap();
+        not_an_export_with_marker(|marker| std::os::unix::fs::symlink(&real, marker).unwrap());
+    }
+
+    #[test]
+    fn a_dangling_symlink_named_like_the_marker_is_not_a_marker() {
+        not_an_export_with_marker(|marker| {
+            std::os::unix::fs::symlink("/nonexistent/mdma-marker", marker).unwrap();
+        });
+    }
+
+    #[test]
+    fn a_marker_file_with_other_content_is_not_a_marker() {
+        not_an_export_with_marker(|marker| fs::write(marker, b"something else").unwrap());
+    }
+
+    #[test]
+    fn the_exact_marker_file_is_accepted() {
+        let root = tempfile::tempdir().unwrap();
+        put(root.path(), &[("PIONEER/half.txt", "half")]);
+        fs::write(
+            root.path().join(INCOMPLETE_MARKER),
+            INCOMPLETE_MARKER_CONTENT,
+        )
+        .unwrap();
+        let replace = StickOptions {
+            replace: true,
+            ..options()
+        };
+        assert!(plan(&[], root.path(), &replace).is_ok());
+    }
+
+    #[test]
+    fn the_marker_is_on_the_stick_before_anything_is_deleted() {
+        let root = tempfile::tempdir().unwrap();
+        let seen = RefCell::new(None);
+        let result: Result<(), StickError> = with_marker(root.path(), || {
+            *seen.borrow_mut() = fs::read(root.path().join(INCOMPLETE_MARKER)).ok();
+            Ok(())
+        });
+        result.unwrap();
+        assert_eq!(
+            seen.into_inner().as_deref(),
+            Some(INCOMPLETE_MARKER_CONTENT)
+        );
+        assert!(!root.path().join(INCOMPLETE_MARKER).exists());
+    }
+
+    #[test]
+    fn a_leftover_staging_warning_says_would_in_a_dry_run_only() {
+        let warning = |dry_run: bool| {
+            let root = tempfile::tempdir().unwrap();
+            fs::create_dir_all(root.path().join(STAGING_DIR)).unwrap();
+            let options = StickOptions {
+                dry_run,
+                ..options()
+            };
+            plan(&[], root.path(), &options)
+                .unwrap()
+                .report
+                .warnings
+                .into_iter()
+                .find(|w| w.contains("leftover"))
+                .unwrap()
+        };
+        assert!(warning(true).contains("would be removed"));
+        let real = warning(false);
+        assert!(
+            real.contains("is removed") && !real.contains("would"),
+            "{real}"
+        );
     }
 
     #[test]
