@@ -1,6 +1,7 @@
 use crate::args::NoWait;
+use crate::backfill::{follow_backfill, format_identity_status, pause_between_polls};
 use crate::ctx::Ctx;
-use crate::output::{display_error, lost_contact};
+use crate::output::display_error;
 use color_eyre::Result;
 use hicli::Arg;
 use library_ipc_client::IdentityBackfillScope;
@@ -21,34 +22,6 @@ pub(crate) struct BackfillArgs {
     duration: WithDuration,
     /// Start the job and return immediately
     no_wait: NoWait,
-}
-
-const IDENTITY_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// Consecutive failed status polls before `identity backfill` stops following.
-const IDENTITY_POLL_MAX_FAILURES: u32 = 5;
-
-fn format_identity_status(status: &library_ipc_client::IdentityBackfillStatus) -> String {
-    use library_ipc_client::IdentityBackfillStatus as S;
-    let (label, p) = match status {
-        S::Idle => {
-            return "No identity backfill has run since the library service started".to_string()
-        }
-        S::Running(p) => ("Running", p),
-        S::Done(p) => ("Done", p),
-        S::Cancelled(p) => ("Cancelled", p),
-    };
-    let mut line = format!("{label} ({}): {}/{} tracks", p.scope, p.done, p.total);
-    if p.failed > 0 {
-        line.push_str(&format!(", {} failed", p.failed));
-    }
-    if p.skipped > 0 {
-        line.push_str(&format!(", {} skipped", p.skipped));
-    }
-    if let Some(err) = &p.last_error {
-        line.push_str(&format!(" (last error: {err})"));
-    }
-    line
 }
 
 /// What to tell the user when a backfill is already running. The running job keeps
@@ -79,15 +52,6 @@ fn check_duration_honoured(
         ));
     }
     Ok(())
-}
-
-/// The failure for a backfill whose status could not be polled any more.
-fn lost_contact_with_library(ctx: &Ctx, cause: &dyn std::fmt::Display) -> color_eyre::Report {
-    lost_contact(
-        "the library service",
-        cause,
-        &ctx.command("library identity status"),
-    )
 }
 
 /// Compute identity hashes (and with --duration the exact length) for tracks that lack them
@@ -130,30 +94,8 @@ pub(crate) fn backfill(args: BackfillArgs, ctx: &Ctx) -> Result<()> {
         return Ok(());
     }
 
-    let mut last_printed = String::new();
-    let mut failures = 0;
-    loop {
-        match library.identity_backfill_status() {
-            Ok(s) => {
-                failures = 0;
-                let line = format_identity_status(&s);
-                if line != last_printed {
-                    println!("{}", line);
-                    last_printed = line;
-                }
-                if !matches!(s, library_ipc_client::IdentityBackfillStatus::Running(_)) {
-                    return Ok(());
-                }
-            }
-            Err(e) => {
-                failures += 1;
-                if failures >= IDENTITY_POLL_MAX_FAILURES {
-                    return Err(lost_contact_with_library(ctx, &e));
-                }
-            }
-        }
-        std::thread::sleep(IDENTITY_POLL_INTERVAL);
-    }
+    follow_backfill(&library, &mut std::io::stdout(), &pause_between_polls, ctx)?;
+    Ok(())
 }
 
 /// Show progress of the identity-hash backfill
@@ -184,27 +126,9 @@ pub(crate) fn cancel(ctx: &Ctx) -> Result<()> {
 mod tests {
     use super::*;
 
-    use crate::test_support::{ctx_named, failure_text, parses, run_arg};
+    use crate::test_support::{failure_text, parses, run_arg};
 
     use pretty_assertions::assert_eq;
-
-    #[test]
-    fn lost_contact_says_why_and_how_to_check() {
-        assert_eq!(
-            failure_text::<()>(Err(lost_contact_with_library(
-                &ctx_named(None),
-                &"timed out"
-            ))),
-            "Lost contact with the library service (timed out); \
-             check later with 'mdma library identity status'"
-        );
-        let named = ctx_named(Some("mdma-stage2.local"));
-        assert_eq!(
-            failure_text::<()>(Err(lost_contact_with_library(&named, &"timed out"))),
-            "Lost contact with the library service (timed out); check later with \
-             'mdma --node mdma-stage2.local library identity status'"
-        );
-    }
 
     // ── identity parsing ──────────────────────────────────────────────────────
 
@@ -287,26 +211,5 @@ mod tests {
             parses(&["library", "identity", "cancel"]),
             ["library", "identity", "cancel"]
         );
-    }
-
-    #[test]
-    fn identity_status_formats_progress_failures_and_skips() {
-        use library_ipc_client::{IdentityBackfillProgress, IdentityBackfillStatus};
-        let p = IdentityBackfillProgress {
-            scope: IdentityBackfillScope::ALL,
-            total: 10,
-            done: 10,
-            failed: 2,
-            skipped: 1,
-            last_error: Some("boom".into()),
-        };
-        assert_eq!(
-            format_identity_status(&IdentityBackfillStatus::Done(p.clone())),
-            "Done (AudioHash + PcmHash + DurationMs): 10/10 tracks, 2 failed, 1 skipped (last error: boom)"
-        );
-        assert!(
-            format_identity_status(&IdentityBackfillStatus::Cancelled(p)).starts_with("Cancelled")
-        );
-        assert!(format_identity_status(&IdentityBackfillStatus::Idle).starts_with("No identity"));
     }
 }

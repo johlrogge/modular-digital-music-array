@@ -172,6 +172,11 @@ mdma library identity status
 # Find and merge duplicates; merged-away files go to /music/archive — new in 0.36.0
 mdma library dedup
 mdma library dedup --apply
+# Compute the missing audio fingerprints on the node, then merge (implies --apply).
+# The way to clean up duplicates of the same purchase that arrived two ways
+# (e.g. a Bandcamp download and an upload of its AIFF). Slow: about half a minute
+# per GB on a Pi. Run again to resume; Ctrl-C only stops following, the node carries on.
+mdma library dedup --deep
 mdma library dedup merge <winner> <loser> -y
 mdma library archive
 mdma library archive empty --yes
