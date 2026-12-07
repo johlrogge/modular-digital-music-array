@@ -209,6 +209,18 @@ async function measureTests(withCoverage: boolean) {
       if (!current) unattributed.push(line.trim());
       continue;
     }
+    // A `harness = false` cucumber binary prints no `test result:` line; its summary
+    // line ("58 scenarios (58 passed)") shows it ran to the end, so it did not crash.
+    m = line.match(/^\d+ scenarios? \((.*)\)\s*$/);
+    if (m && current) {
+      const failed = m[1].match(/(\d+) failed/);
+      if (failed) {
+        failedCrates[current] = (failedCrates[current] ?? 0) + Number(failed[1]);
+        failureReport.push(currentRunning, ...failureLines(section), "");
+      }
+      current = null;
+      continue;
+    }
     m = line.match(/^test result: \w+\. (\d+) passed/);
     if (m && current) {
       crates[current].tests += Number(m[1]);
