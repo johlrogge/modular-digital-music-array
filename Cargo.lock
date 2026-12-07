@@ -6321,6 +6321,8 @@ dependencies = [
 name = "mdma-cli"
 version = "0.55.0"
 dependencies = [
+ "audio-fixtures",
+ "audio-hash",
  "audio-metadata",
  "audio-transcoder",
  "bpaf",
@@ -6373,6 +6375,7 @@ dependencies = [
  "unicode-normalization",
  "usb-protocol",
  "uuid",
+ "waveform",
 ]
 
 [[package]]
@@ -11011,6 +11014,13 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "waveform"
+version = "0.55.0"
+dependencies = [
+ "pretty_assertions",
 ]
 
 [[package]]

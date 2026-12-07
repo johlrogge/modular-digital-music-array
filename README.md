@@ -184,6 +184,37 @@ mdma subscribe
 
 ---
 
+## Waveform envelopes for cdj-media
+
+`mdma waveform analyse` computes the waveform envelope that cdj-media writes into a CDJ stick. It
+works on local files and needs no node.
+
+```sh
+mdma waveform analyse track.aiff --out waveforms
+mdma waveform analyse *.aiff --out waveforms
+```
+
+It reads integer PCM AIFF/AIFF-C and FLAC, and writes `<DIR>/<file stem>.waveform.json` for each
+file. A file that fails is reported and the others are still done (exit code 1).
+
+- **Entries:** 150 per second. Entry `i` covers frames `floor(i*rate/150)` up to
+  `floor((i+1)*rate/150)`, and there are `ceil(frames*150/rate)` entries.
+- **`peak`:** the largest absolute sample in the window over all channels, 0 to 1 with 1 at full
+  scale.
+- **`low`, `mid`, `high`:** the same peak after splitting each channel into bands with 2nd-order
+  Butterworth filters (RBJ biquads, Q = 1/sqrt(2)): low below 200 Hz, mid 200 Hz to 2.5 kHz,
+  high above 2.5 kHz.
+- **`rms`:** `sqrt(mean(x^2))` over every sample of every channel in the window.
+- **JSON:** `format` (`mdma-waveform-envelope`), `version` (1), `source` (file name),
+  `source_sha256` (of the file's bytes), `audio_hash` (the file's AudioHash), `sample_rate`,
+  `channels`, `frames`, `per_second` (150), `crossovers_hz` (`[200, 2500]`), and the five planes
+  (`peak`, `low`, `mid`, `high`, `rms`), rounded to 4 decimals.
+
+The analysis is the `waveform` component (`components/waveform`): pure, with no file I/O and no
+decoder, so a track can be fed in chunks.
+
+---
+
 ## Mac network drive (optional `mdma-share` plugin)
 
 Install `mdma-share` from the console's Updates page (Optional plugins). It runs a small Samba

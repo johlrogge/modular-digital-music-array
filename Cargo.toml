@@ -73,6 +73,7 @@ members = [
     "components/track_matcher",
     "components/usb_protocol",
     "components/wav_parts",
+    "components/waveform",
     "components/wifi_config",
     "bases/bdd-runner",
     "bases/bevy-app",
@@ -178,6 +179,7 @@ track-formatter = { path = "components/track_formatter" }
 track-matcher = { path = "components/track_matcher" }
 usb-protocol = { path = "components/usb_protocol" }
 wav-parts = { path = "components/wav_parts" }
+waveform = { path = "components/waveform" }
 wifi-config = { path = "components/wifi_config" }
 askama = "0.12"
 assert_matches = "1.5"
