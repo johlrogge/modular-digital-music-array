@@ -138,7 +138,7 @@ Proposed, 2026-11-30 (architect draft, revised the same day to Joakim's reframin
    - `Mount { device, mode: ReadOnly | ReadWrite }` answers `Mounted { path }`. It is idempotent for the same mode, and the mode changes only after an `Unmount`;
    - `Unmount { device }` flushes and unmounts.
 
-   mdma-admin checks every device itself (USB bus in sysfs, vfat or exfat, medium present).
+   mdma-admin checks every device itself (USB bus in sysfs, vfat or exfat, medium present). **Amended 2026-12-07 (ADR-048):** `MountForImport { device }` is a fourth request; for it alone the filesystems widen to NTFS (`ntfs3`) and HFS+ (`hfsplus`), read-only. These requests are reachable on the local admin socket only: the gateway refuses them.
 2. **The mount point is `/run/mdma-usb/<kernel device>`** (for example `sda1`), mounted `nosuid,nodev,noexec` and readable by group `mdma`. It is not keyed by UUID: two DR-40X cards attached at once share one. **Amended 2026-12-01 (slice 1b):** the root was `/run/mdma/usb`, but `/run/mdma` is owned by `mdma`, which could swap `/run/mdma/usb/<name>` for a symlink and steer a root mount over `/etc`. The root is now `/run/mdma-usb`, root-owned directly under root-owned `/run`; see the amendment at the end of this ADR.
 3. **Read-only by default.** `ReadWrite` is used only for:
    - the registration marker (§2.4);
@@ -376,12 +376,14 @@ Proposed, 2026-11-30 (architect draft, revised the same day to Joakim's reframin
 ### 12. Other roles (planned shape, not in the first slice)
 
 1. **PlayerSync** (ADR-019): the stick profile becomes the role's configuration in the registry, and the sync state stays in the stick's manifest. It writes no facts.
-2. **ImportSource:** new audio on a registered medium is offered, or later auto-copied, to `/music/inbox/usb/<device-id>/` (ADR-019 §7). The ingest names `mdma-usb` as the writer, so `writes` gains `library`.
+2. **ImportSource:** new audio on a registered medium is offered, or later auto-copied, to `/music/inbox/usb/<device-id>/` (ADR-019 §7). The ingest names `mdma-usb` as the writer, so `writes` gains `library`. **Amended 2026-12-07 (ADR-048):** a registered import keeps `<device-id>`; a one-off session import (§12.3), which has no id, uses a sanitized `<name>` (ADR-048 §4).
 3. **Session bindings. Decided** (2026-11-30): guest sticks are forgotten after unplug. Session bindings cover temporary use without registration: guest play (ADR-019 §11) and import once.
    - `Binding::{Registered(Registration), Session(SessionRole)}`. `SessionRole` holds only read-only roles, so a session binding cannot write by construction.
    - It lasts one insertion and is held in memory. Nothing goes to the medium, the registry or facts.
    - A guest medium's listing is served live by mdma-usb. That is an exception to ADR-038 §5, justified because the content exists only while it is inserted.
    - Its playback variant and whether its plays are recorded are decided with that role.
+
+See ADR-048: the one-off session import of a drive (and the NTFS and HFS+ read-only mounts it needs) is the first use of the session binding above.
 
 ### 13. Order of work
 
@@ -418,7 +420,7 @@ New source request types then need no gateway deploy, and `Capability::Unknown` 
    - `Unmount` uses `umount2(target, UMOUNT_NOFOLLOW)`.
    - The admin service also refuses: a medium whose `diskseq` changed while the mount ran (it is unmounted again), a device with anything stacked on it (`holders/`), and a device whose disk has a part mounted outside the mount root.
    - Mounts are `ro,nosuid,nodev,noexec`, `fmask=0337`, `dmask=0227`, `time_offset=0`, with `iocharset=utf8` (exFAT) or `utf8` (FAT).
-   - **Residual attack surface:** auto-mounting a stranger's stick hands its filesystem to the kernel's exFAT/FAT driver. `ro,nosuid,nodev,noexec` stops the medium acting through the mount, but not a bug in the parser, which is why only vfat and exfat are mounted, only read-only, and only after the checks above. A parser bug in those drivers is the exposure that remains, and it is accepted.
+   - **Residual attack surface:** auto-mounting a stranger's stick hands its filesystem to the kernel's exFAT/FAT driver. `ro,nosuid,nodev,noexec` stops the medium acting through the mount, but not a bug in the parser, which is why only vfat and exfat are mounted, only read-only, and only after the checks above. A parser bug in those drivers is the exposure that remains, and it is accepted. **Amended 2026-12-07 (ADR-048):** an explicit import (`MountForImport`) also hands the drive to the kernel's `ntfs3` and `hfsplus` drivers, read-only and after the same checks; the risk of a parser bug in those two is accepted too, for that one act. Identify, plug-in, recordings and sync still mount vfat and exfat only.
 2. **Measured facts about the recorder (R1).**
    - **A split is told by the size of the `data` chunk, not of the file:** a full part has exactly 2,146,404,096 B of audio. A file edited afterwards (a trailing `cue ` chunk) is bigger and its audio is not.
    - **An edited file is one with chunks after its audio.** Its modification time is ignored: the edit changed it (260309_0094.wav's is two days late).

@@ -5,8 +5,8 @@
 //! a [`KernelName`], which cannot hold a separator or a dot. Everything else is decided here:
 //!
 //! - the device must be in a fresh sysfs scan (so removable, behind a USB bus, with a medium),
-//!   carry vfat or exfat, have nothing stacked on it and have no part of its disk mounted
-//!   elsewhere;
+//!   carry vfat or exfat (an explicit import, [`Purpose::Import`], also NTFS and HFS+, ADR-048),
+//!   have nothing stacked on it and have no part of its disk mounted elsewhere;
 //! - the source is `/dev/<name>` and the mount point `<root>/<name>`, both built from the checked
 //!   name;
 //! - the mount root is `/run/mdma-usb`, **root-owned directly under root-owned `/run`**, so no
@@ -24,7 +24,7 @@ use admin_ipc_protocol::{AdminRequest, AdminResponse};
 use device_registry::write_marker as write_marker_file;
 use removable_media::{
     mount_point, parse_mounts, scan, validate_mountable, DiskSeq, KernelName, MountEntry,
-    MountMode, MountState, RemovableDevice, Roots,
+    MountIntent, MountMode, MountState, MountType, RemovableDevice, Roots,
 };
 use std::collections::HashMap;
 use std::fs;
@@ -72,10 +72,12 @@ pub struct RemovableEnv {
     pub owner_uid: u32,
     /// The group that can read what is mounted.
     pub gid: u32,
+    /// The `mdma` user. Only an HFS+ import mount is owned by it (see [`mount_data`]).
+    pub uid: u32,
 }
 
 impl RemovableEnv {
-    pub fn system(gid: u32) -> Self {
+    pub fn system(uid: u32, gid: u32) -> Self {
         Self {
             roots: Roots::system(),
             proc_mounts: PathBuf::from("/proc/mounts"),
@@ -83,6 +85,7 @@ impl RemovableEnv {
             mount_root: PathBuf::from("/run/mdma-usb"),
             owner_uid: 0,
             gid,
+            uid,
         }
     }
 }
@@ -90,12 +93,13 @@ impl RemovableEnv {
 /// The system calls that mount and unmount. A trait so tests mount nothing.
 pub trait Mounter {
     /// Mount `source` at `target` as `fs_type` in `mode`, `nosuid,nodev,noexec`, readable by
-    /// `gid` and by nobody else.
+    /// `gid` and by nobody else. `uid` is the `mdma` user, used only where [`mount_data`] says.
     fn mount(
         &self,
         source: &Path,
         target: &Path,
-        fs_type: &str,
+        fs_type: MountType,
+        uid: u32,
         gid: u32,
         mode: MountMode,
     ) -> io::Result<()>;
@@ -131,20 +135,43 @@ fn c_path(path: &Path) -> io::Result<std::ffi::CString> {
 /// writable. Either way timestamps are read as the wall clock they were written as
 /// (`time_offset=0`), whatever the node's own time zone says, which is what the recorder's
 /// readings need (ADR-039 §6.4).
-pub fn mount_data(fs_type: &str, gid: u32, mode: MountMode) -> String {
-    let charset = if fs_type == "vfat" {
-        "utf8"
-    } else {
-        "iocharset=utf8"
-    };
-    match mode {
-        MountMode::ReadOnly => {
-            format!("uid=0,gid={gid},fmask=0337,dmask=0227,{charset},time_offset=0")
-        }
-        MountMode::ReadWrite => {
-            format!("uid=0,gid=0,fmask=0177,dmask=0077,{charset},time_offset=0")
-        }
+///
+/// Each driver gets only the options it knows (an unknown option fails the mount):
+/// - vfat and exfat: `fmask`, `dmask` and `time_offset`; vfat spells the charset `utf8`;
+/// - ntfs3 (import): `fmask`, `dmask` and `iocharset`, no `time_offset`;
+/// - hfsplus (import): one `umask` for files and directories, and `nls`. A Mac stores an owner and
+///   a mode on every file, and the stored mode is always kept (`umask` only fills in what the
+///   drive leaves empty). On kernels with `HFSPLUS_SB_UID`/`HFSPLUS_SB_GID`, an explicit `uid=`
+///   or `gid=` overrides the stored owner on every inode. This mount relies on that: owned by the
+///   `mdma` user (`uid`) instead of root, a Mac `0600` or `0700` entry is readable through its
+///   owner bits. If the node's kernel does not override, such entries read as unreadable (and the
+///   plan says so). The mount is still `ro,nosuid,nodev,noexec`. **Verify on the node's kernel
+///   (ADR-048 slice I0).**
+///
+/// `None` for a read-write mount of a driver that is import-only: it is refused, so it cannot be
+/// made.
+pub fn mount_data(fs_type: MountType, uid: u32, gid: u32, mode: MountMode) -> Option<String> {
+    if mode == MountMode::ReadWrite && !fs_type.may_write() {
+        return None;
     }
+    let (owner_gid, fmask, dmask) = match mode {
+        MountMode::ReadOnly => (gid, "0337", "0227"),
+        MountMode::ReadWrite => (0, "0177", "0077"),
+    };
+    Some(match fs_type {
+        MountType::Vfat => {
+            format!("uid=0,gid={owner_gid},fmask={fmask},dmask={dmask},utf8,time_offset=0")
+        }
+        MountType::Exfat => format!(
+            "uid=0,gid={owner_gid},fmask={fmask},dmask={dmask},iocharset=utf8,time_offset=0"
+        ),
+        MountType::Ntfs3 => {
+            format!("uid=0,gid={owner_gid},fmask={fmask},dmask={dmask},iocharset=utf8")
+        }
+        // The directory mask also gives files 0440: a file starts from 0666, a directory from
+        // 0777.
+        MountType::Hfsplus => format!("uid={uid},gid={owner_gid},umask={dmask},nls=utf8"),
+    })
 }
 
 /// The mount flags for `mode`: never `exec`, never a device or a setuid file; read-only unless
@@ -162,16 +189,21 @@ impl Mounter for SystemMounter {
         &self,
         source: &Path,
         target: &Path,
-        fs_type: &str,
+        fs_type: MountType,
+        uid: u32,
         gid: u32,
         mode: MountMode,
     ) -> io::Result<()> {
+        let data = mount_data(fs_type, uid, gid, mode).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{fs_type} is never mounted read-write"),
+            )
+        })?;
         let source = c_path(source)?;
         let target = c_path(target)?;
-        let fs_type_c = std::ffi::CString::new(fs_type)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad filesystem type"))?;
-        let data =
-            std::ffi::CString::new(mount_data(fs_type, gid, mode)).expect("no NUL in mount data");
+        let fs_type_c = std::ffi::CString::new(fs_type.as_str()).expect("no NUL in a type name");
+        let data = std::ffi::CString::new(data).expect("no NUL in mount data");
         let flags = mount_flags(mode);
         // SAFETY: every pointer is a NUL-terminated string that outlives the call.
         let rc = unsafe {
@@ -240,6 +272,9 @@ pub fn handle(
                 mount(env, mounter, pins, &device, Purpose::Read)
             };
             logged_refusal(&device, response)
+        }
+        AdminRequest::MountForImport { device } => {
+            logged_refusal(&device, mount(env, mounter, pins, &device, Purpose::Import))
         }
         AdminRequest::Unmount { device } => unmount(env, mounter, pins, &device),
         AdminRequest::WriteMarker {
@@ -357,14 +392,24 @@ fn prepare_point(env: &RemovableEnv, point: &Path) -> Result<(), String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Purpose {
     Read,
+    /// An explicit import of the medium's music: read-only, and the only purpose that widens the
+    /// filesystems to NTFS and HFS+ (ADR-048).
+    Import,
     WriteMarker,
 }
 
 impl Purpose {
     fn mode(self) -> MountMode {
         match self {
-            Purpose::Read => MountMode::ReadOnly,
+            Purpose::Read | Purpose::Import => MountMode::ReadOnly,
             Purpose::WriteMarker => MountMode::ReadWrite,
+        }
+    }
+
+    fn intent(self) -> MountIntent {
+        match self {
+            Purpose::Import => MountIntent::Import,
+            Purpose::Read | Purpose::WriteMarker => MountIntent::Standard,
         }
     }
 }
@@ -374,9 +419,10 @@ impl Purpose {
 fn validate(
     env: &RemovableEnv,
     name: &KernelName,
-) -> Result<(RemovableDevice, &'static str), AdminResponse> {
+    intent: MountIntent,
+) -> Result<(RemovableDevice, MountType), AdminResponse> {
     let devices = scan_with_mounts(env).map_err(error)?;
-    validate_mountable(&devices, name, &env.mount_root)
+    validate_mountable(&devices, name, &env.mount_root, intent)
         .map(|(device, fs_type)| (device.clone(), fs_type))
         .map_err(|refusal| error(refusal.to_string()))
 }
@@ -388,7 +434,7 @@ fn mount(
     name: &KernelName,
     purpose: Purpose,
 ) -> AdminResponse {
-    match validate(env, name) {
+    match validate(env, name, purpose.intent()) {
         Ok((device, fs_type)) => {
             mount_validated(env, mounter, pins, name, purpose, &device, fs_type)
         }
@@ -405,7 +451,7 @@ fn mount_validated(
     name: &KernelName,
     purpose: Purpose,
     device: &RemovableDevice,
-    fs_type: &str,
+    fs_type: MountType,
 ) -> AdminResponse {
     let mode = purpose.mode();
     let point = mount_point(&env.mount_root, name);
@@ -450,9 +496,16 @@ fn mount_validated(
         return error(message);
     }
     let pinned = device.diskseq;
-    if let Err(e) = mounter.mount(&source_of(env, name), &point, fs_type, env.gid, mode) {
+    if let Err(e) = mounter.mount(
+        &source_of(env, name),
+        &point,
+        fs_type,
+        env.uid,
+        env.gid,
+        mode,
+    ) {
         let _ = fs::remove_dir(&point);
-        return error(format!("failed to mount {name}: {e}"));
+        return error(mount_failure(name, fs_type, &e));
     }
     // The medium may have been swapped while the mount ran: the same name, another card.
     let same_medium = scan(&env.roots).is_ok_and(|now| {
@@ -470,8 +523,24 @@ fn mount_validated(
     if let Some(diskseq) = pinned {
         pins.pin(name, diskseq);
     }
-    tracing::info!(device = %name, path = %point.display(), fs_type, ?mode, "mounted");
+    tracing::info!(device = %name, path = %point.display(), %fs_type, ?mode, "mounted");
     AdminResponse::Mounted { path: point }
+}
+
+/// What a failed mount says. The two import drivers fail in ways a person can act on: no driver
+/// in the kernel, and an NTFS volume Windows left dirty.
+fn mount_failure(name: &KernelName, fs_type: MountType, error: &io::Error) -> String {
+    match (fs_type, error.raw_os_error()) {
+        (MountType::Ntfs3 | MountType::Hfsplus, Some(libc::ENODEV)) => {
+            format!("the node's kernel has no {fs_type} driver")
+        }
+        (MountType::Ntfs3, Some(libc::EINVAL)) => format!(
+            "failed to mount {name}: Windows may not have shut this drive down cleanly (Fast \
+             Startup or hibernation): shut the PC down fully (Shift + Shut down) or use Safely \
+             Remove, then try again"
+        ),
+        _ => format!("failed to mount {name}: {error}"),
+    }
 }
 
 /// Write the registration marker to `name`, if the medium in it is the one the client listed
@@ -488,7 +557,7 @@ fn write_marker(
     id: DeviceId,
     expected: DiskSeq,
 ) -> AdminResponse {
-    let (device, fs_type) = match validate(env, name) {
+    let (device, fs_type) = match validate(env, name, Purpose::WriteMarker.intent()) {
         Ok(found) => found,
         Err(refusal) => return refusal,
     };
@@ -590,6 +659,8 @@ mod tests {
         proc_mounts: PathBuf,
         calls: RefCell<Vec<String>>,
         fail_mount: bool,
+        /// The mount fails with this errno.
+        fail_errno: Cell<Option<i32>>,
         /// A plain unmount finds the mount busy (a detach still works).
         unmount_busy: Cell<bool>,
         /// Nothing unmounts it.
@@ -603,7 +674,8 @@ mod tests {
             &self,
             source: &Path,
             target: &Path,
-            fs_type: &str,
+            fs_type: MountType,
+            uid: u32,
             gid: u32,
             mode: MountMode,
         ) -> io::Result<()> {
@@ -612,10 +684,13 @@ mod tests {
                 MountMode::ReadWrite => "rw",
             };
             self.calls.borrow_mut().push(format!(
-                "mount {} {} {fs_type} gid={gid} {access}",
+                "mount {} {} {fs_type} uid={uid} gid={gid} {access}",
                 source.display(),
                 target.display()
             ));
+            if let Some(errno) = self.fail_errno.get() {
+                return Err(io::Error::from_raw_os_error(errno));
+            }
             if self.fail_mount {
                 return Err(io::Error::other("no such filesystem driver"));
             }
@@ -694,12 +769,14 @@ mod tests {
             // The tests are not root: they say who they are.
             owner_uid: fs::metadata(dir.path()).unwrap().uid(),
             gid: 977,
+            uid: 976,
         };
         fs::write(&env.proc_mounts, "proc /proc proc rw 0 0\n").unwrap();
         let mounter = FakeMounter {
             proc_mounts: env.proc_mounts.clone(),
             calls: RefCell::new(Vec::new()),
             fail_mount,
+            fail_errno: Cell::new(None),
             unmount_busy: Cell::new(false),
             unmount_fails: Cell::new(false),
             during_mount: RefCell::new(None),
@@ -784,7 +861,7 @@ mod tests {
         assert_eq!(
             fx.calls(),
             [format!(
-                "mount /dev/sda1 {} exfat gid=977 ro",
+                "mount /dev/sda1 {} exfat uid=976 gid=977 ro",
                 fx.point("sda1").display()
             )]
         );
@@ -1088,26 +1165,169 @@ mod tests {
     fn mount_data_is_per_filesystem_read_only_for_the_group_and_wall_clock() {
         let ro = MountMode::ReadOnly;
         assert_eq!(
-            mount_data("exfat", 977, ro),
+            mount_data(MountType::Exfat, 976, 977, ro).unwrap(),
             "uid=0,gid=977,fmask=0337,dmask=0227,iocharset=utf8,time_offset=0"
         );
         assert_eq!(
-            mount_data("vfat", 977, ro),
+            mount_data(MountType::Vfat, 976, 977, ro).unwrap(),
             "uid=0,gid=977,fmask=0337,dmask=0227,utf8,time_offset=0"
         );
+    }
+
+    #[test]
+    fn ntfs3_and_hfsplus_get_only_the_options_their_drivers_know() {
+        let ro = MountMode::ReadOnly;
+        // ntfs3 has fmask and dmask but no time_offset; hfsplus has one umask and `nls`.
+        assert_eq!(
+            mount_data(MountType::Ntfs3, 976, 977, ro).unwrap(),
+            "uid=0,gid=977,fmask=0337,dmask=0227,iocharset=utf8"
+        );
+        // HFS+ alone is owned by the mdma user, so a Mac's 0600 files are readable by it.
+        assert_eq!(
+            mount_data(MountType::Hfsplus, 976, 977, ro).unwrap(),
+            "uid=976,gid=977,umask=0227,nls=utf8"
+        );
+    }
+
+    /// An attached drive with filesystem `id` at `sdg`.
+    fn drive_with(fx: &Fixture, id: &str) {
+        let dev = fx.sys.usb_disk("sdg", "0781:5567", None, true, 1000);
+        fx.sys.filesystem(&dev, id, None, None);
+    }
+
+    fn import(fx: &Fixture, device: &str) -> AdminResponse {
+        fx.ask(AdminRequest::MountForImport {
+            device: name(device),
+        })
+    }
+
+    #[test]
+    fn an_import_mounts_ntfs_and_hfs_plus_read_only_with_the_nodes_ids() {
+        for (id, fs_type) in [("ntfs", "ntfs3"), ("hfsplus", "hfsplus")] {
+            let fx = fixture(false);
+            drive_with(&fx, id);
+            assert_eq!(
+                import(&fx, "sdg"),
+                AdminResponse::Mounted {
+                    path: fx.point("sdg")
+                }
+            );
+            assert_eq!(
+                fx.calls(),
+                [format!(
+                    "mount /dev/sdg {} {fs_type} uid=976 gid=977 ro",
+                    fx.point("sdg").display()
+                )]
+            );
+        }
+    }
+
+    #[test]
+    fn an_import_refuses_apfs_without_mounting() {
+        let fx = fixture(false);
+        drive_with(&fx, "apfs");
+        let message = refused(import(&fx, "sdg"));
+        assert!(message.starts_with("sdg: APFS drives can't be read on the node"));
+        assert!(fx.calls().is_empty());
+    }
+
+    #[test]
+    fn a_plain_mount_and_the_marker_write_refuse_ntfs_and_hfs_plus_and_mount_nothing() {
+        for id in ["ntfs", "hfsplus"] {
+            let fx = fixture(false);
+            drive_with(&fx, id);
+            assert_eq!(
+                refused(fx.mount("sdg")),
+                format!("sdg has {id}; only vfat and exfat are mounted")
+            );
+            let marker = fx.ask(AdminRequest::WriteMarker {
+                device: name("sdg"),
+                device_id: "67e55044-10b1-426f-9247-bb680e5fe0c8".parse().unwrap(),
+                diskseq: DiskSeq::new(1),
+            });
+            assert_eq!(
+                refused(marker),
+                format!("sdg has {id}; only vfat and exfat are mounted")
+            );
+            assert!(fx.calls().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_plain_mount_of_an_imported_drive_is_refused_and_unmounts_nothing() {
+        let fx = fixture(false);
+        drive_with(&fx, "ntfs");
+        import(&fx, "sdg");
+        let message = refused(fx.mount("sdg"));
+        assert_eq!(message, "sdg has ntfs; only vfat and exfat are mounted");
+        assert_eq!(fx.calls().len(), 1, "{:?}", fx.calls());
+    }
+
+    #[test]
+    fn importing_twice_mounts_once() {
+        let fx = fixture(false);
+        drive_with(&fx, "ntfs");
+        let first = import(&fx, "sdg");
+        assert_eq!(import(&fx, "sdg"), first);
+        assert_eq!(fx.calls().len(), 1, "{:?}", fx.calls());
+    }
+
+    #[test]
+    fn import_mount_failures_the_person_can_act_on_are_explained() {
+        let cases = [
+            (
+                "ntfs",
+                libc::ENODEV,
+                "the node's kernel has no ntfs3 driver",
+            ),
+            (
+                "hfsplus",
+                libc::ENODEV,
+                "the node's kernel has no hfsplus driver",
+            ),
+            (
+                "ntfs",
+                libc::EINVAL,
+                "failed to mount sdg: Windows may not have shut this drive down cleanly (Fast \
+                 Startup or hibernation): shut the PC down fully (Shift + Shut down) or use \
+                 Safely Remove, then try again",
+            ),
+        ];
+        for (id, errno, expected) in cases {
+            let fx = fixture(false);
+            drive_with(&fx, id);
+            fx.mounter.fail_errno.set(Some(errno));
+            assert_eq!(refused(import(&fx, "sdg")), expected);
+        }
+        // EINVAL on HFS+ says nothing about Windows.
+        let fx = fixture(false);
+        drive_with(&fx, "hfsplus");
+        fx.mounter.fail_errno.set(Some(libc::EINVAL));
+        assert!(refused(import(&fx, "sdg")).starts_with("failed to mount sdg: "));
+        assert!(!refused(import(&fx, "sdg")).contains("Windows"));
     }
 
     #[test]
     fn a_writable_mount_is_root_only_whatever_group_was_asked_for() {
         let rw = MountMode::ReadWrite;
         assert_eq!(
-            mount_data("exfat", 977, rw),
+            mount_data(MountType::Exfat, 976, 977, rw).unwrap(),
             "uid=0,gid=0,fmask=0177,dmask=0077,iocharset=utf8,time_offset=0"
         );
         assert_eq!(
-            mount_data("vfat", 977, rw),
+            mount_data(MountType::Vfat, 976, 977, rw).unwrap(),
             "uid=0,gid=0,fmask=0177,dmask=0077,utf8,time_offset=0"
         );
+    }
+
+    #[test]
+    fn a_writable_ntfs_or_hfs_plus_mount_is_refused() {
+        for import_only in [MountType::Ntfs3, MountType::Hfsplus] {
+            assert_eq!(
+                mount_data(import_only, 976, 977, MountMode::ReadWrite),
+                None
+            );
+        }
     }
 
     #[test]
@@ -1270,7 +1490,10 @@ mod tests {
         assert_eq!(
             fx.calls(),
             [
-                format!("mount /dev/sda1 {} exfat gid=977 rw", point.display()),
+                format!(
+                    "mount /dev/sda1 {} exfat uid=976 gid=977 rw",
+                    point.display()
+                ),
                 format!("unmount {}", point.display()),
             ]
         );
@@ -1429,6 +1652,11 @@ mod tests {
     fn only_a_write_marker_purpose_means_read_write() {
         assert_eq!(Purpose::Read.mode(), MountMode::ReadOnly);
         assert_eq!(Purpose::WriteMarker.mode(), MountMode::ReadWrite);
+        assert_eq!(Purpose::Import.mode(), MountMode::ReadOnly);
+        // Only an import widens the filesystems.
+        assert_eq!(Purpose::Import.intent(), MountIntent::Import);
+        assert_eq!(Purpose::Read.intent(), MountIntent::Standard);
+        assert_eq!(Purpose::WriteMarker.intent(), MountIntent::Standard);
     }
 
     #[test]
