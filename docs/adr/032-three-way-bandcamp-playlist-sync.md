@@ -153,3 +153,7 @@ Seen on stage2: `chill-openers` was binned, its link stayed in `playlist-links.j
 - **Base stored as a fact.** Rejected for now: playlists are not fact entities, and base is in Bandcamp-ID space. Revisit when playlists become facts (§5.3).
 - **A scheduled sync.** Rejected: a sync changes the playlist the user is looking at, so it runs only when the user asks.
 - **A Bandcamp-specific merge.** Rejected: the rules are about sequences, not Bandcamp. A generic `sequence_merge` can be property-tested alone and reused for the outbox.
+
+## Amendment 2026-12-07
+
+`match_source_playlist` follows ADR-047. A Bandcamp item whose artist finds no library track may match a library track that has no artist, by exact title and confirmed duration only; that match enters the match cache like any other.
