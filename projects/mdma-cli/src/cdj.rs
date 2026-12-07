@@ -12,10 +12,11 @@ use std::path::PathBuf;
 use bpaf::Parser;
 use chrono::Datelike;
 use color_eyre::Result;
-use hicli::Arg;
+use hicli::{Arg, Choice};
 use library_ipc_client::ContentHash;
 use pioneer_export::{
-    build_stick, plan, Day, FsPolicy, Probes, StageError, StickOptions, StickPlaylist, StickTrack,
+    build_stick, plan, Day, FsPolicy, KeyNotation, Probes, StageError, StickOptions, StickPlaylist,
+    StickTrack,
 };
 
 use crate::args::{DryRun, PlaylistArg};
@@ -40,6 +41,40 @@ pub(crate) struct ReplaceStick(pub bool);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Arg)]
 #[arg(long = "no-waveforms")]
 pub(crate) struct NoWaveforms(pub bool);
+
+/// How keys are spelled on the stick
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Choice)]
+pub(crate) enum KeyNotationChoice {
+    /// 8A, 8B (default)
+    Camelot,
+    /// Letters with flats: Abm, Bb
+    Standard,
+    /// 6m, 1d
+    #[choice(name = "open-key")]
+    OpenKey,
+}
+
+impl KeyNotationChoice {
+    fn notation(self) -> KeyNotation {
+        match self {
+            Self::Camelot => KeyNotation::Camelot,
+            Self::Standard => KeyNotation::Standard,
+            Self::OpenKey => KeyNotation::OpenKey,
+        }
+    }
+}
+
+/// How keys are spelled on the stick: camelot, standard or open-key (default: camelot)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Arg)]
+#[arg(long = "key-notation", metavar = "NOTATION")]
+pub(crate) struct KeyNotationOpt(Option<KeyNotationChoice>);
+
+impl KeyNotationOpt {
+    fn notation(self) -> KeyNotation {
+        self.0
+            .map_or_else(KeyNotation::default, KeyNotationChoice::notation)
+    }
+}
 
 /// MDMA playlists to put on the stick, in order; each becomes a playlist at the stick's root
 #[derive(Debug, Clone, PartialEq, Eq, Arg)]
@@ -70,6 +105,7 @@ pub(crate) struct StickArgs {
     pub(crate) replace: ReplaceStick,
     pub(crate) dry_run: DryRun,
     pub(crate) no_waveforms: NoWaveforms,
+    pub(crate) key_notation: KeyNotationOpt,
     pub(crate) playlists: StickPlaylists,
 }
 
@@ -91,7 +127,9 @@ fn today() -> Day {
 /// (at most 48 kHz, 16 or 24 bits; lossy sources are 16-bit); a track of another rate, such as
 /// 32 kHz, is skipped and reported. Waveforms are computed from the audio written to the stick
 /// (one more read of each file; --no-waveforms keeps them flat, which is faster); a track whose
-/// analysis fails gets a flat one and the summary says how many. There is no artwork yet.
+/// analysis fails gets a flat one and the summary says how many. Keys are written as Camelot
+/// (8A) unless --key-notation says standard (Abm) or open-key (6m); the summary names the
+/// notation used. There is no artwork yet.
 ///
 /// A stick that already holds an export is only replaced with --replace, and only its PIONEER/
 /// and Contents/ folders are touched (a Contents/ that is no export is never deleted); the
@@ -113,6 +151,7 @@ pub(crate) fn stick(args: StickArgs, ctx: &Ctx) -> Result<()> {
         replace: ReplaceStick(replace),
         dry_run: DryRun(dry_run),
         no_waveforms: NoWaveforms(no_waveforms),
+        key_notation,
         playlists: StickPlaylists(names),
     } = args;
     let library = ctx.node().library()?;
@@ -182,6 +221,7 @@ pub(crate) fn stick(args: StickArgs, ctx: &Ctx) -> Result<()> {
         today: today(),
         probes: Probes::system(),
         waveforms: !no_waveforms,
+        key_notation: key_notation.notation(),
     };
     // The preflight first, and what it found shown before anything is downloaded.
     let planned = plan(&selection, &mount, &options)?;
@@ -252,6 +292,55 @@ mod tests {
 
         let flat = run_arg::<StickArgs>(&["set-1", "--to", "/mnt/cdj", "--no-waveforms"]).unwrap();
         assert!(flat.no_waveforms.0);
+    }
+
+    #[test]
+    fn the_key_notation_defaults_to_camelot_and_takes_each_value() {
+        let notation = |flags: &[&str]| {
+            let mut all = vec!["set-1", "--to", "/mnt/cdj"];
+            all.extend_from_slice(flags);
+            run_arg::<StickArgs>(&all).unwrap().key_notation.notation()
+        };
+        assert_eq!(notation(&[]), KeyNotation::Camelot);
+        assert_eq!(
+            notation(&["--key-notation", "camelot"]),
+            KeyNotation::Camelot
+        );
+        assert_eq!(
+            notation(&["--key-notation", "standard"]),
+            KeyNotation::Standard
+        );
+        assert_eq!(
+            notation(&["--key-notation", "open-key"]),
+            KeyNotation::OpenKey
+        );
+        assert!(
+            run_arg::<StickArgs>(&["set-1", "--to", "/mnt/cdj", "--key-notation", "solfege"])
+                .is_err()
+        );
+        usage_error(&[
+            "cdj",
+            "stick",
+            "set",
+            "--to",
+            "/mnt/cdj",
+            "--key-notation",
+            "solfege",
+        ]);
+    }
+
+    #[test]
+    fn the_help_names_the_key_notation_and_its_default() {
+        let text = help(&["cdj", "stick", "--help"]);
+        for want in [
+            "--key-notation",
+            "camelot",
+            "standard",
+            "open-key",
+            "default: camelot",
+        ] {
+            assert!(text.contains(want), "{want}: {text}");
+        }
     }
 
     #[test]

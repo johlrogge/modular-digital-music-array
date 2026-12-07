@@ -30,6 +30,7 @@ use thiserror::Error;
 
 use crate::aiff_pcm::AiffAudio;
 use crate::analysis::{envelope_of, WaveformError};
+use crate::key::KeyNotation;
 use crate::mapping::{export_date, map_track};
 use crate::model::{Day, SkipReason, Skipped, StickPlaylist, StickTrack};
 
@@ -94,6 +95,8 @@ pub struct StickOptions {
     /// Analyse each staged file into a waveform envelope (one more read of the file); without,
     /// every waveform is flat.
     pub waveforms: bool,
+    /// How the keys are spelled on the stick.
+    pub key_notation: KeyNotation,
 }
 
 /// A track could not be put at the path the pipeline gave it.
@@ -231,6 +234,8 @@ pub struct StickReport {
     pub grids_dropped: usize,
     /// How the waveforms came out.
     pub waveforms: WaveformSummary,
+    /// How the keys are (with `dry_run`: would be) spelled.
+    pub key_notation: KeyNotation,
     /// What the preflight found worth saying. [`Plan::warnings`] shows them before the
     /// download; the `Display` of the report leaves them out.
     pub warnings: Vec<String>,
@@ -316,6 +321,11 @@ impl fmt::Display for StickReport {
             )?,
             WaveformSummary::Analysed { .. } => {}
         }
+        writeln!(
+            f,
+            "Keys are spelled in {} notation (--key-notation).",
+            self.key_notation
+        )?;
         if !self.dry_run {
             writeln!(f, "Eject the stick properly before unplugging it.")?;
         }
@@ -429,6 +439,7 @@ pub fn plan<'a>(
         playlists: selection.len(),
         playlist_entries: entries,
         duplicates: entries - unique.len(),
+        key_notation: options.key_notation,
         waveforms: if options.waveforms {
             WaveformSummary::default()
         } else {
@@ -654,6 +665,7 @@ fn add_staged(
     track: &StickTrack,
     path: &Path,
     today: Day,
+    notation: KeyNotation,
     analyse: Analyse<'_>,
     report: &mut StickReport,
 ) -> Result<Added, SkipReason> {
@@ -665,7 +677,7 @@ fn add_staged(
     if !matches!(audio.depth, 16 | 24) {
         return Err(SkipReason::UnsupportedDepth(audio.depth));
     }
-    let mut mapped = map_track(track, &audio, today)?;
+    let mut mapped = map_track(track, &audio, today, notation)?;
     let waveforms = !matches!(report.waveforms, WaveformSummary::Off);
     let mut analysed = false;
     // Why the track is flat although waveforms were asked for.
@@ -739,7 +751,15 @@ fn execute(
             });
             continue;
         }
-        match add_staged(&mut builder, track, &path, options.today, analyse, report) {
+        match add_staged(
+            &mut builder,
+            track,
+            &path,
+            options.today,
+            options.key_notation,
+            analyse,
+            report,
+        ) {
             Ok(added) => {
                 ids.insert(track.hash(), added.id);
                 staged.insert(added.id, path);
@@ -923,6 +943,7 @@ mod tests {
             today: TODAY,
             probes: probes(FsKind::Vfat, 100 << 30),
             waveforms: true,
+            key_notation: KeyNotation::default(),
         }
     }
 
@@ -1276,6 +1297,39 @@ mod tests {
         assert!(calls.borrow().is_empty());
         assert_eq!(snapshot(root.path()), before);
         assert!(report.to_string().contains("[dry-run]"));
+    }
+
+    #[test]
+    fn the_summary_names_the_key_notation_in_a_dry_run_and_a_real_run() {
+        for notation in [
+            KeyNotation::Camelot,
+            KeyNotation::Standard,
+            KeyNotation::OpenKey,
+        ] {
+            for dry_run in [true, false] {
+                let root = tempfile::tempdir().unwrap();
+                let a = track("aaaa1111", "One");
+                let calls = RefCell::new(Vec::new());
+                let options = StickOptions {
+                    dry_run,
+                    key_notation: notation,
+                    ..options()
+                };
+                let report = run(
+                    &[playlist("p", &[&a])],
+                    root.path(),
+                    &options,
+                    stage(&calls, &[]),
+                )
+                .unwrap();
+                assert_eq!(report.key_notation, notation);
+                let text = report.to_string();
+                assert!(
+                    text.contains(&format!("Keys are spelled in {notation} notation")),
+                    "{text}"
+                );
+            }
+        }
     }
 
     #[test]
