@@ -5842,6 +5842,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "library-scan"
+version = "0.1.0"
+dependencies = [
+ "audio-hash",
+ "inbox-utils",
+ "libc",
+ "library-ipc-client",
+ "pretty_assertions",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "library-search"
 version = "0.10.1"
 dependencies = [
@@ -6350,6 +6365,7 @@ dependencies = [
  "inbox-utils",
  "libc",
  "library-ipc-client",
+ "library-scan",
  "library-search",
  "library-service-stub",
  "mdma-client",

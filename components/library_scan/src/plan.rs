@@ -1,0 +1,453 @@
+//! What an import would do with each file, from the hashes and the node's answer.
+
+use crate::hash::{FileHash, HashFailure, Hashed, Hashes};
+use crate::known::PlanError;
+use crate::scan::{Scan, ScanFile};
+use library_ipc_client::{ContentHash, FileIdentity, FileMatch, MatchTier, TrackState};
+use std::collections::HashMap;
+
+/// What an import would do with a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// The node has nothing like it: it would be imported.
+    New,
+    /// The node has this very file, or the original it was converted from.
+    Have {
+        converted: bool,
+        entity: ContentHash,
+    },
+    /// The node has the same audio (under other tags).
+    Retagged { by: MatchTier, entity: ContentHash },
+    /// The node had it and it is deleted there: skipped.
+    Deleted { entity: ContentHash },
+    /// The same bytes as an earlier file of this scan, which stands for both.
+    SameAsEarlier { first: String },
+    /// The file could not be read.
+    Unreadable(HashFailure),
+    /// The hashing was cancelled before it came to the file.
+    Cancelled,
+}
+
+impl Outcome {
+    fn of(found: &FileMatch) -> Self {
+        match found {
+            FileMatch::New => Self::New,
+            FileMatch::Known {
+                entity,
+                state: TrackState::Deleted,
+                ..
+            } => Self::Deleted {
+                entity: entity.clone(),
+            },
+            FileMatch::Known {
+                entity,
+                by: MatchTier::Content,
+                ..
+            } => Self::Have {
+                converted: false,
+                entity: entity.clone(),
+            },
+            FileMatch::Known {
+                entity,
+                by: MatchTier::EncodedFrom,
+                ..
+            } => Self::Have {
+                converted: true,
+                entity: entity.clone(),
+            },
+            FileMatch::Known {
+                entity,
+                by: by @ (MatchTier::Audio | MatchTier::Pcm),
+                ..
+            } => Self::Retagged {
+                by: *by,
+                entity: entity.clone(),
+            },
+        }
+    }
+}
+
+/// A file and what an import would do with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Planned {
+    pub file: ScanFile,
+    pub outcome: Outcome,
+}
+
+/// For each file, the earlier file with the same ContentHash, if there is one. Such a
+/// file is no news to the node: the earlier one stands for both.
+fn earlier_twin(results: &[FileHash]) -> Vec<Option<usize>> {
+    let mut first: HashMap<&str, usize> = HashMap::new();
+    results
+        .iter()
+        .enumerate()
+        .map(|(i, h)| match h {
+            FileHash::Hashed(h) => {
+                let twin = *first.entry(h.content.as_str()).or_insert(i);
+                (twin != i).then_some(twin)
+            }
+            FileHash::Failed(_) | FileHash::Cancelled => None,
+        })
+        .collect()
+}
+
+impl Hashed {
+    /// The identities to ask the node about: those of the files that could be read, each
+    /// content once.
+    pub fn identities(&self) -> Vec<FileIdentity> {
+        self.to_ask()
+            .map(|h| FileIdentity {
+                content: h.content.clone(),
+                audio: h.audio.clone(),
+                pcm: None,
+            })
+            .collect()
+    }
+
+    /// The hashes of the files the node is asked about: readable, each content once.
+    fn to_ask(&self) -> impl Iterator<Item = &Hashes> {
+        self.results
+            .iter()
+            .zip(earlier_twin(&self.results))
+            .filter(|(_, twin)| twin.is_none())
+            .filter_map(|(h, _)| match h {
+                FileHash::Hashed(h) => Some(h),
+                FileHash::Failed(_) | FileHash::Cancelled => None,
+            })
+    }
+}
+
+/// What to do with each file, from the hashes and the node's answer for the identities
+/// asked ([`Hashed::identities`], in order): exactly one answer for each.
+pub fn plan(hashed: Hashed, matches: Vec<FileMatch>) -> Result<Vec<Planned>, PlanError> {
+    let asked = hashed.to_ask().count();
+    if matches.len() != asked {
+        return Err(PlanError::AnswerLength {
+            answered: matches.len(),
+            asked,
+        });
+    }
+    let twins = earlier_twin(&hashed.results);
+    let names: Vec<String> = hashed.files.iter().map(|f| f.name.clone()).collect();
+    let mut matches = matches.into_iter();
+    hashed
+        .files
+        .into_iter()
+        .zip(hashed.results)
+        .zip(twins)
+        .map(|((file, result), twin)| {
+            let outcome = match (result, twin) {
+                (FileHash::Failed(failure), _) => Outcome::Unreadable(failure),
+                (FileHash::Cancelled, _) => Outcome::Cancelled,
+                (FileHash::Hashed(_), Some(first)) => Outcome::SameAsEarlier {
+                    first: names[first].clone(),
+                },
+                (FileHash::Hashed(_), None) => {
+                    let found = matches.next().ok_or(PlanError::AnswerLength {
+                        answered: asked,
+                        asked: asked + 1,
+                    })?;
+                    Outcome::of(&found)
+                }
+            };
+            Ok(Planned { file, outcome })
+        })
+        .collect()
+}
+
+/// How many files, and how many bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Tally {
+    pub files: usize,
+    pub bytes: u64,
+}
+
+impl Tally {
+    fn add(&mut self, file: &ScanFile) {
+        self.files += 1;
+        self.bytes += file.size;
+    }
+}
+
+/// The plan in numbers.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Summary {
+    pub total: Tally,
+    pub new: Tally,
+    pub by_content: usize,
+    pub converted: usize,
+    pub retagged: usize,
+    pub deleted: usize,
+    /// Files with the same bytes as an earlier one of the scan.
+    pub twins: usize,
+    /// Files and folders that could not be read (in the walk, or when hashing), and
+    /// empty files.
+    pub unreadable: usize,
+    /// What the library cannot hold: names, links, and formats it does not take.
+    pub unsupported: usize,
+    /// Files the hashing did not come to.
+    pub cancelled: usize,
+}
+
+impl Summary {
+    /// The numbers of `planned`, and of what the walk of `scan` left out.
+    pub fn of(planned: &[Planned], scan: &Scan) -> Self {
+        let mut summary = Self {
+            unreadable: scan.unreadable.len(),
+            unsupported: scan.unsupported.len(),
+            ..Self::default()
+        };
+        for Planned { file, outcome } in planned {
+            summary.total.add(file);
+            match outcome {
+                Outcome::New => summary.new.add(file),
+                Outcome::Have {
+                    converted: false, ..
+                } => summary.by_content += 1,
+                Outcome::Have {
+                    converted: true, ..
+                } => summary.converted += 1,
+                Outcome::Retagged { .. } => summary.retagged += 1,
+                Outcome::Deleted { .. } => summary.deleted += 1,
+                Outcome::SameAsEarlier { .. } => summary.twins += 1,
+                Outcome::Unreadable(_) => summary.unreadable += 1,
+                Outcome::Cancelled => summary.cancelled += 1,
+            }
+        }
+        summary
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::hashes;
+    use library_ipc_client::CanonicalHash;
+    use pretty_assertions::assert_eq;
+    use std::io::ErrorKind;
+    use std::path::PathBuf;
+
+    fn planned_file(name: &str, size: u64) -> ScanFile {
+        ScanFile {
+            path: PathBuf::from(format!("/m/{name}")),
+            name: name.to_string(),
+            size,
+            mtime_ns: Some(1),
+            dev: 0,
+            ino: 0,
+        }
+    }
+
+    fn entity(n: u8) -> ContentHash {
+        ContentHash::from(CanonicalHash::from_sha256([n; 32]))
+    }
+
+    fn known(by: MatchTier, state: TrackState) -> FileMatch {
+        FileMatch::Known {
+            entity: entity(7),
+            by,
+            state,
+            others: 0,
+        }
+    }
+
+    fn failure() -> HashFailure {
+        HashFailure {
+            kind: ErrorKind::PermissionDenied,
+            reason: "permission denied".to_string(),
+        }
+    }
+
+    fn hashed_of(results: Vec<FileHash>) -> Hashed {
+        let files = (0..results.len())
+            .map(|i| planned_file(&format!("f{i}.flac"), 1))
+            .collect();
+        Hashed { files, results }
+    }
+
+    /// A fake answer of the node, one per readable file, and the plan made of it.
+    fn planned_from(answer: Vec<FileMatch>, sizes: &[Option<u64>]) -> Vec<Planned> {
+        let files: Vec<ScanFile> = sizes
+            .iter()
+            .enumerate()
+            .map(|(i, size)| planned_file(&format!("f{i}.flac"), size.unwrap_or(1)))
+            .collect();
+        let results = sizes
+            .iter()
+            .enumerate()
+            .map(|(i, size)| match size {
+                Some(_) => FileHash::Hashed(hashes(i as u8)),
+                None => FileHash::Failed(failure()),
+            })
+            .collect();
+        plan(Hashed { files, results }, answer).unwrap()
+    }
+
+    #[test]
+    fn every_kind_of_answer_has_its_place_in_the_summary() {
+        let answer = vec![
+            FileMatch::New,
+            FileMatch::New,
+            known(MatchTier::Content, TrackState::Live),
+            known(MatchTier::EncodedFrom, TrackState::Live),
+            known(MatchTier::Audio, TrackState::Live),
+            known(MatchTier::Pcm, TrackState::Live),
+            known(MatchTier::Content, TrackState::Deleted),
+            known(MatchTier::Audio, TrackState::Deleted),
+        ];
+        let sizes = [
+            Some(1_000_000_000),
+            Some(500_000_000),
+            Some(10),
+            Some(10),
+            Some(10),
+            Some(10),
+            Some(10),
+            Some(10),
+            None,
+        ];
+        let planned = planned_from(answer, &sizes);
+        // the walk left out one name it cannot hold and one folder it could not read
+        let scan = Scan {
+            unsupported: vec![("a".into(), "b".into())],
+            unreadable: vec![("c".into(), "d".into())],
+            ..Scan::default()
+        };
+        assert_eq!(
+            Summary::of(&planned, &scan),
+            Summary {
+                total: Tally {
+                    files: 9,
+                    bytes: 1_500_000_061
+                },
+                new: Tally {
+                    files: 2,
+                    bytes: 1_500_000_000
+                },
+                by_content: 1,
+                converted: 1,
+                retagged: 2,
+                deleted: 2,
+                twins: 0,
+                unreadable: 2,
+                unsupported: 1,
+                cancelled: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn the_unreadable_file_takes_no_answer_and_keeps_why() {
+        let planned = planned_from(vec![FileMatch::New], &[None, Some(5), None]);
+        assert_eq!(planned[0].outcome, Outcome::Unreadable(failure()));
+        assert_eq!(planned[1].outcome, Outcome::New);
+        assert_eq!(planned[2].outcome, Outcome::Unreadable(failure()));
+    }
+
+    #[test]
+    fn a_cancelled_file_takes_no_answer_and_is_counted_apart() {
+        let hashed = hashed_of(vec![FileHash::Hashed(hashes(1)), FileHash::Cancelled]);
+        let planned = plan(hashed, vec![FileMatch::New]).unwrap();
+        assert_eq!(planned[1].outcome, Outcome::Cancelled);
+        let summary = Summary::of(&planned, &Scan::default());
+        assert_eq!((summary.new.files, summary.cancelled), (1, 1));
+        assert_eq!(summary.unreadable, 0);
+    }
+
+    #[test]
+    fn too_few_or_too_many_answers_is_an_error() {
+        let hashed = || {
+            hashed_of(vec![
+                FileHash::Hashed(hashes(1)),
+                FileHash::Hashed(hashes(2)),
+            ])
+        };
+        for answers in [vec![], vec![FileMatch::New], vec![FileMatch::New; 3]] {
+            let n = answers.len();
+            let err = plan(hashed(), answers).unwrap_err().to_string();
+            assert!(
+                err.contains(&format!("answered {n} files for 2 asked")),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_readable_files_are_asked_about() {
+        let hashed = hashed_of(vec![
+            FileHash::Hashed(hashes(1)),
+            FileHash::Failed(failure()),
+            FileHash::Hashed(hashes(2)),
+            FileHash::Cancelled,
+        ]);
+        let asked = hashed.identities();
+        assert_eq!(asked.len(), 2);
+        assert_eq!(asked[0].content, hashes(1).content);
+        assert_eq!(asked[0].audio, hashes(1).audio);
+        assert_eq!(asked[1].content, hashes(2).content);
+        assert!(asked.iter().all(|a| a.pcm.is_none()));
+    }
+
+    #[test]
+    fn a_folder_that_is_all_new_has_nothing_else() {
+        let planned = planned_from(vec![FileMatch::New, FileMatch::New], &[Some(3), Some(4)]);
+        let summary = Summary::of(&planned, &Scan::default());
+        assert_eq!((summary.new.files, summary.new.bytes), (2, 7));
+        assert_eq!(
+            (
+                summary.by_content,
+                summary.converted,
+                summary.retagged,
+                summary.deleted,
+                summary.unreadable,
+                summary.unsupported
+            ),
+            (0, 0, 0, 0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn a_file_twice_in_a_scan_is_asked_about_and_counted_once() {
+        let files = vec![
+            planned_file("a.flac", 10),
+            planned_file("b.flac", 20),
+            planned_file("copy-of-a.flac", 10),
+        ];
+        // a and its copy have the same hashes
+        let results = vec![
+            FileHash::Hashed(hashes(1)),
+            FileHash::Hashed(hashes(2)),
+            FileHash::Hashed(hashes(1)),
+        ];
+        let hashed = Hashed { files, results };
+        let asked = hashed.identities();
+        assert_eq!(asked.len(), 2, "the copy is not asked");
+        assert_eq!(asked[0].content, hashes(1).content);
+        assert_eq!(asked[1].content, hashes(2).content);
+
+        let planned = plan(hashed, vec![FileMatch::New, FileMatch::New]).unwrap();
+        assert_eq!(
+            planned[2].outcome,
+            Outcome::SameAsEarlier {
+                first: "a.flac".to_string()
+            }
+        );
+        let summary = Summary::of(&planned, &Scan::default());
+        assert_eq!(
+            (summary.new.files, summary.new.bytes),
+            (2, 30),
+            "{summary:?}"
+        );
+        assert_eq!(summary.twins, 1);
+    }
+
+    #[test]
+    fn a_twin_of_a_file_that_cannot_be_read_is_not_a_twin() {
+        let results = vec![
+            FileHash::Failed(failure()),
+            FileHash::Hashed(hashes(1)),
+            FileHash::Hashed(hashes(1)),
+        ];
+        assert_eq!(earlier_twin(&results), vec![None, None, Some(1)]);
+    }
+}
