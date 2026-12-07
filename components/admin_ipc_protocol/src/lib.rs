@@ -50,10 +50,16 @@ pub enum AdminRequest {
     ListRemovable,
     /// Mount a removable USB device under the admin-owned mount root (ADR-039 §3). The admin
     /// service checks the device itself: removable, on a USB bus, with a medium and a FAT or
-    /// exFAT filesystem. Idempotent for the same mode. Only `ReadOnly` is available yet; a
+    /// exFAT filesystem (NTFS and HFS+ only for `MountForImport`). Idempotent for the same mode. Only `ReadOnly` is available yet; a
     /// `ReadWrite` request is refused. Answered with `AdminResponse::Mounted`.
     Mount { device: KernelName, mode: MountMode },
-    /// Flush and unmount a device mounted by `Mount`. Answered with `AdminResponse::Ok`.
+    /// Mount a removable USB device read-only for an explicit import of its music (ADR-048).
+    /// The same checks, pin and options as `Mount`, but the filesystems widen to NTFS (`ntfs3`)
+    /// and HFS+ (`hfsplus`); APFS and the Linux filesystems are refused with a message. Sent only
+    /// by an import, never on identify or plug-in. Answered with `AdminResponse::Mounted`.
+    MountForImport { device: KernelName },
+    /// Flush and unmount a device mounted by `Mount` or `MountForImport`. Answered with
+    /// `AdminResponse::Ok`.
     Unmount { device: KernelName },
     /// Write the registration marker `/.mdma/device.json` to a medium (ADR-039 §2.4), the one
     /// write to removable media this service does for a client. `diskseq` is the medium the
@@ -147,6 +153,9 @@ mod tests {
                 device: device.clone(),
                 mode: MountMode::ReadOnly,
             },
+            AdminRequest::MountForImport {
+                device: device.clone(),
+            },
             AdminRequest::Unmount { device },
         ];
         for req in variants {
@@ -162,6 +171,22 @@ mod tests {
             mount,
             r#"{"type":"Mount","device":"sda1","mode":"read_only"}"#
         );
+    }
+
+    #[test]
+    fn mount_for_import_has_a_pinned_wire_shape_and_only_a_kernel_name() {
+        let json = serde_json::to_string(&AdminRequest::MountForImport {
+            device: KernelName::new("sda1").unwrap(),
+        })
+        .unwrap();
+        assert_eq!(json, r#"{"type":"MountForImport","device":"sda1"}"#);
+        for device in ["../sda1", "/dev/sda1", "sda1/..", ""] {
+            let json = format!(r#"{{"type":"MountForImport","device":{device:?}}}"#);
+            assert!(
+                serde_json::from_str::<AdminRequest>(&json).is_err(),
+                "{json}"
+            );
+        }
     }
 
     #[test]
