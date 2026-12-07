@@ -1,0 +1,148 @@
+# ADR-045: Pioneer CDJ stick export
+
+## Status
+
+Proposed, 2026-12-06. Points marked **Decided** are Joakim's (2026-12-06); the rest is the architect's proposal. Open questions are at the end.
+
+- **Amends:** ADR-036 (the envelope, see its amendment of 2026-12-06; P8 is replaced by B2 below).
+- **Builds on:**
+  - ADR-005: the rekordbox round-trip contract (MDMA is the primary; no Pioneer facts in the library).
+  - ADR-010: AudioHash.
+  - ADR-039: mdma-usb and registered media roles.
+  - ADR-036: waveform analysis.
+  - ADR-034 §1: energy to stars (`Stars::from_energy`, reused).
+  - ADR-019 §4 and §6: unregistered media are never written; MDMA deletes only what it owns.
+  - ADR-016: client-collected facts (Phase C read-back).
+- **Related:** cdj-media (Joakim's own repo, an independent library that writes a Pioneer `export.pdb`, ANLZ files and artwork). Its issue #2 is "check the envelope length against frames, not whole milliseconds"; its issue #3 is "take the artwork from the cover embedded in the audio file".
+
+## Context
+
+- **Goal.** Write a USB stick that a CDJ-2000 or CDJ-2000NXS plays without rekordbox, from MDMA's data: tracks, playlists, beat grids, cues, key, rating, waveforms and artwork.
+- **cdj-media works.** A stick built only by cdj-media from MDMA's data loads and plays on both players: BPM, grid, bars, hot and memory cues and playlists show, and the players re-analyse nothing. Waveforms are flat placeholders until MDMA serves envelopes. `examples/mdma_export.rs` in cdj-media is a reference for the whole flow.
+- **cdj-media's input** is `ExportBuilder` and `NewTrack`: `add_track`, `add_playlist`, `add_folder`, `add_to_playlist`, then `build()` (in memory) and `write_to(root)`. `add_track` validates everything up front and refuses a bad track without changing anything.
+  - Audio is plain big-endian AIFF (not AIFC) or WAV, at the source's bit depth (16 or 24) and rate (44.1 or 48 kHz), under 4 GiB. MP3 is not supported yet (it needs a PVBR index).
+  - The CDJ-2000/NXS cannot play FLAC.
+  - cdj-media never reads or writes audio; MDMA copies the bytes to the paths `audio_destinations()` gives.
+  - File and folder naming belongs to cdj-media (FAT32 sanitising, 48 UTF-16 units, collisions).
+  - `write_to` refuses to overwrite any file, so a re-export clears `PIONEER/` and `Contents/` first. There are no in-place updates.
+  - The envelope is `Envelope::new(peak, bands)` with 150 entries per second and exactly `ceil(frames·150/rate)` entries of the exact audio written to the stick. `add_track` refuses any other length.
+- **The waveform is not served by the store.** ADR-036's store holds envelopes of the library's blobs. The stick's audio is a converted copy (FLAC and MP3 become AIFF, rates above 48 kHz are resampled, MP3 and AAC are trimmed differently), and the entry count must match the written file. So the envelope has to come from the written AIFF.
+- **A0 is built** (`mdma waveform analyse`, ADR-036 amendment): the envelope as JSON for cdj-media's calibration against rekordbox's own waveforms for the six `cdj-media-hw1` tracks.
+- **Existing pieces to reuse:**
+  - `mdma rekordbox export` (`projects/mdma-cli/src/rekordbox.rs`) already downloads tracks from the node, transcoded on the server to AIFF with the cover embedded, through `ExportFormat::Aiff(PcmQuality::CDJ)` (at most 48 kHz, depth kept).
+  - `Stars::from_energy` (ADR-034).
+  - The beat-grid and cue facts, and `audio_transcoder` (`pcm_bitrate_kbps`, `pcm_output_size`).
+  - MDMA does not supply artwork (no cover-store lookup).
+
+## Decision
+
+Items 1, 4, 5, 6 and 7, and the grid and key rules, are **Decided**. The `Cdj` role, the staging, and the cue and rate edge rules are **Proposed**.
+
+1. **One pipeline, two places (Decided).** The user chooses where the stick is built: on the laptop or on the Pi. Both call `pioneer_export::build_stick(selection, root, options, stage)`. `stage` is a function argument (how the audio gets to the stick), not a trait.
+   - **Laptop:** `mdma cdj stick <playlist…> --to <mount> [--replace] [--dry-run]`. It downloads the audio like the rekordbox export does.
+   - **Pi:** an mdma-usb job on the shared low-priority worker with CpuBudget (ADR-039), started from the console's "Make CDJ stick" button. It transcodes locally from the blobs with `audio_transcoder`, as the render job does.
+     - **Proposed:** the medium must be registered with a `Cdj` role (ADR-039 §2.5), because unregistered media are never written (ADR-019 §6).
+     - Writing a CDJ stick is added to ADR-039 §3's list of read-write mounts.
+     - Clearing `PIONEER/` and `Contents/` goes beyond ADR-019 §4's manifest-only deletion. That is acceptable for a medium the user gave the `Cdj` role, and every replace is confirmed.
+2. **Components.** `waveform` (ADR-036, amended) and a new `pioneer_export`, the only user of cdj-media. `pioneer_export` holds the mapping to `NewTrack`, an `aiff_pcm` reader and the pipeline.
+3. **Mapping.**
+   - **Tags:** title, artist, album, genre, label, comment, year, track and disc number, date added. Passed raw: cdj-media sanitises names; MDMA must not.
+   - **Key (Decided):** standard notation (`Am`), rekordbox's default. Not the Camelot that `rekordbox_xml::key_to_tonality` writes for the XML; see open question 1.
+   - **Rating:** `Stars::from_energy` (ADR-034 §1.4), reused, not copied.
+   - **Grid:**
+     - `Grid::Constant { first_beat, tempo: round(bpm·100) }` for a 4/4 BeatGrid fact;
+     - `Grid::None` when there is no grid, the grid is not 4/4, or the tempo varies (Decided: a wrong grid is worse than none).
+   - **Cues:**
+     - hot cues 0–2 go to slots A–C;
+     - hot cues 3 and up become memory cues, counted in the report (Proposed);
+     - `Loop{length_ms}` becomes `CueSpan::Loop{start, start+length_ms}`;
+     - positions are ms in the facts today; any stored as samples later convert as `round(samples·1000/rate)`;
+     - a cue at or past the end is dropped and reported;
+     - labels and colours are not written (no PCO2 in Phase 1).
+   - **Audio fields** come from the written AIFF's COMM chunk, never from the source:
+     - duration = `floor(frames·1000/rate)` ms;
+     - rate and depth as written;
+     - bitrate = `pcm_bitrate_kbps` (rate × depth × channels / 1000);
+     - `file_size` from the file, which must be under 4 GiB.
+   - **`aiff_pcm`** reads COMM and SSND of the plain AIFF that MDMA wrote. It feeds the analyser interleaved f32 (`x / 2^(bits−1)`) with no decoder, so the frame count is exactly COMM's.
+4. **Audio (Decided for the format and depth).**
+   - **Format:** FLAC and MP3 become plain big-endian AIFF (FORM/AIFF, not AIFC) through `ExportFormat::Aiff(PcmQuality::CDJ)` with `Cover::FromSource`. AIFF and WAV sources go through the same path. FLAC to AIFF at 44.1/48 kHz is bit-exact PCM.
+   - **Rate:** 44.1 and 48 kHz are kept. Above 48 kHz goes to 48 kHz (88.2 kHz also goes to 48 kHz). The transcoder never upsamples, so any other written rate (for example 32 kHz) skips the track, and the skip is reported (Proposed).
+   - **Depth:** the source's 16 or 24 bits; deeper sources become 24. An MP3 has no depth; see open question 2.
+5. **Artwork (Decided).** MDMA leaves `NewTrack.artwork` empty and embeds the cover in the AIFF. cdj-media takes it from there and does any resizing or encoding (cdj-media#3). Until #3 lands, sticks carry no artwork.
+6. **Envelope (Decided).** Computed from the AIFF as written, never read from the `.wfm` store.
+   - **Format:** cdj-media's ADR-021:
+     - 150 entries/s;
+     - entry `i` covers `[floor(i·rate/150), floor((i+1)·rate/150))`;
+     - length `ceil(frames·150/rate)`;
+     - peak = max `|x|` over all channels;
+     - low/mid/high filtered per channel at 200 Hz / 2.5 kHz (2nd-order Butterworth), max over channels;
+     - f32 in 0..=1, clamped.
+   - **Same analyser as the store** (ADR-036, as amended).
+   - **Phasing:** B1 writes `Flat`; B2 computes the envelope.
+   - **Why B2 waits for cdj-media#2:** `add_track` checks the length against `ceil(ms·3/20)`, which can be one entry off the frames-based count.
+7. **Dependency (Decided).** `cdj-media = { git = "https://github.com/johlrogge/cdj-media", tag = "v0.1.0" }` (once the tag is cut), used only in `pioneer_export`. It is the first git dependency in the tree. Local co-development uses an uncommitted `[patch]`; `just ci-check-deps` refuses committed path dependencies.
+8. **No facts and no state (Decided).** The export writes nothing to the library (no Pioneer data) and keeps no exchange base, because nothing is read back yet.
+
+The pipeline:
+
+1. **Preflight:**
+   - the root is a mounted vfat file system; others are refused on the Pi and warned about on the laptop (the CDJ-2000 does not read exFAT);
+   - if `PIONEER/` or `Contents/` exist, the run needs `--replace` or the console's confirmation, and the prompt says the players' history on the stick is lost;
+   - free space is checked with `pcm_output_size` per track; with `--replace` it counts the old and the new content, because the old content is deleted only after the build;
+   - any leftover `<root>/.mdma-cdj-staging/` is removed;
+   - `--dry-run` stops here and prints the plan.
+2. **Stage:** tracks are de-duplicated across playlists by content hash. Each is staged as `<root>/.mdma-cdj-staging/<n>.aiff`, by download or local transcode (Proposed: on the stick, so no file is written twice). Rate, depth and size are checked here.
+3. **Envelope:** `Flat` in B1; from `aiff_pcm` and `waveform` over the staged file in B2.
+4. **Add:** `add_track` per track; a refused track changes nothing in the builder and is skipped and reported. Then each playlist is added at the root, with its entries in order (a folder tree comes later).
+5. **Build, then touch the stick:** `build()` runs in memory. Only after it succeeds:
+   - delete `PIONEER/` and `Contents/`, and only those (Decided);
+   - `write_to(root)`;
+   - rename each staged file to `audio_destinations()` (`as_stick_path().under(root)`), on the same file system, so no copy;
+   - fsync, then remove the staging directory.
+
+   A failed build leaves the old stick untouched.
+6. **Report:** counts of tracks, playlists and bytes; skips and dropped cues with reasons; track names to stderr per skip, as in the rekordbox export.
+
+## Alternatives considered
+
+- **Read the envelope from the `.wfm` store.** Rejected: the written file differs from the stored blob (conversion, resampling above 48 kHz, MP3/AAC trimming), and the entry count must match exactly.
+- **A trait for the stage.** Rejected: there are two functions, not two kinds of thing; a function argument is enough (Polylith swaps same-interface components at build time).
+- **Pi only, or laptop only.** Rejected by Joakim: the user chooses.
+- **MDMA resizes and supplies artwork.** Rejected (Decided): the cover is embedded and cdj-media#3 reads it there.
+- **Stage on the laptop's disk.** Rejected: every file would be written twice and the laptop would need free space the size of the stick.
+- **Incremental stick updates.** Not possible: cdj-media writes fresh exports only.
+- **Vendoring cdj-media, or a path dependency.** A path dependency cannot build in CI, and vendoring forks the library. A tag pin keeps one source.
+- **Writing Pioneer data into the library.** Rejected (ADR-005): MDMA is the primary and holds no Pioneer facts.
+
+## Consequences
+
+- A stick can be made from MDMA alone, on a laptop or on the Pi, and the CDJs show waveforms once B2 lands.
+- **The git dependency:**
+  - CI fetches it at build time: CI builds online with cargo and caches `~/.cargo/git` keyed on `Cargo.lock`;
+  - xbps never fetches: the void-packages templates are metadata only;
+  - CI must be able to read the repo (public, or a token);
+  - it ends up in the macOS, x86_64 and aarch64 CLIs and in mdma-usb;
+  - no new package dependency (mdma-usb already has ffmpeg and flac);
+  - cdj-media is edition 2024 with rust-version 1.85, so the devenv toolchain must be at least 1.85.
+- Every export is a fresh write of `PIONEER/` and `Contents/`; play history the players wrote on the stick is lost, which is why the confirmation says so.
+- **Hardware checks before relying on it:**
+  - an AIFF with an embedded ID3 cover plays on both players;
+  - MP3 to AIFF cues line up;
+  - the chosen key spelling displays.
+
+## Phases
+
+- **A0:** the analyser plus `mdma waveform analyse`, with JSON for the 6 test tracks (built).
+- **B1:** `pioneer_export` plus `mdma cdj stick` on the laptop, with flat waveforms, and a hardware run.
+- **B1-Pi:** the Pi path (the `Cdj` role in mdma-usb, the job, the console "Make CDJ stick" button with progress and the replace confirmation).
+- **B2:** real envelopes, after cdj-media#2 and calibration.
+- **B3:** artwork (blocked on cdj-media#3).
+- **C:** read back the players' history from the stick before any replace (cdj-media's typed history tables, mapped by file path to content hashes, as client-collected facts, ADR-016).
+
+## Open questions
+
+1. **Key spelling:** flats only (`Abm`, `Bb`) or rekordbox's mix of sharps and flats (`F#m`, `Dbm`)? Check against the hw1 rekordbox export.
+2. **MP3 depth:** keeping the depth makes 24-bit AIFFs. Proposed: 16-bit with dither for lossy sources, which halves their size on the stick.
+3. **Variable tempo:** the library has no fact or grid kind that says a track's tempo varies. Until one exists, every 4/4 BeatGrid maps to `Grid::Constant`.
+4. **Can CI read the cdj-media repo?**

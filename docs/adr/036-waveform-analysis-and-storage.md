@@ -4,6 +4,8 @@
 
 Accepted, 2026-11-20 (Joakim decided). Not yet implemented.
 
+Amended by ADR-045 (2026-12-06): the envelope is aligned with cdj-media (§1.2, §1.3, §1.6, §6.3 and the cdj-media answers, as amended below). v1 is redefined in place, since nothing had been stored; §3 does not require a v2.
+
 - **Builds on:** ADR-004 (hard replace), ADR-010 (AudioHash), ADR-013 (duplicate merges), ADR-035 (64 KiB service-value cap).
 - **Related:** ADR-005 (rekordbox round-trip contract), ADR-021 and ADR-030 (replicas and local reads), ADR-037 (AIFF ingest).
 
@@ -26,9 +28,9 @@ Accepted, 2026-11-20 (Joakim decided). Not yet implemented.
 ### 1. Analysis
 
 1. **Input.** The blob is decoded with `audio_decoder::AudioSource`, the same decoder and gapless trimming as playback, so time zero is the same as for cues and grids. Only `samples[..valid_samples]` of each `DecodedSegment` is used. There is no resampling.
-2. **Mono.** Each frame becomes the mean of its channels.
+2. **Mono.** *Superseded by the amendment of 2026-12-06 (ADR-045): there is no downmix.* Each frame becomes the mean of its channels.
 3. **Bands.** RBJ biquads, Q = 1/√2 (Butterworth), with coefficients for the track's rate. The state is f64, starts at zero and runs across the whole track.
-   - **full:** unfiltered mono.
+   - **full:** unfiltered, peak over channels (amended 2026-12-06).
    - **low:** low-pass at 200 Hz.
    - **mid:** high-pass at 200 Hz, then low-pass at 2.5 kHz.
    - **high:** high-pass at 2.5 kHz.
@@ -36,7 +38,7 @@ Accepted, 2026-11-20 (Joakim decided). Not yet implemented.
    - Column `i` covers frames `[floor(i·rate/150), floor((i+1)·rate/150))`, cut off at the frame count. This also works when rate/150 is not a whole number, as at 32 kHz.
    - The column count is `L = ceil(frames·150 / rate)`, computed in integers.
 5. **Value.** Each column holds the peak `|x|` of the band, stored as `round(clamp(peak, 0, 1) · 255)`. The scale is linear, absolute and the same for all bands. There is no normalisation per track or per band, so tracks and bands can be compared. Consumers scale for display.
-6. **RMS plane.** In addition to the four peak planes, each column holds the full-band RMS, `sqrt(mean(x²))` of the unfiltered mono over the column's window, stored on the same scale (`round(clamp(rms, 0, 1) · 255)`). Added at cdj-media's request (2026-11-20) for Pioneer's "whiteness" and similar density displays; adding it later would have forced a v2.
+6. **RMS plane.** In addition to the four peak planes, each column holds the full-band RMS, `sqrt(mean(x²))` of the unfiltered mono over the column's window, stored on the same scale (`round(clamp(rms, 0, 1) · 255)`). Added at cdj-media's request (2026-11-20) for Pioneer's "whiteness" and similar density displays; adding it later would have forced a v2. *Amended 2026-12-06: over all channels.*
 
 ### 2. File format v1
 
@@ -105,7 +107,7 @@ The path is `<music_dir>/waveforms/v1/<digest>.wfm`. `<digest>` is the 64 lowerc
    - Without `columns`, or with `N ≥ L`, the answer is native (150/s, never upsampled).
    - The answer is 404 `{error}` when there is no waveform. Library failures map through `library_failure_status`.
    - The beatgrid editor fetches native columns for the zoomed view (bars from `/api/tracks/:hash/timeline`), and `columns` equal to the canvas width for the overview strip.
-3. **cdj-media** reads waveforms through the same IPC request and the same `waveform` component. Pioneer's formats are its business; the library stores none of them.
+3. **cdj-media** reads waveforms through the same IPC request and the same `waveform` component. Pioneer's formats are its business; the library stores none of them. *Superseded by the 2026-12-06 amendment: stick envelopes are computed at export time from the written AIFF (ADR-045). The table below is historical; the mapping is cdj-media's (its ADR-021).*
 
 | ANLZ tag | Pioneer shape | From the stored data |
 |---|---|---|
@@ -120,11 +122,32 @@ The path is `<music_dir>/waveforms/v1/<digest>.wfm`. `<digest>` is the 64 lowerc
 
 `AudioSource::init_decoder` stops doing `unwrap_or(44100)`. An unknown rate becomes a `DecoderError` (a new `UnknownSampleRate` variant, or `Decode`), so such a file fails to open rather than playing or being analysed at the wrong speed. Proposed, to confirm in P2: the channel count gets the same treatment (`unwrap_or(2)`).
 
+## Amendment 2026-12-06: the envelope aligned with cdj-media (ADR-045)
+
+cdj-media's envelope (its ADR-021) takes the peak over all channels, not of a downmix, and its length rule and windows are the ones of §1.4. ADR-045 builds the CDJ stick from this envelope, so the analysis changes as follows. §1.4 (columns), §1.3 (the crossovers and the filter type) and the file layout of §2 are unchanged.
+
+1. **No downmix.** §1.2 is superseded. Each peak plane holds, per column, the largest `|x|` over every sample of every channel in the column's window.
+2. **Bands per channel.** Each channel is filtered on its own, with the same RBJ biquads as §1.3 (200 Hz and 2.5 kHz, Q = 1/√2, f64 state, starting at zero and running across the whole track). The band value of a column is the largest `|x|` of that band over the channels.
+3. **RMS.** `rms = sqrt(mean(x²))` over every sample of every channel in the window; 0 for an empty window (possible only below 150 Hz). This replaces the RMS of the mono mix in §1.6.
+4. **Values.**
+   - At the API of `components/waveform` every value is an f32 in `0.0..=1.0`, clamped (decoded MP3 and filter overshoot can exceed full scale), with integer PCM scaled by 1/2^(bits−1), which is cdj-media's `Envelope` input as it is.
+   - Storage stays u8, `round(v·255)`, as in §1.5 and §2: the store's only consumer is the console, a 1/255 step is below a pixel at any canvas height, and the stick never reads the store.
+   - A consumer needing more precision makes a new version under §3.
+5. **The stick never reads the store.** The envelope for a CDJ stick is computed at export time from the AIFF that is written to the stick (ADR-045), so it is aligned with the exact audio the player reads. The `.wfm` store stays the source for the console and for the library's own use. Both uses run the same analyser, so they agree whenever the written file equals the decoded blob; they differ only for resampled or trimmed exports, by at most one entry at the end.
+6. **The A0 interchange format.** `mdma waveform analyse <FILE>... --out <DIR>` (local, no node) writes `<DIR>/<file stem>.waveform.json` for cdj-media's calibration: `{ "format": "mdma-waveform-envelope", "version": 1, "source", "source_sha256", "audio_hash", "sample_rate", "channels", "frames", "per_second": 150, "crossovers_hz": [200, 2500], "peak", "low", "mid", "high", "rms" }`, each plane an array of f32 values rounded to 4 decimals. The full-band plane is named `peak`, cdj-media's name for it (§1 calls it `full`; the `.wfm` plane keeps that name).
+7. **Why the CLI decodes with `audio_hash`.** It reads integer PCM AIFF/AIFF-C and FLAC through `audio_hash`'s raw PCM readers. For AIFF that is what `audio_decoder`'s raw backend plays, and no gapless trim applies to PCM; a FLAC has none either. The time zero of the envelope is therefore the same as for playback. The raw reader also takes the 20- and 24-bit AIFFs that symphonia 0.5.5 does not.
+8. **Cost.** Filtering each channel separately doubles the filter work for stereo, about 0.6–1.2 s per 6-minute 44.1 kHz track on a Pi 5, still small next to the decode.
+9. **P1 tests added.**
+   - Left at full scale and right silent gives 1.0 in full.
+   - A 1 kHz tone only in the right channel lands in mid.
+   - Every f32 value lies in 0..=1 when the filters overshoot.
+   - RMS of a full-scale sine in one channel of two is about 0.5.
+
 ## Cost
 
 Estimates only; P1 adds an ignored timing test and P5 measures on a Pi.
 
-- **Per track on a Pi 5,** 6-minute 44.1 kHz FLAC or MP3: decode about 1.5–4 s, downmix plus four biquads and the RMS sum over about 16 M samples about 0.3–0.6 s, so about 2–5 s of one core. Hi-res tracks take about twice as long.
+- **Per track on a Pi 5,** 6-minute 44.1 kHz FLAC or MP3: decode about 1.5–4 s, four biquads per channel and the RMS sum about 0.6–1.2 s (see the amendment), so about 2–5 s of one core. Hi-res tracks take about twice as long.
 - **The whole library,** about 900 tracks at the 50 % duty cycle: roughly 1–2.5 hours at nice 19.
 - **Ingest** adds a few seconds of background work per track.
 - **No shared decode yet.** A run that asks for PcmHash and waveform decodes twice. Sharing the decode waits until measurements show it is needed.
@@ -139,7 +162,7 @@ Estimates only; P1 adds an ignored timing test and P5 measures on a Pi.
 - **P5:** the automatic step after ingest (§4.3), the backfill of the existing library, and the cost measurement on a Pi.
 - **P6:** the console endpoint and canvas: the editor's zoomed view with bars, and the overview strip with cues.
 - **P7:** the GC sweep (§5).
-- **P8:** the cdj-media adapter (§6.3), after the open questions are settled.
+- **P8:** replaced by ADR-045 (B2).
 
 ## Consequences
 
@@ -157,14 +180,14 @@ Estimates only; P1 adds an ignored timing test and P5 measures on a Pi.
 - **Use rekordbox's ANLZ as the source.** Rejected: it covers only tracks rekordbox analysed, is quantised to Pioneer's 5-bit heights and colour schemes, and would put Pioneer data in the library, against ADR-005 and the MDMA-primary rekordbox sync.
 - **Normalise per track.** Rejected: tracks would no longer be comparable.
 - **Fall back to ContentHash when there is no AudioHash.** Rejected: ContentHash changes on a retag, and two keys complicate GC and lookup.
-- **Store floats or a pyramid of resolutions.** Rejected: u8 is plenty for drawing and for Pioneer's 3–5-bit fields, and downsampling about 54 k columns on request is cheap.
+- **Store floats or a pyramid of resolutions.** Rejected: u8 is plenty for drawing, and downsampling about 54 k columns on request is cheap. Floats exist only at the API boundary, where cdj-media takes them; the stick never reads the store.
 
 ## Future: mixer-matched band profiles (not urgent)
 
 Joakim would like the UI to offer a **4-band waveform whose crossovers match a specific DJ mixer's EQ**, for example the Allen & Heath Xone:92/96, a Pioneer 4-band EQ, and other 4-band EQs, so that what the waveform shows matches what the EQ knobs cut.
 
 - This is a different band set and different crossovers, so under §3 it is a new version or a parallel **band profile**: for example `waveforms/<profile>/v1/<digest>.wfm`, with the profile's crossover frequencies recorded in the header.
-- The 3-band profile above stays the default and the source for Pioneer tags.
+- The 3-band profile above stays the default and the analysis that Pioneer envelopes use (computed from the written file, ADR-045).
 - Each profile is about 270 KB per 6-minute track (5 planes), computed by the same BlobBackfill lane, only for profiles the user enables.
 - To decide when built: the exact crossover frequencies and filter slopes per mixer, and whether profiles are per node or per user.
 
@@ -174,7 +197,7 @@ cdj-media asked for one resolution (150 entries/s over the whole track; it reduc
 
 1. **Resolution and values:** native 150/s, linear u8 (0..255 ≙ 0..1), planes full/low/mid/high peak plus full-band RMS (§1.6). Crossovers: 200 Hz and 2.5 kHz, 2nd-order Butterworth.
 2. **Windows and count:** identical to cdj-media's formula (§1.4).
-3. **Timeline:** columns start at sample 0 of the gapless-trimmed decode at the track's native rate, the same timeline as playback, cues and grids. Two small differences from an exported file: AAC exports are trimmed at the container duration and may keep up to about 1 ms of padding; exports of sources above 48 kHz are resampled to 48 kHz, so they stay time-aligned but have a different frame count. cdj-media should therefore take the entry count from the waveform's own `frames` and `sample_rate`, not from the exported file. The difference is at most one entry at the end.
+3. **Timeline:** columns start at sample 0 of the gapless-trimmed decode at the track's native rate, the same timeline as playback, cues and grids. Two small differences from an exported file: AAC exports are trimmed at the container duration and may keep up to about 1 ms of padding; exports of sources above 48 kHz are resampled to 48 kHz, so they stay time-aligned but have a different frame count. cdj-media should therefore take the entry count from the waveform's own `frames` and `sample_rate`, not from the exported file. The difference is at most one entry at the end. *Superseded: ADR-045 analyses the written file, so the frame count and timeline match exactly.*
 4. **Format:** the endpoint without `columns` returns the native planes, with `per_second`, `frames` and `sample_rate`.
 
 ## Remaining open questions (with cdj-media)
