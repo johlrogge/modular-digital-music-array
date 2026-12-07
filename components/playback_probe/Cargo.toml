@@ -1,0 +1,22 @@
+[package]
+name = "playback-probe"
+version.workspace = true
+edition = "2021"
+authors = ["MDMA Development Team"]
+repository = "https://github.com/johlrogge/modular-digital-music-array"
+license = "MIT"
+
+[package.metadata.polylith]
+interface = "playback-probe"
+
+[dependencies]
+lossless-encoder = { workspace = true }
+media-client = { workspace = true }
+nng-transport = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+nng = { workspace = true }
+rstest = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }

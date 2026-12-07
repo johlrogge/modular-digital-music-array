@@ -6621,12 +6621,12 @@ dependencies = [
  "library-projection",
  "library-scan",
  "lossless-encoder",
- "media-client",
  "music-facts",
  "music-primitives",
  "nng",
  "nng-transport",
  "playback-primitives",
+ "playback-probe",
  "pretty_assertions",
  "private-file",
  "recorder-import",
@@ -8004,6 +8004,20 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "playback-probe"
+version = "0.55.0"
+dependencies = [
+ "lossless-encoder",
+ "media-client",
+ "nng",
+ "nng-transport",
+ "rstest",
+ "serde_json",
+ "tempfile",
+ "tracing",
 ]
 
 [[package]]
