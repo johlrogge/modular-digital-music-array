@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use usb_protocol::{
     resolve, DeviceDetail, DeviceEntry, DeviceRef, DeviceState, DeviceStatus, DevicesError,
-    RoleSuggestion,
+    PowerOutcome, RoleSuggestion,
 };
 
 /// What this service answers to `Describe`: the source `usb`, which writes the `recordings`
@@ -96,6 +96,7 @@ impl<H: Hardware + 'static> UsbService<H> {
         };
         let deadline = Instant::now() + self.eject_wait;
         let left = || deadline.saturating_duration_since(Instant::now());
+        let mut unmounted = 0;
         for entry in &named.partitions {
             let name = &entry.device;
             let busy = |what: &str| DevicesResponse::Error {
@@ -113,7 +114,7 @@ impl<H: Hardware + 'static> UsbService<H> {
                 return busy("an import of a drive");
             }
             match self.mounts.eject(name, self.table.diskseq(name)) {
-                Ok(()) => {}
+                Ok(was_mounted) => unmounted += usize::from(was_mounted),
                 Err(MountError::Leased { .. }) => return busy("a read of the medium"),
                 Err(MountError::Hardware(e)) if e.is_busy() => {
                     return busy("something that still uses the medium")
@@ -128,9 +129,55 @@ impl<H: Hardware + 'static> UsbService<H> {
                 }
             }
         }
+        // Every partition is unmounted, and `Mounts::eject` has let go of its lock: the power-off
+        // runs outside it on purpose. It is slow (the kernel syncs and disconnects), and nothing
+        // can start a lease meanwhile: the media are in the ejected set, which `lease` refuses.
+        let power = self.power_off(&entries, &named.partitions);
+        tracing::info!(
+            device = %named.device,
+            label = %named.name,
+            unmounted,
+            ?power,
+            "ejected"
+        );
         DevicesResponse::Ejected {
             device: named.device,
             name: named.name,
+            power,
+        }
+    }
+
+    /// Power the drive of `partitions` off, now that all of them are unmounted, if they are the
+    /// whole drive: ejecting one of several partitions leaves the drive on (no call, no
+    /// warning). A failure is a warning and `Failed`: the medium is unmounted and safe to unplug
+    /// all the same. A powered-off drive disappears from the system, and the poller then drops it
+    /// from the table. Why a drive was left on is logged once, with the eject.
+    fn power_off(&self, entries: &[DeviceEntry], partitions: &[DeviceEntry]) -> PowerOutcome {
+        let skipped = |reason: &str| PowerOutcome::Skipped {
+            reason: reason.to_string(),
+        };
+        let Some(first) = partitions.first() else {
+            return PowerOutcome::Failed;
+        };
+        let Some(disk) = self.table.disk_of(&first.device) else {
+            return PowerOutcome::Failed;
+        };
+        let whole_drive = entries
+            .iter()
+            .filter(|entry| self.table.disk_of(&entry.device).as_ref() == Some(&disk))
+            .all(|entry| partitions.iter().any(|p| p.device == entry.device));
+        if !whole_drive {
+            return skipped("other partitions of the drive are still attached");
+        }
+        let Some(diskseq) = self.table.diskseq(&first.device) else {
+            return skipped("the kernel reports no medium number for the drive");
+        };
+        match self.mounts.hardware().power_off(&disk, diskseq) {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                tracing::warn!(%disk, error = %e, "ejected, but could not power the drive off");
+                PowerOutcome::Failed
+            }
         }
     }
 
@@ -496,10 +543,147 @@ mod tests {
             eject(&rig, "DR-40X"),
             DevicesResponse::Ejected {
                 device: KernelName::new("sda1").unwrap(),
-                name: "DR-40X".into()
+                name: "DR-40X".into(),
+                power: PowerOutcome::Done
             }
         );
-        assert_eq!(rig.mounts.hardware().log(), ["list", "unmount sda1"]);
+        // Unmounted first, and only then is the drive powered off (the disk, not the partition,
+        // and the medium that was ejected).
+        assert_eq!(
+            rig.mounts.hardware().log(),
+            ["list", "unmount sda1", "power_off sda 1"]
+        );
+    }
+
+    #[test]
+    fn an_eject_of_one_partition_of_a_drive_with_two_leaves_the_drive_on_without_a_call() {
+        let rig = rig();
+        let _card = plugged_card(&rig);
+        // A second partition on the same drive.
+        {
+            let mut state = rig.mounts.hardware().state.lock().unwrap();
+            let name = |t: &str| KernelName::new(t).unwrap();
+            let mut second = state.devices[0].clone();
+            second.device = name("sda2");
+            second.label = Some(removable_media::VolumeLabel::new("OTHER"));
+            state.devices.push(second);
+            state
+                .disks
+                .get_mut(&name("sda"))
+                .unwrap()
+                .1
+                .push(name("sda2"));
+            state.cards.insert(name("sda2"), _card.path().to_path_buf());
+        }
+        rig.poll();
+        rig.mounts.hardware().clear_log();
+        let DevicesResponse::Ejected { power, .. } = eject(&rig, "DR-40X") else {
+            panic!("expected Ejected");
+        };
+        assert!(matches!(power, PowerOutcome::Skipped { .. }), "{power:?}");
+        assert!(
+            !rig.mounts
+                .hardware()
+                .log()
+                .iter()
+                .any(|l| l.starts_with("power_off")),
+            "{:?}",
+            rig.mounts.hardware().log()
+        );
+        // Both together, the drive is powered off.
+        let DevicesResponse::Ejected { power, .. } = eject(&rig, "sda") else {
+            panic!("expected Ejected");
+        };
+        assert_eq!(power, PowerOutcome::Done);
+    }
+
+    #[test]
+    fn a_drive_the_admin_service_leaves_on_the_bus_is_ejected_and_says_why_it_was_skipped() {
+        let rig = rig();
+        let _card = plugged_card(&rig);
+        rig.mounts.hardware().state.lock().unwrap().skip_power_off =
+            Some("sda is a card reader".into());
+        assert_eq!(
+            eject(&rig, "sda1"),
+            DevicesResponse::Ejected {
+                device: KernelName::new("sda1").unwrap(),
+                name: "DR-40X".into(),
+                power: PowerOutcome::Skipped {
+                    reason: "sda is a card reader".into()
+                }
+            }
+        );
+    }
+
+    #[test]
+    fn an_eject_whose_power_off_fails_is_still_an_eject_and_says_it_was_not_powered_off() {
+        let rig = rig();
+        let _card = plugged_card(&rig);
+        rig.mounts.hardware().leave_mounted("sda1");
+        rig.mounts.hardware().state.lock().unwrap().fail_power_off = true;
+        assert_eq!(
+            eject(&rig, "DR-40X"),
+            DevicesResponse::Ejected {
+                device: KernelName::new("sda1").unwrap(),
+                name: "DR-40X".into(),
+                power: PowerOutcome::Failed
+            }
+        );
+        // It was unmounted, and it is still ejected: not mounted again.
+        assert_eq!(
+            rig.mounts.hardware().log().last().map(String::as_str),
+            Some("power_off sda 1")
+        );
+        let sda1 = KernelName::new("sda1").unwrap();
+        assert!(matches!(
+            rig.mounts.lease(&sda1, rig.table.diskseq(&sda1)).err(),
+            Some(MountError::Ejected { .. })
+        ));
+    }
+
+    #[test]
+    fn a_drive_that_is_powered_off_vanishes_cleanly_and_comes_back_when_plugged_in_again() {
+        let rig = rig();
+        let card = plugged_card(&rig);
+        let sda1 = KernelName::new("sda1").unwrap();
+        let seq = rig.table.diskseq(&sda1);
+        // One poller for the whole story, as the service has: it remembers what it saw.
+        let mut poller = Poller::new(
+            Arc::clone(&rig.mounts),
+            rig.table.clone(),
+            Duration::from_secs(2),
+        );
+        poller.tick(Duration::ZERO);
+        assert!(matches!(
+            eject(&rig, "sda1"),
+            DevicesResponse::Ejected {
+                power: PowerOutcome::Done,
+                ..
+            }
+        ));
+        // The kernel takes the device away after the write: the poller sees it go.
+        rig.mounts.hardware().unplug("sda");
+        poller.tick(Duration::from_secs(2));
+        assert_eq!(rig.table.entries(), vec![]);
+        assert_eq!(
+            eject(&rig, "sda1"),
+            DevicesResponse::Error {
+                error: DevicesError::NotFound {
+                    device: reference("sda1")
+                }
+            }
+        );
+        // What was ejected is forgotten with the drive: plugged in again, it is leased again.
+        rig.mounts.hardware().plug(
+            "sda",
+            "sda1",
+            Some("DR-40X"),
+            Filesystem::Exfat,
+            card.path(),
+        );
+        poller.tick(Duration::from_secs(4));
+        assert!(rig.mounts.lease(&sda1, seq).is_ok());
+        assert_eq!(rig.table.entries().len(), 1);
     }
 
     #[test]
@@ -511,7 +695,8 @@ mod tests {
             eject(&rig, "sda1"),
             DevicesResponse::Ejected { .. }
         ));
-        assert_eq!(rig.mounts.hardware().log(), ["list"]);
+        // Nothing to unmount, and still powered off: an eject ends in a dark light.
+        assert_eq!(rig.mounts.hardware().log(), ["list", "power_off sda 1"]);
     }
 
     #[test]
@@ -560,10 +745,14 @@ mod tests {
             eject(&rig, "sda"),
             DevicesResponse::Ejected {
                 device: KernelName::new("sda").unwrap(),
-                name: "DR-40X".into()
+                name: "DR-40X".into(),
+                power: PowerOutcome::Done
             }
         );
-        assert_eq!(rig.mounts.hardware().log(), ["list", "unmount sda1"]);
+        assert_eq!(
+            rig.mounts.hardware().log(),
+            ["list", "unmount sda1", "power_off sda 1"]
+        );
     }
 
     #[test]

@@ -933,7 +933,7 @@ fn once_a_cancelled_plan_says_so_nothing_of_it_holds_the_drive_any_more() {
                 ImportResponse::Status { status: Some(s), .. } if s.phase == ImportPhase::Cancelled
             );
             if seen {
-                return mounts.eject(&sda1(), None);
+                return mounts.eject(&sda1(), None).map(|_| ());
             }
             std::thread::yield_now();
         })

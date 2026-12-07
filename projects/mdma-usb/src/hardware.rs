@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use thiserror::Error;
-use usb_protocol::DeviceId;
+use usb_protocol::{DeviceId, PowerOutcome};
 
 /// Why the machine could not be asked or did not answer. The text is what to show.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -37,6 +37,12 @@ pub trait Hardware: Send + Sync {
     fn mount_for_import(&self, device: &KernelName) -> Result<PathBuf, HardwareError>;
     /// Unmount `device` (`Unmount`).
     fn unmount(&self, device: &KernelName) -> Result<(), HardwareError>;
+    /// Power the disk `disk` off once everything on it is unmounted, so it is detached and can be
+    /// pulled (`PowerOff`). `diskseq` is the medium that was ejected. `Done` means the disk is
+    /// gone from the system afterwards; `Skipped` that the admin service left it on the bus for a
+    /// reason that is no fault (a card reader, another slot in use).
+    fn power_off(&self, disk: &KernelName, diskseq: DiskSeq)
+        -> Result<PowerOutcome, HardwareError>;
     /// Write the registration marker carrying `id` to the medium in `device` (`WriteMarker`), if
     /// it is the medium `diskseq` names: the admin service refuses another, mounts it read-write
     /// for that one file and gives it back.
@@ -126,6 +132,22 @@ impl Hardware for RealHardware {
             device: device.clone(),
         })? {
             AdminResponse::Ok => Ok(()),
+            other => Err(HardwareError(format!("unexpected admin answer: {other:?}"))),
+        }
+    }
+
+    fn power_off(
+        &self,
+        disk: &KernelName,
+        diskseq: DiskSeq,
+    ) -> Result<PowerOutcome, HardwareError> {
+        let request = AdminRequest::PowerOff {
+            disk: disk.clone(),
+            diskseq,
+        };
+        match self.ask(&request)? {
+            AdminResponse::Ok => Ok(PowerOutcome::Done),
+            AdminResponse::PowerOffSkipped { reason } => Ok(PowerOutcome::Skipped { reason }),
             other => Err(HardwareError(format!("unexpected admin answer: {other:?}"))),
         }
     }
@@ -346,7 +368,9 @@ impl<H: Hardware> Mounts<H> {
     /// The medium `diskseq` names stays ejected: it is not leased again until it is out and in
     /// again ([`clear_ejected`](Self::clear_ejected), by the poll thread), so that a status
     /// request cannot mount what the person was told was safe to unplug.
-    pub fn eject(&self, device: &KernelName, diskseq: Option<DiskSeq>) -> Result<(), MountError> {
+    ///
+    /// True if it was mounted and has been unmounted.
+    pub fn eject(&self, device: &KernelName, diskseq: Option<DiskSeq>) -> Result<bool, MountError> {
         let held = self.held();
         if held.contains_key(device) {
             return Err(MountError::Leased {
@@ -362,7 +386,7 @@ impl<H: Hardware> Mounts<H> {
             self.hardware.unmount(device)?;
         }
         self.ejected().insert((device.clone(), diskseq));
-        Ok(())
+        Ok(mounted)
     }
 
     /// Write the registration marker to `device`. Refused while the device is leased: the admin
@@ -408,6 +432,10 @@ pub mod fake {
         pub fail_unmount: bool,
         /// The admin service refuses an `Unmount` request.
         pub fail_unmount_request: bool,
+        /// The admin service refuses a `PowerOff` request.
+        pub fail_power_off: bool,
+        /// The admin service leaves the disk on the bus, for this reason.
+        pub skip_power_off: Option<String>,
     }
 
     /// Called with the device when it is unmounted. The hook's own slot is locked meanwhile (so
@@ -576,6 +604,28 @@ pub mod fake {
                 return Err(HardwareError(format!("failed to unmount {device}: busy")));
             }
             Ok(())
+        }
+
+        /// Logged, and refused when `fail_power_off`. The disk stays listed: a test that wants it
+        /// to vanish unplugs it, as the kernel does a moment after the write.
+        fn power_off(
+            &self,
+            disk: &KernelName,
+            diskseq: DiskSeq,
+        ) -> Result<PowerOutcome, HardwareError> {
+            let mut state = self.state.lock().unwrap();
+            state.log.push(format!("power_off {disk} {diskseq}"));
+            if state.fail_power_off {
+                return Err(HardwareError(format!(
+                    "failed to power off {disk}: sda1 is still mounted"
+                )));
+            }
+            Ok(match &state.skip_power_off {
+                Some(reason) => PowerOutcome::Skipped {
+                    reason: reason.clone(),
+                },
+                None => PowerOutcome::Done,
+            })
         }
 
         /// Writes the marker for real, into the tempdir that stands for the card.

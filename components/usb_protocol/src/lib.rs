@@ -458,9 +458,23 @@ pub enum DevicesRequest {
     },
     /// Make one medium safe to unplug (ADR-039 §1): stop what runs on it (an import is cancelled,
     /// and resumes as a new plan later), release every mount of it, flush and unmount. Answer
-    /// with `DevicesResponse::Ejected`, or `DevicesError::Busy` if a job would not stop. The
-    /// USB port is not powered down (later work).
+    /// with `DevicesResponse::Ejected`, or `DevicesError::Busy` if a job would not stop. Once
+    /// everything on the drive is unmounted it is powered off too, if it can be (`power`).
     Eject { device: DeviceRef },
+}
+
+/// What became of powering a drive off after it was ejected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum PowerOutcome {
+    /// The drive was stopped and disconnected: it is gone from the system until plugged in again.
+    Done,
+    /// Not tried, for a reason that is no fault: a card reader (it stays on the bus for the next
+    /// card), a drive with other partitions still attached, another slot of the reader in use.
+    Skipped { reason: String },
+    /// It was tried (or could not be asked) and did not work.
+    #[default]
+    Failed,
 }
 
 /// What a medium holds, as far as the suggestion tells how to look.
@@ -499,10 +513,14 @@ pub enum DevicesResponse {
         registration: Registration,
     },
     /// The medium is unmounted and flushed: safe to unplug. `name` is what the person knows it by
-    /// (its label, else the kernel name).
+    /// (its label, else the kernel name). `power` says what became of powering the drive off: it
+    /// is just as safe to unplug whatever it says. An answer of a node from before power-off has
+    /// none: `Failed`.
     Ejected {
         device: KernelName,
         name: String,
+        #[serde(default)]
+        power: PowerOutcome,
     },
     Error {
         error: DevicesError,
@@ -978,6 +996,32 @@ mod tests {
     }
 
     #[test]
+    fn an_eject_answer_says_what_became_of_the_power_off_and_older_nodes_say_nothing() {
+        let ejected = |power| DevicesResponse::Ejected {
+            device: KernelName::new("sda1").unwrap(),
+            name: "MUSIC".into(),
+            power,
+        };
+        assert_eq!(
+            serde_json::to_string(&ejected(PowerOutcome::Done)).unwrap(),
+            r#"{"op":"Ejected","device":"sda1","name":"MUSIC","power":{"result":"done"}}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&ejected(PowerOutcome::Skipped {
+                reason: "a card reader".into()
+            }))
+            .unwrap(),
+            r#"{"op":"Ejected","device":"sda1","name":"MUSIC","power":{"result":"skipped","reason":"a card reader"}}"#
+        );
+        // The answer of a node from before power-off: it did not work, as far as is known.
+        let old = r#"{"op":"Ejected","device":"sda1","name":"MUSIC"}"#;
+        assert_eq!(
+            serde_json::from_str::<DevicesResponse>(old).unwrap(),
+            ejected(PowerOutcome::Failed)
+        );
+    }
+
+    #[test]
     fn eject_travels_and_its_answers_and_refusals_roundtrip() {
         let request = DevicesRequest::Eject {
             device: reference("MUSIC"),
@@ -992,6 +1036,19 @@ mod tests {
             DevicesResponse::Ejected {
                 device: KernelName::new("sda1").unwrap(),
                 name: "MUSIC".into(),
+                power: PowerOutcome::Failed,
+            },
+            DevicesResponse::Ejected {
+                device: KernelName::new("sda1").unwrap(),
+                name: "MUSIC".into(),
+                power: PowerOutcome::Done,
+            },
+            DevicesResponse::Ejected {
+                device: KernelName::new("sda1").unwrap(),
+                name: "MUSIC".into(),
+                power: PowerOutcome::Skipped {
+                    reason: "other partitions are attached".into(),
+                },
             },
             DevicesResponse::Error {
                 error: DevicesError::Busy {

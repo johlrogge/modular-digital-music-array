@@ -386,6 +386,11 @@ impl<H: Hardware + 'static> Core<H> {
         };
         let label = label_of(&chosen.entry);
         let diskseq = self.table.diskseq(&chosen.entry.device);
+        tracing::info!(
+            device = %chosen.entry.device,
+            label = %label.as_str(),
+            "drive import: planning"
+        );
         let (cancel, id, earlier) = {
             let mut state = self.state();
             state.last_plan += 1;
@@ -444,6 +449,16 @@ impl<H: Hardware + 'static> Core<H> {
     ) {
         match self.make_plan(&chosen.entry, label, diskseq, id, cancel) {
             Ok(Some((held, plan))) => {
+                tracing::info!(
+                    device = %chosen.entry.device,
+                    plan = %id,
+                    total = plan.summary.total.files,
+                    new = plan.summary.new.files,
+                    by_content = plan.summary.by_content,
+                    unsupported = plan.summary.unsupported,
+                    unreadable = plan.summary.unreadable,
+                    "drive import: plan ready"
+                );
                 // A cancel (or an eject) that came while the library was asked is not lost: it is
                 // looked for under the lock the cancel takes, so it is seen here or it saw the plan.
                 let cancelled = {
@@ -469,7 +484,10 @@ impl<H: Hardware + 'static> Core<H> {
                     self.update(|s| s.phase = ImportPhase::Cancelled);
                 }
             }
-            Ok(None) => self.update(|s| s.phase = ImportPhase::Cancelled),
+            Ok(None) => {
+                tracing::info!(device = %chosen.entry.device, "drive import: planning cancelled");
+                self.update(|s| s.phase = ImportPhase::Cancelled);
+            }
             Err(message) => self.fail(message),
         }
     }
@@ -643,6 +661,13 @@ impl<H: Hardware + 'static> Core<H> {
             return refused(ImportRefusal::Stale { message });
         }
 
+        tracing::info!(
+            device = %held.device,
+            plan = %plan_id,
+            files = held.copies.len(),
+            bytes = held.copies.iter().map(|c| c.file.size).sum::<u64>(),
+            "drive import: copying"
+        );
         let cancel = {
             let mut state = self.state();
             state.cancel = Arc::new(AtomicBool::new(false));
@@ -761,7 +786,18 @@ impl<H: Hardware + 'static> Core<H> {
             }
         }
         // The drive is given back before the status says it is over.
+        let device = held.device.clone();
         drop(held);
+        let (imported, failed) = self
+            .state()
+            .status
+            .as_ref()
+            .map_or((0, 0), |s| (s.imported, s.failed));
+        if cancelled {
+            tracing::info!(%device, imported, failed, "drive import: cancelled");
+        } else {
+            tracing::info!(%device, imported, failed, "drive import: done");
+        }
         self.update(|s| {
             s.progress.current = None;
             s.phase = if cancelled {
@@ -863,6 +899,11 @@ impl<H: Hardware + 'static> Core<H> {
             let mut state = self.state();
             state.cancel.store(true, Ordering::SeqCst);
             let waiting = state.held.take();
+            tracing::info!(
+                waiting_plan = waiting.is_some(),
+                running = state.status.as_ref().is_some_and(|s| s.phase.is_running()),
+                "drive import: cancel asked"
+            );
             if waiting.is_some() {
                 if let Some(status) = state.status.as_mut() {
                     status.phase = ImportPhase::Cancelled;

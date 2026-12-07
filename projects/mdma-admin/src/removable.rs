@@ -23,8 +23,8 @@
 use admin_ipc_protocol::{AdminRequest, AdminResponse};
 use device_registry::write_marker as write_marker_file;
 use removable_media::{
-    mount_point, parse_mounts, scan, validate_mountable, DiskSeq, KernelName, MountEntry,
-    MountIntent, MountMode, MountState, MountType, RemovableDevice, Roots,
+    mount_point, parse_mounts, power_off_paths, scan, validate_mountable, DiskSeq, KernelName,
+    MountEntry, MountIntent, MountMode, MountState, MountType, RemovableDevice, Roots,
 };
 use std::collections::HashMap;
 use std::fs;
@@ -293,6 +293,9 @@ pub fn handle(
             logged_refusal(&device, mount(env, mounter, pins, &device, Purpose::Import))
         }
         AdminRequest::Unmount { device } => unmount(env, mounter, pins, &device),
+        AdminRequest::PowerOff { disk, diskseq } => {
+            logged_refusal(&disk, power_off(env, &disk, diskseq))
+        }
         AdminRequest::WriteMarker {
             device,
             device_id,
@@ -662,6 +665,48 @@ fn unmount(
             AdminResponse::Ok
         }
         Err(e) => error(format!("failed to unmount {name}: {e}")),
+    }
+}
+
+/// Power the disk `name` off, once nothing on it is mounted: detach its SCSI device and remove its
+/// USB device, so the drive's light goes dark and it can be pulled (what udisks2's "power off"
+/// does). The disk must be in a fresh scan (removable, behind a USB bus: never the boot SD card or
+/// the NVMe) and none of its partitions may be mounted, wherever: unmounting is `Unmount`'s, and
+/// a disk is never pulled from under a mount. The kernel name can only be a disk, not a partition,
+/// and the medium in it must be the one (`diskseq`) that was ejected: with nothing remembered of
+/// what mdma mounted once it is unmounted, the person's eject of that medium is the authority.
+/// A disk that is better left on the bus (a card reader, another slot in use) is answered
+/// `PowerOffSkipped`, which is no fault.
+fn power_off(env: &RemovableEnv, name: &KernelName, diskseq: DiskSeq) -> AdminResponse {
+    let devices = match scan_with_mounts(env) {
+        Ok(devices) => devices,
+        Err(message) => return error(message),
+    };
+    let on_disk: Vec<&RemovableDevice> = devices.iter().filter(|d| &d.disk == name).collect();
+    if on_disk.is_empty() {
+        return error(format!("{name} is not a removable USB disk"));
+    }
+    if let Some(mounted) = on_disk.iter().find(|d| d.mounted.is_some()) {
+        return error(format!("{} is still mounted", mounted.device));
+    }
+    if on_disk.iter().any(|d| d.diskseq != Some(diskseq)) {
+        return error(format!("{name} does not hold the medium that was ejected"));
+    }
+    let paths = match power_off_paths(&env.roots, name) {
+        Ok(paths) => paths,
+        Err(refusal) if refusal.is_skip() => {
+            return AdminResponse::PowerOffSkipped {
+                reason: refusal.to_string(),
+            }
+        }
+        Err(refusal) => return error(refusal.to_string()),
+    };
+    match removable_media::power_off(&paths) {
+        Ok(()) => {
+            tracing::info!(disk = %name, "powered off");
+            AdminResponse::Ok
+        }
+        Err(e) => error(format!("failed to power off {name}: {e}")),
     }
 }
 
@@ -1757,6 +1802,176 @@ mod tests {
             assert_ne!(flags & libc::MS_NODEV, 0);
             assert_ne!(flags & libc::MS_NOSUID, 0);
         }
+    }
+
+    // Power off, after an eject (ADR-048).
+
+    impl Fixture {
+        /// The disk's medium as it is now: what an eject of it just saw.
+        fn disk_seq(&self, disk: &str) -> DiskSeq {
+            scan(&self.env.roots)
+                .unwrap()
+                .iter()
+                .find(|d| d.disk == name(disk))
+                .and_then(|d| d.diskseq)
+                .unwrap_or(DiskSeq::new(1))
+        }
+
+        fn power_off(&self, disk: &str) -> AdminResponse {
+            self.power_off_of(disk, self.disk_seq(disk))
+        }
+
+        fn power_off_of(&self, disk: &str, diskseq: DiskSeq) -> AdminResponse {
+            self.ask(AdminRequest::PowerOff {
+                disk: name(disk),
+                diskseq,
+            })
+        }
+
+        fn unmount(&self, device: &str) -> AdminResponse {
+            self.ask(AdminRequest::Unmount {
+                device: name(device),
+            })
+        }
+
+        fn written(&self, file: PathBuf) -> String {
+            fs::read_to_string(file).unwrap()
+        }
+    }
+
+    #[test]
+    fn an_unmounted_stick_is_detached_and_its_usb_device_removed() {
+        let fx = fixture(false);
+        fx.mount("sda1");
+        assert_eq!(fx.unmount("sda1"), AdminResponse::Ok);
+        assert_eq!(fx.power_off("sda"), AdminResponse::Ok);
+        assert_eq!(fx.written(fx.sys.delete_file("sda")), "1");
+        assert_eq!(fx.written(fx.sys.remove_file("sda")), "1");
+        // Nothing else was touched.
+        assert_eq!(fx.written(fx.sys.delete_file("sdb")), "");
+        assert_eq!(fx.written(fx.sys.remove_file("sdb")), "");
+    }
+
+    #[test]
+    fn a_disk_that_was_never_mounted_may_be_powered_off_too() {
+        // An eject of a medium nothing mounted still ends in a dark light.
+        let fx = fixture(false);
+        assert_eq!(fx.power_off("sdb"), AdminResponse::Ok);
+        assert_eq!(fx.written(fx.sys.remove_file("sdb")), "1");
+    }
+
+    #[test]
+    fn a_disk_with_a_partition_still_mounted_is_not_powered_off() {
+        let fx = fixture(false);
+        fx.mount("sda1");
+        let message = refused(fx.power_off("sda"));
+        assert_eq!(message, "sda1 is still mounted");
+        assert_eq!(fx.written(fx.sys.delete_file("sda")), "");
+        assert_eq!(fx.written(fx.sys.remove_file("sda")), "");
+    }
+
+    #[test]
+    fn a_disk_with_several_partitions_is_powered_off_only_after_all_are_unmounted() {
+        let fx = fixture(false);
+        let part = fx.sys.partition("sda", "sda2", 100);
+        fx.sys.filesystem(&part, "exfat", Some("OTHER"), None);
+        fs::write(
+            &fx.env.proc_mounts,
+            format!(
+                "/dev/sda1 {} exfat ro 0 0\n/dev/sda2 {} exfat ro 0 0\n",
+                fx.point("sda1").display(),
+                fx.point("sda2").display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(refused(fx.power_off("sda")), "sda1 is still mounted");
+        fx.mounter.drop_from_table(&fx.point("sda1"));
+        assert_eq!(refused(fx.power_off("sda")), "sda2 is still mounted");
+        assert_eq!(fx.written(fx.sys.remove_file("sda")), "");
+        fx.mounter.drop_from_table(&fx.point("sda2"));
+        assert_eq!(fx.power_off("sda"), AdminResponse::Ok);
+        assert_eq!(fx.written(fx.sys.delete_file("sda")), "1");
+        assert_eq!(fx.written(fx.sys.remove_file("sda")), "1");
+    }
+
+    #[test]
+    fn the_nvme_the_sd_card_fixed_and_non_usb_disks_and_partitions_are_never_powered_off() {
+        let fx = fixture(false);
+        fx.sys.non_usb_disk("mmcblk0", true, 100);
+        for not_removable_usb in ["nvme0n1", "mmcblk0", "sdc", "sdd", "sdz", "sda1"] {
+            assert_eq!(
+                refused(fx.power_off(not_removable_usb)),
+                format!("{not_removable_usb} is not a removable USB disk"),
+                "{not_removable_usb}"
+            );
+        }
+        for disk in ["nvme0n1", "mmcblk0", "sdc", "sdd"] {
+            assert_eq!(fx.written(fx.sys.delete_file(disk)), "", "{disk}");
+        }
+        assert_eq!(fx.written(fx.sys.remove_file("sda")), "");
+    }
+
+    #[test]
+    fn a_reader_whose_other_slot_holds_a_card_is_not_powered_off() {
+        let fx = fixture(false);
+        fx.sys.reader_slot("sdf", "sda", 5000);
+        let AdminResponse::PowerOffSkipped { reason } = fx.power_off("sda") else {
+            panic!("expected a skip");
+        };
+        assert!(
+            reason.contains("shares its USB device with sdf"),
+            "{reason}"
+        );
+        assert_eq!(fx.written(fx.sys.remove_file("sda")), "");
+    }
+
+    #[test]
+    fn a_card_reader_is_skipped_without_a_fault_and_stays_on_the_bus() {
+        let fx = fixture(false);
+        fx.sys.set_events("sda", "media_change eject_request");
+        let AdminResponse::PowerOffSkipped { reason } = fx.power_off("sda") else {
+            panic!("expected a skip");
+        };
+        assert!(reason.contains("card reader"), "{reason}");
+        assert_eq!(fx.written(fx.sys.delete_file("sda")), "");
+        assert_eq!(fx.written(fx.sys.remove_file("sda")), "");
+    }
+
+    #[test]
+    fn another_medium_in_the_disk_than_the_one_that_was_ejected_is_refused() {
+        let fx = fixture(false);
+        let ejected = fx.disk_seq("sda");
+        // Another stick took the name `sda` meanwhile.
+        fx.sys.set_diskseq("sda", 900);
+        assert_eq!(
+            refused(fx.power_off_of("sda", ejected)),
+            "sda does not hold the medium that was ejected"
+        );
+        assert_eq!(fx.written(fx.sys.remove_file("sda")), "");
+        assert_eq!(fx.power_off("sda"), AdminResponse::Ok);
+    }
+
+    #[test]
+    fn a_usb_device_that_is_more_than_storage_or_in_use_is_refused_not_skipped() {
+        let fx = fixture(false);
+        fx.sys.extra_interface("sda", "01");
+        assert!(refused(fx.power_off("sda")).contains("not only a storage drive"));
+        fx.sys.add_holder("sdb");
+        assert_eq!(
+            refused(fx.power_off("sdb")),
+            "sdb is in use by another block device"
+        );
+        assert_eq!(fx.written(fx.sys.remove_file("sda")), "");
+        assert_eq!(fx.written(fx.sys.remove_file("sdb")), "");
+    }
+
+    #[test]
+    fn a_disk_without_the_kernels_switch_is_a_refusal_with_the_reason() {
+        let fx = fixture(false);
+        fs::remove_file(fx.sys.delete_file("sda")).unwrap();
+        let message = refused(fx.power_off("sda"));
+        assert!(message.contains("sda has no"), "{message}");
+        assert_eq!(fx.written(fx.sys.remove_file("sda")), "");
     }
 
     #[test]

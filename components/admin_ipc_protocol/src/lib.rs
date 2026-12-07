@@ -73,6 +73,17 @@ pub enum AdminRequest {
         device_id: DeviceId,
         diskseq: DiskSeq,
     },
+    /// Power a removable USB disk off after every partition of it is unmounted (ADR-048, Eject):
+    /// detach its SCSI device and remove its USB device, so the drive's light goes dark and it can
+    /// be pulled. Local only, like the other removable-media requests. `diskseq` is the medium
+    /// that was ejected: another one in the disk now is refused. Refused (`Error`) for a disk that
+    /// is not removable and behind USB (the boot SD card, the NVMe), that has a partition still
+    /// mounted or in use by another block device, or whose USB device is more than one mass
+    /// storage interface. Not done, and no fault (`PowerOffSkipped`), for a card reader (it stays
+    /// on the bus for the next card) and a USB device with another block device holding a medium.
+    /// The disk is a kernel name, never a path. Answered with `AdminResponse::Ok`; the disk is
+    /// gone from the system afterwards.
+    PowerOff { disk: KernelName, diskseq: DiskSeq },
 }
 
 // ============================================================================
@@ -103,7 +114,9 @@ pub enum AdminResponse {
     /// The marker is on the medium (reply to `WriteMarker`). `unmount_error` is set when the
     /// medium could not be unmounted afterwards: it is written, and left mounted.
     MarkerWritten { unmount_error: Option<String> },
-    /// Success with no additional data (Enable/Disable/Reboot/Unmount).
+    /// The disk was not powered off, for a reason that is no fault (reply to `PowerOff`).
+    PowerOffSkipped { reason: String },
+    /// Success with no additional data (Enable/Disable/Reboot/Unmount/PowerOff).
     Ok,
     /// Error response for any failure path.
     Error { message: String },
@@ -228,6 +241,39 @@ mod tests {
                 answer
             );
         }
+    }
+
+    #[test]
+    fn power_off_has_a_pinned_wire_shape_and_only_a_kernel_name() {
+        let request = AdminRequest::PowerOff {
+            disk: KernelName::new("sda").unwrap(),
+            diskseq: DiskSeq::new(7),
+        };
+        let json = serde_json::to_string(&request).unwrap();
+        assert_eq!(json, r#"{"type":"PowerOff","disk":"sda","diskseq":7}"#);
+        assert_eq!(
+            serde_json::from_str::<AdminRequest>(&json).unwrap(),
+            request
+        );
+        for disk in ["../sda", "/dev/sda", "sda/..", ""] {
+            let json = format!(r#"{{"type":"PowerOff","disk":{disk:?},"diskseq":7}}"#);
+            assert!(
+                serde_json::from_str::<AdminRequest>(&json).is_err(),
+                "{json}"
+            );
+        }
+        // The medium is named: a request without it does not parse.
+        assert!(
+            serde_json::from_str::<AdminRequest>(r#"{"type":"PowerOff","disk":"sda"}"#).is_err()
+        );
+        let skipped = AdminResponse::PowerOffSkipped {
+            reason: "a card reader".into(),
+        };
+        let json = serde_json::to_string(&skipped).unwrap();
+        assert_eq!(
+            serde_json::from_str::<AdminResponse>(&json).unwrap(),
+            skipped
+        );
     }
 
     #[test]

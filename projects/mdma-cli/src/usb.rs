@@ -23,8 +23,8 @@ use recorder_import::{Chain, RecorderProfile};
 use source_protocol::{Capability, DevicesRequest, DevicesResponse, SourceRequest, SourceResponse};
 use std::time::Duration as StdDuration;
 use usb_protocol::{
-    DeviceDetail, DeviceEntry, DeviceRef, DeviceState, DeviceStatus, DisplayName, Registration,
-    Role,
+    DeviceDetail, DeviceEntry, DeviceRef, DeviceState, DeviceStatus, DisplayName, PowerOutcome,
+    Registration, Role,
 };
 
 /// Listing a card mounts it and reads a header per file: slower than a ping.
@@ -307,16 +307,27 @@ pub(crate) fn register(args: RegisterArgs, ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
-/// What `eject` says when the medium is safe to unplug.
-fn ejected_line(name: &str) -> String {
-    format!("Safe to unplug {name}")
+/// What `eject` says when the medium is safe to remove: whether the node also powered the drive
+/// off, left it on the bus on purpose (no fault wording) or could not power it off.
+fn ejected_line(name: &str, power: &PowerOutcome) -> String {
+    match power {
+        PowerOutcome::Done => format!("{name} is ejected and powered off; safe to remove"),
+        PowerOutcome::Skipped { .. } => format!("{name} is ejected; safe to remove"),
+        PowerOutcome::Failed => {
+            format!("{name} is ejected; safe to remove (couldn't power it off)")
+        }
+    }
 }
 
 /// Make a medium safe to unplug
 ///
 /// Stops what runs on the medium (an import of its music is cancelled: nothing half-copied stays,
 /// and running the import again continues with a new plan), lets go of every mount, flushes and
-/// unmounts it. Then it says it is safe to unplug. A job that does not stop in time is reported
+/// unmounts it, then powers the drive off (stopping and disconnecting it). It says "ejected and
+/// powered off; safe to remove"; for a card reader, or a drive with other partitions still
+/// attached, which are left on the bus on purpose, just "ejected; safe to remove"; and when the
+/// power-off did not work, "ejected; safe to remove (couldn't power it off)": the medium is
+/// unmounted in every case. A job that does not stop in time is reported
 /// as busy and nothing is unmounted under it: try again in a moment. Name the medium by its
 /// kernel name or its label.
 ///
@@ -329,12 +340,12 @@ fn ejected_line(name: &str) -> String {
 #[hicli::command]
 pub(crate) fn eject(device: DeviceArg, ctx: &Ctx) -> Result<()> {
     let DeviceArg(device) = device;
-    let DevicesResponse::Ejected { name, .. } =
+    let DevicesResponse::Ejected { name, power, .. } =
         ask_within(ctx, DevicesRequest::Eject { device }, EJECT_TIMEOUT)?
     else {
         return Err(eyre!("Unexpected response from the devices source"));
     };
-    println!("{}", ejected_line(&name));
+    println!("{}", ejected_line(&name, &power));
     Ok(())
 }
 
@@ -893,6 +904,7 @@ mod tests {
             SourceResponse::Devices(DevicesResponse::Ejected {
                 device: KernelName::new("sda1").unwrap(),
                 name: "MUSIC".into(),
+                power: PowerOutcome::Done,
             }),
         );
         eject(
@@ -910,7 +922,24 @@ mod tests {
                 device: "MUSIC".parse().unwrap()
             }
         );
-        assert_eq!(ejected_line("MUSIC"), "Safe to unplug MUSIC");
+        assert_eq!(
+            ejected_line("MUSIC", &PowerOutcome::Done),
+            "MUSIC is ejected and powered off; safe to remove"
+        );
+        // Left on the bus on purpose: no fault wording.
+        assert_eq!(
+            ejected_line(
+                "MUSIC",
+                &PowerOutcome::Skipped {
+                    reason: "a card reader".into()
+                }
+            ),
+            "MUSIC is ejected; safe to remove"
+        );
+        assert_eq!(
+            ejected_line("MUSIC", &PowerOutcome::Failed),
+            "MUSIC is ejected; safe to remove (couldn't power it off)"
+        );
     }
 
     #[test]
