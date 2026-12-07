@@ -204,9 +204,12 @@ mdma cdj stick friday-set --to /run/media/me/CDJ --replace
 ```
 
 - **The stick:** FAT32 (the CDJ-2000 does not read exFAT). Other file systems get a warning.
-- **What is written:** the tracks (tags, key in standard notation such as `Abm`, rating from
-  energy, beat grid, hot and memory cues) and one playlist per `PLAYLIST` at the root, in order.
-  A track in several playlists is downloaded once.
+- **What is written:** the tracks (tags, key, rating from energy, beat grid, hot and memory
+  cues) and one playlist per `PLAYLIST` at the root, in order. A track in several playlists is
+  downloaded once.
+- **Key notation:** `--key-notation camelot|standard|open-key` (default: camelot). Camelot is
+  `8A`, standard is letters with flats such as `Abm`, Open Key is `6m`. The summary says which
+  was used.
 - **Audio:** downloaded from the node as plain AIFF, at most 48 kHz, 16 or 24 bits. A file of
   another rate (for example 32 kHz) is skipped and reported, and the playlist entry is left out.
   Lossy sources (MP3, AAC) become 16-bit (dithered), here and in `mdma rekordbox export`;

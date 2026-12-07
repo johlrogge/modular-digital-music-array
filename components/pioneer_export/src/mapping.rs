@@ -8,7 +8,7 @@ use library_ipc_protocol::{BeatGridInfo, CueInfo, CueKind};
 use rekordbox_roundtrip::Stars;
 
 use crate::aiff_pcm::AiffAudio;
-use crate::key::key_text;
+use crate::key::{key_text, KeyNotation};
 use crate::model::{Day, SkipReason, StickTrack};
 
 /// What the mapping had to leave out or change, for the report.
@@ -34,7 +34,12 @@ pub struct Mapped {
 /// Tags are passed raw (cdj-media sanitises names). The audio fields come from the written
 /// file, never from the source. `map_track` gives `Flat`; the pipeline
 /// replaces it with the analysed envelope (B2). The artwork is left empty.
-pub fn map_track(source: &StickTrack, audio: &AiffAudio, today: Day) -> Result<Mapped, SkipReason> {
+pub fn map_track(
+    source: &StickTrack,
+    audio: &AiffAudio,
+    today: Day,
+    notation: KeyNotation,
+) -> Result<Mapped, SkipReason> {
     let info = &source.info;
     let file_size =
         u32::try_from(audio.file_size).map_err(|_| SkipReason::TooLarge(audio.file_size))?;
@@ -50,7 +55,11 @@ pub fn map_track(source: &StickTrack, audio: &AiffAudio, today: Day) -> Result<M
         album: info.album.clone().unwrap_or_default(),
         genre: source.genre.clone().unwrap_or_default(),
         label: source.label.clone().unwrap_or_default(),
-        key: info.key.as_ref().map(key_text).unwrap_or_default(),
+        key: info
+            .key
+            .as_ref()
+            .map(|key| key_text(key, notation))
+            .unwrap_or_default(),
         comment: source.comment.clone().unwrap_or_default(),
         year: source.year.unwrap_or(0),
         track_number: info.track_number.unwrap_or(0),
@@ -253,7 +262,7 @@ mod tests {
             genre: Some("Techno".into()),
             label: Some("L".into()),
         };
-        let mapped = map_track(&source, &audio(), TODAY).unwrap();
+        let mapped = map_track(&source, &audio(), TODAY, KeyNotation::Standard).unwrap();
         let want = NewTrack {
             title: "T: 1/2 \"x\"".into(),
             artist: "A".into(),
@@ -284,7 +293,13 @@ mod tests {
 
     #[test]
     fn a_track_with_nothing_known_maps_to_empty_tags_and_todays_date() {
-        let mapped = map_track(&stick_track(info()), &audio(), TODAY).unwrap();
+        let mapped = map_track(
+            &stick_track(info()),
+            &audio(),
+            TODAY,
+            KeyNotation::default(),
+        )
+        .unwrap();
         let track = mapped.track;
         assert_eq!(
             (track.title.as_str(), track.key.as_str(), track.year),
@@ -305,7 +320,13 @@ mod tests {
     fn the_rating_is_the_stars_of_the_energy(#[case] energy: Option<u8>, #[case] stars: u8) {
         let mut info = info();
         info.energy = energy.map(|e| EnergyLevel::new(e).unwrap());
-        let mapped = map_track(&stick_track(info.clone()), &audio(), TODAY).unwrap();
+        let mapped = map_track(
+            &stick_track(info.clone()),
+            &audio(),
+            TODAY,
+            KeyNotation::default(),
+        )
+        .unwrap();
         assert_eq!(mapped.track.rating, stars);
         assert_eq!(
             mapped.track.rating,
@@ -333,7 +354,8 @@ mod tests {
         assert_eq!(map_grid(Some(&grid(0, 120.0, 3))), (Grid::None, true));
         let mut info = info();
         info.beat_grid = Some(grid(0, 120.0, 6));
-        let mapped = map_track(&stick_track(info), &audio(), TODAY).unwrap();
+        let mapped =
+            map_track(&stick_track(info), &audio(), TODAY, KeyNotation::default()).unwrap();
         assert_eq!(mapped.track.grid, Grid::None);
         assert!(mapped.notes.grid_dropped);
     }
@@ -411,7 +433,7 @@ mod tests {
             file_size: 1 << 32,
             ..audio()
         };
-        let err = map_track(&stick_track(info()), &big, TODAY).unwrap_err();
+        let err = map_track(&stick_track(info()), &big, TODAY, KeyNotation::default()).unwrap_err();
         assert_eq!(err, SkipReason::TooLarge(1 << 32));
     }
 
@@ -419,7 +441,13 @@ mod tests {
     fn the_key_is_spelled_by_the_key_module() {
         let mut info = info();
         info.key = Some(Key::from_camelot("8A").unwrap());
-        let mapped = map_track(&stick_track(info), &audio(), TODAY).unwrap();
-        assert_eq!(mapped.track.key, "Am");
+        for (notation, want) in [
+            (KeyNotation::Standard, "Am"),
+            (KeyNotation::Camelot, "8A"),
+            (KeyNotation::OpenKey, "1m"),
+        ] {
+            let mapped = map_track(&stick_track(info.clone()), &audio(), TODAY, notation).unwrap();
+            assert_eq!(mapped.track.key, want, "{notation}");
+        }
     }
 }

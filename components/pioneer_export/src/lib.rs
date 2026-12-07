@@ -15,7 +15,7 @@ mod model;
 mod pipeline;
 
 pub use aiff_pcm::{AiffAudio, AiffError};
-pub use key::key_text;
+pub use key::{key_text, KeyNotation};
 pub use mapping::{map_track, Mapped, MappingNotes};
 pub use model::{Day, SkipReason, Skipped, StickPlaylist, StickTrack};
 pub use pipeline::{

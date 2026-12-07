@@ -47,7 +47,7 @@ Items 1, 4, 5, 6 and 7, and the grid and key rules, are **Decided**. The `Cdj` r
 2. **Components.** `waveform` (ADR-036, amended) and a new `pioneer_export`, the only user of cdj-media. `pioneer_export` holds the mapping to `NewTrack`, an `aiff_pcm` reader and the pipeline.
 3. **Mapping.**
    - **Tags:** title, artist, album, genre, label, comment, year, track and disc number, date added. Passed raw: cdj-media sanitises names; MDMA must not.
-   - **Key (Decided):** standard notation (`Am`), rekordbox's default. Not the Camelot that `rekordbox_xml::key_to_tonality` writes for the XML; see open question 1.
+   - **Key (Decided, amended 2026-12-07, Joakim):** a flag, `--key-notation camelot|standard|open-key`, **default Camelot** (`8A`). This supersedes the earlier fixed standard notation with flats (`Am`, rekordbox's default), which stays available as `standard`; `open-key` is `1m`. The conversions are music_primitives' own. `mdma rekordbox export` (the XML) is unchanged and does not share this function. The summary names the notation used.
    - **Rating:** `Stars::from_energy` (ADR-034 §1.4), reused, not copied.
    - **Grid:**
      - `Grid::Constant { first_beat, tempo: round(bpm·100) }` for a 4/4 BeatGrid fact;
@@ -152,7 +152,7 @@ The pipeline:
 - **Space.** Sources of unknown depth are refused only when they cannot fit at 16 bits, and warned about between the 16- and 24-bit sizes.
 - **Durability.** Files and their directories are fsynced; the report says to eject the stick before unplugging.
 - **Tags.** One helper (`export_tags`) gives the genre, label, year and comment of both the rekordbox export and the stick.
-- **Key spelling.** `Key::to_short_flat` (`Abm`, `Bb`). The `rekordbox-hw1` fixture holds `Abm` and `C` in standard notation and no sharp key, so sharps are still unconfirmed on hardware.
+- **Key spelling.** `KeyNotation` (`key.rs`): Camelot (default), Open Key, or standard, which is `Key::to_short_flat` (`Abm`, `Bb`). The `rekordbox-hw1` fixture holds `Abm` and `C` in standard notation and no sharp key, so sharps are still unconfirmed on hardware.
 
 ## Open questions
 
