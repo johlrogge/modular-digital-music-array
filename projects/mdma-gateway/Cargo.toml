@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 service = { workspace = true }
 acid-protocol = { path = "../../components/acid_protocol" }
+admin-ipc-protocol = { workspace = true }
 event-protocol = { path = "../../components/event_protocol" }
 gateway-protocol = { path = "../../components/gateway_protocol" }
 source-protocol = { path = "../../components/source_protocol" }

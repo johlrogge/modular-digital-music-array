@@ -6464,6 +6464,7 @@ name = "mdma-gateway"
 version = "0.55.0"
 dependencies = [
  "acid-protocol",
+ "admin-ipc-protocol",
  "clap",
  "color-eyre",
  "event-protocol",

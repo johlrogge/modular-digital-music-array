@@ -1,4 +1,5 @@
 use acid_protocol::{AcidRequest, AcidResponse};
+use admin_ipc_protocol::{AdminRequest, AdminResponse};
 use clap::Parser;
 use color_eyre::Result;
 use gateway_protocol::{
@@ -557,13 +558,15 @@ impl Gateway {
                 })
             }),
 
-            GatewayRequest::Admin { request } => forward_via(
-                &self.admin,
-                &request,
-                "admin",
-                SERVICE_RECV_TIMEOUT,
-                |response| GatewayResponse::Admin { response },
-            ),
+            GatewayRequest::Admin { request } => guard_admin(&request, |req| {
+                forward_via(
+                    &self.admin,
+                    req,
+                    "admin",
+                    SERVICE_RECV_TIMEOUT,
+                    |response| GatewayResponse::Admin { response },
+                )
+            }),
 
             GatewayRequest::Identify => GatewayResponse::Identity {
                 identity: self.identity.clone(),
@@ -673,6 +676,67 @@ fn guard_acid(
     }
 }
 
+/// Message returned when a removable-media admin request arrives over the gateway.
+const ADMIN_LOCAL_ONLY: &str = "local-only; removable media is managed by mdma-usb on the node";
+
+/// Whether an admin request may be forwarded from the network.
+///
+/// Exhaustive on purpose: a new `AdminRequest` variant must be classified here. Removable media
+/// is mounted and written by mdma-usb over the local admin socket, never by a client of port 5555
+/// (ADR-039 §3, ADR-048).
+fn admin_allowed(request: &AdminRequest) -> bool {
+    match request {
+        AdminRequest::Ping
+        | AdminRequest::ServiceModeStatus
+        | AdminRequest::ServiceModeEnable
+        | AdminRequest::ServiceModeDisable
+        | AdminRequest::BootHealth
+        | AdminRequest::Reboot { .. } => true,
+        AdminRequest::ListRemovable
+        | AdminRequest::Mount { .. }
+        | AdminRequest::MountForImport { .. }
+        | AdminRequest::Unmount { .. }
+        | AdminRequest::WriteMarker { .. } => false,
+    }
+}
+
+/// Variant name only, so rejections can be logged without the payload.
+fn admin_variant_name(request: &AdminRequest) -> &'static str {
+    match request {
+        AdminRequest::Ping => "Ping",
+        AdminRequest::ServiceModeStatus => "ServiceModeStatus",
+        AdminRequest::ServiceModeEnable => "ServiceModeEnable",
+        AdminRequest::ServiceModeDisable => "ServiceModeDisable",
+        AdminRequest::BootHealth => "BootHealth",
+        AdminRequest::Reboot { .. } => "Reboot",
+        AdminRequest::ListRemovable => "ListRemovable",
+        AdminRequest::Mount { .. } => "Mount",
+        AdminRequest::MountForImport { .. } => "MountForImport",
+        AdminRequest::Unmount { .. } => "Unmount",
+        AdminRequest::WriteMarker { .. } => "WriteMarker",
+    }
+}
+
+/// Forward allowed admin requests via `forward`; reject everything else without calling it.
+fn guard_admin(
+    request: &AdminRequest,
+    forward: impl FnOnce(&AdminRequest) -> GatewayResponse,
+) -> GatewayResponse {
+    if admin_allowed(request) {
+        forward(request)
+    } else {
+        tracing::warn!(
+            request = admin_variant_name(request),
+            "Rejected removable-media admin request over gateway"
+        );
+        GatewayResponse::Admin {
+            response: AdminResponse::Error {
+                message: ADMIN_LOCAL_ONLY.to_string(),
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -765,6 +829,61 @@ mod tests {
                 } => assert_eq!(message, ACID_WRITE_REJECTED),
                 other => panic!("expected acid error, got {other:?}"),
             }
+        }
+    }
+
+    fn removable_requests() -> Vec<AdminRequest> {
+        // As they arrive on the wire.
+        [
+            r#"{"type":"ListRemovable"}"#,
+            r#"{"type":"Mount","device":"sda1","mode":"read_only"}"#,
+            r#"{"type":"MountForImport","device":"sda1"}"#,
+            r#"{"type":"Unmount","device":"sda1"}"#,
+            r#"{"type":"WriteMarker","device":"sda1","device_id":"67e55044-10b1-426f-9247-bb680e5fe0c8","diskseq":7}"#,
+        ]
+        .into_iter()
+        .map(|json| serde_json::from_str(json).expect("an admin request"))
+        .collect()
+    }
+
+    #[test]
+    fn removable_media_requests_are_refused_and_never_forwarded() {
+        for req in &removable_requests() {
+            let mut called = false;
+            let resp = guard_admin(req, |_| {
+                called = true;
+                GatewayResponse::Admin {
+                    response: AdminResponse::Pong,
+                }
+            });
+            assert!(!called, "{req:?} must not reach the admin service");
+            match resp {
+                GatewayResponse::Admin {
+                    response: AdminResponse::Error { message },
+                } => assert_eq!(message, ADMIN_LOCAL_ONLY),
+                other => panic!("expected an admin error, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn the_other_admin_requests_are_forwarded() {
+        for req in [
+            AdminRequest::Ping,
+            AdminRequest::ServiceModeStatus,
+            AdminRequest::ServiceModeEnable,
+            AdminRequest::ServiceModeDisable,
+            AdminRequest::BootHealth,
+            AdminRequest::Reboot { force: false },
+        ] {
+            let mut called = false;
+            guard_admin(&req, |_| {
+                called = true;
+                GatewayResponse::Admin {
+                    response: AdminResponse::Pong,
+                }
+            });
+            assert!(called, "{req:?} should be forwarded");
         }
     }
 
