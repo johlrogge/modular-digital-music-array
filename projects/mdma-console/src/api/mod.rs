@@ -25,6 +25,8 @@ pub mod marks;
 pub mod player;
 pub mod playlists;
 pub mod recordings;
+pub mod refusal;
+pub use refusal::refusal_status;
 pub mod sources;
 pub mod system;
 pub mod timeline;
@@ -287,28 +289,9 @@ pub fn source_request_failure_status(error: &gateway_client::SourceRequestError)
     }
 }
 
-/// The one policy for a source that refused a request, shared by every source route:
-/// - not authenticated: 401; a job that is running, or a playlist that is not linked: 409;
-/// - rate limited: 429; no such item: 404;
-/// - a request the source cannot use (`InvalidRequest`): 422;
-/// - a source that failed (sync, download, check, internal) or does not support the request: 502.
+/// A `SourceError`'s refusal kind, by [`refusal_status`]: the one policy for every source route.
 pub fn source_failure_status(error: &source_protocol::SourceError) -> StatusCode {
-    use source_protocol::SourceError as E;
-    match error {
-        E::NotAuthenticated { .. } => StatusCode::UNAUTHORIZED,
-        E::ImportInProgress { .. }
-        | E::CheckInProgress { .. }
-        | E::SyncInProgress { .. }
-        | E::PlaylistNotLinked { .. } => StatusCode::CONFLICT,
-        E::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
-        E::ItemNotFound { .. } => StatusCode::NOT_FOUND,
-        E::InvalidRequest { .. } => StatusCode::UNPROCESSABLE_ENTITY,
-        E::SyncFailed { .. }
-        | E::DownloadFailed { .. }
-        | E::Internal { .. }
-        | E::CheckFailed { .. }
-        | E::Unsupported { .. } => StatusCode::BAD_GATEWAY,
-    }
+    refusal_status(error.refusal().kind)
 }
 
 /// A playback or library call that failed; each is classified by its own policy.
