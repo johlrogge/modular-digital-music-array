@@ -27,6 +27,7 @@ pub mod playlists;
 pub mod recordings;
 pub mod refusal;
 pub use refusal::refusal_status;
+pub mod source_request;
 pub mod sources;
 pub mod system;
 pub mod timeline;
@@ -57,6 +58,11 @@ pub fn routes() -> Router<Arc<AppState>> {
         )
         // Generic source routes (ADR-038 §6.5), guarded by the source's description. The
         // `/api/bandcamp/...` routes below and `/bandcamp/...` call into the same handlers.
+        // The generic forwarder for console extensions (ADR-049 §7.1).
+        .route(
+            "/api/source-request",
+            post(source_request::forward).layer(DefaultBodyLimit::max(source_request::BODY_LIMIT)),
+        )
         .route("/api/sources", get(sources::list))
         .route("/api/sources/:name/queue", get(sources::queue))
         .route("/api/sources/:name/sync", post(sources::sync))

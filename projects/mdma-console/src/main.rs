@@ -24,6 +24,7 @@ use tower_http::compression::CompressionLayer;
 
 mod api;
 mod assets;
+mod extensions;
 mod packages;
 mod play_now;
 #[cfg(test)]
@@ -70,6 +71,10 @@ struct Args {
     /// Root path of the music library on the filesystem
     #[arg(long, default_value = "/music")]
     music_root: std::path::PathBuf,
+
+    /// Where plugins install their console parts (ADR-049 §5)
+    #[arg(long, default_value = extensions::DEFAULT_DIR)]
+    extensions_dir: std::path::PathBuf,
 }
 
 // =============================================================================
@@ -93,6 +98,8 @@ struct AppState {
     event_tx: broadcast::Sender<String>,
     /// Root path of the music library
     music_root: std::path::PathBuf,
+    /// The console extensions found on disk (ADR-049 §5)
+    extensions: extensions::Registry,
 }
 
 impl AppState {
@@ -102,6 +109,7 @@ impl AppState {
         source_name: SourceName,
         event_tx: broadcast::Sender<String>,
         music_root: std::path::PathBuf,
+        extensions_dir: std::path::PathBuf,
     ) -> Self {
         Self {
             packages: Mutex::new(Vec::new()),
@@ -112,6 +120,7 @@ impl AppState {
             sources: api::sources::SourcesCache::default(),
             event_tx,
             music_root,
+            extensions: extensions::Registry::new(extensions_dir),
         }
     }
 
@@ -1073,6 +1082,7 @@ async fn main() -> Result<()> {
         args.source_name,
         event_tx.clone(),
         args.music_root,
+        args.extensions_dir,
     ));
     spawn_event_bridge(args.event_socket, event_tx);
 
@@ -1164,6 +1174,7 @@ fn app(state: Arc<AppState>) -> Router {
         .route("/admin/reboot", post(admin_reboot))
         // New web UI: JSON API, embedded assets and the app shell
         .merge(api::routes())
+        .merge(extensions::routes())
         .merge(assets::routes())
         .with_state(state)
         .layer(compression())

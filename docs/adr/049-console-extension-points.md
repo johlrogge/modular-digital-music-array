@@ -186,6 +186,7 @@ Proposed, 2026-12-07. Points marked **Decided** are Joakim's (2026-12-07); the r
 
 - **Discovery:**
   - the console reads the extensions directory at start, and again when it has changed (the directory's mtime);
+  - the stamp also holds the mtime of each extension's own directory (a package upgrade replaces files there, not in the parent); a write in place that touches no directory stays invisible until one changes;
   - the directory is configurable with `--extensions-dir`, default `/usr/share/mdma/console/extensions`;
   - each extension is loaded into an in-memory snapshot of its files. The console never serves straight from the file system, so there is no path-traversal surface.
 - **What a file must pass** (one validator, in `console_extension`):
@@ -270,14 +271,14 @@ host = {
 
 `POST /api/source-request`, body `{ "request": <SourceRequest>, "wait_ms"?: <=30000 }`:
 
-1. **Parse:** the body must be `Content-Type: application/json`, otherwise 415. This is the CSRF guard: a cross-origin JSON POST needs a preflight, and the console answers no CORS. The body limit is 64 KiB. The body is parsed as a typed `SourceRequest`; an unparsable one is 422, and the gateway is not asked.
+1. **Parse:** the body must be `Content-Type: application/json`, otherwise 415. This is the CSRF guard: a cross-origin JSON POST needs a preflight, and the console answers no CORS. As a second guard, a request is 403 (`cross_site`) when `Sec-Fetch-Site` says `cross-site` or an `Origin` is present and is not the `Host`. A `wait_ms` of 0 counts as absent. The body limit is 64 KiB. The body is parsed as a typed `SourceRequest`; an unparsable one is 422, and the gateway is not asked.
 2. **Check the kind is allowed.** `kind → capability_for(kind)`. The capability must be in the union of the `requires` of the installed, non-broken extensions, and never `Config` (config keeps its multipart route with its caps and secret handling). Otherwise 403.
 3. **Find the source:** `source_with(capability)`. If there is none, 503 with `Retry-After: 5`.
 4. **Forward** as `GatewayRequest::Source`, waiting `wait_ms` (default: the transport's).
 5. **Answer:**
    - **success** is 200 with the source's success payload (the `SourceResponse` JSON);
    - **a refusal** is the error contract below, never a 200 (Decided);
-   - **transport and gateway failures** keep `source_request_failure_status` and `gateway_failure_status`, in the same body shape.
+   - **transport and gateway failures** keep `source_request_failure_status` and `gateway_failure_status`, in the same body shape, except `NotInstalled` (the source vanished since `source_with`), which is the no-source answer (503 `unavailable`, reason `no_source`, with the capability and no source name).
 
 **Addressing by capability, not source name.** Clients address what a source can do (the `source_with` rule), so plugin JS never needs a source name.
 
@@ -363,7 +364,7 @@ impl SourceResponse {
 |---|---|
 | `error` | always; a sentence for a person (the protocol error's `Display`, or the console's) |
 | `kind` | always; a `RefusalKind` in snake_case |
-| `detail` | always; an object, `{}` when there is nothing. For a source refusal, the protocol error as it serializes (the plugin's JS reads its own tags there). For the console's own refusals, `{ "reason": ... }` with: `"no_source"` (+ `"capability"`), `"not_allowed"` (+ `"request"`, `"capability"`), `"bad_request"`, `"media_type"`, `"gateway"` |
+| `detail` | always; an object, `{}` when there is nothing. For a source refusal, the protocol error as it serializes (the plugin's JS reads its own tags there). For the console's own refusals, `{ "reason": ... }` with: `"no_source"` (+ `"capability"`), `"not_allowed"` (+ `"request"`, `"capability"`), `"bad_request"`, `"media_type"`, `"gateway"`, `"too_large"`, `"internal"`, `"cross_site"` |
 | `retry_after_secs` | present exactly when a `Retry-After` header is sent |
 
 The console's own refusals:
