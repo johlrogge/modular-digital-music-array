@@ -53,6 +53,7 @@ members = [
     "components/pipewire_dump",
     "components/playback_engine",
     "components/playback_primitives",
+    "components/playback_probe",
     "components/playlist_edit",
     "components/playlist_import",
     "components/pioneer_export",
@@ -165,6 +166,7 @@ pioneer-export = { path = "components/pioneer_export" }
 pipewire-dump = { path = "components/pipewire_dump" }
 playback-engine = { path = "components/playback_engine" }
 playback-primitives = { path = "components/playback_primitives" }
+playback-probe = { path = "components/playback_probe" }
 playlist-edit = { path = "components/playlist_edit" }
 playlist-import = { path = "components/playlist_import" }
 private-file = { path = "components/private_file" }

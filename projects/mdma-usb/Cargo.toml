@@ -24,10 +24,10 @@ library-ipc-client = { workspace = true }
 library-ipc-protocol = { workspace = true }
 library-scan = { workspace = true }
 lossless-encoder = { workspace = true }
-media-client = { workspace = true }
 music-facts = { workspace = true }
 music-primitives = { workspace = true }
 playback-primitives = { workspace = true }
+playback-probe = { workspace = true }
 private-file = { workspace = true }
 recorder-import = { workspace = true }
 recording-render = { workspace = true }
