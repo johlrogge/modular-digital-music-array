@@ -164,14 +164,14 @@ Proposed, 2026-12-07. Points marked **Decided** are Joakim's (2026-12-07); the r
 - **Drawing, phone width** (**Decided**; the tab bar has three fixed tabs and no room):
   - nav contributions show as the same multiline rows, with their line buttons, in an "On this node" group at the top of Home;
   - when any entry's activity is `busy` or `attention`, the Home tab shows a small dot (not for `ok`); the dot has an accessible label ("Home, activity");
-  - no polling happens unless the rail or that Home group is on screen.
+  - the dot follows the entries' polling, which does not depend on the width or the page (see "Polling cost and pausing").
 - **Empty state:** the title row alone, plus the `empty` line if the plugin gives one. The USB plugin gives "No drives".
 - **Failures:**
-  - `status()` throws or rejects: the last drawn status stays, and after 3 failures in a row the entry shows the console's generic muted line "No answer" with `attention`. The poller rests until the next visibility change or route change (`createPoller` `maxFails` and `onGiveUp`);
+  - `status()` throws or rejects: the last drawn status stays, and after 3 failures in a row the entry shows the console's generic muted line "No answer" with `attention`. The poller does not rest (amended in E2n, see "As built"): it goes on asking at 60 s until an answer comes;
   - a not-running plugin is not polled; it shows "Not running" (Decision 1).
 - **Polling cost and pausing:**
   - **One poller per nav entry,** through `poll.js` `createPoller` with `pauseWhenHidden: true`. No requests while the tab is hidden; one fetch at once when it shows again.
-  - **Polling stops while the entry is off screen:** a phone not on Home, or the rail hidden by CSS.
+  - **Polling does not depend on the layout** (**Decided**, amended in E2n: one uniform path): every entry polls while the page is visible, on every width and on every page, so the Home dot is current wherever the person is. The earlier rule (no polling unless the rail or the Home group is on screen) is dropped.
   - **The interval** is `poll_s`: the manifest default is 10 s when idle, the plugin's hint is 2 s while busy.
   - **One `status()` call is one or two `host.request` calls,** each `console → gateway → source` over local NNG, typically a few ms. At 10 s idle that is 0.1–0.2 requests a second per open tab; at 2 s busy, about 1 a second.
   - **A source request answered from a poll must be cheap.** It must not spawn processes or touch the medium. For mdma-usb, `ListDevices` and `Import Status` must be served from in-memory state; E4 measures this first.
@@ -500,7 +500,7 @@ class HostRequestError extends Error {
 - **E1a:** the refusal contract in `source_protocol` plus `api::refusal_status`; `source_failure_status` re-expressed through it.
 - **E1:** the console backend: discovery, `/ext/...`, `/api/extensions`, `/api/source-request`.
 - **E2:** the loader, the host object, the page and settings slots.
-- **E2n:** the nav slot.
+- **E2n:** the nav slot (`navLogic.js`, `navUi.js`; built, see "As built" below).
 - **E3:** packaging.
 - **E4:** the USB drives UI in mdma-usb, plus `usb_view`.
 - **E7:** the "Optional" badge on Updates.
@@ -508,3 +508,20 @@ class HostRequestError extends Error {
 These are the tester's goal. After them:
 - **E5:** CSP, right after E4.
 - **E6:** the capture migration.
+
+### As built: the nav slot (E2n)
+
+Amendments that settle what 3.1 left open, and the two places where 3.1 was changed (marked "amended in E2n" above: polling does not depend on the layout, and a failing entry never stops asking).
+
+- **Files.** `navLogic.js` is pure and tested in Deno: `navStatusOf`, `describeStatus`, `announcement`, `homeDot`, `navEntries`, placement (`anchorOf`, `entriesAfter`), `entryView` and `createNavEntry` (the poll, status, model flow through the host's `createPoller`). `navUi.js` draws it and follows the registry.
+- **Anchors.** The rail has one slot after each of `home`, `library`, `queue`, `playlists`, `recordings`, `bin`, and one just before Settings. `after: "settings"` and any unknown name both mean that last slot (an entry after Settings would sit below the pinned Settings link).
+- **The registry entry carries its `host`,** so the nav slot can poll and run actions with the host the plugin was given.
+- **`nav.<id>.action(actionId, lineKey, host)`:** the console passes the same `host` as a third argument, as 3.1 says. A rejected action is worded by the console as `host.failure("<label with a lower case start>", e)` and shown with `host.toast`.
+- **Limits not given before:** `summary` is cut to 300 characters; `empty` to 60; a `key` longer than 60 characters counts as no key; an action `icon` that is missing is "" (drawn with the default `info` icon, like an unknown one); a status that is not an object is an idle status with no lines; a line without `text` is dropped (before the 8-line cap is applied).
+- **Failures.** The last status stays while it fails. At the third failure in a row the entry shows its last lines muted and without actions, then a "No answer" line, with `attention` (announced as "needs attention"). It never gives up: it asks every 60 s while failing, and the first answer restores the entry and its interval. A `status()` has max(10 s, the interval) to answer and counts as a failure after that; an `action()` has 30 s, then the failure toast says "it took too long" and the line is free again.
+- **Polling.** Every live entry starts polling when it is created (one status at once, then at the interval) and stops when it is dropped or its extension ends; a hidden page pauses it (the host's poller). It does not depend on the width or the page, so the Home dot is current everywhere. A `poll_s` hint that differs from the running interval replaces the poller (the old one is stopped, the next ask comes one new interval later).
+- **The live region** stays silent on an entry's first status unless it needs attention, and sets its text 50 ms after clearing it.
+- **Touch size.** Under 1024 px the rows and line buttons are 2.75 rem high.
+- **Redrawing.** Each entry is drawn again only when what it shows changed, and replaced in place. A busy line button is `aria-disabled`, not `disabled`, so it keeps the focus; when the focused button is gone the focus moves to the entry's link.
+- **Settings slot.** Entries after "Settings" slot (unknown anchors) sit just above the Settings link, which stays pinned to the bottom.
+- **Icons.** The sprite gained `eject`.

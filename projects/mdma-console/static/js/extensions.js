@@ -12,7 +12,7 @@
 // Pure: the list, the importer, the host and the timers are injected, so the policy runs in Deno
 // without a page. Loading this module does nothing.
 import { lifetime } from "./poll.js";
-import { isObject } from "./host.js";
+import { byString, isObject } from "./host.js";
 
 /** Where extension modules are served: `/ext/<pkg>/<tag>/<file>`. */
 const EXT_PREFIX = "/ext/";
@@ -46,7 +46,7 @@ export function browserImporter(pkg, tag, module) {
 /**
  * @typedef {{ end: () => void, gone: boolean, onEnd: (fn: () => void) => unknown }} Life
  * @typedef {{ pages: Record<string, any>, nav: Record<string, any>, panels: Record<string, any> }} Parts
- * @typedef {{ pkg: string, tag: string, module: string, state: "live" | "not_running" | "broken", contributes: any[], missing: string[], problem: string | null, failed: boolean, parts: Parts, life: Life }} Entry one extension in the registry; `failed`: it is broken here (its code did not load), whatever the list says
+ * @typedef {{ pkg: string, tag: string, module: string, state: "live" | "not_running" | "broken", contributes: any[], missing: string[], problem: string | null, failed: boolean, parts: Parts, host: any, life: Life }} Entry one extension in the registry; `failed`: it is broken here (its code did not load), whatever the list says
  * @typedef {{ fetchList: () => Promise<any>, importer: (pkg: string, tag: string, module: string) => Promise<any>, makeHost: (pkg: string, life: Life) => any, now?: () => number, setTimer?: (fn: () => void, ms: number) => unknown, clearTimer?: (t: unknown) => void, loadTimeoutMs?: number }} Deps
  */
 
@@ -162,7 +162,10 @@ export function createExtensions({ fetchList, importer, makeHost, now = () => Da
     /** @type {unknown} */
     let given;
     try {
-      given = await within(() => mod.init(makeHost(entry.pkg, entry.life)));
+      given = await within(() => {
+        entry.host = makeHost(entry.pkg, entry.life); // kept: the nav slot polls and runs actions through it
+        return mod.init(entry.host);
+      });
     } catch (e) {
       return breakEntry(entry, e instanceof TimedOut ? TIMED_OUT : "init() failed: " + said(e));
     }
@@ -231,7 +234,7 @@ export function createExtensions({ fetchList, importer, makeHost, now = () => Da
       }
       if (had) drop(had);
       /** @type {Entry} */
-      const entry = { ...info, failed: false, parts: noParts(), life: lifetime() };
+      const entry = { ...info, failed: false, parts: noParts(), host: null, life: lifetime() };
       entries.set(entry.pkg, entry);
       loads.push(load(entry));
       touched = true;
@@ -283,7 +286,7 @@ export function createExtensions({ fetchList, importer, makeHost, now = () => Da
     /** @param {string} pkg */
     get: (pkg) => entries.get(pkg) || null,
     /** Every extension, by package name. */
-    list: () => [...entries.values()].sort((a, b) => (a.pkg < b.pkg ? -1 : a.pkg > b.pkg ? 1 : 0)),
+    list: () => [...entries.values()].sort(byString((e) => e.pkg)),
     /**
      * Be told when the registry changed: an extension added, dropped, or its state changed. Returns the way to stop.
      * @param {() => void} fn

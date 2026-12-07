@@ -41,6 +41,14 @@ export const unreachable = () => new HostRequestError({ status: 0, kind: "unreac
  */
 export const isObject = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 
+/**
+ * A comparator for `sort` that orders by a string key.
+ * @template T
+ * @param {(x: T) => string} key
+ * @returns {(a: T, b: T) => number}
+ */
+export const byString = (key) => (a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0);
+
 /** The refusal kinds a body may carry (source_protocol::RefusalKind); anything else is "unknown". */
 export const REFUSAL_KINDS = ["invalid", "not_found", "conflict", "busy", "unavailable", "forbidden", "too_large", "no_space", "unauthenticated", "rate_limited", "failed"];
 

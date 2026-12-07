@@ -21,6 +21,7 @@ import { init as initTimeline } from "./timeline.js";
 import { init as initWorkbench } from "./workbench.js";
 import { init as initSettings } from "./settings.js";
 import { init as initExtensions, startExtensions } from "./extensionsUi.js";
+import { init as initNav } from "./navUi.js";
 
 initCore();
 initPlayer();
@@ -37,6 +38,7 @@ initTimeline();
 initWorkbench();
 initSettings();
 initExtensions();
+initNav();
 
 startRouter();
 refreshPlayer();

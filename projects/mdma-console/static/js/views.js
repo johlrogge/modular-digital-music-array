@@ -9,6 +9,7 @@ import { topbar, pagedList, thead, bulkBar, emptyNote, albumCard, artistCard, pl
 import { narrowedView, matchLibrary, filterCount, setSort, LIBRARY_KEY, searchFailedNote, FILTERS_EMPTY_NOTE } from "./narrow.js";
 import { backLink, NONE } from "./collections.js";
 import { askNewPlaylist } from "./playlist.js";
+import { mountHomeNav } from "./navUi.js";
 
 const GRID_LIMIT = 120;
 
@@ -25,10 +26,13 @@ function section(title, count, href, row) {
 /* ============================================================ home */
 
 function viewHome(root) {
+  /** The plugins' "On this node" group (phone width): made once per view, put in the page by each draw. */
+  const nav = mountHomeNav();
   function draw() {
     root.innerHTML = "";
     const info = appInfo();
     root.appendChild(topbar(greeting(new Date().getHours()), info.node || ""));
+    root.appendChild(nav.el);
     root.appendChild(h("a", { class: "home-search", href: "#/library/tracks?focus" }, [icon("search", "sm"), "Search tracks, albums, artists"]));
 
     const tracks = catalogue();
@@ -68,6 +72,7 @@ function viewHome(root) {
   onView("tracks", draw);
   onView("playlists", draw);
   onView("player", draw);
+  return nav.unmount;
 }
 
 /* ============================================================ library */
