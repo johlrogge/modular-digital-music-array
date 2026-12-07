@@ -8,6 +8,7 @@
 #[hicli::group]
 mod admin;
 mod args;
+mod backfill;
 mod background;
 /// Pioneer CDJ sticks
 ///

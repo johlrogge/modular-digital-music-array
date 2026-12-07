@@ -44,7 +44,11 @@ mod identity;
 /// your confirmation. The newest copy is kept; its blob stays, the other copies'
 /// facts are folded into it (latest value per attribute wins), playlists are
 /// rewritten, and the other copies' audio files are moved to the archive (see
-/// `mdma library archive`), not deleted.
+/// `mdma library archive`), not deleted. With --deep, the node first computes the
+/// missing audio fingerprints (PcmHash), which is how the same purchase arriving two
+/// ways (a Bandcamp download and an upload of its AIFF) is recognised, and then merges
+/// (implies --apply). That is slow: about half a minute per GB on a Pi. Run it again
+/// to resume; Ctrl-C only stops following, the node carries on.
 ///
 /// Needs identity hashes: run `mdma library identity backfill` first.
 #[hicli::group]
