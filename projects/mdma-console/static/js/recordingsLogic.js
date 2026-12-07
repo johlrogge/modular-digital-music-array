@@ -214,6 +214,27 @@ export const globalPosition = (lengths, index, offset) => lengths.slice(0, index
  */
 export const clock = (ms) => formatDuration(Math.floor(Math.max(0, ms) / 1000));
 
+/* ------------------------------------------------------------ a recording just stopped */
+
+/** How often the list is read while a stopped recording is awaited (ms). */
+export const LIST_POLL_MS = 5000;
+
+/** How long the list is awaited before the page stops asking (ms). */
+export const LIST_GIVE_UP_MS = 180000;
+
+/**
+ * Whether the list has taken the recording in: it is longer than it was when the session ended.
+ * @param {number} before how many recordings the list had then
+ * @param {unknown[]} list
+ */
+export const hasAppeared = (before, list) => list.length > before;
+
+/**
+ * Whether to stop asking for the list.
+ * @param {{ elapsed: number }} t
+ */
+export const listGiveUp = ({ elapsed }) => elapsed >= LIST_GIVE_UP_MS;
+
 /** How long before a part ends the next one starts loading (ms). */
 export const PRELOAD_MS = 15000;
 

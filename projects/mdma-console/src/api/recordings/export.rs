@@ -19,11 +19,12 @@
 //!   render of this recording (`reason: "no_render"`);
 //! - 422: an unknown preset (`reason: "unknown_preset"`), or a recording that cannot be rendered
 //!   in that format (no parts, a part not stored as FLAC, a cover the format cannot carry, too
-//!   large); 500: the node's machine failed; 502: the library or the source could not use the
-//!   request; 503: the node's recordings source, or its gateway, cannot be reached.
+//!   large); 502: the node's machine failed, or a cover the recording names is not held; 503: the
+//!   library, the node's recordings source, or its gateway, cannot be reached (the statuses are
+//!   `api::refusal_status` of the kind `source_protocol` gives the error).
 
 use super::{ask_recordings, parse_recording_id, render_answer};
-use crate::api::{lib, refusal_reply, reply_response};
+use crate::api::{lib, refusal_reply, refusal_status, reply_response};
 use crate::AppState;
 use axum::{
     extract::{Path, State},
@@ -34,6 +35,7 @@ use library_ipc_client::RecordingId;
 use recordings_protocol::{RecordingsRequest, RenderError, RenderStatus, RENDER_TIMEOUT};
 use recordings_view::{preset, presets, RenderView};
 use serde::{Deserialize, Serialize};
+use source_protocol::{RecordingsResponse, SourceResponse};
 use std::sync::Arc;
 
 /// The body of `POST /api/recordings/:id/export`: the key of one of the presets.
@@ -62,24 +64,18 @@ fn status_url(id: RecordingId) -> String {
     format!("/api/recordings/{id}/export")
 }
 
-/// The status of a refused render: a job that holds the slot is 409, a recording the library does
-/// not list 404, one that cannot be rendered as asked 422, the library or its cover store 502.
-fn refusal_status(error: &RenderError) -> StatusCode {
-    match error {
-        _ if holds_slot(error) => StatusCode::CONFLICT,
-        RenderError::RecordingNotFound { .. } => StatusCode::NOT_FOUND,
-        RenderError::NoParts
-        | RenderError::PartNotReady { .. }
-        | RenderError::CoverUnsupported { .. }
-        | RenderError::TooLarge { .. }
-        | RenderError::Unrenderable { .. } => StatusCode::UNPROCESSABLE_ENTITY,
-        RenderError::CoverNotFound { .. } | RenderError::Library { .. } => StatusCode::BAD_GATEWAY,
-        RenderError::Environment { .. } => StatusCode::INTERNAL_SERVER_ERROR,
-        // Answered above; the guard cannot be seen by the exhaustiveness check.
-        RenderError::AlreadyRunning | RenderError::ImportRunning | RenderError::BinBusy => {
-            StatusCode::CONFLICT
-        }
-    }
+/// The status of a refused render: the shared contract's (`api::refusal_status` of the kind
+/// `source_protocol` classifies the error as). A job that holds the slot is 409, a recording the
+/// library does not list 404, one that cannot be rendered as asked 422, the library 503 (try
+/// again), a cover the node should hold but does not and the node's machine 502.
+fn render_status(error: &RenderError) -> StatusCode {
+    SourceResponse::Recordings(RecordingsResponse::RenderRefused {
+        error: error.clone(),
+    })
+    .refusal()
+    .map_or(StatusCode::BAD_GATEWAY, |refusal| {
+        refusal_status(refusal.kind)
+    })
 }
 
 /// Whether the refusal is another job holding the node's one slot.
@@ -93,7 +89,7 @@ fn holds_slot(error: &RenderError) -> bool {
 /// The reply for a refused render. Whichever job holds the slot, the reason is `job_running`, as
 /// for the bin's refusals, so one table of reasons serves both; the sentence says which job.
 fn refused(error: &RenderError) -> Response {
-    let (status, mut body) = refusal_reply(refusal_status(error), error);
+    let (status, mut body) = refusal_reply(render_status(error), error);
     if holds_slot(error) {
         body["reason"] = serde_json::Value::String("job_running".to_string());
     }
@@ -465,13 +461,34 @@ mod tests {
                 RenderError::Library {
                     message: "down".into(),
                 },
-                StatusCode::BAD_GATEWAY,
+                StatusCode::SERVICE_UNAVAILABLE,
             ),
             (
                 RenderError::Environment {
                     message: "no ffmpeg".into(),
                 },
-                StatusCode::INTERNAL_SERVER_ERROR,
+                StatusCode::BAD_GATEWAY,
+            ),
+            (
+                RenderError::TooLarge {
+                    format: "wav".into(),
+                    size: storage_primitives::ByteSize::new(5_000_000_000),
+                },
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                RenderError::Unrenderable {
+                    message: "the parts differ in format".into(),
+                },
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                RenderError::CoverNotFound {
+                    hash: cover_store::CoverHash::from(
+                        audio_hash::content_hash_reader(&b"cover"[..]).unwrap(),
+                    ),
+                },
+                StatusCode::BAD_GATEWAY,
             ),
         ];
         for (error, expected) in table {

@@ -597,7 +597,7 @@ mod tests {
     #[tokio::test]
     async fn every_refusal_kind_has_its_status_headers_and_body() {
         let root = extensions(&["devices"]);
-        let capture_full = capture_protocol::CaptureError::NotEnoughSpace {
+        let capture_full = source_protocol::CaptureError::NotEnoughSpace {
             free: storage_primitives::ByteSize::new(1),
             needed: storage_primitives::ByteSize::new(2),
         };

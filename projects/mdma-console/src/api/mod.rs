@@ -17,7 +17,6 @@ use serde::Serialize;
 use std::sync::Arc;
 
 pub mod bin;
-pub mod capture;
 pub mod energy;
 pub mod inbox;
 pub mod library;
@@ -141,11 +140,6 @@ pub fn routes() -> Router<Arc<AppState>> {
         // Listening without exporting: the parts to play, and each part's take with `Range`.
         .route("/api/recordings/:id/listen", get(recordings::listen))
         .route("/api/recordings/:id/parts/:n", get(recordings::part))
-        // Recording a live input on the node, through its capture source (#177, ADR-044).
-        .route("/api/capture", get(capture::status))
-        .route("/api/capture/inputs", get(capture::inputs))
-        .route("/api/capture/start", post(capture::start))
-        .route("/api/capture/stop", post(capture::stop))
         .route("/api/inbox", get(system::inbox))
         .route("/api/inbox/delete", post(inbox::delete))
         .route("/api/inbox/ingest", post(inbox::ingest))
