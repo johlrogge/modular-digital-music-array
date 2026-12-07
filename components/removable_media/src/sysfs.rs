@@ -603,6 +603,38 @@ mod tests {
     }
 
     #[test]
+    fn a_diskseq_or_size_that_does_not_parse_is_unknown_and_empty() {
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sda", "0781:5567", None, true, 1000);
+        let block = sys.roots().sys.join("block/sda");
+        fs::write(block.join("diskseq"), "junk\n").unwrap();
+        fs::write(block.join("size"), "junk\n").unwrap();
+        let found = scan(&sys.roots()).unwrap();
+        assert_eq!(found[0].diskseq, None);
+        assert!(!found[0].medium_present);
+    }
+
+    #[test]
+    fn a_disk_with_a_medium_but_no_diskseq_file_has_no_diskseq() {
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sda", "0781:5567", None, true, 1000);
+        sys.remove_diskseq("sda");
+        let snap = snapshot(&sys.roots()).unwrap();
+        assert_eq!(snap.diskseq_of(&name("sda")), None);
+        assert_eq!(snap.disks().count(), 1);
+    }
+
+    #[test]
+    fn a_usb_device_with_an_unparsable_id_is_skipped_for_the_one_above() {
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sda", "0781:5567", None, true, 1000);
+        fs::write(sys.usb_dir("sda").join("idVendor"), "zz\n").unwrap();
+        // The root hub above is the nearest USB device with a valid id.
+        let found = scan(&sys.roots()).unwrap();
+        assert_eq!(found[0].usb_id.to_string(), "1d6b:0002");
+    }
+
+    #[test]
     fn udev_properties_are_read_from_e_lines_only() {
         let text = "S:disk/by-uuid/0123-4567\nI:1234\nE:ID_FS_TYPE=exfat\nE:ID_FS_LABEL=DR-40X\n\
                     E:ID_FS_LABEL_ENC=DR-40X\nE:ID_FS_UUID=0123-4567\nE:ID_BUS=usb\nG:systemd\n";
