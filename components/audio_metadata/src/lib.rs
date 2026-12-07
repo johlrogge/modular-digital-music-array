@@ -2,6 +2,7 @@ use lofty::{Accessor, AudioFile, ItemKey, LoftyError, Probe, TaggedFileExt};
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
+use tag_vocabulary::field_text;
 use thiserror::Error;
 
 #[derive(Error, Debug)]
@@ -126,11 +127,7 @@ impl TrackMetadata {
     }
 }
 
-/// The tag every reader of the library looks at: the file type's primary tag,
-/// else the first one.
-pub fn choose_tag(file: &lofty::TaggedFile) -> Option<&lofty::Tag> {
-    file.primary_tag().or_else(|| file.first_tag())
-}
+pub use tag_vocabulary::{choose_tag, KnownField};
 
 /// A copy of the file's [`choose_tag`] tag, whole: items and every picture, in
 /// order and without deduplication. `None` when the file has no tag.
@@ -142,20 +139,46 @@ pub fn read_tag(path: impl AsRef<Path>) -> Result<Option<lofty::Tag>, MetadataEr
     Ok(choose_tag(&file).cloned())
 }
 
+/// The file's tag as Vorbis comments, written from the same table the fields
+/// are read through (`tag_vocabulary`): reading the view states the fields the
+/// file's tags state. `None` when the file has no tag.
+pub fn read_vorbis_view(path: impl AsRef<Path>) -> Result<Option<lofty::Tag>, MetadataError> {
+    let file = Probe::open(path.as_ref())?.read()?;
+    Ok(tag_vocabulary::vorbis_view(&file))
+}
+
+/// What a file's tags state for the fields of `tag_vocabulary`.
+pub type TagFields = HashMap<KnownField, String>;
+
+/// [`extract_metadata`] and the [`TagFields`] the file's tags state, from one read of
+/// the file. The fact generator's input.
+pub fn extract_metadata_and_fields(
+    path: impl AsRef<Path>,
+) -> Result<(TrackMetadata, TagFields), MetadataError> {
+    let path = path.as_ref();
+    let tagged_file = Probe::open(path)?.read()?;
+    let fields = tag_vocabulary::fields(&tagged_file)
+        .into_iter()
+        .map(|(field, text)| (field, text.to_owned()))
+        .collect();
+    Ok((metadata_of(path, &tagged_file), fields))
+}
+
 pub fn extract_metadata(path: impl AsRef<Path>) -> Result<TrackMetadata, MetadataError> {
     let path = path.as_ref();
+    let tagged_file = Probe::open(path)?.read()?;
+    Ok(metadata_of(path, &tagged_file))
+}
 
+fn metadata_of(path: &Path, tagged_file: &lofty::TaggedFile) -> TrackMetadata {
     // Get file size
     let file_size_bytes = std::fs::metadata(path).ok().map(|m| m.len());
-
-    // Probe and read the audio file
-    let tagged_file = Probe::open(path)?.read()?;
 
     // Get audio properties
     let properties = tagged_file.properties();
 
     // Try to get the primary tag, fall back to first available tag
-    let tag = choose_tag(&tagged_file);
+    let tag = choose_tag(tagged_file);
 
     let mut metadata = TrackMetadata {
         file_path: path.to_path_buf(),
@@ -189,125 +212,26 @@ pub fn extract_metadata(path: impl AsRef<Path>) -> Result<TrackMetadata, Metadat
         metadata.album_artist = tag.get_string(&ItemKey::AlbumArtist).map(|s| s.to_string());
         metadata.genre = tag.genre().map(|s| s.to_string());
         metadata.year = tag.year();
-        metadata.comment = tag.comment().map(|s| s.to_string());
+        metadata.comment = field_text(tagged_file, KnownField::Comment).map(str::to_owned);
         metadata.track_number = tag.track();
         metadata.disc_number = tag.disk();
 
         // Check for pictures/album art
         metadata.has_picture = tag.picture_count() > 0;
 
-        // DJ-specific metadata - try multiple possible tag keys
-        // BPM can be stored in different fields
-        // lofty maps the standard fields to named keys: ID3v2 `TBPM` is
-        // `IntegerBpm`, Vorbis `BPM` is `Bpm`, `TKEY`/`INITIALKEY`/`KEY` are
-        // `InitialKey`. The `Unknown` lookups stay for taggers that write custom
-        // fields.
-        metadata.bpm = bpm_text(tag).and_then(|s| s.parse::<f32>().ok());
-
-        // Key can be stored in different fields depending on the tagger
-        metadata.key = key_text(tag).map(|s| s.to_string());
+        // DJ-specific metadata: the keys taggers store them under are the table
+        // of `tag_vocabulary` (ID3v2 `TBPM`, Vorbis `BPM`, a `TXXX` described
+        // `BPM`, `TKEY`, `INITIALKEY`, `KEY`, ...).
+        metadata.bpm = field_text(tagged_file, KnownField::Bpm).and_then(|s| s.parse::<f32>().ok());
+        metadata.key = field_text(tagged_file, KnownField::Key).map(str::to_owned);
     }
 
-    Ok(metadata)
+    metadata
 }
 
-/// The BPM a tag states, as text, from any of the keys taggers use. The one
-/// lookup of [`extract_metadata`] and of the writers that must carry the BPM
-/// into another tag format.
+/// The BPM one tag states, as text, from any of the keys taggers use.
 pub fn bpm_text(tag: &lofty::Tag) -> Option<&str> {
-    tag.get_string(&ItemKey::Bpm)
-        .or_else(|| tag.get_string(&ItemKey::IntegerBpm))
-        .or_else(|| tag.get_string(&ItemKey::Unknown("BPM".to_string())))
-        .or_else(|| tag.get_string(&ItemKey::Unknown("TBPM".to_string())))
-}
-
-/// The key a tag states, as text, from any of the keys taggers use. See
-/// [`bpm_text`].
-pub fn key_text(tag: &lofty::Tag) -> Option<&str> {
-    tag.get_string(&ItemKey::InitialKey)
-        .or_else(|| tag.get_string(&ItemKey::Unknown("INITIALKEY".to_string())))
-        .or_else(|| tag.get_string(&ItemKey::Unknown("KEY".to_string())))
-        .or_else(|| tag.get_string(&ItemKey::Unknown("TKEY".to_string())))
-}
-
-pub fn discover_all_fields(
-    path: impl AsRef<Path>,
-) -> Result<HashMap<String, String>, MetadataError> {
-    let path = path.as_ref();
-    let tagged_file = Probe::open(path)?.read()?;
-    let mut all_fields = HashMap::new();
-
-    // Add file system information
-    if let Ok(file_meta) = std::fs::metadata(path) {
-        all_fields.insert("file.size_bytes".to_string(), file_meta.len().to_string());
-        all_fields.insert(
-            "file.size_mb".to_string(),
-            format!("{:.2}", file_meta.len() as f64 / 1_048_576.0),
-        );
-    }
-
-    // Add audio properties
-    let properties = tagged_file.properties();
-    all_fields.insert(
-        "audio.duration_seconds".to_string(),
-        format!("{:.3}", properties.duration().as_secs_f64()),
-    );
-
-    if let Some(bitrate) = properties.overall_bitrate() {
-        all_fields.insert("audio.bitrate".to_string(), bitrate.to_string());
-    }
-
-    if let Some(sample_rate) = properties.sample_rate() {
-        all_fields.insert("audio.sample_rate".to_string(), sample_rate.to_string());
-    }
-
-    if let Some(bit_depth) = properties.bit_depth() {
-        all_fields.insert("audio.bit_depth".to_string(), bit_depth.to_string());
-    }
-
-    if let Some(channels) = properties.channels() {
-        all_fields.insert("audio.channels".to_string(), channels.to_string());
-    }
-
-    // Get ALL tags from all available tag types
-    for tag in tagged_file.tags() {
-        let tag_type = format!("{:?}", tag.tag_type());
-
-        // Standard accessors
-        if let Some(artist) = tag.artist() {
-            all_fields.insert(format!("{}.artist", tag_type), artist.to_string());
-        }
-        if let Some(album) = tag.album() {
-            all_fields.insert(format!("{}.album", tag_type), album.to_string());
-        }
-        if let Some(title) = tag.title() {
-            all_fields.insert(format!("{}.title", tag_type), title.to_string());
-        }
-
-        // Iterate through all items in the tag
-        for item in tag.items() {
-            let key = format!("{}.{:?}", tag_type, item.key());
-            let value = item.value().text().unwrap_or("(binary data)").to_string();
-            all_fields.insert(key, value);
-        }
-
-        // Check for pictures
-        if tag.picture_count() > 0 {
-            all_fields.insert(
-                format!("{}.picture_count", tag_type),
-                tag.picture_count().to_string(),
-            );
-
-            for (i, picture) in tag.pictures().iter().enumerate() {
-                all_fields.insert(
-                    format!("{}.picture_{}", tag_type, i),
-                    format!("{:?}, {} bytes", picture.pic_type(), picture.data().len()),
-                );
-            }
-        }
-    }
-
-    Ok(all_fields)
+    tag_vocabulary::text(tag, KnownField::Bpm)
 }
 
 /// Extract all pictures from the audio file at `path`.

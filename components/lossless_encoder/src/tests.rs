@@ -609,8 +609,8 @@ fn a_user_text_bpm_of_the_aiff_is_verified_and_kept_in_the_flac(
 }
 
 /// The facts `fact_generator` reads from tag fields by name (`Isrc`, `Label`,
-/// `EncodedBy`) round-trip through the FLAC. Their TXXX forms are unknown keys
-/// the fact generator does not read by those names, so they state no fact.
+/// `EncodedBy`) round-trip through the FLAC. Their TXXX forms are in the tag
+/// vocabulary too (see `a_user_text_field_of_the_aiff_is_a_fact_and_kept_in_the_flac`).
 #[rstest]
 #[case(b"TSRC", "USRC17607839", "Isrc")]
 #[case(b"TPUB", "Fixture Label", "Label")]
@@ -659,6 +659,100 @@ fn a_user_text_named_field_of_the_aiff_is_verified(
     );
     let v = run.encode().expect("verified");
     assert_verified(&run, &v);
+}
+
+/// The fields of the tag vocabulary stated as `TXXX` frames are tag facts of the
+/// AIFF, and the FLAC states the same ones (check 5.4 passes): conversion writes
+/// them from the table the fact reader reads.
+#[rstest]
+#[case("isrc", "US83Z2314590", "Isrc")]
+#[case("Label", "Fixture Music", "Label")]
+#[case("organization", "Fixture Music", "Label")]
+#[case("label_url", "https://beatport.example/label/1", "BeatportLabelUrl")]
+#[case("Track_URL", "https://beatport.example/track/1", "BeatportTrackUrl")]
+#[case("fileowner", "12345", "BeatportTrackId")]
+#[case("recording_date", "2023-05-05", "RecordingDate")]
+#[case("comment", "Purchased at Beatport.com", "Comment")]
+#[case("ENCODEDBY", "Beatport", "EncodedBy")]
+fn a_user_text_field_of_the_aiff_is_a_fact_and_kept_in_the_flac(
+    #[values(Id3Version::V23, Id3Version::V24)] version: Id3Version,
+    #[case] description: &str,
+    #[case] value: &str,
+    #[case] fact: &str,
+) {
+    let frames = [
+        id3::text_frame(version, b"TIT2", "Has a field"),
+        id3::txxx_frame(version, description, value),
+    ];
+    let run = Run::new(
+        &AiffBuilder::new()
+            .frames(3_000)
+            .id3(id3::tag(version, &frames)),
+    );
+    let v = run.encode().expect("verified");
+    assert_verified(&run, &v);
+    assert!(
+        v.tag_facts
+            .iter()
+            .any(|f| format!("{f:?}").starts_with(fact)),
+        "the source states {fact}: {:?}",
+        v.tag_facts
+    );
+}
+
+fn fact_named(v: &Verified, name: &str) -> bool {
+    v.tag_facts
+        .iter()
+        .any(|f| format!("{f:?}").starts_with(name))
+}
+
+/// A WAV's RIFF INFO states an encoder (ffmpeg's `Lavf...`), a comment and the
+/// technician: the facts are verified, and the FLAC keeps the encoder as its vendor
+/// string.
+#[test]
+fn a_wav_with_riff_info_states_encoder_comment_and_encoded_by_and_keeps_them() {
+    let mut info = b"INFO".to_vec();
+    info.extend(audio_fixtures::chunk(b"ISFT", b"Lavf60.16.101\0"));
+    info.extend(audio_fixtures::chunk(b"ICMT", b"A comment\0"));
+    info.extend(audio_fixtures::chunk(b"ITCH", b"Beatport\0"));
+    let version = Id3Version::V24;
+    let frames = [id3::text_frame(version, b"TIT2", "Has info")];
+    let bytes = WavBuilder::new()
+        .frames(3_000)
+        .chunk(b"LIST", info)
+        .trailing_chunk(b"id3 ", id3::tag(version, &frames))
+        .build();
+    let run = Run::wav(bytes);
+    let v = run.encode_any().expect("verified");
+    assert_wav_verified(&run, &v);
+    for name in ["EncoderSoftware", "Comment", "EncodedBy"] {
+        assert!(fact_named(&v, name), "the source states {name}");
+    }
+    let flac = tag_facts(&v.flac_path, &FactSource::new("t", "t", "T")).unwrap();
+    assert!(flac
+        .iter()
+        .any(|(f, _)| *f == MusicValue::EncoderSoftware("Lavf60.16.101".into())));
+}
+
+/// An AIFF whose ID3 tag has no `COMM` frame but whose `ANNO` chunk is a comment
+/// (AIFF text is the file's primary tag; the ID3 fields fill what it lacks).
+#[test]
+fn an_aiff_comment_from_an_anno_chunk_and_a_label_from_id3_are_verified_and_kept() {
+    let version = Id3Version::V24;
+    let frames = [
+        id3::text_frame(version, b"TIT2", "Has a comment"),
+        id3::text_frame(version, b"TPUB", "Fixture Label"),
+    ];
+    let run = Run::new(
+        &AiffBuilder::new()
+            .frames(3_000)
+            .chunk(b"ANNO", b"An annotation")
+            .id3(id3::tag(version, &frames)),
+    );
+    let v = run.encode().expect("verified");
+    assert_verified(&run, &v);
+    assert!(fact_named(&v, "Comment"), "{:?}", v.tag_facts);
+    assert!(fact_named(&v, "Label"), "{:?}", v.tag_facts);
 }
 
 /// The frame layout of the AIFFs the first real import refused (written by the

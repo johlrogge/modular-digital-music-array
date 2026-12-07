@@ -3878,10 +3878,12 @@ impl LibraryService {
         let _ = std::fs::remove_file(&path);
         self.remove_emptied_inbox_folders(&path);
 
-        // Append source facts that don't exist yet for this track
+        // The client's facts are appended when they don't exist yet; the tags only
+        // fill the attributes that have no live value from any source (a user's
+        // edit always wins over what a file's tags state).
         let mut new_facts = provenance;
-        new_facts.extend(tag_facts);
-        if new_facts.is_empty() {
+        let mut tag_facts = tag_facts;
+        if new_facts.is_empty() && tag_facts.is_empty() {
             return (entity.clone(), false);
         }
 
@@ -3901,8 +3903,9 @@ impl LibraryService {
         };
 
         // Keep only the facts the track does not hold yet: an ItemId it lacks,
-        // a Source only if it has none, and a tag fact only if no equal value
-        // from the same source is live.
+        // a Source only if it has none, a client fact only if no equal value from
+        // the same source is live, and a tag fact only if its attribute has no
+        // live value from any source.
         let gained_item_id = {
             let tracks = self.tracks.lock().unwrap();
             // `known_entity` follows `Replaces` to the live copy, so a retired track
@@ -3924,6 +3927,8 @@ impl LibraryService {
                         MusicValue::Source(_) => t.source.is_none(),
                         _ => !t.is_live_from(v, s),
                     });
+                    tag_facts.retain(|(v, _)| !t.has_live_attribute(v));
+                    new_facts.extend(tag_facts);
                     new_facts
                         .iter()
                         .any(|(v, _)| matches!(v, MusicValue::ItemId(_)))
@@ -3935,7 +3940,6 @@ impl LibraryService {
             }
         };
         let entity = &entity;
-
         if !new_facts.is_empty()
             && self
                 .write_and_project_with(client, entity, &new_facts)
@@ -7422,6 +7426,73 @@ mod tests {
             .find(|f| matches!(f.value, MusicValue::Title(_)))
             .expect("Title is live again");
         assert_eq!(title.source.identity(), client_source().identity());
+    }
+
+    /// A WAV whose ID3 chunk states a label as a `TXXX` frame (a field the tag
+    /// vocabulary reads from any container), ingested as the client of `p42`.
+    fn ingest_client_wav_with_txxx_label(service: &LibraryService) -> ContentHash {
+        use audio_fixtures::testkit::id3::{self, Id3Version};
+        let version = Id3Version::V24;
+        let frames = [id3::txxx_frame(version, "label", "Tagged Label")];
+        let inbox = service.music_dir.join("inbox");
+        std::fs::create_dir_all(&inbox).unwrap();
+        let path = inbox.join("03 - Real Artist - Real Title.wav");
+        std::fs::write(
+            &path,
+            audio_fixtures::testkit::WavBuilder::new()
+                .trailing_chunk(b"id3 ", id3::tag(version, &frames))
+                .build(),
+        )
+        .unwrap();
+        service
+            .ingest_file_internal(&path, Some(&client_source()), &client_facts())
+            .unwrap()
+    }
+
+    fn live_labels(service: &LibraryService, hash: &ContentHash) -> Vec<(String, FactSource)> {
+        let lines = service.acid_client.read_entity(hash.as_str()).unwrap();
+        dedup::live_facts(&lines)
+            .into_iter()
+            .filter_map(|f| match f.value {
+                MusicValue::Label(l) => Some((l, f.source)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A user's edit always wins over the file's tags: a resync of a file whose
+    /// tags state a field (here one the tag vocabulary newly recognises) fills
+    /// only attributes that have no live value from any source.
+    #[test]
+    fn a_resync_does_not_override_a_user_edit_with_a_tag_field() {
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let hash = ingest_client_wav_with_txxx_label(&service);
+        assert_eq!(
+            live_labels(&service, &hash)
+                .into_iter()
+                .map(|(l, _)| l)
+                .collect::<Vec<_>>(),
+            ["Tagged Label"],
+            "the first ingest states the tag's label"
+        );
+
+        // the client's resync retracts what it wrote; the user sets the label
+        service.handle_request(LibraryRequest::RetractSourceFacts {
+            item_id: "p42".to_string(),
+            source: client_source(),
+            attributes: AttributeList::try_new(["Label"]).unwrap(),
+        });
+        service.handle_request(LibraryRequest::WriteFact {
+            hash: hash.clone(),
+            fact: MusicValue::Label("My Label".to_string()),
+            source: Some(user_source()),
+            layer: LayerName::Library,
+        });
+
+        assert_eq!(ingest_client_wav_with_txxx_label(&service), hash);
+        let labels = live_labels(&service, &hash);
+        assert_eq!(labels.len(), 1, "no new Label fact: {labels:?}");
+        assert_eq!(labels[0].0, "My Label");
     }
 
     /// Ingesting the same bytes again, with no resync in between, appends no tag

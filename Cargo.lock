@@ -711,6 +711,7 @@ dependencies = [
  "lofty",
  "pretty_assertions",
  "rstest",
+ "tag-vocabulary",
  "tempfile",
  "thiserror 1.0.69",
 ]
@@ -5807,6 +5808,7 @@ dependencies = [
  "audio-hash",
  "audio-metadata",
  "chrono",
+ "lofty",
  "music-facts",
  "music-primitives",
  "pathdiff",
@@ -10090,6 +10092,17 @@ dependencies = [
  "grid",
  "serde",
  "slotmap",
+]
+
+[[package]]
+name = "tag-vocabulary"
+version = "0.55.0"
+dependencies = [
+ "audio-fixtures",
+ "lofty",
+ "pretty_assertions",
+ "rstest",
+ "tempfile",
 ]
 
 [[package]]

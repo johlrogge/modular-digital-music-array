@@ -830,9 +830,9 @@ fn check_tag_facts(want: &[(MusicValue, FactSource)], flac: &Path) -> Result<(),
         .map_err(|e| mismatch(format!("reading the FLAC's tags: {e}")))?;
     // A Vorbis vendor string reads back as an EncoderSoftware fact. It names
     // what wrote the FLAC (libFLAC, or nothing once lofty rewrote the block),
-    // not what the source's tags state. One the source does state would be written
-    // as the vendor and still has to match. (With lofty 0.18 none can: it reads
-    // ID3 `TSSE` as EncoderSettings, which is no tag fact.)
+    // not what the source's tags state. One the source does state (a WAV's RIFF
+    // INFO `ISFT`, an MP4 `(c)too`) is written as the vendor and still has to
+    // match. (ID3 `TSSE` is lofty's EncoderSettings, which is no tag fact.)
     got.retain(|g| !matches!(g.0, MusicValue::EncoderSoftware(_)) || want.contains(g));
     let mut unmatched: Vec<&(MusicValue, FactSource)> = got.iter().collect();
     for fact in want {
