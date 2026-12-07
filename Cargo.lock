@@ -3132,6 +3132,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "console-extension"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "pretty_assertions",
+ "serde",
+ "serde_json",
+ "source-protocol",
+ "tempfile",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "console_error_panic_hook"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6443,6 +6456,7 @@ dependencies = [
  "capture-protocol",
  "clap",
  "color-eyre",
+ "console-extension",
  "cover-store",
  "event-protocol",
  "flate2",
