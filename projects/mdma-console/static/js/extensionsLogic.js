@@ -96,6 +96,72 @@ export function runView(view, body, ctx, life, onFail) {
 }
 
 /**
+ * @typedef {{ key: string, fn: (el: any, ctx: any) => unknown }} PanelPart one panel to mount: `<pkg>:<id>` and the module's function
+ */
+
+/**
+ * The panels to mount at `mount`: one for each panel contribution there of a live extension whose
+ * module gave a function for it (keyed by the contribution's id), ordered by package then id. Not
+ * running and broken extensions give none: a panel is hidden until what it needs runs.
+ * @param {{ pkg: string, state: string, contributes: any[], parts: { panels?: Record<string, any> } }[]} exts
+ * @param {string} mount
+ * @returns {PanelPart[]}
+ */
+export function panelsAt(exts, mount) {
+  return exts
+    .filter((e) => e.state === "live")
+    .flatMap((e) =>
+      e.contributes
+        .filter((c) => c.slot === "panel" && c.mount === mount && typeof (e.parts.panels || {})[c.id] === "function")
+        .map((c) => ({ key: e.pkg + ":" + c.id, fn: /** @type {PanelPart["fn"]} */ ((e.parts.panels || {})[c.id]) })),
+    )
+    .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+}
+
+/**
+ * Whether the panels drawn (`shown`) are not the ones there are now (`now`): another set, or a panel
+ * whose function is another (the extension was loaded again).
+ * @param {PanelPart[]} shown
+ * @param {PanelPart[]} now
+ */
+export const panelsChanged = (shown, now) => shown.length !== now.length || shown.some((p, i) => p.key !== now[i].key || p.fn !== now[i].fn);
+
+/**
+ * Mount the panels of a mount point into `container` and keep them right: each in a slot of its own
+ * (`makeSlot(key)`), run as a view (so a panel that throws or rejects only empties its slot and is told
+ * to `onFail`), cleaned up when the set of panels changes and when `life` ends. `subscribe(fn)` tells
+ * the registry's changes; `ctx` is what the page documents for its panels (a fresh `life` is added for
+ * each draw). Pure: the registry, the container, the slots and the lifetimes come in as arguments.
+ * @param {{ mount: string, exts: () => any[], subscribe: (fn: () => void) => () => void, container: { replaceChildren: () => void, appendChild: (k: any) => unknown }, makeSlot: (key: string) => any, lifetime: () => { gone: boolean, onEnd: (fn: () => void) => unknown, end: () => void }, ctx: Record<string, any>, life: { onEnd: (fn: () => void) => unknown }, onFail?: (panel: PanelPart, e: unknown) => void }} p
+ */
+export function mountPanels({ mount, exts, subscribe, container, makeSlot, lifetime, ctx, life, onFail = () => {} }) {
+  /** @type {PanelPart[] | null} */
+  let shown = null;
+  let drawn = lifetime();
+  const draw = () => {
+    const now = panelsAt(exts(), mount);
+    if (shown && !panelsChanged(shown, now)) return;
+    shown = now;
+    drawn.end();
+    drawn = lifetime();
+    const mine = drawn;
+    container.replaceChildren();
+    for (const panel of now) {
+      const slot = makeSlot(panel.key);
+      container.appendChild(slot);
+      runView(panel.fn, slot, { ...ctx, life: mine }, mine, (e) => {
+        slot.replaceChildren();
+        console.error("the panel " + panel.key + " failed", e);
+        onFail(panel, e);
+      });
+    }
+  };
+  life.onEnd(() => drawn.end());
+  life.onEnd(subscribe(draw));
+  draw();
+}
+
+/**
  * After a plugin install: read the extension list now, and once more after `delayMs` (the new plugin's
  * source may not have started when the first look was taken). Resolves when the first is done; a
  * refresh that fails is not an error here.

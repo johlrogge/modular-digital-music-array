@@ -130,12 +130,12 @@ Proposed, 2026-12-07. Points marked **Decided** are Joakim's (2026-12-07); the r
 
 | field | type | rule |
 |---|---|---|
-| `activity` | `"idle"` \| `"ok"` \| `"busy"` \| `"attention"` | required. `ok` means connected and nothing is wrong (a medium that is present and healthy). `busy` means work is going on. `attention` means the person should look (**Decided**: a failed import, and a plan waiting for OK). `idle` means nothing to show. Anything else counts as `idle`. |
+| `activity` | `"idle"` \| `"ok"` \| `"busy"` \| `"waiting"` \| `"attention"` | required. `ok` means connected and nothing is wrong (a medium that is present and healthy). `busy` means work is going on. `waiting` means normal flow that waits for the person (**Decided**, 2026-12-07: a plan waiting for OK). `attention` means something is wrong and the person should look (a failed import). `idle` means nothing to show. Anything else counts as `idle`. The overall activity of an entry is the plugin's to derive; the convention is attention > waiting > busy > ok > idle. |
 | `progress` | number 0..1, optional | for the entry's indicator. When `busy` without it, the indicator is indeterminate. |
-| `lines` | array, ≤ 8 kept | each line: `key` optional string, ≤ 60 chars, stable across polls and unique within `lines` (required when the line has an `action`; a later line with a repeated key loses its `action`); `text` required, ≤ 60 chars kept; `detail` optional, ≤ 60; `activity` optional, default `idle`, the same four values as above; `progress` optional; `action` optional, see below. |
+| `lines` | array, ≤ 8 kept | each line: `key` optional string, ≤ 60 chars, stable across polls and unique within `lines` (required when the line has an `action`; a later line with a repeated key loses its `action`); `text` required, ≤ 60 chars kept; `detail` optional, ≤ 60; `activity` optional, default `idle`, the same five values as above; `progress` optional; `action` optional, see below. |
 | `lines[].action` | `{ id, icon, label }`, optional | a small icon button for this line. `id` is a short token the plugin understands (`[a-z0-9-]+`); `icon` must be a name from the console's sprite (the sprite gains `eject`; an unknown name falls back to the default icon); `label` is required, ≤ 60 chars, and is the button's accessible name and tooltip. A line with an `action` but no `key` is drawn without the action, and so is every line when the nav part has no `action` function. |
 | `empty` | string, optional | shown as one muted line when `lines` is empty. Without it, no lines are shown. |
-| `summary` | string, optional | the accessible description. The default is built from the title and the lines: `"<state> <text>, <detail>"` joined with `; `, where `<state>` is "connected" (`ok`), "working" (`busy`), "needs attention" (`attention`) and nothing for `idle`. |
+| `summary` | string, optional | the accessible description. The default is built from the title and the lines: `"<state> <text>, <detail>"` joined with `; `, where `<state>` is "connected" (`ok`), "working" (`busy`), "waiting for you" (`waiting`), "needs attention" (`attention`) and nothing for `idle`. |
 | `poll_s` | number, optional | a hint for the next poll, clamped to 2..60. A plugin asks for 2 while busy and returns to its manifest default when idle. |
 
 - **Drawing, desktop rail.** The entry is a container holding one focusable `<a href="#/ext/<pkg>/<id>">` (a link because it navigates, styled as a multiline button) and, beside the link, one small icon `<button>` per line that has an `action`. A button is never nested inside the link (interactive content inside a link is invalid and confuses assistive technology); the container is positioned so a line's button sits at the right of that line.
@@ -143,9 +143,10 @@ Proposed, 2026-12-07. Points marked **Decided** are Joakim's (2026-12-07); the r
     - `idle`: no indicator;
     - `ok`: a green dot with a check glyph inside, so it is not colour alone;
     - `busy`: a small ring, filled to `progress` when there is one, otherwise spinning (static under `prefers-reduced-motion`);
-    - `attention`: an accent dot with an exclamation glyph.
-  - **Then the lines:** up to 4, then "+N more", each with a small activity indicator (the same four), `text` and a muted `detail`. One line each, truncated with an ellipsis (CSS).
-  - **Colour is never the only cue.** Each indicator has its own shape or glyph, and the state is in the accessible text: the console prefixes a line's accessible text with "connected" (`ok`), "working" (`busy`) or "needs attention" (`attention`) unless the plugin's `summary` is given, which replaces the generated text.
+    - `waiting`: an accent dot with an "i" glyph (information: the person is wanted, nothing is wrong);
+    - `attention`: a warning-coloured dot with an exclamation glyph.
+  - **Then the lines:** up to 4, then "+N more", each with a small activity indicator (the same five), `text` and a muted `detail`. One line each, truncated with an ellipsis (CSS).
+  - **Colour is never the only cue.** Each indicator has its own shape or glyph, and the state is in the accessible text: the console prefixes a line's accessible text with "connected" (`ok`), "working" (`busy`), "waiting for you" (`waiting`) or "needs attention" (`attention`) unless the plugin's `summary` is given, which replaces the generated text.
   - **Accessible structure.** The link is named by `aria-labelledby` pointing at the title span, so the name stays the title. Its `aria-describedby` points at a visually hidden element holding the `summary` (or the generated text with the state prefixes above). The visible lines are `aria-hidden="true"`, so they are not read twice; the line buttons are outside the link and stay reachable.
   - **Line actions.** The button shows the sprite icon named by `action.icon`, has `aria-label` and `title` from `action.label`, and is a separate tab stop after the link.
     - Clicking calls the module's `nav.<id>.action(actionId, lineKey)` (`<id>` is the nav contribution's id) and the console passes the same `host`. While the promise is pending the console marks that line's button `aria-busy` and disables it, and the entry polls again at once when it settles.
@@ -159,11 +160,12 @@ Proposed, 2026-12-07. Points marked **Decided** are Joakim's (2026-12-07); the r
 |---|---|
 | into `busy` | "Drives: busy" |
 | into `attention` | "Drives: needs attention" |
+| into `waiting` | "Drives: waiting for you" |
 | `busy` to `ok` or to `idle` | "Drives: done" |
 | anything else (into `ok` or `idle` from other states, no change) | silent (a drive being plugged in is not an alert) |
 - **Drawing, phone width** (**Decided**; the tab bar has three fixed tabs and no room):
   - nav contributions show as the same multiline rows, with their line buttons, in an "On this node" group at the top of Home;
-  - when any entry's activity is `busy` or `attention`, the Home tab shows a small dot (not for `ok`); the dot has an accessible label ("Home, activity");
+  - when any entry's activity is `busy`, `waiting` or `attention`, the Home tab shows a small dot (not for `ok`); the dot has an accessible label ("Home, activity");
   - the dot follows the entries' polling, which does not depend on the width or the page (see "Polling cost and pausing").
 - **Empty state:** the title row alone, plus the `empty` line if the plugin gives one. The USB plugin gives "No drives".
 - **Failures:**
@@ -263,6 +265,7 @@ host = {
   lifetime(), createPoller(opts), followJob(opts),       // poll.js
   formatBytes(n), formatDuration(s),        // format.js
   navigate(hash),
+  refreshNav(),                             // poll this extension's nav entries now (added within v1, E4)
 }
 ```
 
@@ -390,7 +393,7 @@ The console's own refusals:
 | `Devices(DevicesResponse::Error { DevicesError })` | NotFound → not_found; Ambiguous → invalid; Unreadable → invalid; Conflict, AlreadyRegistered → conflict; Busy → busy; MarkerNotWritten, RegistryNotSaved, EjectFailed → failed |
 | `Import(ImportResponse::Refused { ImportRefusal })` | Device { cause } → the cause's kind (the row above); Busy → busy; Unusable → invalid; NoPlan, Stale → conflict; NotReady → busy |
 | `Capture(CaptureResponse::Error { CaptureError })` | AlreadyRecording, NotRecording, SinkAtOtherRate → conflict; NoInput, SeveralInputs, NoSuchInput, UnsupportedFormat → invalid; NotEnoughSpace → no_space; Failed → failed (the same statuses `capture.rs` answers today) |
-| `Recordings(...)`: `Error{ImportError}`, `MetadataRefused`, `BinRefused`, `RenderRefused`, `AdoptRefused` | *NotFound → not_found; AlreadyRunning, ImportRunning, BinBusy, JobRunning → busy; NotBinned and other state mismatches → conflict; NothingToSet, CoverUnsupported, NoParts, PartNotReady, Unrenderable, RenderError::TooLarge (an output-format limit, not a big request) → invalid; Library → unavailable; Environment → failed. Every variant is listed in E1a. |
+| `Recordings(...)`: `Error{ImportError}`, `MetadataRefused`, `BinRefused`, `RenderRefused`, `AdoptRefused` | *NotFound → not_found; AlreadyRunning, ImportRunning, BinBusy, JobRunning → busy; NotBinned and other state mismatches → conflict; NothingToSet, CoverUnsupported, NoParts, PartNotReady, Unrenderable, RenderError::TooLarge (an output-format limit, not a big request) → invalid; Library → unavailable; Environment → failed; `RenderError::CoverNotFound` → failed (a recording that is there names a cover the node does not hold: the node's inconsistency; `MetadataError::CoverNotFound`, where the caller names the cover, stays not_found). Every variant is listed in E1a. |
 
 - **`source_failure_status` becomes `refusal_status(error.refusal().kind)`.** One policy for the console's existing source routes too. The statuses for `SourceError` don't change.
 - **mdma-cli and mdma-tui may use `refusal()`** for exit codes and wording later.
@@ -460,7 +463,7 @@ class HostRequestError extends Error {
   - the loader with an injected `importer` and fetch: a failure is isolated, refresh adds and drops extensions;
   - `navStatusOf` (clamps, truncation, defaults, junk, the four activities, `key` and `action` rules);
   - a line action calls `nav.<id>.action(actionId, lineKey)` and marks the button busy until it settles;
-  - the live region follows the announcement table (into `busy`/`attention`, `busy` to `ok`/`idle` as "done", everything else silent);
+  - the live region follows the announcement table (into `busy`/`waiting`/`attention`, `busy` to `ok`/`idle` as "done", everything else silent);
   - nav placement by anchor;
   - nav poller pausing (injected `env`);
   - `HostRequestError` built from each body;
@@ -472,7 +475,7 @@ class HostRequestError extends Error {
 ### 12. Migration and scope
 
 - **Now:** the USB drives nav entry and page are new code on the mechanism.
-- **Next (E6):** the capture Record panel moves to `recordings.top`, shipped in mdma-capture. `capture.rs`, `capture.js`, `captureLogic.js` and the not-installed hint are deleted (Decided: the hint goes). Capture's statuses come from the shared refusal contract.
+- **E6 (built, see "As built: the capture panel (E6)"):** the capture Record panel moved to `recordings.top`, shipped in mdma-capture. `capture.rs`, `capture.js`, `captureLogic.js` and the not-installed hint are gone (Decided: the hint goes). Capture's statuses come from the shared refusal contract.
 - **Later:** the recordings pages (mdma-usb). They mix library facts with the Recordings capability, so they move when a slot for "a built-in page whose actions come from a plugin" is designed. Until then they stay hardcoded and gated.
 
 ## Consequences
@@ -514,7 +517,7 @@ class HostRequestError extends Error {
 - **E5:** the CSP (built, see "As built: the CSP (E5)" below).
 
 These are the tester's goal. After them:
-- **E6:** the capture migration.
+- **E6:** the capture migration (built, see "As built: the capture panel (E6)").
 
 ### As built: the Drives UI (E4)
 
@@ -541,10 +544,41 @@ These are the tester's goal. After them:
   - the page polls at 2 s while a job runs and 10 s otherwise (the poller is replaced when that changes);
   - a refusal that is `busy`, `unavailable`, `rate_limited` or `unreachable` makes the buttons wait for the node's `Retry-After` (5 s without one, at most 60), is shown in the node's words, and when the time is up a timer (injected in tests) frees the buttons and pokes the poller; `not_found` says the drive is no longer connected; any other refusal (a stale plan among them) is worded by `host.failure`, and the page looks again after every action.
 - **Decided (Joakim, 2026-12-07)**, confirming the architect's reading of the `attention` decision (which named a failed import and a plan waiting for OK only): a card **conflict** ("Same id as another card"), a drive that is **unreadable** by a failure ("Cannot read the drive") and a **done** import with files that failed ("Imported 8, 1 failed") also show `attention`; an unreadable file system shows `idle`.
+- **Decided (Joakim, 2026-12-07, after a real test on stage2): a plan waiting for OK is `waiting`, not `attention`.** It is normal flow, so it shows an "i" (information) in the accent colour, not a "!". The console gained the activity value `waiting`:
+  - indicator: an accent dot with an "i" glyph (not colour alone); it counts for the Home dot; the accessible prefix is "waiting for you"; the live region announces into `waiting` as "<title>: waiting for you";
+  - overall precedence in the Drives entry: attention > waiting > busy > ok > idle (the console takes the plugin's overall value as it is); an unknown value is still `idle`;
+  - mdma-usb: a waiting plan is `waiting`; a failed import, a card conflict, an unreadable drive and a done import with failures stay `attention`. The earlier "a plan waiting for OK" part of the `attention` decisions (above and in section 3.1) is superseded.
+  - Adding a value to a field the console already validates (an unknown value reads as `idle`) is additive, so `host_api` stays 1.
+- **`host.refreshNav()` (added within host v1).** The menu entry polls at 10 s while idle, so an import started on the page could be nearly over before the entry changed. `host.refreshNav()` asks the console to poll the calling extension's nav entries now: navUi.js pokes each of that package's entries' pollers (`createNavEntry(...).refresh()`; the poller coalesces), and only that package's. It does nothing once the extension's life has ended. Per the `host_api` rule (additions are allowed within a version; a bump is for a breaking change) this is no bump; it is in `host.d.ts` and the fake host. The Drives code calls it after every action that sent a request (`perform`: Plan, Start, Cancel, Dismiss, Eject, also after a refusal, which may have changed what the node says), not when nothing was sent (a declined question, no plan to start).
+- **Ejected, safe to remove.** `DeviceEntry` gained `ejected: bool` (`#[serde(default)]`, additive; an older node answers without it). mdma-usb's `Mounts` keeps the ejected `(device, diskseq)` set (cleared when the medium is out and in again), and the service fills `ejected` when it lists. An ejected drive is shown as detail "Ejected, safe to remove", activity `ok`, with no eject action in the menu and no buttons on the page (no Import either); a job's status for it is not said. The fixtures pin it (`device_entry_ejected.json`).
 - **Provisional, for Joakim to confirm:** one nav line per partition `DeviceEntry`; a reader without a card is hidden; a registered recorder card shows "Recorder card" and can only be ejected (its import is Recordings').
 - **Validation of the plugin's source** uses `validate_source_dir` (section 9), so `console/tests/` and its fixtures are no problem.
 - **Icons:** the sprite gained `usb`.
 - **For the browser to confirm:** the rail entry and Home group with a real drive; the progress meter and the `.list` rows of the page on a phone; that the focus really stays on a button across a redraw; that ejecting from the rail while copying shows the confirm dialog.
+
+### As built: the capture panel (E6)
+
+- **The panel slot** (`extensionsLogic.js`, drawn by `extensionsUi.js`):
+  - `panelsAt(exts, mount)` lists the panels of a mount point: the panel contributions of every **live** extension whose module gave a function under the contribution's id, keyed `<pkg>:<id>` and ordered by that key. Not running and broken extensions give none, so a panel is hidden until what it needs runs (no "not installed" hint).
+  - `mountPanels(...)` (pure; the registry, container, slots and lifetimes are injected) gives each panel a slot of its own, runs it as a view (`runView`: a panel that throws or rejects only has its slot emptied, is logged and told to `onFail`; the others still mount), cleans the panels up when the set changes and when the page's life ends, and listens to the registry (`subscribe`). `panelsChanged` compares keys and functions, so a registry change that changes no panel draws nothing, and an extension loaded again (new functions) is mounted again.
+  - `extensionsUi.mountPanels(mount, container, ctx, life)` is the page's one call; `recordings.js` makes a `div.ext-panels` above its list and calls it with `"recordings.top"`.
+- **`ctx` of `recordings.top`** (`RecordingsPanelContext` in `host.d.ts`): `recordingEnded()` and `life`. The panel calls `recordingEnded()` when a recording session has ended (by its own Stop, or found over by its poll); the page then reads its list every `LIST_POLL_MS` until it is longer than it was (`hasAppeared`), and gives up after `LIST_GIVE_UP_MS` (both moved to `recordingsLogic.js` from the capture logic). `life` ends when the panel is taken off the page. The slot a panel is given is an empty `div.ext-panel` with `data-panel="<pkg>:<id>"` (hidden while empty); the panel may set ARIA attributes on it and uses `ctx.life` for its own cleanup (the console ends it when the panel is taken off).
+- **Panel vocabulary.** An extension ships no CSS in host v1, so the console's stylesheet knows a small generic set of classes, documented as `PanelClasses` in `host.d.ts`: `ext-panel`, `panel-fields`, `panel-big`, `panel-clock`, `level-meter`, `pre-line`, `warn`. The console knows no plugin's class names (the old `.capture*` rules are renamed). The level bar keeps the console's `.meter i` with an inline `width` (the way every other meter of the console is drawn; it depends on the CSP's `style-src 'unsafe-inline'`); a `<meter>` would not take the console's look.
+- **Files** (`projects/mdma-capture/console/`): `extension.json` (requires `capture`; one `panel` on `recordings.top`, id `record`), `main.js` (`init(host)` returns `panels: { record }`), `captureLogic.js` (pure UI logic: choices, the clock and meters of a live session, the words of each refusal), `captureApi.js` (the typed `SourceRequest::Capture` requests and the unwrapping), `capturePanel.js` (the thin view). Tests in `tests/` (`captureLogic.test.js`, `capturePanel.test.js` against the console's `fakeHost`).
+- **Requests are the source's own.** Status, Inputs, Start and Stop go through `host.request` as `{ type: "Capture", op: ... }`; a start and a stop send `waitMs` 15000 (the old `SESSION_TIMEOUT`). The poll is a plain `Status` request on `host.followJob` (1 s, 5 failures lose it), so nothing capture-specific had to be added to the host.
+- **The words are the source's (section 8, the E4 `lines` pattern).** The capture wording (`capture_lines`, `session_lines`, `input_lines`, `CaptureView`) moved out of `recordings_view` into a new component, `capture_view` (`recordings_view` re-exports it, as it does `duration_text`). `capture_protocol` gained `lines` (`#[serde(default)]`, so an answer of an older source still reads) on `CaptureResponse::Status` (`capture_lines(&status)`) and `Stopped` (`session_lines(&summary)`); mdma-capture fills them. The CLI ignores them and words as before (its output is unchanged, its exact-string tests are kept). The panel shows `lines` as they come: the live view is the source's progress lines (elapsed, part, space, drops, peaks, clips, clock verdict) under the clock and bars, and a session that ended shows the stop's lines, or, when the poll found it over, the status's own lines ("Not recording", "Last session:" and the session) and then that the list will have it. The panel keeps only UI logic: the clock (`host.formatDuration` of the typed frames), a bar and a hot mark per channel from the typed peaks, the warning colour (clips, lost frames, a clock that is not the input's) and the refusal words. Compared with the old panel, the per-channel dBFS text and the "part · free · clips" line are now the progress lines.
+- **Refusals.** The panel words a refusal by `e.detail.kind`, which is the source's `CaptureError` tag (`already_recording`, `not_recording`, `no_input`, `several_inputs`, `no_such_input`, and the node's own sentence for `unsupported_format`, `not_enough_space`, `sink_at_other_rate`); anything else is `host.failure`. HTTP statuses come from `api::refusal_status` (conflict 409, invalid 422, no_space 507, failed 502), the same as `capture.rs` answered. The `already_recording` case looks at the node again, as before.
+- **Changed with it.**
+  - Whether the panel exists is the registry's call: a node without the plugin, or with its source stopped, shows no Record panel and no hint.
+  - A panel that is there and cannot read the recorder never vanishes silently: any failure of a Status shows "Couldn't read the recorder: ..." (by `host.failure`) and "Check again", and a failure that goes on keeps its line. Before, only "not installed" had the hint and any other failure left the panel empty.
+  - A start or a "Check again" that overlaps another look gives way to the newest (a generation counter), and the follower of a session is stopped before another starts, so there is only ever one poller.
+  - A Stop whose question was answered after the session had already ended sends nothing.
+  - As before, an idle panel does not poll: a session a CLI started appears after a reload (or when Record finds "already recording" and looks again).
+  - The 503 `no_capture_source` reason is gone with the routes (it is `no_source` in the forwarder's body).
+- **Fixtures pin both sides.** `tests/fixtures/*.json` (the five answers with their `lines`, the five requests, the nine `CaptureError` details) are what the JS tests build everything from. `src/console_part.rs` reads each into the protocol types and writes it again (requests are compared as serialized, because an absent field is written as `null`), checks that the `lines` in the fixtures are what `capture_view` says, pins the errors against an exhaustive `match` over `CaptureError` (a new variant does not compile until it is named, and the test fails until the fixture has it), and passes `console/` through `validate_source_dir`.
+- **Deleted from the console:** `capture.js`, `captureLogic.js`, `tests-js/capture.test.js`, `src/api/capture.rs` with its four routes and tests, their asset entries, the capture types of `api.d.ts`, and `capture-protocol` as a console dependency (`source_protocol` re-exports `CaptureError` for the one test that needs it).
+- **`export.rs` follows the contract.** `export.rs` no longer has its own table: `render_status` asks `source_protocol` for the refusal's kind and `api::refusal_status` for the status, so `Library` is 503 (was 502) and `Environment` 502 (was 500). `RenderError::CoverNotFound` is classified `failed` (502, as before) instead of `not_found`: the recording is there and names a cover the node does not hold, which is the node's inconsistency and not a wrong request (`MetadataError::CoverNotFound` stays `not_found`: there the caller names the cover). Section 7.2's Recordings row says so.
+- **For the browser to confirm:** the Recordings page with mdma-capture installed and running (the Record panel at the top, input and rate choices, meters moving, Stop asks first, the recording appears in the list after a stop), with the package installed but its source stopped (no panel, no note), and with the package absent (no panel, no note); after installing or removing the plugin from Updates the panel appears or goes without a reload (the registry change redraws it).
 
 ### As built: the CSP (E5)
 

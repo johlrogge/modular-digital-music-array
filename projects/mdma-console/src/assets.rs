@@ -118,16 +118,6 @@ const ASSETS: &[Asset] = &[
         body: include_str!("../static/js/recordingsLogic.js"),
     },
     Asset {
-        path: "js/captureLogic.js",
-        content_type: JS,
-        body: include_str!("../static/js/captureLogic.js"),
-    },
-    Asset {
-        path: "js/capture.js",
-        content_type: JS,
-        body: include_str!("../static/js/capture.js"),
-    },
-    Asset {
         path: "js/recordings.js",
         content_type: JS,
         body: include_str!("../static/js/recordings.js"),

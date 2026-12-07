@@ -11,16 +11,13 @@ pub enum Audience {
     Screen,
 }
 
-/// What is said of the plan.
-pub fn summary_lines(summary: &Summary, audience: Audience) -> Vec<String> {
+/// What is said of the plan to a terminal (a screen has [`screen_summary_lines`]).
+pub fn summary_lines(summary: &Summary) -> Vec<String> {
     // (what could not be read and what cannot be held are one line)
     let skipped = summary.unreadable + summary.unsupported;
     let width = summary.total.files.max(skipped).to_string().len();
     let there = summary.by_content + summary.converted;
-    let deleted_hint = match audience {
-        Audience::Terminal => "skipped; `mdma library track restore` brings one back",
-        Audience::Screen => "skipped",
-    };
+    let deleted_hint = "skipped; `mdma library track restore` brings one back";
     let mut lines = vec![
         format!(
             "{:>width$} new ({})",
@@ -42,10 +39,7 @@ pub fn summary_lines(summary: &Summary, audience: Audience) -> Vec<String> {
         format!("{skipped:>width$} unreadable or unsupported (skipped)"),
     ];
     if summary.twins > 0 {
-        let twins_hint = match audience {
-            Audience::Terminal => "counted once; see --list",
-            Audience::Screen => "counted once",
-        };
+        let twins_hint = "counted once; see --list";
         lines.insert(
             4,
             format!(
@@ -55,6 +49,62 @@ pub fn summary_lines(summary: &Summary, audience: Audience) -> Vec<String> {
         );
     }
     lines
+}
+
+/// `1 track`, `3 tracks`: what a screen calls the audio files that are counted.
+pub fn tracks_text(count: usize) -> String {
+    format!("{count} track{}", if count == 1 { "" } else { "s" })
+}
+
+/// What is said of the plan to a screen: what will happen first (the headline), then one short
+/// line for each kind of answer there is something to say of. `place` is where the new tracks go
+/// (`usb/MUSIC in the inbox`). Names no device, command, flag or code.
+pub fn screen_summary_lines(summary: &Summary, place: &str) -> Vec<String> {
+    let there = summary.by_content + summary.converted;
+    let skipped = summary.unreadable + summary.unsupported;
+    let mut lines = Vec::new();
+    lines.push(if summary.new.files > 0 {
+        format!(
+            "{} to copy ({}) into {place}",
+            new_tracks_text(summary.new.files),
+            ByteSize::new(summary.new.bytes)
+        )
+    } else if there > 0 && there == summary.total.files {
+        format!("Nothing new to copy: all {} are already there", there)
+    } else {
+        "Nothing new to copy".to_string()
+    });
+    if summary.twins > 0 {
+        lines.push(format!(
+            "{} on the drive, copied once",
+            counted(summary.twins, "duplicate", "duplicates")
+        ));
+    }
+    // (said as the headline when it is all there is)
+    if there > 0 && there != summary.total.files {
+        lines.push(format!("{there} already in the library"));
+    }
+    if summary.retagged > 0 {
+        lines.push(format!(
+            "{} retagged (tags compared later)",
+            summary.retagged
+        ));
+    }
+    if summary.deleted > 0 {
+        lines.push(format!("{} deleted on the node, skipped", summary.deleted));
+    }
+    if skipped > 0 {
+        lines.push(format!("{skipped} unreadable or unsupported, skipped"));
+    }
+    lines
+}
+
+fn new_tracks_text(count: usize) -> String {
+    format!("{count} new track{}", if count == 1 { "" } else { "s" })
+}
+
+fn counted(count: usize, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
 }
 
 #[cfg(test)]
@@ -88,7 +138,7 @@ mod tests {
     #[test]
     fn the_summary_says_every_kind_of_answer() {
         assert_eq!(
-            summary_lines(&summary(0), Audience::Terminal),
+            summary_lines(&summary(0)),
             vec![
                 "2 new (1.5 GB)",
                 "2 already there (1 by content, 1 converted from this original)",
@@ -101,7 +151,7 @@ mod tests {
 
     #[test]
     fn twins_are_said_before_the_skipped_line() {
-        let lines = summary_lines(&summary(1), Audience::Terminal);
+        let lines = summary_lines(&summary(1));
         assert_eq!(
             lines[4],
             "1 the same file as an earlier one here (counted once; see --list)"
@@ -110,12 +160,18 @@ mod tests {
     }
 
     #[test]
-    fn a_screen_is_told_no_command_or_flag() {
-        let lines = summary_lines(&summary(1), Audience::Screen);
-        assert_eq!(lines[3], "2 deleted on the node (skipped)");
+    fn a_screen_is_told_no_command_flag_or_device() {
+        let lines = screen_summary_lines(&summary(1), "usb/MUSIC in the inbox");
         assert_eq!(
-            lines[4],
-            "1 the same file as an earlier one here (counted once)"
+            lines,
+            vec![
+                "2 new tracks to copy (1.5 GB) into usb/MUSIC in the inbox",
+                "1 duplicate on the drive, copied once",
+                "2 already in the library",
+                "2 retagged (tags compared later)",
+                "2 deleted on the node, skipped",
+                "3 unreadable or unsupported, skipped",
+            ]
         );
         for line in &lines {
             assert!(

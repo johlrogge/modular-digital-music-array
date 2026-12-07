@@ -24,6 +24,7 @@
  * @property {boolean} running a job works on this drive (planning or copying)
  * @property {boolean} importable a plan of its music can be asked for
  * @property {boolean} recorder it is a registered recorder card (its takes are imported from Recordings)
+ * @property {boolean} ejected the node ejected it and it is still in: safe to remove, nothing to do with it
  * @property {string} phase the import phase when the job is of this drive, else ""
  * @property {number} job the node's number of the job when it is of this drive, else 0
  * @property {boolean} acknowledged the person has seen how the job ended
@@ -78,7 +79,8 @@ function jobView(job) {
     case "copying":
       return { detail: total > 0 ? `Copying ${done} of ${total}` : "Copying", activity: "busy", progress };
     case "planned":
-      return { detail: "Plan ready, waiting for OK", activity: "attention" };
+      // normal flow that waits for the person: an "i" in the menu, not a "!"
+      return { detail: "Plan ready, waiting for OK", activity: "waiting" };
     case "failed":
       return seen ? { detail: "Ready", activity: "ok" } : { detail: "Import failed", activity: "attention" };
     case "done": {
@@ -97,6 +99,8 @@ function jobView(job) {
  * @returns {{ detail: string, activity: Activity, importable: boolean, recorder: boolean }}
  */
 function bareView(entry) {
+  // ejected and still in: nothing more to do with it but take it out
+  if (entry.ejected === true) return { detail: "Ejected, safe to remove", activity: "ok", importable: false, recorder: false };
   const state = isObject(entry.state) ? entry.state : {};
   switch (state.state) {
     case "registered":
@@ -124,7 +128,9 @@ export function driveStates(devices, status, { formatBytes = String, lines = [] 
   const said = Array.isArray(lines) ? lines.filter((l) => typeof l === "string") : [];
   return (Array.isArray(devices) ? devices : []).filter(shown).map((entry) => {
     const finger = isObject(entry.fingerprint) ? entry.fingerprint : {};
-    const mine = job && job.device === entry.device ? job : null;
+    const ejected = entry.ejected === true;
+    // what a job said of a drive that was ejected is over with the eject
+    const mine = job && job.device === entry.device && !ejected ? job : null;
     const bare = bareView(entry);
     const seen = mine ? jobView(mine) : null;
     const acknowledged = !!mine && mine.acknowledged === true;
@@ -139,6 +145,7 @@ export function driveStates(devices, status, { formatBytes = String, lines = [] 
       running: !!mine && RUNNING.includes(mine.phase),
       importable: bare.importable || !!mine,
       recorder: bare.recorder,
+      ejected,
       phase: mine ? String(mine.phase) : "",
       job: mine && typeof mine.job === "number" ? mine.job : 0,
       acknowledged,
@@ -152,8 +159,20 @@ export function driveStates(devices, status, { formatBytes = String, lines = [] 
 }
 
 /**
+ * How the node's words for a job are laid out: the first line is the headline (what will happen, how
+ * it goes, how it ended), the rest are details, one under the other.
+ * @param {string[]} lines
+ * @returns {{ head: string | null, details: string[] }}
+ */
+export function sayParts(lines) {
+  return { head: lines.length ? lines[0] : null, details: lines.slice(1) };
+}
+
+/**
  * The menu entry's status (ADR-049 3.1): a line per drive, `ok` while connected and idle, `busy` while
- * the node works, `attention` when a plan waits for OK or an import failed; asks for a poll every 2 s
+ * the node works, `waiting` when a plan waits for OK, `attention` when something is wrong (an import
+ * failed, a card conflict, an unreadable drive); attention > waiting > busy > ok > idle. An ejected
+ * drive is `ok` ("Ejected, safe to remove") and has no eject action; asks for a poll every 2 s
  * while busy and says nothing of it otherwise (the manifest's interval then holds). It gives no
  * `summary`: the console words one from the lines.
  * @param {unknown} devices
@@ -166,13 +185,14 @@ export function drivesNavStatus(devices, status, opts) {
   /** @type {NavLine[]} */
   const lines = drives.map((d) => {
     /** @type {NavLine} */
-    const line = { key: d.key, text: d.label, detail: d.detail, activity: d.activity, action: { id: "eject", icon: "eject", label: "Eject " + d.label } };
+    const line = { key: d.key, text: d.label, detail: d.detail, activity: d.activity };
+    if (!d.ejected) line.action = { id: "eject", icon: "eject", label: "Eject " + d.label };
     if (d.progress !== undefined) line.progress = d.progress;
     return line;
   });
   const has = (/** @type {string} */ a) => drives.some((d) => d.activity === a);
   /** @type {Activity} */
-  const activity = has("attention") ? "attention" : has("busy") ? "busy" : drives.length ? "ok" : "idle";
+  const activity = has("attention") ? "attention" : has("waiting") ? "waiting" : has("busy") ? "busy" : drives.length ? "ok" : "idle";
   /** @type {NavStatus} */
   const out = { activity, lines, empty: "No drives" };
   const working = drives.find((d) => d.activity === "busy" && d.progress !== undefined);
@@ -195,6 +215,7 @@ function offer(d, running, waiting) {
   let note = null;
   /** @type {string | null} */
   let dropsPlanOf = null;
+  if (d.ejected) return { buttons, note, dropsPlanOf };
   if (d.running) buttons.push({ id: "cancel", label: "Cancel import" });
   else if (d.phase === "planned") {
     if (d.newFiles > 0) buttons.push({ id: "start", label: "Start import", primary: true }, { id: "cancel", label: "Not now" });

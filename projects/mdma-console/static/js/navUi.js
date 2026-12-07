@@ -3,9 +3,9 @@
 // navLogic.js (checking, words, announcements, the polling of one entry); this draws it and wires it
 // to the registry. Importing this does nothing: app.js calls init().
 import { $, $$, h, icon } from "./core.js";
-import { extensions, onExtensionsChange } from "./extensionsUi.js";
+import { extensions, onExtensionsChange, setNavRefresher } from "./extensionsUi.js";
 import { extRoute, iconOr } from "./extensionsLogic.js";
-import { HOME_DOT_LABEL, createAnnouncer, createNavEntry, entriesAfter, entryView, homeDot, navEntries, reconcile } from "./navLogic.js";
+import { HOME_DOT_LABEL, createAnnouncer, createNavEntry, entriesAfter, entryView, homeDot, navEntries, reconcile, refreshNavOf } from "./navLogic.js";
 
 /** @type {Map<string, { info: any, entry: ReturnType<typeof createNavEntry> | null, model: any }>} */
 const items = new Map();
@@ -204,6 +204,7 @@ export function init() {
   for (const a of $$('.tabbar a[data-nav="home"]')) a.appendChild(h("span", { class: "nav-dot", "aria-hidden": "true", hidden: "" }));
   const live = $("#nav-live");
   if (live) say = createAnnouncer({ el: live });
+  setNavRefresher((pkg) => refreshNavOf(items, pkg)); // host.refreshNav
   window.addEventListener("hashchange", render); // the current entry is marked
   onExtensionsChange(sync);
   sync();

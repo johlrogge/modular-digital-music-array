@@ -1,6 +1,6 @@
 // What the console decides about extensions: the address of their pages, what a page route shows,
 // the settings slot merged into the Settings index, and the About lines for broken ones.
-import { EXT_ROUTE, NOT_RUNNING, backFor, brokenLines, extHref, extRoute, iconOr, mergeSettings, pageChanged, pageOutcome, rawRest, refreshAfterInstall, runView, settingsEntries } from "../static/js/extensionsLogic.js";
+import { EXT_ROUTE, NOT_RUNNING, backFor, brokenLines, extHref, extRoute, iconOr, mergeSettings, mountPanels, pageChanged, pageOutcome, panelsAt, panelsChanged, rawRest, refreshAfterInstall, runView, settingsEntries } from "../static/js/extensionsLogic.js";
 import { HOME_LINK, SETTINGS_LINK } from "../static/js/links.js";
 import { lifetime } from "../static/js/poll.js";
 import { match } from "../static/js/routeMatch.js";
@@ -264,6 +264,146 @@ Deno.test("refreshAfterInstall: a refresh that fails does not reject, nor stop t
   timers[0].fn();
   await settle();
   same(n, 2);
+});
+
+// ---- the panel slot (ADR-049 section 3, E6) ---------------------------------------------------------
+
+const panel = (id, mount = "recordings.top") => ({ slot: "panel", mount, id });
+const withPanels = (pkg, state, contributes, panels) => ({ pkg, state, contributes, parts: { pages: {}, panels } });
+
+Deno.test("panelsAt: one per live extension's panel contribution at the mount, by package then id", () => {
+  const [a, b, c] = [() => {}, () => {}, () => {}];
+  const exts = [
+    withPanels("mdma-b", "live", [panel("z"), panel("a")], { z: c, a: b }),
+    withPanels("mdma-a", "live", [panel("r")], { r: a }),
+  ];
+  const got = panelsAt(exts, "recordings.top");
+  same(got.map((p) => p.key), ["mdma-a:r", "mdma-b:a", "mdma-b:z"]);
+  same([got[0].fn === a, got[1].fn === b, got[2].fn === c], [true, true, true]);
+});
+
+Deno.test("panelsAt: not running and broken extensions, other mounts, other slots and missing functions give none", () => {
+  const f = () => {};
+  same(panelsAt([withPanels("mdma-a", "not_running", [panel("r")], { r: f })], "recordings.top"), []);
+  same(panelsAt([withPanels("mdma-a", "broken", [panel("r")], { r: f })], "recordings.top"), []);
+  same(panelsAt([withPanels("mdma-a", "live", [panel("r", "library.top")], { r: f })], "recordings.top"), []);
+  same(panelsAt([withPanels("mdma-a", "live", [page("r")], { r: f })], "recordings.top"), []);
+  same(panelsAt([withPanels("mdma-a", "live", [panel("r")], {})], "recordings.top"), []);
+  same(panelsAt([withPanels("mdma-a", "live", [panel("r")], { r: "nope" })], "recordings.top"), []);
+});
+
+Deno.test("panelsChanged: same keys and functions are no change; another function, key or count is", () => {
+  const f = () => {};
+  const mk = (...pairs) => pairs.map(([key, fn]) => ({ key, fn }));
+  same(panelsChanged(mk(["a:r", f]), mk(["a:r", f])), false);
+  same(panelsChanged(mk(["a:r", f]), mk(["a:r", () => {}])), true);
+  same(panelsChanged(mk(["a:r", f]), mk(["b:r", f])), true);
+  same(panelsChanged(mk(["a:r", f]), []), true);
+  same(panelsChanged([], []), false);
+});
+
+/** A container and a slot made of plain objects, and a world to drive the registry by hand. */
+function panelWorld(exts) {
+  const w = {
+    exts,
+    listeners: [],
+    container: { kids: [], replaceChildren() { this.kids = []; }, appendChild(k) { this.kids.push(k); } },
+    seen: [],
+    failed: [],
+    life: lifetime(),
+  };
+  w.mount = (ctx = { recordingEnded: () => {} }) =>
+    mountPanels({
+      mount: "recordings.top",
+      exts: () => w.exts,
+      subscribe: (fn) => (w.listeners.push(fn), () => (w.listeners = w.listeners.filter((l) => l !== fn))),
+      container: w.container,
+      makeSlot: (key) => ({ key, replaceChildren() { this.emptied = true; } }),
+      lifetime,
+      ctx,
+      life: w.life,
+      onFail: (p, e) => w.failed.push([p.key, e.message]),
+    });
+  w.change = (exts) => {
+    w.exts = exts;
+    for (const fn of [...w.listeners]) fn();
+  };
+  return w;
+}
+
+Deno.test("mountPanels: mounts each panel into its own slot with the page's ctx and its own life", () => {
+  const got = [];
+  const ended = () => {};
+  const w = panelWorld([withPanels("mdma-a", "live", [panel("r")], { r: (el, ctx) => (got.push([el.key, ctx.recordingEnded === ended, ctx.life.gone]), () => got.push("cleaned")) })]);
+  w.mount({ recordingEnded: ended });
+  same(w.container.kids.map((k) => k.key), ["mdma-a:r"]);
+  same(got, [["mdma-a:r", true, false]]);
+});
+
+Deno.test("mountPanels: nothing is mounted until an extension is live, and then it is, without a redraw by hand", () => {
+  const w = panelWorld([]);
+  w.mount();
+  same(w.container.kids.length, 0);
+  w.change([withPanels("mdma-a", "live", [panel("r")], { r: () => {} })]);
+  same(w.container.kids.map((k) => k.key), ["mdma-a:r"]);
+});
+
+Deno.test("mountPanels: a registry change that changes no panel redraws nothing", () => {
+  const f = () => {};
+  const ext1 = withPanels("mdma-a", "live", [panel("r")], { r: f });
+  let mounts = 0;
+  const w = panelWorld([{ ...ext1, parts: { pages: {}, panels: { r: () => void mounts++ } } }]);
+  w.mount();
+  w.change(w.exts);
+  same(mounts, 1);
+});
+
+Deno.test("mountPanels: a panel that stops being live is cleaned up and removed; one that is reloaded is mounted again", async () => {
+  const log = [];
+  const mk = (name, state = "live") => withPanels("mdma-a", state, [panel("r")], { r: () => (log.push("mount " + name), () => log.push("clean " + name)) });
+  const w = panelWorld([mk("one")]);
+  w.mount();
+  await settle(); // a view's cleanup arrives once it has returned
+  w.change([mk("two")]);
+  await settle();
+  same(log, ["mount one", "clean one", "mount two"]);
+  w.change([mk("two", "not_running")]);
+  same(log.slice(3), ["clean two"]);
+  same(w.container.kids.length, 0);
+});
+
+Deno.test("mountPanels: leaving the page cleans every panel and stops listening", async () => {
+  const log = [];
+  const w = panelWorld([withPanels("mdma-a", "live", [panel("r")], { r: () => () => log.push("clean") })]);
+  w.mount();
+  await settle();
+  w.life.end();
+  same(log, ["clean"]);
+  same(w.listeners.length, 0);
+});
+
+Deno.test("mountPanels: a panel that throws or rejects is isolated: its slot is emptied, the others still mount", async () => {
+  const real = console.error;
+  console.error = () => {};
+  try {
+    const got = [];
+    const w = panelWorld([
+      withPanels("mdma-a", "live", [panel("x"), panel("y")], {
+        x: () => {
+          throw new Error("boom");
+        },
+        y: () => Promise.reject(new Error("late")),
+      }),
+      withPanels("mdma-b", "live", [panel("ok")], { ok: (el) => void got.push(el.key) }),
+    ]);
+    w.mount();
+    await settle();
+    same(got, ["mdma-b:ok"]);
+    same(w.failed, [["mdma-a:x", "boom"], ["mdma-a:y", "late"]]);
+    same(w.container.kids.filter((k) => k.emptied).map((k) => k.key), ["mdma-a:x", "mdma-a:y"]);
+  } finally {
+    console.error = real;
+  }
 });
 
 Deno.test("brokenLines: one line per broken extension, with its problem", () => {

@@ -12,7 +12,7 @@ import { formatBytes, formatDuration } from "./format.js";
 import { createPoller, followJob, lifetime } from "./poll.js";
 import { createHost } from "./host.js";
 import { browserImporter, createExtensions } from "./extensions.js";
-import { EXT_ROUTE, brokenLines, iconOr, mergeSettings, pageChanged, pageOutcome, rawRest, refreshAfterInstall, runView } from "./extensionsLogic.js";
+import { EXT_ROUTE, brokenLines, iconOr, mergeSettings, mountPanels as mountPanelsOf, pageChanged, pageOutcome, rawRest, refreshAfterInstall, runView } from "./extensionsLogic.js";
 
 /** @type {ReturnType<typeof createExtensions> | null} */
 let registry = null;
@@ -32,6 +32,15 @@ const CORE = {
   navigate: (/** @type {string} */ hash) => {
     if (typeof hash === "string" && hash.startsWith("#/")) location.hash = hash;
   },
+  refreshNav: (/** @type {string} */ pkg) => navRefresher(pkg),
+};
+
+/** What `host.refreshNav` does: the nav slot (navUi.js, which imports this file) sets it in init(). */
+let navRefresher = (/** @type {string} */ _pkg) => {};
+
+/** The nav slot says how to poll one extension's entries now. @param {(pkg: string) => void} fn */
+export const setNavRefresher = (fn) => {
+  navRefresher = fn;
 };
 
 /** The registry. Null until init() has run. */
@@ -70,6 +79,31 @@ export async function brokenExtensionLines() {
   if (!registry) return [];
   await registry.ready;
   return brokenLines(registry.list());
+}
+
+/**
+ * The panel slot (ADR-049 section 3): fill `container`, a mount point of a built-in page, with the panels
+ * of every live extension that contributes to `mount`, and keep it right as the registry changes.
+ * `ctx` is what that page documents for its panels (the recordings page: `recordingEnded()`); `life`
+ * is the page's, which cleans the panels when the page is left.
+ * @param {string} mount
+ * @param {HTMLElement} container
+ * @param {Record<string, any>} ctx
+ * @param {{ onEnd: (fn: () => void) => unknown }} life
+ */
+export function mountPanels(mount, container, ctx, life) {
+  const reg = registry;
+  if (!reg) return;
+  mountPanelsOf({
+    mount,
+    exts: () => reg.list(),
+    subscribe: (fn) => reg.subscribe(fn),
+    container,
+    makeSlot: (key) => h("div", { class: "ext-panel", "data-panel": key }),
+    lifetime,
+    ctx,
+    life,
+  });
 }
 
 /** The route `#/ext/<pkg>/<id>[/rest]`: waits for the registry, then draws the plugin's page. */

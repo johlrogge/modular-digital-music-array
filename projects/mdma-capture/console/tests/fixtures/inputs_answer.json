@@ -1,0 +1,17 @@
+{
+  "type": "Capture",
+  "data": {
+    "op": "Inputs",
+    "inputs": [
+      {
+        "name": "alsa_input.tascam",
+        "description": "Tascam DR-40X",
+        "channels": 2,
+        "offered": {
+          "rates": [96000, 44100, 48000],
+          "formats": ["s24le", "f32le", "s16le", "s24_32le"]
+        }
+      }
+    ]
+  }
+}

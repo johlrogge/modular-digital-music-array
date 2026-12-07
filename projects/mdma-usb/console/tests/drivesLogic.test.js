@@ -1,13 +1,19 @@
 // What the Drives menu entry and page show for the answers of the USB source (ADR-049 3.1, 8).
 // The shapes come from fixtures/*.json, which the protocol's own Rust types read and write.
-import { NO_NAME, driveStates, drivesNavStatus, ejectWhileRunning, focusTarget, outcomeOf, pageModel, planDropsPlan } from "../drivesLogic.js";
+import { NO_NAME, driveStates, drivesNavStatus, ejectWhileRunning, focusTarget, outcomeOf, pageModel, planDropsPlan, sayParts } from "../drivesLogic.js";
 import { describeStatus, navStatusOf } from "../../../mdma-console/static/js/navLogic.js";
-import { copying, entry, job, noMedium, planned } from "./fixtures.js";
+import { copying, ejected, entry, job, noMedium, planned } from "./fixtures.js";
 
 function same(actual, expected) {
   const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
   if (a !== e) throw new Error("expected " + e + ", got " + a);
 }
+
+Deno.test("sayParts: the first line is the headline, the rest are details; no lines, no headline", () => {
+  same(sayParts(["6 new tracks to copy", "1 duplicate on the drive, copied once"]), { head: "6 new tracks to copy", details: ["1 duplicate on the drive, copied once"] });
+  same(sayParts(["copying 3/9 files"]), { head: "copying 3/9 files", details: [] });
+  same(sayParts([]), { head: null, details: [] });
+});
 
 /** What the console would make of a status, so that a status it would clamp or drop fails here. */
 const asConsoleSees = (status) => navStatusOf(status);
@@ -58,11 +64,50 @@ Deno.test("planning and hashing are busy too; a hashing job reads its own counts
   same(s.lines[0].progress, 0.5);
 });
 
-Deno.test("a plan that waits for OK needs attention, and nothing is polled faster for it", () => {
+Deno.test("a plan that waits for OK is waiting (an i, not a !), and nothing is polled faster for it", () => {
   const s = drivesNavStatus([entry("sda1")], planned());
-  same(s.activity, "attention");
-  same(s.lines[0].detail, "Plan ready, waiting for OK");
+  same(s.activity, "waiting");
+  same([s.lines[0].detail, s.lines[0].activity], ["Plan ready, waiting for OK", "waiting"]);
   same("poll_s" in s, false);
+  // the console knows the value
+  same(asConsoleSees(s).activity, "waiting");
+  same(describeStatus("Drives", asConsoleSees(s)), "Drives: waiting for you MUSIC, Plan ready, waiting for OK");
+});
+
+Deno.test("overall activity: attention beats waiting beats busy beats ok beats idle", () => {
+  const conflict = entry("sde1", "X", { state: "conflict", id: "x" });
+  same(drivesNavStatus([entry("sda1"), conflict], planned()).activity, "attention");
+  same(drivesNavStatus([entry("sda1"), entry("sdb1", "B")], planned()).activity, "waiting");
+  same(drivesNavStatus([entry("sda1"), entry("sdb1", "B")], copying()).activity, "busy");
+  same(drivesNavStatus([entry("sda1")], null).activity, "ok");
+  same(drivesNavStatus([], null).activity, "idle");
+  // a failed import, a done one with failures, a card conflict and an unreadable drive stay attention
+  same(drivesNavStatus([entry("sda1")], job("failed", { error: "x", job: 4 })).activity, "attention");
+  same(drivesNavStatus([entry("sda1")], job("done", { imported: 8, failed: 1 })).activity, "attention");
+  same(drivesNavStatus([conflict], null).activity, "attention");
+  same(drivesNavStatus([entry("sdf1", "OLD", { state: "unreadable", cause: "failed", message: "x" })], null).activity, "attention");
+});
+
+Deno.test("an ejected drive says it is safe to remove: ok, no eject action; the job of it is not said", () => {
+  const s = drivesNavStatus([ejected("sda1")], null);
+  same(s.activity, "ok");
+  same(s.lines, [{ key: "sda1", text: "MUSIC", detail: "Ejected, safe to remove", activity: "ok" }]);
+  same(asConsoleSees(s).lines[0].action, undefined);
+  same(drivesNavStatus([ejected("sda1")], copying()).lines[0].detail, "Ejected, safe to remove");
+  const d = driveStates([ejected("sda1")], planned())[0];
+  same([d.ejected, d.importable, d.running, d.planId, d.lines], [true, false, false, null, []]);
+  // not ejected says so too
+  same(driveStates([entry("sda1")], null)[0].ejected, false);
+});
+
+Deno.test("page: an ejected drive offers nothing, not even the import or eject", () => {
+  const m = pageModel([ejected("sda1"), entry("sdb1", "B")], null);
+  same(m.drives[0].buttons, []);
+  same(m.drives[0].detail, "Ejected, safe to remove");
+  same(m.drives[0].note, null);
+  same(buttons(m, "sdb1"), ["plan", "eject"]);
+  // a plan waiting on an ejected drive is no plan to drop
+  same(pageModel([ejected("sda1"), entry("sdb1", "B")], planned()).drives[1].dropsPlanOf, null);
 });
 
 Deno.test("a failed import needs attention until the node says it was seen; a new job is not seen", () => {

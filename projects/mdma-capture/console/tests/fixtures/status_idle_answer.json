@@ -1,0 +1,8 @@
+{
+  "type": "Capture",
+  "data": {
+    "op": "Status",
+    "status": { "state": "idle", "last": null },
+    "lines": ["Not recording"]
+  }
+}

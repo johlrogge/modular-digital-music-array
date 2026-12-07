@@ -86,14 +86,14 @@ fn another_kind(asked: &str) -> color_eyre::Report {
 
 fn status_of(response: CaptureResponse) -> Result<CaptureStatus> {
     match response {
-        CaptureResponse::Status { status } => Ok(status),
+        CaptureResponse::Status { status, .. } => Ok(status),
         _ => Err(another_kind("a status request")),
     }
 }
 
 fn summary_of(response: CaptureResponse) -> Result<SessionSummary> {
     match response {
-        CaptureResponse::Stopped { summary } => Ok(summary),
+        CaptureResponse::Stopped { summary, .. } => Ok(summary),
         _ => Err(another_kind("a stop request")),
     }
 }
@@ -316,6 +316,7 @@ mod tests {
     fn recording() -> impl Fn(CaptureRequest) -> CaptureResponse + Send + 'static {
         |_| CaptureResponse::Status {
             status: CaptureStatus::Recording(progress()),
+            lines: vec![],
         }
     }
 
@@ -420,7 +421,10 @@ mod tests {
     #[test]
     fn stop_says_how_the_session_went() {
         let (text, requests) = against(
-            |_| CaptureResponse::Stopped { summary: summary() },
+            |_| CaptureResponse::Stopped {
+                summary: summary(),
+                lines: vec![],
+            },
             stop_text,
         );
         assert_eq!(requests, [CaptureRequest::Stop]);
@@ -466,6 +470,7 @@ mod tests {
         let (text, _) = against(
             |_| CaptureResponse::Status {
                 status: CaptureStatus::Idle { last: None },
+                lines: vec![],
             },
             |source, name| status_text(source, name, JsonArg(false)),
         );

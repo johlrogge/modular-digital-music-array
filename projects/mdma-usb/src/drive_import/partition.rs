@@ -236,6 +236,7 @@ mod tests {
                 marker: None,
                 suggestion: None,
             },
+            ejected: false,
         }
     }
 

@@ -284,7 +284,12 @@ fn the_status_carries_the_words_the_cli_uses_and_asking_for_it_touches_nothing()
         said,
         usb_view::plan_lines(&planned, &plan, usb_view::Audience::Screen)
     );
-    assert!(said[0].starts_with("sda1 (usb/MUSIC in the inbox)"));
+    assert!(
+        said[0].starts_with("1 new track to copy")
+            && said[0].ends_with("into usb/MUSIC in the inbox"),
+        "{said:?}"
+    );
+    assert!(said.iter().all(|l| !l.contains("sda1")), "{said:?}");
 
     // The poll of a plan that waits (and of an idle importer) is read from memory: no mount,
     // no unmount, no listing of the hardware, and the slot is not taken.
@@ -1105,6 +1110,7 @@ fn entry(label: Option<&str>) -> DeviceEntry {
             marker: None,
             suggestion: None,
         },
+        ejected: false,
     }
 }
 

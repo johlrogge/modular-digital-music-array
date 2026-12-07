@@ -7,7 +7,7 @@
 //! What is said of the plan is the upload's words (`mdma upload --dry-run`).
 
 pub use library_scan::Audience;
-use library_scan::{summary_lines, Summary};
+use library_scan::{screen_summary_lines, summary_lines, tracks_text, Summary};
 use storage_primitives::bytes_progress_text;
 use usb_protocol::{ImportPhase, ImportPlan, ImportSummary, Skipped, UsbImportStatus};
 
@@ -54,6 +54,39 @@ pub fn progress_line(status: &UsbImportStatus) -> String {
             text
         }
         phase => phase.to_string(),
+    }
+}
+
+/// How the job goes now, said to a screen: the headline, then what is being worked on. No device
+/// name; the numbers are tracks.
+pub fn screen_progress_lines(status: &UsbImportStatus) -> Vec<String> {
+    let p = &status.progress;
+    let bytes = || bytes_progress_text(p.bytes_done, p.bytes_total, p.bytes_per_sec as f64);
+    match status.phase {
+        ImportPhase::Mounting => vec!["Looking at the drive...".to_string()],
+        ImportPhase::Scanning => vec!["Looking for music on the drive...".to_string()],
+        ImportPhase::Hashing => vec![format!(
+            "Checking {} of {}  {}",
+            p.files_done,
+            tracks_text(p.files_total),
+            bytes()
+        )],
+        ImportPhase::Copying => {
+            let mut lines = vec![format!(
+                "Copying {} of {}  {}",
+                p.files_done,
+                tracks_text(p.files_total),
+                bytes()
+            )];
+            if let Some(current) = &p.current {
+                lines.push(current.clone());
+            }
+            if p.converting > 0 {
+                lines.push(format!("{} converting to FLAC", tracks_text(p.converting)));
+            }
+            lines
+        }
+        phase => vec![phase.to_string()],
     }
 }
 
@@ -132,16 +165,26 @@ fn unreadable_hints(unreadable: &[Skipped]) -> Vec<String> {
 /// What the plan says: where the files come from, what is new, and what is left out and why.
 pub fn plan_lines(status: &UsbImportStatus, plan: &ImportPlan, audience: Audience) -> Vec<String> {
     let mut lines = Vec::new();
-    if let Some(note) = &status.note {
-        lines.push(note.clone());
+    match audience {
+        Audience::Terminal => {
+            if let Some(note) = &status.note {
+                lines.push(note.clone());
+            }
+            lines.push(format!(
+                "{} (usb/{} in the inbox): {} of audio",
+                status.device,
+                status.label,
+                files_text(plan.summary.total.files)
+            ));
+            lines.extend(summary_lines(&upload_summary(&plan.summary)));
+        }
+        // A screen is told what will happen first, then only what there is something to say of;
+        // the note (which names the partition) and the device are not for it.
+        Audience::Screen => lines.extend(screen_summary_lines(
+            &upload_summary(&plan.summary),
+            &format!("usb/{} in the inbox", status.label),
+        )),
     }
-    lines.push(format!(
-        "{} (usb/{} in the inbox): {} of audio",
-        status.device,
-        status.label,
-        files_text(plan.summary.total.files)
-    ));
-    lines.extend(summary_lines(&upload_summary(&plan.summary), audience));
     lines.extend(skipped_lines(&plan.unsupported, plan.summary.unsupported));
     lines.extend(skipped_lines(&plan.unreadable, plan.summary.unreadable));
     lines.extend(unreadable_hints(&plan.unreadable));
@@ -155,9 +198,14 @@ pub fn finished_lines(status: &UsbImportStatus, audience: Audience) -> Vec<Strin
         Audience::Terminal => "Run the command again",
         Audience::Screen => "Import again",
     };
+    // What the audio files are called: a terminal's `file`, a screen's friendlier `track`.
+    let count = |n: usize| match audience {
+        Audience::Terminal => files_text(n),
+        Audience::Screen => tracks_text(n),
+    };
     let mut lines = Vec::new();
-    match status.phase {
-        ImportPhase::Done => {
+    match (status.phase, audience) {
+        (ImportPhase::Done, Audience::Terminal) => {
             lines.push(format!(
                 "Imported {} from {}. Done - you can unplug {}.",
                 files_text(status.imported),
@@ -171,15 +219,28 @@ pub fn finished_lines(status: &UsbImportStatus, audience: Audience) -> Vec<Strin
                 ));
             }
         }
-        ImportPhase::Cancelled => lines.push(format!(
+        (ImportPhase::Done, Audience::Screen) => {
+            lines.push(format!(
+                "Imported {}. Done - you can unplug {}.",
+                count(status.imported),
+                status.label
+            ));
+            if status.progress.converting > 0 {
+                lines.push(format!(
+                    "{} being converted to FLAC in the background.",
+                    count(status.progress.converting)
+                ));
+            }
+        }
+        (ImportPhase::Cancelled, _) => lines.push(format!(
             "Stopped: {} imported before the stop; nothing half-copied is left. {again} to \
              import the rest.",
-            files_text(status.imported)
+            count(status.imported)
         )),
         _ => {}
     }
     if status.failed > 0 {
-        lines.push(format!("{} not imported:", files_text(status.failed)));
+        lines.push(format!("{} not imported:", count(status.failed)));
         for failure in status.failures.iter().take(NAMED) {
             lines.push(format!("  {}: {}", failure.name, failure.reason));
         }
@@ -199,7 +260,7 @@ pub fn status_lines(status: &UsbImportStatus) -> Vec<String> {
     match (status.phase, &status.plan) {
         (ImportPhase::Planned, Some(plan)) => plan_lines(status, plan, Audience::Screen),
         (phase, _) if phase.is_over() => finished_lines(status, Audience::Screen),
-        _ => vec![progress_line(status)],
+        _ => screen_progress_lines(status),
     }
 }
 
@@ -456,14 +517,166 @@ mod tests {
         );
         assert_eq!(
             status_lines(&status(ImportPhase::Copying)),
-            [progress_line(&status(ImportPhase::Copying))]
+            screen_progress_lines(&status(ImportPhase::Copying))
         );
         assert_eq!(
             status_lines(&UsbImportStatus {
                 imported: 2,
                 ..status(ImportPhase::Done)
             })[0],
-            "Imported 2 files from sda2. Done - you can unplug MUSIC."
+            "Imported 2 tracks. Done - you can unplug MUSIC."
+        );
+    }
+
+    /// The drive of the stage2 screenshot: 7 files, 6 new, one of them a twin of another.
+    fn cdj_status() -> UsbImportStatus {
+        UsbImportStatus {
+            label: "CDJ_RB_HW1".into(),
+            device: KernelName::new("sda").unwrap(),
+            ..status(ImportPhase::Planned)
+        }
+    }
+
+    #[test]
+    fn a_screen_is_told_what_will_be_copied_and_only_the_details_that_are_not_zero() {
+        let plan = ImportPlan {
+            summary: ImportSummary {
+                total: Tally {
+                    files: 7,
+                    bytes: 695_000_000,
+                },
+                new: Tally {
+                    files: 6,
+                    bytes: 590_000_000,
+                },
+                twins: 1,
+                ..ImportSummary::default()
+            },
+            unsupported: vec![],
+            unreadable: vec![],
+        };
+        assert_eq!(
+            plan_lines(&cdj_status(), &plan, Audience::Screen),
+            [
+                "6 new tracks to copy (590 MB) into usb/CDJ_RB_HW1 in the inbox",
+                "1 duplicate on the drive, copied once",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_screen_with_nothing_new_is_told_so() {
+        let plan = ImportPlan {
+            summary: ImportSummary {
+                total: Tally {
+                    files: 7,
+                    bytes: 695_000_000,
+                },
+                by_content: 7,
+                ..ImportSummary::default()
+            },
+            unsupported: vec![],
+            unreadable: vec![],
+        };
+        assert_eq!(
+            plan_lines(&cdj_status(), &plan, Audience::Screen),
+            ["Nothing new to copy: all 7 are already there"]
+        );
+    }
+
+    #[test]
+    fn a_screen_is_told_each_detail_that_is_not_zero_and_one_new_track_in_the_singular() {
+        let plan = ImportPlan {
+            summary: ImportSummary {
+                total: Tally {
+                    files: 12,
+                    bytes: 1_000_000,
+                },
+                new: Tally {
+                    files: 1,
+                    bytes: 500_000,
+                },
+                by_content: 2,
+                converted: 1,
+                retagged: 2,
+                deleted: 1,
+                twins: 2,
+                unreadable: 1,
+                unsupported: 1,
+                cancelled: 0,
+            },
+            unsupported: vec![],
+            unreadable: vec![],
+        };
+        // (the names of what is left out follow the counts; here the node named none)
+        assert_eq!(
+            plan_lines(&cdj_status(), &plan, Audience::Screen)[..6],
+            [
+                "1 new track to copy (500 KB) into usb/CDJ_RB_HW1 in the inbox",
+                "2 duplicates on the drive, copied once",
+                "3 already in the library",
+                "2 retagged (tags compared later)",
+                "1 deleted on the node, skipped",
+                "2 unreadable or unsupported, skipped",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_screen_never_hears_the_device_and_the_terminal_still_does() {
+        let planned = UsbImportStatus {
+            note: Some("chose sda, the largest data partition".into()),
+            ..cdj_status()
+        };
+        let screen = plan_lines(&planned, &plan_with(2, 15), Audience::Screen).join("\n");
+        assert!(!screen.contains("sda"), "{screen}");
+        let progress = [
+            ImportPhase::Mounting,
+            ImportPhase::Scanning,
+            ImportPhase::Hashing,
+            ImportPhase::Copying,
+        ]
+        .map(|phase| {
+            screen_progress_lines(&UsbImportStatus {
+                device: KernelName::new("sda").unwrap(),
+                ..status(phase)
+            })
+            .join("\n")
+        })
+        .join("\n");
+        assert!(!progress.contains("sda"), "{progress}");
+        let done = finished_lines(
+            &UsbImportStatus {
+                device: KernelName::new("sda").unwrap(),
+                imported: 1,
+                ..status(ImportPhase::Done)
+            },
+            Audience::Screen,
+        );
+        assert_eq!(done, ["Imported 1 track. Done - you can unplug MUSIC."]);
+        let terminal = plan_lines(&planned, &plan_with(2, 15), Audience::Terminal).join("\n");
+        assert!(terminal.contains("sda (usb/CDJ_RB_HW1"), "{terminal}");
+    }
+
+    #[test]
+    fn a_screen_is_told_how_the_copy_goes_in_short_lines() {
+        let copying = UsbImportStatus {
+            progress: ImportProgress {
+                files_done: 3,
+                files_total: 9,
+                current: Some("MUSIC/a.flac".into()),
+                converting: 1,
+                ..ImportProgress::default()
+            },
+            ..status(ImportPhase::Copying)
+        };
+        let lines = screen_progress_lines(&copying);
+        assert!(lines[0].starts_with("Copying 3 of 9 tracks"), "{lines:?}");
+        assert_eq!(lines[1], "MUSIC/a.flac");
+        assert_eq!(lines[2], "1 track converting to FLAC");
+        assert_eq!(
+            screen_progress_lines(&status(ImportPhase::Mounting)),
+            ["Looking at the drive..."]
         );
     }
 
@@ -488,14 +701,14 @@ mod tests {
             error: Some("x".into()),
             ..status(ImportPhase::Failed)
         };
-        assert_eq!(status_lines(&partly)[0], "1 file not imported:");
+        assert_eq!(status_lines(&partly)[0], "1 track not imported:");
         assert_eq!(
             status_lines(&UsbImportStatus {
                 imported: 1,
                 ..status(ImportPhase::Cancelled)
             }),
             [
-                "Stopped: 1 file imported before the stop; nothing half-copied is left. Import \
+                "Stopped: 1 track imported before the stop; nothing half-copied is left. Import \
                  again to import the rest."
             ]
         );

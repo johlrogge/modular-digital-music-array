@@ -1,0 +1,11 @@
+{
+  "already_recording": { "kind": "already_recording" },
+  "not_recording": { "kind": "not_recording" },
+  "no_input": { "kind": "no_input" },
+  "several_inputs": { "kind": "several_inputs", "names": ["alsa_input.a", "alsa_input.b"] },
+  "no_such_input": { "kind": "no_such_input", "name": "alsa_input.gone" },
+  "unsupported_format": { "kind": "unsupported_format", "message": "no 16-bit" },
+  "not_enough_space": { "kind": "not_enough_space", "free": 1000, "needed": 2000 },
+  "sink_at_other_rate": { "kind": "sink_at_other_rate", "sink": "alsa_output.dac", "sink_rate": 44100, "rate": 48000 },
+  "failed": { "kind": "failed", "message": "pipewire is gone" }
+}

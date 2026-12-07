@@ -30,8 +30,12 @@ export interface HostRequestError extends Error {
   retryAfter: number | null;
 }
 
-/** The activity of an entry or a line. Anything else counts as "idle". */
-export type Activity = "idle" | "ok" | "busy" | "attention";
+/**
+ * The activity of an entry or a line. Anything else counts as "idle". `waiting` is normal flow that
+ * waits for the person (an "i" indicator); `attention` is something wrong (a "!"). An entry's overall
+ * activity is the plugin's to derive; the convention is attention > waiting > busy > ok > idle.
+ */
+export type Activity = "idle" | "ok" | "busy" | "waiting" | "attention";
 
 /** One line of a nav entry (what `nav.<id>.status()` resolves to, `lines`). */
 export interface NavLine {
@@ -108,6 +112,12 @@ export interface Host {
   formatDuration(seconds: number): string;
   /** Go to a hash route, "#/ext/mdma-usb/drives". */
   navigate(hash: string): void;
+  /**
+   * Ask the console to poll this extension's nav entries now, instead of at their interval. Call it
+   * after an action that changes what the entry shows. Coalesced by the entries' pollers; does nothing
+   * once the extension is over. (Added within host_api 1.)
+   */
+  refreshNav(): void;
 }
 
 /** What a view of a `page` contribution is given. */
@@ -119,11 +129,33 @@ export interface PageContext {
   life: Lifetime;
 }
 
+/**
+ * The class names a panel may use (app.css); an extension ships no CSS in host v1, so the console
+ * knows these names and no plugin's:
+ * - `ext-panel`: the panel's slot itself (the console sets it): a column; it is hidden while it is empty;
+ * - `panel-fields`: a wrapping row of `label.field` selects or inputs;
+ * - `panel-big`: with `btn`, a large touch button (record, stop);
+ * - `panel-clock`: a large mono readout; a `.live` span inside it is the red "recording" mark;
+ * - `level-meter`: a row of a short label and a `.meter` bar (`<i style="width:N%">`); `.meter.hot` turns it red;
+ * - `pre-line`: text whose line breaks are kept (and leading blanks dropped);
+ * - `warn` on a text element: the warning colour.
+ */
+export type PanelClasses = "ext-panel" | "panel-fields" | "panel-big" | "panel-clock" | "level-meter" | "pre-line" | "warn";
+
+/** What a `panel` at `recordings.top` is given as `ctx`: the page's documented events, and the panel's own life. */
+export interface RecordingsPanelContext {
+  /** Tell the page a recording session has ended, so it looks for the new recording in its list. */
+  recordingEnded(): void;
+  /** Ended when the panel is taken off the page (the page was left, or the extension changed). */
+  life: Lifetime;
+}
+
 /** What `init(host)` returns: parts keyed by contribution id. */
 export interface ExtensionParts {
   pages?: Record<string, (root: HTMLElement, ctx: PageContext) => void | (() => void)>;
   nav?: Record<string, { status: () => Promise<NavStatus>; action?: (actionId: string, lineKey: string, host: Host) => Promise<void> }>;
-  panels?: Record<string, (el: HTMLElement, ctx: Record<string, any>) => void | (() => void)>;
+  /** Keyed by the panel contribution's id. `el` is the panel's own empty slot. */
+  panels?: Record<string, (el: HTMLElement, ctx: RecordingsPanelContext) => void | (() => void) | Promise<void | (() => void)>>;
 }
 
 /** One entry of GET /api/extensions. */

@@ -8,5 +8,6 @@
     "label": null,
     "size": 0
   },
-  "state": { "state": "unreadable", "cause": "no_medium" }
+  "state": { "state": "unreadable", "cause": "no_medium" },
+  "ejected": false
 }

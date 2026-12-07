@@ -1,0 +1,7 @@
+{
+  "start_default": { "type": "Capture", "op": "Start" },
+  "start_chosen": { "type": "Capture", "op": "Start", "device": "alsa_input.tascam", "rate": 96000, "bits": 24 },
+  "stop": { "type": "Capture", "op": "Stop" },
+  "status": { "type": "Capture", "op": "Status" },
+  "inputs": { "type": "Capture", "op": "Inputs" }
+}

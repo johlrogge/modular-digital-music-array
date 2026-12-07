@@ -4,7 +4,7 @@
 //! Authentication is an internal concern of each source. Its configuration
 //! goes through `GetConfig` and `SetConfig`, described by its `ConfigPage`.
 
-pub use capture_protocol::{CaptureRequest, CaptureResponse};
+pub use capture_protocol::{CaptureError, CaptureRequest, CaptureResponse};
 pub use library_ipc_protocol::LayerName;
 use library_ipc_protocol::{PlaylistName, PlaylistVersion, StoredPlaylist};
 pub use playback_primitives::SourceName;
@@ -1424,7 +1424,11 @@ fn render_kind(error: &recordings_protocol::RenderError) -> RefusalKind {
     use RefusalKind as K;
     match error {
         E::AlreadyRunning | E::ImportRunning | E::BinBusy => K::Busy,
-        E::RecordingNotFound { .. } | E::CoverNotFound { .. } => K::NotFound,
+        E::RecordingNotFound { .. } => K::NotFound,
+        // A recording that is there names a cover the node does not hold: the node is
+        // inconsistent, not the request wrong (unlike `MetadataError::CoverNotFound`, where the
+        // caller names the cover).
+        E::CoverNotFound { .. } => K::Failed,
         // `TooLarge` is a limit of the output format, not a request that is too big.
         E::NoParts
         | E::PartNotReady { .. }
@@ -1714,7 +1718,8 @@ mod refusal_tests {
                     json!({"error": "part_not_ready", "take": HASH, "reason": "x"}),
                     Invalid,
                 ),
-                (json!({"error": "cover_not_found", "hash": HASH}), NotFound),
+                // The recording is there but its cover is not: the node's own inconsistency.
+                (json!({"error": "cover_not_found", "hash": HASH}), Failed),
                 (
                     json!({"error": "cover_unsupported", "format": "wav"}),
                     Invalid,
@@ -3196,17 +3201,19 @@ mod tests {
     fn a_capture_response_roundtrips_in_the_source_envelope() {
         let response = SourceResponse::Capture(CaptureResponse::Status {
             status: capture_protocol::CaptureStatus::Idle { last: None },
+            lines: vec!["Not recording".to_string()],
         });
         let json = serde_json::to_string(&response).unwrap();
         assert_eq!(
             json,
-            r#"{"type":"Capture","data":{"op":"Status","status":{"state":"idle","last":null}}}"#
+            r#"{"type":"Capture","data":{"op":"Status","status":{"state":"idle","last":null},"lines":["Not recording"]}}"#
         );
         let parsed: SourceResponse = serde_json::from_str(&json).unwrap();
         assert!(matches!(
             parsed,
             SourceResponse::Capture(CaptureResponse::Status {
-                status: capture_protocol::CaptureStatus::Idle { last: None }
+                status: capture_protocol::CaptureStatus::Idle { last: None },
+                ..
             })
         ));
     }

@@ -1,0 +1,28 @@
+{
+  "type": "Capture",
+  "data": {
+    "op": "Status",
+    "status": {
+      "state": "idle",
+      "last": {
+        "session": "s1",
+        "device": "alsa_input.tascam",
+        "format": { "rate": 48000, "channels": 2, "bits": 24 },
+        "frames": 3120000,
+        "parts": 1,
+        "dropped_frames": 0,
+        "clips": 0,
+        "end": "disk_full",
+        "ever_not_exact": false
+      }
+    },
+    "lines": [
+      "Not recording",
+      "Last session:",
+      "  Session s1 from alsa_input.tascam: 1m05s of 48000 Hz, 24-bit, 2 channels in 1 part, stopped: the disk is nearly full",
+      "    dropped frames: 0",
+      "    clips: 0",
+      "    bit-exact: yes"
+    ]
+  }
+}

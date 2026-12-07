@@ -18,7 +18,8 @@ use source_protocol::{
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use usb_protocol::{
-    resolve, DeviceDetail, DeviceRef, DeviceState, DeviceStatus, DevicesError, RoleSuggestion,
+    resolve, DeviceDetail, DeviceEntry, DeviceRef, DeviceState, DeviceStatus, DevicesError,
+    RoleSuggestion,
 };
 
 /// What this service answers to `Describe`: the source `usb`, which writes the `recordings`
@@ -195,13 +196,25 @@ impl<H: Hardware + 'static> UsbService<H> {
         }
     }
 
+    /// The attached media as listed to a client: the table's entries, each saying whether its
+    /// medium was ejected (and so is safe to unplug).
+    fn listed(&self) -> Vec<DeviceEntry> {
+        let mut entries = self.table.entries();
+        for entry in &mut entries {
+            entry.ejected = self
+                .mounts
+                .is_ejected(&entry.device, self.table.diskseq(&entry.device));
+        }
+        entries
+    }
+
     fn devices(&self, request: DevicesRequest) -> DevicesResponse {
         match request {
             DevicesRequest::ListDevices => DevicesResponse::Devices {
-                devices: self.table.entries(),
+                devices: self.listed(),
             },
             DevicesRequest::GetDeviceStatus { device } => {
-                let entries = self.table.entries();
+                let entries = self.listed();
                 match resolve(&entries, &device) {
                     Ok(entry) => DevicesResponse::DeviceStatus {
                         status: DeviceStatus {
@@ -709,6 +722,28 @@ mod tests {
         // the poll thread sees the medium come in again: it may be leased
         rig.poll();
         assert!(rig.mounts.lease(&sda1, seq).is_ok());
+    }
+
+    #[test]
+    fn a_listed_medium_says_it_is_ejected_until_it_is_out_and_in_again() {
+        let rig = rig();
+        let _card = plugged_card(&rig);
+        let listed = |rig: &Rig| {
+            let DevicesResponse::Devices { devices } = rig.devices(DevicesRequest::ListDevices)
+            else {
+                panic!("expected Devices");
+            };
+            devices.iter().map(|e| e.ejected).collect::<Vec<_>>()
+        };
+        assert_eq!(listed(&rig), [false]);
+        assert!(matches!(
+            eject(&rig, "sda1"),
+            DevicesResponse::Ejected { .. }
+        ));
+        assert_eq!(listed(&rig), [true]);
+        // the poll thread sees the medium come in again
+        rig.poll();
+        assert_eq!(listed(&rig), [false]);
     }
 
     #[test]

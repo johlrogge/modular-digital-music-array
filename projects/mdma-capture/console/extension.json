@@ -1,0 +1,8 @@
+{
+  "host_api": 1,
+  "requires": ["capture"],
+  "module": "main.js",
+  "contributes": [
+    { "slot": "panel", "mount": "recordings.top", "id": "record" }
+  ]
+}

@@ -22,6 +22,7 @@ members = [
     "components/capture_input_fake",
     "components/capture_protocol",
     "components/capture_session",
+    "components/capture_view",
     "components/client_facts_replica",
     "components/console_extension",
     "components/cover_store",
@@ -130,6 +131,7 @@ boot-health = { path = "components/boot_health" }
 capture-input = { path = "components/capture_input_fake" }
 capture-protocol = { path = "components/capture_protocol" }
 capture-session = { path = "components/capture_session" }
+capture-view = { path = "components/capture_view" }
 client-facts = { path = "components/client_facts_replica" }
 console-extension = { path = "components/console_extension" }
 cover-store = { path = "components/cover_store" }

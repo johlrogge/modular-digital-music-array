@@ -256,6 +256,11 @@ impl<H: Hardware> Mounts<H> {
         self.ejected().retain(|(ejected, _)| ejected != device);
     }
 
+    /// Whether the medium `diskseq` names in `device` was ejected and is still in.
+    pub fn is_ejected(&self, device: &KernelName, diskseq: Option<DiskSeq>) -> bool {
+        self.ejected().contains(&(device.clone(), diskseq))
+    }
+
     pub fn hardware(&self) -> &H {
         &self.hardware
     }

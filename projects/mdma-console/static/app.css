@@ -316,6 +316,12 @@ input[type=range].slider:disabled{cursor:default;opacity:.5}
 .list .btn-row .btn{min-height:36px;padding:0 12px}
 .list > button[aria-pressed="true"] .ttl{font-weight:700;color:var(--text)}
 @media (max-width:599px){.list .ttl small{display:none}}
+/* A block of words in a list card: a headline, then details, one under the other (not a flex row). */
+.list > .said{display:block}
+.said p{margin:0;overflow-wrap:anywhere;white-space:pre-wrap}
+.said p + p{margin-top:var(--s-1)}
+.said-head{font-weight:600}
+.said-line{color:var(--text-2);font-size:var(--fs-sm)}
 .dot{width:8px;height:8px;border-radius:50%;background:var(--ok);display:inline-block}
 .dot.warn{background:var(--warn)}.dot.bad{background:var(--danger)}
 .settings-wrap{max-width:720px}
@@ -520,6 +526,8 @@ details.more summary{cursor:pointer;min-height:44px;display:flex;align-items:cen
 .nav-ind[data-a="idle"]{background:var(--line);transform:scale(.5)}
 .nav-ind[data-a="ok"]{background:var(--ok)}
 .nav-ind[data-a="ok"]::after{content:"\2713"}
+.nav-ind[data-a="waiting"]{background:var(--accent-strong);color:var(--accent-ink)}
+.nav-ind[data-a="waiting"]::after{content:"i";font-style:italic}
 .nav-ind[data-a="attention"]{background:var(--warn)}
 .nav-ind[data-a="attention"]::after{content:"!"}
 .nav-ind[data-a="busy"]{border:2px solid var(--line);background:conic-gradient(var(--accent-strong) var(--p,0%),transparent 0)}
@@ -558,18 +566,19 @@ button.bc-badge{cursor:pointer}
 .rec-panel:empty{display:none}
 .rec-edit,.rec-export{display:flex;flex-direction:column;gap:var(--s-3)}
 .rec-edit textarea{border-radius:var(--r-sm);border:1px solid var(--line);background:var(--surface);padding:var(--s-2) 12px;color:var(--text);font:inherit;min-width:0}
-/* The Record panel at the top of the recordings page: empty (hidden) until the node's capture source answers. */
-.capture{display:flex;flex-direction:column;gap:var(--s-3);margin-bottom:var(--s-5)}
-.capture:empty{display:none}
-.capture-fields{display:flex;flex-wrap:wrap;gap:var(--s-3)}
-.capture-fields .field{flex:1 1 180px}
-.capture .big{min-height:56px;font-size:var(--fs-lg,1.1rem);padding:0 28px}
-.capture-live{font-family:var(--font-mono);font-size:var(--fs-xl)}
-.capture-live .live{color:var(--danger);font-weight:800}
-.capture-meter{display:grid;grid-template-columns:3em 1fr 9em;align-items:center;gap:var(--s-3);font-family:var(--font-mono);font-size:var(--fs-xs)}
-.capture-meter .meter{margin:0}
-.capture-meter .meter.hot i{background:var(--danger)}
-.capture .warn{color:var(--warn)}
+/* Extension panels (ADR-049 slot `panel`; the vocabulary is `PanelClasses` in types/host.d.ts). An extension ships no CSS in host v1, so the console knows these generic names and no plugin's. A panel is hidden while it is empty. */
+.ext-panel{display:flex;flex-direction:column;gap:var(--s-3);margin-bottom:var(--s-5)}
+.ext-panel:empty{display:none}
+.panel-fields{display:flex;flex-wrap:wrap;gap:var(--s-3)}
+.panel-fields .field{flex:1 1 180px}
+.ext-panel .panel-big{min-height:56px;font-size:var(--fs-lg,1.1rem);padding:0 28px}
+.panel-clock{font-family:var(--font-mono);font-size:var(--fs-xl)}
+.panel-clock .live{color:var(--danger);font-weight:800}
+.level-meter{display:grid;grid-template-columns:3em 1fr;align-items:center;gap:var(--s-3);font-family:var(--font-mono);font-size:var(--fs-xs)}
+.level-meter .meter{margin:0}
+.level-meter .meter.hot i{background:var(--danger)}
+.ext-panel .warn{color:var(--warn)}
+.pre-line{white-space:pre-line}
 #rail-new-ask:not(:empty){padding:0 var(--s-3) var(--s-2)}
 /* == settings == */
 /* == workbench == */

@@ -55,6 +55,8 @@ export function fakeHost({ pkg = "mdma-test", script = [], confirms = [], env, n
     confirmed: [],
     /** Every hash navigated to. */
     navigated: [],
+    /** How many times `refreshNav` was called. */
+    refreshed: 0,
     async request(request, opts = {}) {
       host.calls.push({ request, opts });
       let answer;
@@ -86,6 +88,7 @@ export function fakeHost({ pkg = "mdma-test", script = [], confirms = [], env, n
     formatBytes,
     formatDuration,
     navigate: (hash) => void host.navigated.push(hash),
+    refreshNav: () => void host.refreshed++,
   };
   return host;
 }
