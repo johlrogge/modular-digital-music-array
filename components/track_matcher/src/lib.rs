@@ -266,28 +266,21 @@ pub fn match_track(candidate: &CandidateTrack, lookup: &impl TrackLookup) -> Mat
                 .filter_map(|(_, d)| d.map(|d| d.abs_diff(wanted)))
                 .min()
         });
-        match raw_results.len() {
-            0 => return MatchResult::NoMatch(NoMatchReason::NoTrackWithArtistTitle),
-            1 => {
-                let (hash, library_secs) = raw_results.into_iter().next().unwrap();
-                return match (candidate.duration_secs, library_secs) {
-                    (Some(_), Some(library_secs)) => MatchResult::Weak { hash, library_secs },
-                    _ => MatchResult::Definitive(hash, MatchConfidence::ArtistTitleOnly),
-                };
-            }
-            _ => {
-                let reason = match closest_offset {
-                    Some(closest_offset_secs) => AmbiguityReason::DurationOff {
-                        closest_offset_secs,
-                    },
-                    None => AmbiguityReason::NoDurationToCompare,
-                };
-                return MatchResult::Ambiguous(
-                    raw_results.into_iter().map(|(h, _)| h).collect(),
-                    reason,
-                );
-            }
+        // `raw_results` is not empty here: the empty case returned above.
+        if raw_results.len() == 1 {
+            let (hash, library_secs) = raw_results.into_iter().next().unwrap();
+            return match (candidate.duration_secs, library_secs) {
+                (Some(_), Some(library_secs)) => MatchResult::Weak { hash, library_secs },
+                _ => MatchResult::Definitive(hash, MatchConfidence::ArtistTitleOnly),
+            };
         }
+        let reason = match closest_offset {
+            Some(closest_offset_secs) => AmbiguityReason::DurationOff {
+                closest_offset_secs,
+            },
+            None => AmbiguityReason::NoDurationToCompare,
+        };
+        return MatchResult::Ambiguous(raw_results.into_iter().map(|(h, _)| h).collect(), reason);
     }
 
     // Phase 3: Nothing to search for
