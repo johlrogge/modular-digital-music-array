@@ -1139,12 +1139,14 @@ mod tests {
     fn upload_dry_run_and_list_are_switches_and_need_no_key() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().to_str().unwrap();
-        // (the default key does not exist here, and a dry run does not need it)
-        let args = run_arg::<UploadArgs>(&["--dry-run", "--list", path]).unwrap();
+        // An explicit key: MDMA_SSH_KEY may be set (CI) to a path that does not exist, and a
+        // typed or environment key is checked at parse time. That a missing *default* key
+        // parses is covered by `a_missing_default_ssh_key_fails_when_it_is_used_not_when_parsed`.
+        let args = run_arg::<UploadArgs>(&["--ssh-key", KEY, "--dry-run", "--list", path]).unwrap();
         assert_eq!((args.dry_run, args.list), (DryRun(true), ListFiles(true)));
         assert_eq!(args.file.kind, UploadInput::Folder);
 
-        let args = run_arg::<UploadArgs>(&[path]).unwrap();
+        let args = run_arg::<UploadArgs>(&["--ssh-key", KEY, path]).unwrap();
         assert_eq!((args.dry_run, args.list), (DryRun(false), ListFiles(false)));
     }
 
@@ -1169,7 +1171,9 @@ mod tests {
     #[test]
     fn list_needs_dry_run() {
         let dir = tempfile::tempdir().unwrap();
-        let args = run_arg::<UploadArgs>(&["--list", dir.path().to_str().unwrap()]).unwrap();
+        let args =
+            run_arg::<UploadArgs>(&["--ssh-key", KEY, "--list", dir.path().to_str().unwrap()])
+                .unwrap();
         let text = failure_text(upload(args, &local_ctx()));
         assert!(text.contains("--list goes with --dry-run"), "{text}");
     }
