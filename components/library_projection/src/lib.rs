@@ -217,6 +217,14 @@ impl IndexedTrackInfo {
             .any(|(v, s)| retract_matches(v, s, value, source))
     }
 
+    /// Whether any source has a live assertion of the same attribute (fact kind)
+    /// as `value`, whatever its value. A writer that fills only what is missing
+    /// asks this: a tag must never override what a user or another source states.
+    pub fn has_live_attribute(&self, value: &MusicValue) -> bool {
+        let kind = value.kind();
+        self.provenance.iter().any(|(v, _)| v.kind() == kind)
+    }
+
     pub fn new_empty(entity: String) -> Self {
         Self {
             content_hash: ContentHash::new(entity),

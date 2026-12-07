@@ -363,13 +363,17 @@ mod quality {
         )
         .unwrap();
 
-        let fields = audio_metadata::discover_all_fields(&aiff).unwrap();
-        let mut frames: Vec<_> = fields
-            .iter()
-            .filter(|(k, _)| k.starts_with("Id3v2.") && !k.contains("picture"))
-            .collect();
-        frames.sort();
         let tag = audio_metadata::read_tag(&aiff).unwrap().expect("a tag");
+        let fields: std::collections::HashMap<String, String> = tag
+            .items()
+            .filter_map(|i| {
+                i.value()
+                    .text()
+                    .map(|t| (format!("Id3v2.{:?}", i.key()), t.to_owned()))
+            })
+            .collect();
+        let mut frames: Vec<_> = fields.iter().collect();
+        frames.sort();
         let metadata = audio_metadata::extract_metadata(&aiff).unwrap();
         assert_eq!(
             metadata.bpm,

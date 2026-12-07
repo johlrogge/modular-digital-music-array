@@ -976,7 +976,7 @@ fn orphan_job_contexts_are_cleaned_and_the_sweep_leaves_the_directory() {
 }
 
 #[test]
-fn a_duplicate_job_stamps_its_tags_with_its_writer() {
+fn a_duplicate_job_does_not_restate_tags_the_track_already_has_for_its_writer() {
     let rig = Rig::new(config());
     let bytes = tagged_aiff();
     let first = rig.put("a.aiff", &bytes);
@@ -991,10 +991,14 @@ fn a_duplicate_job_stamps_its_tags_with_its_writer() {
     assert!(matches!(end, JobEnd::Stored { .. }), "{end:?}");
     assert!(!again.exists());
 
+    // The tags only fill the attributes that have no live value from any source
+    // (a user's edit wins over a file's tags): the track has its title already.
     let track = only_track(&rig.service);
+    let restated =
+        facts_of(&track, |v| matches!(v, MusicValue::Title(_))).any(|(_, s)| s.same_source(&other));
     assert!(
-        facts_of(&track, |v| matches!(v, MusicValue::Title(_))).any(|(_, s)| s.same_source(&other)),
-        "the title is also stated by the job's writer"
+        !restated,
+        "the title is not stated again by the job's writer"
     );
 }
 

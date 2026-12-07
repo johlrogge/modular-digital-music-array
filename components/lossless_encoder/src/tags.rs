@@ -4,9 +4,9 @@
 
 use std::path::Path;
 
-use audio_metadata::{bpm_text, key_text, read_tag, MetadataError};
+use audio_metadata::{read_tag, read_vorbis_view, MetadataError};
 use lofty::error::ErrorKind;
-use lofty::{ItemKey, PictureType, Tag, TagExt, TagType};
+use lofty::{PictureType, TagExt};
 
 use crate::refusal::{EncodeError, EnvironmentError, Refusal, RefusalReason};
 
@@ -42,35 +42,19 @@ pub(crate) struct PictureKey {
     data: Vec<u8>,
 }
 
-/// `tag` as Vorbis comments. The BPM and key the tag states may sit under keys
-/// Vorbis has no counterpart for (ID3v2 `TBPM` is lofty's `IntegerBpm`; a `TXXX`
-/// frame described `BPM` or `KEY` is an unknown key) and would be dropped. They are
-/// found as the fact reader finds them and written as Vorbis `BPM` and
-/// `INITIALKEY`, which that reader understands.
-fn vorbis_view(mut tag: Tag) -> Tag {
-    let bpm = bpm_text(&tag).map(str::to_owned);
-    let key = key_text(&tag).map(str::to_owned);
-    tag.re_map(TagType::VorbisComments);
-    for (item_key, text) in [(ItemKey::Bpm, bpm), (ItemKey::InitialKey, key)] {
-        if let Some(text) = text {
-            if tag.get(&item_key).is_none() {
-                tag.insert_text(item_key, text);
-            }
-        }
-    }
-    tag
-}
-
-/// Write the Vorbis comments and every PICTURE of `src`'s tag into `flac`.
+/// Write the Vorbis comments and every PICTURE of `src`'s tag into `flac`. The
+/// comments are written from the table the fact reader reads through
+/// (`tag_vocabulary`), so that check 5.4 compares like with like: every field
+/// the source's tags state is under the name the FLAC's reader looks for.
 /// Other metadata blocks of the FLAC, the `aiff` or `riff` APPLICATION block among them,
 /// are left alone.
 pub(crate) fn write_from(src: &Path, flac: &Path) -> Result<(), EncodeError> {
-    let tag = read_tag(src)
+    let tag = read_vorbis_view(src)
         .map_err(|e| Refusal::new(RefusalReason::TagWriteFailed, format!("reading tag: {e}")))?;
     let Some(tag) = tag else {
         return Ok(());
     };
-    vorbis_view(tag).save_to_path(flac).map_err(|e| {
+    tag.save_to_path(flac).map_err(|e| {
         if matches!(e.kind(), ErrorKind::Io(_)) {
             staged_io(flac, e)
         } else {

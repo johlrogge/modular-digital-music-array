@@ -1,13 +1,14 @@
 //! Generate facts from audio file metadata
 
-use audio_metadata::{discover_all_fields, extract_metadata, TrackMetadata};
+use audio_metadata::{
+    extract_metadata, extract_metadata_and_fields, KnownField, TagFields, TrackMetadata,
+};
 use music_facts::{
     Album, AlbumArtPresence, Artist, BitDepth, Bitrate, Channels, DiscNumber, DurationMs,
     DurationSeconds, FactSource, FileSizeBytes, Isrc, MusicFormat, MusicValue, SampleRate, Title,
     TrackNumber, Year,
 };
 use music_primitives::{Bpm, Key};
-use std::collections::HashMap;
 use std::path::Path;
 
 use crate::pipeline::{AudioFormat, IngestError, IngestWarning};
@@ -41,7 +42,7 @@ pub fn generate_facts(
 
 fn compose(
     metadata: &TrackMetadata,
-    all_fields: &HashMap<String, String>,
+    all_fields: &TagFields,
     format: AudioFormat,
     library: &FactSource,
     content: &FactSource,
@@ -195,11 +196,8 @@ pub fn name_facts(
     facts
 }
 
-fn read_metadata(path: &Path) -> Result<(TrackMetadata, HashMap<String, String>), IngestError> {
-    let metadata = extract_metadata(path).map_err(|e| IngestError::MetadataError(e.to_string()))?;
-    let all_fields =
-        discover_all_fields(path).map_err(|e| IngestError::MetadataError(e.to_string()))?;
-    Ok((metadata, all_fields))
+fn read_metadata(path: &Path) -> Result<(TrackMetadata, TagFields), IngestError> {
+    extract_metadata_and_fields(path).map_err(|e| IngestError::MetadataError(e.to_string()))
 }
 
 fn name_facts_from_metadata(
@@ -215,18 +213,10 @@ fn name_facts_from_metadata(
     )
 }
 
-/// Look up a field name across all known tag type prefixes
-fn find_field<'a>(all_fields: &'a HashMap<String, String>, field_name: &str) -> Option<&'a String> {
-    const PREFIXES: &[&str] = &["VorbisComments", "Id3v2", "Id3v1", "ApeTag"];
-    PREFIXES
-        .iter()
-        .find_map(|prefix| all_fields.get(&format!("{}.{}", prefix, field_name)))
-}
-
 /// Tag-stated facts from already-extracted metadata
 fn tag_facts_from_metadata(
     metadata: &TrackMetadata,
-    all_fields: &HashMap<String, String>,
+    all_fields: &TagFields,
     content: &FactSource,
 ) -> Vec<(MusicValue, FactSource)> {
     let mut facts = Vec::new();
@@ -298,17 +288,17 @@ fn tag_facts_from_metadata(
         facts.push((MusicValue::FullGenre(full_genre), source.clone()));
     }
 
-    // Catalog info (from all_fields for Beatport)
-    if let Some(isrc) = find_field(all_fields, "Isrc") {
+    // Catalog info (from the fields the tag vocabulary reads)
+    if let Some(isrc) = all_fields.get(&KnownField::Isrc) {
         facts.push((MusicValue::Isrc(Isrc::new(isrc.clone())), source.clone()));
     }
 
-    if let Some(label) = find_field(all_fields, "Label") {
+    if let Some(label) = all_fields.get(&KnownField::Label) {
         facts.push((MusicValue::Label(label.clone()), source.clone()));
     }
 
     // Extract recording date/year
-    if let Some(recording_date) = all_fields.get("VorbisComments.Unknown(\"recording_date\")") {
+    if let Some(recording_date) = all_fields.get(&KnownField::RecordingDate) {
         if let Some(year_str) = recording_date.split('-').next() {
             if let Ok(year) = year_str.parse::<u32>() {
                 facts.push((MusicValue::RecordingYear(Year::new(year)), source.clone()));
@@ -323,21 +313,21 @@ fn tag_facts_from_metadata(
     }
 
     // URLs (Beatport)
-    if let Some(track_url) = all_fields.get("VorbisComments.Unknown(\"track_url\")") {
+    if let Some(track_url) = all_fields.get(&KnownField::TrackUrl) {
         facts.push((
             MusicValue::BeatportTrackUrl(track_url.clone()),
             source.clone(),
         ));
     }
 
-    if let Some(label_url) = all_fields.get("VorbisComments.Unknown(\"label_url\")") {
+    if let Some(label_url) = all_fields.get(&KnownField::LabelUrl) {
         facts.push((
             MusicValue::BeatportLabelUrl(label_url.clone()),
             source.clone(),
         ));
     }
 
-    if let Some(fileowner) = all_fields.get("VorbisComments.Unknown(\"fileowner\")") {
+    if let Some(fileowner) = all_fields.get(&KnownField::FileOwner) {
         facts.push((
             MusicValue::BeatportTrackId(fileowner.clone()),
             source.clone(),
@@ -355,11 +345,11 @@ fn tag_facts_from_metadata(
     }
 
     // Encoder info
-    if let Some(encoder) = find_field(all_fields, "EncoderSoftware") {
+    if let Some(encoder) = all_fields.get(&KnownField::EncoderSoftware) {
         facts.push((MusicValue::EncoderSoftware(encoder.clone()), source.clone()));
     }
 
-    if let Some(encoded_by) = find_field(all_fields, "EncodedBy") {
+    if let Some(encoded_by) = all_fields.get(&KnownField::EncodedBy) {
         facts.push((MusicValue::EncodedBy(encoded_by.clone()), source.clone()));
     }
 
@@ -501,7 +491,7 @@ mod tests {
     /// All the facts of extracted metadata, composed as `generate_facts` does.
     fn generate_facts_from_metadata(
         metadata: &TrackMetadata,
-        all_fields: &HashMap<String, String>,
+        all_fields: &TagFields,
         library: &FactSource,
         content: &FactSource,
     ) -> Result<Vec<(MusicValue, FactSource)>, IngestError> {
@@ -1118,5 +1108,193 @@ mod tests {
             "no title fact when only artist is embedded"
         );
         assert_eq!(artist_count(&facts), 1, "only the embedded artist fact");
+    }
+
+    // ---------------------------------------------------------------------------
+    // The tag vocabulary: one table for what tags state and what conversion writes
+    // ---------------------------------------------------------------------------
+
+    use lofty::{ItemKey, ItemValue, Tag, TagExt, TagItem, TagType};
+
+    // audio-fixtures builds no FLAC, so the one the repository bundles is the
+    // container the view is written into.
+    const SILENCE_FLAC: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../audio_decoder/benches/test_data/silence.flac"
+    );
+
+    /// A FLAC whose Vorbis comments are `items`, named as given.
+    fn flac_with_comments(dir: &tempfile::TempDir, items: &[(&str, &str)]) -> std::path::PathBuf {
+        let mut tag = Tag::new(TagType::VorbisComments);
+        for (key, value) in items {
+            tag.push_unchecked(TagItem::new(
+                ItemKey::from_key(TagType::VorbisComments, key),
+                ItemValue::Text((*value).to_owned()),
+            ));
+        }
+        flac_with_tag(dir, "comments.flac", &tag)
+    }
+
+    fn flac_with_tag(dir: &tempfile::TempDir, name: &str, tag: &Tag) -> std::path::PathBuf {
+        let path = dir.path().join(name);
+        std::fs::copy(SILENCE_FLAC, &path).unwrap();
+        tag.save_to_path(&path).unwrap();
+        path
+    }
+
+    fn frame_of(version: Id3Version, description: &str, value: &str) -> Vec<u8> {
+        match description.strip_prefix("frame:") {
+            Some(id) => id3::text_frame(version, id.as_bytes().try_into().unwrap(), value),
+            None => id3::txxx_frame(version, description, value),
+        }
+    }
+
+    /// An AIFF whose ID3 tag has a title and a `TXXX` frame per item (an item
+    /// named `frame:TPUB` is that text frame instead).
+    fn aiff_with_txxx(
+        dir: &tempfile::TempDir,
+        version: Id3Version,
+        items: &[(&str, &str)],
+    ) -> std::path::PathBuf {
+        let mut frames = vec![id3::text_frame(version, b"TIT2", "A Title")];
+        frames.extend(items.iter().map(|(d, v)| frame_of(version, d, v)));
+        let path = dir.path().join("txxx.aiff");
+        let bytes = AiffBuilder::new().id3(id3::tag(version, &frames)).build();
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    /// The tag facts without the vendor string, which a FLAC always has and no
+    /// source tag states (ADR-037 check 5.4 leaves it out the same way).
+    fn stated_values(path: &Path) -> Vec<String> {
+        let facts = tag_facts(path, &FactSource::new("a-client", "test", "Client")).unwrap();
+        debug_sorted(
+            &facts
+                .into_iter()
+                .filter(|(v, _)| !matches!(v, MusicValue::EncoderSoftware(_)))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    fn debug_of(values: &[MusicValue]) -> Vec<String> {
+        let c = FactSource::new("a-client", "test", "Client");
+        debug_sorted(
+            &values
+                .iter()
+                .cloned()
+                .map(|v| (v, c.clone()))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    fn day(y: i32, m: u32, d: u32) -> chrono::NaiveDate {
+        chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap()
+    }
+
+    /// The fields the fact generator used to read only as Vorbis comments of a
+    /// FLAC are the same facts in the `TXXX` frames of an AIFF, whatever the case
+    /// of the description.
+    #[rstest]
+    #[case("isrc", "US83Z2314590", vec![MusicValue::Isrc(Isrc::new("US83Z2314590".to_string()))])]
+    #[case("ISRC", "US83Z2314590", vec![MusicValue::Isrc(Isrc::new("US83Z2314590".to_string()))])]
+    #[case("label", "Fixture Music", vec![MusicValue::Label("Fixture Music".to_string())])]
+    #[case("ORGANIZATION", "Fixture Music", vec![MusicValue::Label("Fixture Music".to_string())])]
+    #[case("organization", "Fixture Music", vec![MusicValue::Label("Fixture Music".to_string())])]
+    #[case("label_url", "https://beatport.example/label/1", vec![MusicValue::BeatportLabelUrl("https://beatport.example/label/1".to_string())])]
+    #[case("Track_URL", "https://beatport.example/track/1", vec![MusicValue::BeatportTrackUrl("https://beatport.example/track/1".to_string())])]
+    #[case("fileowner", "12345", vec![MusicValue::BeatportTrackId("12345".to_string())])]
+    #[case("comment", "Purchased at Beatport.com", vec![MusicValue::Comment("Purchased at Beatport.com".to_string())])]
+    #[case("recording_date", "2023-05-05", vec![MusicValue::RecordingYear(Year::new(2023)), MusicValue::RecordingDate(day(2023, 5, 5))])]
+    #[case("RECORDING_DATE", "2023-05-05", vec![MusicValue::RecordingYear(Year::new(2023)), MusicValue::RecordingDate(day(2023, 5, 5))])]
+    fn a_txxx_frame_states_the_same_facts_as_the_vorbis_comment_of_a_flac(
+        #[values(Id3Version::V23, Id3Version::V24)] version: Id3Version,
+        #[case] name: &str,
+        #[case] value: &str,
+        #[case] expected: Vec<MusicValue>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let aiff = aiff_with_txxx(&dir, version, &[(name, value)]);
+        let flac = flac_with_comments(&dir, &[("TITLE", "A Title"), (name, value)]);
+        let mut want = expected;
+        want.push(MusicValue::Title(Title::new("A Title")));
+        assert_eq!(stated_values(&aiff), debug_of(&want), "the AIFF");
+        assert_eq!(stated_values(&flac), debug_of(&want), "the FLAC");
+    }
+
+    /// What the Vorbis comments of a FLAC state, as facts, before the vocabulary:
+    /// the existing behaviour stays.
+    #[test]
+    fn a_flac_with_the_comments_beatport_writes_states_the_facts_it_always_did() {
+        let dir = tempfile::tempdir().unwrap();
+        let flac = flac_with_comments(
+            &dir,
+            &[
+                ("TITLE", "A Title"),
+                ("ISRC", "US83Z2314590"),
+                ("LABEL", "Fixture Music"),
+                ("recording_date", "2023-05-05"),
+                ("track_url", "https://t"),
+                ("label_url", "https://l"),
+                ("fileowner", "12345"),
+                ("COMMENT", "A comment"),
+                ("ENCODEDBY", "Beatport"),
+                ("BPM", "128"),
+                ("INITIALKEY", "Am"),
+            ],
+        );
+        assert_eq!(
+            stated_values(&flac),
+            debug_of(&[
+                MusicValue::Title(Title::new("A Title")),
+                MusicValue::Isrc(Isrc::new("US83Z2314590".to_string())),
+                MusicValue::Label("Fixture Music".to_string()),
+                MusicValue::RecordingYear(Year::new(2023)),
+                MusicValue::RecordingDate(day(2023, 5, 5)),
+                MusicValue::BeatportTrackUrl("https://t".to_string()),
+                MusicValue::BeatportLabelUrl("https://l".to_string()),
+                MusicValue::BeatportTrackId("12345".to_string()),
+                MusicValue::Comment("A comment".to_string()),
+                MusicValue::EncodedBy("Beatport".to_string()),
+                MusicValue::Bpm(Bpm::from_f32(128.0).unwrap()),
+                MusicValue::Key("Am".parse::<Key>().unwrap()),
+            ])
+        );
+    }
+
+    /// The law of ADR-037 check 5.4: `tag_facts(vorbis_view(source)) ==
+    /// tag_facts(source)`, so converting never loses a stated fact.
+    #[rstest]
+    #[case(&[("isrc", "US83Z2314590")])]
+    #[case(&[("label", "Fixture Music")])]
+    #[case(&[("organization", "Fixture Music")])]
+    #[case(&[("label_url", "https://l")])]
+    #[case(&[("track_url", "https://t")])]
+    #[case(&[("fileowner", "12345")])]
+    #[case(&[("recording_date", "2023-05-05")])]
+    #[case(&[("comment", "Purchased at Beatport.com")])]
+    #[case(&[("BPM", "120.00"), ("INITIALKEY", "G# Minor"), ("initial_key", "Ab Major")])]
+    #[case(&[("ENCODEDBY", "Beatport")])]
+    // one field under several keys: the view must not depend on what lofty drops
+    #[case(&[("KEY", "2"), ("frame:TKEY", "Am")])]
+    #[case(&[("frame:TPUB", "y"), ("ORGANIZATION", "x")])]
+    #[case(&[("frame:TBPM", "128"), ("BPM", "130")])]
+    #[case(&[
+        ("BPM", "120.00"), ("INITIALKEY", "G# Minor"), ("comment", "Purchased"),
+        ("isrc", "US83Z2314590"), ("label", "Fixture Music"), ("label_url", "https://l"),
+        ("recording_date", "2023-05-05"), ("track_url", "https://t"), ("fileowner", "1"),
+    ])]
+    fn converting_a_source_never_loses_a_tag_fact(
+        #[values(Id3Version::V23, Id3Version::V24)] version: Id3Version,
+        #[case] items: &[(&str, &str)],
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let aiff = aiff_with_txxx(&dir, version, items);
+        let view = audio_metadata::read_vorbis_view(&aiff)
+            .unwrap()
+            .expect("a tag");
+        let flac = flac_with_tag(&dir, "view.flac", &view);
+        let source = stated_values(&aiff);
+        assert!(source.len() > 1, "the source states facts: {source:?}");
+        assert_eq!(stated_values(&flac), source);
     }
 }
