@@ -1,5 +1,5 @@
 // Text formatting shown across the console: durations, counts, times, BPM, sync progress.
-import { plural, fmt, fmtTotal, ago, greeting, phaseText, reportText, subOf, songCounts, paddedCount, bpmText } from "../static/js/format.js";
+import { formatBytes, formatDuration, plural, fmt,fmtTotal, ago, greeting, phaseText, reportText, subOf, songCounts, paddedCount, bpmText } from "../static/js/format.js";
 
 function eq(actual, expected) {
   if (actual !== expected) throw new Error("expected " + JSON.stringify(expected) + ", got " + JSON.stringify(actual));
@@ -20,6 +20,23 @@ Deno.test("fmt: minutes and zero-padded seconds, rounded to the second", () => {
 
 Deno.test("fmt: a negative time is zero", () => {
   eq(fmt(-3), "0:00");
+});
+
+Deno.test("formatDuration: m:ss under an hour, h:mm:ss from an hour up, never negative", () => {
+  eq(formatDuration(0), "0:00");
+  eq(formatDuration(65), "1:05");
+  eq(formatDuration(3599), "59:59");
+  eq(formatDuration(3600), "1:00:00");
+  eq(formatDuration(3726), "1:02:06");
+  eq(formatDuration(-5), "0:00");
+});
+
+Deno.test("formatBytes: decimal units, one decimal from kB up", () => {
+  eq(formatBytes(0), "0 B");
+  eq(formatBytes(512), "512 B");
+  eq(formatBytes(1500), "1.5 kB");
+  eq(formatBytes(1_400_000_000), "1.4 GB");
+  eq(formatBytes(-1), "0 B");
 });
 
 Deno.test("fmtTotal: minutes under an hour, rounded", () => {

@@ -198,6 +198,31 @@ const ASSETS: &[Asset] = &[
         body: include_str!("../static/js/settings.js"),
     },
     Asset {
+        path: "js/links.js",
+        content_type: JS,
+        body: include_str!("../static/js/links.js"),
+    },
+    Asset {
+        path: "js/host.js",
+        content_type: JS,
+        body: include_str!("../static/js/host.js"),
+    },
+    Asset {
+        path: "js/extensions.js",
+        content_type: JS,
+        body: include_str!("../static/js/extensions.js"),
+    },
+    Asset {
+        path: "js/extensionsLogic.js",
+        content_type: JS,
+        body: include_str!("../static/js/extensionsLogic.js"),
+    },
+    Asset {
+        path: "js/extensionsUi.js",
+        content_type: JS,
+        body: include_str!("../static/js/extensionsUi.js"),
+    },
+    Asset {
         path: "js/app.js",
         content_type: JS,
         body: include_str!("../static/js/app.js"),
@@ -294,7 +319,7 @@ pub fn routes() -> Router<Arc<AppState>> {
 mod tests {
     use super::*;
     use crate::test_support::{get as get_path, get_with_encoding};
-    use console_extension::{check_imports, has_external_url};
+    use console_extension::{check_imports, has_external_url, scan_imports};
     use std::collections::BTreeSet;
 
     /// Budgets are for what goes over the wire: gzipped bytes.
@@ -405,14 +430,138 @@ mod tests {
         assert!(checked >= 2, "expected the stylesheet and the entry module");
     }
 
+    /// The one module that may import dynamically: the extension loader (ADR-049 section 6).
+    const LOADER: &str = "js/extensions.js";
+
+    /// The loader's source without its one dynamic import, after checking that import is exactly
+    /// the allowed one: it occurs once in the whole file (comments too), as `return import(url);`
+    /// right after `const url = extUrl(...)`, and `extUrl` builds the address from the `/ext/`
+    /// prefix. What is left goes through the strict scan like every other module.
+    fn without_loader_import(body: &str) -> String {
+        assert_eq!(
+            body.matches("import(").count(),
+            1,
+            "{LOADER} must contain `import(` exactly once"
+        );
+        assert_eq!(
+            body.matches("import (").count(),
+            0,
+            "{LOADER}: no spaced dynamic import"
+        );
+        // Every occurrence of the word, in code or comment, is a static import line or the one
+        // dynamic import: this catches `import` and `(` split by a newline or a comment.
+        let words = body
+            .match_indices("import")
+            .filter(|(i, _)| {
+                let word_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+                let before = body[..*i].chars().next_back();
+                let after = body[*i + "import".len()..].chars().next();
+                !before.is_some_and(word_char) && !after.is_some_and(word_char)
+            })
+            .count();
+        let static_lines = body
+            .lines()
+            .filter(|l| l.trim_start().starts_with("import "))
+            .count();
+        assert_eq!(
+            words,
+            static_lines + 1,
+            "{LOADER}: the word import may only start static import lines, plus the one dynamic import"
+        );
+        // The checks that make extUrl's address safe are pinned as text; the Deno test
+        // (tests-js/extensions.test.js, "extUrl") runs them.
+        assert_eq!(
+            body.matches("if (!/^mdma-[a-z0-9-]+$/.test(pkg) || !/^[A-Za-z0-9]+$/.test(tag) || !/^[A-Za-z0-9_-]+\\.js$/.test(module)) {")
+                .count(),
+            1,
+            "{LOADER}: extUrl must check its parts"
+        );
+        let lines: Vec<&str> = body.lines().collect();
+        let at = lines
+            .iter()
+            .position(|l| l.contains("import("))
+            .expect("the import line");
+        assert_eq!(lines[at].trim(), "return import(url);");
+        assert_eq!(
+            lines[at - 1].trim(),
+            "const url = extUrl(pkg, tag, module);",
+            "the argument must be the address extUrl builds"
+        );
+        assert_eq!(
+            body.matches("const EXT_PREFIX = \"/ext/\";").count(),
+            1,
+            "{LOADER}: the prefix is /ext/"
+        );
+        assert_eq!(
+            body.matches("return EXT_PREFIX + pkg + \"/\" + tag + \"/\" + module;")
+                .count(),
+            1,
+            "{LOADER}: extUrl builds the address from the /ext/ prefix"
+        );
+        lines
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != at)
+            .map(|(_, l)| *l)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     #[test]
     fn js_imports_resolve_in_asset_table() {
         let mut checked = 0;
         for asset in ASSETS.iter().filter(|a| a.path.ends_with(".js")) {
-            checked += check_imports(asset.path, asset.body, |target| find(target).is_some())
+            let body = if asset.path == LOADER {
+                without_loader_import(asset.body)
+            } else {
+                asset.body.to_string()
+            };
+            checked += check_imports(asset.path, &body, |target| find(target).is_some())
                 .unwrap_or_else(|e| panic!("{}: {e}", asset.path));
         }
         assert!(checked >= 3, "import scan found only {checked} imports");
+    }
+
+    #[test]
+    fn the_loader_is_the_only_module_with_a_dynamic_import() {
+        // `scan_imports` rejects a dynamic import on any code line, so a module that passes has none.
+        for asset in ASSETS
+            .iter()
+            .filter(|a| a.path.ends_with(".js") && a.path != LOADER)
+        {
+            assert!(
+                scan_imports(asset.body).is_ok(),
+                "{} may not import dynamically",
+                asset.path
+            );
+        }
+        let loader = find(LOADER).expect("the loader is an asset");
+        assert!(
+            scan_imports(loader.body).is_err(),
+            "the strict scan must still refuse the loader as it is: the exception is the test's"
+        );
+        assert_eq!(loader.body.matches("import(").count(), 1);
+    }
+
+    #[test]
+    fn the_loader_exception_is_tight() {
+        let ok = "import { a } from \"./a.js\";\nconst EXT_PREFIX = \"/ext/\";\nif (!/^mdma-[a-z0-9-]+$/.test(pkg) || !/^[A-Za-z0-9]+$/.test(tag) || !/^[A-Za-z0-9_-]+\\.js$/.test(module)) {\nreturn EXT_PREFIX + pkg + \"/\" + tag + \"/\" + module;\nconst url = extUrl(pkg, tag, module);\nreturn import(url);";
+        assert!(std::panic::catch_unwind(|| without_loader_import(ok)).is_ok());
+        for bad in [
+            ok.replace("return import(url);", "return import(\"/ext/x.js\");"),
+            ok.replace("return import(url);", "return import(other);"),
+            format!("{ok}\nconst m = import(url);"),
+            format!("{ok}\nconst m = import\n(url);"),
+            format!("{ok}\nconst m = import/**/(url);"),
+            format!("{ok}\n// import this later"),
+            ok.replace("\"/ext/\"", "\"/elsewhere/\""),
+            ok.replace("!/^[A-Za-z0-9]+$/.test(tag) || ", ""),
+        ] {
+            assert!(
+                std::panic::catch_unwind(|| without_loader_import(&bad)).is_err(),
+                "should be refused: {bad}"
+            );
+        }
     }
 
     #[test]

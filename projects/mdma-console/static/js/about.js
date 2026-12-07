@@ -2,6 +2,7 @@
 import { appInfo, api, h } from "./core.js";
 import { SETTINGS_LINK, pageHead } from "./collections.js";
 import { lifetime } from "./poll.js";
+import { brokenExtensionLines } from "./extensionsUi.js";
 import { bandcampLine, bandcampSummary } from "./logic.js";
 
 export function viewAbout(root) {
@@ -16,6 +17,12 @@ export function viewAbout(root) {
     ]),
   );
   const life = lifetime();
+  // Extensions whose console part is broken: one line each (ADR-049 section 1).
+  const broken = h("div", { class: "section", role: "status", "aria-live": "polite" });
+  root.querySelector(".settings-wrap").appendChild(broken);
+  brokenExtensionLines().then((lines) => {
+    if (!life.gone) broken.replaceChildren(...lines.map((text) => h("p", { class: "sub", text })));
+  });
   api("/bandcamp/status").then(
     (s) => {
       if (life.gone) return;

@@ -178,16 +178,24 @@ export function lifetime() {
   let gone = false;
   /** @type {(() => void)[]} */
   const fns = [];
+  /** Run one cleanup; one that throws is reported and does not keep the others from running. @param {() => void} fn */
+  const run = (fn) => {
+    try {
+      fn();
+    } catch (e) {
+      console.error("a cleanup failed", e);
+    }
+  };
   return {
     get gone() {
       return gone;
     },
     /** @param {() => void} fn */
-    onEnd: (fn) => (gone ? fn() : fns.push(fn)),
+    onEnd: (fn) => void (gone ? run(fn) : fns.push(fn)),
     end() {
       if (gone) return;
       gone = true;
-      fns.splice(0).forEach((fn) => fn());
+      fns.splice(0).forEach(run);
     },
   };
 }

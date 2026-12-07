@@ -179,7 +179,11 @@ Proposed, 2026-12-07. Points marked **Decided** are Joakim's (2026-12-07); the r
 
 ### 4. The page and settings slots
 
-- **`page`:** the host renders a back link (to where the person came from, Home by default) and gives the view `root` and `ctx` (`{ params, rest, life }`). The view returns its cleanup, which the router calls when leaving.
+- **`page`:** the host renders a back link and gives the view `root` and `ctx` (`{ params, rest, life }`). The view returns its cleanup (or a promise of one), which the router calls when leaving.
+  - **Back link:** Settings when the extension lists the page in a `settings` contribution, otherwise Home. Where the person actually came from is not tracked.
+  - **`ctx.params`** is the address's query (`{ key: value | true }`). **`ctx.rest`** is what follows the page id, as typed and **not decoded** (the plugin decodes it).
+  - **The page follows the registry:** when its extension is reloaded (a new tag), changes state, or is removed while the page is open, the host ends the view's life and draws the page again (or says "Not running" / "unavailable").
+  - **A view that throws or rejects** shows "This page could not be shown"; a cleanup that throws is logged and does not stop the other cleanups.
 - **`settings`:** adds an entry to a section of the Settings index that links to `#/ext/<pkg>/<id>`.
 
 ### 5. Discovery, serving and checks (backend)
@@ -238,8 +242,10 @@ export function init(host) {
 
 - **The loader is `js/extensions.js`, the console's one dynamic `import()` (Decided).** It fetches `/api/extensions` and imports each live or not-running module by its `/ext/...` URL. Each import and each `init` call is in its own try/catch, so a broken plugin can't take down `app.js`.
   - `scan_imports` rejects `import(` everywhere, with no allow-list in E0. E2 adds a tight exception for the loader: an exact token at its position, only in `js/extensions.js`, with a test pinning one occurrence and that it only imports URLs under `/ext/`.
+- **Load time limit:** each import and each `init()` is raced against a timeout (10 s, injected for tests). One that does not finish breaks only its extension ("its code did not finish loading"), and a late answer does not mend it.
 - **Refresh after install or removal:**
-  - the Updates page calls `extensions.refresh()` after a plugin install job ends; the router calls it at most every 30 s on a route change;
+  - a `refresh()` called while one is running gets one more run after it (a dirty flag), so the list read is never older than the call; `refreshIfStale` shares a running one. A refresh that could not fetch the list does not count toward the 30 s;
+  - the Updates page, when a plugin install job ends, reloads the page if the console package's version no longer matches the running console (the install pulled in a console update); otherwise it refreshes the extensions at once and once more about 6 s later (the new plugin's source may not be described yet). The router calls `refreshIfStale` at most every 30 s on a route change;
   - newly listed extensions are imported and their nav entries drawn; ones no longer listed are removed from the menu and slots, and their pollers stop;
   - no console restart is needed.
 - **The host object, frozen and versioned:**
@@ -259,6 +265,7 @@ host = {
 }
 ```
 
+- **Host details:** `host.h` drops an `html` attribute (plugin text is text); pollers, jobs and lifetimes made through the host are stopped when the extension is dropped, and forgotten as soon as they are stopped or finish; `HostRequestError.kind` is one of the eleven refusal kinds or `unknown` (a kind this console does not know), or `unreachable` for status 0; `host.failure` uses the console's wording when the node sent no sentence; `waitMs` is sent only as a positive whole number.
 - **Not in v1:** the shared clipboard, the store, the player, raw `fetch`/`api`.
 - **Shape and versioning:**
   - the shape is declared in `projects/mdma-console/types/host.d.ts` (with `NavStatus` and `HostRequestError`). It is not served; plugins refer to it with JSDoc typedef comments;

@@ -212,6 +212,18 @@ export function bandcampLine(status, error) {
 export const packageRows = (list) => (Array.isArray(list) ? list : []).map((p) => ({ name: p.name, version: p.version, update: p.update_version || null }));
 
 /**
+ * Whether the console package on the node is another version than the console the page is from (a
+ * package version carries a revision, "0.55.0_1"; the console says "0.55.0"). Then the page is old
+ * and needs a reload. False when the package is not in the list.
+ * @param {{ name: string, version: string }[]} rows from packageRows
+ * @param {string} running the console version the page came from
+ */
+export function consoleChanged(rows, running) {
+  const row = rows.find((r) => r.name === "mdma-console");
+  return !!row && String(row.version).split("_")[0] !== running;
+}
+
+/**
  * Rows for the optional plugins from GET /api/plugins: [{ name, note }], the note being the version and what it is.
  * @param {AvailablePlugin[] | null | undefined} list
  */

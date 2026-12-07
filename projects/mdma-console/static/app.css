@@ -285,6 +285,7 @@ input[type=range].slider:disabled{cursor:default;opacity:.5}
 @keyframes eq{0%,100%{height:4px}50%{height:14px}}
 .empty{padding:var(--s-6) var(--s-4);text-align:center;color:var(--text-2);font-size:var(--fs-sm)}
 .empty b{display:block;color:var(--text);font-size:var(--fs-md);margin-bottom:4px}
+.list a.muted{opacity:.6}
 
 /* ================= MENU / TOAST ================= */
 .menu:focus{outline:none}

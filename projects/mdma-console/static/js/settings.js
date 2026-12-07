@@ -9,6 +9,7 @@ import { viewAbout } from "./about.js";
 import { viewAddMusic } from "./addmusic.js";
 import { viewBandcamp } from "./bandcamp.js";
 import { viewCli } from "./cli.js";
+import { onExtensionsChange, settingsSections } from "./extensionsUi.js";
 import { viewRekordbox } from "./rekordbox.js";
 import { viewUpdates } from "./updates.js";
 
@@ -178,28 +179,34 @@ const SECTIONS = [
 const ENTRIES = SECTIONS.flatMap(([, es]) => es);
 const pageOf = (id) => ENTRIES.find((e) => e.id === id && e.view) || null;
 
+// The built-in sections plus what installed extensions contribute (a settings slot entry has an `href`
+// to its plugin page instead of a `view`). The index is drawn again when the extensions change.
 function viewIndex(root) {
-  root.appendChild(topbar("Settings"));
-  for (const [title, entries] of SECTIONS) {
-    const shown = entries.filter((e) => e.view);
-    if (!shown.length) continue;
-    root.appendChild(
-      h("div", { class: "section" }, [
-        h("div", { class: "section-head" }, [h("h2", { text: title })]),
-        h(
-          "div",
-          { class: "list" },
-          shown.map((e) =>
-            h("a", { href: "#/settings/" + e.id }, [
-              h("span", { class: "ico" }, [icon(e.icon)]),
-              h("span", { class: "ttl" }, [e.title, h("small", { text: e.sub })]),
-              h("span", { class: "chev" }, [icon("right", "sm")]),
-            ]),
+  const draw = () => {
+    root.replaceChildren(topbar("Settings"));
+    for (const [title, entries] of settingsSections(SECTIONS)) {
+      const shown = entries.filter((e) => e.view || e.href);
+      if (!shown.length) continue;
+      root.appendChild(
+        h("div", { class: "section" }, [
+          h("div", { class: "section-head" }, [h("h2", { text: title })]),
+          h(
+            "div",
+            { class: "list" },
+            shown.map((e) =>
+              h("a", { href: e.href || "#/settings/" + e.id, class: e.muted ? "muted" : null }, [
+                h("span", { class: "ico" }, [icon(e.icon)]),
+                h("span", { class: "ttl" }, [e.title, h("small", { text: e.sub })]),
+                h("span", { class: "chev" }, [icon("right", "sm")]),
+              ]),
+            ),
           ),
-        ),
-      ]),
-    );
-  }
+        ]),
+      );
+    }
+  };
+  draw();
+  return onExtensionsChange(draw);
 }
 
 /** Register the settings pages. app.js calls it. */

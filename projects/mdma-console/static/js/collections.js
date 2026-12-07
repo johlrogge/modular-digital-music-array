@@ -9,6 +9,7 @@ import { fmtTotal } from "./format.js";
 import { art } from "./art.js";
 import { albumOrder, groupAlbums, coverOf } from "./logic.js";
 import { queueButtons, narrowedTracks, albumCard, topbar } from "./lists.js";
+import { SETTINGS_LINK } from "./links.js";
 
 export const LIBRARY_LINK = { href: "#/library", text: "Back to Library" };
 
@@ -39,7 +40,7 @@ export function collectionHeader(cfg, all, rows, narrowed) {
 /** The link back to the page this one belongs to. */
 export const backLink = (href, text) => h("a", { class: "back", href }, [icon("left", "sm"), text]);
 
-export const SETTINGS_LINK = { href: "#/settings", text: "Settings" };
+export { SETTINGS_LINK }; // defined in links.js with the other back links; the pages keep importing it from here
 
 /** A sub page's head: a back link to `back` ({ href, text }), then the title. Returns the topbar. */
 export function pageHead(root, back, title) {
