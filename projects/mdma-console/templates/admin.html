@@ -242,24 +242,25 @@
             <div class="section-header">Actions</div>
             <div class="actions">
                 {% if !service_mode_armed %}
-                <form method="post" action="/admin/service-mode/enable"
-                      onsubmit="return confirm('Enable service mode? The Pi will boot from SD on next reboot.');">
-                    <button type="submit" class="btn btn-primary">Enable service mode</button>
+                <form method="post" action="/admin/service-mode/enable">
+                    <button type="button" class="btn btn-primary"
+                            data-confirm="Enable service mode? The Pi will boot from SD on next reboot.">Enable service mode</button>
                 </form>
                 {% else %}
-                <form method="post" action="/admin/service-mode/disable"
-                      onsubmit="return confirm('Disable service mode? NVMe-first boot order will be restored.');">
-                    <button type="submit" class="btn btn-secondary">Disable service mode</button>
+                <form method="post" action="/admin/service-mode/disable">
+                    <button type="button" class="btn btn-secondary"
+                            data-confirm="Disable service mode? NVMe-first boot order will be restored.">Disable service mode</button>
                 </form>
                 {% endif %}
-                <form method="post" action="/admin/reboot"
-                      onsubmit="return confirm('Reboot the Pi now?');">
-                    <button type="submit" class="btn btn-danger">Reboot</button>
+                <form method="post" action="/admin/reboot">
+                    <button type="button" class="btn btn-danger"
+                            data-confirm="Reboot the Pi now?">Reboot</button>
                 </form>
             </div>
         </div>
         {% endif %}
     </div>
 </div>
+<script type="module" src="/static/{{ asset_tag }}/js/adminConfirm.js"></script>
 </body>
 </html>

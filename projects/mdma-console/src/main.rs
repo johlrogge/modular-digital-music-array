@@ -24,6 +24,7 @@ use tower_http::compression::CompressionLayer;
 
 mod api;
 mod assets;
+mod csp;
 mod extensions;
 mod packages;
 mod play_now;
@@ -533,6 +534,7 @@ struct AdminTemplate {
     service_mode_armed: bool,
     pcie_probe: String,
     error: Option<String>,
+    asset_tag: String,
 }
 
 async fn admin_page(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -570,9 +572,15 @@ async fn admin_page(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         service_mode_armed,
         pcie_probe,
         error,
+        asset_tag: assets::ASSET_TAG.clone(),
     };
     match template.render() {
-        Ok(html) => Html(html).into_response(),
+        // Never cached: it carries the asset tag, like the shell
+        Ok(html) => (
+            [(axum::http::header::CACHE_CONTROL, "no-cache")],
+            Html(html),
+        )
+            .into_response(),
         Err(e) => {
             tracing::error!(error = %e, "Admin template render failed");
             (StatusCode::INTERNAL_SERVER_ERROR, "Template error").into_response()
@@ -1181,6 +1189,8 @@ fn app(state: Arc<AppState>) -> Router {
         .merge(assets::routes())
         .with_state(state)
         .layer(compression())
+        // Outermost: every response, errors and 404s included, carries the CSP (ADR-049, E5)
+        .layer(axum::middleware::from_fn(csp::apply))
 }
 
 // =============================================================================

@@ -233,6 +233,11 @@ const ASSETS: &[Asset] = &[
         body: include_str!("../static/js/navUi.js"),
     },
     Asset {
+        path: "js/adminConfirm.js",
+        content_type: JS,
+        body: include_str!("../static/js/adminConfirm.js"),
+    },
+    Asset {
         path: "js/app.js",
         content_type: JS,
         body: include_str!("../static/js/app.js"),
@@ -286,6 +291,18 @@ struct AppTemplate {
     version: String,
     node: String,
     asset_tag: String,
+}
+
+/// The shell as rendered, for tests that look at what the browser gets.
+#[cfg(test)]
+pub(crate) fn shell_html() -> String {
+    AppTemplate {
+        version: "0.0.0".into(),
+        node: "test-node".into(),
+        asset_tag: ASSET_TAG.clone(),
+    }
+    .render()
+    .unwrap()
 }
 
 /// Best-effort name of this node for display, read once.
@@ -351,16 +368,6 @@ mod tests {
             .await
             .unwrap();
         String::from_utf8(bytes.to_vec()).unwrap()
-    }
-
-    fn shell_html() -> String {
-        AppTemplate {
-            version: "0.0.0".into(),
-            node: "test-node".into(),
-            asset_tag: ASSET_TAG.clone(),
-        }
-        .render()
-        .unwrap()
     }
 
     /// Values of every `attr="..."` in an HTML string.

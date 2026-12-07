@@ -55,3 +55,5 @@ pretty_assertions = "1"
 rstest = "0.26"
 storage_primitives = { workspace = true }
 flate2 = "1"
+sha2 = "0.10"
+base64 = "0.22"
