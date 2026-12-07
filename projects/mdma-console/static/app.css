@@ -316,6 +316,12 @@ input[type=range].slider:disabled{cursor:default;opacity:.5}
 .list .btn-row .btn{min-height:36px;padding:0 12px}
 .list > button[aria-pressed="true"] .ttl{font-weight:700;color:var(--text)}
 @media (max-width:599px){.list .ttl small{display:none}}
+/* A block of words in a list card: a headline, then details, one under the other (not a flex row). */
+.list > .said{display:block}
+.said p{margin:0;overflow-wrap:anywhere;white-space:pre-wrap}
+.said p + p{margin-top:var(--s-1)}
+.said-head{font-weight:600}
+.said-line{color:var(--text-2);font-size:var(--fs-sm)}
 .dot{width:8px;height:8px;border-radius:50%;background:var(--ok);display:inline-block}
 .dot.warn{background:var(--warn)}.dot.bad{background:var(--danger)}
 .settings-wrap{max-width:720px}

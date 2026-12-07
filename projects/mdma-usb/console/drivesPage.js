@@ -2,7 +2,7 @@
 // The Drives page (ADR-049 section 4): the connected drives, and for each the import into the inbox
 // (plan, read it, OK, follow it, done) and eject. A thin view: the logic is `drivesLogic.js`, the
 // requests `drivesApi.js`. Text goes in as text, through the host's `h`.
-import { focusTarget } from "./drivesLogic.js";
+import { focusTarget, sayParts } from "./drivesLogic.js";
 import { perform } from "./drivesApi.js";
 
 /** @typedef {import("../../mdma-console/types/host.d.ts").Host} Host */
@@ -68,7 +68,9 @@ export function drivesPage(host, drives, root, clock = browserClock) {
     const state = h("div", { class: "val", text: d.detail });
     const percent = d.progress === undefined ? 0 : Math.round(d.progress * 100);
     const meter = d.progress !== undefined && d.running ? h("div", { class: "meter", role: "progressbar", "aria-label": d.label + " progress", "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": String(percent) }, [h("i", { style: `width:${percent}%` })]) : null;
-    const said = d.lines.length || d.note || d.error ? h("div", { class: "ttl" }, [...d.lines.map((l) => h("div", { class: "sub", style: "white-space:pre-wrap", text: l })), d.error ? h("div", { class: "sub", text: d.error }) : null, d.note ? h("div", { class: "sub", text: d.note }) : null]) : null;
+    // One block under the drive header (not a flex row of the list): the headline, then the details.
+    const { head: headline, details } = sayParts(d.lines);
+    const said = headline || d.note || d.error ? h("div", { class: "said" }, [headline ? h("p", { class: "said-head", text: headline }) : null, ...details.map((l) => h("p", { class: "said-line", text: l })), d.error ? h("p", { class: "said-line", text: d.error }) : null, d.note ? h("p", { class: "said-line", text: d.note }) : null]) : null;
     return h("div", { class: "list", role: "group", "aria-label": d.label, tabindex: "-1", "data-g": d.key }, [
       h("div", {}, [host.icon("usb"), head, state]),
       meter,

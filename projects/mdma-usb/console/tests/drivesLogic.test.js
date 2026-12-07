@@ -1,6 +1,6 @@
 // What the Drives menu entry and page show for the answers of the USB source (ADR-049 3.1, 8).
 // The shapes come from fixtures/*.json, which the protocol's own Rust types read and write.
-import { NO_NAME, driveStates, drivesNavStatus, ejectWhileRunning, focusTarget, outcomeOf, pageModel, planDropsPlan } from "../drivesLogic.js";
+import { NO_NAME, driveStates, drivesNavStatus, ejectWhileRunning, focusTarget, outcomeOf, pageModel, planDropsPlan, sayParts } from "../drivesLogic.js";
 import { describeStatus, navStatusOf } from "../../../mdma-console/static/js/navLogic.js";
 import { copying, entry, job, noMedium, planned } from "./fixtures.js";
 
@@ -8,6 +8,12 @@ function same(actual, expected) {
   const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
   if (a !== e) throw new Error("expected " + e + ", got " + a);
 }
+
+Deno.test("sayParts: the first line is the headline, the rest are details; no lines, no headline", () => {
+  same(sayParts(["6 new tracks to copy", "1 duplicate on the drive, copied once"]), { head: "6 new tracks to copy", details: ["1 duplicate on the drive, copied once"] });
+  same(sayParts(["copying 3/9 files"]), { head: "copying 3/9 files", details: [] });
+  same(sayParts([]), { head: null, details: [] });
+});
 
 /** What the console would make of a status, so that a status it would clamp or drop fails here. */
 const asConsoleSees = (status) => navStatusOf(status);

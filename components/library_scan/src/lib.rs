@@ -25,4 +25,4 @@ pub use plan::{plan, Outcome, Planned, Summary, Tally};
 pub use scan::{
     scan_folder, scan_single_file, Label, LabelError, Links, Scan, ScanFile, MAX_LABEL_LEN,
 };
-pub use words::{summary_lines, Audience};
+pub use words::{screen_summary_lines, summary_lines, tracks_text, Audience};
