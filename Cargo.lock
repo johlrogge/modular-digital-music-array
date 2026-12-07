@@ -2779,6 +2779,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "cdj-media"
+version = "0.1.0"
+source = "git+https://github.com/johlrogge/cdj-media?rev=10d948290f0bfcf9eae068262b14dc0943a80498#10d948290f0bfcf9eae068262b14dc0943a80498"
+dependencies = [
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "cesu8"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6350,6 +6358,7 @@ dependencies = [
  "nng",
  "nng-transport",
  "node-discovery",
+ "pioneer-export",
  "playlist-import",
  "pretty_assertions",
  "private-file",
@@ -7827,6 +7836,23 @@ name = "pin-project-lite"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+
+[[package]]
+name = "pioneer-export"
+version = "0.55.0"
+dependencies = [
+ "audio-fixtures",
+ "audio-hash",
+ "audio-transcoder",
+ "cdj-media",
+ "library-ipc-protocol",
+ "pretty_assertions",
+ "rekordbox-roundtrip",
+ "rstest",
+ "storage_primitives",
+ "tempfile",
+ "thiserror 1.0.69",
+]
 
 [[package]]
 name = "piper"

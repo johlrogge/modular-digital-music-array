@@ -184,6 +184,39 @@ mdma subscribe
 
 ---
 
+## CDJ sticks (Pioneer CDJ-2000/NXS)
+
+`mdma cdj stick` makes a USB stick that a CDJ-2000 or CDJ-2000NXS plays without rekordbox
+(ADR-045). It builds the stick on the laptop; the Pi path comes later.
+
+```sh
+mdma cdj stick friday-set --to /run/media/me/CDJ --dry-run
+mdma cdj stick friday-set warmup --to /run/media/me/CDJ
+mdma cdj stick friday-set --to /run/media/me/CDJ --replace
+```
+
+- **The stick:** FAT32 (the CDJ-2000 does not read exFAT). Other file systems get a warning.
+- **What is written:** the tracks (tags, key in standard notation such as `Abm`, rating from
+  energy, beat grid, hot and memory cues) and one playlist per `PLAYLIST` at the root, in order.
+  A track in several playlists is downloaded once.
+- **Audio:** downloaded from the node as plain AIFF, at most 48 kHz, 16 or 24 bits. A file of
+  another rate (for example 32 kHz) is skipped and reported, and the playlist entry is left out.
+  Lossy sources (MP3, AAC) become 16-bit (dithered), here and in `mdma rekordbox export`;
+  lossless keeps its depth.
+- **Grid and cues:** a 4/4 beat grid becomes a constant grid; any other grid is left out (a wrong
+  grid is worse than none). Hot cues 0 to 2 are the players' A to C, higher ones become memory
+  cues, loops stay loops, and a cue at or past the end of the file is dropped. The report counts
+  them all.
+- **Waveforms and artwork:** flat placeholders for now; no artwork yet.
+- **Existing sticks:** a stick that has `PIONEER/` or `Contents/` is refused unless you give
+  `--replace`, and then only those two folders are replaced. The players' history on the stick
+  is lost. Everything is downloaded to `.mdma-cdj-staging/` on the stick and the export is built
+  in memory first; the old content is deleted only after that succeeded.
+- **`--dry-run`:** checks the stick (file system, existing export, free space) and prints what
+  would happen, writing nothing.
+
+---
+
 ## Waveform envelopes for cdj-media
 
 `mdma waveform analyse` computes the waveform envelope that cdj-media writes into a CDJ stick. It
@@ -307,6 +340,7 @@ This is a [Polylith](https://polylith.gitbook.io/polylith/) workspace. Deployabl
 | `private_file` | Atomic writer for credential files (unique temp file, fsync, rename, exact mode; symlinks at the target are replaced) |
 | `wifi_config` | Validated SSID, passphrase and country types; WPA PSK derivation and wpa_supplicant config rendering |
 | `rekordbox_roundtrip` | Maps rekordbox beat-grid anchors and position marks to/from MDMA facts; used by `mdma rekordbox import --enrich` and `mdma rekordbox export` |
+| `pioneer_export` | The only user of cdj-media: maps tracks to its `NewTrack` and builds a CDJ stick (`build_stick`); used by `mdma cdj stick` |
 
 ---
 

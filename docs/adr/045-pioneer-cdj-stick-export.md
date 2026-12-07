@@ -38,7 +38,7 @@ Proposed, 2026-12-06. Points marked **Decided** are Joakim's (2026-12-06); the r
 
 Items 1, 4, 5, 6 and 7, and the grid and key rules, are **Decided**. The `Cdj` role, the staging, and the cue and rate edge rules are **Proposed**.
 
-1. **One pipeline, two places (Decided).** The user chooses where the stick is built: on the laptop or on the Pi. Both call `pioneer_export::build_stick(selection, root, options, stage)`. `stage` is a function argument (how the audio gets to the stick), not a trait.
+1. **One pipeline, two places (Decided).** The user chooses where the stick is built: on the laptop or on the Pi. Both call `pioneer_export::plan(selection, root, options)` (the preflight, whose warnings the caller shows before anything is downloaded) and then `build_stick(plan, stage)`. `stage` is a function argument (how the audio gets to the stick), not a trait.
    - **Laptop:** `mdma cdj stick <playlist…> --to <mount> [--replace] [--dry-run]`. It downloads the audio like the rekordbox export does.
    - **Pi:** an mdma-usb job on the shared low-priority worker with CpuBudget (ADR-039), started from the console's "Make CDJ stick" button. It transcodes locally from the blobs with `audio_transcoder`, as the render job does.
      - **Proposed:** the medium must be registered with a `Cdj` role (ADR-039 §2.5), because unregistered media are never written (ADR-019 §6).
@@ -68,7 +68,7 @@ Items 1, 4, 5, 6 and 7, and the grid and key rules, are **Decided**. The `Cdj` r
 4. **Audio (Decided for the format and depth).**
    - **Format:** FLAC and MP3 become plain big-endian AIFF (FORM/AIFF, not AIFC) through `ExportFormat::Aiff(PcmQuality::CDJ)` with `Cover::FromSource`. AIFF and WAV sources go through the same path. FLAC to AIFF at 44.1/48 kHz is bit-exact PCM.
    - **Rate:** 44.1 and 48 kHz are kept. Above 48 kHz goes to 48 kHz (88.2 kHz also goes to 48 kHz). The transcoder never upsamples, so any other written rate (for example 32 kHz) skips the track, and the skip is reported (Proposed).
-   - **Depth:** the source's 16 or 24 bits; deeper sources become 24. An MP3 has no depth; see open question 2.
+   - **Depth:** the source's 16 or 24 bits; deeper sources become 24. A lossy source (MP3, AAC) has no depth and becomes **16-bit**, dithered (**Decided** 2026-12-07; `audio_transcoder::output_shape`, one rule for this export and `mdma rekordbox export`).
 5. **Artwork (Decided).** MDMA leaves `NewTrack.artwork` empty and embeds the cover in the AIFF. cdj-media takes it from there and does any resizing or encoding (cdj-media#3). Until #3 lands, sticks carry no artwork.
 6. **Envelope (Decided).** Computed from the AIFF as written, never read from the `.wfm` store.
    - **Format:** cdj-media's ADR-021:
@@ -81,7 +81,7 @@ Items 1, 4, 5, 6 and 7, and the grid and key rules, are **Decided**. The `Cdj` r
    - **Same analyser as the store** (ADR-036, as amended).
    - **Phasing:** B1 writes `Flat`; B2 computes the envelope.
    - **Why B2 waits for cdj-media#2:** `add_track` checks the length against `ceil(ms·3/20)`, which can be one entry off the frames-based count.
-7. **Dependency (Decided).** `cdj-media = { git = "https://github.com/johlrogge/cdj-media", tag = "v0.1.0" }` (once the tag is cut), used only in `pioneer_export`. It is the first git dependency in the tree. Local co-development uses an uncommitted `[patch]`; `just ci-check-deps` refuses committed path dependencies.
+7. **Dependency (Decided).** cdj-media, tag `0.1.0` (no `v`), used only in `pioneer_export`. It is pinned like the other git dependencies (stainless-facts, corsett), by the commit the tag resolves to: `cdj-media = { git = "https://github.com/johlrogge/cdj-media", rev = "10d948290f0bfcf9eae068262b14dc0943a80498" } # tag 0.1.0`, spelled in the crate's `Cargo.toml` and in `Polylith.toml`. Local co-development uses an uncommitted `[patch]`; `just ci-check-deps` refuses committed path dependencies.
 8. **No facts and no state (Decided).** The export writes nothing to the library (no Pioneer data) and keeps no exchange base, because nothing is read back yet.
 
 The pipeline:
@@ -140,9 +140,19 @@ The pipeline:
 - **B3:** artwork (blocked on cdj-media#3).
 - **C:** read back the players' history from the stick before any replace (cdj-media's typed history tables, mapped by file path to content hashes, as client-collected facts, ADR-016).
 
+## B1 as built (2026-12-07)
+
+- **Only a recognisable export is replaced.** `PIONEER/` and `Contents/` are deleted, with `--replace`, only when `PIONEER/rekordbox/export.pdb` exists or an MDMA incomplete-marker (`.mdma-cdj-incomplete`) does. A `Contents/` that is the user's own is refused even with `--replace`, and a symlinked `PIONEER` is removed itself, never followed.
+- **Incomplete sticks.** The marker is written before the first destructive step and removed after the last; a failure in between is reported as "the stick is incomplete; run again with --replace".
+- **File system.** `storage_primitives::fs::fs_kind` (`statfs`: `f_type` on Linux, `f_fstypename` on macOS). Not vfat is refused on the Pi and warned about on the laptop; a root that is not a mount point is warned about.
+- **Space.** Sources of unknown depth are refused only when they cannot fit at 16 bits, and warned about between the 16- and 24-bit sizes.
+- **Durability.** Files and their directories are fsynced; the report says to eject the stick before unplugging.
+- **Tags.** One helper (`export_tags`) gives the genre, label, year and comment of both the rekordbox export and the stick.
+- **Key spelling.** `Key::to_short_flat` (`Abm`, `Bb`). The `rekordbox-hw1` fixture holds `Abm` and `C` in standard notation and no sharp key, so sharps are still unconfirmed on hardware.
+
 ## Open questions
 
 1. **Key spelling:** flats only (`Abm`, `Bb`) or rekordbox's mix of sharps and flats (`F#m`, `Dbm`)? Check against the hw1 rekordbox export.
-2. **MP3 depth:** keeping the depth makes 24-bit AIFFs. Proposed: 16-bit with dither for lossy sources, which halves their size on the stick.
+2. ~~**MP3 depth**~~ **Decided** (2026-12-07): lossy sources are exported as 16-bit AIFF with dither, for both exports; lossless keeps its depth.
 3. **Variable tempo:** the library has no fact or grid kind that says a track's tempo varies. Until one exists, every 4/4 BeatGrid maps to `Grid::Constant`.
 4. **Can CI read the cdj-media repo?**

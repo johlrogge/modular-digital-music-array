@@ -179,6 +179,44 @@ impl ExportedAudio {
     }
 }
 
+/// The tags every export of a track (rekordbox XML, CDJ stick) takes from its facts, decided
+/// in one place so the exports agree.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ExportTags {
+    /// `Year`, else `RecordingYear`, as the fact has it.
+    pub(crate) year: Option<String>,
+    pub(crate) label: Option<String>,
+    pub(crate) comment: Option<String>,
+    /// `MainGenre`, else `FullGenre`, else what the node projects.
+    pub(crate) genre: Option<String>,
+}
+
+impl ExportTags {
+    /// The year as a number: the first four characters of the fact (`2019-05-02` is 2019).
+    pub(crate) fn year_number(&self) -> Option<u16> {
+        self.year.as_deref()?.trim().get(..4)?.parse().ok()
+    }
+}
+
+/// The tags of `track` for export, from its `facts` (display name and value pairs), falling
+/// back to what the node projects for genre and label.
+pub(crate) fn export_tags(track: &TrackInfo, facts: &[(String, String)]) -> ExportTags {
+    let find_fact = |name: &str| -> Option<String> {
+        facts
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.clone())
+    };
+    ExportTags {
+        year: find_fact("Year").or_else(|| find_fact("RecordingYear")),
+        label: find_fact("Label").or_else(|| track.label.clone()),
+        comment: find_fact("Comment"),
+        genre: find_fact("MainGenre")
+            .or_else(|| find_fact("FullGenre"))
+            .or_else(|| track.genre.clone()),
+    }
+}
+
 /// Build a single `RekordboxTrack` from MDMA metadata and file facts.
 ///
 /// `dest_path` must be the already-canonicalised destination used for planning —
@@ -195,23 +233,17 @@ fn build_rekordbox_track(
     facts: &[(String, String)],
     audio: &ExportedAudio,
 ) -> rekordbox_xml::RefreshedTrack {
-    let find_fact = |name: &str| -> Option<String> {
-        facts
-            .iter()
-            .find(|(k, _)| k == name)
-            .map(|(_, v)| v.clone())
-    };
-
     let ExportedAudio {
         bitrate,
         sample_rate,
     } = *audio;
-    let year = find_fact("Year").or_else(|| find_fact("RecordingYear"));
-    let label = find_fact("Label");
-    let comment = find_fact("Comment");
-    let genre = find_fact("MainGenre")
-        .or_else(|| find_fact("FullGenre"))
-        .unwrap_or_default();
+    let ExportTags {
+        year,
+        label,
+        comment,
+        genre,
+    } = export_tags(track, facts);
+    let genre = genre.unwrap_or_default();
 
     let date_added = track
         .added
@@ -275,10 +307,39 @@ fn build_rekordbox_track(
 }
 
 /// The full hash of each available entry of a playlist, in order.
-fn entry_hashes(entries: &[PlaylistEntry]) -> Vec<ContentHash> {
+pub(crate) fn entry_hashes(entries: &[PlaylistEntry]) -> Vec<ContentHash> {
     track_hashes(entries)
         .into_iter()
         .map(ContentHash::from)
+        .collect()
+}
+
+/// The name and the hashes of each playlist, in order. An entry that does not resolve is
+/// warned about on stderr and left out, never silently.
+pub(crate) fn resolve_playlist_hashes(
+    library: &mdma_client::LibraryBackend,
+    playlists: &[PlaylistArg],
+) -> Result<Vec<(String, Vec<ContentHash>)>> {
+    let mut result = Vec::with_capacity(playlists.len());
+    for PlaylistArg(name) in playlists {
+        let pname = name.as_str();
+        let entries = library.playlist_entries(name).map_err(library_error)?;
+        for unavailable in unresolved_entries(&entries) {
+            eprintln!("warning: playlist '{}': {}", pname, unavailable);
+        }
+        result.push((pname.to_string(), entry_hashes(&entries)));
+    }
+    Ok(result)
+}
+
+/// The hashes of all the playlists, each once, in order of first occurrence.
+pub(crate) fn union_hashes(per_playlist: &[(String, Vec<ContentHash>)]) -> Vec<ContentHash> {
+    let mut seen: std::collections::HashSet<&ContentHash> = std::collections::HashSet::new();
+    per_playlist
+        .iter()
+        .flat_map(|(_, hashes)| hashes)
+        .filter(|hash| seen.insert(*hash))
+        .cloned()
         .collect()
 }
 
@@ -349,17 +410,7 @@ pub(crate) fn export(args: RekordboxExportArgs, ctx: &Ctx) -> Result<()> {
     // hashes_per_playlist: ordered list of (playlist_name, ordered_hashes).
     // When stdin mode, one entry with empty name.
     let hashes_per_playlist: Vec<(String, Vec<ContentHash>)> = if !playlists.is_empty() {
-        let mut result = Vec::with_capacity(playlists.len());
-        for PlaylistArg(name) in &playlists {
-            let pname = name.as_str();
-            let entries = library.playlist_entries(name).map_err(library_error)?;
-            // An entry that does not resolve is left out of the export, never silently.
-            for unavailable in unresolved_entries(&entries) {
-                eprintln!("warning: playlist '{}': {}", pname, unavailable);
-            }
-            result.push((pname.to_string(), entry_hashes(&entries)));
-        }
-        result
+        resolve_playlist_hashes(&library, &playlists)?
     } else {
         let hashes = require_stdin_hashes_or_usage(&[
             "Usage: mdma search --artist CBL | mdma rekordbox export -",
@@ -368,16 +419,7 @@ pub(crate) fn export(args: RekordboxExportArgs, ctx: &Ctx) -> Result<()> {
         vec![("".to_string(), hashes)]
     };
 
-    // Union of all hashes, deduped while preserving first-occurrence order.
-    let mut seen: HashSet<ContentHash> = HashSet::new();
-    let mut all_hashes: Vec<ContentHash> = Vec::new();
-    for (_, hs) in &hashes_per_playlist {
-        for h in hs {
-            if seen.insert(h.clone()) {
-                all_hashes.push(h.clone());
-            }
-        }
-    }
+    let all_hashes = union_hashes(&hashes_per_playlist);
 
     if all_hashes.is_empty() {
         bail!("All specified playlists are empty.");
@@ -1361,6 +1403,79 @@ mod tests {
     // ── argv parsing ─────────────────────────────────────────────────────────────
 
     use crate::test_support::{parses, run_arg, usage_error};
+
+    // ── export tags (shared with `cdj stick`) ────────────────────────────────────
+
+    fn facts(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn export_tags_take_the_facts_in_the_rekordbox_order() {
+        let track = crate::test_support::track("abcd1234");
+        let tags = super::export_tags(
+            &track,
+            &facts(&[
+                ("RecordingYear", "2003"),
+                ("FullGenre", "Detroit Techno"),
+                ("Label", "L"),
+                ("Comment", "nice"),
+            ]),
+        );
+        assert_eq!(tags.year.as_deref(), Some("2003"));
+        assert_eq!(tags.genre.as_deref(), Some("Detroit Techno"));
+        assert_eq!(tags.label.as_deref(), Some("L"));
+        assert_eq!(tags.comment.as_deref(), Some("nice"));
+        // MainGenre beats FullGenre, Year beats RecordingYear.
+        let tags = super::export_tags(
+            &track,
+            &facts(&[
+                ("FullGenre", "Detroit Techno"),
+                ("MainGenre", "Techno"),
+                ("RecordingYear", "2003"),
+                ("Year", "2021"),
+            ]),
+        );
+        assert_eq!(tags.genre.as_deref(), Some("Techno"));
+        assert_eq!(tags.year.as_deref(), Some("2021"));
+    }
+
+    #[test]
+    fn export_tags_fall_back_to_what_the_node_projects_and_read_years() {
+        let mut track = crate::test_support::track("abcd1234");
+        track.genre = Some("House".into());
+        track.label = Some("Projected".into());
+        let tags = super::export_tags(&track, &[]);
+        assert_eq!(tags.genre.as_deref(), Some("House"));
+        assert_eq!(tags.label.as_deref(), Some("Projected"));
+        assert_eq!(tags.year_number(), None);
+        assert_eq!(tags.comment, None);
+        let year =
+            |value: &str| super::export_tags(&track, &facts(&[("Year", value)])).year_number();
+        assert_eq!(year("2025"), Some(2025));
+        assert_eq!(year("2019-05-02"), Some(2019));
+        assert_eq!(year("soon"), None);
+        assert_eq!(year(""), None);
+    }
+
+    #[test]
+    fn the_union_of_playlist_hashes_keeps_first_occurrences_in_order() {
+        let h = |s: &str| ContentHash::new(s);
+        let per_playlist = vec![
+            ("a".to_string(), vec![h("aaaa1111"), h("bbbb2222")]),
+            (
+                "b".to_string(),
+                vec![h("cccc3333"), h("bbbb2222"), h("aaaa1111")],
+            ),
+        ];
+        assert_eq!(
+            super::union_hashes(&per_playlist),
+            [h("aaaa1111"), h("bbbb2222"), h("cccc3333")]
+        );
+    }
 
     #[test]
     fn export_args_parser_reads_playlists_output_format_and_replace() {
