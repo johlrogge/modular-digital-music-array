@@ -430,6 +430,8 @@ class HostRequestError extends Error {
 
 - **The installed-packages list on Settings → Updates** gives every package tagged `mdma-plugin` an "Optional" badge.
   - The tag comes from the installed package's metadata, falling back to the synced index (the same whole-word `PLUGIN_TAG` rule as `packages.rs`).
+  - Installed tags, when present, decide; the index is consulted only when the installed package has none.
+  - Two `xbps-query -p tags -s mdma-plugin` runs (installed, index) serve the whole list, not one per package.
 - **No Remove button yet.** A package removed with xbps disappears from the menu at the next `extensions.refresh()`.
 
 ### 11. Testing
@@ -503,7 +505,7 @@ class HostRequestError extends Error {
 - **E2n:** the nav slot (`navLogic.js`, `navUi.js`; built, see "As built" below).
 - **E3:** packaging.
 - **E4:** the USB drives UI in mdma-usb, plus `usb_view`.
-- **E7:** the "Optional" badge on Updates.
+- **E7:** the "Optional" badge on Updates (built: `optional` on each `/api/packages` row, `packageBadge` in `logic.js`).
 
 These are the tester's goal. After them:
 - **E5:** CSP, right after E4.

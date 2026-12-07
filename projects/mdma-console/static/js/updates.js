@@ -5,7 +5,7 @@ import { emptyNote, failedNote } from "./lists.js";
 import { failure } from "./errors.js";
 import { refreshExtensions } from "./extensionsUi.js";
 import { followJob, lifetime } from "./poll.js";
-import { UPDATE_JOB, consoleChanged, installJob, jobBusy, jobName, packageRows, pendingFor, pluginRows, updateProgress, updatesSummary } from "./logic.js";
+import { UPDATE_JOB, consoleChanged, installJob, jobBusy, jobName, packageBadge, packageRows, pendingFor, pluginRows, updateProgress, updatesSummary } from "./logic.js";
 
 const UPDATE_POLL_MS = 1500;
 const UPDATE_SILENT_MS = 180000;
@@ -89,6 +89,7 @@ export function viewUpdates(root) {
           rows.map((r) =>
             h("div", { role: "listitem" }, [
               h("span", { class: "ttl" }, [r.name, h("small", { text: r.update ? r.version + " → " + r.update : r.version, "aria-label": r.update ? r.version + ", update to " + r.update : null })]),
+              ...(packageBadge(r) ? [h("span", { class: "pill", text: packageBadge(r) })] : []),
             ]),
           ),
         ),

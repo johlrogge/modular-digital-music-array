@@ -206,10 +206,17 @@ export function bandcampLine(status, error) {
 }
 
 /**
- * Rows for the Updates page from GET /api/packages: [{ name, version, update }].
+ * Rows for the Updates page from GET /api/packages: [{ name, version, update, optional }].
  * @param {ApiPackage[] | null | undefined} list
  */
-export const packageRows = (list) => (Array.isArray(list) ? list : []).map((p) => ({ name: p.name, version: p.version, update: p.update_version || null }));
+export const packageRows = (list) => (Array.isArray(list) ? list : []).map((p) => ({ name: p.name, version: p.version, update: p.update_version || null, optional: p.optional === true }));
+
+/**
+ * The badge an installed package row wears: "Optional" for a package tagged mdma-plugin (it is not
+ * part of provisioning), none ("") for the rest.
+ * @param {{ optional?: boolean }} row from packageRows
+ */
+export const packageBadge = (row) => (row.optional ? "Optional" : "");
 
 /**
  * Whether the console package on the node is another version than the console the page is from (a

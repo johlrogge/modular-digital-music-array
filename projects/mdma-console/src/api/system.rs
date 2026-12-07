@@ -460,6 +460,7 @@ mod tests {
             .map(|(name, version)| crate::packages::InstalledPackage {
                 name: crate::types::PackageName::new(name).unwrap(),
                 version: version.into(),
+                optional: false,
             })
             .collect();
         *state.updates.lock().await = updates
@@ -483,8 +484,8 @@ mod tests {
         assert_eq!(
             serde_json::to_value(super::package_views(&state).await).unwrap(),
             json!([
-                {"name": "mdma-console", "version": "0.41.0_1", "update_version": "0.42.0_1"},
-                {"name": "mdma-library", "version": "0.41.0_1", "update_version": null},
+                {"name": "mdma-console", "version": "0.41.0_1", "update_version": "0.42.0_1", "optional": false},
+                {"name": "mdma-library", "version": "0.41.0_1", "update_version": null, "optional": false},
             ])
         );
     }
@@ -499,8 +500,8 @@ mod tests {
         assert_eq!(
             serde_json::to_value(super::package_views(&state).await).unwrap(),
             json!([
-                {"name": "mdma-console", "version": "2", "update_version": null},
-                {"name": "mdma-library", "version": "1", "update_version": "2"},
+                {"name": "mdma-console", "version": "2", "update_version": null, "optional": false},
+                {"name": "mdma-library", "version": "1", "update_version": "2", "optional": false},
             ])
         );
     }

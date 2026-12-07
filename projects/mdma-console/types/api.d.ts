@@ -120,6 +120,8 @@ export interface ApiPackage {
   name: string;
   version: string;
   update_version?: string | null;
+  /** Tagged `mdma-plugin` (installed metadata, else the synced index). */
+  optional?: boolean;
 }
 
 /** An optional plugin of GET /api/plugins (packages.rs AvailablePlugin). */

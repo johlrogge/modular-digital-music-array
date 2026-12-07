@@ -150,6 +150,8 @@ struct PackageView {
     name: String,
     version: String,
     update_version: Option<String>,
+    /// Tagged `mdma-plugin`: not part of provisioning, installed from the Updates page.
+    optional: bool,
 }
 
 impl PackageView {
@@ -163,6 +165,7 @@ impl PackageView {
             name: pkg.name.to_string(),
             version: pkg.version.clone(),
             update_version: update.map(|u| u.new_version.clone()),
+            optional: pkg.optional,
         }
     }
 }
@@ -2281,11 +2284,24 @@ mod tests {
         let pkg = InstalledPackage {
             name: name("mdma-console"),
             version: "0.1.0".to_string(),
+            optional: false,
         };
         let view = PackageView::from_installed(&pkg, &[]);
         assert_eq!(view.name, "mdma-console");
         assert_eq!(view.version, "0.1.0");
         assert!(view.update_version.is_none());
+        assert!(!view.optional);
+    }
+
+    #[test]
+    fn package_view_carries_optional() {
+        let pkg = InstalledPackage {
+            name: name("mdma-usb"),
+            version: "0.1.0".to_string(),
+            optional: true,
+        };
+        let view = PackageView::from_installed(&pkg, &[]);
+        assert_eq!(serde_json::to_value(&view).unwrap()["optional"], true);
     }
 
     #[test]
@@ -2293,6 +2309,7 @@ mod tests {
         let pkg = InstalledPackage {
             name: name("mdma-console"),
             version: "0.1.0".to_string(),
+            optional: false,
         };
         let updates = vec![AvailableUpdate {
             name: name("mdma-console"),
@@ -2308,6 +2325,7 @@ mod tests {
         let pkg = InstalledPackage {
             name: name("mdma-console"),
             version: "0.2.0".to_string(),
+            optional: false,
         };
         let updates = vec![AvailableUpdate {
             name: name("mdma-console"),

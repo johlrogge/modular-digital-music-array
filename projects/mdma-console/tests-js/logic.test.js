@@ -1,5 +1,5 @@
 // Run with `just console-js-test`. Kept out of static/, which is all served.
-import { barTarget, appendOps, editOutcome, insertedCount, addedAndSkipped, speakerRows, metaLine, bandcampSummary, bandcampLine, uploadRows, ingestSummary, inboxFiles, isConverting, fileNote, canActOn, ingestedOne, doneRows, packageRows, consoleChanged, pluginRows, updatesSummary, updateProgress, UPDATE_JOB, installJob, jobName, jobBusy, pendingFor, shown, ownedLogEvent } from "../static/js/logic.js";
+import { barTarget, appendOps, editOutcome, insertedCount, addedAndSkipped, speakerRows, metaLine, bandcampSummary, bandcampLine, uploadRows, ingestSummary, inboxFiles, isConverting, fileNote, canActOn, ingestedOne, doneRows, packageRows, packageBadge, consoleChanged, pluginRows, updatesSummary, updateProgress, UPDATE_JOB, installJob, jobName, jobBusy, pendingFor, shown, ownedLogEvent } from "../static/js/logic.js";
 import { trackComparator, sortTracks, albumOrder, groupAlbums, groupArtists, visiblePlaylists, removeAt, moveToNext, reorder, filterGroups, isNarrowedBy, rangeOn, RANGES, playlistRows, albumCovers, outputDown, isIdle, trackTitle, markLabel, fnv, initials, placeholderTrack, coverOf, coverUrlOf, artKey } from "../static/js/logic.js";
 
 import { fill } from "../static/js/core.js";
@@ -27,7 +27,12 @@ Deno.test("fill: an absent child is skipped, not rendered as the text \"null\" (
 
 Deno.test("package rows: a null update stays null, and the order is the node's", () => {
   const rows = packageRows([{ name: "mdma-console", version: "1", update_version: "2" }, { name: "mdma-library", version: "1", update_version: null }]);
-  eq(JSON.stringify(rows), JSON.stringify([{ name: "mdma-console", version: "1", update: "2" }, { name: "mdma-library", version: "1", update: null }]));
+  eq(JSON.stringify(rows), JSON.stringify([{ name: "mdma-console", version: "1", update: "2", optional: false }, { name: "mdma-library", version: "1", update: null, optional: false }]));
+});
+
+Deno.test("package badge: only an optional package says Optional", () => {
+  const rows = packageRows([{ name: "mdma-usb", version: "1", optional: true }, { name: "mdma-library", version: "1", optional: false }, { name: "old", version: "1" }, { name: "odd", version: "1", optional: "yes" }]);
+  eq(rows.map(packageBadge).join("|"), "Optional|||");
 });
 
 Deno.test("console changed: the package's version without its revision against the console the page came from", () => {
