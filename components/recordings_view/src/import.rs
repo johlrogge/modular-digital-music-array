@@ -18,7 +18,6 @@ use recordings_protocol::{
 };
 use serde::Serialize;
 use std::time::Duration;
-use storage_primitives::ByteSize;
 
 /// The commands the hints tell the user to run. A hint that is run as printed must reach the node
 /// the import is on, so the caller decides how a command names the node (the CLI repeats the
@@ -92,10 +91,7 @@ impl ImportCommand {
     }
 }
 
-/// A speed, as a size a second: `9 MB/s`.
-pub fn rate_text(bytes_per_second: f64) -> String {
-    format!("{}/s", ByteSize::new(bytes_per_second as u64))
-}
+pub use storage_primitives::rate_text;
 
 /// A time left or taken: `1h58m`, `12m05s`, `42s`.
 fn duration_text(seconds: u64) -> String {
