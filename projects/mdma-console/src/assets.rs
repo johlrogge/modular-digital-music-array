@@ -206,26 +206,9 @@ const ASSETS: &[Asset] = &[
 
 const IMMUTABLE: &str = "public, max-age=31536000, immutable";
 
-const FNV_OFFSET: u32 = 0x811c_9dc5;
-
-/// Fold `bytes` into a 32-bit FNV-1a state.
-fn fnv1a(mut hash: u32, bytes: &[u8]) -> u32 {
-    for &b in bytes {
-        hash ^= u32::from(b);
-        hash = hash.wrapping_mul(0x0100_0193);
-    }
-    hash
-}
-
 /// Hash of every asset's path, length and body, so renames and moved bytes change the tag too.
 fn tag_of(assets: &[Asset]) -> String {
-    let mut hash = FNV_OFFSET;
-    for a in assets {
-        hash = fnv1a(hash, a.path.as_bytes());
-        hash = fnv1a(hash, &(a.body.len() as u64).to_le_bytes());
-        hash = fnv1a(hash, a.body.as_bytes());
-    }
-    format!("{hash:08x}")
+    console_extension::tag_of(assets.iter().map(|a| (a.path, a.body.as_bytes())))
 }
 
 /// 8-hex content hash of all assets; the URL prefix that busts caches.
@@ -301,6 +284,7 @@ pub fn routes() -> Router<Arc<AppState>> {
 mod tests {
     use super::*;
     use crate::test_support::{get as get_path, get_with_encoding};
+    use console_extension::{check_imports, has_external_url};
     use std::collections::BTreeSet;
 
     /// Budgets are for what goes over the wire: gzipped bytes.
@@ -309,8 +293,6 @@ mod tests {
     // poll.js each pay their own gzip and import cost. Raised again, 92 to 184 KiB, on Joakim's decision
     // (2026-12-01, "double the JS budget") to make room for the recordings and devices views.
     const JS_BUDGET_GZ: usize = 184 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
-    /// The only external-looking URL allowed: the SVG namespace, which is an identifier, not a request.
-    const SVG_NS: &str = "http://www.w3.org/2000/svg";
 
     fn header_of(res: &Response, name: header::HeaderName) -> &str {
         res.headers()
@@ -347,100 +329,6 @@ mod tests {
             .collect()
     }
 
-    /// Specifiers of the static imports in a JS module (`import ... from "x"`, `import "x"`,
-    /// and `} from "x"` closing a multi-line import). The house style is double-quoted, static
-    /// and relative; anything this scan cannot see is an error rather than a silent miss:
-    /// single-quoted imports, `export ... from`, and dynamic `import(`.
-    fn scan_imports(js: &str) -> Result<Vec<String>, String> {
-        // Comment lines (JSDoc type imports among them) are not code.
-        let is_comment = |l: &str| {
-            let l = l.trim_start();
-            l.starts_with("//") || l.starts_with('*') || l.starts_with("/*")
-        };
-        if js.lines().any(|l| !is_comment(l) && l.contains("import(")) {
-            return Err("dynamic import() is not allowed".into());
-        }
-        let mut out = Vec::new();
-        for line in js.lines() {
-            let line = line.trim_start();
-            if (line.starts_with("export {") || line.starts_with("export *"))
-                && line.contains("from \"")
-            {
-                return Err(format!("re-export is not allowed: {line}"));
-            }
-            if !line.starts_with("import ") && !line.starts_with("} from ") {
-                continue;
-            }
-            if line.starts_with("import ") && line.ends_with('{') {
-                continue; // opens a multi-line import; the `} from "x"` line names the path
-            }
-            let spec = line
-                .find('"')
-                .and_then(|i| line[i + 1..].find('"').map(|j| &line[i + 1..i + 1 + j]));
-            match spec {
-                Some(s) => out.push(s.to_string()),
-                None => return Err(format!("import without a double-quoted path: {line}")),
-            }
-        }
-        Ok(out)
-    }
-
-    #[test]
-    fn import_scan_rejects_forms_it_cannot_follow() {
-        assert_eq!(
-            scan_imports("import { a } from \"./a.js\";\nimport \"./b.js\";").unwrap(),
-            ["./a.js", "./b.js"]
-        );
-        assert_eq!(
-            scan_imports("import {\n  a,\n} from \"./a.js\";").unwrap(),
-            ["./a.js"]
-        );
-        assert!(scan_imports("import { a } from './a.js';").is_err());
-        assert!(scan_imports("export { a } from \"./a.js\";").is_err());
-        assert!(scan_imports("export * from \"./a.js\";").is_err());
-        assert!(scan_imports("export * from \"./a.js\"").is_err());
-        assert!(scan_imports("export { a } from \"./a.js\"").is_err());
-        assert!(scan_imports("const m = await import(\"./a.js\");").is_err());
-        assert!(
-            scan_imports("x = 1; // import(\"./a.js\")\nconst m = import(\"./a.js\");").is_err()
-        );
-    }
-
-    #[test]
-    fn import_scan_ignores_type_imports_in_comments() {
-        let js = "/** @typedef {import(\"../../types/api.d.ts\").ApiTrack} Track */\n/**\n * @param {import(\"./x.js\").T} t\n */\n// import(\"./y.js\")\nimport { a } from \"./a.js\";";
-        assert_eq!(scan_imports(js).unwrap(), ["./a.js"]);
-    }
-
-    #[test]
-    fn import_scan_allows_exports_whose_text_says_from() {
-        assert!(scan_imports("export const x = () => \"a from b\";")
-            .unwrap()
-            .is_empty());
-        assert!(
-            scan_imports("export function f() {\n  return \"sent from \" + who;\n}")
-                .unwrap()
-                .is_empty()
-        );
-        assert!(scan_imports("export { plural };").unwrap().is_empty());
-    }
-
-    /// Resolve a relative import against the importing asset's path.
-    fn resolve(from: &str, spec: &str) -> String {
-        let mut parts: Vec<&str> = from.split('/').collect();
-        parts.pop();
-        for seg in spec.split('/') {
-            match seg {
-                "." => {}
-                ".." => {
-                    parts.pop();
-                }
-                s => parts.push(s),
-            }
-        }
-        parts.join("/")
-    }
-
     #[test]
     fn asset_tag_is_eight_hex_digits() {
         let tag = &*ASSET_TAG;
@@ -462,30 +350,6 @@ mod tests {
         }];
         assert_ne!(tag_of(&a), tag_of(&b));
         assert_eq!(tag_of(&a), tag_of(&a));
-    }
-
-    #[test]
-    fn asset_tag_changes_with_path_and_with_where_bytes_sit() {
-        let one = |path, body| Asset {
-            path,
-            content_type: JS,
-            body,
-        };
-        // Renamed file, same bytes.
-        assert_ne!(tag_of(&[one("a.js", "x")]), tag_of(&[one("b.js", "x")]));
-        // Same concatenated bytes, split differently between files.
-        assert_ne!(
-            tag_of(&[one("a.js", "xy"), one("b.js", "")]),
-            tag_of(&[one("a.js", "x"), one("b.js", "y")])
-        );
-    }
-
-    #[test]
-    fn fnv1a_matches_reference_vectors() {
-        assert_eq!(fnv1a(FNV_OFFSET, b""), 0x811c_9dc5);
-        assert_eq!(fnv1a(FNV_OFFSET, b"a"), 0xe40c_292c);
-        assert_eq!(fnv1a(FNV_OFFSET, b"foobar"), 0xbf9c_f968);
-        assert_eq!(fnv1a(fnv1a(FNV_OFFSET, b"foo"), b"bar"), 0xbf9c_f968);
     }
 
     #[test]
@@ -535,21 +399,8 @@ mod tests {
     fn js_imports_resolve_in_asset_table() {
         let mut checked = 0;
         for asset in ASSETS.iter().filter(|a| a.path.ends_with(".js")) {
-            let specs = scan_imports(asset.body).unwrap_or_else(|e| panic!("{}: {e}", asset.path));
-            for spec in specs {
-                assert!(
-                    spec.starts_with("./") || spec.starts_with("../"),
-                    "{}: import {spec} must be relative",
-                    asset.path
-                );
-                let target = resolve(asset.path, &spec);
-                assert!(
-                    find(&target).is_some(),
-                    "{}: import {spec} resolves to {target}, which is not an asset",
-                    asset.path
-                );
-                checked += 1;
-            }
+            checked += check_imports(asset.path, asset.body, |target| find(target).is_some())
+                .unwrap_or_else(|e| panic!("{}: {e}", asset.path));
         }
         assert!(checked >= 3, "import scan found only {checked} imports");
     }
@@ -568,14 +419,13 @@ mod tests {
             "https://github.com/${REPO}/releases",
         ];
         for (path, body) in everything {
-            let mut scrubbed = body.replace(SVG_NS, "");
-            if path == "js/cliLogic.js" {
-                for prefix in CLI_LINK_PREFIXES {
-                    scrubbed = scrubbed.replace(prefix, "");
-                }
-            }
+            let allowed = if path == "js/cliLogic.js" {
+                CLI_LINK_PREFIXES
+            } else {
+                &[]
+            };
             assert!(
-                !scrubbed.contains("http://") && !scrubbed.contains("https://"),
+                !has_external_url(body, allowed),
                 "{path} references an external URL"
             );
         }
