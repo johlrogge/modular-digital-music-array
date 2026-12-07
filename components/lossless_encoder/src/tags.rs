@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use audio_metadata::{read_tag, MetadataError};
+use audio_metadata::{bpm_text, key_text, read_tag, MetadataError};
 use lofty::error::ErrorKind;
 use lofty::{ItemKey, PictureType, Tag, TagExt, TagType};
 
@@ -42,14 +42,20 @@ pub(crate) struct PictureKey {
     data: Vec<u8>,
 }
 
-/// `tag` as Vorbis comments. ID3v2 `TBPM` is lofty's `IntegerBpm`, which has no
-/// Vorbis counterpart and would be dropped; Vorbis calls it `BPM`.
+/// `tag` as Vorbis comments. The BPM and key the tag states may sit under keys
+/// Vorbis has no counterpart for (ID3v2 `TBPM` is lofty's `IntegerBpm`; a `TXXX`
+/// frame described `BPM` or `KEY` is an unknown key) and would be dropped. They are
+/// found as the fact reader finds them and written as Vorbis `BPM` and
+/// `INITIALKEY`, which that reader understands.
 fn vorbis_view(mut tag: Tag) -> Tag {
-    let integer_bpm = tag.get_string(&ItemKey::IntegerBpm).map(str::to_owned);
+    let bpm = bpm_text(&tag).map(str::to_owned);
+    let key = key_text(&tag).map(str::to_owned);
     tag.re_map(TagType::VorbisComments);
-    if let Some(bpm) = integer_bpm {
-        if tag.get(&ItemKey::Bpm).is_none() {
-            tag.insert_text(ItemKey::Bpm, bpm);
+    for (item_key, text) in [(ItemKey::Bpm, bpm), (ItemKey::InitialKey, key)] {
+        if let Some(text) = text {
+            if tag.get(&item_key).is_none() {
+                tag.insert_text(item_key, text);
+            }
         }
     }
     tag

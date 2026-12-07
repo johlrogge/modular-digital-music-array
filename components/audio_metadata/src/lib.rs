@@ -202,23 +202,32 @@ pub fn extract_metadata(path: impl AsRef<Path>) -> Result<TrackMetadata, Metadat
         // `IntegerBpm`, Vorbis `BPM` is `Bpm`, `TKEY`/`INITIALKEY`/`KEY` are
         // `InitialKey`. The `Unknown` lookups stay for taggers that write custom
         // fields.
-        metadata.bpm = tag
-            .get_string(&ItemKey::Bpm)
-            .or_else(|| tag.get_string(&ItemKey::IntegerBpm))
-            .or_else(|| tag.get_string(&ItemKey::Unknown("BPM".to_string())))
-            .or_else(|| tag.get_string(&ItemKey::Unknown("TBPM".to_string())))
-            .and_then(|s| s.parse::<f32>().ok());
+        metadata.bpm = bpm_text(tag).and_then(|s| s.parse::<f32>().ok());
 
         // Key can be stored in different fields depending on the tagger
-        metadata.key = tag
-            .get_string(&ItemKey::InitialKey)
-            .or_else(|| tag.get_string(&ItemKey::Unknown("INITIALKEY".to_string())))
-            .or_else(|| tag.get_string(&ItemKey::Unknown("KEY".to_string())))
-            .or_else(|| tag.get_string(&ItemKey::Unknown("TKEY".to_string())))
-            .map(|s| s.to_string());
+        metadata.key = key_text(tag).map(|s| s.to_string());
     }
 
     Ok(metadata)
+}
+
+/// The BPM a tag states, as text, from any of the keys taggers use. The one
+/// lookup of [`extract_metadata`] and of the writers that must carry the BPM
+/// into another tag format.
+pub fn bpm_text(tag: &lofty::Tag) -> Option<&str> {
+    tag.get_string(&ItemKey::Bpm)
+        .or_else(|| tag.get_string(&ItemKey::IntegerBpm))
+        .or_else(|| tag.get_string(&ItemKey::Unknown("BPM".to_string())))
+        .or_else(|| tag.get_string(&ItemKey::Unknown("TBPM".to_string())))
+}
+
+/// The key a tag states, as text, from any of the keys taggers use. See
+/// [`bpm_text`].
+pub fn key_text(tag: &lofty::Tag) -> Option<&str> {
+    tag.get_string(&ItemKey::InitialKey)
+        .or_else(|| tag.get_string(&ItemKey::Unknown("INITIALKEY".to_string())))
+        .or_else(|| tag.get_string(&ItemKey::Unknown("KEY".to_string())))
+        .or_else(|| tag.get_string(&ItemKey::Unknown("TKEY".to_string())))
 }
 
 pub fn discover_all_fields(
