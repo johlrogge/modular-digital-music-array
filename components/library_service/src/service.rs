@@ -7428,22 +7428,20 @@ mod tests {
         assert_eq!(title.source.identity(), client_source().identity());
     }
 
-    /// A WAV whose ID3 chunk states a label as a `TXXX` frame (a field the tag
-    /// vocabulary reads from any container), ingested as the client of `p42`.
-    fn ingest_client_wav_with_txxx_label(service: &LibraryService) -> ContentHash {
-        use audio_fixtures::testkit::id3::{self, Id3Version};
-        let version = Id3Version::V24;
-        let frames = [id3::txxx_frame(version, "label", "Tagged Label")];
+    /// A FLAC whose Vorbis comments state a label (a field the tag vocabulary
+    /// reads from any container), ingested as the client of `p42`. (A WAV would be
+    /// queued for background conversion, not stored synchronously.)
+    fn ingest_client_flac_with_label_tag(service: &LibraryService) -> ContentHash {
         let inbox = service.music_dir.join("inbox");
         std::fs::create_dir_all(&inbox).unwrap();
-        let path = inbox.join("03 - Real Artist - Real Title.wav");
-        std::fs::write(
-            &path,
-            audio_fixtures::testkit::WavBuilder::new()
-                .trailing_chunk(b"id3 ", id3::tag(version, &frames))
-                .build(),
-        )
-        .unwrap();
+        let path = inbox.join("03 - Real Artist - Real Title.flac");
+        write_test_flac(&path, 3);
+        let status = std::process::Command::new("metaflac")
+            .arg("--set-tag=LABEL=Tagged Label")
+            .arg(&path)
+            .status()
+            .expect("metaflac runs");
+        assert!(status.success());
         service
             .ingest_file_internal(&path, Some(&client_source()), &client_facts())
             .unwrap()
@@ -7466,7 +7464,7 @@ mod tests {
     #[test]
     fn a_resync_does_not_override_a_user_edit_with_a_tag_field() {
         let (service, _metadata_dir, _acid) = make_empty_service();
-        let hash = ingest_client_wav_with_txxx_label(&service);
+        let hash = ingest_client_flac_with_label_tag(&service);
         assert_eq!(
             live_labels(&service, &hash)
                 .into_iter()
@@ -7489,7 +7487,7 @@ mod tests {
             layer: LayerName::Library,
         });
 
-        assert_eq!(ingest_client_wav_with_txxx_label(&service), hash);
+        assert_eq!(ingest_client_flac_with_label_tag(&service), hash);
         let labels = live_labels(&service, &hash);
         assert_eq!(labels.len(), 1, "no new Label fact: {labels:?}");
         assert_eq!(labels[0].0, "My Label");
