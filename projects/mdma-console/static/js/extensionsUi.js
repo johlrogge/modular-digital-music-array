@@ -2,8 +2,8 @@
 // `#/ext/<pkg>/<id>[/rest]` and what the Settings slot and About ask of them. The decisions are in
 // extensionsLogic.js and the loader in extensions.js; this wires them to the page.
 //
-// E2n (the nav slot) hooks in here: it subscribes with onExtensionsChange() and reads `extensions().list()`
-// (each entry's `contributes` and `parts.nav`), draws the entries and polls through the host's
+// The nav slot (navUi.js) hooks in here: it subscribes with onExtensionsChange() and reads `extensions().list()`
+// (each entry's `contributes`, `parts.nav` and `host`), draws the entries and polls through the host's
 // createPoller, which stops when the extension is dropped.
 import { api, confirmDlg, fill, h, icon, route, toast } from "./core.js";
 import { pageHead } from "./collections.js";

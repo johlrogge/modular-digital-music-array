@@ -122,7 +122,7 @@ export interface PageContext {
 /** What `init(host)` returns: parts keyed by contribution id. */
 export interface ExtensionParts {
   pages?: Record<string, (root: HTMLElement, ctx: PageContext) => void | (() => void)>;
-  nav?: Record<string, { status: () => Promise<NavStatus>; action?: (actionId: string, lineKey: string) => Promise<void> }>;
+  nav?: Record<string, { status: () => Promise<NavStatus>; action?: (actionId: string, lineKey: string, host: Host) => Promise<void> }>;
   panels?: Record<string, (el: HTMLElement, ctx: Record<string, any>) => void | (() => void)>;
 }
 
