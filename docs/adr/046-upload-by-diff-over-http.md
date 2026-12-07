@@ -1,0 +1,175 @@
+# ADR-046: Upload by diff over HTTP
+
+## Status
+
+Proposed, 2026-12-07. Points marked **Decided** are Joakim's (2026-12-07); the rest is the architect's proposal.
+
+- **Builds on:** ADR-010 (AudioHash), ADR-012 (PcmHash), ADR-013 (dedup, `Replaces`), ADR-020 (client-owned sources, `mdma`/`Upload`), ADR-037 (AIFF→FLAC, `EncodedFrom`, pending ingest), ADR-030 (local reads, one fold).
+- **Related:** ADR-016 (client-collected facts), ADR-035 (service-owned facts), #139 (console upload: 500 MiB batch limit, silent hang), #188/#190 (later auth work).
+
+## Context
+
+- `mdma upload FILE` (`projects/mdma-cli/src/transfer.rs`) runs `scp` with Joakim's key, as user `mdma`, with `StrictHostKeyChecking=no`, into `/music/inbox/`. It then sends `IngestFile` for each file, with writer `mdma`/`Upload` and the fact `Source("upload")`. It shows no progress and does no dedup, and a beta tester has no key.
+- Uploading a 100 GB library at 2.4 GHz takes 6–14 h (estimated at 2–5 MB/s; S0 measures it), and most of it is usually on the node already. Matching is tiered:
+  - unchanged file of any format: its ContentHash, or `EncodedFrom` for an AIFF stored as FLAC (`known_entity`, `components/library_service/src/service.rs`);
+  - retagged MP3/FLAC/WAV/M4A, or an AIFF stored as an AIFF blob: AudioHash, which skips tags;
+  - retagged AIFF that became FLAC: PcmHash only, and the client must decode to get it.
+- The console's `POST /upload` (`projects/mdma-console/src/main.rs`) buffers a whole multipart body in memory (500 MiB cap, #139).
+
+## Decision
+
+### 1. Command
+
+- `mdma upload <PATH>`. PATH is an audio file, a ZIP or a folder.
+  - A ZIP is extracted locally to a temporary folder beside the cache (not on a tmpfs), flat: only the audio, by file name, as the console unpacks it. Entry-count and unpacked-size limits keep a ZIP bomb out.
+  - A single file is a folder of one. Every input takes the same pipeline: scan → hash → KnownFiles → plan → upload new files → ingest → send retag facts.
+- **Decided:** no options for the storage path, the SSH user or the SSH key, and no SSH at all; HTTP to the node. The node comes from `MDMA_NODE`/`--node` as for every command.
+- `--dry-run` stops after the plan.
+- Hidden files and folders (`.DS_Store`, `._x`), which `InboxPath` rejects, are skipped without a word.
+- Names the inbox cannot hold are skipped and reported, checked with `InboxPath::new` itself (the node's rule):
+  - non-UTF-8 names;
+  - folders deeper than `InboxPath::MAX_DEPTH` (16, one constant shared by the node's inbox walk and the client); such a folder is not read.
+- Inbox path: `<folder name>/<path relative to PATH>`.
+- A symlinked file is the file, keyed by the path of the link; a symlinked folder is not followed.
+
+### 2. Local hash cache (**Decided:** OS cache dir, hashes only)
+
+- Location: `dirs::cache_dir()/mdma/upload-hashes.json`. It is written atomically (a temporary file renamed over it), readable by its owner only (0600), and is safe to delete. A file that cannot be read, or that another version wrote, is an empty cache.
+- Key: (absolute path, size, mtime in ns). The path is the scan's: canonical for the root, and the path of the link for a symlinked file.
+- Value: ContentHash, plus AudioHash v1 and PcmHash v1 when computed. Each hash carries its version prefix, so a new algorithm version misses the cache. A value that is no hash is a miss.
+- It holds paths and hashes only, never audio or tags. What a ZIP unpacks to is not cached.
+- Pruning: a scan forgets the entries under its own root that it did not find (deleted, moved, hidden). Entries outside the root stay, so an unplugged drive keeps its hashes.
+- Hashing runs in parallel (four readers), each file in one read: `audio_hash::hashes` parses the layout, then one sequential pass feeds every byte to the content hasher and the audio ranges to the audio hasher.
+
+### 3. Library request `KnownFiles`
+
+    KnownFiles { files: Vec<FileIdentity> }            // 1..=1000, else invalid request
+    FileIdentity { content: ContentHash, audio: Option<AudioHash>, pcm: Option<PcmHash> }
+    -> KnownFilesResult(Vec<FileMatch>)                 // same order as the request
+    enum FileMatch { New, Known { entity: ContentHash, by: MatchTier, state: TrackState, others: u32 } }
+    enum MatchTier { Content, EncodedFrom, Audio, Pcm }  // tried in this order, first hit wins
+    enum TrackState { Live, Deleted }
+
+- **Batching:** the client sends 1000 identities per request. A larger batch (or an empty one) is refused, so the reply stays bounded. A probe of one identity goes before the scan, so a node that predates `KnownFiles` fails at once, not after the hashing.
+- **One definition of "known":** ingest dedup and `KnownFiles` share one function for the Content and EncodedFrom tiers, `library_projection::known_content`. Hashes compare by their digest (prefix and case do not matter). The service's `known_entity` is a thin call of it under the tracks lock, and there is no second index of aliases.
+- **First hit wins:** the first tier that hits answers, whatever a later tier would say.
+- **Merged or replaced copies:** a hit that `Replaces` retired resolves along the lineage to the copy that is live now. `entity` is a live or a soft-deleted track. The exception is a lineage that cannot be followed (it leaves the index or loops, which `dedup unfinished` reports): the hit itself is then the answer, retired, at its own tier. A member with such a lineage is left out of an Audio or Pcm group. A fully retracted entity with no heir is `New`.
+- **Audio and Pcm tiers:** these can hit several entities (an ADR-013 group). `entity` is the newest live copy; a deleted copy only when the whole group is deleted; ties go to the lowest hash (the dedup listing's order, one comparator, `newest_first`). `others` counts the rest. The same sound twice on one track is one copy.
+- **Deleted:** a soft-deleted match (`deleted_at` set) is `state: Deleted`. **Decided:** the client skips it and reports it with its short hash and the hint `mdma library track restore`.
+- **Where it runs:** read-only. It is implemented as a read in `library_projection`, so the node and a client replica answer alike (one fold, ADR-030).
+  - Each request builds its content and alias maps (`ContentKeys`, the same keys ingest dedup asks through `known_content`) and its Audio→entity and Pcm→entity maps from `tracks`, once for all the files, and keeps nothing between requests.
+  - No long-lived index is added until a measurement shows it is needed.
+- **Classification:**
+  - `Content`/`EncodedFrom` = unchanged, skip;
+  - `Audio`/`Pcm` = retagged (§4);
+  - `New` = upload (§5).
+
+### 4. Retagged files: facts, not audio (**Decided:** no audio upload)
+
+- **Which tags:** exactly ADR-037's tag facts: Title, Artist, Album, TrackNumber, DiscNumber, Year, Bpm, Key, Genre, Comment and the catalog field.
+  - The client reads them with the same `tag_facts` code as ingest. `tag_facts` is moved to a small client-safe component, as `audio_format` was, never reimplemented.
+  - Not sent: file facts, name facts, encoder fields (file-derived, ADR-013), pictures, ItemId and Source.
+- **New or different** (**Decided**): protect manual changes, and treat values the node has never seen as correct in the uploaded file.
+  - For each tag attribute, a local value is sent only if the node has NEVER held it for that track: it appears in no fact for that attribute in the entity's history, current or superseded.
+  - A value the node held before and moved away from is not sent, because the node's change wins.
+  - A live value written by the user identity (`mdma`/`User`, a manual edit on the node) is never overwritten. It is reported as "kept node edit".
+  - The upload never retracts. A tag missing locally leaves the node's value alone.
+- **Release fields** (**Decided**): Album, AlbumArtist, TrackNumber and DiscNumber are sent on an Audio or Pcm match like the other tags. The plan and the dry run list them before anything is written.
+- **Provenance:** each fact is a `WriteFact` on the live entity with source `upload_source()` (`mdma`/`Upload`, ADR-020).
+  - The library folds facts by latest-wins and handles their lifecycle (merge, delete, retract) without interpreting them (ADR-035).
+  - `mdma fact retract --origin Upload` undoes them.
+- **Ambiguity:** two or more local files that resolve to the same entity get no facts, and they are reported. This covers the same audio on an album and on a compilation (ADR-010).
+- **Retagged AIFF:** until S5 a retagged AIFF has no PcmHash, so it is `New`. It uploads and becomes a duplicate that the ADR-013 scan offers to merge (ADR-037 §9).
+
+### 5. Console route `PUT /api/inbox/files/<rel>`
+
+- **Path:** `<rel>` must parse as `InboxPath` (400 otherwise). Its first bytes must sniff as ingestible audio through `audio_format::sniff` (415 otherwise). The route takes no ZIPs: the client extracts them.
+- **Required headers:**
+  - `Content-Length` (411 without it);
+  - `X-Content-Sha256` (lowercase hex; 400 without it).
+- **Limits:**
+  - a file larger than `UPLOAD_MAX_BYTES` (4 GiB) is refused with 413;
+  - a `Content-Length` that would leave less than 1 GiB free on `/music` is refused with 507.
+- **Streaming:** the body streams to `<dir>/.<name>.part` and is hashed as it arrives, never buffered. The leading dot hides the file from the inbox scan and from `InboxPath`.
+  - A second PUT to the same `<rel>` while one is in flight gets 409.
+- **Finish:** the received length must equal `Content-Length` and the SHA-256 must equal the header. Then the server fsyncs the file and does an atomic `rename` to the final name, and answers `201 {path}` with the final `InboxPath`.
+  - A final name that holds the same bytes answers 200 with that path (an idempotent retry).
+  - A different file under that name gets the next `unique_path` name, and the 201 names it.
+  - Nothing is ever overwritten.
+- **SHA mismatch:** the `.part` is deleted and the server answers `422 {error, expected, actual}`. The client restarts that file from byte 0, up to 2 retries, then reports it as failed. A mismatched file is never renamed and never ingested.
+- **Resume (S4):**
+  - `HEAD` answers 200 with `Content-Length` and `X-Content-Sha256` for a finished file, 200 with `X-Part-Length: n` for a partial, and 404 for nothing.
+  - The client resumes with `PUT` and `Content-Range: bytes n-(N-1)/N`.
+  - A sidecar `.<name>.part.sha256` stores the expected hash and total. A resume with a different hash or total, or with `n` ≠ the length of the `.part`, gets `416` with `Content-Range: bytes */have`. The server re-hashes the existing prefix before it appends.
+  - Before S4, a dropped connection deletes the `.part`. From S4 it is kept.
+  - The console's startup sweep removes `.part` files and sidecars older than 24 h.
+- **Auth:** none, the same as the console and the guest SMB share on the LAN.
+  - The new write surface: anyone on the LAN can write audio up to the cap into `/music/inbox`, never outside it (`InboxPath`), never over an existing file, and never past the free-space reserve.
+  - Auth is #188/#190's concern, and this route must be listed there.
+
+### 6. Ingest per file (**Decided:** ingest as soon as possible)
+
+- After each 201, the CLI sends `IngestFile { path, writer: upload_source(), facts: [Source("upload")] }`. Ingest overlaps the next upload.
+- **Outcomes:**
+  - `Success` reports the hash.
+  - `Pending` (an AIFF queued for conversion, ADR-037) counts as uploaded and is reported as "converting", without waiting.
+  - `Failure` leaves the file in the inbox, where the console shows it, and is reported.
+- The CLI states its own source (ADR-020), so the console route stays a pure file sink. The browser (S6) ingests through the existing `POST /api/inbox/ingest`.
+
+### 7. Progress
+
+All progress output goes to stderr.
+
+1. **Scan:** the number of files and bytes.
+2. **Hash:** files and bytes done out of the total, and cache hits.
+3. **Plan summary:** new (count and size), unchanged, retagged (with the facts to send), deleted on the node, the same file twice in one scan (counted once) and skipped. `--dry-run` lists each line with `--list`. The summary is the command's output (stdout), the progress is stderr. The "ambiguous" category (two files resolving to one entity) belongs to S3b with the retag facts; S2 says only that a retagged file's tags will be compared and sent in a later version.
+4. **Upload:** a bar on a TTY with bytes done and total, a moving-average MB/s and an ETA, plus one result line per file. Without a TTY, one line per file.
+5. **Final summary:** the exit status is non-zero if any file failed. Ctrl-C keeps the `.part` files for resume.
+
+### 8. Removing scp
+
+The following are removed:
+- `SshKeyArg`, `DEFAULT_SSH_KEY`, `ssh_key_option` and `expand_tilde_with`;
+- `--ssh-user`, `--inbox-dir` and the variables `MDMA_SSH_KEY`, `MDMA_SSH_USER` and `MDMA_INBOX_DIR`;
+- `scp_file`, `upload_host`, their tests and the help-row test.
+
+The console's `POST /upload` stays for the browser until S6, then moves onto the PUT route, which closes #139's 500 MiB limit.
+
+## Why
+
+- **Most bytes are already on the node.** Identity tiers the library already keeps turn hours into minutes, and one ask per 1000 files keeps the protocol cheap.
+- **Retags as facts.** Sending retags as facts keeps one blob per sound. The library keeps no upload-specific logic, and the facts stay undoable by their source.
+- **HTTP to the console.** The console is already the node's file surface. HTTP needs no keys or accounts, gives the client the byte counts for progress, and lets the server verify the content hash before anything enters the inbox.
+- **One pipeline** for a file, a ZIP and a folder means no special cases.
+
+## Alternatives considered
+
+- **SMB (guest share).** It does no dedup, gives no per-file ingest trigger, and progress depends on the OS. It stays available for manual copying.
+- **scp or rsync.** They need SSH keys, accounts and host-key handling. rsync diffs by path and mtime, not by audio identity, and has no node at the other end that knows about retags.
+- **AIFF→FLAC on the client.** It needs a local ffmpeg or flac. **Decided:** a future option.
+- **WebDAV.** It is a larger surface (PROPFIND, MOVE, locks) for one verb. The browser can use the same PUT route (S6).
+- **Uploading retagged files anyway** and leaving them to the dedup scan. Rejected by Joakim: it costs bandwidth and leaves duplicates to merge.
+
+## Consequences
+
+- **Protocol:** the library gains `KnownFiles`. Gateway, library and console redeploy together (ADR-004). A new CLI against an old node gets the upgrade message (ADR-016 §5).
+- **Ingest identity:** uploads keep the `mdma`/`Upload` source and `Source("upload")`.
+- **Retag facts** can change what an existing track shows. The plan and the dry-run list every attribute before anything is written.
+- **Disk:** the console now writes large files into `/music/inbox`, guarded by the size cap, the free-space reserve and the 24 h sweep of stale `.part` files.
+- **The client** grows `audio_hash` (S2) and, with `--pcm`, the PcmHash decoders (S5).
+
+## Phases
+
+- **S0:** measure SMB vs scp vs curl PUT on stage2 at 2.4 GHz. Record the MB/s here.
+- **S1:** `KnownFiles` in `library_projection` and the service, covering the tiers, the lineage redirect, Deleted and the 1000-file limit. Golden wire test.
+- **S2:** `mdma upload <PATH> --dry-run`: scan, parallel hashing, the cache and the plan summary.
+- **S3:** the PUT route (streaming, `.part`, SHA check, rename, limits, `InboxPath`), the CLI upload with progress and retries, ingest per file, and removal of scp.
+- **S3b:** retag facts (§4): extract `tag_facts`, send values the node has never held, with the User guard and the ambiguity rule, `WriteFact` with the upload source.
+- **S4:** resume (`HEAD`, `Content-Range`, sidecar, sweep) and `--jobs N`.
+- **S5:** `--pcm`: local PcmHash, so retagged AIFFs stored as FLAC match.
+- **S6:** "Upload a folder" in the console on the PUT route. `POST /upload` is retired.
+
+## Open questions
+
+1. **Hashing in the browser.** S6 needs a streaming SHA-256 in the browser (SubtleCrypto does not stream).
+2. **Batched writes.** Should retag facts move to a batched, validated `PushFacts` (ADR-016 §2.3) once its whitelist grows past marks?
