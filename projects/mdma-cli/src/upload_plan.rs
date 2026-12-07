@@ -16,18 +16,18 @@ use color_eyre::Result;
 use hicli::Success;
 use library_ipc_client::{CanonicalHash, ContentHash, FileIdentity};
 use library_scan::{
-    ask_known, hash_all, hash_file, plan, scan_folder, scan_single_file, HashCache, HashProgress,
-    Hashed, KeyScheme, Label, Links, Outcome, Planned, Scan, ScanFile, Summary,
+    ask_known, hash_all, hash_file, plan, scan_folder, scan_single_file, summary_lines, Audience,
+    HashCache, HashProgress, Hashed, KeyScheme, Label, Links, Outcome, Planned, Scan, ScanFile,
+    Summary,
 };
 use mdma_client::LibraryBackend;
-use recordings_view::duration::{duration_text, Precision};
-use recordings_view::rate_text;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
-use storage_primitives::ByteSize;
+use storage_primitives::{bytes_progress_text, ByteSize};
 use track_formatter::short_hash;
+use usb_view::files_text;
 
 /// Hashing is bound by the disk, so a few readers are enough.
 const HASH_WORKERS: usize = 4;
@@ -114,68 +114,23 @@ pub(crate) fn scan_input(
 
 /// `hashing 12/450 files  1.2 GB / 45.6 GB  85 MB/s  ~7m12s left  (31 from the cache)`.
 pub(crate) fn progress_text(progress: &HashProgress, elapsed: Duration) -> String {
+    let seconds = elapsed.as_secs_f64();
+    // (no speed is said before there is a measure of one)
+    let rate = if progress.bytes_read > 0 && seconds >= 1.0 {
+        progress.bytes_read as f64 / seconds
+    } else {
+        0.0
+    };
     let mut text = format!(
-        "hashing {}/{} files  {} / {}",
+        "hashing {}/{} files  {}",
         progress.files_done,
         progress.files_total,
-        ByteSize::new(progress.bytes_done),
-        ByteSize::new(progress.bytes_total),
+        bytes_progress_text(progress.bytes_done, progress.bytes_total, rate),
     );
-    let seconds = elapsed.as_secs_f64();
-    if progress.bytes_read > 0 && seconds >= 1.0 {
-        let rate = progress.bytes_read as f64 / seconds;
-        text.push_str(&format!("  {}", rate_text(rate)));
-        let left = progress.bytes_total.saturating_sub(progress.bytes_done);
-        if left > 0 {
-            let left_seconds = (left as f64 / rate).ceil() as u64;
-            text.push_str(&format!(
-                "  ~{} left",
-                duration_text(left_seconds, Precision::Minutes)
-            ));
-        }
-    }
     if progress.cache_hits > 0 {
         text.push_str(&format!("  ({} from the cache)", progress.cache_hits));
     }
     text
-}
-
-/// What is said of the plan.
-pub(crate) fn summary_lines(summary: &Summary) -> Vec<String> {
-    // (what could not be read and what cannot be held are one line)
-    let skipped = summary.unreadable + summary.unsupported;
-    let width = summary.total.files.max(skipped).to_string().len();
-    let there = summary.by_content + summary.converted;
-    let mut lines = vec![
-        format!(
-            "{:>width$} new ({})",
-            summary.new.files,
-            ByteSize::new(summary.new.bytes)
-        ),
-        format!(
-            "{there:>width$} already there ({} by content, {} converted from this original)",
-            summary.by_content, summary.converted
-        ),
-        format!(
-            "{:>width$} retagged (the audio is there under other tags; tags will be compared and sent as facts in a later version)",
-            summary.retagged
-        ),
-        format!(
-            "{:>width$} deleted on the node (skipped; `mdma library track restore` brings one back)",
-            summary.deleted
-        ),
-        format!("{skipped:>width$} unreadable or unsupported (skipped)"),
-    ];
-    if summary.twins > 0 {
-        lines.insert(
-            4,
-            format!(
-                "{:>width$} the same file as an earlier one here (counted once; see --list)",
-                summary.twins
-            ),
-        );
-    }
-    lines
 }
 
 /// One line of `--list`: what would happen to the file.
@@ -210,10 +165,6 @@ pub(crate) fn list_line(planned: &Planned) -> String {
 
 // ---------------------------------------------------------------------------------------------
 // The command
-
-fn files_text(count: usize) -> String {
-    format!("{count} file{}", if count == 1 { "" } else { "s" })
-}
 
 /// Hash with the progress said on stderr: a line rewritten on a terminal, and elsewhere
 /// now and then and once more, as a line, at the end.
@@ -318,7 +269,7 @@ pub(crate) fn dry_run_on(
     };
     if scan.files.is_empty() {
         say_skipped(out)?;
-        for line in summary_lines(&Summary::of(&[], scan)) {
+        for line in summary_lines(&Summary::of(&[], scan), Audience::Terminal) {
             writeln!(out, "{line}")?;
         }
         bail!("no audio files to upload in {}", path.display());
@@ -347,7 +298,7 @@ pub(crate) fn dry_run_on(
         }
         say_skipped(out)?;
     }
-    for line in summary_lines(&Summary::of(&planned, scan)) {
+    for line in summary_lines(&Summary::of(&planned, scan), Audience::Terminal) {
         writeln!(out, "{line}")?;
     }
     Ok(())
@@ -359,7 +310,7 @@ mod tests {
     use inbox_utils::{AudioFormat, Upload};
     use library_ipc_client::{FileMatch, MatchTier, TrackState};
     use library_scan::test_support::write;
-    use library_scan::{HashFailure, Tally};
+    use library_scan::HashFailure;
     use pretty_assertions::assert_eq;
     use std::io::{ErrorKind, Write};
 
@@ -510,38 +461,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_summary_says_every_kind_of_answer() {
-        let summary = Summary {
-            total: Tally {
-                files: 9,
-                bytes: 1_500_000_061,
-            },
-            new: Tally {
-                files: 2,
-                bytes: 1_500_000_000,
-            },
-            by_content: 1,
-            converted: 1,
-            retagged: 2,
-            deleted: 2,
-            twins: 0,
-            // two that could not be read and one that cannot be held are one line
-            unreadable: 2,
-            unsupported: 1,
-            cancelled: 0,
-        };
-        assert_eq!(
-            summary_lines(&summary),
-            vec![
-                "2 new (1.5 GB)",
-                "2 already there (1 by content, 1 converted from this original)",
-                "2 retagged (the audio is there under other tags; tags will be compared and sent as facts in a later version)",
-                "2 deleted on the node (skipped; `mdma library track restore` brings one back)",
-                "3 unreadable or unsupported (skipped)",
-            ]
-        );
-    }
+    // (the words of the summary are tested where they live, in `library_scan`)
 
     #[test]
     fn the_summary_counts_twins_before_the_skipped_line() {
@@ -556,7 +476,7 @@ mod tests {
                 },
             ),
         ];
-        let lines = summary_lines(&Summary::of(&planned, &Scan::default()));
+        let lines = summary_lines(&Summary::of(&planned, &Scan::default()), Audience::Terminal);
         assert_eq!(
             lines.last().unwrap(),
             "0 unreadable or unsupported (skipped)"

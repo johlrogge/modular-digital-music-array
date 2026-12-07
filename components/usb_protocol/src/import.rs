@@ -50,6 +50,10 @@ pub enum ImportRequest {
     Cancel,
     /// How it goes: the status of the running or the last job, if there is one.
     Status,
+    /// The person has seen how job `job` ended: its status is marked `acknowledged`, so that a
+    /// client stops asking for attention. Memory only, never the drive. Refused as `Stale` when
+    /// `job` is not the last job or it is not over yet. Answered with the status.
+    Dismiss { job: u64 },
 }
 
 /// How far an import has come. `Planned` is the one phase where nothing runs: the plan waits to
@@ -197,6 +201,14 @@ pub struct UsbImportStatus {
     pub failures: Vec<FileFailure>,
     /// Why it failed, when the phase is `Failed`.
     pub error: Option<String>,
+    /// Which job this is: the node's number for it, new at every plan, so that a client can tell
+    /// a new job that looks like the last from the last (`Dismiss` names it). 0 from a node from
+    /// before it existed.
+    #[serde(default)]
+    pub job: u64,
+    /// The person has seen how the job ended (`Dismiss`).
+    #[serde(default)]
+    pub acknowledged: bool,
 }
 
 /// Why a request was refused.
@@ -227,9 +239,14 @@ pub enum ImportRefusal {
 // A status is the answer almost always: boxing it would only add a hop at every use.
 #[allow(clippy::large_enum_variant)]
 pub enum ImportResponse {
-    /// The job as it is now; `None` when there has been none.
+    /// The job as it is now; `None` when there has been none. `lines` is what to say of it, in the
+    /// words the CLI uses for a screen (`usb_view::status_lines`): the plan while it waits, the
+    /// progress while it runs, how it ended after. It is worked out for the answer and not part of
+    /// the job; an answer from a node from before it has none.
     Status {
         status: Option<UsbImportStatus>,
+        #[serde(default)]
+        lines: Vec<String>,
     },
     Refused {
         error: ImportRefusal,
@@ -288,7 +305,50 @@ mod tests {
                 reason: "changed since it was scanned".into(),
             }],
             error: None,
+            job: 4,
+            acknowledged: false,
         }
+    }
+
+    #[test]
+    fn an_answer_from_before_job_lines_and_acknowledged_existed_reads_with_none() {
+        // a status without `job` and `acknowledged`
+        let mut json = serde_json::to_value(status(ImportPhase::Failed)).unwrap();
+        let object = json.as_object_mut().unwrap();
+        object.remove("job");
+        object.remove("acknowledged");
+        let old: UsbImportStatus = serde_json::from_value(json).unwrap();
+        assert_eq!((old.job, old.acknowledged), (0, false));
+        // an answer without `lines`
+        let answer: ImportResponse =
+            serde_json::from_str(r#"{"op":"Status","status":null}"#).unwrap();
+        assert_eq!(
+            answer,
+            ImportResponse::Status {
+                status: None,
+                lines: vec![]
+            }
+        );
+        // and a new answer read by the field names it is written with
+        let json = serde_json::to_value(ImportResponse::Status {
+            status: Some(status(ImportPhase::Copying)),
+            lines: vec!["copying 3/9 files".into()],
+        })
+        .unwrap();
+        assert_eq!(json["lines"], serde_json::json!(["copying 3/9 files"]));
+        assert_eq!(json["status"]["job"], 4);
+        assert!(json["status"].get("lines").is_none(), "{json}");
+    }
+
+    #[test]
+    fn a_dismiss_travels_as_an_op_tagged_request() {
+        let request = ImportRequest::Dismiss { job: 4 };
+        let json = serde_json::to_string(&request).unwrap();
+        assert_eq!(json, r#"{"op":"Dismiss","job":4}"#);
+        assert_eq!(
+            serde_json::from_str::<ImportRequest>(&json).unwrap(),
+            request
+        );
     }
 
     #[test]
@@ -339,6 +399,7 @@ mod tests {
         ] {
             let answer = ImportResponse::Status {
                 status: Some(status(phase)),
+                lines: vec!["a line".into()],
             };
             let json = serde_json::to_string(&answer).unwrap();
             assert!(
@@ -350,9 +411,12 @@ mod tests {
                 answer
             );
         }
-        let none = ImportResponse::Status { status: None };
+        let none = ImportResponse::Status {
+            status: None,
+            lines: vec![],
+        };
         let json = serde_json::to_string(&none).unwrap();
-        assert_eq!(json, r#"{"op":"Status","status":null}"#);
+        assert_eq!(json, r#"{"op":"Status","status":null,"lines":[]}"#);
         assert_eq!(serde_json::from_str::<ImportResponse>(&json).unwrap(), none);
     }
 

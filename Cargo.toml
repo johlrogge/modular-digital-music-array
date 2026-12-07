@@ -75,6 +75,7 @@ members = [
     "components/track_formatter",
     "components/track_matcher",
     "components/usb_protocol",
+    "components/usb_view",
     "components/wav_parts",
     "components/waveform",
     "components/wifi_config",
@@ -184,6 +185,7 @@ take-store = { path = "components/take_store" }
 track-formatter = { path = "components/track_formatter" }
 track-matcher = { path = "components/track_matcher" }
 usb-protocol = { path = "components/usb_protocol" }
+usb-view = { path = "components/usb_view" }
 wav-parts = { path = "components/wav_parts" }
 waveform = { path = "components/waveform" }
 wifi-config = { path = "components/wifi_config" }

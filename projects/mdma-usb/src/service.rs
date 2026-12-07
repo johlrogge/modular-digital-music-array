@@ -636,14 +636,12 @@ mod tests {
             SourceResponse::Import(response) => response,
             other => panic!("expected Import, got {other:?}"),
         };
-        assert_eq!(
-            import(ImportRequest::Status),
-            ImportResponse::Status { status: None }
-        );
-        assert_eq!(
-            import(ImportRequest::Cancel),
-            ImportResponse::Status { status: None }
-        );
+        let nothing = ImportResponse::Status {
+            status: None,
+            lines: vec![],
+        };
+        assert_eq!(import(ImportRequest::Status), nothing);
+        assert_eq!(import(ImportRequest::Cancel), nothing);
         // A drive that is not attached is a refusal that says so, not a dropped request.
         assert!(matches!(
             import(ImportRequest::Plan {
@@ -1083,6 +1081,27 @@ mod tests {
                 status: ImportStatus::Idle
             }
         );
+    }
+
+    #[test]
+    fn the_polls_of_the_console_are_answered_from_memory_and_touch_no_hardware() {
+        // ADR-049 section 3.1: the drives entry asks `ListDevices` every 10 s (2 s while busy)
+        // and the import `Status`. Neither may spawn, mount or read the medium.
+        use usb_protocol::ImportRequest;
+        let rig = rig();
+        let _card = plugged_card(&rig);
+        rig.mounts.hardware().clear_log();
+        for _ in 0..5 {
+            assert!(matches!(
+                rig.devices(DevicesRequest::ListDevices),
+                DevicesResponse::Devices { devices } if devices.len() == 1
+            ));
+            assert!(matches!(
+                rig.ask(&SourceRequest::Import(ImportRequest::Status)),
+                SourceResponse::Import(_)
+            ));
+        }
+        assert_eq!(rig.mounts.hardware().log(), Vec::<String>::new());
     }
 
     #[test]

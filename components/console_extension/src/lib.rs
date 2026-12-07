@@ -9,7 +9,8 @@ mod scan;
 mod tag;
 
 pub use load::{
-    load, load_as, validate, validate_dir, Broken, Extension, Problem, MANIFEST_FILE, MAX_BYTES,
+    load, load_as, validate, validate_dir, validate_source_dir, Broken, Extension, Problem,
+    MANIFEST_FILE, MAX_BYTES,
 };
 pub use manifest::{
     is_module_name, BadId, BadModuleName, Contribution, HostApi, Id, Manifest, ManifestError,

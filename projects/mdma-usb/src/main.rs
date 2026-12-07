@@ -5,6 +5,8 @@ use std::sync::Arc;
 
 mod adopt;
 mod bin;
+#[cfg(test)]
+mod console_part;
 mod drive_import;
 mod exclusion;
 mod handlers;

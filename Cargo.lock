@@ -5865,6 +5865,7 @@ dependencies = [
  "pretty_assertions",
  "serde",
  "serde_json",
+ "storage_primitives",
  "tempfile",
  "thiserror 1.0.69",
 ]
@@ -6412,6 +6413,7 @@ dependencies = [
  "track-matcher",
  "unicode-normalization",
  "usb-protocol",
+ "usb-view",
  "uuid",
  "waveform",
  "zip",
@@ -6595,6 +6597,7 @@ dependencies = [
  "chrono",
  "clap",
  "color-eyre",
+ "console-extension",
  "cover-store",
  "device-registry",
  "libc",
@@ -6631,6 +6634,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "usb-protocol",
+ "usb-view",
  "uuid",
  "wav-parts",
 ]
@@ -10816,6 +10820,17 @@ dependencies = [
  "serde_json",
  "thiserror 1.0.69",
  "uuid",
+]
+
+[[package]]
+name = "usb-view"
+version = "0.55.0"
+dependencies = [
+ "library-scan",
+ "pretty_assertions",
+ "removable-media",
+ "storage_primitives",
+ "usb-protocol",
 ]
 
 [[package]]

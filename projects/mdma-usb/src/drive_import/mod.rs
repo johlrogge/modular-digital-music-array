@@ -317,6 +317,7 @@ impl<H: Hardware + 'static> DriveImporter<H> {
             ImportRequest::Start { device, plan_id } => self.core.start(&device, plan_id),
             ImportRequest::Cancel => self.core.cancel(),
             ImportRequest::Status => self.core.status_response(),
+            ImportRequest::Dismiss { job } => self.core.dismiss(job),
         }
     }
 }
@@ -332,9 +333,39 @@ impl<H: Hardware + 'static> Core<H> {
         }
     }
 
+    /// The job as it is, with its words: what is said is worked out here, from what is in memory
+    /// (a poll of this must not touch the drive), so it is always as current as the status, and
+    /// is not part of the state.
     fn status_response(&self) -> ImportResponse {
-        ImportResponse::Status {
-            status: self.state().status.clone(),
+        let status = self.state().status.clone();
+        let lines = status
+            .as_ref()
+            .map(usb_view::status_lines)
+            .unwrap_or_default();
+        ImportResponse::Status { status, lines }
+    }
+
+    /// The person has seen how job `job` ended: say so in the status, so that every client stops
+    /// asking for attention. Memory only; a job that is not the last, or is not over, is `Stale`.
+    fn dismiss(&self, job: u64) -> ImportResponse {
+        let refusal = {
+            let mut state = self.state();
+            match state.status.as_mut() {
+                Some(status) if status.job == job && status.phase.is_over() => {
+                    status.acknowledged = true;
+                    None
+                }
+                Some(status) if status.job == job => Some(format!("job {job} is not over yet")),
+                Some(status) => Some(format!(
+                    "job {job} is not the last job ({}); look again",
+                    status.job
+                )),
+                None => Some(format!("there is no job {job} to dismiss")),
+            }
+        };
+        match refusal {
+            None => self.status_response(),
+            Some(message) => refused(ImportRefusal::Stale { message }),
         }
     }
 
@@ -372,6 +403,8 @@ impl<H: Hardware + 'static> Core<H> {
                 failed: 0,
                 failures: Vec::new(),
                 error: None,
+                job: state.last_plan,
+                acknowledged: false,
             });
             (Arc::clone(&state.cancel), id, state.held.take())
         };

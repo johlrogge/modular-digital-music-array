@@ -9,17 +9,14 @@
 //! What is said of the plan is the upload's words (`mdma upload --dry-run`).
 
 use crate::import_view::{LiveKey, Output, Sleeper};
-use crate::upload_plan::summary_lines;
 use color_eyre::eyre::eyre;
 use hicli::Success;
-use library_scan::Summary;
 use mdma_client::{SourceClient, SourceName};
-use recordings_view::duration::{duration_text, Precision};
-use recordings_view::rate_text;
 use source_protocol::{ImportRequest, ImportResponse, SourceRequest, SourceResponse};
 use std::time::Duration;
 use storage_primitives::ByteSize;
-use usb_protocol::{DeviceRef, ImportPhase, ImportPlan, ImportSummary, Skipped, UsbImportStatus};
+use usb_protocol::{DeviceRef, ImportPhase, UsbImportStatus};
+use usb_view::{files_text, finished_lines, plan_lines, progress_line, Audience};
 
 /// How often the node is asked how the job goes.
 const POLL: Duration = Duration::from_secs(1);
@@ -28,9 +25,6 @@ const POLL: Duration = Duration::from_secs(1);
 fn detached() -> Success {
     Success::code(130)
 }
-
-/// How many files of each kind that are left out the plan names (the node says up to 200).
-const NAMED: usize = 10;
 
 /// The node, as an import needs it.
 pub(crate) trait Node {
@@ -62,204 +56,13 @@ fn status_of(node: &dyn Node, request: ImportRequest) -> color_eyre::Result<UsbI
     match node.ask(request)? {
         ImportResponse::Status {
             status: Some(status),
+            ..
         } => Ok(status),
-        ImportResponse::Status { status: None } => Err(eyre!(
+        ImportResponse::Status { status: None, .. } => Err(eyre!(
             "the node has no import to report (was its USB service restarted?)"
         )),
         ImportResponse::Refused { error } => Err(eyre!("{error}")),
     }
-}
-
-// ---------------------------------------------------------------------------------------------
-// Words
-
-fn files_text(count: usize) -> String {
-    format!("{count} file{}", if count == 1 { "" } else { "s" })
-}
-
-/// `1.2 GB / 45.6 GB  85 MB/s  ~7m12s left`: how far the bytes are, and how fast.
-fn bytes_text(done: u64, total: u64, per_second: u64) -> String {
-    let mut text = format!("{} / {}", ByteSize::new(done), ByteSize::new(total));
-    if per_second > 0 {
-        text.push_str(&format!("  {}", rate_text(per_second as f64)));
-        let left = total.saturating_sub(done);
-        if left > 0 {
-            let seconds = (left as f64 / per_second as f64).ceil() as u64;
-            text.push_str(&format!(
-                "  ~{} left",
-                duration_text(seconds, Precision::Minutes)
-            ));
-        }
-    }
-    text
-}
-
-/// The line that says how the job goes now.
-pub(crate) fn progress_line(status: &UsbImportStatus) -> String {
-    let p = &status.progress;
-    match status.phase {
-        ImportPhase::Mounting => format!("mounting {}...", status.device),
-        ImportPhase::Scanning => format!("looking for music on {}...", status.device),
-        ImportPhase::Hashing => {
-            let mut text = format!(
-                "hashing {}/{} files  {}",
-                p.files_done,
-                p.files_total,
-                bytes_text(p.bytes_done, p.bytes_total, p.bytes_per_sec)
-            );
-            if p.cache_hits > 0 {
-                text.push_str(&format!("  ({} from the cache)", p.cache_hits));
-            }
-            text
-        }
-        ImportPhase::Copying => {
-            let mut text = format!(
-                "copying {}/{} files  {}",
-                p.files_done,
-                p.files_total,
-                bytes_text(p.bytes_done, p.bytes_total, p.bytes_per_sec)
-            );
-            if let Some(current) = &p.current {
-                text.push_str(&format!("  {current}"));
-            }
-            if p.converting > 0 {
-                text.push_str(&format!("  ({} converting to FLAC)", p.converting));
-            }
-            text
-        }
-        phase => phase.to_string(),
-    }
-}
-
-/// The wire summary as the upload's: so that its words say it.
-fn upload_summary(summary: &ImportSummary) -> Summary {
-    let tally = |t: usb_protocol::Tally| library_scan::Tally {
-        files: t.files,
-        bytes: t.bytes,
-    };
-    // No `..`: a field added on either side does not compile until both are taught it.
-    let ImportSummary {
-        total,
-        new,
-        by_content,
-        converted,
-        retagged,
-        deleted,
-        twins,
-        unreadable,
-        unsupported,
-        cancelled,
-    } = *summary;
-    Summary {
-        total: tally(total),
-        new: tally(new),
-        by_content,
-        converted,
-        retagged,
-        deleted,
-        twins,
-        unreadable,
-        unsupported,
-        cancelled,
-    }
-}
-
-fn skipped_lines(skipped: &[Skipped], count: usize) -> Vec<String> {
-    let mut lines: Vec<String> = skipped
-        .iter()
-        .take(NAMED)
-        .map(|s| format!("skipped   {}  ({})", s.name, s.reason))
-        .collect();
-    if count > lines.len() {
-        lines.push(format!(
-            "          ... and {} more not named",
-            count - lines.len()
-        ));
-    }
-    lines
-}
-
-/// What to do about files the node could not read, in the words of someone at a Mac.
-fn unreadable_hints(unreadable: &[Skipped]) -> Vec<String> {
-    let mut hints = Vec::new();
-    if unreadable
-        .iter()
-        .any(|s| s.reason.to_lowercase().contains("permission denied"))
-    {
-        hints.push(
-            "Some files are closed to the node (permission denied). A drive from a Mac: in Finder \
-             select the drive, Get Info, Sharing & Permissions, set everyone to Read only, then \
-             apply that to the enclosed items, and import again."
-                .to_string(),
-        );
-    }
-    if unreadable.iter().any(|s| s.reason.contains("compressed")) {
-        hints.push(
-            "A file of no bytes on a Mac drive is a compressed macOS file; the node cannot read \
-             it. Copy it again from the Mac (or over the network drive) as a plain file."
-                .to_string(),
-        );
-    }
-    hints
-}
-
-/// What the plan says: where the files come from, what is new, and what is left out and why.
-pub(crate) fn plan_lines(status: &UsbImportStatus, plan: &ImportPlan) -> Vec<String> {
-    let mut lines = Vec::new();
-    if let Some(note) = &status.note {
-        lines.push(note.clone());
-    }
-    lines.push(format!(
-        "{} (usb/{} in the inbox): {} of audio",
-        status.device,
-        status.label,
-        files_text(plan.summary.total.files)
-    ));
-    lines.extend(summary_lines(&upload_summary(&plan.summary)));
-    lines.extend(skipped_lines(&plan.unsupported, plan.summary.unsupported));
-    lines.extend(skipped_lines(&plan.unreadable, plan.summary.unreadable));
-    lines.extend(unreadable_hints(&plan.unreadable));
-    lines
-}
-
-/// How the import ended.
-pub(crate) fn finished_lines(status: &UsbImportStatus) -> Vec<String> {
-    let mut lines = Vec::new();
-    match status.phase {
-        ImportPhase::Done => {
-            lines.push(format!(
-                "Imported {} from {}. Done - you can unplug {}.",
-                files_text(status.imported),
-                status.device,
-                status.label
-            ));
-            if status.progress.converting > 0 {
-                lines.push(format!(
-                    "{} being converted to FLAC by the library in the background.",
-                    files_text(status.progress.converting)
-                ));
-            }
-        }
-        ImportPhase::Cancelled => lines.push(format!(
-            "Stopped: {} imported before the stop; nothing half-copied is left. Run the command \
-             again to import the rest.",
-            files_text(status.imported)
-        )),
-        _ => {}
-    }
-    if status.failed > 0 {
-        lines.push(format!("{} not imported:", files_text(status.failed)));
-        for failure in status.failures.iter().take(NAMED) {
-            lines.push(format!("  {}: {}", failure.name, failure.reason));
-        }
-        if status.failed > NAMED {
-            lines.push(format!("  ... and {} more", status.failed - NAMED));
-        }
-        lines.push(
-            "Run the command again to retry them; what is imported is not copied twice.".into(),
-        );
-    }
-    lines
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -348,7 +151,7 @@ pub(crate) fn run_with(
     let (Some(plan), Some(plan_id)) = (&planned.plan, planned.plan_id) else {
         return Err(eyre!("the node planned without saying what").into());
     };
-    plan_lines(&planned, plan)
+    plan_lines(&planned, plan, Audience::Terminal)
         .into_iter()
         .for_each(|line| out(Output::Line(line)));
 
@@ -417,7 +220,7 @@ pub(crate) fn run_with(
         Followed::Reached(status) => *status,
         Followed::Detached => return Ok(detached()),
     };
-    finished_lines(&ended)
+    finished_lines(&ended, Audience::Terminal)
         .into_iter()
         .for_each(|line| out(Output::Line(line)));
     match ended.phase {
@@ -436,7 +239,9 @@ mod tests {
     use removable_media::KernelName;
     use std::cell::RefCell;
     use std::collections::VecDeque;
-    use usb_protocol::{FileFailure, ImportProgress, ImportRefusal, PlanId, Tally};
+    use usb_protocol::{
+        FileFailure, ImportPlan, ImportProgress, ImportRefusal, ImportSummary, PlanId, Tally,
+    };
 
     /// A node that answers what it was told to, in order, and notes what it was asked.
     struct Scripted {
@@ -462,6 +267,7 @@ mod tests {
                     ImportRequest::Start { .. } => "start",
                     ImportRequest::Cancel => "cancel",
                     ImportRequest::Status => "status",
+                    ImportRequest::Dismiss { .. } => "dismiss",
                 })
                 .collect()
         }
@@ -510,6 +316,8 @@ mod tests {
             failed: 0,
             failures: vec![],
             error: None,
+            job: 1,
+            acknowledged: false,
         }
     }
 
@@ -539,12 +347,14 @@ mod tests {
                 plan: Some(plan_with(new_files, 15)),
                 ..status(ImportPhase::Planned)
             }),
+            lines: vec![],
         }
     }
 
     fn reply(status: UsbImportStatus) -> ImportResponse {
         ImportResponse::Status {
             status: Some(status),
+            lines: vec![],
         }
     }
 
@@ -891,65 +701,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn what_the_plan_leaves_out_is_named_with_the_way_out_for_a_mac() {
-        let mut plan = plan_with(1, 5);
-        plan.summary.unreadable = 1;
-        plan.unreadable = vec![Skipped {
-            name: "MUSIC/a.flac".into(),
-            reason: "Permission denied (os error 13)".into(),
-        }];
-        plan.summary.unsupported = 12;
-        plan.unsupported = (0..12)
-            .map(|n| Skipped {
-                name: format!("MUSIC/l{n}.flac"),
-                reason: "a link".into(),
-            })
-            .collect();
-        let lines = plan_lines(&status(ImportPhase::Planned), &plan).join("\n");
-        assert!(
-            lines.contains("skipped   MUSIC/a.flac  (Permission denied"),
-            "{lines}"
-        );
-        assert!(lines.contains("... and 2 more not named"), "{lines}");
-        assert!(lines.contains("Sharing & Permissions"), "{lines}");
-    }
-
-    #[test]
-    fn the_progress_line_says_how_far_and_how_fast() {
-        let hashing = UsbImportStatus {
-            progress: ImportProgress {
-                files_done: 3,
-                files_total: 9,
-                bytes_done: 30_000_000,
-                bytes_total: 90_000_000,
-                bytes_per_sec: 10_000_000,
-                cache_hits: 2,
-                ..ImportProgress::default()
-            },
-            ..status(ImportPhase::Hashing)
-        };
-        let line = progress_line(&hashing);
-        assert!(line.starts_with("hashing 3/9 files"), "{line}");
-        assert!(line.contains("left"), "{line}");
-        assert!(line.contains("(2 from the cache)"), "{line}");
-
-        let copying = UsbImportStatus {
-            progress: ImportProgress {
-                current: Some("MUSIC/a.flac".into()),
-                converting: 1,
-                ..ImportProgress::default()
-            },
-            ..status(ImportPhase::Copying)
-        };
-        let line = progress_line(&copying);
-        assert!(line.contains("MUSIC/a.flac"), "{line}");
-        assert!(line.contains("1 converting to FLAC"), "{line}");
-        assert_eq!(
-            progress_line(&status(ImportPhase::Mounting)),
-            "mounting sda2..."
-        );
-    }
+    // (what the plan leaves out and the progress line are tested with their words, in `usb_view`)
 
     #[test]
     fn the_commands_parse_and_the_help_names_what_they_take() {

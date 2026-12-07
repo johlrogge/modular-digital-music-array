@@ -100,13 +100,34 @@ pub fn validate_dir(dir: &Path, pkg: &str) -> Result<(), Broken> {
     }
 }
 
+/// [`validate_dir`] for a plugin's own source directory (`projects/<pkg>/console/`), which holds
+/// more than the package ships (`tests/`, notes). It reads exactly what the package selects
+/// (`scripts/package/lib-srcpkg.sh`, `console_extension_files`): the regular files of the
+/// directory itself named `extension.json` or `*.js`, ignoring every subdirectory and every other
+/// file. What is selected must pass as strictly as an installed extension: a name the loader
+/// refuses (`a.b.js`) or a symlink named `*.js` fails, and the same checks run on the snapshot.
+pub fn validate_source_dir(dir: &Path, pkg: &str) -> Result<(), Broken> {
+    let Ok(name) = PkgName::try_from(pkg) else {
+        return Err(Broken {
+            pkg: pkg.to_string(),
+            problem: Problem::BadPackageName(pkg.to_string()),
+        });
+    };
+    let broken = |problem| Broken {
+        pkg: name.to_string(),
+        problem,
+    };
+    let files = read_files(dir, Selection::Shipped).map_err(broken)?;
+    check(&files).map(|_| ()).map_err(broken)
+}
+
 /// Load the extension in `dir` as package `pkg`.
 pub fn load_as(pkg: &PkgName, dir: &Path) -> Result<Extension, Broken> {
     let broken = |problem| Broken {
         pkg: pkg.to_string(),
         problem,
     };
-    let files = read_files(dir).map_err(broken)?;
+    let files = read_files(dir, Selection::Everything).map_err(broken)?;
     let manifest = check(&files).map_err(broken)?;
     let tag = Tag::of_snapshot(&files);
     Ok(Extension {
@@ -117,7 +138,18 @@ pub fn load_as(pkg: &PkgName, dir: &Path) -> Result<Extension, Broken> {
     })
 }
 
-fn read_files(dir: &Path) -> Result<BTreeMap<String, Vec<u8>>, Problem> {
+/// Which files of a directory are read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Selection {
+    /// Every entry is part of the extension, so anything else in the directory breaks it (an
+    /// installed extension).
+    Everything,
+    /// What the package would install from a source directory: regular files named
+    /// `extension.json` or `*.js`; the rest of the directory is not the extension's.
+    Shipped,
+}
+
+fn read_files(dir: &Path, selection: Selection) -> Result<BTreeMap<String, Vec<u8>>, Problem> {
     let unreadable = |e: std::io::Error| Problem::Unreadable(e.to_string());
     // The directory itself is not followed either.
     if std::fs::symlink_metadata(dir)
@@ -131,20 +163,28 @@ fn read_files(dir: &Path) -> Result<BTreeMap<String, Vec<u8>>, Problem> {
     for entry in std::fs::read_dir(dir).map_err(unreadable)? {
         let entry = entry.map_err(unreadable)?;
         let name = entry.file_name();
-        names.push(
-            name.to_str()
-                .map(str::to_string)
-                .ok_or_else(|| Problem::BadFileName(name.to_string_lossy().into_owned()))?,
-        );
+        match name.to_str() {
+            Some(name) => names.push(name.to_string()),
+            // (a name that is no text is not one the package selects either)
+            None if selection == Selection::Shipped => {}
+            None => return Err(Problem::BadFileName(name.to_string_lossy().into_owned())),
+        }
     }
     names.sort();
 
     let mut files = BTreeMap::new();
     let mut total = 0usize;
     for name in names {
+        if selection == Selection::Shipped && name != MANIFEST_FILE && !name.ends_with(".js") {
+            continue;
+        }
         let path = dir.join(&name);
         // symlink_metadata: a symlink is never followed, whatever it points at.
         let meta = std::fs::symlink_metadata(&path).map_err(unreadable)?;
+        // (`find -type f` skips a directory, or a device, that is named like a module)
+        if selection == Selection::Shipped && !meta.is_file() && !meta.file_type().is_symlink() {
+            continue;
+        }
         if !meta.is_file() {
             return Err(Problem::NotRegularFile(name));
         }
@@ -317,6 +357,88 @@ mod tests {
         );
         let err = validate_dir(&dir, "usb").unwrap_err();
         assert_eq!(err.problem, Problem::BadPackageName("usb".into()));
+    }
+
+    #[test]
+    fn a_source_directory_is_read_as_the_package_selects_and_no_more() {
+        let root = ext_dir(&[
+            ("extension.json", MANIFEST),
+            ("main.js", "import \"./helper.js\";"),
+            ("helper.js", "export const a = 1;"),
+            // what the package leaves out: notes, other files, any directory and what is in it
+            ("README.md", "# notes"),
+            ("data.json", "{}"),
+            ("notes \u{e9}.txt", ""),
+        ]);
+        let dir = root.path().join("mdma-test");
+        fs::create_dir(dir.join("tests")).unwrap();
+        fs::write(
+            dir.join("tests").join("x.test.js"),
+            "import \"../../x.js\";",
+        )
+        .unwrap();
+        fs::create_dir(dir.join("looks-like-a.js")).unwrap();
+        // where the strict loader refuses the same directory
+        assert!(matches!(
+            load(&dir).unwrap_err().problem,
+            Problem::NotRegularFile(_) | Problem::BadFileName(_)
+        ));
+        assert_eq!(validate_source_dir(&dir, "mdma-usb"), Ok(()));
+    }
+
+    #[test]
+    fn a_source_directory_is_checked_as_strictly_as_an_installed_one() {
+        let source = |extra: &[(&str, &str)]| {
+            let mut files = vec![("extension.json", MANIFEST), ("main.js", "")];
+            files.extend_from_slice(extra);
+            let root = ext_dir(&files);
+            let dir = root.path().join("mdma-test");
+            fs::create_dir(dir.join("tests")).unwrap();
+            (root, dir)
+        };
+        // a name the loader refuses
+        let (_root, dir) = source(&[("a.b.js", "")]);
+        assert_eq!(
+            validate_source_dir(&dir, "mdma-usb").unwrap_err().problem,
+            Problem::BadFileName("a.b.js".into())
+        );
+        // a symlink named like a module
+        let (_root, dir) = source(&[]);
+        std::os::unix::fs::symlink(dir.join("main.js"), dir.join("alias.js")).unwrap();
+        assert_eq!(
+            validate_source_dir(&dir, "mdma-usb").unwrap_err().problem,
+            Problem::NotRegularFile("alias.js".into())
+        );
+        // a symlinked manifest
+        let (_root, dir) = source(&[]);
+        fs::rename(dir.join("extension.json"), dir.join("real.txt")).unwrap();
+        std::os::unix::fs::symlink(dir.join("real.txt"), dir.join("extension.json")).unwrap();
+        assert_eq!(
+            validate_source_dir(&dir, "mdma-usb").unwrap_err().problem,
+            Problem::NotRegularFile("extension.json".into())
+        );
+        // the same checks on what is selected
+        let (_root, dir) = source(&[("other.js", "x = \"http://example.com\";")]);
+        assert_eq!(
+            validate_source_dir(&dir, "mdma-usb").unwrap_err().problem,
+            Problem::ExternalUrl("other.js".into())
+        );
+        let (_root, dir) = source(&[("other.js", "import \"./tests/x.js\";")]);
+        assert!(matches!(
+            validate_source_dir(&dir, "mdma-usb").unwrap_err().problem,
+            Problem::BadImport { .. }
+        ));
+        // a source directory with no manifest, or a package name that is none
+        let (_root, dir) = source(&[]);
+        fs::remove_file(dir.join("extension.json")).unwrap();
+        assert_eq!(
+            validate_source_dir(&dir, "mdma-usb").unwrap_err().problem,
+            Problem::MissingManifest
+        );
+        assert_eq!(
+            validate_source_dir(&dir, "usb").unwrap_err().problem,
+            Problem::BadPackageName("usb".into())
+        );
     }
 
     #[test]

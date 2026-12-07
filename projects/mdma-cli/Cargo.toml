@@ -58,6 +58,7 @@ recordings-protocol = { workspace = true }
 recordings-view = { workspace = true }
 removable-media = { workspace = true }
 usb-protocol = { workspace = true }
+usb-view = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 flate2 = "1"

@@ -424,7 +424,10 @@ class HostRequestError extends Error {
 - **Packaging:** `create-service-package.sh` copies `projects/<pkg>/console/{extension.json,*.js}` into `usr/share/mdma/console/extensions/<pkg>/`. Removing the package removes it.
   - Files are 0644 and directories 0755. The helpers (`console_dir_for`, `console_extension_files`, `install_console_extension`) live in `scripts/package/lib-srcpkg.sh`, shared with the verifier; `just console-ext-package-test` tests them on a fixture.
   - `pkg-verify-static` checks that every `projects/*/console/` belongs to a package (`void-packages/srcpkgs/<pkg>` exists). `pkg-verify` (needs the built packages, so CI) checks that the package holds the same file set with identical content and mode 0644, and its "nothing else is in the package" check knows the extension files.
-- **Validation in the plugin's own tests:** each plugin project runs a Rust `#[test]` that passes its `console/` directory through `console_extension::validate_dir(dir, "mdma-<pkg>")` (a `&str` front for `validate`).
+- **Validation in the plugin's own tests:** each plugin project runs a Rust `#[test]`, in a module of its own, that passes its source `console/` directory through `console_extension::validate_source_dir(dir, "mdma-<pkg>")`.
+  - It reads exactly what the package selects (`console_extension_files`): the regular files of the directory itself named `extension.json` or `*.js`. Every subdirectory (`tests/`), every other file and a name that is no text are ignored, as `find -type f` ignores them.
+  - What is selected is checked as strictly as an installed extension: a name the loader refuses (`a.b.js`) or a symlink named like a module fails (`symlink_metadata`), then the same snapshot, import and URL checks run.
+  - `load`, `load_as`, `validate` and `validate_dir` stay strict about the whole directory, as the console reads an installed one.
 - **JS recipes:** `just console-js-test` and `console-js-check` also cover `projects/*/console/` (`tests/*.test.js` and `*.js`). They are bash recipes with `nullglob`, so they work while no project has a `console/` directory.
 
 ### 10. Updates: optional plugins are marked (Decided)
@@ -505,12 +508,41 @@ class HostRequestError extends Error {
 - **E2:** the loader, the host object, the page and settings slots.
 - **E2n:** the nav slot (`navLogic.js`, `navUi.js`; built, see "As built" below).
 - **E3:** packaging (built: see section 9).
-- **E4:** the USB drives UI in mdma-usb, plus `usb_view`.
+- **E4:** the USB drives UI in mdma-usb, plus `usb_view` (built, see "As built: the Drives UI").
 - **E7:** the "Optional" badge on Updates (built: `optional` on each `/api/packages` row, `packageBadge` in `logic.js`).
 
 These are the tester's goal. After them:
 - **E5:** CSP, right after E4.
 - **E6:** the capture migration.
+
+### As built: the Drives UI (E4)
+
+- **`usb_view`** (`components/usb_view`, in both profiles and the root manifest) holds `plan_lines`, `progress_line`, `finished_lines`, `files_text` and a new `status_lines` (the plan while it waits, the progress while it runs, the result after). `mdma usb import` uses them, with its output unchanged and its exact-string tests kept.
+  - **Audience.** `plan_lines`, `finished_lines` and the upload's `summary_lines` take an `Audience` (`Terminal` or `Screen`, defined in `library_scan`, re-exported by `usb_view`). A terminal is told the commands: "see --list", `` `mdma library track restore` ``, "Run the command again". A screen is told none: those parentheticals are dropped and the words are "Import again". `status_lines` says the plan, the progress and the result to a `Screen`; a `usb_view` test pins that no screen line contains "command", "--" or a backtick.
+  - **Shared words moved down.** The upload's `summary_lines` is in `library_scan::words` (the CLI's `upload` and `usb_view` share it). `duration_text`/`Precision`, `rate_text` and the new `bytes_progress_text` (how far the bytes are, how fast, how long is left; the upload's hashing line and the import's progress line both use it) are in `storage_primitives`, so `usb_view` no longer depends on `recordings_view` (which re-exports them under their old paths). The upload's `files_text` is `usb_view`'s.
+- **Protocol (all additive, `#[serde(default)]`; an older node answers without them):**
+  - `UsbImportStatus` gained `job: u64`, the node's number for the job, new at every plan (a plan and its copy are one job; it is the plan counter), and `acknowledged: bool`.
+  - `ImportRequest::Dismiss { job }` marks the last job `acknowledged`. It is memory only: it touches no hardware and holds no job slot. A job that is not the last, one that is not over, or no job at all is refused as `Stale` (kind `conflict`). Answered with the status.
+  - The words for the job are not state: `ImportResponse::Status { status, lines }` carries them, worked out from the in-memory status for every answer that carries one (Plan, Start, Cancel, Dismiss, Status). The CLI ignores `lines` and is unchanged.
+  - Compatibility tests: an answer without `lines`, a status without `job` or `acknowledged`, and a request with `Dismiss` all read and write as above (`usb_protocol`).
+- **Poll cost, measured:** `ListDevices` is `DeviceTable::entries()` (a lock, a clone, `identify` over the registry in memory) and the import `Status` is a clone of the status under a lock. Neither spawns, mounts or reads the medium; two tests pin it (hardware log empty after five polls of each; a waiting plan holds no slot). Nothing was cached because nothing needed to be.
+- **Files** (`projects/mdma-usb/console/`): `extension.json` (as in section 2), `main.js` (`init(host)`), `drivesLogic.js` (pure: `drivesNavStatus`, `pageModel`, `outcomeOf`, `focusTarget`), `drivesApi.js` (requests, `perform`, `ejectByKey`, `createDrives`), `drivesPage.js` (the thin view). `tests/*.test.js` run under `just console-js-test` and use the console's `fakeHost.js` and `navLogic.js` (so a nav status the console would clamp fails there).
+- **Fixtures pin both sides.** `tests/fixtures/*.json` (a `DeviceEntry`, a card reader with no card, a `UsbImportStatus` running and one with a plan, and the two `SourceResponse` envelopes) are what the JS tests build every answer from. mdma-usb's `console_part` test reads each into the protocol type and writes it again, expecting the same JSON, so a field renamed on either side fails in both `cargo test` and `just console-js-test`.
+- **The nav status gives no `summary`:** the console words it from the lines ("Drives: connected MUSIC, Ready"). Its `empty` is "No drives".
+- **Sharing the node's answers.** `createDrives` makes one load at a time (the menu's poll, the page's poll and the actions all ask through it), keeps the last answer and when it came (reused for under a second by the menu), and tells the page of every answer it applies (`onLoaded`), so the page redraws on the menu's polls. An answer asked for before a fresher one came is dropped, not shown over it. The page's own poll and the look after an action always ask again; the page asks through `poller.poke()`, never a second fetch of its own.
+- **Dismiss is the node's.** A failed, or partly failed, outcome stays `attention` until `Dismiss { job }` marks the job `acknowledged`, which every open console then sees; a new job that fails the same way is another `job` and not acknowledged. Once seen, the page hides the error and the node's lines. The menu follows at its next poll, so after a dismiss on the page the rail can show the old state for up to one interval (2 s while busy, else the manifest's 10 s).
+- **Eject** is one function, `ejectByKey`, for the menu and the page: it looks at the node again before it decides whether a job still works on the drive (and so whether to ask), whatever was drawn a moment ago.
+- **Planning a drive while a plan waits on another** says so in a note on the drive and asks first (`host.confirm`), because the node drops the waiting plan.
+- **Page behaviour:**
+  - buttons carry `data-k="<drive>:<button>"`; a redraw puts the focus back on the same button, else the first of the same drive, else the drive's group (`focusTarget`, pure and tested);
+  - a button that waits is `aria-disabled`, not `disabled`, and a click on it is ignored (as the rail's);
+  - the progress bar is named "<drive> progress";
+  - the page polls at 2 s while a job runs and 10 s otherwise (the poller is replaced when that changes);
+  - a refusal that is `busy`, `unavailable`, `rate_limited` or `unreachable` makes the buttons wait for the node's `Retry-After` (5 s without one, at most 60), is shown in the node's words, and when the time is up a timer (injected in tests) frees the buttons and pokes the poller; `not_found` says the drive is no longer connected; any other refusal (a stale plan among them) is worded by `host.failure`, and the page looks again after every action.
+- **Provisional, for Joakim to confirm** (built as the architect's reading of the `attention` decision, which named a failed import and a plan waiting for OK only): a card **conflict** ("Same id as another card"), a drive that is **unreadable** by a failure ("Cannot read the drive") and a **done** import with files that failed ("Imported 8, 1 failed") also show `attention`; an unreadable file system shows `idle`. Also provisional: one nav line per partition `DeviceEntry`; a reader without a card is hidden; a registered recorder card shows "Recorder card" and can only be ejected (its import is Recordings').
+- **Validation of the plugin's source** uses `validate_source_dir` (section 9), so `console/tests/` and its fixtures are no problem.
+- **Icons:** the sprite gained `usb`.
+- **For the browser to confirm:** the rail entry and Home group with a real drive; the progress meter and the `.list` rows of the page on a phone; that the focus really stays on a button across a redraw; that ejecting from the rail while copying shows the confirm dialog.
 
 ### As built: the nav slot (E2n)
 

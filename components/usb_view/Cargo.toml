@@ -1,0 +1,19 @@
+[package]
+name = "usb-view"
+version.workspace = true
+edition = "2021"
+authors = ["MDMA Development Team"]
+repository = "https://github.com/johlrogge/modular-digital-music-array"
+license = "MIT"
+
+[package.metadata.polylith]
+interface = "usb-view"
+
+[dependencies]
+library-scan = { workspace = true }
+storage_primitives = { workspace = true }
+usb-protocol = { workspace = true }
+
+[dev-dependencies]
+pretty_assertions = { workspace = true }
+removable-media = { workspace = true }

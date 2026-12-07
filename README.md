@@ -76,6 +76,9 @@ mdma mark
 # card holds. Takes the recorder split at its file size are joined into one recording. Read-only.
 mdma usb devices                    # DR-40X (unregistered, suggested: recordings)
 mdma usb show DR-40X                # a kernel name (sda1) or a label, any case
+# The same from the console: with mdma-usb installed the left menu has a "Drives" entry (a line per
+# connected drive, a dot for ready / busy / needs attention, an eject button per line). Its page plans
+# an import into the inbox, shows the plan (the CLI's words), starts it on OK, follows it, and ejects.
 
 # Import a registered DR-40X card (runs on the node, idle priority) — new in 0.46.0
 # Needs flac >= 1.5 (mdma-usb, mdma-library). flac uses cores-1 when nothing plays, one core while a
