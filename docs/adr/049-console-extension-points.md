@@ -130,12 +130,12 @@ Proposed, 2026-12-07. Points marked **Decided** are Joakim's (2026-12-07); the r
 
 | field | type | rule |
 |---|---|---|
-| `activity` | `"idle"` \| `"ok"` \| `"busy"` \| `"attention"` | required. `ok` means connected and nothing is wrong (a medium that is present and healthy). `busy` means work is going on. `attention` means the person should look (**Decided**: a failed import, and a plan waiting for OK). `idle` means nothing to show. Anything else counts as `idle`. |
+| `activity` | `"idle"` \| `"ok"` \| `"busy"` \| `"waiting"` \| `"attention"` | required. `ok` means connected and nothing is wrong (a medium that is present and healthy). `busy` means work is going on. `waiting` means normal flow that waits for the person (**Decided**, 2026-12-07: a plan waiting for OK). `attention` means something is wrong and the person should look (a failed import). `idle` means nothing to show. Anything else counts as `idle`. The overall activity of an entry is the plugin's to derive; the convention is attention > waiting > busy > ok > idle. |
 | `progress` | number 0..1, optional | for the entry's indicator. When `busy` without it, the indicator is indeterminate. |
-| `lines` | array, ≤ 8 kept | each line: `key` optional string, ≤ 60 chars, stable across polls and unique within `lines` (required when the line has an `action`; a later line with a repeated key loses its `action`); `text` required, ≤ 60 chars kept; `detail` optional, ≤ 60; `activity` optional, default `idle`, the same four values as above; `progress` optional; `action` optional, see below. |
+| `lines` | array, ≤ 8 kept | each line: `key` optional string, ≤ 60 chars, stable across polls and unique within `lines` (required when the line has an `action`; a later line with a repeated key loses its `action`); `text` required, ≤ 60 chars kept; `detail` optional, ≤ 60; `activity` optional, default `idle`, the same five values as above; `progress` optional; `action` optional, see below. |
 | `lines[].action` | `{ id, icon, label }`, optional | a small icon button for this line. `id` is a short token the plugin understands (`[a-z0-9-]+`); `icon` must be a name from the console's sprite (the sprite gains `eject`; an unknown name falls back to the default icon); `label` is required, ≤ 60 chars, and is the button's accessible name and tooltip. A line with an `action` but no `key` is drawn without the action, and so is every line when the nav part has no `action` function. |
 | `empty` | string, optional | shown as one muted line when `lines` is empty. Without it, no lines are shown. |
-| `summary` | string, optional | the accessible description. The default is built from the title and the lines: `"<state> <text>, <detail>"` joined with `; `, where `<state>` is "connected" (`ok`), "working" (`busy`), "needs attention" (`attention`) and nothing for `idle`. |
+| `summary` | string, optional | the accessible description. The default is built from the title and the lines: `"<state> <text>, <detail>"` joined with `; `, where `<state>` is "connected" (`ok`), "working" (`busy`), "waiting for you" (`waiting`), "needs attention" (`attention`) and nothing for `idle`. |
 | `poll_s` | number, optional | a hint for the next poll, clamped to 2..60. A plugin asks for 2 while busy and returns to its manifest default when idle. |
 
 - **Drawing, desktop rail.** The entry is a container holding one focusable `<a href="#/ext/<pkg>/<id>">` (a link because it navigates, styled as a multiline button) and, beside the link, one small icon `<button>` per line that has an `action`. A button is never nested inside the link (interactive content inside a link is invalid and confuses assistive technology); the container is positioned so a line's button sits at the right of that line.
@@ -143,9 +143,10 @@ Proposed, 2026-12-07. Points marked **Decided** are Joakim's (2026-12-07); the r
     - `idle`: no indicator;
     - `ok`: a green dot with a check glyph inside, so it is not colour alone;
     - `busy`: a small ring, filled to `progress` when there is one, otherwise spinning (static under `prefers-reduced-motion`);
-    - `attention`: an accent dot with an exclamation glyph.
-  - **Then the lines:** up to 4, then "+N more", each with a small activity indicator (the same four), `text` and a muted `detail`. One line each, truncated with an ellipsis (CSS).
-  - **Colour is never the only cue.** Each indicator has its own shape or glyph, and the state is in the accessible text: the console prefixes a line's accessible text with "connected" (`ok`), "working" (`busy`) or "needs attention" (`attention`) unless the plugin's `summary` is given, which replaces the generated text.
+    - `waiting`: an accent dot with an "i" glyph (information: the person is wanted, nothing is wrong);
+    - `attention`: a warning-coloured dot with an exclamation glyph.
+  - **Then the lines:** up to 4, then "+N more", each with a small activity indicator (the same five), `text` and a muted `detail`. One line each, truncated with an ellipsis (CSS).
+  - **Colour is never the only cue.** Each indicator has its own shape or glyph, and the state is in the accessible text: the console prefixes a line's accessible text with "connected" (`ok`), "working" (`busy`), "waiting for you" (`waiting`) or "needs attention" (`attention`) unless the plugin's `summary` is given, which replaces the generated text.
   - **Accessible structure.** The link is named by `aria-labelledby` pointing at the title span, so the name stays the title. Its `aria-describedby` points at a visually hidden element holding the `summary` (or the generated text with the state prefixes above). The visible lines are `aria-hidden="true"`, so they are not read twice; the line buttons are outside the link and stay reachable.
   - **Line actions.** The button shows the sprite icon named by `action.icon`, has `aria-label` and `title` from `action.label`, and is a separate tab stop after the link.
     - Clicking calls the module's `nav.<id>.action(actionId, lineKey)` (`<id>` is the nav contribution's id) and the console passes the same `host`. While the promise is pending the console marks that line's button `aria-busy` and disables it, and the entry polls again at once when it settles.
@@ -159,11 +160,12 @@ Proposed, 2026-12-07. Points marked **Decided** are Joakim's (2026-12-07); the r
 |---|---|
 | into `busy` | "Drives: busy" |
 | into `attention` | "Drives: needs attention" |
+| into `waiting` | "Drives: waiting for you" |
 | `busy` to `ok` or to `idle` | "Drives: done" |
 | anything else (into `ok` or `idle` from other states, no change) | silent (a drive being plugged in is not an alert) |
 - **Drawing, phone width** (**Decided**; the tab bar has three fixed tabs and no room):
   - nav contributions show as the same multiline rows, with their line buttons, in an "On this node" group at the top of Home;
-  - when any entry's activity is `busy` or `attention`, the Home tab shows a small dot (not for `ok`); the dot has an accessible label ("Home, activity");
+  - when any entry's activity is `busy`, `waiting` or `attention`, the Home tab shows a small dot (not for `ok`); the dot has an accessible label ("Home, activity");
   - the dot follows the entries' polling, which does not depend on the width or the page (see "Polling cost and pausing").
 - **Empty state:** the title row alone, plus the `empty` line if the plugin gives one. The USB plugin gives "No drives".
 - **Failures:**
@@ -263,6 +265,7 @@ host = {
   lifetime(), createPoller(opts), followJob(opts),       // poll.js
   formatBytes(n), formatDuration(s),        // format.js
   navigate(hash),
+  refreshNav(),                             // poll this extension's nav entries now (added within v1, E4)
 }
 ```
 
@@ -460,7 +463,7 @@ class HostRequestError extends Error {
   - the loader with an injected `importer` and fetch: a failure is isolated, refresh adds and drops extensions;
   - `navStatusOf` (clamps, truncation, defaults, junk, the four activities, `key` and `action` rules);
   - a line action calls `nav.<id>.action(actionId, lineKey)` and marks the button busy until it settles;
-  - the live region follows the announcement table (into `busy`/`attention`, `busy` to `ok`/`idle` as "done", everything else silent);
+  - the live region follows the announcement table (into `busy`/`waiting`/`attention`, `busy` to `ok`/`idle` as "done", everything else silent);
   - nav placement by anchor;
   - nav poller pausing (injected `env`);
   - `HostRequestError` built from each body;
@@ -541,6 +544,13 @@ These are the tester's goal. After them:
   - the page polls at 2 s while a job runs and 10 s otherwise (the poller is replaced when that changes);
   - a refusal that is `busy`, `unavailable`, `rate_limited` or `unreachable` makes the buttons wait for the node's `Retry-After` (5 s without one, at most 60), is shown in the node's words, and when the time is up a timer (injected in tests) frees the buttons and pokes the poller; `not_found` says the drive is no longer connected; any other refusal (a stale plan among them) is worded by `host.failure`, and the page looks again after every action.
 - **Decided (Joakim, 2026-12-07)**, confirming the architect's reading of the `attention` decision (which named a failed import and a plan waiting for OK only): a card **conflict** ("Same id as another card"), a drive that is **unreadable** by a failure ("Cannot read the drive") and a **done** import with files that failed ("Imported 8, 1 failed") also show `attention`; an unreadable file system shows `idle`.
+- **Decided (Joakim, 2026-12-07, after a real test on stage2): a plan waiting for OK is `waiting`, not `attention`.** It is normal flow, so it shows an "i" (information) in the accent colour, not a "!". The console gained the activity value `waiting`:
+  - indicator: an accent dot with an "i" glyph (not colour alone); it counts for the Home dot; the accessible prefix is "waiting for you"; the live region announces into `waiting` as "<title>: waiting for you";
+  - overall precedence in the Drives entry: attention > waiting > busy > ok > idle (the console takes the plugin's overall value as it is); an unknown value is still `idle`;
+  - mdma-usb: a waiting plan is `waiting`; a failed import, a card conflict, an unreadable drive and a done import with failures stay `attention`. The earlier "a plan waiting for OK" part of the `attention` decisions (above and in section 3.1) is superseded.
+  - Adding a value to a field the console already validates (an unknown value reads as `idle`) is additive, so `host_api` stays 1.
+- **`host.refreshNav()` (added within host v1).** The menu entry polls at 10 s while idle, so an import started on the page could be nearly over before the entry changed. `host.refreshNav()` asks the console to poll the calling extension's nav entries now: navUi.js pokes each of that package's entries' pollers (`createNavEntry(...).refresh()`; the poller coalesces), and only that package's. It does nothing once the extension's life has ended. Per the `host_api` rule (additions are allowed within a version; a bump is for a breaking change) this is no bump; it is in `host.d.ts` and the fake host. The Drives code calls it after every action that sent a request (`perform`: Plan, Start, Cancel, Dismiss, Eject, also after a refusal, which may have changed what the node says), not when nothing was sent (a declined question, no plan to start).
+- **Ejected, safe to remove.** `DeviceEntry` gained `ejected: bool` (`#[serde(default)]`, additive; an older node answers without it). mdma-usb's `Mounts` keeps the ejected `(device, diskseq)` set (cleared when the medium is out and in again), and the service fills `ejected` when it lists. An ejected drive is shown as detail "Ejected, safe to remove", activity `ok`, with no eject action in the menu and no buttons on the page (no Import either); a job's status for it is not said. The fixtures pin it (`device_entry_ejected.json`).
 - **Provisional, for Joakim to confirm:** one nav line per partition `DeviceEntry`; a reader without a card is hidden; a registered recorder card shows "Recorder card" and can only be ejected (its import is Recordings').
 - **Validation of the plugin's source** uses `validate_source_dir` (section 9), so `console/tests/` and its fixtures are no problem.
 - **Icons:** the sprite gained `usb`.

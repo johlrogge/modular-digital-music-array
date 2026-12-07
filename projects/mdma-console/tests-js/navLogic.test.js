@@ -1,6 +1,6 @@
 // The nav slot's decisions: checking a status, the words, the announcements, the Home dot, placement,
 // and the poll -> status -> model flow of one entry driven through a fake host.
-import { ACTION_TIMEOUT_MS, MAX_FAILS, MAX_POLL_S, announcement, anchorOf, createAnnouncer, createNavEntry, describeStatus, entriesAfter, entryView, homeDot, lineFid, navEntries, navStatusOf, reconcile, whatOf } from "../static/js/navLogic.js";
+import { ACTION_TIMEOUT_MS, MAX_FAILS, MAX_POLL_S, announcement, anchorOf, createAnnouncer, createNavEntry, describeStatus, entriesAfter, entryView, homeDot, lineFid, navEntries, navStatusOf, reconcile, refreshNavOf, whatOf } from "../static/js/navLogic.js";
 import { byString } from "../static/js/host.js";
 import { createPoller } from "../static/js/poll.js";
 
@@ -103,11 +103,58 @@ Deno.test("the announcer clears, then sets the text after a delay; a newer text 
   same(el.textContent, "Drives: done");
 });
 
-Deno.test("homeDot: busy or attention, not ok or idle", () => {
+Deno.test("homeDot: busy, waiting or attention, not ok or idle", () => {
   same(homeDot([]), false);
   same(homeDot(["ok", "idle"]), false);
   same(homeDot(["ok", "busy"]), true);
   same(homeDot(["attention"]), true);
+  same(homeDot(["ok", "waiting"]), true);
+});
+
+Deno.test("waiting: a known activity with its own words and announcement", () => {
+  same(navStatusOf({ activity: "waiting", lines: [{ text: "MUSIC", activity: "waiting" }] }), { activity: "waiting", lines: [{ text: "MUSIC", activity: "waiting" }] });
+  same(describeStatus("Drives", navStatusOf({ lines: [{ text: "MUSIC", detail: "Plan ready", activity: "waiting" }] })), "Drives: waiting for you MUSIC, Plan ready");
+  same(announcement("Drives", "idle", "waiting"), "Drives: waiting for you");
+  same(announcement("Drives", "busy", "waiting"), "Drives: waiting for you");
+  same(announcement("Drives", "attention", "waiting"), "Drives: waiting for you");
+  same(announcement("Drives", "waiting", "waiting"), null);
+  same(announcement("Drives", "waiting", "busy"), "Drives: busy");
+  same(announcement("Drives", "waiting", "attention"), "Drives: needs attention");
+  same(announcement("Drives", "waiting", "ok"), null);
+  same(announcement("Drives", "waiting", "idle"), null);
+  same(entryView({ pkg: "p", id: "i", title: "Drives", icon: "usb", href: "#" }, { status: navStatusOf({ activity: "waiting" }), busy: [] }).activity, "waiting");
+});
+
+Deno.test("refreshNavOf: asks only the entries of that extension, and not a stopped one", async () => {
+  const r = rig(() => Promise.resolve({ activity: "ok" }));
+  r.entry.start();
+  await flush();
+  const asked = [];
+  const items = new Map([
+    ["mdma-usb/drives", { info: { pkg: "mdma-usb" }, entry: { refresh: () => asked.push("usb-1") } }],
+    ["mdma-usb/other", { info: { pkg: "mdma-usb" }, entry: { refresh: () => asked.push("usb-2") } }],
+    ["mdma-x/y", { info: { pkg: "mdma-x" }, entry: { refresh: () => asked.push("x") } }],
+    ["mdma-usb/gone", { info: { pkg: "mdma-usb" }, entry: null }],
+  ]);
+  refreshNavOf(items, "mdma-usb");
+  same(asked, ["usb-1", "usb-2"]);
+  r.entry.stop();
+});
+
+Deno.test("entry.refresh: polls again at once, coalesced, and is a no-op once stopped", async () => {
+  let calls = 0;
+  const r = rig(() => (calls++, Promise.resolve({ activity: "ok" })));
+  r.entry.start();
+  await flush();
+  same(calls, 1);
+  r.entry.refresh();
+  await flush();
+  same(calls, 2);
+  r.entry.stop();
+  const after = calls;
+  r.entry.refresh();
+  await flush();
+  same(calls, after);
 });
 
 const ext = (pkg, state, contributes, nav = {}) => ({ pkg, state, contributes, parts: { nav }, host: { pkg } });

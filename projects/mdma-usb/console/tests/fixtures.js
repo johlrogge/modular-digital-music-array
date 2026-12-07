@@ -10,12 +10,17 @@ import plannedStatus from "./fixtures/import_status_planned.json" with { type: "
 import devicesAnswerJson from "./fixtures/devices_answer.json" with { type: "json" };
 import statusAnswerJson from "./fixtures/status_answer.json" with { type: "json" };
 
-export { deviceEntry, noMedium, importStatus, plannedStatus, devicesAnswerJson, statusAnswerJson };
+import ejectedEntry from "./fixtures/device_entry_ejected.json" with { type: "json" };
+
+export { deviceEntry, ejectedEntry, noMedium, importStatus, plannedStatus, devicesAnswerJson, statusAnswerJson };
 
 /** A partition the node lists (`DeviceEntry`). */
 export function entry(device, label = "MUSIC", state = deviceEntry.state) {
   return { ...deviceEntry, device, fingerprint: { ...deviceEntry.fingerprint, label }, state };
 }
+
+/** A partition the node says was ejected and is still in (`DeviceEntry` with `ejected`). */
+export const ejected = (device, label = "MUSIC") => ({ ...ejectedEntry, device, fingerprint: { ...ejectedEntry.fingerprint, label } });
 
 export const progress = (over = {}) => ({ ...importStatus.progress, ...over });
 

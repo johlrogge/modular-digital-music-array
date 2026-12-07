@@ -61,14 +61,24 @@ const WHAT = { plan: "plan the import", start: "start the import", cancel: "canc
 const done = (over) => ({ ok: true, notice: null, retrySeconds: null, gone: false, error: null, ...over });
 
 /**
- * Carry out one of the page's actions on `drive`. A refusal is not thrown: it comes back as what it
- * means (`notice`, `retrySeconds`, `gone`), so the page can word it and not hammer the node.
+ * Carry out one of the page's actions on `drive`, then ask the menu entry to look at once (it polls
+ * slowly while idle). A refusal is not thrown: it comes back as what it means (`notice`,
+ * `retrySeconds`, `gone`), so the page can word it and not hammer the node. The menu is asked also
+ * after a refusal (what the node says may have changed), but not when nothing was sent (the person
+ * declined the question, or there was no plan to start).
  * @param {Host} host
  * @param {Pick<PageDrive, "key" | "label" | "running" | "planId" | "job"> & { dropsPlanOf?: string | null }} drive
  * @param {"plan" | "start" | "cancel" | "dismiss" | "eject"} id
  * @returns {Promise<Done>}
  */
 export async function perform(host, drive, id) {
+  const result = await attempt(host, drive, id);
+  if (result.ok || result.error) host.refreshNav();
+  return result;
+}
+
+/** @param {Host} host @param {Pick<PageDrive, "key" | "label" | "running" | "planId" | "job"> & { dropsPlanOf?: string | null }} drive @param {"plan" | "start" | "cancel" | "dismiss" | "eject"} id @returns {Promise<Done>} */
+async function attempt(host, drive, id) {
   try {
     if (id === "eject" && drive.running && !(await host.confirm(ejectWhileRunning(drive.label)))) return done({ ok: false });
     if (id === "plan" && drive.dropsPlanOf && !(await host.confirm(planDropsPlan(drive.dropsPlanOf)))) return done({ ok: false });

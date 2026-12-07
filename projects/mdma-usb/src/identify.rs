@@ -36,6 +36,8 @@ impl Seen {
             device: self.device.clone(),
             fingerprint: self.fingerprint.clone(),
             state,
+            // whether it was ejected is the mounts' to say, when the service lists it
+            ejected: false,
         }
     }
 }

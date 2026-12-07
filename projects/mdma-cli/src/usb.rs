@@ -419,6 +419,7 @@ mod tests {
                     profile: RecorderProfile::Dr40x,
                 }),
             },
+            ejected: false,
         }
     }
 

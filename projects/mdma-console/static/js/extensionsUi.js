@@ -32,6 +32,15 @@ const CORE = {
   navigate: (/** @type {string} */ hash) => {
     if (typeof hash === "string" && hash.startsWith("#/")) location.hash = hash;
   },
+  refreshNav: (/** @type {string} */ pkg) => navRefresher(pkg),
+};
+
+/** What `host.refreshNav` does: the nav slot (navUi.js, which imports this file) sets it in init(). */
+let navRefresher = (/** @type {string} */ _pkg) => {};
+
+/** The nav slot says how to poll one extension's entries now. @param {(pkg: string) => void} fn */
+export const setNavRefresher = (fn) => {
+  navRefresher = fn;
 };
 
 /** The registry. Null until init() has run. */

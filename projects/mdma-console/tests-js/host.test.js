@@ -106,6 +106,7 @@ function core() {
     formatBytes: (n) => n + " B",
     formatDuration: (s) => s + " s",
     navigate: (hash) => log.push(["navigate", hash]),
+    refreshNav: () => {},
   };
 }
 
@@ -119,7 +120,7 @@ Deno.test("createHost: a frozen v1 host with the documented members", () => {
   const host = createHost({ pkg: "mdma-usb", core: core(), fetch: async () => {}, life: ownLife() });
   same(Object.isFrozen(host), true);
   same([host.api, host.pkg], [1, "mdma-usb"]);
-  same(Object.keys(host).sort(), ["api", "confirm", "createPoller", "failure", "fill", "followJob", "formatBytes", "formatDuration", "h", "icon", "lifetime", "navigate", "pkg", "request", "toast"]);
+  same(Object.keys(host).sort(), ["api", "confirm", "createPoller", "failure", "fill", "followJob", "formatBytes", "formatDuration", "h", "icon", "lifetime", "navigate", "pkg", "refreshNav", "request", "toast"]);
 });
 
 Deno.test("createHost: confirm resolves true on OK and false when the dialog closes otherwise", async () => {
@@ -145,6 +146,20 @@ Deno.test("createHost: pollers, jobs and lifetimes it made stop when the extensi
   same(c.log, []);
   life.end();
   same(c.log.sort(), ["job stopped", "lifetime ended", "poller stopped"]);
+});
+
+Deno.test("createHost: refreshNav asks the console to poll this extension's nav entries, and is a no-op after the life ended", () => {
+  const c = core();
+  const asked = [];
+  c.refreshNav = (pkg) => asked.push(pkg);
+  const life = ownLife();
+  const host = createHost({ pkg: "mdma-usb", core: c, fetch: async () => {}, life });
+  host.refreshNav();
+  host.refreshNav();
+  same(asked, ["mdma-usb", "mdma-usb"]);
+  life.end();
+  host.refreshNav();
+  same(asked.length, 2);
 });
 
 Deno.test("createHost: toast takes text, navigate and the formatters pass through", () => {
@@ -275,7 +290,7 @@ Deno.test("createHost: a host made after the extension's life ended stops what i
 
 Deno.test("fakeHost has every member createHost has (plus its recorders)", () => {
   const real = Object.keys(createHost({ pkg: "mdma-x", core: core(), fetch: async () => {}, life: ownLife() })).sort();
-  const fake = Object.keys(fakeHost()).filter((k) => !["calls", "toasts", "confirmed", "navigated"].includes(k)).sort();
+  const fake = Object.keys(fakeHost()).filter((k) => !["calls", "toasts", "confirmed", "navigated", "refreshed"].includes(k)).sort();
   same(fake, real);
 });
 

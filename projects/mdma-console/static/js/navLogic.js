@@ -6,7 +6,7 @@
 import { byString, isObject } from "./host.js";
 import { extHref } from "./extensionsLogic.js";
 
-export const ACTIVITIES = ["idle", "ok", "busy", "attention"];
+export const ACTIVITIES = ["idle", "ok", "busy", "waiting", "attention"];
 /** Lines kept from a status, and lines drawn before "+N more". */
 export const MAX_LINES = 8;
 export const SHOWN_LINES = 4;
@@ -33,7 +33,7 @@ export const NAV_ANCHORS = ["home", "library", "queue", "playlists", "recordings
 export const END_ANCHOR = "settings";
 
 /**
- * @typedef {"idle" | "ok" | "busy" | "attention"} Activity
+ * @typedef {"idle" | "ok" | "busy" | "waiting" | "attention"} Activity
  * @typedef {{ id: string, icon: string, label: string }} LineAction
  * @typedef {{ key?: string, text: string, detail?: string, activity: Activity, progress?: number, action?: LineAction }} Line
  * @typedef {{ activity: Activity, progress?: number, lines: Line[], empty?: string, summary?: string, pollS?: number }} Status
@@ -101,7 +101,7 @@ export function navStatusOf(raw, { hasAction = true } = {}) {
 }
 
 /** The words that stand for a state where colour is not seen. */
-const STATE_WORDS = /** @type {Record<Activity, string>} */ ({ idle: "", ok: "connected", busy: "working", attention: "needs attention" });
+const STATE_WORDS = /** @type {Record<Activity, string>} */ ({ idle: "", ok: "connected", busy: "working", waiting: "waiting for you", attention: "needs attention" });
 
 /**
  * The accessible description of an entry: the plugin's `summary`, else "<title>: <state> <text>, <detail>; ..."
@@ -129,15 +129,16 @@ export function announcement(title, prev, next) {
   if (was === next) return null;
   if (next === "busy") return title + ": busy";
   if (next === "attention") return title + ": needs attention";
+  if (next === "waiting") return title + ": waiting for you";
   if (was === "busy" && (next === "ok" || next === "idle")) return title + ": done";
   return null;
 }
 
 /**
- * Whether the Home tab shows its dot: any entry is busy or needs attention (not for ok).
+ * Whether the Home tab shows its dot: any entry is busy, waiting for the person or needs attention (not for ok).
  * @param {Activity[]} activities
  */
-export const homeDot = (activities) => activities.some((a) => a === "busy" || a === "attention");
+export const homeDot = (activities) => activities.some((a) => a === "busy" || a === "waiting" || a === "attention");
 
 /**
  * @typedef {{ pkg: string, id: string, title: string, icon: string, after: string, pollS: number, state: "live" | "not_running", part: { status?: () => Promise<unknown>, action?: (actionId: string, lineKey: string, host?: any) => Promise<unknown> } | null, host: any, ext: any, href: string }} NavInfo
@@ -186,6 +187,16 @@ export const anchorOf = (after) => (NAV_ANCHORS.includes(after) ? after : END_AN
  * @param {string} anchor
  */
 export const entriesAfter = (infos, anchor) => infos.filter((i) => anchorOf(i.after) === anchor);
+
+/**
+ * Ask the nav entries of extension `pkg` to look now (`host.refreshNav`). `items` are the drawn entries
+ * (key to `{ info, entry }`, entry null when not running).
+ * @param {Map<string, { info: { pkg: string }, entry: { refresh: () => void } | null }>} items
+ * @param {string} pkg
+ */
+export function refreshNavOf(items, pkg) {
+  for (const { info, entry } of items.values()) if (info.pkg === pkg && entry) entry.refresh();
+}
 
 /** @typedef {{ status: Status | null, busy: string[] }} NavModel */
 
@@ -396,6 +407,10 @@ export function createNavEntry({ info, host, onChange, setTimer = (fn, ms) => se
       const p = /** @type {{ start: () => void, poke: () => void }} */ (poller);
       p.start();
       p.poke();
+    },
+    /** Ask for the status now (a poke of the poller, which coalesces); nothing once stopped. */
+    refresh() {
+      if (running && poller) poller.poke();
     },
     /** Stop polling (the last status stays). */
     stop() {
