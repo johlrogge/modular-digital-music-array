@@ -100,7 +100,7 @@ impl PcmStream {
         if file.metadata()?.len() < layout.data().end {
             return Err(DecoderError::Decode("sample data is truncated".into()));
         }
-        let scale = (1u64 << (8 * layout.container_bytes() - 1)) as f32;
+        let scale = layout.full_scale();
         Ok(Self {
             file,
             layout,

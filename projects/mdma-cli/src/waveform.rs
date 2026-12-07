@@ -16,7 +16,7 @@ use serde::Serialize;
 use std::collections::HashSet;
 use std::convert::Infallible;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use ::waveform::{
@@ -128,24 +128,9 @@ fn analyse_aiff(path: &Path) -> Result<Analysis> {
     let (channels, rate) = shape(layout.channels(), layout.sample_rate())?;
     let mut builder = EnvelopeBuilder::new(channels, rate);
 
-    let sample_bytes = layout.container_bytes();
-    let scale = 1.0 / (1u64 << (sample_bytes * 8 - 1)) as f64;
-    let data = layout.data();
-    file.seek(SeekFrom::Start(data.start))?;
-    let mut remaining = data.end - data.start;
-    let mut raw = vec![0u8; AIFF_CHUNK_FRAMES * sample_bytes * channels.get()];
-    let (mut ints, mut floats) = (Vec::new(), Vec::new());
-    while remaining > 0 {
-        let take = remaining.min(raw.len() as u64) as usize;
-        file.read_exact(&mut raw[..take])
-            .wrap_err("the file ends inside its sample data")?;
-        ints.clear();
-        layout.decode_into(&raw[..take], &mut ints);
-        floats.clear();
-        floats.extend(ints.iter().map(|s| (f64::from(*s) * scale) as f32));
-        builder.push(&floats);
-        remaining -= take as u64;
-    }
+    layout
+        .read_f32(&mut file, AIFF_CHUNK_FRAMES, |chunk| builder.push(chunk))
+        .wrap_err("the file ends inside its sample data")?;
     finish(builder, channels, rate)
 }
 
