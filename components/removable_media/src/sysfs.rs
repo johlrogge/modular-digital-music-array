@@ -39,13 +39,15 @@ impl Roots {
 }
 
 /// A removable USB disk, whole.
-struct Disk {
-    name: KernelName,
+pub(crate) struct Disk {
+    pub(crate) name: KernelName,
     /// The disk's directory in the device tree, symlinks resolved.
-    dir: PathBuf,
+    pub(crate) dir: PathBuf,
+    /// The USB device (the directory with `idVendor`) the disk hangs off.
+    pub(crate) usb_dir: PathBuf,
     usb_id: UsbId,
     usb_serial: Option<UsbSerial>,
-    sectors: u64,
+    pub(crate) sectors: u64,
     dev: Option<String>,
     diskseq: Option<DiskSeq>,
     has_holders: bool,
@@ -79,7 +81,7 @@ fn read_sectors(path: &Path) -> u64 {
 
 /// The USB device a block device hangs off: the nearest ancestor, below `sys`, that has an
 /// `idVendor` and an `idProduct`.
-fn usb_of(dir: &Path, sys: &Path) -> Option<(UsbId, Option<UsbSerial>)> {
+fn usb_of(dir: &Path, sys: &Path) -> Option<(UsbId, Option<UsbSerial>, PathBuf)> {
     dir.ancestors()
         .take_while(|ancestor| ancestor.starts_with(sys))
         .find_map(|ancestor| {
@@ -87,12 +89,12 @@ fn usb_of(dir: &Path, sys: &Path) -> Option<(UsbId, Option<UsbSerial>)> {
             let product = read_trimmed(&ancestor.join("idProduct"))?;
             let id = format!("{vendor}:{product}").parse().ok()?;
             let serial = read_trimmed(&ancestor.join("serial")).map(UsbSerial::new);
-            Some((id, serial))
+            Some((id, serial, ancestor.to_path_buf()))
         })
 }
 
 /// Every removable USB disk, by kernel name. A missing `/sys/block` is no disks.
-fn disks(roots: &Roots) -> io::Result<Vec<Disk>> {
+pub(crate) fn disks(roots: &Roots) -> io::Result<Vec<Disk>> {
     let block = roots.sys.join("block");
     let entries = match fs::read_dir(&block) {
         Ok(entries) => entries,
@@ -112,11 +114,12 @@ fn disks(roots: &Roots) -> io::Result<Vec<Disk>> {
         if read_trimmed(&dir.join("removable")).as_deref() != Some("1") {
             continue;
         }
-        let Some((usb_id, usb_serial)) = usb_of(&dir, &sys) else {
+        let Some((usb_id, usb_serial, usb_dir)) = usb_of(&dir, &sys) else {
             continue;
         };
         disks.push(Disk {
             name,
+            usb_dir,
             usb_id,
             usb_serial,
             sectors: read_sectors(&dir.join("size")),

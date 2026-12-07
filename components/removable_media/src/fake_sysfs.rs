@@ -17,6 +17,7 @@ pub struct FakeSysfs {
     next_minor: Cell<u32>,
     next_usb_bus: Cell<u32>,
     next_diskseq: Cell<u64>,
+    next_lun: Cell<u32>,
 }
 
 impl Default for FakeSysfs {
@@ -40,6 +41,7 @@ impl FakeSysfs {
             next_minor: Cell::new(0),
             next_usb_bus: Cell::new(1),
             next_diskseq: Cell::new(100),
+            next_lun: Cell::new(1),
         }
     }
 
@@ -118,6 +120,7 @@ impl FakeSysfs {
         if let Some(serial) = serial {
             write(&usb.join("serial"), &format!("{serial}\n"));
         }
+        write(&usb.join("remove"), "");
         let real = usb.join(format!(
             "{bus}-1:1.0/host0/target0:0:0/0:0:0:0/block/{name}"
         ));
@@ -143,8 +146,49 @@ impl FakeSysfs {
         let seq = self.next_diskseq.get();
         self.next_diskseq.set(seq + 1);
         write(&real.join("diskseq"), &format!("{seq}\n"));
+        // As in the kernel's tree: `block/<name>/device` is the SCSI device (two levels up, past
+        // `block`), and it has the write-only `delete` file.
+        let scsi = real.parent().and_then(Path::parent).expect("a SCSI device");
+        write(&scsi.join("delete"), "");
+        symlink("../..", real.join("device")).expect("device link");
         self.link_block(name, real);
         dev
+    }
+
+    /// The USB device directory `disk` hangs off (it has the write-only `remove` file).
+    pub fn usb_dir(&self, disk: &str) -> PathBuf {
+        let real = self.block_dir(disk);
+        real.ancestors()
+            .find(|dir| dir.join("idVendor").is_file())
+            .expect("a USB disk")
+            .to_path_buf()
+    }
+
+    /// The file written to detach `disk`'s SCSI device.
+    pub fn delete_file(&self, disk: &str) -> PathBuf {
+        self.block_dir(disk).join("device/delete")
+    }
+
+    /// The file written to power off the USB device `disk` hangs off.
+    pub fn remove_file(&self, disk: &str) -> PathBuf {
+        self.usb_dir(disk).join("remove")
+    }
+
+    /// Another slot (logical unit) of the card reader `disk` is a slot of: a disk on the same USB
+    /// device.
+    pub fn reader_slot(&self, name: &str, beside: &str, sectors: u64) -> String {
+        let usb = self.usb_dir(beside);
+        let lun = self.next_lun.get();
+        self.next_lun.set(lun + 1);
+        let bus = usb
+            .file_name()
+            .expect("a USB device name")
+            .to_string_lossy()
+            .to_string();
+        let real = usb.join(format!(
+            "{bus}:1.0/host0/target0:0:0/0:0:0:{lun}/block/{name}"
+        ));
+        self.disk_files(name, &real, true, sectors)
     }
 
     /// A partition of `disk`. Returns its `major:minor`.

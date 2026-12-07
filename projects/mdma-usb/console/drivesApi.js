@@ -57,6 +57,13 @@ const WHAT = { plan: "plan the import", start: "start the import", cancel: "canc
  * @property {unknown} error the refusal itself
  */
 
+/**
+ * What the toast says of an ejected drive: the node powered it off (its light is dark), or could not.
+ * @param {string} label @param {boolean} poweredOff
+ */
+export const ejectedToast = (label, poweredOff) =>
+  poweredOff ? `${label} is ejected and powered off; safe to remove.` : `${label} is ejected; safe to remove (couldn't power it off).`;
+
 /** @param {Partial<Done>} [over] @returns {Done} */
 const done = (over) => ({ ok: true, notice: null, retrySeconds: null, gone: false, error: null, ...over });
 
@@ -79,8 +86,9 @@ export async function perform(host, drive, id) {
     } else if (id === "cancel") await host.request(cancelImport());
     else if (id === "dismiss") await host.request(dismissJob(drive.job));
     else {
-      await host.request(ejectDevice(drive.key));
-      host.toast(`${drive.label} can be unplugged.`);
+      const answer = await host.request(ejectDevice(drive.key));
+      // A node from before power-off says nothing of it: not powered off.
+      host.toast(ejectedToast(drive.label, answer?.data?.powered_off === true));
     }
     return done();
   } catch (e) {

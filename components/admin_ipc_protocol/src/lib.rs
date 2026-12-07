@@ -73,6 +73,13 @@ pub enum AdminRequest {
         device_id: DeviceId,
         diskseq: DiskSeq,
     },
+    /// Power a removable USB disk off after every partition of it is unmounted (ADR-048, Eject):
+    /// detach its SCSI device and remove its USB device, so the drive's light goes dark and it can
+    /// be pulled. Local only, like the other removable-media requests. Refused for a disk that is
+    /// not removable and behind USB (the boot SD card, the NVMe), that has a partition still
+    /// mounted, or whose reader holds another medium. The disk is a kernel name, never a path.
+    /// Answered with `AdminResponse::Ok`; the disk is gone from the system afterwards.
+    PowerOff { disk: KernelName },
 }
 
 // ============================================================================
@@ -226,6 +233,26 @@ mod tests {
             assert_eq!(
                 serde_json::from_str::<AdminResponse>(&json).unwrap(),
                 answer
+            );
+        }
+    }
+
+    #[test]
+    fn power_off_has_a_pinned_wire_shape_and_only_a_kernel_name() {
+        let request = AdminRequest::PowerOff {
+            disk: KernelName::new("sda").unwrap(),
+        };
+        let json = serde_json::to_string(&request).unwrap();
+        assert_eq!(json, r#"{"type":"PowerOff","disk":"sda"}"#);
+        assert_eq!(
+            serde_json::from_str::<AdminRequest>(&json).unwrap(),
+            request
+        );
+        for disk in ["../sda", "/dev/sda", "sda/..", ""] {
+            let json = format!(r#"{{"type":"PowerOff","disk":{disk:?}}}"#);
+            assert!(
+                serde_json::from_str::<AdminRequest>(&json).is_err(),
+                "{json}"
             );
         }
     }

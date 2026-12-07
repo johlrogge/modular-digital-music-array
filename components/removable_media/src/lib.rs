@@ -16,11 +16,13 @@ pub mod diff;
 pub mod fake_sysfs;
 pub mod import_fs;
 pub mod mounts;
+pub mod power_off;
 pub mod sysfs;
 
 pub use diff::{diff, Change};
 pub use import_fs::{mount_type_for, FsRefusal, MountIntent, MountType};
 pub use mounts::{mount_point, parse_mounts, validate_mountable, MountEntry, MountRefusal};
+pub use power_off::{power_off, power_off_paths, PowerOffPaths, PowerOffRefusal};
 pub use sysfs::{scan, snapshot, Roots, Snapshot, UdevFacts};
 
 use serde::{Deserialize, Serialize};

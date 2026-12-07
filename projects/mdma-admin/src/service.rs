@@ -54,7 +54,8 @@ pub async fn dispatch(req: AdminRequest) -> AdminResponse {
         | AdminRequest::Mount { .. }
         | AdminRequest::MountForImport { .. }
         | AdminRequest::Unmount { .. }
-        | AdminRequest::WriteMarker { .. }) => {
+        | AdminRequest::WriteMarker { .. }
+        | AdminRequest::PowerOff { .. }) => {
             // What each mount was made for lives as long as the service does.
             static PINS: std::sync::OnceLock<Pins> = std::sync::OnceLock::new();
             removable::handle(

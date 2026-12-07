@@ -307,16 +307,23 @@ pub(crate) fn register(args: RegisterArgs, ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
-/// What `eject` says when the medium is safe to unplug.
-fn ejected_line(name: &str) -> String {
-    format!("Safe to unplug {name}")
+/// What `eject` says when the medium is safe to remove: whether the node also powered the drive
+/// off (its light is dark) or could not.
+fn ejected_line(name: &str, powered_off: bool) -> String {
+    if powered_off {
+        format!("{name} is ejected and powered off; safe to remove")
+    } else {
+        format!("{name} is ejected; safe to remove (couldn't power it off)")
+    }
 }
 
 /// Make a medium safe to unplug
 ///
 /// Stops what runs on the medium (an import of its music is cancelled: nothing half-copied stays,
 /// and running the import again continues with a new plan), lets go of every mount, flushes and
-/// unmounts it. Then it says it is safe to unplug. A job that does not stop in time is reported
+/// unmounts it, then powers the drive off so its light goes dark. It says "ejected and powered
+/// off; safe to remove", or, when the power-off did not work, "ejected; safe to remove (couldn't
+/// power it off)": the medium is unmounted either way. A job that does not stop in time is reported
 /// as busy and nothing is unmounted under it: try again in a moment. Name the medium by its
 /// kernel name or its label.
 ///
@@ -329,12 +336,13 @@ fn ejected_line(name: &str) -> String {
 #[hicli::command]
 pub(crate) fn eject(device: DeviceArg, ctx: &Ctx) -> Result<()> {
     let DeviceArg(device) = device;
-    let DevicesResponse::Ejected { name, .. } =
-        ask_within(ctx, DevicesRequest::Eject { device }, EJECT_TIMEOUT)?
+    let DevicesResponse::Ejected {
+        name, powered_off, ..
+    } = ask_within(ctx, DevicesRequest::Eject { device }, EJECT_TIMEOUT)?
     else {
         return Err(eyre!("Unexpected response from the devices source"));
     };
-    println!("{}", ejected_line(&name));
+    println!("{}", ejected_line(&name, powered_off));
     Ok(())
 }
 
@@ -892,6 +900,7 @@ mod tests {
             SourceResponse::Devices(DevicesResponse::Ejected {
                 device: KernelName::new("sda1").unwrap(),
                 name: "MUSIC".into(),
+                powered_off: true,
             }),
         );
         eject(
@@ -909,7 +918,14 @@ mod tests {
                 device: "MUSIC".parse().unwrap()
             }
         );
-        assert_eq!(ejected_line("MUSIC"), "Safe to unplug MUSIC");
+        assert_eq!(
+            ejected_line("MUSIC", true),
+            "MUSIC is ejected and powered off; safe to remove"
+        );
+        assert_eq!(
+            ejected_line("MUSIC", false),
+            "MUSIC is ejected; safe to remove (couldn't power it off)"
+        );
     }
 
     #[test]

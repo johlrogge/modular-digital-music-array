@@ -37,6 +37,9 @@ pub trait Hardware: Send + Sync {
     fn mount_for_import(&self, device: &KernelName) -> Result<PathBuf, HardwareError>;
     /// Unmount `device` (`Unmount`).
     fn unmount(&self, device: &KernelName) -> Result<(), HardwareError>;
+    /// Power the disk `disk` off once everything on it is unmounted, so its light goes dark and
+    /// it can be pulled (`PowerOff`). The disk is gone from the system afterwards.
+    fn power_off(&self, disk: &KernelName) -> Result<(), HardwareError>;
     /// Write the registration marker carrying `id` to the medium in `device` (`WriteMarker`), if
     /// it is the medium `diskseq` names: the admin service refuses another, mounts it read-write
     /// for that one file and gives it back.
@@ -125,6 +128,13 @@ impl Hardware for RealHardware {
         match self.ask(&AdminRequest::Unmount {
             device: device.clone(),
         })? {
+            AdminResponse::Ok => Ok(()),
+            other => Err(HardwareError(format!("unexpected admin answer: {other:?}"))),
+        }
+    }
+
+    fn power_off(&self, disk: &KernelName) -> Result<(), HardwareError> {
+        match self.ask(&AdminRequest::PowerOff { disk: disk.clone() })? {
             AdminResponse::Ok => Ok(()),
             other => Err(HardwareError(format!("unexpected admin answer: {other:?}"))),
         }
@@ -341,7 +351,9 @@ impl<H: Hardware> Mounts<H> {
     /// The medium `diskseq` names stays ejected: it is not leased again until it is out and in
     /// again ([`clear_ejected`](Self::clear_ejected), by the poll thread), so that a status
     /// request cannot mount what the person was told was safe to unplug.
-    pub fn eject(&self, device: &KernelName, diskseq: Option<DiskSeq>) -> Result<(), MountError> {
+    ///
+    /// True if it was mounted and has been unmounted.
+    pub fn eject(&self, device: &KernelName, diskseq: Option<DiskSeq>) -> Result<bool, MountError> {
         let held = self.held();
         if held.contains_key(device) {
             return Err(MountError::Leased {
@@ -357,7 +369,7 @@ impl<H: Hardware> Mounts<H> {
             self.hardware.unmount(device)?;
         }
         self.ejected().insert((device.clone(), diskseq));
-        Ok(())
+        Ok(mounted)
     }
 
     /// Write the registration marker to `device`. Refused while the device is leased: the admin
@@ -403,6 +415,8 @@ pub mod fake {
         pub fail_unmount: bool,
         /// The admin service refuses an `Unmount` request.
         pub fail_unmount_request: bool,
+        /// The admin service refuses a `PowerOff` request.
+        pub fail_power_off: bool,
     }
 
     /// Called with the device when it is unmounted. The hook's own slot is locked meanwhile (so
@@ -569,6 +583,19 @@ pub mod fake {
             state.log.push(format!("unmount {device}"));
             if state.fail_unmount_request {
                 return Err(HardwareError(format!("failed to unmount {device}: busy")));
+            }
+            Ok(())
+        }
+
+        /// Logged, and refused when `fail_power_off`. The disk stays listed: a test that wants it
+        /// to vanish unplugs it, as the kernel does a moment after the write.
+        fn power_off(&self, disk: &KernelName) -> Result<(), HardwareError> {
+            let mut state = self.state.lock().unwrap();
+            state.log.push(format!("power_off {disk}"));
+            if state.fail_power_off {
+                return Err(HardwareError(format!(
+                    "failed to power off {disk}: sda1 is still mounted"
+                )));
             }
             Ok(())
         }

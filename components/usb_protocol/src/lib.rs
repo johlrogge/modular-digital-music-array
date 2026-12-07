@@ -454,8 +454,8 @@ pub enum DevicesRequest {
     },
     /// Make one medium safe to unplug (ADR-039 §1): stop what runs on it (an import is cancelled,
     /// and resumes as a new plan later), release every mount of it, flush and unmount. Answer
-    /// with `DevicesResponse::Ejected`, or `DevicesError::Busy` if a job would not stop. The
-    /// USB port is not powered down (later work).
+    /// with `DevicesResponse::Ejected`, or `DevicesError::Busy` if a job would not stop. Once
+    /// everything on the drive is unmounted it is powered off too, if it can be (`powered_off`).
     Eject { device: DeviceRef },
 }
 
@@ -495,10 +495,15 @@ pub enum DevicesResponse {
         registration: Registration,
     },
     /// The medium is unmounted and flushed: safe to unplug. `name` is what the person knows it by
-    /// (its label, else the kernel name).
+    /// (its label, else the kernel name). `powered_off` says the drive was also powered off (its
+    /// light is dark, and it is gone from the system until it is plugged in again); false when
+    /// that could not be done, which leaves it just as safe to unplug. An answer of a node from
+    /// before power-off has none: false.
     Ejected {
         device: KernelName,
         name: String,
+        #[serde(default)]
+        powered_off: bool,
     },
     Error {
         error: DevicesError,
@@ -964,6 +969,29 @@ mod tests {
     }
 
     #[test]
+    fn an_eject_answer_says_whether_the_drive_was_powered_off_and_older_nodes_say_nothing() {
+        let powered = DevicesResponse::Ejected {
+            device: KernelName::new("sda1").unwrap(),
+            name: "MUSIC".into(),
+            powered_off: true,
+        };
+        assert_eq!(
+            serde_json::to_string(&powered).unwrap(),
+            r#"{"op":"Ejected","device":"sda1","name":"MUSIC","powered_off":true}"#
+        );
+        // The answer of a node from before power-off: not powered off.
+        let old = r#"{"op":"Ejected","device":"sda1","name":"MUSIC"}"#;
+        assert_eq!(
+            serde_json::from_str::<DevicesResponse>(old).unwrap(),
+            DevicesResponse::Ejected {
+                device: KernelName::new("sda1").unwrap(),
+                name: "MUSIC".into(),
+                powered_off: false,
+            }
+        );
+    }
+
+    #[test]
     fn eject_travels_and_its_answers_and_refusals_roundtrip() {
         let request = DevicesRequest::Eject {
             device: reference("MUSIC"),
@@ -978,6 +1006,12 @@ mod tests {
             DevicesResponse::Ejected {
                 device: KernelName::new("sda1").unwrap(),
                 name: "MUSIC".into(),
+                powered_off: false,
+            },
+            DevicesResponse::Ejected {
+                device: KernelName::new("sda1").unwrap(),
+                name: "MUSIC".into(),
+                powered_off: true,
             },
             DevicesResponse::Error {
                 error: DevicesError::Busy {
