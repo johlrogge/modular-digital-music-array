@@ -1,0 +1,10 @@
+{
+  "host_api": 1,
+  "requires": ["import", "devices"],
+  "module": "main.js",
+  "contributes": [
+    { "slot": "nav", "id": "drives", "after": "recordings",
+      "icon": "usb", "title": "Drives", "poll_s": 10 },
+    { "slot": "page", "id": "drives", "title": "Drives" }
+  ]
+}

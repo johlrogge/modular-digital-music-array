@@ -1,0 +1,39 @@
+{
+  "phase": "planned",
+  "device": "sda1",
+  "label": "MUSIC",
+  "note": "chose sda1, the largest data partition",
+  "plan_id": 3,
+  "progress": {
+    "files_done": 9,
+    "files_total": 9,
+    "bytes_done": 90,
+    "bytes_total": 90,
+    "bytes_per_sec": 0,
+    "current": null,
+    "converting": 0,
+    "cache_hits": 2
+  },
+  "plan": {
+    "summary": {
+      "total": { "files": 9, "bytes": 90 },
+      "new": { "files": 5, "bytes": 50 },
+      "by_content": 2,
+      "converted": 0,
+      "retagged": 0,
+      "deleted": 0,
+      "twins": 0,
+      "unreadable": 1,
+      "unsupported": 1,
+      "cancelled": 0
+    },
+    "unsupported": [{ "name": "MUSIC/l.flac", "reason": "a link" }],
+    "unreadable": [{ "name": "MUSIC/e.flac", "reason": "empty file" }]
+  },
+  "imported": 0,
+  "failed": 0,
+  "failures": [],
+  "error": null,
+  "job": 4,
+  "acknowledged": false
+}

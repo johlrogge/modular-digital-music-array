@@ -1,0 +1,24 @@
+{
+  "phase": "copying",
+  "device": "sda1",
+  "label": "MUSIC",
+  "note": null,
+  "plan_id": null,
+  "progress": {
+    "files_done": 0,
+    "files_total": 0,
+    "bytes_done": 0,
+    "bytes_total": 0,
+    "bytes_per_sec": 0,
+    "current": null,
+    "converting": 0,
+    "cache_hits": 0
+  },
+  "plan": null,
+  "imported": 0,
+  "failed": 0,
+  "failures": [],
+  "error": null,
+  "job": 1,
+  "acknowledged": false
+}

@@ -50,11 +50,13 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 usb-protocol = { workspace = true }
+usb-view = { workspace = true }
 wav-parts = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
 audio-fixtures = { workspace = true }
+console-extension = { workspace = true }
 library-projection = { workspace = true }
 lossless-encoder = { workspace = true, features = ["test-support"] }
 pretty_assertions = { workspace = true }

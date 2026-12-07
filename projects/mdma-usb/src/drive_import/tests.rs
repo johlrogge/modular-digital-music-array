@@ -124,7 +124,16 @@ impl Rig {
         match self.ask(ImportRequest::Status) {
             ImportResponse::Status {
                 status: Some(status),
+                ..
             } => status,
+            other => panic!("expected a status, got {other:?}"),
+        }
+    }
+
+    /// What the answer to a status request says of the job, for a screen.
+    fn lines(&self) -> Vec<String> {
+        match self.ask(ImportRequest::Status) {
+            ImportResponse::Status { lines, .. } => lines,
             other => panic!("expected a status, got {other:?}"),
         }
     }
@@ -264,6 +273,105 @@ fn a_plan_counts_what_is_new_there_deleted_retagged_twin_unsupported_and_unreada
 }
 
 #[test]
+fn the_status_carries_the_words_the_cli_uses_and_asking_for_it_touches_nothing() {
+    let rig = rig();
+    rig.put("new1.flac", b"new one");
+    let planned = rig.plan();
+    let plan = planned.plan.clone().unwrap();
+    // said to a screen, and not kept in the state
+    let said = rig.lines();
+    assert_eq!(
+        said,
+        usb_view::plan_lines(&planned, &plan, usb_view::Audience::Screen)
+    );
+    assert!(said[0].starts_with("sda1 (usb/MUSIC in the inbox)"));
+
+    // The poll of a plan that waits (and of an idle importer) is read from memory: no mount,
+    // no unmount, no listing of the hardware, and the slot is not taken.
+    rig.mounts.hardware().clear_log();
+    for _ in 0..5 {
+        assert!(rig.status().plan.is_some());
+    }
+    assert_eq!(rig.log(), Vec::<String>::new());
+    assert_eq!(rig.slot.running(), None);
+
+    let done = rig.start(&planned);
+    let said = rig.lines();
+    assert_eq!(
+        said,
+        usb_view::finished_lines(&done, usb_view::Audience::Screen)
+    );
+    assert!(said[0].contains("you can unplug MUSIC"), "{said:?}");
+}
+
+fn dismiss(rig: &Rig, job: u64) -> ImportResponse {
+    rig.ask(ImportRequest::Dismiss { job })
+}
+
+#[test]
+fn a_dismissed_job_is_acknowledged_for_every_client_and_a_new_job_is_not() {
+    let rig = rig();
+    rig.mounts.hardware().state.lock().unwrap().fail_mount = true;
+    let failed = rig.plan();
+    assert_eq!(failed.phase, ImportPhase::Failed);
+    assert!(!failed.acknowledged);
+
+    // Dismissing touches no hardware and holds no slot.
+    rig.mounts.hardware().clear_log();
+    let answer = dismiss(&rig, failed.job);
+    assert!(matches!(
+        answer,
+        ImportResponse::Status { status: Some(ref s), .. } if s.acknowledged && s.job == failed.job
+    ));
+    assert_eq!(rig.log(), Vec::<String>::new());
+    assert_eq!(rig.slot.running(), None);
+    // another client reads it too
+    assert!(rig.status().acknowledged);
+
+    // The same thing failing again looks the same but is another job: not acknowledged.
+    let again = rig.plan();
+    assert_eq!(again.phase, ImportPhase::Failed);
+    assert_eq!(again.error, failed.error);
+    assert_ne!(again.job, failed.job);
+    assert!(!again.acknowledged);
+    assert!(!rig.status().acknowledged);
+}
+
+#[test]
+fn a_dismiss_of_another_job_or_of_one_that_is_not_over_is_refused_as_stale() {
+    let rig = rig();
+    // no job yet
+    assert!(matches!(
+        refusal(dismiss(&rig, 1)),
+        ImportRefusal::Stale { .. }
+    ));
+    rig.put("a.flac", b"a");
+    let planned = rig.plan();
+    // a plan that waits is not over
+    let ImportRefusal::Stale { message } = refusal(dismiss(&rig, planned.job)) else {
+        panic!("expected Stale");
+    };
+    assert!(message.contains("not over"), "{message}");
+    assert!(!rig.status().acknowledged);
+    // not the last job
+    let ImportRefusal::Stale { message } = refusal(dismiss(&rig, planned.job + 1)) else {
+        panic!("expected Stale");
+    };
+    assert!(message.contains("not the last job"), "{message}");
+    let done = rig.start(&planned);
+    assert_eq!(done.job, planned.job, "a job is a plan and its copy");
+    assert!(matches!(
+        refusal(dismiss(&rig, done.job + 5)),
+        ImportRefusal::Stale { .. }
+    ));
+    assert!(!rig.status().acknowledged);
+    assert!(matches!(
+        dismiss(&rig, done.job),
+        ImportResponse::Status { .. }
+    ));
+}
+
+#[test]
 fn a_drive_with_no_music_plans_to_do_nothing_and_starts_to_done() {
     let rig = rig();
     rig.put("notes.txt", b"hello");
@@ -321,6 +429,7 @@ fn a_plan_that_is_cancelled_gives_the_drive_back_and_cannot_be_started() {
     let cancelled = match rig.ask(ImportRequest::Cancel) {
         ImportResponse::Status {
             status: Some(status),
+            ..
         } => status,
         other => panic!("{other:?}"),
     };
@@ -816,7 +925,7 @@ fn once_a_cancelled_plan_says_so_nothing_of_it_holds_the_drive_any_more() {
         std::thread::spawn(move || loop {
             let seen = matches!(
                 importer.handle(ImportRequest::Status),
-                ImportResponse::Status { status: Some(s) } if s.phase == ImportPhase::Cancelled
+                ImportResponse::Status { status: Some(s), .. } if s.phase == ImportPhase::Cancelled
             );
             if seen {
                 return mounts.eject(&sda1(), None);

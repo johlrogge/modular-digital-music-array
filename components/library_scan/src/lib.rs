@@ -13,6 +13,7 @@ mod plan;
 mod scan;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
+mod words;
 
 pub use cache::{CacheError, FsUuid, FsUuidError, HashCache, KeyScheme};
 pub use hash::{
@@ -24,3 +25,4 @@ pub use plan::{plan, Outcome, Planned, Summary, Tally};
 pub use scan::{
     scan_folder, scan_single_file, Label, LabelError, Links, Scan, ScanFile, MAX_LABEL_LEN,
 };
+pub use words::{summary_lines, Audience};

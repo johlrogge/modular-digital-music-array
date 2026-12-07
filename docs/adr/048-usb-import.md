@@ -60,7 +60,7 @@ Proposed, 2026-12-07.
 - **I1:** extract `library_scan` from the upload plan.
 - **I2:** ntfs3 and hfsplus read-only on `MountForImport`; the APFS and Linux refusals (this ADR's amendment).
 - **I3:** session import: `ImportRequest` Plan / Start / Cancel / Status and `mdma usb import [--dry-run]`. The minimum for the tester.
-- **I4:** console Devices.
+- **I4:** console Devices: built as ADR-049's E4 (the "Drives" menu entry and page). The import protocol gained `ImportRequest::Dismiss { job }`, the job's `job` and `acknowledged`, and the status answer's `lines` (the CLI's words, said to a screen).
 - **I5:** node hash cache. *(Shipped in I3: `/metadata/usb/hash-cache.json`, keyed by file system UUID; a file whose copy did not match its cached hash is forgotten.)*
 - **I6:** `Role::Import` registration (ADR-039 §12.2).
 - **I7:** retag facts (ADR-046 S3b).
