@@ -14,7 +14,7 @@ use crate::job::{spawn_guarded, JobSlot};
 use crate::playlist_links::{LinkStore, PlaylistLink, PlaylistLinks};
 use crate::playlist_sync::{library_error, resolve_items, sync_playlist, PlaylistSyncError};
 use bandcamp_api::config::BandcampUsername;
-use bandcamp_api::{AudioFormat, BandcampClient, CollectionItem, CookieJar};
+use bandcamp_api::{AudioFormat, BandcampClient, CollectionItem, CookieJar, ItemType};
 use library_ipc_client::PlaylistName;
 use library_ipc_client::{
     AttributeList, FactSource, InboxPath, LibraryClient, MusicValue, TrackInfo, TrackQuery,
@@ -300,20 +300,39 @@ fn tally_downloads(active: &HashMap<String, QueuedDownload>, ids: &[String]) -> 
 /// Pure helper: decide whether a collection item should be skipped based on library search results.
 ///
 /// Returns `true` IFF at least one `TrackInfo` in `search_results` has a normalized-equal
-/// artist AND a normalized-equal album to the collection item. The probe uses `Contains` to
-/// narrow the candidate set, but this predicate enforces exact normalized equality at the
-/// decision boundary to prevent substring-only false positives.
+/// artist AND a normalized-equal title to the collection item, where the item's title is
+/// compared with the library's album for an album item and with the library's track title
+/// for a single-track item (its title is the track's, not an album's). The probe uses
+/// `Contains` to narrow the candidate set, but this predicate enforces exact normalized
+/// equality at the decision boundary to prevent substring-only false positives.
 pub(crate) fn should_skip_by_work_identity(
     item: &CollectionItem,
     search_results: &[TrackInfo],
 ) -> bool {
     let item_artist = normalize(item.artist.as_str());
-    let item_album = normalize(item.title.as_str());
+    let item_title = normalize(item.title.as_str());
     search_results.iter().any(|track| {
         let track_artist = normalize(track.artist.as_deref().unwrap_or(""));
-        let track_album = normalize(track.album.as_deref().unwrap_or(""));
-        track_artist == item_artist && track_album == item_album
+        let library_title = match item.item_type {
+            ItemType::Album => track.album.as_deref(),
+            ItemType::Track => track.title.as_deref(),
+        };
+        track_artist == item_artist && normalize(library_title.unwrap_or("")) == item_title
     })
+}
+
+/// The library probe that narrows the candidates for [`should_skip_by_work_identity`].
+fn work_identity_query(item: &CollectionItem) -> TrackQuery {
+    let title = Some(StringQuery::Contains(normalize(item.title.as_str())));
+    let mut query = TrackQuery {
+        artist: Some(StringQuery::Contains(normalize(item.artist.as_str()))),
+        ..Default::default()
+    };
+    match item.item_type {
+        ItemType::Album => query.album = title,
+        ItemType::Track => query.title = title,
+    }
+    query
 }
 
 /// Drop the collection items the library already has, by ItemId or by work
@@ -360,11 +379,7 @@ fn drop_items_known_to_library(
         // Not found by ItemId — try work-identity dedup (artist + album).
         // This catches duplicate purchases (e.g. vinyl + digital) that share the
         // same work but carry different ItemIds.
-        let query = TrackQuery {
-            artist: Some(StringQuery::Contains(normalize(item.artist.as_str()))),
-            album: Some(StringQuery::Contains(normalize(item.title.as_str()))),
-            ..Default::default()
-        };
+        let query = work_identity_query(&item);
         match lib_client.search(&query) {
             Ok(results) if should_skip_by_work_identity(&item, &results) => {
                 let matched = results.first().expect("non-empty checked above");
@@ -2671,6 +2686,68 @@ mod tests {
             should_skip_by_work_identity(&item, &[existing]),
             "strings differing only in case/whitespace should still match via normalize"
         );
+    }
+
+    fn make_track_item(artist: &str, title: &str) -> CollectionItem {
+        CollectionItem {
+            item_type: bandcamp_api::ItemType::Track,
+            ..make_collection_item("p_track_1", artist, title)
+        }
+    }
+
+    fn make_library_track(title: &str, artist: &str, album: &str) -> TrackInfo {
+        TrackInfo {
+            title: Some(title.to_string()),
+            ..make_track_info("sha256:112233", artist, album)
+        }
+    }
+
+    #[test]
+    fn work_identity_track_item_matches_existing_track_returns_true() {
+        // Real case: a single-track purchase whose title is the track title.
+        let item = make_track_item("Soulectro Music", "A.K.D - A.k.d");
+        let existing =
+            make_library_track("A.K.D - A.k.d", "Soulectro Music", "A.K.D - Debut [Album]");
+        assert!(should_skip_by_work_identity(&item, &[existing]));
+    }
+
+    #[test]
+    fn work_identity_track_item_matching_only_an_album_name_returns_false() {
+        let item = make_track_item("Soulectro Music", "A.K.D - Debut [Album]");
+        let existing =
+            make_library_track("A.K.D - A.k.d", "Soulectro Music", "A.K.D - Debut [Album]");
+        assert!(
+            !should_skip_by_work_identity(&item, &[existing]),
+            "a track item is identified by track title, not by an album of that name"
+        );
+    }
+
+    #[test]
+    fn work_identity_track_item_artist_mismatch_returns_false() {
+        let item = make_track_item("Someone Else", "A.K.D - A.k.d");
+        let existing =
+            make_library_track("A.K.D - A.k.d", "Soulectro Music", "A.K.D - Debut [Album]");
+        assert!(!should_skip_by_work_identity(&item, &[existing]));
+    }
+
+    #[test]
+    fn work_identity_track_item_normalizes_title() {
+        let item = make_track_item("soulectro music", "a.k.d - a.k.d");
+        let existing = make_library_track(
+            "  A.K.D - A.k.d ",
+            "Soulectro Music",
+            "A.K.D - Debut [Album]",
+        );
+        assert!(should_skip_by_work_identity(&item, &[existing]));
+    }
+
+    #[test]
+    fn work_identity_album_item_ignores_track_title() {
+        // Album items still compare against the album, never the track title.
+        let item = make_collection_item("p_album_1", "Soulectro Music", "A.K.D - A.k.d");
+        let existing =
+            make_library_track("A.K.D - A.k.d", "Soulectro Music", "A.K.D - Debut [Album]");
+        assert!(!should_skip_by_work_identity(&item, &[existing]));
     }
 
     // =========================================================================
