@@ -80,15 +80,6 @@ pub struct LibraryService {
     /// Generic fact value index: fact_type -> set of values
     /// Used for fast HasFact/HasFacts lookups (e.g., ItemId -> {"p123", "p456"})
     fact_index: Mutex<HashMap<FactType, HashSet<String>>>,
-    /// Set of known content hashes for dedup on ingest
-    content_hashes: Mutex<HashSet<String>>,
-    /// The source files of the live tracks' `EncodedFrom` facts (`hash_key` of the
-    /// source) and the track each belongs to: an AIFF that was converted is a
-    /// duplicate on ingest (ADR-037). Rebuilt from `tracks` whenever the projection
-    /// catches up (`drop_non_live`), so it follows ingest, merge and retract like
-    /// `content_hashes` does; it answers what `library_projection::track_encoded_from`
-    /// does. Lock order: after `content_hashes`.
-    encoded_aliases: Mutex<HashMap<String, ContentHash>>,
     /// The AIFF conversion worker's queue (ADR-037). Lock order: independent; take it
     /// alone and never together with another lock in this list.
     conversions: Arc<conversion::Conversions>,
@@ -99,15 +90,15 @@ pub struct LibraryService {
     /// stream line is projected exactly once no matter who triggers the catch-up
     /// (the fact subscriber or a writer that just wrote to ACID).
     ///
-    /// Lock order: `retire_gate` -> `cursor` -> `tracks` -> `fact_index` ->
-    /// `content_hashes`; `event_cursor` -> `tracks` -> `lineage`
+    /// Lock order: `retire_gate` -> `cursor` -> `tracks` -> `fact_index`;
+    /// `event_cursor` -> `tracks` -> `lineage`
     /// (`refresh_lineage`). The cover hash migration refreshes the lineage before it
     /// takes `retire_gate`, per write, and never inside `event_cursor` or `tracks`, so
     /// no path takes `retire_gate` inside either.
     ///
     /// Covers: `tracks` -> `album_cover_cache` (nothing taken while holding it;
-    /// `drop_non_live` takes it inside `content_hashes`, `refresh_lineage` takes it
-    /// inside `tracks` after it has let go of `lineage`).
+    /// `drop_non_live` and `refresh_lineage` take it inside `tracks`, the latter after
+    /// it has let go of `lineage`).
     ///
     /// `identity_backfill` is independent: take it alone and never
     /// together with another lock in this list.
@@ -394,6 +385,9 @@ mod cover_tests;
 mod dedup;
 #[cfg(test)]
 mod dedup_tests;
+mod known_files;
+#[cfg(test)]
+mod known_files_tests;
 
 /// The payload of `retire_gate`. It can only be made by `new_gate`, so a
 /// `MutexGuard<RetireToken>` is proof of holding the real gate.
@@ -676,7 +670,6 @@ struct LoadResult {
     /// Lines of the stream that were not facts and were skipped
     unparseable_lines: usize,
     fact_index: HashMap<FactType, HashSet<String>>,
-    content_hashes: HashSet<String>,
     /// Content hashes of tracks that already have a Format fact
     has_format: HashSet<String>,
 }
@@ -922,7 +915,6 @@ impl LibraryService {
 
         let tracks_count = loaded.tracks.len();
         let album_cover_cache = AlbumCovers::build(&loaded.tracks);
-        let encoded_aliases = library_projection::encoded_from_index(&loaded.tracks);
 
         // The fallible bootstrap above runs before `new_cyclic`, whose closure cannot fail.
         let service = Arc::new_cyclic(|self_ref| Self {
@@ -937,8 +929,6 @@ impl LibraryService {
             acid_client,
             album_cover_cache: Mutex::new(album_cover_cache),
             fact_index: Mutex::new(loaded.fact_index),
-            content_hashes: Mutex::new(loaded.content_hashes),
-            encoded_aliases: Mutex::new(encoded_aliases),
             conversions: Arc::new(conversion::Conversions::new(conversion)),
             cursor: Mutex::new(final_cursor),
             event_cursor: Mutex::new(None),
@@ -1073,7 +1063,6 @@ impl LibraryService {
             facts_count: total,
             unparseable_lines: unparseable,
             fact_index: projection.fact_index,
-            content_hashes: projection.content_hashes,
             has_format: projection.has_format,
         };
         Ok((loaded, final_cursor))
@@ -1101,7 +1090,6 @@ impl LibraryService {
                         facts_count: 0,
                         unparseable_lines: 0,
                         fact_index: HashMap::new(),
-                        content_hashes: HashSet::new(),
                         has_format: HashSet::new(),
                     };
                 }
@@ -1184,13 +1172,11 @@ impl LibraryService {
             }
         }
 
-        let content_hashes: HashSet<String> = tracks_map.keys().cloned().collect();
         LoadResult {
             tracks: tracks_map.into_values().collect(),
             facts_count: total,
             unparseable_lines: 0,
             fact_index,
-            content_hashes,
             has_format,
         }
     }
@@ -1857,7 +1843,6 @@ impl LibraryService {
 
         let mut tracks = self.tracks.lock().unwrap();
         let mut fact_index = self.fact_index.lock().unwrap();
-        let mut content_hashes = self.content_hashes.lock().unwrap();
         let applied = facts.len();
 
         // Build a temporary O(1) index: content_hash -> position in tracks Vec.
@@ -1872,13 +1857,7 @@ impl LibraryService {
         // The per-fact fold is the projection component's; this method only owns
         // the locks.
         for fact in &facts {
-            apply_fact(
-                &mut tracks,
-                &mut index,
-                &mut content_hashes,
-                &mut fact_index,
-                fact,
-            );
+            apply_fact(&mut tracks, &mut index, &mut fact_index, fact);
         }
 
         // The single place where the counters are settled: every projection of
@@ -1899,11 +1878,7 @@ impl LibraryService {
     /// (ADR-030 §1.3).
     fn drop_non_live(&self) {
         let mut tracks = self.tracks.lock().unwrap();
-        let mut content_hashes = self.content_hashes.lock().unwrap();
-        retain_live(&mut tracks, &mut content_hashes);
-        // The aliases follow the swept index: an ingest, a merge (the winner holds the
-        // loser's) or a retract changes them, and this is where each of those lands.
-        *self.encoded_aliases.lock().unwrap() = library_projection::encoded_from_index(&tracks);
+        retain_live(&mut tracks);
         self.tracks_indexed.store(tracks.len(), Ordering::Relaxed);
         *self.album_cover_cache.lock().unwrap() = AlbumCovers::build(&tracks);
     }
@@ -2155,6 +2130,11 @@ impl LibraryService {
                     existing,
                 }
             }
+
+            LibraryRequest::KnownFiles { files } => match self.known_files(&files) {
+                Ok(matches) => LibraryResponse::KnownFilesResult(matches),
+                Err(e) => LibraryResponse::Error(e),
+            },
 
             LibraryRequest::PlaylistList => LibraryResponse::PlaylistNames(self.playlist_names()),
 
@@ -3365,7 +3345,7 @@ impl LibraryService {
     ///
     /// The walk is iterative and reads each folder's entries fully before going down,
     /// so it holds no directory handle across levels; it goes no deeper than
-    /// `MAX_INBOX_DEPTH` folders (a guest on the share must not be able to exhaust
+    /// `InboxPath::MAX_DEPTH` folders (a guest on the share must not be able to exhaust
     /// anything with a deep tree). Names that are not UTF-8 cannot be an `InboxPath`
     /// and are left out here, so the count matches the list.
     fn get_inbox_queue_internal(&self) -> Vec<PathBuf> {
@@ -3390,7 +3370,7 @@ impl LibraryService {
                 };
                 let path = entry.path();
                 if kind.is_dir() {
-                    if depth < MAX_INBOX_DEPTH {
+                    if depth < InboxPath::MAX_DEPTH {
                         folders.push((path, depth + 1));
                     } else {
                         tracing::warn!(folder = %path.display(), "Not reading an inbox folder this deep");
@@ -3840,21 +3820,17 @@ impl LibraryService {
     }
 
     /// The entity a file with this ContentHash is a duplicate of: the track with that
-    /// hash, or the track whose blob was encoded from it (`EncodedFrom`).
+    /// hash, or the track whose blob was encoded from it (`EncodedFrom`), followed along
+    /// `Replaces` to the copy that is live now. `KnownFiles` asks the same function
+    /// (`library_projection::known_content`), so ingest and the upload diff agree.
     ///
-    /// Copies the answer out and drops each guard at once: nothing after it may run
-    /// while holding them (lock order is cursor -> tracks -> fact_index ->
-    /// content_hashes -> encoded_aliases, and ACID writes are IPC).
+    /// Copies the answer out and drops the guard at once: nothing after it may run while
+    /// holding it (lock order is cursor -> tracks -> fact_index, and
+    /// ACID writes are IPC). It is asked under `retire_gate` too, which comes first.
     fn known_entity(&self, hash: &ContentHash) -> Option<ContentHash> {
-        let known = self.content_hashes.lock().unwrap().contains(hash.as_str());
-        if known {
-            return Some(hash.clone());
-        }
-        self.encoded_aliases
-            .lock()
-            .unwrap()
-            .get(&hash_key(hash.as_str()))
-            .cloned()
+        let tracks = self.tracks.lock().unwrap();
+        library_projection::known_content(&tracks, hash)
+            .map(|(track, _)| track.content_hash.clone())
     }
 
     /// A duplicate file: remove it from the inbox, and still append any new source
@@ -3921,37 +3897,21 @@ impl LibraryService {
         let Some(entity) = self.known_entity(&content_hash) else {
             return (entity.clone(), false);
         };
-        let mut entity = entity;
 
         // Keep only the facts the track does not hold yet: an ItemId it lacks,
         // a Source only if it has none, and a tag fact only if no equal value
         // from the same source is live.
         let gained_item_id = {
             let tracks = self.tracks.lock().unwrap();
-            let find = |h: &ContentHash| tracks.iter().find(|t| t.content_hash == *h);
-            // A track a `Replaces` retired (its retract failed, so it is still live
-            // and known) takes no fact: they go to the winner, if that is live.
-            let target = match find(&entity) {
+            // `known_entity` follows `Replaces` to the live copy, so a retired track
+            // is only the answer when its lineage is broken: it takes no fact.
+            let target = match tracks.iter().find(|t| t.content_hash == entity) {
                 Some(t) if t.is_retired() => {
-                    let winner = t.retired_by.as_deref().and_then(|key| {
-                        let key = hash_key(key);
-                        tracks
-                            .iter()
-                            .find(|w| hash_key(w.content_hash.as_str()) == key)
-                    });
-                    match winner {
-                        Some(w) if !w.is_retired() => {
-                            entity = w.content_hash.clone();
-                            Some(w)
-                        }
-                        _ => {
-                            tracing::warn!(
-                                entity = %entity.as_str(),
-                                "A duplicate's track was retired and its winner is not live; nothing written"
-                            );
-                            None
-                        }
-                    }
+                    tracing::warn!(
+                        entity = %entity.as_str(),
+                        "A duplicate's track was retired and its winner is not live; nothing written"
+                    );
+                    None
                 }
                 other => other,
             };
@@ -4066,9 +4026,6 @@ impl LibraryService {
         Ok((content_hash, warnings))
     }
 }
-
-/// How many folders deep the inbox is read: a folder an album sits in is a few deep.
-const MAX_INBOX_DEPTH: usize = 16;
 
 /// The path of `file` relative to `inbox`, as an `InboxPath`; `None` for a file outside
 /// it or a name that is not one.
@@ -7616,7 +7573,7 @@ mod tests {
             .unwrap();
 
         // Seed the in-memory tracks index so resolve_hash succeeds (it searches
-        // self.tracks, not content_hashes).  A minimal empty entry is sufficient.
+        // self.tracks).  A minimal empty entry is sufficient.
         service
             .tracks
             .lock()
@@ -13077,17 +13034,11 @@ mod tests {
         service.catch_up().unwrap();
 
         assert!(service.resolve_hash(&hash).is_err(), "incremental ghost");
-        assert!(!service
-            .content_hashes
-            .lock()
-            .unwrap()
-            .contains(hash.as_str()));
         assert_eq!(service.tracks_count(), 0);
 
         let (loaded, _) =
             LibraryService::load_from_acid_stream(&service.acid_client, None).unwrap();
         assert!(loaded.tracks.is_empty(), "bulk must agree");
-        assert!(loaded.content_hashes.is_empty());
     }
 
     /// Re-asserting a retired hash starts from a clean slate: AddedAt is the new one,
@@ -13200,11 +13151,6 @@ mod tests {
         assert!(service.resolve_hash(&hash_b).is_err(), "B must not resolve");
         assert!(service.resolve_hash(&hash_c).is_ok());
         assert_eq!(service.tracks_count(), 1);
-        {
-            let hashes = service.content_hashes.lock().unwrap();
-            assert!(!hashes.contains(hash_a.as_str()));
-            assert!(!hashes.contains(hash_b.as_str()));
-        }
 
         // Replay the whole stream into a fresh index (what a new subscriber does).
         let all_lines = service
@@ -13223,10 +13169,8 @@ mod tests {
         // Bulk bootstrap must agree.
         let (loaded, _) =
             LibraryService::load_from_acid_stream(&service.acid_client, None).unwrap();
-        assert!(!loaded.content_hashes.contains(hash_a.as_str()));
-        assert!(!loaded.content_hashes.contains(hash_b.as_str()));
-        assert!(loaded.content_hashes.contains(hash_c.as_str()));
         assert_eq!(loaded.tracks.len(), 1);
+        assert_eq!(loaded.tracks[0].content_hash, hash_c);
     }
 
     /// Replaying the retract lines of an already-removed entity must not resurrect it.
@@ -13252,11 +13196,6 @@ mod tests {
         service.apply_stream_lines(&retract_lines);
 
         assert!(service.resolve_hash(&hash).is_err(), "no ghost entry");
-        assert!(!service
-            .content_hashes
-            .lock()
-            .unwrap()
-            .contains(hash.as_str()));
         assert_eq!(service.tracks_count(), 0);
     }
 

@@ -106,19 +106,112 @@ pub fn audio_hash(path: &Path) -> Result<AudioHash, AudioHashError> {
 
 /// Hash the audio payload of a seekable byte source.
 pub fn audio_hash_reader<R: Read + Seek>(mut r: R) -> Result<AudioHash, AudioHashError> {
+    let (container, ranges, _) = payload(&mut r)?;
+    hash_ranges(&mut r, container, &ranges)
+}
+
+/// The container of a seekable byte source, the byte ranges of its audio payload, and
+/// the length of the source.
+fn payload<R: Read + Seek>(r: &mut R) -> Result<(Container, Vec<Range<u64>>, u64), AudioHashError> {
     let file_len = r.seek(SeekFrom::End(0))?;
-    let container = sniff::sniff(&mut r, file_len)?;
+    let container = sniff::sniff(r, file_len)?;
     let ranges = match container {
-        Container::Flac => vec![flac::layout(&mut r, file_len)?.audio],
-        Container::Mp3 => mp3::layout(&mut r, file_len)?,
+        Container::Flac => vec![flac::layout(r, file_len)?.audio],
+        Container::Mp3 => mp3::layout(r, file_len)?,
         Container::Wav => {
-            let l = wav::layout(&mut r, file_len)?;
+            let l = wav::layout(r, file_len)?;
             vec![l.fmt, l.data]
         }
-        Container::Mp4 => mp4::layout(&mut r, file_len)?,
-        Container::Aiff => aiff::hash_ranges(&mut r, file_len)?,
+        Container::Mp4 => mp4::layout(r, file_len)?,
+        Container::Aiff => aiff::hash_ranges(r, file_len)?,
     };
-    hash_ranges(&mut r, container, &ranges)
+    Ok((container, ranges, file_len))
+}
+
+/// Both hashes of the file at `path` in one read: see [`hashes_reader`].
+pub fn hashes(path: &Path) -> std::io::Result<(CanonicalHash, Result<AudioHash, AudioHashError>)> {
+    hashes_reader(File::open(path)?)
+}
+
+/// The ContentHash of everything `r` gives and, from the same read, its AudioHash:
+/// what [`content_hash_reader`] and [`audio_hash_reader`] answer, with the bytes read
+/// once instead of twice (a file on a slow disk is read in full for the one and in
+/// part for the other). The layout is parsed first (it reads the headers and seeks);
+/// then one sequential pass feeds every byte to the content hasher and the bytes of
+/// the audio ranges to the audio hasher. Ranges that are not in order, or reach past
+/// the end, take the separate path ([`hash_ranges`]).
+///
+/// An error of the audio hash (no known container, no audio) is the second answer: the
+/// ContentHash is still computed. An error reading the bytes is the first.
+pub fn hashes_reader<R: Read + Seek>(
+    mut r: R,
+) -> std::io::Result<(CanonicalHash, Result<AudioHash, AudioHashError>)> {
+    let layout = payload(&mut r);
+    r.seek(SeekFrom::Start(0))?;
+    let in_order = |ranges: &[Range<u64>], len: u64| {
+        ranges.windows(2).all(|w| w[0].end <= w[1].start)
+            && ranges.iter().all(|rg| rg.start <= rg.end && rg.end <= len)
+    };
+    let mut content = Sha256::new();
+    let mut audio = match &layout {
+        Ok((container, ranges, len))
+            if in_order(ranges, *len)
+                && ranges.iter().map(|rg| rg.end - rg.start).sum::<u64>() > 0 =>
+        {
+            Some(AudioHasher::new(*container))
+        }
+        _ => None,
+    };
+
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut position = 0u64;
+    let mut headers_fed = 0usize;
+    loop {
+        let n = match r.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        content.update(&buf[..n]);
+        let chunk = position..position + n as u64;
+        if let (Some(hasher), Ok((_, ranges, _))) = (audio.as_mut(), &layout) {
+            for (k, rg) in ranges.iter().enumerate() {
+                let (from, to) = (rg.start.max(chunk.start), rg.end.min(chunk.end));
+                if from >= to {
+                    continue;
+                }
+                // each range is announced by its length, empty ones before it included
+                while headers_fed <= k {
+                    let rg = &ranges[headers_fed];
+                    hasher.range_len(rg.end - rg.start);
+                    headers_fed += 1;
+                }
+                hasher.bytes(&buf[(from - chunk.start) as usize..(to - chunk.start) as usize]);
+            }
+        }
+        position += n as u64;
+    }
+    let content = CanonicalHash::from_sha256(content.finalize().into());
+
+    let audio = match (layout, audio) {
+        (Err(e), _) => Err(e),
+        (Ok((_, ranges, _)), Some(mut hasher)) => {
+            // the ranges that were announced, then any empty ones after the last
+            while headers_fed < ranges.len() {
+                let rg = &ranges[headers_fed];
+                hasher.range_len(rg.end - rg.start);
+                headers_fed += 1;
+            }
+            Ok(hasher.finish())
+        }
+        (Ok((container, ranges, _)), None) => {
+            // no audio, or ranges the one pass cannot follow: the separate path
+            r.seek(SeekFrom::Start(0))?;
+            hash_ranges(&mut r, container, &ranges)
+        }
+    };
+    Ok((content, audio))
 }
 
 fn hash_ranges<R: Read + Seek>(
@@ -133,23 +226,48 @@ fn hash_ranges<R: Read + Seek>(
     if total == 0 {
         return Err(AudioHashError::NoAudio);
     }
-    let mut hasher = Sha256::new();
-    hasher.update(DOMAIN);
-    hasher.update(container.tag());
+    let mut hasher = AudioHasher::new(container);
     let mut buf = vec![0u8; BUF_SIZE];
     for rg in ranges {
         let len = rg.end.saturating_sub(rg.start);
-        hasher.update(len.to_le_bytes());
+        hasher.range_len(len);
         r.seek(SeekFrom::Start(rg.start))?;
         let mut remaining = len;
         while remaining > 0 {
             let n = remaining.min(BUF_SIZE as u64) as usize;
             r.read_exact(&mut buf[..n])?;
-            hasher.update(&buf[..n]);
+            hasher.bytes(&buf[..n]);
             remaining -= n as u64;
         }
     }
-    Ok(AudioHash::from_sha256_v1(hasher.finalize().into()))
+    Ok(hasher.finish())
+}
+
+/// AudioHash v1 as a byte stream (the algorithm of the module docs): the domain and the
+/// container, then for each range its length and its bytes. The one place the format is
+/// written, for both the separate and the one-pass hashing.
+struct AudioHasher(Sha256);
+
+impl AudioHasher {
+    fn new(container: Container) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(DOMAIN);
+        hasher.update(container.tag());
+        Self(hasher)
+    }
+
+    /// The length that announces a range.
+    fn range_len(&mut self, len: u64) {
+        self.0.update(len.to_le_bytes());
+    }
+
+    fn bytes(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    fn finish(self) -> AudioHash {
+        AudioHash::from_sha256_v1(self.0.finalize().into())
+    }
 }
 
 #[cfg(test)]
@@ -238,6 +356,59 @@ mod tests {
             mp3::layout(&mut Cursor::new(&id3_only), id3_only.len() as u64),
             Err(AudioHashError::NoAudio)
         ));
+    }
+
+    /// `hashes_reader` is the two separate hashes, from one pass.
+    fn assert_one_pass_equals_two(bytes: &[u8]) {
+        let (content, audio) = hashes_reader(Cursor::new(bytes)).unwrap();
+        assert_eq!(content, content_hash_reader(bytes).unwrap());
+        match (audio, audio_hash_reader(Cursor::new(bytes))) {
+            (Ok(one), Ok(two)) => assert_eq!(one, two),
+            (Err(one), Err(two)) => assert_eq!(one.to_string(), two.to_string()),
+            (one, two) => panic!("{one:?} vs {two:?}"),
+        }
+    }
+
+    #[test]
+    fn one_pass_hashes_equal_the_two_separate_hashes() {
+        let mut padded_mp3 = id3v2(50, false);
+        padded_mp3.extend(vec![0u8; 700]);
+        padded_mp3.extend(mp3_frames(4));
+        let mut tagged_mp3 = id3v2(30, false);
+        tagged_mp3.extend(mp3_frames(3));
+        tagged_mp3.extend(id3v1());
+        let big: Vec<u8> = [0xFF, 0xF8]
+            .into_iter()
+            .chain((0..300_000u32).map(|i| (i % 251) as u8))
+            .collect();
+        for bytes in [
+            flac(&[streaminfo(), vorbis(10), picture(5000)], &payload()),
+            flac(&[streaminfo(), padding(100)], &big),
+            padded_mp3,
+            tagged_mp3,
+            riff(&[fmt_chunk(1), chunk(b"data", &payload())]),
+            riff(&[fmt_chunk(1), chunk(b"LIST", b"tags"), chunk(b"data", &big)]),
+            mp4(&[ftyp(), mp4_box(b"mdat", &payload())]),
+            golden_aiff(),
+            // no audio, an unknown container, nothing at all
+            flac(&[streaminfo()], &[]),
+            b"not audio at all".to_vec(),
+            Vec::new(),
+        ] {
+            assert_one_pass_equals_two(&bytes);
+        }
+    }
+
+    #[test]
+    fn the_one_pass_hashes_of_a_file_are_the_hashes_of_its_path_functions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.flac");
+        let bytes = flac(&[streaminfo(), vorbis(10)], &payload());
+        std::fs::write(&path, &bytes).unwrap();
+        let (content, audio) = hashes(&path).unwrap();
+        assert_eq!(content, content_hash(&path).unwrap());
+        assert_eq!(audio.unwrap(), audio_hash(&path).unwrap());
+        assert!(hashes(&dir.path().join("missing")).is_err());
     }
 
     #[test]
@@ -539,7 +710,8 @@ mod tests {
                 let t = t % (bytes.len() + 1);
                 bytes.truncate(t);
             }
-            let _ = audio_hash_reader(Cursor::new(bytes));
+            // (a broken layout included: the one pass answers what the two reads answer)
+            assert_one_pass_equals_two(&bytes);
         }
 
         // Any sequence of trailing tags leaves the hash unchanged.

@@ -310,9 +310,7 @@ fn build_group(tracks: &[ScanTrack], component: &[usize]) -> DedupGroup {
     let mut members: Vec<&ScanTrack> = component.iter().map(|&i| &tracks[i]).collect();
     // Newest first; ties go to the lowest hash. The first member is the winner.
     members.sort_by(|a, b| {
-        b.added_at
-            .cmp(&a.added_at)
-            .then_with(|| a.hash.as_str().cmp(b.hash.as_str()))
+        library_projection::newest_first((&a.added_at, &a.hash), (&b.added_at, &b.hash))
     });
 
     // A track's ItemIds are a set (a confirmed merge unions them), so the purchases
@@ -591,19 +589,7 @@ impl LibraryService {
     /// the winner's winner when that one is unfinished too. `None` when the chain
     /// leaves the index or loops.
     fn live_head(tracks: &[IndexedTrackInfo], track: &IndexedTrackInfo) -> Option<ContentHash> {
-        let mut seen = vec![hash_key(track.content_hash.as_str())];
-        let mut current = track;
-        while let Some(winner) = current.retired_by.as_deref() {
-            let key = hash_key(winner);
-            if seen.contains(&key) {
-                return None;
-            }
-            current = tracks
-                .iter()
-                .find(|t| hash_key(t.content_hash.as_str()) == key)?;
-            seen.push(key);
-        }
-        Some(current.content_hash.clone())
+        library_projection::live_head(tracks, track).map(|head| head.content_hash.clone())
     }
 
     /// The merges that did not retract everything of their loser, read from the

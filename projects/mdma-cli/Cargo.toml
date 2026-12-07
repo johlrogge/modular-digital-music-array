@@ -69,6 +69,7 @@ uuid = { workspace = true }
 client-facts = { workspace = true, features = ["test-support"] }
 fact-replica = { workspace = true, features = ["test-support"] }
 pretty_assertions = "1"
+zip = "2"
 library-service-stub = { workspace = true }
 mdma-client = { workspace = true, features = ["test-support"] }
 recorder-import = { workspace = true, features = ["test-support"] }
