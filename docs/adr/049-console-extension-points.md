@@ -216,6 +216,7 @@ Proposed, 2026-12-07. Points marked **Decided** are Joakim's (2026-12-07); the r
   img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'
   ```
 
+  - The policy as built supersedes this block: it adds `form-action 'self'` and an explicit `style-src` (see "As built: the CSP (E5)").
   - `style-src` stays permissive for now, because views set `style` attributes.
   - The theme script's hash is a constant pinned by a test.
 - **Trust model:** extensions are first-party code from the signed MDMA repository, installed as root, and they run with the console's full privileges in the page. The checks catch mistakes and keep the no-external-requests promise. They are not a sandbox: the CSP (E5) is the backstop for fetches and loads, and top-level navigation (a location assignment) is covered only by this trust model.
@@ -510,9 +511,9 @@ class HostRequestError extends Error {
 - **E3:** packaging (built: see section 9).
 - **E4:** the USB drives UI in mdma-usb, plus `usb_view` (built, see "As built: the Drives UI").
 - **E7:** the "Optional" badge on Updates (built: `optional` on each `/api/packages` row, `packageBadge` in `logic.js`).
+- **E5:** the CSP (built, see "As built: the CSP (E5)" below).
 
 These are the tester's goal. After them:
-- **E5:** CSP, right after E4.
 - **E6:** the capture migration.
 
 ### As built: the Drives UI (E4)
@@ -539,10 +540,27 @@ These are the tester's goal. After them:
   - the progress bar is named "<drive> progress";
   - the page polls at 2 s while a job runs and 10 s otherwise (the poller is replaced when that changes);
   - a refusal that is `busy`, `unavailable`, `rate_limited` or `unreachable` makes the buttons wait for the node's `Retry-After` (5 s without one, at most 60), is shown in the node's words, and when the time is up a timer (injected in tests) frees the buttons and pokes the poller; `not_found` says the drive is no longer connected; any other refusal (a stale plan among them) is worded by `host.failure`, and the page looks again after every action.
-- **Provisional, for Joakim to confirm** (built as the architect's reading of the `attention` decision, which named a failed import and a plan waiting for OK only): a card **conflict** ("Same id as another card"), a drive that is **unreadable** by a failure ("Cannot read the drive") and a **done** import with files that failed ("Imported 8, 1 failed") also show `attention`; an unreadable file system shows `idle`. Also provisional: one nav line per partition `DeviceEntry`; a reader without a card is hidden; a registered recorder card shows "Recorder card" and can only be ejected (its import is Recordings').
+- **Decided (Joakim, 2026-12-07)**, confirming the architect's reading of the `attention` decision (which named a failed import and a plan waiting for OK only): a card **conflict** ("Same id as another card"), a drive that is **unreadable** by a failure ("Cannot read the drive") and a **done** import with files that failed ("Imported 8, 1 failed") also show `attention`; an unreadable file system shows `idle`.
+- **Provisional, for Joakim to confirm:** one nav line per partition `DeviceEntry`; a reader without a card is hidden; a registered recorder card shows "Recorder card" and can only be ejected (its import is Recordings').
 - **Validation of the plugin's source** uses `validate_source_dir` (section 9), so `console/tests/` and its fixtures are no problem.
 - **Icons:** the sprite gained `usb`.
 - **For the browser to confirm:** the rail entry and Home group with a real drive; the progress meter and the `.list` rows of the page on a phone; that the focus really stays on a button across a redraw; that ejecting from the rail while copying shows the confirm dialog.
+
+### As built: the CSP (E5)
+
+- **One layer:** `csp::apply` (`projects/mdma-console/src/csp.rs`), the outermost layer of `app()`, sets `Content-Security-Policy` on every response: pages, assets, `/ext`, the API, errors and 404s.
+- **The policy:**
+
+  ```
+  default-src 'self'; script-src 'self' 'sha256-/wxU0P2Ck+5r+YTBgZqUpJY1vm0CyC64zAQ2mfxi8UQ='; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'
+  ```
+
+  `style-src` is explicit and permissive (views set `style` attributes). The console loads no fonts, so `font-src` falls back to `default-src`. Media (the recordings' `<audio>`) comes from `/api/recordings/...` and is covered by `default-src 'self'`.
+- **The policy is one literal** (`POLICY`) with the hash spelled out; a test recomputes the sha256 of the theme script's exact bytes in the *rendered* shell and fails if the literal does not contain it.
+- **Regression tests:** the header on a page, an asset, an `/ext` path, an API answer, a 404, the `/classic` redirect, `/admin`, a 413 and a 415; the exact policy; a scan of `templates/` (lower-cased; `<script` without `src`, `[\s/]on[a-z]+\s*=`, `javascript:`) that allows no inline `<script>` but the theme one, with tests of the scan itself (`ONCLICK=`, `<svg/onload=`, a tab before `onload`, `onclick = "..."`, `<SCRIPT>`).
+- **Admin confirmations fail closed:** the buttons are `type="button"` with `data-confirm`; `adminConfirm.js` calls `form.requestSubmit()` only after `confirm()` says yes, so without the script nothing is sent. `/admin` is `Cache-Control: no-cache` (it embeds the asset tag, like the shell).
+- **Audit result:** the only thing that broke was the admin page's three `onsubmit` attributes (now as above). No eval, `new Function`, string timers, external fonts or origins, workers, service worker or manifest exist. Covers are the console's own `/cover` and `/covers`. The two GitHub addresses in `cliLogic.js` are text and links only (navigation is not restricted by this policy).
+- **For the browser to confirm:** no CSP violations in the console log on Home, Library, Queue, Playlists, Recordings, Settings, Updates, About and Drives, nor on `/admin` (its confirmations still ask).
 
 ### As built: the nav slot (E2n)
 
