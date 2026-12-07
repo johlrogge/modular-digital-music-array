@@ -26,7 +26,9 @@ node-discovery = { workspace = true }
 serde = { workspace = true }
 serde_json = "1.0"
 private-file = { workspace = true }
+audio-hash = { workspace = true }
 audio-metadata = { path = "../../components/audio_metadata" }
+waveform = { workspace = true }
 audio-transcoder = { path = "../../components/audio_transcoder" }
 library-ipc-client = { path = "../../components/library_ipc_client" }
 library-search = { path = "../../components/library_search" }
@@ -60,6 +62,7 @@ flate2 = "1"
 tar = { version = "0.4", default-features = false }
 
 [dev-dependencies]
+audio-fixtures = { workspace = true }
 music-primitives = { workspace = true }
 uuid = { workspace = true }
 client-facts = { workspace = true, features = ["test-support"] }
