@@ -16,7 +16,7 @@ use axum::{
 use std::sync::{Arc, LazyLock};
 
 const CSS: &str = "text/css; charset=utf-8";
-const JS: &str = "text/javascript; charset=utf-8";
+pub const JS: &str = "text/javascript; charset=utf-8";
 
 struct Asset {
     path: &'static str,
@@ -204,7 +204,7 @@ const ASSETS: &[Asset] = &[
     },
 ];
 
-const IMMUTABLE: &str = "public, max-age=31536000, immutable";
+pub const IMMUTABLE: &str = "public, max-age=31536000, immutable";
 
 /// Hash of every asset's path, length and body, so renames and moved bytes change the tag too.
 fn tag_of(assets: &[Asset]) -> String {
@@ -218,20 +218,30 @@ fn find(path: &str) -> Option<&'static Asset> {
     ASSETS.iter().find(|a| a.path == path)
 }
 
+/// A file under a content tag: cacheable for good, because a changed file has another tag.
+pub fn immutable(content_type: &'static str, body: impl Into<axum::body::Body>) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, IMMUTABLE),
+        ],
+        body.into(),
+    )
+        .into_response()
+}
+
+/// The 404 for a file under a content tag. Never cached: the file may be there under the next tag.
+pub fn not_found() -> Response {
+    (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")]).into_response()
+}
+
 async fn serve_asset(Path((tag, path)): Path<(String, String)>) -> Response {
     if tag != *ASSET_TAG {
-        return StatusCode::NOT_FOUND.into_response();
+        return not_found();
     }
     match find(&path) {
-        Some(asset) => (
-            [
-                (header::CONTENT_TYPE, asset.content_type),
-                (header::CACHE_CONTROL, IMMUTABLE),
-            ],
-            asset.body,
-        )
-            .into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
+        Some(asset) => immutable(asset.content_type, asset.body),
+        None => not_found(),
     }
 }
 

@@ -32,10 +32,6 @@ pub fn refusal_status(kind: RefusalKind) -> StatusCode {
 /// The seconds `Retry-After` says, if it is sent: unavailable always (the given time, else 5),
 /// busy and rate limited when the refusal gives a time, no other kind. A fraction rounds up, so
 /// a client never asks sooner than the source said.
-// `retry_after_secs`, `error_body`, `error_response` and `refusal_response` are answered by the
-// source-request forwarder (ADR-049 E4) and the capture routes (E6); until then only the tests
-// use them.
-#[cfg_attr(not(test), expect(dead_code))]
 pub fn retry_after_secs(kind: RefusalKind, given: Option<Duration>) -> Option<u64> {
     let given = given.map(|d| d.as_secs() + u64::from(d.subsec_nanos() > 0));
     match kind {
@@ -55,7 +51,6 @@ pub fn retry_after_secs(kind: RefusalKind, given: Option<Duration>) -> Option<u6
 
 /// The body, exactly: `{error, kind, detail, retry_after_secs?}`. `detail` is always an object
 /// (`{}` when there is nothing to say).
-#[cfg_attr(not(test), expect(dead_code))]
 pub fn error_body(
     kind: RefusalKind,
     message: impl Into<String>,
@@ -79,8 +74,19 @@ pub fn error_body(
 }
 
 /// A refusal as a response: the status of its kind, the body, and `Retry-After` when there is one.
-#[cfg_attr(not(test), expect(dead_code))]
 pub fn error_response(
+    kind: RefusalKind,
+    message: impl Into<String>,
+    detail: serde_json::Value,
+    retry_after: Option<Duration>,
+) -> Response {
+    error_response_with_status(refusal_status(kind), kind, message, detail, retry_after)
+}
+
+/// [`error_response`] with a status other than the kind's: for the answers whose status is the
+/// protocol's (415 for a body that is not JSON, the status of a failed gateway call).
+pub fn error_response_with_status(
+    status: StatusCode,
     kind: RefusalKind,
     message: impl Into<String>,
     detail: serde_json::Value,
@@ -88,7 +94,7 @@ pub fn error_response(
 ) -> Response {
     let secs = retry_after_secs(kind, retry_after);
     let body = error_body(kind, message, detail, secs);
-    let mut response = (refusal_status(kind), Json(body)).into_response();
+    let mut response = (status, Json(body)).into_response();
     if let Some(secs) = secs {
         response
             .headers_mut()
@@ -98,7 +104,6 @@ pub fn error_response(
 }
 
 /// A refusal a source stated, as a response.
-#[cfg_attr(not(test), expect(dead_code))]
 pub fn refusal_response(refusal: &Refusal) -> Response {
     error_response(
         refusal.kind,

@@ -355,6 +355,24 @@ impl Capability {
         Capability::Import,
     ];
 
+    /// The name this capability has on the wire (its snake_case serialization).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Capability::Purchases => "purchases",
+            Capability::PlaylistImport => "playlist_import",
+            Capability::PlaylistSync => "playlist_sync",
+            Capability::Config => "config",
+            Capability::Resolve => "resolve",
+            Capability::Search => "search",
+            Capability::Fetch => "fetch",
+            Capability::Devices => "devices",
+            Capability::Recordings => "recordings",
+            Capability::Capture => "capture",
+            Capability::Import => "import",
+            Capability::Unknown => "unknown",
+        }
+    }
+
     /// The requests this capability allows. The only definition of that mapping.
     pub fn requests(self) -> &'static [RequestKind] {
         match self {
@@ -1852,6 +1870,16 @@ mod refusal_tests {
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn a_capability_names_itself_as_it_serializes() {
+        for capability in Capability::ALL.into_iter().chain([Capability::Unknown]) {
+            assert_eq!(
+                serde_json::to_value(capability).unwrap(),
+                serde_json::json!(capability.as_str())
+            );
+        }
+    }
 
     #[test]
     fn allows_kind_is_what_allows_asks() {
