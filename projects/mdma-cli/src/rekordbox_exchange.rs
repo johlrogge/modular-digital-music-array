@@ -220,7 +220,7 @@ impl EnergySync {
         hash: &ContentHash,
         shown: Result<&TrackInfo, &ClientError>,
     ) {
-        let who = format!("{} - {}", rb_track.artist, rb_track.name);
+        let who = crate::rekordbox::who(rb_track);
         let shown = match shown {
             Ok(track) => track.energy,
             Err(e) => {

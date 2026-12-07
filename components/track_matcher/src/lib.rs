@@ -15,6 +15,8 @@ pub enum MatchConfidence {
     Isrc,
     ArtistTitleDuration,
     ArtistTitleOnly,
+    /// No artist on one side: the title matched and both durations agree (ADR-047).
+    TitleDuration,
 }
 
 /// Why nothing matched.
@@ -24,11 +26,28 @@ pub enum NoMatchReason {
     NoArtistOrTitle,
     /// The library has no track with this artist and title.
     NoTrackWithArtistTitle,
+    /// The source gave no artist, so the title alone was looked up, and no track has it
+    /// with a duration that agrees.
+    NoTrackWithTitle,
+    /// Title only, and a duration is unknown on one side, so nothing confirms the title.
+    NoDurationToConfirmTitle,
 }
 
 impl std::fmt::Display for NoMatchReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::NoTrackWithTitle => {
+                write!(
+                    f,
+                    "no artist given, and no track with this title and duration"
+                )
+            }
+            Self::NoDurationToConfirmTitle => {
+                write!(
+                    f,
+                    "no artist given, and no duration to confirm a title match"
+                )
+            }
             Self::NoArtistOrTitle => write!(f, "no artist or title to match on"),
             Self::NoTrackWithArtistTitle => write!(f, "no track with this artist+title"),
         }
@@ -58,12 +77,12 @@ impl AmbiguityReason {
                 format!("{count} candidates within {DURATION_TOLERANCE_SECS} s duration tolerance")
             }
             Self::NoDurationToCompare => {
-                format!("{count} candidates with this artist+title, no duration to tell them apart")
+                format!("{count} candidates with this title, no duration to tell them apart")
             }
             Self::DurationOff {
                 closest_offset_secs,
             } => format!(
-                "{count} candidates with this artist+title, none within \
+                "{count} candidates with this title, none within \
                  {DURATION_TOLERANCE_SECS} s duration (closest off by {closest_offset_secs} s)"
             ),
         }
@@ -93,7 +112,14 @@ pub trait TrackLookup {
     /// Both `artist` and `title` are pre-normalized via [`normalize`] before
     /// this method is called. Implementors should store and compare normalized
     /// values to guarantee consistent matching behaviour.
+    ///
+    /// An empty `artist` is a wildcard ("any artist"): the title alone is looked up,
+    /// and `match_track` applies the title-only rules (ADR-047) to the result.
     fn find_by_artist_title(&self, artist: &str, title: &str) -> Vec<(ContentHash, Option<u32>)>;
+    /// The library tracks that have no artist and exactly this (normalised) title, as
+    /// (content_hash, duration_secs). Used when an artist was given and found nothing.
+    /// Data only: the matching policy is in `match_track`.
+    fn find_artistless_by_title(&self, title: &str) -> Vec<(ContentHash, Option<u32>)>;
 }
 
 pub const DURATION_TOLERANCE_SECS: u32 = 2;
@@ -115,6 +141,49 @@ fn duration_matches(a: u32, b: u32, tolerance: u32) -> bool {
     a.abs_diff(b) <= tolerance
 }
 
+/// The title-only rules (ADR-047): a title alone is weak evidence, so the duration must
+/// confirm it. Both durations must be known and within [`DURATION_TOLERANCE_SECS`]; one
+/// such track is a definitive match, several are ambiguous. Never `Weak`, and never a
+/// library track of unknown duration. `Err` says why nothing matched.
+fn match_title_only(
+    source_secs: Option<u32>,
+    found: Vec<(ContentHash, Option<u32>)>,
+) -> Result<MatchResult, NoMatchReason> {
+    if found.is_empty() {
+        return Err(NoMatchReason::NoTrackWithTitle);
+    }
+    let Some(wanted) = source_secs else {
+        return Err(NoMatchReason::NoDurationToConfirmTitle);
+    };
+    let within: Vec<ContentHash> = found
+        .iter()
+        .filter(|(_, d)| d.is_some_and(|d| duration_matches(wanted, d, DURATION_TOLERANCE_SECS)))
+        .map(|(h, _)| h.clone())
+        .collect();
+    match within.len() {
+        0 => {}
+        1 => {
+            return Ok(MatchResult::Definitive(
+                within.into_iter().next().unwrap(),
+                MatchConfidence::TitleDuration,
+            ))
+        }
+        _ => {
+            return Ok(MatchResult::Ambiguous(
+                within,
+                AmbiguityReason::WithinTolerance,
+            ))
+        }
+    }
+    // Nothing within tolerance, however many candidates: a duration that disagrees is
+    // evidence against the match, and some callers write every Ambiguous candidate.
+    if found.iter().any(|(_, d)| d.is_some()) {
+        Err(NoMatchReason::NoTrackWithTitle)
+    } else {
+        Err(NoMatchReason::NoDurationToConfirmTitle)
+    }
+}
+
 pub fn match_track(candidate: &CandidateTrack, lookup: &impl TrackLookup) -> MatchResult {
     // Phase 1: ISRC lookup
     if let Some(ref isrc) = candidate.isrc {
@@ -133,9 +202,31 @@ pub fn match_track(candidate: &CandidateTrack, lookup: &impl TrackLookup) -> Mat
         }
     }
 
-    // Phase 2: Artist + title lookup
-    if let (Some(ref artist), Some(ref title)) = (&candidate.artist, &candidate.title) {
-        let raw_results = lookup.find_by_artist_title(&normalize(artist), &normalize(title));
+    // Phase 2: Artist + title lookup (ADR-047).
+    let artist = candidate
+        .artist
+        .as_deref()
+        .map(normalize)
+        .unwrap_or_default();
+    let title = candidate
+        .title
+        .as_deref()
+        .map(normalize)
+        .unwrap_or_default();
+    if !title.is_empty() {
+        // No artist: the title alone, under the title-only rules.
+        if artist.is_empty() {
+            let found = lookup.find_by_artist_title("", &title);
+            return match_title_only(candidate.duration_secs, found)
+                .unwrap_or_else(MatchResult::NoMatch);
+        }
+        let raw_results = lookup.find_by_artist_title(&artist, &title);
+        // The artist finds nothing: a library track with no artist may still be this one.
+        if raw_results.is_empty() {
+            let found = lookup.find_artistless_by_title(&title);
+            return match_title_only(candidate.duration_secs, found)
+                .unwrap_or(MatchResult::NoMatch(NoMatchReason::NoTrackWithArtistTitle));
+        }
 
         if let Some(candidate_duration) = candidate.duration_secs {
             // Filter by duration — include entries where track duration is unknown
@@ -215,6 +306,8 @@ mod tests {
     struct MockLookup {
         isrc_entries: Vec<(String, ContentHash)>,
         artist_title_entries: Vec<(String, String, ContentHash, Option<u32>)>,
+        /// Library tracks that have no artist: (title, hash, duration).
+        artistless_entries: Vec<(String, ContentHash, Option<u32>)>,
     }
 
     impl MockLookup {
@@ -222,7 +315,14 @@ mod tests {
             Self {
                 isrc_entries: Vec::new(),
                 artist_title_entries: Vec::new(),
+                artistless_entries: Vec::new(),
             }
+        }
+
+        fn with_artistless(mut self, title: &str, hash: &str, duration: Option<u32>) -> Self {
+            self.artistless_entries
+                .push((title.to_string(), ContentHash::new(hash), duration));
+            self
         }
 
         fn with_isrc(mut self, isrc: &str, hash: &str) -> Self {
@@ -274,8 +374,16 @@ mod tests {
         ) -> Vec<(ContentHash, Option<u32>)> {
             self.artist_title_entries
                 .iter()
-                .filter(|(a, t, _, _)| a == artist && t == title)
+                .filter(|(a, t, _, _)| (artist.is_empty() || a == artist) && t == title)
                 .map(|(_, _, h, d)| (h.clone(), *d))
+                .collect()
+        }
+
+        fn find_artistless_by_title(&self, title: &str) -> Vec<(ContentHash, Option<u32>)> {
+            self.artistless_entries
+                .iter()
+                .filter(|(t, _, _)| t == title)
+                .map(|(_, h, d)| (h.clone(), *d))
                 .collect()
         }
     }
@@ -501,8 +609,8 @@ mod tests {
     fn no_artist_or_title_is_no_match() {
         let lookup = MockLookup::new();
         for c in [
-            cand(None, Some("t"), Some(100)),
             cand(Some("a"), None, None),
+            cand(Some("a"), Some(""), None),
             cand(None, None, None),
         ] {
             assert_eq!(
@@ -510,6 +618,148 @@ mod tests {
                 MatchResult::NoMatch(NoMatchReason::NoArtistOrTitle)
             );
         }
+    }
+
+    // ---------------------------------------------------------------------------
+    // Empty artist: match on title (+ duration) alone when unambiguous
+    // ---------------------------------------------------------------------------
+
+    #[test]
+    fn empty_artist_matches_on_title_and_duration_when_unambiguous() {
+        // The lookup is asked with an empty artist: "any artist". The library row has
+        // a real artist, so this proves the wildcard.
+        let lookup = MockLookup::new().with_artist_title_duration("someone", "title", "hash1", 300);
+        for artist in [None, Some(""), Some("   ")] {
+            assert_eq!(
+                match_track(&cand(artist, Some("Title"), Some(301)), &lookup),
+                MatchResult::Definitive(h("hash1"), MatchConfidence::TitleDuration),
+                "artist {artist:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_artist_with_several_candidates_is_ambiguous() {
+        let lookup = MockLookup::new()
+            .with_artist_title_duration("a", "title", "hash1", 300)
+            .with_artist_title_duration("b", "title", "hash2", 301);
+        assert_eq!(
+            match_track(&cand(None, Some("title"), Some(300)), &lookup),
+            MatchResult::Ambiguous(
+                vec![h("hash1"), h("hash2")],
+                AmbiguityReason::WithinTolerance
+            )
+        );
+    }
+
+    #[test]
+    fn title_only_never_yields_weak_a_single_known_duration_off_is_no_match() {
+        // XML "Intro" at 90 s against the only library "Intro" at 240 s.
+        let lookup = MockLookup::new().with_artist_title_duration("someone", "intro", "h1", 240);
+        assert_eq!(
+            match_track(&cand(None, Some("Intro"), Some(90)), &lookup),
+            MatchResult::NoMatch(NoMatchReason::NoTrackWithTitle)
+        );
+    }
+
+    #[test]
+    fn title_only_with_several_known_durations_all_off_is_no_match() {
+        // Some callers write every Ambiguous candidate (ADR-032): a duration that
+        // disagrees is evidence against a title-only match, not a list of candidates.
+        let lookup = MockLookup::new()
+            .with_artist_title_duration("a", "intro", "h1", 240)
+            .with_artist_title_duration("b", "intro", "h2", 100);
+        assert_eq!(
+            match_track(&cand(None, Some("Intro"), Some(90)), &lookup),
+            MatchResult::NoMatch(NoMatchReason::NoTrackWithTitle)
+        );
+    }
+
+    #[test]
+    fn title_only_needs_both_durations_known() {
+        let unknown_library = MockLookup::new().with_artist_title("someone", "intro", "h1");
+        assert_eq!(
+            match_track(&cand(None, Some("Intro"), Some(90)), &unknown_library),
+            MatchResult::NoMatch(NoMatchReason::NoDurationToConfirmTitle)
+        );
+        let known_library = MockLookup::new().with_artist_title_duration("a", "intro", "h1", 90);
+        assert_eq!(
+            match_track(&cand(None, Some("Intro"), None), &known_library),
+            MatchResult::NoMatch(NoMatchReason::NoDurationToConfirmTitle)
+        );
+    }
+
+    #[test]
+    fn empty_artist_and_nothing_found_says_why() {
+        let lookup = MockLookup::new();
+        let result = match_track(&cand(None, Some("title"), Some(300)), &lookup);
+        assert_eq!(
+            result,
+            MatchResult::NoMatch(NoMatchReason::NoTrackWithTitle)
+        );
+        assert_eq!(
+            NoMatchReason::NoTrackWithTitle.to_string(),
+            "no artist given, and no track with this title and duration"
+        );
+        assert_eq!(
+            NoMatchReason::NoDurationToConfirmTitle.to_string(),
+            "no artist given, and no duration to confirm a title match"
+        );
+    }
+
+    // ---------------------------------------------------------------------------
+    // Artist given, none found: only library tracks with no artist, title + duration
+    // ---------------------------------------------------------------------------
+
+    #[test]
+    fn an_artist_that_finds_nothing_matches_an_artistless_track_by_title_and_duration() {
+        let lookup = MockLookup::new().with_artistless("title", "h1", Some(300));
+        assert_eq!(
+            match_track(&cand(Some("Someone"), Some("Title"), Some(301)), &lookup),
+            MatchResult::Definitive(h("h1"), MatchConfidence::TitleDuration)
+        );
+    }
+
+    #[test]
+    fn the_artistless_fallback_is_as_strict_as_title_only() {
+        let off = MockLookup::new().with_artistless("title", "h1", Some(100));
+        let unknown = MockLookup::new().with_artistless("title", "h1", None);
+        let two_off = MockLookup::new()
+            .with_artistless("title", "h1", Some(100))
+            .with_artistless("title", "h2", Some(500));
+        for lookup in [off, unknown, two_off] {
+            assert_eq!(
+                match_track(&cand(Some("Someone"), Some("Title"), Some(300)), &lookup),
+                MatchResult::NoMatch(NoMatchReason::NoTrackWithArtistTitle)
+            );
+        }
+        let two = MockLookup::new()
+            .with_artistless("title", "h1", Some(300))
+            .with_artistless("title", "h2", Some(300));
+        assert_eq!(
+            match_track(&cand(Some("Someone"), Some("Title"), Some(300)), &two),
+            MatchResult::Ambiguous(vec![h("h1"), h("h2")], AmbiguityReason::WithinTolerance)
+        );
+    }
+
+    #[test]
+    fn an_artist_that_finds_a_track_is_not_second_guessed() {
+        let lookup = MockLookup::new()
+            .with_artist_title_duration("someone", "title", "by_artist", 300)
+            .with_artistless("title", "artistless", Some(300));
+        assert_eq!(
+            match_track(&cand(Some("Someone"), Some("Title"), Some(300)), &lookup),
+            MatchResult::Definitive(h("by_artist"), MatchConfidence::ArtistTitleDuration)
+        );
+    }
+
+    #[test]
+    fn empty_title_is_still_no_match() {
+        let lookup = MockLookup::new().with_artist_title("", "", "hash1");
+        assert_eq!(
+            match_track(&cand(None, Some(" "), None), &lookup),
+            MatchResult::NoMatch(NoMatchReason::NoArtistOrTitle)
+        );
     }
 
     #[test]
@@ -565,14 +815,14 @@ mod tests {
         );
         assert_eq!(
             AmbiguityReason::NoDurationToCompare.describe(3),
-            "3 candidates with this artist+title, no duration to tell them apart"
+            "3 candidates with this title, no duration to tell them apart"
         );
         assert_eq!(
             AmbiguityReason::DurationOff {
                 closest_offset_secs: 4
             }
             .describe(2),
-            "2 candidates with this artist+title, none within 2 s duration (closest off by 4 s)"
+            "2 candidates with this title, none within 2 s duration (closest off by 4 s)"
         );
         assert_eq!(
             AmbiguityReason::Isrc.describe(2),
