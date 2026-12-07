@@ -1,0 +1,424 @@
+//! MDMA's track to cdj-media's `NewTrack` (ADR-045 item 3). Pure: the written file's audio
+//! properties come in as an [`AiffAudio`].
+
+use cdj_media::anlz::{CueSpan, HotCueSlot};
+use cdj_media::encoding::{Bpm, Millis};
+use cdj_media::export::{AudioFormat, ExportDate, Grid, NewTrack, Waveform};
+use library_ipc_protocol::{BeatGridInfo, CueInfo, CueKind};
+use rekordbox_roundtrip::Stars;
+
+use crate::aiff_pcm::AiffAudio;
+use crate::key::key_text;
+use crate::model::{Day, SkipReason, StickTrack};
+
+/// What the mapping had to leave out or change, for the report.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MappingNotes {
+    /// Hot cues that became memory cues: index 3 and up, no index, or a slot taken twice.
+    pub hot_to_memory: usize,
+    /// Cues at or past the end of the audio, or loops that end up empty.
+    pub dropped_cues: usize,
+    /// A beat grid that is not 4/4, so the track has none.
+    pub grid_dropped: bool,
+}
+
+/// A track ready for `ExportBuilder::add_track`.
+#[derive(Debug, Clone)]
+pub struct Mapped {
+    pub track: NewTrack,
+    pub notes: MappingNotes,
+}
+
+/// The `NewTrack` of `source` as written to `audio`.
+///
+/// Tags are passed raw (cdj-media sanitises names). The audio fields come from the written
+/// file, never from the source. The waveform is `Flat` (B1) and the artwork is left empty.
+pub fn map_track(source: &StickTrack, audio: &AiffAudio, today: Day) -> Result<Mapped, SkipReason> {
+    let info = &source.info;
+    let file_size =
+        u32::try_from(audio.file_size).map_err(|_| SkipReason::TooLarge(audio.file_size))?;
+    let duration_ms = u32::try_from(audio.duration_ms())
+        .map_err(|_| SkipReason::Refused("the track is too long".into()))?;
+    let (grid, grid_dropped) = map_grid(info.beat_grid.as_ref());
+    let cues = map_cues(&info.memory_cues, duration_ms);
+    let title = info.title.clone().unwrap_or_default();
+    let name = if title.is_empty() { "Unknown" } else { &title };
+    let track = NewTrack {
+        title: title.clone(),
+        artist: info.artist.clone().unwrap_or_default(),
+        album: info.album.clone().unwrap_or_default(),
+        genre: source.genre.clone().unwrap_or_default(),
+        label: source.label.clone().unwrap_or_default(),
+        key: info.key.as_ref().map(key_text).unwrap_or_default(),
+        comment: source.comment.clone().unwrap_or_default(),
+        year: source.year.unwrap_or(0),
+        track_number: info.track_number.unwrap_or(0),
+        disc_number: info
+            .disc_number
+            .and_then(|n| u16::try_from(n).ok())
+            .unwrap_or(0),
+        rating: Stars::from_energy(info.energy).value(),
+        file_name: format!("{name}.aiff"),
+        format: AudioFormat::Aiff,
+        file_size,
+        frames: audio.frames,
+        sample_rate: audio.sample_rate,
+        sample_depth: u16::from(audio.depth),
+        bitrate: audio.bitrate_kbps(),
+        grid,
+        hot_cues: cues.hot,
+        memory_cues: cues.memory,
+        waveform: Waveform::Flat,
+        artwork: None,
+        date_added: Some(date_added(info.added.as_deref(), today)),
+        analysis_date: None,
+        ..NewTrack::default()
+    };
+    Ok(Mapped {
+        track,
+        notes: MappingNotes {
+            hot_to_memory: cues.hot_to_memory,
+            dropped_cues: cues.dropped,
+            grid_dropped,
+        },
+    })
+}
+
+/// The date added: the day of the library's `added` timestamp, else today.
+fn date_added(added: Option<&str>, today: Day) -> ExportDate {
+    let parsed = added.and_then(|text| {
+        let mut parts = text.get(..10)?.split('-');
+        let year = parts.next()?.parse().ok()?;
+        let month = parts.next()?.parse().ok()?;
+        let day = parts.next()?.parse().ok()?;
+        ExportDate::new(year, month, day)
+    });
+    parsed.unwrap_or_else(|| export_date(today))
+}
+
+/// cdj-media's date of `day`; 2000-01-01 (cdj-media's own example default) when it is no date.
+pub(crate) fn export_date(day: Day) -> ExportDate {
+    ExportDate::new(day.year, day.month, day.day)
+        .unwrap_or_else(|| ExportDate::new(2000, 1, 1).expect("a valid date"))
+}
+
+/// A constant grid for a 4/4 grid fact; none otherwise (a wrong grid is worse than none). The
+/// bool says a grid was dropped for not being 4/4.
+fn map_grid(grid: Option<&BeatGridInfo>) -> (Grid, bool) {
+    match grid {
+        None => (Grid::None, false),
+        Some(grid) if grid.beats_per_bar != 4 => (Grid::None, true),
+        Some(grid) => (
+            Grid::Constant {
+                first_beat: Millis::new(grid.first_beat_ms),
+                tempo: Bpm::from_centi(grid.bpm.as_hundredths()),
+            },
+            false,
+        ),
+    }
+}
+
+#[derive(Debug, Default)]
+struct MappedCues {
+    hot: Vec<(HotCueSlot, CueSpan)>,
+    memory: Vec<CueSpan>,
+    hot_to_memory: usize,
+    dropped: usize,
+}
+
+/// Hot cues 0 to 2 go to slots A to C; hot cues from 3 up become memory cues; loops become
+/// loops; a cue at or past the end is dropped.
+fn map_cues(cues: &[CueInfo], duration_ms: u32) -> MappedCues {
+    let mut out = MappedCues::default();
+    for cue in cues {
+        let start = cue.position_ms;
+        if start >= duration_ms {
+            out.dropped += 1;
+            continue;
+        }
+        match &cue.kind {
+            CueKind::Memory => out.memory.push(CueSpan::Point(Millis::new(start))),
+            CueKind::Hot => {
+                let slot = cue.index.and_then(hot_slot);
+                match slot {
+                    Some(slot) if !out.hot.iter().any(|(taken, _)| *taken == slot) => {
+                        out.hot.push((slot, CueSpan::Point(Millis::new(start))));
+                    }
+                    _ => {
+                        out.hot_to_memory += 1;
+                        out.memory.push(CueSpan::Point(Millis::new(start)));
+                    }
+                }
+            }
+            CueKind::Loop { length_ms } => {
+                // A loop that runs past the end ends at the end.
+                let end = start.saturating_add(*length_ms).min(duration_ms);
+                if end > start {
+                    out.memory.push(CueSpan::Loop {
+                        start: Millis::new(start),
+                        end: Millis::new(end),
+                    });
+                } else {
+                    out.dropped += 1;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn hot_slot(index: u8) -> Option<HotCueSlot> {
+    match index {
+        0 => Some(HotCueSlot::A),
+        1 => Some(HotCueSlot::B),
+        2 => Some(HotCueSlot::C),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Day;
+    use library_ipc_protocol::{Bpm as MdmaBpm, ContentHash, EnergyLevel, Key, TrackInfo};
+    use pretty_assertions::assert_eq;
+    use rstest::rstest;
+
+    const TODAY: Day = Day {
+        year: 2026,
+        month: 12,
+        day: 7,
+    };
+
+    fn audio() -> AiffAudio {
+        AiffAudio {
+            channels: 2,
+            frames: 441_000,
+            sample_rate: 44_100,
+            depth: 24,
+            file_size: 100,
+        }
+    }
+
+    fn stick_track(info: TrackInfo) -> StickTrack {
+        StickTrack {
+            info,
+            year: None,
+            comment: None,
+            genre: None,
+            label: None,
+        }
+    }
+
+    fn info() -> TrackInfo {
+        TrackInfo::new(ContentHash::new("abcd1234"))
+    }
+
+    fn cue(position_ms: u32, kind: CueKind, index: Option<u8>) -> CueInfo {
+        CueInfo {
+            position_ms,
+            kind,
+            label: Some("a label".into()),
+            index,
+        }
+    }
+
+    fn grid(first_beat_ms: u32, bpm: f32, beats_per_bar: u8) -> BeatGridInfo {
+        BeatGridInfo {
+            first_beat_ms,
+            bpm: MdmaBpm::from_f32(bpm).unwrap(),
+            beats_per_bar,
+        }
+    }
+
+    fn point(ms: u32) -> CueSpan {
+        CueSpan::Point(Millis::new(ms))
+    }
+
+    #[test]
+    fn tags_are_passed_raw_and_the_audio_fields_come_from_the_written_file() {
+        let mut info = info();
+        info.title = Some("T: 1/2 \"x\"".into());
+        info.artist = Some("A".into());
+        info.album = Some("Al".into());
+        info.track_number = Some(3);
+        info.disc_number = Some(2);
+        info.key = Some("Abm".parse().unwrap());
+        info.added = Some("2026-05-02T10:11:12Z".into());
+        let source = StickTrack {
+            info,
+            year: Some(2025),
+            comment: Some("C".into()),
+            genre: Some("Techno".into()),
+            label: Some("L".into()),
+        };
+        let mapped = map_track(&source, &audio(), TODAY).unwrap();
+        let want = NewTrack {
+            title: "T: 1/2 \"x\"".into(),
+            artist: "A".into(),
+            album: "Al".into(),
+            genre: "Techno".into(),
+            label: "L".into(),
+            key: "Abm".into(),
+            comment: "C".into(),
+            year: 2025,
+            track_number: 3,
+            disc_number: 2,
+            rating: 0,
+            file_name: "T: 1/2 \"x\".aiff".into(),
+            format: AudioFormat::Aiff,
+            file_size: 100,
+            frames: 441_000,
+            sample_rate: 44_100,
+            sample_depth: 24,
+            bitrate: 2116,
+            waveform: Waveform::Flat,
+            artwork: None,
+            date_added: ExportDate::new(2026, 5, 2),
+            ..NewTrack::default()
+        };
+        assert_eq!(mapped.track, want);
+        assert_eq!(mapped.notes, MappingNotes::default());
+    }
+
+    #[test]
+    fn a_track_with_nothing_known_maps_to_empty_tags_and_todays_date() {
+        let mapped = map_track(&stick_track(info()), &audio(), TODAY).unwrap();
+        let track = mapped.track;
+        assert_eq!(
+            (track.title.as_str(), track.key.as_str(), track.year),
+            ("", "", 0)
+        );
+        assert_eq!(track.file_name, "Unknown.aiff");
+        assert_eq!(track.date_added, ExportDate::new(2026, 12, 7));
+        assert_eq!(track.grid, Grid::None);
+    }
+
+    #[rstest]
+    #[case(None, 0)]
+    #[case(Some(1), 1)]
+    #[case(Some(2), 1)]
+    #[case(Some(3), 2)]
+    #[case(Some(7), 4)]
+    #[case(Some(10), 5)]
+    fn the_rating_is_the_stars_of_the_energy(#[case] energy: Option<u8>, #[case] stars: u8) {
+        let mut info = info();
+        info.energy = energy.map(|e| EnergyLevel::new(e).unwrap());
+        let mapped = map_track(&stick_track(info.clone()), &audio(), TODAY).unwrap();
+        assert_eq!(mapped.track.rating, stars);
+        assert_eq!(
+            mapped.track.rating,
+            Stars::from_energy(info.energy).value(),
+            "the same function as the rekordbox export"
+        );
+    }
+
+    #[test]
+    fn a_4_4_grid_is_constant_at_hundredths_of_a_bpm() {
+        let (got, dropped) = map_grid(Some(&grid(241, 123.456, 4)));
+        assert!(!dropped);
+        assert_eq!(
+            got,
+            Grid::Constant {
+                first_beat: Millis::new(241),
+                tempo: Bpm::from_centi(12_346),
+            }
+        );
+    }
+
+    #[test]
+    fn no_grid_and_a_grid_that_is_not_4_4_both_give_none_but_only_the_latter_is_noted() {
+        assert_eq!(map_grid(None), (Grid::None, false));
+        assert_eq!(map_grid(Some(&grid(0, 120.0, 3))), (Grid::None, true));
+        let mut info = info();
+        info.beat_grid = Some(grid(0, 120.0, 6));
+        let mapped = map_track(&stick_track(info), &audio(), TODAY).unwrap();
+        assert_eq!(mapped.track.grid, Grid::None);
+        assert!(mapped.notes.grid_dropped);
+    }
+
+    #[test]
+    fn hot_cues_0_to_2_are_a_to_c_and_the_rest_are_memory_cues() {
+        let cues = [
+            cue(1000, CueKind::Hot, Some(2)),
+            cue(2000, CueKind::Hot, Some(0)),
+            cue(3000, CueKind::Hot, Some(3)),
+            cue(4000, CueKind::Memory, None),
+            cue(5000, CueKind::Hot, Some(1)),
+            cue(6000, CueKind::Hot, None),
+            cue(7000, CueKind::Hot, Some(0)),
+        ];
+        let got = map_cues(&cues, 10_000);
+        assert_eq!(
+            got.hot,
+            [
+                (HotCueSlot::C, point(1000)),
+                (HotCueSlot::A, point(2000)),
+                (HotCueSlot::B, point(5000)),
+            ]
+        );
+        // Hot 3, the memory cue, the hot cue without a slot and the second A, in order.
+        assert_eq!(
+            got.memory,
+            [point(3000), point(4000), point(6000), point(7000)]
+        );
+        assert_eq!(got.hot_to_memory, 3);
+        assert_eq!(got.dropped, 0);
+    }
+
+    #[test]
+    fn loops_become_loops_and_are_cut_at_the_end() {
+        let cues = [
+            cue(1000, CueKind::Loop { length_ms: 500 }, None),
+            cue(9_900, CueKind::Loop { length_ms: 500 }, None),
+            cue(2000, CueKind::Loop { length_ms: 0 }, None),
+        ];
+        let got = map_cues(&cues, 10_000);
+        assert_eq!(
+            got.memory,
+            [
+                CueSpan::Loop {
+                    start: Millis::new(1000),
+                    end: Millis::new(1500)
+                },
+                CueSpan::Loop {
+                    start: Millis::new(9_900),
+                    end: Millis::new(10_000)
+                },
+            ]
+        );
+        assert_eq!(got.dropped, 1, "an empty loop is dropped");
+    }
+
+    #[test]
+    fn cues_at_or_past_the_end_are_dropped_and_counted() {
+        let cues = [
+            cue(9_999, CueKind::Memory, None),
+            cue(10_000, CueKind::Memory, None),
+            cue(20_000, CueKind::Hot, Some(0)),
+            cue(10_001, CueKind::Loop { length_ms: 10 }, None),
+        ];
+        let got = map_cues(&cues, 10_000);
+        assert_eq!(got.memory, [point(9_999)]);
+        assert!(got.hot.is_empty());
+        assert_eq!(got.dropped, 3);
+    }
+
+    #[test]
+    fn a_file_of_4_gib_or_more_is_skipped() {
+        let big = AiffAudio {
+            file_size: 1 << 32,
+            ..audio()
+        };
+        let err = map_track(&stick_track(info()), &big, TODAY).unwrap_err();
+        assert_eq!(err, SkipReason::TooLarge(1 << 32));
+    }
+
+    #[test]
+    fn the_key_is_spelled_by_the_key_module() {
+        let mut info = info();
+        info.key = Some(Key::from_camelot("8A").unwrap());
+        let mapped = map_track(&stick_track(info), &audio(), TODAY).unwrap();
+        assert_eq!(mapped.track.key, "Am");
+    }
+}

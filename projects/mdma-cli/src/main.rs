@@ -9,6 +9,17 @@
 mod admin;
 mod args;
 mod background;
+/// Pioneer CDJ sticks
+///
+/// Makes USB sticks the CDJ-2000/NXS players play without rekordbox.
+///
+/// # Examples
+///
+/// ```sh
+/// mdma cdj stick friday-set --to /run/media/me/CDJ
+/// ```
+#[hicli::group]
+mod cdj;
 mod completions;
 mod ctx;
 mod duration;
@@ -157,7 +168,7 @@ fn app() -> hicli::App<ctx::Globals, ctx::Ctx> {
             transfer::upload, transfer::export, rekordbox, playlist, library,
             tracks::mark, tracks::unmark, tracks::marked, fact, tracks::view,
             completions::generate_completions, admin, node, replica, plays::plays, usb,
-            recordings, self_update::self_update, waveform,
+            recordings, self_update::self_update, waveform, cdj,
         ]
     }
     // Fixed, so usage reads `mdma ...` however the binary was invoked (a
@@ -504,6 +515,10 @@ mod tests {
             (
                 vec!["recordings", "list", "--json"],
                 vec!["recordings", "list"],
+            ),
+            (
+                vec!["cdj", "stick", "set", "--to", "/mnt/cdj", "--dry-run"],
+                vec!["cdj", "stick"],
             ),
             (vec!["self-update"], vec!["self-update"]),
             (

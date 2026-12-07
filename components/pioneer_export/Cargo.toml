@@ -1,0 +1,28 @@
+[package]
+name = "pioneer-export"
+version.workspace = true
+edition = "2021"
+authors = ["MDMA Development Team"]
+repository = "https://github.com/johlrogge/modular-digital-music-array"
+license = "MIT"
+
+[package.metadata.polylith]
+interface = "pioneer-export"
+
+[dependencies]
+audio-hash = { workspace = true }
+audio-transcoder = { workspace = true }
+# The only user of cdj-media (ADR-045). Git dependencies are spelled out in the crate, as
+# stainless-facts and corsett are; Polylith.toml's [libraries] holds the same line.
+# tag 0.1.0
+cdj-media = { git = "https://github.com/johlrogge/cdj-media", rev = "10d948290f0bfcf9eae068262b14dc0943a80498" }
+library-ipc-protocol = { workspace = true }
+rekordbox-roundtrip = { workspace = true }
+storage_primitives = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+audio-fixtures = { workspace = true }
+pretty_assertions = { workspace = true }
+rstest = { workspace = true }
+tempfile = { workspace = true }

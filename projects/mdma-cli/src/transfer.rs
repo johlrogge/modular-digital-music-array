@@ -335,7 +335,7 @@ pub(crate) fn upload(args: UploadArgs, ctx: &Ctx) -> Result<Success> {
 }
 
 /// Build the export URL for a track given an MDMA node hostname.
-fn export_url_from_node(node: &str, hash: &str, format: &str) -> String {
+pub(crate) fn export_url_from_node(node: &str, hash: &str, format: &str) -> String {
     format!("http://{}/export/{}?format={}", node, hash, format)
 }
 
