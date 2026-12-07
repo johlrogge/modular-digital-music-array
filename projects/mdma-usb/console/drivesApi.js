@@ -58,11 +58,16 @@ const WHAT = { plan: "plan the import", start: "start the import", cancel: "canc
  */
 
 /**
- * What the toast says of an ejected drive: the node powered it off (its light is dark), or could not.
- * @param {string} label @param {boolean} poweredOff
+ * What the toast says of an ejected drive: the node powered it off, left it on the bus on purpose (a
+ * card reader, other partitions still attached: no fault wording), or could not power it off. An
+ * answer with no `power` (a node from before power-off) is the last.
+ * @param {string} label @param {{ result?: string } | undefined} power
  */
-export const ejectedToast = (label, poweredOff) =>
-  poweredOff ? `${label} is ejected and powered off; safe to remove.` : `${label} is ejected; safe to remove (couldn't power it off).`;
+export const ejectedToast = (label, power) => {
+  if (power?.result === "done") return `${label} is ejected and powered off; safe to remove.`;
+  if (power?.result === "skipped") return `${label} is ejected; safe to remove.`;
+  return `${label} is ejected; safe to remove (couldn't power it off).`;
+};
 
 /** @param {Partial<Done>} [over] @returns {Done} */
 const done = (over) => ({ ok: true, notice: null, retrySeconds: null, gone: false, error: null, ...over });
@@ -98,7 +103,7 @@ async function attempt(host, drive, id) {
     else {
       const answer = await host.request(ejectDevice(drive.key));
       // A node from before power-off says nothing of it: not powered off.
-      host.toast(ejectedToast(drive.label, answer?.data?.powered_off === true));
+      host.toast(ejectedToast(drive.label, answer?.data?.power));
     }
     return done();
   } catch (e) {

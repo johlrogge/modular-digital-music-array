@@ -842,7 +842,7 @@ mod tests {
             r#"{"type":"MountForImport","device":"sda1"}"#,
             r#"{"type":"Unmount","device":"sda1"}"#,
             r#"{"type":"WriteMarker","device":"sda1","device_id":"67e55044-10b1-426f-9247-bb680e5fe0c8","diskseq":7}"#,
-            r#"{"type":"PowerOff","disk":"sda"}"#,
+            r#"{"type":"PowerOff","disk":"sda","diskseq":7}"#,
         ]
         .into_iter()
         .map(|json| serde_json::from_str(json).expect("an admin request"))

@@ -1,77 +1,179 @@
-//! Powering a removable USB disk off after it is unmounted, so its light goes dark and it can be
-//! pulled without a doubt (the same two steps udisks2's "power off" takes):
+//! Stopping a removable USB disk after it is unmounted, so it is detached from the system and can
+//! be pulled without a doubt (the same two steps udisks2's "power off" takes):
 //!
 //! 1. write `1` to `/sys/block/<disk>/device/delete`: the kernel detaches the SCSI device, which
 //!    syncs and stops it;
 //! 2. write `1` to the `remove` file of the USB device the disk hangs off (kernel ABI
 //!    `sysfs-bus-usb`): the kernel disconnects the device and, where the hub can, cuts the port.
+//!    (The Pi 5 may keep the port powered: on some sticks the light stays on.)
 //!
 //! [`power_off_paths`] decides, from a sysfs root and a disk name alone, whether that may be done
 //! and to which files. It writes nothing, so it is tested against a fake tree; [`power_off`] is the
-//! two writes. A disk that is not removable or not behind USB (the boot SD card, the NVMe) is
-//! refused here, because it is not in the scan at all.
+//! two writes. What is refused, and why, is in [`PowerOffRefusal`]: a disk that is not removable or
+//! not behind USB (the boot SD card, the NVMe) is not in the scan at all; a USB device that is
+//! more than the one disk (a hub, another interface, a device plugged into it, another block
+//! device under it) is never removed, because removing it would take the rest with it.
 
-use crate::sysfs::{disks, Roots};
+use crate::sysfs::{disks, partitions, read_sectors, read_trimmed, Roots};
 use crate::KernelName;
-use std::fs::OpenOptions;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-/// The two files that power a disk off, in the order they are written.
+/// The two files that power a disk off, in the order they are written. Both are canonical (no
+/// symlink left in them) and checked to be where they should be.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PowerOffPaths {
-    /// `/sys/block/<disk>/device/delete`.
+    /// The SCSI device's `delete`.
     pub scsi_delete: PathBuf,
     /// The USB device's `remove`.
     pub usb_remove: PathBuf,
 }
 
-/// Why a disk is not powered off.
+/// Why a disk is not powered off. [`is_skip`](Self::is_skip) tells a fault from a disk that just
+/// is not powered off.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum PowerOffRefusal {
     #[error("{0} is not a removable USB disk")]
     NotRemovableUsb(KernelName),
     #[error("{disk} has no {file} to write to")]
     NoSwitch { disk: KernelName, file: PathBuf },
-    #[error("{disk} shares its USB device with {other}, which holds a medium")]
-    SharedWith { disk: KernelName, other: KernelName },
+    #[error("the USB device of {disk} is not only a storage drive ({class})")]
+    Composite { disk: KernelName, class: String },
+    #[error("{device} is in use by another block device")]
+    InUse { device: KernelName },
+    #[error("{disk}'s {file} is not under its own USB device")]
+    Misplaced { disk: KernelName, file: PathBuf },
     #[error("failed to read the removable media: {0}")]
     Scan(String),
+    /// A card reader stays on the bus: the next card is seen without plugging the reader in again.
+    #[error("{disk} is a card reader; it stays on the bus for the next card")]
+    Reader { disk: KernelName },
+    #[error("{disk} shares its USB device with {other}, which holds a medium")]
+    OtherSlot { disk: KernelName, other: KernelName },
 }
 
-fn switch(disk: &KernelName, file: PathBuf) -> Result<PathBuf, PowerOffRefusal> {
-    if file.is_file() {
-        Ok(file)
-    } else {
-        Err(PowerOffRefusal::NoSwitch {
-            disk: disk.clone(),
-            file,
-        })
+impl PowerOffRefusal {
+    /// The disk is fine as it is: not powering it off is no fault.
+    pub fn is_skip(&self) -> bool {
+        matches!(self, Self::Reader { .. } | Self::OtherSlot { .. })
     }
 }
 
-/// The files to write to power `disk` off. Only a removable disk behind a USB device is ever
-/// answered, and not one that shares its USB device with another slot that holds a medium (a
-/// reader with two cards in it): powering it off would pull the other card out.
+fn switch(disk: &KernelName, file: PathBuf) -> Result<PathBuf, PowerOffRefusal> {
+    fs::canonicalize(&file).map_err(|_| PowerOffRefusal::NoSwitch {
+        disk: disk.clone(),
+        file,
+    })
+}
+
+/// That the USB device `usb_dir` is a mass-storage drive and nothing else: not a hub, only
+/// interfaces of class 08 and no USB device plugged into it.
+fn check_storage_only(disk: &KernelName, usb_dir: &Path) -> Result<(), PowerOffRefusal> {
+    let composite = |class: String| PowerOffRefusal::Composite {
+        disk: disk.clone(),
+        class,
+    };
+    if read_trimmed(&usb_dir.join("bDeviceClass")).as_deref() == Some("09") {
+        return Err(composite("a hub".into()));
+    }
+    let usb_name = usb_dir
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let interface_prefix = format!("{usb_name}:");
+    let entries = fs::read_dir(usb_dir).map_err(|e| PowerOffRefusal::Scan(e.to_string()))?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with(&interface_prefix) {
+            match read_trimmed(&path.join("bInterfaceClass")) {
+                Some(class) if class != "08" => {
+                    return Err(composite(format!("interface of class {class}")))
+                }
+                _ => {}
+            }
+        } else if path.join("idVendor").is_file() {
+            return Err(composite("another USB device is plugged into it".into()));
+        }
+    }
+    Ok(())
+}
+
+/// Another block device than `disk` under `usb_dir` that holds a medium, whatever it says of being
+/// removable: its own LUN of the same USB device.
+fn other_block_device(
+    roots: &Roots,
+    disk_dir: &Path,
+    usb_dir: &Path,
+) -> Result<Option<KernelName>, PowerOffRefusal> {
+    let entries = match fs::read_dir(roots.sys.join("block")) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(PowerOffRefusal::Scan(e.to_string())),
+    };
+    for entry in entries.flatten() {
+        let Ok(dir) = fs::canonicalize(entry.path()) else {
+            continue;
+        };
+        if dir == disk_dir || !dir.starts_with(usb_dir) || read_sectors(&dir.join("size")) == 0 {
+            continue;
+        }
+        if let Ok(name) = KernelName::new(entry.file_name().to_string_lossy()) {
+            return Ok(Some(name));
+        }
+    }
+    Ok(None)
+}
+
+/// The files to write to power `disk` off, or why not (see [`PowerOffRefusal`]).
 pub fn power_off_paths(roots: &Roots, disk: &KernelName) -> Result<PowerOffPaths, PowerOffRefusal> {
     let all = disks(roots).map_err(|e| PowerOffRefusal::Scan(e.to_string()))?;
     let this = all
         .iter()
         .find(|d| &d.name == disk)
         .ok_or_else(|| PowerOffRefusal::NotRemovableUsb(disk.clone()))?;
-    if let Some(other) = all
-        .iter()
-        .find(|d| &d.name != disk && d.usb_dir == this.usb_dir && d.sectors > 0)
-    {
-        return Err(PowerOffRefusal::SharedWith {
+    // A reader reports `media_change`: the card goes in and out, and the reader stays.
+    if read_trimmed(&this.dir.join("events")).is_some_and(|e| e.contains("media_change")) {
+        return Err(PowerOffRefusal::Reader { disk: disk.clone() });
+    }
+    check_storage_only(disk, &this.usb_dir)?;
+    if let Some(other) = other_block_device(roots, &this.dir, &this.usb_dir)? {
+        return Err(PowerOffRefusal::OtherSlot {
             disk: disk.clone(),
-            other: other.name.clone(),
+            other,
         });
     }
+    if this.has_holders {
+        return Err(PowerOffRefusal::InUse {
+            device: disk.clone(),
+        });
+    }
+    let parts = partitions(this).map_err(|e| PowerOffRefusal::Scan(e.to_string()))?;
+    if let Some(held) = parts.iter().find(|p| p.has_holders) {
+        return Err(PowerOffRefusal::InUse {
+            device: held.name.clone(),
+        });
+    }
+
+    let scsi_delete = switch(disk, this.dir.join("device/delete"))?;
+    let usb_remove = switch(disk, this.usb_dir.join("remove"))?;
+    // Defence in depth: the files really are the disk's own SCSI device and USB device.
+    let sys = fs::canonicalize(&roots.sys).unwrap_or_else(|_| roots.sys.clone());
+    let misplaced = |file: &Path| PowerOffRefusal::Misplaced {
+        disk: disk.clone(),
+        file: file.to_path_buf(),
+    };
+    if !scsi_delete.starts_with(&this.usb_dir) {
+        return Err(misplaced(&scsi_delete));
+    }
+    if !usb_remove.starts_with(&sys) || usb_remove.parent() != Some(this.usb_dir.as_path()) {
+        return Err(misplaced(&usb_remove));
+    }
     Ok(PowerOffPaths {
-        scsi_delete: switch(disk, this.dir.join("device/delete"))?,
-        usb_remove: switch(disk, this.usb_dir.join("remove"))?,
+        scsi_delete,
+        usb_remove,
     })
 }
 
@@ -81,10 +183,15 @@ fn write_one(path: &Path) -> io::Result<()> {
 }
 
 /// Detach the SCSI device, then remove the USB device. The first failing write stops it: a disk
-/// whose SCSI device could not be detached is not pulled off the bus under it.
+/// whose SCSI device could not be detached is not pulled off the bus under it. The error says
+/// which step failed.
 pub fn power_off(paths: &PowerOffPaths) -> io::Result<()> {
-    write_one(&paths.scsi_delete)?;
-    write_one(&paths.usb_remove)
+    let step = |what: &str, path: &Path, e: io::Error| {
+        io::Error::new(e.kind(), format!("{what} ({}) failed: {e}", path.display()))
+    };
+    write_one(&paths.scsi_delete)
+        .map_err(|e| step("detaching the SCSI device", &paths.scsi_delete, e))?;
+    write_one(&paths.usb_remove).map_err(|e| step("removing the USB device", &paths.usb_remove, e))
 }
 
 #[cfg(test)]
@@ -92,7 +199,6 @@ mod tests {
     use super::*;
     use crate::fake_sysfs::FakeSysfs;
     use pretty_assertions::assert_eq;
-    use std::fs;
 
     fn name(text: &str) -> KernelName {
         KernelName::new(text).unwrap()
@@ -102,51 +208,112 @@ mod tests {
         fs::read_to_string(path).unwrap()
     }
 
+    fn paths(sys: &FakeSysfs, disk: &str) -> Result<PowerOffPaths, PowerOffRefusal> {
+        power_off_paths(&sys.roots(), &name(disk))
+    }
+
     #[test]
     fn a_usb_stick_is_powered_off_through_its_scsi_device_and_its_usb_device() {
         let sys = FakeSysfs::new();
         sys.usb_disk("sda", "0781:5567", None, true, 1000);
-        let paths = power_off_paths(&sys.roots(), &name("sda")).unwrap();
-        assert_eq!(paths.scsi_delete, sys.delete_file("sda"));
-        assert_eq!(paths.usb_remove, sys.remove_file("sda"));
+        let paths = paths(&sys, "sda").unwrap();
         // The files are the kernel's: the SCSI device, and the USB device above it.
-        assert!(paths
-            .scsi_delete
-            .ends_with("0:0:0:0/block/sda/device/delete"));
+        assert!(paths.scsi_delete.ends_with("0:0:0:0/delete"), "{paths:?}");
         assert!(paths.usb_remove.ends_with("1-1/remove"), "{paths:?}");
         assert_eq!(contents(&paths.scsi_delete), "");
         power_off(&paths).unwrap();
-        assert_eq!(contents(&paths.scsi_delete), "1");
-        assert_eq!(contents(&paths.usb_remove), "1");
+        assert_eq!(contents(&sys.delete_file("sda")), "1");
+        assert_eq!(contents(&sys.remove_file("sda")), "1");
     }
 
     #[test]
-    fn a_card_reader_with_an_empty_second_slot_is_powered_off() {
+    fn a_stick_behind_a_hub_is_removed_by_its_own_usb_device_never_the_hubs() {
+        let sys = FakeSysfs::new();
+        sys.usb_disk_behind_hub("sda", "0781:5567", 1000);
+        let paths = paths(&sys, "sda").unwrap();
+        assert!(paths.usb_remove.ends_with("1-1/1-1.2/remove"), "{paths:?}");
+        power_off(&paths).unwrap();
+        assert_eq!(contents(&sys.remove_file("sda")), "1");
+        let hub = sys.usb_dir("sda").parent().unwrap().join("remove");
+        assert_eq!(contents(&hub), "", "the hub stays");
+    }
+
+    #[test]
+    fn a_card_reader_is_not_powered_off_it_stays_for_the_next_card() {
         let sys = FakeSysfs::new();
         sys.usb_disk("sda", "058f:6335", Some("058F63356336"), true, 62_333_952);
-        sys.reader_slot("sdb", "sda", 0);
-        assert!(power_off_paths(&sys.roots(), &name("sda")).is_ok());
+        sys.set_events("sda", "media_change");
+        let refusal = paths(&sys, "sda").unwrap_err();
+        assert_eq!(refusal, PowerOffRefusal::Reader { disk: name("sda") });
+        assert!(refusal.is_skip());
     }
 
     #[test]
-    fn a_card_reader_whose_other_slot_holds_a_card_is_not_powered_off() {
+    fn an_empty_second_slot_does_not_keep_a_disk_from_being_powered_off() {
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sda", "058f:6335", None, true, 1000);
+        sys.reader_slot("sdb", "sda", 0);
+        assert!(paths(&sys, "sda").is_ok());
+    }
+
+    #[test]
+    fn another_slot_of_the_same_usb_device_that_holds_a_medium_is_not_powered_off() {
         let sys = FakeSysfs::new();
         sys.usb_disk("sda", "058f:6335", None, true, 1000);
         sys.reader_slot("sdb", "sda", 2000);
+        for (disk, other) in [("sda", "sdb"), ("sdb", "sda")] {
+            let refusal = paths(&sys, disk).unwrap_err();
+            assert_eq!(
+                refusal,
+                PowerOffRefusal::OtherSlot {
+                    disk: name(disk),
+                    other: name(other)
+                }
+            );
+            assert!(refusal.is_skip());
+        }
+    }
+
+    #[test]
+    fn a_fixed_lun_of_the_same_usb_device_that_has_sectors_stops_it_too() {
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sda", "0781:5567", None, true, 1000);
+        sys.fixed_slot("sdb", "sda", 5000);
         assert_eq!(
-            power_off_paths(&sys.roots(), &name("sda")),
-            Err(PowerOffRefusal::SharedWith {
+            paths(&sys, "sda"),
+            Err(PowerOffRefusal::OtherSlot {
                 disk: name("sda"),
                 other: name("sdb")
             })
         );
-        assert_eq!(
-            power_off_paths(&sys.roots(), &name("sdb")),
-            Err(PowerOffRefusal::SharedWith {
-                disk: name("sdb"),
-                other: name("sda")
-            })
-        );
+    }
+
+    #[test]
+    fn a_usb_device_that_is_more_than_storage_is_never_removed() {
+        let composite = |sys: &FakeSysfs| match paths(sys, "sda") {
+            Err(PowerOffRefusal::Composite { class, .. }) => class,
+            other => panic!("expected Composite, got {other:?}"),
+        };
+        // An audio interface next to the storage.
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sda", "0781:5567", None, true, 1000);
+        sys.extra_interface("sda", "01");
+        assert_eq!(composite(&sys), "interface of class 01");
+        // Another USB device plugged into it.
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sda", "0781:5567", None, true, 1000);
+        sys.child_usb_device("sda");
+        assert_eq!(composite(&sys), "another USB device is plugged into it");
+        // A hub.
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sda", "0781:5567", None, true, 1000);
+        sys.set_device_class("sda", "09");
+        assert_eq!(composite(&sys), "a hub");
+        // A second mass-storage interface is storage still.
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sda", "0781:5567", None, true, 1000);
+        sys.extra_interface("sda", "08");
+        assert!(paths(&sys, "sda").is_ok());
     }
 
     #[test]
@@ -155,8 +322,28 @@ mod tests {
         sys.usb_disk("sda", "0781:5567", None, true, 1000);
         sys.partition("sda", "sda1", 400);
         sys.partition("sda", "sda2", 400);
-        let paths = power_off_paths(&sys.roots(), &name("sda")).unwrap();
-        assert_eq!(paths.scsi_delete, sys.delete_file("sda"));
+        assert!(paths(&sys, "sda").is_ok());
+    }
+
+    #[test]
+    fn a_disk_or_partition_with_another_block_device_stacked_on_it_is_in_use() {
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sda", "0781:5567", None, true, 1000);
+        sys.partition("sda", "sda1", 400);
+        sys.add_holder("sda1");
+        assert_eq!(
+            paths(&sys, "sda").unwrap_err().to_string(),
+            "sda1 is in use by another block device"
+        );
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sdb", "0781:5567", None, true, 1000);
+        sys.add_holder("sdb");
+        assert_eq!(
+            paths(&sys, "sdb"),
+            Err(PowerOffRefusal::InUse {
+                device: name("sdb")
+            })
+        );
     }
 
     #[test]
@@ -169,7 +356,7 @@ mod tests {
         sys.usb_disk("sdc", "0781:5567", None, false, 1000);
         for refused in ["nvme0n1", "mmcblk0", "sdz", "sdc", "sdq"] {
             assert_eq!(
-                power_off_paths(&sys.roots(), &name(refused)),
+                paths(&sys, refused),
                 Err(PowerOffRefusal::NotRemovableUsb(name(refused))),
                 "{refused}"
             );
@@ -185,18 +372,37 @@ mod tests {
         sys.usb_disk("sda", "0781:5567", None, true, 1000);
         fs::remove_file(sys.remove_file("sda")).unwrap();
         assert!(matches!(
-            power_off_paths(&sys.roots(), &name("sda")),
+            paths(&sys, "sda"),
             Err(PowerOffRefusal::NoSwitch { .. })
         ));
     }
 
     #[test]
-    fn the_usb_device_is_left_alone_when_the_scsi_device_cannot_be_detached() {
+    fn a_scsi_device_that_is_not_under_the_usb_device_is_refused() {
         let sys = FakeSysfs::new();
         sys.usb_disk("sda", "0781:5567", None, true, 1000);
-        let paths = power_off_paths(&sys.roots(), &name("sda")).unwrap();
+        sys.misdirect_device("sda");
+        assert!(matches!(
+            paths(&sys, "sda"),
+            Err(PowerOffRefusal::Misplaced { .. })
+        ));
+    }
+
+    #[test]
+    fn a_failed_step_is_named_and_the_usb_device_is_left_alone_when_the_scsi_device_stays() {
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sda", "0781:5567", None, true, 1000);
+        let paths = paths(&sys, "sda").unwrap();
         fs::remove_file(&paths.scsi_delete).unwrap();
-        assert!(power_off(&paths).is_err());
+        let error = power_off(&paths).unwrap_err().to_string();
+        assert!(error.starts_with("detaching the SCSI device ("), "{error}");
         assert_eq!(contents(&paths.usb_remove), "");
+
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sda", "0781:5567", None, true, 1000);
+        let paths = self::paths(&sys, "sda").unwrap();
+        fs::remove_file(&paths.usb_remove).unwrap();
+        let error = power_off(&paths).unwrap_err().to_string();
+        assert!(error.starts_with("removing the USB device ("), "{error}");
     }
 }

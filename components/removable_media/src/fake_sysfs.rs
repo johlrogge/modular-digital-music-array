@@ -108,23 +108,105 @@ impl FakeSysfs {
         removable: bool,
         sectors: u64,
     ) -> String {
-        let (vendor, product) = usb_id.split_once(':').expect("vendor:product");
         let bus = self.next_usb_bus.get();
         self.next_usb_bus.set(bus + 1);
-        let usb = self
+        let root = self.root_hub(bus);
+        let usb = root.join(format!("{bus}-1"));
+        self.usb_device(&usb, usb_id, serial, "00");
+        self.storage_disk(&usb, name, removable, sectors)
+    }
+
+    /// As [`usb_disk`](Self::usb_disk), behind a hub (which has a `remove` file of its own, that
+    /// must never be written for the disk).
+    pub fn usb_disk_behind_hub(&self, name: &str, usb_id: &str, sectors: u64) -> String {
+        let bus = self.next_usb_bus.get();
+        self.next_usb_bus.set(bus + 1);
+        let hub = self.root_hub(bus).join(format!("{bus}-1"));
+        self.usb_device(&hub, "05e3:0608", None, "09");
+        let usb = hub.join(format!("{bus}-1.2"));
+        self.usb_device(&usb, usb_id, None, "00");
+        self.storage_disk(&usb, name, true, sectors)
+    }
+
+    /// The root hub of `bus`: a USB device in the tree above every other one, with an id of its own.
+    fn root_hub(&self, bus: u32) -> PathBuf {
+        let root = self
             .dir
             .path()
-            .join(format!("sys/devices/pci0000:00/usb{bus}/{bus}-1"));
-        write(&usb.join("idVendor"), &format!("{vendor}\n"));
-        write(&usb.join("idProduct"), &format!("{product}\n"));
+            .join(format!("sys/devices/pci0000:00/usb{bus}"));
+        self.usb_device(&root, "1d6b:0002", None, "09");
+        root
+    }
+
+    /// A USB device directory: its ids, device class and the write-only `remove`.
+    fn usb_device(&self, dir: &Path, usb_id: &str, serial: Option<&str>, class: &str) {
+        let (vendor, product) = usb_id.split_once(':').expect("vendor:product");
+        write(&dir.join("idVendor"), &format!("{vendor}\n"));
+        write(&dir.join("idProduct"), &format!("{product}\n"));
+        write(&dir.join("bDeviceClass"), &format!("{class}\n"));
         if let Some(serial) = serial {
-            write(&usb.join("serial"), &format!("{serial}\n"));
+            write(&dir.join("serial"), &format!("{serial}\n"));
         }
-        write(&usb.join("remove"), "");
-        let real = usb.join(format!(
-            "{bus}-1:1.0/host0/target0:0:0/0:0:0:0/block/{name}"
-        ));
+        write(&dir.join("remove"), "");
+    }
+
+    /// A mass-storage interface (class 08) of the USB device `usb`, with a disk behind it.
+    fn storage_disk(&self, usb: &Path, name: &str, removable: bool, sectors: u64) -> String {
+        let usb_name = usb
+            .file_name()
+            .expect("a USB device name")
+            .to_string_lossy();
+        let interface = usb.join(format!("{usb_name}:1.0"));
+        write(&interface.join("bInterfaceClass"), "08\n");
+        let real = interface.join(format!("host0/target0:0:0/0:0:0:0/block/{name}"));
         self.disk_files(name, &real, removable, sectors)
+    }
+
+    /// What the kernel says of `disk`'s events (`media_change` for a card reader).
+    pub fn set_events(&self, disk: &str, events: &str) {
+        write(&self.block_dir(disk).join("events"), &format!("{events}\n"));
+    }
+
+    /// Another interface of `disk`'s USB device, of `class` (`01` audio, `03` HID).
+    pub fn extra_interface(&self, disk: &str, class: &str) {
+        let usb = self.usb_dir(disk);
+        let name = usb
+            .file_name()
+            .expect("a name")
+            .to_string_lossy()
+            .to_string();
+        write(
+            &usb.join(format!("{name}:1.1/bInterfaceClass")),
+            &format!("{class}\n"),
+        );
+    }
+
+    /// A USB device plugged into `disk`'s USB device (it is a hub, then).
+    pub fn child_usb_device(&self, disk: &str) {
+        let usb = self.usb_dir(disk);
+        let name = usb
+            .file_name()
+            .expect("a name")
+            .to_string_lossy()
+            .to_string();
+        self.usb_device(&usb.join(format!("{name}.4")), "0781:5567", None, "00");
+    }
+
+    /// `disk`'s USB device says it is of device class `class` (`09` is a hub).
+    pub fn set_device_class(&self, disk: &str, class: &str) {
+        write(
+            &self.usb_dir(disk).join("bDeviceClass"),
+            &format!("{class}\n"),
+        );
+    }
+
+    /// `disk`'s `device` link points somewhere that is not under its USB device.
+    pub fn misdirect_device(&self, disk: &str) {
+        let elsewhere = self.dir.path().join("sys/devices/elsewhere");
+        write(&elsewhere.join("delete"), "");
+        let link = self.block_dir(disk).join("device");
+        fs::remove_file(&link).expect("device link");
+        symlink(&elsewhere, link).expect("device link");
     }
 
     /// A disk that is not behind a USB device.
@@ -177,6 +259,16 @@ impl FakeSysfs {
     /// Another slot (logical unit) of the card reader `disk` is a slot of: a disk on the same USB
     /// device.
     pub fn reader_slot(&self, name: &str, beside: &str, sectors: u64) -> String {
+        self.slot(name, beside, true, sectors)
+    }
+
+    /// Another logical unit of `beside`'s USB device that is not removable (a fixed disk of a
+    /// composite drive).
+    pub fn fixed_slot(&self, name: &str, beside: &str, sectors: u64) -> String {
+        self.slot(name, beside, false, sectors)
+    }
+
+    fn slot(&self, name: &str, beside: &str, removable: bool, sectors: u64) -> String {
         let usb = self.usb_dir(beside);
         let lun = self.next_lun.get();
         self.next_lun.set(lun + 1);
@@ -188,7 +280,7 @@ impl FakeSysfs {
         let real = usb.join(format!(
             "{bus}:1.0/host0/target0:0:0/0:0:0:{lun}/block/{name}"
         ));
-        self.disk_files(name, &real, true, sectors)
+        self.disk_files(name, &real, removable, sectors)
     }
 
     /// A partition of `disk`. Returns its `major:minor`.

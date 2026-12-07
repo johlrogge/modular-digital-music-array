@@ -459,8 +459,22 @@ pub enum DevicesRequest {
     /// Make one medium safe to unplug (ADR-039 §1): stop what runs on it (an import is cancelled,
     /// and resumes as a new plan later), release every mount of it, flush and unmount. Answer
     /// with `DevicesResponse::Ejected`, or `DevicesError::Busy` if a job would not stop. Once
-    /// everything on the drive is unmounted it is powered off too, if it can be (`powered_off`).
+    /// everything on the drive is unmounted it is powered off too, if it can be (`power`).
     Eject { device: DeviceRef },
+}
+
+/// What became of powering a drive off after it was ejected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum PowerOutcome {
+    /// The drive was stopped and disconnected: it is gone from the system until plugged in again.
+    Done,
+    /// Not tried, for a reason that is no fault: a card reader (it stays on the bus for the next
+    /// card), a drive with other partitions still attached, another slot of the reader in use.
+    Skipped { reason: String },
+    /// It was tried (or could not be asked) and did not work.
+    #[default]
+    Failed,
 }
 
 /// What a medium holds, as far as the suggestion tells how to look.
@@ -499,15 +513,14 @@ pub enum DevicesResponse {
         registration: Registration,
     },
     /// The medium is unmounted and flushed: safe to unplug. `name` is what the person knows it by
-    /// (its label, else the kernel name). `powered_off` says the drive was also powered off (its
-    /// light is dark, and it is gone from the system until it is plugged in again); false when
-    /// that could not be done, which leaves it just as safe to unplug. An answer of a node from
-    /// before power-off has none: false.
+    /// (its label, else the kernel name). `power` says what became of powering the drive off: it
+    /// is just as safe to unplug whatever it says. An answer of a node from before power-off has
+    /// none: `Failed`.
     Ejected {
         device: KernelName,
         name: String,
         #[serde(default)]
-        powered_off: bool,
+        power: PowerOutcome,
     },
     Error {
         error: DevicesError,
@@ -983,25 +996,28 @@ mod tests {
     }
 
     #[test]
-    fn an_eject_answer_says_whether_the_drive_was_powered_off_and_older_nodes_say_nothing() {
-        let powered = DevicesResponse::Ejected {
+    fn an_eject_answer_says_what_became_of_the_power_off_and_older_nodes_say_nothing() {
+        let ejected = |power| DevicesResponse::Ejected {
             device: KernelName::new("sda1").unwrap(),
             name: "MUSIC".into(),
-            powered_off: true,
+            power,
         };
         assert_eq!(
-            serde_json::to_string(&powered).unwrap(),
-            r#"{"op":"Ejected","device":"sda1","name":"MUSIC","powered_off":true}"#
+            serde_json::to_string(&ejected(PowerOutcome::Done)).unwrap(),
+            r#"{"op":"Ejected","device":"sda1","name":"MUSIC","power":{"result":"done"}}"#
         );
-        // The answer of a node from before power-off: not powered off.
+        assert_eq!(
+            serde_json::to_string(&ejected(PowerOutcome::Skipped {
+                reason: "a card reader".into()
+            }))
+            .unwrap(),
+            r#"{"op":"Ejected","device":"sda1","name":"MUSIC","power":{"result":"skipped","reason":"a card reader"}}"#
+        );
+        // The answer of a node from before power-off: it did not work, as far as is known.
         let old = r#"{"op":"Ejected","device":"sda1","name":"MUSIC"}"#;
         assert_eq!(
             serde_json::from_str::<DevicesResponse>(old).unwrap(),
-            DevicesResponse::Ejected {
-                device: KernelName::new("sda1").unwrap(),
-                name: "MUSIC".into(),
-                powered_off: false,
-            }
+            ejected(PowerOutcome::Failed)
         );
     }
 
@@ -1020,12 +1036,19 @@ mod tests {
             DevicesResponse::Ejected {
                 device: KernelName::new("sda1").unwrap(),
                 name: "MUSIC".into(),
-                powered_off: false,
+                power: PowerOutcome::Failed,
             },
             DevicesResponse::Ejected {
                 device: KernelName::new("sda1").unwrap(),
                 name: "MUSIC".into(),
-                powered_off: true,
+                power: PowerOutcome::Done,
+            },
+            DevicesResponse::Ejected {
+                device: KernelName::new("sda1").unwrap(),
+                name: "MUSIC".into(),
+                power: PowerOutcome::Skipped {
+                    reason: "other partitions are attached".into(),
+                },
             },
             DevicesResponse::Error {
                 error: DevicesError::Busy {

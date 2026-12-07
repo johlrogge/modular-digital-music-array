@@ -50,15 +50,15 @@ pub(crate) struct Disk {
     pub(crate) sectors: u64,
     dev: Option<String>,
     diskseq: Option<DiskSeq>,
-    has_holders: bool,
+    pub(crate) has_holders: bool,
 }
 
 /// A partition of a [`Disk`].
-struct Partition {
-    name: KernelName,
+pub(crate) struct Partition {
+    pub(crate) name: KernelName,
     sectors: u64,
     dev: Option<String>,
-    has_holders: bool,
+    pub(crate) has_holders: bool,
 }
 
 /// Whether anything is stacked on the block device whose directory is `dir`: its `holders`
@@ -67,13 +67,13 @@ fn has_holders(dir: &Path) -> bool {
     fs::read_dir(dir.join("holders")).is_ok_and(|mut holders| holders.next().is_some())
 }
 
-fn read_trimmed(path: &Path) -> Option<String> {
+pub(crate) fn read_trimmed(path: &Path) -> Option<String> {
     fs::read_to_string(path)
         .ok()
         .map(|text| text.trim().to_string())
 }
 
-fn read_sectors(path: &Path) -> u64 {
+pub(crate) fn read_sectors(path: &Path) -> u64 {
     read_trimmed(path)
         .and_then(|text| text.parse().ok())
         .unwrap_or(0)
@@ -134,7 +134,7 @@ pub(crate) fn disks(roots: &Roots) -> io::Result<Vec<Disk>> {
 }
 
 /// The partitions of `disk`, by kernel name.
-fn partitions(disk: &Disk) -> io::Result<Vec<Partition>> {
+pub(crate) fn partitions(disk: &Disk) -> io::Result<Vec<Partition>> {
     let mut partitions = Vec::new();
     for entry in fs::read_dir(&disk.dir)? {
         let entry = entry?;

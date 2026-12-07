@@ -145,14 +145,17 @@ Deno.test("nav action eject: ejects the drive of the line and says it can be unp
   same(host.confirmed, []);
 });
 
-Deno.test("eject toast: powered off, or ejected but not powered off, as the node's answer says", async () => {
-  const answering = (powered) => fakeHost({ script: node({ others: { "Devices:Eject": { type: "Devices", data: { op: "Ejected", device: "sda1", name: "MUSIC", powered_off: powered } } } }) });
-  const on = answering(true);
-  await createDrives(on).navAction("eject", "sda1");
-  same(on.toasts, ["MUSIC is ejected and powered off; safe to remove."]);
-  const off = answering(false);
-  await createDrives(off).navAction("eject", "sda1");
-  same(off.toasts, ["MUSIC is ejected; safe to remove (couldn't power it off)."]);
+Deno.test("eject toast: powered off, left on purpose, or failed, as the node's answer says", async () => {
+  const answering = (power) => fakeHost({ script: node({ others: { "Devices:Eject": { type: "Devices", data: { op: "Ejected", device: "sda1", name: "MUSIC", power } } } }) });
+  const toastFor = async (power) => {
+    const host = answering(power);
+    await createDrives(host).navAction("eject", "sda1");
+    return host.toasts;
+  };
+  same(await toastFor({ result: "done" }), ["MUSIC is ejected and powered off; safe to remove."]);
+  // a card reader stays on the bus on purpose: no fault wording
+  same(await toastFor({ result: "skipped", reason: "a card reader" }), ["MUSIC is ejected; safe to remove."]);
+  same(await toastFor({ result: "failed" }), ["MUSIC is ejected; safe to remove (couldn't power it off)."]);
 });
 
 Deno.test("nav action eject while an import runs asks first; no stops it", async () => {
