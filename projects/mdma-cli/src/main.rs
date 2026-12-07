@@ -135,16 +135,20 @@ mod transfer;
 mod upload_plan;
 /// Removable media: USB devices and recorder cards
 ///
-/// Read-only for now: lists what is attached and what a recorder's card holds.
+/// Lists what is attached and what a recorder's card holds, registers a card, imports the music
+/// of a drive (plan first, then copy) and makes a medium safe to unplug.
 ///
 /// # Examples
 ///
 /// ```sh
 /// mdma usb devices
 /// mdma usb show DR-40X
+/// mdma usb import MUSIC --dry-run
+/// mdma usb eject MUSIC
 /// ```
 #[hicli::group]
 mod usb;
+mod usb_import;
 /// Waveform envelopes for cdj-media
 ///
 /// Computed locally from audio files; no node is needed.

@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 admin-ipc-protocol = { workspace = true }
+audio-hash = { workspace = true }
 audio-transcoder = { workspace = true }
 background-priority = { workspace = true }
 capture-protocol = { workspace = true }
@@ -21,6 +22,7 @@ device-registry = { workspace = true }
 libc = { workspace = true }
 library-ipc-client = { workspace = true }
 library-ipc-protocol = { workspace = true }
+library-scan = { workspace = true }
 lossless-encoder = { workspace = true }
 media-client = { workspace = true }
 music-facts = { workspace = true }
@@ -35,6 +37,7 @@ removable-media = { workspace = true }
 retry = { workspace = true }
 source-protocol = { workspace = true }
 service = { workspace = true }
+sha2 = { workspace = true }
 storage_primitives = { workspace = true }
 take-store = { workspace = true }
 nng ={ workspace = true }
@@ -52,7 +55,6 @@ uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
 audio-fixtures = { workspace = true }
-audio-hash = { workspace = true }
 library-projection = { workspace = true }
 lossless-encoder = { workspace = true, features = ["test-support"] }
 pretty_assertions = { workspace = true }

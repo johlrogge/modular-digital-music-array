@@ -204,6 +204,14 @@ impl HashCache {
         self.changed |= self.entries.len() != before;
     }
 
+    /// Forget what is known of `file`: the hashes kept for it turned out not to be the file's
+    /// (a copy of it did not hash to them), so the next scan reads it again.
+    pub fn forget(&mut self, file: &ScanFile) {
+        if let Some(key) = self.keys.key(&file.path) {
+            self.changed |= self.entries.remove(&key).is_some();
+        }
+    }
+
     /// Write the cache (when anything changed) in one step: a file beside it, readable by
     /// its owner only, is renamed over it.
     pub fn save(&mut self) -> std::io::Result<()> {
@@ -259,6 +267,24 @@ mod tests {
 
     fn cache_in(dir: &Path) -> HashCache {
         HashCache::load(Some(cache_path(dir)), KeyScheme::path())
+    }
+
+    #[test]
+    fn a_forgotten_file_is_read_again_and_the_others_are_kept_once_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = scan_file(dir.path(), "a.flac", b"1");
+        let b = scan_file(dir.path(), "b.flac", b"22");
+        let mut cache = cache_in(dir.path());
+        cache.put(&a, &hashes(1));
+        cache.put(&b, &hashes(2));
+        cache.save().unwrap();
+
+        let mut later = cache_in(dir.path());
+        later.forget(&a);
+        later.save().unwrap();
+        let reloaded = cache_in(dir.path());
+        assert_eq!(reloaded.get(&a), None);
+        assert_eq!(reloaded.get(&b), Some(hashes(2)));
     }
 
     #[test]

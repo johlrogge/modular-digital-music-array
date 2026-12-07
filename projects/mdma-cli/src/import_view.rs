@@ -92,6 +92,10 @@ pub(crate) trait Clock {
 pub(crate) trait Sleeper {
     /// Wait for `interval`. False if the user let go of the import in the meantime.
     fn sleep(&mut self, interval: Duration) -> bool;
+
+    /// The interrupt that made [`sleep`](Self::sleep) say false has been dealt with: the next
+    /// sleep waits again, and a second interrupt is a new one.
+    fn acknowledge(&mut self) {}
 }
 
 // ---------------------------------------------------------------------------------------------

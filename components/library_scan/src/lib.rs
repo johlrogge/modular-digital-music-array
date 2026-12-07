@@ -16,8 +16,8 @@ pub mod test_support;
 
 pub use cache::{CacheError, FsUuid, FsUuidError, HashCache, KeyScheme};
 pub use hash::{
-    hash_all, hash_file, hash_file_strict, open_strict, FileHash, HashFailure, HashProgress,
-    Hashed, Hashes,
+    hash_all, hash_file, hash_file_cancellable, hash_file_strict, open_strict, FileHash,
+    HashFailure, HashProgress, Hashed, Hashes,
 };
 pub use known::{ask_known, PlanError, RequestError};
 pub use plan::{plan, Outcome, Planned, Summary, Tally};

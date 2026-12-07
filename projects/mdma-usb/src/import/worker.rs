@@ -175,7 +175,7 @@ impl<H: Hardware + 'static> ImportSupervisor<H> {
             .slot
             .claim(Job::Import)
             .map_err(|running| match running {
-                Job::Import | Job::Adopt => ImportError::AlreadyRunning,
+                Job::Import | Job::Adopt | Job::DriveImport => ImportError::AlreadyRunning,
                 Job::Render => ImportError::RenderRunning,
                 Job::Delete => ImportError::BinBusy,
             })?;

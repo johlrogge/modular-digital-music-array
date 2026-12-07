@@ -164,7 +164,7 @@ Proposed, 2026-11-30 (architect draft, revised the same day to Joakim's reframin
 
    `GET /api/layers` joins a layer to every described source whose `writes` contains it. This is also unreleased, so it changes with P0.
 3. **Capabilities.**
-   - `Devices` covers `SourceRequest::Devices(usb_protocol::DevicesRequest)`: `ListDevices`, `Register`, `Rebind`, `Forget`, `MakeDistinct`, `Eject`, `GetDeviceStatus`.
+   - `Devices` covers `SourceRequest::Devices(usb_protocol::DevicesRequest)`: `ListDevices`, `Register`, `Rebind`, `Forget`, `MakeDistinct`, `Eject`, `GetDeviceStatus`. *(`Eject` is implemented, ahead of U2, in ADR-048 slice I3: see ADR-048 "Eject".)*
    - `Recordings` covers `SourceRequest::Recordings(recordings_protocol::RecordingsRequest)`.
    - Later roles add `PlayerSync`, `GuestPlay` and `Import`.
    - Describe is static: it states which roles the build contains, not which devices are bound.
