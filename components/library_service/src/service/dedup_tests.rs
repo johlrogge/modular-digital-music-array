@@ -2144,8 +2144,8 @@ fn a_confirmed_merge_unites_the_encoded_from_of_its_members() {
     assert!(matches!(resp, LibraryResponse::DedupMerged(_)), "{resp:?}");
     let tracks = service.tracks.lock().unwrap();
     for source in ["sha256:aiffl", "sha256:aiffw"] {
-        let alias = library_projection::track_encoded_from(&tracks, &ContentHash::new(source));
-        assert_eq!(alias.map(|t| t.content_hash.clone()), Some(w.clone()));
+        let alias = library_projection::known_content(&tracks, &ContentHash::new(source));
+        assert_eq!(alias.map(|(t, _)| t.content_hash.clone()), Some(w.clone()));
     }
 }
 
@@ -2854,7 +2854,6 @@ fn assert_loser_is_not_a_ghost(
         .map(|t| t.content_hash.as_str().to_owned())
         .collect();
     assert_eq!(tracks, vec![winner.to_string()], "projected tracks");
-    assert!(!projection.content_hashes.contains(loser.as_str()));
 
     let live: Vec<_> = asserted_in_acid(service, loser)
         .into_iter()

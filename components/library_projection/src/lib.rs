@@ -43,8 +43,9 @@ mod read;
 pub mod recordings;
 
 pub use read::{
-    entity_facts, fact_values, format_fact_for_display, marked, referenced_covers, search,
-    search_fields, sort_catalog, track_info, visible, AlbumCovers,
+    entity_facts, fact_values, format_fact_for_display, known_content, known_files, marked,
+    referenced_covers, search, search_fields, sort_catalog, track_info, visible, AlbumCovers,
+    ContentKeys,
 };
 
 use library_ipc_protocol::{CanonicalHash, EntryError, FactType, PlaylistEntry, ProtocolError};
@@ -309,6 +310,14 @@ impl IndexedTrackInfo {
         })
     }
 
+    /// Every PcmHash this track holds, as the hash string (version prefix included).
+    pub fn pcm_hashes(&self) -> impl Iterator<Item = &str> {
+        self.provenance.iter().filter_map(|(v, _)| match v {
+            MusicValue::PcmHash(h) => Some(h.as_str()),
+            _ => None,
+        })
+    }
+
     /// Returns true if this track is hidden from default views.
     pub fn is_hidden(&self) -> bool {
         self.deleted_at.is_some()
@@ -383,42 +392,36 @@ impl IndexedTrackInfo {
     }
 }
 
-/// The live track whose blob was encoded from the file with ContentHash `source`
-/// (an `EncodedFrom` fact), if any: "is this incoming file an alias of an existing
-/// track?" for ingest dedup (ADR-037). Compared as [`hash_key`] does (the `sha256:`
-/// prefix and case do not matter), without allocating. A merge loser awaiting
-/// retirement is skipped: its `EncodedFrom` facts live on the winner. A soft-deleted
-/// track still answers, like ContentHash dedup: the file is known, just hidden.
-pub fn track_encoded_from<'a>(
-    tracks: &'a [IndexedTrackInfo],
-    source: &ContentHash,
-) -> Option<&'a IndexedTrackInfo> {
-    fn key(h: &str) -> &str {
-        h.strip_prefix("sha256:").unwrap_or(h)
-    }
-    let wanted = key(source.as_str());
-    tracks.iter().filter(|t| !t.is_retired()).find(|t| {
-        t.encoded_from()
-            .any(|h| key(h.as_str()).eq_ignore_ascii_case(wanted))
-    })
+/// The order copies of one sound are listed in: the newest first (an unknown date is the
+/// oldest), ties to the lowest hash. The first of a group is its winner (ADR-013), for
+/// the duplicate scan and for `KnownFiles`.
+pub fn newest_first(
+    a: (&Option<chrono::DateTime<chrono::Utc>>, &ContentHash),
+    b: (&Option<chrono::DateTime<chrono::Utc>>, &ContentHash),
+) -> std::cmp::Ordering {
+    b.0.cmp(a.0).then_with(|| a.1.as_str().cmp(b.1.as_str()))
 }
 
-/// Every `EncodedFrom` alias of the live tracks, keyed by [`hash_key`] of the source
-/// file and answering the track's own `content_hash`: [`track_encoded_from`] for all
-/// sources at once, for a service that asks on every ingest. Built from the same
-/// predicate (a merge loser awaiting retirement is skipped, a soft-deleted track
-/// still counts), and where two tracks claim one source the first in `tracks` wins,
-/// as `track_encoded_from` finds it.
-pub fn encoded_from_index(tracks: &[IndexedTrackInfo]) -> HashMap<String, ContentHash> {
-    let mut index = HashMap::new();
-    for track in tracks.iter().filter(|t| !t.is_retired()) {
-        for source in track.encoded_from() {
-            index
-                .entry(hash_key(source.as_str()))
-                .or_insert_with(|| track.content_hash.clone());
+/// The live head of the chain of `Replaces` that retired `track`: the winner, or the
+/// winner's winner when that one is unfinished too; `track` itself when it is not
+/// retired. `None` when the chain leaves the index or loops.
+pub fn live_head<'a>(
+    tracks: &'a [IndexedTrackInfo],
+    track: &'a IndexedTrackInfo,
+) -> Option<&'a IndexedTrackInfo> {
+    let mut seen = vec![hash_key(track.content_hash.as_str())];
+    let mut current = track;
+    while let Some(winner) = current.retired_by.as_deref() {
+        let key = hash_key(winner);
+        if seen.contains(&key) {
+            return None;
         }
+        current = tracks
+            .iter()
+            .find(|t| hash_key(t.content_hash.as_str()) == key)?;
+        seen.push(key);
     }
-    index
+    Some(current)
 }
 
 /// Apply a single `MusicValue` fact (with its source) to a mutable `IndexedTrackInfo`.
@@ -948,8 +951,6 @@ pub struct Projection {
     pub tracks: Vec<IndexedTrackInfo>,
     /// fact_type -> set of values currently asserted (provenance-tracked values only).
     pub fact_index: HashMap<FactType, HashSet<String>>,
-    /// Content hashes of the live tracks.
-    pub content_hashes: HashSet<String>,
     /// Content hashes of tracks that already have a Format fact
     pub has_format: HashSet<String>,
     /// Lines that were not facts and were skipped ([`project_lines`]); 0 for [`project`].
@@ -1008,12 +1009,9 @@ pub fn project(facts: Vec<MusicFact>) -> Projection {
         }
     }
 
-    let content_hashes: HashSet<String> =
-        aggregated.keys().map(|k| k.as_str().to_owned()).collect();
     Projection {
         tracks: aggregated.into_values().collect(),
         fact_index,
-        content_hashes,
         has_format,
         unparseable_lines: 0,
         lineage,
@@ -1054,7 +1052,6 @@ pub fn project_lines<'a>(lines: impl IntoIterator<Item = &'a str>) -> Projection
 pub fn apply_fact(
     tracks: &mut Vec<IndexedTrackInfo>,
     positions: &mut HashMap<String, usize>,
-    content_hashes: &mut HashSet<String>,
     fact_index: &mut HashMap<FactType, HashSet<String>>,
     fact: &MusicFact,
 ) {
@@ -1066,7 +1063,6 @@ pub fn apply_fact(
     } else if is_retract {
         return;
     } else {
-        content_hashes.insert(entity.to_owned());
         let pos = tracks.len();
         tracks.push(IndexedTrackInfo::new_empty(entity.to_owned()));
         positions.insert(entity.to_owned(), pos);
@@ -1245,14 +1241,8 @@ fn retirement_marks(facts: &[MusicFact]) -> HashMap<String, String> {
 ///
 /// Run once after *all* pages of a catch-up, never per line or per page, so an ingest
 /// batch split across a page boundary is not dropped half-way.
-pub fn retain_live(tracks: &mut Vec<IndexedTrackInfo>, content_hashes: &mut HashSet<String>) {
-    tracks.retain(|t| {
-        let live = t.is_live();
-        if !live {
-            content_hashes.remove(t.content_hash.as_str());
-        }
-        live
-    });
+pub fn retain_live(tracks: &mut Vec<IndexedTrackInfo>) {
+    tracks.retain(IndexedTrackInfo::is_live);
 }
 
 /// One play event, as the fact log recorded it.
@@ -1978,6 +1968,16 @@ mod tests {
     use music_facts::{FactSource, StartReason, StopReason, Title};
     use pretty_assertions::assert_eq;
 
+    /// The track the alias of an original names: `known_content`, at its alias tier.
+    fn track_encoded_from<'a>(
+        tracks: &'a [IndexedTrackInfo],
+        source: &ContentHash,
+    ) -> Option<&'a IndexedTrackInfo> {
+        known_content(tracks, source)
+            .filter(|(_, tier)| *tier == library_ipc_protocol::MatchTier::EncodedFrom)
+            .map(|(track, _)| track)
+    }
+
     fn ts(day: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 1, day, 12, 0, 0).unwrap()
     }
@@ -2132,10 +2132,10 @@ mod tests {
         assert_eq!(found.map(|t| t.content_hash.as_str()), Some("sha256:flac"));
     }
 
-    /// The index answers exactly what `track_encoded_from` does, for every source,
-    /// through a merge (winner and loser), a soft delete and a retract.
+    /// Through a merge (winner and loser), a soft delete and a retract, the aliases are
+    /// the live tracks' own, and a retracted one is gone.
     #[test]
-    fn encoded_from_index_agrees_with_track_encoded_from() {
+    fn aliases_follow_a_merge_a_soft_delete_and_a_retract() {
         let s = src("ingest", "1.0.0");
         let mut facts = merged("sha256:win", "sha256:lose", None);
         facts.extend([
@@ -2152,20 +2152,15 @@ mod tests {
             ),
         ]);
         let tracks = project(facts).tracks;
-        let index = encoded_from_index(&tracks);
-        for source in [
-            "sha256:aiffW",
-            "sha256:aiffL",
-            "aiffl",
-            "sha256:aiffG",
-            "sha256:aiffH",
-            "sha256:unknown",
-        ] {
-            let truth = track_encoded_from(&tracks, &ContentHash::new(source))
-                .map(|t| t.content_hash.clone());
-            assert_eq!(index.get(&hash_key(source)).cloned(), truth, "{source}");
-        }
-        assert_eq!(index.len(), 3, "{index:?}");
+        let found = |source: &str| {
+            track_encoded_from(&tracks, &ContentHash::new(source))
+                .map(|t| t.content_hash.to_string())
+        };
+        assert_eq!(found("sha256:aiffW").as_deref(), Some("sha256:win"));
+        assert_eq!(found("aiffl").as_deref(), Some("sha256:win"));
+        assert_eq!(found("sha256:aiffG"), None);
+        assert_eq!(found("sha256:aiffH").as_deref(), Some("sha256:hid"));
+        assert_eq!(found("sha256:unknown"), None);
     }
 
     #[test]
@@ -2328,10 +2323,6 @@ mod tests {
         let t = &projection.tracks[0];
         assert_eq!(t.content_hash.as_str(), "sha256:aabbcc");
         assert_eq!(t.blob_path, PathBuf::from("blobs/aa/aabbcc.flac"));
-        assert_eq!(
-            projection.content_hashes,
-            HashSet::from(["sha256:aabbcc".to_owned()])
-        );
         let title_type = FactType::new(MusicValue::Title(Title::new("x")).display_name());
         let titles = &projection.fact_index[&title_type];
         assert!(titles.contains(&title("Kept").to_string()));
@@ -3785,15 +3776,9 @@ mod tests {
             .map(|(i, t)| (t.content_hash.as_str().to_owned(), i))
             .collect();
         for f in facts {
-            apply_fact(
-                &mut part.tracks,
-                &mut positions,
-                &mut part.content_hashes,
-                &mut part.fact_index,
-                f,
-            );
+            apply_fact(&mut part.tracks, &mut positions, &mut part.fact_index, f);
         }
-        retain_live(&mut part.tracks, &mut part.content_hashes);
+        retain_live(&mut part.tracks);
     }
 
     /// The whole log folded in one go: its rendered tracks, its fact index and the
@@ -3822,14 +3807,6 @@ mod tests {
             log.histories(&tracks),
             expected.histories,
             "{label}: play histories"
-        );
-        assert_eq!(
-            tracks
-                .iter()
-                .map(|t| t.content_hash.as_str().to_owned())
-                .collect::<HashSet<_>>(),
-            part.content_hashes,
-            "{label}: content_hashes must be the live set"
         );
         assert_eq!(render(&tracks), expected.rendered, "{label}");
         assert_eq!(part.fact_index, expected.fact_index, "{label}: fact_index");

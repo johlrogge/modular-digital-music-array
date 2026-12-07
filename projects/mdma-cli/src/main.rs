@@ -132,6 +132,7 @@ mod subscribe;
 mod test_support;
 mod tracks;
 mod transfer;
+mod upload_plan;
 /// Removable media: USB devices and recorder cards
 ///
 /// Read-only for now: lists what is attached and what a recorder's card holds.

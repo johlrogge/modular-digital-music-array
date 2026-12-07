@@ -338,10 +338,10 @@ fn reingesting_a_converted_aiff_is_a_duplicate_through_the_encoded_from_index() 
     assert_eq!(staged(&rig), Vec::<String>::new());
 }
 
-/// The index answers what the fold does, after an ingest and after a retract of the
-/// fact.
+/// The one function answers for the AIFF after an ingest, after a restart, and no longer
+/// after a retract of the fact.
 #[test]
-fn the_alias_index_agrees_with_track_encoded_from_through_a_retract() {
+fn the_alias_is_answered_through_a_restart_and_a_retract() {
     let rig = Rig::new(config());
     let bytes = tagged_aiff();
     let source = rig.put("a.aiff", &bytes);
@@ -350,25 +350,24 @@ fn the_alias_index_agrees_with_track_encoded_from_through_a_retract() {
     let aiff_hash = hash_of(&bytes);
     let flac_hash = only_track(&rig.service).content_hash;
 
-    let agrees = |expect: Option<&ContentHash>| {
-        let by_fold =
-            library_projection::track_encoded_from(&rig.service.tracks.lock().unwrap(), &aiff_hash)
-                .map(|t| t.content_hash.clone());
-        let by_index = rig
-            .service
-            .encoded_aliases
-            .lock()
-            .unwrap()
-            .get(&hash_key(aiff_hash.as_str()))
-            .cloned();
-        assert_eq!(by_fold, by_index);
-        assert_eq!(by_index.as_ref(), expect);
+    let by_function = |service: &LibraryService| {
+        library_projection::known_content(&service.tracks.lock().unwrap(), &aiff_hash)
+            .map(|(t, tier)| (t.content_hash.clone(), tier))
     };
-    agrees(Some(&flac_hash));
+    let alias = Some((
+        flac_hash.clone(),
+        library_ipc_protocol::MatchTier::EncodedFrom,
+    ));
+    assert_eq!(by_function(&rig.service), alias);
+    assert_eq!(
+        rig.service.known_entity(&aiff_hash),
+        Some(flac_hash.clone())
+    );
 
-    // A restart reads the same index from the log.
+    // A restart reads the same from the log.
     let restarted = service_over(rig.music.path(), &rig.addrs, config());
     assert_eq!(restarted.known_entity(&aiff_hash), Some(flac_hash.clone()));
+    assert_eq!(by_function(&restarted), alias);
 
     rig.service
         .retract_and_project(
@@ -379,7 +378,7 @@ fn the_alias_index_agrees_with_track_encoded_from_through_a_retract() {
             )],
         )
         .unwrap();
-    agrees(None);
+    assert_eq!(by_function(&rig.service), None);
     assert_eq!(rig.service.known_entity(&aiff_hash), None);
 }
 

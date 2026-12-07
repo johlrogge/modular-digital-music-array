@@ -6385,6 +6385,7 @@ dependencies = [
  "usb-protocol",
  "uuid",
  "waveform",
+ "zip",
 ]
 
 [[package]]

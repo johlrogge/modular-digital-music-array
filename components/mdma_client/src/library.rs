@@ -5,14 +5,15 @@ use crate::queue_resolve::{combine, queue_entries, resolve_queue_entry, Outcome}
 use library_ipc_client::{
     content_to_hashes, energy_sources, interpret_archive_emptied, interpret_archive_listing,
     interpret_cover_sweep, interpret_dedup_merged, interpret_dedup_scan,
-    interpret_identity_backfill, interpret_identity_backfill_status, interpret_playlist_entries,
-    interpret_recording, interpret_recordings, resolve_full_hash, resolve_full_hashes,
-    ArchiveEmptyReport, ArchiveListing, CanonicalHash, ClientError, ContentHash, CoverSweepReport,
-    DedupApplyReport, DedupScanReport, EnergyLevel, FactSource, FactType, IdentityBackfillScope,
-    IdentityBackfillStart, IdentityBackfillStatus, InboxPath, IngestAllItem, IngestResult,
-    IngestSource, LayerName, LibraryClient, LibraryRequest, LibraryResponse, Mark, MarkFilter,
-    MarkWrite, MusicValue, OrphanInfo, PlaylistEntry, PlaylistName, ProtocolError, RecordingId,
-    RecordingInfo, ResolveError, ServiceStatus, TrackInfo, TrackQuery, Unmark,
+    interpret_identity_backfill, interpret_identity_backfill_status, interpret_known_files,
+    interpret_playlist_entries, interpret_recording, interpret_recordings, resolve_full_hash,
+    resolve_full_hashes, ArchiveEmptyReport, ArchiveListing, CanonicalHash, ClientError,
+    ContentHash, CoverSweepReport, DedupApplyReport, DedupScanReport, EnergyLevel, FactSource,
+    FactType, FileIdentity, FileMatch, IdentityBackfillScope, IdentityBackfillStart,
+    IdentityBackfillStatus, InboxPath, IngestAllItem, IngestResult, IngestSource, LayerName,
+    LibraryClient, LibraryRequest, LibraryResponse, Mark, MarkFilter, MarkWrite, MusicValue,
+    OrphanInfo, PlaylistEntry, PlaylistName, ProtocolError, RecordingId, RecordingInfo,
+    ResolveError, ServiceStatus, TrackInfo, TrackQuery, Unmark,
 };
 use playlist_import::PlaylistWriteOps;
 
@@ -481,6 +482,18 @@ impl LibraryBackend {
             LibraryBackend::Direct(c) => c.dedup_scan(apply),
             LibraryBackend::Gateway(_) => {
                 interpret_dedup_scan(self.request(&LibraryRequest::DedupScan { apply })?)
+            }
+        }
+    }
+
+    /// What the library holds of each of `files` (1 to `MAX_KNOWN_FILES`), in order.
+    pub fn known_files(&self, files: &[FileIdentity]) -> Result<Vec<FileMatch>, ClientError> {
+        match self {
+            LibraryBackend::Direct(c) => c.known_files(files),
+            LibraryBackend::Gateway(_) => {
+                interpret_known_files(self.request(&LibraryRequest::KnownFiles {
+                    files: files.to_vec(),
+                })?)
             }
         }
     }
