@@ -12,13 +12,12 @@
 
 use super::*;
 use crate::ipc::{
-    ArchiveEmptyReport, ArchiveEntry, ArchiveListing, ConfirmationReason, DedupApplyReport,
-    DedupDisposition, DedupGroup, DedupMember, DedupScanReport, LeftoverFact, UnfinishedMerge,
+    ArchiveEmptyReport, ArchiveEntry, ArchiveListing, DedupApplyReport, DedupGroup,
+    DedupScanReport, LeftoverFact, UnfinishedMerge,
 };
 use chrono::{DateTime, Utc};
 use music_facts::FactSource;
 use stainless_facts::Operation;
-use std::collections::BTreeSet;
 use std::mem::{discriminant, Discriminant};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -64,7 +63,7 @@ pub(super) fn live_facts(lines: &[String]) -> Vec<LiveFact> {
 
 /// How a fact is treated when a loser is merged into a winner (ADR-013).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CarryRule {
+pub(super) enum CarryRule {
     /// Never copied: file-derived, play history, lifecycle, or written by the merge
     /// itself (`Replaces`).
     Skip,
@@ -77,7 +76,7 @@ enum CarryRule {
 }
 
 /// Exhaustive on purpose: a new `MusicValue` variant must be given a rule here.
-fn carry_rule(v: &MusicValue) -> CarryRule {
+pub(super) fn carry_rule(v: &MusicValue) -> CarryRule {
     use MusicValue as V;
     match v {
         // File-derived: always the winner's own, they describe its file.
@@ -133,9 +132,10 @@ fn carry_rule(v: &MusicValue) -> CarryRule {
         | V::BeatportTrackUrl(_)
         | V::BeatportLabelUrl(_)
         | V::BandcampUrl(_)
-        | V::Source(_)
         | V::Comment(_)
         | V::BeatportTrackId(_) => CarryRule::Scalar,
+        // Names who delivered the winner's file, so it is the winner's own (ADR-013).
+        V::Source(_) => CarryRule::Skip,
     }
 }
 
@@ -232,134 +232,6 @@ fn plan_carry(winner: &[LiveFact], losers: &[Vec<LiveFact>]) -> Vec<(MusicValue,
 // Scan
 // =========================================================================
 
-/// What the scan needs to know about one indexed track.
-struct ScanTrack {
-    hash: ContentHash,
-    title: Option<String>,
-    album: Option<String>,
-    added_at: Option<DateTime<Utc>>,
-    /// Display only: the last-wins scalar. Matching uses `item_ids`.
-    item_id: Option<String>,
-    /// Every ItemId in the provenance (a merge unions them).
-    item_ids: BTreeSet<String>,
-    deleted: bool,
-    /// Identity keys. The hash strings carry their version prefix, so equal keys are
-    /// equal hashes of the same version; the kind keeps AudioHash and PcmHash apart.
-    identities: Vec<String>,
-}
-
-impl From<&IndexedTrackInfo> for ScanTrack {
-    fn from(t: &IndexedTrackInfo) -> Self {
-        ScanTrack {
-            hash: t.content_hash.clone(),
-            title: t.title.clone(),
-            album: t.album.clone(),
-            added_at: t.added_at,
-            item_id: t.item_id.clone(),
-            item_ids: t.item_ids().map(str::to_owned).collect(),
-            deleted: t.is_hidden(),
-            identities: t
-                .audio_hashes()
-                .map(|h| format!("audio:{h}"))
-                .chain(t.provenance.iter().filter_map(|(v, _)| match v {
-                    MusicValue::PcmHash(h) => Some(format!("pcm:{}", h.as_str())),
-                    _ => None,
-                }))
-                .collect(),
-        }
-    }
-}
-
-/// Connected components (of two or more tracks) of the "shares an identity key" relation.
-fn duplicate_components(tracks: &[ScanTrack]) -> Vec<Vec<usize>> {
-    fn find(parent: &mut [usize], mut i: usize) -> usize {
-        while parent[i] != i {
-            parent[i] = parent[parent[i]];
-            i = parent[i];
-        }
-        i
-    }
-
-    let mut parent: Vec<usize> = (0..tracks.len()).collect();
-    let mut owner: HashMap<&str, usize> = HashMap::new();
-    for (i, t) in tracks.iter().enumerate() {
-        for key in &t.identities {
-            match owner.get(key.as_str()) {
-                Some(&j) => {
-                    let (a, b) = (find(&mut parent, i), find(&mut parent, j));
-                    if a != b {
-                        parent[a] = b;
-                    }
-                }
-                None => {
-                    owner.insert(key, i);
-                }
-            }
-        }
-    }
-
-    let mut components: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
-    for i in 0..tracks.len() {
-        let root = find(&mut parent, i);
-        components.entry(root).or_default().push(i);
-    }
-    components.into_values().filter(|c| c.len() > 1).collect()
-}
-
-fn build_group(tracks: &[ScanTrack], component: &[usize]) -> DedupGroup {
-    let mut members: Vec<&ScanTrack> = component.iter().map(|&i| &tracks[i]).collect();
-    // Newest first; ties go to the lowest hash. The first member is the winner.
-    members.sort_by(|a, b| {
-        library_projection::newest_first((&a.added_at, &a.hash), (&b.added_at, &b.hash))
-    });
-
-    // A track's ItemIds are a set (a confirmed merge unions them), so the purchases
-    // agree when one id is common to every member that has any.
-    let mut with_ids = members.iter().filter(|m| !m.item_ids.is_empty());
-    let shared: BTreeSet<&str> = match with_ids.next() {
-        Some(first) => with_ids.fold(
-            first.item_ids.iter().map(String::as_str).collect(),
-            |common, m| {
-                common
-                    .into_iter()
-                    .filter(|id| m.item_ids.contains(*id))
-                    .collect()
-            },
-        ),
-        None => BTreeSet::new(),
-    };
-    let mut reasons = Vec::new();
-    if members.iter().any(|m| !m.item_ids.is_empty()) && shared.is_empty() {
-        reasons.push(ConfirmationReason::DifferentItemIds);
-    }
-    if members.iter().any(|m| m.item_ids.is_empty()) {
-        reasons.push(ConfirmationReason::NoItemId);
-    }
-    if members.iter().any(|m| m.deleted) {
-        reasons.push(ConfirmationReason::SoftDeleted);
-    }
-
-    DedupGroup {
-        winner: members[0].hash.clone(),
-        disposition: if reasons.is_empty() {
-            DedupDisposition::Automatic
-        } else {
-            DedupDisposition::NeedsConfirmation { reasons }
-        },
-        members: members
-            .iter()
-            .map(|m| DedupMember {
-                hash: m.hash.clone(),
-                title: m.title.clone(),
-                album: m.album.clone(),
-                added: m.added_at.map(|d| d.to_rfc3339()),
-                item_id: m.item_id.clone(),
-                deleted: m.deleted,
-            })
-            .collect(),
-    }
-}
-
 /// Where merged duplicates' files go, below `music_dir`. Only `archive_empty`
 /// deletes from it.
 pub(super) const ARCHIVE_DIR: &str = "archive";
@@ -455,39 +327,21 @@ pub(super) fn free_archive_path(dst: &Path) -> PathBuf {
 impl LibraryService {
     /// Every duplicate group in the index, automatic groups first, then by winner.
     fn scan_duplicate_groups(&self) -> Vec<DedupGroup> {
-        let tracks: Vec<ScanTrack> = self
-            .tracks
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|t| !t.is_retired())
-            .map(ScanTrack::from)
-            .collect();
-
-        let mut groups: Vec<DedupGroup> = duplicate_components(&tracks)
-            .iter()
-            .map(|c| build_group(&tracks, c))
-            .collect();
-        groups.sort_by(|a, b| {
-            b.is_automatic()
-                .cmp(&a.is_automatic())
-                .then_with(|| a.winner.as_str().cmp(b.winner.as_str()))
-        });
-        groups
+        library_projection::dedup::duplicate_groups(&self.tracks.lock().unwrap())
     }
 
-    /// Self-healing merge at ingest (ADR-013): once `new` holds an AudioHash v1, group
-    /// it with every other live (not soft-deleted) track that shares an AudioHash,
-    /// using the scan's own grouping rule (`build_group`), and merge the group only if
-    /// the scan would merge it automatically. The winner is the group's newest copy,
-    /// per the scan rule: on a fresh ingest that is the new copy, but an old copy that
-    /// has just gained an ItemId can lose to a newer one. PcmHash-only matches and
-    /// soft-deleted copies are left for the scan.
+    /// Self-healing merge at ingest (ADR-013): group `new` with its whole connected
+    /// component (equal AudioHash v1 or equal PcmHash v1, live, not retired,
+    /// soft-deleted copies included) through the scan's own functions, and merge the
+    /// group only if the scan would merge it automatically (`build_group`). The same
+    /// members give the same decision. The winner is the copy of the purchase, per
+    /// the scan rule: a copy without an ItemId joins the purchase and never wins
+    /// over one that has it.
     ///
     /// Call it after the facts of `new` are durable and projected, and again whenever
-    /// an ItemId lands on an existing track, so the order of the two does not matter.
-    /// Ingests without an ItemId (`track replace`, uploads, Beatport) reach it too but
-    /// never merge: such a group always needs confirmation (`NoItemId`). It holds no
+    /// an ItemId or an identity hash lands on an existing track, so the order does
+    /// not matter. A group in which no member has an ItemId (`NoItemId`), or in which
+    /// `new` is soft-deleted, never merges here: it needs confirmation. It holds no
     /// lock when it calls `merge_group` (which takes the retire gate itself): the
     /// group is decided under `tracks` alone. A failure is logged and never reaches
     /// the caller: the scan picks the group up later.
@@ -519,14 +373,14 @@ impl LibraryService {
                 winner = %winner.as_str(),
                 merged = report.merged,
                 blobs_archived = report.blobs_archived,
-                "Ingest merged a re-downloaded copy into its predecessor"
+                "Self-heal merged a duplicate group"
             );
         } else if report.merged > 0 {
             tracing::warn!(
                 winner = %winner.as_str(),
                 merged = report.merged,
                 errors = ?report.errors,
-                "Ingest merged a re-downloaded copy, but archiving its files (or merging \
+                "Self-heal merged a duplicate group, but archiving its files (or merging \
                  another copy) had errors"
             );
         } else {
@@ -545,42 +399,25 @@ impl LibraryService {
 
     /// The winner and losers of the automatic duplicate group `new` belongs to, if any.
     /// Retired tracks (unfinished merges) are in no group: they are never a winner.
+    ///
+    /// Cost: one full scan per call, under the `tracks` lock for its whole duration
+    /// (`library_projection::dedup::duplicate_groups`), with no index: an index is
+    /// extra state that can be wrong. Measure with `just replica-fold-cost <facts.jsonl>`
+    /// (the "dedup scan" section, stage by stage). Add an index only if a heal exceeds
+    /// 50 ms p95 on the Pi at 10k tracks, or the lock is held more than 20 ms.
+    /// Measured on the laptop in a DEBUG (unoptimised) build, 20 runs, the whole scan
+    /// (so also the lock hold) p50/p95: 913 real tracks 3.6/3.9 ms, 10k synthetic
+    /// tracks 44.6/45.6 ms, 20k 90.4/91.8 ms (about 5 % of the synthetic tracks
+    /// duplicated; most of it is `duplicate_components` and `ScanTrack::from`). A
+    /// release build is faster; the Pi figures are still to be taken.
     fn self_heal_group(&self, new: &ContentHash) -> Option<(ContentHash, Vec<ContentHash>)> {
+        // The scan itself: the whole connected component of `new`, soft-deleted copies
+        // included, decided by `build_group`. A soft-deleted `new` makes its group
+        // need confirmation, so nothing merges.
         let key = hash_key(new.as_str());
-        let tracks = self.tracks.lock().unwrap();
-        let entry = tracks
-            .iter()
-            .find(|t| hash_key(t.content_hash.as_str()) == key)
-            .filter(|t| !t.is_hidden() && !t.is_retired())?;
-
-        let new_audio: BTreeSet<&str> = entry.audio_hashes().collect();
-        if new_audio.is_empty() {
-            return None;
-        }
-
-        let scan: Vec<ScanTrack> = std::iter::once(entry)
-            .chain(
-                tracks
-                    .iter()
-                    .filter(|t| {
-                        hash_key(t.content_hash.as_str()) != key
-                            && !t.is_hidden()
-                            && !t.is_retired()
-                    })
-                    .filter(|t| t.audio_hashes().any(|h| new_audio.contains(h))),
-            )
-            .map(ScanTrack::from)
-            .collect();
-        drop(tracks);
-        if scan.len() < 2 {
-            return None;
-        }
-
-        let component: Vec<usize> = (0..scan.len()).collect();
-        let group = build_group(&scan, &component);
-        if !group.is_automatic() {
-            return None;
-        }
+        let group = self.scan_duplicate_groups().into_iter().find(|g| {
+            g.is_automatic() && g.members.iter().any(|m| hash_key(m.hash.as_str()) == key)
+        })?;
         let losers: Vec<ContentHash> = group.losers().map(|m| m.hash.clone()).collect();
         Some((group.winner, losers))
     }
