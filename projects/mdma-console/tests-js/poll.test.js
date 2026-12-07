@@ -456,6 +456,29 @@ Deno.test("lifetime: gone from the moment it ends, and every cleanup runs once",
   same([life.gone, ran], [true, ["a", "b"]]);
 });
 
+Deno.test("lifetime: a cleanup that throws does not stop the others, and the failure is reported", () => {
+  const life = lifetime();
+  const ran = [];
+  const reported = [];
+  const real = console.error;
+  console.error = (...a) => reported.push(a.length);
+  try {
+    life.onEnd(() => ran.push("a"));
+    life.onEnd(() => {
+      throw new Error("boom");
+    });
+    life.onEnd(() => ran.push("c"));
+    life.end();
+    same([life.gone, ran, reported.length], [true, ["a", "c"], 1]);
+    life.onEnd(() => {
+      throw new Error("late");
+    }); // added after the end: runs at once, and may not throw at its caller either
+    same(reported.length, 2);
+  } finally {
+    console.error = real;
+  }
+});
+
 Deno.test("lifetime: a cleanup added after the end runs at once", () => {
   const life = lifetime();
   life.end();

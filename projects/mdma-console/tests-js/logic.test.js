@@ -1,5 +1,5 @@
 // Run with `just console-js-test`. Kept out of static/, which is all served.
-import { barTarget, appendOps, editOutcome, insertedCount, addedAndSkipped, speakerRows, metaLine, bandcampSummary, bandcampLine, uploadRows, ingestSummary, inboxFiles, isConverting, fileNote, canActOn, ingestedOne, doneRows, packageRows, pluginRows, updatesSummary, updateProgress, UPDATE_JOB, installJob, jobName, jobBusy, pendingFor, shown, ownedLogEvent } from "../static/js/logic.js";
+import { barTarget, appendOps, editOutcome, insertedCount, addedAndSkipped, speakerRows, metaLine, bandcampSummary, bandcampLine, uploadRows, ingestSummary, inboxFiles, isConverting, fileNote, canActOn, ingestedOne, doneRows, packageRows, consoleChanged, pluginRows, updatesSummary, updateProgress, UPDATE_JOB, installJob, jobName, jobBusy, pendingFor, shown, ownedLogEvent } from "../static/js/logic.js";
 import { trackComparator, sortTracks, albumOrder, groupAlbums, groupArtists, visiblePlaylists, removeAt, moveToNext, reorder, filterGroups, isNarrowedBy, rangeOn, RANGES, playlistRows, albumCovers, outputDown, isIdle, trackTitle, markLabel, fnv, initials, placeholderTrack, coverOf, coverUrlOf, artKey } from "../static/js/logic.js";
 
 import { fill } from "../static/js/core.js";
@@ -28,6 +28,15 @@ Deno.test("fill: an absent child is skipped, not rendered as the text \"null\" (
 Deno.test("package rows: a null update stays null, and the order is the node's", () => {
   const rows = packageRows([{ name: "mdma-console", version: "1", update_version: "2" }, { name: "mdma-library", version: "1", update_version: null }]);
   eq(JSON.stringify(rows), JSON.stringify([{ name: "mdma-console", version: "1", update: "2" }, { name: "mdma-library", version: "1", update: null }]));
+});
+
+Deno.test("console changed: the package's version without its revision against the console the page came from", () => {
+  const rows = (v) => [{ name: "mdma-library", version: "9" }, { name: "mdma-console", version: v }];
+  eq(consoleChanged(rows("0.55.0_1"), "0.55.0"), false);
+  eq(consoleChanged(rows("0.55.0"), "0.55.0"), false);
+  eq(consoleChanged(rows("0.56.0_1"), "0.55.0"), true);
+  eq(consoleChanged([{ name: "mdma-library", version: "9" }], "0.55.0"), false); // not listed: cannot tell, no reload
+  eq(consoleChanged([], "0.55.0"), false);
 });
 
 Deno.test("plugin rows: the note is the version and what the plugin is; a missing part leaves no dangling dot", () => {

@@ -4,7 +4,7 @@
 // of a row. Pure: recordings.js is the thin DOM view over it. Tested in tests-js/recordings.test.js.
 import { failure, isConflict } from "./errors.js";
 import { refusalsFrom } from "./destructive.js";
-import { plural } from "./format.js";
+import { formatDuration, plural } from "./format.js";
 
 /**
  * @typedef {import("../../types/api.d.ts").ApiRecording} ApiRecording
@@ -212,12 +212,7 @@ export const globalPosition = (lengths, index, offset) => lengths.slice(0, index
  * "3:07" or "1:02:06" for `ms`, rounded down to the second.
  * @param {number} ms
  */
-export function clock(ms) {
-  const total = Math.floor(Math.max(0, ms) / 1000);
-  const [h, m, s] = [Math.floor(total / 3600), Math.floor((total % 3600) / 60), total % 60];
-  const two = (/** @type {number} */ n) => String(n).padStart(2, "0");
-  return h ? h + ":" + two(m) + ":" + two(s) : m + ":" + two(s);
-}
+export const clock = (ms) => formatDuration(Math.floor(Math.max(0, ms) / 1000));
 
 /** How long before a part ends the next one starts loading (ms). */
 export const PRELOAD_MS = 15000;

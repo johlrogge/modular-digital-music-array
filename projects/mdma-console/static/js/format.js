@@ -19,6 +19,31 @@ export function fmt(secs) {
 }
 
 /**
+ * A length in seconds as "m:ss", or "h:mm:ss" from an hour up; rounded to the second, never negative.
+ * @param {number} secs
+ */
+export function formatDuration(secs) {
+  const s = Math.max(0, Math.round(secs));
+  if (s < 3600) return fmt(s);
+  return Math.floor(s / 3600) + ":" + ("0" + Math.floor((s % 3600) / 60)).slice(-2) + ":" + ("0" + (s % 60)).slice(-2);
+}
+
+/**
+ * A size in bytes in decimal units, like the node's: "512 B", "1.4 GB".
+ * @param {number} bytes
+ */
+export function formatBytes(bytes) {
+  const units = ["B", "kB", "MB", "GB", "TB"];
+  let n = Math.max(0, bytes);
+  let i = 0;
+  while (n >= 1000 && i < units.length - 1) {
+    n /= 1000;
+    i++;
+  }
+  return (i ? n.toFixed(1) : String(Math.round(n))) + " " + units[i];
+}
+
+/**
  * The total length of `tracks` as "N min", or "H h M min" from an hour up.
  * @param {{ duration_secs?: number | null }[]} tracks
  */

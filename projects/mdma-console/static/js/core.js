@@ -193,19 +193,36 @@ export function toast(msg, act, label = "Undo") {
   toastTimer = setTimeout(() => t.classList.remove("on"), acts.length ? 6000 : 2600);
 }
 
-/** Modal confirm. Runs `fn` only on the OK button. */
-export function confirmDlg(title, text, ok, fn) {
+let confirmOnCancel = null;
+
+/** Close the confirm without an answer (Cancel, Esc, or another confirm taking its place) and tell `onCancel`. */
+function closeConfirm() {
+  $("#confirm").classList.remove("open");
+  const fn = confirmOnCancel;
+  confirmOnCancel = null;
+  if (fn) fn();
+}
+
+/**
+ * Modal confirm. Runs `fn` only on the OK button. opts.onCancel runs when it closes any other way;
+ * opts.destructive: false drops the OK button's warning colour (default: it keeps it).
+ */
+export function confirmDlg(title, text, ok, fn, opts = {}) {
+  if (confirmOnCancel) closeConfirm(); // a confirm opened over a confirm: the first one is answered "no"
   const c = $("#confirm");
   $("#cf-t").textContent = title;
   $("#cf-p").textContent = text;
   $("#cf-ok").textContent = ok;
+  $("#cf-ok").classList.toggle("danger", opts.destructive !== false);
+  confirmOnCancel = opts.onCancel || null;
   c.classList.add("open");
   $("#cf-cancel").focus();
   $("#cf-ok").onclick = () => {
+    confirmOnCancel = null;
     c.classList.remove("open");
     fn();
   };
-  $("#cf-cancel").onclick = () => c.classList.remove("open");
+  $("#cf-cancel").onclick = closeConfirm;
 }
 
 /** Ask for a playlist name: askText with a name's pattern. */
@@ -366,7 +383,7 @@ export function init() {
       if (e.key !== "Escape") return;
       const cf = $("#confirm");
       if (menuIsOpen()) closeMenu();
-      else if (cf.classList.contains("open")) cf.classList.remove("open");
+      else if (cf.classList.contains("open")) closeConfirm();
       else return;
       e.stopPropagation();
     },

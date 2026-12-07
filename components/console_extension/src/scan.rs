@@ -11,9 +11,39 @@ pub const SVG_NS: &str = "http://www.w3.org/2000/svg";
 #[error("{0}")]
 pub struct ScanError(String);
 
-/// Comment lines (JSDoc type imports among them) are not code.
-fn is_comment(line: &str) -> bool {
-    line.starts_with("//") || line.starts_with('*') || line.starts_with("/*")
+/// The code of each line, with comments left out (JSDoc type imports among them): a `//` line is
+/// not code, and neither is anything inside a `/* ... */` block, whatever its lines start with. A
+/// line starting with `*` outside a block is code. Code after a block's closing `*/` on its line is
+/// kept. It reads lines, not JavaScript: a `/*` inside a string is not told from a comment.
+fn code_lines(js: &str) -> Vec<&str> {
+    let mut in_block = false;
+    let mut out = Vec::new();
+    for line in js.lines().map(str::trim_start) {
+        let mut rest = line;
+        if in_block {
+            match rest.find("*/") {
+                Some(end) => {
+                    in_block = false;
+                    rest = rest[end + 2..].trim_start();
+                }
+                None => continue,
+            }
+        }
+        if rest.starts_with("/*") {
+            match rest.find("*/") {
+                Some(end) => rest = rest[end + 2..].trim_start(),
+                None => {
+                    in_block = true;
+                    continue;
+                }
+            }
+        }
+        if rest.is_empty() || rest.starts_with("//") {
+            continue;
+        }
+        out.push(rest);
+    }
+    out
 }
 
 /// Whether `line` calls `import` as a function: `import` (not the tail of a longer name), optional
@@ -45,7 +75,7 @@ pub fn scan_imports(js: &str) -> Result<Vec<String>, ScanError> {
     }
     let mut open: Option<Open> = None;
     let mut out = Vec::new();
-    for line in js.lines().map(str::trim_start).filter(|l| !is_comment(l)) {
+    for line in code_lines(js) {
         if line.starts_with("}from") || line.starts_with("export{") || line.starts_with("export*") {
             return Err(ScanError(format!(
                 "a keyword glued to its clause is not allowed: {line}"
@@ -222,6 +252,27 @@ mod tests {
     fn import_scan_ignores_type_imports_in_comments() {
         let js = "/** @typedef {import(\"../../types/api.d.ts\").ApiTrack} Track */\n/**\n * @param {import(\"./x.js\").T} t\n */\n// import(\"./y.js\")\nimport { a } from \"./a.js\";";
         assert_eq!(scan_imports(js).unwrap(), ["./a.js"]);
+    }
+
+    #[test]
+    fn a_line_starting_with_a_star_is_a_comment_only_inside_a_block_comment() {
+        // Outside a block comment it is code: a dynamic import must not hide behind a `*`.
+        assert!(scan_imports("* import(\"./a.js\")").is_err());
+        assert!(scan_imports("x = 1\n*import(\"./a.js\")").is_err());
+        assert!(scan_imports("/* done */\n* import(\"./a.js\")").is_err());
+        assert!(scan_imports("/** one line */ import(\"./a.js\");").is_err());
+        // Inside one it is text, however the block is laid out.
+        assert_eq!(
+            scan_imports("/*\n * import(\"./a.js\")\n* import(\"./b.js\")\n*/\nimport \"./c.js\";")
+                .unwrap(),
+            ["./c.js"]
+        );
+        assert_eq!(
+            scan_imports("/* a\nimport(\"./a.js\")\n*/ import \"./c.js\";").unwrap(),
+            ["./c.js"]
+        );
+        // A block that ends is over: the next star line is code again.
+        assert!(scan_imports("/**\n * x\n */\n* import(\"./a.js\")").is_err());
     }
 
     #[test]

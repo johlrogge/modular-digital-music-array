@@ -6,7 +6,7 @@
 // Tested in tests-js/capture.test.js.
 import { failure } from "./errors.js";
 import { refusalsFrom } from "./destructive.js";
-import { plural } from "./format.js";
+import { formatBytes, plural } from "./format.js";
 import { clock } from "./recordingsLogic.js";
 
 /**
@@ -139,16 +139,7 @@ export const HOT_DB = -1;
  * Free space as it is said (decimal units, like the node's).
  * @param {number} bytes
  */
-export function bytesText(bytes) {
-  const units = ["B", "kB", "MB", "GB", "TB"];
-  let n = bytes;
-  let i = 0;
-  while (n >= 1000 && i < units.length - 1) {
-    n /= 1000;
-    i++;
-  }
-  return (i ? n.toFixed(1) : String(n)) + " " + units[i];
-}
+export const bytesText = formatBytes;
 
 /**
  * The bit-exact line the node words (its `lines`), without the indent; `null` when it has none.
