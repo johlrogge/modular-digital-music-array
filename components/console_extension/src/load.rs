@@ -87,6 +87,19 @@ pub fn validate(pkg: &PkgName, dir: &Path) -> Result<(), Broken> {
     load_as(pkg, dir).map(|_| ())
 }
 
+/// [`validate`] for a plugin's own `#[test]`: `pkg` is the package's name as a string, e.g.
+/// `validate_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("console"), "mdma-usb")`, and
+/// `.unwrap()` prints the reason when the directory is broken.
+pub fn validate_dir(dir: &Path, pkg: &str) -> Result<(), Broken> {
+    match PkgName::try_from(pkg) {
+        Ok(pkg) => validate(&pkg, dir),
+        Err(_) => Err(Broken {
+            pkg: pkg.to_string(),
+            problem: Problem::BadPackageName(pkg.to_string()),
+        }),
+    }
+}
+
 /// Load the extension in `dir` as package `pkg`.
 pub fn load_as(pkg: &PkgName, dir: &Path) -> Result<Extension, Broken> {
     let broken = |problem| Broken {
@@ -290,6 +303,20 @@ mod tests {
         assert!(validate(&PkgName::try_from("mdma-usb").unwrap(), &dir).is_ok());
         fs::write(dir.join("main.js"), "import(\"./x.js\");").unwrap();
         assert!(validate(&PkgName::try_from("mdma-usb").unwrap(), &dir).is_err());
+    }
+
+    #[test]
+    fn validate_dir_takes_the_package_as_a_str_for_a_plugins_own_test() {
+        let root = ext_dir(&[("extension.json", MANIFEST), ("main.js", "")]);
+        let dir = root.path().join("mdma-test");
+        assert_eq!(validate_dir(&dir, "mdma-usb"), Ok(()));
+        fs::write(dir.join("main.js"), "fetch(\"https://x.org/\");").unwrap();
+        assert_eq!(
+            validate_dir(&dir, "mdma-usb").unwrap_err().problem,
+            Problem::ExternalUrl("main.js".into())
+        );
+        let err = validate_dir(&dir, "usb").unwrap_err();
+        assert_eq!(err.problem, Problem::BadPackageName("usb".into()));
     }
 
     #[test]
