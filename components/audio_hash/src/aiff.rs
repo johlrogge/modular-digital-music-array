@@ -263,4 +263,143 @@ mod tests {
         let short = aiff(b"AIFF", &[be_chunk(b"COMM", &[0; 10]), ssnd(0, &[1, 2])]);
         assert!(stream_info_reader(Cursor::new(&short)).is_err());
     }
+
+    #[test]
+    fn stream_info_names_what_is_wrong_with_a_comm_it_cannot_read() {
+        use crate::{stream_info_reader, PcmHashError, Unsupported};
+        let info = |comm_chunk: Vec<u8>| {
+            stream_info_reader(Cursor::new(aiff(
+                b"AIFF",
+                &[comm_chunk, ssnd(0, &[0, 0, 0, 0])],
+            )))
+        };
+        assert!(info(comm(2, 1, 16, 44_100)).is_ok());
+        for (what, bad, reason) in [
+            ("channels", comm(0, 1, 16, 44_100), "channel count"),
+            ("sample size", comm(2, 1, 0, 44_100), "sample size"),
+        ] {
+            let err = info(bad).unwrap_err();
+            assert!(matches!(err, PcmHashError::Container(_)), "{what}: {err}");
+            assert!(err.to_string().contains(reason), "{what}: {err}");
+        }
+        assert!(matches!(
+            // an all-zero 80-bit rate is zero Hz
+            info(audio_fixtures::comm_with(2, 1, 16, [0; 10], &[])),
+            Err(PcmHashError::Unsupported(Unsupported::NonIntegerRate))
+        ));
+    }
+
+    #[test]
+    fn only_a_positive_whole_rate_that_fits_u32_is_a_sample_rate() {
+        use crate::{pcm_info_reader, PcmHashError, Unsupported};
+        let rate_of = |ext: [u8; 10]| {
+            pcm_info_reader(Cursor::new(aiff(
+                b"AIFF",
+                &[
+                    audio_fixtures::comm_with(2, 1, 16, ext, &[]),
+                    ssnd(0, &[0, 0, 0, 0]),
+                ],
+            )))
+        };
+        let good = audio_fixtures::ext80(44_100);
+        assert_eq!(rate_of(good).unwrap().sample_rate, 44_100);
+
+        let mut negative = good;
+        negative[0] |= 0x80;
+        let mut fractional = good; // 44100 / 16
+        fractional[1] -= 4;
+        let mut over_u32 = good; // 2^40
+        over_u32[0..2].copy_from_slice(&0x4027u16.to_be_bytes());
+        let mut over_u64 = good; // 2^131
+        over_u64[0..2].copy_from_slice(&0x4082u16.to_be_bytes());
+        let mut shifted_out = good; // 2^65 mantissa overflow in u64
+        shifted_out[0..2].copy_from_slice(&0x4040u16.to_be_bytes());
+        for (what, ext) in [
+            ("negative", negative),
+            ("fractional", fractional),
+            ("over u32", over_u32),
+            ("over u64", over_u64),
+            ("shifted out", shifted_out),
+        ] {
+            assert!(
+                matches!(
+                    rate_of(ext),
+                    Err(PcmHashError::Unsupported(Unsupported::NonIntegerRate))
+                ),
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_header_that_is_too_short_or_not_form_aiff_is_malformed() {
+        // the sniffer keeps these away from `layout`, which still refuses them itself
+        for bytes in [
+            &b"FORM\0\0\0\0AIF"[..],
+            b"FORM\0\0\0\0AIFX",
+            b"RIFF\0\0\0\0AIFF",
+        ] {
+            let r = layout(&mut Cursor::new(bytes), bytes.len() as u64);
+            assert!(
+                matches!(
+                    r,
+                    Err(AudioHashError::Malformed {
+                        container: Container::Aiff,
+                        ..
+                    })
+                ),
+                "{bytes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_strict_reader_refuses_a_comm_that_is_empty_or_out_of_scope() {
+        use crate::{pcm_info_reader, PcmHashError, Unsupported};
+        let strict = |comm_chunk: Vec<u8>| {
+            pcm_info_reader(Cursor::new(aiff(
+                b"AIFF",
+                &[comm_chunk, ssnd(0, &[0, 0, 0, 0])],
+            )))
+            .unwrap_err()
+        };
+        for (comm_chunk, reason) in [
+            (be_chunk(b"COMM", &[0; 10]), "COMM chunk too short"),
+            (comm(0, 1, 16, 44_100), "zero channels"),
+            (comm(2, 1, 0, 44_100), "zero sample size"),
+        ] {
+            let err = strict(comm_chunk);
+            assert!(matches!(err, PcmHashError::Container(_)), "{err}");
+            assert!(err.to_string().contains(reason), "{reason}: {err}");
+        }
+        assert!(matches!(
+            strict(comm(2, 1, 40, 44_100)),
+            PcmHashError::Unsupported(Unsupported::SampleSizeOver32)
+        ));
+    }
+
+    #[test]
+    fn the_strict_and_stream_readers_name_a_chunk_that_is_too_short() {
+        use crate::{pcm_info_reader, stream_info_reader};
+        let ok_comm = comm(2, 1, 16, 44_100);
+        let mut far_ssnd = ssnd(0, &[0, 0, 0, 0]);
+        far_ssnd[8..12].copy_from_slice(&50u32.to_be_bytes());
+        let strict = |form: &[u8; 4], chunks: &[Vec<u8>]| {
+            pcm_info_reader(Cursor::new(aiff(form, chunks)))
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(
+            strict(b"AIFF", &[ok_comm.clone(), be_chunk(b"SSND", &[0; 4])])
+                .contains("SSND chunk too short")
+        );
+        assert!(
+            strict(b"AIFF", &[ok_comm.clone(), far_ssnd]).contains("SSND offset past end of chunk")
+        );
+        // an AIFF-C COMM with no room for the compression type
+        let aifc = [ok_comm, ssnd(0, &[0; 4])];
+        assert!(strict(b"AIFC", &aifc).contains("COMM chunk too short"));
+        let err = stream_info_reader(Cursor::new(aiff(b"AIFC", &aifc))).unwrap_err();
+        assert!(err.to_string().contains("COMM chunk too short"), "{err}");
+    }
 }

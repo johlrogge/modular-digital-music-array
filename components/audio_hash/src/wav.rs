@@ -149,6 +149,14 @@ mod tests {
     }
 
     #[test]
+    fn a_header_that_is_too_short_or_not_riff_wave_is_malformed() {
+        // the sniffer keeps these away from `layout`, which still refuses them itself
+        assert!(is_malformed(lay(b"RIFF\0\0\0\0WAV"), C));
+        assert!(is_malformed(lay(b"RIFX\0\0\0\0WAVE"), C));
+        assert!(is_malformed(lay(b"RIFF\0\0\0\0AVI "), C));
+    }
+
+    #[test]
     fn x4_layout_ranges_are_exact() {
         let b = riff(&[
             chunk(b"LIST", b"abcd"),
