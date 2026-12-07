@@ -36,6 +36,11 @@ pub(crate) struct StickMount(pub PathBuf);
 #[arg(long = "replace")]
 pub(crate) struct ReplaceStick(pub bool);
 
+/// Leave the waveforms flat instead of analysing the audio (faster)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Arg)]
+#[arg(long = "no-waveforms")]
+pub(crate) struct NoWaveforms(pub bool);
+
 /// MDMA playlists to put on the stick, in order; each becomes a playlist at the stick's root
 #[derive(Debug, Clone, PartialEq, Eq, Arg)]
 #[arg(positional = "PLAYLIST", complete = complete_playlists)]
@@ -64,6 +69,7 @@ pub(crate) struct StickArgs {
     pub(crate) mount: StickMount,
     pub(crate) replace: ReplaceStick,
     pub(crate) dry_run: DryRun,
+    pub(crate) no_waveforms: NoWaveforms,
     pub(crate) playlists: StickPlaylists,
 }
 
@@ -83,8 +89,9 @@ fn today() -> Day {
 /// that the players play without rekordbox: tracks with their tags, key, rating (from energy),
 /// beat grid and cues, and the playlists in order. Audio is downloaded from the node as AIFF
 /// (at most 48 kHz, 16 or 24 bits; lossy sources are 16-bit); a track of another rate, such as
-/// 32 kHz, is skipped and reported. Waveforms are flat placeholders for now and there is no
-/// artwork yet.
+/// 32 kHz, is skipped and reported. Waveforms are computed from the audio written to the stick
+/// (one more read of each file; --no-waveforms keeps them flat, which is faster); a track whose
+/// analysis fails gets a flat one and the summary says how many. There is no artwork yet.
 ///
 /// A stick that already holds an export is only replaced with --replace, and only its PIONEER/
 /// and Contents/ folders are touched (a Contents/ that is no export is never deleted); the
@@ -105,6 +112,7 @@ pub(crate) fn stick(args: StickArgs, ctx: &Ctx) -> Result<()> {
         mount: StickMount(mount),
         replace: ReplaceStick(replace),
         dry_run: DryRun(dry_run),
+        no_waveforms: NoWaveforms(no_waveforms),
         playlists: StickPlaylists(names),
     } = args;
     let library = ctx.node().library()?;
@@ -173,6 +181,7 @@ pub(crate) fn stick(args: StickArgs, ctx: &Ctx) -> Result<()> {
         fs_policy: FsPolicy::Warn,
         today: today(),
         probes: Probes::system(),
+        waveforms: !no_waveforms,
     };
     // The preflight first, and what it found shown before anything is downloaded.
     let planned = plan(&selection, &mount, &options)?;
@@ -209,6 +218,9 @@ pub(crate) fn stick(args: StickArgs, ctx: &Ctx) -> Result<()> {
     for skipped in &report.skipped {
         eprintln!("skipped {}: {}", skipped.name, skipped.reason);
     }
+    for failure in report.waveforms.failures() {
+        eprintln!("flat waveform for {}: {}", failure.track, failure.reason);
+    }
     print!("{report}");
     Ok(())
 }
@@ -236,7 +248,10 @@ mod tests {
         assert!(args.replace.0 && args.dry_run.0);
 
         let plain = run_arg::<StickArgs>(&["set-1", "--to", "/mnt/cdj"]).unwrap();
-        assert!(!plain.replace.0 && !plain.dry_run.0);
+        assert!(!plain.replace.0 && !plain.dry_run.0 && !plain.no_waveforms.0);
+
+        let flat = run_arg::<StickArgs>(&["set-1", "--to", "/mnt/cdj", "--no-waveforms"]).unwrap();
+        assert!(flat.no_waveforms.0);
     }
 
     #[test]
@@ -268,6 +283,7 @@ mod tests {
             "--to",
             "--replace",
             "--dry-run",
+            "--no-waveforms",
             "PLAYLIST",
             "PIONEER/",
             "Examples:",

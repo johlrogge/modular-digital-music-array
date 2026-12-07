@@ -9,6 +9,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
+use audio_hash::AiffPcmLayout;
 use thiserror::Error;
 
 /// The audio of a written AIFF, as its COMM chunk and its size say.
@@ -33,12 +34,18 @@ pub enum AiffError {
     #[error("not a plain AIFF (FORM/AIFF) file")]
     NotPlainAiff,
     #[error("unreadable AIFF: {0}")]
-    Layout(String),
+    Layout(#[from] audio_hash::PcmHashError),
 }
 
 impl AiffAudio {
     /// Read the audio properties of the AIFF at `path`.
     pub fn read(path: &Path) -> Result<Self, AiffError> {
+        Self::read_with_layout(path).map(|(audio, _)| audio)
+    }
+
+    /// The audio properties and the layout they came from, which the waveform analysis reuses
+    /// instead of parsing the file again.
+    pub(crate) fn read_with_layout(path: &Path) -> Result<(Self, AiffPcmLayout), AiffError> {
         let mut file = File::open(path)?;
         let file_size = file.metadata()?.len();
         let mut form = [0u8; 12];
@@ -47,15 +54,15 @@ impl AiffAudio {
         if &form[..4] != b"FORM" || &form[8..] != b"AIFF" {
             return Err(AiffError::NotPlainAiff);
         }
-        let layout = audio_hash::aiff_pcm_layout(File::open(path)?)
-            .map_err(|e| AiffError::Layout(e.to_string()))?;
-        Ok(Self {
+        let layout = audio_hash::aiff_pcm_layout(File::open(path)?)?;
+        let audio = Self {
             channels: u16::from(layout.channels()),
             frames: layout.frames(),
             sample_rate: layout.sample_rate(),
             depth: layout.significant_bits(),
             file_size,
-        })
+        };
+        Ok((audio, layout))
     }
 
     /// The exact length, `floor(frames * 1000 / rate)` ms.

@@ -20,6 +20,7 @@ library-ipc-protocol = { workspace = true }
 rekordbox-roundtrip = { workspace = true }
 storage_primitives = { workspace = true }
 thiserror = { workspace = true }
+waveform = { workspace = true }
 
 [dev-dependencies]
 audio-fixtures = { workspace = true }

@@ -152,18 +152,17 @@ fn decode_sample(bytes: &[u8], order: Endian, eight_bit: EightBit) -> i32 {
     ((raw << shift) as i32) >> shift
 }
 
-pub(crate) fn hash<R: Read + Seek>(
+/// Read the layout's samples from `r` in chunks of at most `chunk_frames` frames (at least
+/// one), decoded to sign-extended integers, and hand each chunk to `sink`.
+pub(crate) fn read_chunks<R: Read + Seek>(
     r: &mut R,
     layout: &RawPcmLayout,
-) -> Result<PcmHash, PcmHashError> {
-    if layout.frames == 0 {
-        return Err(PcmHashError::no_audio());
-    }
-    let cb = layout.container.get();
-    let frame_bytes = cb * layout.channels.count();
-    let mut hasher = PcmHasher::new(layout.channels, layout.rate, layout.container.stored_bits());
+    chunk_frames: usize,
+    mut sink: impl FnMut(&[i32]),
+) -> std::io::Result<()> {
+    let frame_bytes = layout.container.get() * layout.channels.count();
+    let chunk_frames = chunk_frames.max(1) as u64;
     r.seek(SeekFrom::Start(layout.data.start))?;
-    let chunk_frames = (BUF_SIZE / frame_bytes).max(1) as u64;
     let mut raw = vec![0u8; chunk_frames as usize * frame_bytes];
     let mut samples: Vec<i32> = Vec::with_capacity(chunk_frames as usize * layout.channels.count());
     let mut remaining = layout.frames;
@@ -173,9 +172,24 @@ pub(crate) fn hash<R: Read + Seek>(
         r.read_exact(&mut raw[..len])?;
         samples.clear();
         layout.decode_into(&raw[..len], &mut samples);
-        hasher.write_interleaved(&samples);
+        sink(&samples);
         remaining -= n;
     }
+    Ok(())
+}
+
+pub(crate) fn hash<R: Read + Seek>(
+    r: &mut R,
+    layout: &RawPcmLayout,
+) -> Result<PcmHash, PcmHashError> {
+    if layout.frames == 0 {
+        return Err(PcmHashError::no_audio());
+    }
+    let frame_bytes = layout.container.get() * layout.channels.count();
+    let mut hasher = PcmHasher::new(layout.channels, layout.rate, layout.container.stored_bits());
+    read_chunks(r, layout, BUF_SIZE / frame_bytes, |samples| {
+        hasher.write_interleaved(samples);
+    })?;
     Ok(hasher.finish()?.hash)
 }
 

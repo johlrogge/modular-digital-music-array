@@ -168,6 +168,30 @@ impl AiffPcmLayout {
     pub fn decode_into(&self, raw: &[u8], out: &mut Vec<i32>) {
         self.raw.decode_into(raw, out);
     }
+
+    /// The divisor that maps a decoded container integer to `[-1, 1)`:
+    /// `2^(8 * container_bytes - 1)`.
+    pub fn full_scale(&self) -> f32 {
+        (1u64 << (8 * self.container_bytes() - 1)) as f32
+    }
+
+    /// Read the sample data of `r` (the file this layout came from) in chunks of at most
+    /// `chunk_frames` frames, as interleaved `f32` at [`full_scale`](Self::full_scale), and hand
+    /// each chunk to `sink`. An `UnexpectedEof` error means the file ends inside its samples.
+    pub fn read_f32<R: Read + Seek>(
+        &self,
+        r: &mut R,
+        chunk_frames: usize,
+        mut sink: impl FnMut(&[f32]),
+    ) -> std::io::Result<()> {
+        let scale = self.full_scale();
+        let mut floats = Vec::new();
+        super::raw::read_chunks(r, &self.raw, chunk_frames, |ints| {
+            floats.clear();
+            floats.extend(ints.iter().map(|&s| s as f32 / scale));
+            sink(&floats);
+        })
+    }
 }
 
 pub(crate) fn pcm_layout<R: Read + Seek>(

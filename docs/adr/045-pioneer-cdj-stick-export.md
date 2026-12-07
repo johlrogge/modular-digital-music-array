@@ -18,7 +18,7 @@ Proposed, 2026-12-06. Points marked **Decided** are Joakim's (2026-12-06); the r
 ## Context
 
 - **Goal.** Write a USB stick that a CDJ-2000 or CDJ-2000NXS plays without rekordbox, from MDMA's data: tracks, playlists, beat grids, cues, key, rating, waveforms and artwork.
-- **cdj-media works.** A stick built only by cdj-media from MDMA's data loads and plays on both players: BPM, grid, bars, hot and memory cues and playlists show, and the players re-analyse nothing. Waveforms are flat placeholders until MDMA serves envelopes. `examples/mdma_export.rs` in cdj-media is a reference for the whole flow.
+- **cdj-media works.** A stick built only by cdj-media from MDMA's data loads and plays on both players: BPM, grid, bars, hot and memory cues and playlists show, and the players re-analyse nothing. Waveforms were flat placeholders in B1; B2 writes real envelopes. `examples/mdma_export.rs` in cdj-media is a reference for the whole flow.
 - **cdj-media's input** is `ExportBuilder` and `NewTrack`: `add_track`, `add_playlist`, `add_folder`, `add_to_playlist`, then `build()` (in memory) and `write_to(root)`. `add_track` validates everything up front and refuses a bad track without changing anything.
   - Audio is plain big-endian AIFF (not AIFC) or WAV, at the source's bit depth (16 or 24) and rate (44.1 or 48 kHz), under 4 GiB. MP3 is not supported yet (it needs a PVBR index).
   - The CDJ-2000/NXS cannot play FLAC.
@@ -80,7 +80,7 @@ Items 1, 4, 5, 6 and 7, and the grid and key rules, are **Decided**. The `Cdj` r
      - f32 in 0..=1, clamped.
    - **Same analyser as the store** (ADR-036, as amended).
    - **Phasing:** B1 writes `Flat`; B2 computes the envelope.
-   - **Why B2 waits for cdj-media#2:** `add_track` checks the length against `ceil(ms·3/20)`, which can be one entry off the frames-based count.
+   - **cdj-media#2 (resolved in 0.1.0):** `add_track` used to check the length against `ceil(ms·3/20)`, which can be one entry off the frames-based count; it now takes `frames` and checks `ceil(frames·150/rate)`.
 7. **Dependency (Decided).** cdj-media, tag `0.1.0` (no `v`), used only in `pioneer_export`. It is pinned like the other git dependencies (stainless-facts, corsett), by the commit the tag resolves to: `cdj-media = { git = "https://github.com/johlrogge/cdj-media", rev = "10d948290f0bfcf9eae068262b14dc0943a80498" } # tag 0.1.0`, spelled in the crate's `Cargo.toml` and in `Polylith.toml`. Local co-development uses an uncommitted `[patch]`; `just ci-check-deps` refuses committed path dependencies.
 8. **No facts and no state (Decided).** The export writes nothing to the library (no Pioneer data) and keeps no exchange base, because nothing is read back yet.
 
@@ -93,7 +93,7 @@ The pipeline:
    - any leftover `<root>/.mdma-cdj-staging/` is removed;
    - `--dry-run` stops here and prints the plan.
 2. **Stage:** tracks are de-duplicated across playlists by content hash. Each is staged as `<root>/.mdma-cdj-staging/<n>.aiff`, by download or local transcode (Proposed: on the stick, so no file is written twice). Rate, depth and size are checked here.
-3. **Envelope:** `Flat` in B1; from `aiff_pcm` and `waveform` over the staged file in B2.
+3. **Envelope:** `Flat` in B1; from the staged file with `waveform` in B2 (streamed; `Flat` on failure or with `--no-waveforms`).
 4. **Add:** `add_track` per track; a refused track changes nothing in the builder and is skipped and reported. Then each playlist is added at the root, with its entries in order (a folder tree comes later).
 5. **Build, then touch the stick:** `build()` runs in memory. Only after it succeeds:
    - delete `PIONEER/` and `Contents/`, and only those (Decided);
@@ -135,8 +135,12 @@ The pipeline:
 
 - **A0:** the analyser plus `mdma waveform analyse`, with JSON for the 6 test tracks (built).
 - **B1:** `pioneer_export` plus `mdma cdj stick` on the laptop, with flat waveforms, and a hardware run.
-- **B1-Pi:** the Pi path (the `Cdj` role in mdma-usb, the job, the console "Make CDJ stick" button with progress and the replace confirmation).
-- **B2:** real envelopes, after cdj-media#2 and calibration.
+- **B1-Pi:** the Pi path (the `Cdj` role in mdma-usb, the job, the console "Make CDJ stick" button with progress and the replace confirmation). When the job lands, `build_stick` gets a progress and cancel callback per track, `FnMut(Progress) -> ControlFlow<()>`; there is none today (the CLI only prints from its stage function).
+- **B2 (done):** real envelopes, computed in `pioneer_export` from the staged AIFF.
+  - The PCM is streamed in chunks into `waveform::EnvelopeBuilder`; the peak and the low, mid and high bands go to `Waveform::Envelope`. The length is `ceil(frames·150/rate)`, checked against cdj-media's own count.
+  - A track whose analysis fails, or whose envelope cdj-media refuses, gets `Flat`; the report counts both outcomes. A stick is never failed for it.
+  - `--no-waveforms` keeps `Flat` and skips the extra read of each file.
+  - cdj-media 0.1.1 brings the calibrated mapping (values only, no API change): bump the pin then.
 - **B3:** artwork (blocked on cdj-media#3).
 - **C:** read back the players' history from the stick before any replace (cdj-media's typed history tables, mapped by file path to content hashes, as client-collected facts, ADR-016).
 

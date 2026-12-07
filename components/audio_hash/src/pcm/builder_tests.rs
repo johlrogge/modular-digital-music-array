@@ -187,6 +187,51 @@ fn aiff_info_refuses_what_the_hash_refuses_with_typed_reasons() {
     assert!(info(&AiffBuilder::new().bits(32).channels(1).rate(48_000)).is_ok());
 }
 
+#[rstest]
+#[case(16)]
+#[case(24)]
+fn read_f32_gives_signed_interleaved_samples_at_full_scale(#[case] bits: u16) {
+    use super::aiff_pcm_layout;
+    let full = 1i32 << (bits - 1);
+    // Left and right differ, negative and positive, so sign extension and the interleave order
+    // are pinned.
+    let frames: [[i32; 2]; 5] = [
+        [-full, full - 1],
+        [full / 2, -full / 2],
+        [1, -1],
+        [0, -full],
+        [full - 1, 3],
+    ];
+    let samples: Vec<i32> = frames.iter().flatten().copied().collect();
+    let bytes = AiffBuilder::new().bits(bits).pcm(samples.clone()).build();
+    let layout = aiff_pcm_layout(Cursor::new(&bytes)).unwrap();
+    assert_eq!(layout.full_scale(), full as f32);
+
+    let want: Vec<f32> = samples.iter().map(|s| *s as f32 / full as f32).collect();
+    // Chunks of 2 frames: 2, 2 and 1 frame.
+    let mut chunks = Vec::new();
+    layout
+        .read_f32(&mut Cursor::new(&bytes), 2, |chunk| {
+            chunks.push(chunk.to_vec());
+        })
+        .unwrap();
+    assert_eq!(chunks.iter().map(Vec::len).collect::<Vec<_>>(), [4, 4, 2]);
+    assert_eq!(chunks.concat(), want);
+    assert_eq!(want[0], -1.0);
+}
+
+#[test]
+fn read_f32_reports_a_file_that_ends_inside_its_samples() {
+    use super::aiff_pcm_layout_lenient;
+    let bytes = AiffBuilder::new().frames(1000).build();
+    let layout = aiff_pcm_layout_lenient(Cursor::new(&bytes)).unwrap();
+    let cut = &bytes[..bytes.len() - 100];
+    let err = layout
+        .read_f32(&mut Cursor::new(cut), 64, |_| {})
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+}
+
 #[test]
 fn extra_chunks_and_the_id3_chunk_do_not_disturb_the_hash() {
     let plain = hash(&AiffBuilder::new().frames(500));

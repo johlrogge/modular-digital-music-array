@@ -16,8 +16,10 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use audio_hash::AiffPcmLayout;
 use audio_transcoder::{pcm_output_size, ExportFormat, PcmQuality, SourceAudio};
-use cdj_media::export::ExportBuilder;
+use cdj_media::anlz::Envelope;
+use cdj_media::export::{ExportBuilder, Waveform};
 use cdj_media::layout::export_pdb_path;
 use cdj_media::pdb::TrackId;
 use library_ipc_protocol::ContentHash;
@@ -27,6 +29,7 @@ use storage_primitives::ByteSize;
 use thiserror::Error;
 
 use crate::aiff_pcm::AiffAudio;
+use crate::analysis::{envelope_of, WaveformError};
 use crate::mapping::{export_date, map_track};
 use crate::model::{Day, SkipReason, Skipped, StickPlaylist, StickTrack};
 
@@ -88,6 +91,9 @@ pub struct StickOptions {
     /// (the export builder's date).
     pub today: Day,
     pub probes: Probes,
+    /// Analyse each staged file into a waveform envelope (one more read of the file); without,
+    /// every waveform is flat.
+    pub waveforms: bool,
 }
 
 /// A track could not be put at the path the pipeline gave it.
@@ -145,6 +151,56 @@ fn io_error(context: impl Into<String>) -> impl FnOnce(io::Error) -> StickError 
     move |source| StickError::Io { context, source }
 }
 
+/// A track whose waveform is flat although waveforms were asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaveformFailure {
+    pub track: String,
+    pub reason: String,
+}
+
+/// What became of the waveforms of a run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WaveformSummary {
+    /// Switched off (`--no-waveforms`): every track is flat.
+    Off,
+    /// Tracks with a waveform from their audio, and those that fell back to a flat one.
+    Analysed {
+        analysed: usize,
+        failures: Vec<WaveformFailure>,
+    },
+}
+
+impl Default for WaveformSummary {
+    fn default() -> Self {
+        Self::Analysed {
+            analysed: 0,
+            failures: Vec::new(),
+        }
+    }
+}
+
+impl WaveformSummary {
+    /// The tracks that fell back to a flat waveform, with the reasons.
+    pub fn failures(&self) -> &[WaveformFailure] {
+        match self {
+            Self::Off => &[],
+            Self::Analysed { failures, .. } => failures,
+        }
+    }
+
+    fn count_analysed(&mut self) {
+        if let Self::Analysed { analysed, .. } = self {
+            *analysed += 1;
+        }
+    }
+
+    fn count_failure(&mut self, track: String, reason: String) {
+        if let Self::Analysed { failures, .. } = self {
+            failures.push(WaveformFailure { track, reason });
+        }
+    }
+}
+
 /// What a run did, or with `dry_run` would do.
 #[derive(Debug, Clone, Default)]
 pub struct StickReport {
@@ -173,6 +229,8 @@ pub struct StickReport {
     pub hot_to_memory: usize,
     pub dropped_cues: usize,
     pub grids_dropped: usize,
+    /// How the waveforms came out.
+    pub waveforms: WaveformSummary,
     /// What the preflight found worth saying. [`Plan::warnings`] shows them before the
     /// download; the `Display` of the report leaves them out.
     pub warnings: Vec<String>,
@@ -248,6 +306,15 @@ impl fmt::Display for StickReport {
                 "{} beat grid(s) left out (not 4/4); those tracks have no grid.",
                 self.grids_dropped
             )?;
+        }
+        match &self.waveforms {
+            WaveformSummary::Off => writeln!(f, "Waveforms are flat (--no-waveforms).")?,
+            WaveformSummary::Analysed { analysed, failures } if !self.dry_run => writeln!(
+                f,
+                "{analysed} track(s) have a waveform from their audio, {} fell back to a flat one.",
+                failures.len()
+            )?,
+            WaveformSummary::Analysed { .. } => {}
         }
         if !self.dry_run {
             writeln!(f, "Eject the stick properly before unplugging it.")?;
@@ -362,6 +429,11 @@ pub fn plan<'a>(
         playlists: selection.len(),
         playlist_entries: entries,
         duplicates: entries - unique.len(),
+        waveforms: if options.waveforms {
+            WaveformSummary::default()
+        } else {
+            WaveformSummary::Off
+        },
         ..StickReport::default()
     };
 
@@ -511,9 +583,24 @@ impl Drop for StagingGuard {
 /// cdj-media) is skipped and reported. A track that cannot be staged fails the run before the
 /// stick is touched. Only `PIONEER/` and `Contents/` are ever deleted, and only of a recognised
 /// export, with `options.replace`. With `options.dry_run` nothing is written.
+///
+/// With `options.waveforms` each staged file is read once more into a waveform envelope. A track
+/// whose analysis fails, or whose envelope cdj-media refuses, goes on the stick with a flat
+/// waveform and is listed in [`StickReport::waveforms`]; it never fails the run.
 pub fn build_stick(
     plan: Plan<'_>,
+    stage: impl FnMut(&StickTrack, &Path) -> Result<(), StageError>,
+) -> Result<StickReport, StickError> {
+    build_stick_with(plan, stage, &envelope_of)
+}
+
+/// How a staged file becomes an envelope; replaceable in tests.
+type Analyse<'a> = &'a dyn Fn(&Path, &AiffPcmLayout) -> Result<Envelope, WaveformError>;
+
+fn build_stick_with(
+    plan: Plan<'_>,
     mut stage: impl FnMut(&StickTrack, &Path) -> Result<(), StageError>,
+    analyse: Analyse<'_>,
 ) -> Result<StickReport, StickError> {
     let Plan {
         selection,
@@ -538,6 +625,7 @@ pub fn build_stick(
         &staging,
         &options,
         &mut stage,
+        analyse,
         &mut report,
     )?;
     // Only after a success is a failure to remove the staging directory an error.
@@ -566,20 +654,52 @@ fn add_staged(
     track: &StickTrack,
     path: &Path,
     today: Day,
+    analyse: Analyse<'_>,
     report: &mut StickReport,
 ) -> Result<Added, SkipReason> {
-    let audio = AiffAudio::read(path).map_err(|e| SkipReason::BadAudio(e.to_string()))?;
+    let (audio, layout) =
+        AiffAudio::read_with_layout(path).map_err(|e| SkipReason::BadAudio(e.to_string()))?;
     if !RATES.contains(&audio.sample_rate) {
         return Err(SkipReason::UnsupportedRate(audio.sample_rate));
     }
     if !matches!(audio.depth, 16 | 24) {
         return Err(SkipReason::UnsupportedDepth(audio.depth));
     }
-    let mapped = map_track(track, &audio, today)?;
-    let id = builder
-        .add_track(mapped.track)
-        .map_err(|e| SkipReason::Refused(e.to_string()))?;
+    let mut mapped = map_track(track, &audio, today)?;
+    let waveforms = !matches!(report.waveforms, WaveformSummary::Off);
+    let mut analysed = false;
+    // Why the track is flat although waveforms were asked for.
+    let mut failure: Option<String> = None;
+    if waveforms {
+        // A track without an envelope still goes on the stick, with a flat waveform.
+        match analyse(path, &layout) {
+            Ok(envelope) => {
+                mapped.track.waveform = Waveform::Envelope(envelope);
+                analysed = true;
+            }
+            Err(e) => failure = Some(e.to_string()),
+        }
+    }
+    let id = match builder.add_track(mapped.track.clone()) {
+        Ok(id) => id,
+        // cdj-media refused the envelope: try again flat. A refusal for another reason
+        // is the same again, and the track is skipped.
+        Err(e) if analysed => {
+            analysed = false;
+            failure = Some(format!("cdj-media refused the envelope: {e}"));
+            mapped.track.waveform = Waveform::Flat;
+            builder
+                .add_track(mapped.track)
+                .map_err(|e| SkipReason::Refused(e.to_string()))?
+        }
+        Err(e) => return Err(SkipReason::Refused(e.to_string())),
+    };
     // Counted only once the builder has taken the track.
+    if analysed {
+        report.waveforms.count_analysed();
+    } else if let Some(reason) = failure {
+        report.waveforms.count_failure(track.display_name(), reason);
+    }
     report.hot_to_memory += mapped.notes.hot_to_memory;
     report.dropped_cues += mapped.notes.dropped_cues;
     report.grids_dropped += usize::from(mapped.notes.grid_dropped);
@@ -590,6 +710,7 @@ fn add_staged(
 }
 
 /// Steps 2 to 5: stage, add, build, then touch the stick.
+#[allow(clippy::too_many_arguments)]
 fn execute(
     selection: &[StickPlaylist],
     unique: &[&StickTrack],
@@ -597,6 +718,7 @@ fn execute(
     staging: &Path,
     options: &StickOptions,
     stage: &mut impl FnMut(&StickTrack, &Path) -> Result<(), StageError>,
+    analyse: Analyse<'_>,
     report: &mut StickReport,
 ) -> Result<(), StickError> {
     fs::create_dir_all(staging)
@@ -617,7 +739,7 @@ fn execute(
             });
             continue;
         }
-        match add_staged(&mut builder, track, &path, options.today, report) {
+        match add_staged(&mut builder, track, &path, options.today, analyse, report) {
             Ok(added) => {
                 ids.insert(track.hash(), added.id);
                 staged.insert(added.id, path);
@@ -800,6 +922,7 @@ mod tests {
             fs_policy: FsPolicy::Warn,
             today: TODAY,
             probes: probes(FsKind::Vfat, 100 << 30),
+            waveforms: true,
         }
     }
 
@@ -1650,6 +1773,156 @@ mod tests {
         );
         a.info.blob_path = Some("blobs/ab/abcd.flac".into());
         assert!(estimate_bytes(&a).unwrap().1 >= 2_646_000);
+    }
+
+    /// The analysis files of a stick, by path.
+    fn anlz_files(root: &Path) -> BTreeMap<String, Vec<u8>> {
+        snapshot(root)
+            .into_iter()
+            .filter(|(name, bytes)| name.contains("ANLZ") && !bytes.is_empty())
+            .collect()
+    }
+
+    fn one_track_stick(
+        options: &StickOptions,
+        analyse: Analyse<'_>,
+    ) -> (tempfile::TempDir, StickReport) {
+        let root = tempfile::tempdir().unwrap();
+        let a = track("aaaa1111", "One");
+        let calls = RefCell::new(Vec::new());
+        let selection = [playlist("p", &[&a])];
+        let planned = plan(&selection, root.path(), options).unwrap();
+        let report = build_stick_with(planned, stage(&calls, &[]), analyse).unwrap();
+        (root, report)
+    }
+
+    #[test]
+    fn waveforms_come_from_the_staged_audio_and_are_counted() {
+        let (on, report) = one_track_stick(&options(), &envelope_of);
+        assert_eq!(
+            report.waveforms,
+            WaveformSummary::Analysed {
+                analysed: 1,
+                failures: vec![]
+            }
+        );
+        assert!(
+            report
+                .to_string()
+                .contains("1 track(s) have a waveform from their audio, 0 fell back"),
+            "{report}"
+        );
+        let off_options = StickOptions {
+            waveforms: false,
+            ..options()
+        };
+        let (off, _) = one_track_stick(&off_options, &envelope_of);
+        let (on_files, off_files) = (anlz_files(on.path()), anlz_files(off.path()));
+        assert!(!on_files.is_empty());
+        assert_eq!(
+            on_files.keys().collect::<Vec<_>>(),
+            off_files.keys().collect::<Vec<_>>()
+        );
+        assert_ne!(
+            on_files, off_files,
+            "the envelope changes the analysis files"
+        );
+    }
+
+    #[test]
+    fn no_waveforms_keeps_them_flat_and_does_not_analyse() {
+        let options = StickOptions {
+            waveforms: false,
+            ..options()
+        };
+        let analyse = |_: &Path, _: &AiffPcmLayout| -> Result<Envelope, WaveformError> {
+            panic!("the audio must not be analysed")
+        };
+        let (_root, report) = one_track_stick(&options, &analyse);
+        assert_eq!(report.waveforms, WaveformSummary::Off);
+        assert!(
+            report.to_string().contains("flat (--no-waveforms)"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn a_failed_analysis_falls_back_to_flat_and_is_reported() {
+        let failing = |_: &Path, _: &AiffPcmLayout| -> Result<Envelope, WaveformError> {
+            Err(WaveformError::Params)
+        };
+        let (fallback, report) = one_track_stick(&options(), &failing);
+        assert_eq!(
+            report.waveforms,
+            WaveformSummary::Analysed {
+                analysed: 0,
+                failures: vec![WaveformFailure {
+                    track: "Artist - One".to_string(),
+                    reason: "no channels or no sample rate".to_string()
+                }]
+            }
+        );
+        assert_eq!(report.tracks, 1, "the stick still gets the track");
+        assert!(
+            report
+                .to_string()
+                .contains("0 track(s) have a waveform from their audio, 1 fell back"),
+            "{report}"
+        );
+        // The same as a stick made without waveforms.
+        let off_options = StickOptions {
+            waveforms: false,
+            ..options()
+        };
+        let (flat, _) = one_track_stick(&off_options, &envelope_of);
+        assert_eq!(anlz_files(fallback.path()), anlz_files(flat.path()));
+    }
+
+    #[test]
+    fn an_envelope_cdj_media_refuses_falls_back_to_flat() {
+        // An envelope of the wrong length.
+        let wrong = |_: &Path, _: &AiffPcmLayout| -> Result<Envelope, WaveformError> {
+            Envelope::new(vec![0.5; 3], None).map_err(|e| WaveformError::Refused(e.to_string()))
+        };
+        let (_root, report) = one_track_stick(&options(), &wrong);
+        assert_eq!(report.tracks, 1);
+        let failures = report.waveforms.failures();
+        assert_eq!(failures.len(), 1, "{:?}", report.waveforms);
+        assert_eq!(failures[0].track, "Artist - One");
+        assert!(
+            failures[0]
+                .reason
+                .starts_with("cdj-media refused the envelope: "),
+            "{}",
+            failures[0].reason
+        );
+    }
+
+    #[test]
+    fn an_analysed_track_refused_for_another_reason_is_skipped_and_not_counted() {
+        let root = tempfile::tempdir().unwrap();
+        let good = track("aaaa1111", "One");
+        // A title no database row can hold.
+        let bad = track("bbbb2222", &"x".repeat(100_000));
+        let calls = RefCell::new(Vec::new());
+        let selection = [playlist("p", &[&good, &bad])];
+        let planned = plan(&selection, root.path(), &options()).unwrap();
+
+        let report = build_stick_with(planned, stage(&calls, &[]), &envelope_of).unwrap();
+
+        assert_eq!(report.skipped.len(), 1);
+        assert!(
+            matches!(report.skipped[0].reason, SkipReason::Refused(_)),
+            "{:?}",
+            report.skipped[0].reason
+        );
+        assert_eq!(
+            report.waveforms,
+            WaveformSummary::Analysed {
+                analysed: 1,
+                failures: vec![]
+            }
+        );
     }
 
     #[test]

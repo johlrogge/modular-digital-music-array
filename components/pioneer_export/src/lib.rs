@@ -8,6 +8,7 @@
 //! a trait.
 
 mod aiff_pcm;
+mod analysis;
 mod key;
 mod mapping;
 mod model;
@@ -19,5 +20,5 @@ pub use mapping::{map_track, Mapped, MappingNotes};
 pub use model::{Day, SkipReason, Skipped, StickPlaylist, StickTrack};
 pub use pipeline::{
     build_stick, plan, FsKind, FsPolicy, Plan, Probes, StageError, StageFailure, StickError,
-    StickOptions, StickReport, INCOMPLETE_MARKER, STAGING_DIR,
+    StickOptions, StickReport, WaveformFailure, WaveformSummary, INCOMPLETE_MARKER, STAGING_DIR,
 };

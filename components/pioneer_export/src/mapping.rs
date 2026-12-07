@@ -32,7 +32,8 @@ pub struct Mapped {
 /// The `NewTrack` of `source` as written to `audio`.
 ///
 /// Tags are passed raw (cdj-media sanitises names). The audio fields come from the written
-/// file, never from the source. The waveform is `Flat` (B1) and the artwork is left empty.
+/// file, never from the source. `map_track` gives `Flat`; the pipeline
+/// replaces it with the analysed envelope (B2). The artwork is left empty.
 pub fn map_track(source: &StickTrack, audio: &AiffAudio, today: Day) -> Result<Mapped, SkipReason> {
     let info = &source.info;
     let file_size =
