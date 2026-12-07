@@ -1883,7 +1883,8 @@ pub struct DedupMember {
 pub enum ConfirmationReason {
     /// Members come from different source items (different releases or purchases).
     DifferentItemIds,
-    /// At least one member has no source item id.
+    /// No member has a source item id. (A member without one joins the purchase of
+    /// the members that have one, so a single member without is not a reason.)
     NoItemId,
     /// At least one member is soft-deleted.
     SoftDeleted,
@@ -1893,7 +1894,8 @@ pub enum ConfirmationReason {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "disposition", rename_all = "snake_case")]
 pub enum DedupDisposition {
-    /// All members share one ItemId and none is soft-deleted.
+    /// The members with ItemIds share one, the others join that purchase, and none is
+    /// soft-deleted.
     Automatic,
     /// Only a user-confirmed `DedupMerge` merges the group.
     NeedsConfirmation { reasons: Vec<ConfirmationReason> },
@@ -1902,9 +1904,11 @@ pub enum DedupDisposition {
 /// A set of live tracks that are duplicates of each other (ADR-013).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DedupGroup {
-    /// Every member, newest AddedAt first (ties by hash): the winner comes first.
+    /// Every member in winner order: the winner comes first.
     pub members: Vec<DedupMember>,
-    /// The member that survives a merge: latest AddedAt, ties to the lowest hash.
+    /// The member that survives a merge. Members that have the group's common ItemId
+    /// come first, then the newest AddedAt, ties to the lowest hash. In a group that
+    /// needs confirmation, a member with any ItemId is preferred to one with none.
     pub winner: ContentHash,
     pub disposition: DedupDisposition,
 }

@@ -532,10 +532,10 @@ fn an_item_id_gained_by_a_duplicate_job_completes_the_merge() {
     let bytes_a = retagged_aiff(Id3Version::V23);
     let bytes_b = retagged_aiff(Id3Version::V24);
 
-    // Two copies of the audio, the first with an ItemId already; the second (no
-    // ItemId, so no automatic merge) lands as another track.
+    // Two copies of the audio, neither with an ItemId (so no automatic merge): they
+    // land as two tracks.
     rig.put("a.aiff", &bytes_a);
-    rig.ingest_with("a.aiff", vec![MusicValue::ItemId("p1".into())]);
+    rig.ingest("a.aiff");
     wait_for("the first conversion", || {
         done_hash(&rig, "a.aiff").is_some()
     });

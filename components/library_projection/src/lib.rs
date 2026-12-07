@@ -39,6 +39,7 @@
 //! [`IndexedTrackInfo::effective_cover`]); the legacy `CoverArtPath` stays as the
 //! fallback for display.
 
+pub mod dedup;
 mod read;
 pub mod recordings;
 
@@ -393,8 +394,9 @@ impl IndexedTrackInfo {
 }
 
 /// The order copies of one sound are listed in: the newest first (an unknown date is the
-/// oldest), ties to the lowest hash. The first of a group is its winner (ADR-013), for
-/// the duplicate scan and for `KnownFiles`.
+/// oldest), ties to the lowest hash. It is the tie-break of the duplicate winner
+/// (ADR-013, after the ItemId preference in `dedup::build_group`) and the order of
+/// `KnownFiles`.
 pub fn newest_first(
     a: (&Option<chrono::DateTime<chrono::Utc>>, &ContentHash),
     b: (&Option<chrono::DateTime<chrono::Utc>>, &ContentHash),

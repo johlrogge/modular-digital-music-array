@@ -1,6 +1,6 @@
 //! Tests of the duplicate scan and merge (ADR-013), against an in-process ACID server.
 
-use super::dedup::{live_facts, same_member};
+use super::dedup::{carry_rule, live_facts, same_member, CarryRule};
 use super::tests::{
     identity_facts_in_acid, make_empty_service, make_service_with_playlists_dir, replaces_targets,
     retire, run_backfill, test_sources, user_source, write_test_flac, FIXTURE_S16_L8,
@@ -12,6 +12,7 @@ use crate::ipc::{
     DedupGroup, IdentityBackfillStatus,
 };
 use chrono::{DateTime, TimeZone, Utc};
+use library_projection::dedup::{build_group, ScanTrack};
 use music_facts::{
     Album, Bpm, CueKind, DurationSeconds, FactSource, Key, MusicValue, StartReason, StopReason,
     Title,
@@ -174,13 +175,13 @@ fn scan_groups_tracks_with_equal_audio_hash_newest_first() {
 }
 
 #[test]
-fn scan_needs_confirmation_for_other_item_ids_missing_ids_and_soft_deleted() {
+fn scan_needs_confirmation_for_other_item_ids_no_item_id_and_soft_deleted() {
     let (service, _d, _acid) = make_empty_service();
     // 1: two purchases
     seed(&service, "a1", base(1, Some("p1"), 1));
     seed(&service, "a2", base(1, Some("p2"), 2));
-    // 2: one member without an item id
-    seed(&service, "b1", base(2, Some("p1"), 1));
+    // 2: no member has an item id (ADR-013 2026-12-07: one without is no reason)
+    seed(&service, "b1", base(2, None, 1));
     seed(&service, "b2", base(2, None, 2));
     // 3: one purchase, but one copy is soft-deleted
     seed(&service, "c1", base(3, Some("p1"), 1));
@@ -2522,20 +2523,28 @@ fn ingest_does_not_merge_across_item_ids() {
 }
 
 #[test]
-fn ingest_does_not_merge_when_either_side_has_no_item_id() {
+fn ingest_merges_a_copy_without_an_item_id_into_the_purchase_but_not_two_without() {
     let (service, _d, _acid) = make_empty_service();
     let plain_old = ingest_item(&service, "A - Song.flac", FIXTURE_S16_L8_TAGS, None);
     let new = ingest_item(&service, "A - Song.flac", FIXTURE_S16_L8, Some("p1"));
-    assert!(service.get_track(&plain_old).is_ok());
+    assert!(gone(&service, &plain_old));
     assert!(service.get_track(&new).is_ok());
-    assert!(replaces_targets(&service, &new).is_empty());
+    assert!(replaces_targets(&service, &new).contains(&plain_old.as_str().to_owned()));
 
+    // The purchase wins even when the copy without an ItemId is the newer one.
     let (service, _d, _acid) = make_empty_service();
     let old = ingest_item(&service, "A - Song.flac", FIXTURE_S16_L8_TAGS, Some("p1"));
-    let plain_new = ingest_item(&service, "A - Song.flac", FIXTURE_S16_L8, None);
-    assert!(service.get_track(&old).is_ok());
-    assert!(service.get_track(&plain_new).is_ok());
-    assert!(replaces_targets(&service, &plain_new).is_empty());
+    let live = ingest_item(&service, "A - Song.flac", FIXTURE_S16_L8, None);
+    assert_eq!(live, old);
+    assert_eq!(service.tracks_count(), 1);
+
+    // Neither has an ItemId: needs confirmation.
+    let (service, _d, _acid) = make_empty_service();
+    let a = ingest_item(&service, "A - Song.flac", FIXTURE_S16_L8_TAGS, None);
+    let b = ingest_item(&service, "A - Song.flac", FIXTURE_S16_L8, None);
+    assert!(service.get_track(&a).is_ok());
+    assert!(service.get_track(&b).is_ok());
+    assert!(replaces_targets(&service, &b).is_empty());
 }
 
 #[test]
@@ -2558,8 +2567,9 @@ fn ingest_leaves_a_soft_deleted_copy_for_the_scan() {
 #[test]
 fn an_item_id_that_arrives_after_the_audio_hash_still_merges() {
     let (service, _d, _acid) = make_empty_service();
-    let old = ingest_item(&service, "A - Song.flac", FIXTURE_S16_L8_TAGS, Some("p1"));
-    // The new copy lands first, with its AudioHash but no ItemId: no merge yet.
+    let old = ingest_item(&service, "A - Song.flac", FIXTURE_S16_L8_TAGS, None);
+    // The new copy lands first, with its AudioHash but no ItemId, like the old one:
+    // no merge yet.
     let new = ingest_item(&service, "A - Song.flac", FIXTURE_S16_L8, None);
     assert!(service.get_track(&old).is_ok());
 
@@ -2628,28 +2638,34 @@ fn the_heal_does_not_merge_a_track_that_holds_two_item_ids_with_copies_of_each()
 }
 
 #[test]
-fn the_newest_copy_wins_when_an_old_copy_gains_the_item_id_of_a_newer_one() {
+fn the_copy_with_the_item_id_wins_when_an_old_copy_gains_it() {
     let (service, _d, _acid) = make_empty_service();
     let a = ingest_item(&service, "A - Song.flac", FIXTURE_S16_L8_TAGS, None);
-    let b = ingest_item(&service, "A - Song.flac", FIXTURE_S16_L8, Some("p1"));
+    let b = ingest_item(&service, "A - Song.flac", FIXTURE_S16_L8, None);
     assert!(service.get_track(&a).is_ok());
     assert!(service.get_track(&b).is_ok());
 
     // A's bytes arrive again, now carrying the purchase.
     let again = ingest_item(&service, "A - Song.flac", FIXTURE_S16_L8_TAGS, Some("p1"));
 
-    assert_eq!(again, b, "ingest returns the winner's hash");
-    assert!(gone(&service, &a), "the older copy loses");
-    assert!(service.get_track(&b).is_ok(), "the newer copy wins");
-    assert!(!old_blob(&service, &a).exists());
-    assert!(old_blob(&service, &b).exists());
-    assert!(replaces_targets(&service, &b).contains(&a.as_str().to_owned()));
+    assert_eq!(again, a, "ingest returns the winner's hash");
+    assert!(
+        gone(&service, &b),
+        "the newer copy without the ItemId loses"
+    );
+    assert!(
+        service.get_track(&a).is_ok(),
+        "the older copy of the purchase wins"
+    );
+    assert!(!old_blob(&service, &b).exists());
+    assert!(old_blob(&service, &a).exists());
+    assert!(replaces_targets(&service, &a).contains(&b.as_str().to_owned()));
 }
 
 #[test]
 fn an_item_id_lands_on_a_track_that_already_has_a_source_and_the_heal_runs() {
     let (service, _d, _acid) = make_empty_service();
-    let old = ingest_item(&service, "A - Song.flac", FIXTURE_S16_L8_TAGS, Some("p1"));
+    let old = upload(&service, "A - Song.flac", FIXTURE_S16_L8_TAGS);
     // First seen as an upload: a Source, but no ItemId.
     let up = upload(&service, "A - Song.flac", FIXTURE_S16_L8);
     assert!(service.get_track(&old).is_ok());
@@ -3333,4 +3349,279 @@ fn a_merge_does_not_claim_an_ancestor_that_was_ingested_again() {
         1
     );
     assert!(dedup_report(&service, false).unfinished.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// The merge rule (ADR-013, amendment 2026-12-07): purchases absorb copies without
+// an ItemId
+// ---------------------------------------------------------------------------
+
+/// A scan member: its name, its ItemIds, the day it was added and whether it is
+/// soft-deleted.
+type Member = (&'static str, &'static [&'static str], u32, bool);
+
+fn scan_track(m: &Member) -> ScanTrack {
+    let (name, ids, added_day, deleted) = *m;
+    ScanTrack {
+        hash: hash(name),
+        title: None,
+        album: None,
+        added_at: Some(day(added_day)),
+        item_id: ids.last().map(|s| s.to_string()),
+        item_ids: ids.iter().map(|s| s.to_string()).collect(),
+        deleted,
+        identities: vec![],
+    }
+}
+
+#[test]
+fn build_group_decides_by_the_purchases_of_the_members_that_have_one() {
+    use ConfirmationReason::{DifferentItemIds, NoItemId, SoftDeleted};
+    // (case, members, reasons (empty = automatic), winner)
+    let cases: &[(&str, &[Member], &[ConfirmationReason], &str)] = &[
+        (
+            "within one ItemId: the newest",
+            &[("a", &["p1"], 1, false), ("b", &["p1"], 2, false)],
+            &[],
+            "b",
+        ),
+        (
+            "one with, one without: the copy with the ItemId, though older",
+            &[("a", &["p1"], 1, false), ("b", &[], 2, false)],
+            &[],
+            "a",
+        ),
+        (
+            "two with, one without: the newest with",
+            &[
+                ("a", &["p1"], 1, false),
+                ("b", &["p1"], 3, false),
+                ("c", &[], 5, false),
+            ],
+            &[],
+            "b",
+        ),
+        (
+            "one with, two without",
+            &[
+                ("a", &["p1"], 1, false),
+                ("b", &[], 2, false),
+                ("c", &[], 3, false),
+            ],
+            &[],
+            "a",
+        ),
+        (
+            "neither has one: needs confirmation, the newest",
+            &[("a", &[], 1, false), ("b", &[], 2, false)],
+            &[NoItemId],
+            "b",
+        ),
+        (
+            "different ItemIds",
+            &[("a", &["p1"], 1, false), ("b", &["p2"], 2, false)],
+            &[DifferentItemIds],
+            "b",
+        ),
+        (
+            "different ItemIds plus one without: any ItemId before none",
+            &[
+                ("a", &["p1"], 1, false),
+                ("b", &["p2"], 2, false),
+                ("c", &[], 3, false),
+            ],
+            &[DifferentItemIds],
+            "b",
+        ),
+        (
+            "soft-deleted",
+            &[("a", &["p1"], 1, false), ("b", &["p1"], 2, true)],
+            &[SoftDeleted],
+            "b",
+        ),
+        (
+            "ties go to the lowest hash among the copies with the ItemId",
+            &[
+                ("b", &["p1"], 2, false),
+                ("a", &["p1"], 2, false),
+                ("c", &[], 9, false),
+            ],
+            &[],
+            "a",
+        ),
+    ];
+    for (case, members, reasons, winner) in cases {
+        let tracks: Vec<ScanTrack> = members.iter().map(scan_track).collect();
+        let component: Vec<usize> = (0..tracks.len()).collect();
+
+        let group = build_group(&tracks, &component);
+
+        let expected = if reasons.is_empty() {
+            DedupDisposition::Automatic
+        } else {
+            DedupDisposition::NeedsConfirmation {
+                reasons: reasons.to_vec(),
+            }
+        };
+        assert_eq!(group.disposition, expected, "{case}");
+        assert_eq!(group.winner, hash(winner), "{case}");
+        assert_eq!(group.members[0].hash, hash(winner), "{case}: winner first");
+    }
+}
+
+#[test]
+fn the_source_of_a_merged_track_is_the_winners_own() {
+    assert_eq!(
+        carry_rule(&MusicValue::Source("upload".into())),
+        CarryRule::Skip
+    );
+}
+
+/// A purchase copy and an upload of the same samples, linked only by PcmHash: the
+/// upload is newer, has no ItemId, and was converted from an AIFF.
+fn seed_purchase_and_upload(service: &LibraryService) -> (ContentHash, ContentHash) {
+    let purchase = seed_with_blob(
+        service,
+        "purchase",
+        [
+            base(1, Some("p1"), 1),
+            vec![
+                src(pcm(7)),
+                src(MusicValue::Source("bandcamp".into())),
+                src(MusicValue::EncodedFrom(ContentHash::new("sha256:wavsrc"))),
+            ],
+        ]
+        .concat(),
+    );
+    let upload = seed_with_blob(
+        service,
+        "upload",
+        [
+            base(2, None, 5),
+            vec![
+                src(pcm(7)),
+                src(MusicValue::Source("upload".into())),
+                src(MusicValue::EncodedFrom(ContentHash::new("sha256:aiffsrc"))),
+                src(MusicValue::TrackStarted(StartReason::OnRequest)),
+            ],
+        ]
+        .concat(),
+    );
+    (purchase, upload)
+}
+
+#[test]
+fn the_heal_merges_a_pcm_linked_upload_into_the_purchase_copy_even_when_older() {
+    let (service, _d, _acid) = make_empty_service();
+    let (purchase, upload) = seed_purchase_and_upload(&service);
+
+    let live = service.self_heal_after_ingest(&upload);
+
+    assert_eq!(live, purchase, "the ItemId copy wins");
+    assert!(gone(&service, &upload));
+    assert!(replaces_targets(&service, &purchase).contains(&upload.as_str().to_owned()));
+    let source = |s: &str| count_in_acid(&service, &purchase, &MusicValue::Source(s.into()));
+    assert_eq!((source("bandcamp"), source("upload")), (1, 0));
+    assert_eq!(
+        count_in_acid(&service, &purchase, &MusicValue::ItemId("p1".into())),
+        1
+    );
+    for src_hash in ["sha256:wavsrc", "sha256:aiffsrc"] {
+        let encoded = MusicValue::EncodedFrom(ContentHash::new(src_hash));
+        assert_eq!(
+            count_in_acid(&service, &purchase, &encoded),
+            1,
+            "{src_hash}"
+        );
+    }
+    assert!(
+        played(&service, &purchase).0.is_some(),
+        "the upload's plays follow Replaces"
+    );
+}
+
+#[test]
+fn the_heal_leaves_pcm_linked_copies_alone_when_neither_has_an_item_id() {
+    let (service, _d, _acid) = make_empty_service();
+    let a = seed_with_blob(
+        &service,
+        "aaa",
+        [base(1, None, 1), vec![src(pcm(7))]].concat(),
+    );
+    let b = seed_with_blob(
+        &service,
+        "bbb",
+        [base(2, None, 2), vec![src(pcm(7))]].concat(),
+    );
+
+    assert_eq!(service.self_heal_after_ingest(&b), b);
+
+    assert!(service.is_live(&a) && service.is_live(&b));
+    assert!(replaces_targets(&service, &b).is_empty());
+}
+
+#[test]
+fn a_third_member_with_another_item_id_blocks_the_heal() {
+    let (service, _d, _acid) = make_empty_service();
+    let (purchase, upload) = seed_purchase_and_upload(&service);
+    // Linked to the upload by AudioHash, from another purchase.
+    let other = seed_with_blob(&service, "other", base(2, Some("p2"), 3));
+
+    service.self_heal_after_ingest(&upload);
+
+    assert!(service.is_live(&purchase) && service.is_live(&upload) && service.is_live(&other));
+    assert!(replaces_targets(&service, &purchase).is_empty());
+}
+
+#[test]
+fn a_soft_deleted_member_blocks_the_heal() {
+    let (service, _d, _acid) = make_empty_service();
+    let (purchase, upload) = seed_purchase_and_upload(&service);
+    let mut deleted = base(1, Some("p1"), 2);
+    deleted.push(usr(MusicValue::Deleted { timestamp: day(6) }));
+    let hidden = seed_with_blob(&service, "hidden", deleted);
+
+    service.self_heal_after_ingest(&upload);
+
+    assert!(service.is_live(&purchase) && service.is_live(&upload) && service.is_live(&hidden));
+    assert!(replaces_targets(&service, &purchase).is_empty());
+}
+
+#[test]
+fn a_soft_deleted_new_track_merges_nothing() {
+    let (service, _d, _acid) = make_empty_service();
+    let purchase = seed_with_blob(&service, "purchase", base(1, Some("p1"), 1));
+    let mut deleted = base(1, None, 2);
+    deleted.push(usr(MusicValue::Deleted { timestamp: day(6) }));
+    let hidden = seed_with_blob(&service, "hidden", deleted);
+
+    assert_eq!(service.self_heal_after_ingest(&hidden), hidden);
+
+    assert!(service.is_live(&purchase) && service.is_live(&hidden));
+    assert!(replaces_targets(&service, &purchase).is_empty());
+    assert!(replaces_targets(&service, &hidden).is_empty());
+}
+
+#[test]
+fn the_heal_follows_a_two_hop_link_and_merges_all_three_into_the_purchase() {
+    let (service, _d, _acid) = make_empty_service();
+    // P (ItemId) is linked to X by PcmHash only; `new` to X by AudioHash only.
+    let p = seed_with_blob(
+        &service,
+        "ppp",
+        [base(1, Some("p1"), 1), vec![src(pcm(7))]].concat(),
+    );
+    let x = seed_with_blob(
+        &service,
+        "xxx",
+        [base(2, None, 2), vec![src(pcm(7))]].concat(),
+    );
+    let new = seed_with_blob(&service, "new", base(2, None, 3));
+
+    assert_eq!(service.self_heal_after_ingest(&new), p);
+
+    assert!(gone(&service, &x) && gone(&service, &new));
+    let replaced = replaces_targets(&service, &p);
+    assert!(replaced.contains(&x.as_str().to_owned()), "{replaced:?}");
+    assert!(replaced.contains(&new.as_str().to_owned()), "{replaced:?}");
 }
