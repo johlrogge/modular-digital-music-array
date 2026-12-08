@@ -159,7 +159,8 @@ fn today() -> Day {
 /// beat grid and cues, and the playlists in order. Audio is downloaded from the node as AIFF
 /// (at most 48 kHz, 16 or 24 bits; lossy sources are 16-bit); a track of another rate, such as
 /// 32 kHz, is skipped and reported. Waveforms are computed from the audio written to the stick
-/// (one more read of each file; --no-waveforms keeps them flat, which is faster); a track whose
+/// (one more read of each file, peak and bands of the mono sum (L+R)/2 as rekordbox draws
+/// them; --no-waveforms keeps them flat, which is faster); a track whose
 /// analysis fails gets a flat one and the summary says how many. Keys are written as Camelot
 /// (8A) unless --key-notation says standard (Abm) or open-key (6m); the summary names the
 /// notation used. Each track's cover is fetched from the node and put on the stick as a 240 by

@@ -2792,8 +2792,8 @@ dependencies = [
 
 [[package]]
 name = "cdj-media"
-version = "0.1.2"
-source = "git+https://github.com/johlrogge/cdj-media?tag=0.1.2#b8d4f71149afbd7ce4de3f2ca54ac1291890c5a4"
+version = "0.2.0"
+source = "git+https://github.com/johlrogge/cdj-media?tag=0.2.0#c1afbcb987057449bc586bdd4c41fd47b943c641"
 dependencies = [
  "thiserror 2.0.18",
 ]

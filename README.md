@@ -230,8 +230,8 @@ mdma cdj stick friday-set --to /run/media/me/CDJ --replace
 - **Waveforms:** computed from the AIFF written to the stick (150 entries a second: peak and
   low, mid and high bands), which reads each file once more. `--no-waveforms` keeps them flat
   and is faster. A track whose analysis fails gets a flat waveform, and the summary says how many
-  tracks got a real one and how many fell back. The mapping is cdj-media 0.1.2's, calibrated
-  against rekordbox's own waveforms.
+  tracks got a real one and how many fell back. The mapping is cdj-media 0.2.0's, calibrated
+  against rekordbox's own waveforms on the mono sum (L+R)/2 of the channels.
 - **Tempo:** a track with a BPM but no beat grid still shows its BPM on the players; the summary
   counts those tracks.
 - **Artwork:** each track's cover is fetched from the node and put on the stick as a 240 by 240
@@ -503,7 +503,7 @@ Use "Update all". After updating, update the CLI with `mdma self-update`.
 
 ### CDJ sticks
 
-- **Real waveforms:** calibrated against rekordbox's own (cdj-media 0.1.2).
+- **Real waveforms:** calibrated against rekordbox's own (cdj-media 0.2.0, mono-sum envelopes).
 - **Artwork:** each track's cover goes on the stick as a 240 by 240 JPEG.
 - **BPM without a grid:** tracks with a BPM but no beat grid show their BPM on the players.
 - **Keys in Camelot by default;** `--key-notation camelot|standard|open-key` changes it.
