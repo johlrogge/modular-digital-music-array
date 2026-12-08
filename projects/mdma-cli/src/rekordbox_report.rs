@@ -16,14 +16,11 @@
 //!   version); it is still written to playlists. `shared`: several rekordbox tracks
 //!   matched the same library track; one row per rekordbox track, the candidate
 //!   being the shared library track.
-//! - `placeholder-grid` rows: a matched track whose only TEMPO is the placeholder that
-//!   old MDMA exports wrote (one anchor at 0.000, beat 1); its grid is not imported.
-//!   An annotation on a matched track, not a class of [`Summary`].
 //! - `variable-tempo` rows: a matched track with several TEMPO anchors that the first
 //!   anchor's grid does not reproduce (another Bpm or Metro, more than 5 ms off its
 //!   beats, or a Battito that breaks the bar position); no grid is imported.
 //! - `grid-conflict` rows: rekordbox tracks matching one library track have different
-//!   real grids; none is imported. One row per library track, listing every candidate.
+//!   grids; none is imported. One row per library track, listing every candidate.
 //! - `dropped-from-playlist` rows are per playlist, with the counts in `reason`.
 //! - `skipped-playlist` rows: a playlist that is not imported at all (bad name).
 //! - `playlist-name-collision` rows: several rekordbox playlists become one MDMA
@@ -60,10 +57,9 @@ pub(crate) fn matched<'a>(results: &Results<'a>) -> Vec<(&'a RekordboxTrack, Con
 /// [`Summary::total`] is the collection size. A weak match that is also shared is
 /// counted as shared (its report has both rows).
 ///
-/// `placeholder_grids`, `variable_tempos` and `grid_conflicts` are annotations, not
-/// classes: a track with a placeholder grid is matched (or weak, or shared) like any
-/// other and is in one of the classes above as well, so they are not part of
-/// [`Summary::total`].
+/// `variable_tempos` and `grid_conflicts` are annotations, not classes: a track with
+/// a variable tempo is matched (or weak, or shared) like any other and is in one of
+/// the classes above as well, so they are not part of [`Summary::total`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Summary {
     pub(crate) matched: usize,
@@ -74,9 +70,6 @@ pub(crate) struct Summary {
     pub(crate) unmatched: usize,
     /// The library tracks those `shared` tracks matched.
     pub(crate) shared_groups: usize,
-    /// Matched tracks (any of matched, weak, shared) whose only TEMPO is the
-    /// placeholder of old MDMA exports; their grid is not imported.
-    pub(crate) placeholder_grids: usize,
     /// Library tracks whose rekordbox copies disagree on the grid; no grid is imported.
     pub(crate) grid_conflicts: usize,
     /// Matched tracks with a variable tempo (several TEMPO anchors that the first
@@ -107,12 +100,12 @@ fn matched_by_hash<'r, 'a>(
 /// rekordbox track that matched it.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum GridChoice<'a> {
-    /// No usable grid: no TEMPO, or only placeholders. MDMA's grid stays.
+    /// No usable grid: no TEMPO. MDMA's grid stays.
     Keep,
-    /// Exactly one distinct real grid among the copies.
+    /// Exactly one distinct grid among the copies.
     Write(MusicValue),
-    /// Two or more distinct real grids: none is written. The rekordbox tracks that
-    /// have a real grid, in collection order.
+    /// Two or more distinct grids: none is written. The rekordbox tracks that
+    /// have a grid, in collection order.
     Conflict(Vec<&'a RekordboxTrack>),
     /// At least one copy has a variable tempo that no single grid describes (the
     /// first anchor's grid would be a truncation): no grid is written, whatever the
@@ -132,7 +125,7 @@ pub(crate) struct VariableCopy<'a> {
 
 /// What one rekordbox track says about the grid.
 enum TrackGrid<'a> {
-    /// No TEMPO, or only the placeholder: no information.
+    /// No TEMPO (or no BPM to build a grid from): no information.
     Nothing,
     /// One anchor, or several the first anchor's grid reproduces.
     Grid(MusicValue),
@@ -146,7 +139,7 @@ fn first_anchor_grid(track: &RekordboxTrack) -> Option<MusicValue> {
 
 fn track_grid(track: &RekordboxTrack) -> TrackGrid<'_> {
     match track.tempo.classify(track.average_bpm) {
-        TempoKind::Absent | TempoKind::Placeholder => TrackGrid::Nothing,
+        TempoKind::Absent => TrackGrid::Nothing,
         TempoKind::Constant => first_anchor_grid(track).map_or(TrackGrid::Nothing, TrackGrid::Grid),
         TempoKind::Variable(deviation) => TrackGrid::Variable(VariableCopy {
             track,
@@ -156,10 +149,6 @@ fn track_grid(track: &RekordboxTrack) -> TrackGrid<'_> {
     }
 }
 
-fn has_placeholder_grid(track: &RekordboxTrack) -> bool {
-    track.tempo.is_placeholder()
-}
-
 fn variable_deviation(track: &RekordboxTrack) -> Option<Deviation> {
     match track.tempo.classify(track.average_bpm) {
         TempoKind::Variable(deviation) => Some(deviation),
@@ -167,7 +156,7 @@ fn variable_deviation(track: &RekordboxTrack) -> Option<Deviation> {
     }
 }
 
-/// Placeholders are ignored. A variable-tempo copy means no grid. Otherwise one
+/// Copies without a TEMPO are ignored. A variable-tempo copy means no grid. Otherwise one
 /// distinct grid is used and several are a conflict.
 pub(crate) fn choose_grid<'a>(copies: &[&'a RekordboxTrack]) -> GridChoice<'a> {
     let mut grids: Vec<(&'a RekordboxTrack, MusicValue)> = Vec::new();
@@ -220,13 +209,9 @@ pub(crate) fn summarize(results: &Results<'_>) -> Summary {
         if matches!(
             result,
             MatchResult::Definitive(..) | MatchResult::Weak { .. }
-        ) {
-            if has_placeholder_grid(track) {
-                summary.placeholder_grids += 1;
-            }
-            if variable_deviation(track).is_some() {
-                summary.variable_tempos += 1;
-            }
+        ) && variable_deviation(track).is_some()
+        {
+            summary.variable_tempos += 1;
         }
         match result {
             MatchResult::Definitive(hash, _) | MatchResult::Weak { hash, .. }
@@ -317,14 +302,11 @@ pub(crate) enum Problem<'a> {
         same_file: bool,
         candidate: Candidate,
     },
-    /// A matched track whose only TEMPO is the placeholder of old MDMA exports. The
-    /// track is still matched and enriched; only its grid is not imported.
-    PlaceholderGrid { track: &'a RekordboxTrack },
     /// Rekordbox tracks matching one library track disagree on the grid; none is
-    /// imported. One row per library track, on its first copy with a real grid.
+    /// imported. One row per library track, on its first copy with a grid.
     GridConflict {
         track: &'a RekordboxTrack,
-        /// Every copy with a real grid, in collection order.
+        /// Every copy with a grid, in collection order.
         copies: Vec<&'a RekordboxTrack>,
         candidate: Candidate,
     },
@@ -378,7 +360,6 @@ impl<'a> Problem<'a> {
             | Self::Ambiguous { track, .. }
             | Self::Weak { track, .. }
             | Self::Shared { track, .. }
-            | Self::PlaceholderGrid { track }
             | Self::GridConflict { track, .. }
             | Self::VariableTempo { track, .. } => track,
         }
@@ -390,7 +371,6 @@ impl<'a> Problem<'a> {
             Self::Ambiguous { .. } => "ambiguous",
             Self::Weak { .. } => "weak",
             Self::Shared { .. } => "shared",
-            Self::PlaceholderGrid { .. } => "placeholder-grid",
             Self::GridConflict { .. } => "grid-conflict",
             Self::VariableTempo { .. } => "variable-tempo",
         }
@@ -422,9 +402,6 @@ impl<'a> Problem<'a> {
                     ""
                 }
             ),
-            Self::PlaceholderGrid { .. } => "single TEMPO at 0.000, beat 1 (MDMA export \
-                                             placeholder); grid not imported"
-                .to_string(),
             Self::GridConflict { copies, .. } => format!(
                 "{} rekordbox tracks of this library track have different grids; no grid \
                  imported: {}",
@@ -441,9 +418,7 @@ impl<'a> Problem<'a> {
 
     pub(crate) fn candidates(&self) -> &[Candidate] {
         match self {
-            Self::Unmatched { .. } | Self::PlaceholderGrid { .. } | Self::VariableTempo { .. } => {
-                &[]
-            }
+            Self::Unmatched { .. } | Self::VariableTempo { .. } => &[],
             Self::Ambiguous { candidates, .. } => candidates,
             Self::Weak { candidate, .. }
             | Self::Shared { candidate, .. }
@@ -485,13 +460,10 @@ pub(crate) fn problems<'a>(
     let mut described: HashMap<&ContentHash, Candidate> = HashMap::new();
     for &(track, ref result) in results {
         if let MatchResult::Definitive(hash, _) | MatchResult::Weak { hash, .. } = result {
-            if has_placeholder_grid(track) {
-                out.push(Problem::PlaceholderGrid { track });
-            }
             if let Some(deviation) = variable_deviation(track) {
                 out.push(Problem::VariableTempo { track, deviation });
             }
-            // One conflict row per library track, on its first copy with a real grid.
+            // One conflict row per library track, on its first copy with a grid.
             if let GridChoice::Conflict(copies) = &grids[hash] {
                 if std::ptr::eq(copies[0], track) {
                     let candidate = described
@@ -1360,20 +1332,13 @@ mod tests {
     }
 
     #[test]
-    fn a_placeholder_grid_is_a_row_on_a_matched_track_and_nothing_more() {
+    fn a_grid_at_zero_beat_one_is_a_real_grid_and_not_reported() {
+        // Rekordbox is the source of truth: 0.000, beat 1, 4/4 used to be skipped as
+        // an old-export placeholder; it is a grid like any other.
         let t = with_tempo(rb(7, "A", "T"), 0.0, 1);
         let results = [(&t, definitive("sha256:one"))];
-        let ps = problems(&results, bare);
-        let tsv = render_tsv(&report(ps));
-        let r = rows(&tsv);
-        assert_eq!(r.len(), 2, "{tsv}");
-        assert_eq!(r[1][0], "placeholder-grid");
-        assert_eq!(
-            r[1][1],
-            "single TEMPO at 0.000, beat 1 (MDMA export placeholder); grid not imported"
-        );
-        assert_eq!(r[1][3], "7");
-        assert_eq!(choose_grid(&[&t]), GridChoice::Keep);
+        assert!(problems(&results, bare).is_empty());
+        assert_eq!(choose_grid(&[&t]), GridChoice::Write(grid_at(0)));
     }
 
     #[test]
@@ -1385,16 +1350,22 @@ mod tests {
     }
 
     #[test]
-    fn a_placeholder_copy_yields_to_the_real_copy_whatever_the_order() {
-        let placeholder = with_tempo(rb(1, "a", "a"), 0.0, 1);
+    fn a_copy_without_tempo_yields_to_the_copy_with_a_grid_whatever_the_order() {
         let real = with_tempo(rb(2, "a", "a"), 0.018, 1);
-        for copies in [[&placeholder, &real], [&real, &placeholder]] {
-            assert_eq!(choose_grid(&copies), GridChoice::Write(grid_at(18)));
-        }
-        // No TEMPO at all is no information either.
         let none = rb(3, "a", "a");
         assert_eq!(choose_grid(&[&none, &real]), GridChoice::Write(grid_at(18)));
-        assert_eq!(choose_grid(&[&none, &placeholder]), GridChoice::Keep);
+        assert_eq!(choose_grid(&[&real, &none]), GridChoice::Write(grid_at(18)));
+        assert_eq!(choose_grid(&[&none]), GridChoice::Keep);
+    }
+
+    #[test]
+    fn a_grid_at_zero_and_another_grid_are_a_conflict() {
+        let zero = with_tempo(rb(1, "a", "a"), 0.0, 1);
+        let real = with_tempo(rb(2, "a", "a"), 0.018, 1);
+        assert!(matches!(
+            choose_grid(&[&zero, &real]),
+            GridChoice::Conflict(_)
+        ));
     }
 
     #[test]
@@ -1409,18 +1380,18 @@ mod tests {
     #[test]
     fn different_real_grids_are_a_conflict_with_one_row_listing_the_candidates() {
         let a = with_tempo(rb(1, "a", "a"), 0.018, 1);
-        let placeholder = with_tempo(rb(2, "a", "a"), 0.0, 1);
+        let no_tempo = rb(2, "a", "a");
         let b = with_tempo(rb(3, "a", "a"), 0.250, 1);
         let results = [
             (&a, definitive("sha256:one")),
-            (&placeholder, definitive("sha256:one")),
+            (&no_tempo, definitive("sha256:one")),
             (&b, definitive("sha256:one")),
         ];
-        let GridChoice::Conflict(copies) = choose_grid(&[&a, &placeholder, &b]) else {
+        let GridChoice::Conflict(copies) = choose_grid(&[&a, &no_tempo, &b]) else {
             panic!("conflict expected");
         };
         let ids: Vec<u32> = copies.iter().map(|t| t.track_id).collect();
-        assert_eq!(ids, [1, 3], "the placeholder is not a candidate");
+        assert_eq!(ids, [1, 3], "a copy without TEMPO is not a candidate");
 
         let ps = problems(&results, bare);
         let statuses: Vec<_> = ps
@@ -1432,7 +1403,6 @@ mod tests {
             [
                 (1, "grid-conflict"),
                 (1, "shared"),
-                (2, "placeholder-grid"),
                 (2, "shared"),
                 (3, "shared")
             ]
@@ -1508,13 +1478,11 @@ mod tests {
     #[test]
     fn every_track_and_every_playlist_entry_is_accounted_for() {
         let mut tracks: Vec<RekordboxTrack> = (1..=8).map(|i| rb(i, "a", "t")).collect();
-        // Placeholder grids are an annotation on top of the classes below. On a
-        // matched, a weak and a shared track they count; on an ambiguous one (never
-        // imported) they do not. The other shared track has a real grid: no conflict.
-        for i in [0, 1, 2, 4] {
-            tracks[i] = with_tempo(tracks[i].clone(), 0.0, 1);
+        // Grids are annotations on top of the classes below. Both shared tracks have
+        // the same grid: no conflict.
+        for i in [2, 3] {
+            tracks[i] = with_tempo(tracks[i].clone(), 0.018, 1);
         }
-        tracks[3] = with_tempo(tracks[3].clone(), 0.018, 1);
         let results = [
             (&tracks[0], definitive("sha256:one")), // matched
             (
@@ -1551,7 +1519,6 @@ mod tests {
                 ambiguous: 1,
                 unmatched: 2,
                 shared_groups: 1,
-                placeholder_grids: 3,
                 grid_conflicts: 0,
                 variable_tempos: 0
             }
@@ -1561,11 +1528,6 @@ mod tests {
             tracks.len(),
             "annotations are not classes: the partition still adds up"
         );
-        let placeholder_rows = problems(&results, bare)
-            .iter()
-            .filter(|p| p.status() == "placeholder-grid")
-            .count();
-        assert_eq!(placeholder_rows, summary.placeholder_grids);
         assert_eq!(
             matched(&results).len(),
             5,

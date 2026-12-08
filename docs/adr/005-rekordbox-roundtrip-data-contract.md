@@ -110,6 +110,26 @@ Supersedes the first decision's "beat grids flow RB → MDMA only" and "RB remai
 - **Several rekordbox tracks matching one library track:** placeholders are ignored; a variable-tempo copy means no grid, whatever the others say; otherwise one distinct grid is used, and two or more distinct grids write no grid and are reported as `grid-conflict` (with each candidate's TrackID, Location, Inizio, Battito and Bpm). There is no tolerance between copies: they are different files, a transcode can shift the grid, so a grid from another file may not apply exactly. That is why a disagreement is reported and not resolved.
 - Cues still flow MDMA → RB; BPM and key are unchanged by this amendment.
 
+## Amendment 2026-12-08: rekordbox is the source of truth for grids; 0.000 is a real grid
+
+Joakim confirmed on the CDJs that rekordbox's grids at exactly 0.000 s, beat 1, 4/4 are correct (Public Enemy, Dissolving, Ecstacy, Northern Lights, Future Dust) while MDMA kept stale grids, because the import skipped that shape as an old-export placeholder.
+
+**Supersedes** the amendment above on two points: the import no longer ignores placeholder grids (`TempoSet::is_placeholder`, `TempoKind::Placeholder` and the `placeholder-grid` report row are gone), and the export merge no longer drops an existing `<TEMPO>` at 0.000 (it is a grid like any other). The export still never writes a `<TEMPO>` for a track without an MDMA grid.
+
+**Decided.**
+
+- **A `<TEMPO>` at 0.000, beat 1, 4/4 is a real grid.** It is imported like any other and replaces MDMA's grid when it differs. An equal grid writes nothing. Battito normalisation (`grid_from_tempo`) is unchanged: beat 2 at 0.491 s moves to the downbeat at 1966 ms (122 BPM, 4/4).
+- **Three-way rule.** The base is the grid the last rekordbox import wrote (the latest grid fact with the rekordbox origin). For a track whose rekordbox grid differs from MDMA's:
+  - MDMA's grid equals the base: the grid was edited in rekordbox. Rekordbox's replaces MDMA's.
+  - MDMA's grid differs from the base and rekordbox's equals the base: edited in MDMA after the last import. MDMA's is kept, counted as "kept MDMA edit" (not as a conflict) and reported as "edited in MDMA after the last import; will be exported to rekordbox".
+  - Both differ from the base: edited in both, a conflict. Rekordbox's is taken (rekordbox is the source of truth) and counted as applied, since the grid is written. The report line starts "conflict: ", says "edited in both; rekordbox has X, MDMA has Y" and that MDMA's edit is replaced, and is repeated on stderr under "Grid conflicts". MDMA's old value stays in the fact log, so nothing is lost.
+  - No rekordbox-origin grid on record (the old August imports were tagged User by tool mdma 0.41 or earlier): MDMA's grid counts as unedited, so rekordbox wins.
+- **The report lists every grid change**, old to new: `Artist - Title: first beat 156 ms, 128.00 bpm, 4/bar -> first beat 0 ms, 128.00 bpm, 4/bar (why)`, with the case that applied. A dry run lists what it would change.
+- **Several rekordbox copies of one library track:** a copy without `<TEMPO>` is ignored; the rest as before (variable tempo blocks the grid; distinct grids are a `grid-conflict`). A copy at 0.000 and a copy at 0.018 are now distinct grids and a conflict, where the placeholder used to yield.
+- **Old exports.** An existing rekordbox.xml that is MDMA's own export from before 2026-11-20 can carry an invented placeholder `<TEMPO>` (0.000, beat 1, 4/4, the track's BPM), which the import now reads as a real grid. The export overwrites that file's `<TEMPO>` with MDMA's grid, so import before exporting.
+
+**Known gap (issue #203, "Library: expose the last rekordbox-imported beat grid per track").** The library does not tell the import which source asserted a grid fact: `TrackInfo.beat_grid` carries no provenance and `GetFacts` returns display strings only. The import therefore cannot know the base (`last_import_grid` in `mdma-cli` returns none), and today every existing grid counts as unedited, so rekordbox always wins. The report then says only "(rekordbox is the source of truth)", since it cannot claim there was no earlier import. That is what the decision wants in practice, since MDMA has no grid editor. The rule is implemented and tested (`decide_grid`); it fires once the library exposes the latest rekordbox-origin grid fact, and a grid edited in MDMA must be asserted by a source that is not the rekordbox origin (for example the console editor's own tool name).
+
 ## Amendment 2026-12-07: matcher rules
 
 The metadata matcher's rules, including matching on title and duration when rekordbox gives no artist, are ADR-047. A match with weaker evidence than artist+title is never Weak, so a fallback match never writes grids, cues or ratings to a track whose duration disagrees.
