@@ -221,9 +221,14 @@ mdma cdj stick friday-set --to /run/media/me/CDJ --replace
 - **Waveforms:** computed from the AIFF written to the stick (150 entries a second: peak and
   low, mid and high bands), which reads each file once more. `--no-waveforms` keeps them flat
   and is faster. A track whose analysis fails gets a flat waveform, and the summary says how many
-  tracks got a real one and how many fell back. The players' colour mapping gets calibrated with
-  cdj-media 0.1.1.
-- **Artwork:** none yet.
+  tracks got a real one and how many fell back. The mapping is cdj-media 0.1.1's, calibrated
+  against rekordbox's own waveforms.
+- **Tempo:** a track with a BPM but no beat grid still shows its BPM on the players; the summary
+  counts those tracks.
+- **Artwork:** each track's cover is fetched from the node and put on the stick as a 240 by 240
+  baseline JPEG (scaled to fill, centre-cropped). A track without a cover, or with one that cannot
+  be decoded, has no artwork; the summary counts how many have it and how many covers could not
+  be used, and never fails the stick for it. `--no-artwork` skips the covers (faster).
 - **Existing sticks:** a stick that has `PIONEER/` or `Contents/` is refused unless you give
   `--replace`, and then only those two folders are replaced. The players' history on the stick
   is lost. Everything is downloaded to `.mdma-cdj-staging/` on the stick and the export is built

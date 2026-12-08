@@ -13,7 +13,7 @@ use bpaf::Parser;
 use chrono::Datelike;
 use color_eyre::Result;
 use hicli::{Arg, Choice};
-use library_ipc_client::ContentHash;
+use library_ipc_client::{ContentHash, TrackInfo};
 use pioneer_export::{
     build_stick, plan, Day, FsPolicy, KeyNotation, Probes, StageError, StickOptions, StickPlaylist,
     StickTrack,
@@ -41,6 +41,11 @@ pub(crate) struct ReplaceStick(pub bool);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Arg)]
 #[arg(long = "no-waveforms")]
 pub(crate) struct NoWaveforms(pub bool);
+
+/// Leave the tracks without artwork instead of fetching their covers (faster)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Arg)]
+#[arg(long = "no-artwork")]
+pub(crate) struct NoArtwork(pub bool);
 
 /// How keys are spelled on the stick
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Choice)]
@@ -105,8 +110,36 @@ pub(crate) struct StickArgs {
     pub(crate) replace: ReplaceStick,
     pub(crate) dry_run: DryRun,
     pub(crate) no_waveforms: NoWaveforms,
+    pub(crate) no_artwork: NoArtwork,
     pub(crate) key_notation: KeyNotationOpt,
     pub(crate) playlists: StickPlaylists,
+}
+
+/// Where the node serves the cover of `track`, picked as the console picks it: the cover
+/// store's route when the image hash is known, else the legacy per-track route, else none.
+fn cover_url(node: &str, track: &TrackInfo) -> Option<String> {
+    let path = match (&track.cover, &track.cover_art_path) {
+        (Some(cover), _) => format!("/covers/{}", cover.hex()),
+        (None, Some(_)) => format!("/cover/{}", track.content_hash.as_str()),
+        (None, None) => return None,
+    };
+    Some(format!("http://{node}{path}"))
+}
+
+/// The bytes at `url`; a 404 is a track without a cover, not an error.
+fn fetch_cover(http: &reqwest::blocking::Client, url: &str) -> Result<Option<Vec<u8>>, String> {
+    let response = http.get(url).send().map_err(|e| e.to_string())?;
+    let status = response.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !status.is_success() {
+        return Err(format!("{url}: {status}"));
+    }
+    response
+        .bytes()
+        .map(|bytes| Some(bytes.to_vec()))
+        .map_err(|e| e.to_string())
 }
 
 fn today() -> Day {
@@ -129,7 +162,10 @@ fn today() -> Day {
 /// (one more read of each file; --no-waveforms keeps them flat, which is faster); a track whose
 /// analysis fails gets a flat one and the summary says how many. Keys are written as Camelot
 /// (8A) unless --key-notation says standard (Abm) or open-key (6m); the summary names the
-/// notation used. There is no artwork yet.
+/// notation used. Each track's cover is fetched from the node and put on the stick as a 240 by
+/// 240 JPEG (centre-cropped); a track without a cover, or with one that cannot be used, has no
+/// artwork and the summary counts both. --no-artwork skips the covers. A track with a BPM but no
+/// beat grid shows its BPM on the players.
 ///
 /// A stick that already holds an export is only replaced with --replace, and only its PIONEER/
 /// and Contents/ folders are touched (a Contents/ that is no export is never deleted); the
@@ -151,6 +187,7 @@ pub(crate) fn stick(args: StickArgs, ctx: &Ctx) -> Result<()> {
         replace: ReplaceStick(replace),
         dry_run: DryRun(dry_run),
         no_waveforms: NoWaveforms(no_waveforms),
+        no_artwork: NoArtwork(no_artwork),
         key_notation,
         playlists: StickPlaylists(names),
     } = args;
@@ -164,6 +201,14 @@ pub(crate) fn stick(args: StickArgs, ctx: &Ctx) -> Result<()> {
     }
 
     let tracks = resolve_tracks_or_abort(&library, all_hashes)?;
+    // A dry run downloads nothing, so it needs no node to download from.
+    let download = if dry_run {
+        None
+    } else {
+        let (node, node_ip) = ctx.node().require_node()?;
+        let http = build_http_client(&node, node_ip)?;
+        Some((node, http))
+    };
     let mut by_hash: HashMap<ContentHash, StickTrack> = HashMap::with_capacity(tracks.len());
     for info in tracks {
         let facts: Vec<(String, String)> = library
@@ -172,6 +217,20 @@ pub(crate) fn stick(args: StickArgs, ctx: &Ctx) -> Result<()> {
             .unwrap_or_default();
         // The tags the rekordbox export takes, from the same helper.
         let tags = export_tags(&info, &facts);
+        // The cover, unless asked not to or nothing is downloaded. A cover that cannot be
+        // fetched is a warning: the track goes on the stick without artwork.
+        let cover = match (&download, no_artwork) {
+            (Some((node, http)), false) => cover_url(node, &info).and_then(|url| {
+                fetch_cover(http, &url).unwrap_or_else(|e| {
+                    eprintln!(
+                        "warning: no artwork for {}: {e}",
+                        info.content_hash.as_str()
+                    );
+                    None
+                })
+            }),
+            _ => None,
+        };
         by_hash.insert(
             info.content_hash.clone(),
             StickTrack {
@@ -179,6 +238,7 @@ pub(crate) fn stick(args: StickArgs, ctx: &Ctx) -> Result<()> {
                 comment: tags.comment.filter(|c| !c.is_empty()),
                 genre: tags.genre,
                 label: tags.label,
+                cover,
                 info,
             },
         );
@@ -204,15 +264,6 @@ pub(crate) fn stick(args: StickArgs, ctx: &Ctx) -> Result<()> {
         })
         .collect();
 
-    // A dry run downloads nothing, so it needs no node to download from.
-    let download = if dry_run {
-        None
-    } else {
-        let (node, node_ip) = ctx.node().require_node()?;
-        let http = build_http_client(&node, node_ip)?;
-        Some((node, http))
-    };
-
     let options = StickOptions {
         replace,
         dry_run,
@@ -221,6 +272,7 @@ pub(crate) fn stick(args: StickArgs, ctx: &Ctx) -> Result<()> {
         today: today(),
         probes: Probes::system(),
         waveforms: !no_waveforms,
+        artwork: !no_artwork,
         key_notation: key_notation.notation(),
     };
     // The preflight first, and what it found shown before anything is downloaded.
@@ -261,6 +313,9 @@ pub(crate) fn stick(args: StickArgs, ctx: &Ctx) -> Result<()> {
     for failure in report.waveforms.failures() {
         eprintln!("flat waveform for {}: {}", failure.track, failure.reason);
     }
+    for failure in &report.artwork.failures {
+        eprintln!("no artwork for {}: {}", failure.track, failure.reason);
+    }
     print!("{report}");
     Ok(())
 }
@@ -292,6 +347,27 @@ mod tests {
 
         let flat = run_arg::<StickArgs>(&["set-1", "--to", "/mnt/cdj", "--no-waveforms"]).unwrap();
         assert!(flat.no_waveforms.0);
+        assert!(!flat.no_artwork.0);
+
+        let bare = run_arg::<StickArgs>(&["set-1", "--to", "/mnt/cdj", "--no-artwork"]).unwrap();
+        assert!(bare.no_artwork.0);
+    }
+
+    #[test]
+    fn the_cover_is_fetched_from_the_route_the_console_picks() {
+        let mut track = TrackInfo::new(ContentHash::new("abcd1234"));
+        assert_eq!(cover_url("node.local", &track), None);
+
+        track.cover_art_path = Some("cover-art/abcd1234.jpg".into());
+        assert_eq!(
+            cover_url("node.local", &track).as_deref(),
+            Some("http://node.local/cover/abcd1234")
+        );
+
+        let cover: cover_store::CoverHash = format!("sha256:{}", "ab".repeat(32)).parse().unwrap();
+        let want = format!("http://node.local/covers/{}", cover.hex());
+        track.cover = Some(cover);
+        assert_eq!(cover_url("node.local", &track), Some(want));
     }
 
     #[test]
@@ -373,6 +449,7 @@ mod tests {
             "--replace",
             "--dry-run",
             "--no-waveforms",
+            "--no-artwork",
             "PLAYLIST",
             "PIONEER/",
             "Examples:",

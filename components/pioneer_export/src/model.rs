@@ -14,6 +14,9 @@ pub struct StickTrack {
     pub comment: Option<String>,
     pub genre: Option<String>,
     pub label: Option<String>,
+    /// The track's cover as the node serves it (PNG or JPEG), when it has one and the caller
+    /// fetched it. The pipeline turns it into the stick's artwork.
+    pub cover: Option<Vec<u8>>,
 }
 
 impl StickTrack {

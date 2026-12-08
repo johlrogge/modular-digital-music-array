@@ -2792,8 +2792,8 @@ dependencies = [
 
 [[package]]
 name = "cdj-media"
-version = "0.1.0"
-source = "git+https://github.com/johlrogge/cdj-media?rev=10d948290f0bfcf9eae068262b14dc0943a80498#10d948290f0bfcf9eae068262b14dc0943a80498"
+version = "0.1.1"
+source = "git+https://github.com/johlrogge/cdj-media?tag=0.1.1#2846c91884dbf65657e843f519245e1eb2187265"
 dependencies = [
  "thiserror 2.0.18",
 ]
@@ -5381,6 +5381,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -7900,6 +7902,7 @@ dependencies = [
  "audio-hash",
  "audio-transcoder",
  "cdj-media",
+ "image",
  "library-ipc-protocol",
  "pretty_assertions",
  "rekordbox-roundtrip",

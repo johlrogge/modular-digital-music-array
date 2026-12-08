@@ -16,8 +16,8 @@ chrono-tz = "0.10"
 clap = { version="4.5", features = ["derive", "env"] }
 clap_complete = "4"
 claxon = "0.4"
-# tag 0.1.0
-cdj-media = { git = "https://github.com/johlrogge/cdj-media", rev = "10d948290f0bfcf9eae068262b14dc0943a80498" }
+# tag 0.1.1
+cdj-media = { git = "https://github.com/johlrogge/cdj-media", tag = "0.1.1" }
 color-eyre = "0.6"
 corsett = { git = "https://github.com/johlrogge/corsett.git", rev = "bf16c1aa2e8d6ba1f833e33009f2deecadc3ee26" }
 futures = "0.3"

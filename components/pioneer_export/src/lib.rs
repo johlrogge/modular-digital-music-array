@@ -9,16 +9,19 @@
 
 mod aiff_pcm;
 mod analysis;
+mod artwork;
 mod key;
 mod mapping;
 mod model;
 mod pipeline;
 
 pub use aiff_pcm::{AiffAudio, AiffError};
+pub use artwork::{artwork_jpeg, ArtworkError, ARTWORK_SIDE};
 pub use key::{key_text, KeyNotation};
 pub use mapping::{map_track, Mapped, MappingNotes};
 pub use model::{Day, SkipReason, Skipped, StickPlaylist, StickTrack};
 pub use pipeline::{
-    build_stick, plan, FsKind, FsPolicy, Plan, Probes, StageError, StageFailure, StickError,
-    StickOptions, StickReport, WaveformFailure, WaveformSummary, INCOMPLETE_MARKER, STAGING_DIR,
+    build_stick, plan, ArtworkFailure, ArtworkSummary, FsKind, FsPolicy, Plan, Probes, StageError,
+    StageFailure, StickError, StickOptions, StickReport, WaveformFailure, WaveformSummary,
+    INCOMPLETE_MARKER, STAGING_DIR,
 };
