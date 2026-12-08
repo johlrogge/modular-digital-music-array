@@ -1999,6 +1999,36 @@ impl LibraryService {
         Ok(retracted)
     }
 
+    /// [`write_and_project_with`](Self::write_and_project_with) for facts whose attribute
+    /// this build may not know (ADR-053): a service kind carried by a merge.
+    fn write_open_and_project_with(
+        &self,
+        client: &AcidClient,
+        hash: &ContentHash,
+        facts: &[(music_facts::OpenMusicValue, music_facts::FactSource)],
+    ) -> Result<usize, acid_client::LogError> {
+        let written = client
+            .log(&LogName::library())
+            .write_open_facts(hash, facts)?;
+        self.catch_up_after_write_with(client);
+        Ok(written)
+    }
+
+    /// [`retract_and_project_with`](Self::retract_and_project_with) for facts whose
+    /// attribute this build may not know: the retract carries the same `{t, v}` JSON.
+    fn retract_open_and_project_with(
+        &self,
+        client: &AcidClient,
+        hash: &ContentHash,
+        facts: &[(music_facts::OpenMusicValue, music_facts::FactSource)],
+    ) -> Result<usize, acid_client::LogError> {
+        let retracted = client
+            .log(&LogName::library())
+            .retract_open_facts(hash, facts)?;
+        self.catch_up_after_write_with(client);
+        Ok(retracted)
+    }
+
     /// `catch_up` for write paths: the ACID write already succeeded and is
     /// durable, so a failed read here only delays visibility until the
     /// subscriber's next catch-up. Log and carry on.
@@ -2836,8 +2866,8 @@ impl LibraryService {
         hash: &ContentHash,
     ) -> Result<usize, String> {
         // Read all fact lines for this entity from ACID
-        let lines = client
-            .read_entity(hash.as_str())
+        let live = self
+            .live_of(client, hash)
             .map_err(|e| format!("Failed to read entity from ACID: {}", e))?;
 
         #[cfg(test)]
@@ -2849,11 +2879,12 @@ impl LibraryService {
         // exactly those so the retraction logic in apply_fact_to_track matches and
         // removes them; assertions an earlier retraction cancelled are not
         // retracted again, and assertions that differ only in version or payload
-        // share one retract.
+        // share one retract. Facts of kinds this build does not know are retracted
+        // with their own source too (ADR-053 §7): left live, a newer reader would see
+        // the loser again.
         let to_retract = distinct_retractions(
-            dedup::live_facts(&lines)
-                .into_iter()
-                .filter(|f| !is_play_event(&f.value))
+            live.into_iter()
+                .filter(|f| dedup::is_retired_with_loser(&f.value))
                 .map(|f| (f.value, f.source)),
         );
 
@@ -2862,12 +2893,13 @@ impl LibraryService {
             return Ok(0);
         }
 
-        // Send all retractions to ACID via the (value, source) retraction path,
-        // projecting them. Once the last live provenance entry is retracted the
-        // projection drops the entity, so resolve_hash returns TrackNotFound. This is
-        // a hard delete: the old identity is gone, not hidden.
+        // Send all retractions to ACID in ONE batch (one request, so all of them or
+        // none: a failure leaves the loser whole, and the merge repeatable), projecting
+        // them. Once the last live provenance entry is retracted the projection drops
+        // the entity, so resolve_hash returns TrackNotFound. This is a hard delete: the
+        // old identity is gone, not hidden.
         let count = self
-            .retract_and_project_with(client, hash, &to_retract)
+            .retract_open_and_project_with(client, hash, &to_retract)
             .map_err(|e| format!("Failed to retract facts via ACID: {}", e))?;
 
         tracing::info!(
@@ -2893,6 +2925,12 @@ impl LibraryService {
             Ok(h) => h,
             Err(e) => return LibraryResponse::Error(e),
         };
+
+        // Refused before the new file is ingested: nothing is written (the merge checks
+        // again under the retire gate).
+        if let Err(e) = self.refuse_newer_kinds_of(&old_full) {
+            return LibraryResponse::Error(e);
+        }
 
         // Ingest the new file
         let new_path = std::path::PathBuf::from(new_file_path);
@@ -2946,7 +2984,7 @@ impl LibraryService {
         winner: &ContentHash,
         loser: &ContentHash,
         source: &music_facts::FactSource,
-        carry: Vec<(MusicValue, music_facts::FactSource)>,
+        carry: Vec<(music_facts::OpenMusicValue, music_facts::FactSource)>,
     ) -> Result<MergeOutcome, ProtocolError> {
         if hash_key(winner.as_str()) == hash_key(loser.as_str()) {
             return Err(ProtocolError::Internal {
@@ -2988,6 +3026,16 @@ impl LibraryService {
                 });
             }
 
+            // A newer library kind (ADR-053 §7) cannot be retired safely: the merge is
+            // refused before anything is written. Service kinds were planned into
+            // `carry` and are retracted from the loser below.
+            let loser_live = self
+                .live_of(client, loser)
+                .map_err(|e| ProtocolError::Internal {
+                    message: format!("Failed to read {loser} from ACID: {e}"),
+                })?;
+            dedup::refuse_newer_kinds(loser, &loser_live)?;
+
             // Playlists pointing at any generation of the chain must find the winner.
             let ancestors = self.ancestor_replaces(loser);
             let retired = self.retired_files(loser);
@@ -3027,7 +3075,7 @@ impl LibraryService {
         loser: &ContentHash,
         ancestors: Vec<(ContentHash, music_facts::FactSource)>,
         source: &music_facts::FactSource,
-        carry: Vec<(MusicValue, music_facts::FactSource)>,
+        carry: Vec<(music_facts::OpenMusicValue, music_facts::FactSource)>,
     ) -> Result<(), ProtocolError> {
         let mut seen: HashSet<String> = HashSet::new();
         seen.insert(hash_key(winner.as_str()));
@@ -3064,7 +3112,10 @@ impl LibraryService {
         let links = std::iter::once((loser.clone(), source.clone())).chain(ancestors);
         for (replaced, replaced_source) in links {
             if seen.insert(hash_key(replaced.as_str())) {
-                facts.push((MusicValue::Replaces(replaced), replaced_source));
+                facts.push((
+                    music_facts::OpenMusicValue::Known(MusicValue::Replaces(replaced)),
+                    replaced_source,
+                ));
             }
         }
         if facts.is_empty() {
@@ -3073,7 +3124,9 @@ impl LibraryService {
 
         // Read-your-writes (issue #44): the write is projected immediately, through
         // the same path the subscriber uses, so back-to-back replaces see each other.
-        self.write_and_project_with(client, winner, &facts)
+        // One batch: the carry (service kinds included) and every `Replaces` land
+        // together or not at all.
+        self.write_open_and_project_with(client, winner, &facts)
             .map(|_| ())
             .map_err(|e| ProtocolError::Internal {
                 message: format!("Failed to assert Replaces facts: {}", e),

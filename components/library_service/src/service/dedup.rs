@@ -16,8 +16,11 @@ use crate::ipc::{
     DedupScanReport, LeftoverFact, UnfinishedMerge,
 };
 use chrono::{DateTime, Utc};
-use music_facts::FactSource;
-use stainless_facts::Operation;
+use library_projection::{try_parse_fact_line, FactLine};
+use music_facts::{FactSource, FactTag, OpenMusicValue};
+#[cfg(test)]
+use stainless_facts::UnknownAttribute;
+use stainless_facts::{Attr, Operation};
 use std::mem::{discriminant, Discriminant};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -27,38 +30,126 @@ use std::path::Path;
 // =========================================================================
 
 /// One live assertion of an entity, as read back from ACID.
-pub(super) struct LiveFact {
-    pub value: MusicValue,
+pub(super) struct LiveFact<V = MusicValue> {
+    pub value: V,
     pub source: FactSource,
     /// The ACID timestamp of the assertion.
     pub timestamp: DateTime<Utc>,
 }
 
 /// The assertions of an entity that no later retraction has cancelled, in stream
-/// order. A retraction cancels every earlier assertion with an equal value and the
-/// same source (`FactSource::same_source`), through the same `remove_cancelled` the
-/// in-memory projection uses. That holds for provenance-tracked values only: in memory
-/// the retracts of TrackStarted, TrackStopped and AddedAt are ignored, and a retract of
+/// order, of every kind: a value this build knows, or an unknown one (ADR-053), a
+/// service kind or a newer library kind, kept as the `{t, v}` JSON it was read as.
+/// Malformed output and lines that are no fact are ignored. A retraction cancels every
+/// earlier assertion with an equal value and the same source
+/// (`FactSource::same_source`), through the same `remove_cancelled` the in-memory
+/// projection uses. That holds for provenance-tracked values only: in memory the
+/// retracts of TrackStarted, TrackStopped and AddedAt are ignored, and a retract of
 /// FilePath matches by value only, whereas this replay cancels them all by value and
-/// source.
-pub(super) fn live_facts(lines: &[String]) -> Vec<LiveFact> {
-    let mut live: Vec<LiveFact> = Vec::new();
+/// source. An unknown value matches by its JSON value (`{"n":1}` is `{"n":1}` whatever
+/// the key order; `1` is not `1.0`: writers emit canonical JSON).
+pub(super) fn live_open_facts(lines: &[String]) -> Vec<LiveFact<OpenMusicValue>> {
+    let mut live: Vec<LiveFact<OpenMusicValue>> = Vec::new();
     for line in lines {
-        let Some(f) = parse_fact_line(line) else {
-            continue;
+        let (value, source, timestamp, operation) = match try_parse_fact_line(line) {
+            FactLine::Known(f) => (
+                Attr::Known(f.value().clone()),
+                f.source().clone(),
+                *f.timestamp(),
+                f.operation(),
+            ),
+            FactLine::Unknown(f) => {
+                if matches!(FactTag::of_unknown(f.value()), FactTag::Malformed(_)) {
+                    continue;
+                }
+                (
+                    Attr::Unknown(f.value().clone()),
+                    f.source().clone(),
+                    *f.timestamp(),
+                    f.operation(),
+                )
+            }
+            FactLine::Unparseable(_) => continue,
         };
-        match f.operation() {
+        match operation {
             Operation::Assert => live.push(LiveFact {
-                value: f.value().clone(),
-                source: f.source().clone(),
-                timestamp: *f.timestamp(),
+                value,
+                source,
+                timestamp,
             }),
             Operation::Retract => {
-                remove_cancelled(&mut live, f.value(), f.source(), |l| (&l.value, &l.source));
+                remove_cancelled(&mut live, &value, &source, |l| (&l.value, &l.source));
             }
         }
     }
     live
+}
+
+/// The live assertions of the values this build knows: [`live_open_facts`] without the
+/// unknown kinds.
+pub(super) fn live_facts(lines: &[String]) -> Vec<LiveFact> {
+    known_facts(live_open_facts(lines))
+}
+
+/// The known values among `live`.
+pub(super) fn known_facts(live: Vec<LiveFact<OpenMusicValue>>) -> Vec<LiveFact> {
+    live.into_iter()
+        .filter_map(|f| match f.value {
+            Attr::Known(value) => Some(LiveFact {
+                value,
+                source: f.source,
+                timestamp: f.timestamp,
+            }),
+            Attr::Unknown(_) => None,
+        })
+        .collect()
+}
+
+/// The unknown live assertions of `live`: service kinds and newer library kinds.
+#[cfg(test)]
+pub(super) fn live_unknown_facts(lines: &[String]) -> Vec<LiveFact<UnknownAttribute>> {
+    live_open_facts(lines)
+        .into_iter()
+        .filter_map(|f| match f.value {
+            Attr::Unknown(u) => Some(LiveFact {
+                value: u,
+                source: f.source,
+                timestamp: f.timestamp,
+            }),
+            Attr::Known(_) => None,
+        })
+        .collect()
+}
+
+/// Whether the merge retires this live fact of the loser: everything but play events
+/// (ADR-017 §3.9), unknown kinds included.
+pub(super) fn is_retired_with_loser(value: &OpenMusicValue) -> bool {
+    match value {
+        Attr::Known(v) => !is_play_event(v),
+        Attr::Unknown(_) => true,
+    }
+}
+
+/// Refuse to retire an entity that holds a live fact of a library kind from a newer
+/// build: a newer reader would see it as live again (ADR-053 §7).
+pub(super) fn refuse_newer_kinds(
+    hash: &ContentHash,
+    live: &[LiveFact<OpenMusicValue>],
+) -> Result<(), ProtocolError> {
+    let newer = live.iter().find_map(|f| match &f.value {
+        Attr::Unknown(u) => match FactTag::of_unknown(u) {
+            FactTag::NewerLibrary(kind) => Some(kind),
+            _ => None,
+        },
+        Attr::Known(_) => None,
+    });
+    match newer {
+        Some(kind) => Err(ProtocolError::FactKindTooNew {
+            hash: hash.to_string(),
+            kind,
+        }),
+        None => Ok(()),
+    }
 }
 
 /// How a fact is treated when a loser is merged into a winner (ADR-013).
@@ -149,15 +240,47 @@ pub(super) fn same_member(a: &MusicValue, b: &MusicValue) -> bool {
     }
 }
 
+/// How an open fact is treated when its entity is merged away: a known value by its
+/// [`carry_rule`], a service kind is united (lifecycle, not meaning: ADR-035, the merge
+/// never reads the value), a newer library kind is never carried (the merge refuses it
+/// before anything is written).
+pub(super) fn open_carry_rule(v: &OpenMusicValue) -> CarryRule {
+    match v {
+        Attr::Known(v) => carry_rule(v),
+        Attr::Unknown(u) => match FactTag::of_unknown(u) {
+            FactTag::Service(_) => CarryRule::Union,
+            FactTag::Library | FactTag::NewerLibrary(_) | FactTag::Malformed(_) => CarryRule::Skip,
+        },
+    }
+}
+
+/// Members of a multi-valued open attribute: a known one by [`same_member`], an
+/// unknown one by its JSON value.
+fn same_open_member(a: &OpenMusicValue, b: &OpenMusicValue) -> bool {
+    match (a, b) {
+        (Attr::Known(a), Attr::Known(b)) => same_member(a, b),
+        (Attr::Unknown(a), Attr::Unknown(b)) => a == b,
+        _ => false,
+    }
+}
+
 fn latest_added<'a>(
-    facts: impl Iterator<Item = &'a LiveFact>,
+    facts: impl Iterator<Item = &'a LiveFact<OpenMusicValue>>,
 ) -> Option<(DateTime<Utc>, &'a FactSource)> {
     facts
         .filter_map(|f| match &f.value {
-            MusicValue::AddedAt(d) => Some((*d, &f.source)),
+            Attr::Known(MusicValue::AddedAt(d)) => Some((*d, &f.source)),
             _ => None,
         })
         .max_by_key(|(d, _)| *d)
+}
+
+/// The known value of an open fact, if it is one.
+fn known(v: &OpenMusicValue) -> Option<&MusicValue> {
+    match v {
+        Attr::Known(v) => Some(v),
+        Attr::Unknown(_) => None,
+    }
 }
 
 /// The facts to assert on the winner so that it shows what one entity would show if
@@ -170,30 +293,39 @@ fn latest_added<'a>(
 /// Multi-valued attributes are united. Planning the whole group at once is what
 /// makes the latest value win across more than one loser: a carried copy is stamped
 /// "now" and would outrank every later-planned loser.
-fn plan_carry(winner: &[LiveFact], losers: &[Vec<LiveFact>]) -> Vec<(MusicValue, FactSource)> {
-    let mut out: Vec<(MusicValue, FactSource)> = Vec::new();
+///
+/// It works on open facts (ADR-053): a service kind of a loser is united onto the winner
+/// with its own source, compared by its JSON value; a newer library kind is never
+/// carried (see [`refuse_newer_kinds`]).
+pub(super) fn plan_carry(
+    winner: &[LiveFact<OpenMusicValue>],
+    losers: &[Vec<LiveFact<OpenMusicValue>>],
+) -> Vec<(OpenMusicValue, FactSource)> {
+    type Open = LiveFact<OpenMusicValue>;
+    let mut out: Vec<(OpenMusicValue, FactSource)> = Vec::new();
     let loser_facts = || losers.iter().flatten();
+    let discriminant_of = |f: &Open| known(&f.value).map(discriminant);
 
     // Scalars, in order of first appearance.
     let mut attributes: Vec<Discriminant<MusicValue>> = Vec::new();
-    for f in loser_facts().filter(|f| carry_rule(&f.value) == CarryRule::Scalar) {
-        let d = discriminant(&f.value);
-        if !attributes.contains(&d) {
-            attributes.push(d);
+    for f in loser_facts().filter(|f| open_carry_rule(&f.value) == CarryRule::Scalar) {
+        if let Some(d) = discriminant_of(f) {
+            if !attributes.contains(&d) {
+                attributes.push(d);
+            }
         }
     }
     for d in attributes {
-        let own: Vec<&LiveFact> = winner
+        let own: Vec<&Open> = winner
             .iter()
-            .filter(|f| discriminant(&f.value) == d)
+            .filter(|f| discriminant_of(f) == Some(d))
             .collect();
-        let newest = loser_facts().filter(|f| discriminant(&f.value) == d).fold(
-            None::<&LiveFact>,
-            |best, f| match best {
+        let newest = loser_facts()
+            .filter(|f| discriminant_of(f) == Some(d))
+            .fold(None::<&Open>, |best, f| match best {
                 Some(b) if b.timestamp >= f.timestamp => Some(b),
                 _ => Some(f),
-            },
-        );
+            });
         let Some(newest) = newest else { continue };
         let winner_is_newest = own.iter().any(|w| w.timestamp >= newest.timestamp);
         let already_shown = own.last().is_some_and(|w| w.value == newest.value);
@@ -203,8 +335,8 @@ fn plan_carry(winner: &[LiveFact], losers: &[Vec<LiveFact>]) -> Vec<(MusicValue,
     }
 
     // Multi-valued: what the winner lacks, newest first.
-    let mut candidates: Vec<&LiveFact> = loser_facts()
-        .filter(|f| carry_rule(&f.value) == CarryRule::Union)
+    let mut candidates: Vec<&Open> = loser_facts()
+        .filter(|f| open_carry_rule(&f.value) == CarryRule::Union)
         .collect();
     candidates.sort_by_key(|a| std::cmp::Reverse(a.timestamp));
     for f in candidates {
@@ -212,7 +344,7 @@ fn plan_carry(winner: &[LiveFact], losers: &[Vec<LiveFact>]) -> Vec<(MusicValue,
             .iter()
             .map(|w| &w.value)
             .chain(out.iter().map(|(v, _)| v))
-            .any(|v| same_member(v, &f.value));
+            .any(|v| same_open_member(v, &f.value));
         if !held {
             out.push((f.value.clone(), f.source.clone()));
         }
@@ -221,7 +353,7 @@ fn plan_carry(winner: &[LiveFact], losers: &[Vec<LiveFact>]) -> Vec<(MusicValue,
     // AddedAt: the latest across the group.
     if let Some((added, source)) = latest_added(loser_facts()) {
         if latest_added(winner.iter()).is_none_or(|(own, _)| added > own) {
-            out.push((MusicValue::AddedAt(added), source.clone()));
+            out.push((Attr::Known(MusicValue::AddedAt(added)), source.clone()));
         }
     }
 
@@ -325,6 +457,30 @@ pub(super) fn free_archive_path(dst: &Path) -> PathBuf {
 }
 
 impl LibraryService {
+    /// Every live fact of `hash` in ACID, known or not: the one read of an entity that
+    /// the merge's planning, its refusal and its retire all work from.
+    pub(super) fn live_of(
+        &self,
+        client: &AcidClient,
+        hash: &ContentHash,
+    ) -> Result<Vec<LiveFact<OpenMusicValue>>, acid_client::ClientError> {
+        client
+            .read_entity(hash.as_str())
+            .map(|lines| live_open_facts(&lines))
+    }
+
+    /// `Err(FactKindTooNew)` when `hash` holds a live library fact from a newer build.
+    /// The early refusal of a request, through the service's own ACID client; the merge
+    /// checks again under the retire gate.
+    pub(super) fn refuse_newer_kinds_of(&self, hash: &ContentHash) -> Result<(), ProtocolError> {
+        let live = self
+            .live_of(&self.acid_client, hash)
+            .map_err(|e| ProtocolError::Internal {
+                message: format!("Failed to read {hash} from ACID: {e}"),
+            })?;
+        refuse_newer_kinds(hash, &live)
+    }
+
     /// Every duplicate group in the index, automatic groups first, then by winner.
     fn scan_duplicate_groups(&self) -> Vec<DedupGroup> {
         library_projection::dedup::duplicate_groups(&self.tracks.lock().unwrap())
@@ -458,22 +614,27 @@ impl LibraryService {
     /// so that a loser that is also a winner, and chains of them, converge: each loser
     /// is merged into the live head of its chain, with the same merge as any other (it
     /// carries marks and plays, retracts every live non-play fact of the loser and
-    /// archives its files).
+    /// archives its files). A loser that holds a fact kind from a newer mdma
+    /// (`FactKindTooNew`) is reported and left; the others go on.
     fn finish_unfinished_merges(&self, report: &mut DedupApplyReport) {
         let attempts = {
             let tracks = self.tracks.lock().unwrap();
             tracks.iter().filter(|t| t.is_retired()).count()
         };
+        let mut blocked: Vec<ContentHash> = Vec::new();
         for _ in 0..attempts {
             let next = {
                 let tracks = self.tracks.lock().unwrap();
-                tracks.iter().find(|t| t.is_retired()).map(|t| {
-                    (
-                        t.content_hash.clone(),
-                        Self::live_head(&tracks, t)
-                            .ok_or_else(|| format!("{} has no live winner", t.content_hash)),
-                    )
-                })
+                tracks
+                    .iter()
+                    .find(|t| t.is_retired() && !blocked.contains(&t.content_hash))
+                    .map(|t| {
+                        (
+                            t.content_hash.clone(),
+                            Self::live_head(&tracks, t)
+                                .ok_or_else(|| format!("{} has no live winner", t.content_hash)),
+                        )
+                    })
             };
             let Some((loser, head)) = next else {
                 return;
@@ -485,6 +646,11 @@ impl LibraryService {
                     return;
                 }
             };
+            if let Err(e) = self.refuse_newer_kinds_of(&loser) {
+                report.errors.push(format!("{loser} into {head}: {e}"));
+                blocked.push(loser);
+                continue;
+            }
             let merged = self.merge_group(&head, std::slice::from_ref(&loser));
             report.finished += merged.merged;
             report.blobs_archived += merged.blobs_archived;
@@ -574,6 +740,12 @@ impl LibraryService {
             return refuse(format!("{stray} is not a duplicate of {winner}"));
         }
 
+        for loser in &resolved {
+            if let Err(e) = self.refuse_newer_kinds_of(loser) {
+                return LibraryResponse::Error(e);
+            }
+        }
+
         LibraryResponse::DedupMerged(self.merge_group(&winner, &resolved))
     }
 
@@ -637,7 +809,7 @@ impl LibraryService {
         &self,
         winner: &ContentHash,
         losers: &[ContentHash],
-    ) -> Result<Vec<(MusicValue, FactSource)>, String> {
+    ) -> Result<Vec<(OpenMusicValue, FactSource)>, String> {
         self.plan_group_carry_with(&self.acid_client, winner, losers)
     }
 
@@ -646,11 +818,9 @@ impl LibraryService {
         client: &AcidClient,
         winner: &ContentHash,
         losers: &[ContentHash],
-    ) -> Result<Vec<(MusicValue, FactSource)>, String> {
+    ) -> Result<Vec<(OpenMusicValue, FactSource)>, String> {
         let read = |h: &ContentHash| {
-            client
-                .read_entity(h.as_str())
-                .map(|lines| live_facts(&lines))
+            self.live_of(client, h)
                 .map_err(|e| format!("Failed to read {h} from ACID: {e}"))
         };
         let winner_facts = read(winner)?;

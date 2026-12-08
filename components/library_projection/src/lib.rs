@@ -528,10 +528,13 @@ pub fn retract_matches<V: PartialEq>(
 /// same source collapse into the first, since a single retract cancels them all.
 /// The retract line carries the first assertion's source (version and payload);
 /// that is fine because matching ignores both (`FactSource::same_source`).
-pub fn distinct_retractions(
-    live: impl IntoIterator<Item = (MusicValue, music_facts::FactSource)>,
-) -> Vec<(MusicValue, music_facts::FactSource)> {
-    let mut out: Vec<(MusicValue, music_facts::FactSource)> = Vec::new();
+///
+/// Generic in the value, like `remove_cancelled`: open values (ADR-053) retract by the
+/// same rule.
+pub fn distinct_retractions<V: PartialEq>(
+    live: impl IntoIterator<Item = (V, music_facts::FactSource)>,
+) -> Vec<(V, music_facts::FactSource)> {
+    let mut out: Vec<(V, music_facts::FactSource)> = Vec::new();
     for (value, source) in live {
         if !out
             .iter()
