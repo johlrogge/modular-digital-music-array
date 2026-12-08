@@ -745,11 +745,24 @@ pub(crate) fn export(args: RekordboxExportArgs, ctx: &Ctx) -> Result<()> {
 /// What enrich does about the beat grid at one matched rekordbox track.
 #[derive(Debug, PartialEq)]
 enum GridAction {
-    /// Nothing: no usable grid (none, or only placeholders: `GridChoice::Keep`), or the
-    /// library track was already decided at an earlier copy. Counted in no tally.
+    /// Nothing: no TEMPO (`GridChoice::Keep`), or the library track was already
+    /// decided at an earlier copy. Counted in no tally.
     Nothing,
-    /// Assert this grid (through [`plan_grid_update`]).
-    Write(MusicValue),
+    /// The library already has rekordbox's grid: nothing is written.
+    Unchanged,
+    /// Assert this grid; `case` says why it replaces the library's grid, for the
+    /// report. `retract` is the grid it supersedes (if any), retracted first so the
+    /// old one cannot resurface when the new one is later retracted. A retract only
+    /// cancels a grid from the same source, so grids of other sources stay.
+    Write {
+        grid: MusicValue,
+        case: GridCase,
+        retract: Option<MusicValue>,
+    },
+    /// MDMA's grid was edited in MDMA after the last import and rekordbox's is what
+    /// that import wrote: MDMA's stays, to be exported to rekordbox. Counted as kept
+    /// MDMA edit, not as a conflict. `rekordbox` is the grid the XML has.
+    KeepMdma { rekordbox: MusicValue },
     /// The copies disagree: no grid is written.
     Conflict { copies: usize },
     /// Variable tempo: no grid is written, and the library's grid is the first
@@ -757,13 +770,155 @@ enum GridAction {
     RetractTruncation(MusicValue),
 }
 
+/// Why the import replaces, or keeps, a library grid that differs from rekordbox's.
+/// Rekordbox is the source of truth for grids (ADR-005, amended 2026-12-08); the base
+/// of the three-way decision is the grid the last rekordbox import wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GridCase {
+    /// The library had no grid.
+    New,
+    /// MDMA's grid is the one the last import wrote; rekordbox's differs: it was
+    /// edited in rekordbox.
+    EditedInRekordbox,
+    /// No import is on record that the import can see (the library does not yet
+    /// expose it, and the old August imports were tagged User): MDMA's is treated as
+    /// unedited, so rekordbox wins.
+    NoEarlierImport,
+    /// MDMA's grid and rekordbox's both differ from the last import's: a conflict.
+    /// Rekordbox's is taken; MDMA's old value stays in the fact log.
+    EditedInBoth,
+    /// MDMA's grid was edited in MDMA; rekordbox's is what the last import wrote.
+    EditedInMdma,
+}
+
+/// What the three-way rule decides for one library track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GridDecision {
+    /// The library already has rekordbox's grid.
+    Current,
+    /// Replace the library's grid with rekordbox's.
+    Take(GridCase),
+    /// Keep MDMA's grid ([`GridCase::EditedInMdma`]).
+    KeepMdma,
+}
+
+fn same_grid(info: &library_ipc_client::BeatGridInfo, grid: &MusicValue) -> bool {
+    matches!(
+        grid,
+        MusicValue::BeatGrid { first_beat_ms, bpm, beats_per_bar }
+            if info.first_beat_ms == *first_beat_ms
+                && info.bpm == *bpm
+                && info.beats_per_bar == *beats_per_bar
+    )
+}
+
+/// The three-way rule: `base` is the grid the last rekordbox import wrote (the latest
+/// grid fact with the rekordbox origin), `mdma` the library's grid now, `rekordbox`
+/// the grid of the XML. With no `base`, MDMA's grid counts as unedited.
+fn decide_grid(
+    base: Option<&library_ipc_client::BeatGridInfo>,
+    mdma: Option<&library_ipc_client::BeatGridInfo>,
+    rekordbox: &MusicValue,
+) -> GridDecision {
+    let Some(mdma) = mdma else {
+        return GridDecision::Take(GridCase::New);
+    };
+    if same_grid(mdma, rekordbox) {
+        return GridDecision::Current;
+    }
+    let Some(base) = base else {
+        return GridDecision::Take(GridCase::NoEarlierImport);
+    };
+    if mdma == base {
+        GridDecision::Take(GridCase::EditedInRekordbox)
+    } else if same_grid(base, rekordbox) {
+        GridDecision::KeepMdma
+    } else {
+        GridDecision::Take(GridCase::EditedInBoth)
+    }
+}
+
+/// The grid the last rekordbox import wrote for this track: the base of the
+/// three-way rule ([`decide_grid`]). The library does not yet tell the import which
+/// source asserted a grid fact (`GetFacts` and `TrackInfo` carry no provenance), so
+/// no base can be known and MDMA's grid always counts as unedited: rekordbox wins.
+/// When the library exposes the latest grid fact with the rekordbox origin (issue
+/// #203, "Library: expose the last rekordbox-imported beat grid per track"), it
+/// belongs here.
+fn last_import_grid(_hash: &ContentHash) -> Option<library_ipc_client::BeatGridInfo> {
+    None
+}
+
+/// `first beat 156 ms, 128.00 bpm, 4/bar`.
+fn describe_grid(first_beat_ms: u32, bpm: Bpm, beats_per_bar: u8) -> String {
+    format!(
+        "first beat {first_beat_ms} ms, {:.2} bpm, {beats_per_bar}/bar",
+        bpm.as_f32()
+    )
+}
+
+fn describe_value(grid: &MusicValue) -> String {
+    match grid {
+        MusicValue::BeatGrid {
+            first_beat_ms,
+            bpm,
+            beats_per_bar,
+        } => describe_grid(*first_beat_ms, *bpm, *beats_per_bar),
+        other => format!("{other:?}"),
+    }
+}
+
+fn describe_info(info: &library_ipc_client::BeatGridInfo) -> String {
+    describe_grid(info.first_beat_ms, info.bpm, info.beats_per_bar)
+}
+
+/// The line the import report gives for a grid it changes (or, with an MDMA edit,
+/// keeps): `Artist - Title: old -> new (why)`.
+fn describe_grid_change(
+    who: &str,
+    case: GridCase,
+    mdma: Option<&library_ipc_client::BeatGridInfo>,
+    rekordbox: &MusicValue,
+) -> String {
+    let old = mdma.map_or_else(|| "no grid".to_string(), describe_info);
+    let new = describe_value(rekordbox);
+    match case {
+        GridCase::New => format!("{who}: {old} \u{2192} {new} (no grid in MDMA)"),
+        GridCase::EditedInRekordbox => {
+            format!("{who}: {old} \u{2192} {new} (edited in rekordbox)")
+        }
+        GridCase::NoEarlierImport => {
+            format!("{who}: {old} \u{2192} {new} (rekordbox is the source of truth)")
+        }
+        GridCase::EditedInBoth => format!(
+            "conflict: {who}: edited in both since the last import; rekordbox has {new}, \
+             MDMA has {old}; rekordbox's is taken, MDMA's edit is replaced (it stays in the \
+             fact log)"
+        ),
+        GridCase::EditedInMdma => format!(
+            "{who}: edited in MDMA after the last import; will be exported to rekordbox \
+             (MDMA has {old}, rekordbox has {new})"
+        ),
+    }
+}
+
+fn grid_value_of(info: &library_ipc_client::BeatGridInfo) -> MusicValue {
+    MusicValue::BeatGrid {
+        first_beat_ms: info.first_beat_ms,
+        bpm: info.bpm,
+        beats_per_bar: info.beats_per_bar,
+    }
+}
+
 /// The grid decision for one library track, taken the first time one of its
 /// rekordbox copies is visited (`decided` remembers which have been), so the grid is
-/// written, retracted or reported once however many copies there are.
+/// written, retracted or reported once however many copies there are. `base` is the
+/// grid the last rekordbox import wrote, when known (see [`decide_grid`]).
 fn plan_grid_action<'a>(
     decided: &mut std::collections::HashSet<&'a ContentHash>,
     hash: &'a ContentHash,
     choice: &rekordbox_report::GridChoice<'_>,
+    base: Option<&library_ipc_client::BeatGridInfo>,
     current: Option<&library_ipc_client::BeatGridInfo>,
 ) -> GridAction {
     use rekordbox_report::GridChoice;
@@ -772,66 +927,33 @@ fn plan_grid_action<'a>(
     }
     match choice {
         GridChoice::Keep => GridAction::Nothing,
-        GridChoice::Write(grid) => GridAction::Write(grid.clone()),
+        GridChoice::Write(grid) => match decide_grid(base, current, grid) {
+            GridDecision::Current => GridAction::Unchanged,
+            GridDecision::Take(case) => GridAction::Write {
+                grid: grid.clone(),
+                case,
+                retract: current.map(grid_value_of),
+            },
+            GridDecision::KeepMdma => GridAction::KeepMdma {
+                rekordbox: grid.clone(),
+            },
+        },
         GridChoice::Conflict(copies) => GridAction::Conflict {
             copies: copies.len(),
         },
         GridChoice::Variable(copies) => copies
             .iter()
             .filter_map(|c| c.first_anchor_grid.as_ref())
-            .find(|g| plan_grid_update(g, current) == GridUpdate::Current)
+            .find(|g| current.is_some_and(|c| same_grid(c, g)))
             .map_or(GridAction::Nothing, |g| {
                 GridAction::RetractTruncation(g.clone())
             }),
     }
 }
 
-/// What enrich does with a track's beat grid.
-#[derive(Debug, PartialEq)]
-enum GridUpdate {
-    /// The projected grid is already the new one: write nothing.
-    Current,
-    /// Assert the new grid, first retracting the grid it supersedes (if any) so the
-    /// old one cannot resurface when the new one is later retracted. A retract only
-    /// cancels a grid from the same source, so grids of other sources stay.
-    Write { retract: Option<MusicValue> },
-}
-
-fn plan_grid_update(
-    new_grid: &MusicValue,
-    existing: Option<&library_ipc_client::BeatGridInfo>,
-) -> GridUpdate {
-    let MusicValue::BeatGrid {
-        first_beat_ms,
-        bpm,
-        beats_per_bar,
-    } = new_grid
-    else {
-        return GridUpdate::Write { retract: None };
-    };
-    match existing {
-        Some(old)
-            if old.first_beat_ms == *first_beat_ms
-                && old.bpm == *bpm
-                && old.beats_per_bar == *beats_per_bar =>
-        {
-            GridUpdate::Current
-        }
-        Some(old) => GridUpdate::Write {
-            retract: Some(MusicValue::BeatGrid {
-                first_beat_ms: old.first_beat_ms,
-                bpm: old.bpm,
-                beats_per_bar: old.beats_per_bar,
-            }),
-        },
-        None => GridUpdate::Write { retract: None },
-    }
-}
-
 /// What `--enrich` did, or with `--dry-run` would do, for one kind of fact. Every fact
-/// the import acts on lands in exactly one of the four. A track with no such fact (no
-/// TEMPO, only placeholder grids, no BPM, a BPM of 0) is in none: there is nothing to
-/// count.
+/// the import acts on lands in exactly one of the five. A track with no such fact (no
+/// TEMPO, no BPM, a BPM of 0) is in none: there is nothing to count.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Tally {
     /// Written (retracted, for a grid that was only the first anchor).
@@ -841,6 +963,8 @@ pub(crate) struct Tally {
     pub(crate) unchanged: usize,
     /// The rekordbox copies disagree: the library is left as it is.
     pub(crate) kept_local: usize,
+    /// A grid edited in MDMA after the last import: MDMA's stays, to be exported.
+    pub(crate) kept_mdma_edit: usize,
     /// A value that does not parse (a BPM or Tonality), or that the library would not
     /// read or accept: nothing was done.
     pub(crate) failed: usize,
@@ -878,20 +1002,42 @@ impl Tally {
     fn describe(&self, label: &str, dry_run: bool) -> String {
         let apply = if dry_run { "would apply" } else { "applied" };
         format!(
-            "  {label:<12} {apply} {}, unchanged {}, kept local {} (conflict), failed {}",
-            self.applied, self.unchanged, self.kept_local, self.failed
+            "  {label:<12} {apply} {}, unchanged {}, kept local {} (conflict), kept MDMA edit {}, \
+             failed {}",
+            self.applied, self.unchanged, self.kept_local, self.kept_mdma_edit, self.failed
         )
     }
 }
 
 /// The tallies of an `--enrich`, per kind of fact. Energy has its own report
 /// ([`rekordbox_exchange::EnergyReport`]); playlists have [`PlaylistTally`].
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct EnrichReport {
     pub(crate) bpm: Tally,
     pub(crate) key: Tally,
     pub(crate) beat_grid: Tally,
     pub(crate) memory_cues: Tally,
+    /// One entry per grid the import changed or kept: old to new first beat and bpm,
+    /// with why ([`describe_grid_change`]).
+    pub(crate) grid_changes: Vec<GridChange>,
+}
+
+/// A line of the import report about one grid, and the case that applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GridChange {
+    case: GridCase,
+    line: String,
+}
+
+impl GridChange {
+    /// Edited in both MDMA and rekordbox since the last import.
+    pub(crate) fn is_conflict(&self) -> bool {
+        self.case == GridCase::EditedInBoth
+    }
+
+    pub(crate) fn line(&self) -> &str {
+        &self.line
+    }
 }
 
 impl EnrichReport {
@@ -909,14 +1055,19 @@ impl EnrichReport {
         } else {
             format!("Enrich ({} fact(s) written):", self.applied())
         };
-        [
+        let mut lines = vec![
             head,
             self.bpm.describe("BPM", dry_run),
             self.key.describe("Key", dry_run),
             self.beat_grid.describe("Beat grid", dry_run),
-            self.memory_cues.describe("Memory cues", dry_run),
-        ]
-        .join("\n")
+        ];
+        lines.extend(
+            self.grid_changes
+                .iter()
+                .map(|change| format!("    grid: {}", change.line())),
+        );
+        lines.push(self.memory_cues.describe("Memory cues", dry_run));
+        lines.join("\n")
     }
 }
 
@@ -1006,6 +1157,7 @@ impl Enricher<'_> {
                 &mut grid_decided,
                 hash,
                 &grid_choices[hash],
+                last_import_grid(hash).as_ref(),
                 existing.and_then(|t| t.beat_grid.as_ref()),
             );
             self.track(rb_track, hash, existing, grid_action, &mut report);
@@ -1081,7 +1233,14 @@ impl Enricher<'_> {
             }
         }
 
-        self.beat_grid(hash, &who, existing, grid_action, &mut report.beat_grid);
+        self.beat_grid(
+            hash,
+            &who,
+            existing,
+            grid_action,
+            &mut report.beat_grid,
+            &mut report.grid_changes,
+        );
 
         // Guard: a cue that already exists identically in the projection is not written.
         let cues = rekordbox_roundtrip::cues_from_position_marks(&rb_track.position_marks);
@@ -1119,6 +1278,7 @@ impl Enricher<'_> {
         existing: Option<&TrackInfo>,
         grid_action: GridAction,
         tally: &mut Tally,
+        changes: &mut Vec<GridChange>,
     ) {
         let current = existing.and_then(|t| t.beat_grid.as_ref());
         match grid_action {
@@ -1153,33 +1313,56 @@ impl Enricher<'_> {
                     }
                 }
             }
-            GridAction::Write(new_grid) => match plan_grid_update(&new_grid, current) {
-                GridUpdate::Current => tally.unchanged += 1,
-                GridUpdate::Write { .. } if self.dry_run => {
+            GridAction::Unchanged => tally.unchanged += 1,
+            GridAction::KeepMdma { rekordbox } => {
+                tally.kept_mdma_edit += 1;
+                let change = GridChange {
+                    case: GridCase::EditedInMdma,
+                    line: describe_grid_change(who, GridCase::EditedInMdma, current, &rekordbox),
+                };
+                if self.dry_run {
+                    println!("[dry-run] Would keep MDMA's grid: {}", change.line());
+                }
+                changes.push(change);
+            }
+            GridAction::Write {
+                grid: new_grid,
+                case,
+                retract,
+            } => {
+                let change = GridChange {
+                    case,
+                    line: describe_grid_change(who, case, current, &new_grid),
+                };
+                if self.dry_run {
                     println!("[dry-run] Would write {new_grid:?} for {who}");
                     tally.applied += 1;
+                    changes.push(change);
+                    return;
                 }
-                GridUpdate::Write { retract } => {
-                    // Retract the superseded grid first, so it cannot resurface when
-                    // the new one is retracted later.
-                    let retracted = match retract {
-                        Some(old) => self
-                            .library
-                            .retract_fact_as(hash, old, &self.source)
-                            .map(|_| ()),
-                        None => Ok(()),
-                    };
-                    match retracted {
-                        Ok(()) => {
-                            self.write(tally, hash, "BeatGrid", "BeatGrid", who, new_grid);
-                        }
-                        Err(e) => {
-                            eprintln!("Failed to write BeatGrid for {who}: {e}");
-                            tally.failed += 1;
+                // Retract the superseded grid first, so it cannot resurface when the
+                // new one is retracted later.
+                let retracted = match retract {
+                    Some(old) => self
+                        .library
+                        .retract_fact_as(hash, old, &self.source)
+                        .map(|_| ()),
+                    None => Ok(()),
+                };
+                match retracted {
+                    Ok(()) => {
+                        let applied_before = tally.applied;
+                        self.write(tally, hash, "BeatGrid", "BeatGrid", who, new_grid);
+                        if tally.applied > applied_before {
+                            changes.push(change);
                         }
                     }
+                    Err(e) => {
+                        eprintln!("Failed to write BeatGrid for {who}: {e}");
+                        tally.failed += 1;
+                    }
                 }
-            },
+            }
         }
     }
 }
@@ -1288,8 +1471,8 @@ pub(crate) fn import(args: RekordboxImportArgs, ctx: &Ctx) -> Result<()> {
     );
     println!("Unmatched: {:3} tracks", summary.unmatched);
     println!(
-        "{} placeholder grids skipped, {} variable tempos, {} grid conflicts (no grid imported for those)",
-        summary.placeholder_grids, summary.variable_tempos, summary.grid_conflicts
+        "{} variable tempos, {} grid conflicts (no grid imported for those)",
+        summary.variable_tempos, summary.grid_conflicts
     );
     // The grid per library track: decided once, from all its rekordbox copies.
     let grid_choices = rekordbox_report::grid_choices(&results);
@@ -1339,13 +1522,12 @@ pub(crate) fn import(args: RekordboxImportArgs, ctx: &Ctx) -> Result<()> {
         std::fs::write(report_path, rekordbox_report::render_tsv(&report_data))
             .map_err(|e| eyre!("Failed to write report {}: {}", report_path.display(), e))?;
         println!(
-            "{} unmatched, {} ambiguous, {} weak, {} shared, {} placeholder grids, \
+            "{} unmatched, {} ambiguous, {} weak, {} shared, \
              {} variable tempos, {} grid conflicts \u{2192} report written to {}",
             summary.unmatched,
             summary.ambiguous,
             summary.weak,
             summary.shared,
-            summary.placeholder_grids,
             summary.variable_tempos,
             summary.grid_conflicts,
             report_path.display()
@@ -1542,6 +1724,18 @@ pub(crate) fn import(args: RekordboxImportArgs, ctx: &Ctx) -> Result<()> {
 
         // What was written (or, with --dry-run, would be), per kind of fact.
         println!("{}", report.summary(dry_run));
+        let grid_conflicts: Vec<&GridChange> = report
+            .grid_changes
+            .iter()
+            .filter(|c| c.is_conflict())
+            .collect();
+        if !grid_conflicts.is_empty() {
+            eprintln!();
+            eprintln!("Grid conflicts (rekordbox taken):");
+            for conflict in grid_conflicts {
+                eprintln!("{}", conflict.line());
+            }
+        }
 
         // Rating ↔ energy (ADR-034): stdout gets the summary, stderr the conflicts.
         if let Some(energy) = energy {
@@ -1978,19 +2172,171 @@ mod tests {
         let choice = GridChoice::Write(grid_value(1_000));
 
         // Two rekordbox copies of library track `one`: only the first acts.
+        let write = super::GridAction::Write {
+            grid: grid_value(1_000),
+            case: super::GridCase::New,
+            retract: None,
+        };
         assert_eq!(
-            super::plan_grid_action(&mut decided, &one, &choice, None),
-            super::GridAction::Write(grid_value(1_000))
+            super::plan_grid_action(&mut decided, &one, &choice, None, None),
+            write
         );
         assert_eq!(
-            super::plan_grid_action(&mut decided, &one, &choice, None),
+            super::plan_grid_action(&mut decided, &one, &choice, None, None),
             super::GridAction::Nothing,
             "the second copy of the same library track does nothing"
         );
         // Another library track is decided on its own.
         assert_eq!(
-            super::plan_grid_action(&mut decided, &two, &choice, None),
-            super::GridAction::Write(grid_value(1_000))
+            super::plan_grid_action(&mut decided, &two, &choice, None, None),
+            write
+        );
+    }
+
+    // ── the three-way rule: rekordbox is the source of truth for grids ───────────
+
+    use super::{GridAction, GridCase, GridDecision};
+
+    fn decide(base: Option<u32>, mdma: Option<u32>, rekordbox: u32) -> GridDecision {
+        super::decide_grid(
+            base.map(grid_info).as_ref(),
+            mdma.map(grid_info).as_ref(),
+            &grid_value(rekordbox),
+        )
+    }
+
+    /// The rekordbox grid at 0.000 replaces MDMA's stale 156 ms grid; with no
+    /// rekordbox-origin grid on record MDMA's counts as unedited.
+    #[test]
+    fn a_rekordbox_grid_at_zero_replaces_a_stale_mdma_grid() {
+        assert_eq!(
+            decide(None, Some(156), 0),
+            GridDecision::Take(GridCase::NoEarlierImport)
+        );
+        let one = hash_of('a');
+        let mut decided = std::collections::HashSet::new();
+        assert_eq!(
+            super::plan_grid_action(
+                &mut decided,
+                &one,
+                &GridChoice::Write(grid_value(0)),
+                None,
+                Some(&grid_info(156))
+            ),
+            GridAction::Write {
+                grid: grid_value(0),
+                case: GridCase::NoEarlierImport,
+                retract: Some(grid_value(156))
+            }
+        );
+    }
+
+    #[test]
+    fn an_equal_grid_writes_nothing() {
+        assert_eq!(decide(None, Some(156), 156), GridDecision::Current);
+        assert_eq!(decide(Some(156), Some(156), 156), GridDecision::Current);
+        let one = hash_of('a');
+        let mut decided = std::collections::HashSet::new();
+        assert_eq!(
+            super::plan_grid_action(
+                &mut decided,
+                &one,
+                &GridChoice::Write(grid_value(156)),
+                None,
+                Some(&grid_info(156))
+            ),
+            GridAction::Unchanged
+        );
+    }
+
+    #[test]
+    fn no_mdma_grid_takes_rekordboxs() {
+        assert_eq!(decide(None, None, 0), GridDecision::Take(GridCase::New));
+    }
+
+    /// Case 1: MDMA unchanged since the last import, rekordbox differs.
+    #[test]
+    fn edited_in_rekordbox_takes_rekordboxs_grid() {
+        assert_eq!(
+            decide(Some(156), Some(156), 0),
+            GridDecision::Take(GridCase::EditedInRekordbox)
+        );
+    }
+
+    /// Case 2: MDMA edited after the last import, rekordbox still what was imported.
+    #[test]
+    fn edited_in_mdma_keeps_mdmas_grid_and_reports_it() {
+        assert_eq!(decide(Some(156), Some(300), 156), GridDecision::KeepMdma);
+        let one = hash_of('a');
+        let mut decided = std::collections::HashSet::new();
+        assert_eq!(
+            super::plan_grid_action(
+                &mut decided,
+                &one,
+                &GridChoice::Write(grid_value(156)),
+                Some(&grid_info(156)),
+                Some(&grid_info(300))
+            ),
+            GridAction::KeepMdma {
+                rekordbox: grid_value(156)
+            }
+        );
+        let line = super::describe_grid_change(
+            "A - T",
+            GridCase::EditedInMdma,
+            Some(&grid_info(300)),
+            &grid_value(156),
+        );
+        assert!(
+            line.contains("edited in MDMA after the last import; will be exported to rekordbox"),
+            "{line}"
+        );
+    }
+
+    /// Case 3: both changed since the last import: a conflict, rekordbox wins, said so.
+    #[test]
+    fn edited_in_both_takes_rekordboxs_grid_and_says_so() {
+        assert_eq!(
+            decide(Some(156), Some(300), 0),
+            GridDecision::Take(GridCase::EditedInBoth)
+        );
+        let line = super::describe_grid_change(
+            "A - T",
+            GridCase::EditedInBoth,
+            Some(&grid_info(300)),
+            &grid_value(0),
+        );
+        assert!(
+            line.starts_with("conflict: A - T: edited in both since the last import"),
+            "{line}"
+        );
+        assert!(line.contains("rekordbox has first beat 0 ms"), "{line}");
+        assert!(line.contains("MDMA has first beat 300 ms"), "{line}");
+        assert!(line.contains("fact log"), "{line}");
+    }
+
+    /// Case 4: nothing edited in MDMA (no rekordbox-origin grid yet: the old August
+    /// imports): rekordbox wins.
+    #[test]
+    fn with_no_rekordbox_origin_grid_mdma_counts_as_unedited() {
+        assert_eq!(
+            decide(None, Some(300), 0),
+            GridDecision::Take(GridCase::NoEarlierImport)
+        );
+    }
+
+    #[test]
+    fn a_changed_grid_is_listed_old_to_new_with_first_beat_and_bpm() {
+        let line = super::describe_grid_change(
+            "Public Enemy - Fight",
+            GridCase::NoEarlierImport,
+            Some(&grid_info(156)),
+            &grid_value(0),
+        );
+        assert_eq!(
+            line,
+            "Public Enemy - Fight: first beat 156 ms, 120.00 bpm, 4/bar \u{2192} first beat \
+             0 ms, 120.00 bpm, 4/bar (rekordbox is the source of truth)"
         );
     }
 
@@ -2001,11 +2347,11 @@ mod tests {
         let choice = GridChoice::Conflict(vec![&a, &b]);
         let mut decided = std::collections::HashSet::new();
         assert_eq!(
-            super::plan_grid_action(&mut decided, &one, &choice, None),
+            super::plan_grid_action(&mut decided, &one, &choice, None, None),
             super::GridAction::Conflict { copies: 2 }
         );
         assert_eq!(
-            super::plan_grid_action(&mut decided, &one, &choice, None),
+            super::plan_grid_action(&mut decided, &one, &choice, None, None),
             super::GridAction::Nothing
         );
     }
@@ -2019,6 +2365,7 @@ mod tests {
                 &mut decided,
                 &one,
                 &GridChoice::Keep,
+                None,
                 Some(&grid_info(1_000))
             ),
             super::GridAction::Nothing
@@ -2043,44 +2390,56 @@ mod tests {
         // The library has the truncated grid an earlier import wrote: it goes.
         let mut decided = std::collections::HashSet::new();
         assert_eq!(
-            super::plan_grid_action(&mut decided, &one, &choice, Some(&grid_info(1_000))),
+            super::plan_grid_action(&mut decided, &one, &choice, None, Some(&grid_info(1_000))),
             super::GridAction::RetractTruncation(grid_value(1_000))
         );
         // A different library grid (corrected by hand, or another source) stays.
         let mut decided = std::collections::HashSet::new();
         assert_eq!(
-            super::plan_grid_action(&mut decided, &one, &choice, Some(&grid_info(2_500))),
+            super::plan_grid_action(&mut decided, &one, &choice, None, Some(&grid_info(2_500))),
             super::GridAction::Nothing
         );
         // No library grid: nothing to retract.
         let mut decided = std::collections::HashSet::new();
         assert_eq!(
-            super::plan_grid_action(&mut decided, &one, &choice, None),
+            super::plan_grid_action(&mut decided, &one, &choice, None, None),
             super::GridAction::Nothing
         );
     }
 
     #[test]
     fn a_first_grid_is_written_without_a_retract() {
+        let mut decided = std::collections::HashSet::new();
         assert_eq!(
-            super::plan_grid_update(&grid_value(1_000), None),
-            super::GridUpdate::Write { retract: None }
-        );
-    }
-
-    #[test]
-    fn an_identical_grid_is_current() {
-        assert_eq!(
-            super::plan_grid_update(&grid_value(1_000), Some(&grid_info(1_000))),
-            super::GridUpdate::Current
+            super::plan_grid_action(
+                &mut decided,
+                &hash_of('a'),
+                &GridChoice::Write(grid_value(1_000)),
+                None,
+                None
+            ),
+            GridAction::Write {
+                grid: grid_value(1_000),
+                case: GridCase::New,
+                retract: None
+            }
         );
     }
 
     #[test]
     fn a_corrected_grid_retracts_the_superseded_one() {
+        let mut decided = std::collections::HashSet::new();
         assert_eq!(
-            super::plan_grid_update(&grid_value(2_500), Some(&grid_info(1_000))),
-            super::GridUpdate::Write {
+            super::plan_grid_action(
+                &mut decided,
+                &hash_of('a'),
+                &GridChoice::Write(grid_value(2_500)),
+                None,
+                Some(&grid_info(1_000))
+            ),
+            GridAction::Write {
+                grid: grid_value(2_500),
+                case: GridCase::NoEarlierImport,
                 retract: Some(grid_value(1_000))
             }
         );
@@ -2593,9 +2952,54 @@ mod enrich_tests {
                 key: tally(1, 0),
                 beat_grid: tally(1, 0),
                 memory_cues: tally(1, 0),
+                grid_changes: vec![GridChange {
+                    case: GridCase::New,
+                    line: "Someone - Sunrise: no grid \u{2192} first beat 500 ms, 128.00 bpm, \
+                           4/bar (no grid in MDMA)"
+                        .to_string()
+                }],
             }
         );
         assert_eq!(report.applied(), lib.writes());
+    }
+
+    /// A rekordbox grid at 0.000 replaces MDMA's 156 ms grid, and the report lists it.
+    #[test]
+    fn a_grid_at_zero_replaces_mdmas_and_the_report_lists_the_change() {
+        let lib = FakeLibrary::new();
+        lib.enrich(&[rb("Someone", 156)], false);
+        let before = lib.writes();
+
+        let report = lib.enrich(&[rb("Someone", 0)], false);
+        assert_eq!(report.beat_grid, tally(1, 0));
+        assert_eq!(lib.writes() - before, 2, "one retract, one write");
+        assert_eq!(
+            report.grid_changes,
+            vec![GridChange {
+                case: GridCase::NoEarlierImport,
+                line: "Someone - Sunrise: first beat 156 ms, 128.00 bpm, 4/bar \u{2192} first \
+                       beat 0 ms, 128.00 bpm, 4/bar (rekordbox is the source of truth)"
+                    .to_string()
+            }]
+        );
+        let summary = report.summary(false);
+        assert!(
+            summary.contains("    grid: Someone - Sunrise: first beat 156 ms"),
+            "{summary}"
+        );
+
+        // The same XML again: equal grid, nothing written, nothing listed.
+        let again = lib.enrich(&[rb("Someone", 0)], false);
+        assert_eq!(again.beat_grid, tally(0, 1));
+        assert!(again.grid_changes.is_empty());
+    }
+
+    #[test]
+    fn a_dry_run_lists_the_grid_changes_too() {
+        let lib = FakeLibrary::new();
+        lib.enrich(&[rb("Someone", 156)], false);
+        let report = lib.enrich(&[rb("Someone", 0)], true);
+        assert_eq!(report.grid_changes.len(), 1);
     }
 
     #[test]
@@ -2615,6 +3019,7 @@ mod enrich_tests {
                 key: tally(0, 1),
                 beat_grid: tally(0, 1),
                 memory_cues: tally(0, 1),
+                grid_changes: vec![],
             }
         );
     }
@@ -2728,7 +3133,8 @@ mod enrich_tests {
         );
         assert!(
             summary.contains(
-                "BPM          applied 3, unchanged 120, kept local 0 (conflict), failed 0"
+                "BPM          applied 3, unchanged 120, kept local 0 (conflict), kept MDMA edit 0, \
+                 failed 0"
             ),
             "{summary}"
         );
