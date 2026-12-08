@@ -1,0 +1,145 @@
+# ADR-054: Waveforms in the MDMA UI: a fine spectrum per track and per-node display profiles
+
+## Status
+
+Proposed, 2026-12-08. Points marked **Decided** are Joakim's (2026-12-08); the rest is the architect's proposal. ADR-053 (tolerant fact readers) is assumed for §4.2, with a fallback.
+
+- **Supersedes these parts of ADR-036,** none of them implemented: §2 (the `.wfm` store), §4.2 (the waveform step), §6.1–6.2 (IPC `Waveform` and `GET /api/tracks/:hash/waveform`) and its "Future: mixer-matched band profiles" section.
+- **Keeps** ADR-036 §1 and its 2026-12-06 amendment: the envelope (`components/waveform::EnvelopeBuilder`: 150/s, peak, low/mid/high at 200 Hz / 2.5 kHz, rms), `mdma-waveform-envelope` v1 (`mdma waveform analyse`) and ADR-045's export-time envelope. **Decided: the CDJ/rekordbox export keeps exactly this.**
+- **Needs first:** ADR-036 §7 (no invented sample rate; `audio_decoder/src/lib.rs` still has `unwrap_or(44100)`) and the identity worker lane of ADR-013 (amendment 2026-12-07 §1).
+- **Related:** ADR-010 (AudioHash), ADR-035 and ADR-053 (service facts), ADR-040 (Rust view models), ADR-042 (cover store pattern), ADR-049 (console host), ADR-051 (reconvert on the same lane).
+
+## Context
+
+- **What Joakim wants (Decided):** waveforms in the console first, later in the TUI and as the scrolling waveform of the beatgrid editor; coloured like a mixer's EQ, 3 or 4 bands with custom crossovers and filter curves, modelled on real mixers.
+- **The envelope can't do this:** three fixed bands with 2nd-order Butterworth edges at 200 Hz and 2.5 kHz.
+- **Option 2 (Decided):** once per track, compute a fine spectrum (about 24–32 narrow bands, as energy, at waveform time resolution). A display **profile** is a weighting table that maps the narrow bands onto 3 or 4 display bands, so switching profiles is instant and nothing is recomputed. **Profiles are per node (Decided).**
+- **What exists:** the console serves per-track data from IPC and reads cover files from `/music/covers` itself (ADR-042), only the library removes files; domain logic lives in Rust view models (ADR-040); per-device preferences live in `localStorage`; there is no node-wide settings store; no FFT crate is in the workspace.
+
+## Decision
+
+### 1. The spectrum
+
+1. **Band layout: 28 ISO third-octave bands, 31.5 Hz to 16 kHz.** Centres `fc(n) = 1000 · 10^(n/10)` for n = −15..=12, labelled with the ISO nominal values; edges `fc · 10^(±1/20)`. The outer bands are open (band 0 = everything below 35.5 Hz, band 27 = everything above 14.1 kHz), so the bands add up to roughly the whole signal. The table is a `const` in `components/waveform::spectrum`, fixed by the format version. A band at or above `0.45 · rate` is zero, a straddling one is capped like the envelope's filters; the layout never depends on the rate.
+2. **Filter design: a biquad bank, not an STFT.**
+   - Each inner band is a 4th-order Butterworth band-pass (two RBJ sections in f64, from `filter.rs`, which gains a band-pass kind); every channel is filtered on its own.
+   - **Why not an STFT:** third-octave resolution in the bass needs a ~93 ms window, which smears a kick over ~14 columns; the beatgrid editor needs transients. A bank is constant-Q, reuses existing code, and adds no FFT dependency.
+   - **Group delay is compensated:** each band plane is shifted earlier by `round(group_delay(fc) · 150)` entries (about 20 ms at 63 Hz), fixed by the version.
+   - **CPU, gated by measurement:** a multirate tree (each octave's bands at that octave's decimated rate, down to rate/16) costs about 2.3× less than the plain bank. W1 builds the plain bank first as the test oracle; the multirate bank must match it within 1 dB per band (steady sines, pink noise). **v1 ships the multirate bank unless W1's Pi 5 timing shows the plain bank at ≤ 2 s per 6-minute 44.1 kHz track**, decided before v1 reaches prod.
+3. **Values per entry (29 bytes):**
+   - `peak`: the largest `|x|` over every sample of every channel in the window, `round(clamp(peak, 0, 1) · 255)` (the envelope's peak; the waveform's height);
+   - `band[0..28]`: the band's energy (mean of `y²` over the window, all channels; 0 dB = a full-scale square), `code = clamp(round(2 · 10·log10(ms)) + 255, 0, 255)`, so `dB = (code − 255) / 2`: 0.5 dB steps from −127 to 0 dBFS, code 0 = silence.
+   - No RMS plane: the total energy is the sum of the bands.
+4. **Time resolution: 150 entries a second,** with the envelope's windows and counts (`ceil(frames·150/rate)`), so the editor lines up with the envelope and cdj-media. No stored pyramid: coarser levels are made per tile request (§4.6) and cached.
+
+### 2. Storage
+
+1. **A file per track, not facts:** about 1.6 MB per track (25× ADR-035's 64 KiB cap). Path `<music_dir>/spectra/v1/<audiohash hex>.mdsp`, keyed by AudioHash (a retag keeps the file; a re-encode or ADR-051 reconvert makes a new key, computed once on that ingest item).
+2. **Format** (little-endian): magic `MDSP`, version `1`, band count `28`, entry size `29`, reserved, entries per second `150`, reserved, sample rate (u32), entry count `L` (u32), frames (u64, after gapless trim), then `29·L` bytes entry-major (`peak, band[0..28]`). Entry-major because a time range is one contiguous read and the browser weights all bands of a column together. The file must be exactly `28 + 29·L` bytes; a reader rejects any mismatch and treats it as absent. Written as `.tmp` then renamed.
+3. **Computed on the identity worker's lane** (ADR-013 amendment §1, shared with ADR-051): every ingest item computes the spectrum after its identity facts when the track has an AudioHash and the file is absent or invalid; nice 19, idle IO, `drop_page_cache`, one thread, the duty-cycle sleep that follows the playback probe (3× while a deck plays, 1× when idle), waiting while the conversion worker holds a job. The decoder is `audio_decoder::AudioSource` (playback's own, with gapless trim), so time zero matches cues and grids. It writes a file, not facts, so it needs no `retire_gate`.
+4. **Backfill: explicit, not part of `dedup --deep`.** `IdentityBackfillScope.include_spectrum` (`serde(default)`), CLI `mdma library identity backfill --spectrum`; a run plans tracks whose current-version file is absent or invalid, so running it again resumes. **Settings → Waveforms has "Compute missing waveforms"**, which starts the same run and shows its progress. Nothing library-wide runs at startup (ADR-012).
+5. **Invalidation and GC:** any change to bands, filters, compensation, quantisation, rate or layout is a new version (`spectra/v2/`, header 2); readers read only their own version. GC at the end of every explicit backfill removes files no indexed track carries and stale `.tmp` files. A missing spectrum never gates anything; the console then draws no waveform.
+
+### 3. The profile model
+
+1. **A profile** has an `id` (slug), a `name`, a `style` (`layered` or `blended`, §5), a `normalise` (`partition` or `independent`) and 2–4 display bands. Each band has a `name`, a `colour` (`#rrggbb`) and **one shape**:
+
+   | Shape | Parameters | Power response |
+   |---|---|---|
+   | `low_pass` | `corner_hz`, `slope` | low band of a partition, or a shelf's kill |
+   | `high_pass` | `corner_hz`, `slope` | high band, or a shelf's kill |
+   | `band_pass` | `low_hz`, `high_hz`, `slope` | `high_pass(low) · low_pass(high)` |
+   | `bell` | `centre_hz`, `q` | `1 / (1 + q²(f/fc − fc/f)²)`, 1 at the centre |
+
+   `slope` is a closed enum: `bw6`, `bw12`, `bw18`, `bw24` (Butterworth) and `lr12`, `lr24` (Linkwitz–Riley, −6 dB at the corner). No shelf shape: a shelf's region is modelled by its kill filter at the turning point. Bells model EQs whose mids are bells (the Xone:92).
+2. **Weights** are computed in Rust in a new pure component, `components/waveform_profile`: `w[d][b]` = the mean of `|H_d(f)|²` over 16 log-spaced points inside narrow band b. `partition` divides each narrow band's weights by their sum over the display bands (energy shared out, total kept); `independent` keeps the raw responses (overlapping bells overlap as on the mixer). The component also validates profiles (ascending frequencies, 20 Hz–20 kHz, 0.1 ≤ q ≤ 10, 2–4 bands, unique ids). **Profiles are stored as definitions, never as weights.**
+3. **Ready-made profiles** (built in, read-only, copyable). Sources: Allen & Heath and Pioneer DJ user guides and spec sheets (2026-12-08 research). Where a manual gives no crossover or slope, the edges are inferred and marked.
+
+   | id | Name | Bands | Source and notes |
+   |---|---|---|---|
+   | `cdj-3` | 3-band (CDJ-like) | `low_pass 200 bw12`, `band_pass 200–2500 bw12`, `high_pass 2500 bw12`; `independent` | The envelope's own filters. **The default active profile.** |
+   | `xone-92` | Xone:92 4-band | LO `low_pass 265 bw12`, LM `band_pass 265–760 bw12`, HM `band_pass 760–2100 bw12`, HI `high_pass 2100 bw12`; `partition` | A&H: LO shelf 220 Hz, LM bell 320 Hz, HM bell 1.8 kHz, HI shelf 2.4 kHz; LO/HI +6/−∞ (12 dB/oct kill), mids +6/−30. Edges = geometric midpoints (inferred). Mk1, Mk2, LE identical. |
+   | `xone-92-eq` | Xone:92 EQ (bells) | LO `low_pass 220 bw12`, LM `bell 320 q=Q_LM`, HM `bell 1800 q=Q_HM`, HI `high_pass 2400 bw12`; `independent` | The EQ itself. **Q not published**: placeholder about 0.7 (the cut's wide Q), to be measured or tuned by eye. |
+   | `xone-24` | Xone:24 / 24C 3-band | `low_pass 500 lr24`, `band_pass 500–3500 lr24`, `high_pass 3500 lr24`; `partition` | A&H: isolator, LF < 500 Hz, MF 1.1 kHz, HF > 3.5 kHz, +6/total kill (−75 dB). Slope not stated; 24 dB/oct from A&H's DB-series isolator (inferred). |
+   | `xone-24-4` | Xone:24 4-colour | 500 / 1100 / 3500 Hz, `lr24`; `partition` | The 24's split with the mid divided at its stated 1.1 kHz (inferred). |
+   | `xone-23` | Xone:23 / 23C (assumed = Xone:24) | as `xone-24` | **Joakim: assume the 23 matches the 24.** A&H publishes no 23/23C/22 frequencies; the 23C guide says "3-band kill-type isolator". Across Xone isolators the mid is consistently 1.0–1.2 kHz and the high 3.5–3.8 kHz; the low varies (120–500 Hz), so the low split is the least certain. |
+   | `xone-px5` | Xone:PX5 3-band | `low_pass 400 lr24`, `band_pass 400–3500 lr24`, `high_pass 3500 lr24`; `partition` | A&H: isolator, LF 400 Hz, MF 1.2 kHz, HF 3.5 kHz, total kill (−75 dB). |
+   | `pioneer-classic` | Pioneer DJM-900NXS / 2000 / 2000NXS 3-band | `low_pass 250 lr24`, `band_pass 250–3500 lr24`, `high_pass 3500 lr24`; `partition` | Pioneer publishes only reference points (LOW 70 Hz, MID 1 kHz, HI 13 kHz, −26/+6 EQ; isolator −∞/+6 per press). Edges = geometric means (inferred). The 900NXS2 and A9 ("redesigned EQ curve", reference points outside the bands) use this too until measured. |
+   | `pioneer-v10` | Pioneer DJM-V10 4-band | LOW `low_pass 250 lr24`, LOW MID `band_pass 250–700 lr24`, HI MID `band_pass 700–2000 lr24`, HI `high_pass 2000 lr24`; `partition` | Pioneer: HI −∞/+6 (2 kHz), HI MID −26/+6 (1.2 kHz), LOW MID −26/+6 (400 Hz), LOW −∞/+6 (200 Hz). Edges inferred (700 Hz ≈ √(400·1200)). |
+
+   On file, not shipped in v1: Xone:96 (LO 180, LO MID 350, HI MID 1.1k, HI 3k), Xone:43 isolator (310 Hz / 1 kHz / 3.8 kHz), Xone:3D isolator (120 Hz / 1.2 kHz / 10 kHz), Xone:62 and Xone:32 (asymmetric EQs, not isolators).
+4. **Measuring a mixer** (proposed follow-up): a sine sweep through a channel, recorded (MDMA capture or a recorder), flat and with each band killed in turn, gives the real crossovers and slopes. This replaces the inferred edges and placeholder Qs, starting with the Xone:23's low split and the Xone:92's bell Qs.
+5. **Custom profiles:** a copy of any built-in, edited in Settings.
+
+### 4. Per node: storage, editing and serving
+
+1. **One active profile per node (Decided).** Every browser and, later, the TUI on that node draw with it. A per-device override is an open question.
+2. **Profiles are facts on the node's subject**, as dotted service fact kinds (ADR-053, ADR-035), written through the library: `console.waveform_profile` (a definition keyed by its id; a retract removes it) and `console.waveform_profile_active` (the active id). They survive a reprovision with the fact log, replicas carry them to the TUI and CLI, and their provenance is kept. **Fallback** if ADR-053 can't hold a node subject: a console-owned `<music_dir>/settings/waveform-profiles.json`, written atomically, behind the same API. Built-ins are code, never facts; an active id that names a missing profile falls back to `cdj-3`.
+3. **API** (refusals are error statuses, never 200):
+   - `GET /api/waveform/profiles` → `{active, bands: [{centre_hz, low_hz, high_hz}], profiles: [{id, name, builtin, style, normalise, bands, weights: [[f32; 28]; n]}]}`; weights computed on the server (ADR-040);
+   - `PUT /api/waveform/profiles/:id` saves a custom profile (422 invalid, with the error; 409 for a built-in id);
+   - `DELETE /api/waveform/profiles/:id` (409 for a built-in or the active profile);
+   - `PUT /api/waveform/active {id}` (422 for an unknown id).
+4. **Settings → Waveforms** (a built-in Settings entry): the profile list and active selector, the custom editor (shape, frequency, slope or Q, colour), a live plot of each band's weight curve over the 28 bands with a preview on a recent track, and "Compute missing waveforms".
+5. **Weighting happens in the browser, with server-computed weights:** a column is 28×4 multiply-adds; switching profiles is instant and costs no network. Server-side weighting would send 6× less data but refetch every tile on each switch.
+6. **Spectrum routes** (console, in-process reads, the ADR-042 pattern):
+   - `TrackInfo` gains `audio: Option<AudioHash>` (`serde(default)`, additive); the view model gets `spectrum_url` (`/spectra/v1/<hex>`) or null.
+   - `GET /spectra/v1/<hex>/meta` → `{version, per_second, sample_rate, frames, entries, tile_entries: 4096, levels: [...]}`.
+   - `GET /spectra/v1/<hex>/<level>/<tile>` → `application/octet-stream`, `29 · n` bytes entry-major. Levels 0..=8: level k has `150/2^k` entries a second (peak = maximum, band = mean of linear energy, re-encoded); a tile holds 4096 entries.
+   - Both routes: `Cache-Control: public, max-age=31536000, immutable` (the URL holds the AudioHash and the version). 404 when there is no file, 400 for a malformed hex or level, 404 past the end.
+   - Payloads for a 6-minute track: phone overview (level 6) ~24 KB, desktop overview (level 4) ~98 KB, one editor tile (level 0, 27 s) ~119 KB, whole track native ~1.57 MB.
+   - **TUI (later):** `LibraryRequest::SpectrumTile {audio, level, tile}` through the gateway, the same reader function.
+
+### 5. Display
+
+- **Canvas 2D**, not WebGL. A 256-entry table decodes codes to linear energy; display band energy `E_d = Σ w[d][b] · E_b`; height = `peak · H`.
+- **`layered`** (default for 4 bands): bands drawn low to high, back to front, each with height `H · min(peak, √2 · √E_d)`.
+- **`blended`** (CDJ/Serato look): one shape of height `peak · H`, coloured by the band colours mixed in proportion to `√E_d`.
+- Colours belong to the profile; the theme changes only the background.
+- Each tile is rendered once per profile and level into an offscreen canvas; scrolling is `drawImage` plus a translate; a profile switch re-renders the visible tiles only (~170k multiply-adds for a 1500-column view, under 2 ms on a phone). Cues and bars from `/api/tracks/:hash/timeline` are drawn on top. The JS stays a thin view under the console's budget (ADR-040).
+
+### 6. Accuracy
+
+The display is an **energy sum** over third-octave bands weighted by an idealised power response, not a mixer filter applied to the audio: the spectrum inside each band is treated as flat, phase and overlapping summation are ignored, band-pass skirts leak by a few dB, and group delay is compensated at band centres only. It is good for the eye, not a measurement. The CDJ export never uses it.
+
+### 7. Cost (estimates; W1 and W3 measure on a Pi 5)
+
+- Per 6-minute 44.1 kHz stereo track: decode 1.5–4 s, plus multirate bank 1.2–2.3 s (plain 2.7–5.3 s): about 3–6 s in total. Hi-res tracks about twice that.
+- Storage: 4.35 KB/s, about 1.57 MB per 6 minutes; about 1.5 GB for today's ~900 tracks, about 17 GB for 10,000 tracks.
+- Backfill of 10,000 tracks: about 12.5 h of one core, about 25 h of wall time when idle, about 50 h while playing.
+- Ingest adds about 5 s of background work per track.
+
+### 8. Slices
+
+| Slice | What | Depends on |
+|---|---|---|
+| W1a | `waveform::spectrum` band table and format constants | — |
+| W1 | `SpectrumBuilder` (plain bank as oracle, multirate bank, group-delay shift, quantisation, `.mdsp` read/write, `level_tile`), timing test; **the multirate gate is decided here** | W1a |
+| W2 | `components/waveform_profile`: model, validation, weights, built-ins, fact codec | W1a (parallel with W1) |
+| W3 | Library: spectrum step on the identity worker, store, GC, `TrackInfo.audio`, CLI `--spectrum`; Pi measurement | W1, ADR-036 §7, the identity worker |
+| W4 | Console spectrum routes, `spectrum_url`, `api.d.ts` | W1; `TrackInfo.audio` (stubbable) |
+| W5 | Profiles: node facts (or the fallback file), `/api/waveform/*`, Settings → Waveforms | W2; ADR-053; W3 for the button |
+| W6 | Console overview waveform: renderer, tile cache, `layered`/`blended`, cues on top | W4; W5 for switching |
+| W7 | Scrolling waveform for the beatgrid editor | W6 |
+| W8 | TUI spectrum tiles and a terminal renderer | W3, W2 |
+| M1 | Mixer measurement tool (sweep, record, fit crossovers/slopes/Q) | — (independent) |
+
+No lockstep release is needed: the new fields are additive and every route and request is new.
+
+## Alternatives considered
+
+- **Compute a stored waveform per profile** (option 1, ADR-036's sketch): every new or edited profile means a library-wide recompute. Rejected.
+- **An FFT in the browser from the audio:** streams decoded audio per view, costs phone CPU and battery, and adds a second decoder with a different time zero. Rejected.
+- **Store only the 3-band envelope:** can't show 4 bands or other crossovers. Rejected.
+- **An STFT bank:** smears the bass in time. Rejected.
+- **A stored pyramid, or planar layout:** doubles storage, or breaks contiguous tile reads. Rejected.
+- **Band planes at 75/s** (half the storage): not chosen; a cheap v2 if disk space bites.
+- **Weighting on the server:** smaller, but refetches on every switch. Rejected.
+- **Spectra as facts:** too big for facts and replicas. Rejected.
+
+## Open questions
+
+1. Can ADR-053's dotted service facts live on a node subject, or does W5 use the fallback file?
+2. A per-device profile override on top of the node's?
+3. The Xone:92 bell Qs and the inferred isolator slopes and edges (Xone:23 low split, Pioneer): measure (M1) or tune by eye.
+4. Does the layered height rule (`√2 · RMS`, clamped to the peak) look right next to rekordbox? Tune in W6 (display only, no version bump).
