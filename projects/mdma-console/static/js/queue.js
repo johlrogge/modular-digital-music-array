@@ -4,11 +4,11 @@
 // Every edit goes through actions.editQueue(expect, next, label) where `expect` is the snapshot the
 // rendered rows were built from and `next` is computed with logic.js by INDEX (the same track may
 // be queued twice). Nothing here touches playback.
-import { moveToNext, removeAt, reorder, isIdle, trackTitle, coverUrlOf } from "./logic.js";
+import { moveToNext, removeAt, reorder, isIdle, trackTitle, coverUrlOf, placeholderTrack } from "./logic.js";
 import { art } from "./art.js";
-import { $, $$, actions, confirmDlg, enc, h, icon, on, onView, openMenu, plural, route, store } from "./core.js";
-import { subOf } from "./format.js";
-import { swipe, dragList } from "./lists.js";
+import { $$, actions, confirmDlg, h, icon, on, onView, plural, route, store } from "./core.js";
+import { trackList } from "./trackList.js";
+import { reorderAllowed } from "./trackListLogic.js";
 import { narrowedView, matchSet, clearNarrowing } from "./narrow.js";
 
 const KEY = "queue"; // the Up next view's key in store.nb
@@ -22,47 +22,49 @@ function edit(snap, next, label) {
   return actions.editQueue(snap, next, label);
 }
 
+/** Remove the row of `snap` at index `i`. */
 function removeRow(snap, i) {
   const t = meta(snap[i]);
   return edit(snap, removeAt(snap, i), 'Removed "' + titleOf(t) + '"');
-}
-
-function rowMenu(anchor, snap, i) {
-  const t = meta(snap[i]);
-  const items = [];
-  if (i > 0) items.push(["next-up", "Move to next", () => edit(snap, moveToNext(snap, i), 'Moved "' + titleOf(t) + '" to next')]);
-  items.push(["trash", "Remove from Up next", () => removeRow(snap, i)]);
-  if (t && t.album) {
-    items.push("-", ["disc", "Go to album", () => (location.hash = "#/album/" + enc(t.album))]);
-  }
-  openMenu(anchor, items, [titleOf(t), t && t.artist ? t.artist : ""]);
 }
 
 function trackArt(t) {
   return art(t ? t.album || t.title || "?" : "?", { cover: t ? coverUrlOf(t) : null });
 }
 
-/** One row of `snap`. `drag`: the drag scope of its box (dragList), or null while reordering is off. */
-function queueRow(snap, i, drag) {
-  const hash = snap[i];
-  const t = meta(hash);
-  const more = h("button", { class: "icon-btn", "aria-label": "Actions for " + titleOf(t) }, [icon("more", "sm")]);
-  more.addEventListener("click", (e) => {
-    e.stopPropagation();
-    rowMenu(more, snap, i);
-  });
-  const row = h("div", { class: "qrow", "data-i": i }, [
-    h("span", { class: "handle", "aria-hidden": "true" }, [icon("drag", "sm")]),
-    trackArt(t),
-    h("div", { style: "min-width:0" }, [h("div", { class: "t", text: titleOf(t) }), h("div", { class: "m", text: subOf(t) })]),
-    more,
-  ]);
-  if (drag) {
-    drag.item(row, i,(from, to) => edit(snap, reorder(snap, from, to), 'Moved "' + titleOf(meta(snap[from])) + '"'));
-  }
-  // Swipe left past the threshold removes the row (Undo comes with the edit). Short swipes snap back.
-  swipe(row, { dir: "left", threshold: 90, max: 160, onCommit: () => removeRow(snap, i) });
-  return row;
+/**
+ * The Up next rows as tracks, each carrying `at`, its index in `snap`: a queue may hold a track
+ * twice, and a filtered list lacks some, so every edit goes by that index, never by hash or by
+ * the row's place on screen. A hash the catalogue lacks is a placeholder.
+ */
+const queueTracks = (snap) => snap.map((hash, at) => ({ ...(store.tracks.get(hash) || placeholderTrack(hash)), at }));
+
+/** The keyboard move in flight, { from, to } (queue indexes): the redraw it causes puts the focus on the row at `to`. */
+let moved = null;
+
+/** The row shape of Up next (trackList.js): Move to next and Remove in the menu, swipe left removes, the handle reorders. */
+function queueRow(snap, filtered) {
+  return {
+    sub: "artist",
+    markCurrent: false,
+    quick: { label: "Remove", icon: "trash", dir: "left", run: (t) => removeRow(snap, t.at) }, // Undo comes with the edit
+    extra: (t) => [
+      ...(t.at > 0 ? [["next-up", "Move to next", () => edit(snap, moveToNext(snap, t.at), 'Moved "' + titleOf(t) + '" to next')]] : []),
+      ["trash", "Remove from Up next", () => removeRow(snap, t.at)],
+    ],
+    reorder: {
+      enabled: () => reorderAllowed({ count: snap.length, filtered }),
+      // `from` and `to` are queue indexes (trackList's moveTargets). A move by key keeps the focus on the row, wherever it lands.
+      onMove: async (from, to, via) => {
+        if (via && via.focus) moved = { from, to };
+        // `moved` is cleared where renderRows consumes it, or here when the edit did not happen.
+        const ok = await edit(snap, reorder(snap, from, to), 'Moved "' + titleOf(meta(snap[from])) + '"');
+        if (ok === false) moved = null;
+        return ok;
+      },
+      disabledHint: "Reordering is off while filtered",
+    },
+  };
 }
 
 /** The bar that says Up next is filtered, how much is shown, why reordering is off, and clears it. */
@@ -85,13 +87,24 @@ function filterBar(shown, total, failed, onClear) {
 function renderRows(box, opts = {}) {
   const p = store.player;
   const snap = p.queue.slice();
-  const drag = dragList(); // one scope per drawing of a box: a drag from an earlier drawing is over
+  // A row that has the focus gets it back once the rows are drawn anew: the same index, or after a
+  // keyboard move (Alt+Up / Down) the index it moved to.
+  const had = box.querySelector(".trow:focus");
+  let focusAt = had ? Number(had.closest("li").dataset.at) : null;
+  const key = snap.join("\n");
+  if (focusAt !== null && moved && moved.from === focusAt && box._key !== key) {
+    focusAt = moved.to;
+    moved = null;
+  }
+  box._key = key;
+  if (box._list) box._list.destroy(); // the rows are drawn anew: a drag that began on an old one is over
+  box._list = null;
   box.innerHTML = "";
   if (opts.showNow && !isIdle(p) && p.now) {
     const t = meta(p.now);
     box.appendChild(h("div", { class: "q-label", text: "Now playing" }));
     box.appendChild(
-      h("div", { class: "qrow now" }, [
+      h("div", { class: "qnow" }, [
         trackArt(t),
         h("div", { style: "min-width:0" }, [h("div", { class: "t", text: titleOf(t) }), h("div", { class: "m", text: t && t.artist ? t.artist : "" })]),
         h("span", { class: "eq", "aria-hidden": "true" }, [h("i"), h("i"), h("i")]),
@@ -106,12 +119,10 @@ function renderRows(box, opts = {}) {
   const nw = opts.narrow;
   const filtered = !!nw && !!nw.set;
   box.classList.toggle("filtered", filtered);
-  const visible = [];
-  snap.forEach((hash, i) => {
-    if (!filtered || nw.set.has(hash)) visible.push(i);
-  });
+  const visible = queueTracks(snap).filter((t) => !filtered || nw.set.has(t.hash));
   if (filtered) box.appendChild(filterBar(visible.length, snap.length, nw.failed, nw.onClear));
-  for (const i of visible) box.appendChild(queueRow(snap, i, filtered ? null : drag));
+  if (visible.length) box._list = trackList(box, visible, { listId: "queue", ...queueRow(snap, filtered) });
+  if (focusAt !== null) box.querySelector('li[data-at="' + focusAt + '"] .trow')?.focus({ preventScroll: true });
 }
 
 /* ------------------------------------------------------------ clear + badges */
