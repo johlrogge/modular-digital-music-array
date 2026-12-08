@@ -74,3 +74,10 @@ Accepted, 2026-11-30 (Joakim).
   - JS refers to it with one-line `@typedef {import("../../types/api.d.ts").ApiTrack} Track` comments. `assets.rs` ignores comment lines when it rejects `import()`, so these typedefs are allowed and real dynamic imports are still rejected.
   - Later the file is generated from the Rust view models (ts-rs), so the shapes cannot drift. Until then, the Rust shape tests (Decision 3) and this file change together.
 - **The gzipped JS budget is raised to 184 KiB** (`JS_BUDGET_GZ`, Joakim's decision), landing in another branch. JSDoc ships to the browser, and the budget is a tripwire for growth, not a target.
+
+## Amendment, 2026-12-08 (Joakim): one track list
+
+- **Every track list is `trackList.js`** (Library, Up next and its side panel, album, artist, Marked, playlist page, both workbench panes). A list differs only by its preset, a column list per `listId` in `trackListLogic.js` (the pure side, tested in `tests-js/trackListLogic.test.js`). `lists.js` keeps the row, menu and paging building blocks.
+- **The drag handle is always the first cell, on the left.** Dragging uses pointer events from the handle only (touch and mouse), with Alt+Up / Alt+Down and the menu's Move up / Move down as alternatives. No whole-row HTML5 drag.
+- **Columns resize and the widths are remembered per list** (localStorage, key `mdma.tracklist.widths.<listId>`). One CSS variable `--tl-cols` carries the grid for header and rows; a resize writes only it. The title, artist and album cells carry the full text as `title=`.
+- **Layout follows the list's own width, not the screen's:** `trackList.js` measures the list and below 640px makes it compact (handle, lead, title and actions; no header). Above that, columns that do not fit are hidden, Added first, then Energy, then Album. One constant (`COMPACT_PX`) decides, in JS. Not exposed to extensions (host API v1 is unchanged).

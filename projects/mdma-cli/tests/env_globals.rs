@@ -9,13 +9,12 @@
 use std::process::{Command, Output};
 
 /// Every variable a run reads for the globals; each is removed, then `env` is set.
-const GLOBAL_VARIABLES: [&str; 6] = [
+const GLOBAL_VARIABLES: [&str; 5] = [
     "MDMA_NODE",
     "MDMA_FACTS",
     "MDMA_LIBRARY_SOCKET",
     "MDMA_PLAYBACK_SOCKET",
     "MDMA_SOURCES_DIR",
-    "MDMA_SSH_KEY",
 ];
 
 /// `mdma args...` with `env` set on top of an environment without any `MDMA_*` global
@@ -95,26 +94,6 @@ fn an_empty_mdma_node_is_unset() {
         stdout.contains("Local services over IPC (no node)"),
         "{stdout}"
     );
-}
-
-#[test]
-fn mdma_ssh_key_is_checked_when_the_command_line_is_parsed() {
-    // A key that is not there is refused as a usage error (exit 2) before any scp runs.
-    let dir = tempfile::tempdir().expect("temp dir");
-    let zip = dir.path().join("tracks.zip");
-    std::fs::write(&zip, b"PK\x03\x04").expect("write zip magic");
-
-    let output = mdma(
-        &["upload", zip.to_str().expect("utf-8 path")],
-        &[("MDMA_SSH_KEY", "/nonexistent")],
-    );
-
-    let stderr = text(&output.stderr)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    assert_eq!(output.status.code(), Some(2), "{stderr}");
-    assert!(stderr.contains("file does not exist"), "{stderr}");
 }
 
 #[test]

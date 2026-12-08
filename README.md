@@ -86,8 +86,10 @@ mdma usb import                     # copy into the inbox; ingest it from the co
 mdma usb eject DR-40X               # unmounts; a USB stick is also powered off, a card reader only unmounted
 
 # Upload files, a ZIP or a folder to the node by diff: what the node already has is skipped — new in 0.56.0
+# (--dry-run); the upload itself goes over HTTP to the node's console, no SSH key — new in 0.58.0
+# Needs a node on 0.58.0 (an older node refuses). --ssh-key, --ssh-user and --inbox-dir are gone.
 mdma upload ~/Music/new --dry-run   # scan and show the plan, send nothing
-mdma upload ~/Music/new
+mdma upload ~/Music/new             # send only the new files (progress on stderr, summary on stdout), ingest each as it lands; exit 1 if any failed
 
 # Import a registered DR-40X card (runs on the node, idle priority) — new in 0.46.0
 # Needs flac >= 1.5 (mdma-usb, mdma-library). flac uses cores-1 when nothing plays, one core while a
@@ -424,9 +426,9 @@ mdma ping
 
 ```bash
 mdma self-update            # the version of the connected node
-mdma self-update --check    # only say: mdma 0.56.0 → 0.57.0
+mdma self-update --check    # only say: mdma 0.57.0 → 0.58.0
 mdma self-update --latest   # the latest release
-mdma self-update 0.57.0     # a given release
+mdma self-update 0.58.0     # a given release
 ```
 
 Without a node that answers, the latest release is used, and it says so. Already at the target version, it says so and exits 0. If the install directory is not writable (for example `/usr/local/bin`), it tells you to run `sudo mdma self-update <version>`; it never runs sudo itself. In `mdma-tui`, `U` (or `:update`) does the same: it leaves the screen, runs `mdma self-update`, waits for Enter and starts the TUI again.
@@ -474,7 +476,7 @@ Quick install is at the [top](#install). Every `vX.Y.Z` release publishes `mdma-
 
 ```bash
 # Install a specific release
-curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s v0.57.0
+curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s v0.58.0
 
 # Install to a user-writable location (no sudo), and remember your node
 curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s -- --prefix "$HOME/.local/bin" --node mynode
@@ -494,6 +496,18 @@ cp target/release/mdma /usr/local/bin/
 ---
 
 See [ROADMAP.md](ROADMAP.md) for detailed status and planned work.
+
+---
+
+## What's new in 0.58
+
+Use "Update all" on every node, and update the CLI with `mdma self-update`. Both are needed: the new `mdma upload` talks to a 0.58.0 node, and an older node refuses it.
+
+- **`mdma upload` sends a folder over HTTP, only the new files:** it sends what `--dry-run` shows as new (single files and ZIPs too) and ingests each file as it lands. It is checked by SHA-256, retries, times out a stalled transfer and stops on a full disk, so it holds up on wifi. Progress goes to stderr, a summary to stdout; exit 1 if any file failed.
+- **scp is gone:** `--ssh-key`, `--ssh-user` and `--inbox-dir` are removed from `mdma upload`; old command lines get a usage error.
+- **Every track list looks and works the same** in the console: library, Up next, albums, artists, Marked, playlists and the playlist editor. Up next now shows BPM, key and energy and has the full track menu. The drag handle is always on the left.
+- **Resizable columns:** drag a header edge; the width is remembered per list; double-click resets it.
+- **Narrow windows:** columns drop out by priority, action buttons become icons, and compact rows wrap titles to two lines. Hover shows the full title.
 
 ---
 
@@ -534,7 +548,7 @@ Use "Update all". After updating, update the CLI with `mdma self-update`.
 ### CLI
 
 - **`mdma usb import` and `mdma usb eject`.**
-- **`mdma upload --dry-run`:** uploads go by diff, so files the node already has are not sent again.
+- **`mdma upload <PATH> --dry-run [--list]`:** shows the plan, which files the node already has and which are new. Nothing is sent. (The upload itself over HTTP came in 0.58.)
 - **`mdma library dedup --deep`:** computes missing fingerprints, then merges.
 
 ### Library

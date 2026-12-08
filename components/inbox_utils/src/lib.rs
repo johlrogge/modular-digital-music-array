@@ -33,6 +33,16 @@ pub fn upload_accept() -> Vec<String> {
         .collect()
 }
 
+/// The console route that takes one file into the inbox (`PUT <route>/<inbox path>`,
+/// ADR-046 §5): the node's side and the client's, from one definition.
+pub const UPLOAD_ROUTE: &str = "/api/inbox/files";
+
+/// The header that carries the SHA-256 of the whole file, in lowercase hex.
+pub const UPLOAD_SHA256_HEADER: &str = "x-content-sha256";
+
+/// The most bytes one uploaded file may have.
+pub const UPLOAD_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
 /// What an uploaded or downloaded file holds, by its content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Upload {

@@ -33,7 +33,7 @@ export async function load(name) {
 export const rowsOf = (entries) => (store.order.length ? playlistRows(entries, (hash) => store.tracks.get(hash)) : []);
 
 /** The row shape of a playlist pane (lists.js trackRow): line numbers from 1, the artist under the title. */
-export const PLAYLIST_ROW = { lead: "number", number: (t) => t.at + 1, sub: "artist" };
+export const PLAYLIST_ROW = { number: (t) => t.at + 1, sub: "artist" };
 
 // The note for a page without rows, by state. With the catalogue not loaded there are no rows to
 // show for any state but the failures.
@@ -398,6 +398,7 @@ function drawPlaylist(root, name, state, page, act) {
     },
     pane: {
       key: "playlist",
+      listId: "playlist",
       instance: name,
       placeholder: "Filter this playlist",
       tracks: () => rowsOf(state.entries),

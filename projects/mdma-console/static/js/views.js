@@ -5,7 +5,8 @@ import { h, icon, kicker, route, routeFallback, appInfo, store, catalogue, onVie
 import { greeting } from "./format.js";
 import { art } from "./art.js";
 import { groupAlbums, groupArtists, sortTracks, collate, visiblePlaylists, LIKED, markLabel } from "./logic.js";
-import { topbar, pagedList, thead, bulkBar, emptyNote, albumCard, artistCard, playlistCard, playlistTile, recentAlbums, narrowedTracks } from "./lists.js";
+import { topbar, bulkBar, emptyNote, albumCard, artistCard, playlistCard, playlistTile, recentAlbums } from "./lists.js";
+import { trackList, narrowedTracks } from "./trackList.js";
 import { narrowedView, matchLibrary, filterCount, setSort, LIBRARY_KEY, searchFailedNote, FILTERS_EMPTY_NOTE } from "./narrow.js";
 import { backLink, NONE } from "./collections.js";
 import { askNewPlaylist } from "./playlist.js";
@@ -154,8 +155,7 @@ function viewLibrary(root, params, query) {
     } else if (tab === "tracks") {
       const sorted = sortTracks(tracks, store.sort.by, store.sort.dir);
       if (narrowed) box.appendChild(bulkBar(sorted));
-      box.appendChild(thead({ sortable: true, onSort: (by) => setSort(by) }));
-      list = pagedList(box, sorted, { initial });
+      list = trackList(box, sorted, { listId: "library", sortable: true, onSort: (by) => setSort(by), initial });
     } else {
       const grid = h("div", { class: "grid" });
       const items = tab === "albums" ? albums : tab === "artists" ? artists : playlists.slice().sort((a, b) => collate(a.name, b.name));
@@ -233,10 +233,11 @@ function viewMarked(root, params) {
 
   const pane = narrowedTracks({
     key: "marked",
+    listId: "marked",
     placeholder: "Filter marked tracks",
     tracks: () => pool(mark),
     order: "global",
-    row: { lead: "art", sub: "artist" },
+    row: { sub: "artist" },
     empty: { missing: () => ["Nothing marked yet", "Press M on any track, or use the heart, to like it."], none: NONE },
   });
   root.appendChild(pane.el);

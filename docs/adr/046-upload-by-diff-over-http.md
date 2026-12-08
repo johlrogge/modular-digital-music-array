@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed, 2026-12-07. Points marked **Decided** are Joakim's (2026-12-07); the rest is the architect's proposal.
+Accepted, 2026-12-08 (proposed 2026-12-07). Points marked **Decided** are Joakim's (2026-12-07); the rest is the architect's proposal.
 
 - **Builds on:** ADR-010 (AudioHash), ADR-012 (PcmHash), ADR-013 (dedup, `Replaces`), ADR-020 (client-owned sources, `mdma`/`Upload`), ADR-037 (AIFF→FLAC, `EncodedFrom`, pending ingest), ADR-030 (local reads, one fold).
 - **Related:** ADR-016 (client-collected facts), ADR-035 (service-owned facts), #139 (console upload: 500 MiB batch limit, silent hang), #188/#190 (later auth work).
@@ -163,9 +163,25 @@ The console's `POST /upload` stays for the browser until S6, then moves onto the
 - **S0:** measure SMB vs scp vs curl PUT on stage2 at 2.4 GHz. Record the MB/s here.
 - **S1:** `KnownFiles` in `library_projection` and the service, covering the tiers, the lineage redirect, Deleted and the 1000-file limit. Golden wire test.
 - **S2:** `mdma upload <PATH> --dry-run`: scan, parallel hashing, the cache and the plan summary.
-- **S3:** the PUT route (streaming, `.part`, SHA check, rename, limits, `InboxPath`), the CLI upload with progress and retries, ingest per file, and removal of scp.
+- **S3:** the PUT route (streaming, `.part`, SHA check, rename, limits, `InboxPath`), the CLI upload with progress and retries, ingest per file, and removal of scp. **Done** (2026-12-08). Decided while implementing:
+  - **Route** (`projects/mdma-console/src/api/inbox_files.rs`): its refusals use the console's error contract (`{error, kind, detail}`, ADR-049 §7.2) with the §5 statuses, not a bare `{error, expected, actual}`: a SHA mismatch is 422 with `detail: {expected, actual}`. Kinds: `invalid` (400, 411, 415, 422), `too_large` (413), `no_space` (507), `busy` (409), `failed` (500). A body of another length than `Content-Length` is 400; a body that breaks off is 400.
+  - **Early and late checks:** the path (400) and the file name's audio extension (415) and the headers are checked before a byte is read; the content sniff (`inbox_utils::detect_file_type`, audio only, no ZIP) is done on the finished `.part` after the hash matches, because an ID3 tag can be megabytes long (415 and the `.part` is removed).
+  - **No overwrite:** "rename" is a hard link of the `.part` to the final name, then the `.part` is unlinked; the link fails where the name exists, so two racing uploads never overwrite one another. A name that holds the same length and SHA-256 answers 200; any other gets `unique_path`'s next name (`a_1.flac`) and 201 names it. The same-path guard is an in-memory set in `AppState` (409); a dropped connection drops the handler, whose guard removes the `.part`.
+  - **Free space** is that of the `--music-root` volume (`statvfs`); the pure rule is `check_limits`, tested apart because a test cannot fake a full disk.
+  - **CLI:** a transfer is tried again up to 2 times (waits of 2 s and 4 s) after a network failure, 408, 409, 422, 429 or a 5xx other than 507; it restarts from byte 0. A 400, 411, 413, 415 or 507 is not retried. The HTTP client has no overall timeout (the node answers a big file only after it has read and checked it). Ingest is sequential after each upload (not overlapped with the next transfer; the library call is short and an AIFF returns "converting" at once).
+  - **Output:** stdout is the plan summary of `--dry-run`, then three lines (uploaded / ingested, converting, not ingested / failed to upload); stderr has the live line on a terminal and one result line per file, `retry n/2` lines, and the hashing progress. Exit status 1 if any file failed to upload or was not ingested. Retagged files are not sent in S3 (the summary line says tags come in a later version, S3b). A ZIP is unpacked flat by the client as in the dry run and each file goes over the same PUT.
+  - **Removed:** `--ssh-key`, `--ssh-user`, `--inbox-dir`, `MDMA_SSH_KEY` for upload, `MDMA_SSH_USER`, `MDMA_INBOX_DIR`, `scp_file`, `upload_host`. They go without a deprecation period (§8 says removed); an old command line gets a usage error. `MDMA_SSH_KEY` stays in `devenv.nix` for the SSH scripts.
+  - **Auth:** none (§5); the route must be listed with #188/#190.
+  - **Stalls (B1):** nothing waits for ever. On the node every wait for a body chunk is bounded by `UPLOAD_IDLE` (60 s): on a timeout the answer is 408, the claim is freed and the `.part` removed. In the CLI every PUT has a timeout of its file's size at 50 kB/s plus 2 minutes (the node answers only after it has read and checked the file). 408 is retried like a network failure.
+  - **Early refusals (B2):** a request refused before its body is read (path, headers, 413, 507, 409) has its body read and thrown away (network only, up to the declared length, up to 16 MiB for a 413) before the answer, so a client still sending several MiB reads the status and not a broken connection. A test with the real route on a real port and the real reqwest client pins it (without the drain it fails with a disconnect).
+  - **Out of space:** a 507 stops the run: the remaining files are listed as not sent (`NOT SENT`), and the exit status is 1.
+  - **Changed files:** a file whose size or modification time is not as it was scanned is not sent (`changed since it was scanned`); 422 stays retryable.
+  - **Names:** the same bytes are found along the whole series (`a.flac`, `a_1.flac`, ...) so a retry always lands where it did; a link that cannot be removed after the hard link is not an error; the directory is synced after it.
+  - **Links (symlink rule):** the node walks the folders of the path one by one below the canonical inbox; a link that leads out of it is 400 and nothing is made behind it (a link to a folder inside it is followed). The `.part` is removed first (a link planted there goes, not its target) and created exclusively. A name whose `.part` would be over 255 bytes is 400.
+  - **Exit status:** it is 1 if any file failed to upload, was not ingested, was not sent, or could not be read (an unreadable file counts as failed).
+  - **Types:** `Outcome::New` carries the file's hashes (no side map that could drop a file); the CLI sends a `CanonicalHash`, and the node parses the header into one. The route, the header name and the size cap are constants of `inbox_utils`, used by both sides.
 - **S3b:** retag facts (§4): extract `tag_facts`, send values the node has never held, with the User guard and the ambiguity rule, `WriteFact` with the upload source.
-- **S4:** resume (`HEAD`, `Content-Range`, sidecar, sweep) and `--jobs N`.
+- **S4:** resume (`HEAD`, `Content-Range`, sidecar, sweep) and `--jobs N`. With `--jobs` the free-space check must reserve the bytes of the uploads in flight (S3 checks each file alone against the volume, so concurrent uploads can overcommit it).
 - **S5:** `--pcm`: local PcmHash, so retagged AIFFs stored as FLAC match.
 - **S6:** "Upload a folder" in the console on the PUT route. `POST /upload` is retired.
 

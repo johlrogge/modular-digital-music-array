@@ -81,6 +81,12 @@ pub struct ScanFile {
 }
 
 impl ScanFile {
+    /// Whether `meta` (of the file, followed) still describes it as it was scanned: the same
+    /// size and modification time.
+    pub fn is_as_scanned(&self, meta: &std::fs::Metadata) -> bool {
+        meta.len() == self.size && mtime_ns(meta) == self.mtime_ns
+    }
+
     /// The file at `path`, called `name`, as `meta` (of the path, followed) describes it.
     pub(crate) fn of(path: PathBuf, name: String, meta: &std::fs::Metadata) -> Self {
         use std::os::unix::fs::MetadataExt;

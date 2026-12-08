@@ -134,6 +134,7 @@ mod test_support;
 mod tracks;
 mod transfer;
 mod upload_plan;
+mod upload_send;
 /// Removable media: USB devices and recorder cards
 ///
 /// Lists what is attached and what a recorder's card holds, registers a card, imports the music
@@ -384,10 +385,7 @@ mod tests {
             (vec!["queue", "edit"], vec!["queue", "edit"]),
             (vec!["sort", "title", "-a", "-"], vec!["sort"]),
             (vec!["subscribe"], vec!["subscribe"]),
-            (
-                vec!["upload", "--ssh-key", manifest, zip.as_str()],
-                vec!["upload"],
-            ),
+            (vec!["upload", zip.as_str()], vec!["upload"]),
             (
                 vec!["export", "--format", "wav", "--output", "out", "-"],
                 vec!["export"],

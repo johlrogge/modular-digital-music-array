@@ -19,6 +19,7 @@ use std::sync::Arc;
 pub mod bin;
 pub mod energy;
 pub mod inbox;
+pub mod inbox_files;
 pub mod library;
 pub mod marks;
 pub mod player;
@@ -143,6 +144,12 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/api/inbox", get(system::inbox))
         .route("/api/inbox/delete", post(inbox::delete))
         .route("/api/inbox/ingest", post(inbox::ingest))
+        // One audio file into the inbox, streamed (ADR-046 §5). The body is never extracted, so
+        // the default body limit does not apply; the route's own cap does.
+        .route(
+            &format!("{}/*rel", inbox_files::UPLOAD_ROUTE),
+            put(inbox_files::put_file),
+        )
         .route("/api/packages", get(system::packages))
         .route("/api/update-status", get(system::update_status))
         .route("/api/plugins", get(system::plugins))
