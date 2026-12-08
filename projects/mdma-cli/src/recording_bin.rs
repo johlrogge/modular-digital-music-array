@@ -46,7 +46,7 @@ pub(crate) struct PurgeRefArg(pub RecordingIdPrefix);
 
 /// What the user calls the recording: its title, else the date it is published under, else the
 /// start of its id.
-fn name_of(recording: &RecordingInfo) -> String {
+pub(crate) fn name_of(recording: &RecordingInfo) -> String {
     if let Some(title) = &recording.metadata.title {
         return title.to_string();
     }
@@ -253,7 +253,7 @@ pub(crate) fn purge_with(
 /// left), and about how many bytes that frees: the stored bytes of each distinct take of theirs,
 /// less the takes an active recording holds, which stay. (A take a purged recording also lists is
 /// counted as it is: whether its file is still there is the node's to know.)
-fn bin_weight(recordings: &[RecordingInfo]) -> (usize, ByteSize) {
+pub(crate) fn bin_weight(recordings: &[RecordingInfo]) -> (usize, ByteSize) {
     let in_state = |state| recordings.iter().filter(move |r| r.state == state);
     let held: HashSet<_> = in_state(RecordingState::Active)
         .flat_map(|recording| recording.parts.iter().map(|part| &part.take))

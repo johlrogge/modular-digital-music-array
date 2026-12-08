@@ -374,6 +374,14 @@ music_value_enum! {
 
     /// Track soft-deleted: hidden from default views, file/blob retained, recoverable.
     Deleted { timestamp: DateTime<Utc> },
+
+    /// The track's audio was deleted for good (ADR-055): the tombstone, written BEFORE the blob
+    /// and its derived caches go, so a half-done purge is finished on repeat. Every other fact
+    /// stays (plays, energy, cues, grid, ItemId). A purged track stays binned (hidden).
+    ///
+    /// Not the generic `library.lifecycle` service fact: the owned layer refuses service facts
+    /// (`ServiceFactsToOwnedLayer`), and the track fold reads only typed values.
+    Purged { timestamp: DateTime<Utc> },
 }
 
 impl Serialize for MusicValue {
@@ -464,6 +472,7 @@ impl MusicValue {
         "Replaces",
         "EncodedFrom",
         "Deleted",
+        "Purged",
         "Role",
         "Energy",
         "BeatGrid",
@@ -519,6 +528,7 @@ impl MusicValue {
             MusicValue::Replaces(_) => "Replaces",
             MusicValue::EncodedFrom(_) => "EncodedFrom",
             MusicValue::Deleted { .. } => "Deleted",
+            MusicValue::Purged { .. } => "Purged",
             MusicValue::Role(_) => "Role",
             MusicValue::Energy(_) => "Energy",
             MusicValue::BeatGrid { .. } => "BeatGrid",
@@ -629,6 +639,7 @@ impl fmt::Display for MusicValue {
             MusicValue::Replaces(old_hash) => write!(f, "Replaces({})", old_hash.as_str()),
             MusicValue::EncodedFrom(source) => write!(f, "{}", source.as_str()),
             MusicValue::Deleted { timestamp } => write!(f, "Deleted at {}", timestamp),
+            MusicValue::Purged { timestamp } => write!(f, "Purged at {}", timestamp),
             MusicValue::Role(r) => write!(f, "{}", r),
             MusicValue::Energy(e) => write!(f, "{}", e),
             MusicValue::BeatGrid {
@@ -718,7 +729,8 @@ mod tests {
             | MusicValue::Bookmarked { .. }
             | MusicValue::Replaces(_)
             | MusicValue::EncodedFrom(_)
-            | MusicValue::Deleted { .. } => {}
+            | MusicValue::Deleted { .. }
+            | MusicValue::Purged { .. } => {}
         }
     }
 
@@ -788,6 +800,7 @@ mod tests {
             MusicValue::Replaces(crate::primitives::ContentHash::new("sha256:a")),
             MusicValue::EncodedFrom(crate::primitives::ContentHash::new("sha256:b")),
             MusicValue::Deleted { timestamp: now },
+            MusicValue::Purged { timestamp: now },
         ]
     }
 
@@ -1408,6 +1421,29 @@ mod tests {
                 .unwrap()
                 .with_timezone(&Utc),
         });
+    }
+
+    fn purged_at_june() -> MusicValue {
+        MusicValue::Purged {
+            timestamp: DateTime::parse_from_rfc3339("2026-06-01T00:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc),
+        }
+    }
+
+    #[test]
+    fn purged_fact_roundtrip_display_name_and_display() {
+        let val = purged_at_june();
+        let decoded: MusicValue =
+            serde_json::from_str(&serde_json::to_string(&val).unwrap()).unwrap();
+        assert_eq!(val, decoded);
+        assert_eq!(val.display_name(), "Purged");
+        assert!(val.to_string().contains("Purged"), "got: {val}");
+    }
+
+    #[test]
+    fn purged_fact_value_format() {
+        assert_fact_value_format!(purged_at_june());
     }
 
     #[test]

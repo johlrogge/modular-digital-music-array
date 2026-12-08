@@ -23,6 +23,7 @@ library-projection = { workspace = true }
 library-search = { workspace = true }
 playlist-edit = { workspace = true }
 music-facts = { workspace = true }
+storage_primitives = { workspace = true }
 
 # Fact stream reading
 stainless-facts = { version = "0.5.1", features = ["io"] }

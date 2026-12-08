@@ -21,6 +21,12 @@ pub enum Outcome {
     Retagged { by: MatchTier, entity: ContentHash },
     /// The node had it and it is deleted there: skipped.
     Deleted { entity: ContentHash },
+    /// The node purged this very file's track from the bin (ADR-055): the file is sent and the
+    /// ingest puts its audio back (the restore). Counted in `new` too, as it is sent.
+    Restore { entity: ContentHash, hashes: Hashes },
+    /// The node purged a track this file only stands behind (the original of a converted
+    /// track, or the same audio under other bytes): skipped, a re-add does not restore it yet.
+    Purged { entity: ContentHash },
     /// The same bytes as an earlier file of this scan, which stands for both.
     SameAsEarlier { first: String },
     /// The file could not be read.
@@ -35,9 +41,29 @@ impl Outcome {
             FileMatch::New => Self::New { hashes },
             FileMatch::Known {
                 entity,
-                state: TrackState::Deleted,
+                // (a state of a newer node is skipped too: never uploaded blindly)
+                state: TrackState::Deleted | TrackState::Unknown,
                 ..
             } => Self::Deleted {
+                entity: entity.clone(),
+            },
+            // Only the file's OWN bytes bring a purged track back. A Content-tier answer may
+            // name another entity (a track a `Replaces` lineage leads to): the node would not
+            // restore that one from this file, so none is promised.
+            FileMatch::Known {
+                entity,
+                by: MatchTier::Content,
+                state: TrackState::Purged,
+                ..
+            } if *entity == hashes.content => Self::Restore {
+                entity: entity.clone(),
+                hashes,
+            },
+            FileMatch::Known {
+                entity,
+                state: TrackState::Purged,
+                ..
+            } => Self::Purged {
                 entity: entity.clone(),
             },
             FileMatch::Known {
@@ -179,6 +205,10 @@ pub struct Summary {
     pub converted: usize,
     pub retagged: usize,
     pub deleted: usize,
+    /// Files that stand behind a track the node purged and cannot bring back: skipped.
+    pub purged: usize,
+    /// Files whose purged track is brought back by sending them (also counted in `new`).
+    pub restored: usize,
     /// Files with the same bytes as an earlier one of the scan.
     pub twins: usize,
     /// Files and folders that could not be read (in the walk, or when hashing), and
@@ -210,6 +240,11 @@ impl Summary {
                 } => summary.converted += 1,
                 Outcome::Retagged { .. } => summary.retagged += 1,
                 Outcome::Deleted { .. } => summary.deleted += 1,
+                Outcome::Purged { .. } => summary.purged += 1,
+                Outcome::Restore { .. } => {
+                    summary.new.add(file);
+                    summary.restored += 1;
+                }
                 Outcome::SameAsEarlier { .. } => summary.twins += 1,
                 Outcome::Unreadable(_) => summary.unreadable += 1,
                 Outcome::Cancelled => summary.cancelled += 1,
@@ -285,6 +320,54 @@ mod tests {
     }
 
     #[test]
+    fn a_purged_tracks_own_file_is_sent_to_restore_it_and_other_matches_are_skipped() {
+        let purged = |entity: ContentHash, by| FileMatch::Known {
+            entity,
+            by,
+            state: TrackState::Purged,
+            others: 0,
+        };
+        let own = hashes(3).content;
+        // the file's own bytes
+        assert!(matches!(
+            Outcome::of(&purged(own.clone(), MatchTier::Content), hashes(3)),
+            Outcome::Restore { .. }
+        ));
+        // a Content-tier answer that names another entity (a `Replaces` alias): not promised
+        assert!(matches!(
+            Outcome::of(&purged(entity(7), MatchTier::Content), hashes(3)),
+            Outcome::Purged { .. }
+        ));
+        // the original of a converted track, and the same audio under other bytes
+        for by in [MatchTier::EncodedFrom, MatchTier::Audio, MatchTier::Pcm] {
+            assert!(matches!(
+                Outcome::of(&purged(own.clone(), by), hashes(3)),
+                Outcome::Purged { .. }
+            ));
+        }
+        let planned = vec![
+            Planned {
+                file: planned_file("a.flac", 10),
+                outcome: Outcome::of(&purged(own, MatchTier::Content), hashes(3)),
+            },
+            Planned {
+                file: planned_file("b.flac", 10),
+                outcome: Outcome::of(&purged(entity(7), MatchTier::Content), hashes(3)),
+            },
+        ];
+        let summary = Summary::of(&planned, &Scan::default());
+        assert_eq!(
+            (
+                summary.restored,
+                summary.new.files,
+                summary.purged,
+                summary.deleted
+            ),
+            (1, 1, 1, 0)
+        );
+    }
+
+    #[test]
     fn every_kind_of_answer_has_its_place_in_the_summary() {
         let answer = vec![
             FileMatch::New,
@@ -329,6 +412,8 @@ mod tests {
                 converted: 1,
                 retagged: 2,
                 deleted: 2,
+                purged: 0,
+                restored: 0,
                 twins: 0,
                 unreadable: 2,
                 unsupported: 1,

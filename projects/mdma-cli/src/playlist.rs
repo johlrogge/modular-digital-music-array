@@ -449,6 +449,7 @@ pub(crate) fn remove(name: PlaylistArg, ctx: &Ctx) -> Result<()> {
 /// Playlists in the bin: list, restore, purge or empty them
 #[hicli::group]
 mod bin;
+pub(crate) use bin::restore_playlist;
 
 /// Rename a playlist
 #[hicli::command]

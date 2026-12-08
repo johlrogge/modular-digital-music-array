@@ -16,6 +16,8 @@ pub mod contract;
 mod fixtures;
 mod ops_between;
 mod plan;
+#[cfg(any(test, feature = "test-support"))]
+pub mod track_bin_contract;
 
 pub use bin::{bin_entry, bin_id_error, fresh_bin_id, restore_target, sort_newest_first};
 pub use ops_between::{ops_between, OpsBetweenError};
@@ -272,6 +274,15 @@ impl From<EditError> for ProtocolError {
                 ProtocolError::HashNotCanonical {
                     hash: hash.to_string(),
                     found: found.to_string(),
+                }
+            }
+            EditError::Unresolved(EntryError::Purged { hash }) => ProtocolError::TrackPurged {
+                hash: hash.to_string(),
+            },
+            EditError::Unresolved(EntryError::Other { hash, reason }) => {
+                ProtocolError::InvalidEdit {
+                    op: 0,
+                    reason: format!("{hash} is unavailable ({reason})"),
                 }
             }
         }

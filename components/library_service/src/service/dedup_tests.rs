@@ -3418,8 +3418,18 @@ fn scan_track(m: &Member) -> ScanTrack {
         item_id: ids.last().map(|s| s.to_string()),
         item_ids: ids.iter().map(|s| s.to_string()).collect(),
         deleted,
+        purged: false,
         identities: vec![],
     }
+}
+
+#[test]
+fn a_purged_member_is_never_the_winner_even_when_it_is_the_newest_with_an_item_id() {
+    let mut purged = scan_track(&("a", &["p1"], 9, true));
+    purged.purged = true;
+    let other = scan_track(&("b", &["p1"], 1, false));
+    let group = build_group(&[purged, other], &[0, 1]);
+    assert_eq!(group.winner, hash("b"));
 }
 
 #[test]

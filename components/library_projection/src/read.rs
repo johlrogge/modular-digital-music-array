@@ -391,11 +391,68 @@ pub fn known_files(tracks: &[IndexedTrackInfo], files: &[FileIdentity]) -> Vec<F
 }
 
 fn track_state(track: &IndexedTrackInfo) -> TrackState {
-    if track.is_hidden() {
+    if track.is_purged() {
+        TrackState::Purged
+    } else if track.is_hidden() {
         TrackState::Deleted
     } else {
         TrackState::Live
     }
+}
+
+/// The tracks in the bin (ADR-055): hidden by a `Deleted` fact, not yet purged, and not a
+/// retired merge loser. Newest binned first, ties by hash: the one order of the bin list.
+pub fn binned_tracks(tracks: &[IndexedTrackInfo]) -> Vec<&IndexedTrackInfo> {
+    let mut binned: Vec<&IndexedTrackInfo> = tracks
+        .iter()
+        .filter(|t| t.in_bin() && !t.is_purged())
+        .collect();
+    binned.sort_by(|a, b| {
+        b.deleted_at
+            .cmp(&a.deleted_at)
+            .then_with(|| a.content_hash.cmp(&b.content_hash))
+    });
+    binned
+}
+
+/// One row of the bin list for `track`, whose stored file is `bytes` long and which
+/// `playlist_refs` playlist lines name.
+pub fn binned_row(
+    track: &IndexedTrackInfo,
+    bytes: u64,
+    playlist_refs: usize,
+) -> library_ipc_protocol::BinnedTrack {
+    library_ipc_protocol::BinnedTrack {
+        hash: track.content_hash.clone(),
+        artist: track.artist.clone(),
+        title: track.title.clone(),
+        binned_at: track
+            .deleted_at
+            .map(|at| at.to_rfc3339())
+            .unwrap_or_default(),
+        bytes,
+        playlist_refs,
+    }
+}
+
+/// How many entry lines of the `playlists` (their texts) name the track `hash`: a line counts
+/// when its token resolves to that track, as a playlist read would resolve it, so a short
+/// token that is ambiguous with another track counts for neither.
+pub fn playlist_refs<'a>(
+    tracks: &[IndexedTrackInfo],
+    playlists: impl IntoIterator<Item = &'a str>,
+    hash: &ContentHash,
+) -> usize {
+    playlists
+        .into_iter()
+        .flat_map(library_ipc_protocol::playlist_hashes)
+        .filter(|token| {
+            matches!(
+                crate::resolve_prefix(tracks, token),
+                Ok(found) if found.content_hash == *hash
+            )
+        })
+        .count()
 }
 
 /// Format a MusicValue for display (returns type name and string value).
@@ -470,6 +527,63 @@ mod tests {
 
     fn info(t: &IndexedTrackInfo) -> TrackInfo {
         track_info(t, &AlbumCovers::default())
+    }
+
+    mod bin {
+        use super::*;
+        use chrono::{TimeZone, Utc};
+        use pretty_assertions::assert_eq;
+
+        fn at(day: u32) -> Option<chrono::DateTime<Utc>> {
+            Some(Utc.with_ymd_and_hms(2026, 12, day, 9, 0, 0).unwrap())
+        }
+
+        fn track(hash: &str, deleted: Option<u32>, purged: Option<u32>) -> IndexedTrackInfo {
+            let mut t = indexed(hash);
+            t.deleted_at = deleted.and_then(at);
+            t.purged_at = purged.and_then(at);
+            t
+        }
+
+        #[test]
+        fn the_bin_holds_binned_unpurged_tracks_newest_first() {
+            let tracks = vec![
+                track("sha256:aa01", None, None),
+                track("sha256:aa02", Some(3), None),
+                track("sha256:aa03", Some(5), None),
+                track("sha256:aa04", Some(4), Some(6)),
+            ];
+            let hashes: Vec<&str> = binned_tracks(&tracks)
+                .iter()
+                .map(|t| t.content_hash.as_str())
+                .collect();
+            assert_eq!(hashes, vec!["sha256:aa03", "sha256:aa02"]);
+        }
+
+        #[test]
+        fn a_row_carries_the_binned_time_size_and_refs() {
+            let mut t = track("sha256:aa02", Some(3), None);
+            t.artist = Some("A".into());
+            let row = binned_row(&t, 42, 2);
+            assert_eq!(row.hash.as_str(), "sha256:aa02");
+            assert_eq!(row.artist.as_deref(), Some("A"));
+            assert_eq!((row.bytes, row.playlist_refs), (42, 2));
+            assert!(row.binned_at.starts_with("2026-12-03T09:00:00"));
+        }
+
+        #[test]
+        fn playlist_refs_count_the_lines_that_resolve_to_the_track() {
+            let tracks = vec![
+                track("sha256:aa0011", Some(3), None),
+                track("sha256:aa0022", None, None),
+            ];
+            let lists = ["# x\nsha256:aa0011  one\naa0011\n", "aa0022\naa00\n"];
+            let h = tracks[0].content_hash.clone();
+            // the ambiguous `aa00` counts for neither track
+            assert_eq!(playlist_refs(&tracks, lists, &h), 2);
+            let other = tracks[1].content_hash.clone();
+            assert_eq!(playlist_refs(&tracks, lists, &other), 1);
+        }
     }
 
     mod known {
