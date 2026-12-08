@@ -19,6 +19,10 @@ Use "Update all" on every node, then `mdma self-update`. Both are needed: the ne
 
 - **Console (ADR-040 amendment):** every track list (library, Up next, albums, artists, Marked, playlists, the playlist editor) is one `trackList` component and looks and works the same. Up next shows BPM, key and energy and has the full track menu. The drag handle is always on the left. In narrow windows columns drop out by priority, action buttons become icons and compact rows wrap titles to two lines.
 
+### Fixed
+
+- The rekordbox import also matches library tracks whose artist/title split differs (e.g. "Label – Artist" / "Title" vs "Label" / "Artist – Title") or whose title is a file name with no artist, when the words and the duration (±2 s) agree (ADR-047 amendment).
+
 ### Removed
 
 - **`mdma upload`:** `--ssh-key`, `--ssh-user` and `--inbox-dir`, and scp. Old command lines get a usage error.

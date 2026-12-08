@@ -508,6 +508,7 @@ Use "Update all" on every node, and update the CLI with `mdma self-update`. Both
 - **Every track list looks and works the same** in the console: library, Up next, albums, artists, Marked, playlists and the playlist editor. Up next now shows BPM, key and energy and has the full track menu. The drag handle is always on the left.
 - **Resizable columns:** drag a header edge; the width is remembered per list; double-click resets it.
 - **Narrow windows:** columns drop out by priority, action buttons become icons, and compact rows wrap titles to two lines. Hover shows the full title.
+- **Rekordbox import matches more tracks:** it also pairs tracks whose artist/title split differs, or whose title is a file name with no artist, when the words and the duration (±2 s) agree.
 
 ---
 
