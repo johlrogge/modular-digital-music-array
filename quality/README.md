@@ -6,9 +6,12 @@ line coverage at a known commit, plus the number of console JS tests.
 ## The rule
 
 - There is a baseline, and nothing may regress from it.
-- A crate's test count and line coverage may only go up.
-- Tests improve gradually and are written test-first. When a slice raises a
-  number, ratchet the baseline upward in the same change.
+- A crate's line coverage may only go up. Test counts are information only:
+  a lower count never fails the check (it is printed as `info:`), because
+  deliberate test consolidation lowers counts and coverage already catches a
+  removed test that covered something.
+- Tests improve gradually and are written test-first. When a slice raises
+  coverage, ratchet the baseline upward in the same change.
 - New crates must be added to the baseline (a missing entry fails the check).
 - Coverage tolerates `COVERAGE_TOLERANCE_PCT` (0.1 points, a named constant in
   `scripts/ci/baseline-merge.ts`) to absorb rounding noise.
@@ -18,22 +21,23 @@ commit CI measured the coverage at (set by `update --coverage-from`, carried ove
 otherwise; optional, and also recorded in `allowed_decreases` entries).
 
 `line_coverage_pct: null` means coverage has not been measured for that crate
-yet. The check then compares test counts only. It stays null until an
+yet. The check then has nothing to compare for that crate. It stays null until an
 `update --coverage-from` with CI's file covers the crate.
 
 ## Commands
 
 ```
-just test-baseline-check                                  # fail on count regressions (coverage too in CI); writes target/test-baseline-measured.json
-just test-baseline-update                                 # ratchet test counts upward, refuse decreases, leave coverage alone
+just test-baseline-check                                  # fail on coverage regressions (in CI) and missing crates; counts are info; writes target/test-baseline-measured.json
+just test-baseline-update                                 # record test counts as measured (up or down), leave coverage alone
 just test-baseline-update --coverage-from <file>          # also take coverage from CI's measured file
 just test-baseline-update --coverage-from <file> --allow-local-coverage  # accept a file not measured in CI (needs --coverage-from)
-just test-baseline-update --allow-decrease "<reason>"     # deliberate decrease, reason is logged
+just test-baseline-update --allow-decrease "<reason>"     # deliberate coverage decrease or removed crate, reason is logged
 ```
 
 Outside CI, `test-baseline-check` only warns about coverage below the baseline
-(including cargo-llvm-cov being unavailable); it fails on test counts, the console
-JS count and crates gone. In CI (`CI` set) coverage findings fail as well.
+(including cargo-llvm-cov being unavailable); it fails on crates gone or new
+crates missing from the baseline. In CI (`CI` set) coverage findings fail as well.
+Lower test or console JS counts are only printed.
 
 Coverage baselines come only from CI, never from a local run: coverage depends
 on timing and environment, so a laptop value can be higher than CI's and turn

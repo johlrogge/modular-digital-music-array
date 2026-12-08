@@ -1,5 +1,6 @@
-// Test baseline: measure per-crate test counts and line coverage, compare them
-// to quality/test-baseline.json, and ratchet the baseline upward.
+// Test baseline: measure per-crate test counts and line coverage, compare coverage
+// to quality/test-baseline.json (test counts are informational and never fail), and
+// ratchet the baseline.
 //
 // Usage (via just; see quality/README.md):
 //   deno run --allow-run --allow-read --allow-write --allow-env scripts/ci/test-baseline.ts check
@@ -361,13 +362,14 @@ async function loadBaseline(): Promise<Baseline> {
 }
 
 // Every way the measurement falls below the baseline, as human-readable lines,
-// split into count findings (always fatal) and coverage findings (fatal only in CI).
+// split into missing-crate findings (always fatal), coverage findings (fatal only
+// in CI) and info findings (lower test counts; never fatal).
 function regressions(base: Baseline, m: Measurement): Findings {
-  const counts: string[] = [];
+  const missing: string[] = [];
   const coverage: string[] = [];
   for (const name of Object.keys(m.crates)) {
     if (!(name in base.crates)) {
-      counts.push(`${name}: new crate missing from ${BASELINE_PATH}; add it with: just test-baseline-update`);
+      missing.push(`${name}: new crate missing from ${BASELINE_PATH}; add it with: just test-baseline-update`);
     }
   }
   for (const [name, b] of Object.entries(base.crates)) {
@@ -377,7 +379,11 @@ function regressions(base: Baseline, m: Measurement): Findings {
     }
   }
   const found = compare(base, m, m.coverage_available);
-  return { counts: [...counts, ...found.counts], coverage: [...coverage, ...found.coverage] };
+  return {
+    missing: [...missing, ...found.missing],
+    coverage: [...coverage, ...found.coverage],
+    info: found.info,
+  };
 }
 
 async function check() {
@@ -410,7 +416,8 @@ async function check() {
   );
   const found = regressions(base, m);
   // CI's measurement is the reference for coverage; laptop numbers differ slightly.
-  const bad = IN_CI ? [...found.counts, ...found.coverage] : [...found.counts];
+  const bad = IN_CI ? [...found.missing, ...found.coverage] : [...found.missing];
+  for (const i of found.info) console.log("info: " + i);
   if (!IN_CI && found.coverage.length > 0) {
     console.warn("Coverage below CI baseline (warning only outside CI; CI is the reference):");
     for (const w of found.coverage) console.warn("  - " + w);
@@ -428,8 +435,8 @@ async function check() {
   console.log(`Test baseline check passed (${Object.keys(m.crates).length} crates, ${m.console_js_tests} console JS tests).`);
 }
 
-// Test counts ratchet from the local measurement; coverage only ever comes from
-// CI's measured file (--coverage-from), so the slow instrumented run is skipped.
+// Test counts are recorded as measured (information only); coverage only ever comes
+// from CI's measured file (--coverage-from), so the slow instrumented run is skipped.
 async function loadCoverageFile(
   file: string,
   allowLocal: boolean,
@@ -467,7 +474,7 @@ async function update(allowDecrease: string | null, coverageFile: string | null,
   const coverage = coverageFile !== null ? await loadCoverageFile(coverageFile, allowLocal) : null;
   const m = await measure(false);
   if (m.tests_failed) throw new Error("cargo test failed; fix the failing tests first");
-  const merged = mergeBaseline(base, m.crates, m.console_js_tests, coverage?.crates ?? null, allowDecrease !== null);
+  const merged = mergeBaseline(base, m.crates, m.console_js_tests, coverage?.crates ?? null);
   const decreases = merged.decreases;
   if (decreases.length > 0 && allowDecrease === null) {
     console.error("Refusing to lower the baseline:");
