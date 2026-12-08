@@ -6495,6 +6495,7 @@ dependencies = [
  "recordings-facts",
  "recordings-protocol",
  "recordings-view",
+ "reqwest",
  "rstest",
  "serde",
  "serde_json",

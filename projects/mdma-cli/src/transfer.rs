@@ -1,45 +1,16 @@
 use crate::args::{DryRun, ExistingFileArg, OutputDir, StdinDash};
 use crate::ctx::Ctx;
-use crate::origins::upload_source;
 use crate::output::success_unless;
 use crate::stdin::{require_stdin_hashes_or_usage, resolve_tracks_or_abort};
-use bpaf::{construct, long, Bpaf, Parser};
-use color_eyre::eyre::{bail, eyre};
+use bpaf::{construct, Bpaf, Parser};
+use color_eyre::eyre::bail;
 use color_eyre::Result;
 use hicli::{Arg, Choice, Success};
 use library_ipc_client::TrackInfo;
-use music_facts::MusicValue;
 use std::path::Path;
-use track_formatter::short_hash;
 
-// Stays `#[derive(Bpaf)]`: `--ssh-key`, `--ssh-user` and `--inbox-dir` fall back
-// to a default (named in their help text as "(default: X)"), and the key's default is
-// checked like a typed value. `ssh_key` and `file` take their help from their `Arg` impls.
 #[derive(Debug, Bpaf, Arg)]
 pub(crate) struct UploadArgs {
-    #[bpaf(external(SshKeyArg::parser))]
-    ssh_key: SshKeyArg,
-
-    // Stays a String: no domain rule, the Pi's account name.
-    /// SSH user on the Pi (default: mdma)
-    #[bpaf(
-        long,
-        env("MDMA_SSH_USER"),
-        argument("SSH_USER"),
-        fallback("mdma".to_string())
-    )]
-    ssh_user: String,
-
-    // Stays a String: no domain rule, a path on the remote Pi (not checked locally).
-    /// Remote inbox directory (default: /music/inbox/)
-    #[bpaf(
-        long,
-        env("MDMA_INBOX_DIR"),
-        argument("INBOX_DIR"),
-        fallback("/music/inbox/".to_string())
-    )]
-    inbox_dir: String,
-
     #[bpaf(external(DryRun::parser))]
     dry_run: DryRun,
 
@@ -167,133 +138,28 @@ impl Arg for ExportFormats {
     }
 }
 
-/// The key `--ssh-key` falls back to.
-pub(crate) const DEFAULT_SSH_KEY: &str = "~/.ssh/mdma_pi";
-
-/// Path of an existing SSH key file; a leading `~/` is expanded to the home directory.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SshKeyArg(pub std::path::PathBuf);
-
-impl std::str::FromStr for SshKeyArg {
-    type Err = &'static str;
-
-    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
-        Self::parse_with_home(s, std::env::var("HOME").ok().as_deref())
-    }
-}
-
-impl SshKeyArg {
-    /// Parse `s` with the home directory given, so no caller needs the environment.
-    fn parse_with_home(s: &str, home: Option<&str>) -> std::result::Result<Self, &'static str> {
-        let ExistingFileArg(path) = ExistingFileArg::new(expand_tilde_with(s, home))?;
-        Ok(Self(path))
-    }
-
-    /// The key, once it is to be used: the default is only a path until then.
-    fn require_file(self) -> Result<Self> {
-        if !self.0.is_file() {
-            bail!("ssh key {}: file does not exist", self.0.display());
-        }
-        Ok(self)
-    }
-}
-
-/// `--ssh-key`, from the environment variable `env` or else `default`. A typed
-/// value is checked here; the default is not (a dry run needs no key), and
-/// [`SshKeyArg::require_file`] checks it when the key is used.
-fn ssh_key_option(env: &'static str, default: &'static str) -> impl Parser<SshKeyArg> {
-    long("ssh-key")
-        .env(env)
-        .help(format!("SSH key for SCP transfer (default: {default})").as_str())
-        .argument::<String>("SSH_KEY")
-        .complete_shell(bpaf::ShellComp::File { mask: None })
-        .optional()
-        .parse(move |typed| match typed {
-            Some(s) => s.parse::<SshKeyArg>().map_err(str::to_string),
-            None => Ok(SshKeyArg(expand_tilde_with(
-                default,
-                std::env::var("HOME").ok().as_deref(),
-            ))),
-        })
-}
-
-impl Arg for SshKeyArg {
-    fn parser() -> impl Parser<Self> {
-        ssh_key_option("MDMA_SSH_KEY", DEFAULT_SSH_KEY)
-    }
-}
-
-/// Expand a leading `~/` to the home directory given. An unset or empty home
-/// leaves `~/` as typed (it never becomes a path relative to the working
-/// directory).
-fn expand_tilde_with(path: &str, home: Option<&str>) -> std::path::PathBuf {
-    match (path.strip_prefix("~/"), home) {
-        (Some(rest), Some(home)) if !home.is_empty() => std::path::PathBuf::from(home).join(rest),
-        _ => std::path::PathBuf::from(path),
-    }
-}
-
-/// SCP a local file to a remote destination.
-fn scp_file(
-    local_path: &Path,
-    remote_user: &str,
-    remote_host: &str,
-    remote_dir: &str,
-    ssh_key: &Path,
-) -> Result<()> {
-    let dest = format!("{}@{}:{}", remote_user, remote_host, remote_dir);
-    let status = std::process::Command::new("scp")
-        .args([
-            "-i",
-            &ssh_key.to_string_lossy(),
-            "-o",
-            "StrictHostKeyChecking=no",
-            "-4",
-            &local_path.to_string_lossy(),
-            &dest,
-        ])
-        .status()?;
-
-    if !status.success() {
-        bail!(
-            "SCP failed for {}",
-            local_path.file_name().unwrap_or_default().to_string_lossy()
-        );
-    }
-    Ok(())
-}
-
-/// The host to scp to: the resolved node, by IP when known.
-fn upload_host(ctx: &Ctx) -> Result<String> {
-    ctx.node()
-        .remote_host()?
-        .map(|(host, ip)| ip.map_or(host, |ip| ip.to_string()))
-        .ok_or_else(|| eyre!("Upload requires --node or MDMA_NODE to determine the Pi hostname"))
-}
-
 /// Upload a folder, an audio file or a ZIP of audio to the library
 ///
-/// With --dry-run, nothing is sent: every audio file is hashed (the hashes are kept
-/// in a cache, never the audio) and the node says which of them it already has. The
-/// summary counts the new files, the ones already there (by content, or converted
-/// from this original), the ones whose audio is there under other tags, and the ones
-/// deleted on the node. Hidden files and folders are skipped. Uploading a folder
-/// arrives in the next version; a single file or ZIP still goes by scp.
+/// Every audio file is hashed (the hashes are kept in a cache, never the audio) and the
+/// node says which of them it already has. Only the new ones are sent, to the node's
+/// console over HTTP, and each is ingested as soon as it has arrived. The summary counts
+/// the new files, the ones already there (by content, or converted from this original),
+/// the ones whose audio is there under other tags (not sent: their tags are not compared
+/// yet), and the ones deleted on the node (`mdma library track restore` brings one back).
+/// Hidden files and folders are skipped. A transfer that fails is tried again twice; the
+/// exit status is 1 if any file failed. Progress goes to stderr, the summary to stdout.
+/// With --dry-run nothing is sent.
 ///
 /// # Examples
 ///
 /// ```sh
+/// mdma upload ~/Music/new
 /// mdma upload ~/Music/new --dry-run
 /// mdma upload ~/Music/new --dry-run --list
 /// ```
 #[hicli::command]
 pub(crate) fn upload(args: UploadArgs, ctx: &Ctx) -> Result<Success> {
-    use library_ipc_client::InboxPath;
-
     let UploadArgs {
-        ssh_key,
-        ssh_user,
-        inbox_dir,
         dry_run: DryRun(dry_run),
         list: ListFiles(list),
         file,
@@ -310,92 +176,7 @@ pub(crate) fn upload(args: UploadArgs, ctx: &Ctx) -> Result<Success> {
     if list {
         bail!("--list goes with --dry-run");
     }
-    let UploadInput::File(file_type) = input else {
-        bail!("uploading a folder arrives in the next version; add --dry-run to see what it would upload");
-    };
-
-    // 1. Host to scp to: the resolved node, by IP when known
-    let hostname = upload_host(ctx)?;
-
-    let SshKeyArg(key_path) = ssh_key.require_file()?;
-
-    // 2. Collect audio files to upload
-    // (a ZIP of a library is large: unpacked beside the cache, not on a tmpfs)
-    let temp_dir =
-        crate::upload_plan::scratch_dir(crate::upload_plan::default_scratch_base().as_deref())?;
-    let audio_files: Vec<std::path::PathBuf> = match file_type {
-        Upload::Zip => {
-            println!("Extracting ZIP archive...");
-            let extracted = inbox_utils::extract_zip(&file, temp_dir.path())?;
-            if extracted.is_empty() {
-                bail!("No audio files found in ZIP archive");
-            }
-            println!("Found {} audio file(s)", extracted.len());
-            extracted
-        }
-        Upload::Audio(_) => vec![file],
-    };
-
-    // 3. SCP each file to the Pi's inbox
-    for audio_file in &audio_files {
-        let filename = audio_file.file_name().unwrap_or_default().to_string_lossy();
-        println!("Uploading: {}", filename);
-        scp_file(audio_file, &ssh_user, &hostname, &inbox_dir, &key_path)?;
-    }
-
-    // 4. Ingest each file via the library service
-    let library = ctx.node().library()?;
-    let mut success_count = 0;
-    let mut fail_count = 0;
-
-    for audio_file in &audio_files {
-        let filename = audio_file
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
-
-        let inbox_path = match InboxPath::new(&filename) {
-            Ok(p) => p,
-            Err(e) => {
-                eprintln!("  FAIL: {} - invalid inbox path: {}", filename, e);
-                fail_count += 1;
-                continue;
-            }
-        };
-
-        match library.ingest_file_as(
-            &inbox_path,
-            &upload_source(),
-            vec![MusicValue::Source("upload".to_string())],
-        ) {
-            Ok(mdma_client::IngestResult::Success { hash, .. }) => {
-                let hash_str = hash
-                    .as_ref()
-                    .map(|h| short_hash(h).to_string())
-                    .unwrap_or_default();
-                println!("  OK: {} -> {}", filename, hash_str);
-                success_count += 1;
-            }
-            Ok(mdma_client::IngestResult::Pending { message }) => {
-                println!("  PENDING: {} - {}", filename, message);
-                success_count += 1;
-            }
-            Ok(mdma_client::IngestResult::Failure { message }) => {
-                eprintln!("  FAIL: {} - {}", filename, message);
-                fail_count += 1;
-            }
-            Err(e) => {
-                eprintln!("  FAIL: {} - {}", filename, e);
-                fail_count += 1;
-            }
-        }
-    }
-
-    println!();
-    println!("Done: {} succeeded, {} failed", success_count, fail_count);
-
-    Ok(success_unless(fail_count > 0))
+    crate::upload_plan::upload(ctx, &file, input)
 }
 
 /// Build the export URL for a track given an MDMA node hostname.
@@ -619,6 +400,29 @@ pub(crate) fn build_http_client(
     node: &str,
     known_ip: Option<std::net::Ipv4Addr>,
 ) -> Result<reqwest::blocking::Client> {
+    build_http_client_with(node, known_ip, Some(std::time::Duration::from_secs(300)))
+}
+
+/// `err` and what caused it, as one sentence (reqwest's own text stops at "error sending
+/// request").
+pub(crate) fn error_chain(err: &dyn std::error::Error) -> String {
+    let mut text = err.to_string();
+    let mut source = err.source();
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
+}
+
+/// [`build_http_client`] with the client's default request `timeout` given: `None` when each
+/// request gives its own (an upload's depends on the size of the file).
+pub(crate) fn build_http_client_with(
+    node: &str,
+    known_ip: Option<std::net::Ipv4Addr>,
+    timeout: Option<std::time::Duration>,
+) -> Result<reqwest::blocking::Client> {
     use std::net::{IpAddr, SocketAddr};
 
     let ip_str = match known_ip {
@@ -639,11 +443,11 @@ pub(crate) fn build_http_client(
 
     reqwest::blocking::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(10))
-        // In blocking reqwest `timeout` bounds the wait for the response headers (which
-        // covers a server-side transcode) and each single read (which catches a stalled
-        // body). The transfer as a whole is unbounded: a long export streams as long
-        // as bytes keep arriving.
-        .timeout(std::time::Duration::from_secs(300))
+        // In blocking reqwest `timeout` bounds a request as a whole: from connecting until the
+        // response body has been read (not each read). A request that may take longer, as a
+        // big download or upload, gives its own bound (`RequestBuilder::timeout`); with `None`
+        // here and none there, nothing ends a stalled transfer.
+        .timeout(timeout)
         .resolve_to_addrs(node, &[addr])
         .build()
         .map_err(|e| color_eyre::eyre::eyre!("Failed to build HTTP client: {}", e))
@@ -774,7 +578,7 @@ pub(crate) fn download_to(
     }
     let mut response = request
         .send()
-        .map_err(|e| DownloadError::Network(e.to_string()))?;
+        .map_err(|e| DownloadError::Network(error_chain(&e)))?;
 
     let discard = |reason: &'static str| {
         let _ = std::fs::remove_file(&part);
@@ -1098,14 +902,6 @@ mod tests {
     use super::*;
     use crate::test_support::{failure_text, local_ctx, run_arg, track, usage_error};
 
-    #[test]
-    fn upload_needs_a_remote_node() {
-        assert_eq!(
-            failure_text(upload_host(&local_ctx())),
-            "Upload requires --node or MDMA_NODE to determine the Pi hostname"
-        );
-    }
-
     use pretty_assertions::assert_eq;
 
     #[test]
@@ -1136,18 +932,29 @@ mod tests {
     }
 
     #[test]
-    fn upload_dry_run_and_list_are_switches_and_need_no_key() {
+    fn upload_dry_run_and_list_are_switches() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().to_str().unwrap();
-        // An explicit key: MDMA_SSH_KEY may be set (CI) to a path that does not exist, and a
-        // typed or environment key is checked at parse time. That a missing *default* key
-        // parses is covered by `a_missing_default_ssh_key_fails_when_it_is_used_not_when_parsed`.
-        let args = run_arg::<UploadArgs>(&["--ssh-key", KEY, "--dry-run", "--list", path]).unwrap();
+        let args = run_arg::<UploadArgs>(&["--dry-run", "--list", path]).unwrap();
         assert_eq!((args.dry_run, args.list), (DryRun(true), ListFiles(true)));
         assert_eq!(args.file.kind, UploadInput::Folder);
 
-        let args = run_arg::<UploadArgs>(&["--ssh-key", KEY, path]).unwrap();
+        let args = run_arg::<UploadArgs>(&[path]).unwrap();
         assert_eq!((args.dry_run, args.list), (DryRun(false), ListFiles(false)));
+    }
+
+    #[test]
+    fn the_scp_options_are_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        for option in [
+            ["--ssh-key", "/k"],
+            ["--ssh-user", "mdma"],
+            ["--inbox-dir", "/music/inbox/"],
+        ] {
+            // (a usage error, exit code 2, whatever the message)
+            usage_error(&["upload", option[0], option[1], path]);
+        }
     }
 
     #[test]
@@ -1160,60 +967,19 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_is_not_uploaded_without_dry_run_yet() {
+    fn a_folder_upload_needs_its_node_and_is_no_longer_refused_as_unfinished() {
         let dir = tempfile::tempdir().unwrap();
-        let args =
-            run_arg::<UploadArgs>(&["--ssh-key", KEY, dir.path().to_str().unwrap()]).unwrap();
+        let args = run_arg::<UploadArgs>(&[dir.path().to_str().unwrap()]).unwrap();
         let text = failure_text(upload(args, &local_ctx()));
-        assert!(text.contains("arrives in the next version"), "{text}");
+        assert!(!text.contains("next version"), "{text}");
     }
 
     #[test]
     fn list_needs_dry_run() {
         let dir = tempfile::tempdir().unwrap();
-        let args =
-            run_arg::<UploadArgs>(&["--ssh-key", KEY, "--list", dir.path().to_str().unwrap()])
-                .unwrap();
+        let args = run_arg::<UploadArgs>(&["--list", dir.path().to_str().unwrap()]).unwrap();
         let text = failure_text(upload(args, &local_ctx()));
         assert!(text.contains("--list goes with --dry-run"), "{text}");
-    }
-
-    #[test]
-    fn ssh_key_arg_parser_checks_the_key_file() {
-        let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
-        assert_eq!(
-            run_arg::<SshKeyArg>(&["--ssh-key", manifest]),
-            Ok(SshKeyArg(std::path::PathBuf::from(manifest)))
-        );
-        let err = run_arg::<SshKeyArg>(&["--ssh-key", "/definitely/not/here"]).unwrap_err();
-        assert!(err.contains("file does not exist"), "{err}");
-        assert!(!err.contains("'/definitely"), "{err}");
-    }
-
-    #[test]
-    fn a_missing_default_ssh_key_fails_when_it_is_used_not_when_parsed() {
-        let Ok(parsed) = ssh_key_option(
-            "MDMA_TEST_SSH_KEY_NEVER_SET",
-            "/definitely/not/a/default/key",
-        )
-        .to_options()
-        .run_inner(&[] as &[&str]) else {
-            panic!("a missing default parses");
-        };
-        let text = failure_text(parsed.require_file());
-        assert!(
-            text.contains("ssh key /definitely/not/a/default/key: file does not exist"),
-            "{text}"
-        );
-    }
-
-    #[test]
-    fn ssh_key_option_falls_back_to_an_existing_default() {
-        let parsed = ssh_key_option("MDMA_TEST_SSH_KEY_NEVER_SET", KEY)
-            .to_options()
-            .run_inner(&[] as &[&str])
-            .ok();
-        assert_eq!(parsed, Some(SshKeyArg(std::path::PathBuf::from(KEY))));
     }
 
     #[test]
@@ -1295,15 +1061,17 @@ mod tests {
     }
 
     #[test]
-    fn upload_help_names_its_defaults_in_the_row_text() {
+    fn upload_help_says_what_it_sends_and_no_longer_mentions_scp() {
         let help = crate::test_support::help(&["upload", "--help"]);
         let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
-        for row in [
-            "SSH key for SCP transfer (default: ~/.ssh/mdma_pi)",
-            "SSH user on the Pi (default: mdma)",
-            "Remote inbox directory (default: /music/inbox/)",
+        for wanted in [
+            "Only the new ones are sent",
+            "ingested as soon as it has arrived",
         ] {
-            assert!(help.contains(row), "{row}: {help}");
+            assert!(help.contains(wanted), "{wanted}: {help}");
+        }
+        for gone in ["scp", "SSH", "ssh", "next version", "--inbox-dir"] {
+            assert!(!help.contains(gone), "{gone}: {help}");
         }
         assert!(!help.contains("[default:"), "{help}");
     }
@@ -1327,52 +1095,14 @@ mod tests {
 
     // ── upload file argument ─────────────────────────────────────────────────
 
-    /// An existing key file, so the default key location does not matter.
-    const KEY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
-
     fn upload_file(file: &str) -> UploadFileArg {
-        run_arg::<UploadArgs>(&["--ssh-key", KEY, file])
+        run_arg::<UploadArgs>(&[file])
             .unwrap_or_else(|e| panic!("upload {file}: {e}"))
             .file
     }
 
     fn upload_usage_error(file: &str) -> String {
-        usage_error(&["upload", "--ssh-key", KEY, file])
-    }
-
-    #[test]
-    fn ssh_key_must_be_an_existing_file() {
-        assert_eq!(
-            KEY.parse::<SshKeyArg>(),
-            Ok(SshKeyArg(std::path::PathBuf::from(KEY)))
-        );
-        assert!("/definitely/not/a/key".parse::<SshKeyArg>().is_err());
-        assert!(env!("CARGO_MANIFEST_DIR").parse::<SshKeyArg>().is_err());
-    }
-
-    #[test]
-    fn tilde_expands_only_against_a_non_empty_home() {
-        use std::path::PathBuf;
-        assert_eq!(
-            expand_tilde_with("~/.ssh/k", Some("/h")),
-            PathBuf::from("/h/.ssh/k")
-        );
-        for home in [None, Some("")] {
-            assert_eq!(
-                expand_tilde_with("~/.ssh/k", home),
-                PathBuf::from("~/.ssh/k")
-            );
-        }
-        assert_eq!(expand_tilde_with("/k", Some("/h")), PathBuf::from("/k"));
-    }
-
-    #[test]
-    fn ssh_key_expands_a_leading_tilde() {
-        let home = tempfile::tempdir().expect("temp dir");
-        let key = home.path().join("key");
-        std::fs::write(&key, b"key").expect("write key");
-        let parsed = SshKeyArg::parse_with_home("~/key", home.path().to_str());
-        assert_eq!(parsed, Ok(SshKeyArg(key)));
+        usage_error(&["upload", file])
     }
 
     fn file_with(bytes: &[u8]) -> tempfile::NamedTempFile {

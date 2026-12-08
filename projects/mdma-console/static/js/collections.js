@@ -8,7 +8,8 @@ import { h, icon, route, store, catalogue, enc, plural, setOf } from "./core.js"
 import { fmtTotal } from "./format.js";
 import { art } from "./art.js";
 import { albumOrder, groupAlbums, coverOf } from "./logic.js";
-import { queueButtons, narrowedTracks, albumCard, topbar } from "./lists.js";
+import { queueButtons, albumCard, topbar } from "./lists.js";
+import { narrowedTracks } from "./trackList.js";
 import { SETTINGS_LINK } from "./links.js";
 
 export const LIBRARY_LINK = { href: "#/library", text: "Back to Library" };
@@ -101,11 +102,12 @@ function viewAlbum(root, params) {
     },
     pane: {
       key: "album",
+      listId: "album",
       instance: name,
       placeholder: "Filter this album",
       tracks: () => albumTracks(name),
       order: "natural",
-      row: { lead: "number", number: (t) => t.track_number || "", sub: "artist" },
+      row: { number: (t) => t.track_number || "", sub: "artist" },
       empty: { missing: missing("Album", name), none: NONE },
     },
   });
@@ -139,11 +141,12 @@ function viewArtist(root, params) {
     },
     pane: {
       key: "artist",
+      listId: "artist",
       instance: name,
       placeholder: "Filter this artist",
       tracks: () => catalogue().filter((t) => t.artist === name),
       order: "global",
-      row: { lead: "art", sub: "album" },
+      row: { sub: "album" },
       above: artistAbove,
       empty: { missing: missing("Artist", name), none: NONE },
     },

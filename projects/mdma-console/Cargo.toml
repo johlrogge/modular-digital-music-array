@@ -48,11 +48,13 @@ clap = { version = "4.5", features = ["derive", "env"] }
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 tokio-util = { workspace = true, features = ["io"] }
+storage_primitives = { workspace = true }
+sha2 = { workspace = true }
 
 [dev-dependencies]
 pretty_assertions = "1"
 rstest = "0.26"
-storage_primitives = { workspace = true }
 flate2 = "1"
-sha2 = "0.10"
+tokio = { version = "1.36", features = ["test-util"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking"] }
 base64 = "0.22"

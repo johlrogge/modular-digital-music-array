@@ -9,8 +9,10 @@
 //! `recordings_view` words (speed, time left) on the terminal the import uses.
 
 use crate::ctx::Ctx;
-use crate::import_view::{LiveKey, Output, Terminal};
+use crate::import_view::{LiveKey, LiveLine};
+use crate::output::success_unless;
 use crate::transfer::UploadInput;
+use crate::upload_send::{send_all, HttpPutter, Reporter, ToSend};
 use color_eyre::eyre::{bail, eyre};
 use color_eyre::Result;
 use hicli::Success;
@@ -23,16 +25,13 @@ use mdma_client::LibraryBackend;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use storage_primitives::{bytes_progress_text, ByteSize};
 use track_formatter::short_hash;
 use usb_view::files_text;
 
 /// Hashing is bound by the disk, so a few readers are enough.
 const HASH_WORKERS: usize = 4;
-
-/// How often a terminal's progress line is rewritten.
-const REDRAW: Duration = Duration::from_millis(200);
 
 // ---------------------------------------------------------------------------------------------
 // Scanning
@@ -112,6 +111,11 @@ pub(crate) fn scan_input(
 // Words
 
 /// `hashing 12/450 files  1.2 GB / 45.6 GB  85 MB/s  ~7m12s left  (31 from the cache)`.
+///
+/// The speed is the average since the start over the bytes actually read (a cache hit costs no
+/// time, so it is no part of a speed). The upload's is a moving window instead
+/// (`upload_send::RateWindow`): over wifi the speed changes during a run, and a person wants
+/// to see what it is now, not what it was on average.
 pub(crate) fn progress_text(progress: &HashProgress, elapsed: Duration) -> String {
     let seconds = elapsed.as_secs_f64();
     // (no speed is said before there is a measure of one)
@@ -136,7 +140,7 @@ pub(crate) fn progress_text(progress: &HashProgress, elapsed: Duration) -> Strin
 pub(crate) fn list_line(planned: &Planned) -> String {
     let name = &planned.file.name;
     match &planned.outcome {
-        Outcome::New => format!("new       {name}  ({})", ByteSize::new(planned.file.size)),
+        Outcome::New { .. } => format!("new       {name}  ({})", ByteSize::new(planned.file.size)),
         Outcome::Have {
             converted: false,
             entity,
@@ -170,17 +174,13 @@ pub(crate) fn list_line(planned: &Planned) -> String {
 fn hash_with_progress(files: Vec<ScanFile>, cache: &mut HashCache) -> Result<Hashed> {
     use std::io::IsTerminal;
 
-    let start = Instant::now();
     let tty = std::io::stderr().is_terminal();
-    let mut terminal = Terminal::new(tty);
-    let key = LiveKey::new(0, "hashing");
-    let say = |text: String| {
-        let mut stderr = std::io::stderr().lock();
-        let _ = stderr
-            .write_all(text.as_bytes())
-            .and_then(|()| stderr.flush());
-    };
-    let mut last_drawn: Option<Instant> = None;
+    let mut live = LiveLine::new(
+        Box::new(std::io::stderr()),
+        tty,
+        true,
+        LiveKey::new(0, "hashing"),
+    );
     let mut last = HashProgress::default();
     let results = hash_all(
         files,
@@ -191,27 +191,15 @@ fn hash_with_progress(files: Vec<ScanFile>, cache: &mut HashCache) -> Result<Has
         |progress: &HashProgress| {
             last = *progress;
             let finished = progress.files_done == progress.files_total;
-            if !finished && last_drawn.is_some_and(|at| at.elapsed() < REDRAW) {
-                return;
-            }
-            last_drawn = Some(Instant::now());
-            say(terminal.render(
-                &Output::Live {
-                    key,
-                    text: progress_text(progress, start.elapsed()),
-                },
-                start.elapsed(),
-            ));
+            live.show(finished, |elapsed| progress_text(progress, elapsed));
         },
     )?;
     if !tty {
         // a pipe or a log shows how it ended, whatever was said on the way
-        say(terminal.render(
-            &Output::Line(progress_text(&last, start.elapsed())),
-            start.elapsed(),
-        ));
+        let elapsed = live.elapsed();
+        live.line(&progress_text(&last, elapsed));
     }
-    say(terminal.finish());
+    live.finish();
     Ok(results)
 }
 
@@ -241,33 +229,41 @@ pub(crate) fn dry_run(ctx: &Ctx, path: &Path, input: UploadInput, list: bool) ->
     Ok(Success::OK)
 }
 
-/// [`dry_run`] against `library`, keeping hashes in `cache_file` (not for what a ZIP
-/// unpacks to), unpacking ZIPs under `scratch_base`, and writing the plan to `out`.
-pub(crate) fn dry_run_on(
+/// The names the scan left out, one line each.
+fn say_skipped(scan: &Scan, out: &mut dyn Write) -> std::io::Result<()> {
+    for (name, reason) in scan.unsupported.iter().chain(&scan.unreadable) {
+        writeln!(out, "skipped   {name}  ({reason})")?;
+    }
+    Ok(())
+}
+
+/// What scanning, hashing and asking the node made of an input.
+struct Plan {
+    /// Kept whole until the end: it holds the folder a ZIP was unpacked into.
+    scanned: Scanned,
+    planned: Vec<Planned>,
+}
+
+/// Scan `path`, hash what is in it (keeping hashes in `cache_file`, not for what a ZIP
+/// unpacks to) and ask `library` about it. Nothing to upload says what was skipped to `out`
+/// and fails.
+fn make_plan(
     library: &LibraryBackend,
     path: &Path,
     input: UploadInput,
-    list: bool,
     cache_file: Option<PathBuf>,
     scratch_base: Option<&Path>,
     out: &mut dyn Write,
-) -> Result<()> {
+) -> Result<Plan> {
     // An old node fails now, with the words for it.
     ask_known(&[probe_identity()], |batch| {
         library.known_files(batch).map_err(Into::into)
     })?;
 
-    // (kept whole until the end: it holds the folder a ZIP was unpacked into)
     let scanned = scan_input(path, input, scratch_base)?;
     let (scan, cacheable) = (&scanned.scan, scanned.cacheable);
-    let say_skipped = |out: &mut dyn Write| -> std::io::Result<()> {
-        for (name, reason) in scan.unsupported.iter().chain(&scan.unreadable) {
-            writeln!(out, "skipped   {name}  ({reason})")?;
-        }
-        Ok(())
-    };
     if scan.files.is_empty() {
-        say_skipped(out)?;
+        say_skipped(scan, out)?;
         for line in summary_lines(&Summary::of(&[], scan)) {
             writeln!(out, "{line}")?;
         }
@@ -290,17 +286,104 @@ pub(crate) fn dry_run_on(
         library.known_files(batch).map_err(Into::into)
     })?;
     let planned = plan(hashed, matches)?;
+    Ok(Plan { scanned, planned })
+}
 
+/// [`dry_run`] against `library`, keeping hashes in `cache_file` (not for what a ZIP
+/// unpacks to), unpacking ZIPs under `scratch_base`, and writing the plan to `out`.
+pub(crate) fn dry_run_on(
+    library: &LibraryBackend,
+    path: &Path,
+    input: UploadInput,
+    list: bool,
+    cache_file: Option<PathBuf>,
+    scratch_base: Option<&Path>,
+    out: &mut dyn Write,
+) -> Result<()> {
+    let Plan { scanned, planned } = make_plan(library, path, input, cache_file, scratch_base, out)?;
     if list {
         for planned in &planned {
             writeln!(out, "{}", list_line(planned))?;
         }
-        say_skipped(out)?;
+        say_skipped(&scanned.scan, out)?;
     }
-    for line in summary_lines(&Summary::of(&planned, scan)) {
+    for line in summary_lines(&Summary::of(&planned, &scanned.scan)) {
         writeln!(out, "{line}")?;
     }
     Ok(())
+}
+
+/// How long to wait before the nth try again of a transfer: 2 s, then 4 s.
+fn retry_pause(retry: u32) {
+    std::thread::sleep(Duration::from_secs(2 * u64::from(retry)));
+}
+
+/// `mdma upload PATH`: send the new files to the node's console and ingest each as it lands.
+pub(crate) fn upload(ctx: &Ctx, path: &Path, input: UploadInput) -> Result<Success> {
+    // Fail before the scan and the hashing when the node is not there.
+    let library = ctx.node().library()?;
+    let (node, ip) = ctx.node().require_node()?;
+    // (no default timeout: each PUT is given one by the size of its file)
+    let client = crate::transfer::build_http_client_with(&node, ip, None)?;
+    let putter = HttpPutter::new(client, &format!("http://{node}/"))?;
+    let failed = upload_on(
+        &library,
+        &putter,
+        path,
+        input,
+        default_cache_file(),
+        default_scratch_base().as_deref(),
+        &mut std::io::stdout(),
+        &Reporter::stderr,
+        &retry_pause,
+    )?;
+    Ok(success_unless(failed))
+}
+
+/// [`upload`] against `library` and `putter`: the plan and the summary go to `out`, and the
+/// progress to the reporter `reporter(files, bytes)` makes. Whether any file failed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn upload_on(
+    library: &LibraryBackend,
+    putter: &HttpPutter,
+    path: &Path,
+    input: UploadInput,
+    cache_file: Option<PathBuf>,
+    scratch_base: Option<&Path>,
+    out: &mut dyn Write,
+    reporter: &dyn Fn(usize, u64) -> Reporter,
+    pause: &dyn Fn(u32),
+) -> Result<bool> {
+    let Plan { scanned, planned } = make_plan(library, path, input, cache_file, scratch_base, out)?;
+    for line in summary_lines(&Summary::of(&planned, &scanned.scan)) {
+        writeln!(out, "{line}")?;
+    }
+    // A file that could not be read is not uploaded, and is a failure (exit status 1).
+    let unreadable = planned
+        .iter()
+        .any(|planned| matches!(planned.outcome, Outcome::Unreadable(_)));
+    let mut files = Vec::new();
+    for planned in planned {
+        if let Outcome::New { hashes } = planned.outcome {
+            let content = CanonicalHash::try_from(hashes.content)
+                .map_err(|e| eyre!("{}: {e}", planned.file.name))?;
+            files.push(ToSend {
+                file: planned.file,
+                content,
+            });
+        }
+    }
+    if files.is_empty() {
+        writeln!(out, "Nothing new to upload.")?;
+        return Ok(unreadable);
+    }
+    let bytes = files.iter().map(|f| f.file.size).sum();
+    let reporter = reporter(files.len(), bytes);
+    let sent = send_all(&files, putter, library, &reporter, pause);
+    for line in sent.lines() {
+        writeln!(out, "{line}")?;
+    }
+    Ok(unreadable || sent.any_failed())
 }
 
 #[cfg(test)]
@@ -453,6 +536,12 @@ mod tests {
         }
     }
 
+    fn new_outcome() -> Outcome {
+        Outcome::New {
+            hashes: library_scan::test_support::hashes(0),
+        }
+    }
+
     fn planned(name: &str, size: u64, outcome: Outcome) -> Planned {
         Planned {
             file: planned_file(name, size),
@@ -465,8 +554,8 @@ mod tests {
     #[test]
     fn the_summary_counts_twins_before_the_skipped_line() {
         let planned = [
-            planned("a.flac", 10, Outcome::New),
-            planned("b.flac", 20, Outcome::New),
+            planned("a.flac", 10, new_outcome()),
+            planned("b.flac", 20, new_outcome()),
             planned(
                 "copy-of-a.flac",
                 10,
@@ -495,7 +584,7 @@ mod tests {
     #[test]
     fn list_lines_say_what_happens_to_each_file() {
         let outcomes = [
-            (2_000_000, Outcome::New),
+            (2_000_000, new_outcome()),
             (
                 1,
                 Outcome::Have {
