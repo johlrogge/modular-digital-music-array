@@ -86,7 +86,7 @@ Items 1, 4, 5, 6 and 7, and the grid and key rules, are **Decided**. The `Cdj` r
    - **Same analyser as the store** (ADR-036, as amended).
    - **Phasing:** B1 writes `Flat`; B2 computes the envelope.
    - **cdj-media#2 (resolved in 0.1.0):** `add_track` used to check the length against `ceil(ms·3/20)`, which can be one entry off the frames-based count; it now takes `frames` and checks `ceil(frames·150/rate)`.
-7. **Dependency (Decided).** cdj-media, tag `0.1.1` (no `v`; calibrated waveforms, the table 19 row so INFO and artwork show on the NXS, `NewTrack::tempo` and artwork), used only in `pioneer_export`. It is pinned by tag, which `Cargo.lock` resolves to a commit (`2846c91884dbf65657e843f519245e1eb2187265`): `cdj-media = { git = "https://github.com/johlrogge/cdj-media", tag = "0.1.1" }` (0.1.0 was pinned by `rev`), spelled in the crate's `Cargo.toml` and in `Polylith.toml`. Local co-development uses an uncommitted `[patch]`; `just ci-check-deps` refuses committed path dependencies.
+7. **Dependency (Decided).** cdj-media, tag `0.1.2` (no `v`; calibrated waveforms, the table 19 row so INFO and artwork show on the NXS, `NewTrack::tempo` and artwork), used only in `pioneer_export`. It is pinned by tag, which `Cargo.lock` resolves to a commit (`b8d4f71149afbd7ce4de3f2ca54ac1291890c5a4`): `cdj-media = { git = "https://github.com/johlrogge/cdj-media", tag = "0.1.2" }` (0.1.0 was pinned by `rev`), spelled in the crate's `Cargo.toml` and in `Polylith.toml`. Local co-development uses an uncommitted `[patch]`; `just ci-check-deps` refuses committed path dependencies.
 8. **No facts and no state (Decided).** The export writes nothing to the library (no Pioneer data) and keeps no exchange base, because nothing is read back yet.
 
 The pipeline:
@@ -141,11 +141,12 @@ The pipeline:
 - **A0:** the analyser plus `mdma waveform analyse`, with JSON for the 6 test tracks (built).
 - **B1:** `pioneer_export` plus `mdma cdj stick` on the laptop, with flat waveforms, and a hardware run.
 - **B1-Pi:** the Pi path (the `Cdj` role in mdma-usb, the job, the console "Make CDJ stick" button with progress and the replace confirmation). When the job lands, `build_stick` gets a progress and cancel callback per track, `FnMut(Progress) -> ControlFlow<()>`; there is none today (the CLI only prints from its stage function).
-- **B2 (done, the pin is 0.1.1, calibrated):** real envelopes, computed in `pioneer_export` from the staged AIFF.
+- **B2 (done, the pin is 0.1.2, calibrated):** real envelopes, computed in `pioneer_export` from the staged AIFF.
   - The PCM is streamed in chunks into `waveform::EnvelopeBuilder`; the peak and the low, mid and high bands go to `Waveform::Envelope`. The length is `ceil(frames·150/rate)`, checked against cdj-media's own count.
   - A track whose analysis fails, or whose envelope cdj-media refuses, gets `Flat`; the report counts both outcomes. A stick is never failed for it.
   - `--no-waveforms` keeps `Flat` and skips the extra read of each file.
   - cdj-media 0.1.1 brings the calibrated mapping (values only); the pin is bumped.
+  - 0.1.2 recalibrates the overview waveform on 85 tracks (values only).
 - **B3 (done):** artwork as item 5 says, with `--no-artwork` and a summary line of how many tracks have artwork and how many covers could not be used.
   - **Tempo without a grid (cdj-media#6):** `NewTrack::tempo` is the library's BPM; with `Grid::None` it becomes the row's BPM, and with a grid the grid's tempo wins inside cdj-media, so the mapping sets it whenever the track has a BPM. The summary counts tracks that have a BPM but no grid. A library BPM is never 0 (20.00 to 999.99), which cdj-media refuses.
 - **C:** read back the players' history from the stick before any replace (cdj-media's typed history tables, mapped by file path to content hashes, as client-collected facts, ADR-016).
