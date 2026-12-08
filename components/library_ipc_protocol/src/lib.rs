@@ -7,8 +7,8 @@
 // Re-export types used in the protocol so clients don't need to depend on music-facts
 pub use music_facts::{
     Bitrate, Bpm, ContentHash, CueKind, DurationMs, DurationSeconds, FactKind, FactSource, Key,
-    Mark, MarkFilter, MarkName, MarkNameError, MusicValue, OpaqueValue, RecordingId, SampleRate,
-    ServiceKey, ServiceValue, Subject,
+    Mark, MarkFilter, MarkName, MarkNameError, MusicValue, OpaqueValue, OpenMusicValue,
+    RecordingId, SampleRate, ServiceKey, ServiceValue, Subject,
 };
 pub use music_primitives::{
     AudioHash, BeatGrid, CanonicalHash, CoverHash, EnergyLevel, Mode, PcmHash, TrackRole,
@@ -658,6 +658,20 @@ pub enum ProtocolError {
          upgrade mdma on the node and try again"
     )]
     FactKindTooNew { hash: String, kind: String },
+
+    /// A `WriteFact` or `RetractFact` of a library fact kind this build does not know
+    /// (ADR-053 §6): an undotted tag from a newer mdma. Nothing was written. A service's
+    /// own kinds are dotted and are stored.
+    #[error("this library does not know the '{kind}' fact kind; upgrade mdma on the node")]
+    UnknownFactKind { kind: String },
+
+    /// A `WriteFact`, `RetractFact` or `IngestFile` fact the library refuses as input
+    /// (ADR-053 §6): a malformed kind, a known tag whose payload this build cannot read,
+    /// or a service value over 64 KiB. `reason` says which, with the size. `IngestFile`
+    /// takes service kinds like `WriteFact` does (in the batch that stores the track), so
+    /// a service kind there is no reason for this error. Nothing was written (nor ingested).
+    #[error("invalid fact: {reason}")]
+    InvalidFact { reason: String },
 }
 
 impl ProtocolError {
@@ -670,6 +684,89 @@ impl ProtocolError {
             hash: hash.to_owned(),
             candidates,
         }
+    }
+}
+
+/// Decode an `OpenMusicValue` field. `Attr` reads its attribute as raw JSON text, which a
+/// serde-buffered input (the fields of an internally or adjacently tagged enum, as
+/// `LibraryRequest` and `LibraryResponse` are) cannot give, so the field is read as a
+/// `serde_json::Value` first. Used by `deserialize_with` on every open field of this
+/// protocol; serializing needs nothing: a known value is the bytes it always had.
+fn deserialize_open<'de, D>(deserializer: D) -> Result<OpenMusicValue, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+    let value = <serde_json::Value as Deserialize>::deserialize(deserializer)?;
+    open_from_value(value).map_err(D::Error::custom)
+}
+
+/// [`deserialize_open`] for a list of values.
+fn deserialize_open_list<'de, D>(deserializer: D) -> Result<Vec<OpenMusicValue>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+    let values = <Vec<serde_json::Value> as Deserialize>::deserialize(deserializer)?;
+    values
+        .into_iter()
+        .map(|value| open_from_value(value).map_err(D::Error::custom))
+        .collect()
+}
+
+/// A known value decodes from the `Value` as it always did, in one parse by reference.
+/// `Attr` itself re-reads its input as JSON text, and without serde_json's
+/// `float_roundtrip` a long float would then come back a ULP off: only a value this build
+/// cannot decode takes that path, and it is kept as the `{t, v}` JSON it is.
+fn open_from_value(value: serde_json::Value) -> Result<OpenMusicValue, serde_json::Error> {
+    match MusicValue::deserialize(&value) {
+        Ok(known) => Ok(OpenMusicValue::Known(known)),
+        Err(_) => serde_json::from_value(value),
+    }
+}
+
+/// Whether `tag` names a `MusicValue` variant of this build. (`ATTRIBUTE_NAMES` are display
+/// names, not wire tags, so the probe asks the decoder: it complains of an "unknown
+/// variant" for a tag it lacks, and of the payload for one it has.)
+fn is_known_tag(tag: &str) -> bool {
+    let probe = serde_json::json!({ "t": tag, "v": null });
+    match MusicValue::deserialize(&probe) {
+        Ok(_) => true,
+        Err(e) => !e.to_string().contains("unknown variant"),
+    }
+}
+
+/// The write rule for a fact value a client sends (ADR-053 §6), the same for the library
+/// and its stub. A value this build knows is admitted. An unknown one is admitted only
+/// when it is a service kind (a dotted tag that is a `ServiceKey`, or the `Service`
+/// wrapper) of at most 64 KiB of JSON (ADR-035's `OpaqueValue` cap).
+///
+/// Refused: an undotted unknown tag, which is library vocabulary from a newer mdma
+/// (`UnknownFactKind`); a known tag whose payload this build cannot read, malformed
+/// writer output and an oversize value (`InvalidFact`).
+pub fn admit_open_fact(fact: &OpenMusicValue) -> Result<(), ProtocolError> {
+    use music_facts::{FactTag, UnknownKind};
+    match fact {
+        OpenMusicValue::Known(_) => Ok(()),
+        OpenMusicValue::Unknown(unknown) => match FactTag::of_unknown(unknown) {
+            UnknownKind::Service(_) => OpaqueValue::new(unknown.v.clone())
+                .map(drop)
+                .map_err(|e| ProtocolError::InvalidFact {
+                    reason: format!("fact '{}' is too large: {e}", unknown.t),
+                }),
+            // A tag this build knows, with a payload it cannot read: not a kind it lacks.
+            UnknownKind::NewerLibrary(tag) if is_known_tag(&tag) => {
+                Err(ProtocolError::InvalidFact {
+                    reason: format!("cannot read this '{tag}' value (from a newer mdma?)"),
+                })
+            }
+            UnknownKind::NewerLibrary(kind) => Err(ProtocolError::UnknownFactKind { kind }),
+            UnknownKind::Malformed(tag) => Err(ProtocolError::InvalidFact {
+                reason: format!(
+                    "malformed key: '{tag}' is not a valid fact kind: a service kind is <namespace>.<name>"
+                ),
+            }),
+        },
     }
 }
 
@@ -932,8 +1029,12 @@ pub enum LibraryRequest {
         source: Option<IngestSource>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         writer: Option<FactSource>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        facts: Vec<MusicValue>,
+        #[serde(
+            default,
+            skip_serializing_if = "Vec::is_empty",
+            deserialize_with = "deserialize_open_list"
+        )]
+        facts: Vec<OpenMusicValue>,
     },
 
     /// Delete a file from inbox without ingesting.
@@ -1085,7 +1186,8 @@ pub enum LibraryRequest {
     /// that layer's own fact log and never touches the owned log or its index.
     WriteFact {
         hash: ContentHash,
-        fact: MusicValue,
+        #[serde(deserialize_with = "deserialize_open")]
+        fact: OpenMusicValue,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source: Option<FactSource>,
         #[serde(default, skip_serializing_if = "LayerName::is_library")]
@@ -1100,7 +1202,8 @@ pub enum LibraryRequest {
     /// `layer` is as for `WriteFact`.
     RetractFact {
         hash: ContentHash,
-        fact: MusicValue,
+        #[serde(deserialize_with = "deserialize_open")]
+        fact: OpenMusicValue,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source: Option<FactSource>,
         #[serde(default, skip_serializing_if = "LayerName::is_library")]
@@ -1959,7 +2062,9 @@ pub struct DedupApplyReport {
 /// A live fact a merged-away track still has.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LeftoverFact {
-    pub value: MusicValue,
+    /// Open: a leftover may be a kind this build does not know (ADR-053).
+    #[serde(deserialize_with = "deserialize_open")]
+    pub value: OpenMusicValue,
     pub source: FactSource,
 }
 
@@ -2887,7 +2992,7 @@ mod tests {
                 loser: ContentHash::new("sha256:b"),
                 winner: Some(ContentHash::new("sha256:a")),
                 leftovers: vec![LeftoverFact {
-                    value: MusicValue::Format(music_facts::MusicFormat::Flac),
+                    value: MusicValue::Format(music_facts::MusicFormat::Flac).into(),
                     source: FactSource::new("mdma-library", "0.1.0", "FilesystemScan"),
                 }],
             }],
@@ -3210,7 +3315,7 @@ mod tests {
         let fact = MusicValue::Bpm(Bpm::from_u32(128).unwrap());
         let req = LibraryRequest::WriteFact {
             hash: hash.clone(),
-            fact: fact.clone(),
+            fact: fact.clone().into(),
             source: None,
             layer: LayerName::Library,
         };
@@ -3228,7 +3333,7 @@ mod tests {
         } = decoded
         {
             assert_eq!(h.as_str(), hash.as_str());
-            assert_eq!(f, fact);
+            assert_eq!(f, OpenMusicValue::from(fact));
             assert_eq!(source, None);
         } else {
             panic!("unexpected variant");
@@ -3239,7 +3344,7 @@ mod tests {
     fn write_fact_source_wire_format_is_pinned() {
         let req = LibraryRequest::WriteFact {
             hash: ContentHash::new("sha256:abc"),
-            fact: MusicValue::ItemId("p1".to_string()),
+            fact: MusicValue::ItemId("p1".to_string()).into(),
             source: Some(FactSource::new("mdma-bandcamp", "0.4.0", "Bandcamp")),
             layer: LayerName::Library,
         };
@@ -3262,7 +3367,7 @@ mod tests {
     fn old_write_fact_json() -> String {
         let req = LibraryRequest::WriteFact {
             hash: ContentHash::new("sha256:abc"),
-            fact: MusicValue::ItemId("p1".to_string()),
+            fact: MusicValue::ItemId("p1".to_string()).into(),
             source: None,
             layer: LayerName::Library,
         };
@@ -3295,13 +3400,13 @@ mod tests {
         let requests = [
             LibraryRequest::WriteFact {
                 hash: hash.clone(),
-                fact: MusicValue::ItemId("p1".to_string()),
+                fact: MusicValue::ItemId("p1".to_string()).into(),
                 source: None,
                 layer: LayerName::Recordings,
             },
             LibraryRequest::RetractFact {
                 hash: hash.clone(),
-                fact: MusicValue::ItemId("p1".to_string()),
+                fact: MusicValue::ItemId("p1".to_string()).into(),
                 source: None,
                 layer: LayerName::Recordings,
             },
@@ -3606,7 +3711,7 @@ mod tests {
         let fact = MusicValue::Bpm(Bpm::from_u32(128).unwrap());
         let req = LibraryRequest::RetractFact {
             hash: hash.clone(),
-            fact: fact.clone(),
+            fact: fact.clone().into(),
             source: None,
             layer: LayerName::Library,
         };
@@ -3617,7 +3722,7 @@ mod tests {
         } = decoded
         {
             assert_eq!(h.as_str(), hash.as_str());
-            assert_eq!(f, fact);
+            assert_eq!(f, OpenMusicValue::from(fact));
         } else {
             panic!("unexpected variant");
         }
@@ -3702,7 +3807,7 @@ mod tests {
     fn retract_fact_source_is_optional_on_the_wire() {
         let req = LibraryRequest::RetractFact {
             hash: ContentHash::new("sha256:abc"),
-            fact: MusicValue::ItemId("p1".to_string()),
+            fact: MusicValue::ItemId("p1".to_string()).into(),
             source: None,
             layer: LayerName::Library,
         };
@@ -3743,8 +3848,8 @@ mod tests {
             source: None,
             writer: Some(FactSource::new("mdma-bandcamp", "0.4.0", "Bandcamp")),
             facts: vec![
-                MusicValue::Source("bandcamp".to_string()),
-                MusicValue::ItemId("p1".to_string()),
+                MusicValue::Source("bandcamp".to_string()).into(),
+                MusicValue::ItemId("p1".to_string()).into(),
             ],
         };
         let value = serde_json::to_value(&req).unwrap();
@@ -3763,6 +3868,210 @@ mod tests {
             }
             other => panic!("unexpected request: {other:?}"),
         }
+    }
+
+    /// A WriteFact of a known value is the bytes it was when the field was a `MusicValue`
+    /// (ADR-053 §2): pinned as a literal, not built by this build's serializer.
+    #[test]
+    fn write_fact_of_a_known_value_keeps_its_wire_bytes() {
+        let req = LibraryRequest::WriteFact {
+            hash: ContentHash::new("sha256:abc"),
+            fact: MusicValue::ItemId("p1".to_string()).into(),
+            source: None,
+            layer: LayerName::Library,
+        };
+        assert_eq!(
+            serde_json::to_string(&req).unwrap(),
+            r#"{"type":"WriteFact","hash":"sha256:abc","fact":{"t":"ItemId","v":"p1"}}"#
+        );
+    }
+
+    #[test]
+    fn ingest_and_retract_and_leftover_known_values_keep_their_wire_bytes() {
+        let retract = LibraryRequest::RetractFact {
+            hash: ContentHash::new("sha256:abc"),
+            fact: MusicValue::ItemId("p1".to_string()).into(),
+            source: None,
+            layer: LayerName::Library,
+        };
+        assert_eq!(
+            serde_json::to_string(&retract).unwrap(),
+            r#"{"type":"RetractFact","hash":"sha256:abc","fact":{"t":"ItemId","v":"p1"}}"#
+        );
+        let ingest = LibraryRequest::IngestFile {
+            path: InboxPath::new("a.flac").unwrap(),
+            source: None,
+            writer: None,
+            facts: vec![MusicValue::ItemId("p1".to_string()).into()],
+        };
+        assert_eq!(
+            serde_json::to_value(&ingest).unwrap()["facts"],
+            serde_json::json!([{"t":"ItemId","v":"p1"}])
+        );
+        let leftover = LeftoverFact {
+            value: MusicValue::ItemId("p1".to_string()).into(),
+            source: FactSource::new("mdma-bandcamp", "0.4.0", "Bandcamp"),
+        };
+        assert_eq!(
+            serde_json::to_value(&leftover).unwrap()["value"],
+            serde_json::json!({"t":"ItemId","v":"p1"})
+        );
+    }
+
+    /// A fact kind this build does not know decodes, and is written back as it was read.
+    #[test]
+    fn an_unknown_fact_value_survives_decode_and_encode_on_every_field_that_carries_one() {
+        let unknown = r#"{"t":"recordings.take","v":{"n":1,"tags":["a"]}}"#;
+        let source = r#"{"tool":"t","version":"1","origin":{"type":"Import"}}"#;
+        for json in [
+            format!(
+                r#"{{"type":"WriteFact","hash":"sha256:abc","fact":{unknown},"source":{source}}}"#
+            ),
+            format!(
+                r#"{{"type":"RetractFact","hash":"sha256:abc","fact":{unknown},"source":{source}}}"#
+            ),
+            format!(
+                r#"{{"type":"IngestFile","path":"a.flac","source":null,"writer":{source},"facts":[{unknown}]}}"#
+            ),
+        ] {
+            let request = parse_request(json.as_bytes()).unwrap();
+            assert_eq!(
+                serde_json::to_value(&request).unwrap(),
+                serde_json::from_str::<serde_json::Value>(&json).unwrap(),
+                "{json}"
+            );
+        }
+        let leftover: LeftoverFact =
+            serde_json::from_str(&format!(r#"{{"value":{unknown},"source":{source}}}"#)).unwrap();
+        assert!(matches!(
+            music_facts::FactTag::of(&leftover.value),
+            music_facts::FactTag::Service(_)
+        ));
+    }
+
+    fn open(json: &str) -> OpenMusicValue {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn the_write_rule_admits_known_values_and_service_kinds() {
+        assert!(admit_open_fact(&open(r#"{"t":"ItemId","v":"p1"}"#)).is_ok());
+        assert!(admit_open_fact(&open(r#"{"t":"recordings.take","v":{"n":1}}"#)).is_ok());
+        assert!(admit_open_fact(&open(
+            r#"{"t":"Service","v":{"k":"recordings.parts","v":["sha256:aa"]}}"#
+        ))
+        .is_ok());
+    }
+
+    #[test]
+    fn the_write_rule_refuses_an_undotted_unknown_kind_as_unknown_fact_kind() {
+        let refused = admit_open_fact(&open(r#"{"t":"FileTag","v":1}"#));
+        assert!(
+            matches!(refused, Err(ProtocolError::UnknownFactKind { kind }) if kind == "FileTag")
+        );
+    }
+
+    #[test]
+    fn the_write_rule_refuses_malformed_kinds_as_invalid_input() {
+        for json in [
+            r#"{"t":"a.b.c.","v":1}"#,
+            r#"{"t":"Service","v":{"k":"nodot","v":1}}"#,
+            r#"{"t":"Service","v":1}"#,
+        ] {
+            assert!(
+                matches!(
+                    admit_open_fact(&open(json)),
+                    Err(ProtocolError::InvalidFact { reason }) if reason.contains("malformed key")
+                ),
+                "{json}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_write_rule_limit_is_exactly_64_kib_of_json() {
+        // A string of n characters is n + 2 bytes of JSON (the quotes).
+        let at = |n: usize| serde_json::json!({"t": "recordings.take", "v": "x".repeat(n)});
+        let at_limit = at(64 * 1024 - 2).to_string();
+        assert!(admit_open_fact(&open(&at_limit)).is_ok());
+        let over = at(64 * 1024 - 1).to_string();
+        match admit_open_fact(&open(&over)) {
+            Err(ProtocolError::InvalidFact { reason }) => {
+                assert!(reason.contains("too large"), "{reason}");
+                assert!(reason.contains("65537 bytes"), "{reason}");
+                assert!(reason.contains("limit is 65536"), "{reason}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_known_tag_with_a_payload_this_build_cannot_read_is_not_an_unknown_kind() {
+        match admit_open_fact(&open(r#"{"t":"Bpm","v":"fast"}"#)) {
+            Err(ProtocolError::InvalidFact { reason }) => {
+                assert_eq!(reason, "cannot read this 'Bpm' value (from a newer mdma?)")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A known value decodes as a plain `MusicValue` does, in one parse (no text round
+    /// trip through `Attr`, which would shift a long float: serde_json's `float_roundtrip`
+    /// is off). Wire literals, not built by this build's serializer: Bpm (hundredths) and
+    /// a struct variant (MemoryCue). No `MusicValue` variant carries a float today; the
+    /// rule keeps it so when one does.
+    #[test]
+    fn a_known_value_decodes_as_a_plain_music_value_does_and_keeps_its_bytes() {
+        for fact in [
+            r#"{"t":"Bpm","v":12545}"#,
+            r#"{"t":"MemoryCue","v":{"position_ms":61500,"kind":{"Loop":{"length_ms":4000}},"label":"drop","index":2}}"#,
+            r#"{"t":"BeatGrid","v":{"first_beat_ms":123,"bpm":12800,"beats_per_bar":4}}"#,
+        ] {
+            let plain: MusicValue = serde_json::from_str(fact).unwrap();
+            let json = format!(r#"{{"type":"WriteFact","hash":"sha256:abc","fact":{fact}}}"#);
+            let request = parse_request(json.as_bytes()).unwrap();
+            match &request {
+                LibraryRequest::WriteFact { fact: decoded, .. } => {
+                    assert_eq!(*decoded, OpenMusicValue::Known(plain), "{fact}");
+                }
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(serde_json::to_string(&request).unwrap(), json);
+        }
+    }
+
+    /// An unknown value keeps its numbers as sent: a long float, and `1` apart from `1.0`.
+    #[test]
+    fn an_unknown_value_keeps_its_long_float_and_its_integer_apart_from_a_float() {
+        let json = r#"{"type":"WriteFact","hash":"sha256:abc","fact":{"t":"recordings.take","v":{"x":0.12345678901234568,"one":1,"one_f":1.0}}}"#;
+        let request = parse_request(json.as_bytes()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            serde_json::from_str::<serde_json::Value>(json).unwrap()
+        );
+        assert!(serde_json::to_string(&request)
+            .unwrap()
+            .contains(r#""one":1,"one_f":1.0"#));
+    }
+
+    #[test]
+    fn invalid_fact_error_roundtrips_and_carries_its_reason() {
+        let error = ProtocolError::InvalidFact {
+            reason: "too large".into(),
+        };
+        assert!(error.to_string().contains("too large"));
+        let back: ProtocolError = roundtrip(&error);
+        assert!(matches!(back, ProtocolError::InvalidFact { reason } if reason == "too large"));
+    }
+
+    #[test]
+    fn unknown_fact_kind_error_roundtrips_and_names_the_kind() {
+        let error = ProtocolError::UnknownFactKind {
+            kind: "FileTag".into(),
+        };
+        assert!(error.to_string().contains("FileTag"));
+        let back: ProtocolError = roundtrip(&error);
+        assert!(matches!(back, ProtocolError::UnknownFactKind { kind } if kind == "FileTag"));
     }
 
     #[test]

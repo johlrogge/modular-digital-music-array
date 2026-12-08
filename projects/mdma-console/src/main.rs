@@ -2102,6 +2102,21 @@ mod tests {
             }),
             StatusCode::UNPROCESSABLE_ENTITY
         );
+        // A fact of a kind from a newer mdma is the node being older than the data: a
+        // conflict like FactKindTooNew, never a 200.
+        assert_eq!(
+            protocol(ProtocolError::UnknownFactKind {
+                kind: "FileTag".into()
+            }),
+            StatusCode::CONFLICT
+        );
+        // A malformed or oversize fact is client input the library refused: 422, not 502.
+        assert_eq!(
+            protocol(ProtocolError::InvalidFact {
+                reason: "too large".into()
+            }),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
         // A merge refused for a fact kind from a newer mdma is a state conflict, never a 200.
         assert_eq!(
             protocol(ProtocolError::FactKindTooNew {

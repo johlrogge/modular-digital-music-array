@@ -9,8 +9,36 @@ use stainless_facts::{Attr, OpenFact, UnknownAttribute};
 /// A [`MusicValue`], or an attribute this build cannot decode.
 pub type OpenMusicValue = Attr<MusicValue>;
 
+// A writer inside this build only has known values: the open form of a `MusicValue` is
+// `Known`, and serializes to the bytes the value always had.
+impl From<MusicValue> for OpenMusicValue {
+    fn from(value: MusicValue) -> Self {
+        Attr::Known(value)
+    }
+}
+
 /// A fact whose attribute this build may not know.
 pub type OpenMusicFact = OpenFact<ContentHash, MusicValue, FactSource>;
+
+/// An attribute as the pair shown to people: a known value as its display name and text,
+/// an unknown one as its tag and the compact JSON of its value (ADR-053 §4). The one
+/// rendering for `mdma library fact` and the dedup leftovers.
+pub fn display_open(value: &OpenMusicValue) -> (String, String) {
+    match value {
+        Attr::Known(known) => display_known(known),
+        Attr::Unknown(unknown) => display_unknown(unknown),
+    }
+}
+
+/// [`display_open`] of a value this build knows.
+pub fn display_known(value: &MusicValue) -> (String, String) {
+    (value.display_name().to_string(), value.to_string())
+}
+
+/// [`display_open`] of an attribute this build cannot decode.
+pub fn display_unknown(unknown: &UnknownAttribute) -> (String, String) {
+    (unknown.t.clone(), unknown.v.to_string())
+}
 
 /// The tag of the [`ServiceValue`](crate::ServiceValue) wrapper, `{"t":"Service","v":{"k":..}}`
 /// (ADR-035 §2): the key is inside the value, not the tag.
@@ -33,17 +61,39 @@ pub enum FactTag {
     Malformed(String),
 }
 
+/// Whose an attribute this build cannot decode is: [`FactTag`] without `Library`, which
+/// an unknown attribute never is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnknownKind {
+    /// A service-owned kind (see [`FactTag::Service`]).
+    Service(ServiceKey),
+    /// Library vocabulary from a newer build (see [`FactTag::NewerLibrary`]).
+    NewerLibrary(String),
+    /// Malformed writer output (see [`FactTag::Malformed`]).
+    Malformed(String),
+}
+
+impl From<UnknownKind> for FactTag {
+    fn from(kind: UnknownKind) -> Self {
+        match kind {
+            UnknownKind::Service(key) => Self::Service(key),
+            UnknownKind::NewerLibrary(tag) => Self::NewerLibrary(tag),
+            UnknownKind::Malformed(tag) => Self::Malformed(tag),
+        }
+    }
+}
+
 impl FactTag {
     /// The tag of an attribute, known or not.
     pub fn of(attribute: &OpenMusicValue) -> Self {
         match attribute {
             Attr::Known(_) => Self::Library,
-            Attr::Unknown(unknown) => Self::of_unknown(unknown),
+            Attr::Unknown(unknown) => Self::of_unknown(unknown).into(),
         }
     }
 
     /// The tag of an attribute this build cannot decode.
-    pub fn of_unknown(unknown: &UnknownAttribute) -> Self {
+    pub fn of_unknown(unknown: &UnknownAttribute) -> UnknownKind {
         // The service key a tag claims, if it claims one at all: a wrapper without a
         // usable key is as malformed as a bad dotted tag.
         let claimed: Option<Option<ServiceKey>> = if unknown.t == SERVICE_WRAPPER_TAG {
@@ -60,10 +110,16 @@ impl FactTag {
             None
         };
         match claimed {
-            Some(Some(key)) => Self::Service(key),
-            Some(None) => Self::Malformed(unknown.t.clone()),
-            None => Self::NewerLibrary(unknown.t.clone()),
+            Some(Some(key)) => UnknownKind::Service(key),
+            Some(None) => UnknownKind::Malformed(unknown.t.clone()),
+            None => UnknownKind::NewerLibrary(unknown.t.clone()),
         }
+    }
+
+    /// Whether an unknown attribute is the `Service` wrapper (`{"t":"Service","v":{"k":..}}`,
+    /// the shape of the layer logs) rather than a dotted tag (the owned log's).
+    pub fn is_service_wrapper(unknown: &UnknownAttribute) -> bool {
+        unknown.t == SERVICE_WRAPPER_TAG
     }
 }
 
@@ -79,6 +135,17 @@ mod tests {
 
     fn decode(json: &str) -> OpenMusicValue {
         serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn a_music_value_converts_to_its_known_open_form_with_the_same_bytes() {
+        let value = MusicValue::ItemId("p1".to_string());
+        let open: OpenMusicValue = value.clone().into();
+        assert_eq!(open, Attr::Known(value.clone()));
+        assert_eq!(
+            serde_json::to_string(&open).unwrap(),
+            serde_json::to_string(&value).unwrap()
+        );
     }
 
     #[test]

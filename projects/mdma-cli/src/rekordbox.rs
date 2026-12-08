@@ -2464,6 +2464,14 @@ mod enrich_tests {
         t
     }
 
+    /// The value of a fact the fake library was sent: rekordbox writes known values only.
+    fn known(fact: library_ipc_client::OpenMusicValue) -> MusicValue {
+        match fact {
+            library_ipc_client::OpenMusicValue::Known(value) => value,
+            other => panic!("rekordbox wrote a fact this build does not know: {other:?}"),
+        }
+    }
+
     struct FakeLibrary {
         backend: LibraryBackend,
         /// Every write and retract the library was sent.
@@ -2486,6 +2494,7 @@ mod enrich_tests {
                         facts.get(hash.as_str()).map_or(&[][..], Vec::as_slice),
                     ))),
                     LibraryRequest::WriteFact { hash, fact, .. } => {
+                        let fact = known(fact);
                         log.lock().unwrap().push(request);
                         facts
                             .entry(hash.as_str().to_owned())
@@ -2494,6 +2503,7 @@ mod enrich_tests {
                         LibraryResponse::FactWritten
                     }
                     LibraryRequest::RetractFact { hash, fact, .. } => {
+                        let fact = known(fact);
                         log.lock().unwrap().push(request);
                         let stored = facts.entry(hash.as_str().to_owned()).or_default();
                         match stored.iter().position(|f| *f == fact) {

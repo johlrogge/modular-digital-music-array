@@ -97,15 +97,13 @@ fn format_dedup_groups(groups: &[DedupGroup], dedup: &str) -> String {
 }
 
 /// One leftover fact: `Attribute = value  (tool origin version)`.
+/// A value this build does not know (ADR-053) prints its tag and its JSON as sent.
 fn format_leftover(f: &LeftoverFact) -> String {
     let s = &f.source;
+    let (attribute, value) = music_facts::display_open(&f.value);
     format!(
-        "{} = {}  ({} {} {})",
-        f.value.display_name(),
-        f.value,
-        s.tool,
-        s.origin.kind,
-        s.version
+        "{attribute} = {value}  ({} {} {})",
+        s.tool, s.origin.kind, s.version
     )
 }
 
@@ -739,7 +737,8 @@ mod tests {
                     loser: ContentHash::new("sha256:ec9ce8d0aaaaaaaa"),
                     winner: Some(ContentHash::new("sha256:4dfe138ebbbbbbbb")),
                     leftovers: vec![LeftoverFact {
-                        value: MusicValue::HasAlbumArt(music_facts::AlbumArtPresence::Present),
+                        value: MusicValue::HasAlbumArt(music_facts::AlbumArtPresence::Present)
+                            .into(),
                         source: FactSource::new("mdma-library", "0.1.0", "FilesystemScan"),
                     }],
                 }],
@@ -873,6 +872,19 @@ mod tests {
         );
     }
 
+    /// A leftover of a kind this build does not know decodes from the wire (it used to fail
+    /// the whole scan reply) and is listed by its tag.
+    #[test]
+    fn a_leftover_of_an_unknown_kind_decodes_and_prints_its_tag() {
+        let json = r#"{"value":{"t":"recordings.take","v":{"n":1}},"source":{"tool":"mdma-usb","version":"1.0.0","origin":{"type":"Import"}}}"#;
+        let leftover: LeftoverFact = serde_json::from_str(json).unwrap();
+        let line = format_leftover(&leftover);
+        assert!(
+            line.starts_with(r#"recordings.take = {"n":1}  (mdma-usb "#),
+            "{line}"
+        );
+    }
+
     #[test]
     fn unfinished_merges_are_listed_with_their_leftover_facts() {
         use library_ipc_client::{FactSource, MusicValue};
@@ -881,11 +893,11 @@ mod tests {
             winner: Some(ContentHash::new("sha256:4dfe138ebbbbbbbb")),
             leftovers: vec![
                 LeftoverFact {
-                    value: MusicValue::HasAlbumArt(music_facts::AlbumArtPresence::Present),
+                    value: MusicValue::HasAlbumArt(music_facts::AlbumArtPresence::Present).into(),
                     source: FactSource::new("mdma-library", "0.1.0", "FilesystemScan"),
                 },
                 LeftoverFact {
-                    value: MusicValue::Format(music_facts::MusicFormat::Flac),
+                    value: MusicValue::Format(music_facts::MusicFormat::Flac).into(),
                     source: FactSource::new("mdma-library", "0.4.0", "Unknown"),
                 },
             ],

@@ -400,7 +400,7 @@ fn track_state(track: &IndexedTrackInfo) -> TrackState {
 
 /// Format a MusicValue for display (returns type name and string value).
 pub fn format_fact_for_display(value: &MusicValue) -> (String, String) {
-    (value.display_name().to_string(), value.to_string())
+    music_facts::display_known(value)
 }
 
 /// The facts of `entity` among the raw fact `lines`, formatted for display, in log
@@ -417,10 +417,7 @@ pub fn entity_facts<'a>(
         .filter(|line| line.contains(entity.as_str()) && is_entity_match(line, entity.as_str()))
         .filter_map(|line| match try_parse_fact_line(line) {
             FactLine::Known(fact) => Some(format_fact_for_display(fact.value())),
-            FactLine::Unknown(fact) => {
-                let unknown = fact.into_parts().1;
-                Some((unknown.t, unknown.v.to_string()))
-            }
+            FactLine::Unknown(fact) => Some(music_facts::display_unknown(fact.value())),
             FactLine::Unparseable(_) => None,
         })
         .collect()

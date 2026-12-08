@@ -1092,9 +1092,19 @@ mod tests {
         probe_timeout: Duration,
     ) -> (String, Arc<Gateway>) {
         let unused = format!("ipc://{}/none.sock", dir.display());
+        start_gateway_with_backends(dir, BackendSlot::service(&unused), playback)
+    }
+
+    /// Like [`start_gateway_with`], with `library` as the library backend too.
+    fn start_gateway_with_backends(
+        dir: &Path,
+        library: BackendSlot,
+        playback: BackendSlot,
+    ) -> (String, Arc<Gateway>) {
+        let unused = format!("ipc://{}/none.sock", dir.display());
         let gateway = Arc::new(Gateway {
             identity: build_identity(Some("test"), None),
-            library: BackendSlot::service(&unused),
+            library,
             playback,
             acid: BackendSlot::service(&unused),
             admin: BackendSlot::service(&unused),
@@ -1270,6 +1280,127 @@ mod tests {
         }
         commands.recv().unwrap();
         assert!(commands.try_recv().is_err(), "the request was resent");
+    }
+
+    /// ADR-053 §5: the gateway decodes the typed library request, and a fact of a kind it
+    /// does not know (a service's dotted kind) must reach the library as the JSON the
+    /// client sent, for every field that carries a fact value.
+    #[test]
+    fn a_service_fact_passes_through_the_gateway_to_the_library_unchanged() {
+        use library_ipc_protocol::{LibraryRequest, LibraryResponse};
+        let _deadline = Deadline::start();
+        let dir = temp_dir("service-fact");
+        let address = format!("ipc://{}/library.sock", dir.display());
+        let socket = nng::Socket::new(nng::Protocol::Rep0).unwrap();
+        socket.listen(&address).unwrap();
+        let (seen, received) = mpsc::channel();
+        let served = socket.clone();
+        std::thread::spawn(move || {
+            while let Ok(msg) = served.recv() {
+                let value: serde_json::Value = serde_json::from_slice(&msg).unwrap();
+                seen.send(value).unwrap();
+                let reply = serde_json::to_vec(&LibraryResponse::FactWritten).unwrap();
+                let _ = served.send(reply.as_slice());
+            }
+        });
+        let slot = BackendSlot::new(&address, Duration::from_millis(300), Duration::from_secs(5));
+        let unused = format!("ipc://{}/none.sock", dir.display());
+        let (gateway_address, _gateway) =
+            start_gateway_with_backends(&dir, slot, BackendSlot::service(&unused));
+
+        let source = r#"{"tool":"mdma-usb","version":"1.0.0","origin":{"type":"Import"}}"#;
+        let unknown = r#"{"t":"recordings.take","v":{"n":1,"tags":["a","b"],"nested":{"z":null}}}"#;
+        for sent in [
+            format!(
+                r#"{{"type":"WriteFact","hash":"sha256:abc","fact":{unknown},"source":{source}}}"#
+            ),
+            format!(
+                r#"{{"type":"RetractFact","hash":"sha256:abc","fact":{unknown},"source":{source}}}"#
+            ),
+            format!(
+                r#"{{"type":"IngestFile","path":"a.flac","source":null,"writer":{source},"facts":[{unknown}]}}"#
+            ),
+        ] {
+            let request: LibraryRequest = serde_json::from_str(&sent).unwrap();
+            let reply = ask(&gateway_address, &GatewayRequest::Library { request });
+            assert!(
+                matches!(
+                    reply,
+                    GatewayResponse::Library {
+                        response: LibraryResponse::FactWritten
+                    }
+                ),
+                "{reply:?}"
+            );
+            assert_eq!(
+                received.recv_timeout(TEST_DEADLINE / 2).unwrap(),
+                serde_json::from_str::<serde_json::Value>(&sent).unwrap(),
+                "{sent}"
+            );
+        }
+    }
+
+    /// The other direction: the gateway decodes the library's typed reply, and a leftover
+    /// fact of a kind it does not know (with a long float, and `1` apart from `1.0`)
+    /// reaches the client as it came.
+    #[test]
+    fn an_unknown_leftover_fact_in_a_library_reply_passes_through_the_gateway_unchanged() {
+        use library_ipc_protocol::{DedupScanReport, LibraryRequest, LibraryResponse};
+        let _deadline = Deadline::start();
+        let dir = temp_dir("leftover-reply");
+        let address = format!("ipc://{}/library.sock", dir.display());
+        let leftover =
+            r#"{"t":"recordings.take","v":{"x":0.12345678901234568,"one":1,"one_f":1.0}}"#;
+        let source = r#"{"tool":"mdma-usb","version":"1.0.0","origin":{"type":"Import"}}"#;
+        // A scan report with one unfinished merge, its leftover as written out here.
+        let reply = serde_json::json!({
+            "type": "DedupScan",
+            "data": {
+                "groups": [],
+                "applied": null,
+                "unfinished": [{
+                    "loser": "sha256:aaaa",
+                    "winner": null,
+                    "leftovers": [serde_json::from_str::<serde_json::Value>(&format!(
+                        r#"{{"value":{leftover},"source":{source}}}"#
+                    )).unwrap()],
+                }],
+            },
+        });
+        let reply_bytes = serde_json::to_vec(&reply).unwrap();
+        let typed: LibraryResponse = serde_json::from_slice(&reply_bytes).unwrap();
+        assert!(matches!(
+            typed,
+            LibraryResponse::DedupScan(DedupScanReport { .. })
+        ));
+
+        let socket = nng::Socket::new(nng::Protocol::Rep0).unwrap();
+        socket.listen(&address).unwrap();
+        let served = socket.clone();
+        std::thread::spawn(move || {
+            while let Ok(_msg) = served.recv() {
+                let _ = served.send(reply_bytes.as_slice());
+            }
+        });
+        let slot = BackendSlot::new(&address, Duration::from_millis(300), Duration::from_secs(5));
+        let unused = format!("ipc://{}/none.sock", dir.display());
+        let (gateway_address, _gateway) =
+            start_gateway_with_backends(&dir, slot, BackendSlot::service(&unused));
+
+        let reply_through = ask(
+            &gateway_address,
+            &GatewayRequest::Library {
+                request: LibraryRequest::DedupScan { apply: false },
+            },
+        );
+        let GatewayResponse::Library { response } = reply_through else {
+            panic!("{reply_through:?}");
+        };
+        let sent = serde_json::to_value(&response).unwrap();
+        assert_eq!(sent, reply);
+        assert!(serde_json::to_string(&response)
+            .unwrap()
+            .contains(r#""one":1,"one_f":1.0"#));
     }
 
     /// A source whose socket file is gone is no longer found, and its slot is evicted.

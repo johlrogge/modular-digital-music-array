@@ -446,9 +446,11 @@ pub fn library_backend(state: &AppState) -> Result<LibraryBackend, Reply> {
 /// The one policy for a library call that failed, shared by every route:
 /// - transport (the gateway or library cannot be reached): 503;
 /// - no such playlist, bin entry or recording, or a layer that is not installed: 404;
-/// - a playlist that already exists, or a track holding a fact from a newer mdma that a
-///   merge cannot retire (the state of the node conflicts with the request): 409;
-/// - input the library refused (an unknown or ambiguous hash, ...): 422;
+/// - a playlist that already exists, a track holding a fact from a newer mdma that a merge
+///   cannot retire, or a fact of a kind from a newer mdma that the library cannot take (the
+///   node is older than the data, or the state of the node conflicts with the request): 409;
+/// - input the library refused (an unknown or ambiguous hash, a malformed or oversize fact
+///   (ADR-053), ...): 422;
 /// - anything else (`InvalidRequest` from an old node, `Internal`): 502.
 ///
 /// A gateway's "library service unreachable" still arrives as `Internal`, so it is a 502 rather
@@ -470,10 +472,13 @@ pub fn library_failure_status(error: &ClientError) -> StatusCode {
             | ProtocolError::InvalidPlaylistName { .. }
             | ProtocolError::InvalidEdit { .. }
             | ProtocolError::ServiceFactsToOwnedLayer
-            | ProtocolError::RecordingOutsideRecordings { .. },
+            | ProtocolError::RecordingOutsideRecordings { .. }
+            | ProtocolError::InvalidFact { .. },
         ) => StatusCode::UNPROCESSABLE_ENTITY,
         ClientError::Protocol(
-            ProtocolError::PlaylistAlreadyExists { .. } | ProtocolError::FactKindTooNew { .. },
+            ProtocolError::PlaylistAlreadyExists { .. }
+            | ProtocolError::FactKindTooNew { .. }
+            | ProtocolError::UnknownFactKind { .. },
         ) => StatusCode::CONFLICT,
         ClientError::Protocol(
             ProtocolError::IngestionFailed { .. }
