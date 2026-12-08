@@ -1,7 +1,7 @@
 {
-  "measured_at": "2026-12-07",
-  "commit": "67ceafac",
-  "coverage_commit": "67ceafac",
+  "measured_at": "2026-12-08",
+  "commit": "15b390da",
+  "coverage_commit": "15b390da",
   "console_js_tests": 461,
   "crates": {
     "acid-client": {
@@ -17,8 +17,8 @@
       "line_coverage_pct": 91.24
     },
     "admin-ipc-protocol": {
-      "tests": 19,
-      "line_coverage_pct": 99.05
+      "tests": 20,
+      "line_coverage_pct": 99.14
     },
     "audio-decoder": {
       "tests": 31,
@@ -29,15 +29,15 @@
       "line_coverage_pct": 99.33
     },
     "audio-format": {
-      "tests": 8,
-      "line_coverage_pct": 99.45
+      "tests": 9,
+      "line_coverage_pct": 99.5
     },
     "audio-hash": {
       "tests": 197,
       "line_coverage_pct": 98.72
     },
     "audio-metadata": {
-      "tests": 9,
+      "tests": 20,
       "line_coverage_pct": 79.83
     },
     "audio-output": {
@@ -49,7 +49,7 @@
       "line_coverage_pct": 96.77
     },
     "audio-transcoder": {
-      "tests": 205,
+      "tests": 207,
       "line_coverage_pct": 99.18
     },
     "audio-types": {
@@ -141,8 +141,8 @@
       "line_coverage_pct": 97.2
     },
     "library-ingestion": {
-      "tests": 72,
-      "line_coverage_pct": 94.75
+      "tests": 123,
+      "line_coverage_pct": 97.29
     },
     "library-ipc-client": {
       "tests": 23,
@@ -154,7 +154,7 @@
     },
     "library-projection": {
       "tests": 173,
-      "line_coverage_pct": 99.28
+      "line_coverage_pct": 99.44
     },
     "library-scan": {
       "tests": 71,
@@ -165,24 +165,24 @@
       "line_coverage_pct": 95.66
     },
     "library-service": {
-      "tests": 483,
-      "line_coverage_pct": 95.99
+      "tests": 496,
+      "line_coverage_pct": 96.03
     },
     "library-service-stub": {
       "tests": 82,
       "line_coverage_pct": 90.53
     },
     "lossless-encoder": {
-      "tests": 102,
-      "line_coverage_pct": 92.42
+      "tests": 164,
+      "line_coverage_pct": 92.75
     },
     "mdma-acid": {
       "tests": 0,
       "line_coverage_pct": 0
     },
     "mdma-admin": {
-      "tests": 65,
-      "line_coverage_pct": 83.83
+      "tests": 75,
+      "line_coverage_pct": 85.11
     },
     "mdma-audio": {
       "tests": 29,
@@ -205,8 +205,8 @@
       "line_coverage_pct": 87.31
     },
     "mdma-cli": {
-      "tests": 874,
-      "line_coverage_pct": 84.86
+      "tests": 891,
+      "line_coverage_pct": 85.07
     },
     "mdma-client": {
       "tests": 125,
@@ -233,7 +233,7 @@
       "line_coverage_pct": 73.02
     },
     "mdma-usb": {
-      "tests": 412,
+      "tests": 408,
       "line_coverage_pct": 94.3
     },
     "media-client": {
@@ -265,8 +265,8 @@
       "line_coverage_pct": 95.07
     },
     "pioneer-export": {
-      "tests": 70,
-      "line_coverage_pct": 95.48
+      "tests": 86,
+      "line_coverage_pct": 95.89
     },
     "pipewire-dump": {
       "tests": 22,
@@ -279,6 +279,10 @@
     "playback-primitives": {
       "tests": 52,
       "line_coverage_pct": 96.65
+    },
+    "playback-probe": {
+      "tests": 13,
+      "line_coverage_pct": 97.37
     },
     "playlist-edit": {
       "tests": 57,
@@ -321,7 +325,7 @@
       "line_coverage_pct": 99.22
     },
     "removable-media": {
-      "tests": 46,
+      "tests": 70,
       "line_coverage_pct": 98.2
     },
     "retry": {
@@ -352,6 +356,10 @@
       "tests": 33,
       "line_coverage_pct": 97.34
     },
+    "tag-vocabulary": {
+      "tests": 139,
+      "line_coverage_pct": 99.15
+    },
     "take-store": {
       "tests": 74,
       "line_coverage_pct": 97.58
@@ -369,8 +377,8 @@
       "line_coverage_pct": 57.32
     },
     "usb-protocol": {
-      "tests": 27,
-      "line_coverage_pct": 99.06
+      "tests": 28,
+      "line_coverage_pct": 99.1
     },
     "usb-view": {
       "tests": 13,
@@ -416,6 +424,12 @@
       "commit": "67ceafac",
       "coverage_commit": "67ceafac",
       "reason": "recordings-view: capture tests moved to the new capture-view crate (98d60cf4)"
+    },
+    {
+      "date": "2026-12-08",
+      "commit": "15b390da",
+      "coverage_commit": "15b390da",
+      "reason": "mdma-usb: playback probe tests moved to the new playback-probe crate (ccc04237)"
     }
   ]
 }
