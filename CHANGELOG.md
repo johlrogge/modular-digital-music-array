@@ -4,6 +4,29 @@ All notable changes to MDMA are documented here.
 
 ---
 
+## [0.57.0] — 2026-12-08
+
+### Upgrade note
+
+Use "Update all" on every node, then `mdma self-update`.
+
+### Added
+
+- **Service facts (ADR-053 S3):** the library accepts dotted service fact kinds over IPC (up to 64 KiB each) and stores them. Fact values in ingest, write, retract and dedup leftovers are read as open values. The gateway passes unknown facts through unchanged.
+- **Rekordbox import report:** lists every beat grid changed or kept, old to new, with the reason, and reports conflicts.
+
+### Changed
+
+- **CDJ sticks:** waveforms are taken from the mono sum (L+R)/2, as rekordbox draws them, and match rekordbox's much more closely (cdj-media 0.2.0; large waveform height error 1.81 to 0.36 on 92 tracks). `mdma waveform analyse` always writes mono-sum envelopes.
+- **Rekordbox is the master for beat grids** (ADR-005 amendment): the import takes rekordbox's grid.
+- **Library:** a fact kind from a newer mdma is refused with UnknownFactKind (409 in the console); a malformed one gets InvalidFact (422).
+
+### Fixed
+
+- A rekordbox grid at 0.000 s / beat 1 is no longer skipped as an old MDMA placeholder.
+
+---
+
 ## [0.56.0] — 2026-12-08
 
 ### Upgrade note
