@@ -1191,6 +1191,52 @@ mod tests {
         };
         let text = render_status(&id("n"), &Meta::default(), &none, corrupt_only, secs(2_000));
         assert!(!text.contains("upgrade"), "{text}");
+        assert!(!text.contains("Newer kinds"), "{text}");
+
+        let newer_only = Skipped {
+            newer_kinds: 1,
+            unparseable: 0,
+        };
+        let text = render_status(&id("n"), &Meta::default(), &none, newer_only, secs(2_000));
+        assert!(
+            text.ends_with("Newer kinds:   1 lines of a newer mdma; upgrade mdma"),
+            "{text}"
+        );
+        assert!(!text.contains("Unparseable"), "{text}");
+    }
+
+    /// The status of a stored replica reads the skipped counts from its snapshot;
+    /// a snapshot written before the counts existed (or none) reports none.
+    #[test]
+    fn status_reads_the_skipped_counts_from_the_stored_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let nodes_dir = nodes_dir(dir.path());
+        replica_with_host(&nodes_dir, "stage", "mdma-stage2.local");
+        let node = node_named(dir.path(), "mdma-stage2.local");
+        let snapshot = Replica::new(&nodes_dir, &id("stage"))
+            .dir()
+            .join("completion.json");
+
+        let without = status(&node).unwrap();
+        assert!(without.contains("Node:          stage"), "{without}");
+        assert!(!without.contains("Newer kinds"), "{without}");
+        assert!(!without.contains("Unparseable"), "{without}");
+
+        std::fs::write(&snapshot, br#"{"lines":3}"#).unwrap();
+        let old = status(&node).unwrap();
+        assert!(!old.contains("Newer kinds"), "{old}");
+        assert!(!old.contains("Unparseable"), "{old}");
+
+        std::fs::write(&snapshot, br#"{"newer_kinds":4,"unparseable":2}"#).unwrap();
+        let both = status(&node).unwrap();
+        assert!(
+            both.contains("Newer kinds:   4 lines of a newer mdma; upgrade mdma"),
+            "{both}"
+        );
+        assert!(
+            both.ends_with("Unparseable:   2 corrupt lines skipped"),
+            "{both}"
+        );
     }
 
     // --- folding -------------------------------------------------------------

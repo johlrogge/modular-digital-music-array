@@ -656,6 +656,22 @@ mod tests {
     }
 
     #[test]
+    fn the_note_lists_behind_and_newer_kinds_each_on_its_own_line() {
+        let newer = line_with(r#"{"t":"FileTag","v":"x"}"#);
+        let lines = [newer.as_str()];
+        let both = view(Some(1_000), Some(1_060), 0, &lines);
+
+        assert_eq!(
+            note(both, 1_100).as_deref(),
+            Some(
+                "replica of mdma-stage, synced 1 min ago\n\
+                 behind: the last sync attempt failed\n\
+                 1 lines this mdma cannot read; upgrade mdma"
+            )
+        );
+    }
+
+    #[test]
     fn corrupt_lines_and_service_kinds_do_not_say_upgrade() {
         let service = line_with(r#"{"t":"recordings.take","v":{"n":1}}"#);
         let lines = [service.as_str(), "garbage", r#"["not-a-fact"]"#];
