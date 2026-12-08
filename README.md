@@ -86,8 +86,9 @@ mdma usb import                     # copy into the inbox; ingest it from the co
 mdma usb eject DR-40X               # unmounts; a USB stick is also powered off, a card reader only unmounted
 
 # Upload files, a ZIP or a folder to the node by diff: what the node already has is skipped — new in 0.56.0
+# (--dry-run); the upload itself goes over HTTP to the node's console, no SSH key — unreleased
 mdma upload ~/Music/new --dry-run   # scan and show the plan, send nothing
-mdma upload ~/Music/new
+mdma upload ~/Music/new             # send the new files (progress on stderr), ingest each as it lands
 
 # Import a registered DR-40X card (runs on the node, idle priority) — new in 0.46.0
 # Needs flac >= 1.5 (mdma-usb, mdma-library). flac uses cores-1 when nothing plays, one core while a
@@ -535,6 +536,7 @@ Use "Update all". After updating, update the CLI with `mdma self-update`.
 
 - **`mdma usb import` and `mdma usb eject`.**
 - **`mdma upload --dry-run`:** uploads go by diff, so files the node already has are not sent again.
+- **`mdma upload` over HTTP:** the new files go to the console (`PUT /api/inbox/files/<path>`, streamed, checked by SHA-256) and are ingested one by one; `--ssh-key`, `--ssh-user`, `--inbox-dir` and scp are gone. Files retagged on the node are not sent (their tags come in a later version).
 - **`mdma library dedup --deep`:** computes missing fingerprints, then merges.
 
 ### Library

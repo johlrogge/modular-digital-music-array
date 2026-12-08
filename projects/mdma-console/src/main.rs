@@ -101,6 +101,10 @@ struct AppState {
     music_root: std::path::PathBuf,
     /// The console extensions found on disk (ADR-049 §5)
     extensions: extensions::Registry,
+    /// The inbox files being uploaded now (ADR-046 §5)
+    uploads: Arc<api::inbox_files::InFlight>,
+    /// The most bytes one uploaded file may have (a field so a test can lower it)
+    upload_max_bytes: u64,
 }
 
 impl AppState {
@@ -122,6 +126,8 @@ impl AppState {
             event_tx,
             music_root,
             extensions: extensions::Registry::new(extensions_dir),
+            uploads: Arc::default(),
+            upload_max_bytes: inbox_utils::UPLOAD_MAX_BYTES,
         }
     }
 

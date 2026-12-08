@@ -573,9 +573,8 @@ impl<H: Hardware + 'static> Core<H> {
 
         let copies: Vec<Copy> = planned
             .iter()
-            .zip(&hashed.results)
-            .filter_map(|(planned, result)| match (&planned.outcome, result) {
-                (Outcome::New, library_scan::FileHash::Hashed(hashes)) => Some(Copy {
+            .filter_map(|planned| match &planned.outcome {
+                Outcome::New { hashes } => Some(Copy {
                     file: planned.file.clone(),
                     content: hashes.content.clone(),
                 }),

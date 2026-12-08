@@ -9,8 +9,9 @@ use std::collections::HashMap;
 /// What an import would do with a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
-    /// The node has nothing like it: it would be imported.
-    New,
+    /// The node has nothing like it: it would be imported. The hashes it was asked about by
+    /// are kept, for what imports it (the upload's checksum, the copy's content).
+    New { hashes: Hashes },
     /// The node has this very file, or the original it was converted from.
     Have {
         converted: bool,
@@ -29,9 +30,9 @@ pub enum Outcome {
 }
 
 impl Outcome {
-    fn of(found: &FileMatch) -> Self {
+    fn of(found: &FileMatch, hashes: Hashes) -> Self {
         match found {
-            FileMatch::New => Self::New,
+            FileMatch::New => Self::New { hashes },
             FileMatch::Known {
                 entity,
                 state: TrackState::Deleted,
@@ -142,12 +143,12 @@ pub fn plan(hashed: Hashed, matches: Vec<FileMatch>) -> Result<Vec<Planned>, Pla
                 (FileHash::Hashed(_), Some(first)) => Outcome::SameAsEarlier {
                     first: names[first].clone(),
                 },
-                (FileHash::Hashed(_), None) => {
+                (FileHash::Hashed(hashes), None) => {
                     let found = matches.next().ok_or(PlanError::AnswerLength {
                         answered: asked,
                         asked: asked + 1,
                     })?;
-                    Outcome::of(&found)
+                    Outcome::of(&found, hashes)
                 }
             };
             Ok(Planned { file, outcome })
@@ -200,7 +201,7 @@ impl Summary {
         for Planned { file, outcome } in planned {
             summary.total.add(file);
             match outcome {
-                Outcome::New => summary.new.add(file),
+                Outcome::New { .. } => summary.new.add(file),
                 Outcome::Have {
                     converted: false, ..
                 } => summary.by_content += 1,
@@ -340,7 +341,7 @@ mod tests {
     fn the_unreadable_file_takes_no_answer_and_keeps_why() {
         let planned = planned_from(vec![FileMatch::New], &[None, Some(5), None]);
         assert_eq!(planned[0].outcome, Outcome::Unreadable(failure()));
-        assert_eq!(planned[1].outcome, Outcome::New);
+        assert_eq!(planned[1].outcome, Outcome::New { hashes: hashes(1) });
         assert_eq!(planned[2].outcome, Outcome::Unreadable(failure()));
     }
 

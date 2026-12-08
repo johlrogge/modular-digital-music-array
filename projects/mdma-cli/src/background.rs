@@ -174,7 +174,7 @@ mod tests {
             "playlist rename old new".to_string(),
             format!("rekordbox import {manifest}"),
             "source bandcamp sync".to_string(),
-            format!("upload --ssh-key {manifest} {zip}"),
+            format!("upload {zip}"),
         ];
         for write in &writes {
             assert_eq!(urgency_of(write), Some(Urgency::Now), "{write}");

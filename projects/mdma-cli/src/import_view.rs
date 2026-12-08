@@ -171,6 +171,93 @@ impl Terminal {
     }
 }
 
+/// How often a live line is rewritten at the most.
+pub(crate) const REDRAW: Duration = Duration::from_millis(200);
+
+/// One live line of progress on a sink (stderr), the way every long step of the CLI says it:
+/// rewritten at most every [`REDRAW`] on a terminal, and kept as lines among the others.
+/// What is not a terminal gets the live line only if asked (a log of the hashing wants it, the
+/// upload says a line a file).
+pub(crate) struct LiveLine {
+    sink: Box<dyn std::io::Write + Send>,
+    tty: bool,
+    log_without_tty: bool,
+    terminal: Terminal,
+    started: std::time::Instant,
+    last_drawn: Option<Duration>,
+    key: LiveKey,
+}
+
+impl LiveLine {
+    pub(crate) fn new(
+        sink: Box<dyn std::io::Write + Send>,
+        tty: bool,
+        log_without_tty: bool,
+        key: LiveKey,
+    ) -> Self {
+        Self {
+            sink,
+            tty,
+            log_without_tty,
+            terminal: Terminal::new(tty),
+            started: std::time::Instant::now(),
+            last_drawn: None,
+            key,
+        }
+    }
+
+    /// The time since this line began.
+    pub(crate) fn elapsed(&self) -> Duration {
+        self.started.elapsed()
+    }
+
+    fn write(&mut self, output: &Output) {
+        use std::io::Write;
+        let text = self.terminal.render(output, self.started.elapsed());
+        let _ = self
+            .sink
+            .write_all(text.as_bytes())
+            .and_then(|()| self.sink.flush());
+    }
+
+    /// Say `text(elapsed)` as the live line, unless it was said less than [`REDRAW`] ago (or
+    /// `force`).
+    pub(crate) fn show(&mut self, force: bool, text: impl FnOnce(Duration) -> String) {
+        if !self.tty && !self.log_without_tty {
+            return;
+        }
+        let now = self.elapsed();
+        if !force
+            && self
+                .last_drawn
+                .is_some_and(|at| now.saturating_sub(at) < REDRAW)
+        {
+            return;
+        }
+        self.last_drawn = Some(now);
+        let output = Output::Live {
+            key: self.key,
+            text: text(now),
+        };
+        self.write(&output);
+    }
+
+    /// A line that stays.
+    pub(crate) fn line(&mut self, text: &str) {
+        self.write(&Output::Line(text.to_owned()));
+    }
+
+    /// End the output: the newline a live line still lacks.
+    pub(crate) fn finish(&mut self) {
+        use std::io::Write;
+        let end = self.terminal.finish();
+        let _ = self
+            .sink
+            .write_all(end.as_bytes())
+            .and_then(|()| self.sink.flush());
+    }
+}
+
 /// Run `work` with an `out` that writes to stdout as a terminal or a pipe wants it (`clock` says
 /// when), and end the output. A closed pipe ends the writing quietly, as everywhere else.
 pub(crate) fn with_stdout<T>(
