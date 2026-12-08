@@ -30,6 +30,7 @@ use thiserror::Error;
 
 use crate::aiff_pcm::AiffAudio;
 use crate::analysis::{envelope_of, WaveformError};
+use crate::artwork::artwork_jpeg;
 use crate::key::KeyNotation;
 use crate::mapping::{export_date, map_track};
 use crate::model::{Day, SkipReason, Skipped, StickPlaylist, StickTrack};
@@ -95,6 +96,8 @@ pub struct StickOptions {
     /// Analyse each staged file into a waveform envelope (one more read of the file); without,
     /// every waveform is flat.
     pub waveforms: bool,
+    /// Turn each track's cover into the stick's artwork; without, no track has any.
+    pub artwork: bool,
     /// How the keys are spelled on the stick.
     pub key_notation: KeyNotation,
 }
@@ -204,6 +207,24 @@ impl WaveformSummary {
     }
 }
 
+/// A track whose cover could not become artwork.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtworkFailure {
+    pub track: String,
+    pub reason: String,
+}
+
+/// What became of the artwork of a run. A track without a cover is neither counted nor a failure.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ArtworkSummary {
+    /// Covers are turned into artwork (not `--no-artwork`).
+    pub enabled: bool,
+    /// Tracks that have artwork.
+    pub set: usize,
+    /// Tracks whose cover could not be decoded or encoded; they have no artwork.
+    pub failures: Vec<ArtworkFailure>,
+}
+
 /// What a run did, or with `dry_run` would do.
 #[derive(Debug, Clone, Default)]
 pub struct StickReport {
@@ -232,8 +253,12 @@ pub struct StickReport {
     pub hot_to_memory: usize,
     pub dropped_cues: usize,
     pub grids_dropped: usize,
+    /// Tracks whose tempo is the library's BPM alone (no beat grid).
+    pub tempo_only: usize,
     /// How the waveforms came out.
     pub waveforms: WaveformSummary,
+    /// How the artwork came out.
+    pub artwork: ArtworkSummary,
     /// How the keys are (with `dry_run`: would be) spelled.
     pub key_notation: KeyNotation,
     /// What the preflight found worth saying. [`Plan::warnings`] shows them before the
@@ -310,6 +335,23 @@ impl fmt::Display for StickReport {
                 f,
                 "{} beat grid(s) left out (not 4/4); those tracks have no grid.",
                 self.grids_dropped
+            )?;
+        }
+        if self.tempo_only > 0 {
+            writeln!(
+                f,
+                "{} track(s) have a BPM but no beat grid; the players show the BPM.",
+                self.tempo_only
+            )?;
+        }
+        if !self.artwork.enabled {
+            writeln!(f, "No artwork (--no-artwork).")?;
+        } else if !self.dry_run {
+            writeln!(
+                f,
+                "{} track(s) have artwork, {} cover(s) could not be used.",
+                self.artwork.set,
+                self.artwork.failures.len()
             )?;
         }
         match &self.waveforms {
@@ -440,6 +482,10 @@ pub fn plan<'a>(
         playlist_entries: entries,
         duplicates: entries - unique.len(),
         key_notation: options.key_notation,
+        artwork: ArtworkSummary {
+            enabled: options.artwork,
+            ..ArtworkSummary::default()
+        },
         waveforms: if options.waveforms {
             WaveformSummary::default()
         } else {
@@ -692,6 +738,17 @@ fn add_staged(
             Err(e) => failure = Some(e.to_string()),
         }
     }
+    // A cover that cannot be used leaves the track without artwork; it never fails the run.
+    let mut artwork_failure: Option<String> = None;
+    if report.artwork.enabled {
+        if let Some(cover) = &track.cover {
+            match artwork_jpeg(cover) {
+                Ok(jpeg) => mapped.track.artwork = Some(jpeg),
+                Err(e) => artwork_failure = Some(e.to_string()),
+            }
+        }
+    }
+    let has_artwork = mapped.track.artwork.is_some();
     let id = match builder.add_track(mapped.track.clone()) {
         Ok(id) => id,
         // cdj-media refused the envelope: try again flat. A refusal for another reason
@@ -712,6 +769,16 @@ fn add_staged(
     } else if let Some(reason) = failure {
         report.waveforms.count_failure(track.display_name(), reason);
     }
+    if has_artwork {
+        report.artwork.set += 1;
+    }
+    if let Some(reason) = artwork_failure {
+        report.artwork.failures.push(ArtworkFailure {
+            track: track.display_name(),
+            reason,
+        });
+    }
+    report.tempo_only += usize::from(mapped.notes.tempo_only);
     report.hot_to_memory += mapped.notes.hot_to_memory;
     report.dropped_cues += mapped.notes.dropped_cues;
     report.grids_dropped += usize::from(mapped.notes.grid_dropped);
@@ -943,6 +1010,7 @@ mod tests {
             today: TODAY,
             probes: probes(FsKind::Vfat, 100 << 30),
             waveforms: true,
+            artwork: true,
             key_notation: KeyNotation::default(),
         }
     }
@@ -958,6 +1026,7 @@ mod tests {
             comment: None,
             genre: None,
             label: None,
+            cover: None,
         }
     }
 
@@ -1976,6 +2045,109 @@ mod tests {
                 analysed: 1,
                 failures: vec![]
             }
+        );
+    }
+
+    fn png(width: u32, height: u32) -> Vec<u8> {
+        let image = image::RgbImage::from_pixel(width, height, image::Rgb([200, 30, 30]));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        bytes.into_inner()
+    }
+
+    /// The artwork images on the stick, by path.
+    fn artwork_files(root: &Path) -> Vec<(String, Vec<u8>)> {
+        snapshot(root)
+            .into_iter()
+            .filter(|(path, _)| path.contains("Artwork/") && path.ends_with(".jpg"))
+            .collect()
+    }
+
+    fn stick_of(track: &StickTrack, options: &StickOptions) -> (tempfile::TempDir, StickReport) {
+        let root = tempfile::tempdir().unwrap();
+        let calls = RefCell::new(Vec::new());
+        let report = run(
+            &[playlist("p", &[track])],
+            root.path(),
+            options,
+            stage(&calls, &[]),
+        )
+        .unwrap();
+        (root, report)
+    }
+
+    #[test]
+    fn a_cover_becomes_artwork_on_the_stick_and_is_counted() {
+        let mut t = track("aaaa1111", "One");
+        t.cover = Some(png(500, 300));
+        let (root, report) = stick_of(&t, &options());
+        assert_eq!((report.artwork.set, report.artwork.failures.len()), (1, 0));
+        let files = artwork_files(root.path());
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert_eq!(files[0].1[..2], [0xFF, 0xD8]);
+        assert!(
+            report
+                .to_string()
+                .contains("1 track(s) have artwork, 0 cover(s) could not be used"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn a_track_without_a_cover_has_no_artwork_and_is_no_failure() {
+        let (root, report) = stick_of(&track("aaaa1111", "One"), &options());
+        assert_eq!((report.artwork.set, report.artwork.failures.len()), (0, 0));
+        assert!(artwork_files(root.path()).is_empty());
+    }
+
+    #[test]
+    fn a_cover_that_cannot_be_decoded_is_reported_and_the_track_stays() {
+        let mut t = track("aaaa1111", "One");
+        t.cover = Some(b"not an image".to_vec());
+        let (root, report) = stick_of(&t, &options());
+        assert_eq!(report.tracks, 1);
+        assert_eq!(report.artwork.set, 0);
+        assert_eq!(report.artwork.failures.len(), 1);
+        assert_eq!(report.artwork.failures[0].track, "Artist - One");
+        assert!(artwork_files(root.path()).is_empty());
+        assert!(
+            report
+                .to_string()
+                .contains("0 track(s) have artwork, 1 cover(s) could not be used"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn no_artwork_leaves_the_covers_alone() {
+        let mut t = track("aaaa1111", "One");
+        t.cover = Some(png(100, 100));
+        let options = StickOptions {
+            artwork: false,
+            ..options()
+        };
+        let (root, report) = stick_of(&t, &options);
+        assert_eq!(report.artwork, ArtworkSummary::default());
+        assert!(artwork_files(root.path()).is_empty());
+        assert!(report.to_string().contains("--no-artwork"), "{report}");
+    }
+
+    #[test]
+    fn tracks_with_a_bpm_and_no_grid_are_counted() {
+        let mut t = track("aaaa1111", "One");
+        t.info.bpm = Some(Bpm::from_f32(125.0).unwrap());
+        let (root, report) = stick_of(&t, &options());
+        assert_eq!(report.tempo_only, 1);
+        assert!(
+            report
+                .to_string()
+                .contains("1 track(s) have a BPM but no beat grid"),
+            "{report}"
+        );
+        let db = read_db(root.path());
+        assert_eq!(
+            db.tracks().next().unwrap().tempo(),
+            cdj_media::encoding::Bpm::from_centi(12_500)
         );
     }
 

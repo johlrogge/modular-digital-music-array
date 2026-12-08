@@ -20,6 +20,8 @@ pub struct MappingNotes {
     pub dropped_cues: usize,
     /// A beat grid that is not 4/4, so the track has none.
     pub grid_dropped: bool,
+    /// A BPM but no grid: the track's tempo is the library's BPM alone.
+    pub tempo_only: bool,
 }
 
 /// A track ready for `ExportBuilder::add_track`.
@@ -33,7 +35,7 @@ pub struct Mapped {
 ///
 /// Tags are passed raw (cdj-media sanitises names). The audio fields come from the written
 /// file, never from the source. `map_track` gives `Flat`; the pipeline
-/// replaces it with the analysed envelope (B2). The artwork is left empty.
+/// replaces it with the analysed envelope (B2), and sets the artwork from the cover (B3).
 pub fn map_track(
     source: &StickTrack,
     audio: &AiffAudio,
@@ -76,6 +78,9 @@ pub fn map_track(
         sample_depth: u16::from(audio.depth),
         bitrate: audio.bitrate_kbps(),
         grid,
+        // The library's BPM; cdj-media uses it as the row's BPM without a grid, and a grid's
+        // own tempo wins. A library `Bpm` is never 0 (20.00 to 999.99), which cdj-media refuses.
+        tempo: info.bpm.map(|bpm| Bpm::from_centi(bpm.as_hundredths())),
         hot_cues: cues.hot,
         memory_cues: cues.memory,
         waveform: Waveform::Flat,
@@ -84,9 +89,11 @@ pub fn map_track(
         analysis_date: None,
         ..NewTrack::default()
     };
+    let tempo_only = track.grid == Grid::None && track.tempo.is_some();
     Ok(Mapped {
         track,
         notes: MappingNotes {
+            tempo_only,
             hot_to_memory: cues.hot_to_memory,
             dropped_cues: cues.dropped,
             grid_dropped,
@@ -212,6 +219,7 @@ mod tests {
 
     fn stick_track(info: TrackInfo) -> StickTrack {
         StickTrack {
+            cover: None,
             info,
             year: None,
             comment: None,
@@ -256,6 +264,7 @@ mod tests {
         info.key = Some("Abm".parse().unwrap());
         info.added = Some("2026-05-02T10:11:12Z".into());
         let source = StickTrack {
+            cover: None,
             info,
             year: Some(2025),
             comment: Some("C".into()),
@@ -346,6 +355,30 @@ mod tests {
                 tempo: Bpm::from_centi(12_346),
             }
         );
+    }
+
+    #[test]
+    fn the_library_bpm_is_the_tempo_even_without_a_grid() {
+        let mut info = info();
+        info.bpm = Some(MdmaBpm::from_f32(127.5).unwrap());
+        let mapped =
+            map_track(&stick_track(info), &audio(), TODAY, KeyNotation::default()).unwrap();
+        assert_eq!(mapped.track.grid, Grid::None);
+        assert_eq!(mapped.track.tempo, Some(Bpm::from_centi(12_750)));
+        assert!(mapped.notes.tempo_only);
+    }
+
+    #[test]
+    fn a_track_without_a_bpm_has_no_tempo() {
+        let mapped = map_track(
+            &stick_track(info()),
+            &audio(),
+            TODAY,
+            KeyNotation::default(),
+        )
+        .unwrap();
+        assert_eq!(mapped.track.tempo, None);
+        assert!(!mapped.notes.tempo_only);
     }
 
     #[test]
