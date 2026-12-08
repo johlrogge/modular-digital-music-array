@@ -379,6 +379,41 @@ mod tests {
         assert_eq!(held.snapshot(), None);
     }
 
+    /// A file written before the skipped counts existed still reads, with none skipped.
+    #[test]
+    fn a_snapshot_file_without_the_skipped_counts_reads_as_none_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = Held::new(dir.path());
+        held.sync(&node_with(small_log()), 100);
+        std::fs::write(
+            held.replica.dir().join(SNAPSHOT_FILE),
+            br#"{"lines":13,"titles":["Strobe"]}"#,
+        )
+        .unwrap();
+
+        let snapshot = held.snapshot().expect("an old file still reads");
+
+        assert_eq!(snapshot.titles, strings(&["Strobe"]));
+        assert_eq!((snapshot.newer_kinds, snapshot.unparseable), (0, 0));
+        assert_eq!(snapshot.skipped(), Skipped::default());
+    }
+
+    #[test]
+    fn the_skipped_counts_are_what_the_snapshot_holds() {
+        let snapshot = CompletionSnapshot {
+            newer_kinds: 5,
+            unparseable: 7,
+            ..CompletionSnapshot::default()
+        };
+        assert_eq!(
+            snapshot.skipped(),
+            Skipped {
+                newer_kinds: 5,
+                unparseable: 7
+            }
+        );
+    }
+
     #[test]
     fn probed_names_past_their_ttl_are_dropped_on_read() {
         let snapshot = CompletionSnapshot {
