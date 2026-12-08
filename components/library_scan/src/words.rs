@@ -38,6 +38,24 @@ pub fn summary_lines(summary: &Summary) -> Vec<String> {
         ),
         format!("{skipped:>width$} unreadable or unsupported (skipped)"),
     ];
+    if summary.purged > 0 {
+        lines.insert(
+            4,
+            format!(
+                "{:>width$} purged on the node (skipped; re-adding this original does not restore a converted track yet)",
+                summary.purged
+            ),
+        );
+    }
+    if summary.restored > 0 {
+        lines.insert(
+            4,
+            format!(
+                "{:>width$} purged on the node, sent again to bring them back (counted in new)",
+                summary.restored
+            ),
+        );
+    }
     if summary.twins > 0 {
         let twins_hint = "counted once; see --list";
         lines.insert(
@@ -93,6 +111,15 @@ pub fn screen_summary_lines(summary: &Summary, place: &str) -> Vec<String> {
     if summary.deleted > 0 {
         lines.push(format!("{} deleted on the node, skipped", summary.deleted));
     }
+    if summary.restored > 0 {
+        lines.push(format!(
+            "{} purged on the node, copied again to bring them back",
+            summary.restored
+        ));
+    }
+    if summary.purged > 0 {
+        lines.push(format!("{} purged on the node, skipped", summary.purged));
+    }
     if skipped > 0 {
         lines.push(format!("{skipped} unreadable or unsupported, skipped"));
     }
@@ -127,6 +154,8 @@ mod tests {
             converted: 1,
             retagged: 2,
             deleted: 2,
+            purged: 0,
+            restored: 0,
             twins,
             // two that could not be read and one that cannot be held are one line
             unreadable: 2,
@@ -147,6 +176,26 @@ mod tests {
                 "3 unreadable or unsupported (skipped)",
             ]
         );
+    }
+
+    #[test]
+    fn purged_and_restored_are_said_apart_from_deleted() {
+        let mut s = summary(0);
+        s.purged = 2;
+        s.restored = 1;
+        let lines = summary_lines(&s);
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("1 purged on the node, sent again")));
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("2 purged on the node (skipped")));
+        assert!(lines.iter().any(|l| l.contains("2 deleted on the node")));
+        let screen = screen_summary_lines(&s, "usb/MUSIC in the inbox");
+        assert!(screen.iter().any(|l| l == "2 purged on the node, skipped"));
+        assert!(screen
+            .iter()
+            .any(|l| l.starts_with("1 purged on the node, copied again")));
     }
 
     #[test]

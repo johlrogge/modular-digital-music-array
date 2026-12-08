@@ -23,6 +23,8 @@ pub struct ScanTrack {
     /// Every ItemId in the provenance (a merge unions them).
     pub item_ids: BTreeSet<String>,
     pub deleted: bool,
+    /// Its audio was purged (ADR-055): it can never be a winner, whatever else it has.
+    pub purged: bool,
     /// Identity keys. The hash strings carry their version prefix, so equal keys are
     /// equal hashes of the same version; the kind keeps AudioHash and PcmHash apart.
     pub identities: Vec<String>,
@@ -38,6 +40,7 @@ impl From<&IndexedTrackInfo> for ScanTrack {
             item_id: t.item_id.clone(),
             item_ids: t.item_ids().map(str::to_owned).collect(),
             deleted: t.is_hidden(),
+            purged: t.is_purged(),
             identities: t
                 .audio_hashes()
                 .map(|h| format!("audio:{h}"))
@@ -122,8 +125,10 @@ pub fn build_group(tracks: &[ScanTrack], component: &[usize]) -> DedupGroup {
     // ItemId over none. The order is the same in both cases.
     let has_item_id = |m: &ScanTrack| !m.item_ids.is_empty();
     members.sort_by(|a, b| {
-        has_item_id(b)
-            .cmp(&has_item_id(a))
+        // a purged member (no audio left) is never the winner while another can be
+        a.purged
+            .cmp(&b.purged)
+            .then_with(|| has_item_id(b).cmp(&has_item_id(a)))
             .then_with(|| crate::newest_first((&a.added_at, &a.hash), (&b.added_at, &b.hash)))
     });
 

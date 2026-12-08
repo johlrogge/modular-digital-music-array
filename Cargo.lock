@@ -5848,6 +5848,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "storage_primitives",
  "thiserror 1.0.69",
 ]
 
@@ -5933,6 +5934,7 @@ dependencies = [
  "serde",
  "serde_json",
  "stainless-facts",
+ "storage_primitives",
  "tempfile",
  "thiserror 1.0.69",
  "tracing",
@@ -5954,6 +5956,7 @@ dependencies = [
  "serde",
  "serde_json",
  "stainless-facts",
+ "storage_primitives",
  "thiserror 1.0.69",
  "tracing",
 ]

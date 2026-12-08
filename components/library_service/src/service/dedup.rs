@@ -191,7 +191,7 @@ pub(super) fn carry_rule(v: &MusicValue) -> CarryRule {
         // Copying would restamp the events; the projection follows `Replaces` instead.
         V::TrackStarted(_) | V::TrackStopped(_) => CarryRule::Skip,
         // `Replaces` is written by the merge; a soft-delete belongs to the copy it hid.
-        V::Replaces(_) | V::Deleted { .. } => CarryRule::Skip,
+        V::Replaces(_) | V::Deleted { .. } | V::Purged { .. } => CarryRule::Skip,
         V::AddedAt(_) => CarryRule::AddedAt,
         // Every purchase the group stands for stays known to the source: a source's
         // `has_facts("ItemId")` must not report a retired copy's purchase as new.
@@ -711,6 +711,18 @@ impl LibraryService {
             Ok(h) => h,
             Err(e) => return LibraryResponse::Error(e),
         };
+        // A winner whose audio was purged would leave the group with no file (ADR-055).
+        if self
+            .tracks
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|t| t.content_hash == winner && t.is_purged())
+        {
+            return LibraryResponse::Error(ProtocolError::TrackPurged {
+                hash: winner.as_str().to_owned(),
+            });
+        }
         let mut resolved: Vec<ContentHash> = Vec::new();
         for l in losers {
             match self.resolve_hash(l) {

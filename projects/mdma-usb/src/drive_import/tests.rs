@@ -243,6 +243,8 @@ fn a_plan_counts_what_is_new_there_deleted_retagged_twin_unsupported_and_unreada
             converted: 0,
             retagged: 1,
             deleted: 1,
+            purged: 0,
+            restored: 0,
             twins: 1,
             unreadable: 1,
             unsupported: 1,
