@@ -405,6 +405,185 @@ mod tests {
         assert_eq!(meta.key.as_deref(), Some("Abm"));
     }
 
+    /// A tagged tiny AIFF: the file is kept alive by the returned handle.
+    fn fully_tagged_aiff() -> NamedTempFile {
+        let mut tmp = NamedTempFile::with_suffix(".aiff").expect("tmpfile");
+        tmp.write_all(&tiny_aiff()).expect("write aiff");
+        tmp.flush().expect("flush");
+
+        let mut tag = Tag::new(TagType::Id3v2);
+        tag.set_artist("Artist".to_string());
+        tag.set_album("Album".to_string());
+        tag.set_title("Title".to_string());
+        tag.set_genre("Techno".to_string());
+        tag.set_track(7);
+        tag.set_disk(2);
+        tag.insert_text(ItemKey::AlbumArtist, "Various".to_string());
+        tag.insert_text(ItemKey::Comment, "a comment".to_string());
+        tag.insert_text(ItemKey::IntegerBpm, "128".to_string());
+        tag.insert_text(ItemKey::InitialKey, "Abm".to_string());
+        tag.push_picture(Picture::new_unchecked(
+            LoftyPictureType::CoverFront,
+            Some(MimeType::Png),
+            None,
+            b"png".to_vec(),
+        ));
+        tag.save_to_path(tmp.path()).expect("save tag");
+        tmp
+    }
+
+    #[test]
+    fn extract_metadata_reads_tags_and_properties() {
+        let tmp = fully_tagged_aiff();
+        let meta = extract_metadata(tmp.path()).expect("extract");
+        assert_eq!(meta.artist.as_deref(), Some("Artist"));
+        assert_eq!(meta.album.as_deref(), Some("Album"));
+        assert_eq!(meta.title.as_deref(), Some("Title"));
+        assert_eq!(meta.album_artist.as_deref(), Some("Various"));
+        assert_eq!(meta.genre.as_deref(), Some("Techno"));
+        assert_eq!(meta.comment.as_deref(), Some("a comment"));
+        assert_eq!(meta.track_number, Some(7));
+        assert_eq!(meta.disc_number, Some(2));
+        assert!(meta.has_picture);
+        assert_eq!(meta.sample_rate, Some(44_100));
+        assert_eq!(meta.channels, Some(1));
+        assert_eq!(meta.bit_depth, Some(16));
+        assert_eq!(meta.file_path, tmp.path());
+        assert!(meta.file_size_bytes.expect("size") > 0);
+        assert!(!meta.is_incomplete());
+        assert_eq!(meta.display_name(), "Artist - Title");
+    }
+
+    #[test]
+    fn extract_metadata_of_untagged_file_has_no_tag_fields() {
+        let mut tmp = NamedTempFile::with_suffix(".aiff").expect("tmpfile");
+        tmp.write_all(&tiny_aiff()).expect("write aiff");
+        tmp.flush().expect("flush");
+        let meta = extract_metadata(tmp.path()).expect("extract");
+        assert_eq!(meta.artist, None);
+        assert_eq!(meta.bpm, None);
+        assert_eq!(meta.key, None);
+        assert!(!meta.has_picture);
+        assert!(meta.is_incomplete());
+        assert_eq!(meta.sample_rate, Some(44_100));
+    }
+
+    #[test]
+    fn extract_metadata_and_fields_returns_both_from_one_read() {
+        let tmp = fully_tagged_aiff();
+        let (meta, fields) = extract_metadata_and_fields(tmp.path()).expect("extract");
+        assert_eq!(meta.title.as_deref(), Some("Title"));
+        assert_eq!(
+            fields.get(&KnownField::Key).map(String::as_str),
+            Some("Abm")
+        );
+        assert_eq!(
+            fields.get(&KnownField::Comment).map(String::as_str),
+            Some("a comment")
+        );
+        assert_eq!(
+            fields.get(&KnownField::Bpm).map(String::as_str),
+            Some("128")
+        );
+        assert!(!fields.contains_key(&KnownField::Isrc));
+    }
+
+    #[test]
+    fn read_vorbis_view_states_the_fields_the_tags_state() {
+        let tmp = fully_tagged_aiff();
+        let view = read_vorbis_view(tmp.path()).expect("read").expect("a view");
+        assert_eq!(view.tag_type(), TagType::VorbisComments);
+        assert_eq!(bpm_text(&view), Some("128"));
+    }
+
+    #[test]
+    fn read_vorbis_view_and_read_tag_of_untagged_file_are_none() {
+        let mut tmp = NamedTempFile::with_suffix(".aiff").expect("tmpfile");
+        tmp.write_all(&tiny_aiff()).expect("write aiff");
+        tmp.flush().expect("flush");
+        assert!(read_vorbis_view(tmp.path()).expect("read").is_none());
+        assert!(read_tag(tmp.path()).expect("read").is_none());
+    }
+
+    #[test]
+    fn bpm_text_reads_the_id3_bpm_of_a_tag() {
+        let tmp = fully_tagged_aiff();
+        let tag = read_tag(tmp.path()).expect("read").expect("a tag");
+        assert_eq!(bpm_text(&tag), Some("128"));
+    }
+
+    #[test]
+    fn reading_a_missing_file_is_an_error() {
+        let missing = Path::new("/no/such/dir/missing.flac");
+        assert!(extract_metadata(missing).is_err());
+        assert!(extract_metadata_and_fields(missing).is_err());
+        assert!(read_tag(missing).is_err());
+        assert!(read_vorbis_view(missing).is_err());
+        assert!(extract_pictures(missing).is_err());
+    }
+
+    #[test]
+    fn reading_a_file_that_is_not_audio_is_an_error() {
+        let mut tmp = NamedTempFile::with_suffix(".flac").expect("tmpfile");
+        tmp.write_all(b"definitely not audio").expect("write");
+        tmp.flush().expect("flush");
+        assert!(extract_metadata(tmp.path()).is_err());
+        assert!(read_tag(tmp.path()).is_err());
+    }
+
+    #[test]
+    fn metadata_errors_display_their_cause() {
+        assert_eq!(
+            MetadataError::NotFound("x".into()).to_string(),
+            "Metadata not found: x"
+        );
+        assert_eq!(
+            MetadataError::ParseError("y".into()).to_string(),
+            "Parse error: y"
+        );
+    }
+
+    #[test]
+    fn display_name_and_duration_fall_back_sensibly() {
+        let mut tmp = NamedTempFile::with_suffix(".aiff").expect("tmpfile");
+        tmp.write_all(&tiny_aiff()).expect("write aiff");
+        tmp.flush().expect("flush");
+        let mut meta = extract_metadata(tmp.path()).expect("extract");
+        let stem = tmp
+            .path()
+            .file_stem()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(meta.display_name(), stem);
+        meta.artist = Some("A".into());
+        assert_eq!(meta.display_name(), "A");
+        meta.artist = None;
+        meta.title = Some("T".into());
+        assert_eq!(meta.display_name(), "T");
+
+        meta.duration = Some(Duration::from_secs(125));
+        assert_eq!(meta.format_duration(), "2:05");
+        meta.duration = None;
+        assert_eq!(meta.format_duration(), "Unknown");
+    }
+
+    #[test]
+    fn infer_from_path_reads_artist_album_and_title() {
+        let (artist, album, title) =
+            infer_from_path(Path::new("/music/Artist/Album (1999)/Artist - Song.flac"));
+        assert_eq!(artist.as_deref(), Some("Artist"));
+        assert_eq!(album.as_deref(), Some("Album"));
+        assert_eq!(title.as_deref(), Some("Song"));
+
+        let (_, _, title) = infer_from_path(Path::new("/music/Artist/Album/Other - Song.flac"));
+        assert_eq!(title.as_deref(), Some("Song"));
+        let (_, _, title) = infer_from_path(Path::new("/music/Artist/Album/Song.flac"));
+        assert_eq!(title.as_deref(), Some("Song"));
+        assert_eq!(infer_from_path(Path::new("a/b")), (None, None, None));
+    }
+
     #[test]
     fn read_tag_keeps_every_picture_where_extract_pictures_dedupes() {
         let mut tmp = NamedTempFile::with_suffix(".aiff").expect("tmpfile");

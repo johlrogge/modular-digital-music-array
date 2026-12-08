@@ -293,6 +293,62 @@ mod tests {
     }
 
     #[test]
+    fn the_probe_verdicts_map_to_the_matching_import_verdicts() {
+        assert_eq!(Verdict::from(playback_probe::Verdict::Idle), Verdict::Idle);
+        assert_eq!(
+            Verdict::from(playback_probe::Verdict::Playing),
+            Verdict::Playing
+        );
+        assert_eq!(
+            Verdict::from(playback_probe::Verdict::Unreachable),
+            Verdict::Unreachable
+        );
+        assert_eq!(Verdict::default(), Verdict::Idle);
+    }
+
+    #[test]
+    fn a_capture_announcement_says_a_capture_records_and_the_import_goes_quiet() {
+        assert_eq!(
+            Verdict::Capturing.announcement(CpuBudget::Quiet),
+            "playback idle, a capture records: import goes quiet (flac -j1, checks in turn)"
+        );
+    }
+
+    #[test]
+    fn budget_answers_what_decide_does_for_every_verdict() {
+        use Verdict::{Capturing, Idle, Playing, Unreachable};
+        for (verdict, want) in [
+            (Idle, CpuBudget::full()),
+            (Playing, CpuBudget::Quiet),
+            (Unreachable, CpuBudget::Quiet),
+            (Capturing, CpuBudget::Quiet),
+        ] {
+            let run = run_over(vec![verdict, verdict]);
+            assert_eq!(run.budget(), want);
+            // The second ask is not a change: same budget, nothing new to log.
+            assert_eq!(run.budget(), want);
+        }
+    }
+
+    #[test]
+    fn a_spool_with_a_recording_session_counts_and_one_without_does_not() {
+        let spool = TempDir::new().unwrap();
+        let finished = spool.path().join("a");
+        std::fs::create_dir(&finished).unwrap();
+        session_manifest(wav_parts::SessionState::Finished)
+            .write_atomic(&finished.join("manifest.json"))
+            .unwrap();
+        assert!(!capture_recording(spool.path()));
+
+        let recording = spool.path().join("b");
+        std::fs::create_dir(&recording).unwrap();
+        session_manifest(wav_parts::SessionState::Recording)
+            .write_atomic(&recording.join("manifest.json"))
+            .unwrap();
+        assert!(capture_recording(spool.path()));
+    }
+
+    #[test]
     fn a_spool_that_is_missing_or_holds_no_manifest_does_not_count() {
         let spool = TempDir::new().unwrap();
         std::fs::create_dir(spool.path().join("junk")).unwrap();
