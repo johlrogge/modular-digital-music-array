@@ -13,7 +13,10 @@ pub use music_primitives::{
     Bpm, BpmError, CanonicalHash, EnergyLevel, EnergyLevelError, Key, KeyError, Mode, PitchClass,
     RecordingId, TrackRole, TrackRoleError,
 };
-pub use open::{FactTag, OpenMusicFact, OpenMusicValue};
+pub use open::{
+    display_known, display_open, display_unknown, FactTag, OpenMusicFact, OpenMusicValue,
+    UnknownKind,
+};
 pub use primitives::*;
 pub use service::{
     OpaqueValue, OpaqueValueError, OpaqueValueTooLarge, ServiceKey, ServiceKeyError, ServiceValue,

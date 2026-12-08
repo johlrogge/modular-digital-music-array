@@ -51,7 +51,7 @@ pub use read::{
 
 use library_ipc_protocol::{CanonicalHash, EntryError, FactType, PlaylistEntry, ProtocolError};
 use music_facts::{ContentHash, Mark, MarkFilter, MusicValue, StartReason, StopReason, StoredMark};
-pub use music_facts::{FactTag, OpenMusicFact};
+pub use music_facts::{FactTag, OpenMusicFact, UnknownKind};
 use music_primitives::CoverHash;
 use stainless_facts::{aggregate_facts, Attr, Fact, Operation, UnknownAttribute};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -1008,11 +1008,9 @@ impl SkippedLines {
             FactLine::Known(_) => {}
             FactLine::Unparseable(_) => self.unparseable += 1,
             FactLine::Unknown(fact) => match FactTag::of_unknown(fact.value()) {
-                FactTag::Service(_) => self.service_kinds += 1,
-                FactTag::NewerLibrary(_) => self.newer_kinds += 1,
-                FactTag::Malformed(_) => self.unparseable += 1,
-                // An attribute this build cannot decode is never one it knows.
-                FactTag::Library => {}
+                UnknownKind::Service(_) => self.service_kinds += 1,
+                UnknownKind::NewerLibrary(_) => self.newer_kinds += 1,
+                UnknownKind::Malformed(_) => self.unparseable += 1,
             },
         }
     }

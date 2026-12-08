@@ -2519,8 +2519,8 @@ fn ingest_item(
     std::fs::create_dir_all(&inbox).unwrap();
     let path = inbox.join(name);
     std::fs::write(&path, bytes).unwrap();
-    let facts: Vec<MusicValue> = item
-        .map(|item_id| MusicValue::ItemId(item_id.into()))
+    let facts: Vec<OpenMusicValue> = item
+        .map(|item_id| MusicValue::ItemId(item_id.into()).into())
         .into_iter()
         .collect();
     let writer = item.map(|_| client_source());
@@ -3140,15 +3140,18 @@ fn the_dry_run_lists_an_unfinished_merge_with_its_leftover_facts() {
     let u = &report.unfinished[0];
     assert_eq!((&u.loser, u.winner.as_ref()), (&loser, Some(&winner)));
     let held = |attribute: &str, version: &str| {
-        u.leftovers
-            .iter()
-            .any(|l| l.value.display_name() == attribute && l.source.version == version)
+        u.leftovers.iter().any(|l| {
+            matches!(&l.value, OpenMusicValue::Known(v) if v.display_name() == attribute)
+                && l.source.version == version
+        })
     };
     assert!(held("HasAlbumArt", "0.4.0"));
     assert!(held("HasAlbumArt", "0.1.0"));
     assert!(held("Format", "0.4.0"));
     assert!(
-        u.leftovers.iter().all(|l| !is_play_event(&l.value)),
+        u.leftovers
+            .iter()
+            .all(|l| !matches!(&l.value, OpenMusicValue::Known(v) if is_play_event(v))),
         "plays are no leftovers: {:?}",
         u.leftovers
     );

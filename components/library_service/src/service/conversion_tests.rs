@@ -9,7 +9,7 @@ use audio_fixtures::testkit::id3::{self, Id3Version};
 use audio_fixtures::testkit::{list_info_payload, AiffBuilder, Codec, WavBuilder, WavFormat};
 use library_ipc_protocol::{ConversionState, IngestWarning};
 use lossless_encoder::Encoder;
-use music_facts::{FactSource, MusicFormat};
+use music_facts::{FactSource, MusicFormat, OpenMusicValue};
 use pretty_assertions::assert_eq;
 use std::time::Duration;
 
@@ -89,7 +89,7 @@ impl Rig {
         self.ingest_with(name, Vec::new())
     }
 
-    fn ingest_with(&self, name: &str, facts: Vec<MusicValue>) -> IngestResult {
+    fn ingest_with(&self, name: &str, facts: Vec<OpenMusicValue>) -> IngestResult {
         match self.service.handle_request(LibraryRequest::IngestFile {
             path: InboxPath::new(name).unwrap(),
             source: None,
@@ -497,7 +497,7 @@ fn retagged_aiff(version: Id3Version) -> Vec<u8> {
 #[test]
 fn a_redownloaded_aiff_with_the_same_item_id_merges_after_its_conversion() {
     let rig = Rig::new(config());
-    let item = || vec![MusicValue::ItemId("p1".into())];
+    let item = || vec![MusicValue::ItemId("p1".into()).into()];
 
     rig.put("a.aiff", &retagged_aiff(Id3Version::V23));
     rig.ingest_with("a.aiff", item());
@@ -522,6 +522,48 @@ fn a_redownloaded_aiff_with_the_same_item_id_merges_after_its_conversion() {
     assert_eq!(track.content_hash, second);
     assert_eq!(track.item_ids().collect::<Vec<_>>(), vec!["p1"]);
     assert!(is_gone(&rig.service, &first));
+}
+
+/// ADR-053 §6: a service's own fact of the request lands on the FLAC entity, in the one
+/// ACID write that stores the converted track and the client's other facts.
+#[test]
+fn a_converted_aiff_gets_the_service_fact_on_the_flac_entity_in_one_write() {
+    let rig = Rig::new(config());
+    let take: OpenMusicValue =
+        serde_json::from_str(r#"{"t":"recordings.take","v":{"n":1}}"#).unwrap();
+    rig.put("s.aiff", &retagged_aiff(Id3Version::V23));
+    let pending = rig.ingest_with(
+        "s.aiff",
+        vec![MusicValue::ItemId("p1".into()).into(), take.clone()],
+    );
+    assert!(
+        matches!(pending, IngestResult::Pending { .. }),
+        "{pending:?}"
+    );
+    wait_for("the conversion", || done_hash(&rig, "s.aiff").is_some());
+    let flac = done_hash(&rig, "s.aiff").unwrap();
+
+    let lines = rig.service.acid_client.read_entity(flac.as_str()).unwrap();
+    let live = super::dedup::live_open_facts(&lines);
+    let stored = live
+        .iter()
+        .find(|f| f.value == take)
+        .expect("the service fact is on the FLAC entity");
+    assert_eq!(stored.source, client());
+    let stamp_of = |is: fn(&MusicValue) -> bool| {
+        live.iter()
+            .find(|f| matches!(&f.value, OpenMusicValue::Known(v) if is(v)))
+            .map(|f| f.timestamp)
+            .expect("the fact is live")
+    };
+    assert_eq!(
+        stored.timestamp,
+        stamp_of(|v| matches!(v, MusicValue::FilePath(_)))
+    );
+    assert_eq!(
+        stored.timestamp,
+        stamp_of(|v| matches!(v, MusicValue::ItemId(_)))
+    );
 }
 
 /// The same, when the ItemId only arrives with a duplicate of the file's bytes: the
@@ -553,7 +595,7 @@ fn an_item_id_gained_by_a_duplicate_job_completes_the_merge() {
     let again = rig.service.convert_job(&Job::new(
         rig.inbox().join("c.aiff"),
         Some(client()),
-        vec![MusicValue::ItemId("p1".into())],
+        vec![MusicValue::ItemId("p1".into()).into()],
     ));
     match again {
         JobEnd::Stored { hash, .. } => assert_eq!(hash, second),
@@ -894,7 +936,7 @@ fn a_duplicate_job_does_not_resurrect_an_entity_a_merge_retired() {
     let end = rig.service.convert_job(&Job::new(
         source.clone(),
         Some(other),
-        vec![MusicValue::ItemId("p9".into())],
+        vec![MusicValue::ItemId("p9".into()).into()],
     ));
     match end {
         JobEnd::Stored { hash, .. } => assert_eq!(hash, winner),
@@ -959,7 +1001,7 @@ fn a_duplicate_of_a_retired_track_writes_to_its_winner() {
     let end = rig.service.convert_job(&Job::new(
         source.clone(),
         Some(other),
-        vec![MusicValue::ItemId("p9".into())],
+        vec![MusicValue::ItemId("p9".into()).into()],
     ));
     match end {
         JobEnd::Stored { hash, .. } => assert_eq!(hash, winner),
@@ -1008,7 +1050,7 @@ fn the_writer_and_facts_of_a_queued_job_survive_a_restart() {
     };
     let rig = Rig::new(broken_flac().with_retry(slow));
     let source = rig.put("r.aiff", &tagged_aiff());
-    rig.ingest_with("r.aiff", vec![MusicValue::ItemId("p7".into())]);
+    rig.ingest_with("r.aiff", vec![MusicValue::ItemId("p7".into()).into()]);
     wait_for("the job to wait for its retry", || {
         matches!(
             rig.conversions().as_slice(),
@@ -1043,7 +1085,7 @@ fn a_second_request_for_a_queued_file_keeps_the_first_requests_context() {
     };
     let rig = Rig::new(broken_flac().with_retry(slow));
     let source = rig.put("q.aiff", &tagged_aiff());
-    rig.ingest_with("q.aiff", vec![MusicValue::ItemId("p5".into())]);
+    rig.ingest_with("q.aiff", vec![MusicValue::ItemId("p5".into()).into()]);
     wait_for("the job to wait for its retry", || {
         matches!(
             rig.conversions().as_slice(),

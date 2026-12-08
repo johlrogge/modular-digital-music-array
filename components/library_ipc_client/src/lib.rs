@@ -257,7 +257,7 @@ impl LibraryClient {
             path: path.clone(),
             source,
             writer,
-            facts,
+            facts: facts.into_iter().map(Into::into).collect(),
         })? {
             LibraryResponse::IngestResult(result) => Ok(result),
             LibraryResponse::Error(e) => Err(ClientError::Protocol(e)),
@@ -482,7 +482,7 @@ impl LibraryClient {
     ) -> Result<bool, ClientError> {
         match self.request(&LibraryRequest::RetractFact {
             hash: hash.clone(),
-            fact,
+            fact: fact.into(),
             source: Some(source.clone()),
             layer: LayerName::default(),
         })? {
@@ -505,7 +505,7 @@ impl LibraryClient {
     ) -> Result<(), ClientError> {
         match self.request(&LibraryRequest::WriteFact {
             hash: hash.clone(),
-            fact,
+            fact: fact.into(),
             source: Some(source.clone()),
             layer: LayerName::default(),
         })? {
@@ -1430,7 +1430,7 @@ mod tests {
                 layer,
             } => {
                 assert_eq!(asked, hash);
-                assert_eq!(fact, MusicValue::ItemId("p1".to_string()));
+                assert_eq!(fact, MusicValue::ItemId("p1".to_string()).into());
                 assert_eq!(by, source());
                 assert_eq!(layer, LayerName::Library);
             }
@@ -1553,7 +1553,7 @@ mod tests {
                 layer,
             } => {
                 assert_eq!(asked, hash);
-                assert_eq!(fact, MusicValue::ItemId("p1".to_string()));
+                assert_eq!(fact, MusicValue::ItemId("p1".to_string()).into());
                 assert_eq!(by, source());
                 assert_eq!(layer, LayerName::Library);
             }
