@@ -44,12 +44,24 @@ test-file-store:
 # Run the console's JS unit tests (deno)
 [group('test')]
 console-js-test:
-    deno test --no-check projects/mdma-console/tests-js/
+    #!/usr/bin/env bash
+    set -euo pipefail
+    shopt -s nullglob
+    # Plugin tests live in projects/<pkg>/console/tests/ (ADR-049 section 9); there may be none yet.
+    deno test --no-check projects/mdma-console/tests-js/ projects/*/console/tests/*.test.js
 
 # Type-check the console JS (JSDoc types; only files with `// @ts-check` report, via deno check)
 [group('test')]
 console-js-check:
-    deno check --config projects/mdma-console/deno.json projects/mdma-console/static/js/*.js
+    #!/usr/bin/env bash
+    set -euo pipefail
+    shopt -s nullglob
+    deno check --config projects/mdma-console/deno.json projects/mdma-console/static/js/*.js projects/*/console/*.js
+
+# Test the console extension packaging helpers (scripts/package/lib-srcpkg.sh) on a fixture
+[group('test')]
+console-ext-package-test:
+    bash scripts/package/test-console-extension.sh
 
 # Test scripts/install-mdma.sh: argument parsing, the ~/.zprofile line, a whole install from stub binaries (no network)
 [group('test')]
@@ -317,6 +329,7 @@ ci-simulate:
     just console-js-check
     just test-baseline-script-test
     just installer-test
+    just console-ext-package-test
     just pkg-verify-static
     just pkg-build-all
     just pkg-verify --require-all

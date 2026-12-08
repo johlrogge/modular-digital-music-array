@@ -16,9 +16,9 @@ use event_protocol::{acid_event_from_topic_message, AcidEvent, TOPIC_ACID};
 use library_projection::recordings::RecordingsProjection;
 use library_projection::{
     apply_fact, distinct_retractions, entity_facts, fact_values, hash_key, is_play_event,
-    is_provenance_tracked, project, remove_cancelled, resolve_prefix, resolve_visible, retain_live,
-    retract_matches, search, track_info, try_parse_fact_line, unresolved_error, visible,
-    AlbumCovers, IndexedTrackInfo, LineageLog, MusicFact, Unresolved,
+    is_provenance_tracked, parse_fact_line, parse_lines, project, remove_cancelled, resolve_prefix,
+    resolve_visible, retain_live, retract_matches, search, track_info, unresolved_error, visible,
+    AlbumCovers, IndexedTrackInfo, LineageLog, MusicFact, SkippedLines, Unresolved,
 };
 #[cfg(test)]
 use library_projection::{apply_fact_to_track, blob_path_for, IndexedCue};
@@ -53,7 +53,9 @@ pub enum ServiceError {
     /// An AIFF is converted in the background, so there is no hash to answer yet. It
     /// was queued; only the callers that need the track at once (`track replace`) see
     /// this.
-    #[error("the file is an AIFF, converted in the background: it was queued, not stored yet")]
+    #[error(
+        "the file is an AIFF or WAV, converted in the background: it was queued, not stored yet"
+    )]
     ConversionPending,
 }
 
@@ -69,6 +71,8 @@ pub struct LibraryService {
     facts_count: AtomicUsize,
     /// Fact-log lines skipped since startup because they did not parse
     unparseable_lines: AtomicUsize,
+    /// Fact-log lines skipped since startup because a newer build wrote the kind (ADR-053)
+    newer_kinds: AtomicUsize,
     /// In-memory index of tracks for fast search (rebuilt from facts on startup)
     tracks: Mutex<Vec<IndexedTrackInfo>>,
     /// ACID client for writing and reading facts
@@ -80,15 +84,6 @@ pub struct LibraryService {
     /// Generic fact value index: fact_type -> set of values
     /// Used for fast HasFact/HasFacts lookups (e.g., ItemId -> {"p123", "p456"})
     fact_index: Mutex<HashMap<FactType, HashSet<String>>>,
-    /// Set of known content hashes for dedup on ingest
-    content_hashes: Mutex<HashSet<String>>,
-    /// The source files of the live tracks' `EncodedFrom` facts (`hash_key` of the
-    /// source) and the track each belongs to: an AIFF that was converted is a
-    /// duplicate on ingest (ADR-037). Rebuilt from `tracks` whenever the projection
-    /// catches up (`drop_non_live`), so it follows ingest, merge and retract like
-    /// `content_hashes` does; it answers what `library_projection::track_encoded_from`
-    /// does. Lock order: after `content_hashes`.
-    encoded_aliases: Mutex<HashMap<String, ContentHash>>,
     /// The AIFF conversion worker's queue (ADR-037). Lock order: independent; take it
     /// alone and never together with another lock in this list.
     conversions: Arc<conversion::Conversions>,
@@ -99,15 +94,15 @@ pub struct LibraryService {
     /// stream line is projected exactly once no matter who triggers the catch-up
     /// (the fact subscriber or a writer that just wrote to ACID).
     ///
-    /// Lock order: `retire_gate` -> `cursor` -> `tracks` -> `fact_index` ->
-    /// `content_hashes`; `event_cursor` -> `tracks` -> `lineage`
+    /// Lock order: `retire_gate` -> `cursor` -> `tracks` -> `fact_index`;
+    /// `event_cursor` -> `tracks` -> `lineage`
     /// (`refresh_lineage`). The cover hash migration refreshes the lineage before it
     /// takes `retire_gate`, per write, and never inside `event_cursor` or `tracks`, so
     /// no path takes `retire_gate` inside either.
     ///
     /// Covers: `tracks` -> `album_cover_cache` (nothing taken while holding it;
-    /// `drop_non_live` takes it inside `content_hashes`, `refresh_lineage` takes it
-    /// inside `tracks` after it has let go of `lineage`).
+    /// `drop_non_live` and `refresh_lineage` take it inside `tracks`, the latter after
+    /// it has let go of `lineage`).
     ///
     /// `identity_backfill` is independent: take it alone and never
     /// together with another lock in this list.
@@ -394,6 +389,9 @@ mod cover_tests;
 mod dedup;
 #[cfg(test)]
 mod dedup_tests;
+mod known_files;
+#[cfg(test)]
+mod known_files_tests;
 
 /// The payload of `retire_gate`. It can only be made by `new_gate`, so a
 /// `MutexGuard<RetireToken>` is proof of holding the real gate.
@@ -675,45 +673,28 @@ struct LoadResult {
     facts_count: usize,
     /// Lines of the stream that were not facts and were skipped
     unparseable_lines: usize,
+    /// Lines of library kinds a newer build wrote, skipped (ADR-053)
+    newer_kinds: usize,
     fact_index: HashMap<FactType, HashSet<String>>,
-    content_hashes: HashSet<String>,
     /// Content hashes of tracks that already have a Format fact
     has_format: HashSet<String>,
 }
 
-/// One line of a fact stream, or `None` for a line that is not a fact. Never dropped
-/// silently: a line this library cannot read (written by a newer one, say) is a fact
-/// it does not see.
-fn parse_fact_line(line: &str) -> Option<MusicFact> {
-    match try_parse_fact_line(line) {
-        Ok(fact) => Some(fact),
-        Err(e) => {
-            tracing::debug!(error = %e, "Skipping a fact-log line that does not parse");
-            None
-        }
+/// Warn how many fact-log lines were skipped, if any. A caller that parses in pages
+/// warns once for all of them. Service-owned kinds are normal
+/// and stay silent (ADR-053 §4).
+fn warn_skipped(skipped: &SkippedLines) {
+    if skipped.unparseable > 0 {
+        tracing::warn!(
+            count = skipped.unparseable,
+            "Fact-log lines skipped because they do not parse"
+        );
     }
-}
-
-/// Every fact among `lines`, and the number of lines that are not facts. Does not warn
-/// about the count: a caller that parses in pages warns once for all of them with
-/// `warn_unparseable`.
-fn parse_fact_lines_quietly(lines: &[String]) -> (Vec<MusicFact>, usize) {
-    let facts: Vec<_> = lines.iter().filter_map(|l| parse_fact_line(l)).collect();
-    let unparseable = lines.len() - facts.len();
-    (facts, unparseable)
-}
-
-/// [`parse_fact_lines_quietly`], warning about the count of lines that did not parse.
-fn parse_fact_lines(lines: &[String]) -> (Vec<MusicFact>, usize) {
-    let (facts, unparseable) = parse_fact_lines_quietly(lines);
-    warn_unparseable(unparseable);
-    (facts, unparseable)
-}
-
-/// Warn how many fact-log lines were skipped because they do not parse, if any.
-fn warn_unparseable(count: usize) {
-    if count > 0 {
-        tracing::warn!(count, "Fact-log lines skipped because they do not parse");
+    if skipped.newer_kinds > 0 {
+        tracing::warn!(
+            count = skipped.newer_kinds,
+            "Fact-log lines skipped because they are kinds of a newer mdma; upgrade"
+        );
     }
 }
 
@@ -922,7 +903,6 @@ impl LibraryService {
 
         let tracks_count = loaded.tracks.len();
         let album_cover_cache = AlbumCovers::build(&loaded.tracks);
-        let encoded_aliases = library_projection::encoded_from_index(&loaded.tracks);
 
         // The fallible bootstrap above runs before `new_cyclic`, whose closure cannot fail.
         let service = Arc::new_cyclic(|self_ref| Self {
@@ -933,12 +913,11 @@ impl LibraryService {
             tracks_indexed: AtomicUsize::new(tracks_count),
             facts_count: AtomicUsize::new(loaded.facts_count),
             unparseable_lines: AtomicUsize::new(loaded.unparseable_lines),
+            newer_kinds: AtomicUsize::new(loaded.newer_kinds),
             tracks: Mutex::new(loaded.tracks),
             acid_client,
             album_cover_cache: Mutex::new(album_cover_cache),
             fact_index: Mutex::new(loaded.fact_index),
-            content_hashes: Mutex::new(loaded.content_hashes),
-            encoded_aliases: Mutex::new(encoded_aliases),
             conversions: Arc::new(conversion::Conversions::new(conversion)),
             cursor: Mutex::new(final_cursor),
             event_cursor: Mutex::new(None),
@@ -1033,7 +1012,7 @@ impl LibraryService {
         // Phase 1: collect all raw fact lines from ACID (paged reads)
         let mut all_facts: Vec<MusicFact> = Vec::new();
         let mut total = 0usize;
-        let mut unparseable = 0usize;
+        let mut skipped_total = SkippedLines::default();
         let mut current_cursor = start_cursor;
         let final_cursor;
 
@@ -1049,8 +1028,8 @@ impl LibraryService {
             }
 
             let lines_count = chunk.lines.len();
-            let (facts, skipped) = parse_fact_lines_quietly(&chunk.lines);
-            unparseable += skipped;
+            let (facts, skipped) = parse_lines(chunk.lines.iter().map(String::as_str));
+            skipped_total += skipped;
             total += facts.len();
             all_facts.extend(facts);
             current_cursor = Some(chunk.cursor.clone());
@@ -1061,7 +1040,7 @@ impl LibraryService {
             }
         }
 
-        warn_unparseable(unparseable);
+        warn_skipped(&skipped_total);
         if total > 0 {
             tracing::info!("Loaded {} facts from ACID stream", total);
         }
@@ -1071,9 +1050,9 @@ impl LibraryService {
         let loaded = LoadResult {
             tracks: projection.tracks,
             facts_count: total,
-            unparseable_lines: unparseable,
+            unparseable_lines: skipped_total.unparseable,
+            newer_kinds: skipped_total.newer_kinds,
             fact_index: projection.fact_index,
-            content_hashes: projection.content_hashes,
             has_format: projection.has_format,
         };
         Ok((loaded, final_cursor))
@@ -1100,8 +1079,8 @@ impl LibraryService {
                         tracks: vec![],
                         facts_count: 0,
                         unparseable_lines: 0,
+                        newer_kinds: 0,
                         fact_index: HashMap::new(),
-                        content_hashes: HashSet::new(),
                         has_format: HashSet::new(),
                     };
                 }
@@ -1184,13 +1163,12 @@ impl LibraryService {
             }
         }
 
-        let content_hashes: HashSet<String> = tracks_map.keys().cloned().collect();
         LoadResult {
             tracks: tracks_map.into_values().collect(),
             facts_count: total,
             unparseable_lines: 0,
+            newer_kinds: 0,
             fact_index,
-            content_hashes,
             has_format,
         }
     }
@@ -1849,15 +1827,18 @@ impl LibraryService {
     /// the in-memory track index.
     ///
     /// Each line is a JSON-serialised `Fact<ContentHash, MusicValue, FactSource>`.
-    /// Lines that do not parse are warned about and skipped.
+    /// Lines this build does not read as a fact are skipped and counted: corrupt lines
+    /// and kinds of a newer build are warned about, service kinds are silent.
     fn apply_stream_lines(&self, lines: &[String]) {
-        let (facts, unparseable) = parse_fact_lines(lines);
+        let (facts, skipped) = parse_lines(lines.iter().map(String::as_str));
+        warn_skipped(&skipped);
         self.unparseable_lines
-            .fetch_add(unparseable, Ordering::Relaxed);
+            .fetch_add(skipped.unparseable, Ordering::Relaxed);
+        self.newer_kinds
+            .fetch_add(skipped.newer_kinds, Ordering::Relaxed);
 
         let mut tracks = self.tracks.lock().unwrap();
         let mut fact_index = self.fact_index.lock().unwrap();
-        let mut content_hashes = self.content_hashes.lock().unwrap();
         let applied = facts.len();
 
         // Build a temporary O(1) index: content_hash -> position in tracks Vec.
@@ -1872,13 +1853,7 @@ impl LibraryService {
         // The per-fact fold is the projection component's; this method only owns
         // the locks.
         for fact in &facts {
-            apply_fact(
-                &mut tracks,
-                &mut index,
-                &mut content_hashes,
-                &mut fact_index,
-                fact,
-            );
+            apply_fact(&mut tracks, &mut index, &mut fact_index, fact);
         }
 
         // The single place where the counters are settled: every projection of
@@ -1899,11 +1874,7 @@ impl LibraryService {
     /// (ADR-030 §1.3).
     fn drop_non_live(&self) {
         let mut tracks = self.tracks.lock().unwrap();
-        let mut content_hashes = self.content_hashes.lock().unwrap();
-        retain_live(&mut tracks, &mut content_hashes);
-        // The aliases follow the swept index: an ingest, a merge (the winner holds the
-        // loser's) or a retract changes them, and this is where each of those lands.
-        *self.encoded_aliases.lock().unwrap() = library_projection::encoded_from_index(&tracks);
+        retain_live(&mut tracks);
         self.tracks_indexed.store(tracks.len(), Ordering::Relaxed);
         *self.album_cover_cache.lock().unwrap() = AlbumCovers::build(&tracks);
     }
@@ -2028,6 +1999,36 @@ impl LibraryService {
         Ok(retracted)
     }
 
+    /// [`write_and_project_with`](Self::write_and_project_with) for facts whose attribute
+    /// this build may not know (ADR-053): a service kind carried by a merge.
+    fn write_open_and_project_with(
+        &self,
+        client: &AcidClient,
+        hash: &ContentHash,
+        facts: &[(music_facts::OpenMusicValue, music_facts::FactSource)],
+    ) -> Result<usize, acid_client::LogError> {
+        let written = client
+            .log(&LogName::library())
+            .write_open_facts(hash, facts)?;
+        self.catch_up_after_write_with(client);
+        Ok(written)
+    }
+
+    /// [`retract_and_project_with`](Self::retract_and_project_with) for facts whose
+    /// attribute this build may not know: the retract carries the same `{t, v}` JSON.
+    fn retract_open_and_project_with(
+        &self,
+        client: &AcidClient,
+        hash: &ContentHash,
+        facts: &[(music_facts::OpenMusicValue, music_facts::FactSource)],
+    ) -> Result<usize, acid_client::LogError> {
+        let retracted = client
+            .log(&LogName::library())
+            .retract_open_facts(hash, facts)?;
+        self.catch_up_after_write_with(client);
+        Ok(retracted)
+    }
+
     /// `catch_up` for write paths: the ACID write already succeeded and is
     /// durable, so a failed read here only delays visibility until the
     /// subscriber's next catch-up. Log and carry on.
@@ -2062,6 +2063,7 @@ impl LibraryService {
                     inbox_queue_size: self.get_inbox_queue_internal().len(),
                     uptime_seconds: self.start_time.elapsed().as_secs(),
                     unparseable_lines: self.unparseable_lines.load(Ordering::Relaxed),
+                    newer_kinds: self.newer_kinds.load(Ordering::Relaxed),
                     conversions: self.conversion_status(),
                 };
                 LibraryResponse::Status(status)
@@ -2155,6 +2157,11 @@ impl LibraryService {
                     existing,
                 }
             }
+
+            LibraryRequest::KnownFiles { files } => match self.known_files(&files) {
+                Ok(matches) => LibraryResponse::KnownFilesResult(matches),
+                Err(e) => LibraryResponse::Error(e),
+            },
 
             LibraryRequest::PlaylistList => LibraryResponse::PlaylistNames(self.playlist_names()),
 
@@ -2859,8 +2866,8 @@ impl LibraryService {
         hash: &ContentHash,
     ) -> Result<usize, String> {
         // Read all fact lines for this entity from ACID
-        let lines = client
-            .read_entity(hash.as_str())
+        let live = self
+            .live_of(client, hash)
             .map_err(|e| format!("Failed to read entity from ACID: {}", e))?;
 
         #[cfg(test)]
@@ -2872,11 +2879,12 @@ impl LibraryService {
         // exactly those so the retraction logic in apply_fact_to_track matches and
         // removes them; assertions an earlier retraction cancelled are not
         // retracted again, and assertions that differ only in version or payload
-        // share one retract.
+        // share one retract. Facts of kinds this build does not know are retracted
+        // with their own source too (ADR-053 §7): left live, a newer reader would see
+        // the loser again.
         let to_retract = distinct_retractions(
-            dedup::live_facts(&lines)
-                .into_iter()
-                .filter(|f| !is_play_event(&f.value))
+            live.into_iter()
+                .filter(|f| dedup::is_retired_with_loser(&f.value))
                 .map(|f| (f.value, f.source)),
         );
 
@@ -2885,12 +2893,13 @@ impl LibraryService {
             return Ok(0);
         }
 
-        // Send all retractions to ACID via the (value, source) retraction path,
-        // projecting them. Once the last live provenance entry is retracted the
-        // projection drops the entity, so resolve_hash returns TrackNotFound. This is
-        // a hard delete: the old identity is gone, not hidden.
+        // Send all retractions to ACID in ONE batch (one request, so all of them or
+        // none: a failure leaves the loser whole, and the merge repeatable), projecting
+        // them. Once the last live provenance entry is retracted the projection drops
+        // the entity, so resolve_hash returns TrackNotFound. This is a hard delete: the
+        // old identity is gone, not hidden.
         let count = self
-            .retract_and_project_with(client, hash, &to_retract)
+            .retract_open_and_project_with(client, hash, &to_retract)
             .map_err(|e| format!("Failed to retract facts via ACID: {}", e))?;
 
         tracing::info!(
@@ -2916,6 +2925,12 @@ impl LibraryService {
             Ok(h) => h,
             Err(e) => return LibraryResponse::Error(e),
         };
+
+        // Refused before the new file is ingested: nothing is written (the merge checks
+        // again under the retire gate).
+        if let Err(e) = self.refuse_newer_kinds_of(&old_full) {
+            return LibraryResponse::Error(e);
+        }
 
         // Ingest the new file
         let new_path = std::path::PathBuf::from(new_file_path);
@@ -2969,7 +2984,7 @@ impl LibraryService {
         winner: &ContentHash,
         loser: &ContentHash,
         source: &music_facts::FactSource,
-        carry: Vec<(MusicValue, music_facts::FactSource)>,
+        carry: Vec<(music_facts::OpenMusicValue, music_facts::FactSource)>,
     ) -> Result<MergeOutcome, ProtocolError> {
         if hash_key(winner.as_str()) == hash_key(loser.as_str()) {
             return Err(ProtocolError::Internal {
@@ -3011,6 +3026,16 @@ impl LibraryService {
                 });
             }
 
+            // A newer library kind (ADR-053 §7) cannot be retired safely: the merge is
+            // refused before anything is written. Service kinds were planned into
+            // `carry` and are retracted from the loser below.
+            let loser_live = self
+                .live_of(client, loser)
+                .map_err(|e| ProtocolError::Internal {
+                    message: format!("Failed to read {loser} from ACID: {e}"),
+                })?;
+            dedup::refuse_newer_kinds(loser, &loser_live)?;
+
             // Playlists pointing at any generation of the chain must find the winner.
             let ancestors = self.ancestor_replaces(loser);
             let retired = self.retired_files(loser);
@@ -3050,7 +3075,7 @@ impl LibraryService {
         loser: &ContentHash,
         ancestors: Vec<(ContentHash, music_facts::FactSource)>,
         source: &music_facts::FactSource,
-        carry: Vec<(MusicValue, music_facts::FactSource)>,
+        carry: Vec<(music_facts::OpenMusicValue, music_facts::FactSource)>,
     ) -> Result<(), ProtocolError> {
         let mut seen: HashSet<String> = HashSet::new();
         seen.insert(hash_key(winner.as_str()));
@@ -3087,7 +3112,10 @@ impl LibraryService {
         let links = std::iter::once((loser.clone(), source.clone())).chain(ancestors);
         for (replaced, replaced_source) in links {
             if seen.insert(hash_key(replaced.as_str())) {
-                facts.push((MusicValue::Replaces(replaced), replaced_source));
+                facts.push((
+                    music_facts::OpenMusicValue::Known(MusicValue::Replaces(replaced)),
+                    replaced_source,
+                ));
             }
         }
         if facts.is_empty() {
@@ -3096,7 +3124,9 @@ impl LibraryService {
 
         // Read-your-writes (issue #44): the write is projected immediately, through
         // the same path the subscriber uses, so back-to-back replaces see each other.
-        self.write_and_project_with(client, winner, &facts)
+        // One batch: the carry (service kinds included) and every `Replaces` land
+        // together or not at all.
+        self.write_open_and_project_with(client, winner, &facts)
             .map(|_| ())
             .map_err(|e| ProtocolError::Internal {
                 message: format!("Failed to assert Replaces facts: {}", e),
@@ -3365,7 +3395,7 @@ impl LibraryService {
     ///
     /// The walk is iterative and reads each folder's entries fully before going down,
     /// so it holds no directory handle across levels; it goes no deeper than
-    /// `MAX_INBOX_DEPTH` folders (a guest on the share must not be able to exhaust
+    /// `InboxPath::MAX_DEPTH` folders (a guest on the share must not be able to exhaust
     /// anything with a deep tree). Names that are not UTF-8 cannot be an `InboxPath`
     /// and are left out here, so the count matches the list.
     fn get_inbox_queue_internal(&self) -> Vec<PathBuf> {
@@ -3390,7 +3420,7 @@ impl LibraryService {
                 };
                 let path = entry.path();
                 if kind.is_dir() {
-                    if depth < MAX_INBOX_DEPTH {
+                    if depth < InboxPath::MAX_DEPTH {
                         folders.push((path, depth + 1));
                     } else {
                         tracing::warn!(folder = %path.display(), "Not reading an inbox folder this deep");
@@ -3808,10 +3838,10 @@ impl LibraryService {
             });
         }
 
-        // The format decision: an AIFF converts in the background. Two requests for
-        // the same new AIFF may both get here, which is fine: the job dedups itself
-        // before it encodes, and the queue holds a path once.
-        if validated.format == AudioFormat::Aiff {
+        // The format decision: a lossless file (AIFF, WAV) converts in the background.
+        // Two requests for the same new file may both get here, which is fine: the job
+        // dedups itself before it encodes, and the queue holds a path once.
+        if validated.format.stores_as_flac() {
             self.enqueue_conversion(conversion::Job::new(
                 path.to_path_buf(),
                 writer.cloned(),
@@ -3840,21 +3870,17 @@ impl LibraryService {
     }
 
     /// The entity a file with this ContentHash is a duplicate of: the track with that
-    /// hash, or the track whose blob was encoded from it (`EncodedFrom`).
+    /// hash, or the track whose blob was encoded from it (`EncodedFrom`), followed along
+    /// `Replaces` to the copy that is live now. `KnownFiles` asks the same function
+    /// (`library_projection::known_content`), so ingest and the upload diff agree.
     ///
-    /// Copies the answer out and drops each guard at once: nothing after it may run
-    /// while holding them (lock order is cursor -> tracks -> fact_index ->
-    /// content_hashes -> encoded_aliases, and ACID writes are IPC).
+    /// Copies the answer out and drops the guard at once: nothing after it may run while
+    /// holding it (lock order is cursor -> tracks -> fact_index, and
+    /// ACID writes are IPC). It is asked under `retire_gate` too, which comes first.
     fn known_entity(&self, hash: &ContentHash) -> Option<ContentHash> {
-        let known = self.content_hashes.lock().unwrap().contains(hash.as_str());
-        if known {
-            return Some(hash.clone());
-        }
-        self.encoded_aliases
-            .lock()
-            .unwrap()
-            .get(&hash_key(hash.as_str()))
-            .cloned()
+        let tracks = self.tracks.lock().unwrap();
+        library_projection::known_content(&tracks, hash)
+            .map(|(track, _)| track.content_hash.clone())
     }
 
     /// A duplicate file: remove it from the inbox, and still append any new source
@@ -3900,10 +3926,12 @@ impl LibraryService {
         let _ = std::fs::remove_file(&path);
         self.remove_emptied_inbox_folders(&path);
 
-        // Append source facts that don't exist yet for this track
+        // The client's facts are appended when they don't exist yet; the tags only
+        // fill the attributes that have no live value from any source (a user's
+        // edit always wins over what a file's tags state).
         let mut new_facts = provenance;
-        new_facts.extend(tag_facts);
-        if new_facts.is_empty() {
+        let mut tag_facts = tag_facts;
+        if new_facts.is_empty() && tag_facts.is_empty() {
             return (entity.clone(), false);
         }
 
@@ -3921,37 +3949,22 @@ impl LibraryService {
         let Some(entity) = self.known_entity(&content_hash) else {
             return (entity.clone(), false);
         };
-        let mut entity = entity;
 
         // Keep only the facts the track does not hold yet: an ItemId it lacks,
-        // a Source only if it has none, and a tag fact only if no equal value
-        // from the same source is live.
+        // a Source only if it has none, a client fact only if no equal value from
+        // the same source is live, and a tag fact only if its attribute has no
+        // live value from any source.
         let gained_item_id = {
             let tracks = self.tracks.lock().unwrap();
-            let find = |h: &ContentHash| tracks.iter().find(|t| t.content_hash == *h);
-            // A track a `Replaces` retired (its retract failed, so it is still live
-            // and known) takes no fact: they go to the winner, if that is live.
-            let target = match find(&entity) {
+            // `known_entity` follows `Replaces` to the live copy, so a retired track
+            // is only the answer when its lineage is broken: it takes no fact.
+            let target = match tracks.iter().find(|t| t.content_hash == entity) {
                 Some(t) if t.is_retired() => {
-                    let winner = t.retired_by.as_deref().and_then(|key| {
-                        let key = hash_key(key);
-                        tracks
-                            .iter()
-                            .find(|w| hash_key(w.content_hash.as_str()) == key)
-                    });
-                    match winner {
-                        Some(w) if !w.is_retired() => {
-                            entity = w.content_hash.clone();
-                            Some(w)
-                        }
-                        _ => {
-                            tracing::warn!(
-                                entity = %entity.as_str(),
-                                "A duplicate's track was retired and its winner is not live; nothing written"
-                            );
-                            None
-                        }
-                    }
+                    tracing::warn!(
+                        entity = %entity.as_str(),
+                        "A duplicate's track was retired and its winner is not live; nothing written"
+                    );
+                    None
                 }
                 other => other,
             };
@@ -3962,6 +3975,8 @@ impl LibraryService {
                         MusicValue::Source(_) => t.source.is_none(),
                         _ => !t.is_live_from(v, s),
                     });
+                    tag_facts.retain(|(v, _)| !t.has_live_attribute(v));
+                    new_facts.extend(tag_facts);
                     new_facts
                         .iter()
                         .any(|(v, _)| matches!(v, MusicValue::ItemId(_)))
@@ -3973,7 +3988,6 @@ impl LibraryService {
             }
         };
         let entity = &entity;
-
         if !new_facts.is_empty()
             && self
                 .write_and_project_with(client, entity, &new_facts)
@@ -4066,9 +4080,6 @@ impl LibraryService {
         Ok((content_hash, warnings))
     }
 }
-
-/// How many folders deep the inbox is read: a folder an album sits in is a few deep.
-const MAX_INBOX_DEPTH: usize = 16;
 
 /// The path of `file` relative to `inbox`, as an `InboxPath`; `None` for a file outside
 /// it or a name that is not one.
@@ -5454,6 +5465,49 @@ mod tests {
         );
     }
 
+    /// ADR-053: the startup load counts the kinds a newer build wrote apart from corrupt
+    /// lines (a malformed service key is one), and a service kind in neither. The fold
+    /// reads only what it knows.
+    #[test]
+    fn load_from_acid_stream_counts_newer_kinds_apart_from_the_other_skipped_lines() {
+        let (acid_handle, facts_addr, _events_addr) = spawn_acid_server();
+        let acid_client = AcidClient::connect(&facts_addr).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        let hash = ContentHash::new("sha256:acidnewerkinds01");
+        let source = FactSource::new("test", "1.0.0", "Unknown");
+        acid_client
+            .write_music_facts(
+                &hash,
+                &[(MusicValue::Title(Title::new("Known")), source.clone())],
+            )
+            .unwrap();
+        let source_json = serde_json::to_string(&source).unwrap();
+        let raw = |value_json: &str| acid_client::FactEntry {
+            value_json: value_json.to_string(),
+            source_json: source_json.clone(),
+        };
+        acid_client
+            .write_facts(
+                hash.as_str(),
+                &[
+                    raw(r#"{"t":"FileTag","v":"x"}"#),
+                    raw(r#"{"t":"recordings.take","v":1}"#),
+                    raw(r#"{"t":"Not.A.Key","v":1}"#),
+                ],
+            )
+            .unwrap();
+
+        let (loaded, _cursor) = LibraryService::load_from_acid_stream(&acid_client, None)
+            .expect("load_from_acid_stream must succeed with reachable ACID server");
+        drop(acid_handle);
+
+        assert_eq!(loaded.tracks.len(), 1);
+        assert_eq!(loaded.newer_kinds, 1);
+        assert_eq!(loaded.unparseable_lines, 1);
+        assert_eq!(loaded.facts_count, 1);
+    }
+
     /// Library always does a full bootstrap (cursor=None) from ACID on startup.
     ///
     /// Even when a stale `facts.cursor` file exists on disk, it is ignored.
@@ -6490,8 +6544,8 @@ mod tests {
         let (service, _metadata_dir, _acid) = make_empty_service();
         let inbox = service.music_dir.join("inbox");
         std::fs::create_dir_all(&inbox).unwrap();
-        let path = inbox.join("03 - Real Artist - Real Title.wav");
-        write_test_wav(&path, 3);
+        let path = inbox.join("03 - Real Artist - Real Title.flac");
+        write_test_flac(&path, 3);
         let hash = service
             .ingest_file_internal(&path, Some(&client_source()), &client_facts())
             .unwrap();
@@ -7333,6 +7387,40 @@ mod tests {
         }
     }
 
+    /// ADR-053: kinds a newer build wrote are counted apart from corrupt lines, and a
+    /// service-owned kind (dotted tag) is in neither count.
+    #[test]
+    fn newer_kinds_are_counted_apart_from_corrupt_and_service_lines() {
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let line = |attribute: &str| {
+            let known: MusicFact = Fact::new(
+                ContentHash::new("sha256:aa"),
+                MusicValue::Title(music_facts::Title::new("T")),
+                chrono::Utc::now(),
+                music_facts::FactSource::new("t", "1", "Unknown"),
+                Operation::Assert,
+            );
+            let mut parts: serde_json::Value =
+                serde_json::from_str(&serde_json::to_string(&known).unwrap()).unwrap();
+            parts[1] = serde_json::from_str(attribute).unwrap();
+            parts.to_string()
+        };
+        service.apply_stream_lines(&[
+            "not a fact".to_string(),
+            line(r#"{"t":"FileTag","v":"x"}"#),
+            line(r#"{"t":"Title","v":{"surprise":1}}"#),
+            line(r#"{"t":"recordings.take","v":1}"#),
+        ]);
+
+        match service.handle_request(LibraryRequest::GetStatus) {
+            LibraryResponse::Status(status) => {
+                assert_eq!(status.unparseable_lines, 1);
+                assert_eq!(status.newer_kinds, 2);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+    }
+
     /// The status reports the release version the service was constructed with, not
     /// this component's own crate version (ADR-020).
     #[test]
@@ -7405,8 +7493,8 @@ mod tests {
     fn ingest_client_wav(service: &LibraryService) -> ContentHash {
         let inbox = service.music_dir.join("inbox");
         std::fs::create_dir_all(&inbox).unwrap();
-        let path = inbox.join("03 - Real Artist - Real Title.wav");
-        write_test_wav(&path, 3);
+        let path = inbox.join("03 - Real Artist - Real Title.flac");
+        write_test_flac(&path, 3);
         service
             .ingest_file_internal(&path, Some(&client_source()), &client_facts())
             .unwrap()
@@ -7465,6 +7553,71 @@ mod tests {
         assert_eq!(title.source.identity(), client_source().identity());
     }
 
+    /// A FLAC whose Vorbis comments state a label (a field the tag vocabulary
+    /// reads from any container), ingested as the client of `p42`. (A WAV would be
+    /// queued for background conversion, not stored synchronously.)
+    fn ingest_client_flac_with_label_tag(service: &LibraryService) -> ContentHash {
+        let inbox = service.music_dir.join("inbox");
+        std::fs::create_dir_all(&inbox).unwrap();
+        let path = inbox.join("03 - Real Artist - Real Title.flac");
+        write_test_flac(&path, 3);
+        let status = std::process::Command::new("metaflac")
+            .arg("--set-tag=LABEL=Tagged Label")
+            .arg(&path)
+            .status()
+            .expect("metaflac runs");
+        assert!(status.success());
+        service
+            .ingest_file_internal(&path, Some(&client_source()), &client_facts())
+            .unwrap()
+    }
+
+    fn live_labels(service: &LibraryService, hash: &ContentHash) -> Vec<(String, FactSource)> {
+        let lines = service.acid_client.read_entity(hash.as_str()).unwrap();
+        dedup::live_facts(&lines)
+            .into_iter()
+            .filter_map(|f| match f.value {
+                MusicValue::Label(l) => Some((l, f.source)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A user's edit always wins over the file's tags: a resync of a file whose
+    /// tags state a field (here one the tag vocabulary newly recognises) fills
+    /// only attributes that have no live value from any source.
+    #[test]
+    fn a_resync_does_not_override_a_user_edit_with_a_tag_field() {
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let hash = ingest_client_flac_with_label_tag(&service);
+        assert_eq!(
+            live_labels(&service, &hash)
+                .into_iter()
+                .map(|(l, _)| l)
+                .collect::<Vec<_>>(),
+            ["Tagged Label"],
+            "the first ingest states the tag's label"
+        );
+
+        // the client's resync retracts what it wrote; the user sets the label
+        service.handle_request(LibraryRequest::RetractSourceFacts {
+            item_id: "p42".to_string(),
+            source: client_source(),
+            attributes: AttributeList::try_new(["Label"]).unwrap(),
+        });
+        service.handle_request(LibraryRequest::WriteFact {
+            hash: hash.clone(),
+            fact: MusicValue::Label("My Label".to_string()),
+            source: Some(user_source()),
+            layer: LayerName::Library,
+        });
+
+        assert_eq!(ingest_client_flac_with_label_tag(&service), hash);
+        let labels = live_labels(&service, &hash);
+        assert_eq!(labels.len(), 1, "no new Label fact: {labels:?}");
+        assert_eq!(labels[0].0, "My Label");
+    }
+
     /// Ingesting the same bytes again, with no resync in between, appends no tag
     /// fact a second time.
     #[test]
@@ -7494,8 +7647,8 @@ mod tests {
         let (service, _metadata_dir, _acid) = make_empty_service();
         let inbox = service.music_dir.join("inbox");
         std::fs::create_dir_all(&inbox).unwrap();
-        let plain_path = inbox.join("04 - Other Artist - Other Title.wav");
-        write_test_wav(&plain_path, 5);
+        let plain_path = inbox.join("04 - Other Artist - Other Title.flac");
+        write_test_flac(&plain_path, 5);
         let plain = service
             .ingest_file_internal(&plain_path, None, &[])
             .unwrap();
@@ -7616,7 +7769,7 @@ mod tests {
             .unwrap();
 
         // Seed the in-memory tracks index so resolve_hash succeeds (it searches
-        // self.tracks, not content_hashes).  A minimal empty entry is sufficient.
+        // self.tracks).  A minimal empty entry is sufficient.
         service
             .tracks
             .lock()
@@ -12380,9 +12533,25 @@ mod tests {
     // catch_up: single projection path (read-your-writes, exactly-once)
     // =========================================================================
 
-    /// Minimal valid 16-bit mono PCM WAV (0.1 s). `seed` varies the samples so
-    /// every test file has a distinct content hash.
-    pub(super) fn write_test_wav(path: &std::path::Path, seed: i16) {
+    /// Minimal valid 16-bit mono FLAC (0.1 s), which ingests synchronously (a WAV or
+    /// AIFF converts in the background). `seed` varies the samples so every test file
+    /// has a distinct content hash. Encoded with the real `flac`, as the conversion
+    /// tests do.
+    pub(super) fn write_test_flac(path: &std::path::Path, seed: i16) {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("in.wav");
+        write_test_wav(&wav, seed);
+        let status = std::process::Command::new("flac")
+            .args(["-s", "-f", "-o"])
+            .arg(path)
+            .arg(&wav)
+            .status()
+            .expect("flac runs");
+        assert!(status.success());
+    }
+
+    /// Minimal valid 16-bit mono PCM WAV (0.1 s), the input of `write_test_flac`.
+    fn write_test_wav(path: &std::path::Path, seed: i16) {
         let samples: Vec<i16> = (0..4410i32)
             .map(|i| ((i % 100) as i16).wrapping_mul(seed))
             .collect();
@@ -12897,8 +13066,8 @@ mod tests {
         let (service, _metadata_dir, _acid) = make_empty_service();
         let inbox = service.music_dir.join("inbox");
         std::fs::create_dir_all(&inbox).unwrap();
-        let wav = inbox.join("Test Artist - Exactly Once.wav");
-        write_test_wav(&wav, 3);
+        let wav = inbox.join("Test Artist - Exactly Once.flac");
+        write_test_flac(&wav, 3);
 
         let hash = service
             .ingest_file_internal(&wav, None, &[])
@@ -13077,17 +13246,11 @@ mod tests {
         service.catch_up().unwrap();
 
         assert!(service.resolve_hash(&hash).is_err(), "incremental ghost");
-        assert!(!service
-            .content_hashes
-            .lock()
-            .unwrap()
-            .contains(hash.as_str()));
         assert_eq!(service.tracks_count(), 0);
 
         let (loaded, _) =
             LibraryService::load_from_acid_stream(&service.acid_client, None).unwrap();
         assert!(loaded.tracks.is_empty(), "bulk must agree");
-        assert!(loaded.content_hashes.is_empty());
     }
 
     /// Re-asserting a retired hash starts from a clean slate: AddedAt is the new one,
@@ -13200,11 +13363,6 @@ mod tests {
         assert!(service.resolve_hash(&hash_b).is_err(), "B must not resolve");
         assert!(service.resolve_hash(&hash_c).is_ok());
         assert_eq!(service.tracks_count(), 1);
-        {
-            let hashes = service.content_hashes.lock().unwrap();
-            assert!(!hashes.contains(hash_a.as_str()));
-            assert!(!hashes.contains(hash_b.as_str()));
-        }
 
         // Replay the whole stream into a fresh index (what a new subscriber does).
         let all_lines = service
@@ -13223,10 +13381,8 @@ mod tests {
         // Bulk bootstrap must agree.
         let (loaded, _) =
             LibraryService::load_from_acid_stream(&service.acid_client, None).unwrap();
-        assert!(!loaded.content_hashes.contains(hash_a.as_str()));
-        assert!(!loaded.content_hashes.contains(hash_b.as_str()));
-        assert!(loaded.content_hashes.contains(hash_c.as_str()));
         assert_eq!(loaded.tracks.len(), 1);
+        assert_eq!(loaded.tracks[0].content_hash, hash_c);
     }
 
     /// Replaying the retract lines of an already-removed entity must not resurrect it.
@@ -13252,11 +13408,6 @@ mod tests {
         service.apply_stream_lines(&retract_lines);
 
         assert!(service.resolve_hash(&hash).is_err(), "no ghost entry");
-        assert!(!service
-            .content_hashes
-            .lock()
-            .unwrap()
-            .contains(hash.as_str()));
         assert_eq!(service.tracks_count(), 0);
     }
 
@@ -13286,12 +13437,12 @@ mod tests {
         let inbox = service.music_dir.join("inbox");
         std::fs::create_dir_all(&inbox).unwrap();
 
-        let old_wav = inbox.join("Old Artist - Old Song.wav");
-        write_test_wav(&old_wav, 5);
+        let old_wav = inbox.join("Old Artist - Old Song.flac");
+        write_test_flac(&old_wav, 5);
         let old_hash = service.ingest_file_internal(&old_wav, None, &[]).unwrap();
 
-        let new_wav = inbox.join("New Artist - New Song.wav");
-        write_test_wav(&new_wav, 7);
+        let new_wav = inbox.join("New Artist - New Song.flac");
+        write_test_flac(&new_wav, 7);
 
         std::fs::write(
             metadata_dir.path().join("playlists").join("set.plist"),

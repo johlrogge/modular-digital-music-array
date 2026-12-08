@@ -134,7 +134,11 @@ mod tests {
 
         fn status(&self) -> CaptureStatus {
             match self.ask(CaptureRequest::Status) {
-                CaptureResponse::Status { status } => status,
+                CaptureResponse::Status { status, lines } => {
+                    // the source words its own status, as the CLI prints it
+                    assert_eq!(lines, capture_view::capture_lines(&status));
+                    status
+                }
                 other => panic!("not a status: {other:?}"),
             }
         }
@@ -198,10 +202,12 @@ mod tests {
         let rig = rig();
         let CaptureResponse::Status {
             status: CaptureStatus::Recording(started),
+            lines,
         } = rig.start()
         else {
             panic!("not recording");
         };
+        assert!(lines[0].starts_with("Recording 20261205T101500Z from fake"));
         assert_eq!(started.session.as_str(), "20261205T101500Z");
         assert_eq!(started.device.as_str(), "fake");
         assert_eq!(started.format.rate.get(), 48_000);
@@ -226,9 +232,10 @@ mod tests {
 
         // Frames still in the ring when the stop comes are written before it closes.
         assert_eq!(input.produce(50), 50);
-        let CaptureResponse::Stopped { summary } = rig.ask(CaptureRequest::Stop) else {
+        let CaptureResponse::Stopped { summary, lines } = rig.ask(CaptureRequest::Stop) else {
             panic!("not stopped");
         };
+        assert_eq!(lines, capture_view::session_lines(&summary));
         assert_eq!(summary.frames, 150);
         assert_eq!(summary.parts, 1);
         assert_eq!(summary.end, StopReason::Requested);
@@ -406,7 +413,7 @@ mod tests {
         let input = rig.service.capture().input().unwrap();
         input.produce(240_000);
         rig.service.capture().pump_now();
-        let CaptureResponse::Stopped { summary } = rig.ask(CaptureRequest::Stop) else {
+        let CaptureResponse::Stopped { summary, .. } = rig.ask(CaptureRequest::Stop) else {
             panic!("not stopped");
         };
         assert_eq!(summary.end, StopReason::DiskFull);

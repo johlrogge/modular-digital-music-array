@@ -1,10 +1,11 @@
 // Settings > Updates: the packages on this node, a check for newer versions, one Update all, and the optional plugins to install.
-import { api, confirmDlg, h, toast } from "./core.js";
+import { api, appInfo, confirmDlg, h, toast } from "./core.js";
 import { SETTINGS_LINK, pageHead } from "./collections.js";
 import { emptyNote, failedNote } from "./lists.js";
 import { failure } from "./errors.js";
+import { refreshExtensions } from "./extensionsUi.js";
 import { followJob, lifetime } from "./poll.js";
-import { UPDATE_JOB, installJob, jobBusy, jobName, packageRows, pendingFor, pluginRows, updateProgress, updatesSummary } from "./logic.js";
+import { UPDATE_JOB, consoleChanged, installJob, jobBusy, jobName, packageBadge, packageRows, pendingFor, pluginRows, updateProgress, updatesSummary } from "./logic.js";
 
 const UPDATE_POLL_MS = 1500;
 const UPDATE_SILENT_MS = 180000;
@@ -88,6 +89,7 @@ export function viewUpdates(root) {
           rows.map((r) =>
             h("div", { role: "listitem" }, [
               h("span", { class: "ttl" }, [r.name, h("small", { text: r.update ? r.version + " → " + r.update : r.version, "aria-label": r.update ? r.version + ", update to " + r.update : null })]),
+              ...(packageBadge(r) ? [h("span", { class: "pill", text: packageBadge(r) })] : []),
             ]),
           ),
         ),
@@ -150,7 +152,20 @@ export function viewUpdates(root) {
       },
       classify: ({ said }) => (said === null ? "progress" : said ? "failed" : "done"),
       onFailed: ({ said, last }) => end(said, last.log_tail),
-      onDone: () => location.reload(),
+      onDone: async () => {
+        if (!job || job.kind !== "install") return location.reload();
+        // A plugin install restarts no service, unless a package it pulled in updated this console:
+        // then this page is old and reloads. Otherwise look for its console part (ADR-049 section 6).
+        try {
+          if (consoleChanged(packageRows(await api("/api/packages")), appInfo().version)) return location.reload();
+        } catch (e) {
+          /* cannot tell: carry on without a reload */
+        }
+        refreshExtensions().finally(() => {
+          hold(false);
+          if (!life.gone) load();
+        });
+      },
       onLost: () => end("taking too long, see " + UPDATE_LOG),
       giveUp: ({ elapsed, silent }) => silent > UPDATE_SILENT_MS || elapsed > UPDATE_GIVE_UP_MS,
       lostOn: () => false, // the asks fail while the console restarts

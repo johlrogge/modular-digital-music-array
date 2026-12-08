@@ -23,7 +23,7 @@ use node_discovery::NodeSpec;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{FactsError, Missing, HOW_TO_GET_ONE};
-use crate::snapshot::CompletionSnapshot;
+use crate::snapshot::{CompletionSnapshot, Skipped};
 
 /// How long the replica waits for the node, per request.
 const LINK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -199,13 +199,14 @@ fn probe_line(label: &str, probed: Option<&Probed>, now: UnixSecs) -> String {
     }
 }
 
-/// The text of `mdma replica status`. `unreadable` is the number of lines the fold
-/// could not read; they are kept and reported, never dropped from the replica.
+/// The text of `mdma replica status`. `skipped` counts the lines the fold did not
+/// read; they are kept and reported, never dropped from the replica. Only the kinds a
+/// newer mdma wrote advise an upgrade (ADR-053).
 fn render_status(
     id: &NodeId,
     meta: &Meta,
     probe: &Probe,
-    unreadable: usize,
+    skipped: Skipped,
     now: UnixSecs,
 ) -> String {
     let epoch = meta.epoch().map_or("-".to_string(), |e| e.to_string());
@@ -244,9 +245,16 @@ fn render_status(
         probe_line("Playlists:    ", probe.playlists.as_ref(), now),
         probe_line("Sources:      ", probe.sources.as_ref(), now),
     ];
-    if unreadable > 0 {
+    if skipped.newer_kinds > 0 {
         rows.push(format!(
-            "Unreadable:    {unreadable} lines this mdma cannot read; upgrade mdma"
+            "Newer kinds:   {} lines of a newer mdma; upgrade mdma",
+            skipped.newer_kinds
+        ));
+    }
+    if skipped.unparseable > 0 {
+        rows.push(format!(
+            "Unparseable:   {} corrupt lines skipped",
+            skipped.unparseable
         ));
     }
     rows.join("\n")
@@ -601,8 +609,8 @@ pub fn status(node: &Node) -> Result<String> {
     };
     let now = UnixSecs::now();
     let probe = Probe::load(&replica).live(now);
-    let unreadable = CompletionSnapshot::load(&replica).map_or(0, |s| s.unreadable);
-    Ok(render_status(&id, &meta, &probe, unreadable, now))
+    let skipped = CompletionSnapshot::load(&replica).map_or_else(Skipped::default, |s| s.skipped());
+    Ok(render_status(&id, &meta, &probe, skipped, now))
 }
 
 /// Delete the replica of the current node, and say what happened. Nothing is lost:
@@ -1122,7 +1130,7 @@ mod tests {
             sources: None,
         };
 
-        let text = render_status(&id("mdma-1"), &meta, &probe, 0, now);
+        let text = render_status(&id("mdma-1"), &meta, &probe, Skipped::default(), now);
 
         assert_eq!(
             text,
@@ -1144,21 +1152,90 @@ mod tests {
             last_attempt: Some(secs(1_000)),
             ..Meta::default()
         };
-        let text = render_status(&id("n"), &meta, &Probe::default(), 0, secs(2_000));
+        let text = render_status(
+            &id("n"),
+            &meta,
+            &Probe::default(),
+            Skipped::default(),
+            secs(2_000),
+        );
         assert!(text.contains("Next attempt:  due now\n"), "{text}");
         assert!(text.contains("Synced:        never"), "{text}");
-        assert!(!text.contains("Unreadable"), "{text}");
+        assert!(!text.contains("Newer kinds"), "{text}");
+        assert!(!text.contains("Unparseable"), "{text}");
     }
 
+    /// ADR-053 §4: only kinds a newer mdma wrote say "upgrade"; corrupt lines are
+    /// reported on their own row, without that advice.
     #[test]
-    fn status_reports_lines_this_mdma_cannot_read() {
+    fn status_reports_newer_kinds_and_corrupt_lines_apart() {
         let none = Probe::default();
+        let skipped = Skipped {
+            newer_kinds: 3,
+            unparseable: 2,
+        };
 
-        let text = render_status(&id("n"), &Meta::default(), &none, 3, secs(2_000));
+        let text = render_status(&id("n"), &Meta::default(), &none, skipped, secs(2_000));
 
         assert!(
-            text.ends_with("Unreadable:    3 lines this mdma cannot read; upgrade mdma"),
+            text.contains("Newer kinds:   3 lines of a newer mdma; upgrade mdma"),
             "{text}"
+        );
+        assert!(
+            text.ends_with("Unparseable:   2 corrupt lines skipped"),
+            "{text}"
+        );
+        let corrupt_only = Skipped {
+            newer_kinds: 0,
+            unparseable: 2,
+        };
+        let text = render_status(&id("n"), &Meta::default(), &none, corrupt_only, secs(2_000));
+        assert!(!text.contains("upgrade"), "{text}");
+        assert!(!text.contains("Newer kinds"), "{text}");
+
+        let newer_only = Skipped {
+            newer_kinds: 1,
+            unparseable: 0,
+        };
+        let text = render_status(&id("n"), &Meta::default(), &none, newer_only, secs(2_000));
+        assert!(
+            text.ends_with("Newer kinds:   1 lines of a newer mdma; upgrade mdma"),
+            "{text}"
+        );
+        assert!(!text.contains("Unparseable"), "{text}");
+    }
+
+    /// The status of a stored replica reads the skipped counts from its snapshot;
+    /// a snapshot written before the counts existed (or none) reports none.
+    #[test]
+    fn status_reads_the_skipped_counts_from_the_stored_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let nodes_dir = nodes_dir(dir.path());
+        replica_with_host(&nodes_dir, "stage", "mdma-stage2.local");
+        let node = node_named(dir.path(), "mdma-stage2.local");
+        let snapshot = Replica::new(&nodes_dir, &id("stage"))
+            .dir()
+            .join("completion.json");
+
+        let without = status(&node).unwrap();
+        assert!(without.contains("Node:          stage"), "{without}");
+        assert!(!without.contains("Newer kinds"), "{without}");
+        assert!(!without.contains("Unparseable"), "{without}");
+
+        std::fs::write(&snapshot, br#"{"lines":3}"#).unwrap();
+        let old = status(&node).unwrap();
+        assert!(!old.contains("Newer kinds"), "{old}");
+        assert!(!old.contains("Unparseable"), "{old}");
+
+        std::fs::write(&snapshot, br#"{"newer_kinds":4,"unparseable":2}"#).unwrap();
+        let both = status(&node).unwrap();
+        assert!(
+            both.contains("Newer kinds:   4 lines of a newer mdma; upgrade mdma"),
+            "{both}"
+        );
+        assert!(
+            both.ends_with("Unparseable:   2 corrupt lines skipped"),
+            "{both}"
         );
     }
 

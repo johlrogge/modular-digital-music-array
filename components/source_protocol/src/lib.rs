@@ -4,7 +4,7 @@
 //! Authentication is an internal concern of each source. Its configuration
 //! goes through `GetConfig` and `SetConfig`, described by its `ConfigPage`.
 
-pub use capture_protocol::{CaptureRequest, CaptureResponse};
+pub use capture_protocol::{CaptureError, CaptureRequest, CaptureResponse};
 pub use library_ipc_protocol::LayerName;
 use library_ipc_protocol::{PlaylistName, PlaylistVersion, StoredPlaylist};
 pub use playback_primitives::SourceName;
@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use thiserror::Error;
-pub use usb_protocol::{DevicesRequest, DevicesResponse};
+pub use usb_protocol::{DevicesRequest, DevicesResponse, ImportRequest, ImportResponse};
 
 // ============================================================================
 // DownloadId newtype
@@ -184,6 +184,10 @@ pub enum SourceRequest {
     /// A request about recording a live input on the node (#177). Needs `Capability::Capture`.
     /// Answer with `SourceResponse::Capture`.
     Capture(CaptureRequest),
+
+    /// A request about importing the music of a drive (ADR-048). Needs `Capability::Import`.
+    /// Answer with `SourceResponse::Import`.
+    Import(ImportRequest),
 }
 
 /// What a `SourceRequest` is, without its arguments.
@@ -219,11 +223,12 @@ pub enum RequestKind {
     Devices,
     Recordings,
     Capture,
+    Import,
 }
 
 impl RequestKind {
     /// Every kind, in declaration order.
-    pub const ALL: [RequestKind; 26] = [
+    pub const ALL: [RequestKind; 27] = [
         RequestKind::Describe,
         RequestKind::Ping,
         RequestKind::GetQueueStatus,
@@ -250,6 +255,7 @@ impl RequestKind {
         RequestKind::Devices,
         RequestKind::Recordings,
         RequestKind::Capture,
+        RequestKind::Import,
     ];
 
     /// Requests every source answers whatever its capabilities: describing and
@@ -289,6 +295,7 @@ impl SourceRequest {
             SourceRequest::Devices(_) => RequestKind::Devices,
             SourceRequest::Recordings(_) => RequestKind::Recordings,
             SourceRequest::Capture(_) => RequestKind::Capture,
+            SourceRequest::Import(_) => RequestKind::Import,
         }
     }
 }
@@ -325,6 +332,8 @@ pub enum Capability {
     Recordings,
     /// Recording a live input on the node (`SourceRequest::Capture`).
     Capture,
+    /// Importing the music of a drive (`SourceRequest::Import`).
+    Import,
     /// A capability this build does not know.
     #[serde(other)]
     Unknown,
@@ -332,7 +341,7 @@ pub enum Capability {
 
 impl Capability {
     /// Every capability this build knows. Not `Unknown`: that is what a build does not know.
-    pub const ALL: [Capability; 10] = [
+    pub const ALL: [Capability; 11] = [
         Capability::Purchases,
         Capability::PlaylistImport,
         Capability::PlaylistSync,
@@ -343,7 +352,26 @@ impl Capability {
         Capability::Devices,
         Capability::Recordings,
         Capability::Capture,
+        Capability::Import,
     ];
+
+    /// The name this capability has on the wire (its snake_case serialization).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Capability::Purchases => "purchases",
+            Capability::PlaylistImport => "playlist_import",
+            Capability::PlaylistSync => "playlist_sync",
+            Capability::Config => "config",
+            Capability::Resolve => "resolve",
+            Capability::Search => "search",
+            Capability::Fetch => "fetch",
+            Capability::Devices => "devices",
+            Capability::Recordings => "recordings",
+            Capability::Capture => "capture",
+            Capability::Import => "import",
+            Capability::Unknown => "unknown",
+        }
+    }
 
     /// The requests this capability allows. The only definition of that mapping.
     pub fn requests(self) -> &'static [RequestKind] {
@@ -377,6 +405,7 @@ impl Capability {
             Capability::Devices => &[RequestKind::Devices],
             Capability::Recordings => &[RequestKind::Recordings],
             Capability::Capture => &[RequestKind::Capture],
+            Capability::Import => &[RequestKind::Import],
             // Their requests are defined by a follow-up ADR.
             Capability::Resolve | Capability::Search | Capability::Fetch => &[],
             Capability::Unknown => &[],
@@ -712,6 +741,9 @@ pub enum SourceResponse {
 
     /// Result of a `Capture` request.
     Capture(CaptureResponse),
+
+    /// Result of an `Import` request.
+    Import(ImportResponse),
 
     /// Error response.
     Error(SourceError),
@@ -1129,10 +1161,730 @@ impl SourceError {
     }
 }
 
+// ============================================================================
+// Refusals (ADR-049 §7.2)
+// ============================================================================
+
+/// What kind of "no" a refusal is, whatever protocol said it. Closed; a kind this build does not
+/// know reads as `Unknown`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefusalKind {
+    /// The request's values cannot be used.
+    Invalid,
+    /// What the request names does not exist.
+    NotFound,
+    /// The node's state does not allow it now; something must change first.
+    Conflict,
+    /// A job holds what the request needs; the same request later may work.
+    Busy,
+    /// Something the source needs is not there (the library, a service). A missing card or
+    /// device is `Conflict`: a person must act, retrying won't help.
+    Unavailable,
+    /// Not allowed.
+    Forbidden,
+    /// The request is too big.
+    TooLarge,
+    /// The node's storage is too full.
+    NoSpace,
+    /// The source's login is missing or expired.
+    Unauthenticated,
+    /// Asked too often (upstream).
+    RateLimited,
+    /// The source failed.
+    Failed,
+    #[serde(other)]
+    Unknown,
+}
+
+/// A refused request, as every client sees it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Refusal {
+    pub kind: RefusalKind,
+    /// The protocol error's `Display`.
+    pub message: String,
+    /// The protocol error as it serializes. Always an object: an error that does not serialize
+    /// to one (or at all) is `{}`.
+    pub detail: serde_json::Value,
+    /// How long to wait before asking again, when the refusal says.
+    pub retry_after: Option<std::time::Duration>,
+}
+
+impl Refusal {
+    fn of(kind: RefusalKind, error: &(impl fmt::Display + Serialize)) -> Self {
+        let detail = match serde_json::to_value(error) {
+            Ok(detail @ serde_json::Value::Object(_)) => detail,
+            _ => serde_json::json!({}),
+        };
+        Refusal {
+            kind,
+            message: error.to_string(),
+            detail,
+            retry_after: None,
+        }
+    }
+}
+
+impl SourceResponse {
+    /// The refusal this answer is, or `None` for anything else. A job that ended badly (a status
+    /// whose phase is `Failed`) is a status read successfully, not a refusal: the request was
+    /// carried out.
+    ///
+    /// One exhaustive `match` over every answer and over every error enum an answer carries (no
+    /// `_` arm), so a new answer or error variant does not compile until it is classified.
+    pub fn refusal(&self) -> Option<Refusal> {
+        match self {
+            SourceResponse::Error(error) => Some(error.refusal()),
+            SourceResponse::Devices(response) => match response {
+                DevicesResponse::Error { error } => Some(Refusal::of(devices_kind(error), error)),
+                DevicesResponse::Devices { .. }
+                | DevicesResponse::DeviceStatus { .. }
+                | DevicesResponse::Registered { .. }
+                | DevicesResponse::Ejected { .. } => None,
+            },
+            SourceResponse::Import(response) => match response {
+                ImportResponse::Refused { error } => Some(Refusal::of(import_kind(error), error)),
+                ImportResponse::Status { .. } => None,
+            },
+            SourceResponse::Capture(response) => match response {
+                CaptureResponse::Error { error } => Some(Refusal::of(capture_kind(error), error)),
+                CaptureResponse::Status { .. }
+                | CaptureResponse::Stopped { .. }
+                | CaptureResponse::Inputs { .. } => None,
+            },
+            SourceResponse::Recordings(response) => match response {
+                RecordingsResponse::Error { error } => {
+                    Some(Refusal::of(recordings_import_kind(error), error))
+                }
+                RecordingsResponse::MetadataRefused { error } => {
+                    Some(Refusal::of(metadata_kind(error), error))
+                }
+                RecordingsResponse::BinRefused { error } => {
+                    Some(Refusal::of(bin_kind(error), error))
+                }
+                RecordingsResponse::RenderRefused { error } => {
+                    Some(Refusal::of(render_kind(error), error))
+                }
+                RecordingsResponse::AdoptRefused { error } => {
+                    Some(Refusal::of(adopt_kind(error), error))
+                }
+                RecordingsResponse::ImportStatus { .. }
+                | RecordingsResponse::MetadataSet { .. }
+                | RecordingsResponse::Binned { .. }
+                | RecordingsResponse::Restored { .. }
+                | RecordingsResponse::Purged { .. }
+                | RecordingsResponse::BinEmptied { .. }
+                | RecordingsResponse::RenderStatus { .. }
+                | RecordingsResponse::CaptureAdopting { .. } => None,
+            },
+            SourceResponse::Pong
+            | SourceResponse::QueueStatus(_)
+            | SourceResponse::SyncStarted { .. }
+            | SourceResponse::Downloads(_)
+            | SourceResponse::Cancelled { .. }
+            | SourceResponse::Paused
+            | SourceResponse::Resumed
+            | SourceResponse::ResyncQueued { .. }
+            | SourceResponse::ItemChecked { .. }
+            | SourceResponse::Playlists(_)
+            | SourceResponse::Playlist(_)
+            | SourceResponse::ImportStarted { .. }
+            | SourceResponse::ImportStatus(_)
+            | SourceResponse::CheckStarted { .. }
+            | SourceResponse::CheckStatus(_)
+            | SourceResponse::PlaylistLinked(_)
+            | SourceResponse::PlaylistSyncStarted { .. }
+            | SourceResponse::PlaylistSyncStatus(_)
+            | SourceResponse::PlaylistLinks(_)
+            | SourceResponse::PlaylistLinkUpdated { .. }
+            | SourceResponse::Description(_)
+            | SourceResponse::Config(_)
+            | SourceResponse::ConfigSaved => None,
+        }
+    }
+}
+
+impl SourceError {
+    /// This error as a refusal: its kind, sentence and serialization, and for a rate limit how
+    /// long to wait.
+    pub fn refusal(&self) -> Refusal {
+        use RefusalKind as K;
+        let kind = match self {
+            SourceError::NotAuthenticated { .. } => K::Unauthenticated,
+            SourceError::RateLimited { .. } => K::RateLimited,
+            SourceError::ItemNotFound { .. } => K::NotFound,
+            SourceError::InvalidRequest { .. } => K::Invalid,
+            SourceError::ImportInProgress { .. }
+            | SourceError::CheckInProgress { .. }
+            | SourceError::SyncInProgress { .. } => K::Busy,
+            SourceError::PlaylistNotLinked { .. } => K::Conflict,
+            SourceError::SyncFailed { .. }
+            | SourceError::DownloadFailed { .. }
+            | SourceError::Internal { .. }
+            | SourceError::CheckFailed { .. }
+            | SourceError::Unsupported { .. } => K::Failed,
+        };
+        let mut refusal = Refusal::of(kind, self);
+        if let SourceError::RateLimited { retry_after_secs } = self {
+            refusal.retry_after = Some(std::time::Duration::from_secs(*retry_after_secs));
+        }
+        refusal
+    }
+}
+
+fn devices_kind(error: &usb_protocol::DevicesError) -> RefusalKind {
+    use usb_protocol::DevicesError as E;
+    use RefusalKind as K;
+    match error {
+        E::NotFound { .. } => K::NotFound,
+        E::Ambiguous { .. } | E::Unreadable { .. } => K::Invalid,
+        E::Conflict { .. } | E::AlreadyRegistered { .. } => K::Conflict,
+        E::Busy { .. } => K::Busy,
+        E::MarkerNotWritten { .. } | E::RegistryNotSaved { .. } | E::EjectFailed { .. } => {
+            K::Failed
+        }
+    }
+}
+
+fn import_kind(error: &usb_protocol::ImportRefusal) -> RefusalKind {
+    use usb_protocol::ImportRefusal as E;
+    use RefusalKind as K;
+    match error {
+        E::Device { cause } => devices_kind(cause),
+        E::Busy { .. } | E::NotReady => K::Busy,
+        E::Unusable { .. } => K::Invalid,
+        E::NoPlan | E::Stale { .. } => K::Conflict,
+    }
+}
+
+fn capture_kind(error: &capture_protocol::CaptureError) -> RefusalKind {
+    use capture_protocol::CaptureError as E;
+    use RefusalKind as K;
+    match error {
+        E::AlreadyRecording | E::NotRecording | E::SinkAtOtherRate { .. } => K::Conflict,
+        E::NoInput
+        | E::SeveralInputs { .. }
+        | E::NoSuchInput { .. }
+        | E::UnsupportedFormat { .. } => K::Invalid,
+        E::NotEnoughSpace { .. } => K::NoSpace,
+        E::Failed { .. } => K::Failed,
+    }
+}
+
+fn recordings_import_kind(error: &recordings_protocol::ImportError) -> RefusalKind {
+    use recordings_protocol::ImportError as E;
+    use RefusalKind as K;
+    match error {
+        // The node's state: attach or register a card first.
+        E::NoRecorderAttached
+        | E::NotRegistered { .. }
+        | E::CardRemoved
+        | E::MediumChanged
+        | E::MarkerMismatch
+        | E::RestorePartsMissing { .. }
+        | E::NotPurged { .. } => K::Conflict,
+        E::SeveralRecordersAttached { .. } => K::Invalid,
+        E::AlreadyRunning | E::RenderRunning | E::BinBusy => K::Busy,
+        E::TakeNotOnCard { .. } => K::NotFound,
+        E::NotEnoughSpace { .. } => K::NoSpace,
+        E::ReadFailed { .. }
+        | E::CopyMismatch { .. }
+        | E::NotRestored { .. }
+        | E::Environment { .. } => K::Failed,
+        E::Library { .. } => K::Unavailable,
+        E::Unknown => K::Unknown,
+    }
+}
+
+fn metadata_kind(error: &recordings_protocol::MetadataError) -> RefusalKind {
+    use recordings_protocol::MetadataError as E;
+    use RefusalKind as K;
+    match error {
+        E::RecordingNotFound { .. } | E::CoverNotFound { .. } => K::NotFound,
+        E::NothingToSet => K::Invalid,
+        E::Library { .. } => K::Unavailable,
+    }
+}
+
+fn bin_kind(error: &recordings_protocol::BinError) -> RefusalKind {
+    use recordings_protocol::BinError as E;
+    use RefusalKind as K;
+    match error {
+        E::NotFound { .. } => K::NotFound,
+        E::NotBinned { .. } | E::PurgedNeedsCard { .. } => K::Conflict,
+        E::JobRunning => K::Busy,
+        E::PurgeFailed { .. } => K::Failed,
+        E::Library { .. } => K::Unavailable,
+        E::Unknown => K::Unknown,
+    }
+}
+
+fn render_kind(error: &recordings_protocol::RenderError) -> RefusalKind {
+    use recordings_protocol::RenderError as E;
+    use RefusalKind as K;
+    match error {
+        E::AlreadyRunning | E::ImportRunning | E::BinBusy => K::Busy,
+        E::RecordingNotFound { .. } => K::NotFound,
+        // A recording that is there names a cover the node does not hold: the node is
+        // inconsistent, not the request wrong (unlike `MetadataError::CoverNotFound`, where the
+        // caller names the cover).
+        E::CoverNotFound { .. } => K::Failed,
+        // `TooLarge` is a limit of the output format, not a request that is too big.
+        E::NoParts
+        | E::PartNotReady { .. }
+        | E::CoverUnsupported { .. }
+        | E::TooLarge { .. }
+        | E::Unrenderable { .. } => K::Invalid,
+        E::Library { .. } => K::Unavailable,
+        E::Environment { .. } => K::Failed,
+    }
+}
+
+fn adopt_kind(error: &recordings_protocol::AdoptError) -> RefusalKind {
+    use recordings_protocol::AdoptError as E;
+    use RefusalKind as K;
+    match error {
+        E::NotFound { .. } => K::NotFound,
+        E::StillRecording { .. } | E::AlreadyAdopted { .. } => K::Conflict,
+        E::JobRunning => K::Busy,
+        E::Failed { .. } => K::Failed,
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+    use pretty_assertions::assert_eq;
+    use serde_json::{json, Value};
+    use std::time::Duration;
+
+    const ID: &str = "67e55044-10b1-426f-9247-bb680e5fe0c8";
+    const HASH: &str = "sha256:0101010101010101010101010101010101010101010101010101010101010101";
+
+    fn answer(value: Value) -> SourceResponse {
+        serde_json::from_value(value).unwrap_or_else(|e| panic!("not an answer: {e}"))
+    }
+
+    fn source(error: Value) -> Value {
+        json!({"type": "Error", "data": error})
+    }
+
+    fn devices(error: Value) -> Value {
+        json!({"type": "Devices", "data": {"op": "Error", "error": error}})
+    }
+
+    fn import(error: Value) -> Value {
+        json!({"type": "Import", "data": {"op": "Refused", "error": error}})
+    }
+
+    fn capture(error: Value) -> Value {
+        json!({"type": "Capture", "data": {"op": "Error", "error": error}})
+    }
+
+    fn recordings(op: &str, error: Value) -> Value {
+        json!({"type": "Recordings", "data": {"op": op, "error": error}})
+    }
+
+    fn message(text: &str) -> Value {
+        json!({ "message": text })
+    }
+
+    /// Every error variant of every protocol an answer carries, with the kind it is.
+    fn table() -> Vec<(Value, RefusalKind)> {
+        use RefusalKind::*;
+        let session = json!("session-1");
+        let take = json!("260302_0090.wav");
+        let mut rows: Vec<(Value, RefusalKind)> = vec![
+            // SourceError
+            (
+                source(json!({"NotAuthenticated": message("x")})),
+                Unauthenticated,
+            ),
+            (source(json!({"SyncFailed": message("x")})), Failed),
+            (
+                source(json!({"DownloadFailed": {"id": "p1", "message": "x"}})),
+                Failed,
+            ),
+            (
+                source(json!({"RateLimited": {"retry_after_secs": 60}})),
+                RateLimited,
+            ),
+            (source(json!({"Internal": message("x")})), Failed),
+            (
+                source(json!({"ItemNotFound": {"identifier": "p1"}})),
+                NotFound,
+            ),
+            (
+                source(json!({"CheckFailed": {"identifier": "p1", "reason": "x"}})),
+                Failed,
+            ),
+            (source(json!({"Unsupported": {"request": "x"}})), Failed),
+            (source(json!({"InvalidRequest": message("x")})), Invalid),
+            (source(json!({"ImportInProgress": {"job_id": 1}})), Busy),
+            (source(json!({"CheckInProgress": {"job_id": 1}})), Busy),
+            (source(json!({"SyncInProgress": {"job_id": 1}})), Busy),
+            (
+                source(json!({"PlaylistNotLinked": {"name": "friday"}})),
+                Conflict,
+            ),
+            // DevicesError
+            (
+                devices(json!({"error": "not_found", "device": "sda1"})),
+                NotFound,
+            ),
+            (
+                devices(
+                    json!({"error": "ambiguous", "device": "usb", "candidates": ["sda1", "sdb1"]}),
+                ),
+                Invalid,
+            ),
+            (
+                devices(
+                    json!({"error": "unreadable", "device": "sda1", "cause": {"cause": "no_medium"}}),
+                ),
+                Invalid,
+            ),
+            (
+                devices(json!({"error": "conflict", "device": "sda1", "id": ID})),
+                Conflict,
+            ),
+            (
+                devices(json!({
+                    "error": "already_registered", "device": "sda1", "id": ID,
+                    "name": "DR-40X", "role": {"role": "recordings"}
+                })),
+                Conflict,
+            ),
+            (
+                devices(json!({"error": "marker_not_written", "device": "sda1", "message": "x"})),
+                Failed,
+            ),
+            (
+                devices(json!({"error": "registry_not_saved", "message": "x"})),
+                Failed,
+            ),
+            (
+                devices(json!({"error": "busy", "device": "sda1", "what": "an import"})),
+                Busy,
+            ),
+            (
+                devices(json!({"error": "eject_failed", "device": "sda1", "message": "x"})),
+                Failed,
+            ),
+            // ImportRefusal
+            (
+                import(
+                    json!({"error": "device", "cause": {"error": "not_found", "device": "sda1"}}),
+                ),
+                NotFound,
+            ),
+            (
+                import(
+                    json!({"error": "device", "cause": {"error": "busy", "device": "sda1", "what": "x"}}),
+                ),
+                Busy,
+            ),
+            (
+                import(
+                    json!({"error": "device", "cause": {"error": "registry_not_saved", "message": "x"}}),
+                ),
+                Failed,
+            ),
+            (
+                import(json!({"error": "busy", "running": "a render"})),
+                Busy,
+            ),
+            (
+                import(json!({"error": "unusable", "message": "x"})),
+                Invalid,
+            ),
+            (import(json!({"error": "no_plan"})), Conflict),
+            (import(json!({"error": "not_ready"})), Busy),
+            (import(json!({"error": "stale", "message": "x"})), Conflict),
+            // CaptureError
+            (capture(json!({"kind": "already_recording"})), Conflict),
+            (capture(json!({"kind": "not_recording"})), Conflict),
+            (capture(json!({"kind": "no_input"})), Invalid),
+            (
+                capture(json!({"kind": "several_inputs", "names": ["a", "b"]})),
+                Invalid,
+            ),
+            (
+                capture(json!({"kind": "no_such_input", "name": "a"})),
+                Invalid,
+            ),
+            (
+                capture(json!({"kind": "unsupported_format", "message": "x"})),
+                Invalid,
+            ),
+            (
+                capture(json!({"kind": "not_enough_space", "free": 1, "needed": 2})),
+                NoSpace,
+            ),
+            (
+                capture(
+                    json!({"kind": "sink_at_other_rate", "sink": "s", "sink_rate": 44100, "rate": 96000}),
+                ),
+                Conflict,
+            ),
+            (capture(json!({"kind": "failed", "message": "x"})), Failed),
+        ];
+        let mut recordings_rows = |op: &str, cases: Vec<(Value, RefusalKind)>| {
+            rows.extend(
+                cases
+                    .into_iter()
+                    .map(|(error, kind)| (recordings(op, error), kind)),
+            );
+        };
+        // ImportError
+        recordings_rows(
+            "Error",
+            vec![
+                (json!({"error": "no_recorder_attached"}), Conflict),
+                (
+                    json!({"error": "several_recorders_attached", "devices": ["sda1", "sdb1"]}),
+                    Invalid,
+                ),
+                (
+                    json!({"error": "not_registered", "device": "sda1"}),
+                    Conflict,
+                ),
+                (json!({"error": "already_running"}), Busy),
+                (json!({"error": "render_running"}), Busy),
+                (json!({"error": "bin_busy"}), Busy),
+                (json!({"error": "take_not_on_card", "take": take}), NotFound),
+                (
+                    json!({"error": "not_enough_space", "need": 2, "free": 1}),
+                    NoSpace,
+                ),
+                (json!({"error": "card_removed"}), Conflict),
+                (json!({"error": "medium_changed"}), Conflict),
+                (json!({"error": "marker_mismatch"}), Conflict),
+                (
+                    json!({"error": "read_failed", "name": "a.wav", "cause": "x"}),
+                    Failed,
+                ),
+                (json!({"error": "copy_mismatch", "name": "a.wav"}), Failed),
+                (
+                    json!({"error": "restore_parts_missing", "recording": ID, "missing": ["a.wav"]}),
+                    Conflict,
+                ),
+                (
+                    json!({"error": "not_restored", "recording": ID, "causes": ["x"]}),
+                    Failed,
+                ),
+                (json!({"error": "not_purged", "recording": ID}), Conflict),
+                (json!({"error": "library", "message": "x"}), Unavailable),
+                (json!({"error": "environment", "message": "x"}), Failed),
+                (json!({"error": "from_the_future"}), Unknown),
+            ],
+        );
+        // MetadataError
+        recordings_rows(
+            "MetadataRefused",
+            vec![
+                (json!({"error": "recording_not_found", "id": ID}), NotFound),
+                (json!({"error": "nothing_to_set"}), Invalid),
+                (json!({"error": "cover_not_found", "hash": HASH}), NotFound),
+                (json!({"error": "library", "message": "x"}), Unavailable),
+            ],
+        );
+        // BinError
+        recordings_rows(
+            "BinRefused",
+            vec![
+                (json!({"error": "not_found", "id": ID}), NotFound),
+                (json!({"error": "not_binned", "id": ID}), Conflict),
+                (json!({"error": "job_running"}), Busy),
+                (json!({"error": "purged_needs_card", "id": ID}), Conflict),
+                (
+                    json!({"error": "purge_failed", "recording": ID, "message": "x"}),
+                    Failed,
+                ),
+                (json!({"error": "library", "message": "x"}), Unavailable),
+                (json!({"error": "from_the_future"}), Unknown),
+            ],
+        );
+        // RenderError
+        recordings_rows(
+            "RenderRefused",
+            vec![
+                (json!({"error": "already_running"}), Busy),
+                (json!({"error": "import_running"}), Busy),
+                (json!({"error": "bin_busy"}), Busy),
+                (json!({"error": "recording_not_found", "id": ID}), NotFound),
+                (json!({"error": "no_parts"}), Invalid),
+                (
+                    json!({"error": "part_not_ready", "take": HASH, "reason": "x"}),
+                    Invalid,
+                ),
+                // The recording is there but its cover is not: the node's own inconsistency.
+                (json!({"error": "cover_not_found", "hash": HASH}), Failed),
+                (
+                    json!({"error": "cover_unsupported", "format": "wav"}),
+                    Invalid,
+                ),
+                (
+                    json!({"error": "too_large", "format": "wav", "size": 5_000_000_000u64}),
+                    Invalid,
+                ),
+                (json!({"error": "unrenderable", "message": "x"}), Invalid),
+                (json!({"error": "library", "message": "x"}), Unavailable),
+                (json!({"error": "environment", "message": "x"}), Failed),
+            ],
+        );
+        // AdoptError
+        recordings_rows(
+            "AdoptRefused",
+            vec![
+                (json!({"error": "not_found", "session": session}), NotFound),
+                (
+                    json!({"error": "still_recording", "session": session}),
+                    Conflict,
+                ),
+                (
+                    json!({"error": "already_adopted", "session": session, "recording": ID}),
+                    Conflict,
+                ),
+                (json!({"error": "job_running"}), Busy),
+                (json!({"error": "failed", "message": "x"}), Failed),
+            ],
+        );
+        rows
+    }
+
+    #[test]
+    fn every_error_variant_of_every_protocol_has_its_kind() {
+        let rows = table();
+        // 13 source + 9 devices + 8 import + 9 capture + 19 + 4 + 7 + 12 + 5 recordings.
+        assert_eq!(rows.len(), 86);
+        for (value, kind) in rows {
+            let refusal = answer(value.clone())
+                .refusal()
+                .unwrap_or_else(|| panic!("{value} is a refusal"));
+            assert_eq!(refusal.kind, kind, "{value}");
+        }
+    }
+
+    #[test]
+    fn detail_is_the_error_as_it_serializes_and_message_is_its_sentence() {
+        let error = json!({"error": "busy", "device": "sda1", "what": "an import"});
+        let refusal = answer(devices(error.clone())).refusal().unwrap();
+        assert_eq!(refusal.detail, error);
+        assert_eq!(
+            refusal.message,
+            "cannot eject sda1 now: an import is still running; try again in a moment"
+        );
+        assert_eq!(refusal.retry_after, None);
+
+        // A device cause is wrapped by the import refusal, which is what serializes.
+        let error = json!({"error": "device", "cause": {"error": "not_found", "device": "sda1"}});
+        let refusal = answer(import(error.clone())).refusal().unwrap();
+        assert_eq!(refusal.detail, error);
+        assert_eq!(refusal.message, "no attached device is named sda1");
+        assert_eq!(refusal.kind, RefusalKind::NotFound);
+    }
+
+    #[test]
+    fn a_rate_limit_carries_its_retry_after() {
+        let refusal = SourceResponse::Error(SourceError::RateLimited {
+            retry_after_secs: 60,
+        })
+        .refusal()
+        .unwrap();
+        assert_eq!(refusal.kind, RefusalKind::RateLimited);
+        assert_eq!(refusal.retry_after, Some(Duration::from_secs(60)));
+        assert_eq!(
+            refusal.detail,
+            json!({"RateLimited": {"retry_after_secs": 60}})
+        );
+    }
+
+    #[test]
+    fn a_success_is_not_a_refusal() {
+        let successes = [
+            json!({"type": "Pong"}),
+            json!({"type": "Paused"}),
+            json!({"type": "Resumed"}),
+            json!({"type": "ConfigSaved"}),
+            json!({"type": "SyncStarted", "data": {"total_items": 1, "new_items": 1}}),
+            json!({"type": "ImportStarted", "data": {"job_id": 1}}),
+            json!({"type": "ImportStatus", "data": null}),
+            json!({"type": "Devices", "data": {"op": "Devices", "devices": []}}),
+            json!({"type": "Devices", "data": {"op": "Ejected", "device": "sda1", "name": "M"}}),
+            json!({"type": "Import", "data": {"op": "Status", "status": null}}),
+            json!({"type": "Capture", "data": {"op": "Inputs", "inputs": []}}),
+            json!({"type": "Recordings", "data": {"op": "Binned", "id": ID}}),
+            json!({"type": "Recordings", "data": {"op": "MetadataSet", "id": ID}}),
+            json!({"type": "Recordings", "data": {"op": "CaptureAdopting", "session": "s1"}}),
+            json!({"type": "Recordings", "data": {"op": "ImportStatus", "status": {"state": "idle"}}}),
+            json!({"type": "Recordings", "data": {"op": "RenderStatus", "status": {"state": "idle"}}}),
+        ];
+        for value in successes {
+            assert_eq!(answer(value.clone()).refusal(), None, "{value}");
+        }
+    }
+
+    #[test]
+    fn a_job_that_ended_badly_is_a_status_not_a_refusal() {
+        let progress = json!({
+            "files_done": 0, "files_total": 0, "bytes_done": 0, "bytes_total": 0,
+            "bytes_per_sec": 0, "current": null, "converting": 0, "cache_hits": 0
+        });
+        let failed = [
+            json!({"type": "ImportStatus", "data": {
+                "job_id": 1, "dry_run": false, "playlist_title": null, "target_name": null,
+                "total_count": null, "phase": {"Failed": {"message": "x"}},
+                "tracks": [], "sync": null
+            }}),
+            json!({"type": "CheckStatus", "data": {
+                "job_id": 1, "total": 1, "phase": {"Failed": {"message": "x"}}, "results": []
+            }}),
+            json!({"type": "PlaylistSyncStatus", "data": {
+                "job_id": 1, "local": "friday", "phase": {"Failed": {"message": "x"}}, "sync": null
+            }}),
+            json!({"type": "Import", "data": {"op": "Status", "status": {
+                "phase": "failed", "device": "sda2", "label": "MUSIC", "note": null,
+                "plan_id": null, "progress": progress, "plan": null, "imported": 0,
+                "failed": 0, "failures": [], "error": "x"
+            }}}),
+            json!({"type": "Recordings", "data": {"op": "ImportStatus", "status": {
+                "state": "failed", "error": {"error": "card_removed"}, "progress": null
+            }}}),
+            json!({"type": "Recordings", "data": {"op": "RenderStatus", "status": {
+                "state": "failed", "error": {"error": "no_parts"}, "progress": null
+            }}}),
+        ];
+        for value in failed {
+            assert_eq!(answer(value.clone()).refusal(), None, "{value}");
+        }
+    }
+
+    #[test]
+    fn a_kind_this_build_does_not_know_reads_as_unknown() {
+        let kind: RefusalKind = serde_json::from_value(json!("from_the_future")).unwrap();
+        assert_eq!(kind, RefusalKind::Unknown);
+        assert_eq!(
+            serde_json::to_value(RefusalKind::RateLimited).unwrap(),
+            json!("rate_limited")
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn a_capability_names_itself_as_it_serializes() {
+        for capability in Capability::ALL.into_iter().chain([Capability::Unknown]) {
+            assert_eq!(
+                serde_json::to_value(capability).unwrap(),
+                serde_json::json!(capability.as_str())
+            );
+        }
+    }
 
     #[test]
     fn allows_kind_is_what_allows_asks() {
@@ -2215,6 +2967,7 @@ mod tests {
             Devices => 23,
             Recordings => 24,
             Capture => 25,
+            Import => 26,
         }
     }
 
@@ -2256,11 +3009,12 @@ mod tests {
             | Capability::Fetch
             | Capability::Devices
             | Capability::Recordings
-            | Capability::Capture => 1,
+            | Capability::Capture
+            | Capability::Import => 1,
             // Not listed: it stands for what this build does not know.
             Capability::Unknown => 0,
         };
-        assert_eq!(Capability::ALL.iter().map(|c| count(*c)).sum::<usize>(), 10);
+        assert_eq!(Capability::ALL.iter().map(|c| count(*c)).sum::<usize>(), 11);
         assert!(!Capability::ALL.contains(&Capability::Unknown));
         let distinct: BTreeSet<_> = Capability::ALL.iter().collect();
         assert_eq!(distinct.len(), Capability::ALL.len());
@@ -2320,6 +3074,7 @@ mod tests {
             SourceRequest::Devices(DevicesRequest::ListDevices),
             SourceRequest::Recordings(RecordingsRequest::GetImportStatus),
             SourceRequest::Capture(CaptureRequest::Status),
+            SourceRequest::Import(ImportRequest::Status),
         ];
         // The variant name is the Debug text up to its first non-letter.
         let variant_name = |request: &SourceRequest| {
@@ -2446,17 +3201,19 @@ mod tests {
     fn a_capture_response_roundtrips_in_the_source_envelope() {
         let response = SourceResponse::Capture(CaptureResponse::Status {
             status: capture_protocol::CaptureStatus::Idle { last: None },
+            lines: vec!["Not recording".to_string()],
         });
         let json = serde_json::to_string(&response).unwrap();
         assert_eq!(
             json,
-            r#"{"type":"Capture","data":{"op":"Status","status":{"state":"idle","last":null}}}"#
+            r#"{"type":"Capture","data":{"op":"Status","status":{"state":"idle","last":null},"lines":["Not recording"]}}"#
         );
         let parsed: SourceResponse = serde_json::from_str(&json).unwrap();
         assert!(matches!(
             parsed,
             SourceResponse::Capture(CaptureResponse::Status {
-                status: capture_protocol::CaptureStatus::Idle { last: None }
+                status: capture_protocol::CaptureStatus::Idle { last: None },
+                ..
             })
         ));
     }

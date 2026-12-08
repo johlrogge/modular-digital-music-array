@@ -4,9 +4,9 @@
 
 use std::path::Path;
 
-use audio_metadata::{read_tag, MetadataError};
+use audio_metadata::{read_tag, read_vorbis_view, MetadataError};
 use lofty::error::ErrorKind;
-use lofty::{ItemKey, PictureType, Tag, TagExt, TagType};
+use lofty::{PictureType, TagExt};
 
 use crate::refusal::{EncodeError, EnvironmentError, Refusal, RefusalReason};
 
@@ -42,29 +42,19 @@ pub(crate) struct PictureKey {
     data: Vec<u8>,
 }
 
-/// `tag` as Vorbis comments. ID3v2 `TBPM` is lofty's `IntegerBpm`, which has no
-/// Vorbis counterpart and would be dropped; Vorbis calls it `BPM`.
-fn vorbis_view(mut tag: Tag) -> Tag {
-    let integer_bpm = tag.get_string(&ItemKey::IntegerBpm).map(str::to_owned);
-    tag.re_map(TagType::VorbisComments);
-    if let Some(bpm) = integer_bpm {
-        if tag.get(&ItemKey::Bpm).is_none() {
-            tag.insert_text(ItemKey::Bpm, bpm);
-        }
-    }
-    tag
-}
-
-/// Write the Vorbis comments and every PICTURE of `src`'s tag into `flac`.
+/// Write the Vorbis comments and every PICTURE of `src`'s tag into `flac`. The
+/// comments are written from the table the fact reader reads through
+/// (`tag_vocabulary`), so that check 5.4 compares like with like: every field
+/// the source's tags state is under the name the FLAC's reader looks for.
 /// Other metadata blocks of the FLAC, the `aiff` or `riff` APPLICATION block among them,
 /// are left alone.
 pub(crate) fn write_from(src: &Path, flac: &Path) -> Result<(), EncodeError> {
-    let tag = read_tag(src)
+    let tag = read_vorbis_view(src)
         .map_err(|e| Refusal::new(RefusalReason::TagWriteFailed, format!("reading tag: {e}")))?;
     let Some(tag) = tag else {
         return Ok(());
     };
-    vorbis_view(tag).save_to_path(flac).map_err(|e| {
+    tag.save_to_path(flac).map_err(|e| {
         if matches!(e.kind(), ErrorKind::Io(_)) {
             staged_io(flac, e)
         } else {

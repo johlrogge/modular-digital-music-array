@@ -207,6 +207,12 @@ fn format_status(status: &library_ipc_client::ServiceStatus) -> String {
             status.unparseable_lines
         ));
     }
+    if status.newer_kinds > 0 {
+        text.push_str(&format!(
+            "Newer kinds:     {} fact-log lines of a newer mdma skipped; upgrade mdma\n",
+            status.newer_kinds
+        ));
+    }
     for c in &status.conversions {
         text.push_str(&format!(
             "Conversion:      {} ({})\n",
@@ -613,8 +619,23 @@ mod tests {
             inbox_queue_size: 3,
             uptime_seconds: 4,
             unparseable_lines,
+            newer_kinds: 0,
             conversions: Vec::new(),
         }
+    }
+
+    #[test]
+    fn status_text_shows_newer_kinds_only_when_nonzero() {
+        let mut status = service_status(0);
+        assert!(!format_status(&status).contains("Newer kinds"));
+        status.newer_kinds = 3;
+        let text = format_status(&status);
+        assert!(
+            text.contains(
+                "Newer kinds:     3 fact-log lines of a newer mdma skipped; upgrade mdma\n"
+            ),
+            "{text}"
+        );
     }
 
     #[test]
@@ -649,7 +670,7 @@ mod tests {
         let text = format_status(&status);
         assert!(
             text.contains(
-                "Conversion:      a.aiff (done, not converted to FLAC, stored as AIFF (r))"
+                "Conversion:      a.aiff (done, not converted to FLAC, kept in its original format (r))"
             ),
             "{text}"
         );

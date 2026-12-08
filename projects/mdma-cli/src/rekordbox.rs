@@ -16,7 +16,7 @@ use color_eyre::eyre::{bail, eyre};
 use color_eyre::Result;
 use hicli::Arg;
 use library_ipc_client::{track_hashes, unresolved_entries};
-use library_ipc_client::{ContentHash, Key, PlaylistEntry, TrackInfo};
+use library_ipc_client::{Bpm, ContentHash, FactSource, Key, PlaylistEntry, TrackInfo};
 use music_facts::MusicValue;
 use playlist_import::{format_write_outcome, write_playlist, LibraryTrackLookup};
 use rekordbox_roundtrip::Stars;
@@ -179,6 +179,55 @@ impl ExportedAudio {
     }
 }
 
+/// The tags every export of a track (rekordbox XML, CDJ stick) takes from its facts, decided
+/// in one place so the exports agree.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ExportTags {
+    /// `Year`, else `RecordingYear`, as the fact has it.
+    pub(crate) year: Option<String>,
+    pub(crate) label: Option<String>,
+    pub(crate) comment: Option<String>,
+    /// `MainGenre`, else `FullGenre`, else what the node projects.
+    pub(crate) genre: Option<String>,
+}
+
+impl ExportTags {
+    /// The year as a number: the first four characters of the fact (`2019-05-02` is 2019).
+    pub(crate) fn year_number(&self) -> Option<u16> {
+        self.year.as_deref()?.trim().get(..4)?.parse().ok()
+    }
+}
+
+/// Whether `text` is a JSON object or array.
+fn is_json_structure(text: &str) -> bool {
+    matches!(
+        serde_json::from_str::<serde_json::Value>(text),
+        Ok(serde_json::Value::Object(_) | serde_json::Value::Array(_))
+    )
+}
+
+/// The tags of `track` for export, from its `facts` (display name and value pairs), falling
+/// back to what the node projects for genre and label.
+///
+/// A value that parses as a JSON object or array is not a tag: it is a fact of a newer
+/// build, listed as its compact JSON (ADR-053), and is passed over.
+pub(crate) fn export_tags(track: &TrackInfo, facts: &[(String, String)]) -> ExportTags {
+    let find_fact = |name: &str| -> Option<String> {
+        facts
+            .iter()
+            .find(|(k, v)| k == name && !is_json_structure(v))
+            .map(|(_, v)| v.clone())
+    };
+    ExportTags {
+        year: find_fact("Year").or_else(|| find_fact("RecordingYear")),
+        label: find_fact("Label").or_else(|| track.label.clone()),
+        comment: find_fact("Comment"),
+        genre: find_fact("MainGenre")
+            .or_else(|| find_fact("FullGenre"))
+            .or_else(|| track.genre.clone()),
+    }
+}
+
 /// Build a single `RekordboxTrack` from MDMA metadata and file facts.
 ///
 /// `dest_path` must be the already-canonicalised destination used for planning —
@@ -195,23 +244,17 @@ fn build_rekordbox_track(
     facts: &[(String, String)],
     audio: &ExportedAudio,
 ) -> rekordbox_xml::RefreshedTrack {
-    let find_fact = |name: &str| -> Option<String> {
-        facts
-            .iter()
-            .find(|(k, _)| k == name)
-            .map(|(_, v)| v.clone())
-    };
-
     let ExportedAudio {
         bitrate,
         sample_rate,
     } = *audio;
-    let year = find_fact("Year").or_else(|| find_fact("RecordingYear"));
-    let label = find_fact("Label");
-    let comment = find_fact("Comment");
-    let genre = find_fact("MainGenre")
-        .or_else(|| find_fact("FullGenre"))
-        .unwrap_or_default();
+    let ExportTags {
+        year,
+        label,
+        comment,
+        genre,
+    } = export_tags(track, facts);
+    let genre = genre.unwrap_or_default();
 
     let date_added = track
         .added
@@ -275,10 +318,39 @@ fn build_rekordbox_track(
 }
 
 /// The full hash of each available entry of a playlist, in order.
-fn entry_hashes(entries: &[PlaylistEntry]) -> Vec<ContentHash> {
+pub(crate) fn entry_hashes(entries: &[PlaylistEntry]) -> Vec<ContentHash> {
     track_hashes(entries)
         .into_iter()
         .map(ContentHash::from)
+        .collect()
+}
+
+/// The name and the hashes of each playlist, in order. An entry that does not resolve is
+/// warned about on stderr and left out, never silently.
+pub(crate) fn resolve_playlist_hashes(
+    library: &mdma_client::LibraryBackend,
+    playlists: &[PlaylistArg],
+) -> Result<Vec<(String, Vec<ContentHash>)>> {
+    let mut result = Vec::with_capacity(playlists.len());
+    for PlaylistArg(name) in playlists {
+        let pname = name.as_str();
+        let entries = library.playlist_entries(name).map_err(library_error)?;
+        for unavailable in unresolved_entries(&entries) {
+            eprintln!("warning: playlist '{}': {}", pname, unavailable);
+        }
+        result.push((pname.to_string(), entry_hashes(&entries)));
+    }
+    Ok(result)
+}
+
+/// The hashes of all the playlists, each once, in order of first occurrence.
+pub(crate) fn union_hashes(per_playlist: &[(String, Vec<ContentHash>)]) -> Vec<ContentHash> {
+    let mut seen: std::collections::HashSet<&ContentHash> = std::collections::HashSet::new();
+    per_playlist
+        .iter()
+        .flat_map(|(_, hashes)| hashes)
+        .filter(|hash| seen.insert(*hash))
+        .cloned()
         .collect()
 }
 
@@ -349,17 +421,7 @@ pub(crate) fn export(args: RekordboxExportArgs, ctx: &Ctx) -> Result<()> {
     // hashes_per_playlist: ordered list of (playlist_name, ordered_hashes).
     // When stdin mode, one entry with empty name.
     let hashes_per_playlist: Vec<(String, Vec<ContentHash>)> = if !playlists.is_empty() {
-        let mut result = Vec::with_capacity(playlists.len());
-        for PlaylistArg(name) in &playlists {
-            let pname = name.as_str();
-            let entries = library.playlist_entries(name).map_err(library_error)?;
-            // An entry that does not resolve is left out of the export, never silently.
-            for unavailable in unresolved_entries(&entries) {
-                eprintln!("warning: playlist '{}': {}", pname, unavailable);
-            }
-            result.push((pname.to_string(), entry_hashes(&entries)));
-        }
-        result
+        resolve_playlist_hashes(&library, &playlists)?
     } else {
         let hashes = require_stdin_hashes_or_usage(&[
             "Usage: mdma search --artist CBL | mdma rekordbox export -",
@@ -368,16 +430,7 @@ pub(crate) fn export(args: RekordboxExportArgs, ctx: &Ctx) -> Result<()> {
         vec![("".to_string(), hashes)]
     };
 
-    // Union of all hashes, deduped while preserving first-occurrence order.
-    let mut seen: HashSet<ContentHash> = HashSet::new();
-    let mut all_hashes: Vec<ContentHash> = Vec::new();
-    for (_, hs) in &hashes_per_playlist {
-        for h in hs {
-            if seen.insert(h.clone()) {
-                all_hashes.push(h.clone());
-            }
-        }
-    }
+    let all_hashes = union_hashes(&hashes_per_playlist);
 
     if all_hashes.is_empty() {
         bail!("All specified playlists are empty.");
@@ -692,8 +745,8 @@ pub(crate) fn export(args: RekordboxExportArgs, ctx: &Ctx) -> Result<()> {
 /// What enrich does about the beat grid at one matched rekordbox track.
 #[derive(Debug, PartialEq)]
 enum GridAction {
-    /// Nothing: no usable grid, or the library track was already decided at an
-    /// earlier copy.
+    /// Nothing: no usable grid (none, or only placeholders: `GridChoice::Keep`), or the
+    /// library track was already decided at an earlier copy. Counted in no tally.
     Nothing,
     /// Assert this grid (through [`plan_grid_update`]).
     Write(MusicValue),
@@ -775,6 +828,362 @@ fn plan_grid_update(
     }
 }
 
+/// What `--enrich` did, or with `--dry-run` would do, for one kind of fact. Every fact
+/// the import acts on lands in exactly one of the four. A track with no such fact (no
+/// TEMPO, only placeholder grids, no BPM, a BPM of 0) is in none: there is nothing to
+/// count.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Tally {
+    /// Written (retracted, for a grid that was only the first anchor).
+    pub(crate) applied: usize,
+    /// Already what the library shows, or already written for another copy of the track:
+    /// nothing written.
+    pub(crate) unchanged: usize,
+    /// The rekordbox copies disagree: the library is left as it is.
+    pub(crate) kept_local: usize,
+    /// A value that does not parse (a BPM or Tonality), or that the library would not
+    /// read or accept: nothing was done.
+    pub(crate) failed: usize,
+}
+
+/// What the playlist writes of an import did, or with `--dry-run` would do.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PlaylistTally {
+    /// Playlists written, new and replaced.
+    pub(crate) written: usize,
+    /// Of those, the ones that replaced an existing playlist.
+    pub(crate) replaced: usize,
+    /// Playlists not written: nothing matched, or a name that cannot be used.
+    pub(crate) skipped: usize,
+    pub(crate) failed: usize,
+}
+
+impl PlaylistTally {
+    pub(crate) fn summary(&self, dry_run: bool) -> String {
+        if dry_run {
+            format!(
+                "Playlists (dry run): would write {}, skipped {}",
+                self.written, self.skipped
+            )
+        } else {
+            format!(
+                "Playlists: written {} (replaced {}), skipped {}, failed {}",
+                self.written, self.replaced, self.skipped, self.failed
+            )
+        }
+    }
+}
+
+impl Tally {
+    fn describe(&self, label: &str, dry_run: bool) -> String {
+        let apply = if dry_run { "would apply" } else { "applied" };
+        format!(
+            "  {label:<12} {apply} {}, unchanged {}, kept local {} (conflict), failed {}",
+            self.applied, self.unchanged, self.kept_local, self.failed
+        )
+    }
+}
+
+/// The tallies of an `--enrich`, per kind of fact. Energy has its own report
+/// ([`rekordbox_exchange::EnergyReport`]); playlists have [`PlaylistTally`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EnrichReport {
+    pub(crate) bpm: Tally,
+    pub(crate) key: Tally,
+    pub(crate) beat_grid: Tally,
+    pub(crate) memory_cues: Tally,
+}
+
+impl EnrichReport {
+    /// The facts written: what the library receives, which is what the user sees change.
+    pub(crate) fn applied(&self) -> usize {
+        self.bpm.applied + self.key.applied + self.beat_grid.applied + self.memory_cues.applied
+    }
+
+    pub(crate) fn summary(&self, dry_run: bool) -> String {
+        let head = if dry_run {
+            format!(
+                "Enrich (dry run, nothing written; {} fact(s) would be written):",
+                self.applied()
+            )
+        } else {
+            format!("Enrich ({} fact(s) written):", self.applied())
+        };
+        [
+            head,
+            self.bpm.describe("BPM", dry_run),
+            self.key.describe("Key", dry_run),
+            self.beat_grid.describe("Beat grid", dry_run),
+            self.memory_cues.describe("Memory cues", dry_run),
+        ]
+        .join("\n")
+    }
+}
+
+/// `Artist - Title`, or the title alone when rekordbox has no artist.
+pub(crate) fn who(track: &RekordboxTrack) -> String {
+    if track.artist.trim().is_empty() {
+        track.name.clone()
+    } else {
+        format!("{} - {}", track.artist, track.name)
+    }
+}
+
+/// Writes the facts of matched rekordbox tracks to the library, and counts each one in
+/// the [`EnrichReport`] as written, unchanged, kept local or failed.
+struct Enricher<'a> {
+    library: &'a mdma_client::LibraryBackend,
+    source: FactSource,
+    dry_run: bool,
+    /// Dry run only: the facts (library track, what) already counted as written.
+    planned: std::cell::RefCell<std::collections::HashSet<(ContentHash, String)>>,
+}
+
+impl<'a> Enricher<'a> {
+    fn new(library: &'a mdma_client::LibraryBackend, source: FactSource, dry_run: bool) -> Self {
+        Self {
+            library,
+            source,
+            dry_run,
+            planned: Default::default(),
+        }
+    }
+}
+
+impl Enricher<'_> {
+    /// Write `fact` unless this is a dry run; either way count it as applied (or failed).
+    fn write(
+        &self,
+        tally: &mut Tally,
+        hash: &ContentHash,
+        kind: &str,
+        what: &str,
+        who: &str,
+        fact: MusicValue,
+    ) {
+        if self.dry_run {
+            // Nothing is written, so a second copy would still find the library as it was:
+            // a fact already planned is what the real run's second copy sees as unchanged.
+            if self
+                .planned
+                .borrow_mut()
+                .insert((hash.clone(), what.to_string()))
+            {
+                println!("[dry-run] Would write {what} for {who}");
+                tally.applied += 1;
+            } else {
+                tally.unchanged += 1;
+            }
+            return;
+        }
+        match self.library.write_fact_as(hash, fact, &self.source) {
+            Ok(()) => tally.applied += 1,
+            Err(e) => {
+                eprintln!("Failed to write {kind} for {who}: {e}");
+                tally.failed += 1;
+            }
+        }
+    }
+
+    /// The facts (and, with `energy`, the rating) of every matched rekordbox track.
+    fn matched(
+        &self,
+        matched: &[(&RekordboxTrack, ContentHash)],
+        grid_choices: &std::collections::HashMap<&ContentHash, rekordbox_report::GridChoice<'_>>,
+        mut energy: Option<&mut rekordbox_exchange::EnergySync>,
+    ) -> EnrichReport {
+        let mut report = EnrichReport::default();
+        let mut grid_decided: std::collections::HashSet<&ContentHash> =
+            std::collections::HashSet::new();
+        for (rb_track, hash) in matched {
+            // The current facts; when they cannot be fetched everything is written.
+            let fetched = self.library.get_track(hash);
+            let existing = fetched.as_ref().ok();
+
+            // The BeatGrid is decided once per library track, from the choice over all
+            // its rekordbox copies (see `plan_grid_action`).
+            let grid_action = plan_grid_action(
+                &mut grid_decided,
+                hash,
+                &grid_choices[hash],
+                existing.and_then(|t| t.beat_grid.as_ref()),
+            );
+            self.track(rb_track, hash, existing, grid_action, &mut report);
+
+            if let Some(energy) = energy.as_deref_mut() {
+                energy.track(self.library, rb_track, hash, fetched.as_ref());
+            }
+        }
+        report
+    }
+
+    /// The facts of one matched rekordbox track. `existing` is the library track as it is
+    /// now (none when it could not be fetched: everything is then written).
+    fn track(
+        &self,
+        rb_track: &RekordboxTrack,
+        hash: &ContentHash,
+        existing: Option<&TrackInfo>,
+        grid_action: GridAction,
+        report: &mut EnrichReport,
+    ) {
+        let who = who(rb_track);
+
+        // rekordbox writes AverageBpm="0.00" for a track it has not analysed: no BPM.
+        if let Some(bpm_f32) = rb_track.average_bpm.filter(|b| *b != 0.0) {
+            match Bpm::from_f32(bpm_f32) {
+                Err(e) => {
+                    eprintln!(
+                        "warning: unusable AverageBpm {bpm_f32} for {who} ({e}); no BPM written"
+                    );
+                    report.bpm.failed += 1;
+                }
+                Ok(bpm) if existing.and_then(|t| t.bpm) == Some(bpm) => report.bpm.unchanged += 1,
+                Ok(bpm) => {
+                    let what = format!("BPM {bpm_f32}");
+                    self.write(
+                        &mut report.bpm,
+                        hash,
+                        "BPM",
+                        &what,
+                        &who,
+                        MusicValue::Bpm(bpm),
+                    );
+                }
+            }
+        }
+
+        if let Some(tonality) = rb_track
+            .tonality
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            match parse_tonality(tonality) {
+                None => {
+                    eprintln!(
+                        "warning: unrecognised Tonality '{tonality}' for {who}; no Key written"
+                    );
+                    report.key.failed += 1;
+                }
+                Some(key) if existing.and_then(|t| t.key) == Some(key) => report.key.unchanged += 1,
+                Some(key) => {
+                    let what = format!("Key {tonality}");
+                    self.write(
+                        &mut report.key,
+                        hash,
+                        "Key",
+                        &what,
+                        &who,
+                        MusicValue::Key(key),
+                    );
+                }
+            }
+        }
+
+        self.beat_grid(hash, &who, existing, grid_action, &mut report.beat_grid);
+
+        // Guard: a cue that already exists identically in the projection is not written.
+        let cues = rekordbox_roundtrip::cues_from_position_marks(&rb_track.position_marks);
+        for cue in cues {
+            let already_current = match (&cue, existing) {
+                (
+                    MusicValue::MemoryCue {
+                        position_ms,
+                        kind,
+                        label,
+                        index,
+                    },
+                    Some(t),
+                ) => t.memory_cues.iter().any(|c| {
+                    c.position_ms == *position_ms
+                        && &c.kind == kind
+                        && c.label == *label
+                        && c.index == *index
+                }),
+                _ => false,
+            };
+            if already_current {
+                report.memory_cues.unchanged += 1;
+            } else {
+                let what = cue.to_string();
+                self.write(&mut report.memory_cues, hash, "MemoryCue", &what, &who, cue);
+            }
+        }
+    }
+
+    fn beat_grid(
+        &self,
+        hash: &ContentHash,
+        who: &str,
+        existing: Option<&TrackInfo>,
+        grid_action: GridAction,
+        tally: &mut Tally,
+    ) {
+        let current = existing.and_then(|t| t.beat_grid.as_ref());
+        match grid_action {
+            GridAction::Nothing => {}
+            GridAction::Conflict { copies } => {
+                tally.kept_local += 1;
+                if self.dry_run {
+                    println!(
+                        "[dry-run] Would write no BeatGrid for {who}: {copies} rekordbox tracks \
+                         have different grids"
+                    );
+                }
+            }
+            // The dry run cannot know whether the retract finds the fact (it may be another
+            // source's grid): it counts "would apply", where the real run may find
+            // "unchanged" when there was nothing to retract.
+            GridAction::RetractTruncation(old) if self.dry_run => {
+                println!(
+                    "[dry-run] Would retract {old:?} for {who}: variable tempo, the grid is \
+                     only the first anchor"
+                );
+                tally.applied += 1;
+            }
+            GridAction::RetractTruncation(old) => {
+                match self.library.retract_fact_as(hash, old, &self.source) {
+                    Ok(true) => tally.applied += 1,
+                    // Nothing to retract: the grid came from another source.
+                    Ok(false) => tally.unchanged += 1,
+                    Err(e) => {
+                        eprintln!("Failed to retract BeatGrid for {who}: {e}");
+                        tally.failed += 1;
+                    }
+                }
+            }
+            GridAction::Write(new_grid) => match plan_grid_update(&new_grid, current) {
+                GridUpdate::Current => tally.unchanged += 1,
+                GridUpdate::Write { .. } if self.dry_run => {
+                    println!("[dry-run] Would write {new_grid:?} for {who}");
+                    tally.applied += 1;
+                }
+                GridUpdate::Write { retract } => {
+                    // Retract the superseded grid first, so it cannot resurface when
+                    // the new one is retracted later.
+                    let retracted = match retract {
+                        Some(old) => self
+                            .library
+                            .retract_fact_as(hash, old, &self.source)
+                            .map(|_| ()),
+                        None => Ok(()),
+                    };
+                    match retracted {
+                        Ok(()) => {
+                            self.write(tally, hash, "BeatGrid", "BeatGrid", who, new_grid);
+                        }
+                        Err(e) => {
+                            eprintln!("Failed to write BeatGrid for {who}: {e}");
+                            tally.failed += 1;
+                        }
+                    }
+                }
+            },
+        }
+    }
+}
+
 /// Report the outcome of [`write_playlist`], warning after a replace.
 fn print_write_outcome(name: &str, track_count: usize, created: bool) {
     println!("{}", format_write_outcome(name, track_count, created));
@@ -794,8 +1203,6 @@ fn print_write_outcome(name: &str, track_count: usize, created: bool) {
 /// ```
 #[hicli::command]
 pub(crate) fn import(args: RekordboxImportArgs, ctx: &Ctx) -> Result<()> {
-    use library_ipc_client::Bpm;
-
     let RekordboxImportArgs {
         playlist: ImportPlaylist(playlist),
         all_playlists: AllPlaylists(all_playlists),
@@ -967,7 +1374,7 @@ pub(crate) fn import(args: RekordboxImportArgs, ctx: &Ctx) -> Result<()> {
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or(&location);
-                eprintln!("  {} - {} ({})", t.artist, t.name, filename);
+                eprintln!("  {} ({})", who(t), filename);
             }
         }
 
@@ -986,7 +1393,7 @@ pub(crate) fn import(args: RekordboxImportArgs, ctx: &Ctx) -> Result<()> {
             eprintln!();
             eprintln!("Ambiguous tracks (multiple candidates):");
             for (t, candidates) in &ambiguous {
-                eprintln!("  {} - {}", t.artist, t.name);
+                eprintln!("  {}", who(t));
                 for c in candidates.iter().take(3) {
                     let h = c.hash.as_str();
                     eprintln!("    candidate: {}", h.get(..16).unwrap_or(h));
@@ -1011,8 +1418,7 @@ pub(crate) fn import(args: RekordboxImportArgs, ctx: &Ctx) -> Result<()> {
             eprintln!();
             eprintln!("Grid conflicts (copies disagree; no grid imported):");
             for p in conflicts {
-                let t = p.track();
-                eprintln!("  {} - {}", t.artist, t.name);
+                eprintln!("  {}", who(p.track()));
             }
         }
     }
@@ -1048,6 +1454,9 @@ pub(crate) fn import(args: RekordboxImportArgs, ctx: &Ctx) -> Result<()> {
         );
     }
 
+    let mut playlists_done = PlaylistTally::default();
+    let wrote_playlists = playlist.is_some() || all_playlists;
+
     // 6. Create --playlist if requested
     if let Some(arg) = playlist {
         if let Some(note) = arg.change_note() {
@@ -1063,10 +1472,13 @@ pub(crate) fn import(args: RekordboxImportArgs, ctx: &Ctx) -> Result<()> {
                 sanitized,
                 hashes.len()
             );
+            playlists_done.written += 1;
         } else {
             let created = write_playlist(&library, name, &hashes)
                 .map_err(|e| eyre!("Failed to write playlist: {}", e))?;
             print_write_outcome(sanitized, hashes.len(), created);
+            playlists_done.written += 1;
+            playlists_done.replaced += usize::from(!created);
         }
     }
 
@@ -1077,12 +1489,14 @@ pub(crate) fn import(args: RekordboxImportArgs, ctx: &Ctx) -> Result<()> {
                 "Skipping playlist '{}': no matched tracks",
                 rb_playlist.name
             );
+            playlists_done.skipped += 1;
         }
         for skipped in &report_data.issues.skipped {
             eprintln!(
                 "Skipping playlist '{}': {}",
                 skipped.playlist, skipped.reason
             );
+            playlists_done.skipped += 1;
         }
         for planned in &plan.writes {
             let rb_playlist = planned.source;
@@ -1097,239 +1511,37 @@ pub(crate) fn import(args: RekordboxImportArgs, ctx: &Ctx) -> Result<()> {
                     rb_playlist.name,
                     resolved.len()
                 );
+                playlists_done.written += 1;
             } else {
                 match write_playlist(&library, target.name(), resolved) {
-                    Ok(created) => print_write_outcome(sanitized, resolved.len(), created),
+                    Ok(created) => {
+                        print_write_outcome(sanitized, resolved.len(), created);
+                        playlists_done.written += 1;
+                        playlists_done.replaced += usize::from(!created);
+                    }
                     Err(e) => {
-                        eprintln!("Failed to write playlist '{}': {}", sanitized, e)
+                        eprintln!("Failed to write playlist '{}': {}", sanitized, e);
+                        playlists_done.failed += 1;
                     }
                 }
             }
         }
     }
+    if wrote_playlists {
+        println!("{}", playlists_done.summary(dry_run));
+    }
 
     // 8. Enrich BPM/Key facts
     if enrich {
-        let mut enriched = 0usize;
-        let mut skipped = 0usize;
-        let mut errors = 0usize;
+        let enricher = Enricher::new(
+            &library,
+            library_ipc_client::rekordbox_source(env!("CARGO_PKG_VERSION")),
+            dry_run,
+        );
+        let report = enricher.matched(&matched, &grid_choices, energy.as_mut());
 
-        let source = library_ipc_client::rekordbox_source(env!("CARGO_PKG_VERSION"));
-        let mut grid_decided: std::collections::HashSet<&ContentHash> =
-            std::collections::HashSet::new();
-
-        for (rb_track, hash) in &matched {
-            // Fetch current track facts; on failure fall back to writing (safe default).
-            let fetched = library.get_track(hash);
-            let existing = fetched.as_ref().ok();
-
-            // Write BPM if available
-            if let Some(bpm_f32) = rb_track.average_bpm {
-                if let Ok(bpm) = Bpm::from_f32(bpm_f32) {
-                    let already_current = existing
-                        .as_ref()
-                        .and_then(|t| t.bpm)
-                        .map(|existing_bpm| existing_bpm == bpm)
-                        .unwrap_or(false);
-
-                    if already_current {
-                        skipped += 1;
-                    } else if dry_run {
-                        println!(
-                            "[dry-run] Would write BPM {} for {} - {}",
-                            bpm_f32, rb_track.artist, rb_track.name
-                        );
-                    } else {
-                        match library.write_fact_as(hash, MusicValue::Bpm(bpm), &source) {
-                            Ok(()) => enriched += 1,
-                            Err(e) => {
-                                eprintln!(
-                                    "Failed to write BPM for {} - {}: {}",
-                                    rb_track.artist, rb_track.name, e
-                                );
-                                errors += 1;
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Write Key (Tonality) if available
-            if let Some(tonality) = rb_track
-                .tonality
-                .as_deref()
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-            {
-                let key = parse_tonality(tonality);
-                if key.is_none() {
-                    eprintln!(
-                        "warning: unrecognised Tonality '{}' for {} - {}; no Key written",
-                        tonality, rb_track.artist, rb_track.name
-                    );
-                    errors += 1;
-                }
-                if let Some(key) = key {
-                    let already_current = existing
-                        .as_ref()
-                        .and_then(|t| t.key)
-                        .map(|existing_key| existing_key == key)
-                        .unwrap_or(false);
-
-                    if already_current {
-                        skipped += 1;
-                    } else if dry_run {
-                        println!(
-                            "[dry-run] Would write Key {} for {} - {}",
-                            tonality, rb_track.artist, rb_track.name
-                        );
-                    } else {
-                        match library.write_fact_as(hash, MusicValue::Key(key), &source) {
-                            Ok(()) => enriched += 1,
-                            Err(e) => {
-                                eprintln!(
-                                    "Failed to write Key for {} - {}: {}",
-                                    rb_track.artist, rb_track.name, e
-                                );
-                                errors += 1;
-                            }
-                        }
-                    }
-                }
-            }
-
-            // The BeatGrid is decided once per library track, from the choice over all
-            // its rekordbox copies (see `plan_grid_action`).
-            let grid_action = plan_grid_action(
-                &mut grid_decided,
-                hash,
-                &grid_choices[hash],
-                existing.as_ref().and_then(|t| t.beat_grid.as_ref()),
-            );
-            match &grid_action {
-                GridAction::Conflict { copies } if dry_run => println!(
-                    "[dry-run] Would write no BeatGrid for {} - {}: {} rekordbox tracks \
-                     have different grids",
-                    rb_track.artist, rb_track.name, copies
-                ),
-                GridAction::RetractTruncation(old) if dry_run => println!(
-                    "[dry-run] Would retract {:?} for {} - {}: variable tempo, the grid is \
-                     only the first anchor",
-                    old, rb_track.artist, rb_track.name
-                ),
-                GridAction::RetractTruncation(old) => {
-                    match library.retract_fact_as(hash, old.clone(), &source) {
-                        Ok(true) => enriched += 1,
-                        // Nothing to retract: the grid came from another source.
-                        Ok(false) => skipped += 1,
-                        Err(e) => {
-                            eprintln!(
-                                "Failed to retract BeatGrid for {} - {}: {}",
-                                rb_track.artist, rb_track.name, e
-                            );
-                            errors += 1;
-                        }
-                    }
-                }
-                GridAction::Conflict { .. } | GridAction::Write(_) | GridAction::Nothing => {}
-            }
-            if let GridAction::Write(new_grid) = grid_action {
-                // Guard: skip if the projected beat_grid is already identical.
-                let plan = plan_grid_update(
-                    &new_grid,
-                    existing.as_ref().and_then(|t| t.beat_grid.as_ref()),
-                );
-                match plan {
-                    GridUpdate::Current => skipped += 1,
-                    GridUpdate::Write { .. } if dry_run => {
-                        println!(
-                            "[dry-run] Would write {:?} for {} - {}",
-                            new_grid, rb_track.artist, rb_track.name
-                        );
-                    }
-                    GridUpdate::Write { retract } => {
-                        // Retract the superseded grid first, so it cannot
-                        // resurface when the new one is retracted later.
-                        let retracted = match retract {
-                            Some(old) => library.retract_fact_as(hash, old, &source).map(|_| ()),
-                            None => Ok(()),
-                        };
-                        match retracted
-                            .and_then(|()| library.write_fact_as(hash, new_grid, &source))
-                        {
-                            Ok(()) => enriched += 1,
-                            Err(e) => {
-                                eprintln!(
-                                    "Failed to write BeatGrid for {} - {}: {}",
-                                    rb_track.artist, rb_track.name, e
-                                );
-                                errors += 1;
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Write MemoryCue facts from position marks.
-            // Guard: skip any cue that already exists identically in the projection.
-            if !rb_track.position_marks.is_empty() {
-                let cues = rekordbox_roundtrip::cues_from_position_marks(&rb_track.position_marks);
-                for cue in cues {
-                    let already_current = if let MusicValue::MemoryCue {
-                        position_ms,
-                        kind,
-                        label,
-                        index,
-                    } = &cue
-                    {
-                        existing
-                            .as_ref()
-                            .map(|t| {
-                                t.memory_cues.iter().any(|c| {
-                                    c.position_ms == *position_ms
-                                        && &c.kind == kind
-                                        && c.label == *label
-                                        && c.index == *index
-                                })
-                            })
-                            .unwrap_or(false)
-                    } else {
-                        false
-                    };
-
-                    if already_current {
-                        skipped += 1;
-                    } else if dry_run {
-                        println!(
-                            "[dry-run] Would write {} for {} - {}",
-                            cue, rb_track.artist, rb_track.name
-                        );
-                    } else {
-                        match library.write_fact_as(hash, cue, &source) {
-                            Ok(()) => enriched += 1,
-                            Err(e) => {
-                                eprintln!(
-                                    "Failed to write MemoryCue for {} - {}: {}",
-                                    rb_track.artist, rb_track.name, e
-                                );
-                                errors += 1;
-                            }
-                        }
-                    }
-                }
-            }
-
-            if let Some(energy) = energy.as_mut() {
-                energy.track(&library, rb_track, hash, fetched.as_ref());
-            }
-        }
-
-        if !dry_run {
-            println!(
-                "Enriched {} fact(s), skipped {} (already up to date), {} error(s)",
-                enriched, skipped, errors
-            );
-        }
+        // What was written (or, with --dry-run, would be), per kind of fact.
+        println!("{}", report.summary(dry_run));
 
         // Rating ↔ energy (ADR-034): stdout gets the summary, stderr the conflicts.
         if let Some(energy) = energy {
@@ -1361,6 +1573,105 @@ mod tests {
     // ── argv parsing ─────────────────────────────────────────────────────────────
 
     use crate::test_support::{parses, run_arg, usage_error};
+
+    // ── export tags (shared with `cdj stick`) ────────────────────────────────────
+
+    fn facts(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn export_tags_take_the_facts_in_the_rekordbox_order() {
+        let track = crate::test_support::track("abcd1234");
+        let tags = super::export_tags(
+            &track,
+            &facts(&[
+                ("RecordingYear", "2003"),
+                ("FullGenre", "Detroit Techno"),
+                ("Label", "L"),
+                ("Comment", "nice"),
+            ]),
+        );
+        assert_eq!(tags.year.as_deref(), Some("2003"));
+        assert_eq!(tags.genre.as_deref(), Some("Detroit Techno"));
+        assert_eq!(tags.label.as_deref(), Some("L"));
+        assert_eq!(tags.comment.as_deref(), Some("nice"));
+        // MainGenre beats FullGenre, Year beats RecordingYear.
+        let tags = super::export_tags(
+            &track,
+            &facts(&[
+                ("FullGenre", "Detroit Techno"),
+                ("MainGenre", "Techno"),
+                ("RecordingYear", "2003"),
+                ("Year", "2021"),
+            ]),
+        );
+        assert_eq!(tags.genre.as_deref(), Some("Techno"));
+        assert_eq!(tags.year.as_deref(), Some("2021"));
+    }
+
+    #[test]
+    fn export_tags_fall_back_to_what_the_node_projects_and_read_years() {
+        let mut track = crate::test_support::track("abcd1234");
+        track.genre = Some("House".into());
+        track.label = Some("Projected".into());
+        let tags = super::export_tags(&track, &[]);
+        assert_eq!(tags.genre.as_deref(), Some("House"));
+        assert_eq!(tags.label.as_deref(), Some("Projected"));
+        assert_eq!(tags.year_number(), None);
+        assert_eq!(tags.comment, None);
+        let year =
+            |value: &str| super::export_tags(&track, &facts(&[("Year", value)])).year_number();
+        assert_eq!(year("2025"), Some(2025));
+        assert_eq!(year("2019-05-02"), Some(2019));
+        assert_eq!(year("soon"), None);
+        assert_eq!(year(""), None);
+    }
+
+    /// ADR-053: `get_facts` lists a fact of a kind the node's build knows but this one
+    /// does not as its tag and compact JSON. A JSON object or array is never a tag
+    /// value, so an export takes the projected field, or nothing, instead of it.
+    #[test]
+    fn export_tags_ignore_the_json_of_facts_this_build_cannot_read() {
+        let mut track = crate::test_support::track("abcd1234");
+        track.genre = Some("House".into());
+        track.label = Some("Projected".into());
+        let tags = super::export_tags(
+            &track,
+            &facts(&[
+                ("MainGenre", r#"{"parts":["Techno"]}"#),
+                ("Label", r#"["L"]"#),
+                ("Year", r#"{"y":2003}"#),
+                ("Comment", r#"{"text":"nice"}"#),
+            ]),
+        );
+        assert_eq!(tags.genre.as_deref(), Some("House"));
+        assert_eq!(tags.label.as_deref(), Some("Projected"));
+        assert_eq!(tags.year, None);
+        assert_eq!(tags.comment, None);
+        // A tag value that merely looks like JSON text stays a tag value.
+        let tags = super::export_tags(&track, &facts(&[("Comment", "{not json")]));
+        assert_eq!(tags.comment.as_deref(), Some("{not json"));
+    }
+
+    #[test]
+    fn the_union_of_playlist_hashes_keeps_first_occurrences_in_order() {
+        let h = |s: &str| ContentHash::new(s);
+        let per_playlist = vec![
+            ("a".to_string(), vec![h("aaaa1111"), h("bbbb2222")]),
+            (
+                "b".to_string(),
+                vec![h("cccc3333"), h("bbbb2222"), h("aaaa1111")],
+            ),
+        ];
+        assert_eq!(
+            super::union_hashes(&per_playlist),
+            [h("aaaa1111"), h("bbbb2222"), h("cccc3333")]
+        );
+    }
 
     #[test]
     fn export_args_parser_reads_playlists_output_format_and_replace() {
@@ -2089,5 +2400,337 @@ mod tests {
                 .map(|t| &t.location)
                 .collect::<Vec<_>>()
         );
+    }
+}
+
+/// `--enrich` against a library that keeps the facts it is sent and projects them back:
+/// the summary must be exactly what was written, and an import repeated must write nothing.
+#[cfg(test)]
+mod enrich_tests {
+    use super::*;
+    use crate::test_support::{serve, track};
+    use library_ipc_client::{
+        rekordbox_source, BeatGridInfo, CueInfo, LibraryRequest, LibraryResponse, ProtocolError,
+    };
+    use mdma_client::LibraryBackend;
+    use pretty_assertions::assert_eq;
+    use rekordbox_xml::xml::PositionMark;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use track_matcher::MatchConfidence;
+
+    fn hash() -> ContentHash {
+        ContentHash::new(format!("sha256:{}", "a".repeat(64)))
+    }
+
+    /// Projects what was written the way the library does: the last BPM, key and grid,
+    /// every distinct cue.
+    fn project(facts: &[MusicValue]) -> TrackInfo {
+        let mut t = track(hash().as_str());
+        for fact in facts {
+            match fact.clone() {
+                MusicValue::Bpm(b) => t.bpm = Some(b),
+                MusicValue::Key(k) => t.key = Some(k),
+                MusicValue::BeatGrid {
+                    first_beat_ms,
+                    bpm,
+                    beats_per_bar,
+                } => {
+                    t.beat_grid = Some(BeatGridInfo {
+                        first_beat_ms,
+                        bpm,
+                        beats_per_bar,
+                    })
+                }
+                MusicValue::MemoryCue {
+                    position_ms,
+                    kind,
+                    label,
+                    index,
+                } => {
+                    let cue = CueInfo {
+                        position_ms,
+                        kind,
+                        label,
+                        index,
+                    };
+                    if !t.memory_cues.contains(&cue) {
+                        t.memory_cues.push(cue);
+                    }
+                }
+                _ => {}
+            }
+        }
+        t
+    }
+
+    struct FakeLibrary {
+        backend: LibraryBackend,
+        /// Every write and retract the library was sent.
+        writes: Arc<Mutex<Vec<LibraryRequest>>>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl FakeLibrary {
+        fn new() -> Self {
+            let facts: Mutex<HashMap<String, Vec<MusicValue>>> = Mutex::new(HashMap::new());
+            let writes = Arc::new(Mutex::new(Vec::new()));
+            let log = writes.clone();
+            let dir = tempfile::tempdir().expect("temp dir");
+            let address = format!("ipc://{}/library.sock", dir.path().display());
+            serve(&address, move |request| {
+                let request: LibraryRequest = serde_json::from_slice(request).expect("a request");
+                let mut facts = facts.lock().unwrap();
+                let response = match request.clone() {
+                    LibraryRequest::GetTrack { hash } => LibraryResponse::Track(Box::new(project(
+                        facts.get(hash.as_str()).map_or(&[][..], Vec::as_slice),
+                    ))),
+                    LibraryRequest::WriteFact { hash, fact, .. } => {
+                        log.lock().unwrap().push(request);
+                        facts
+                            .entry(hash.as_str().to_owned())
+                            .or_default()
+                            .push(fact);
+                        LibraryResponse::FactWritten
+                    }
+                    LibraryRequest::RetractFact { hash, fact, .. } => {
+                        log.lock().unwrap().push(request);
+                        let stored = facts.entry(hash.as_str().to_owned()).or_default();
+                        match stored.iter().position(|f| *f == fact) {
+                            Some(at) => {
+                                stored.remove(at);
+                                LibraryResponse::FactRetracted
+                            }
+                            None => LibraryResponse::NothingToRetract,
+                        }
+                    }
+                    other => LibraryResponse::Error(ProtocolError::Internal {
+                        message: format!("unexpected {other:?}"),
+                    }),
+                };
+                serde_json::to_vec(&response).expect("a response")
+            });
+            Self {
+                backend: LibraryBackend::connect_direct(&address).expect("connect"),
+                writes,
+                _dir: dir,
+            }
+        }
+
+        fn writes(&self) -> usize {
+            self.writes.lock().unwrap().len()
+        }
+
+        fn enrich(&self, tracks: &[RekordboxTrack], dry_run: bool) -> EnrichReport {
+            let results: Vec<(&RekordboxTrack, track_matcher::MatchResult)> = tracks
+                .iter()
+                .map(|t| {
+                    (
+                        t,
+                        track_matcher::MatchResult::Definitive(
+                            hash(),
+                            MatchConfidence::ArtistTitleDuration,
+                        ),
+                    )
+                })
+                .collect();
+            let matched = rekordbox_report::matched(&results);
+            let choices = rekordbox_report::grid_choices(&results);
+            Enricher::new(&self.backend, rekordbox_source("test"), dry_run)
+                .matched(&matched, &choices, None)
+        }
+    }
+
+    fn rb(artist: &str, first_beat_ms: u32) -> RekordboxTrack {
+        RekordboxTrack {
+            name: "Sunrise".to_string(),
+            artist: artist.to_string(),
+            total_time: 300,
+            average_bpm: Some(128.0),
+            tonality: Some("8A".to_string()),
+            tempo: TempoSet::single(rekordbox_roundtrip::tempo_from_grid(
+                first_beat_ms,
+                Bpm::from_f32(128.0).unwrap(),
+                4,
+            )),
+            position_marks: vec![PositionMark {
+                name: String::new(),
+                mark_type: 0,
+                start_seconds: 1.0,
+                end_seconds: None,
+                num: -1,
+            }],
+            ..RekordboxTrack::default()
+        }
+    }
+
+    fn tally(applied: usize, unchanged: usize) -> Tally {
+        Tally {
+            applied,
+            unchanged,
+            ..Tally::default()
+        }
+    }
+
+    #[test]
+    fn the_summary_counts_exactly_the_facts_written() {
+        let lib = FakeLibrary::new();
+        let report = lib.enrich(&[rb("Someone", 500)], false);
+        assert_eq!(
+            report,
+            EnrichReport {
+                bpm: tally(1, 0),
+                key: tally(1, 0),
+                beat_grid: tally(1, 0),
+                memory_cues: tally(1, 0),
+            }
+        );
+        assert_eq!(report.applied(), lib.writes());
+    }
+
+    #[test]
+    fn importing_the_same_xml_again_writes_nothing_and_applies_nothing() {
+        let lib = FakeLibrary::new();
+        let tracks = [rb("Someone", 500)];
+        lib.enrich(&tracks, false);
+        let written = lib.writes();
+
+        let again = lib.enrich(&tracks, false);
+        assert_eq!(lib.writes(), written, "no fact is written twice");
+        assert_eq!(again.applied(), 0);
+        assert_eq!(
+            again,
+            EnrichReport {
+                bpm: tally(0, 1),
+                key: tally(0, 1),
+                beat_grid: tally(0, 1),
+                memory_cues: tally(0, 1),
+            }
+        );
+    }
+
+    #[test]
+    fn copies_of_one_track_write_each_fact_once() {
+        let lib = FakeLibrary::new();
+        let report = lib.enrich(&[rb("Someone", 500), rb("Someone", 500)], false);
+        assert_eq!(report.applied(), lib.writes());
+        assert_eq!(report.applied(), 4);
+        assert_eq!(report.bpm, tally(1, 1));
+    }
+
+    #[test]
+    fn a_changed_grid_retracts_the_old_one_and_counts_one_applied() {
+        let lib = FakeLibrary::new();
+        lib.enrich(&[rb("Someone", 500)], false);
+        let before = lib.writes();
+        let report = lib.enrich(&[rb("Someone", 750)], false);
+        assert_eq!(report.beat_grid, tally(1, 0));
+        assert_eq!(report.applied(), 1);
+        assert_eq!(lib.writes() - before, 2, "one retract, one write");
+    }
+
+    #[test]
+    fn copies_that_disagree_on_the_grid_are_kept_local_and_write_no_grid() {
+        let lib = FakeLibrary::new();
+        let report = lib.enrich(&[rb("Someone", 500), rb("Someone", 750)], false);
+        assert_eq!(
+            report.beat_grid,
+            Tally {
+                kept_local: 1,
+                ..Tally::default()
+            }
+        );
+        assert_eq!(report.applied(), lib.writes());
+    }
+
+    #[test]
+    fn a_dry_run_writes_nothing_and_says_what_it_would_apply() {
+        let lib = FakeLibrary::new();
+        let report = lib.enrich(&[rb("Someone", 500)], true);
+        assert_eq!(lib.writes(), 0);
+        assert_eq!(report.applied(), 4);
+        assert!(report.summary(true).contains("would apply 1"));
+    }
+
+    #[test]
+    fn a_dry_run_counts_each_fact_of_duplicate_copies_once() {
+        let lib = FakeLibrary::new();
+        let report = lib.enrich(&[rb("Someone", 500), rb("Someone", 500)], true);
+        assert_eq!(lib.writes(), 0);
+        assert_eq!(report.applied(), 4, "what the real import would write");
+        assert_eq!(report.bpm, tally(1, 1));
+        assert_eq!(report.memory_cues, tally(1, 1));
+        assert_eq!(
+            report.applied(),
+            {
+                let real = FakeLibrary::new();
+                real.enrich(&[rb("Someone", 500), rb("Someone", 500)], false)
+                    .applied()
+            },
+            "the dry run predicts the real run"
+        );
+    }
+
+    #[test]
+    fn a_bpm_that_does_not_parse_warns_and_counts_as_failed_but_zero_is_none() {
+        let lib = FakeLibrary::new();
+        let mut broken = rb("Someone", 500);
+        broken.average_bpm = Some(5000.0);
+        let report = lib.enrich(&[broken], false);
+        assert_eq!(report.bpm.failed, 1);
+        assert_eq!(report.bpm.applied, 0);
+
+        // rekordbox writes AverageBpm="0.00" for a track it has not analysed: no BPM.
+        let mut unanalysed = rb("Someone", 500);
+        unanalysed.average_bpm = Some(0.0);
+        let report = FakeLibrary::new().enrich(&[unanalysed], false);
+        assert_eq!(report.bpm, Tally::default());
+    }
+
+    #[test]
+    fn the_playlist_line_counts_written_replaced_skipped_and_failed() {
+        let playlists = PlaylistTally {
+            written: 3,
+            replaced: 1,
+            skipped: 2,
+            failed: 0,
+        };
+        assert_eq!(
+            playlists.summary(false),
+            "Playlists: written 3 (replaced 1), skipped 2, failed 0"
+        );
+        assert_eq!(
+            playlists.summary(true),
+            "Playlists (dry run): would write 3, skipped 2"
+        );
+    }
+
+    #[test]
+    fn the_summary_names_every_kind_and_outcome() {
+        let report = EnrichReport {
+            bpm: tally(3, 120),
+            ..EnrichReport::default()
+        };
+        let summary = report.summary(false);
+        assert!(
+            summary.starts_with("Enrich (3 fact(s) written):"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains(
+                "BPM          applied 3, unchanged 120, kept local 0 (conflict), failed 0"
+            ),
+            "{summary}"
+        );
+        for kind in ["Key", "Beat grid", "Memory cues"] {
+            assert!(summary.contains(kind), "{summary}");
+        }
+    }
+
+    #[test]
+    fn a_track_without_artist_is_named_by_its_title() {
+        assert_eq!(who(&rb("", 0)), "Sunrise");
+        assert_eq!(who(&rb("  ", 0)), "Sunrise");
+        assert_eq!(who(&rb("Someone", 0)), "Someone - Sunrise");
     }
 }

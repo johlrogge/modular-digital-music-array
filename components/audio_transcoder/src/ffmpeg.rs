@@ -979,7 +979,11 @@ mod tests {
     #[test]
     fn aac_source_is_trimmed_by_time() {
         let args = build(&AIFF, &empty_meta(), &aac(1.0, 44_100));
-        assert_eq!(value_after(&args, "-af").unwrap(), "atrim=end=1.001000");
+        // A lossy source is written at 16 bits, dithered (ADR-045).
+        assert_eq!(
+            value_after(&args, "-af").unwrap(),
+            "atrim=end=1.001000,aresample=osf=s16:dither_method=triangular"
+        );
         assert!(!has(&args, "-ar"), "no resample at 44.1 kHz");
     }
 
@@ -997,7 +1001,7 @@ mod tests {
         assert_eq!(args.iter().filter(|a| *a == "-af").count(), 1);
         assert_eq!(
             value_after(&args, "-af").unwrap(),
-            "atrim=end=1.001000,aresample=resampler=soxr:precision=28"
+            "atrim=end=1.001000,aresample=resampler=soxr:precision=28:osf=s16:dither_method=triangular"
         );
         assert_eq!(value_after(&args, "-ar").unwrap(), "48000");
     }
@@ -1010,7 +1014,11 @@ mod tests {
             ..SourceAudio::default()
         };
         let args = build(&AIFF, &empty_meta(), &src);
-        assert!(!has(&args, "-af"));
+        // Only the 16-bit dither of a lossy source, no trim.
+        assert_eq!(
+            value_after(&args, "-af").unwrap(),
+            "aresample=osf=s16:dither_method=triangular"
+        );
     }
 
     #[rstest]

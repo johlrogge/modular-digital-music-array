@@ -1,6 +1,8 @@
 //! What is mounted, where a device's mount point is, and which devices may be mounted at all.
 
-use crate::{Filesystem, KernelName, MountMode, RemovableDevice};
+use crate::{
+    mount_type_for, FsRefusal, KernelName, MountIntent, MountMode, MountType, RemovableDevice,
+};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -72,6 +74,16 @@ pub fn mount_point(root: &Path, name: &KernelName) -> PathBuf {
     root.join(name.as_str())
 }
 
+fn filesystem_message(device: &KernelName, intent: MountIntent, refusal: &FsRefusal) -> String {
+    match intent {
+        MountIntent::Standard => format!(
+            "{device} has {}; only vfat and exfat are mounted",
+            refusal.filesystem_name()
+        ),
+        MountIntent::Import => format!("{device}: {refusal}"),
+    }
+}
+
 /// Why a device may not be mounted.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum MountRefusal {
@@ -80,10 +92,13 @@ pub enum MountRefusal {
     NotRemovableUsb(KernelName),
     #[error("{0} has no medium")]
     NoMedium(KernelName),
-    #[error("{device} has {filesystem}; only vfat and exfat are mounted")]
-    UnsupportedFilesystem {
+    /// The filesystem is none the intent mounts. Read for a plain mount as "has ext4; only vfat
+    /// and exfat are mounted"; for an import the refusal says what to do about it.
+    #[error("{}", filesystem_message(.device, *.intent, .refusal))]
+    Filesystem {
         device: KernelName,
-        filesystem: String,
+        intent: MountIntent,
+        refusal: FsRefusal,
     },
     /// The kernel gave no `diskseq`, so the medium cannot be pinned and a swap could not be
     /// seen: fail closed.
@@ -106,11 +121,14 @@ pub enum MountRefusal {
 /// as, or why not. The only gate for a mount: the caller passes a scan, so a name that is not
 /// there, not removable or not USB is refused whatever it looks like. `mount_root` is where
 /// this service mounts: a part of the same disk mounted anywhere else is somebody else's.
+/// `intent` decides which filesystems are acceptable (ADR-048): an import also reads NTFS and
+/// HFS+.
 pub fn validate_mountable<'a>(
     devices: &'a [RemovableDevice],
     name: &KernelName,
     mount_root: &Path,
-) -> Result<(&'a RemovableDevice, &'static str), MountRefusal> {
+    intent: MountIntent,
+) -> Result<(&'a RemovableDevice, MountType), MountRefusal> {
     let device = devices
         .iter()
         .find(|device| &device.device == name)
@@ -142,16 +160,11 @@ pub fn validate_mountable<'a>(
                 .map_or_else(String::new, |state| state.path.display().to_string()),
         });
     }
-    let fs_type = device
-        .fs
-        .as_ref()
-        .and_then(Filesystem::mountable_type)
-        .ok_or_else(|| MountRefusal::UnsupportedFilesystem {
+    let fs_type =
+        mount_type_for(device.fs.as_ref(), intent).map_err(|refusal| MountRefusal::Filesystem {
             device: name.clone(),
-            filesystem: device
-                .fs
-                .as_ref()
-                .map_or("no known filesystem".to_string(), |fs| format!("{fs}")),
+            intent,
+            refusal,
         })?;
     Ok((device, fs_type))
 }
@@ -215,15 +228,68 @@ mod tests {
     fn validate<'a>(
         devices: &'a [RemovableDevice],
         device: &str,
-    ) -> Result<(&'a RemovableDevice, &'static str), MountRefusal> {
-        validate_mountable(devices, &name(device), Path::new(ROOT))
+    ) -> Result<(&'a RemovableDevice, MountType), MountRefusal> {
+        validate_mountable(
+            devices,
+            &name(device),
+            Path::new(ROOT),
+            MountIntent::Standard,
+        )
+    }
+
+    fn validate_import<'a>(
+        devices: &'a [RemovableDevice],
+        device: &str,
+    ) -> Result<(&'a RemovableDevice, MountType), MountRefusal> {
+        validate_mountable(devices, &name(device), Path::new(ROOT), MountIntent::Import)
+    }
+
+    /// An NTFS drive and an APFS drive. The filesystem matrix is tested in `import_fs`.
+    fn drives() -> Vec<RemovableDevice> {
+        let sys = FakeSysfs::new();
+        for (disk, fs) in [("sda", "ntfs"), ("sdc", "apfs")] {
+            let dev = sys.usb_disk(disk, "0781:5567", None, true, 1000);
+            sys.filesystem(&dev, fs, None, None);
+        }
+        scan(&sys.roots()).unwrap()
+    }
+
+    #[test]
+    fn an_import_mounts_ntfs_and_a_standard_mount_refuses_it_in_the_old_words() {
+        let devices = drives();
+        assert_eq!(
+            validate_import(&devices, "sda").unwrap().1,
+            MountType::Ntfs3
+        );
+        assert_eq!(
+            validate(&devices, "sda").unwrap_err().to_string(),
+            "sda has ntfs; only vfat and exfat are mounted"
+        );
+    }
+
+    #[test]
+    fn an_import_refusal_says_what_to_do() {
+        let refusal = validate_import(&drives(), "sdc").unwrap_err();
+        assert_eq!(
+            refusal,
+            MountRefusal::Filesystem {
+                device: name("sdc"),
+                intent: MountIntent::Import,
+                refusal: FsRefusal::Apfs
+            }
+        );
+        assert_eq!(
+            refusal.to_string(),
+            "sdc: APFS drives can't be read on the node; copy the music over the network drive, \
+             or reformat as exFAT"
+        );
     }
 
     #[test]
     fn exfat_and_vfat_on_a_removable_usb_disk_may_be_mounted() {
         let devices = machine();
-        assert_eq!(validate(&devices, "sda").unwrap().1, "exfat");
-        assert_eq!(validate(&devices, "sdb").unwrap().1, "vfat");
+        assert_eq!(validate(&devices, "sda").unwrap().1, MountType::Exfat);
+        assert_eq!(validate(&devices, "sdb").unwrap().1, MountType::Vfat);
     }
 
     /// Two partitions on one disk, and a holder on a third device.
@@ -304,9 +370,10 @@ mod tests {
         assert_eq!(refusal("sde"), MountRefusal::NoMedium(name("sde")));
         assert_eq!(
             refusal("sdc"),
-            MountRefusal::UnsupportedFilesystem {
+            MountRefusal::Filesystem {
                 device: name("sdc"),
-                filesystem: "ext4".to_string()
+                intent: MountIntent::Standard,
+                refusal: FsRefusal::Unsupported("ext4".to_string())
             }
         );
         assert_eq!(

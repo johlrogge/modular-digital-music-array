@@ -163,6 +163,7 @@ main{padding:0 var(--gutter) calc(var(--tabbar-h) + var(--bar-h) + 40px + env(sa
 .btn-row{display:flex;flex-wrap:wrap;gap:var(--s-2)}
 .chips{display:flex;gap:var(--s-2);flex-wrap:wrap}
 .chip{min-height:36px;padding:0 12px;border-radius:var(--r-sm);background:var(--surface-2);box-shadow:inset 0 0 0 1px var(--line);font-size:var(--fs-sm);font-weight:500;display:inline-flex;align-items:center;gap:6px;color:var(--text-2)}
+.pill{display:inline-block;padding:1px 8px;border-radius:var(--r-xs);background:var(--accent-soft);color:var(--text-2);font:600 var(--fs-xs)/18px var(--font-mono);letter-spacing:.04em;text-transform:uppercase;white-space:nowrap;pointer-events:none;user-select:none}
 .chip[aria-pressed="true"]{background:var(--text);color:var(--bg);box-shadow:none}
 .chip .x{opacity:.6;margin-left:2px}
 .search-field{position:relative}
@@ -285,6 +286,7 @@ input[type=range].slider:disabled{cursor:default;opacity:.5}
 @keyframes eq{0%,100%{height:4px}50%{height:14px}}
 .empty{padding:var(--s-6) var(--s-4);text-align:center;color:var(--text-2);font-size:var(--fs-sm)}
 .empty b{display:block;color:var(--text);font-size:var(--fs-md);margin-bottom:4px}
+.list a.muted{opacity:.6}
 
 /* ================= MENU / TOAST ================= */
 .menu:focus{outline:none}
@@ -314,6 +316,12 @@ input[type=range].slider:disabled{cursor:default;opacity:.5}
 .list .btn-row .btn{min-height:36px;padding:0 12px}
 .list > button[aria-pressed="true"] .ttl{font-weight:700;color:var(--text)}
 @media (max-width:599px){.list .ttl small{display:none}}
+/* A block of words in a list card: a headline, then details, one under the other (not a flex row). */
+.list > .said{display:block}
+.said p{margin:0;overflow-wrap:anywhere;white-space:pre-wrap}
+.said p + p{margin-top:var(--s-1)}
+.said-head{font-weight:600}
+.said-line{color:var(--text-2);font-size:var(--fs-sm)}
 .dot{width:8px;height:8px;border-radius:50%;background:var(--ok);display:inline-block}
 .dot.warn{background:var(--warn)}.dot.bad{background:var(--danger)}
 .settings-wrap{max-width:720px}
@@ -493,6 +501,51 @@ details.more summary{cursor:pointer;min-height:44px;display:flex;align-items:cen
 .coll-bar{display:flex;align-items:center;justify-content:space-between;gap:var(--s-2)}
 /* New playlist: the + beside the rail's headline, the bar on the Playlists tab, and the name input both open */
 .rail-head{display:flex;align-items:center;justify-content:space-between}
+
+/* Plugin nav entries (ADR-049 3.1): a link drawn as a multiline button, the line buttons beside it (never inside it) */
+.rail-ext{display:contents}
+/* the plugins' entries just before Settings hug it: the slot takes the free space, and the Settings link stops doing so */
+.rail-ext[data-nav-after="settings"]:not(:empty){display:flex;flex-direction:column;gap:var(--s-1);margin-top:auto}
+.rail-ext[data-nav-after="settings"]:not(:empty)+.settings-link{margin-top:0}
+/* row heights: the head and each line (and its button) share them; phones get touch-size rows */
+.nav-ext{--nav-head:2.25rem;--nav-row:1.5rem;position:relative;border-radius:var(--r-sm)}
+@media (max-width:1023px){.nav-ext{--nav-head:2.75rem;--nav-row:2.75rem}}
+.nav-ext .nav-link{display:block;padding:4px var(--s-3);border-radius:var(--r-sm);color:var(--text-2);text-decoration:none;font-weight:500}
+.nav-ext .nav-link:hover{background:var(--surface-2);color:var(--text)}
+.nav-ext .nav-link[aria-current="page"]{background:var(--surface-2);color:var(--text);box-shadow:inset 2px 0 0 var(--accent-strong)}
+.nav-ext[data-state="not_running"] .nav-link{color:var(--text-3)}
+.nav-head{display:flex;align-items:center;gap:var(--s-3);height:var(--nav-head)}
+.nav-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.nav-lines{display:block;padding-left:32px}
+.nav-line{display:flex;align-items:center;gap:var(--s-2);height:var(--nav-row);padding-right:calc(var(--nav-row) + var(--s-2));font-size:var(--fs-sm);font-weight:400;color:var(--text-2)}
+.nav-line.muted{color:var(--text-3)}
+.nav-text{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.nav-detail{flex:1 1 0;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-3)}
+.nav-ind{flex:none;box-sizing:border-box;width:18px;height:18px;border-radius:50%;display:inline-grid;place-items:center;font:700 11px/1 var(--font-mono);color:var(--accent-ink)}
+.nav-ind.sm{width:14px;height:14px;font-size:9px}
+.nav-ind[data-a="idle"]{background:var(--line);transform:scale(.5)}
+.nav-ind[data-a="ok"]{background:var(--ok)}
+.nav-ind[data-a="ok"]::after{content:"\2713"}
+.nav-ind[data-a="waiting"]{background:var(--accent-strong);color:var(--accent-ink)}
+.nav-ind[data-a="waiting"]::after{content:"i";font-style:italic}
+.nav-ind[data-a="attention"]{background:var(--warn)}
+.nav-ind[data-a="attention"]::after{content:"!"}
+.nav-ind[data-a="busy"]{border:2px solid var(--line);background:conic-gradient(var(--accent-strong) var(--p,0%),transparent 0)}
+.nav-ind[data-indeterminate]{background:none;border-top-color:var(--accent-strong);animation:nav-spin 1s linear infinite}
+@keyframes nav-spin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion:reduce){.nav-ind[data-indeterminate]{animation:none;border-right-color:var(--accent-strong)}}
+.nav-acts{position:absolute;right:var(--s-2);top:calc(4px + var(--nav-head));display:flex;flex-direction:column}
+.nav-slot{height:var(--nav-row)}
+.nav-act{display:grid;place-items:center;width:var(--nav-row);height:var(--nav-row);padding:0;border:0;border-radius:var(--r-xs);background:none;color:var(--text-2);cursor:pointer}
+.nav-act:hover{background:var(--surface);color:var(--text)}
+.nav-act:focus-visible{outline:2px solid var(--accent-strong)}
+.nav-act[aria-disabled="true"]{opacity:.5;cursor:progress}
+.nav-dot{position:absolute;top:6px;left:calc(50% + 8px);width:9px;height:9px;border-radius:50%;background:var(--accent-strong);box-shadow:0 0 0 2px var(--surface)}
+.nav-dot[hidden]{display:none}
+.nav-group{margin:var(--s-4) 0 0}
+.nav-group[hidden]{display:none}
+.nav-group-h{margin:0 0 var(--s-2);font-family:var(--font-mono);font-size:var(--fs-xs);font-weight:500;text-transform:uppercase;letter-spacing:.1em;color:var(--text-3)}
+@media (min-width:1024px){.phone-only{display:none}}
 .newpl-bar{display:flex;align-items:center;flex-wrap:wrap;gap:var(--s-2);margin-top:var(--s-4)}
 .newpl{box-sizing:border-box;width:100%;max-width:320px}
 .bc-badge{display:inline-flex;align-items:center;gap:6px;min-height:32px;padding:0 8px;border-radius:var(--r-xs);background:var(--accent-soft);box-shadow:inset 0 0 0 1px var(--accent-strong);color:var(--text);font:600 var(--fs-xs)/1 var(--font-mono)}
@@ -513,18 +566,19 @@ button.bc-badge{cursor:pointer}
 .rec-panel:empty{display:none}
 .rec-edit,.rec-export{display:flex;flex-direction:column;gap:var(--s-3)}
 .rec-edit textarea{border-radius:var(--r-sm);border:1px solid var(--line);background:var(--surface);padding:var(--s-2) 12px;color:var(--text);font:inherit;min-width:0}
-/* The Record panel at the top of the recordings page: empty (hidden) until the node's capture source answers. */
-.capture{display:flex;flex-direction:column;gap:var(--s-3);margin-bottom:var(--s-5)}
-.capture:empty{display:none}
-.capture-fields{display:flex;flex-wrap:wrap;gap:var(--s-3)}
-.capture-fields .field{flex:1 1 180px}
-.capture .big{min-height:56px;font-size:var(--fs-lg,1.1rem);padding:0 28px}
-.capture-live{font-family:var(--font-mono);font-size:var(--fs-xl)}
-.capture-live .live{color:var(--danger);font-weight:800}
-.capture-meter{display:grid;grid-template-columns:3em 1fr 9em;align-items:center;gap:var(--s-3);font-family:var(--font-mono);font-size:var(--fs-xs)}
-.capture-meter .meter{margin:0}
-.capture-meter .meter.hot i{background:var(--danger)}
-.capture .warn{color:var(--warn)}
+/* Extension panels (ADR-049 slot `panel`; the vocabulary is `PanelClasses` in types/host.d.ts). An extension ships no CSS in host v1, so the console knows these generic names and no plugin's. A panel is hidden while it is empty. */
+.ext-panel{display:flex;flex-direction:column;gap:var(--s-3);margin-bottom:var(--s-5)}
+.ext-panel:empty{display:none}
+.panel-fields{display:flex;flex-wrap:wrap;gap:var(--s-3)}
+.panel-fields .field{flex:1 1 180px}
+.ext-panel .panel-big{min-height:56px;font-size:var(--fs-lg,1.1rem);padding:0 28px}
+.panel-clock{font-family:var(--font-mono);font-size:var(--fs-xl)}
+.panel-clock .live{color:var(--danger);font-weight:800}
+.level-meter{display:grid;grid-template-columns:3em 1fr;align-items:center;gap:var(--s-3);font-family:var(--font-mono);font-size:var(--fs-xs)}
+.level-meter .meter{margin:0}
+.level-meter .meter.hot i{background:var(--danger)}
+.ext-panel .warn{color:var(--warn)}
+.pre-line{white-space:pre-line}
 #rail-new-ask:not(:empty){padding:0 var(--s-3) var(--s-2)}
 /* == settings == */
 /* == workbench == */

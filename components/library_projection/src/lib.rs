@@ -39,18 +39,21 @@
 //! [`IndexedTrackInfo::effective_cover`]); the legacy `CoverArtPath` stays as the
 //! fallback for display.
 
+pub mod dedup;
 mod read;
 pub mod recordings;
 
 pub use read::{
-    entity_facts, fact_values, format_fact_for_display, marked, referenced_covers, search,
-    search_fields, sort_catalog, track_info, visible, AlbumCovers,
+    entity_facts, fact_values, format_fact_for_display, known_content, known_files, marked,
+    referenced_covers, search, search_fields, sort_catalog, track_info, visible, AlbumCovers,
+    ContentKeys,
 };
 
 use library_ipc_protocol::{CanonicalHash, EntryError, FactType, PlaylistEntry, ProtocolError};
 use music_facts::{ContentHash, Mark, MarkFilter, MusicValue, StartReason, StopReason, StoredMark};
+pub use music_facts::{FactTag, OpenMusicFact};
 use music_primitives::CoverHash;
-use stainless_facts::{aggregate_facts, Fact, Operation};
+use stainless_facts::{aggregate_facts, Attr, Fact, Operation, UnknownAttribute};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -216,6 +219,14 @@ impl IndexedTrackInfo {
             .any(|(v, s)| retract_matches(v, s, value, source))
     }
 
+    /// Whether any source has a live assertion of the same attribute (fact kind)
+    /// as `value`, whatever its value. A writer that fills only what is missing
+    /// asks this: a tag must never override what a user or another source states.
+    pub fn has_live_attribute(&self, value: &MusicValue) -> bool {
+        let kind = value.kind();
+        self.provenance.iter().any(|(v, _)| v.kind() == kind)
+    }
+
     pub fn new_empty(entity: String) -> Self {
         Self {
             content_hash: ContentHash::new(entity),
@@ -309,6 +320,14 @@ impl IndexedTrackInfo {
         })
     }
 
+    /// Every PcmHash this track holds, as the hash string (version prefix included).
+    pub fn pcm_hashes(&self) -> impl Iterator<Item = &str> {
+        self.provenance.iter().filter_map(|(v, _)| match v {
+            MusicValue::PcmHash(h) => Some(h.as_str()),
+            _ => None,
+        })
+    }
+
     /// Returns true if this track is hidden from default views.
     pub fn is_hidden(&self) -> bool {
         self.deleted_at.is_some()
@@ -383,42 +402,37 @@ impl IndexedTrackInfo {
     }
 }
 
-/// The live track whose blob was encoded from the file with ContentHash `source`
-/// (an `EncodedFrom` fact), if any: "is this incoming file an alias of an existing
-/// track?" for ingest dedup (ADR-037). Compared as [`hash_key`] does (the `sha256:`
-/// prefix and case do not matter), without allocating. A merge loser awaiting
-/// retirement is skipped: its `EncodedFrom` facts live on the winner. A soft-deleted
-/// track still answers, like ContentHash dedup: the file is known, just hidden.
-pub fn track_encoded_from<'a>(
-    tracks: &'a [IndexedTrackInfo],
-    source: &ContentHash,
-) -> Option<&'a IndexedTrackInfo> {
-    fn key(h: &str) -> &str {
-        h.strip_prefix("sha256:").unwrap_or(h)
-    }
-    let wanted = key(source.as_str());
-    tracks.iter().filter(|t| !t.is_retired()).find(|t| {
-        t.encoded_from()
-            .any(|h| key(h.as_str()).eq_ignore_ascii_case(wanted))
-    })
+/// The order copies of one sound are listed in: the newest first (an unknown date is the
+/// oldest), ties to the lowest hash. It is the tie-break of the duplicate winner
+/// (ADR-013, after the ItemId preference in `dedup::build_group`) and the order of
+/// `KnownFiles`.
+pub fn newest_first(
+    a: (&Option<chrono::DateTime<chrono::Utc>>, &ContentHash),
+    b: (&Option<chrono::DateTime<chrono::Utc>>, &ContentHash),
+) -> std::cmp::Ordering {
+    b.0.cmp(a.0).then_with(|| a.1.as_str().cmp(b.1.as_str()))
 }
 
-/// Every `EncodedFrom` alias of the live tracks, keyed by [`hash_key`] of the source
-/// file and answering the track's own `content_hash`: [`track_encoded_from`] for all
-/// sources at once, for a service that asks on every ingest. Built from the same
-/// predicate (a merge loser awaiting retirement is skipped, a soft-deleted track
-/// still counts), and where two tracks claim one source the first in `tracks` wins,
-/// as `track_encoded_from` finds it.
-pub fn encoded_from_index(tracks: &[IndexedTrackInfo]) -> HashMap<String, ContentHash> {
-    let mut index = HashMap::new();
-    for track in tracks.iter().filter(|t| !t.is_retired()) {
-        for source in track.encoded_from() {
-            index
-                .entry(hash_key(source.as_str()))
-                .or_insert_with(|| track.content_hash.clone());
+/// The live head of the chain of `Replaces` that retired `track`: the winner, or the
+/// winner's winner when that one is unfinished too; `track` itself when it is not
+/// retired. `None` when the chain leaves the index or loops.
+pub fn live_head<'a>(
+    tracks: &'a [IndexedTrackInfo],
+    track: &'a IndexedTrackInfo,
+) -> Option<&'a IndexedTrackInfo> {
+    let mut seen = vec![hash_key(track.content_hash.as_str())];
+    let mut current = track;
+    while let Some(winner) = current.retired_by.as_deref() {
+        let key = hash_key(winner);
+        if seen.contains(&key) {
+            return None;
         }
+        current = tracks
+            .iter()
+            .find(|t| hash_key(t.content_hash.as_str()) == key)?;
+        seen.push(key);
     }
-    index
+    Some(current)
 }
 
 /// Apply a single `MusicValue` fact (with its source) to a mutable `IndexedTrackInfo`.
@@ -514,10 +528,13 @@ pub fn retract_matches<V: PartialEq>(
 /// same source collapse into the first, since a single retract cancels them all.
 /// The retract line carries the first assertion's source (version and payload);
 /// that is fine because matching ignores both (`FactSource::same_source`).
-pub fn distinct_retractions(
-    live: impl IntoIterator<Item = (MusicValue, music_facts::FactSource)>,
-) -> Vec<(MusicValue, music_facts::FactSource)> {
-    let mut out: Vec<(MusicValue, music_facts::FactSource)> = Vec::new();
+///
+/// Generic in the value, like `remove_cancelled`: open values (ADR-053) retract by the
+/// same rule.
+pub fn distinct_retractions<V: PartialEq>(
+    live: impl IntoIterator<Item = (V, music_facts::FactSource)>,
+) -> Vec<(V, music_facts::FactSource)> {
+    let mut out: Vec<(V, music_facts::FactSource)> = Vec::new();
     for (value, source) in live {
         if !out
             .iter()
@@ -930,16 +947,101 @@ pub fn hash_key(h: &str) -> String {
     h.strip_prefix("sha256:").unwrap_or(h).to_lowercase()
 }
 
-/// One line of a fact stream, or the reason it is not a fact. A line this library
-/// cannot read (written by a newer one, say) is a fact it does not see; callers decide
-/// how loudly to say so.
-pub fn try_parse_fact_line(line: &str) -> Result<MusicFact, serde_json::Error> {
-    serde_json::from_str(line)
+/// One line of a fact stream (ADR-053): a fact this build knows, a fact whose attribute
+/// it does not, or a line that is not a fact at all.
+#[derive(Debug)]
+pub enum FactLine {
+    /// A [`MusicValue`] this build knows; a legacy form is already rewritten.
+    Known(MusicFact),
+    /// A well-formed fact whose attribute this build cannot decode.
+    /// [`FactTag::of_unknown`] on its value says who owns it.
+    Unknown(UnknownFact),
+    /// Not a fact: not JSON, not a five-part line, or an attribute without a tag.
+    Unparseable(serde_json::Error),
 }
 
-/// One line of a fact stream, or `None` for a line that is not a fact.
+/// A fact whose attribute this build cannot decode, kept as its `{t, v}` JSON.
+pub type UnknownFact = Fact<ContentHash, UnknownAttribute, music_facts::FactSource>;
+
+/// One line of a fact stream. A line this build cannot read as a fact is a fact it
+/// does not see; callers count it ([`SkippedLines`]) and decide how loudly to say so.
+pub fn try_parse_fact_line(line: &str) -> FactLine {
+    match serde_json::from_str::<OpenMusicFact>(line) {
+        Ok(fact) => {
+            let (entity, attribute, at, source, operation) = fact.into_parts();
+            match attribute {
+                Attr::Known(value) => {
+                    FactLine::Known(Fact::new(entity, value, at, source, operation))
+                }
+                Attr::Unknown(unknown) => {
+                    FactLine::Unknown(Fact::new(entity, unknown, at, source, operation))
+                }
+            }
+        }
+        Err(e) => FactLine::Unparseable(e),
+    }
+}
+
+/// One line of a fact stream, or `None` for a line that is not a fact this build knows.
 pub fn parse_fact_line(line: &str) -> Option<MusicFact> {
-    try_parse_fact_line(line).ok()
+    match try_parse_fact_line(line) {
+        FactLine::Known(fact) => Some(fact),
+        FactLine::Unknown(_) | FactLine::Unparseable(_) => None,
+    }
+}
+
+/// How many lines of a fact log a fold did not read, and why (ADR-053 §4).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SkippedLines {
+    /// Corrupt: not a fact at all, or a malformed service key (ADR-053 §3).
+    pub unparseable: usize,
+    /// Library vocabulary from a newer build; the reader should upgrade.
+    pub newer_kinds: usize,
+    /// Service-owned kinds, which are normal and not worth a note.
+    pub service_kinds: usize,
+}
+
+impl SkippedLines {
+    /// Count `line` if a fold would not read it.
+    pub fn note(&mut self, line: &FactLine) {
+        match line {
+            FactLine::Known(_) => {}
+            FactLine::Unparseable(_) => self.unparseable += 1,
+            FactLine::Unknown(fact) => match FactTag::of_unknown(fact.value()) {
+                FactTag::Service(_) => self.service_kinds += 1,
+                FactTag::NewerLibrary(_) => self.newer_kinds += 1,
+                FactTag::Malformed(_) => self.unparseable += 1,
+                // An attribute this build cannot decode is never one it knows.
+                FactTag::Library => {}
+            },
+        }
+    }
+}
+
+impl std::ops::AddAssign for SkippedLines {
+    fn add_assign(&mut self, other: Self) {
+        self.unparseable += other.unparseable;
+        self.newer_kinds += other.newer_kinds;
+        self.service_kinds += other.service_kinds;
+    }
+}
+
+/// Every fact among `lines` this build knows, and why the others were skipped. The one
+/// parse of a fact log: the bulk fold, the node and the clients all use it.
+pub fn parse_lines<'a>(lines: impl IntoIterator<Item = &'a str>) -> (Vec<MusicFact>, SkippedLines) {
+    let mut skipped = SkippedLines::default();
+    let facts = lines
+        .into_iter()
+        .filter_map(|line| {
+            let line = try_parse_fact_line(line);
+            skipped.note(&line);
+            match line {
+                FactLine::Known(fact) => Some(fact),
+                FactLine::Unknown(_) | FactLine::Unparseable(_) => None,
+            }
+        })
+        .collect();
+    (facts, skipped)
 }
 
 /// The result of the bulk fold over a fact log.
@@ -948,12 +1050,15 @@ pub struct Projection {
     pub tracks: Vec<IndexedTrackInfo>,
     /// fact_type -> set of values currently asserted (provenance-tracked values only).
     pub fact_index: HashMap<FactType, HashSet<String>>,
-    /// Content hashes of the live tracks.
-    pub content_hashes: HashSet<String>,
     /// Content hashes of tracks that already have a Format fact
     pub has_format: HashSet<String>,
     /// Lines that were not facts and were skipped ([`project_lines`]); 0 for [`project`].
     pub unparseable_lines: usize,
+    /// Lines of library kinds a newer build wrote, skipped ([`project_lines`]); 0 for
+    /// [`project`]. The reader should upgrade.
+    pub newer_kinds: usize,
+    /// Lines of service-owned kinds, skipped ([`project_lines`]); 0 for [`project`].
+    pub service_kinds: usize,
     /// Every play event of the log, and the covers of the lineage. Tracks carry no play
     /// times and no inherited cover (the bulk fold leaves them unset); read them from
     /// here.
@@ -1008,34 +1113,26 @@ pub fn project(facts: Vec<MusicFact>) -> Projection {
         }
     }
 
-    let content_hashes: HashSet<String> =
-        aggregated.keys().map(|k| k.as_str().to_owned()).collect();
     Projection {
         tracks: aggregated.into_values().collect(),
         fact_index,
-        content_hashes,
         has_format,
         unparseable_lines: 0,
+        newer_kinds: 0,
+        service_kinds: 0,
         lineage,
     }
 }
 
-/// Like [`project`], over raw JSONL fact lines. Lines that are not facts are skipped
-/// and counted in [`Projection::unparseable_lines`].
+/// Like [`project`], over raw JSONL fact lines. Lines this build does not read are
+/// skipped and counted by why: [`Projection::unparseable_lines`] (corrupt),
+/// [`Projection::newer_kinds`] and [`Projection::service_kinds`] (ADR-053).
 pub fn project_lines<'a>(lines: impl IntoIterator<Item = &'a str>) -> Projection {
-    let mut unparseable_lines = 0;
-    let facts = lines
-        .into_iter()
-        .filter_map(|line| {
-            let fact = parse_fact_line(line);
-            if fact.is_none() {
-                unparseable_lines += 1;
-            }
-            fact
-        })
-        .collect();
+    let (facts, skipped) = parse_lines(lines);
     Projection {
-        unparseable_lines,
+        unparseable_lines: skipped.unparseable,
+        newer_kinds: skipped.newer_kinds,
+        service_kinds: skipped.service_kinds,
         ..project(facts)
     }
 }
@@ -1054,7 +1151,6 @@ pub fn project_lines<'a>(lines: impl IntoIterator<Item = &'a str>) -> Projection
 pub fn apply_fact(
     tracks: &mut Vec<IndexedTrackInfo>,
     positions: &mut HashMap<String, usize>,
-    content_hashes: &mut HashSet<String>,
     fact_index: &mut HashMap<FactType, HashSet<String>>,
     fact: &MusicFact,
 ) {
@@ -1066,7 +1162,6 @@ pub fn apply_fact(
     } else if is_retract {
         return;
     } else {
-        content_hashes.insert(entity.to_owned());
         let pos = tracks.len();
         tracks.push(IndexedTrackInfo::new_empty(entity.to_owned()));
         positions.insert(entity.to_owned(), pos);
@@ -1245,14 +1340,8 @@ fn retirement_marks(facts: &[MusicFact]) -> HashMap<String, String> {
 ///
 /// Run once after *all* pages of a catch-up, never per line or per page, so an ingest
 /// batch split across a page boundary is not dropped half-way.
-pub fn retain_live(tracks: &mut Vec<IndexedTrackInfo>, content_hashes: &mut HashSet<String>) {
-    tracks.retain(|t| {
-        let live = t.is_live();
-        if !live {
-            content_hashes.remove(t.content_hash.as_str());
-        }
-        live
-    });
+pub fn retain_live(tracks: &mut Vec<IndexedTrackInfo>) {
+    tracks.retain(IndexedTrackInfo::is_live);
 }
 
 /// One play event, as the fact log recorded it.
@@ -1971,12 +2060,31 @@ pub fn resolve_entry_track<'a, T: HashedTrack>(
     }
 }
 
+/// `line`, a fact line, with its attribute replaced by `attribute` (a JSON `{t, v}`):
+/// how the tests of this crate write a fact of a kind this build does not know.
+#[cfg(test)]
+pub(crate) fn with_attribute(line: &str, attribute: serde_json::Value) -> String {
+    let mut parts: serde_json::Value = serde_json::from_str(line).unwrap();
+    parts[1] = attribute;
+    parts.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use chrono::{DateTime, TimeZone, Utc};
     use music_facts::{FactSource, StartReason, StopReason, Title};
     use pretty_assertions::assert_eq;
+
+    /// The track the alias of an original names: `known_content`, at its alias tier.
+    fn track_encoded_from<'a>(
+        tracks: &'a [IndexedTrackInfo],
+        source: &ContentHash,
+    ) -> Option<&'a IndexedTrackInfo> {
+        known_content(tracks, source)
+            .filter(|(_, tier)| *tier == library_ipc_protocol::MatchTier::EncodedFrom)
+            .map(|(track, _)| track)
+    }
 
     fn ts(day: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 1, day, 12, 0, 0).unwrap()
@@ -2132,10 +2240,10 @@ mod tests {
         assert_eq!(found.map(|t| t.content_hash.as_str()), Some("sha256:flac"));
     }
 
-    /// The index answers exactly what `track_encoded_from` does, for every source,
-    /// through a merge (winner and loser), a soft delete and a retract.
+    /// Through a merge (winner and loser), a soft delete and a retract, the aliases are
+    /// the live tracks' own, and a retracted one is gone.
     #[test]
-    fn encoded_from_index_agrees_with_track_encoded_from() {
+    fn aliases_follow_a_merge_a_soft_delete_and_a_retract() {
         let s = src("ingest", "1.0.0");
         let mut facts = merged("sha256:win", "sha256:lose", None);
         facts.extend([
@@ -2152,20 +2260,15 @@ mod tests {
             ),
         ]);
         let tracks = project(facts).tracks;
-        let index = encoded_from_index(&tracks);
-        for source in [
-            "sha256:aiffW",
-            "sha256:aiffL",
-            "aiffl",
-            "sha256:aiffG",
-            "sha256:aiffH",
-            "sha256:unknown",
-        ] {
-            let truth = track_encoded_from(&tracks, &ContentHash::new(source))
-                .map(|t| t.content_hash.clone());
-            assert_eq!(index.get(&hash_key(source)).cloned(), truth, "{source}");
-        }
-        assert_eq!(index.len(), 3, "{index:?}");
+        let found = |source: &str| {
+            track_encoded_from(&tracks, &ContentHash::new(source))
+                .map(|t| t.content_hash.to_string())
+        };
+        assert_eq!(found("sha256:aiffW").as_deref(), Some("sha256:win"));
+        assert_eq!(found("aiffl").as_deref(), Some("sha256:win"));
+        assert_eq!(found("sha256:aiffG"), None);
+        assert_eq!(found("sha256:aiffH").as_deref(), Some("sha256:hid"));
+        assert_eq!(found("sha256:unknown"), None);
     }
 
     #[test]
@@ -2328,10 +2431,6 @@ mod tests {
         let t = &projection.tracks[0];
         assert_eq!(t.content_hash.as_str(), "sha256:aabbcc");
         assert_eq!(t.blob_path, PathBuf::from("blobs/aa/aabbcc.flac"));
-        assert_eq!(
-            projection.content_hashes,
-            HashSet::from(["sha256:aabbcc".to_owned()])
-        );
         let title_type = FactType::new(MusicValue::Title(Title::new("x")).display_name());
         let titles = &projection.fact_index[&title_type];
         assert!(titles.contains(&title("Kept").to_string()));
@@ -2433,9 +2532,197 @@ mod tests {
         assert_eq!(project(Vec::new()).unparseable_lines, 0);
     }
 
+    fn line_of(entity: &str, value: MusicValue, at: u32, source: &FactSource) -> String {
+        serde_json::to_string(&assert_fact(entity, value, at, source)).unwrap()
+    }
+
+    /// ADR-053 §3-4: a dotted tag is a service kind. The fold ignores it, and it is
+    /// counted apart from corrupt lines and from newer library kinds.
+    #[test]
+    fn a_dotted_service_line_is_ignored_by_the_fold_and_counted_as_a_service_kind() {
+        let s = src("mdma-usb", "1.0.0");
+        let own = line_of("sha256:a1", title("T"), 1, &s);
+        let service = with_attribute(
+            &own,
+            serde_json::json!({"t": "recordings.take", "v": {"n": 1}}),
+        );
+        let projection = project_lines([own.as_str(), service.as_str()]);
+        assert_eq!(projection.tracks.len(), 1);
+        assert_eq!(projection.service_kinds, 1);
+        assert_eq!(projection.newer_kinds, 0);
+        assert_eq!(projection.unparseable_lines, 0);
+    }
+
+    /// ADR-053 §3-4: an undotted unknown tag is library vocabulary from a newer build.
+    #[test]
+    fn an_undotted_unknown_line_is_counted_as_a_newer_kind() {
+        let s = src("ingest", "1.0.0");
+        let own = line_of("sha256:a1", title("T"), 1, &s);
+        let newer = with_attribute(&own, serde_json::json!({"t": "FileTag", "v": "x"}));
+        let projection = project_lines([own.as_str(), newer.as_str()]);
+        assert_eq!(projection.tracks.len(), 1);
+        assert_eq!(projection.newer_kinds, 1);
+        assert_eq!(projection.service_kinds, 0);
+        assert_eq!(projection.unparseable_lines, 0);
+    }
+
+    /// A known tag whose payload this build cannot decode is a newer build's change of it.
+    #[test]
+    fn a_known_tag_whose_payload_does_not_decode_is_a_newer_kind() {
+        let s = src("ingest", "1.0.0");
+        let own = line_of("sha256:a1", title("T"), 1, &s);
+        let newer = with_attribute(&own, serde_json::json!({"t": "Title", "v": {"parts": []}}));
+        let projection = project_lines([newer.as_str()]);
+        assert_eq!(projection.newer_kinds, 1);
+        assert_eq!(projection.unparseable_lines, 0);
+        assert!(matches!(try_parse_fact_line(&newer), FactLine::Unknown(_)));
+    }
+
+    /// ADR-053 §3: no library tag contains a dot, so a dotted tag that is no service
+    /// key, and a `Service` wrapper with a bad key, are corrupt, not a newer kind.
+    #[test]
+    fn a_malformed_service_key_counts_as_unparseable_and_not_as_a_newer_kind() {
+        let s = src("mdma-usb", "1.0.0");
+        let own = line_of("sha256:a1", title("T"), 1, &s);
+        let bad_dotted = with_attribute(&own, serde_json::json!({"t": "Not.A.Key", "v": 1}));
+        let bad_wrapper = with_attribute(
+            &own,
+            serde_json::json!({"t": "Service", "v": {"k": "nodot", "v": 1}}),
+        );
+        let projection = project_lines([bad_dotted.as_str(), bad_wrapper.as_str()]);
+        assert_eq!(projection.unparseable_lines, 2);
+        assert_eq!(projection.newer_kinds, 0);
+        assert_eq!(projection.service_kinds, 0);
+    }
+
+    /// A line that is not a fact at all is corrupt, whatever its attribute.
+    #[test]
+    fn a_malformed_line_is_unparseable_and_not_a_kind() {
+        let s = src("ingest", "1.0.0");
+        let own = line_of("sha256:a1", title("T"), 1, &s);
+        let no_tag = with_attribute(&own, serde_json::json!({"v": 1}));
+        let projection = project_lines(["garbage", "{}", no_tag.as_str()]);
+        assert_eq!(projection.unparseable_lines, 3);
+        assert_eq!(projection.newer_kinds, 0);
+        assert_eq!(projection.service_kinds, 0);
+        assert!(matches!(
+            try_parse_fact_line("garbage"),
+            FactLine::Unparseable(_)
+        ));
+    }
+
+    /// The legacy rewrite lives in `MusicValue`'s decoding, so a legacy line is still a
+    /// known value and is folded.
+    #[test]
+    fn a_legacy_played_line_is_still_rewritten_and_folded() {
+        let s = src("playback", "1.0.0");
+        let own = line_of("sha256:a1", title("T"), 1, &s);
+        let legacy = with_attribute(
+            &own,
+            serde_json::json!({"t": "Played", "v": "2026-02-23T10:42:50Z"}),
+        );
+        match try_parse_fact_line(&legacy) {
+            FactLine::Known(fact) => assert_eq!(
+                fact.value(),
+                &MusicValue::TrackStopped(StopReason::OnCompletion)
+            ),
+            other => panic!("a legacy line must stay known: {other:?}"),
+        }
+        let projection = project_lines([own.as_str(), legacy.as_str()]);
+        assert_eq!(projection.newer_kinds, 0);
+        assert_eq!(projection.unparseable_lines, 0);
+        // The rewritten line is a play event of the track, in the resolved lineage.
+        let histories = projection.lineage.histories(&projection.tracks);
+        assert_eq!(histories.len(), 1);
+        assert_eq!(histories[0].count(), 1);
+        let mut tracks = projection.tracks;
+        projection.lineage.apply_to(&mut tracks);
+        assert_eq!(tracks[0].last_stopped, Some(ts(1)));
+    }
+
+    /// Unknown lines between the facts change nothing a fold reads.
+    #[test]
+    fn the_fold_is_the_same_with_or_without_interleaved_unknown_lines() {
+        let s = src("ingest", "1.0.0");
+        let base = [
+            line_of("sha256:a1", title("One"), 1, &s),
+            line_of("sha256:a2", title("Two"), 2, &s),
+            line_of(
+                "sha256:a1",
+                MusicValue::Artist(music_facts::Artist::new("A")),
+                3,
+                &s,
+            ),
+            // a play, and a replacement: the lineage and the retirement are folds too
+            line_of(
+                "sha256:a1",
+                MusicValue::TrackStarted(StartReason::OnRequest),
+                4,
+                &s,
+            ),
+            line_of(
+                "sha256:a2",
+                MusicValue::Replaces(ContentHash::new("sha256:a1")),
+                5,
+                &s,
+            ),
+        ];
+        let service = with_attribute(&base[0], serde_json::json!({"t": "x.y", "v": [1]}));
+        let newer = with_attribute(&base[1], serde_json::json!({"t": "Later", "v": null}));
+        let junk = "not json".to_owned();
+        let mixed = [
+            service.clone(),
+            base[0].clone(),
+            newer.clone(),
+            base[1].clone(),
+            junk,
+            base[2].clone(),
+            service.clone(),
+            base[3].clone(),
+            newer.clone(),
+            base[4].clone(),
+            service,
+            newer,
+        ];
+
+        // Everything a fold produces: the tracks (with their plays and retirements
+        // applied, in a fixed order), the indexes and the play histories.
+        let shape = |lines: &[String]| {
+            let mut p = project_lines(lines.iter().map(String::as_str));
+            p.tracks
+                .sort_by(|a, b| a.content_hash.as_str().cmp(b.content_hash.as_str()));
+            p.lineage.apply_to(&mut p.tracks);
+            let tracks: Vec<_> = p
+                .tracks
+                .iter()
+                .map(|t| {
+                    (
+                        t.content_hash.as_str().to_owned(),
+                        t.provenance.clone(),
+                        t.retired_by.clone(),
+                        t.last_started,
+                        t.last_stopped,
+                    )
+                })
+                .collect();
+            let plays: Vec<usize> = p
+                .lineage
+                .histories(&p.tracks)
+                .iter()
+                .map(PlayHistory::count)
+                .collect();
+            (tracks, plays, p.fact_index, p.has_format)
+        };
+        let (tracks, plays, _, _) = shape(&base);
+        assert!(!tracks.is_empty());
+        assert!(plays.iter().any(|n| *n > 0), "the fixture has a play");
+        assert_eq!(shape(&mixed), shape(&base));
+    }
+
     /// The owned fold reads the owned log only and cannot see the recordings layer. Should
-    /// a `recording:` service fact ever reach it, it is a line that is not a music fact: it
-    /// is counted, and it makes no track (ADR-038 §4: no recording vocabulary in the owned fold).
+    /// a `recording:` service fact ever reach it, it is a service kind this fold does not
+    /// read: it is counted as one, and it makes no track (ADR-038 §4: no recording
+    /// vocabulary in the owned fold).
     #[test]
     fn a_recording_service_fact_makes_no_track_in_the_owned_fold() {
         let s = src("mdma-usb", "1.0.0");
@@ -2458,7 +2745,8 @@ mod tests {
 
         let own = serde_json::to_string(&assert_fact("sha256:a1", title("T"), 1, &s)).unwrap();
         let projection = project_lines([line.as_str(), own.as_str()]);
-        assert_eq!(projection.unparseable_lines, 1);
+        assert_eq!(projection.unparseable_lines, 0);
+        assert_eq!(projection.service_kinds, 1);
         assert_eq!(projection.tracks.len(), 1);
         assert_eq!(projection.tracks[0].content_hash.as_str(), "sha256:a1");
     }
@@ -3785,15 +4073,9 @@ mod tests {
             .map(|(i, t)| (t.content_hash.as_str().to_owned(), i))
             .collect();
         for f in facts {
-            apply_fact(
-                &mut part.tracks,
-                &mut positions,
-                &mut part.content_hashes,
-                &mut part.fact_index,
-                f,
-            );
+            apply_fact(&mut part.tracks, &mut positions, &mut part.fact_index, f);
         }
-        retain_live(&mut part.tracks, &mut part.content_hashes);
+        retain_live(&mut part.tracks);
     }
 
     /// The whole log folded in one go: its rendered tracks, its fact index and the
@@ -3822,14 +4104,6 @@ mod tests {
             log.histories(&tracks),
             expected.histories,
             "{label}: play histories"
-        );
-        assert_eq!(
-            tracks
-                .iter()
-                .map(|t| t.content_hash.as_str().to_owned())
-                .collect::<HashSet<_>>(),
-            part.content_hashes,
-            "{label}: content_hashes must be the live set"
         );
         assert_eq!(render(&tracks), expected.rendered, "{label}");
         assert_eq!(part.fact_index, expected.fact_index, "{label}: fact_index");

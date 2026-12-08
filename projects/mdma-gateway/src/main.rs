@@ -1,4 +1,5 @@
 use acid_protocol::{AcidRequest, AcidResponse};
+use admin_ipc_protocol::{AdminRequest, AdminResponse};
 use clap::Parser;
 use color_eyre::Result;
 use gateway_protocol::{
@@ -446,6 +447,7 @@ fn main() -> Result<()> {
         admin: core_slot("admin", &args.admin_socket)?,
         sources_dir: args.sources_dir.clone(),
         source_cache: Mutex::new(HashMap::new()),
+        probe_timeout: SOURCE_PROBE_TIMEOUT,
     });
 
     tracing::info!(workers = MAX_CONCURRENT_REQUESTS, "Gateway ready");
@@ -465,10 +467,12 @@ struct Gateway {
     admin: BackendSlot,
     sources_dir: PathBuf,
     source_cache: SourceCache,
+    /// How long a probe waits for a source (`SOURCE_PROBE_TIMEOUT`; a test injects its own).
+    probe_timeout: Duration,
 }
 
 impl Gateway {
-    /// Ask the named source `request`, waiting at most `SOURCE_PROBE_TIMEOUT` for
+    /// Ask the named source `request`, waiting at most `probe_timeout` for
     /// the reply. The one short, bounded question to a source, for liveness
     /// (`ListSources`) and for `DescribeSources`.
     fn probe_source(&self, name: &SourceName, request: &SourceRequest) -> Probe {
@@ -477,7 +481,7 @@ impl Gateway {
         };
         let bytes = serde_json::to_vec(request)
             .expect("request serialization must not fail for well-formed protocol types");
-        match slot.exchange_within(&bytes, SOURCE_PROBE_TIMEOUT) {
+        match slot.exchange_within(&bytes, self.probe_timeout) {
             Ok(reply) => Probe::Reply(reply.as_slice().to_vec()),
             Err(ExchangeError::Recv(nng::Error::TimedOut)) => Probe::TimedOut,
             Err(e) => Probe::Unreachable(e.to_string()),
@@ -557,13 +561,15 @@ impl Gateway {
                 })
             }),
 
-            GatewayRequest::Admin { request } => forward_via(
-                &self.admin,
-                &request,
-                "admin",
-                SERVICE_RECV_TIMEOUT,
-                |response| GatewayResponse::Admin { response },
-            ),
+            GatewayRequest::Admin { request } => guard_admin(&request, |req| {
+                forward_via(
+                    &self.admin,
+                    req,
+                    "admin",
+                    SERVICE_RECV_TIMEOUT,
+                    |response| GatewayResponse::Admin { response },
+                )
+            }),
 
             GatewayRequest::Identify => GatewayResponse::Identity {
                 identity: self.identity.clone(),
@@ -673,6 +679,69 @@ fn guard_acid(
     }
 }
 
+/// Message returned when a removable-media admin request arrives over the gateway.
+const ADMIN_LOCAL_ONLY: &str = "local-only; removable media is managed by mdma-usb on the node";
+
+/// Whether an admin request may be forwarded from the network.
+///
+/// Exhaustive on purpose: a new `AdminRequest` variant must be classified here. Removable media
+/// is mounted and written by mdma-usb over the local admin socket, never by a client of port 5555
+/// (ADR-039 §3, ADR-048).
+fn admin_allowed(request: &AdminRequest) -> bool {
+    match request {
+        AdminRequest::Ping
+        | AdminRequest::ServiceModeStatus
+        | AdminRequest::ServiceModeEnable
+        | AdminRequest::ServiceModeDisable
+        | AdminRequest::BootHealth
+        | AdminRequest::Reboot { .. } => true,
+        AdminRequest::ListRemovable
+        | AdminRequest::Mount { .. }
+        | AdminRequest::MountForImport { .. }
+        | AdminRequest::Unmount { .. }
+        | AdminRequest::WriteMarker { .. }
+        | AdminRequest::PowerOff { .. } => false,
+    }
+}
+
+/// Variant name only, so rejections can be logged without the payload.
+fn admin_variant_name(request: &AdminRequest) -> &'static str {
+    match request {
+        AdminRequest::Ping => "Ping",
+        AdminRequest::ServiceModeStatus => "ServiceModeStatus",
+        AdminRequest::ServiceModeEnable => "ServiceModeEnable",
+        AdminRequest::ServiceModeDisable => "ServiceModeDisable",
+        AdminRequest::BootHealth => "BootHealth",
+        AdminRequest::Reboot { .. } => "Reboot",
+        AdminRequest::ListRemovable => "ListRemovable",
+        AdminRequest::Mount { .. } => "Mount",
+        AdminRequest::MountForImport { .. } => "MountForImport",
+        AdminRequest::Unmount { .. } => "Unmount",
+        AdminRequest::WriteMarker { .. } => "WriteMarker",
+        AdminRequest::PowerOff { .. } => "PowerOff",
+    }
+}
+
+/// Forward allowed admin requests via `forward`; reject everything else without calling it.
+fn guard_admin(
+    request: &AdminRequest,
+    forward: impl FnOnce(&AdminRequest) -> GatewayResponse,
+) -> GatewayResponse {
+    if admin_allowed(request) {
+        forward(request)
+    } else {
+        tracing::warn!(
+            request = admin_variant_name(request),
+            "Rejected removable-media admin request over gateway"
+        );
+        GatewayResponse::Admin {
+            response: AdminResponse::Error {
+                message: ADMIN_LOCAL_ONLY.to_string(),
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -765,6 +834,62 @@ mod tests {
                 } => assert_eq!(message, ACID_WRITE_REJECTED),
                 other => panic!("expected acid error, got {other:?}"),
             }
+        }
+    }
+
+    fn removable_requests() -> Vec<AdminRequest> {
+        // As they arrive on the wire.
+        [
+            r#"{"type":"ListRemovable"}"#,
+            r#"{"type":"Mount","device":"sda1","mode":"read_only"}"#,
+            r#"{"type":"MountForImport","device":"sda1"}"#,
+            r#"{"type":"Unmount","device":"sda1"}"#,
+            r#"{"type":"WriteMarker","device":"sda1","device_id":"67e55044-10b1-426f-9247-bb680e5fe0c8","diskseq":7}"#,
+            r#"{"type":"PowerOff","disk":"sda","diskseq":7}"#,
+        ]
+        .into_iter()
+        .map(|json| serde_json::from_str(json).expect("an admin request"))
+        .collect()
+    }
+
+    #[test]
+    fn removable_media_requests_are_refused_and_never_forwarded() {
+        for req in &removable_requests() {
+            let mut called = false;
+            let resp = guard_admin(req, |_| {
+                called = true;
+                GatewayResponse::Admin {
+                    response: AdminResponse::Pong,
+                }
+            });
+            assert!(!called, "{req:?} must not reach the admin service");
+            match resp {
+                GatewayResponse::Admin {
+                    response: AdminResponse::Error { message },
+                } => assert_eq!(message, ADMIN_LOCAL_ONLY),
+                other => panic!("expected an admin error, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn the_other_admin_requests_are_forwarded() {
+        for req in [
+            AdminRequest::Ping,
+            AdminRequest::ServiceModeStatus,
+            AdminRequest::ServiceModeEnable,
+            AdminRequest::ServiceModeDisable,
+            AdminRequest::BootHealth,
+            AdminRequest::Reboot { force: false },
+        ] {
+            let mut called = false;
+            guard_admin(&req, |_| {
+                called = true;
+                GatewayResponse::Admin {
+                    response: AdminResponse::Pong,
+                }
+            });
+            assert!(called, "{req:?} should be forwarded");
         }
     }
 
@@ -957,6 +1082,15 @@ mod tests {
     /// Like [`start_gateway`], with `playback` as the playback backend; also
     /// returns the gateway, so a test can reach its slots.
     fn start_gateway_with(dir: &Path, playback: BackendSlot) -> (String, Arc<Gateway>) {
+        start_gateway_probing(dir, playback, SOURCE_PROBE_TIMEOUT)
+    }
+
+    /// Like [`start_gateway_with`], with sources probed for at most `probe_timeout`.
+    fn start_gateway_probing(
+        dir: &Path,
+        playback: BackendSlot,
+        probe_timeout: Duration,
+    ) -> (String, Arc<Gateway>) {
         let unused = format!("ipc://{}/none.sock", dir.display());
         let gateway = Arc::new(Gateway {
             identity: build_identity(Some("test"), None),
@@ -966,6 +1100,7 @@ mod tests {
             admin: BackendSlot::service(&unused),
             sources_dir: dir.to_path_buf(),
             source_cache: Mutex::new(HashMap::new()),
+            probe_timeout,
         });
         let frontend = nng::Socket::new(nng::Protocol::Rep0).unwrap();
         let workers = serve(&frontend, &gateway, MAX_CONCURRENT_REQUESTS).unwrap();
@@ -1455,48 +1590,78 @@ mod tests {
         );
     }
 
-    /// Every socket is asked at the same time, each within its own timeout, and
-    /// the answers come back ordered by name.
-    #[test]
-    fn describe_sources_asks_all_sockets_in_parallel_and_times_out_the_hung_ones() {
-        let _deadline = Deadline::start();
-        let dir = temp_dir("describe");
-        let open = Gate::new(true);
-        let hung_gate = Gate::new(false);
-        spawn_fake_source_replying(&dir, "good", &open, 1, describe_reply("good"));
-        let old =
-            serde_json::to_vec(&SourceResponse::Error(SourceError::unsupported("x"))).unwrap();
-        spawn_fake_source_replying(&dir, "old", &open, 1, old);
-        spawn_fake_source_replying(&dir, "garbled", &open, 1, b"not json".to_vec());
-        spawn_fake_source_replying(&dir, "hung1", &hung_gate, 1, describe_reply("hung1"));
-        spawn_fake_source_replying(&dir, "hung2", &hung_gate, 1, describe_reply("hung2"));
-        let address = start_gateway(&dir);
-
-        let started = std::time::Instant::now();
-        let reply = ask(&address, &GatewayRequest::DescribeSources);
-        let elapsed = started.elapsed();
-        hung_gate.open();
-
-        let GatewayResponse::SourceEntries { entries } = reply else {
-            panic!("unexpected reply: {reply:?}");
+    /// Ask `DescribeSources` of a gateway probing for `probe_timeout`; `during`
+    /// runs while the request is outstanding. Returns the entries by name.
+    fn describe_sources_with(
+        dir: &Path,
+        probe_timeout: Duration,
+        during: impl FnOnce(),
+    ) -> Vec<SourceEntry> {
+        let unused = format!("ipc://{}/none.sock", dir.display());
+        let (address, _gateway) =
+            start_gateway_probing(dir, BackendSlot::service(&unused), probe_timeout);
+        let asker = std::thread::spawn(move || ask(&address, &GatewayRequest::DescribeSources));
+        during();
+        let GatewayResponse::SourceEntries { entries } = asker.join().unwrap() else {
+            panic!("unexpected reply");
         };
-        let entries: Vec<_> = entries
+        entries
             .into_iter()
             .filter_map(RawSourceEntry::read)
-            .collect();
+            .collect()
+    }
+
+    /// Every socket is asked at the same time, and the answers come back ordered
+    /// by name. The sources answer only once the test has seen all of them asked,
+    /// so a gateway asking one socket at a time would never get the later requests
+    /// in flight (the wait would fail). The probe timeout is long: nothing here
+    /// depends on how fast the machine is.
+    #[test]
+    fn describe_sources_asks_all_sockets_in_parallel_and_orders_the_answers() {
+        let _deadline = Deadline::start();
+        let dir = temp_dir("describe");
+        let gate = Gate::new(false);
+        spawn_fake_source_replying(&dir, "good", &gate, 1, describe_reply("good"));
+        let old =
+            serde_json::to_vec(&SourceResponse::Error(SourceError::unsupported("x"))).unwrap();
+        spawn_fake_source_replying(&dir, "old", &gate, 1, old);
+        spawn_fake_source_replying(&dir, "garbled", &gate, 1, b"not json".to_vec());
+
+        let entries = describe_sources_with(&dir, Duration::from_secs(30), || {
+            gate.wait_in_flight(3);
+            gate.open();
+        });
+
         let names: Vec<_> = entries.iter().map(|e| e.name().as_str()).collect();
-        assert_eq!(names, ["garbled", "good", "hung1", "hung2", "old"]);
+        assert_eq!(names, ["garbled", "good", "old"]);
         assert!(matches!(
             cause_of(&entries[0]),
             UndescribedCause::Failed { .. }
         ));
         assert!(matches!(entries[1], SourceEntry::Described(_)));
-        assert_eq!(cause_of(&entries[2]), &UndescribedCause::TimedOut);
-        assert_eq!(cause_of(&entries[3]), &UndescribedCause::TimedOut);
-        assert_eq!(cause_of(&entries[4]), &UndescribedCause::Unsupported);
-        // Two hung sources one after the other would take twice the timeout.
-        assert!(elapsed >= SOURCE_PROBE_TIMEOUT, "{elapsed:?}");
-        assert!(elapsed < SOURCE_PROBE_TIMEOUT * 2, "{elapsed:?}");
+        assert_eq!(cause_of(&entries[2]), &UndescribedCause::Unsupported);
+    }
+
+    /// Sources that never answer are reported as timed out, each, within the
+    /// injected (short) timeout. They are released only after the reply is back,
+    /// so a timeout is the only way they can be reported as anything.
+    #[test]
+    fn describe_sources_reports_the_sources_that_do_not_answer_as_timed_out() {
+        let _deadline = Deadline::start();
+        let dir = temp_dir("describe-hung");
+        let hung = Gate::new(false);
+        spawn_fake_source_replying(&dir, "hung1", &hung, 1, describe_reply("hung1"));
+        spawn_fake_source_replying(&dir, "hung2", &hung, 1, describe_reply("hung2"));
+
+        let entries = describe_sources_with(&dir, Duration::from_millis(100), || {
+            hung.wait_in_flight(2);
+        });
+        hung.open();
+
+        let names: Vec<_> = entries.iter().map(|e| e.name().as_str()).collect();
+        assert_eq!(names, ["hung1", "hung2"]);
+        assert_eq!(cause_of(&entries[0]), &UndescribedCause::TimedOut);
+        assert_eq!(cause_of(&entries[1]), &UndescribedCause::TimedOut);
     }
 
     #[test]

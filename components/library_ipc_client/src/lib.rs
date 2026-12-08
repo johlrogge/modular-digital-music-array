@@ -689,6 +689,13 @@ impl LibraryClient {
         interpret_dedup_scan(self.request(&LibraryRequest::DedupScan { apply })?)
     }
 
+    /// What the library holds of each of `files` (1 to `MAX_KNOWN_FILES`), in order.
+    pub fn known_files(&self, files: &[FileIdentity]) -> Result<Vec<FileMatch>, ClientError> {
+        interpret_known_files(self.request(&LibraryRequest::KnownFiles {
+            files: files.to_vec(),
+        })?)
+    }
+
     /// Merge `losers` into `winner` (a user-confirmed duplicate group).
     pub fn dedup_merge(
         &self,
@@ -748,6 +755,17 @@ pub fn interpret_dedup_scan(response: LibraryResponse) -> Result<DedupScanReport
         LibraryResponse::Error(e) => Err(ClientError::Protocol(e)),
         _ => Err(ClientError::Protocol(ProtocolError::Internal {
             message: "Unexpected response to DedupScan".to_string(),
+        })),
+    }
+}
+
+/// Interpret the answer to `KnownFiles`.
+pub fn interpret_known_files(response: LibraryResponse) -> Result<Vec<FileMatch>, ClientError> {
+    match response {
+        LibraryResponse::KnownFilesResult(matches) => Ok(matches),
+        LibraryResponse::Error(e) => Err(ClientError::Protocol(e)),
+        _ => Err(ClientError::Protocol(ProtocolError::Internal {
+            message: "Unexpected response to KnownFiles".to_string(),
         })),
     }
 }

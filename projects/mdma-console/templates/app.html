@@ -19,13 +19,20 @@
   <nav class="rail" aria-label="Main">
     <div class="brand"><span class="brand-mark" aria-hidden="true"></span>MDMA</div>
     <a href="#/home" data-nav="home"><svg class="i"><use href="#i-home"/></svg>Home</a>
+    <div class="rail-ext" data-nav-after="home"></div>
     <a href="#/library/tracks" data-nav="library"><svg class="i"><use href="#i-library"/></svg>Library</a>
+    <div class="rail-ext" data-nav-after="library"></div>
     <a href="#/queue" data-nav="queue"><svg class="i"><use href="#i-queue"/></svg>Up next<span class="cnt" data-qcount hidden></span></a>
+    <div class="rail-ext" data-nav-after="queue"></div>
     <div class="rail-head"><h2>Playlists</h2><button class="icon-btn" id="rail-new" aria-expanded="false" aria-label="New playlist" title="New playlist"><svg class="i sm"><use href="#i-plus"/></svg></button></div>
     <div id="rail-new-ask"></div>
     <div class="pl" id="rail-playlists"></div>
+    <div class="rail-ext" data-nav-after="playlists"></div>
     <a href="#/recordings" data-nav="recordings"><svg class="i"><use href="#i-disc"/></svg>Recordings</a>
+    <div class="rail-ext" data-nav-after="recordings"></div>
     <a href="#/bin" data-nav="bin"><svg class="i"><use href="#i-trash"/></svg>Bin</a>
+    <div class="rail-ext" data-nav-after="bin"></div>
+    <div class="rail-ext" data-nav-after="settings"></div>
     <a href="#/settings" data-nav="settings" class="settings-link"><svg class="i"><use href="#i-gear"/></svg>Settings</a>
   </nav>
 
@@ -148,6 +155,7 @@
 <div class="confirm" id="confirm" role="alertdialog" aria-modal="true" aria-labelledby="cf-t" aria-describedby="cf-p">
   <div class="box"><h3 id="cf-t"></h3><p id="cf-p"></p><div class="btn-row"><button class="btn ghost" id="cf-cancel">Cancel</button><button class="btn danger" id="cf-ok">OK</button></div></div>
 </div>
+<div class="vh" id="nav-live" role="status" aria-live="polite"></div>
 <div class="toast" id="toast" role="status" aria-live="polite"><span id="toast-msg"></span><button id="toast-act" hidden>Undo</button></div>
 
 </body>

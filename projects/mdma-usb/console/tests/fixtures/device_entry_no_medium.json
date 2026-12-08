@@ -1,0 +1,13 @@
+{
+  "device": "sdc",
+  "fingerprint": {
+    "usb_id": "058f:6335",
+    "usb_serial": null,
+    "fs": null,
+    "fs_uuid": null,
+    "label": null,
+    "size": 0
+  },
+  "state": { "state": "unreadable", "cause": "no_medium" },
+  "ejected": false
+}

@@ -1,8 +1,11 @@
 //! What mdma-usb answers (ADR-039 §13, slices U1, R1 and U2): it describes itself, lists the
 //! attached media, shows what a recorder's card holds (read-only) and registers a medium.
 
+use crate::drive_import::partition::named;
+use crate::drive_import::DriveImporter;
 use crate::handlers::RecordingsHandlers;
-use crate::hardware::{Hardware, Mounts};
+use crate::hardware::{Hardware, MountError, Mounts};
+use crate::import::control::{Cancel, ImportControl, CANCEL_WAIT};
 use crate::register::{Mint, Registrar};
 use crate::table::DeviceTable;
 use device_registry::{Reading, RegistryStore};
@@ -13,16 +16,25 @@ use source_protocol::{
     SourceName, SourceRequest, SourceResponse, DESCRIBE_PROTO,
 };
 use std::sync::Arc;
-use usb_protocol::{resolve, DeviceDetail, DeviceState, DeviceStatus, RoleSuggestion};
+use std::time::{Duration, Instant};
+use usb_protocol::{
+    resolve, DeviceDetail, DeviceEntry, DeviceRef, DeviceState, DeviceStatus, DevicesError,
+    PowerOutcome, RoleSuggestion,
+};
 
 /// What this service answers to `Describe`: the source `usb`, which writes the `recordings`
-/// layer, lists devices and imports a recorder's card.
+/// layer, lists devices, imports a recorder's card and imports the music of a drive.
 pub fn description() -> SourceDescription {
     SourceDescription {
         name: SourceName::new("usb").expect("'usb' is a valid source name"),
         version: env!("CARGO_PKG_VERSION").to_string(),
         proto: DESCRIBE_PROTO,
-        capabilities: [Capability::Devices, Capability::Recordings].into(),
+        capabilities: [
+            Capability::Devices,
+            Capability::Recordings,
+            Capability::Import,
+        ]
+        .into(),
         writes: [LayerName::Recordings].into(),
         config: None,
     }
@@ -32,11 +44,16 @@ pub fn description() -> SourceDescription {
 ///
 /// It needs no time zone: a card's times are the recorder's wall-clock readings and are listed
 /// as such (`recorder_import::RecorderTime`). A zone is for the edge that wants an instant.
-pub struct UsbService<H> {
+pub struct UsbService<H: Hardware> {
     mounts: Arc<Mounts<H>>,
     table: DeviceTable,
     registrar: Registrar<H>,
     recordings: RecordingsHandlers<H>,
+    drive_imports: DriveImporter<H>,
+    /// The import of a recorder's card: an eject stops it if it reads the medium.
+    control: Arc<ImportControl>,
+    /// How long an eject waits for a job on the medium to let go of it.
+    eject_wait: Duration,
 }
 
 impl<H: Hardware + 'static> UsbService<H> {
@@ -46,12 +63,121 @@ impl<H: Hardware + 'static> UsbService<H> {
         store: RegistryStore,
         mint: Arc<dyn Mint>,
         recordings: RecordingsHandlers<H>,
+        drive_imports: DriveImporter<H>,
+        control: Arc<ImportControl>,
     ) -> Self {
         Self {
             registrar: Registrar::new(Arc::clone(&mounts), table.clone(), store, mint),
             mounts,
             table,
             recordings,
+            drive_imports,
+            control,
+            eject_wait: CANCEL_WAIT,
+        }
+    }
+
+    /// Wait this long, not the default, for a job to let go of a medium that is ejected.
+    #[cfg(test)]
+    fn with_eject_wait(mut self, wait: Duration) -> Self {
+        self.eject_wait = wait;
+        self
+    }
+
+    /// Make a medium (or every partition of a drive) safe to unplug: stop what runs on it, let go
+    /// of every mount, flush and unmount (ADR-039 §1). A job that does not stop in time is `Busy`,
+    /// and nothing is unmounted under it. The whole eject has one budget of waiting
+    /// (`eject_wait`), whatever the number of partitions and jobs.
+    fn eject(&self, device: &DeviceRef) -> DevicesResponse {
+        let entries = self.table.entries();
+        let named = match named(&entries, |d| self.table.disk_of(d), device) {
+            Ok(named) => named,
+            Err(error) => return DevicesResponse::Error { error },
+        };
+        let deadline = Instant::now() + self.eject_wait;
+        let left = || deadline.saturating_duration_since(Instant::now());
+        let mut unmounted = 0;
+        for entry in &named.partitions {
+            let name = &entry.device;
+            let busy = |what: &str| DevicesResponse::Error {
+                error: DevicesError::Busy {
+                    device: name.clone(),
+                    what: what.to_string(),
+                },
+            };
+            if let Some(disk) = self.table.disk_of(name) {
+                if !self.control.cancel_and_wait(&disk, Cancel::Stop, left()) {
+                    return busy("an import of a recorder's card");
+                }
+            }
+            if !self.drive_imports.release_device(name, left()) {
+                return busy("an import of a drive");
+            }
+            match self.mounts.eject(name, self.table.diskseq(name)) {
+                Ok(was_mounted) => unmounted += usize::from(was_mounted),
+                Err(MountError::Leased { .. }) => return busy("a read of the medium"),
+                Err(MountError::Hardware(e)) if e.is_busy() => {
+                    return busy("something that still uses the medium")
+                }
+                Err(e) => {
+                    return DevicesResponse::Error {
+                        error: DevicesError::EjectFailed {
+                            device: name.clone(),
+                            message: e.to_string(),
+                        },
+                    }
+                }
+            }
+        }
+        // Every partition is unmounted, and `Mounts::eject` has let go of its lock: the power-off
+        // runs outside it on purpose. It is slow (the kernel syncs and disconnects), and nothing
+        // can start a lease meanwhile: the media are in the ejected set, which `lease` refuses.
+        let power = self.power_off(&entries, &named.partitions);
+        tracing::info!(
+            device = %named.device,
+            label = %named.name,
+            unmounted,
+            ?power,
+            "ejected"
+        );
+        DevicesResponse::Ejected {
+            device: named.device,
+            name: named.name,
+            power,
+        }
+    }
+
+    /// Power the drive of `partitions` off, now that all of them are unmounted, if they are the
+    /// whole drive: ejecting one of several partitions leaves the drive on (no call, no
+    /// warning). A failure is a warning and `Failed`: the medium is unmounted and safe to unplug
+    /// all the same. A powered-off drive disappears from the system, and the poller then drops it
+    /// from the table. Why a drive was left on is logged once, with the eject.
+    fn power_off(&self, entries: &[DeviceEntry], partitions: &[DeviceEntry]) -> PowerOutcome {
+        let skipped = |reason: &str| PowerOutcome::Skipped {
+            reason: reason.to_string(),
+        };
+        let Some(first) = partitions.first() else {
+            return PowerOutcome::Failed;
+        };
+        let Some(disk) = self.table.disk_of(&first.device) else {
+            return PowerOutcome::Failed;
+        };
+        let whole_drive = entries
+            .iter()
+            .filter(|entry| self.table.disk_of(&entry.device).as_ref() == Some(&disk))
+            .all(|entry| partitions.iter().any(|p| p.device == entry.device));
+        if !whole_drive {
+            return skipped("other partitions of the drive are still attached");
+        }
+        let Some(diskseq) = self.table.diskseq(&first.device) else {
+            return skipped("the kernel reports no medium number for the drive");
+        };
+        match self.mounts.hardware().power_off(&disk, diskseq) {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                tracing::warn!(%disk, error = %e, "ejected, but could not power the drive off");
+                PowerOutcome::Failed
+            }
         }
     }
 
@@ -80,18 +206,33 @@ impl<H: Hardware + 'static> UsbService<H> {
             SourceRequest::Recordings(request) => {
                 SourceResponse::Recordings(self.recordings.handle(request))
             }
+            SourceRequest::Import(request) => {
+                SourceResponse::Import(self.drive_imports.handle(request))
+            }
             // Allowed by a capability this service does not have.
             other => SourceResponse::Error(SourceError::unsupported(format!("{:?}", other.kind()))),
         }
     }
 
+    /// The attached media as listed to a client: the table's entries, each saying whether its
+    /// medium was ejected (and so is safe to unplug).
+    fn listed(&self) -> Vec<DeviceEntry> {
+        let mut entries = self.table.entries();
+        for entry in &mut entries {
+            entry.ejected = self
+                .mounts
+                .is_ejected(&entry.device, self.table.diskseq(&entry.device));
+        }
+        entries
+    }
+
     fn devices(&self, request: DevicesRequest) -> DevicesResponse {
         match request {
             DevicesRequest::ListDevices => DevicesResponse::Devices {
-                devices: self.table.entries(),
+                devices: self.listed(),
             },
             DevicesRequest::GetDeviceStatus { device } => {
-                let entries = self.table.entries();
+                let entries = self.listed();
                 match resolve(&entries, &device) {
                     Ok(entry) => DevicesResponse::DeviceStatus {
                         status: DeviceStatus {
@@ -102,6 +243,7 @@ impl<H: Hardware + 'static> UsbService<H> {
                     Err(error) => DevicesResponse::Error { error },
                 }
             }
+            DevicesRequest::Eject { device } => self.eject(&device),
             DevicesRequest::Register { device, role, name } => {
                 match self.registrar.register(&device, role, name) {
                     Ok(registration) => DevicesResponse::Registered { registration },
@@ -150,6 +292,7 @@ impl<H: Hardware + 'static> UsbService<H> {
 mod tests {
     use super::*;
     use crate::bin::RecordingBin;
+    use crate::drive_import::library::fake::FakeImportLibrary;
     use crate::exclusion::JobSlot;
     use crate::hardware::fake::FakeHardware;
     use crate::import::control::ImportControl;
@@ -253,7 +396,17 @@ mod tests {
                         Arc::clone(&slot),
                     ),
                 },
-            ),
+                DriveImporter::new(
+                    Arc::clone(&mounts),
+                    table.clone(),
+                    Arc::new(FakeImportLibrary::default()),
+                    Arc::clone(&slot),
+                    recordings_dir.path().join("inbox"),
+                    None,
+                ),
+                Arc::clone(&control),
+            )
+            .with_eject_wait(Duration::from_millis(200)),
             mounts,
             table,
             control,
@@ -318,7 +471,12 @@ mod tests {
         assert_eq!(d.writes, [LayerName::Recordings].into());
         assert_eq!(
             d.capabilities,
-            [Capability::Devices, Capability::Recordings].into()
+            [
+                Capability::Devices,
+                Capability::Recordings,
+                Capability::Import
+            ]
+            .into()
         );
         assert!(d.config.is_none());
         assert_eq!(d, description());
@@ -352,7 +510,431 @@ mod tests {
         assert!(description().allows_kind(RequestKind::Describe));
         assert!(description().allows_kind(RequestKind::Devices));
         assert!(description().allows_kind(RequestKind::Recordings));
+        assert!(description().allows_kind(RequestKind::Import));
         assert!(!description().capabilities.contains(&Capability::Config));
+    }
+
+    fn eject(rig: &Rig, typed: &str) -> DevicesResponse {
+        rig.devices(DevicesRequest::Eject {
+            device: reference(typed),
+        })
+    }
+
+    fn plugged_card(rig: &Rig) -> tempfile::TempDir {
+        let card = recorder_card();
+        rig.mounts.hardware().plug(
+            "sda",
+            "sda1",
+            Some("DR-40X"),
+            Filesystem::Exfat,
+            card.path(),
+        );
+        rig.poll();
+        card
+    }
+
+    #[test]
+    fn an_eject_of_a_mounted_medium_unmounts_it_and_says_it_is_safe_to_unplug() {
+        let rig = rig();
+        let _card = plugged_card(&rig);
+        rig.mounts.hardware().leave_mounted("sda1");
+        rig.mounts.hardware().clear_log();
+        assert_eq!(
+            eject(&rig, "DR-40X"),
+            DevicesResponse::Ejected {
+                device: KernelName::new("sda1").unwrap(),
+                name: "DR-40X".into(),
+                power: PowerOutcome::Done
+            }
+        );
+        // Unmounted first, and only then is the drive powered off (the disk, not the partition,
+        // and the medium that was ejected).
+        assert_eq!(
+            rig.mounts.hardware().log(),
+            ["list", "unmount sda1", "power_off sda 1"]
+        );
+    }
+
+    #[test]
+    fn an_eject_of_one_partition_of_a_drive_with_two_leaves_the_drive_on_without_a_call() {
+        let rig = rig();
+        let _card = plugged_card(&rig);
+        // A second partition on the same drive.
+        {
+            let mut state = rig.mounts.hardware().state.lock().unwrap();
+            let name = |t: &str| KernelName::new(t).unwrap();
+            let mut second = state.devices[0].clone();
+            second.device = name("sda2");
+            second.label = Some(removable_media::VolumeLabel::new("OTHER"));
+            state.devices.push(second);
+            state
+                .disks
+                .get_mut(&name("sda"))
+                .unwrap()
+                .1
+                .push(name("sda2"));
+            state.cards.insert(name("sda2"), _card.path().to_path_buf());
+        }
+        rig.poll();
+        rig.mounts.hardware().clear_log();
+        let DevicesResponse::Ejected { power, .. } = eject(&rig, "DR-40X") else {
+            panic!("expected Ejected");
+        };
+        assert!(matches!(power, PowerOutcome::Skipped { .. }), "{power:?}");
+        assert!(
+            !rig.mounts
+                .hardware()
+                .log()
+                .iter()
+                .any(|l| l.starts_with("power_off")),
+            "{:?}",
+            rig.mounts.hardware().log()
+        );
+        // Both together, the drive is powered off.
+        let DevicesResponse::Ejected { power, .. } = eject(&rig, "sda") else {
+            panic!("expected Ejected");
+        };
+        assert_eq!(power, PowerOutcome::Done);
+    }
+
+    #[test]
+    fn a_drive_the_admin_service_leaves_on_the_bus_is_ejected_and_says_why_it_was_skipped() {
+        let rig = rig();
+        let _card = plugged_card(&rig);
+        rig.mounts.hardware().state.lock().unwrap().skip_power_off =
+            Some("sda is a card reader".into());
+        assert_eq!(
+            eject(&rig, "sda1"),
+            DevicesResponse::Ejected {
+                device: KernelName::new("sda1").unwrap(),
+                name: "DR-40X".into(),
+                power: PowerOutcome::Skipped {
+                    reason: "sda is a card reader".into()
+                }
+            }
+        );
+    }
+
+    #[test]
+    fn a_drive_with_no_medium_number_is_ejected_without_a_power_off_call_and_says_why() {
+        let rig = rig();
+        let card = recorder_card();
+        rig.mounts.hardware().plug(
+            "sda",
+            "sda1",
+            Some("DR-40X"),
+            Filesystem::Exfat,
+            card.path(),
+        );
+        {
+            let mut state = rig.mounts.hardware().state.lock().unwrap();
+            for (_, _, seq) in state.disks.values_mut() {
+                *seq = None;
+            }
+            for device in state.devices.iter_mut() {
+                device.diskseq = None;
+            }
+        }
+        rig.poll();
+        rig.mounts.hardware().clear_log();
+        let DevicesResponse::Ejected { power, .. } = eject(&rig, "DR-40X") else {
+            panic!("expected Ejected");
+        };
+        assert_eq!(
+            power,
+            PowerOutcome::Skipped {
+                reason: "the kernel reports no medium number for the drive".into()
+            }
+        );
+        assert!(
+            !rig.mounts
+                .hardware()
+                .log()
+                .iter()
+                .any(|l| l.starts_with("power_off")),
+            "{:?}",
+            rig.mounts.hardware().log()
+        );
+    }
+
+    #[test]
+    fn an_eject_that_cannot_ask_the_admin_service_fails_with_its_words_and_powers_nothing_off() {
+        let rig = rig();
+        let _card = plugged_card(&rig);
+        rig.mounts.hardware().state.lock().unwrap().fail_list = true;
+        rig.mounts.hardware().clear_log();
+        assert_eq!(
+            eject(&rig, "DR-40X"),
+            DevicesResponse::Error {
+                error: DevicesError::EjectFailed {
+                    device: KernelName::new("sda1").unwrap(),
+                    message: "admin is down".into()
+                }
+            }
+        );
+        assert_eq!(rig.mounts.hardware().log(), ["list"]);
+    }
+
+    #[test]
+    fn an_eject_whose_power_off_fails_is_still_an_eject_and_says_it_was_not_powered_off() {
+        let rig = rig();
+        let _card = plugged_card(&rig);
+        rig.mounts.hardware().leave_mounted("sda1");
+        rig.mounts.hardware().state.lock().unwrap().fail_power_off = true;
+        assert_eq!(
+            eject(&rig, "DR-40X"),
+            DevicesResponse::Ejected {
+                device: KernelName::new("sda1").unwrap(),
+                name: "DR-40X".into(),
+                power: PowerOutcome::Failed
+            }
+        );
+        // It was unmounted, and it is still ejected: not mounted again.
+        assert_eq!(
+            rig.mounts.hardware().log().last().map(String::as_str),
+            Some("power_off sda 1")
+        );
+        let sda1 = KernelName::new("sda1").unwrap();
+        assert!(matches!(
+            rig.mounts.lease(&sda1, rig.table.diskseq(&sda1)).err(),
+            Some(MountError::Ejected { .. })
+        ));
+    }
+
+    #[test]
+    fn a_drive_that_is_powered_off_vanishes_cleanly_and_comes_back_when_plugged_in_again() {
+        let rig = rig();
+        let card = plugged_card(&rig);
+        let sda1 = KernelName::new("sda1").unwrap();
+        let seq = rig.table.diskseq(&sda1);
+        // One poller for the whole story, as the service has: it remembers what it saw.
+        let mut poller = Poller::new(
+            Arc::clone(&rig.mounts),
+            rig.table.clone(),
+            Duration::from_secs(2),
+        );
+        poller.tick(Duration::ZERO);
+        assert!(matches!(
+            eject(&rig, "sda1"),
+            DevicesResponse::Ejected {
+                power: PowerOutcome::Done,
+                ..
+            }
+        ));
+        // The kernel takes the device away after the write: the poller sees it go.
+        rig.mounts.hardware().unplug("sda");
+        poller.tick(Duration::from_secs(2));
+        assert_eq!(rig.table.entries(), vec![]);
+        assert_eq!(
+            eject(&rig, "sda1"),
+            DevicesResponse::Error {
+                error: DevicesError::NotFound {
+                    device: reference("sda1")
+                }
+            }
+        );
+        // What was ejected is forgotten with the drive: plugged in again, it is leased again.
+        rig.mounts.hardware().plug(
+            "sda",
+            "sda1",
+            Some("DR-40X"),
+            Filesystem::Exfat,
+            card.path(),
+        );
+        poller.tick(Duration::from_secs(4));
+        assert!(rig.mounts.lease(&sda1, seq).is_ok());
+        assert_eq!(rig.table.entries().len(), 1);
+    }
+
+    #[test]
+    fn an_eject_of_a_medium_that_is_not_mounted_unmounts_nothing_and_is_still_safe() {
+        let rig = rig();
+        let _card = plugged_card(&rig);
+        rig.mounts.hardware().clear_log();
+        assert!(matches!(
+            eject(&rig, "sda1"),
+            DevicesResponse::Ejected { .. }
+        ));
+        // Nothing to unmount, and still powered off: an eject ends in a dark light.
+        assert_eq!(rig.mounts.hardware().log(), ["list", "power_off sda 1"]);
+    }
+
+    #[test]
+    fn an_eject_of_an_unknown_device_is_not_found() {
+        let rig = rig();
+        assert_eq!(
+            eject(&rig, "nothing"),
+            DevicesResponse::Error {
+                error: DevicesError::NotFound {
+                    device: reference("nothing")
+                }
+            }
+        );
+    }
+
+    #[test]
+    fn an_eject_while_a_job_will_not_let_go_is_busy_and_nothing_is_unmounted() {
+        let rig = rig();
+        let _card = plugged_card(&rig);
+        rig.mounts.hardware().leave_mounted("sda1");
+        rig.mounts.hardware().clear_log();
+        // an import of the card that is in a step that cannot be interrupted
+        let _running = rig
+            .control
+            .begin(&KernelName::new("sda").unwrap())
+            .expect("no import ran");
+        assert_eq!(
+            eject(&rig, "sda1"),
+            DevicesResponse::Error {
+                error: DevicesError::Busy {
+                    device: KernelName::new("sda1").unwrap(),
+                    what: "an import of a recorder's card".into()
+                }
+            }
+        );
+        assert_eq!(rig.mounts.hardware().log(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_whole_drive_can_be_ejected_by_its_kernel_name() {
+        let rig = rig();
+        let _card = plugged_card(&rig);
+        rig.mounts.hardware().leave_mounted("sda1");
+        rig.mounts.hardware().clear_log();
+        assert_eq!(
+            eject(&rig, "sda"),
+            DevicesResponse::Ejected {
+                device: KernelName::new("sda").unwrap(),
+                name: "DR-40X".into(),
+                power: PowerOutcome::Done
+            }
+        );
+        assert_eq!(
+            rig.mounts.hardware().log(),
+            ["list", "unmount sda1", "power_off sda 1"]
+        );
+    }
+
+    #[test]
+    fn an_unmount_the_admin_service_finds_busy_is_busy_not_a_failure() {
+        let rig = rig();
+        let _card = plugged_card(&rig);
+        rig.mounts.hardware().leave_mounted("sda1");
+        rig.mounts
+            .hardware()
+            .state
+            .lock()
+            .unwrap()
+            .fail_unmount_request = true;
+        assert_eq!(
+            eject(&rig, "sda1"),
+            DevicesResponse::Error {
+                error: DevicesError::Busy {
+                    device: KernelName::new("sda1").unwrap(),
+                    what: "something that still uses the medium".into()
+                }
+            }
+        );
+    }
+
+    #[test]
+    fn an_ejected_medium_is_not_mounted_again_until_it_is_out_and_in_again() {
+        let rig = rig();
+        let _card = plugged_card(&rig);
+        let sda1 = KernelName::new("sda1").unwrap();
+        let seq = rig.table.diskseq(&sda1);
+        assert!(matches!(
+            eject(&rig, "sda1"),
+            DevicesResponse::Ejected { .. }
+        ));
+        rig.mounts.hardware().clear_log();
+        // a status request, a plan: neither mounts what the person was told is safe to unplug
+        assert!(matches!(
+            rig.mounts.lease(&sda1, seq).err(),
+            Some(MountError::Ejected { .. })
+        ));
+        assert!(matches!(
+            rig.mounts.lease_for_import(&sda1, seq).err(),
+            Some(MountError::Ejected { .. })
+        ));
+        assert_eq!(rig.mounts.hardware().log(), Vec::<String>::new());
+        // the poll thread sees the medium come in again: it may be leased
+        rig.poll();
+        assert!(rig.mounts.lease(&sda1, seq).is_ok());
+    }
+
+    #[test]
+    fn a_listed_medium_says_it_is_ejected_until_it_is_out_and_in_again() {
+        let rig = rig();
+        let _card = plugged_card(&rig);
+        let listed = |rig: &Rig| {
+            let DevicesResponse::Devices { devices } = rig.devices(DevicesRequest::ListDevices)
+            else {
+                panic!("expected Devices");
+            };
+            devices.iter().map(|e| e.ejected).collect::<Vec<_>>()
+        };
+        assert_eq!(listed(&rig), [false]);
+        assert!(matches!(
+            eject(&rig, "sda1"),
+            DevicesResponse::Ejected { .. }
+        ));
+        assert_eq!(listed(&rig), [true]);
+        // the poll thread sees the medium come in again
+        rig.poll();
+        assert_eq!(listed(&rig), [false]);
+    }
+
+    #[test]
+    fn an_eject_while_something_still_reads_the_medium_is_busy() {
+        let rig = rig();
+        let _card = plugged_card(&rig);
+        rig.mounts.hardware().leave_mounted("sda1");
+        let lease = rig
+            .mounts
+            .lease(
+                &KernelName::new("sda1").unwrap(),
+                rig.table.diskseq(&KernelName::new("sda1").unwrap()),
+            )
+            .unwrap();
+        rig.mounts.hardware().clear_log();
+        assert!(matches!(
+            eject(&rig, "sda1"),
+            DevicesResponse::Error {
+                error: DevicesError::Busy { .. }
+            }
+        ));
+        assert_eq!(rig.mounts.hardware().log(), Vec::<String>::new());
+        drop(lease);
+        assert!(matches!(
+            eject(&rig, "sda1"),
+            DevicesResponse::Ejected { .. }
+        ));
+    }
+
+    #[test]
+    fn the_drive_import_is_answered_over_the_wire_and_is_idle_until_a_plan_is_asked_for() {
+        use usb_protocol::{ImportRefusal, ImportRequest, ImportResponse};
+        let rig = rig();
+        let import = |request: ImportRequest| match rig.ask(&SourceRequest::Import(request)) {
+            SourceResponse::Import(response) => response,
+            other => panic!("expected Import, got {other:?}"),
+        };
+        let nothing = ImportResponse::Status {
+            status: None,
+            lines: vec![],
+        };
+        assert_eq!(import(ImportRequest::Status), nothing);
+        assert_eq!(import(ImportRequest::Cancel), nothing);
+        // A drive that is not attached is a refusal that says so, not a dropped request.
+        assert!(matches!(
+            import(ImportRequest::Plan {
+                device: reference("nothing")
+            }),
+            ImportResponse::Refused {
+                error: ImportRefusal::Device { .. }
+            }
+        ));
     }
 
     fn recordings(rig: &Rig, request: RecordingsRequest) -> RecordingsResponse {
@@ -783,6 +1365,27 @@ mod tests {
                 status: ImportStatus::Idle
             }
         );
+    }
+
+    #[test]
+    fn the_polls_of_the_console_are_answered_from_memory_and_touch_no_hardware() {
+        // ADR-049 section 3.1: the drives entry asks `ListDevices` every 10 s (2 s while busy)
+        // and the import `Status`. Neither may spawn, mount or read the medium.
+        use usb_protocol::ImportRequest;
+        let rig = rig();
+        let _card = plugged_card(&rig);
+        rig.mounts.hardware().clear_log();
+        for _ in 0..5 {
+            assert!(matches!(
+                rig.devices(DevicesRequest::ListDevices),
+                DevicesResponse::Devices { devices } if devices.len() == 1
+            ));
+            assert!(matches!(
+                rig.ask(&SourceRequest::Import(ImportRequest::Status)),
+                SourceResponse::Import(_)
+            ));
+        }
+        assert_eq!(rig.mounts.hardware().log(), Vec::<String>::new());
     }
 
     #[test]

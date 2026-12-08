@@ -3,7 +3,10 @@
 use crate::ctx::{Ctx, FactsFlag, Globals, LibrarySocket, NodeFlag, PlaybackSocket, SourcesDir};
 use bpaf::Parser as _;
 use hicli::Stop;
-use library_ipc_client::{ContentHash, TrackInfo};
+use library_ipc_client::{
+    ContentHash, DedupScanReport, IdentityBackfillProgress, IdentityBackfillScope,
+    IdentityBackfillStart, IdentityBackfillStatus, TrackInfo,
+};
 use source_protocol::{
     Capability, SourceDescription, SourceName, SourceRequest, SourceResponse, DESCRIBE_PROTO,
 };
@@ -393,6 +396,59 @@ pub(crate) fn fake_source_answering(
 /// A command as the fake playback records it.
 pub(crate) fn recorded(command: &mdma_client::Command) -> serde_json::Value {
     serde_json::to_value(command).expect("a command as JSON")
+}
+
+/// A scripted library for `identity backfill` and `dedup --deep`: each request takes
+/// its next answer from a queue (an empty queue is a test bug and panics), and is
+/// recorded in `calls`.
+#[derive(Default)]
+pub(crate) struct FakeLibrary {
+    pub(crate) starts: std::cell::RefCell<std::collections::VecDeque<IdentityBackfillStart>>,
+    pub(crate) statuses:
+        std::cell::RefCell<std::collections::VecDeque<Result<IdentityBackfillStatus, String>>>,
+    pub(crate) scans: std::cell::RefCell<std::collections::VecDeque<DedupScanReport>>,
+    pub(crate) calls: std::cell::RefCell<Vec<String>>,
+}
+
+impl crate::backfill::BackfillPort for FakeLibrary {
+    type Error = String;
+    fn identity_backfill(
+        &self,
+        scope: IdentityBackfillScope,
+    ) -> Result<IdentityBackfillStart, String> {
+        self.calls
+            .borrow_mut()
+            .push(format!("backfill pcm={}", scope.include_pcm));
+        Ok(self.starts.borrow_mut().pop_front().expect("a start"))
+    }
+    fn identity_backfill_status(&self) -> Result<IdentityBackfillStatus, String> {
+        self.calls.borrow_mut().push("status".into());
+        self.statuses.borrow_mut().pop_front().expect("a status")
+    }
+    fn dedup_scan(&self, apply: bool) -> Result<DedupScanReport, String> {
+        self.calls.borrow_mut().push(format!("scan apply={apply}"));
+        Ok(self.scans.borrow_mut().pop_front().expect("a scan"))
+    }
+}
+
+/// Progress of a run with `total` tracks of which `done` are done and `failed` failed.
+pub(crate) fn progress(
+    include_pcm: bool,
+    total: usize,
+    done: usize,
+    failed: usize,
+) -> IdentityBackfillProgress {
+    IdentityBackfillProgress {
+        scope: IdentityBackfillScope {
+            include_pcm,
+            include_duration: false,
+        },
+        total,
+        done,
+        failed,
+        skipped: 0,
+        last_error: (failed > 0).then(|| "boom".to_owned()),
+    }
 }
 
 /// A track with only its content hash set: everything optional is `None`,

@@ -7,6 +7,16 @@ Accepted, 2026-11-20 (Joakim decided). Implemented on develop (merged 2026-11-21
 - **Builds on:** ADR-003 (ContentHash entity key), ADR-004 (redeploy together), ADR-010 (AudioHash), ADR-012 (PcmHash), ADR-013 (duplicate merges).
 - **Related:** ADR-034 (POPM rating stays in the `aiff` block until mapped), ADR-036 (waveforms).
 
+## Amendment, 2026-12-07: WAV is stored as FLAC too (Joakim decided)
+
+"Everything lossless should be stored as FLAC." The policy is one predicate, `AudioFormat::stores_as_flac()` (`components/audio_format`), true for AIFF and WAV. Ingest (`ingest_file_reporting`) and the startup recovery of pending conversions (`recover_conversions`) ask only that predicate; no other format check decides conversion.
+
+- **Decision 1** covers WAV: a WAV that passes the acceptance check (5) is stored as a FLAC blob, otherwise as a WAV blob, unchanged. It uses the same worker, checks 5.1 to 5.4, refusal codes and warning as AIFF. The encoder keeps the non-audio RIFF chunks in the FLAC APPLICATION block `riff` (as it keeps `aiff` for AIFF), and `flac -d --keep-foreign-metadata` rebuilds the WAV byte for byte.
+- **Still refused, so stored as WAV:** float WAV, WAVE_FORMAT_EXTENSIBLE with a non-PCM subformat or fewer valid bits than its container, containers over 4 bytes, and truncated or unreadable files. RF64 is not ingestible (PcmHash and the sniffer do not read it). The encoder's tests pin these refusals.
+- **"A refusal is final"** (decision 5 and the AIFF-C notes) now means final at ingest only. A later reconvert (ADR-051, planned) retries it, for instance with a newer libFLAC.
+- **Not affected:** the recordings layer (ADR-039: `mdma-usb`, capture, `wav_parts`) keeps its WAV parts as they are; this is the owned-library ingest only.
+- Where the text above says AIFF about the conversion path, read "AIFF or WAV".
+
 ## Context
 
 - **AIFF matters to the first end user, whose library is AIFF.** AIFF is export-only today:
@@ -38,7 +48,7 @@ Accepted, 2026-11-20 (Joakim decided). Implemented on develop (merged 2026-11-21
    - It uses libFLAC: `flac -8 --keep-foreign-metadata`. (`--verify` was dropped on 2026-12-02, see the note at the end of decision 5.)
    - Every non-audio AIFF chunk is stored verbatim in the FLAC APPLICATION block `aiff`.
    - `mdma-library` depends on `flac`, version 1.5 or newer (was 1.4; raised 2026-12-02 for `-j N`, see ADR-039 §5.7, which also says when the encoder uses more than one thread).
-3. **Tags for tools.** Vorbis comments and all PICTURE blocks are written with lofty from the AIFF's tag. They are a view for tools: cover extraction, export, rekordbox. The lossless record is the `aiff` block.
+3. **Tags for tools.** Vorbis comments and all PICTURE blocks are written with lofty from the AIFF's tag. They are a view for tools: cover extraction, export, rekordbox. The lossless record is the `aiff` block. The Vorbis comments are written from the same mapping table (the `tag_vocabulary` component) that the tag facts are read through: a field the source's tags state, under whatever key (an ID3v2 frame, a `TXXX` description in any case, an MP4 atom), is written under its one canonical Vorbis name, which the fact reader finds again. So check 5.4 compares like with like, and a field the reader maps can no longer be missing from the view. The standard name fields (title, artist, album, track, disc, year, genre) are not in the table: they still come from the file's chosen tag only, not from its other tags (a follow-up).
 4. **Where facts come from.** `generate_facts` is split into `tag_facts`, `file_facts` and `name_facts`.
    - **Tag facts** (`tag_facts`) come from the source AIFF, read before conversion. They are only what the tags state: title, artist, album, track and disc numbers, year, BPM, key, genre, comment, catalog and encoder fields. They carry the content source.
    - **File facts** (`file_facts`) come from the stored blob. They are FilePath, AddedAt, Format, FileSizeBytes, BitDepth, Channels, SampleRate, DurationSeconds and DurationMs, Bitrate and HasAlbumArt. They carry the library source. HasAlbumArt is file-side because after conversion it describes the FLAC's PICTURE blocks.

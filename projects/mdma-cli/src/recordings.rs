@@ -186,15 +186,20 @@ impl Pace {
     /// Starts the clock, and makes Ctrl-C let go of the command instead of ending it without a
     /// word.
     pub(crate) fn new() -> Self {
+        Self::arm_interrupt();
+        Self {
+            started: Instant::now(),
+        }
+    }
+
+    /// Make Ctrl-C set the flag [`Sleeper::sleep`] looks at, instead of ending the command.
+    pub(crate) fn arm_interrupt() {
         // SAFETY: the handler only stores to an atomic, which is async-signal-safe.
         unsafe {
             libc::signal(
                 libc::SIGINT,
                 on_interrupt as *const () as libc::sighandler_t,
             );
-        }
-        Self {
-            started: Instant::now(),
         }
     }
 
@@ -225,6 +230,10 @@ impl Sleeper for Pace {
             std::thread::sleep(NAP);
         }
         !INTERRUPTED.load(Ordering::SeqCst)
+    }
+
+    fn acknowledge(&mut self) {
+        INTERRUPTED.store(false, Ordering::SeqCst);
     }
 }
 

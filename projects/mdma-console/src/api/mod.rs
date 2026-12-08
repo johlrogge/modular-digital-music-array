@@ -17,7 +17,6 @@ use serde::Serialize;
 use std::sync::Arc;
 
 pub mod bin;
-pub mod capture;
 pub mod energy;
 pub mod inbox;
 pub mod library;
@@ -25,6 +24,9 @@ pub mod marks;
 pub mod player;
 pub mod playlists;
 pub mod recordings;
+pub mod refusal;
+pub use refusal::refusal_status;
+pub mod source_request;
 pub mod sources;
 pub mod system;
 pub mod timeline;
@@ -55,6 +57,11 @@ pub fn routes() -> Router<Arc<AppState>> {
         )
         // Generic source routes (ADR-038 §6.5), guarded by the source's description. The
         // `/api/bandcamp/...` routes below and `/bandcamp/...` call into the same handlers.
+        // The generic forwarder for console extensions (ADR-049 §7.1).
+        .route(
+            "/api/source-request",
+            post(source_request::forward).layer(DefaultBodyLimit::max(source_request::BODY_LIMIT)),
+        )
         .route("/api/sources", get(sources::list))
         .route("/api/sources/:name/queue", get(sources::queue))
         .route("/api/sources/:name/sync", post(sources::sync))
@@ -133,11 +140,6 @@ pub fn routes() -> Router<Arc<AppState>> {
         // Listening without exporting: the parts to play, and each part's take with `Range`.
         .route("/api/recordings/:id/listen", get(recordings::listen))
         .route("/api/recordings/:id/parts/:n", get(recordings::part))
-        // Recording a live input on the node, through its capture source (#177, ADR-044).
-        .route("/api/capture", get(capture::status))
-        .route("/api/capture/inputs", get(capture::inputs))
-        .route("/api/capture/start", post(capture::start))
-        .route("/api/capture/stop", post(capture::stop))
         .route("/api/inbox", get(system::inbox))
         .route("/api/inbox/delete", post(inbox::delete))
         .route("/api/inbox/ingest", post(inbox::ingest))
@@ -287,28 +289,9 @@ pub fn source_request_failure_status(error: &gateway_client::SourceRequestError)
     }
 }
 
-/// The one policy for a source that refused a request, shared by every source route:
-/// - not authenticated: 401; a job that is running, or a playlist that is not linked: 409;
-/// - rate limited: 429; no such item: 404;
-/// - a request the source cannot use (`InvalidRequest`): 422;
-/// - a source that failed (sync, download, check, internal) or does not support the request: 502.
+/// A `SourceError`'s refusal kind, by [`refusal_status`]: the one policy for every source route.
 pub fn source_failure_status(error: &source_protocol::SourceError) -> StatusCode {
-    use source_protocol::SourceError as E;
-    match error {
-        E::NotAuthenticated { .. } => StatusCode::UNAUTHORIZED,
-        E::ImportInProgress { .. }
-        | E::CheckInProgress { .. }
-        | E::SyncInProgress { .. }
-        | E::PlaylistNotLinked { .. } => StatusCode::CONFLICT,
-        E::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
-        E::ItemNotFound { .. } => StatusCode::NOT_FOUND,
-        E::InvalidRequest { .. } => StatusCode::UNPROCESSABLE_ENTITY,
-        E::SyncFailed { .. }
-        | E::DownloadFailed { .. }
-        | E::Internal { .. }
-        | E::CheckFailed { .. }
-        | E::Unsupported { .. } => StatusCode::BAD_GATEWAY,
-    }
+    refusal_status(error.refusal().kind)
 }
 
 /// A playback or library call that failed; each is classified by its own policy.
@@ -463,7 +446,8 @@ pub fn library_backend(state: &AppState) -> Result<LibraryBackend, Reply> {
 /// The one policy for a library call that failed, shared by every route:
 /// - transport (the gateway or library cannot be reached): 503;
 /// - no such playlist, bin entry or recording, or a layer that is not installed: 404;
-/// - a playlist that already exists: 409;
+/// - a playlist that already exists, or a track holding a fact from a newer mdma that a
+///   merge cannot retire (the state of the node conflicts with the request): 409;
 /// - input the library refused (an unknown or ambiguous hash, ...): 422;
 /// - anything else (`InvalidRequest` from an old node, `Internal`): 502.
 ///
@@ -488,7 +472,9 @@ pub fn library_failure_status(error: &ClientError) -> StatusCode {
             | ProtocolError::ServiceFactsToOwnedLayer
             | ProtocolError::RecordingOutsideRecordings { .. },
         ) => StatusCode::UNPROCESSABLE_ENTITY,
-        ClientError::Protocol(ProtocolError::PlaylistAlreadyExists { .. }) => StatusCode::CONFLICT,
+        ClientError::Protocol(
+            ProtocolError::PlaylistAlreadyExists { .. } | ProtocolError::FactKindTooNew { .. },
+        ) => StatusCode::CONFLICT,
         ClientError::Protocol(
             ProtocolError::IngestionFailed { .. }
             | ProtocolError::Internal { .. }

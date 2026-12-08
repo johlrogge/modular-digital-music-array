@@ -675,7 +675,7 @@ dependencies = [
 
 [[package]]
 name = "audio-fixtures"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
  "lofty",
  "pretty_assertions",
@@ -684,11 +684,11 @@ dependencies = [
 
 [[package]]
 name = "audio-format"
-version = "0.55.0"
+version = "0.56.0"
 
 [[package]]
 name = "audio-hash"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
  "audio-fixtures",
  "audio-format",
@@ -711,6 +711,7 @@ dependencies = [
  "lofty",
  "pretty_assertions",
  "rstest",
+ "tag-vocabulary",
  "tempfile",
  "thiserror 1.0.69",
 ]
@@ -828,7 +829,7 @@ dependencies = [
 
 [[package]]
 name = "background-priority"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
  "libc",
  "tracing",
@@ -904,7 +905,7 @@ dependencies = [
 
 [[package]]
 name = "bevy-app"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
  "bevy",
  "bevy_egui",
@@ -2523,7 +2524,7 @@ dependencies = [
 
 [[package]]
 name = "boot-health"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
  "pretty_assertions",
  "serde",
@@ -2710,7 +2711,7 @@ dependencies = [
 
 [[package]]
 name = "capture-input"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
  "capture-protocol",
  "capture-session",
@@ -2719,7 +2720,7 @@ dependencies = [
 
 [[package]]
 name = "capture-protocol"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
  "pretty_assertions",
  "serde",
@@ -2730,7 +2731,7 @@ dependencies = [
 
 [[package]]
 name = "capture-session"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
  "capture-protocol",
  "chrono",
@@ -2743,6 +2744,17 @@ dependencies = [
  "storage_primitives",
  "tempfile",
  "wav-parts",
+]
+
+[[package]]
+name = "capture-view"
+version = "0.56.0"
+dependencies = [
+ "capture-protocol",
+ "pretty_assertions",
+ "serde",
+ "serde_json",
+ "storage_primitives",
 ]
 
 [[package]]
@@ -2776,6 +2788,14 @@ dependencies = [
  "jobserver",
  "libc",
  "shlex",
+]
+
+[[package]]
+name = "cdj-media"
+version = "0.1.2"
+source = "git+https://github.com/johlrogge/cdj-media?tag=0.1.2#b8d4f71149afbd7ce4de3f2ca54ac1291890c5a4"
+dependencies = [
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -2947,7 +2967,7 @@ checksum = "4bfbf56724aa9eca8afa4fcfadeb479e722935bb2a0900c2d37e0cc477af0688"
 
 [[package]]
 name = "cli-base"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
  "color-eyre",
  "libc",
@@ -2955,7 +2975,7 @@ dependencies = [
 
 [[package]]
 name = "client-facts"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
  "acid-protocol",
  "color-eyre",
@@ -3121,6 +3141,19 @@ dependencies = [
  "once_cell",
  "unicode-width 0.2.0",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "console-extension"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "pretty_assertions",
+ "serde",
+ "serde_json",
+ "source-protocol",
+ "tempfile",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -3317,7 +3350,7 @@ source = "git+https://github.com/johlrogge/corsett.git?rev=bf16c1aa2e8d6ba1f833e
 
 [[package]]
 name = "cover-store"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
  "audio-hash",
  "libc",
@@ -3754,7 +3787,7 @@ dependencies = [
 
 [[package]]
 name = "device-registry"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
  "pretty_assertions",
  "private-file",
@@ -3841,7 +3874,7 @@ checksum = "c9c272297e804878a2a4b707cfcfc6d2328b5bb936944613b4fdf2b9269afdfd"
 
 [[package]]
 name = "dj-workspace"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
  "bevy-app",
  "clap",
@@ -5348,6 +5381,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -5775,6 +5810,7 @@ dependencies = [
  "audio-hash",
  "audio-metadata",
  "chrono",
+ "lofty",
  "music-facts",
  "music-primitives",
  "pathdiff",
@@ -5831,6 +5867,22 @@ dependencies = [
  "serde_json",
  "stainless-facts",
  "uuid",
+]
+
+[[package]]
+name = "library-scan"
+version = "0.1.0"
+dependencies = [
+ "audio-hash",
+ "inbox-utils",
+ "libc",
+ "library-ipc-client",
+ "pretty_assertions",
+ "serde",
+ "serde_json",
+ "storage_primitives",
+ "tempfile",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -6035,7 +6087,7 @@ checksum = "5e5032e24019045c762d3c0f28f5b6b8bbf38563a65908389bf7978758920897"
 
 [[package]]
 name = "lossless-encoder"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
  "audio-fixtures",
  "audio-hash",
@@ -6144,7 +6196,7 @@ dependencies = [
 
 [[package]]
 name = "mdma-acid"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
  "acid-service",
  "clap",
@@ -6158,7 +6210,7 @@ dependencies = [
 
 [[package]]
 name = "mdma-admin"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
  "admin-ipc-protocol",
  "boot-health",
@@ -6181,7 +6233,7 @@ dependencies = [
 
 [[package]]
 name = "mdma-audio"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
  "clap",
  "color-eyre",
@@ -6202,7 +6254,7 @@ dependencies = [
 
 [[package]]
 name = "mdma-bandcamp"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
  "bandcamp-api",
  "chrono",
@@ -6262,7 +6314,7 @@ dependencies = [
 
 [[package]]
 name = "mdma-beacon"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
  "askama",
  "async-stream",
@@ -6295,18 +6347,21 @@ dependencies = [
 
 [[package]]
 name = "mdma-capture"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
  "capture-input",
  "capture-protocol",
  "capture-session",
+ "capture-view",
  "chrono",
  "clap",
  "color-eyre",
+ "console-extension",
  "nng",
  "nng-transport",
  "pretty_assertions",
  "recordings-protocol",
+ "serde",
  "serde_json",
  "service",
  "source-protocol",
@@ -6319,8 +6374,10 @@ dependencies = [
 
 [[package]]
 name = "mdma-cli"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
+ "audio-fixtures",
+ "audio-hash",
  "audio-metadata",
  "audio-transcoder",
  "bpaf",
@@ -6340,6 +6397,7 @@ dependencies = [
  "inbox-utils",
  "libc",
  "library-ipc-client",
+ "library-scan",
  "library-search",
  "library-service-stub",
  "mdma-client",
@@ -6348,6 +6406,7 @@ dependencies = [
  "nng",
  "nng-transport",
  "node-discovery",
+ "pioneer-export",
  "playlist-import",
  "pretty_assertions",
  "private-file",
@@ -6372,7 +6431,10 @@ dependencies = [
  "track-matcher",
  "unicode-normalization",
  "usb-protocol",
+ "usb-view",
  "uuid",
+ "waveform",
+ "zip",
 ]
 
 [[package]]
@@ -6402,7 +6464,7 @@ dependencies = [
 
 [[package]]
 name = "mdma-console"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
  "admin-ipc-protocol",
  "askama",
@@ -6411,9 +6473,10 @@ dependencies = [
  "audio-metadata",
  "audio-transcoder",
  "axum",
- "capture-protocol",
+ "base64",
  "clap",
  "color-eyre",
+ "console-extension",
  "cover-store",
  "event-protocol",
  "flate2",
@@ -6435,6 +6498,7 @@ dependencies = [
  "rstest",
  "serde",
  "serde_json",
+ "sha2",
  "source-protocol",
  "storage_primitives",
  "tempfile",
@@ -6449,9 +6513,10 @@ dependencies = [
 
 [[package]]
 name = "mdma-gateway"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
  "acid-protocol",
+ "admin-ipc-protocol",
  "clap",
  "color-eyre",
  "event-protocol",
@@ -6470,7 +6535,7 @@ dependencies = [
 
 [[package]]
 name = "mdma-library"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
  "clap",
  "color-eyre",
@@ -6483,7 +6548,7 @@ dependencies = [
 
 [[package]]
 name = "mdma-playback"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
  "acid-client",
  "clap",
@@ -6511,7 +6576,7 @@ dependencies = [
 
 [[package]]
 name = "mdma-tui"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
  "clap",
  "client-facts",
@@ -6539,7 +6604,7 @@ dependencies = [
 
 [[package]]
 name = "mdma-usb"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
  "admin-ipc-protocol",
  "audio-fixtures",
@@ -6551,19 +6616,21 @@ dependencies = [
  "chrono",
  "clap",
  "color-eyre",
+ "console-extension",
  "cover-store",
  "device-registry",
  "libc",
  "library-ipc-client",
  "library-ipc-protocol",
  "library-projection",
+ "library-scan",
  "lossless-encoder",
- "media-client",
  "music-facts",
  "music-primitives",
  "nng",
  "nng-transport",
  "playback-primitives",
+ "playback-probe",
  "pretty_assertions",
  "private-file",
  "recorder-import",
@@ -6576,6 +6643,7 @@ dependencies = [
  "serde",
  "serde_json",
  "service",
+ "sha2",
  "source-protocol",
  "stainless-facts",
  "storage_primitives",
@@ -6585,6 +6653,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "usb-protocol",
+ "usb-view",
  "uuid",
  "wav-parts",
 ]
@@ -7549,7 +7618,7 @@ checksum = "d211803b9b6b570f68772237e415a029d5a50c65d382910b879fb19d3271f94d"
 
 [[package]]
 name = "panel-protocol"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
  "cobs",
  "crc",
@@ -7826,6 +7895,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 
 [[package]]
+name = "pioneer-export"
+version = "0.56.0"
+dependencies = [
+ "audio-fixtures",
+ "audio-hash",
+ "audio-transcoder",
+ "cdj-media",
+ "image",
+ "library-ipc-protocol",
+ "pretty_assertions",
+ "rekordbox-roundtrip",
+ "rstest",
+ "storage_primitives",
+ "tempfile",
+ "thiserror 1.0.69",
+ "waveform",
+]
+
+[[package]]
 name = "piper"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7855,7 +7943,7 @@ dependencies = [
 
 [[package]]
 name = "pipewire-dump"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
  "pretty_assertions",
  "serde",
@@ -7924,8 +8012,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "playback-probe"
+version = "0.56.0"
+dependencies = [
+ "lossless-encoder",
+ "media-client",
+ "nng",
+ "nng-transport",
+ "rstest",
+ "serde_json",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
 name = "playlist-edit"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
  "library-ipc-protocol",
  "library-projection",
@@ -7938,7 +8040,7 @@ dependencies = [
 
 [[package]]
 name = "playlist-import"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
  "library-ipc-client",
  "library-search",
@@ -8116,7 +8218,7 @@ dependencies = [
 
 [[package]]
 name = "private-file"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
  "tempfile",
 ]
@@ -8514,7 +8616,7 @@ dependencies = [
 
 [[package]]
 name = "recorder-import"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
  "audio-fixtures",
  "chrono",
@@ -8532,7 +8634,7 @@ dependencies = [
 
 [[package]]
 name = "recording-render"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
  "audio-fixtures",
  "audio-hash",
@@ -8548,7 +8650,7 @@ dependencies = [
 
 [[package]]
 name = "recordings-facts"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -8565,7 +8667,7 @@ dependencies = [
 
 [[package]]
 name = "recordings-protocol"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
  "audio-transcoder",
  "capture-protocol",
@@ -8584,10 +8686,10 @@ dependencies = [
 
 [[package]]
 name = "recordings-view"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
  "audio-transcoder",
- "capture-protocol",
+ "capture-view",
  "library-ipc-protocol",
  "music-primitives",
  "pretty_assertions",
@@ -8709,7 +8811,7 @@ checksum = "ba39f3699c378cd8970968dcbff9c43159ea4cfbd88d43c00b22f2ef10a435d2"
 
 [[package]]
 name = "removable-media"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
  "pretty_assertions",
  "proptest",
@@ -8772,7 +8874,7 @@ dependencies = [
 
 [[package]]
 name = "retry"
-version = "0.55.0"
+version = "0.56.0"
 
 [[package]]
 name = "ring"
@@ -8827,7 +8929,7 @@ dependencies = [
 
 [[package]]
 name = "rpi-eeprom"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
  "tempfile",
  "thiserror 1.0.69",
@@ -9112,7 +9214,7 @@ checksum = "cd0b0ec5f1c1ca621c432a25813d8d60c88abe6d3e08a3eb9cf37d97a0fe3d73"
 
 [[package]]
 name = "sequence-merge"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
  "proptest",
 ]
@@ -9542,8 +9644,9 @@ dependencies = [
 
 [[package]]
 name = "stainless-facts"
-version = "0.2.0"
-source = "git+https://github.com/johlrogge/stainless_facts?rev=2aa820a808fd5345a1bd59c11d90969bfa84b285#2aa820a808fd5345a1bd59c11d90969bfa84b285"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f28a9be32bd1116cd10ef50376cdad96fad6cb8faad017f80e1c35fd422f8bf1"
 dependencies = [
  "chrono",
  "fs2",
@@ -9996,8 +10099,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "tag-vocabulary"
+version = "0.56.0"
+dependencies = [
+ "audio-fixtures",
+ "lofty",
+ "pretty_assertions",
+ "rstest",
+ "tempfile",
+]
+
+[[package]]
 name = "take-store"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
  "audio-fixtures",
  "audio-hash",
@@ -10741,7 +10855,7 @@ dependencies = [
 
 [[package]]
 name = "usb-protocol"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
  "chrono",
  "pretty_assertions",
@@ -10752,6 +10866,17 @@ dependencies = [
  "serde_json",
  "thiserror 1.0.69",
  "uuid",
+]
+
+[[package]]
+name = "usb-view"
+version = "0.56.0"
+dependencies = [
+ "library-scan",
+ "pretty_assertions",
+ "removable-media",
+ "storage_primitives",
+ "usb-protocol",
 ]
 
 [[package]]
@@ -11001,7 +11126,7 @@ dependencies = [
 
 [[package]]
 name = "wav-parts"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
  "chrono",
  "pretty_assertions",
@@ -11011,6 +11136,13 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "waveform"
+version = "0.56.0"
+dependencies = [
+ "pretty_assertions",
 ]
 
 [[package]]
@@ -11386,7 +11518,7 @@ dependencies = [
 
 [[package]]
 name = "wifi-config"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
  "pbkdf2",
  "proptest",

@@ -14,11 +14,15 @@
 pub mod diff;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fake_sysfs;
+pub mod import_fs;
 pub mod mounts;
+pub mod power_off;
 pub mod sysfs;
 
 pub use diff::{diff, Change};
+pub use import_fs::{mount_type_for, FsRefusal, MountIntent, MountType};
 pub use mounts::{mount_point, parse_mounts, validate_mountable, MountEntry, MountRefusal};
+pub use power_off::{power_off, power_off_paths, PowerOffPaths, PowerOffRefusal};
 pub use sysfs::{scan, snapshot, Roots, Snapshot, UdevFacts};
 
 use serde::{Deserialize, Serialize};
@@ -219,8 +223,9 @@ impl FsUuid {
     }
 }
 
-/// The filesystem of a medium. Only FAT and exFAT are ever mounted; anything else is named so it
-/// can be shown and refused.
+/// The filesystem of a medium. FAT and exFAT are mounted for everything; NTFS and HFS+ only for an
+/// import (see [`mount_type_for`]); anything else is named so it can be shown and refused. NTFS
+/// and HFS+ stay `Other` here: the wire format is unchanged.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Filesystem {
@@ -239,11 +244,12 @@ impl Filesystem {
         }
     }
 
-    /// The type name `mount` takes, for the filesystems that may be mounted at all.
-    pub fn mountable_type(&self) -> Option<&'static str> {
+    /// The driver for the filesystems every mount accepts (FAT and exFAT). Import-only drivers
+    /// are decided by [`mount_type_for`].
+    pub fn mountable_type(&self) -> Option<MountType> {
         match self {
-            Filesystem::Vfat => Some("vfat"),
-            Filesystem::Exfat => Some("exfat"),
+            Filesystem::Vfat => Some(MountType::Vfat),
+            Filesystem::Exfat => Some(MountType::Exfat),
             Filesystem::Other(_) => None,
         }
     }
@@ -407,11 +413,11 @@ mod tests {
     fn only_vfat_and_exfat_are_mountable() {
         assert_eq!(
             Filesystem::from_id_fs_type("exfat").mountable_type(),
-            Some("exfat")
+            Some(MountType::Exfat)
         );
         assert_eq!(
             Filesystem::from_id_fs_type("vfat").mountable_type(),
-            Some("vfat")
+            Some(MountType::Vfat)
         );
         for other in ["ext4", "ntfs", "iso9660", ""] {
             assert_eq!(

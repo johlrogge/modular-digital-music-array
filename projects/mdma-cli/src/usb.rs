@@ -1,12 +1,20 @@
-//! `mdma usb`: the removable media attached to the node, what a recorder's card holds, and
-//! registering a medium.
+//! `mdma usb`: the removable media attached to the node, what a recorder's card holds,
+//! registering a medium, importing the music of a drive, and making a medium safe to unplug.
 //!
-//! `devices` and `show` are read-only. `register` is the one command that changes anything: it
-//! asks the node to register a medium, which writes a marker to a card that has none. The source
-//! is found by what it can do (the `Devices` capability), not by its name.
+//! `devices` and `show` are read-only. `register` writes a marker to a card that has none.
+//! `import` copies a drive's new music into the node's inbox (after a plan, and a yes), holding
+//! the node's one job slot while it runs; it writes nothing to the drive. `eject` stops what runs
+//! on a medium and unmounts it. The source is found by what it can do (the `Devices` capability,
+//! and `Import` for `import`), not by its name.
 
+use crate::args::DryRun;
 use crate::ctx::Ctx;
+use crate::import_view::with_stdout;
+use crate::library::Yes;
+use crate::recordings::Pace;
 use crate::source::{source_call, source_with};
+use crate::stdin::confirm;
+use crate::usb_import::{run_with, SourceNode};
 use chrono::Duration;
 use color_eyre::eyre::eyre;
 use color_eyre::Result;
@@ -15,8 +23,8 @@ use recorder_import::{Chain, RecorderProfile};
 use source_protocol::{Capability, DevicesRequest, DevicesResponse, SourceRequest, SourceResponse};
 use std::time::Duration as StdDuration;
 use usb_protocol::{
-    DeviceDetail, DeviceEntry, DeviceRef, DeviceState, DeviceStatus, DisplayName, Registration,
-    Role,
+    DeviceDetail, DeviceEntry, DeviceRef, DeviceState, DeviceStatus, DisplayName, PowerOutcome,
+    Registration, Role,
 };
 
 /// Listing a card mounts it and reads a header per file: slower than a ping.
@@ -74,10 +82,26 @@ pub(crate) struct RegisterArgs {
     device: DeviceArg,
 }
 
+#[derive(Debug, PartialEq, Arg)]
+pub(crate) struct ImportArgs {
+    dry_run: DryRun,
+    yes: Yes,
+    device: DeviceArg,
+}
+
 /// Ask the source that has the `Devices` capability `request` and read its answer: an error
 /// answer is the failure.
 fn ask(ctx: &Ctx, request: DevicesRequest) -> Result<DevicesResponse> {
-    let (name, source) = source_with(ctx, Capability::Devices, Some(USB_TIMEOUT))?;
+    ask_within(ctx, request, USB_TIMEOUT)
+}
+
+/// How long an eject waits for the node: more than the node's worst case, which is its 10 s of
+/// waiting for a job to let go of the medium and then the admin service's unmount (which flushes).
+const EJECT_TIMEOUT: StdDuration = StdDuration::from_secs(60);
+
+/// [`ask`], waiting up to `timeout` for the answer.
+fn ask_within(ctx: &Ctx, request: DevicesRequest, timeout: StdDuration) -> Result<DevicesResponse> {
+    let (name, source) = source_with(ctx, Capability::Devices, Some(timeout))?;
     let response = source_call(
         &source,
         &name,
@@ -283,6 +307,99 @@ pub(crate) fn register(args: RegisterArgs, ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
+/// What `eject` says when the medium is safe to remove: whether the node also powered the drive
+/// off, left it on the bus on purpose (no fault wording) or could not power it off.
+fn ejected_line(name: &str, power: &PowerOutcome) -> String {
+    match power {
+        PowerOutcome::Done => format!("{name} is ejected and powered off; safe to remove"),
+        PowerOutcome::Skipped { .. } => format!("{name} is ejected; safe to remove"),
+        PowerOutcome::Failed => {
+            format!("{name} is ejected; safe to remove (couldn't power it off)")
+        }
+    }
+}
+
+/// Make a medium safe to unplug
+///
+/// Stops what runs on the medium (an import of its music is cancelled: nothing half-copied stays,
+/// and running the import again continues with a new plan), lets go of every mount, flushes and
+/// unmounts it, then powers the drive off (stopping and disconnecting it). It says "ejected and
+/// powered off; safe to remove"; for a card reader, or a drive with other partitions still
+/// attached, which are left on the bus on purpose, just "ejected; safe to remove"; and when the
+/// power-off did not work, "ejected; safe to remove (couldn't power it off)": the medium is
+/// unmounted in every case. A job that does not stop in time is reported
+/// as busy and nothing is unmounted under it: try again in a moment. Name the medium by its
+/// kernel name or its label.
+///
+/// # Examples
+///
+/// ```sh
+/// mdma usb eject MUSIC
+/// mdma usb eject sda1
+/// ```
+#[hicli::command]
+pub(crate) fn eject(device: DeviceArg, ctx: &Ctx) -> Result<()> {
+    let DeviceArg(device) = device;
+    let DevicesResponse::Ejected { name, power, .. } =
+        ask_within(ctx, DevicesRequest::Eject { device }, EJECT_TIMEOUT)?
+    else {
+        return Err(eyre!("Unexpected response from the devices source"));
+    };
+    println!("{}", ejected_line(&name, &power));
+    Ok(())
+}
+
+/// Import the music of a drive into the library
+///
+/// Plans first and copies nothing: the drive (exFAT, FAT, NTFS or HFS+ and not APFS, which the
+/// node cannot read) is mounted read-only, searched for audio files and every file is hashed, which
+/// reads the whole drive once (a drive imported before is not read again in full). The plan says
+/// what is new, what the library has, and what is left out and why. Then you are asked, and the new
+/// files are copied into the inbox under usb/<label>/ and ingested; AIFF is converted to FLAC in
+/// the background. Nothing is written to the drive. A drive with several partitions imports its
+/// largest data partition (name one, such as sda2, to import another). Ctrl-C stops the import:
+/// nothing half-copied stays, and running the command again continues. Use a powered drive or
+/// hub: a drive the Pi powers can brown it out. The import holds the node's one job slot, so
+/// renders and adoptions wait for it. `mdma usb eject` makes the drive safe to unplug.
+///
+/// # Examples
+///
+/// ```sh
+/// mdma usb import MUSIC --dry-run
+/// mdma usb import MUSIC
+/// mdma usb import sda2 --yes
+/// ```
+#[hicli::command]
+pub(crate) fn import(args: ImportArgs, ctx: &Ctx) -> hicli::Outcome<hicli::Success> {
+    let ImportArgs {
+        dry_run: DryRun(dry_run),
+        yes: Yes(yes),
+        device: DeviceArg(device),
+    } = args;
+    let (name, client) = source_with(ctx, Capability::Import, Some(USB_TIMEOUT))?;
+    let node = SourceNode { client, name };
+    let pace = Pace::new();
+    let mut sleeper = pace;
+    // Ctrl-C is the import's to take while it is followed; at the question it is the person's.
+    let mut question = |prompt: &str| {
+        Pace::release_interrupt();
+        let answer = confirm(prompt);
+        Pace::arm_interrupt();
+        answer
+    };
+    with_stdout(&pace, |out| {
+        run_with(
+            &node,
+            &mut sleeper,
+            out,
+            &mut question,
+            &device,
+            dry_run,
+            yes,
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -313,6 +430,7 @@ mod tests {
                     profile: RecorderProfile::Dr40x,
                 }),
             },
+            ejected: false,
         }
     }
 
@@ -773,6 +891,79 @@ mod tests {
         assert_eq!(
             crate::test_support::failure_text(failed),
             "no attached device is named DR-40X"
+        );
+    }
+
+    #[test]
+    fn eject_asks_the_devices_source_and_says_it_is_safe_to_unplug() {
+        let dir = tempfile::tempdir().unwrap();
+        let received = fake_source(
+            dir.path(),
+            "usb",
+            &[Capability::Devices],
+            SourceResponse::Devices(DevicesResponse::Ejected {
+                device: KernelName::new("sda1").unwrap(),
+                name: "MUSIC".into(),
+                power: PowerOutcome::Done,
+            }),
+        );
+        eject(
+            DeviceArg("MUSIC".parse().unwrap()),
+            &ctx_with_sources(dir.path()),
+        )
+        .unwrap();
+        let request: SourceRequest = serde_json::from_slice(&received.recv().unwrap()).unwrap();
+        let SourceRequest::Devices(request) = request else {
+            panic!("expected a Devices request, got {request:?}");
+        };
+        assert_eq!(
+            request,
+            DevicesRequest::Eject {
+                device: "MUSIC".parse().unwrap()
+            }
+        );
+        assert_eq!(
+            ejected_line("MUSIC", &PowerOutcome::Done),
+            "MUSIC is ejected and powered off; safe to remove"
+        );
+        // Left on the bus on purpose: no fault wording.
+        assert_eq!(
+            ejected_line(
+                "MUSIC",
+                &PowerOutcome::Skipped {
+                    reason: "a card reader".into()
+                }
+            ),
+            "MUSIC is ejected; safe to remove"
+        );
+        assert_eq!(
+            ejected_line("MUSIC", &PowerOutcome::Failed),
+            "MUSIC is ejected; safe to remove (couldn't power it off)"
+        );
+    }
+
+    #[test]
+    fn an_eject_that_is_busy_is_the_failure_with_the_reason_and_the_wait_is_longer_than_the_nodes()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let _received = fake_source(
+            dir.path(),
+            "usb",
+            &[Capability::Devices],
+            SourceResponse::Devices(DevicesResponse::Error {
+                error: usb_protocol::DevicesError::Busy {
+                    device: KernelName::new("sda1").unwrap(),
+                    what: "an import of a drive".into(),
+                },
+            }),
+        );
+        let failed = eject(
+            DeviceArg("sda1".parse().unwrap()),
+            &ctx_with_sources(dir.path()),
+        );
+        assert_eq!(
+            crate::test_support::failure_text(failed),
+            "cannot eject sda1 now: an import of a drive is still running; try again in a moment"
         );
     }
 

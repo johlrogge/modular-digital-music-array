@@ -135,14 +135,51 @@ pub fn unique_path(dir: &Path, filename: &str) -> PathBuf {
     }
 }
 
+/// What an archive may hold: how many entries, and how many bytes the audio in it unpacks
+/// to. An archive is untrusted, and a few KB can claim (and unpack to) terabytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZipLimits {
+    pub max_entries: usize,
+    pub max_bytes: u64,
+}
+
+impl ZipLimits {
+    /// Enough for a whole library in one archive, and not for a bomb.
+    pub const DEFAULT: Self = Self {
+        max_entries: 100_000,
+        max_bytes: 500_000_000_000,
+    };
+}
+
 /// Extract audio files from a ZIP archive to the output directory.
-/// Returns the list of extracted file paths.
+/// Returns the list of extracted file paths. An archive past [`ZipLimits::DEFAULT`] is
+/// refused as `InvalidData`.
 pub fn extract_zip(zip_path: &Path, output_dir: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
+    extract_zip_within(zip_path, output_dir, ZipLimits::DEFAULT)
+}
+
+/// [`extract_zip`] with the limits given. The bytes are counted as they are written, not
+/// as the archive declares them, so a lying header cannot get past.
+pub fn extract_zip_within(
+    zip_path: &Path,
+    output_dir: &Path,
+    limits: ZipLimits,
+) -> Result<Vec<PathBuf>, std::io::Error> {
+    use std::io::Read;
+
+    let too_big = |what: String| std::io::Error::new(std::io::ErrorKind::InvalidData, what);
     let file = std::fs::File::open(zip_path)?;
     let mut archive = zip::ZipArchive::new(file)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    if archive.len() > limits.max_entries {
+        return Err(too_big(format!(
+            "the archive holds more than {} entries",
+            limits.max_entries
+        )));
+    }
 
     let mut extracted = Vec::new();
+    let mut written_total = 0u64;
 
     for i in 0..archive.len() {
         let mut entry = archive
@@ -175,7 +212,17 @@ pub fn extract_zip(zip_path: &Path, output_dir: &Path) -> Result<Vec<PathBuf>, s
 
         // Extract the file
         let mut outfile = std::fs::File::create(&final_path)?;
-        std::io::copy(&mut entry, &mut outfile)?;
+        let room = limits.max_bytes - written_total;
+        let written = std::io::copy(&mut (&mut entry).take(room.saturating_add(1)), &mut outfile)?;
+        if written > room {
+            drop(outfile);
+            let _ = std::fs::remove_file(&final_path);
+            return Err(too_big(format!(
+                "the archive unpacks to more than {} bytes",
+                limits.max_bytes
+            )));
+        }
+        written_total += written;
 
         tracing::info!(
             source = %entry_path.display(),
@@ -328,6 +375,69 @@ mod tests {
         std::fs::write(dir.path().join("track_1.flac"), b"").unwrap();
         let result = unique_path(dir.path(), "track.flac");
         assert_eq!(result, dir.path().join("track_2.flac"));
+    }
+
+    fn zip_of(path: &Path, entries: &[(&str, &[u8])]) {
+        let mut writer = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (name, bytes) in entries {
+            writer.start_file(*name, options).unwrap();
+            writer.write_all(bytes).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    #[test]
+    fn extract_zip_refuses_more_entries_than_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("many.zip");
+        zip_of(
+            &zip_path,
+            &[("a.flac", b"x"), ("b.flac", b"x"), ("c.flac", b"x")],
+        );
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let limits = ZipLimits {
+            max_entries: 2,
+            max_bytes: u64::MAX,
+        };
+        let err = extract_zip_within(&zip_path, &out, limits).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("more than 2 entries"), "{err}");
+        // exactly at the limit is fine
+        let limits = ZipLimits {
+            max_entries: 3,
+            max_bytes: u64::MAX,
+        };
+        assert_eq!(
+            extract_zip_within(&zip_path, &out, limits).unwrap().len(),
+            3
+        );
+    }
+
+    #[test]
+    fn extract_zip_refuses_more_bytes_than_the_limit_and_leaves_no_partial_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("bomb.zip");
+        // compresses to almost nothing, unpacks to 100 KB
+        let big = vec![0u8; 100_000];
+        zip_of(&zip_path, &[("a.flac", &big), ("b.flac", &big)]);
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let limits = ZipLimits {
+            max_entries: 10,
+            max_bytes: 150_000,
+        };
+        let err = extract_zip_within(&zip_path, &out, limits).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("more than 150000 bytes"), "{err}");
+        // what was written before the limit is no more than the limit
+        let written: u64 = std::fs::read_dir(&out)
+            .unwrap()
+            .map(|e| e.unwrap().metadata().unwrap().len())
+            .sum();
+        assert!(written <= 150_000, "{written}");
     }
 
     #[test]

@@ -32,6 +32,44 @@ pub fn test_state(gateway_addr: &str) -> Arc<AppState> {
 
 /// As [`test_state`], with the music library at `music_root`.
 pub fn test_state_in(gateway_addr: &str, music_root: std::path::PathBuf) -> Arc<AppState> {
+    test_state_full(
+        gateway_addr,
+        music_root,
+        std::path::PathBuf::from("/nonexistent/extensions"),
+    )
+}
+
+/// As [`test_state`], with the console extensions in `extensions_dir`.
+pub fn test_state_extensions(
+    gateway_addr: &str,
+    extensions_dir: &std::path::Path,
+) -> Arc<AppState> {
+    test_state_full(
+        gateway_addr,
+        std::path::PathBuf::from("/nonexistent"),
+        extensions_dir.to_path_buf(),
+    )
+}
+
+/// The whole application with its gateway at `gateway_addr` and the console extensions in
+/// `extensions_dir`.
+pub fn test_app_extensions(gateway_addr: &str, extensions_dir: &std::path::Path) -> Router {
+    crate::app(test_state_extensions(gateway_addr, extensions_dir))
+}
+
+/// A source `name` that describes itself with exactly `capabilities`.
+pub fn described_with(name: &str, capabilities: &[Capability]) -> SourceEntry {
+    let mut description = bandcamp_description();
+    description.name = source_name(name);
+    description.capabilities = capabilities.iter().copied().collect();
+    SourceEntry::Described(description)
+}
+
+fn test_state_full(
+    gateway_addr: &str,
+    music_root: std::path::PathBuf,
+    extensions_dir: std::path::PathBuf,
+) -> Arc<AppState> {
     let (tx, _) = tokio::sync::broadcast::channel(4);
     let mut state = AppState::new(
         "ipc:///nonexistent/library.sock".into(),
@@ -39,6 +77,7 @@ pub fn test_state_in(gateway_addr: &str, music_root: std::path::PathBuf) -> Arc<
         SourceName::new("bandcamp").unwrap(),
         tx,
         music_root,
+        extensions_dir,
     );
     state.sources =
         crate::api::sources::SourcesCache::with_miss_refresh_after(TEST_MISS_REFRESH_AFTER);

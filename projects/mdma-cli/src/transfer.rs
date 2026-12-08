@@ -1,4 +1,4 @@
-use crate::args::{ExistingFileArg, OutputDir, StdinDash};
+use crate::args::{DryRun, ExistingFileArg, OutputDir, StdinDash};
 use crate::ctx::Ctx;
 use crate::origins::upload_source;
 use crate::output::success_unless;
@@ -40,6 +40,12 @@ pub(crate) struct UploadArgs {
     )]
     inbox_dir: String,
 
+    #[bpaf(external(DryRun::parser))]
+    dry_run: DryRun,
+
+    #[bpaf(external(ListFiles::parser))]
+    list: ListFiles,
+
     #[bpaf(external(UploadFileArg::parser))]
     file: UploadFileArg,
 }
@@ -48,24 +54,48 @@ pub(crate) struct UploadArgs {
 use inbox_utils::AudioFormat;
 use inbox_utils::Upload;
 
-/// Path to file (audio file or ZIP archive)
+/// With --dry-run, say what would happen to each file, not only how many
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Arg)]
+#[arg(long = "list")]
+pub(crate) struct ListFiles(pub bool);
+
+/// What an upload takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UploadInput {
+    /// A folder, with every folder in it.
+    Folder,
+    /// An audio file or a ZIP archive, by its magic bytes.
+    File(Upload),
+}
+
+/// Folder, audio file or ZIP archive to upload
 #[derive(Debug, Clone, PartialEq, Eq, Arg)]
-#[arg(positional = "FILE", complete = files)]
+#[arg(positional = "PATH", complete = files)]
 pub(crate) struct UploadFileArg {
     pub(crate) path: std::path::PathBuf,
-    /// What the file holds, by its magic bytes.
-    pub(crate) kind: Upload,
+    /// What the path holds.
+    pub(crate) kind: UploadInput,
 }
 
 impl std::str::FromStr for UploadFileArg {
     type Err = &'static str;
 
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        let as_path = std::path::PathBuf::from(s);
+        if as_path.is_dir() {
+            return Ok(Self {
+                path: as_path,
+                kind: UploadInput::Folder,
+            });
+        }
         let ExistingFileArg(path) = s.parse()?;
         let Some(kind) = inbox_utils::detect_file_type(&path) else {
-            return Err("unsupported file type: expected an audio file or a ZIP archive");
+            return Err("unsupported file type: expected a folder, an audio file or a ZIP archive");
         };
-        Ok(Self { path, kind })
+        Ok(Self {
+            path,
+            kind: UploadInput::File(kind),
+        })
     }
 }
 
@@ -158,26 +188,32 @@ impl SshKeyArg {
         let ExistingFileArg(path) = ExistingFileArg::new(expand_tilde_with(s, home))?;
         Ok(Self(path))
     }
+
+    /// The key, once it is to be used: the default is only a path until then.
+    fn require_file(self) -> Result<Self> {
+        if !self.0.is_file() {
+            bail!("ssh key {}: file does not exist", self.0.display());
+        }
+        Ok(self)
+    }
 }
 
-/// `--ssh-key`, from the environment variable `env` or else `default`; the
-/// default is checked like a typed value.
+/// `--ssh-key`, from the environment variable `env` or else `default`. A typed
+/// value is checked here; the default is not (a dry run needs no key), and
+/// [`SshKeyArg::require_file`] checks it when the key is used.
 fn ssh_key_option(env: &'static str, default: &'static str) -> impl Parser<SshKeyArg> {
     long("ssh-key")
         .env(env)
         .help(format!("SSH key for SCP transfer (default: {default})").as_str())
         .argument::<String>("SSH_KEY")
         .complete_shell(bpaf::ShellComp::File { mask: None })
-        .fallback(default.to_string())
-        .parse(move |s| {
-            s.parse::<SshKeyArg>().map_err(|reason| {
-                // The default was not typed, so the error must say which path it is.
-                if s == default {
-                    format!("default ssh key {default}: {reason}")
-                } else {
-                    reason.to_string()
-                }
-            })
+        .optional()
+        .parse(move |typed| match typed {
+            Some(s) => s.parse::<SshKeyArg>().map_err(str::to_string),
+            None => Ok(SshKeyArg(expand_tilde_with(
+                default,
+                std::env::var("HOME").ok().as_deref(),
+            ))),
         })
 }
 
@@ -235,7 +271,21 @@ fn upload_host(ctx: &Ctx) -> Result<String> {
         .ok_or_else(|| eyre!("Upload requires --node or MDMA_NODE to determine the Pi hostname"))
 }
 
-/// Upload a file (audio or ZIP of audio) to the library
+/// Upload a folder, an audio file or a ZIP of audio to the library
+///
+/// With --dry-run, nothing is sent: every audio file is hashed (the hashes are kept
+/// in a cache, never the audio) and the node says which of them it already has. The
+/// summary counts the new files, the ones already there (by content, or converted
+/// from this original), the ones whose audio is there under other tags, and the ones
+/// deleted on the node. Hidden files and folders are skipped. Uploading a folder
+/// arrives in the next version; a single file or ZIP still goes by scp.
+///
+/// # Examples
+///
+/// ```sh
+/// mdma upload ~/Music/new --dry-run
+/// mdma upload ~/Music/new --dry-run --list
+/// ```
 #[hicli::command]
 pub(crate) fn upload(args: UploadArgs, ctx: &Ctx) -> Result<Success> {
     use library_ipc_client::InboxPath;
@@ -244,21 +294,35 @@ pub(crate) fn upload(args: UploadArgs, ctx: &Ctx) -> Result<Success> {
         ssh_key,
         ssh_user,
         inbox_dir,
+        dry_run: DryRun(dry_run),
+        list: ListFiles(list),
         file,
     } = args;
 
     let UploadFileArg {
         path: file,
-        kind: file_type,
+        kind: input,
     } = file;
+
+    if dry_run {
+        return crate::upload_plan::dry_run(ctx, &file, input, list);
+    }
+    if list {
+        bail!("--list goes with --dry-run");
+    }
+    let UploadInput::File(file_type) = input else {
+        bail!("uploading a folder arrives in the next version; add --dry-run to see what it would upload");
+    };
 
     // 1. Host to scp to: the resolved node, by IP when known
     let hostname = upload_host(ctx)?;
 
-    let SshKeyArg(key_path) = ssh_key;
+    let SshKeyArg(key_path) = ssh_key.require_file()?;
 
     // 2. Collect audio files to upload
-    let temp_dir = tempfile::tempdir()?;
+    // (a ZIP of a library is large: unpacked beside the cache, not on a tmpfs)
+    let temp_dir =
+        crate::upload_plan::scratch_dir(crate::upload_plan::default_scratch_base().as_deref())?;
     let audio_files: Vec<std::path::PathBuf> = match file_type {
         Upload::Zip => {
             println!("Extracting ZIP archive...");
@@ -335,7 +399,7 @@ pub(crate) fn upload(args: UploadArgs, ctx: &Ctx) -> Result<Success> {
 }
 
 /// Build the export URL for a track given an MDMA node hostname.
-fn export_url_from_node(node: &str, hash: &str, format: &str) -> String {
+pub(crate) fn export_url_from_node(node: &str, hash: &str, format: &str) -> String {
     format!("http://{}/export/{}?format={}", node, hash, format)
 }
 
@@ -1051,12 +1115,67 @@ mod tests {
         file.write_all(b"fLaC").unwrap();
         let path = file.path().to_str().unwrap();
         let arg = run_arg::<UploadFileArg>(&[path]).unwrap();
-        assert_eq!(arg.kind, Upload::Audio(AudioFormat::Flac));
+        assert_eq!(
+            arg.kind,
+            UploadInput::File(Upload::Audio(AudioFormat::Flac))
+        );
         assert_eq!(arg.path, file.path());
 
         let err = run_arg::<UploadFileArg>(&["/definitely/not/here.flac"]).unwrap_err();
-        assert!(err.ends_with("`FILE`: file does not exist"), "{err}");
+        assert!(err.ends_with("`PATH`: file does not exist"), "{err}");
         assert!(run_arg::<UploadFileArg>(&[]).is_err());
+    }
+
+    #[test]
+    fn upload_takes_a_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let arg = run_arg::<UploadFileArg>(&[path]).unwrap();
+        assert_eq!(arg.kind, UploadInput::Folder);
+        assert_eq!(arg.path, dir.path());
+    }
+
+    #[test]
+    fn upload_dry_run_and_list_are_switches_and_need_no_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        // An explicit key: MDMA_SSH_KEY may be set (CI) to a path that does not exist, and a
+        // typed or environment key is checked at parse time. That a missing *default* key
+        // parses is covered by `a_missing_default_ssh_key_fails_when_it_is_used_not_when_parsed`.
+        let args = run_arg::<UploadArgs>(&["--ssh-key", KEY, "--dry-run", "--list", path]).unwrap();
+        assert_eq!((args.dry_run, args.list), (DryRun(true), ListFiles(true)));
+        assert_eq!(args.file.kind, UploadInput::Folder);
+
+        let args = run_arg::<UploadArgs>(&["--ssh-key", KEY, path]).unwrap();
+        assert_eq!((args.dry_run, args.list), (DryRun(false), ListFiles(false)));
+    }
+
+    #[test]
+    fn upload_help_names_dry_run_list_and_path() {
+        let help = crate::test_support::help(&["upload", "--help"]);
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        for wanted in ["--dry-run", "--list", "PATH", "Folder, audio file or ZIP"] {
+            assert!(help.contains(wanted), "{wanted}: {help}");
+        }
+    }
+
+    #[test]
+    fn a_folder_is_not_uploaded_without_dry_run_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        let args =
+            run_arg::<UploadArgs>(&["--ssh-key", KEY, dir.path().to_str().unwrap()]).unwrap();
+        let text = failure_text(upload(args, &local_ctx()));
+        assert!(text.contains("arrives in the next version"), "{text}");
+    }
+
+    #[test]
+    fn list_needs_dry_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let args =
+            run_arg::<UploadArgs>(&["--ssh-key", KEY, "--list", dir.path().to_str().unwrap()])
+                .unwrap();
+        let text = failure_text(upload(args, &local_ctx()));
+        assert!(text.contains("--list goes with --dry-run"), "{text}");
     }
 
     #[test]
@@ -1072,18 +1191,19 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_default_ssh_key_fails_like_a_typed_value() {
-        let message = ssh_key_option(
+    fn a_missing_default_ssh_key_fails_when_it_is_used_not_when_parsed() {
+        let Ok(parsed) = ssh_key_option(
             "MDMA_TEST_SSH_KEY_NEVER_SET",
             "/definitely/not/a/default/key",
         )
         .to_options()
-        .run_inner(&[] as &[&str])
-        .unwrap_err()
-        .unwrap_stderr();
+        .run_inner(&[] as &[&str]) else {
+            panic!("a missing default parses");
+        };
+        let text = failure_text(parsed.require_file());
         assert!(
-            message.contains("default ssh key /definitely/not/a/default/key: file does not exist"),
-            "{message}"
+            text.contains("ssh key /definitely/not/a/default/key: file does not exist"),
+            "{text}"
         );
     }
 
@@ -1266,7 +1386,7 @@ mod tests {
     fn upload_rejects_a_missing_file() {
         let err = upload_usage_error("/definitely/not/here.flac");
         assert!(
-            err.contains("`/definitely/not/here.flac`: `FILE`: file does not exist"),
+            err.contains("`/definitely/not/here.flac`: `PATH`: file does not exist"),
             "message: {err}"
         );
     }
@@ -1302,7 +1422,7 @@ mod tests {
         ] {
             let file = file_with(magic);
             let arg = upload_file(file.path().to_str().unwrap());
-            assert_eq!(arg.kind, kind, "{magic:?}");
+            assert_eq!(arg.kind, UploadInput::File(kind), "{magic:?}");
             assert_eq!(arg.path, file.path());
         }
     }

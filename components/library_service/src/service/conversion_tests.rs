@@ -6,7 +6,7 @@ use super::conversion::{Job, JobEnd};
 use super::tests::{new_acid, service_over, AcidAddrs, AcidGuard};
 use super::*;
 use audio_fixtures::testkit::id3::{self, Id3Version};
-use audio_fixtures::testkit::{AiffBuilder, Codec};
+use audio_fixtures::testkit::{list_info_payload, AiffBuilder, Codec, WavBuilder, WavFormat};
 use library_ipc_protocol::{ConversionState, IngestWarning};
 use lossless_encoder::Encoder;
 use music_facts::{FactSource, MusicFormat};
@@ -77,10 +77,11 @@ impl Rig {
             .collect()
     }
 
-    fn put_wav(&self, name: &str, seed: i16) -> PathBuf {
+    /// A small FLAC (which ingests at once, unlike a WAV or AIFF).
+    fn put_flac(&self, name: &str, seed: i16) -> PathBuf {
         let path = self.inbox().join(name);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        super::tests::write_test_wav(&path, seed);
+        super::tests::write_test_flac(&path, seed);
         path
     }
 
@@ -338,10 +339,10 @@ fn reingesting_a_converted_aiff_is_a_duplicate_through_the_encoded_from_index() 
     assert_eq!(staged(&rig), Vec::<String>::new());
 }
 
-/// The index answers what the fold does, after an ingest and after a retract of the
-/// fact.
+/// The one function answers for the AIFF after an ingest, after a restart, and no longer
+/// after a retract of the fact.
 #[test]
-fn the_alias_index_agrees_with_track_encoded_from_through_a_retract() {
+fn the_alias_is_answered_through_a_restart_and_a_retract() {
     let rig = Rig::new(config());
     let bytes = tagged_aiff();
     let source = rig.put("a.aiff", &bytes);
@@ -350,25 +351,24 @@ fn the_alias_index_agrees_with_track_encoded_from_through_a_retract() {
     let aiff_hash = hash_of(&bytes);
     let flac_hash = only_track(&rig.service).content_hash;
 
-    let agrees = |expect: Option<&ContentHash>| {
-        let by_fold =
-            library_projection::track_encoded_from(&rig.service.tracks.lock().unwrap(), &aiff_hash)
-                .map(|t| t.content_hash.clone());
-        let by_index = rig
-            .service
-            .encoded_aliases
-            .lock()
-            .unwrap()
-            .get(&hash_key(aiff_hash.as_str()))
-            .cloned();
-        assert_eq!(by_fold, by_index);
-        assert_eq!(by_index.as_ref(), expect);
+    let by_function = |service: &LibraryService| {
+        library_projection::known_content(&service.tracks.lock().unwrap(), &aiff_hash)
+            .map(|(t, tier)| (t.content_hash.clone(), tier))
     };
-    agrees(Some(&flac_hash));
+    let alias = Some((
+        flac_hash.clone(),
+        library_ipc_protocol::MatchTier::EncodedFrom,
+    ));
+    assert_eq!(by_function(&rig.service), alias);
+    assert_eq!(
+        rig.service.known_entity(&aiff_hash),
+        Some(flac_hash.clone())
+    );
 
-    // A restart reads the same index from the log.
+    // A restart reads the same from the log.
     let restarted = service_over(rig.music.path(), &rig.addrs, config());
     assert_eq!(restarted.known_entity(&aiff_hash), Some(flac_hash.clone()));
+    assert_eq!(by_function(&restarted), alias);
 
     rig.service
         .retract_and_project(
@@ -379,7 +379,7 @@ fn the_alias_index_agrees_with_track_encoded_from_through_a_retract() {
             )],
         )
         .unwrap();
-    agrees(None);
+    assert_eq!(by_function(&rig.service), None);
     assert_eq!(rig.service.known_entity(&aiff_hash), None);
 }
 
@@ -532,10 +532,10 @@ fn an_item_id_gained_by_a_duplicate_job_completes_the_merge() {
     let bytes_a = retagged_aiff(Id3Version::V23);
     let bytes_b = retagged_aiff(Id3Version::V24);
 
-    // Two copies of the audio, the first with an ItemId already; the second (no
-    // ItemId, so no automatic merge) lands as another track.
+    // Two copies of the audio, neither with an ItemId (so no automatic merge): they
+    // land as two tracks.
     rig.put("a.aiff", &bytes_a);
-    rig.ingest_with("a.aiff", vec![MusicValue::ItemId("p1".into())]);
+    rig.ingest("a.aiff");
     wait_for("the first conversion", || {
         done_hash(&rig, "a.aiff").is_some()
     });
@@ -649,6 +649,121 @@ fn aiff_is_ingested_by_the_default_policy_as_flac_with_either_extension() {
         facts_of(&track, |v| matches!(v, MusicValue::PcmHash(_))).count(),
         1
     );
+}
+
+// --- WAV: stored as FLAC like AIFF (`AudioFormat::stores_as_flac`) ---------------
+
+/// `flac -d --keep-foreign-metadata`, run here independently of the encoder.
+fn rebuilt_wav(flac: &Path) -> Vec<u8> {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.wav");
+    let status = std::process::Command::new("flac")
+        .args(["-d", "-s", "--keep-foreign-metadata", "-o"])
+        .arg(&out)
+        .arg(flac)
+        .status()
+        .expect("flac runs");
+    assert!(status.success());
+    std::fs::read(out).unwrap()
+}
+
+#[rstest::rstest]
+#[case::bits16(16)]
+#[case::bits24(24)]
+fn a_pcm_wav_is_ingested_as_a_flac_that_rebuilds_the_wav(#[case] bits: u16) {
+    let rig = Rig::new(config());
+    let bytes = WavBuilder::new()
+        .bits(bits)
+        .frames(20_000)
+        .chunk(b"LIST", list_info_payload())
+        .build();
+    let source = rig.put("take.wav", &bytes);
+
+    assert!(matches!(
+        rig.ingest("take.wav"),
+        IngestResult::Pending { .. }
+    ));
+    wait_for("the source to be removed", || !source.exists());
+
+    let track = only_track(&rig.service);
+    assert_eq!(track.blob_path.extension().unwrap(), "flac");
+    let blob = rig.music.path().join(&track.blob_path);
+    assert_eq!(rebuilt_wav(&blob), bytes, "the riff block rebuilds the WAV");
+    assert_eq!(
+        facts_of(&track, |v| matches!(v, MusicValue::EncodedFrom(_)))
+            .map(|(v, _)| v.clone())
+            .collect::<Vec<_>>(),
+        vec![MusicValue::EncodedFrom(hash_of(&bytes))]
+    );
+    let source_copy = rig.music.path().join("copy.wav");
+    std::fs::write(&source_copy, &bytes).unwrap();
+    assert_eq!(
+        facts_of(&track, |v| matches!(v, MusicValue::PcmHash(_)))
+            .map(|(v, _)| v.clone())
+            .collect::<Vec<_>>(),
+        vec![MusicValue::PcmHash(
+            audio_hash::pcm_hash(&source_copy).unwrap()
+        )]
+    );
+    assert_eq!(
+        facts_of(&track, |v| matches!(v, MusicValue::Format(_)))
+            .map(|(v, _)| v.clone())
+            .collect::<Vec<_>>(),
+        vec![MusicValue::Format(MusicFormat::Flac)]
+    );
+    assert_eq!(staged(&rig), Vec::<String>::new());
+}
+
+#[test]
+fn a_float_wav_is_stored_as_a_wav_with_the_refusal_reason() {
+    let rig = Rig::new(config());
+    let bytes = WavBuilder::new()
+        .format(WavFormat::Float)
+        .bits(32)
+        .frames(3_000)
+        .build();
+    let source = rig.put("float.wav", &bytes);
+
+    let end = rig
+        .service
+        .convert_job(&Job::new(source.clone(), Some(client()), Vec::new()));
+    match end {
+        JobEnd::Stored { hash, warnings } => {
+            assert_eq!(hash, hash_of(&bytes));
+            match super::conversion::wire_warnings(&warnings).as_slice() {
+                [w @ IngestWarning::StoredAsAiff { reason }] => {
+                    assert!(!reason.is_empty());
+                    // What the user sees names no format: this is a WAV.
+                    let text = w.to_string();
+                    assert!(text.contains("kept in its original format"), "{text}");
+                    assert!(!text.contains("AIFF"), "{text}");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        other => panic!("{other:?}"),
+    }
+    let track = only_track(&rig.service);
+    assert_eq!(track.blob_path.extension().unwrap(), "wav");
+    assert_eq!(
+        std::fs::read(rig.music.path().join(&track.blob_path)).unwrap(),
+        bytes
+    );
+}
+
+#[test]
+fn a_wav_left_in_the_inbox_is_converted_after_a_restart() {
+    let music = tempfile::tempdir().unwrap();
+    let inbox = music.path().join("inbox");
+    std::fs::create_dir_all(&inbox).unwrap();
+    let source = inbox.join("left.wav");
+    std::fs::write(&source, WavBuilder::new().frames(10_000).build()).unwrap();
+
+    let (_acid, addrs) = new_acid();
+    let service = service_over(music.path(), &addrs, config());
+    wait_for("the source to be removed", || !source.exists());
+    assert_eq!(service.tracks_count(), 1);
+    assert_eq!(only_track(&service).blob_path.extension().unwrap(), "flac");
 }
 
 // --- the worker ----------------------------------------------------------------
@@ -977,7 +1092,7 @@ fn orphan_job_contexts_are_cleaned_and_the_sweep_leaves_the_directory() {
 }
 
 #[test]
-fn a_duplicate_job_stamps_its_tags_with_its_writer() {
+fn a_duplicate_job_does_not_restate_tags_the_track_already_has_for_its_writer() {
     let rig = Rig::new(config());
     let bytes = tagged_aiff();
     let first = rig.put("a.aiff", &bytes);
@@ -992,10 +1107,14 @@ fn a_duplicate_job_stamps_its_tags_with_its_writer() {
     assert!(matches!(end, JobEnd::Stored { .. }), "{end:?}");
     assert!(!again.exists());
 
+    // The tags only fill the attributes that have no live value from any source
+    // (a user's edit wins over a file's tags): the track has its title already.
     let track = only_track(&rig.service);
+    let restated =
+        facts_of(&track, |v| matches!(v, MusicValue::Title(_))).any(|(_, s)| s.same_source(&other));
     assert!(
-        facts_of(&track, |v| matches!(v, MusicValue::Title(_))).any(|(_, s)| s.same_source(&other)),
-        "the title is also stated by the job's writer"
+        !restated,
+        "the title is not stated again by the job's writer"
     );
 }
 
@@ -1084,11 +1203,11 @@ fn ingesting_through_a_symlinked_folder_is_refused() {
     let rig = Rig::new(config());
     let outside = rig.music.path().join("outside");
     std::fs::create_dir_all(&outside).unwrap();
-    let victim = outside.join("a.wav");
-    super::tests::write_test_wav(&victim, 3);
+    let victim = outside.join("a.flac");
+    super::tests::write_test_flac(&victim, 3);
     std::fs::create_dir_all(rig.inbox()).unwrap();
     std::os::unix::fs::symlink(&outside, rig.inbox().join("Link")).unwrap();
-    let message = refusal(rig.ingest("Link/a.wav"));
+    let message = refusal(rig.ingest("Link/a.flac"));
     assert!(message.contains("symlink"), "{message}");
     assert!(victim.exists());
     assert_eq!(rig.service.tracks_count(), 0);
@@ -1226,9 +1345,9 @@ fn the_listing_skips_hidden_appledouble_links_and_what_is_not_audio() {
 #[test]
 fn ingesting_a_nested_file_removes_its_emptied_folders_but_not_the_inbox() {
     let rig = Rig::new(config());
-    let file = rig.put_wav("Artist/Album/a.wav", 3);
+    let file = rig.put_flac("Artist/Album/a.flac", 3);
     assert!(matches!(
-        rig.ingest("Artist/Album/a.wav"),
+        rig.ingest("Artist/Album/a.flac"),
         IngestResult::Success { .. }
     ));
     assert!(!file.exists());
@@ -1240,10 +1359,10 @@ fn ingesting_a_nested_file_removes_its_emptied_folders_but_not_the_inbox() {
 #[test]
 fn ingesting_a_nested_file_keeps_a_folder_that_still_holds_something() {
     let rig = Rig::new(config());
-    rig.put_wav("Artist/Album/a.wav", 3);
+    rig.put_flac("Artist/Album/a.flac", 3);
     let cover = rig.put("Artist/Album/cover.jpg", b"jpg");
     assert!(matches!(
-        rig.ingest("Artist/Album/a.wav"),
+        rig.ingest("Artist/Album/a.flac"),
         IngestResult::Success { .. }
     ));
     assert!(cover.exists());
@@ -1252,11 +1371,11 @@ fn ingesting_a_nested_file_keeps_a_folder_that_still_holds_something() {
 #[test]
 fn a_nested_duplicate_is_removed_with_its_emptied_folder() {
     let rig = Rig::new(config());
-    rig.put_wav("a.wav", 3);
-    rig.ingest("a.wav");
-    let dup = rig.put_wav("Album/same.wav", 3);
+    rig.put_flac("a.flac", 3);
+    rig.ingest("a.flac");
+    let dup = rig.put_flac("Album/same.flac", 3);
     assert!(matches!(
-        rig.ingest("Album/same.wav"),
+        rig.ingest("Album/same.flac"),
         IngestResult::Success { .. }
     ));
     assert!(!dup.exists());
@@ -1267,11 +1386,11 @@ fn a_nested_duplicate_is_removed_with_its_emptied_folder() {
 #[test]
 fn files_of_the_same_name_in_different_folders_are_both_ingested() {
     let rig = Rig::new(config());
-    rig.put_wav("Album A/01 Track.wav", 3);
-    rig.put_wav("Album B/01 Track.wav", 5);
+    rig.put_flac("Album A/01 Track.flac", 3);
+    rig.put_flac("Album B/01 Track.flac", 5);
     assert_eq!(
         rig.listed(),
-        ["Album A/01 Track.wav", "Album B/01 Track.wav"]
+        ["Album A/01 Track.flac", "Album B/01 Track.flac"]
     );
     let items = rig.service.ingest_all();
     assert_eq!(items.len(), 2);

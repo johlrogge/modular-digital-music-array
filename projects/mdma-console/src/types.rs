@@ -11,7 +11,7 @@ pub struct PackageNameError;
 
 /// Validated MDMA package name, exactly `^(beacon|mdma-[a-z0-9-]+)$`: the same rule as the
 /// `mdma-pkg` helper's.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
 #[serde(transparent)]
 pub struct PackageName(String);
 

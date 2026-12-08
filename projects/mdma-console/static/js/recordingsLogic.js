@@ -4,7 +4,7 @@
 // of a row. Pure: recordings.js is the thin DOM view over it. Tested in tests-js/recordings.test.js.
 import { failure, isConflict } from "./errors.js";
 import { refusalsFrom } from "./destructive.js";
-import { plural } from "./format.js";
+import { formatDuration, plural } from "./format.js";
 
 /**
  * @typedef {import("../../types/api.d.ts").ApiRecording} ApiRecording
@@ -212,12 +212,28 @@ export const globalPosition = (lengths, index, offset) => lengths.slice(0, index
  * "3:07" or "1:02:06" for `ms`, rounded down to the second.
  * @param {number} ms
  */
-export function clock(ms) {
-  const total = Math.floor(Math.max(0, ms) / 1000);
-  const [h, m, s] = [Math.floor(total / 3600), Math.floor((total % 3600) / 60), total % 60];
-  const two = (/** @type {number} */ n) => String(n).padStart(2, "0");
-  return h ? h + ":" + two(m) + ":" + two(s) : m + ":" + two(s);
-}
+export const clock = (ms) => formatDuration(Math.floor(Math.max(0, ms) / 1000));
+
+/* ------------------------------------------------------------ a recording just stopped */
+
+/** How often the list is read while a stopped recording is awaited (ms). */
+export const LIST_POLL_MS = 5000;
+
+/** How long the list is awaited before the page stops asking (ms). */
+export const LIST_GIVE_UP_MS = 180000;
+
+/**
+ * Whether the list has taken the recording in: it is longer than it was when the session ended.
+ * @param {number} before how many recordings the list had then
+ * @param {unknown[]} list
+ */
+export const hasAppeared = (before, list) => list.length > before;
+
+/**
+ * Whether to stop asking for the list.
+ * @param {{ elapsed: number }} t
+ */
+export const listGiveUp = ({ elapsed }) => elapsed >= LIST_GIVE_UP_MS;
 
 /** How long before a part ends the next one starts loading (ms). */
 export const PRELOAD_MS = 15000;

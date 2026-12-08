@@ -21,6 +21,10 @@ impl TrackLookup for FakePlaylistLookup {
             .map(|(_, _, c)| c.clone())
             .unwrap_or_default()
     }
+    /// Entries with an empty artist are the library tracks that have none.
+    fn find_artistless_by_title(&self, title: &str) -> Vec<(ContentHash, Option<u32>)> {
+        self.find_by_artist_title("", title)
+    }
 }
 
 pub(crate) fn pl_track(

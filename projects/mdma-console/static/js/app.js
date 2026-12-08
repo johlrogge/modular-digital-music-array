@@ -20,6 +20,8 @@ import { init as initRail } from "./rail.js";
 import { init as initTimeline } from "./timeline.js";
 import { init as initWorkbench } from "./workbench.js";
 import { init as initSettings } from "./settings.js";
+import { init as initExtensions, startExtensions } from "./extensionsUi.js";
+import { init as initNav } from "./navUi.js";
 
 initCore();
 initPlayer();
@@ -35,6 +37,8 @@ initRail();
 initTimeline();
 initWorkbench();
 initSettings();
+initExtensions();
+initNav();
 
 startRouter();
 refreshPlayer();
@@ -42,3 +46,4 @@ loadCatalogue();
 loadPlaylists();
 loadMarksConfig();
 startSync();
+startExtensions(); // after the shell is up, and not waited for: a broken plugin cannot hold the console back

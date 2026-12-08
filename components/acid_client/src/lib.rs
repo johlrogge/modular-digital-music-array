@@ -277,7 +277,7 @@ impl LogClient<'_> {
 #[cfg(feature = "music")]
 mod music {
     use super::*;
-    use music_facts::{ContentHash, FactSource, MusicValue, ServiceValue, Subject};
+    use music_facts::{ContentHash, FactSource, MusicValue, OpenMusicValue, ServiceValue, Subject};
     use serde::Serialize;
 
     impl AcidClient {
@@ -308,6 +308,28 @@ mod music {
             facts: &[(MusicValue, FactSource)],
         ) -> Result<usize, LogError> {
             self.write_facts(hash.as_str(), &fact_entries(facts)?)
+        }
+
+        /// Write facts whose attribute this build may not know (ADR-053), re-emitted as
+        /// the JSON they were read as. Known attributes serialize as in
+        /// [`write_music_facts`](Self::write_music_facts).
+        pub fn write_open_facts(
+            &self,
+            hash: &ContentHash,
+            facts: &[(OpenMusicValue, FactSource)],
+        ) -> Result<usize, LogError> {
+            self.write_facts(hash.as_str(), &fact_entries(facts)?)
+        }
+
+        /// Retract facts whose attribute this build may not know (ADR-053): the retract
+        /// carries the same `{t, v}` JSON as the assertion. ACID stores it opaquely;
+        /// readers match a retract to its assertion by that JSON value and the source.
+        pub fn retract_open_facts(
+            &self,
+            hash: &ContentHash,
+            facts: &[(OpenMusicValue, FactSource)],
+        ) -> Result<usize, LogError> {
+            self.retract_facts(hash.as_str(), &fact_entries(facts)?)
         }
 
         /// Write service facts of `subject` in one ACID batch (one `WriteFacts`

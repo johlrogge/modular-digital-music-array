@@ -5,10 +5,13 @@
 //! client holding a replica answers the same reads from its own fold, so the node and
 //! a local fold over the same lines cannot disagree.
 
-use crate::{parse_fact_line, CoverRef, IndexedTrackInfo};
+use crate::{
+    hash_key, live_head, newest_first, try_parse_fact_line, CoverRef, FactLine, IndexedTrackInfo,
+};
 use acid_protocol::is_entity_match;
 use library_ipc_protocol::{
-    BeatGridInfo, Bpm, CueInfo, DurationSeconds, FactType, TrackInfo, TrackQuery,
+    BeatGridInfo, Bpm, CueInfo, DurationSeconds, FactType, FileIdentity, FileMatch, MatchTier,
+    TrackInfo, TrackQuery, TrackState,
 };
 use library_search::{matches_query, TrackFields};
 use music_facts::{ContentHash, MarkFilter, MusicValue};
@@ -253,6 +256,148 @@ pub fn fact_values(
     values
 }
 
+/// The tracks' own hashes and `EncodedFrom` aliases, keyed by [`hash_key`], for asking
+/// [`ContentKeys::get`] many times over one index (`KnownFiles` asks once per file).
+///
+/// The own keys are those of the live tracks; the alias keys those of the live tracks no
+/// `Replaces` retired (a merge carries a loser's aliases to the winner). Where two tracks
+/// claim one key the first in `tracks` wins.
+pub struct ContentKeys<'a> {
+    tracks: &'a [IndexedTrackInfo],
+    own: HashMap<String, usize>,
+    alias: HashMap<String, usize>,
+}
+
+impl<'a> ContentKeys<'a> {
+    pub fn new(tracks: &'a [IndexedTrackInfo]) -> Self {
+        let mut own = HashMap::new();
+        let mut alias = HashMap::new();
+        for (i, track) in tracks.iter().enumerate().filter(|(_, t)| t.is_live()) {
+            own.entry(hash_key(track.content_hash.as_str()))
+                .or_insert(i);
+            if !track.is_retired() {
+                for source in track.encoded_from() {
+                    alias.entry(hash_key(source.as_str())).or_insert(i);
+                }
+            }
+        }
+        Self { tracks, own, alias }
+    }
+
+    /// The track a file with this ContentHash is a duplicate of, and how: see
+    /// [`known_content`].
+    pub fn get(&self, hash: &ContentHash) -> Option<(&'a IndexedTrackInfo, MatchTier)> {
+        let key = hash_key(hash.as_str());
+        let (i, tier) = match self.own.get(&key) {
+            Some(&i) => (i, MatchTier::Content),
+            None => (*self.alias.get(&key)?, MatchTier::EncodedFrom),
+        };
+        let hit = &self.tracks[i];
+        Some((live_head(self.tracks, hit).unwrap_or(hit), tier))
+    }
+}
+
+/// The track a file with this ContentHash is a duplicate of, and how: the track with that
+/// hash (`Content`), or else the track whose blob was encoded from it (`EncodedFrom`, an
+/// AIFF that became a FLAC, ADR-037). This is the one definition of "known by content":
+/// ingest dedup and `KnownFiles` both ask it ([`ContentKeys`] is the same question asked
+/// many times), so they cannot disagree.
+///
+/// Hashes are compared as [`hash_key`] does (the `sha256:` prefix and case do not matter),
+/// among the live tracks. A hit that a `Replaces` retired is followed to the copy that is
+/// live now ([`live_head`]); when the lineage cannot be followed (it leaves the index or
+/// loops) the hit itself is the answer, so the first tier that hits always answers. An alias
+/// on a retired track is skipped: a merge carries it to the winner. A soft-deleted track
+/// still answers (the file is known, only hidden).
+pub fn known_content<'a>(
+    tracks: &'a [IndexedTrackInfo],
+    hash: &ContentHash,
+) -> Option<(&'a IndexedTrackInfo, MatchTier)> {
+    ContentKeys::new(tracks).get(hash)
+}
+
+/// What the library holds of each of `files`, in order (`KnownFiles`).
+///
+/// The tiers are tried in order and the first hit wins: the file's own ContentHash and the
+/// `EncodedFrom` alias of an original that was converted (both [`known_content`]), then
+/// the AudioHash, then the PcmHash. A hit on a track a `Replaces` retired is followed to
+/// the copy that is live now, so `entity` is a live or a deleted track; only a broken
+/// lineage (see [`known_content`]) leaves a retired track as the answer, as `dedup
+/// unfinished` reports. A track with no facts left is not in `tracks`, so it is `New`.
+///
+/// The Audio and Pcm tiers can hit a group of copies. The answer names the newest live
+/// copy (a deleted copy only when the whole group is deleted; ties go to the lowest hash,
+/// [`newest_first`]); `others` counts the rest. A member whose lineage is broken is left
+/// out of a group.
+///
+/// The maps (content, alias, Audio and Pcm) are built per call from `tracks`, once for all
+/// the files: nothing is kept between requests.
+pub fn known_files(tracks: &[IndexedTrackInfo], files: &[FileIdentity]) -> Vec<FileMatch> {
+    let content = ContentKeys::new(tracks);
+    let mut by_audio: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut by_pcm: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, t) in tracks.iter().enumerate().filter(|(_, t)| t.is_live()) {
+        for audio in t.audio_hashes() {
+            by_audio.entry(audio).or_default().push(i);
+        }
+        for pcm in t.pcm_hashes() {
+            by_pcm.entry(pcm).or_default().push(i);
+        }
+    }
+
+    let known = |track: &IndexedTrackInfo, by: MatchTier, others: usize| FileMatch::Known {
+        entity: track.content_hash.clone(),
+        by,
+        state: track_state(track),
+        others: u32::try_from(others).unwrap_or(u32::MAX),
+    };
+    let group = |indices: Option<&Vec<usize>>, by: MatchTier| {
+        let mut heads: Vec<&IndexedTrackInfo> = indices?
+            .iter()
+            .filter_map(|&i| live_head(tracks, &tracks[i]))
+            .collect();
+        heads.sort_by(|a, b| {
+            a.is_hidden().cmp(&b.is_hidden()).then_with(|| {
+                newest_first(
+                    (&a.added_at, &a.content_hash),
+                    (&b.added_at, &b.content_hash),
+                )
+            })
+        });
+        heads.dedup_by(|a, b| a.content_hash == b.content_hash);
+        let winner = heads.first()?;
+        Some(known(winner, by, heads.len() - 1))
+    };
+
+    files
+        .iter()
+        .map(|file| {
+            content
+                .get(&file.content)
+                .map(|(track, by)| known(track, by, 0))
+                .or_else(|| {
+                    file.audio
+                        .as_ref()
+                        .and_then(|a| group(by_audio.get(a.as_str()), MatchTier::Audio))
+                })
+                .or_else(|| {
+                    file.pcm
+                        .as_ref()
+                        .and_then(|p| group(by_pcm.get(p.as_str()), MatchTier::Pcm))
+                })
+                .unwrap_or(FileMatch::New)
+        })
+        .collect()
+}
+
+fn track_state(track: &IndexedTrackInfo) -> TrackState {
+    if track.is_hidden() {
+        TrackState::Deleted
+    } else {
+        TrackState::Live
+    }
+}
+
 /// Format a MusicValue for display (returns type name and string value).
 pub fn format_fact_for_display(value: &MusicValue) -> (String, String) {
     (value.display_name().to_string(), value.to_string())
@@ -260,7 +405,9 @@ pub fn format_fact_for_display(value: &MusicValue) -> (String, String) {
 
 /// The facts of `entity` among the raw fact `lines`, formatted for display, in log
 /// order. A line belongs to the entity by the one key rule of the fact log
-/// (`acid_protocol::is_entity_match`); lines that are not facts are skipped.
+/// (`acid_protocol::is_entity_match`); lines that are not facts are skipped. A fact this
+/// build does not know is listed as its tag and the compact JSON of its value
+/// (ADR-053 §4), so `mdma library fact` shows what the folds do not read.
 pub fn entity_facts<'a>(
     lines: impl IntoIterator<Item = &'a str>,
     entity: &ContentHash,
@@ -268,8 +415,14 @@ pub fn entity_facts<'a>(
     lines
         .into_iter()
         .filter(|line| line.contains(entity.as_str()) && is_entity_match(line, entity.as_str()))
-        .filter_map(parse_fact_line)
-        .map(|fact| format_fact_for_display(fact.value()))
+        .filter_map(|line| match try_parse_fact_line(line) {
+            FactLine::Known(fact) => Some(format_fact_for_display(fact.value())),
+            FactLine::Unknown(fact) => {
+                let unknown = fact.into_parts().1;
+                Some((unknown.t, unknown.v.to_string()))
+            }
+            FactLine::Unparseable(_) => None,
+        })
         .collect()
 }
 
@@ -320,6 +473,358 @@ mod tests {
 
     fn info(t: &IndexedTrackInfo) -> TrackInfo {
         track_info(t, &AlbumCovers::default())
+    }
+
+    mod known {
+        use super::*;
+        use chrono::{TimeZone, Utc};
+        use music_primitives::{AudioHash, PcmHash};
+        use pretty_assertions::assert_eq;
+
+        fn src() -> FactSource {
+            FactSource::new("t", "1", "Test")
+        }
+
+        fn h(name: &str) -> ContentHash {
+            ContentHash::new(format!("sha256:{name}"))
+        }
+
+        fn audio(n: u8) -> AudioHash {
+            AudioHash::from_sha256_v1([n; 32])
+        }
+
+        fn pcm(n: u8) -> PcmHash {
+            PcmHash::from_sha256_v1([n; 32])
+        }
+
+        /// A track `name` added on day `day`, holding `facts`.
+        fn track(name: &str, day: u32, facts: Vec<MusicValue>) -> IndexedTrackInfo {
+            let mut t = indexed(&format!("sha256:{name}"));
+            t.added_at = Some(Utc.with_ymd_and_hms(2026, 1, day, 0, 0, 0).unwrap());
+            t.provenance = facts.into_iter().map(|v| (v, src())).collect();
+            // a live track holds at least one assertion
+            t.provenance
+                .push((MusicValue::Title(Title::new(name)), src()));
+            t
+        }
+
+        fn deleted(mut t: IndexedTrackInfo) -> IndexedTrackInfo {
+            t.deleted_at = Some(Utc::now());
+            t
+        }
+
+        fn retired_by(mut t: IndexedTrackInfo, winner: &str) -> IndexedTrackInfo {
+            t.retired_by = Some(format!("sha256:{winner}"));
+            t
+        }
+
+        fn file(content: &str, audio: Option<u8>, pcm_n: Option<u8>) -> FileIdentity {
+            FileIdentity {
+                content: h(content),
+                audio: audio.map(self::audio),
+                pcm: pcm_n.map(pcm),
+            }
+        }
+
+        fn known(entity: &str, by: MatchTier, state: TrackState, others: u32) -> FileMatch {
+            FileMatch::Known {
+                entity: h(entity),
+                by,
+                state,
+                others,
+            }
+        }
+
+        fn ask(tracks: &[IndexedTrackInfo], files: Vec<FileIdentity>) -> Vec<FileMatch> {
+            known_files(tracks, &files)
+        }
+
+        #[test]
+        fn the_tiers_are_tried_content_then_encoded_from_then_audio_then_pcm() {
+            let tracks = vec![
+                track("a", 1, vec![MusicValue::AudioHash(audio(1))]),
+                track("b", 1, vec![MusicValue::EncodedFrom(h("orig"))]),
+                track("c", 1, vec![MusicValue::AudioHash(audio(3))]),
+                track("d", 1, vec![MusicValue::PcmHash(pcm(4))]),
+            ];
+            let live = TrackState::Live;
+            assert_eq!(
+                ask(
+                    &tracks,
+                    vec![
+                        file("a", Some(3), Some(4)),
+                        file("orig", Some(3), None),
+                        file("x", Some(3), Some(4)),
+                        file("x", Some(9), Some(4)),
+                        file("x", Some(9), Some(9)),
+                        file("x", None, None),
+                    ]
+                ),
+                vec![
+                    known("a", MatchTier::Content, live, 0),
+                    known("b", MatchTier::EncodedFrom, live, 0),
+                    known("c", MatchTier::Audio, live, 0),
+                    known("d", MatchTier::Pcm, live, 0),
+                    FileMatch::New,
+                    FileMatch::New,
+                ]
+            );
+        }
+
+        #[test]
+        fn a_hash_is_matched_with_or_without_its_prefix_and_in_either_case() {
+            let tracks = vec![track("abcdef", 1, vec![])];
+            let file = FileIdentity {
+                content: ContentHash::new("ABCDEF"),
+                audio: None,
+                pcm: None,
+            };
+            assert_eq!(
+                ask(&tracks, vec![file]),
+                vec![known("abcdef", MatchTier::Content, TrackState::Live, 0)]
+            );
+        }
+
+        #[test]
+        fn a_deleted_track_is_known_as_deleted_in_every_tier() {
+            let tracks = vec![deleted(track(
+                "t",
+                1,
+                vec![
+                    MusicValue::AudioHash(audio(1)),
+                    MusicValue::PcmHash(pcm(1)),
+                    MusicValue::EncodedFrom(h("orig")),
+                ],
+            ))];
+            let gone = TrackState::Deleted;
+            assert_eq!(
+                ask(
+                    &tracks,
+                    vec![
+                        file("t", None, None),
+                        file("orig", None, None),
+                        file("x", Some(1), None),
+                        file("x", None, Some(1)),
+                    ]
+                ),
+                vec![
+                    known("t", MatchTier::Content, gone, 0),
+                    known("t", MatchTier::EncodedFrom, gone, 0),
+                    known("t", MatchTier::Audio, gone, 0),
+                    known("t", MatchTier::Pcm, gone, 0),
+                ]
+            );
+        }
+
+        #[test]
+        fn a_retired_copy_resolves_along_the_lineage_to_the_live_heir() {
+            // loser -> middle -> winner, each retired by the next
+            let tracks = vec![
+                retired_by(
+                    track("loser", 1, vec![MusicValue::AudioHash(audio(1))]),
+                    "middle",
+                ),
+                retired_by(track("middle", 2, vec![]), "winner"),
+                track("winner", 3, vec![MusicValue::EncodedFrom(h("orig"))]),
+            ];
+            assert_eq!(
+                ask(
+                    &tracks,
+                    vec![
+                        file("loser", None, None),
+                        file("x", Some(1), None),
+                        file("orig", None, None),
+                    ]
+                ),
+                vec![
+                    known("winner", MatchTier::Content, TrackState::Live, 0),
+                    known("winner", MatchTier::Audio, TrackState::Live, 0),
+                    known("winner", MatchTier::EncodedFrom, TrackState::Live, 0),
+                ]
+            );
+        }
+
+        #[test]
+        fn a_broken_lineage_is_answered_by_the_hit_itself_at_its_own_tier() {
+            // The loser's winner is gone from the index: the lineage cannot be followed.
+            let tracks = vec![
+                retired_by(
+                    track("loser", 1, vec![MusicValue::EncodedFrom(h("orig"))]),
+                    "gone",
+                ),
+                // a live track with the same audio must not take the Content hit
+                track("other", 2, vec![MusicValue::AudioHash(audio(1))]),
+            ];
+            let mut with_audio = tracks.clone();
+            with_audio[0]
+                .provenance
+                .push((MusicValue::AudioHash(audio(1)), src()));
+            assert_eq!(
+                ask(
+                    &with_audio,
+                    vec![file("loser", Some(1), None), file("orig", Some(1), None)]
+                ),
+                vec![
+                    known("loser", MatchTier::Content, TrackState::Live, 0),
+                    // (the alias pass skips a retired track, so this is the Audio tier's)
+                    known("other", MatchTier::Audio, TrackState::Live, 0),
+                ]
+            );
+            // a broken-lineage member is no member of an Audio group
+            assert_eq!(
+                ask(&tracks, vec![file("x", Some(1), None)]),
+                vec![known("other", MatchTier::Audio, TrackState::Live, 0)]
+            );
+        }
+
+        #[test]
+        fn a_broken_lineage_hit_that_is_deleted_says_deleted() {
+            let tracks = vec![retired_by(deleted(track("loser", 1, vec![])), "gone")];
+            assert_eq!(
+                ask(&tracks, vec![file("loser", None, None)]),
+                vec![known("loser", MatchTier::Content, TrackState::Deleted, 0)]
+            );
+        }
+
+        #[test]
+        fn known_content_is_one_function_for_the_content_tiers() {
+            let tracks = vec![
+                retired_by(track("loser", 1, vec![]), "middle"),
+                retired_by(track("middle", 2, vec![]), "winner"),
+                track("winner", 3, vec![MusicValue::EncodedFrom(h("ORIG"))]),
+                retired_by(track("lost", 4, vec![]), "gone"),
+            ];
+            let answer = |name: &str| {
+                known_content(&tracks, &h(name))
+                    .map(|(t, tier)| (t.content_hash.as_str().to_owned(), tier))
+            };
+            let winner = |tier| Some(("sha256:winner".to_owned(), tier));
+            assert_eq!(answer("loser"), winner(MatchTier::Content));
+            assert_eq!(answer("middle"), winner(MatchTier::Content));
+            assert_eq!(answer("winner"), winner(MatchTier::Content));
+            assert_eq!(answer("orig"), winner(MatchTier::EncodedFrom));
+            // a broken chain answers the track itself
+            assert_eq!(
+                answer("lost"),
+                Some(("sha256:lost".to_owned(), MatchTier::Content))
+            );
+            assert_eq!(answer("nothing"), None);
+        }
+
+        #[test]
+        fn content_keys_answer_what_known_content_answers_and_the_first_track_wins_a_tie() {
+            let tracks = vec![
+                track("first", 1, vec![MusicValue::EncodedFrom(h("orig"))]),
+                track("second", 2, vec![MusicValue::EncodedFrom(h("orig"))]),
+                retired_by(
+                    track("loser", 3, vec![MusicValue::EncodedFrom(h("late"))]),
+                    "second",
+                ),
+            ];
+            let keys = ContentKeys::new(&tracks);
+            for asked in [
+                "first", "second", "loser", "orig", "late", "nothing", "SHA256:x",
+            ] {
+                let one = known_content(&tracks, &h(asked))
+                    .map(|(t, tier)| (t.content_hash.clone(), tier));
+                let many = keys
+                    .get(&h(asked))
+                    .map(|(t, tier)| (t.content_hash.clone(), tier));
+                assert_eq!(one, many, "{asked}");
+            }
+            assert_eq!(
+                keys.get(&h("orig")).map(|(t, _)| t.content_hash.as_str()),
+                Some("sha256:first")
+            );
+            // an alias on a retired track is skipped
+            assert!(keys.get(&h("late")).is_none());
+        }
+
+        #[test]
+        fn known_content_prefers_the_own_hash_to_an_alias_and_skips_non_live_tracks() {
+            let mut gone = track("gone", 1, vec![MusicValue::EncodedFrom(h("x"))]);
+            gone.provenance.clear();
+            let tracks = vec![
+                gone,
+                track("alias", 1, vec![MusicValue::EncodedFrom(h("own"))]),
+                track("own", 2, vec![]),
+            ];
+            assert_eq!(
+                known_content(&tracks, &h("own")).map(|(t, tier)| (t.content_hash.as_str(), tier)),
+                Some(("sha256:own", MatchTier::Content))
+            );
+            assert!(known_content(&tracks, &h("x")).is_none(), "not live");
+            assert!(known_content(&tracks, &h("gone")).is_none(), "not live");
+        }
+
+        #[test]
+        fn the_same_audio_twice_on_one_track_is_no_other_copy() {
+            let tracks = vec![track(
+                "a",
+                1,
+                vec![
+                    MusicValue::AudioHash(audio(1)),
+                    MusicValue::AudioHash(audio(1)),
+                ],
+            )];
+            assert_eq!(
+                ask(&tracks, vec![file("x", Some(1), None)]),
+                vec![known("a", MatchTier::Audio, TrackState::Live, 0)]
+            );
+        }
+
+        #[test]
+        fn a_track_that_is_not_live_is_not_known() {
+            let mut gone = track("gone", 1, vec![MusicValue::AudioHash(audio(1))]);
+            gone.provenance.clear();
+            assert_eq!(
+                ask(&[gone], vec![file("gone", Some(1), None)]),
+                vec![FileMatch::New]
+            );
+        }
+
+        #[test]
+        fn a_group_names_its_newest_live_copy_and_counts_the_others() {
+            let tracks = vec![
+                track("old", 1, vec![MusicValue::AudioHash(audio(1))]),
+                track("new", 5, vec![MusicValue::AudioHash(audio(1))]),
+                deleted(track(
+                    "newer-in-bin",
+                    9,
+                    vec![MusicValue::AudioHash(audio(1))],
+                )),
+                // a retired copy is the same entity as its heir: not counted twice
+                retired_by(
+                    track("lost", 2, vec![MusicValue::AudioHash(audio(1))]),
+                    "new",
+                ),
+            ];
+            assert_eq!(
+                ask(&tracks, vec![file("x", Some(1), None)]),
+                vec![known("new", MatchTier::Audio, TrackState::Live, 2)]
+            );
+        }
+
+        #[test]
+        fn a_group_of_equally_new_copies_names_the_lowest_hash() {
+            let tracks = vec![
+                track("b", 1, vec![MusicValue::PcmHash(pcm(1))]),
+                track("a", 1, vec![MusicValue::PcmHash(pcm(1))]),
+            ];
+            assert_eq!(
+                ask(&tracks, vec![file("x", None, Some(1))]),
+                vec![known("a", MatchTier::Pcm, TrackState::Live, 1)]
+            );
+        }
+
+        #[test]
+        fn an_empty_index_and_an_empty_request_answer_nothing_known() {
+            assert_eq!(
+                ask(&[], vec![file("x", Some(1), Some(1))]),
+                vec![FileMatch::New]
+            );
+            assert_eq!(ask(&[], vec![]), vec![]);
+        }
     }
 
     fn hashes(tracks: &[TrackInfo]) -> Vec<&str> {
@@ -942,6 +1447,42 @@ mod tests {
             vec![
                 format_fact_for_display(&mine_title),
                 format_fact_for_display(&mine_artist),
+            ]
+        );
+    }
+
+    /// ADR-053 §4: `mdma library fact` shows what this build cannot fold, as the tag and
+    /// the compact JSON of its value, in log order among the known facts.
+    #[test]
+    fn entity_facts_lists_unknown_facts_as_tag_and_compact_json() {
+        let source = FactSource::new("test", "1.0.0", "Unknown");
+        let title: MusicFact = Fact::new(
+            ContentHash::new("sha256:abc"),
+            MusicValue::Title(Title::new("Mine")),
+            chrono::Utc::now(),
+            source.clone(),
+            Operation::Assert,
+        );
+        let known = serde_json::to_string(&title).unwrap();
+        let with = |attribute: serde_json::Value| crate::with_attribute(&known, attribute);
+        let lines = [
+            with(serde_json::json!({"t": "recordings.take", "v": {"n": 1, "of": [2]}})),
+            known.clone(),
+            with(serde_json::json!({"t": "FileTag", "v": "x"})),
+        ];
+        let facts = entity_facts(
+            lines.iter().map(String::as_str),
+            &ContentHash::new("sha256:abc"),
+        );
+        assert_eq!(
+            facts,
+            vec![
+                (
+                    "recordings.take".to_owned(),
+                    r#"{"n":1,"of":[2]}"#.to_owned()
+                ),
+                format_fact_for_display(title.value()),
+                ("FileTag".to_owned(), r#""x""#.to_owned()),
             ]
         );
     }

@@ -30,6 +30,7 @@ pathdiff = "0.2"
 [dev-dependencies]
 # Generated AIFF fixtures (ADR-037).
 audio-fixtures = { workspace = true }
+lofty = { workspace = true }
 pretty_assertions = "1"
 rstest = "0.26"
 tempfile = "3"

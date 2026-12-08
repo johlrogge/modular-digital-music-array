@@ -22,8 +22,12 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+pub mod duration;
 #[cfg(unix)]
 pub mod fs;
+mod speed;
+
+pub use speed::{bytes_progress_text, rate_text};
 
 /// Size in bytes with smart display formatting
 ///

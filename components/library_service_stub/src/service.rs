@@ -397,6 +397,7 @@ impl LibraryService {
                     inbox_queue_size: 0,
                     uptime_seconds: self.start_time.elapsed().as_secs(),
                     unparseable_lines: 0,
+                    newer_kinds: 0,
                     conversions: Vec::new(),
                 };
                 LibraryResponse::Status(status)
@@ -619,6 +620,25 @@ impl LibraryService {
                     .live
                     .insert(name.as_str().to_string(), content.clone());
                 LibraryResponse::PlaylistContent(content)
+            }
+
+            // The stub holds no files, so every file is new (and a batch the real service
+            // refuses is refused).
+            LibraryRequest::KnownFiles { files } => {
+                if files.is_empty() || files.len() > library_ipc_protocol::MAX_KNOWN_FILES {
+                    LibraryResponse::Error(ProtocolError::InvalidRequest {
+                        message: format!(
+                            "KnownFiles takes 1 to {} files, got {}",
+                            library_ipc_protocol::MAX_KNOWN_FILES,
+                            files.len()
+                        ),
+                    })
+                } else {
+                    LibraryResponse::KnownFilesResult(vec![
+                        library_ipc_protocol::FileMatch::New;
+                        files.len()
+                    ])
+                }
             }
 
             // Stub no-ops for inbox/ingestion operations
@@ -886,12 +906,11 @@ impl LibraryService {
         apply_fact(
             &mut tracks,
             &mut positions,
-            &mut HashSet::new(),
             &mut self.fact_index.lock().unwrap(),
             &fact,
         );
         // The real service's sweep after a catch-up: what no assertion holds is gone.
-        retain_live(&mut tracks, &mut HashSet::new());
+        retain_live(&mut tracks);
     }
 
     /// Apply `mark` to a track unless the track already carries it live; then
@@ -1121,6 +1140,33 @@ mod tests {
             .expect("send");
         let reply = req.recv().expect("a reply within the timeout");
         serde_json::from_slice(&reply).expect("reply is a LibraryResponse")
+    }
+
+    #[test]
+    fn known_files_answers_new_for_each_file_and_refuses_a_batch_the_real_service_would() {
+        use library_ipc_protocol::{FileIdentity, FileMatch, MAX_KNOWN_FILES};
+        let svc = empty_service();
+        let files = |n: usize| -> Vec<FileIdentity> {
+            (0..n)
+                .map(|i| FileIdentity {
+                    content: ContentHash::new(format!("sha256:{i}")),
+                    audio: None,
+                    pcm: None,
+                })
+                .collect()
+        };
+        match svc.handle_request(LibraryRequest::KnownFiles { files: files(3) }) {
+            LibraryResponse::KnownFilesResult(m) => assert_eq!(m, vec![FileMatch::New; 3]),
+            other => panic!("expected an answer, got {other:?}"),
+        }
+        for n in [0, MAX_KNOWN_FILES + 1] {
+            match svc.handle_request(LibraryRequest::KnownFiles { files: files(n) }) {
+                LibraryResponse::Error(ProtocolError::InvalidRequest { message }) => {
+                    assert!(message.contains("1 to 1000 files"), "{message}")
+                }
+                other => panic!("expected a refusal for {n}, got {other:?}"),
+            }
+        }
     }
 
     #[test]

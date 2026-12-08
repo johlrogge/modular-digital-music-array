@@ -16,7 +16,7 @@ use axum::{
 use std::sync::{Arc, LazyLock};
 
 const CSS: &str = "text/css; charset=utf-8";
-const JS: &str = "text/javascript; charset=utf-8";
+pub const JS: &str = "text/javascript; charset=utf-8";
 
 struct Asset {
     path: &'static str,
@@ -118,16 +118,6 @@ const ASSETS: &[Asset] = &[
         body: include_str!("../static/js/recordingsLogic.js"),
     },
     Asset {
-        path: "js/captureLogic.js",
-        content_type: JS,
-        body: include_str!("../static/js/captureLogic.js"),
-    },
-    Asset {
-        path: "js/capture.js",
-        content_type: JS,
-        body: include_str!("../static/js/capture.js"),
-    },
-    Asset {
         path: "js/recordings.js",
         content_type: JS,
         body: include_str!("../static/js/recordings.js"),
@@ -198,34 +188,57 @@ const ASSETS: &[Asset] = &[
         body: include_str!("../static/js/settings.js"),
     },
     Asset {
+        path: "js/links.js",
+        content_type: JS,
+        body: include_str!("../static/js/links.js"),
+    },
+    Asset {
+        path: "js/host.js",
+        content_type: JS,
+        body: include_str!("../static/js/host.js"),
+    },
+    Asset {
+        path: "js/extensions.js",
+        content_type: JS,
+        body: include_str!("../static/js/extensions.js"),
+    },
+    Asset {
+        path: "js/extensionsLogic.js",
+        content_type: JS,
+        body: include_str!("../static/js/extensionsLogic.js"),
+    },
+    Asset {
+        path: "js/extensionsUi.js",
+        content_type: JS,
+        body: include_str!("../static/js/extensionsUi.js"),
+    },
+    Asset {
+        path: "js/navLogic.js",
+        content_type: JS,
+        body: include_str!("../static/js/navLogic.js"),
+    },
+    Asset {
+        path: "js/navUi.js",
+        content_type: JS,
+        body: include_str!("../static/js/navUi.js"),
+    },
+    Asset {
+        path: "js/adminConfirm.js",
+        content_type: JS,
+        body: include_str!("../static/js/adminConfirm.js"),
+    },
+    Asset {
         path: "js/app.js",
         content_type: JS,
         body: include_str!("../static/js/app.js"),
     },
 ];
 
-const IMMUTABLE: &str = "public, max-age=31536000, immutable";
-
-const FNV_OFFSET: u32 = 0x811c_9dc5;
-
-/// Fold `bytes` into a 32-bit FNV-1a state.
-fn fnv1a(mut hash: u32, bytes: &[u8]) -> u32 {
-    for &b in bytes {
-        hash ^= u32::from(b);
-        hash = hash.wrapping_mul(0x0100_0193);
-    }
-    hash
-}
+pub const IMMUTABLE: &str = "public, max-age=31536000, immutable";
 
 /// Hash of every asset's path, length and body, so renames and moved bytes change the tag too.
 fn tag_of(assets: &[Asset]) -> String {
-    let mut hash = FNV_OFFSET;
-    for a in assets {
-        hash = fnv1a(hash, a.path.as_bytes());
-        hash = fnv1a(hash, &(a.body.len() as u64).to_le_bytes());
-        hash = fnv1a(hash, a.body.as_bytes());
-    }
-    format!("{hash:08x}")
+    console_extension::tag_of(assets.iter().map(|a| (a.path, a.body.as_bytes())))
 }
 
 /// 8-hex content hash of all assets; the URL prefix that busts caches.
@@ -235,20 +248,30 @@ fn find(path: &str) -> Option<&'static Asset> {
     ASSETS.iter().find(|a| a.path == path)
 }
 
+/// A file under a content tag: cacheable for good, because a changed file has another tag.
+pub fn immutable(content_type: &'static str, body: impl Into<axum::body::Body>) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, IMMUTABLE),
+        ],
+        body.into(),
+    )
+        .into_response()
+}
+
+/// The 404 for a file under a content tag. Never cached: the file may be there under the next tag.
+pub fn not_found() -> Response {
+    (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")]).into_response()
+}
+
 async fn serve_asset(Path((tag, path)): Path<(String, String)>) -> Response {
     if tag != *ASSET_TAG {
-        return StatusCode::NOT_FOUND.into_response();
+        return not_found();
     }
     match find(&path) {
-        Some(asset) => (
-            [
-                (header::CONTENT_TYPE, asset.content_type),
-                (header::CACHE_CONTROL, IMMUTABLE),
-            ],
-            asset.body,
-        )
-            .into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
+        Some(asset) => immutable(asset.content_type, asset.body),
+        None => not_found(),
     }
 }
 
@@ -258,6 +281,18 @@ struct AppTemplate {
     version: String,
     node: String,
     asset_tag: String,
+}
+
+/// The shell as rendered, for tests that look at what the browser gets.
+#[cfg(test)]
+pub(crate) fn shell_html() -> String {
+    AppTemplate {
+        version: "0.0.0".into(),
+        node: "test-node".into(),
+        asset_tag: ASSET_TAG.clone(),
+    }
+    .render()
+    .unwrap()
 }
 
 /// Best-effort name of this node for display, read once.
@@ -301,6 +336,7 @@ pub fn routes() -> Router<Arc<AppState>> {
 mod tests {
     use super::*;
     use crate::test_support::{get as get_path, get_with_encoding};
+    use console_extension::{check_imports, has_external_url, scan_imports};
     use std::collections::BTreeSet;
 
     /// Budgets are for what goes over the wire: gzipped bytes.
@@ -309,8 +345,6 @@ mod tests {
     // poll.js each pay their own gzip and import cost. Raised again, 92 to 184 KiB, on Joakim's decision
     // (2026-12-01, "double the JS budget") to make room for the recordings and devices views.
     const JS_BUDGET_GZ: usize = 184 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
-    /// The only external-looking URL allowed: the SVG namespace, which is an identifier, not a request.
-    const SVG_NS: &str = "http://www.w3.org/2000/svg";
 
     fn header_of(res: &Response, name: header::HeaderName) -> &str {
         res.headers()
@@ -326,16 +360,6 @@ mod tests {
         String::from_utf8(bytes.to_vec()).unwrap()
     }
 
-    fn shell_html() -> String {
-        AppTemplate {
-            version: "0.0.0".into(),
-            node: "test-node".into(),
-            asset_tag: ASSET_TAG.clone(),
-        }
-        .render()
-        .unwrap()
-    }
-
     /// Values of every `attr="..."` in an HTML string.
     fn attr_values(html: &str, attr: &str) -> Vec<String> {
         let needle = format!(" {attr}=\"");
@@ -345,100 +369,6 @@ mod tests {
                 rest[..rest.find('"').unwrap()].to_string()
             })
             .collect()
-    }
-
-    /// Specifiers of the static imports in a JS module (`import ... from "x"`, `import "x"`,
-    /// and `} from "x"` closing a multi-line import). The house style is double-quoted, static
-    /// and relative; anything this scan cannot see is an error rather than a silent miss:
-    /// single-quoted imports, `export ... from`, and dynamic `import(`.
-    fn scan_imports(js: &str) -> Result<Vec<String>, String> {
-        // Comment lines (JSDoc type imports among them) are not code.
-        let is_comment = |l: &str| {
-            let l = l.trim_start();
-            l.starts_with("//") || l.starts_with('*') || l.starts_with("/*")
-        };
-        if js.lines().any(|l| !is_comment(l) && l.contains("import(")) {
-            return Err("dynamic import() is not allowed".into());
-        }
-        let mut out = Vec::new();
-        for line in js.lines() {
-            let line = line.trim_start();
-            if (line.starts_with("export {") || line.starts_with("export *"))
-                && line.contains("from \"")
-            {
-                return Err(format!("re-export is not allowed: {line}"));
-            }
-            if !line.starts_with("import ") && !line.starts_with("} from ") {
-                continue;
-            }
-            if line.starts_with("import ") && line.ends_with('{') {
-                continue; // opens a multi-line import; the `} from "x"` line names the path
-            }
-            let spec = line
-                .find('"')
-                .and_then(|i| line[i + 1..].find('"').map(|j| &line[i + 1..i + 1 + j]));
-            match spec {
-                Some(s) => out.push(s.to_string()),
-                None => return Err(format!("import without a double-quoted path: {line}")),
-            }
-        }
-        Ok(out)
-    }
-
-    #[test]
-    fn import_scan_rejects_forms_it_cannot_follow() {
-        assert_eq!(
-            scan_imports("import { a } from \"./a.js\";\nimport \"./b.js\";").unwrap(),
-            ["./a.js", "./b.js"]
-        );
-        assert_eq!(
-            scan_imports("import {\n  a,\n} from \"./a.js\";").unwrap(),
-            ["./a.js"]
-        );
-        assert!(scan_imports("import { a } from './a.js';").is_err());
-        assert!(scan_imports("export { a } from \"./a.js\";").is_err());
-        assert!(scan_imports("export * from \"./a.js\";").is_err());
-        assert!(scan_imports("export * from \"./a.js\"").is_err());
-        assert!(scan_imports("export { a } from \"./a.js\"").is_err());
-        assert!(scan_imports("const m = await import(\"./a.js\");").is_err());
-        assert!(
-            scan_imports("x = 1; // import(\"./a.js\")\nconst m = import(\"./a.js\");").is_err()
-        );
-    }
-
-    #[test]
-    fn import_scan_ignores_type_imports_in_comments() {
-        let js = "/** @typedef {import(\"../../types/api.d.ts\").ApiTrack} Track */\n/**\n * @param {import(\"./x.js\").T} t\n */\n// import(\"./y.js\")\nimport { a } from \"./a.js\";";
-        assert_eq!(scan_imports(js).unwrap(), ["./a.js"]);
-    }
-
-    #[test]
-    fn import_scan_allows_exports_whose_text_says_from() {
-        assert!(scan_imports("export const x = () => \"a from b\";")
-            .unwrap()
-            .is_empty());
-        assert!(
-            scan_imports("export function f() {\n  return \"sent from \" + who;\n}")
-                .unwrap()
-                .is_empty()
-        );
-        assert!(scan_imports("export { plural };").unwrap().is_empty());
-    }
-
-    /// Resolve a relative import against the importing asset's path.
-    fn resolve(from: &str, spec: &str) -> String {
-        let mut parts: Vec<&str> = from.split('/').collect();
-        parts.pop();
-        for seg in spec.split('/') {
-            match seg {
-                "." => {}
-                ".." => {
-                    parts.pop();
-                }
-                s => parts.push(s),
-            }
-        }
-        parts.join("/")
     }
 
     #[test]
@@ -462,30 +392,6 @@ mod tests {
         }];
         assert_ne!(tag_of(&a), tag_of(&b));
         assert_eq!(tag_of(&a), tag_of(&a));
-    }
-
-    #[test]
-    fn asset_tag_changes_with_path_and_with_where_bytes_sit() {
-        let one = |path, body| Asset {
-            path,
-            content_type: JS,
-            body,
-        };
-        // Renamed file, same bytes.
-        assert_ne!(tag_of(&[one("a.js", "x")]), tag_of(&[one("b.js", "x")]));
-        // Same concatenated bytes, split differently between files.
-        assert_ne!(
-            tag_of(&[one("a.js", "xy"), one("b.js", "")]),
-            tag_of(&[one("a.js", "x"), one("b.js", "y")])
-        );
-    }
-
-    #[test]
-    fn fnv1a_matches_reference_vectors() {
-        assert_eq!(fnv1a(FNV_OFFSET, b""), 0x811c_9dc5);
-        assert_eq!(fnv1a(FNV_OFFSET, b"a"), 0xe40c_292c);
-        assert_eq!(fnv1a(FNV_OFFSET, b"foobar"), 0xbf9c_f968);
-        assert_eq!(fnv1a(fnv1a(FNV_OFFSET, b"foo"), b"bar"), 0xbf9c_f968);
     }
 
     #[test]
@@ -531,27 +437,138 @@ mod tests {
         assert!(checked >= 2, "expected the stylesheet and the entry module");
     }
 
+    /// The one module that may import dynamically: the extension loader (ADR-049 section 6).
+    const LOADER: &str = "js/extensions.js";
+
+    /// The loader's source without its one dynamic import, after checking that import is exactly
+    /// the allowed one: it occurs once in the whole file (comments too), as `return import(url);`
+    /// right after `const url = extUrl(...)`, and `extUrl` builds the address from the `/ext/`
+    /// prefix. What is left goes through the strict scan like every other module.
+    fn without_loader_import(body: &str) -> String {
+        assert_eq!(
+            body.matches("import(").count(),
+            1,
+            "{LOADER} must contain `import(` exactly once"
+        );
+        assert_eq!(
+            body.matches("import (").count(),
+            0,
+            "{LOADER}: no spaced dynamic import"
+        );
+        // Every occurrence of the word, in code or comment, is a static import line or the one
+        // dynamic import: this catches `import` and `(` split by a newline or a comment.
+        let words = body
+            .match_indices("import")
+            .filter(|(i, _)| {
+                let word_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+                let before = body[..*i].chars().next_back();
+                let after = body[*i + "import".len()..].chars().next();
+                !before.is_some_and(word_char) && !after.is_some_and(word_char)
+            })
+            .count();
+        let static_lines = body
+            .lines()
+            .filter(|l| l.trim_start().starts_with("import "))
+            .count();
+        assert_eq!(
+            words,
+            static_lines + 1,
+            "{LOADER}: the word import may only start static import lines, plus the one dynamic import"
+        );
+        // The checks that make extUrl's address safe are pinned as text; the Deno test
+        // (tests-js/extensions.test.js, "extUrl") runs them.
+        assert_eq!(
+            body.matches("if (!/^mdma-[a-z0-9-]+$/.test(pkg) || !/^[A-Za-z0-9]+$/.test(tag) || !/^[A-Za-z0-9_-]+\\.js$/.test(module)) {")
+                .count(),
+            1,
+            "{LOADER}: extUrl must check its parts"
+        );
+        let lines: Vec<&str> = body.lines().collect();
+        let at = lines
+            .iter()
+            .position(|l| l.contains("import("))
+            .expect("the import line");
+        assert_eq!(lines[at].trim(), "return import(url);");
+        assert_eq!(
+            lines[at - 1].trim(),
+            "const url = extUrl(pkg, tag, module);",
+            "the argument must be the address extUrl builds"
+        );
+        assert_eq!(
+            body.matches("const EXT_PREFIX = \"/ext/\";").count(),
+            1,
+            "{LOADER}: the prefix is /ext/"
+        );
+        assert_eq!(
+            body.matches("return EXT_PREFIX + pkg + \"/\" + tag + \"/\" + module;")
+                .count(),
+            1,
+            "{LOADER}: extUrl builds the address from the /ext/ prefix"
+        );
+        lines
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != at)
+            .map(|(_, l)| *l)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     #[test]
     fn js_imports_resolve_in_asset_table() {
         let mut checked = 0;
         for asset in ASSETS.iter().filter(|a| a.path.ends_with(".js")) {
-            let specs = scan_imports(asset.body).unwrap_or_else(|e| panic!("{}: {e}", asset.path));
-            for spec in specs {
-                assert!(
-                    spec.starts_with("./") || spec.starts_with("../"),
-                    "{}: import {spec} must be relative",
-                    asset.path
-                );
-                let target = resolve(asset.path, &spec);
-                assert!(
-                    find(&target).is_some(),
-                    "{}: import {spec} resolves to {target}, which is not an asset",
-                    asset.path
-                );
-                checked += 1;
-            }
+            let body = if asset.path == LOADER {
+                without_loader_import(asset.body)
+            } else {
+                asset.body.to_string()
+            };
+            checked += check_imports(asset.path, &body, |target| find(target).is_some())
+                .unwrap_or_else(|e| panic!("{}: {e}", asset.path));
         }
         assert!(checked >= 3, "import scan found only {checked} imports");
+    }
+
+    #[test]
+    fn the_loader_is_the_only_module_with_a_dynamic_import() {
+        // `scan_imports` rejects a dynamic import on any code line, so a module that passes has none.
+        for asset in ASSETS
+            .iter()
+            .filter(|a| a.path.ends_with(".js") && a.path != LOADER)
+        {
+            assert!(
+                scan_imports(asset.body).is_ok(),
+                "{} may not import dynamically",
+                asset.path
+            );
+        }
+        let loader = find(LOADER).expect("the loader is an asset");
+        assert!(
+            scan_imports(loader.body).is_err(),
+            "the strict scan must still refuse the loader as it is: the exception is the test's"
+        );
+        assert_eq!(loader.body.matches("import(").count(), 1);
+    }
+
+    #[test]
+    fn the_loader_exception_is_tight() {
+        let ok = "import { a } from \"./a.js\";\nconst EXT_PREFIX = \"/ext/\";\nif (!/^mdma-[a-z0-9-]+$/.test(pkg) || !/^[A-Za-z0-9]+$/.test(tag) || !/^[A-Za-z0-9_-]+\\.js$/.test(module)) {\nreturn EXT_PREFIX + pkg + \"/\" + tag + \"/\" + module;\nconst url = extUrl(pkg, tag, module);\nreturn import(url);";
+        assert!(std::panic::catch_unwind(|| without_loader_import(ok)).is_ok());
+        for bad in [
+            ok.replace("return import(url);", "return import(\"/ext/x.js\");"),
+            ok.replace("return import(url);", "return import(other);"),
+            format!("{ok}\nconst m = import(url);"),
+            format!("{ok}\nconst m = import\n(url);"),
+            format!("{ok}\nconst m = import/**/(url);"),
+            format!("{ok}\n// import this later"),
+            ok.replace("\"/ext/\"", "\"/elsewhere/\""),
+            ok.replace("!/^[A-Za-z0-9]+$/.test(tag) || ", ""),
+        ] {
+            assert!(
+                std::panic::catch_unwind(|| without_loader_import(&bad)).is_err(),
+                "should be refused: {bad}"
+            );
+        }
     }
 
     #[test]
@@ -568,14 +585,13 @@ mod tests {
             "https://github.com/${REPO}/releases",
         ];
         for (path, body) in everything {
-            let mut scrubbed = body.replace(SVG_NS, "");
-            if path == "js/cliLogic.js" {
-                for prefix in CLI_LINK_PREFIXES {
-                    scrubbed = scrubbed.replace(prefix, "");
-                }
-            }
+            let allowed = if path == "js/cliLogic.js" {
+                CLI_LINK_PREFIXES
+            } else {
+                &[]
+            };
             assert!(
-                !scrubbed.contains("http://") && !scrubbed.contains("https://"),
+                !has_external_url(body, allowed),
                 "{path} references an external URL"
             );
         }

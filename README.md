@@ -76,6 +76,18 @@ mdma mark
 # card holds. Takes the recorder split at its file size are joined into one recording. Read-only.
 mdma usb devices                    # DR-40X (unregistered, suggested: recordings)
 mdma usb show DR-40X                # a kernel name (sda1) or a label, any case
+# The same from the console: with mdma-usb installed the left menu has a "Drives" entry (a line per
+# connected drive, a dot for ready / busy / needs attention, an eject button per line). Its page plans
+# an import into the inbox, shows the plan (the CLI's words), starts it on OK, follows it, and ejects.
+
+# Import a USB drive's music into the inbox, and make a drive safe to unplug — new in 0.56.0
+mdma usb import --dry-run           # plan only
+mdma usb import                     # copy into the inbox; ingest it from the console
+mdma usb eject DR-40X               # unmounts; a USB stick is also powered off, a card reader only unmounted
+
+# Upload files, a ZIP or a folder to the node by diff: what the node already has is skipped — new in 0.56.0
+mdma upload ~/Music/new --dry-run   # scan and show the plan, send nothing
+mdma upload ~/Music/new
 
 # Import a registered DR-40X card (runs on the node, idle priority) — new in 0.46.0
 # Needs flac >= 1.5 (mdma-usb, mdma-library). flac uses cores-1 when nothing plays, one core while a
@@ -169,6 +181,11 @@ mdma library identity status
 # Find and merge duplicates; merged-away files go to /music/archive — new in 0.36.0
 mdma library dedup
 mdma library dedup --apply
+# Compute the missing audio fingerprints on the node, then merge (implies --apply).
+# The way to clean up duplicates of the same purchase that arrived two ways
+# (e.g. a Bandcamp download and an upload of its AIFF). Slow: about half a minute
+# per GB on a Pi. Run again to resume; Ctrl-C only stops following, the node carries on.
+mdma library dedup --deep
 mdma library dedup merge <winner> <loser> -y
 mdma library archive
 mdma library archive empty --yes
@@ -181,6 +198,83 @@ mdma replica status
 # Subscribe to live events (now playing, queue changes)
 mdma subscribe
 ```
+
+---
+
+## CDJ sticks (Pioneer CDJ-2000/NXS)
+
+`mdma cdj stick` makes a USB stick that a CDJ-2000 or CDJ-2000NXS plays without rekordbox
+(ADR-045). It builds the stick on the laptop; the Pi path comes later.
+
+```sh
+mdma cdj stick friday-set --to /run/media/me/CDJ --dry-run
+mdma cdj stick friday-set warmup --to /run/media/me/CDJ
+mdma cdj stick friday-set --to /run/media/me/CDJ --replace
+```
+
+- **The stick:** FAT32 (the CDJ-2000 does not read exFAT). Other file systems get a warning.
+- **What is written:** the tracks (tags, key, rating from energy, beat grid, hot and memory
+  cues) and one playlist per `PLAYLIST` at the root, in order. A track in several playlists is
+  downloaded once.
+- **Key notation:** `--key-notation camelot|standard|open-key` (default: camelot). Camelot is
+  `8A`, standard is letters with flats such as `Abm`, Open Key is `6m`. The summary says which
+  was used.
+- **Audio:** downloaded from the node as plain AIFF, at most 48 kHz, 16 or 24 bits. A file of
+  another rate (for example 32 kHz) is skipped and reported, and the playlist entry is left out.
+  Lossy sources (MP3, AAC) become 16-bit (dithered), here and in `mdma rekordbox export`;
+  lossless keeps its depth.
+- **Grid and cues:** a 4/4 beat grid becomes a constant grid; any other grid is left out (a wrong
+  grid is worse than none). Hot cues 0 to 2 are the players' A to C, higher ones become memory
+  cues, loops stay loops, and a cue at or past the end of the file is dropped. The report counts
+  them all.
+- **Waveforms:** computed from the AIFF written to the stick (150 entries a second: peak and
+  low, mid and high bands), which reads each file once more. `--no-waveforms` keeps them flat
+  and is faster. A track whose analysis fails gets a flat waveform, and the summary says how many
+  tracks got a real one and how many fell back. The mapping is cdj-media 0.1.2's, calibrated
+  against rekordbox's own waveforms.
+- **Tempo:** a track with a BPM but no beat grid still shows its BPM on the players; the summary
+  counts those tracks.
+- **Artwork:** each track's cover is fetched from the node and put on the stick as a 240 by 240
+  baseline JPEG (scaled to fill, centre-cropped). A track without a cover, or with one that cannot
+  be decoded, has no artwork; the summary counts how many have it and how many covers could not
+  be used, and never fails the stick for it. `--no-artwork` skips the covers (faster).
+- **Existing sticks:** a stick that has `PIONEER/` or `Contents/` is refused unless you give
+  `--replace`, and then only those two folders are replaced. The players' history on the stick
+  is lost. Everything is downloaded to `.mdma-cdj-staging/` on the stick and the export is built
+  in memory first; the old content is deleted only after that succeeded.
+- **`--dry-run`:** checks the stick (file system, existing export, free space) and prints what
+  would happen, writing nothing.
+
+---
+
+## Waveform envelopes for cdj-media
+
+`mdma waveform analyse` computes the waveform envelope that cdj-media writes into a CDJ stick. It
+works on local files and needs no node.
+
+```sh
+mdma waveform analyse track.aiff --out waveforms
+mdma waveform analyse *.aiff --out waveforms
+```
+
+It reads integer PCM AIFF/AIFF-C and FLAC, and writes `<DIR>/<file stem>.waveform.json` for each
+file. A file that fails is reported and the others are still done (exit code 1).
+
+- **Entries:** 150 per second. Entry `i` covers frames `floor(i*rate/150)` up to
+  `floor((i+1)*rate/150)`, and there are `ceil(frames*150/rate)` entries.
+- **`peak`:** the largest absolute sample in the window over all channels, 0 to 1 with 1 at full
+  scale.
+- **`low`, `mid`, `high`:** the same peak after splitting each channel into bands with 2nd-order
+  Butterworth filters (RBJ biquads, Q = 1/sqrt(2)): low below 200 Hz, mid 200 Hz to 2.5 kHz,
+  high above 2.5 kHz.
+- **`rms`:** `sqrt(mean(x^2))` over every sample of every channel in the window.
+- **JSON:** `format` (`mdma-waveform-envelope`), `version` (1), `source` (file name),
+  `source_sha256` (of the file's bytes), `audio_hash` (the file's AudioHash), `sample_rate`,
+  `channels`, `frames`, `per_second` (150), `crossovers_hz` (`[200, 2500]`), and the five planes
+  (`peak`, `low`, `mid`, `high`, `rms`), rounded to 4 decimals.
+
+The analysis is the `waveform` component (`components/waveform`): pure, with no file I/O and no
+decoder, so a track can be fed in chunks.
 
 ---
 
@@ -276,6 +370,7 @@ This is a [Polylith](https://polylith.gitbook.io/polylith/) workspace. Deployabl
 | `private_file` | Atomic writer for credential files (unique temp file, fsync, rename, exact mode; symlinks at the target are replaced) |
 | `wifi_config` | Validated SSID, passphrase and country types; WPA PSK derivation and wpa_supplicant config rendering |
 | `rekordbox_roundtrip` | Maps rekordbox beat-grid anchors and position marks to/from MDMA facts; used by `mdma rekordbox import --enrich` and `mdma rekordbox export` |
+| `pioneer_export` | The only user of cdj-media: maps tracks to its `NewTrack` and builds a CDJ stick (`build_stick`); used by `mdma cdj stick` |
 
 ---
 
@@ -329,9 +424,9 @@ mdma ping
 
 ```bash
 mdma self-update            # the version of the connected node
-mdma self-update --check    # only say: mdma 0.54.1 → 0.55.0
+mdma self-update --check    # only say: mdma 0.55.0 → 0.56.0
 mdma self-update --latest   # the latest release
-mdma self-update 0.55.0     # a given release
+mdma self-update 0.56.0     # a given release
 ```
 
 Without a node that answers, the latest release is used, and it says so. Already at the target version, it says so and exits 0. If the install directory is not writable (for example `/usr/local/bin`), it tells you to run `sudo mdma self-update <version>`; it never runs sudo itself. In `mdma-tui`, `U` (or `:update`) does the same: it leaves the screen, runs `mdma self-update`, waits for Enter and starts the TUI again.
@@ -379,7 +474,7 @@ Quick install is at the [top](#install). Every `vX.Y.Z` release publishes `mdma-
 
 ```bash
 # Install a specific release
-curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s v0.55.0
+curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s v0.56.0
 
 # Install to a user-writable location (no sudo), and remember your node
 curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s -- --prefix "$HOME/.local/bin" --node mynode
@@ -402,12 +497,53 @@ See [ROADMAP.md](ROADMAP.md) for detailed status and planned work.
 
 ---
 
+## What's new in 0.56
+
+Use "Update all". After updating, update the CLI with `mdma self-update`.
+
+### CDJ sticks
+
+- **Real waveforms:** calibrated against rekordbox's own (cdj-media 0.1.2).
+- **Artwork:** each track's cover goes on the stick as a 240 by 240 JPEG.
+- **BPM without a grid:** tracks with a BPM but no beat grid show their BPM on the players.
+- **Keys in Camelot by default;** `--key-notation camelot|standard|open-key` changes it.
+- **The INFO screen works.**
+
+### USB drives in the console
+
+- **Drives entry in the menu** (needs mdma-usb): a line per drive with its state: ready, copying, waiting for your OK (with an "i" for details) or needs attention.
+- **Import a drive into the inbox:** plan it, start it, cancel it, dismiss the result.
+- **Eject per drive:** the line shows "Ejected, safe to remove". A USB stick is powered off on eject; a card reader is only unmounted.
+
+### Console plugins
+
+- **Optional plugins bring their own console UI.** The Record panel now comes from mdma-capture.
+- **"Optional" badge** on plugins in Updates.
+- **Content Security Policy** on the console.
+
+### CLI
+
+- **`mdma usb import` and `mdma usb eject`.**
+- **`mdma upload --dry-run`:** uploads go by diff, so files the node already has are not sent again.
+- **`mdma library dedup --deep`:** computes missing fingerprints, then merges.
+
+### Library
+
+- **WAV is stored as FLAC too,** like AIFF. AIFFs with BPM and key in TXXX tags now convert to FLAC.
+- **Tags read the same everywhere:** every known tag field gives the same facts from AIFF/ID3, FLAC, MP4 and APE.
+- **Dedup:** a purchase absorbs identical uploads.
+- **Bandcamp:** a single-track purchase already in the library is not downloaded again.
+- **Rekordbox:** the matcher no longer fails on tracks with an empty artist.
+- **stainless-facts 0.5.1:** readers tolerate fact kinds from newer versions instead of failing.
+
+---
+
 ## What's new in 0.43
 
 ### Bit-perfect playback, AIFF ingest, self-describing sources
 
 - **Bit-perfect playback (ADR-041):** a track plays at its own sample rate when the output supports it, and is resampled otherwise. Switching outputs no longer plays at the wrong speed. `mdma playback get-output` shows the stream rate and whether it is bit-perfect or resampled, for example `44100 Hz (bit-perfect)`. The mdma-audio package ships a PipeWire allowed-rates config.
-- **AIFF ingest:** AIFF files are converted in the background to verified lossless FLAC, keeping their metadata. Conversion outcomes are reported.
+- **AIFF ingest:** AIFF files are converted in the background to verified lossless FLAC, keeping their metadata. Conversion outcomes are reported. Since 2026-12-07 WAV files are converted the same way (ADR-037): everything lossless is stored as FLAC, and a WAV that cannot be verified (float, for example) is stored as a WAV.
 - **Self-describing sources:** sources answer Describe with their capabilities and config. Bandcamp owns its config through Get/SetConfig, and the console has generic `/api/sources` routes. The gateway relays source requests and replies raw.
 - **Console:** one error wording and one poller across all views (ADR-040 step 1), and Swedish sort order.
 - **Playback:** restoring the queue drops entries with invalid sources instead of rejecting the whole queue.

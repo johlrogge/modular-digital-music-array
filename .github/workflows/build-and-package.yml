@@ -202,6 +202,10 @@ jobs:
       # Static and fast: needs only bash/awk/sh, no build. Covers PRs.
       run: bash ./scripts/ci/verify-packages.sh --static
 
+    - name: Console extension packaging tests
+      # Fixture test of the lib-srcpkg.sh helpers (which files ship, modes); plain bash, no build.
+      run: bash ./scripts/package/test-console-extension.sh
+
     - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
     - uses: cachix/cachix-action@3ba601ff5bbb07c7220846facfa2cd81eeee15a1 # v16
       with:

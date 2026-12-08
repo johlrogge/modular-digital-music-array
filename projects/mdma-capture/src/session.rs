@@ -22,6 +22,18 @@ use storage_primitives::fs::{available_bytes, FreeSpace};
 use storage_primitives::ByteSize;
 use wav_parts::PartCap;
 
+/// A status answer, with the words every client shows for it (`mdma recordings record status`).
+fn status_answer(status: CaptureStatus) -> CaptureResponse {
+    let lines = capture_view::capture_lines(&status);
+    CaptureResponse::Status { status, lines }
+}
+
+/// The answer to a stop, with the words for the session that ended (`record stop`).
+fn stopped_answer(summary: SessionSummary) -> CaptureResponse {
+    let lines = capture_view::session_lines(&summary);
+    CaptureResponse::Stopped { summary, lines }
+}
+
 /// Seconds of audio the ring holds: what the writer may fall behind by before frames are lost.
 const RING_SECONDS: u32 = 30;
 
@@ -167,12 +179,8 @@ impl Capture {
     pub fn handle(&self, request: CaptureRequest) -> CaptureResponse {
         let answered = match request {
             CaptureRequest::Start { device, rate, bits } => self.start(device, rate, bits),
-            CaptureRequest::Stop => self
-                .stop()
-                .map(|summary| CaptureResponse::Stopped { summary }),
-            CaptureRequest::Status => Ok(CaptureResponse::Status {
-                status: self.status(),
-            }),
+            CaptureRequest::Stop => self.stop().map(stopped_answer),
+            CaptureRequest::Status => Ok(status_answer(self.status())),
             CaptureRequest::Inputs => Ok(CaptureResponse::Inputs {
                 inputs: list_inputs(),
             }),
@@ -267,9 +275,7 @@ impl Capture {
             recorder,
             writer,
         }));
-        Ok(CaptureResponse::Status {
-            status: CaptureStatus::Recording(progress),
-        })
+        Ok(status_answer(CaptureStatus::Recording(progress)))
     }
 
     /// Stop the input, let the writer finish what the ring holds, and close the session.

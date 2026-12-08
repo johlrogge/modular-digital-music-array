@@ -42,8 +42,8 @@ pub enum IngestError {
 pub enum IngestWarning {
     /// The file's tags could not be read; it is stored without tag facts.
     TagsUnreadable { detail: String },
-    /// An AIFF the encoder refused (it cannot be converted to FLAC and verified) is
-    /// stored as an AIFF blob.
+    /// An AIFF or WAV the encoder refused (it cannot be converted to FLAC and verified)
+    /// is stored as it was. The name is kept for wire compatibility; it covers WAV too.
     StoredAsAiff { reason: String },
 }
 
@@ -54,7 +54,10 @@ impl std::fmt::Display for IngestWarning {
                 write!(f, "tags unreadable, stored without them ({detail})")
             }
             Self::StoredAsAiff { reason } => {
-                write!(f, "not converted to FLAC, stored as AIFF ({reason})")
+                write!(
+                    f,
+                    "not converted to FLAC, kept in its original format ({reason})"
+                )
             }
         }
     }

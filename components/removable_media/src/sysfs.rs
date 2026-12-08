@@ -39,24 +39,26 @@ impl Roots {
 }
 
 /// A removable USB disk, whole.
-struct Disk {
-    name: KernelName,
+pub(crate) struct Disk {
+    pub(crate) name: KernelName,
     /// The disk's directory in the device tree, symlinks resolved.
-    dir: PathBuf,
+    pub(crate) dir: PathBuf,
+    /// The USB device (the directory with `idVendor`) the disk hangs off.
+    pub(crate) usb_dir: PathBuf,
     usb_id: UsbId,
     usb_serial: Option<UsbSerial>,
-    sectors: u64,
+    pub(crate) sectors: u64,
     dev: Option<String>,
     diskseq: Option<DiskSeq>,
-    has_holders: bool,
+    pub(crate) has_holders: bool,
 }
 
 /// A partition of a [`Disk`].
-struct Partition {
-    name: KernelName,
+pub(crate) struct Partition {
+    pub(crate) name: KernelName,
     sectors: u64,
     dev: Option<String>,
-    has_holders: bool,
+    pub(crate) has_holders: bool,
 }
 
 /// Whether anything is stacked on the block device whose directory is `dir`: its `holders`
@@ -65,13 +67,13 @@ fn has_holders(dir: &Path) -> bool {
     fs::read_dir(dir.join("holders")).is_ok_and(|mut holders| holders.next().is_some())
 }
 
-fn read_trimmed(path: &Path) -> Option<String> {
+pub(crate) fn read_trimmed(path: &Path) -> Option<String> {
     fs::read_to_string(path)
         .ok()
         .map(|text| text.trim().to_string())
 }
 
-fn read_sectors(path: &Path) -> u64 {
+pub(crate) fn read_sectors(path: &Path) -> u64 {
     read_trimmed(path)
         .and_then(|text| text.parse().ok())
         .unwrap_or(0)
@@ -79,7 +81,7 @@ fn read_sectors(path: &Path) -> u64 {
 
 /// The USB device a block device hangs off: the nearest ancestor, below `sys`, that has an
 /// `idVendor` and an `idProduct`.
-fn usb_of(dir: &Path, sys: &Path) -> Option<(UsbId, Option<UsbSerial>)> {
+fn usb_of(dir: &Path, sys: &Path) -> Option<(UsbId, Option<UsbSerial>, PathBuf)> {
     dir.ancestors()
         .take_while(|ancestor| ancestor.starts_with(sys))
         .find_map(|ancestor| {
@@ -87,12 +89,12 @@ fn usb_of(dir: &Path, sys: &Path) -> Option<(UsbId, Option<UsbSerial>)> {
             let product = read_trimmed(&ancestor.join("idProduct"))?;
             let id = format!("{vendor}:{product}").parse().ok()?;
             let serial = read_trimmed(&ancestor.join("serial")).map(UsbSerial::new);
-            Some((id, serial))
+            Some((id, serial, ancestor.to_path_buf()))
         })
 }
 
 /// Every removable USB disk, by kernel name. A missing `/sys/block` is no disks.
-fn disks(roots: &Roots) -> io::Result<Vec<Disk>> {
+pub(crate) fn disks(roots: &Roots) -> io::Result<Vec<Disk>> {
     let block = roots.sys.join("block");
     let entries = match fs::read_dir(&block) {
         Ok(entries) => entries,
@@ -112,11 +114,12 @@ fn disks(roots: &Roots) -> io::Result<Vec<Disk>> {
         if read_trimmed(&dir.join("removable")).as_deref() != Some("1") {
             continue;
         }
-        let Some((usb_id, usb_serial)) = usb_of(&dir, &sys) else {
+        let Some((usb_id, usb_serial, usb_dir)) = usb_of(&dir, &sys) else {
             continue;
         };
         disks.push(Disk {
             name,
+            usb_dir,
             usb_id,
             usb_serial,
             sectors: read_sectors(&dir.join("size")),
@@ -131,7 +134,7 @@ fn disks(roots: &Roots) -> io::Result<Vec<Disk>> {
 }
 
 /// The partitions of `disk`, by kernel name.
-fn partitions(disk: &Disk) -> io::Result<Vec<Partition>> {
+pub(crate) fn partitions(disk: &Disk) -> io::Result<Vec<Partition>> {
     let mut partitions = Vec::new();
     for entry in fs::read_dir(&disk.dir)? {
         let entry = entry?;
@@ -597,6 +600,38 @@ mod tests {
         assert_eq!(snap.diskseq_of(&name("sdb")), None);
         assert_eq!(snap.diskseq_of(&name("sdc")), None);
         assert_eq!(snap.diskseq_of(&name("sda1")), None);
+    }
+
+    #[test]
+    fn a_diskseq_or_size_that_does_not_parse_is_unknown_and_empty() {
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sda", "0781:5567", None, true, 1000);
+        let block = sys.roots().sys.join("block/sda");
+        fs::write(block.join("diskseq"), "junk\n").unwrap();
+        fs::write(block.join("size"), "junk\n").unwrap();
+        let found = scan(&sys.roots()).unwrap();
+        assert_eq!(found[0].diskseq, None);
+        assert!(!found[0].medium_present);
+    }
+
+    #[test]
+    fn a_disk_with_a_medium_but_no_diskseq_file_has_no_diskseq() {
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sda", "0781:5567", None, true, 1000);
+        sys.remove_diskseq("sda");
+        let snap = snapshot(&sys.roots()).unwrap();
+        assert_eq!(snap.diskseq_of(&name("sda")), None);
+        assert_eq!(snap.disks().count(), 1);
+    }
+
+    #[test]
+    fn a_usb_device_with_an_unparsable_id_is_skipped_for_the_one_above() {
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sda", "0781:5567", None, true, 1000);
+        fs::write(sys.usb_dir("sda").join("idVendor"), "zz\n").unwrap();
+        // The root hub above is the nearest USB device with a valid id.
+        let found = scan(&sys.roots()).unwrap();
+        assert_eq!(found[0].usb_id.to_string(), "1d6b:0002");
     }
 
     #[test]

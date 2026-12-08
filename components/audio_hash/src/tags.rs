@@ -287,6 +287,40 @@ mod tests {
     }
 
     #[test]
+    fn an_ape_footer_with_an_impossible_size_is_malformed() {
+        let ape_with_size = |size: u32| {
+            let mut b = mp3_frames(2);
+            b.extend(ape(100, false));
+            let n = b.len();
+            b[n - 32 + 12..n - 32 + 16].copy_from_slice(&size.to_le_bytes());
+            b
+        };
+        // smaller than its own footer, and larger than the file
+        for size in [31, 10_000_000] {
+            assert!(
+                matches!(
+                    strip(&ape_with_size(size), 0),
+                    Err(AudioHashError::Malformed { .. })
+                ),
+                "{size}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_id3v2_footer_larger_than_the_file_is_malformed() {
+        let mut b = mp3_frames(2);
+        b.extend(id3v2(30, true));
+        let n = b.len();
+        // the footer's syncsafe size, at its largest
+        b[n - 4..].copy_from_slice(&[0x7F; 4]);
+        assert!(matches!(
+            strip(&b, 0),
+            Err(AudioHashError::Malformed { .. })
+        ));
+    }
+
+    #[test]
     fn oversized_blocks_are_malformed() {
         let mut b = mp3_frames(1);
         b.extend(lyrics3v2(60));

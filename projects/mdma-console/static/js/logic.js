@@ -206,10 +206,29 @@ export function bandcampLine(status, error) {
 }
 
 /**
- * Rows for the Updates page from GET /api/packages: [{ name, version, update }].
+ * Rows for the Updates page from GET /api/packages: [{ name, version, update, optional }].
  * @param {ApiPackage[] | null | undefined} list
  */
-export const packageRows = (list) => (Array.isArray(list) ? list : []).map((p) => ({ name: p.name, version: p.version, update: p.update_version || null }));
+export const packageRows = (list) => (Array.isArray(list) ? list : []).map((p) => ({ name: p.name, version: p.version, update: p.update_version || null, optional: p.optional === true }));
+
+/**
+ * The badge an installed package row wears: "Optional" for a package tagged mdma-plugin (it is not
+ * part of provisioning), none ("") for the rest.
+ * @param {{ optional?: boolean }} row from packageRows
+ */
+export const packageBadge = (row) => (row.optional ? "Optional" : "");
+
+/**
+ * Whether the console package on the node is another version than the console the page is from (a
+ * package version carries a revision, "0.55.0_1"; the console says "0.55.0"). Then the page is old
+ * and needs a reload. False when the package is not in the list.
+ * @param {{ name: string, version: string }[]} rows from packageRows
+ * @param {string} running the console version the page came from
+ */
+export function consoleChanged(rows, running) {
+  const row = rows.find((r) => r.name === "mdma-console");
+  return !!row && String(row.version).split("_")[0] !== running;
+}
 
 /**
  * Rows for the optional plugins from GET /api/plugins: [{ name, note }], the note being the version and what it is.

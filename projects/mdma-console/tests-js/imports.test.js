@@ -25,8 +25,6 @@ const MODULES = {
   bin: () => import("../static/js/bin.js"),
   playlist: () => import("../static/js/playlist.js"),
   recordingsLogic: () => import("../static/js/recordingsLogic.js"),
-  captureLogic: () => import("../static/js/captureLogic.js"),
-  capture: () => import("../static/js/capture.js"),
   recordings: () => import("../static/js/recordings.js"),
   views: () => import("../static/js/views.js"),
   rail: () => import("../static/js/rail.js"),
@@ -42,6 +40,13 @@ const MODULES = {
   cli: () => import("../static/js/cli.js"),
   updates: () => import("../static/js/updates.js"),
   settings: () => import("../static/js/settings.js"),
+  links: () => import("../static/js/links.js"),
+  host: () => import("../static/js/host.js"),
+  extensions: () => import("../static/js/extensions.js"),
+  extensionsLogic: () => import("../static/js/extensionsLogic.js"),
+  extensionsUi: () => import("../static/js/extensionsUi.js"),
+  navLogic: () => import("../static/js/navLogic.js"),
+  navUi: () => import("../static/js/navUi.js"),
 };
 
 /** Run `fn` with fetch, timers, storage, EventSource and global listeners replaced by traps; resolves to what was touched. */

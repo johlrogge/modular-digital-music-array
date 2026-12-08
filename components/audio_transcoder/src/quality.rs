@@ -351,13 +351,26 @@ pub enum Shape {
 }
 
 /// The one resolver: the rate and depth `format` gives an export of `source`.
+///
+/// A lossy source (MP3, AAC) has no PCM width of its own, so it is exported at 16 bits
+/// (ADR-045, decided 2026-12-07): 24 bits would only double the size of a decode. Lossless
+/// sources of unknown depth stay 24-bit.
+///
+/// "Lossy" is judged by the extension and only when the source's depth is unknown: a source that
+/// reports a depth keeps it. (An ALAC `.m4a` whose probing failed has no depth and would be
+/// treated as lossy, so exported at 16 bits.)
 pub fn output_shape(format: &ExportFormat, source: &SourceAudio) -> Shape {
     let rate = format.rate_target().resolve(source.sample_rate);
     match format.pcm_quality() {
-        Some(quality) => Shape::Pcm {
-            rate,
-            bits: quality.depth.resolve(source.bit_depth),
-        },
+        Some(quality) => {
+            let lossy = crate::FormatCategory::from_extension(&source.ext)
+                == Some(crate::FormatCategory::Lossy);
+            let depth = source.bit_depth.or(lossy.then_some(16));
+            Shape::Pcm {
+                rate,
+                bits: quality.depth.resolve(depth),
+            }
+        }
         None => Shape::Lossy { rate },
     }
 }
@@ -594,6 +607,50 @@ mod tests {
                 bits: PcmBits::B24
             }
         );
+    }
+
+    #[rstest]
+    #[case::mp3("mp3", None, PcmBits::B16)]
+    #[case::mp3_upper("MP3", None, PcmBits::B16)]
+    #[case::aac("m4a", None, PcmBits::B16)]
+    #[case::flac_unknown_depth("flac", None, PcmBits::B24)]
+    #[case::flac_24("flac", Some(24), PcmBits::B24)]
+    #[case::flac_16("flac", Some(16), PcmBits::B16)]
+    #[case::lossy_with_a_depth_keeps_the_rule_for_it("m4a", Some(24), PcmBits::B24)]
+    fn lossy_sources_are_16_bit_and_lossless_keeps_its_depth(
+        #[case] ext: &str,
+        #[case] depth: Option<u8>,
+        #[case] bits: PcmBits,
+    ) {
+        let source = SourceAudio {
+            ext: ext.to_string(),
+            sample_rate: Some(44_100),
+            bit_depth: depth,
+            ..SourceAudio::default()
+        };
+        for format in [
+            ExportFormat::Aiff(PcmQuality::CDJ),
+            ExportFormat::Wav(PcmQuality::CDJ),
+        ] {
+            assert_eq!(
+                output_shape(&format, &source),
+                Shape::Pcm {
+                    rate: Some(44_100),
+                    bits
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_lossy_source_reduced_to_16_bit_is_dithered() {
+        let source = SourceAudio {
+            ext: "mp3".to_string(),
+            sample_rate: Some(44_100),
+            ..SourceAudio::default()
+        };
+        let shape = output_shape(&ExportFormat::Aiff(PcmQuality::CDJ), &source);
+        assert!(shape.reduces_to_16(&source));
     }
 
     #[rstest]

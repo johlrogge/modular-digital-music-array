@@ -4,6 +4,28 @@ All notable changes to MDMA are documented here.
 
 ---
 
+## [0.56.0] — 2026-12-08
+
+### Upgrade note
+
+Use "Update all", then `mdma self-update`.
+
+### Added
+
+- **CDJ sticks:** real calibrated waveforms (cdj-media 0.1.2), 240x240 JPEG artwork, BPM for tracks without a grid, keys in Camelot by default (`--key-notation`), a working INFO screen.
+- **USB drives in the console:** a Drives menu entry (ready, copying, waiting for OK, attention), import into the inbox with plan/start/cancel/dismiss, eject per drive ("Ejected, safe to remove"); USB sticks are powered off on eject, card readers only unmounted.
+- **Console plugins:** optional plugins bring their own console UI (Record panel from mdma-capture), an "Optional" badge on Updates, and a Content Security Policy.
+- **CLI:** `mdma usb import`, `mdma usb eject`, `mdma upload --dry-run` (upload by diff), `mdma library dedup --deep`.
+- **Library:** WAV stored as FLAC; AIFFs with TXXX BPM/key convert to FLAC; known tag fields read the same from AIFF/ID3, FLAC, MP4 and APE; purchases absorb identical uploads in dedup.
+- **stainless-facts 0.5.1:** readers tolerate unknown fact kinds from newer versions.
+
+### Fixed
+
+- Bandcamp single-track purchases already in the library are no longer downloaded again.
+- The rekordbox matcher handles tracks with an empty artist.
+
+---
+
 ## [0.55.0] — 2026-12-06
 
 ### Upgrade note

@@ -6,7 +6,8 @@
 /**
  * The parameters when `parts` match the pattern segments `segs` ("album/:name".split("/")), else
  * null. ":x" takes any non-empty part as params.x; ":x?" may also be absent or empty; any other
- * segment must equal its part. More parts than segments do not match.
+ * segment must equal its part. More parts than segments do not match, unless the last segment is
+ * "*x": it takes every part from there on, joined by "/", as params.x ("" when there are none).
  * @param {string[]} segs
  * @param {string[]} parts
  */
@@ -15,6 +16,10 @@ export function match(segs, parts) {
   const params = {};
   for (let i = 0; i < segs.length; i++) {
     const s = segs[i];
+    if (s.startsWith("*") && i === segs.length - 1) {
+      params[s.slice(1)] = parts.slice(i).join("/");
+      return params;
+    }
     const optional = s.endsWith("?");
     const name = s.replace(/^:/, "").replace(/\?$/, "");
     if (parts[i] === undefined || parts[i] === "") {

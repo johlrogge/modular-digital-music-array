@@ -52,12 +52,16 @@ pub async fn dispatch(req: AdminRequest) -> AdminResponse {
 
         removable @ (AdminRequest::ListRemovable
         | AdminRequest::Mount { .. }
+        | AdminRequest::MountForImport { .. }
         | AdminRequest::Unmount { .. }
-        | AdminRequest::WriteMarker { .. }) => {
+        | AdminRequest::WriteMarker { .. }
+        | AdminRequest::PowerOff { .. }) => {
             // What each mount was made for lives as long as the service does.
             static PINS: std::sync::OnceLock<Pins> = std::sync::OnceLock::new();
             removable::handle(
-                &RemovableEnv::system(mdma_gid().unwrap_or(0)),
+                // No `mdma` user falls back to root, which fails closed: an HFS+ import mount is
+                // then root-owned, so a Mac's 0600 files read as unreadable rather than open.
+                &RemovableEnv::system(mdma_uid().unwrap_or(0), mdma_gid().unwrap_or(0)),
                 &SystemMounter,
                 PINS.get_or_init(Pins::default),
                 removable,
@@ -122,6 +126,20 @@ fn build_status_response(config: &EepromConfig) -> AdminResponse {
 
 /// The gid of the `mdma` group, which may read what is mounted and connect to the socket;
 /// `None` where the group does not exist (a dev machine).
+/// The uid of the `mdma` user, if it exists (an HFS+ import mount is owned by it).
+fn mdma_uid() -> Option<libc::uid_t> {
+    let name = std::ffi::CString::new("mdma").expect("CString");
+    // SAFETY: `name` is NUL-terminated; the returned entry is read before any other call.
+    unsafe {
+        let pwd = libc::getpwnam(name.as_ptr());
+        if pwd.is_null() {
+            None
+        } else {
+            Some((*pwd).pw_uid)
+        }
+    }
+}
+
 fn mdma_gid() -> Option<libc::gid_t> {
     let name = std::ffi::CString::new("mdma").expect("CString");
     // SAFETY: `name` is NUL-terminated; the returned entry is read before any other call.

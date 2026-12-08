@@ -1,0 +1,23 @@
+{
+  "type": "Capture",
+  "data": {
+    "op": "Stopped",
+    "summary": {
+      "session": "s1",
+      "device": "alsa_input.tascam",
+      "format": { "rate": 48000, "channels": 2, "bits": 24 },
+      "frames": 3408000,
+      "parts": 1,
+      "dropped_frames": 0,
+      "clips": 2,
+      "end": "requested",
+      "ever_not_exact": false
+    },
+    "lines": [
+      "Session s1 from alsa_input.tascam: 1m11s of 48000 Hz, 24-bit, 2 channels in 1 part, stopped as asked",
+      "  dropped frames: 0",
+      "  clips: 2",
+      "  bit-exact: yes"
+    ]
+  }
+}

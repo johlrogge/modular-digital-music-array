@@ -1,6 +1,7 @@
 //! Package management via xbps
 
 use crate::types::PackageName;
+use std::collections::HashMap;
 use std::process::Stdio;
 use thiserror::Error;
 use tokio::process::Command;
@@ -26,6 +27,8 @@ pub enum PackageError {
 pub struct InstalledPackage {
     pub name: PackageName,
     pub version: String,
+    /// Tagged `mdma-plugin` (see `is_optional`); only `list_installed` marks it.
+    pub optional: bool,
 }
 
 /// Information about an available update
@@ -44,8 +47,9 @@ fn mdma_name_version(name_version: &str) -> Option<(PackageName, &str)> {
     Some((name, &name_version[idx + 1..]))
 }
 
-/// The MDMA packages in the output of `xbps-query -l`.
-fn parse_installed(stdout: &str) -> Vec<InstalledPackage> {
+/// The MDMA packages in the output of `xbps-query -l`; `optional` decides, per package name,
+/// whether it is an optional one.
+fn parse_installed(stdout: &str, optional: impl Fn(&PackageName) -> bool) -> Vec<InstalledPackage> {
     stdout
         .lines()
         .filter_map(|line| {
@@ -58,6 +62,7 @@ fn parse_installed(stdout: &str) -> Vec<InstalledPackage> {
             let name_version = fields.next()?;
             let (name, version) = mdma_name_version(name_version)?;
             Some(InstalledPackage {
+                optional: optional(&name),
                 name,
                 version: version.to_string(),
             })
@@ -76,15 +81,114 @@ async fn output(program: &str, args: &[&str]) -> Result<std::process::Output, Pa
         .await?)
 }
 
-/// List all installed MDMA packages
-pub async fn list_installed() -> Result<Vec<InstalledPackage>, PackageError> {
+/// The installed MDMA packages; `optional` decides, per package name, which are optional.
+async fn read_installed(
+    optional: impl Fn(&PackageName) -> bool,
+) -> Result<Vec<InstalledPackage>, PackageError> {
     let output = output("xbps-query", &["-l"]).await?;
     require_success(
         "xbps-query -l",
         output.status.code(),
         &String::from_utf8_lossy(&output.stderr),
     )?;
-    Ok(parse_installed(&String::from_utf8_lossy(&output.stdout)))
+    Ok(parse_installed(
+        &String::from_utf8_lossy(&output.stdout),
+        optional,
+    ))
+}
+
+/// List all installed MDMA packages, the optional ones marked. Two tag searches in all (installed
+/// metadata and the synced index); one that fails leaves no package marked from it, the list is
+/// still the list.
+pub async fn list_installed() -> Result<Vec<InstalledPackage>, PackageError> {
+    let installed = tagged_or_none(false).await;
+    let index = tagged_or_none(true).await;
+    read_installed(|name| {
+        is_optional(
+            installed.get(name).map(String::as_str),
+            index.get(name).map(String::as_str),
+        )
+    })
+    .await
+}
+
+/// The installed MDMA packages by name and version only, without the optional marking.
+async fn list_installed_names() -> Result<Vec<InstalledPackage>, PackageError> {
+    read_installed(|_| false).await
+}
+
+async fn tagged_or_none(indexed: bool) -> HashMap<PackageName, String> {
+    tagged(indexed).await.unwrap_or_else(|e| {
+        tracing::warn!(error = %e, indexed, "Failed to read package tags");
+        HashMap::new()
+    })
+}
+
+/// The tags of the MDMA packages that mention `mdma-plugin`, from the installed metadata or
+/// (`indexed`) the repository index, with one `xbps-query` run. The search is a substring match,
+/// so a value is raw: the whole-word rule is `has_plugin_tag`'s. A package missing from the map has
+/// no (matching) tags.
+async fn tagged(indexed: bool) -> Result<HashMap<PackageName, String>, PackageError> {
+    let mut args = vec!["-p", "tags", "-s", PLUGIN_TAG];
+    if indexed {
+        args.insert(0, "-R");
+    }
+    let out = output("xbps-query", &args).await?;
+    // A search that finds nothing may end with a failing code but says nothing: no tags, no error.
+    if out.stdout.is_empty() && out.stderr.is_empty() {
+        return Ok(HashMap::new());
+    }
+    require_success(
+        "searching package tags",
+        out.status.code(),
+        &String::from_utf8_lossy(&out.stderr),
+    )?;
+    Ok(parse_tagged(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// The lines of `xbps-query -p tags -s ...`: `name-version: value`, with ` (repository-url)` after
+/// the value when searching the index. Several versions of one package merge, their values joined
+/// by a space, so any tagged version counts. Other lines, non-MDMA names and blank values are left
+/// out.
+fn parse_tagged(stdout: &str) -> HashMap<PackageName, String> {
+    let mut map: HashMap<PackageName, String> = HashMap::new();
+    for line in stdout.lines() {
+        let Some((name_version, value)) = line.split_once(": ") else {
+            continue;
+        };
+        let Some((name, _)) = mdma_name_version(name_version) else {
+            continue;
+        };
+        let value = value.trim();
+        let value = match (value.strip_suffix(')'), value.rfind(" (")) {
+            (Some(_), Some(at)) => value[..at].trim_end(),
+            _ => value,
+        };
+        if value.is_empty() {
+            continue;
+        }
+        let merged = map.entry(name).or_default();
+        if !merged.is_empty() {
+            merged.push(' ');
+        }
+        merged.push_str(value);
+    }
+    map
+}
+
+fn has_tags(tags: Option<&str>) -> bool {
+    tags.is_some_and(|t| !t.trim().is_empty())
+}
+
+/// Whether a package is optional: its installed metadata's tags say so, or, when that has no tags
+/// at all, the synced index entry's do.
+fn is_optional(installed_tags: Option<&str>, index_tags: Option<&str>) -> bool {
+    let tags = if has_tags(installed_tags) {
+        installed_tags
+    } else {
+        index_tags
+    };
+    tags.is_some_and(has_plugin_tag)
 }
 
 /// Find the split point between package name and version
@@ -332,15 +436,12 @@ fn plugins_from(indexed: Vec<(AvailablePlugin, IndexEntry)>) -> Vec<AvailablePlu
         .collect()
 }
 
-/// One property of a package in the repository index (read-only; the index is world-readable, so
+/// The repository a package comes from, from the index (read-only; the index is world-readable, so
 /// no helper is needed). `None`: the index has no such package or property.
-async fn index_property(
-    property: &str,
-    name: &PackageName,
-) -> Result<Option<String>, PackageError> {
+async fn index_repository(name: &PackageName) -> Result<Option<String>, PackageError> {
     let out = output(
         "xbps-query",
-        &["-R", "--property", property, &name.to_string()],
+        &["-R", "--property", "repository", &name.to_string()],
     )
     .await?;
     Ok(out
@@ -353,7 +454,7 @@ async fn index_property(
 /// the one the last check synced; this never syncs. A package whose tags or repository cannot be
 /// read is not a plugin.
 pub async fn list_plugins() -> Result<Vec<AvailablePlugin>, PackageError> {
-    let installed = list_installed().await?;
+    let installed = list_installed_names().await?;
     let found = output("xbps-query", &["-R", "-s", "mdma-"]).await?;
     require_success(
         "searching the repository index",
@@ -364,11 +465,14 @@ pub async fn list_plugins() -> Result<Vec<AvailablePlugin>, PackageError> {
         parse_search(&String::from_utf8_lossy(&found.stdout)),
         &installed,
     );
+    let mut tags = tagged(true).await?;
     let mut indexed = Vec::new();
     for candidate in candidates {
-        let tags = index_property("tags", &candidate.name).await?;
-        let repository = index_property("repository", &candidate.name).await?;
-        if let (Some(tags), Some(repository)) = (tags, repository) {
+        // Only a candidate the tag search found can be a plugin: no more lookups for the rest.
+        let Some(tags) = tags.remove(&candidate.name) else {
+            continue;
+        };
+        if let Some(repository) = index_repository(&candidate.name).await? {
             indexed.push((candidate, IndexEntry { tags, repository }));
         }
     }
@@ -568,7 +672,7 @@ ii mdma-909-0.0.9_1 MDMA 909
 ii beacon-0.43.0_1 Beacon
 ii mdma-Bad-1.0_1 not a valid name
 ";
-        let found: Vec<_> = parse_installed(out)
+        let found: Vec<_> = parse_installed(out, |_| false)
             .into_iter()
             .map(|p| (p.name.to_string(), p.version))
             .collect();
@@ -693,12 +797,100 @@ not a package line
         );
     }
 
+    #[rstest]
+    #[case::installed_tag(Some("mdma-plugin"), None, true)]
+    #[case::installed_tag_wins_over_index(Some("mdma-plugin"), Some("other"), true)]
+    #[case::installed_tags_without_it_do_not_fall_back(Some("other"), Some("mdma-plugin"), false)]
+    #[case::index_fallback_when_installed_has_none(None, Some("mdma-plugin"), true)]
+    #[case::index_fallback_when_installed_is_blank(Some(" \n"), Some("a mdma-plugin"), true)]
+    #[case::neither(None, None, false)]
+    #[case::blank_and_no_index(Some(""), None, false)]
+    #[case::substring_installed(Some("mdma-plugins"), None, false)]
+    #[case::substring_index(None, Some("mdma-plugins"), false)]
+    fn a_package_is_optional_by_installed_tags_then_the_index(
+        #[case] installed_tags: Option<&str>,
+        #[case] index_tags: Option<&str>,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(is_optional(installed_tags, index_tags), expected);
+    }
+
+    fn tags_of(map: &std::collections::HashMap<PackageName, String>, name: &str) -> Option<String> {
+        map.get(&PackageName::new(name).unwrap()).cloned()
+    }
+
+    #[test]
+    fn a_tag_search_is_read_per_package_with_the_url_suffix_stripped() {
+        let map = parse_tagged(
+            "mdma-capture-0.55.0_1: mdma-plugin (https://example.org/aarch64)\n\
+             mdma-usb-0.55.0_1: mdma-plugin\n",
+        );
+        assert_eq!(
+            tags_of(&map, "mdma-capture").as_deref(),
+            Some("mdma-plugin")
+        );
+        assert_eq!(tags_of(&map, "mdma-usb").as_deref(), Some("mdma-plugin"));
+        assert_eq!(map.len(), 2);
+    }
+
+    #[test]
+    fn several_versions_of_a_package_merge_so_that_any_tagged_version_counts() {
+        let map = parse_tagged(
+            "mdma-usb-0.54.0_1: other (https://example.org/aarch64)\n\
+             mdma-usb-0.55.0_1: mdma-plugin (https://example.org/aarch64)\n",
+        );
+        assert!(has_plugin_tag(&tags_of(&map, "mdma-usb").unwrap()));
+        assert_eq!(map.len(), 1);
+    }
+
+    #[test]
+    fn a_substring_match_is_kept_raw_and_rejected_by_the_whole_word_rule() {
+        let map = parse_tagged("mdma-x-1.0_1: mdma-plugins\n");
+        let tags = tags_of(&map, "mdma-x").unwrap();
+        assert_eq!(tags, "mdma-plugins");
+        assert!(!has_plugin_tag(&tags));
+    }
+
+    #[test]
+    fn non_mdma_blank_and_garbage_lines_are_ignored() {
+        let map = parse_tagged(
+            "vim-9.0_1: mdma-plugin\n\
+             mdma-blank-1.0_1: \n\
+             mdma-blank2-1.0_1:\n\
+             no separator here\n\
+             : mdma-plugin\n\
+             mdma-Bad-1.0_1: mdma-plugin\n\
+             \n",
+        );
+        assert!(map.is_empty(), "{map:?}");
+    }
+
+    #[test]
+    fn installed_packages_take_their_optional_decision_from_the_caller() {
+        let list = parse_installed(
+            "ii mdma-usb-0.44.0_1 USB\nii mdma-console-0.44.0_1 Console\nhi vim-9.0_1 Vi\n",
+            |name| name.to_string() == "mdma-usb",
+        );
+        let got: Vec<_> = list
+            .iter()
+            .map(|p| (p.name.to_string(), p.optional))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("mdma-usb".to_string(), true),
+                ("mdma-console".to_string(), false)
+            ]
+        );
+    }
+
     fn installed(names: &[&str]) -> Vec<InstalledPackage> {
         names
             .iter()
             .map(|n| InstalledPackage {
                 name: PackageName::new(n).unwrap(),
                 version: "0.44.0_1".to_string(),
+                optional: false,
             })
             .collect()
     }
@@ -852,7 +1044,7 @@ uu mdma-library-0.43.0_1 unpacked
 hi mdma-audio-0.43.0_1 half-installed
 ii mdma-gateway-0.43.0_1 MDMA gateway
 ";
-        let found: Vec<_> = parse_installed(out)
+        let found: Vec<_> = parse_installed(out, |_| false)
             .into_iter()
             .map(|p| p.name.to_string())
             .collect();

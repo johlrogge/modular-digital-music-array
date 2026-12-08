@@ -300,6 +300,15 @@ mod tests {
     }
 
     #[test]
+    fn a_default_hasher_is_a_new_one() {
+        let wav = dr40x().build();
+        let mut hasher = WavPcmStreamHasher::default();
+        hasher.update(&wav);
+        assert_eq!(hasher.finish(), from_file(&wav));
+        assert_eq!(WavPcmStreamHasher::default().finish(), None);
+    }
+
+    #[test]
     fn chunks_around_the_audio_do_not_matter() {
         let wav = dr40x()
             .leading_chunk(b"bext", [7u8; 601])

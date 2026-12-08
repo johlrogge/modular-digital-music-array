@@ -7,7 +7,12 @@
 //! most common artist of the log.
 
 use library_ipc_protocol::{StringQuery, TrackQuery};
-use library_projection::{project_lines, search, sort_catalog, track_info, AlbumCovers};
+use library_projection::dedup::{build_group, duplicate_components, duplicate_groups, ScanTrack};
+use library_projection::{
+    project_lines, search, sort_catalog, track_info, AlbumCovers, IndexedTrackInfo,
+};
+use music_facts::{ContentHash, MusicValue};
+use music_primitives::{AudioHash, PcmHash};
 use std::collections::HashMap;
 use std::hint::black_box;
 use std::time::{Duration, Instant};
@@ -100,6 +105,109 @@ fn main() {
             ms(percentile(&durations, 95))
         );
     }
+
+    dedup_stages(&text, iterations);
+}
+
+const DEDUP_STAGES: [&str; 4] = [
+    "ScanTrack::from (all)",
+    "duplicate_components",
+    "build_group (all groups)",
+    "duplicate_groups total",
+];
+
+/// The duplicate scan (ADR-013), stage by stage, on the replica's tracks and on
+/// deterministic scale-ups of them. `duplicate_groups total` is also how long the
+/// service holds its `tracks` lock for one scan or self-heal: it calls the function
+/// under the lock and nothing else.
+fn dedup_stages(text: &str, iterations: usize) {
+    let mut projection = project_lines(text.lines());
+    projection.lineage.apply_to(&mut projection.tracks);
+    let replica = projection.tracks;
+
+    println!("\ndedup scan / self-heal (library_projection::dedup)");
+    for n in [replica.len(), 10_000, 20_000] {
+        let tracks = if n == replica.len() {
+            replica.clone()
+        } else {
+            scale_up(&replica, n)
+        };
+        let label = if n == replica.len() {
+            "replica"
+        } else {
+            "synthetic"
+        };
+        let mut samples: Vec<Vec<Duration>> = vec![Vec::new(); DEDUP_STAGES.len()];
+        let mut groups = 0;
+        for _ in 0..iterations {
+            let lap = Instant::now();
+            let scan: Vec<ScanTrack> = tracks
+                .iter()
+                .filter(|t| !t.is_retired())
+                .map(ScanTrack::from)
+                .collect();
+            samples[0].push(lap.elapsed());
+
+            let lap = Instant::now();
+            let components = duplicate_components(&scan);
+            samples[1].push(lap.elapsed());
+
+            let lap = Instant::now();
+            let built: Vec<_> = components.iter().map(|c| build_group(&scan, c)).collect();
+            samples[2].push(lap.elapsed());
+            groups = built.len();
+            black_box(&built);
+
+            let lap = Instant::now();
+            black_box(duplicate_groups(&tracks));
+            samples[3].push(lap.elapsed());
+        }
+        println!(
+            "\n{label}: {} tracks, {groups} duplicate groups, {iterations} iterations",
+            tracks.len()
+        );
+        println!("{:<26}{:>12}{:>12}", "stage", "p50 ms", "p95 ms");
+        for (name, mut durations) in DEDUP_STAGES.iter().zip(samples) {
+            durations.sort();
+            println!(
+                "{name:<26}{:>12.2}{:>12.2}",
+                ms(percentile(&durations, 50)),
+                ms(percentile(&durations, 95))
+            );
+        }
+    }
+}
+
+/// `n` tracks made of the replica's by index arithmetic alone: track `i` copies
+/// track `i % len`; copies past the first lap get a derived content hash and derived
+/// identity hashes, except every 20th, which keeps its source's (a fixed 5 % of
+/// duplicates).
+fn scale_up(base: &[IndexedTrackInfo], n: usize) -> Vec<IndexedTrackInfo> {
+    let digest = |i: usize, salt: u8| {
+        let mut d = [salt; 32];
+        d[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        d
+    };
+    (0..n)
+        .map(|i| {
+            let mut t = base[i % base.len()].clone();
+            if i >= base.len() {
+                t.content_hash = ContentHash::new(format!("sha256:{i:064x}"));
+                if i % 20 != 0 {
+                    for (v, _) in t.provenance.iter_mut() {
+                        match v {
+                            MusicValue::AudioHash(h) => {
+                                *h = AudioHash::from_sha256_v1(digest(i, 1))
+                            }
+                            MusicValue::PcmHash(h) => *h = PcmHash::from_sha256_v1(digest(i, 2)),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            t
+        })
+        .collect()
 }
 
 /// Nearest-rank percentile of sorted `durations`.

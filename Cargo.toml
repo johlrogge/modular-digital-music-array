@@ -22,7 +22,9 @@ members = [
     "components/capture_input_fake",
     "components/capture_protocol",
     "components/capture_session",
+    "components/capture_view",
     "components/client_facts_replica",
+    "components/console_extension",
     "components/cover_store",
     "components/date_expression",
     "components/device_registry",
@@ -36,6 +38,7 @@ members = [
     "components/library_ipc_client",
     "components/library_ipc_protocol",
     "components/library_projection",
+    "components/library_scan",
     "components/library_search",
     "components/library_service",
     "components/library_service_stub",
@@ -50,8 +53,10 @@ members = [
     "components/pipewire_dump",
     "components/playback_engine",
     "components/playback_primitives",
+    "components/playback_probe",
     "components/playlist_edit",
     "components/playlist_import",
+    "components/pioneer_export",
     "components/panel_protocol",
     "components/private_file",
     "components/recorder_import",
@@ -68,11 +73,14 @@ members = [
     "components/source_protocol",
     "components/storage_primitives",
     "components/stream_source_protocol",
+    "components/tag_vocabulary",
     "components/take_store",
     "components/track_formatter",
     "components/track_matcher",
     "components/usb_protocol",
+    "components/usb_view",
     "components/wav_parts",
+    "components/waveform",
     "components/wifi_config",
     "bases/bdd-runner",
     "bases/bevy-app",
@@ -99,7 +107,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.55.0"
+version = "0.56.0"
 edition = "2021"
 authors = ["MDMA Development Team"]
 license = "MIT"
@@ -125,7 +133,9 @@ boot-health = { path = "components/boot_health" }
 capture-input = { path = "components/capture_input_fake" }
 capture-protocol = { path = "components/capture_protocol" }
 capture-session = { path = "components/capture_session" }
+capture-view = { path = "components/capture_view" }
 client-facts = { path = "components/client_facts_replica" }
+console-extension = { path = "components/console_extension" }
 cover-store = { path = "components/cover_store" }
 date-expression = { path = "components/date_expression" }
 device-registry = { path = "components/device_registry" }
@@ -140,6 +150,7 @@ library-ingestion = { path = "components/library_ingestion" }
 library-ipc-client = { path = "components/library_ipc_client" }
 library-ipc-protocol = { path = "components/library_ipc_protocol" }
 library-projection = { path = "components/library_projection" }
+library-scan = { path = "components/library_scan" }
 library-search = { path = "components/library_search" }
 library-service = { path = "components/library_service" }
 library-service-stub = { path = "components/library_service_stub" }
@@ -152,9 +163,11 @@ music-primitives = { path = "components/music_primitives" }
 nng-transport = { path = "components/nng_transport" }
 node-discovery = { path = "components/node_discovery" }
 panel-protocol = { path = "components/panel_protocol" }
+pioneer-export = { path = "components/pioneer_export" }
 pipewire-dump = { path = "components/pipewire_dump" }
 playback-engine = { path = "components/playback_engine" }
 playback-primitives = { path = "components/playback_primitives" }
+playback-probe = { path = "components/playback_probe" }
 playlist-edit = { path = "components/playlist_edit" }
 playlist-import = { path = "components/playlist_import" }
 private-file = { path = "components/private_file" }
@@ -173,11 +186,14 @@ service = { path = "bases/service" }
 source-protocol = { path = "components/source_protocol" }
 storage_primitives = { path = "components/storage_primitives" }
 stream-source-protocol = { path = "components/stream_source_protocol" }
+tag-vocabulary = { path = "components/tag_vocabulary" }
 take-store = { path = "components/take_store" }
 track-formatter = { path = "components/track_formatter" }
 track-matcher = { path = "components/track_matcher" }
 usb-protocol = { path = "components/usb_protocol" }
+usb-view = { path = "components/usb_view" }
 wav-parts = { path = "components/wav_parts" }
+waveform = { path = "components/waveform" }
 wifi-config = { path = "components/wifi_config" }
 askama = "0.12"
 assert_matches = "1.5"

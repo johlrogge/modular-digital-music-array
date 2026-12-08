@@ -8,7 +8,19 @@
 #[hicli::group]
 mod admin;
 mod args;
+mod backfill;
 mod background;
+/// Pioneer CDJ sticks
+///
+/// Makes USB sticks the CDJ-2000/NXS players play without rekordbox.
+///
+/// # Examples
+///
+/// ```sh
+/// mdma cdj stick friday-set --to /run/media/me/CDJ
+/// ```
+#[hicli::group]
+mod cdj;
 mod completions;
 mod ctx;
 mod duration;
@@ -121,18 +133,34 @@ mod subscribe;
 mod test_support;
 mod tracks;
 mod transfer;
+mod upload_plan;
 /// Removable media: USB devices and recorder cards
 ///
-/// Read-only for now: lists what is attached and what a recorder's card holds.
+/// Lists what is attached and what a recorder's card holds, registers a card, imports the music
+/// of a drive (plan first, then copy) and makes a medium safe to unplug.
 ///
 /// # Examples
 ///
 /// ```sh
 /// mdma usb devices
 /// mdma usb show DR-40X
+/// mdma usb import MUSIC --dry-run
+/// mdma usb eject MUSIC
 /// ```
 #[hicli::group]
 mod usb;
+mod usb_import;
+/// Waveform envelopes for cdj-media
+///
+/// Computed locally from audio files; no node is needed.
+///
+/// # Examples
+///
+/// ```sh
+/// mdma waveform analyse track.aiff --out waveforms
+/// ```
+#[hicli::group]
+mod waveform;
 
 use ctx::Ctx;
 
@@ -146,7 +174,7 @@ fn app() -> hicli::App<ctx::Globals, ctx::Ctx> {
             transfer::upload, transfer::export, rekordbox, playlist, library,
             tracks::mark, tracks::unmark, tracks::marked, fact, tracks::view,
             completions::generate_completions, admin, node, replica, plays::plays, usb,
-            recordings, self_update::self_update,
+            recordings, self_update::self_update, waveform, cdj,
         ]
     }
     // Fixed, so usage reads `mdma ...` however the binary was invoked (a
@@ -493,6 +521,10 @@ mod tests {
             (
                 vec!["recordings", "list", "--json"],
                 vec!["recordings", "list"],
+            ),
+            (
+                vec!["cdj", "stick", "set", "--to", "/mnt/cdj", "--dry-run"],
+                vec!["cdj", "stick"],
             ),
             (vec!["self-update"], vec!["self-update"]),
             (

@@ -24,6 +24,8 @@ use tower_http::compression::CompressionLayer;
 
 mod api;
 mod assets;
+mod csp;
+mod extensions;
 mod packages;
 mod play_now;
 #[cfg(test)]
@@ -70,6 +72,10 @@ struct Args {
     /// Root path of the music library on the filesystem
     #[arg(long, default_value = "/music")]
     music_root: std::path::PathBuf,
+
+    /// Where plugins install their console parts (ADR-049 §5)
+    #[arg(long, default_value = extensions::DEFAULT_DIR)]
+    extensions_dir: std::path::PathBuf,
 }
 
 // =============================================================================
@@ -93,6 +99,8 @@ struct AppState {
     event_tx: broadcast::Sender<String>,
     /// Root path of the music library
     music_root: std::path::PathBuf,
+    /// The console extensions found on disk (ADR-049 §5)
+    extensions: extensions::Registry,
 }
 
 impl AppState {
@@ -102,6 +110,7 @@ impl AppState {
         source_name: SourceName,
         event_tx: broadcast::Sender<String>,
         music_root: std::path::PathBuf,
+        extensions_dir: std::path::PathBuf,
     ) -> Self {
         Self {
             packages: Mutex::new(Vec::new()),
@@ -112,6 +121,7 @@ impl AppState {
             sources: api::sources::SourcesCache::default(),
             event_tx,
             music_root,
+            extensions: extensions::Registry::new(extensions_dir),
         }
     }
 
@@ -141,6 +151,8 @@ struct PackageView {
     name: String,
     version: String,
     update_version: Option<String>,
+    /// Tagged `mdma-plugin`: not part of provisioning, installed from the Updates page.
+    optional: bool,
 }
 
 impl PackageView {
@@ -154,6 +166,7 @@ impl PackageView {
             name: pkg.name.to_string(),
             version: pkg.version.clone(),
             update_version: update.map(|u| u.new_version.clone()),
+            optional: pkg.optional,
         }
     }
 }
@@ -521,6 +534,7 @@ struct AdminTemplate {
     service_mode_armed: bool,
     pcie_probe: String,
     error: Option<String>,
+    asset_tag: String,
 }
 
 async fn admin_page(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -558,9 +572,15 @@ async fn admin_page(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         service_mode_armed,
         pcie_probe,
         error,
+        asset_tag: assets::ASSET_TAG.clone(),
     };
     match template.render() {
-        Ok(html) => Html(html).into_response(),
+        // Never cached: it carries the asset tag, like the shell
+        Ok(html) => (
+            [(axum::http::header::CACHE_CONTROL, "no-cache")],
+            Html(html),
+        )
+            .into_response(),
         Err(e) => {
             tracing::error!(error = %e, "Admin template render failed");
             (StatusCode::INTERNAL_SERVER_ERROR, "Template error").into_response()
@@ -1073,6 +1093,7 @@ async fn main() -> Result<()> {
         args.source_name,
         event_tx.clone(),
         args.music_root,
+        args.extensions_dir,
     ));
     spawn_event_bridge(args.event_socket, event_tx);
 
@@ -1164,9 +1185,12 @@ fn app(state: Arc<AppState>) -> Router {
         .route("/admin/reboot", post(admin_reboot))
         // New web UI: JSON API, embedded assets and the app shell
         .merge(api::routes())
+        .merge(extensions::routes())
         .merge(assets::routes())
         .with_state(state)
         .layer(compression())
+        // Outermost: every response, errors and 404s included, carries the CSP (ADR-049, E5)
+        .layer(axum::middleware::from_fn(csp::apply))
 }
 
 // =============================================================================
@@ -2078,6 +2102,14 @@ mod tests {
             }),
             StatusCode::UNPROCESSABLE_ENTITY
         );
+        // A merge refused for a fact kind from a newer mdma is a state conflict, never a 200.
+        assert_eq!(
+            protocol(ProtocolError::FactKindTooNew {
+                hash: "sha256:abc".into(),
+                kind: "FileTag".into()
+            }),
+            StatusCode::CONFLICT
+        );
         assert_eq!(
             protocol(ProtocolError::InvalidRequest {
                 message: "x".into()
@@ -2270,11 +2302,24 @@ mod tests {
         let pkg = InstalledPackage {
             name: name("mdma-console"),
             version: "0.1.0".to_string(),
+            optional: false,
         };
         let view = PackageView::from_installed(&pkg, &[]);
         assert_eq!(view.name, "mdma-console");
         assert_eq!(view.version, "0.1.0");
         assert!(view.update_version.is_none());
+        assert!(!view.optional);
+    }
+
+    #[test]
+    fn package_view_carries_optional() {
+        let pkg = InstalledPackage {
+            name: name("mdma-usb"),
+            version: "0.1.0".to_string(),
+            optional: true,
+        };
+        let view = PackageView::from_installed(&pkg, &[]);
+        assert_eq!(serde_json::to_value(&view).unwrap()["optional"], true);
     }
 
     #[test]
@@ -2282,6 +2327,7 @@ mod tests {
         let pkg = InstalledPackage {
             name: name("mdma-console"),
             version: "0.1.0".to_string(),
+            optional: false,
         };
         let updates = vec![AvailableUpdate {
             name: name("mdma-console"),
@@ -2297,6 +2343,7 @@ mod tests {
         let pkg = InstalledPackage {
             name: name("mdma-console"),
             version: "0.2.0".to_string(),
+            optional: false,
         };
         let updates = vec![AvailableUpdate {
             name: name("mdma-console"),

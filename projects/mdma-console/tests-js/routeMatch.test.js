@@ -50,3 +50,11 @@ Deno.test("match: more parts than the pattern has segments do not match", () => 
   same(match(segs("playlist/:name"), ["playlist", "a", "edit"]), null);
   same(match(segs("playlist/:name/edit"), ["playlist", "a", "edit"]), { name: "a" });
 });
+
+Deno.test("match: a last segment *rest takes every part from there on, joined by /", () => {
+  same(match(segs("ext/:pkg/:id/*rest"), ["ext", "mdma-usb", "drives"]), { pkg: "mdma-usb", id: "drives", rest: "" });
+  same(match(segs("ext/:pkg/:id/*rest"), ["ext", "mdma-usb", "drives", "sda1"]), { pkg: "mdma-usb", id: "drives", rest: "sda1" });
+  same(match(segs("ext/:pkg/:id/*rest"), ["ext", "mdma-usb", "drives", "sda1", "x"]), { pkg: "mdma-usb", id: "drives", rest: "sda1/x" });
+  same(match(segs("ext/:pkg/:id/*rest"), ["ext", "mdma-usb"]), null);
+  same(match(segs("ext/:pkg/:id/*rest"), ["library", "a", "b"]), null);
+});

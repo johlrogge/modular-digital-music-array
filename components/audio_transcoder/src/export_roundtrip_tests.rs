@@ -300,6 +300,123 @@ mod quality {
         }
     }
 
+    /// A copy of the stored FLAC that carries the generic tags a library file has
+    /// (Vorbis `BPM` with decimals, `INITIALKEY`), which `-map_metadata 0` copies
+    /// into the export.
+    fn tagged_source(stored: &Stored) -> (TempDir, std::path::PathBuf) {
+        let dir = TempDir::new().unwrap();
+        let out = dir.path().join("tagged.flac");
+        let status = Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(&stored.flac)
+            .args([
+                "-c",
+                "copy",
+                "-metadata",
+                "BPM=120.00",
+                "-metadata",
+                "INITIALKEY=Cm",
+                "-metadata",
+                "LABEL=Fixture Label",
+                "-y",
+            ])
+            .arg(&out)
+            .status()
+            .expect("ffmpeg must be on PATH");
+        assert!(status.success());
+        (dir, out)
+    }
+
+    /// The loop between the exporter and the converter (the six AIFFs of the first
+    /// real import): what `transcode` writes into an AIFF is read by the converter's
+    /// tag lookup, and the AIFF converts to a FLAC that passes every check.
+    #[rstest]
+    #[case::from_an_untagged_source(false)]
+    #[case::from_a_source_with_generic_tags(true)]
+    fn an_exported_aiff_converts_back_to_flac_with_its_tags(#[case] tagged_source_file: bool) {
+        let stored = store(16, 44_100);
+        let (_keep, source) = if tagged_source_file {
+            let (dir, path) = tagged_source(&stored);
+            (Some(dir), path)
+        } else {
+            (None, stored.flac.clone())
+        };
+        let dir = TempDir::new().unwrap();
+        let aiff = dir.path().join("export.aiff");
+        let meta = ExportMetadata {
+            title: Some("Night Set".to_string()),
+            artist: Some("DJ Test".to_string()),
+            album: Some("Recordings".to_string()),
+            bpm: Some(120.0),
+            key: Some("Am".to_string()),
+            date: Some("2026-12-03".to_string()),
+            genre: Some("Techno".to_string()),
+            comment: Some("recorded live".to_string()),
+        };
+        transcode(
+            &source,
+            &aiff,
+            &ExportFormat::Aiff(PcmQuality::CDJ),
+            &meta,
+            &describe_source(&source, "flac").audio,
+            &Cover::None,
+        )
+        .unwrap();
+
+        let tag = audio_metadata::read_tag(&aiff).unwrap().expect("a tag");
+        let fields: std::collections::HashMap<String, String> = tag
+            .items()
+            .filter_map(|i| {
+                i.value()
+                    .text()
+                    .map(|t| (format!("Id3v2.{:?}", i.key()), t.to_owned()))
+            })
+            .collect();
+        let mut frames: Vec<_> = fields.iter().collect();
+        frames.sort();
+        let metadata = audio_metadata::extract_metadata(&aiff).unwrap();
+        assert_eq!(
+            metadata.bpm,
+            Some(120.0),
+            "the exported BPM reads back: {frames:?}"
+        );
+        assert_eq!(metadata.key.as_deref(), Some("Am"), "{frames:?}");
+        assert_eq!(audio_metadata::bpm_text(&tag), Some("120"), "{frames:?}");
+        // The frames ffmpeg writes: TBPM (rounded) and TKEY, no TXXX BPM or key.
+        assert_eq!(
+            fields.get("Id3v2.IntegerBpm").map(String::as_str),
+            Some("120"),
+            "{frames:?}"
+        );
+        assert_eq!(
+            fields.get("Id3v2.InitialKey").map(String::as_str),
+            Some("Am"),
+            "{frames:?}"
+        );
+        for generic in ["BPM", "KEY", "INITIALKEY"] {
+            assert!(
+                !fields.contains_key(&format!("Id3v2.Unknown(\"{generic}\")")),
+                "a generic {generic} frame: {frames:?}"
+            );
+        }
+        // The exporter's clears leave no empty generic BPM or key behind.
+        for (key, value) in &frames {
+            assert!(!value.is_empty(), "an empty frame {key}: {frames:?}");
+        }
+
+        let staging = dir.path().join("staging");
+        fs::create_dir(&staging).unwrap();
+        let verified = lossless_encoder::encode_aiff_to_flac(&aiff, &staging)
+            .unwrap_or_else(|e| panic!("not converted: {e}; frames {frames:?}"));
+        assert!(
+            verified
+                .tag_facts
+                .iter()
+                .any(|f| format!("{f:?}").starts_with("Bpm(")),
+            "the BPM is a fact: {frames:?}"
+        );
+    }
+
     /// A small PNG made by ffmpeg itself.
     fn png(dir: &Path) -> std::path::PathBuf {
         let image = dir.join("cover.png");

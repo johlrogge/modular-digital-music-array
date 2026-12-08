@@ -2,40 +2,16 @@
 //!
 //! The import converts takes for hours while music may play. `flac -j N` and the parallel checks
 //! must never disturb it, so the encoder asks, once per take at two points, how much of the machine
-//! it may take (`CpuBudget`). The answer comes from the playback service: while a deck plays, the
-//! import goes quiet (one thread, checks in turn); when playback is idle, it takes every core but
-//! one.
-//!
-//! - Playing is any deck with `Transport::Playing`, a preview included.
-//! - Paused counts as idle: nothing is audible, and the encode of a take is too short to be
-//!   worth guessing at a resume.
-//! - Playback that cannot say (unreachable, a timeout, an error reply) counts as playing: the
-//!   import never speeds up on a guess.
-//! - One connection, kept (a `ReqSlot`) and replaced after a failure (#165): NNG's dialer can stop
-//!   for good when playback restarts. Nothing here dials and drops: a dial closed mid-handshake
-//!   can stop an nng 1.4 listener for good, cutting playback off from new clients (#168).
+//! it may take (`CpuBudget`). The answer comes from the playback service (the `playback_probe`
+//! component): while a deck plays, the import goes quiet (one thread, checks in turn); when
+//! playback is idle, it takes every core but one. A capture session that records counts as
+//! playing too, which only this service knows how to see.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use lossless_encoder::CpuBudget;
-use media_client::{
-    into_transport, ClientError, Command, Deck, Response, Transport, TransportStatus,
-};
-use nng_transport::ReqSlot;
-
-/// The playback service's socket on the node.
-pub const PLAYBACK_SOCKET: &str = "ipc:///run/mdma/playback.sock";
-
-/// How long one question to playback may take. The dial does not wait for the service, so with
-/// playback down an ask costs twice this (the slot retries a failed send once, on a fresh
-/// socket): about 2 s per take.
-const REQUEST_TIMEOUT: Duration = Duration::from_millis(500);
-
-/// Playback could not say what its decks do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Unreachable;
+pub use playback_probe::{PlaybackProbe, PLAYBACK_SOCKET};
 
 /// What playback is doing, as far as the import is concerned.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -49,12 +25,24 @@ enum Verdict {
     Capturing,
 }
 
+impl From<playback_probe::Verdict> for Verdict {
+    fn from(verdict: playback_probe::Verdict) -> Self {
+        match verdict {
+            playback_probe::Verdict::Idle => Verdict::Idle,
+            playback_probe::Verdict::Playing => Verdict::Playing,
+            playback_probe::Verdict::Unreachable => Verdict::Unreachable,
+        }
+    }
+}
+
 impl Verdict {
     /// How much the import may take.
     fn budget(self) -> CpuBudget {
         match self {
-            Verdict::Idle => CpuBudget::full(),
-            Verdict::Playing | Verdict::Unreachable | Verdict::Capturing => CpuBudget::Quiet,
+            Verdict::Idle => playback_probe::Verdict::Idle.budget(),
+            Verdict::Playing => playback_probe::Verdict::Playing.budget(),
+            Verdict::Unreachable => playback_probe::Verdict::Unreachable.budget(),
+            Verdict::Capturing => CpuBudget::Quiet,
         }
     }
 
@@ -72,24 +60,6 @@ impl Verdict {
             Verdict::Capturing => ("idle, a capture records", "import goes quiet"),
         };
         format!("playback {what}: {import} (flac -j{threads}, checks {checks})")
-    }
-}
-
-/// What every deck answered, as a verdict.
-fn verdict_for(answers: Result<Vec<TransportStatus>, Unreachable>) -> Verdict {
-    let playing = |status: &TransportStatus| {
-        matches!(
-            status,
-            TransportStatus::Loaded {
-                transport: Transport::Playing,
-                ..
-            }
-        )
-    };
-    match answers {
-        Ok(decks) if decks.iter().any(playing) => Verdict::Playing,
-        Ok(_) => Verdict::Idle,
-        Err(Unreachable) => Verdict::Unreachable,
     }
 }
 
@@ -125,7 +95,7 @@ impl RunBudget {
 
     /// A budget for one run, over the one shared `probe`.
     pub fn over(probe: Arc<PlaybackProbe>) -> Self {
-        Self::new(move || probe.verdict())
+        Self::new(move || probe.verdict().into())
     }
 
     /// Count a capture session that records in `spool` as playing: the budget is quiet while
@@ -169,46 +139,6 @@ impl RunBudget {
     }
 }
 
-/// The playback service as the encoder's budget: asks every deck what it does.
-pub struct PlaybackProbe {
-    slot: ReqSlot,
-}
-
-impl PlaybackProbe {
-    /// A probe of playback at `address`: dials once and keeps the connection. Playback need not
-    /// be up: mdma-usb may start first, and an ask made before it is counts as playing.
-    pub fn connect(address: &str) -> Result<Self, ClientError> {
-        Self::with_timeout(address, REQUEST_TIMEOUT)
-    }
-
-    /// [`connect`](Self::connect) with `timeout` for each question (a test that waits for an
-    /// answer gives a long one, so that a loaded machine cannot turn it into "unreachable").
-    fn with_timeout(address: &str, timeout: Duration) -> Result<Self, ClientError> {
-        let slot = ReqSlot::new(address, timeout, timeout);
-        slot.connect()?;
-        Ok(Self { slot })
-    }
-
-    /// What the decks do now.
-    fn verdict(&self) -> Verdict {
-        verdict_for(self.answers())
-    }
-
-    /// What every deck answers, over the one connection; the first that cannot answer is the
-    /// answer (playback is down for all of them, and each ask would wait for its timeout).
-    fn answers(&self) -> Result<Vec<TransportStatus>, Unreachable> {
-        Deck::ALL
-            .into_iter()
-            .map(|deck| {
-                self.slot
-                    .request_response::<_, Response>(&Command::GetTransport { deck })
-                    .and_then(|response| media_client::answer(response, into_transport))
-                    .map_err(|e| unreachable(&e))
-            })
-            .collect()
-    }
-}
-
 /// Whether a session of `spool` is recording: one whose manifest says so. Cheap (a listing and a
 /// few small files), and conservative: a session whose recorder died and was not repaired yet
 /// counts too, which only keeps the import quiet.
@@ -222,66 +152,18 @@ fn capture_recording(spool: &std::path::Path) -> bool {
     })
 }
 
-fn unreachable(error: &ClientError) -> Unreachable {
-    tracing::debug!(%error, "cannot ask playback; counting it as playing");
-    Unreachable
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::bounded;
-    use media_client::{ContentHash, PreviewStatus, ResponseData};
     use rstest::rstest;
     use tempfile::TempDir;
-
-    fn playing() -> TransportStatus {
-        loaded(Transport::Playing, None)
-    }
-
-    fn paused() -> TransportStatus {
-        loaded(Transport::Paused, None)
-    }
-
-    fn preview() -> TransportStatus {
-        loaded(Transport::Playing, Some(PreviewStatus { back_to: None }))
-    }
-
-    fn loaded(transport: Transport, preview: Option<PreviewStatus>) -> TransportStatus {
-        TransportStatus::Loaded {
-            transport,
-            now: ContentHash::new("abc"),
-            position_ms: None,
-            duration_ms: None,
-            preview,
-        }
-    }
-
-    fn idle() -> TransportStatus {
-        TransportStatus::Idle
-    }
-
-    #[rstest]
-    #[case::both_idle(Ok(vec![idle(), idle()]), Verdict::Idle)]
-    #[case::deck_a_playing(Ok(vec![playing(), idle()]), Verdict::Playing)]
-    #[case::deck_b_playing(Ok(vec![idle(), playing()]), Verdict::Playing)]
-    #[case::both_playing(Ok(vec![playing(), playing()]), Verdict::Playing)]
-    #[case::paused_is_idle(Ok(vec![paused(), idle()]), Verdict::Idle)]
-    #[case::paused_beside_playing(Ok(vec![paused(), playing()]), Verdict::Playing)]
-    #[case::a_playing_preview(Ok(vec![preview(), idle()]), Verdict::Playing)]
-    #[case::unreachable(Err(Unreachable), Verdict::Unreachable)]
-    fn the_verdict_follows_what_the_decks_do(
-        #[case] answers: Result<Vec<TransportStatus>, Unreachable>,
-        #[case] want: Verdict,
-    ) {
-        assert_eq!(verdict_for(answers), want);
-    }
 
     #[test]
     fn only_an_idle_playback_gives_the_full_budget() {
         assert_eq!(Verdict::Idle.budget(), CpuBudget::full());
         assert_eq!(Verdict::Playing.budget(), CpuBudget::Quiet);
         assert_eq!(Verdict::Unreachable.budget(), CpuBudget::Quiet);
+        assert_eq!(Verdict::Capturing.budget(), CpuBudget::Quiet);
     }
 
     #[test]
@@ -411,120 +293,80 @@ mod tests {
     }
 
     #[test]
+    fn the_probe_verdicts_map_to_the_matching_import_verdicts() {
+        assert_eq!(Verdict::from(playback_probe::Verdict::Idle), Verdict::Idle);
+        assert_eq!(
+            Verdict::from(playback_probe::Verdict::Playing),
+            Verdict::Playing
+        );
+        assert_eq!(
+            Verdict::from(playback_probe::Verdict::Unreachable),
+            Verdict::Unreachable
+        );
+        assert_eq!(Verdict::default(), Verdict::Idle);
+    }
+
+    #[test]
+    fn a_capture_announcement_says_a_capture_records_and_the_import_goes_quiet() {
+        assert_eq!(
+            Verdict::Capturing.announcement(CpuBudget::Quiet),
+            "playback idle, a capture records: import goes quiet (flac -j1, checks in turn)"
+        );
+    }
+
+    #[test]
+    fn budget_answers_what_decide_does_for_every_verdict() {
+        use Verdict::{Capturing, Idle, Playing, Unreachable};
+        for (verdict, want) in [
+            (Idle, CpuBudget::full()),
+            (Playing, CpuBudget::Quiet),
+            (Unreachable, CpuBudget::Quiet),
+            (Capturing, CpuBudget::Quiet),
+        ] {
+            let run = run_over(vec![verdict, verdict]);
+            assert_eq!(run.budget(), want);
+            // The second ask is not a change: same budget, nothing new to log.
+            assert_eq!(run.budget(), want);
+        }
+    }
+
+    #[test]
+    fn a_spool_with_a_recording_session_counts_and_one_without_does_not() {
+        let spool = TempDir::new().unwrap();
+        let finished = spool.path().join("a");
+        std::fs::create_dir(&finished).unwrap();
+        session_manifest(wav_parts::SessionState::Finished)
+            .write_atomic(&finished.join("manifest.json"))
+            .unwrap();
+        assert!(!capture_recording(spool.path()));
+
+        let recording = spool.path().join("b");
+        std::fs::create_dir(&recording).unwrap();
+        session_manifest(wav_parts::SessionState::Recording)
+            .write_atomic(&recording.join("manifest.json"))
+            .unwrap();
+        assert!(capture_recording(spool.path()));
+    }
+
+    #[test]
+    fn a_budget_over_a_probe_of_a_playback_that_is_not_there_is_quiet() {
+        let dir = TempDir::new().unwrap();
+        let address = format!("ipc://{}", dir.path().join("no-playback.sock").display());
+        let probe = Arc::new(PlaybackProbe::connect(&address).unwrap());
+        let run = RunBudget::over(probe);
+        assert_eq!(
+            run.decide(),
+            (CpuBudget::Quiet, Some(Verdict::Unreachable)),
+            "an unanswered playback counts as playing"
+        );
+        assert_eq!(run.budget(), CpuBudget::Quiet);
+    }
+
+    #[test]
     fn a_spool_that_is_missing_or_holds_no_manifest_does_not_count() {
         let spool = TempDir::new().unwrap();
         std::fs::create_dir(spool.path().join("junk")).unwrap();
         assert!(!capture_recording(spool.path()));
         assert!(!capture_recording(&spool.path().join("no-such-spool")));
-    }
-
-    #[test]
-    fn deck_all_is_every_deck() {
-        let decks: Vec<Deck> = (0..=u8::MAX).filter_map(|n| Deck::new(n).ok()).collect();
-        assert_eq!(Deck::ALL.to_vec(), decks);
-    }
-
-    /// A playback service that answers every request with an idle transport, until dropped.
-    struct FakePlayback {
-        socket: nng::Socket,
-        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-        thread: Option<std::thread::JoinHandle<()>>,
-    }
-
-    impl FakePlayback {
-        fn listen(address: &str) -> Self {
-            use nng::options::{Options, RecvTimeout};
-            use std::sync::atomic::{AtomicBool, Ordering};
-            let socket = nng::Socket::new(nng::Protocol::Rep0).unwrap();
-            // The loop looks at `stop` between requests, so that dropping never waits on a recv.
-            socket
-                .set_opt::<RecvTimeout>(Some(Duration::from_millis(20)))
-                .unwrap();
-            // Bound and listening when this returns: a dial after it finds the listener.
-            socket.listen(address).unwrap();
-            let stop = std::sync::Arc::new(AtomicBool::new(false));
-            let (served, stopping) = (socket.clone(), std::sync::Arc::clone(&stop));
-            let thread = std::thread::spawn(move || {
-                let reply = serde_json::to_vec(&Response::Ok {
-                    data: Some(ResponseData::Transport(TransportStatus::Idle)),
-                })
-                .unwrap();
-                while !stopping.load(Ordering::SeqCst) {
-                    match served.recv() {
-                        // One reply per request, whichever pipe it came on. (A reply to a pipe
-                        // that is gone is dropped silently by cooked Rep0, so this cannot fail
-                        // because a client left.)
-                        Ok(_) => served.send(nng::Message::from(&reply[..])).unwrap(),
-                        Err(nng::Error::TimedOut) => {}
-                        Err(e) => panic!("the fake playback cannot receive: {e}"),
-                    }
-                }
-            });
-            Self {
-                socket,
-                stop,
-                thread: Some(thread),
-            }
-        }
-    }
-
-    impl Drop for FakePlayback {
-        fn drop(&mut self) {
-            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
-            if let Some(thread) = self.thread.take() {
-                thread.join().unwrap();
-            }
-            self.socket.close();
-        }
-    }
-
-    fn address(dir: &TempDir) -> String {
-        format!("ipc://{}/playback.sock", dir.path().display())
-    }
-
-    /// Long enough for an answer that comes, on any machine.
-    const PATIENT: Duration = Duration::from_secs(30);
-    /// Short for an answer that never comes: the only wait a test cannot avoid.
-    const IMPATIENT: Duration = Duration::from_millis(100);
-
-    fn probe(dir: &TempDir, timeout: Duration) -> RunBudget {
-        RunBudget::over(Arc::new(
-            PlaybackProbe::with_timeout(&address(dir), timeout).unwrap(),
-        ))
-    }
-
-    #[test]
-    fn no_listener_counts_as_playing() {
-        bounded(|| {
-            let dir = TempDir::new().unwrap();
-            assert_eq!(probe(&dir, IMPATIENT).budget(), CpuBudget::Quiet);
-        });
-    }
-
-    #[test]
-    fn an_idle_playback_gives_the_full_budget() {
-        bounded(|| {
-            let dir = TempDir::new().unwrap();
-            let _playback = FakePlayback::listen(&address(&dir));
-            assert_eq!(probe(&dir, PATIENT).budget(), CpuBudget::full());
-        });
-    }
-
-    #[test]
-    fn a_playback_that_restarts_is_asked_afresh_and_gives_the_full_budget_again() {
-        // #165: the same probe reaches a restarted playback: either its dialer reconnects, or, if
-        // the dialer died, the send times out and the slot retries on a fresh socket (proved in
-        // nng_transport's dead-dialer test). Either way the answer is Full within PATIENT. The
-        // impatient probe also gives the old pipe time to be gone, so no request goes out on it.
-        bounded(|| {
-            let dir = TempDir::new().unwrap();
-            let patient = probe(&dir, PATIENT);
-            let first = FakePlayback::listen(&address(&dir));
-            assert_eq!(patient.budget(), CpuBudget::full());
-            drop(first);
-            assert_eq!(probe(&dir, IMPATIENT).budget(), CpuBudget::Quiet);
-            let _second = FakePlayback::listen(&address(&dir));
-            assert_eq!(patient.budget(), CpuBudget::full());
-        });
     }
 }

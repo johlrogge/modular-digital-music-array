@@ -9,12 +9,21 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use thiserror::Error;
-use usb_protocol::DeviceId;
+use usb_protocol::{DeviceId, PowerOutcome};
 
 /// Why the machine could not be asked or did not answer. The text is what to show.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("{0}")]
 pub struct HardwareError(pub String);
+
+impl HardwareError {
+    /// The admin service said the device is busy (it answers in words: `EBUSY` is "Device or
+    /// resource busy (os error 16)"). Something still uses what was to be unmounted.
+    pub fn is_busy(&self) -> bool {
+        let text = self.0.to_lowercase();
+        text.contains("busy") || text.contains("os error 16")
+    }
+}
 
 pub trait Hardware: Send + Sync {
     /// The removable USB disks that have a medium, from sysfs. No privilege.
@@ -23,8 +32,17 @@ pub trait Hardware: Send + Sync {
     fn list_removable(&self) -> Result<Vec<RemovableDevice>, HardwareError>;
     /// Mount `device` read-only and say where (`Mount`).
     fn mount_read_only(&self, device: &KernelName) -> Result<PathBuf, HardwareError>;
+    /// Mount `device` read-only for an explicit import of its music and say where
+    /// (`MountForImport`): the only mount that reaches NTFS and HFS+ (ADR-048 §9).
+    fn mount_for_import(&self, device: &KernelName) -> Result<PathBuf, HardwareError>;
     /// Unmount `device` (`Unmount`).
     fn unmount(&self, device: &KernelName) -> Result<(), HardwareError>;
+    /// Power the disk `disk` off once everything on it is unmounted, so it is detached and can be
+    /// pulled (`PowerOff`). `diskseq` is the medium that was ejected. `Done` means the disk is
+    /// gone from the system afterwards; `Skipped` that the admin service left it on the bus for a
+    /// reason that is no fault (a card reader, another slot in use).
+    fn power_off(&self, disk: &KernelName, diskseq: DiskSeq)
+        -> Result<PowerOutcome, HardwareError>;
     /// Write the registration marker carrying `id` to the medium in `device` (`WriteMarker`), if
     /// it is the medium `diskseq` names: the admin service refuses another, mounts it read-write
     /// for that one file and gives it back.
@@ -99,11 +117,37 @@ impl Hardware for RealHardware {
         }
     }
 
+    fn mount_for_import(&self, device: &KernelName) -> Result<PathBuf, HardwareError> {
+        let request = AdminRequest::MountForImport {
+            device: device.clone(),
+        };
+        match self.ask(&request)? {
+            AdminResponse::Mounted { path } => Ok(path),
+            other => Err(HardwareError(format!("unexpected admin answer: {other:?}"))),
+        }
+    }
+
     fn unmount(&self, device: &KernelName) -> Result<(), HardwareError> {
         match self.ask(&AdminRequest::Unmount {
             device: device.clone(),
         })? {
             AdminResponse::Ok => Ok(()),
+            other => Err(HardwareError(format!("unexpected admin answer: {other:?}"))),
+        }
+    }
+
+    fn power_off(
+        &self,
+        disk: &KernelName,
+        diskseq: DiskSeq,
+    ) -> Result<PowerOutcome, HardwareError> {
+        let request = AdminRequest::PowerOff {
+            disk: disk.clone(),
+            diskseq,
+        };
+        match self.ask(&request)? {
+            AdminResponse::Ok => Ok(PowerOutcome::Done),
+            AdminResponse::PowerOffSkipped { reason } => Ok(PowerOutcome::Skipped { reason }),
             other => Err(HardwareError(format!("unexpected admin answer: {other:?}"))),
         }
     }
@@ -140,6 +184,10 @@ pub enum MountError {
     /// The medium is being read: it is not mounted read-write under a reader.
     #[error("{device} is being read; try again when that is done")]
     Leased { device: KernelName },
+    /// The medium was ejected: it is not mounted again (nothing reads it, nothing is imported from
+    /// it) until it is taken out and put in again.
+    #[error("{device} was ejected; take the medium out and put it in again to use it")]
+    Ejected { device: KernelName },
     #[error(transparent)]
     Hardware(#[from] HardwareError),
 }
@@ -161,6 +209,8 @@ struct Held {
 pub struct Mounts<H> {
     hardware: H,
     held: Mutex<HashMap<KernelName, Held>>,
+    /// The media that were ejected (device and medium) and are still in: not leased again.
+    ejected: Mutex<std::collections::HashSet<(KernelName, Option<DiskSeq>)>>,
 }
 
 /// A read-only mount of one medium, shared with every other lease of it. The device is unmounted
@@ -205,7 +255,22 @@ impl<H: Hardware> Mounts<H> {
         Self {
             hardware,
             held: Mutex::new(HashMap::new()),
+            ejected: Mutex::default(),
         }
+    }
+
+    fn ejected(&self) -> MutexGuard<'_, std::collections::HashSet<(KernelName, Option<DiskSeq>)>> {
+        self.ejected.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The medium in `device` is out or another one is in: it may be leased again.
+    pub fn clear_ejected(&self, device: &KernelName) {
+        self.ejected().retain(|(ejected, _)| ejected != device);
+    }
+
+    /// Whether the medium `diskseq` names in `device` was ejected and is still in.
+    pub fn is_ejected(&self, device: &KernelName, diskseq: Option<DiskSeq>) -> bool {
+        self.ejected().contains(&(device.clone(), diskseq))
     }
 
     pub fn hardware(&self) -> &H {
@@ -224,7 +289,34 @@ impl<H: Hardware> Mounts<H> {
         device: &KernelName,
         diskseq: Option<DiskSeq>,
     ) -> Result<MountLease<H>, MountError> {
+        self.lease_via(device, diskseq, H::mount_read_only)
+    }
+
+    /// As [`lease`](Self::lease), for an explicit import: the mount is the one that reaches
+    /// NTFS and HFS+ (`MountForImport`). A device that is held already is shared, whatever it was
+    /// mounted for: the admin service makes one read-only mount of a device for both.
+    pub fn lease_for_import(
+        self: &Arc<Self>,
+        device: &KernelName,
+        diskseq: Option<DiskSeq>,
+    ) -> Result<MountLease<H>, MountError> {
+        self.lease_via(device, diskseq, H::mount_for_import)
+    }
+
+    fn lease_via(
+        self: &Arc<Self>,
+        device: &KernelName,
+        diskseq: Option<DiskSeq>,
+        mount: fn(&H, &KernelName) -> Result<PathBuf, HardwareError>,
+    ) -> Result<MountLease<H>, MountError> {
         let mut held = self.held();
+        // Looked at under the lock `eject` holds when it adds the medium, so a lease is refused or
+        // the eject saw it.
+        if self.ejected().contains(&(device.clone(), diskseq)) {
+            return Err(MountError::Ejected {
+                device: device.clone(),
+            });
+        }
         let path = match held.get_mut(device) {
             Some(entry) if entry.diskseq == diskseq => {
                 entry.holders += 1;
@@ -236,7 +328,7 @@ impl<H: Hardware> Mounts<H> {
                 })
             }
             None => {
-                let path = self.hardware.mount_read_only(device)?;
+                let path = mount(&self.hardware, device)?;
                 held.insert(
                     device.clone(),
                     Held {
@@ -267,6 +359,34 @@ impl<H: Hardware> Mounts<H> {
     ) -> Result<T, MountError> {
         let lease = self.lease(device, diskseq)?;
         Ok(read(lease.path()))
+    }
+
+    /// Make `device` safe to unplug: flush and unmount it if it is mounted. Refused while a lease
+    /// holds it (a reader is still using it: the caller stops what it can first). The lock is held
+    /// meanwhile, so no lease starts in the middle of it.
+    ///
+    /// The medium `diskseq` names stays ejected: it is not leased again until it is out and in
+    /// again ([`clear_ejected`](Self::clear_ejected), by the poll thread), so that a status
+    /// request cannot mount what the person was told was safe to unplug.
+    ///
+    /// True if it was mounted and has been unmounted.
+    pub fn eject(&self, device: &KernelName, diskseq: Option<DiskSeq>) -> Result<bool, MountError> {
+        let held = self.held();
+        if held.contains_key(device) {
+            return Err(MountError::Leased {
+                device: device.clone(),
+            });
+        }
+        let mounted = self
+            .hardware
+            .list_removable()?
+            .iter()
+            .any(|d| &d.device == device && d.mounted.is_some());
+        if mounted {
+            self.hardware.unmount(device)?;
+        }
+        self.ejected().insert((device.clone(), diskseq));
+        Ok(mounted)
     }
 
     /// Write the registration marker to `device`. Refused while the device is leased: the admin
@@ -312,6 +432,10 @@ pub mod fake {
         pub fail_unmount: bool,
         /// The admin service refuses an `Unmount` request.
         pub fail_unmount_request: bool,
+        /// The admin service refuses a `PowerOff` request.
+        pub fail_power_off: bool,
+        /// The admin service leaves the disk on the bus, for this reason.
+        pub skip_power_off: Option<String>,
     }
 
     /// Called with the device when it is unmounted. The hook's own slot is locked meanwhile (so
@@ -454,6 +578,22 @@ pub mod fake {
                 .ok_or_else(|| HardwareError(format!("{device} is not a removable USB device")))
         }
 
+        /// As `mount_read_only`, and logged apart: a test sees which mount was asked for.
+        fn mount_for_import(&self, device: &KernelName) -> Result<PathBuf, HardwareError> {
+            let mut state = self.state.lock().unwrap();
+            state.log.push(format!("mount-for-import {device}"));
+            if state.fail_mount {
+                return Err(HardwareError(format!(
+                    "failed to mount {device}: no driver"
+                )));
+            }
+            state
+                .cards
+                .get(device)
+                .cloned()
+                .ok_or_else(|| HardwareError(format!("{device} is not a removable USB device")))
+        }
+
         fn unmount(&self, device: &KernelName) -> Result<(), HardwareError> {
             if let Some(hook) = &*self.on_unmount.lock().unwrap() {
                 hook(device);
@@ -464,6 +604,28 @@ pub mod fake {
                 return Err(HardwareError(format!("failed to unmount {device}: busy")));
             }
             Ok(())
+        }
+
+        /// Logged, and refused when `fail_power_off`. The disk stays listed: a test that wants it
+        /// to vanish unplugs it, as the kernel does a moment after the write.
+        fn power_off(
+            &self,
+            disk: &KernelName,
+            diskseq: DiskSeq,
+        ) -> Result<PowerOutcome, HardwareError> {
+            let mut state = self.state.lock().unwrap();
+            state.log.push(format!("power_off {disk} {diskseq}"));
+            if state.fail_power_off {
+                return Err(HardwareError(format!(
+                    "failed to power off {disk}: sda1 is still mounted"
+                )));
+            }
+            Ok(match &state.skip_power_off {
+                Some(reason) => PowerOutcome::Skipped {
+                    reason: reason.clone(),
+                },
+                None => PowerOutcome::Done,
+            })
         }
 
         /// Writes the marker for real, into the tempdir that stands for the card.
@@ -742,5 +904,156 @@ mod tests {
         second.join().unwrap();
         assert_eq!(log(&mounts), ["mount sda1", "unmount sda1"]);
         assert!(mounts.held().is_empty());
+    }
+
+    #[test]
+    fn the_admin_service_saying_busy_in_words_or_as_errno_is_busy_and_nothing_else_is() {
+        for text in [
+            "Device or resource busy (os error 16)",
+            "target is BUSY",
+            "failed: os error 16",
+        ] {
+            assert!(HardwareError(text.into()).is_busy(), "{text}");
+        }
+        assert!(!HardwareError("no such device".into()).is_busy());
+    }
+
+    #[test]
+    fn a_lease_for_import_asks_for_the_import_mount_and_shares_a_held_device() {
+        let (mounts, card) = rig();
+        let first = mounts.lease_for_import(&name("sda1"), seq(1)).unwrap();
+        assert_eq!(first.path(), card.path());
+        // Held already: shared, whichever mount it was made with.
+        let second = mounts.lease(&name("sda1"), seq(1)).unwrap();
+        assert_eq!(log(&mounts), ["mount-for-import sda1"]);
+        drop(first);
+        drop(second);
+        assert_eq!(log(&mounts), ["mount-for-import sda1", "unmount sda1"]);
+    }
+
+    #[test]
+    fn an_eject_of_a_device_that_is_leased_is_refused_and_asks_nothing() {
+        let (mounts, _card) = rig();
+        let _lease = mounts.lease(&name("sda1"), seq(1)).unwrap();
+        mounts.hardware().clear_log();
+        assert_eq!(
+            mounts.eject(&name("sda1"), seq(1)),
+            Err(MountError::Leased {
+                device: name("sda1")
+            })
+        );
+        assert_eq!(log(&mounts), Vec::<String>::new());
+        assert!(!mounts.is_ejected(&name("sda1"), seq(1)));
+    }
+
+    #[test]
+    fn an_eject_that_cannot_list_the_devices_fails_and_does_not_mark_the_medium_ejected() {
+        let (mounts, _card) = rig();
+        mounts.hardware().state.lock().unwrap().fail_list = true;
+        assert_eq!(
+            mounts.eject(&name("sda1"), seq(1)),
+            Err(MountError::Hardware(HardwareError("admin is down".into())))
+        );
+        assert!(!mounts.is_ejected(&name("sda1"), seq(1)));
+    }
+
+    #[test]
+    fn an_eject_whose_unmount_fails_is_an_error_and_the_medium_stays_leasable() {
+        let (mounts, _card) = rig();
+        mounts.hardware().leave_mounted("sda1");
+        mounts.hardware().state.lock().unwrap().fail_unmount_request = true;
+        let error = mounts.eject(&name("sda1"), seq(1)).unwrap_err();
+        assert_eq!(error.to_string(), "failed to unmount sda1: busy");
+        assert!(!mounts.is_ejected(&name("sda1"), seq(1)));
+    }
+
+    #[test]
+    fn an_ejected_medium_is_refused_a_lease_until_the_device_is_cleared() {
+        let (mounts, _card) = rig();
+        mounts.hardware().leave_mounted("sda1");
+        assert_eq!(mounts.eject(&name("sda1"), seq(1)), Ok(true));
+        assert!(mounts.is_ejected(&name("sda1"), seq(1)));
+        assert!(!mounts.is_ejected(&name("sda1"), seq(2)));
+        mounts.hardware().clear_log();
+
+        let error = mounts.lease(&name("sda1"), seq(1)).err().unwrap();
+        assert_eq!(
+            error,
+            MountError::Ejected {
+                device: name("sda1")
+            }
+        );
+        assert_eq!(
+            error.to_string(),
+            "sda1 was ejected; take the medium out and put it in again to use it"
+        );
+        assert!(matches!(
+            mounts.lease_for_import(&name("sda1"), seq(1)),
+            Err(MountError::Ejected { .. })
+        ));
+        assert_eq!(log(&mounts), Vec::<String>::new());
+
+        mounts.clear_ejected(&name("sda1"));
+        assert!(!mounts.is_ejected(&name("sda1"), seq(1)));
+        assert!(mounts.lease(&name("sda1"), seq(1)).is_ok());
+    }
+
+    #[test]
+    fn an_eject_of_an_unmounted_medium_unmounts_nothing_and_says_so() {
+        let (mounts, _card) = rig();
+        assert_eq!(mounts.eject(&name("sda1"), seq(1)), Ok(false));
+        assert_eq!(log(&mounts), ["list"]);
+    }
+
+    #[test]
+    fn a_marker_the_admin_service_cannot_write_or_leaves_mounted_says_which() {
+        let (mounts, card) = rig();
+        let id: DeviceId = "67e55044-10b1-426f-9247-bb680e5fe0c8".parse().unwrap();
+        mounts.hardware().state.lock().unwrap().fail_write = true;
+        assert_eq!(
+            mounts.write_marker(&name("sda1"), id, DiskSeq::new(1)),
+            Err(MountError::Hardware(HardwareError(
+                "failed to mount sda1: read-only".into()
+            )))
+        );
+        mounts.hardware().state.lock().unwrap().fail_write = false;
+        // Another medium than the one that was listed: nothing is written.
+        assert!(mounts
+            .write_marker(&name("sda1"), id, DiskSeq::new(9))
+            .is_err());
+        assert_eq!(device_registry::read_marker(card.path()), None);
+
+        mounts.hardware().state.lock().unwrap().fail_unmount = true;
+        assert_eq!(
+            mounts.write_marker(&name("sda1"), id, DiskSeq::new(1)),
+            Ok(Written::LeftMounted {
+                cause: "failed to unmount sda1: busy".into()
+            })
+        );
+    }
+
+    #[test]
+    fn a_power_off_is_logged_done_skipped_or_refused_by_the_fake_as_the_admin_service_would() {
+        let hardware = FakeHardware::default();
+        let sda = name("sda");
+        assert_eq!(
+            hardware.power_off(&sda, DiskSeq::new(1)),
+            Ok(PowerOutcome::Done)
+        );
+        hardware.state.lock().unwrap().skip_power_off = Some("a card reader".into());
+        assert_eq!(
+            hardware.power_off(&sda, DiskSeq::new(1)),
+            Ok(PowerOutcome::Skipped {
+                reason: "a card reader".into()
+            })
+        );
+        hardware.state.lock().unwrap().fail_power_off = true;
+        assert_eq!(
+            hardware.power_off(&sda, DiskSeq::new(1)),
+            Err(HardwareError(
+                "failed to power off sda: sda1 is still mounted".into()
+            ))
+        );
+        assert_eq!(hardware.log().len(), 3);
     }
 }

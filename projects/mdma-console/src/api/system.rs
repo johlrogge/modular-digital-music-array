@@ -218,6 +218,7 @@ mod tests {
                 inbox_queue_size: paths.len(),
                 uptime_seconds: 0,
                 unparseable_lines: 0,
+                newer_kinds: 0,
                 conversions: conversions.clone(),
             })),
             other => GatewayResponse::Error {
@@ -345,7 +346,7 @@ mod tests {
                 ],
                 "done": [
                     {"path": "f.aiff", "hash": "sha256:abc",
-                     "warnings": ["not converted to FLAC, stored as AIFF (r)"]},
+                     "warnings": ["not converted to FLAC, kept in its original format (r)"]},
                     {"path": "g.aiff", "hash": "sha256:def", "warnings": []},
                 ],
                 "accept": inbox_utils::upload_accept(),
@@ -460,6 +461,7 @@ mod tests {
             .map(|(name, version)| crate::packages::InstalledPackage {
                 name: crate::types::PackageName::new(name).unwrap(),
                 version: version.into(),
+                optional: false,
             })
             .collect();
         *state.updates.lock().await = updates
@@ -483,8 +485,8 @@ mod tests {
         assert_eq!(
             serde_json::to_value(super::package_views(&state).await).unwrap(),
             json!([
-                {"name": "mdma-console", "version": "0.41.0_1", "update_version": "0.42.0_1"},
-                {"name": "mdma-library", "version": "0.41.0_1", "update_version": null},
+                {"name": "mdma-console", "version": "0.41.0_1", "update_version": "0.42.0_1", "optional": false},
+                {"name": "mdma-library", "version": "0.41.0_1", "update_version": null, "optional": false},
             ])
         );
     }
@@ -499,8 +501,8 @@ mod tests {
         assert_eq!(
             serde_json::to_value(super::package_views(&state).await).unwrap(),
             json!([
-                {"name": "mdma-console", "version": "2", "update_version": null},
-                {"name": "mdma-library", "version": "1", "update_version": "2"},
+                {"name": "mdma-console", "version": "2", "update_version": null, "optional": false},
+                {"name": "mdma-library", "version": "1", "update_version": "2", "optional": false},
             ])
         );
     }

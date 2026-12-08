@@ -11,7 +11,7 @@ pub use music_facts::{
     ServiceKey, ServiceValue, Subject,
 };
 pub use music_primitives::{
-    BeatGrid, CanonicalHash, CoverHash, EnergyLevel, Mode, PcmHash, TrackRole,
+    AudioHash, BeatGrid, CanonicalHash, CoverHash, EnergyLevel, Mode, PcmHash, TrackRole,
 };
 // The values of the recordings answers, so a client reads them without depending on the facts crate
 pub use recordings_facts::{
@@ -149,11 +149,18 @@ pub enum InboxPathError {
     EmptyComponent,
     #[error("inbox path cannot contain hidden components (starting with '.')")]
     HiddenComponent,
+    #[error("inbox path cannot be more than {} folders deep", InboxPath::MAX_DEPTH)]
+    TooDeep,
 }
 
 impl InboxPath {
+    /// How many folders deep the inbox is read, and so how many an `InboxPath` may
+    /// have: a folder an album sits in is a few deep, and a guest on the share must not
+    /// be able to exhaust anything with a deep tree.
+    pub const MAX_DEPTH: usize = 16;
+
     /// Create a new InboxPath after validation: a relative path of `/`-separated
-    /// components, each a plain, visible name.
+    /// components, each a plain, visible name, in at most `MAX_DEPTH` folders.
     pub fn new(name: &str) -> Result<Self, InboxPathError> {
         if name.is_empty() {
             return Err(InboxPathError::Empty);
@@ -174,6 +181,9 @@ impl InboxPath {
             if component.starts_with('.') {
                 return Err(InboxPathError::HiddenComponent);
             }
+        }
+        if name.matches('/').count() > Self::MAX_DEPTH {
+            return Err(InboxPathError::TooDeep);
         }
         Ok(Self(name.to_string()))
     }
@@ -638,6 +648,16 @@ pub enum ProtocolError {
     /// A `GetRecording` of an id the recordings layer holds no facts for.
     #[error("recording not found: {id}")]
     RecordingNotFound { id: RecordingId },
+
+    /// A merge or replace whose loser holds a live fact of a library kind this build
+    /// does not know (ADR-053 §7): retiring the loser would leave that fact behind for
+    /// a newer reader to find. Nothing was written. `hash` is the loser that holds it,
+    /// `kind` the tag of the fact.
+    #[error(
+        "{hash} holds a '{kind}' fact from a newer mdma that this library cannot retire; \
+         upgrade mdma on the node and try again"
+    )]
+    FactKindTooNew { hash: String, kind: String },
 }
 
 impl ProtocolError {
@@ -930,6 +950,11 @@ pub enum LibraryRequest {
         fact_type: FactType,
         values: Vec<String>,
     },
+
+    /// Which of these files does the library already hold? Answered with
+    /// `LibraryResponse::KnownFilesResult`: one `FileMatch` per file, in the order asked.
+    /// One to `MAX_KNOWN_FILES` files; any other count is refused as `InvalidRequest`.
+    KnownFiles { files: Vec<FileIdentity> },
 
     /// List all playlist names.
     PlaylistList,
@@ -1263,6 +1288,9 @@ pub enum LibraryResponse {
         existing: Vec<String>,
     },
 
+    /// Answer to `KnownFiles`: what the library holds of each file asked about, in order.
+    KnownFilesResult(Vec<FileMatch>),
+
     /// List of playlist names.
     PlaylistNames(Vec<PlaylistName>),
 
@@ -1553,6 +1581,11 @@ pub struct ServiceStatus {
     /// Fact-log lines skipped since startup because they did not parse.
     #[serde(default)]
     pub unparseable_lines: usize,
+    /// Fact-log lines skipped since startup because a newer build wrote a library kind
+    /// this one does not know (ADR-053); the reader should upgrade. Service-owned kinds
+    /// are not counted. Absent on the wire from nodes that predate it.
+    #[serde(default)]
+    pub newer_kinds: usize,
     /// Inbox files the conversion worker holds (ADR-037): queued, being converted,
     /// waiting to retry, or given up on, then the most recent it finished (`Done`,
     /// newest first). Absent on the wire from nodes that predate it, which reads as
@@ -1623,8 +1656,9 @@ impl std::fmt::Display for ConversionState {
 pub enum IngestWarning {
     /// The file's tags could not be read; it is stored without tag facts.
     TagsUnreadable { detail: String },
-    /// An AIFF that could not be converted to FLAC and verified is stored as an AIFF
-    /// blob (ADR-037).
+    /// A lossless file (AIFF or WAV) that could not be converted to FLAC and verified
+    /// is stored as it was, in its own format (ADR-037). The name is kept for wire
+    /// compatibility; it covers WAV too, and the text does not name a format.
     StoredAsAiff { reason: String },
 }
 
@@ -1635,7 +1669,10 @@ impl std::fmt::Display for IngestWarning {
                 write!(f, "tags unreadable, stored without them ({detail})")
             }
             Self::StoredAsAiff { reason } => {
-                write!(f, "not converted to FLAC, stored as AIFF ({reason})")
+                write!(
+                    f,
+                    "not converted to FLAC, kept in its original format ({reason})"
+                )
             }
         }
     }
@@ -1664,6 +1701,67 @@ pub enum IngestResult {
     /// state cannot read it (ADR-004: the services redeploy together).
     Pending {
         message: String,
+    },
+}
+
+/// The most files one `KnownFiles` request may ask about.
+pub const MAX_KNOWN_FILES: usize = 1000;
+
+/// What a client knows of a file without sending it: the hashes it computed.
+/// Absent hashes are not sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileIdentity {
+    /// The ContentHash of the file's bytes.
+    pub content: ContentHash,
+    /// The AudioHash of its audio payload (tags excluded), when it could be computed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<AudioHash>,
+    /// The PcmHash of its decoded samples, when the client decoded the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pcm: Option<PcmHash>,
+}
+
+/// How the library recognised a file; the tiers are tried in this order and the
+/// first hit wins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MatchTier {
+    /// A track has this very file (same ContentHash).
+    Content,
+    /// A track was encoded from this file (an AIFF that became FLAC, `EncodedFrom`).
+    EncodedFrom,
+    /// A track has the same audio payload under other tags (same AudioHash).
+    Audio,
+    /// A track has the same decoded samples (same PcmHash).
+    Pcm,
+}
+
+/// Whether a matched track is in the library or in the bin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackState {
+    Live,
+    /// Soft-deleted: the client skips the file and reports it.
+    Deleted,
+}
+
+/// What the library holds of one file asked about in `KnownFiles`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum FileMatch {
+    /// The library has nothing like it.
+    New,
+    Known {
+        /// A live or soft-deleted track: a `Replaces` lineage is followed to the copy
+        /// that is live now. Only a lineage that cannot be followed (the one `dedup
+        /// unfinished` reports) leaves the retired track itself.
+        entity: ContentHash,
+        by: MatchTier,
+        state: TrackState,
+        /// How many more tracks the Audio or Pcm tier hit (an ADR-013 group);
+        /// `entity` is the newest live copy, a deleted one only when the whole group is
+        /// deleted, ties to the lowest hash. Always 0 for the Content tiers.
+        others: u32,
     },
 }
 
@@ -1800,7 +1898,8 @@ pub struct DedupMember {
 pub enum ConfirmationReason {
     /// Members come from different source items (different releases or purchases).
     DifferentItemIds,
-    /// At least one member has no source item id.
+    /// No member has a source item id. (A member without one joins the purchase of
+    /// the members that have one, so a single member without is not a reason.)
     NoItemId,
     /// At least one member is soft-deleted.
     SoftDeleted,
@@ -1810,7 +1909,8 @@ pub enum ConfirmationReason {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "disposition", rename_all = "snake_case")]
 pub enum DedupDisposition {
-    /// All members share one ItemId and none is soft-deleted.
+    /// The members with ItemIds share one, the others join that purchase, and none is
+    /// soft-deleted.
     Automatic,
     /// Only a user-confirmed `DedupMerge` merges the group.
     NeedsConfirmation { reasons: Vec<ConfirmationReason> },
@@ -1819,9 +1919,11 @@ pub enum DedupDisposition {
 /// A set of live tracks that are duplicates of each other (ADR-013).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DedupGroup {
-    /// Every member, newest AddedAt first (ties by hash): the winner comes first.
+    /// Every member in winner order: the winner comes first.
     pub members: Vec<DedupMember>,
-    /// The member that survives a merge: latest AddedAt, ties to the lowest hash.
+    /// The member that survives a merge. Members that have the group's common ItemId
+    /// come first, then the newest AddedAt, ties to the lowest hash. In a group that
+    /// needs confirmation, a member with any ItemId is preferred to one with none.
     pub winner: ContentHash,
     pub disposition: DedupDisposition,
 }
@@ -1989,6 +2091,41 @@ pub struct OrphanInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn known_files_travel_as_plain_json() {
+        let request = LibraryRequest::KnownFiles {
+            files: vec![FileIdentity {
+                content: ContentHash::new("sha256:a"),
+                audio: None,
+                pcm: None,
+            }],
+        };
+        let wire = serde_json::to_value(&request).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({"type": "KnownFiles", "files": [{"content": "sha256:a"}]})
+        );
+        let known = FileMatch::Known {
+            entity: ContentHash::new("sha256:b"),
+            by: MatchTier::EncodedFrom,
+            state: TrackState::Deleted,
+            others: 2,
+        };
+        let wire = serde_json::to_value(&known).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "status": "known", "entity": "sha256:b", "by": "encoded_from",
+                "state": "deleted", "others": 2
+            })
+        );
+        assert_eq!(serde_json::from_value::<FileMatch>(wire).unwrap(), known);
+        assert_eq!(
+            serde_json::to_value(FileMatch::New).unwrap(),
+            serde_json::json!({"status": "new"})
+        );
+    }
 
     #[test]
     fn a_track_without_a_cover_hash_omits_it_and_an_old_node_still_decodes() {
@@ -2968,6 +3105,16 @@ mod tests {
         assert_eq!(InboxPath::new("a/b/c.flac").unwrap().as_str(), "a/b/c.flac");
     }
 
+    #[test]
+    fn inbox_path_allows_max_depth_folders_and_no_more() {
+        let folders = |n: usize| format!("{}c.flac", "d/".repeat(n));
+        assert!(InboxPath::new(&folders(InboxPath::MAX_DEPTH)).is_ok());
+        assert!(matches!(
+            InboxPath::new(&folders(InboxPath::MAX_DEPTH + 1)),
+            Err(InboxPathError::TooDeep)
+        ));
+    }
+
     #[rstest]
     #[case("a//b")]
     #[case("a/")]
@@ -3548,6 +3695,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(status.unparseable_lines, 0);
+        assert_eq!(status.newer_kinds, 0);
     }
 
     #[test]
@@ -3959,6 +4107,7 @@ mod tests {
             inbox_queue_size: 3,
             uptime_seconds: 4,
             unparseable_lines: 0,
+            newer_kinds: 0,
             conversions: vec![
                 InboxConversion {
                     path: InboxPath::new("a.aiff").unwrap(),
@@ -4037,7 +4186,7 @@ mod tests {
         };
         assert_eq!(
             warned.to_string(),
-            "done, not converted to FLAC, stored as AIFF (r)"
+            "done, not converted to FLAC, kept in its original format (r)"
         );
     }
 

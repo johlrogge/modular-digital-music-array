@@ -150,12 +150,19 @@ struct Found {
     fetched_at: Instant,
 }
 
-impl Found {
-    fn describes(&self, name: &SourceName) -> bool {
-        self.entries
-            .iter()
-            .any(|e| matches!(e, SourceEntry::Described(d) if &d.name == name))
+/// The entries of `DescribeSources` as cached, asked for again once when `wanted` finds what the
+/// caller looks for missing and the cached answer is older than the miss-refresh window: a source
+/// that was just installed or has recovered is found, but a poller of a missing one does not make
+/// the gateway probe on every poll.
+async fn describe_until(
+    state: &Arc<AppState>,
+    wanted: impl Fn(&[SourceEntry]) -> bool,
+) -> Result<Found, Lookup> {
+    let found = describe(state, false).await?;
+    if !wanted(&found.entries) && found.fetched_at.elapsed() >= state.sources.miss_refresh_after {
+        return refresh(state).await;
     }
+    Ok(found)
 }
 
 /// Why a source could not be looked up or asked, until the HTTP edge turns it into a response.
@@ -252,10 +259,12 @@ async fn describe_source(
     state: &Arc<AppState>,
     name: &SourceName,
 ) -> Result<SourceDescription, Lookup> {
-    let mut found = describe(state, false).await?;
-    if !found.describes(name) && found.fetched_at.elapsed() >= state.sources.miss_refresh_after {
-        found = refresh(state).await?;
-    }
+    let found = describe_until(state, |entries| {
+        entries
+            .iter()
+            .any(|e| matches!(e, SourceEntry::Described(d) if &d.name == name))
+    })
+    .await?;
     match found.entries.into_iter().find(|e| e.name() == name) {
         Some(SourceEntry::Described(description)) => Ok(description),
         Some(SourceEntry::Undescribed { cause, .. }) => Err(Lookup::Refused((
@@ -270,10 +279,17 @@ async fn describe_source(
 }
 
 /// The one source whose description has `capability`, by the descriptions the gateway last gave
-/// (cached): clients address what a source can do, not what it is called. `None` for no such
-/// source, for several, and when the gateway cannot be asked.
+/// (cached, and asked again once when none has it, see [`describe_until`]): clients address what a
+/// source can do, not what it is called. `None` for no such source, for several, and when the
+/// gateway cannot be asked.
 pub async fn source_with(state: &Arc<AppState>, capability: Capability) -> Option<SourceName> {
-    let found = describe(state, false).await.ok()?;
+    let found = describe_until(state, |entries| {
+        entries
+            .iter()
+            .any(|e| matches!(e, SourceEntry::Described(d) if d.capabilities.contains(&capability)))
+    })
+    .await
+    .ok()?;
     let mut having = found.entries.into_iter().filter_map(|entry| match entry {
         SourceEntry::Described(d) if d.capabilities.contains(&capability) => Some(d.name),
         _ => None,
@@ -285,7 +301,7 @@ pub async fn source_with(state: &Arc<AppState>, capability: Capability) -> Optio
 }
 
 /// The capability that allows requests of `kind`, if one does.
-fn capability_for(kind: RequestKind) -> Option<Capability> {
+pub fn capability_for(kind: RequestKind) -> Option<Capability> {
     Capability::ALL
         .into_iter()
         .find(|capability| capability.requests().contains(&kind))
@@ -301,11 +317,8 @@ fn require(
         return Ok(());
     }
     let request = serde_json::to_value(kind).unwrap_or_default();
-    let capability = capability_for(kind).and_then(|c| serde_json::to_value(c).ok());
-    let needs = capability
-        .as_ref()
-        .and_then(|c| c.as_str())
-        .map_or(String::new(), |c| format!(" (capability '{c}')"));
+    let capability = capability_for(kind).map(Capability::as_str);
+    let needs = capability.map_or(String::new(), |c| format!(" (capability '{c}')"));
     Err((
         StatusCode::FORBIDDEN,
         serde_json::json!({
