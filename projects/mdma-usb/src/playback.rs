@@ -349,6 +349,20 @@ mod tests {
     }
 
     #[test]
+    fn a_budget_over_a_probe_of_a_playback_that_is_not_there_is_quiet() {
+        let dir = TempDir::new().unwrap();
+        let address = format!("ipc://{}", dir.path().join("no-playback.sock").display());
+        let probe = Arc::new(PlaybackProbe::connect(&address).unwrap());
+        let run = RunBudget::over(probe);
+        assert_eq!(
+            run.decide(),
+            (CpuBudget::Quiet, Some(Verdict::Unreachable)),
+            "an unanswered playback counts as playing"
+        );
+        assert_eq!(run.budget(), CpuBudget::Quiet);
+    }
+
+    #[test]
     fn a_spool_that_is_missing_or_holds_no_manifest_does_not_count() {
         let spool = TempDir::new().unwrap();
         std::fs::create_dir(spool.path().join("junk")).unwrap();
