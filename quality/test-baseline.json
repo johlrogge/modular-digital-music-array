@@ -1,12 +1,12 @@
 {
   "measured_at": "2026-12-08",
-  "commit": "15b390da",
-  "coverage_commit": "15b390da",
+  "commit": "0d1c35db",
+  "coverage_commit": "0d1c35db",
   "console_js_tests": 461,
   "crates": {
     "acid-client": {
       "tests": 21,
-      "line_coverage_pct": 97.04
+      "line_coverage_pct": 97.08
     },
     "acid-protocol": {
       "tests": 44,
@@ -38,7 +38,7 @@
     },
     "audio-metadata": {
       "tests": 20,
-      "line_coverage_pct": 79.83
+      "line_coverage_pct": 98.39
     },
     "audio-output": {
       "tests": 76,
@@ -50,7 +50,7 @@
     },
     "audio-transcoder": {
       "tests": 207,
-      "line_coverage_pct": 99.18
+      "line_coverage_pct": 99.13
     },
     "audio-types": {
       "tests": 7,
@@ -93,8 +93,8 @@
       "line_coverage_pct": 100
     },
     "client-facts": {
-      "tests": 75,
-      "line_coverage_pct": 94.72
+      "tests": 80,
+      "line_coverage_pct": 95.24
     },
     "console-extension": {
       "tests": 63,
@@ -149,12 +149,12 @@
       "line_coverage_pct": 64.9
     },
     "library-ipc-protocol": {
-      "tests": 159,
-      "line_coverage_pct": 97.36
+      "tests": 171,
+      "line_coverage_pct": 97.41
     },
     "library-projection": {
-      "tests": 173,
-      "line_coverage_pct": 99.44
+      "tests": 181,
+      "line_coverage_pct": 99.42
     },
     "library-scan": {
       "tests": 71,
@@ -165,12 +165,12 @@
       "line_coverage_pct": 95.66
     },
     "library-service": {
-      "tests": 496,
-      "line_coverage_pct": 96.03
+      "tests": 527,
+      "line_coverage_pct": 96.11
     },
     "library-service-stub": {
-      "tests": 82,
-      "line_coverage_pct": 90.53
+      "tests": 84,
+      "line_coverage_pct": 90.73
     },
     "lossless-encoder": {
       "tests": 164,
@@ -205,8 +205,8 @@
       "line_coverage_pct": 87.31
     },
     "mdma-cli": {
-      "tests": 891,
-      "line_coverage_pct": 85.07
+      "tests": 904,
+      "line_coverage_pct": 85.12
     },
     "mdma-client": {
       "tests": 125,
@@ -214,11 +214,11 @@
     },
     "mdma-console": {
       "tests": 601,
-      "line_coverage_pct": 94.27
+      "line_coverage_pct": 94.28
     },
     "mdma-gateway": {
-      "tests": 41,
-      "line_coverage_pct": 90.59
+      "tests": 44,
+      "line_coverage_pct": 91.64
     },
     "mdma-library": {
       "tests": 0,
@@ -233,7 +233,7 @@
       "line_coverage_pct": 73.02
     },
     "mdma-usb": {
-      "tests": 408,
+      "tests": 420,
       "line_coverage_pct": 94.3
     },
     "media-client": {
@@ -245,8 +245,8 @@
       "line_coverage_pct": 96.78
     },
     "music-facts": {
-      "tests": 199,
-      "line_coverage_pct": 97.78
+      "tests": 212,
+      "line_coverage_pct": 97.86
     },
     "music-primitives": {
       "tests": 229,
@@ -282,7 +282,7 @@
     },
     "playback-probe": {
       "tests": 13,
-      "line_coverage_pct": 97.37
+      "line_coverage_pct": 99.34
     },
     "playlist-edit": {
       "tests": 57,
@@ -317,16 +317,16 @@
       "line_coverage_pct": 99.62
     },
     "rekordbox-roundtrip": {
-      "tests": 93,
-      "line_coverage_pct": 97.66
+      "tests": 94,
+      "line_coverage_pct": 97.69
     },
     "rekordbox-xml": {
-      "tests": 101,
-      "line_coverage_pct": 99.22
+      "tests": 100,
+      "line_coverage_pct": 99.21
     },
     "removable-media": {
       "tests": 70,
-      "line_coverage_pct": 98.2
+      "line_coverage_pct": 98.18
     },
     "retry": {
       "tests": 11,
@@ -389,8 +389,8 @@
       "line_coverage_pct": 98.73
     },
     "waveform": {
-      "tests": 18,
-      "line_coverage_pct": 98.89
+      "tests": 23,
+      "line_coverage_pct": 99.05
     },
     "wifi-config": {
       "tests": 56,
@@ -430,6 +430,12 @@
       "commit": "15b390da",
       "coverage_commit": "15b390da",
       "reason": "mdma-usb: playback probe tests moved to the new playback-probe crate (ccc04237)"
+    },
+    {
+      "date": "2026-12-08",
+      "commit": "0d1c35db",
+      "coverage_commit": "0d1c35db",
+      "reason": "rekordbox-xml: the placeholder-grid tests went with the placeholder rule (rekordbox's 0.000 grids are real, ADR-005 2026-12-08)"
     }
   ]
 }
