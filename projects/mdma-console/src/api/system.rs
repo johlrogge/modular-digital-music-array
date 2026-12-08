@@ -218,6 +218,7 @@ mod tests {
                 inbox_queue_size: paths.len(),
                 uptime_seconds: 0,
                 unparseable_lines: 0,
+                newer_kinds: 0,
                 conversions: conversions.clone(),
             })),
             other => GatewayResponse::Error {

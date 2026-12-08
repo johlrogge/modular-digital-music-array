@@ -42,6 +42,6 @@ rstest = "0.26"
 tempfile = "3"
 library-service-stub = { workspace = true }
 music-facts = { workspace = true }
-stainless-facts = { git = "https://github.com/johlrogge/stainless_facts", rev = "2aa820a808fd5345a1bd59c11d90969bfa84b285" }
+stainless-facts = { version = "0.5.1", features = ["io"] }
 chrono = "0.4"
 library-ipc-protocol = { workspace = true }

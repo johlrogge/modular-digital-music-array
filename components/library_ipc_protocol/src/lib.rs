@@ -1571,6 +1571,11 @@ pub struct ServiceStatus {
     /// Fact-log lines skipped since startup because they did not parse.
     #[serde(default)]
     pub unparseable_lines: usize,
+    /// Fact-log lines skipped since startup because a newer build wrote a library kind
+    /// this one does not know (ADR-053); the reader should upgrade. Service-owned kinds
+    /// are not counted. Absent on the wire from nodes that predate it.
+    #[serde(default)]
+    pub newer_kinds: usize,
     /// Inbox files the conversion worker holds (ADR-037): queued, being converted,
     /// waiting to retry, or given up on, then the most recent it finished (`Done`,
     /// newest first). Absent on the wire from nodes that predate it, which reads as
@@ -3676,6 +3681,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(status.unparseable_lines, 0);
+        assert_eq!(status.newer_kinds, 0);
     }
 
     #[test]
@@ -4087,6 +4093,7 @@ mod tests {
             inbox_queue_size: 3,
             uptime_seconds: 4,
             unparseable_lines: 0,
+            newer_kinds: 0,
             conversions: vec![
                 InboxConversion {
                     path: InboxPath::new("a.aiff").unwrap(),

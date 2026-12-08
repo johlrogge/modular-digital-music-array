@@ -47,11 +47,22 @@ pub struct CompletionSnapshot {
     pub styles: Vec<String>,
     /// Origin kinds of the facts (`User`, `Rekordbox`, ...).
     pub origins: Vec<String>,
-    /// Lines of the replica the fold could not read (written by a newer node, say).
+    /// Lines of library kinds a newer mdma wrote (ADR-053); the fold did not read them.
     /// They are kept in the replica and left out of the names above.
-    pub unreadable: usize,
+    pub newer_kinds: usize,
+    /// Corrupt lines the fold did not read; kept in the replica like the others.
+    pub unparseable: usize,
     /// Playlist and source names, with when they were probed (they expire).
     pub probe: Probe,
+}
+
+/// How many lines of the replica the fold did not read, and why (ADR-053).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Skipped {
+    /// Library kinds a newer mdma wrote: upgrading helps.
+    pub(crate) newer_kinds: usize,
+    /// Corrupt: upgrading does not help.
+    pub(crate) unparseable: usize,
 }
 
 /// Collect the non-empty values of one field.
@@ -110,8 +121,17 @@ impl CompletionSnapshot {
             genres: field(tracks, |t| t.genre.as_deref()),
             styles: distinct(styles),
             origins: distinct(origins.into_iter()),
-            unreadable: projection.unparseable_lines,
+            newer_kinds: projection.newer_kinds,
+            unparseable: projection.unparseable_lines,
             probe: probe.clone(),
+        }
+    }
+
+    /// The lines the fold did not read (service kinds are normal and not counted).
+    pub(crate) fn skipped(&self) -> Skipped {
+        Skipped {
+            newer_kinds: self.newer_kinds,
+            unparseable: self.unparseable,
         }
     }
 
@@ -485,7 +505,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let held = Held::new(dir.path());
         let mut log = small_log();
-        log.push(r#"["from-a-newer-node"]"#.to_string());
+        log.push(line(
+            "sha256:a1",
+            r#"{"t":"FileTag","v":"x"}"#,
+            "User",
+            "Assert",
+        ));
+        log.push("garbage".to_string());
         let mut node = node_with(log);
         let report = held.sync(&node, 100);
         let none = Probe::default();
@@ -496,8 +522,9 @@ mod tests {
         assert_eq!(held.replica.lines().unwrap(), node.lines);
         let snapshot = held.snapshot().unwrap();
         assert_eq!(snapshot.titles, strings(&["Blue Monday", "Strobe"]));
-        assert_eq!(snapshot.unreadable, 1);
-        assert_eq!(snapshot.lines, LineCount::new(14));
+        assert_eq!(snapshot.newer_kinds, 1);
+        assert_eq!(snapshot.unparseable, 1);
+        assert_eq!(snapshot.lines, LineCount::new(15));
 
         // The next sync is incremental, and it is not counted as a failure.
         node.forget_requests();
@@ -505,12 +532,13 @@ mod tests {
         let next = held.sync(&node, 200);
         assert!(!next.reset);
         assert_eq!(next.added, LineCount::new(1));
-        assert_eq!(node.requests()[0].cursor.as_deref(), Some("line:14"));
+        assert_eq!(node.requests()[0].cursor.as_deref(), Some("line:15"));
         assert!(held.refresh(&next, &none));
-        assert_eq!(held.snapshot().unwrap().unreadable, 1);
+        let snapshot = held.snapshot().unwrap();
+        assert_eq!((snapshot.newer_kinds, snapshot.unparseable), (1, 1));
         let meta = held.replica.meta().unwrap().unwrap();
         assert_eq!(meta.failures, 0, "so the backoff does not grow");
-        assert_eq!(meta.lines(), LineCount::new(15));
+        assert_eq!(meta.lines(), LineCount::new(16));
     }
 
     #[test]

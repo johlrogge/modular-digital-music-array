@@ -232,7 +232,8 @@ mod tests {
             genres: strings(&["Techno"]),
             styles: strings(&["Acid"]),
             origins: strings(&["Bandcamp", "User"]),
-            unreadable: 0,
+            newer_kinds: 0,
+            unparseable: 0,
             probe: Probe {
                 playlists: Some(Probed {
                     at: secs(at),

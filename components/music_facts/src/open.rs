@@ -1,0 +1,168 @@
+//! Facts a reader may not know (ADR-053). A fact-log line, a replica or an IPC field
+//! decodes as [`OpenMusicValue`]: either a [`MusicValue`] this build knows, or an
+//! unknown attribute kept as `{t, v}` JSON. The tag then says whose it is
+//! ([`FactTag`]).
+
+use crate::{ContentHash, FactSource, MusicValue, ServiceKey};
+use stainless_facts::{Attr, OpenFact, UnknownAttribute};
+
+/// A [`MusicValue`], or an attribute this build cannot decode.
+pub type OpenMusicValue = Attr<MusicValue>;
+
+/// A fact whose attribute this build may not know.
+pub type OpenMusicFact = OpenFact<ContentHash, MusicValue, FactSource>;
+
+/// The tag of the [`ServiceValue`](crate::ServiceValue) wrapper, `{"t":"Service","v":{"k":..}}`
+/// (ADR-035 §2): the key is inside the value, not the tag.
+const SERVICE_WRAPPER_TAG: &str = "Service";
+
+/// Whose a fact is, by its tag (ADR-053 §3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FactTag {
+    /// A [`MusicValue`] this build knows.
+    Library,
+    /// A service-owned kind: a dotted tag that is a [`ServiceKey`], or the
+    /// `Service` wrapper carrying one. No [`MusicValue`] tag contains a dot.
+    Service(ServiceKey),
+    /// Library vocabulary from a newer build: an undotted tag this build does not
+    /// know, or a known tag whose payload does not decode. Holds the tag.
+    NewerLibrary(String),
+    /// Malformed writer output: a dotted tag that is no [`ServiceKey`], or a `Service`
+    /// wrapper whose key is none. No library tag contains a dot, so a newer build
+    /// cannot have written it and upgrading never helps. Holds the tag.
+    Malformed(String),
+}
+
+impl FactTag {
+    /// The tag of an attribute, known or not.
+    pub fn of(attribute: &OpenMusicValue) -> Self {
+        match attribute {
+            Attr::Known(_) => Self::Library,
+            Attr::Unknown(unknown) => Self::of_unknown(unknown),
+        }
+    }
+
+    /// The tag of an attribute this build cannot decode.
+    pub fn of_unknown(unknown: &UnknownAttribute) -> Self {
+        // The service key a tag claims, if it claims one at all: a wrapper without a
+        // usable key is as malformed as a bad dotted tag.
+        let claimed: Option<Option<ServiceKey>> = if unknown.t == SERVICE_WRAPPER_TAG {
+            Some(
+                unknown
+                    .v
+                    .get("k")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|key| ServiceKey::new(key).ok()),
+            )
+        } else if unknown.t.contains('.') {
+            Some(ServiceKey::new(unknown.t.as_str()).ok())
+        } else {
+            None
+        };
+        match claimed {
+            Some(Some(key)) => Self::Service(key),
+            Some(None) => Self::Malformed(unknown.t.clone()),
+            None => Self::NewerLibrary(unknown.t.clone()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rstest::rstest;
+    use serde_json::json;
+
+    fn unknown(t: &str, v: serde_json::Value) -> OpenMusicValue {
+        Attr::Unknown(UnknownAttribute { t: t.into(), v })
+    }
+
+    fn decode(json: &str) -> OpenMusicValue {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn a_known_value_is_library() {
+        let attr = decode(r#"{"t":"Title","v":"Song"}"#);
+        assert!(matches!(attr, Attr::Known(_)));
+        assert_eq!(FactTag::of(&attr), FactTag::Library);
+    }
+
+    #[test]
+    fn a_dotted_key_is_a_service_kind() {
+        let attr = decode(r#"{"t":"recordings.take","v":{"n":1}}"#);
+        assert_eq!(
+            FactTag::of(&attr),
+            FactTag::Service(ServiceKey::new("recordings.take").unwrap())
+        );
+    }
+
+    #[test]
+    fn the_service_wrapper_is_a_service_kind_by_its_key() {
+        let attr = decode(r#"{"t":"Service","v":{"k":"recordings.parts","v":[1]}}"#);
+        assert_eq!(
+            FactTag::of(&attr),
+            FactTag::Service(ServiceKey::new("recordings.parts").unwrap())
+        );
+    }
+
+    #[test]
+    fn an_undotted_unknown_tag_is_newer_library() {
+        assert_eq!(
+            FactTag::of(&unknown("FileTag", json!(1))),
+            FactTag::NewerLibrary("FileTag".to_owned())
+        );
+    }
+
+    /// No library tag has a dot, so a dotted tag that is no service key is malformed
+    /// output, never a newer build's kind: upgrading cannot fix it.
+    #[rstest]
+    #[case::two_dots("Not.A.Key")]
+    #[case::uppercase_namespace("Recordings.take")]
+    #[case::empty_name("recordings.")]
+    fn a_dotted_tag_that_is_no_service_key_is_malformed(#[case] tag: &str) {
+        assert_eq!(
+            FactTag::of(&unknown(tag, json!(1))),
+            FactTag::Malformed(tag.to_owned())
+        );
+    }
+
+    #[rstest]
+    #[case::no_dot(json!({"k": "nodot", "v": 1}))]
+    #[case::no_key(json!({"v": 1}))]
+    #[case::key_not_text(json!({"k": 7, "v": 1}))]
+    fn a_wrapper_without_a_valid_key_is_malformed(#[case] body: serde_json::Value) {
+        assert_eq!(
+            FactTag::of(&unknown("Service", body)),
+            FactTag::Malformed("Service".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_known_tag_with_a_payload_that_does_not_decode_is_newer_library() {
+        let attr = decode(r#"{"t":"Title","v":{"surprise":true}}"#);
+        assert_eq!(FactTag::of(&attr), FactTag::NewerLibrary("Title".into()));
+    }
+
+    /// The dotted-tag rule only holds while no library tag has a dot. The tags are
+    /// the serde tags, which serde lists when it meets one it does not know.
+    #[test]
+    fn no_music_value_tag_contains_a_dot() {
+        let error = serde_json::from_str::<MusicValue>(r#"{"t":"\u0000nope","v":null}"#)
+            .unwrap_err()
+            .to_string();
+        let tags: Vec<&str> = error
+            .split("expected one of ")
+            .nth(1)
+            .unwrap_or_else(|| panic!("serde does not list the tags: {error}"))
+            .split(", ")
+            .map(|tag| tag.trim_matches('`'))
+            .collect();
+        assert!(tags.len() > 30, "too few tags found: {tags:?}");
+        assert!(tags.contains(&"Title"), "{tags:?}");
+        assert!(
+            tags.iter().all(|tag| !tag.contains('.')),
+            "a library tag with a dot would read as a service kind: {tags:?}"
+        );
+    }
+}

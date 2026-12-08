@@ -5,7 +5,9 @@
 //! client holding a replica answers the same reads from its own fold, so the node and
 //! a local fold over the same lines cannot disagree.
 
-use crate::{hash_key, live_head, newest_first, parse_fact_line, CoverRef, IndexedTrackInfo};
+use crate::{
+    hash_key, live_head, newest_first, try_parse_fact_line, CoverRef, FactLine, IndexedTrackInfo,
+};
 use acid_protocol::is_entity_match;
 use library_ipc_protocol::{
     BeatGridInfo, Bpm, CueInfo, DurationSeconds, FactType, FileIdentity, FileMatch, MatchTier,
@@ -403,7 +405,9 @@ pub fn format_fact_for_display(value: &MusicValue) -> (String, String) {
 
 /// The facts of `entity` among the raw fact `lines`, formatted for display, in log
 /// order. A line belongs to the entity by the one key rule of the fact log
-/// (`acid_protocol::is_entity_match`); lines that are not facts are skipped.
+/// (`acid_protocol::is_entity_match`); lines that are not facts are skipped. A fact this
+/// build does not know is listed as its tag and the compact JSON of its value
+/// (ADR-053 §4), so `mdma library fact` shows what the folds do not read.
 pub fn entity_facts<'a>(
     lines: impl IntoIterator<Item = &'a str>,
     entity: &ContentHash,
@@ -411,8 +415,14 @@ pub fn entity_facts<'a>(
     lines
         .into_iter()
         .filter(|line| line.contains(entity.as_str()) && is_entity_match(line, entity.as_str()))
-        .filter_map(parse_fact_line)
-        .map(|fact| format_fact_for_display(fact.value()))
+        .filter_map(|line| match try_parse_fact_line(line) {
+            FactLine::Known(fact) => Some(format_fact_for_display(fact.value())),
+            FactLine::Unknown(fact) => {
+                let unknown = fact.into_parts().1;
+                Some((unknown.t, unknown.v.to_string()))
+            }
+            FactLine::Unparseable(_) => None,
+        })
         .collect()
 }
 
@@ -1437,6 +1447,42 @@ mod tests {
             vec![
                 format_fact_for_display(&mine_title),
                 format_fact_for_display(&mine_artist),
+            ]
+        );
+    }
+
+    /// ADR-053 §4: `mdma library fact` shows what this build cannot fold, as the tag and
+    /// the compact JSON of its value, in log order among the known facts.
+    #[test]
+    fn entity_facts_lists_unknown_facts_as_tag_and_compact_json() {
+        let source = FactSource::new("test", "1.0.0", "Unknown");
+        let title: MusicFact = Fact::new(
+            ContentHash::new("sha256:abc"),
+            MusicValue::Title(Title::new("Mine")),
+            chrono::Utc::now(),
+            source.clone(),
+            Operation::Assert,
+        );
+        let known = serde_json::to_string(&title).unwrap();
+        let with = |attribute: serde_json::Value| crate::with_attribute(&known, attribute);
+        let lines = [
+            with(serde_json::json!({"t": "recordings.take", "v": {"n": 1, "of": [2]}})),
+            known.clone(),
+            with(serde_json::json!({"t": "FileTag", "v": "x"})),
+        ];
+        let facts = entity_facts(
+            lines.iter().map(String::as_str),
+            &ContentHash::new("sha256:abc"),
+        );
+        assert_eq!(
+            facts,
+            vec![
+                (
+                    "recordings.take".to_owned(),
+                    r#"{"n":1,"of":[2]}"#.to_owned()
+                ),
+                format_fact_for_display(title.value()),
+                ("FileTag".to_owned(), r#""x""#.to_owned()),
             ]
         );
     }
