@@ -4,7 +4,7 @@
 # An optional plugin (ADR-038, ADR-039): provisioning does not install it, and the console
 # offers it under "Optional plugins" because of its tag. `tags` is one space-separated string.
 pkgname=mdma-usb
-version=0.56.0
+version=0.57.0
 revision=1
 archs="aarch64"
 depends="mdma-acid>=0.45.0 mdma-library>=0.52.0 mdma-gateway>=0.46.0 mdma-admin>=0.45.0 flac>=1.5 ffmpeg"
