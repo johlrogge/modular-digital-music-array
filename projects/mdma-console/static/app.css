@@ -153,8 +153,6 @@ main{padding:0 var(--gutter) calc(var(--tabbar-h) + var(--bar-h) + 40px + env(sa
 .btn:hover{background:var(--line)}
 .btn:active{transform:scale(.98)}
 .btn[disabled]{opacity:.35;cursor:default}
-.over{box-shadow:inset 0 2px 0 var(--accent-strong)}
-.over.below{box-shadow:inset 0 -2px 0 var(--accent-strong)}
 .btn.primary{background:var(--accent);color:var(--accent-ink);box-shadow:none}
 .btn.primary:hover{filter:brightness(1.06)}
 .btn.ghost{background:none;color:var(--text-2);box-shadow:none}
@@ -269,16 +267,14 @@ input[type=range].slider:disabled{cursor:default;opacity:.5}
   .sheet .grab{display:none}
 }
 .q-label{font-family:var(--font-mono);font-size:var(--fs-xs);font-weight:500;letter-spacing:.08em;text-transform:uppercase;color:var(--text-3);margin:var(--s-4) var(--s-2) var(--s-1)}
-.qrow{display:grid;grid-template-columns:auto auto 1fr auto;gap:var(--s-3);align-items:center;padding:6px var(--s-1) 6px 0;border-radius:var(--r-sm);background:var(--surface);transition:background .16s,transform .2s var(--ease),opacity .2s}
-.side .qrow{background:transparent}
-.qrow:hover{background:var(--surface-2)}
 .dragging{opacity:.5}
-.handle{width:32px;height:44px;display:grid;place-items:center;color:var(--text-3);cursor:grab;touch-action:none}
-.qrow .art{width:44px;border-radius:var(--r-xs);font-size:var(--fs-sm);padding:5px}
-.qrow .t{font-weight:500;font-size:var(--fs-sm);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.qrow .m{font-size:var(--fs-xs);color:var(--text-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.qrow.now{grid-template-columns:auto 1fr auto;padding-left:var(--s-2);background:var(--surface-2);box-shadow:inset 2px 0 0 var(--accent-strong)}
-.qrow.now .t{color:var(--text);font-weight:600}
+/* The drag handle of a reorderable track list: always the first cell, on the left. Only it takes the pointer (no scroll, no text selection, no callout). */
+.handle{width:28px;height:44px;display:grid;place-items:center;color:var(--text-3);cursor:grab;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+.handle.off{opacity:.25;cursor:not-allowed}
+.qnow{display:grid;grid-template-columns:auto 1fr auto;gap:var(--s-3);align-items:center;padding:6px var(--s-1) 6px var(--s-2);border-radius:var(--r-sm);background:var(--surface-2);box-shadow:inset 2px 0 0 var(--accent-strong)}
+.qnow .art{width:44px;border-radius:var(--r-xs);font-size:var(--fs-sm);padding:5px}
+.qnow .t{font-weight:600;font-size:var(--fs-sm);color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.qnow .m{font-size:var(--fs-xs);color:var(--text-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .eq{display:inline-flex;gap:2px;align-items:flex-end;height:14px}
 .eq i{width:3px;background:var(--accent-strong);border-radius:1px;animation:eq 1s ease-in-out infinite}
 .eq i:nth-child(2){animation-delay:-.4s}.eq i:nth-child(3){animation-delay:-.7s}
@@ -390,12 +386,20 @@ details.more summary{cursor:pointer;min-height:44px;display:flex;align-items:cen
 .home-search:hover{color:var(--text-2)}
 
 /* ================= TRACK ROWS (Tracks tab, albums, playlists, artists) ================= */
-.trows{list-style:none;margin:0;padding:0}
+/* One track list (trackList.js). trackList.js measures the wrapper .tlist and toggles .compact on it (trackListLogic
+   COMPACT_PX): a compact row is handle, lead, title and actions, titles may wrap to two lines and there is no header;
+   otherwise the header and rows share the column template in --tlist-cols (from the list's preset and its remembered
+   widths), and it hides the columns that do not fit with [hidden]. */
+.tlist [data-col][hidden]{display:none!important}
+.trows{list-style:none;margin:0;padding:0;position:relative}
+.tlist-drop{position:absolute;left:0;right:0;height:2px;margin-top:-1px;background:var(--accent-strong);pointer-events:none;z-index:6}
+.tlist.has-handle .trow{grid-template-columns:auto auto minmax(0,1fr) auto}
+.trow .t{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;line-clamp:2;white-space:normal;overflow-wrap:anywhere}
 .trow{position:relative;display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:var(--s-3);padding:6px var(--s-2);border-radius:var(--r-sm);min-height:60px;cursor:pointer;user-select:none;touch-action:pan-y;background:var(--bg);transition:background .16s}
 .trow:hover,.trow:focus-visible,.trow.sel{background:var(--surface-2)}
 .trow .art{width:44px;border-radius:var(--r-xs);font-size:var(--fs-sm);padding:5px}
 .trow .no{font-family:var(--font-mono);font-size:var(--fs-xs);color:var(--text-3);width:28px;text-align:right}
-.trow .t{font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.trow .t{font-weight:500;overflow:hidden;text-overflow:ellipsis}
 .trow .m{font-size:var(--fs-sm);color:var(--text-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .trow .m .tech{font-family:var(--font-mono);font-size:var(--fs-xs);color:var(--text-3);margin-left:6px}
 .trow.current .t{color:var(--accent-strong)}
@@ -408,23 +412,33 @@ details.more summary{cursor:pointer;min-height:44px;display:flex;align-items:cen
 .trows > li{position:relative;z-index:0}
 .trow{z-index:1}
 .swipe{position:absolute;inset:0;border-radius:var(--r-sm);display:flex;align-items:center;padding-left:var(--s-4);gap:var(--s-2);font-weight:600;font-size:var(--fs-sm);background:var(--surface-2);color:var(--text);opacity:0;pointer-events:none;z-index:0}
-.swipe.armed{background:var(--accent);color:var(--accent-ink)}
+.swipe.left{justify-content:flex-end;padding-left:0;padding-right:var(--s-4)}
 .thead{display:none}
-@media (min-width:1024px){
-  .trow,.thead{grid-template-columns:44px minmax(0,2.2fr) minmax(0,1.3fr) 64px 72px 72px 92px 56px 236px}
-  .trow.numbered,.thead.numbered{grid-template-columns:28px minmax(0,2.2fr) minmax(0,1.3fr) 64px 72px 72px 92px 56px 236px}
-  .trow .c{display:block}
-  .trow .m .tech{display:none}
-  .thead{display:grid;gap:var(--s-3);padding:0 var(--s-2) var(--s-2);border-bottom:1px solid var(--line);margin-bottom:var(--s-1);position:sticky;top:var(--nb-h,0);background:var(--bg);z-index:5}
-  .thead button,.thead span{font-family:var(--font-mono);font-size:var(--fs-xs);letter-spacing:.08em;text-transform:uppercase;color:var(--text-3);text-align:left;min-height:32px;display:flex;align-items:center;gap:4px}
-  .thead button:hover{color:var(--text)}
-  .thead button[aria-sort="ascending"],.thead button[aria-sort="descending"]{color:var(--text)}
-  .thead button[aria-sort="ascending"]::after{content:"\2191";color:var(--accent-strong)}
-  .thead button[aria-sort="descending"]::after{content:"\2193";color:var(--accent-strong)}
-  .trow .end{justify-content:flex-end}
-  .trow .qa{display:inline-flex;visibility:hidden}
-  .trow:hover .qa,.trow:focus-within .qa,.trow.sel .qa{visibility:visible}
-}
+.heart-btn{display:none}
+.heart-btn.on{display:grid}
+.tlist:not(.compact) .trow,.tlist:not(.compact).has-handle .trow,.tlist:not(.compact) .thead{grid-template-columns:var(--tlist-cols)}
+.tlist:not(.compact) .trow .t{display:block;white-space:nowrap}
+.tlist:not(.compact) .trow .c{display:block}
+.tlist:not(.compact) .trow .m .tech{display:none}
+.tlist:not(.compact) .heart-btn{display:grid}
+.tlist:not(.compact) .thead{display:grid;gap:var(--s-3);padding:0 var(--s-2) var(--s-2);border-bottom:1px solid var(--line);margin-bottom:var(--s-1);position:sticky;top:var(--nb-h,0);background:var(--bg);z-index:5}
+.thead .th{position:relative;display:flex;align-items:center;min-width:0}
+.thead .th button,.thead .th .lab{font-family:var(--font-mono);font-size:var(--fs-xs);letter-spacing:.08em;text-transform:uppercase;color:var(--text-3);text-align:left;min-height:32px;display:flex;align-items:center;gap:4px;flex:1;min-width:0;overflow:hidden;white-space:nowrap}
+.thead .th button:hover{color:var(--text)}
+.thead .th button[data-sort="ascending"],.thead .th button[data-sort="descending"]{color:var(--text)}
+.thead .th button[data-sort="ascending"]::after{content:"\2191";color:var(--accent-strong)}
+.thead .th button[data-sort="descending"]::after{content:"\2193";color:var(--accent-strong)}
+/* The column resizer: a thin grip on the header cell's right edge, wide enough to hit. */
+.thead .rz{position:absolute;right:calc(var(--s-3) / -2 - 4px);top:2px;bottom:2px;width:8px;cursor:col-resize;touch-action:none;z-index:1}
+.thead .rz::after{content:"";position:absolute;left:3px;top:6px;bottom:6px;width:2px;border-radius:1px;background:var(--line);opacity:0}
+.thead:hover .rz::after,.thead .rz:focus-visible::after{opacity:1}
+.thead .rz:hover::after,.thead .rz:focus-visible::after{background:var(--accent-strong)}
+.tlist:not(.compact) .trow .end{justify-content:flex-end}
+.tlist:not(.compact) .trow .qa{display:inline-flex;visibility:hidden}
+.tlist:not(.compact) .trow:hover .qa,.tlist:not(.compact) .trow:focus-within .qa,.tlist:not(.compact) .trow.sel .qa{visibility:visible}
+/* Below 900px (ICONS_PX) the quick buttons show only their icons. */
+.tlist.icons .qa .lbl{display:none}
+.tlist.icons .qa{padding:0;width:36px;justify-content:center}
 .qa{min-height:36px;padding:0 10px;border-radius:var(--r-sm);font-size:var(--fs-xs);font-weight:600;align-items:center;gap:6px;color:var(--text);box-shadow:inset 0 0 0 1px var(--line);background:var(--surface)}
 .qa:hover{box-shadow:inset 0 0 0 1px var(--text-2)}
 .more-btn{width:40px;height:40px}
@@ -439,7 +453,6 @@ details.more summary{cursor:pointer;min-height:44px;display:flex;align-items:cen
 .qfilter .msg{font-family:var(--font-mono);font-size:var(--fs-xs);letter-spacing:.06em;text-transform:uppercase;color:var(--text)}
 .qfilter .sub{display:block;margin-top:2px;color:var(--text-3)}
 .qfilter .btn{min-height:36px}
-.filtered .qrow .handle{opacity:.25;cursor:not-allowed}
 
 /* ================= COLLECTION HEADER (album / playlist / artist) ================= */
 .coll{display:grid;grid-template-columns:minmax(120px,200px) 1fr;gap:var(--s-5);align-items:end;margin:var(--s-2) 0 var(--s-3)}
@@ -478,10 +491,7 @@ details.more summary{cursor:pointer;min-height:44px;display:flex;align-items:cen
 .confirm .btn-row{justify-content:flex-end}
 
 /* ================= QUEUE VIEW ================= */
-.qview .qrow{grid-template-columns:auto auto minmax(0,1fr) auto}
-.qview .qrow.now{grid-template-columns:auto minmax(0,1fr) auto}
 .qview .q-label:first-child{margin-top:0}
-.qrow .d{font-family:var(--font-mono);font-size:var(--fs-xs);color:var(--text-3);margin-right:4px}
 .tabbar a .cnt{position:absolute;top:6px;left:calc(50% + 10px);min-width:18px;height:18px;padding:0 4px;border-radius:var(--r-xs);background:var(--surface-2);box-shadow:inset 0 0 0 1px var(--line);font:600 var(--fs-xs)/18px var(--font-mono);color:var(--text-2)}
 .rail a .cnt{margin-left:auto;font-family:var(--font-mono);font-size:var(--fs-xs);color:var(--text-3)}
 .play-fab.queue{background:var(--surface);color:var(--text);box-shadow:inset 0 0 0 1px var(--line),0 6px 18px rgba(0,0,0,.35)}
@@ -492,8 +502,6 @@ details.more summary{cursor:pointer;min-height:44px;display:flex;align-items:cen
 .npbar .pp:disabled,.npbar [data-next]:disabled,.player [data-next]:disabled{opacity:.4;cursor:default}
 .player .pp:disabled{opacity:.5;cursor:default}
 /* == queue == */
-.qrow{touch-action:pan-y}
-.qrow .icon-btn{flex:none}
 .side .q-scroll .empty{padding:var(--s-5) var(--s-2)}
 /* == lists == */
 /* == narrow == */
@@ -587,11 +595,6 @@ button.bc-badge{cursor:pointer}
 .wb-bar .seg{margin-right:auto}
 .wb-pane h2{margin:var(--s-3) 0 0;font-size:var(--fs-lg)}
 .wb-pane h2 .kicker{margin-left:var(--s-2)}
-/* The panes are narrow: every row is the compact three-column row, whatever the screen. */
-.wb .trow,.wb .trow.numbered{grid-template-columns:auto minmax(0,1fr) auto}
-.wb .trow .c,.wb .trow .qa,.wb .thead{display:none}
-.wb .trow .m .tech{display:inline}
-.wb .trow[draggable="true"]{cursor:grab}
 @media (min-width:1024px){
   .wb{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:var(--s-5);align-items:start}
   .wb-bar .seg{display:none}
@@ -602,9 +605,6 @@ button.bc-badge{cursor:pointer}
 
 /* ================= MARKS (hearts, chips, the Marked view) ================= */
 .icon-btn[hidden]{display:none}
-.heart-btn{display:none}
-.heart-btn.on{display:grid}
-@media (min-width:1024px){ .heart-btn{display:grid} }
 @media (max-width:599px){ .wb .heart-btn{display:none} }
 .heart-btn.on,[data-like-now].on{color:var(--accent-strong)}
 .mk{display:inline-block;margin-left:6px;padding:0 5px;border-radius:var(--r-xs);font:500 10px/16px var(--font-mono);letter-spacing:.06em;text-transform:uppercase;color:var(--text-2);box-shadow:inset 0 0 0 1px var(--line);vertical-align:1px}

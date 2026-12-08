@@ -24,7 +24,9 @@
 // expands into a timeline (timeline.js): seek, cues, bar lines and beat steps.
 import { $, $$, h, icon, route, store, playlistHref, plural, toast, catalogue, loadPlaylists, actions, editPlaylist, revertPlaylist } from "./core.js";
 import { trackTitle, appendOps, editOutcome, insertedCount, addedAndSkipped } from "./logic.js";
-import { narrowedTracks, emptyNote, dragList, STEP } from "./lists.js";
+import { emptyNote } from "./lists.js";
+import { narrowedTracks } from "./trackList.js";
+import { reorderAllowed } from "./trackListLogic.js";
 import { NO_MUSIC, NONE, backLink } from "./collections.js";
 import { conflictCurrent, failure } from "./errors.js";
 import { lifetime } from "./poll.js";
@@ -75,7 +77,6 @@ function viewWorkbench(root, params) {
   const life = lifetime();
   let libPane = null;
   let plPane = null;
-  const drag = dragList(); // the playlist rows' drag scope
 
   // A row is previewing when the node says its track is the preview: every row of that track, in
   // both panes, whoever started the preview and however the page got here.
@@ -124,7 +125,6 @@ function viewWorkbench(root, params) {
     snap = next;
     loadPlaylists(); // the Library's playlist cards show the new count
     if (life.gone) return; // an answer that arrives after leaving the page draws nothing
-    drag.clear(); // the rows are drawn anew: a drag that began on an old one is over
     await plPane.refresh({ keep: true });
     if (at !== null) focusRow(at);
   }
@@ -206,41 +206,30 @@ function viewWorkbench(root, params) {
   const remove = (t) => edit(() => [{ op: "Remove", at: t.at }], "Removed " + quoted(t), undefined, t.at);
   const move = (from, to) => edit(() => [{ op: "Move", from, to }], "Moved to position " + (to + 1), undefined, to);
 
-  /** Whether a row can go to position `to`: it exists. A move is never built for one that does not. */
-  const exists = (to) => to >= 0 && to < snap.entries.length;
-
   /**
-   * What a playlist row can do from the keyboard and with the mouse. Remove is for every row, as
-   * its position is its own. Reordering needs the whole playlist in view, so it exists only while
-   * the pane is not narrowed.
+   * What a playlist row can do from the keyboard: Remove is for every row, as its position is its
+   * own. Reordering (the handle, Alt+Up / Alt+Down, the menu's Move up / down: trackList.js) needs
+   * the whole playlist in view, so it exists only while the pane is not narrowed.
    */
   function editable(li, row, t) {
     li.dataset.at = t.at;
-    const reorder = !plPane.narrowed();
-    addKeys(row, reorder ? "Delete Alt+ArrowUp Alt+ArrowDown" : "Delete");
-    if (reorder) drag.item(row, t.at, move);
+    addKeys(row, "Delete");
     row.addEventListener("keydown", (e) => {
       if (e.target !== row) return;
-      const to = t.at + (STEP[e.key] || 0);
       if ((e.key === "Delete" || e.key === "Backspace") && !e.ctrlKey && !e.metaKey) {
         e.preventDefault();
         remove(t);
-      } else if (e.altKey && reorder && STEP[e.key] && exists(to)) {
-        e.preventDefault();
-        move(t.at, to);
       }
     });
   }
 
-  // The menu items of a row's moves; the first row has no "up" and the last none "down".
-  const MOVES = [
-    [-1, "up", "Move up (Alt+↑)"],
-    [1, "down", "Move down (Alt+↓)"],
-  ];
-  const reorderItems = (t) =>
-    plPane.narrowed()
-      ? []
-      : MOVES.filter(([step]) => exists(t.at + step)).map(([step, iconId, label]) => [iconId, label, () => move(t.at, t.at + step)]);
+  // Reordering the playlist rows: a drag handle first, left. Rows are in playlist order while the
+  // pane is not narrowed, so a row's position is its place in the list.
+  const reorder = {
+    enabled: () => reorderAllowed({ count: snap.entries.length, filtered: plPane.narrowed() }),
+    onMove: move,
+    disabledHint: "Clear the filter to reorder",
+  };
 
   const hint = h("div", { class: "idle-note", text: "Clear the filter to reorder", hidden: true });
   const count = h("span", { class: "kicker" });
@@ -249,13 +238,13 @@ function viewWorkbench(root, params) {
   function build() {
     libPane = narrowedTracks({
       key: LIB_KEY,
+      listId: "wb-lib",
       placeholder: "Search the library",
       tracks: catalogue,
       order: "global",
       row: {
         ...previewRow,
         decorate: withTimeline,
-        lead: "art",
         sub: "artist",
         quick: { label: "Add", run: addTrack }, // swipe right
         end: (t) => [tool("plus", "Add " + quoted(t), () => addTrack(t))],
@@ -265,6 +254,7 @@ function viewWorkbench(root, params) {
     });
     plPane = narrowedTracks({
       key: PL_KEY,
+      listId: "wb-pl",
       instance: name,
       placeholder: "Filter this playlist",
       tracks: () => rowsOf(snap.entries),
@@ -272,13 +262,9 @@ function viewWorkbench(root, params) {
       row: {
         ...PLAYLIST_ROW,
         ...previewRow,
-        // The grip says the row can be dragged: it is there while the pane is not narrowed. A click
-        // on it is not a click on the row.
-        end: (t) => [
-          ...(plPane.narrowed() ? [] : [h("span", { class: "handle", "aria-hidden": "true", onclick: (e) => e.stopPropagation() }, [icon("drag", "sm")])]),
-          tool("trash", "Remove " + quoted(t) + " (Del)", () => remove(t)),
-        ],
-        extra: (t) => [previewItem(t), ...reorderItems(t), ["trash", "Remove from playlist (Del)", () => remove(t)]],
+        reorder,
+        end: (t) => [tool("trash", "Remove " + quoted(t) + " (Del)", () => remove(t))],
+        extra: (t) => [previewItem(t), ["trash", "Remove from playlist (Del)", () => remove(t)]],
         decorate: (li, row, t) => {
           editable(li, row, t);
           withTimeline(li, row, t);

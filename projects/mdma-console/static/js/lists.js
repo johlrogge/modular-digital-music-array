@@ -4,12 +4,12 @@
 // exception is a preview row (opts.preview, the playlist workbench), which can always go Back.
 // Play now is always offered (idle, playing, paused or previewing): a deliberate click on it plays,
 // the server cuts to the set and keeps Up next. Opening a row, a menu or a card never plays.
-import { $$, typing, h, icon, store, actions, setOf, enc, plural, openMenu, on, onView, playlistHref, marksOf, macroForKey, keyText, api, toast, loadPlaylists, editPlaylist, revertPlaylist } from "./core.js";
+import { $$, typing, h, icon, store, actions, setOf, enc, plural, openMenu, on, playlistHref, marksOf, macroForKey, keyText, api, toast, loadPlaylists, editPlaylist, revertPlaylist } from "./core.js";
 import { conflictCurrent, failure, reason } from "./errors.js";
 import { art } from "./art.js";
 import { bpmText, fmt, fmtTotal, songCounts } from "./format.js";
-import { isIdle, groupAlbums, trackTitle, sortTracks, placeholderTrack, albumCovers, coverOf, coverUrlOf, LIKED, markLabel, appendOps, editOutcome, addedAndSkipped } from "./logic.js";
-import { narrowedView, matchSet, setSort, searchFailedNote, FILTERS_EMPTY_NOTE } from "./narrow.js";
+import { isIdle, groupAlbums, trackTitle, placeholderTrack, albumCovers, coverOf, coverUrlOf, LIKED, markLabel, appendOps, editOutcome, addedAndSkipped } from "./logic.js";
+import { COLUMNS, columnsFor, techLine } from "./trackListLogic.js";
 
 const PAGE = 60;
 const SWIPE_THRESHOLD = 96;
@@ -65,51 +65,6 @@ export function swipe(el, { dir = "right", threshold, max = 160, onMove, onEnd, 
   };
   el.addEventListener("touchend", () => end(true));
   el.addEventListener("touchcancel", () => end(false));
-}
-
-/* ============================================================ drag reorder */
-
-/**
- * The drag scope of one list: items of the same scope can be dropped on each other, and nothing
- * else can. `clear()` forgets a drag that never ended (its element was drawn away); call it when
- * the list is redrawn. `item(el, at, onMove)` makes `el`, the item at `at`, draggable and a drop
- * target. Dropping item `from` on it calls onMove(from, at), always: `from === at` too, which the
- * server takes as no change. `el` is .dragging while dragged, and .over while another item is over
- * it (with .below when that item comes from above, so the line shows where it will land).
- */
-export function dragList() {
-  let dragFrom = null;
-  const clear = () => (dragFrom = null);
-  function item(el, at, onMove) {
-    el.draggable = true;
-    el.addEventListener("dragstart", (e) => {
-      dragFrom = at;
-      el.classList.add("dragging");
-      if (e.dataTransfer) {
-        e.dataTransfer.setData("text/plain", String(at)); // Firefox starts no drag without data
-        e.dataTransfer.effectAllowed = "move";
-      }
-    });
-    el.addEventListener("dragend", () => {
-      clear();
-      el.classList.remove("dragging");
-    });
-    el.addEventListener("dragover", (e) => {
-      if (dragFrom === null) return;
-      e.preventDefault();
-      el.classList.add("over");
-      el.classList.toggle("below", dragFrom < at);
-    });
-    el.addEventListener("dragleave", () => el.classList.remove("over"));
-    el.addEventListener("drop", (e) => {
-      e.preventDefault();
-      el.classList.remove("over");
-      const from = dragFrom;
-      clear();
-      if (from !== null) onMove(from, at);
-    });
-  }
-  return { item, clear };
 }
 
 /* ============================================================ track menu */
@@ -257,8 +212,23 @@ export const PLAY_NOW_QUICK = { label: "Play now", title: "Play now (Shift+Enter
 
 /* ============================================================ track row */
 
-const dateOf = (added) => (added ? String(added).slice(0, 10) : "");
-const energyOf = (t) => (t.energy == null ? "" : String(t.energy));
+/** What the cells of a row show: the console's own formatting, handed to the column registry's text(). */
+const CELL_FMT = { title: trackTitle, bpm: (t) => bpmText(t), key: keyText, dur: fmt };
+
+/** The cells every row of a list has, as the list's columns (trackListLogic.columnsFor) say. */
+const columnsOf = (opts) => opts.columns || columnsFor("library");
+
+/** `cell` hidden when the list says the column of `id` does not fit (opts.hidden(id), trackList.js). */
+function shown(cell, id, opts) {
+  if (opts.hidden && opts.hidden(id)) cell.hidden = true;
+  return cell;
+}
+
+/** The drag handle cell, first in the row of a list that can be reordered; dimmed while it cannot. */
+function handleCell(reorder) {
+  const on = reorder.enabled();
+  return h("span", { class: "handle" + (on ? "" : " off"), "data-col": "handle", "aria-hidden": "true", title: on ? "Drag to reorder" : reorder.disabledHint || "" }, [icon("drag", "sm")]);
+}
 
 /**
  * A playlist line the library could not resolve ({ kind: "unresolved", at, token, reason }), in
@@ -267,25 +237,26 @@ const energyOf = (t) => (t.energy == null ? "" : String(t.energy));
  * so the desktop columns line up.
  */
 function unavailableRow(t, opts, index) {
-  const numbered = opts.lead === "number";
   const title = trackTitle(t);
+  const cells = opts.reorder ? [handleCell(opts.reorder)] : [];
+  for (const c of columnsOf(opts)) {
+    let cell;
+    if (c.id === "num") cell = h("span", { class: "no", "data-col": "num", text: String(opts.number(t)) });
+    else if (c.id === "title") cell = h("div", { style: "min-width:0", "data-col": "title" }, [h("div", { class: "t", title, text: title }), h("div", { class: "m", title: t.reason, text: t.reason })]);
+    else if (c.id === "actions") cell = h("div", { class: "end", "data-col": "actions" }, opts.end ? opts.end(t, index) : []);
+    else cell = h("span", { class: c.id === "art" ? "" : "c", "data-col": c.id });
+    cells.push(shown(cell, c.id, opts));
+  }
   return h("li", { style: "position:relative" }, [
-    h(
-      "div",
-      { class: "trow unavailable" + (numbered ? " numbered" : ""), "data-token": t.token, tabindex: opts.end ? "-1" : null, "aria-label": title + ", unavailable. " + t.reason },
-      [
-        h("span", { class: "no", text: numbered ? String(opts.number(t)) : "" }),
-        h("div", { style: "min-width:0" }, [h("div", { class: "t", text: title }), h("div", { class: "m", text: t.reason })]),
-        ...Array.from({ length: 6 }, () => h("span", { class: "c" })),
-        h("div", { class: "end" }, opts.end ? opts.end(t, index) : []),
-      ],
-    ),
+    h("div", { class: "trow unavailable", "data-token": t.token, tabindex: opts.end ? "-1" : null, "aria-label": title + ", unavailable. " + t.reason }, cells),
   ]);
 }
 
 /**
- * One track as <li> (put it in a ul.trows). opts (the "row" shape): lead "number" (the text of
- * number(t): a playlist's line number, an album's track number) or "art" (default); sub "artist"
+ * One track as <li> (put it in a ul.trows). opts (the "row" shape): columns (trackListLogic: which
+ * cells, in order; a first column "num" shows number(t), a playlist's line number or an album's
+ * track number, "art" the cover); reorder ({ enabled(), disabledHint }: the first cell is a drag
+ * handle, drawn dimmed while it is not enabled; trackList.js makes it work); sub "artist"
  * (default) or "album" under the title; extra(t, i): menu items
  * spliced in after Queue last, where `i` is the row's index (a list may hold a track twice).
  * Tap/click or Enter opens the action menu and never plays; Shift+Enter (and the Play now quick button)
@@ -293,8 +264,9 @@ function unavailableRow(t, opts, index) {
  * Shift+1..9 sets the node's macro marks (a heart and mark chips show what it carries); on phones swipe
  * right past ~96px runs opts.quick ({ label, run(t, i) }), by default Queue last.
  * More opts: end(t, i) -> nodes shown first in the row's button area (an unavailable line gets
- * them too), and decorate(li, row, t, i), called with every finished row: its <li> and its .trow element (a
- * workbench adds drag and keys here).
+ * them too), hidden(id) -> whether the column `id` is hidden for lack of room, and decorate(li, row,
+ * t, i), called with every finished row: its <li> and its .trow element (the workbench adds its
+ * Delete key and timeline here).
  * opts.preview(t, i) makes the row a preview row (the workbench's, the one place a click may
  * interrupt playback, and only because it can always go Back): a click, P, or Shift+Up / Shift+Down
  * (which moves to the row above / below) calls it instead of opening the menu (the menu stays on
@@ -309,18 +281,43 @@ export function trackRow(t, opts = {}, index = 0) {
 }
 
 function resolvedRow(t, opts, index) {
-  const numbered = opts.lead === "number";
   const now = store.player.now;
-  const current = now === t.hash && !isIdle(store.player);
+  const current = opts.markCurrent !== false && now === t.hash && !isIdle(store.player);
   const title = trackTitle(t);
-  const tech = [bpmText(t), keyText(t.key)].filter(Boolean).join(" · ");
+  const tech = techLine(t, CELL_FMT); // under the title of a compact row
   const more = h("button", { class: "icon-btn more-btn", "aria-label": "Actions for " + title, tabindex: "-1" }, [icon("more", "sm")]);
-  const pn = h("button", { class: "qa play-now", title: PLAY_NOW_QUICK.title, tabindex: "-1" }, [icon("play", "fill sm"), PLAY_NOW_QUICK.label]);
-  const qn = h("button", { class: "qa", title: "Queue next (N)", tabindex: "-1" }, [icon("next-up", "sm"), "Queue next"]);
-  const ql = h("button", { class: "qa", title: "Queue last (L)", tabindex: "-1" }, [icon("plus", "sm"), "Queue last"]);
+  // The words of the quick buttons are in .lbl: a narrow list shows only their icons (the title says what they do).
+  const pn = h("button", { class: "qa play-now", title: PLAY_NOW_QUICK.title, "aria-label": PLAY_NOW_QUICK.label, tabindex: "-1" }, [icon("play", "fill sm"), h("span", { class: "lbl", text: PLAY_NOW_QUICK.label })]);
+  const qn = h("button", { class: "qa", title: "Queue next (N)", "aria-label": "Queue next", tabindex: "-1" }, [icon("next-up", "sm"), h("span", { class: "lbl", text: "Queue next" })]);
+  const ql = h("button", { class: "qa", title: "Queue last (L)", "aria-label": "Queue last", tabindex: "-1" }, [icon("plus", "sm"), h("span", { class: "lbl", text: "Queue last" })]);
   const heart = h("button", { class: "icon-btn more-btn heart-btn", tabindex: "-1" });
   const mks = h("span", { class: "mks" });
-  const energyCell = h("span", { class: "c num", text: energyOf(t) });
+  const energyCell = h("span", { class: "c num", "data-col": "energy", text: COLUMNS.energy.text(t, CELL_FMT) });
+  const sub = opts.sub === "album" ? t.album || "" : t.artist || "";
+  const cell = (c) => {
+    switch (c.id) {
+      case "num":
+        return h("span", { class: "no", "data-col": "num", text: current ? "▶" : String(opts.number(t)) });
+      case "art": {
+        const a = art(t.album || title, { cover: coverUrlOf(t) });
+        a.setAttribute("data-col", "art");
+        return a;
+      }
+      case "title":
+        return h("div", { style: "min-width:0", "data-col": "title" }, [
+          h("div", { class: "t", title, text: title }),
+          h("div", { class: "m", title: sub }, [sub, tech ? h("span", { class: "tech", text: tech }) : null, mks]),
+        ]);
+      case "energy":
+        return energyCell;
+      case "actions":
+        return h("div", { class: "end", "data-col": "actions" }, [pv, ...(opts.end ? opts.end(t, index) : []), pn, qn, ql, heart, more]);
+      default: {
+        const text = c.text(t, CELL_FMT);
+        return h("span", { class: "c" + (c.id === "album" ? "" : " num"), "data-col": c.id, title: c.id === "album" ? text : null, text });
+      }
+    }
+  };
   // What a click, P or Shift+Up/Down does on a preview row, from the state this row is drawn
   // with: pause or resume the preview it is, else preview it. Null on a row that is no preview row.
   const start = opts.preview ? () => opts.preview(t, index) : null;
@@ -332,7 +329,7 @@ function resolvedRow(t, opts, index) {
   const row = h(
     "div",
     {
-      class: "trow" + (numbered ? " numbered" : "") + (current ? " current" : "") + (previewing ? " previewing" : ""),
+      class: "trow" + (current ? " current" : "") + (previewing ? " previewing" : ""),
       "data-mid": t.hash,
       tabindex: "-1", // pagedList makes one row per list the Tab stop (setRove)
       role: "button",
@@ -340,22 +337,7 @@ function resolvedRow(t, opts, index) {
       "aria-haspopup": start ? null : "menu",
       "aria-label": title + (t.artist ? " by " + t.artist : "") + (start ? (previewing ? ". Previewing. Click to " + (playing ? "pause" : "resume") + "." : ". Click to preview.") : ". Opens actions."),
     },
-    [
-      numbered
-        ? h("span", { class: "no", text: current ? "▶" : String(opts.number(t)) })
-        : art(t.album || title, { cover: coverUrlOf(t) }),
-      h("div", { style: "min-width:0" }, [
-        h("div", { class: "t", text: title }),
-        h("div", { class: "m" }, [opts.sub === "album" ? t.album || "" : t.artist || "", tech ? h("span", { class: "tech", text: tech }) : null, mks]),
-      ]),
-      h("span", { class: "c", text: t.album || "" }),
-      h("span", { class: "c num", text: bpmText(t) }),
-      h("span", { class: "c num", text: keyText(t.key) }),
-      energyCell,
-      h("span", { class: "c num", text: dateOf(t.added) }),
-      h("span", { class: "c num", text: t.duration_secs ? fmt(t.duration_secs) : "" }),
-      h("div", { class: "end" }, [pv, ...(opts.end ? opts.end(t, index) : []), pn, qn, ql, heart, more]),
-    ],
+    [...(opts.reorder ? [handleCell(opts.reorder)] : []), ...columnsOf(opts).map((c) => shown(cell(c), c.id, opts))],
   );
   row._preview = activate;
   if (pv) {
@@ -379,7 +361,7 @@ function resolvedRow(t, opts, index) {
     heart.setAttribute("aria-keyshortcuts", "M");
     heart.title = liked ? "Unlike (M)" : "Like (M)";
     mks.replaceChildren(...painted.filter((m) => m !== LIKED).map((m) => h("span", { class: "mk", text: markLabel(m) })));
-    energyCell.textContent = energyOf(store.tracks.get(t.hash) || t);
+    energyCell.textContent = COLUMNS.energy.text(store.tracks.get(t.hash) || t, CELL_FMT);
   };
   row._msync();
   heart.addEventListener("click", (e) => {
@@ -407,7 +389,8 @@ function resolvedRow(t, opts, index) {
   const open = (e) => {
     if (e) e.stopPropagation();
     row.classList.add("sel");
-    trackMenu(window.innerWidth >= 1024 ? more : row, t, opts.extra ? opts.extra(t, index) : null, { onClose: () => row.classList.remove("sel") });
+    // A wide list anchors the menu at the more button; a compact one (a phone, a narrow pane) at the row.
+    trackMenu(row.closest(".tlist.compact") ? row : more, t, opts.extra ? opts.extra(t, index) : null, { onClose: () => row.classList.remove("sel") });
   };
   more.addEventListener("click", open);
   row.addEventListener("click", (e) => {
@@ -461,11 +444,13 @@ function resolvedRow(t, opts, index) {
 
   // Phones: swipe right past the threshold runs the quick action. A short swipe snaps back and a
   // mostly vertical gesture is a scroll, which cancels the swipe.
+  // quick.dir "left" swipes the other way (Up next removes that way); quick.icon names the hint's icon.
   const quick = opts.quick || { label: "Queue last", run: queueLast };
-  const li = h("li", { style: "position:relative" }, [h("div", { class: "swipe", "aria-hidden": "true" }, [icon("plus", "sm"), quick.label]), row]);
+  const dir = quick.dir || "right";
+  const li = h("li", { style: "position:relative" }, [h("div", { class: "swipe" + (dir === "left" ? " left" : ""), "aria-hidden": "true" }, [icon(quick.icon || "plus", "sm"), quick.label]), row]);
   const hint = li.firstChild;
   swipe(row, {
-    dir: "right",
+    dir,
     threshold: SWIPE_THRESHOLD,
     onMove: (dx, armed) => {
       hint.style.opacity = dx > 8 ? "1" : "0";
@@ -481,43 +466,6 @@ function resolvedRow(t, opts, index) {
     onCommit: () => quick.run(t, index),
   });
   return li;
-}
-
-/**
- * Desktop column header for a track list. opts: sortable (headers sort via onSort(by)), numbered.
- * `sort` is store.sort; Title, BPM, Energy and Added sort, the rest are plain labels.
- */
-export function thead(opts = {}) {
-  const cols = [
-    ["", null],
-    ["Title / Artist", "title"],
-    ["Album", null],
-    ["BPM", "bpm"],
-    ["Key", null],
-    ["Energy", "energy"],
-    ["Added", "added"],
-    ["Time", null],
-    ["", null],
-  ];
-  const hd = h("div", { class: "thead" + (opts.numbered ? " numbered" : ""), role: "row" });
-  cols.forEach(([label, by], i) => {
-    if (opts.sortable && by) {
-      const on = store.sort.by === by;
-      hd.appendChild(
-        h(
-          "button",
-          {
-            "aria-sort": on ? (store.sort.dir === "asc" ? "ascending" : "descending") : "none",
-            onclick: () => opts.onSort(by),
-          },
-          [label],
-        ),
-      );
-    } else {
-      hd.appendChild(h("span", { text: i === 0 && opts.numbered ? "#" : label }));
-    }
-  });
-  return hd;
 }
 
 /* ============================================================ paged list */
@@ -633,7 +581,7 @@ const isShown = (el) => !!el && el.isConnected && el.offsetParent !== null;
  * Roving tabindex: a ul.trows has exactly one row in the Tab order (tabindex 0), the rest are -1,
  * so Tab passes through a list in one stop and comes back to the row it left. `row` becomes it.
  */
-function setRove(row) {
+export function setRove(row) {
   const ul = row.closest("ul.trows");
   if (!ul) return;
   if (ul._rove && ul._rove !== row) ul._rove.setAttribute("tabindex", "-1");
@@ -698,13 +646,13 @@ export function init() {
   });
 }
 
-/* ============================================================ narrowed track pane */
+/* ============================================================ row places (for trackList.js narrowedTracks, which keeps focus across redraws) */
 
 /** What a row is: its track's hash, or for an unavailable line its token (the two cannot collide). */
 const rowKey = (r) => (r.dataset.mid !== undefined ? "track:" + r.dataset.mid : "token:" + r.dataset.token);
 
 /** The focusable rows of `key` drawn in `region`, in order (a list may hold a track twice). */
-const rowsOfKey = (region, key) => $$(NAV, region).filter((r) => rowKey(r) === key);
+export const rowsOfKey = (region, key) => $$(NAV, region).filter((r) => rowKey(r) === key);
 
 /** Which row of `region` is `row`: { key, nth } (the nth row of that key), or null if it is not in it. */
 function rowPlace(region, row) {
@@ -714,134 +662,10 @@ function rowPlace(region, row) {
 }
 
 /** Which row of `region` has the focus, or null. */
-const rowFocus = (region) => rowPlace(region, document.activeElement && document.activeElement.closest(NAV));
+export const rowFocus = (region) => rowPlace(region, document.activeElement && document.activeElement.closest(NAV));
 
 /** Which row of `region` is in the Tab order (the roving one), or null. */
-const rowRove = (region) => rowPlace(region, region.querySelector(NAV + '[tabindex="0"]'));
-
-/**
- * A narrowing bar and a track list, with no page chrome: what an album, artist or playlist page
- * and the workbench are made of. Subscribes to "tracks" and "player" itself; call dispose() from
- * the view's cleanup.
- * o.key: view key. o.instance: the name shown (resets the key's narrowing when it changes).
- * o.placeholder. o.tracks(): the tracks in natural order, evaluated on each draw; empty when
- * unknown or the catalogue is not loaded. o.order: "natural" keeps o.tracks() order (no Sort
- * button); "global" follows the global sort.
- * o.row: { lead: "number"|"art", sub: "artist"|"album", extra(t, i), quick, end(t, i),
- * decorate(li, row, t, i) } as for trackRow.
- * o.above(rows): node between the bar and the column header, or null.
- * o.empty: { missing() -> [title, text, link?] when o.tracks() is empty, none: [title, text] when
- * the text leaves nothing }. Filters and failed searches use the standard notes.
- * o.onChange({ all, rows, narrowed, failed }): after every draw; rows are the displayed tracks in
- * displayed order, which is what buttons next to the pane must act on.
- * Returns { el, rows(), narrowed(), refresh(opts), dispose() }: refresh(opts) redraws from
- * o.tracks() again (opts as for narrowedView's refresh) for a page whose tracks changed under it,
- * and resolves once the rows are drawn. narrowed() says whether the rows being drawn (or last
- * drawn) are a narrowed set: row callbacks may read it.
- */
-export function narrowedTracks(o) {
-  const row = o.row || {};
-  const global = o.order === "global";
-  const el = h("div");
-  let view = null;
-  let list = null;
-  let shown = [];
-  let isNarrowed = false;
-
-  function stop() {
-    if (view) view.dispose();
-    view = null;
-    if (list) list.destroy();
-    list = null;
-  }
-
-  function report(info) {
-    shown = info.rows;
-    if (o.onChange) o.onChange(info);
-  }
-
-  function mount() {
-    stop();
-    el.innerHTML = "";
-    const all = o.tracks();
-    if (!all.length) {
-      isNarrowed = false;
-      el.appendChild(emptyNote(...o.empty.missing()));
-      report({ all, rows: [], narrowed: false, failed: false });
-      return;
-    }
-    const region = h("div");
-
-    function draw(state, { keep, narrowed, nFilters }) {
-      const everything = o.tracks();
-      const failed = state.kind === "failed";
-      isNarrowed = narrowed && !failed;
-      const set = state.kind === "matched" ? state.data : null;
-      // The server's set covers text, tempo, key and added; here it is only intersected.
-      const ts = failed ? [] : everything.filter((t) => !set || set.has(t.hash));
-      const rows = global ? sortTracks(ts, store.sort.by, store.sort.dir) : ts;
-
-      const initial = keep && list ? list.count() : 0;
-      const scrollY = window.scrollY;
-      // A row that has the focus gets it back once the rows are drawn anew (a preview changes the
-      // player, which redraws, and the keyboard goes on from the row it was on), if it is still there.
-      const focused = rowFocus(region);
-      const roving = rowRove(region);
-      if (list) list.destroy();
-      list = null;
-      region.innerHTML = "";
-      if (failed) {
-        region.appendChild(emptyNote(...searchFailedNote(state.error)));
-      } else if (!rows.length) {
-        region.appendChild(emptyNote(...(nFilters ? FILTERS_EMPTY_NOTE : o.empty.none)));
-      } else {
-        const above = o.above ? o.above(rows) : null;
-        if (above) region.appendChild(above);
-        region.appendChild(thead({ numbered: row.lead === "number", sortable: global, onSort: (by) => setSort(by) }));
-        list = pagedList(region, rows, { ...row, initial });
-      }
-      if (keep) window.scrollTo(0, scrollY);
-      // The Tab stop stays on its row (the focus, when a row had it, takes it there by itself).
-      if (roving) {
-        const r = rowsOfKey(region, roving.key)[roving.nth];
-        if (r) setRove(r);
-      }
-      if (focused) rowsOfKey(region, focused.key)[focused.nth]?.focus({ preventScroll: true });
-      report({ all: everything, rows, narrowed: isNarrowed, failed });
-    }
-
-    view = narrowedView({ key: o.key, instance: o.instance, placeholder: o.placeholder, sort: global, fetch: matchSet, render: draw });
-    el.appendChild(view.el);
-    el.appendChild(region);
-    return view.refresh({ bar: true });
-  }
-
-  // Rows appearing, or all of them vanishing, changes what the pane is (rows or a note): rebuild
-  // it then. Otherwise the same state: redraw with `opts`. Resolves when drawn.
-  const redraw = (opts) => (view && o.tracks().length > 0 ? view.refresh(opts) : mount());
-
-  mount();
-
-  // The catalogue may arrive after the pane opens, or lose the tracks. Same state: keep rows and
-  // scroll, and leave the bar alone while typing. Idle changes redraw the buttons beside it.
-  const offs = [
-    onView("tracks", () => redraw({ bar: !(view && view.el.contains(document.activeElement)), keep: true })),
-    onView("player", () => view && view.refresh({ keep: true })),
-    // A mark changed: a list of marked tracks gains or loses rows, and a mark facet's answer is stale.
-    onView("marks", () => redraw({ keep: true })),
-  ];
-
-  return {
-    el,
-    rows: () => shown,
-    narrowed: () => isNarrowed,
-    refresh: redraw,
-    dispose() {
-      for (const off of offs) off();
-      stop();
-    },
-  };
-}
+export const rowRove = (region) => rowPlace(region, region.querySelector(NAV + '[tabindex="0"]'));
 
 /* ============================================================ cards */
 

@@ -88,6 +88,16 @@ const ASSETS: &[Asset] = &[
         body: include_str!("../static/js/lists.js"),
     },
     Asset {
+        path: "js/trackList.js",
+        content_type: JS,
+        body: include_str!("../static/js/trackList.js"),
+    },
+    Asset {
+        path: "js/trackListLogic.js",
+        content_type: JS,
+        body: include_str!("../static/js/trackListLogic.js"),
+    },
+    Asset {
         path: "js/narrow.js",
         content_type: JS,
         body: include_str!("../static/js/narrow.js"),
