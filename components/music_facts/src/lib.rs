@@ -1,5 +1,6 @@
 mod lifecycle;
 mod mark;
+mod open;
 mod primitives;
 pub mod service;
 mod source;
@@ -12,6 +13,7 @@ pub use music_primitives::{
     Bpm, BpmError, CanonicalHash, EnergyLevel, EnergyLevelError, Key, KeyError, Mode, PitchClass,
     RecordingId, TrackRole, TrackRoleError,
 };
+pub use open::{FactTag, OpenMusicFact, OpenMusicValue};
 pub use primitives::*;
 pub use service::{
     OpaqueValue, OpaqueValueError, OpaqueValueTooLarge, ServiceKey, ServiceKeyError, ServiceValue,

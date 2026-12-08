@@ -130,11 +130,12 @@ impl ReplicaView {
     }
 
     /// The source note (ADR-030 §3): which node, how old, whether it is behind and
-    /// whether lines were unreadable; one line each.
+    /// whether lines are of kinds a newer mdma wrote (ADR-053: corrupt lines and
+    /// service kinds do not say "upgrade"); one line each.
     fn note(&self, now: UnixSecs) -> String {
         let fold = &self.fold;
         let behind = fold.last_attempt > fold.synced_at || fold.failures > 0;
-        let unreadable = fold.projection.unparseable_lines;
+        let unreadable = fold.projection.newer_kinds;
         [
             Some(format!(
                 "replica of {}, synced {}",
@@ -632,14 +633,37 @@ mod tests {
         assert!(!note(same, 1_100).unwrap().contains("behind"));
     }
 
+    /// A fact line of the entity `sha256:a1` whose attribute is `attribute`.
+    fn line_with(attribute: &str) -> String {
+        format!(
+            r#"["sha256:a1",{attribute},"2026-01-01T12:00:00Z",{{"tool":"t","version":"1","origin":{{"type":"User"}}}},"Assert"]"#
+        )
+    }
+
+    /// ADR-053 §4: only the kinds a newer mdma wrote say "upgrade mdma"; corrupt lines
+    /// and service kinds do not.
     #[test]
-    fn the_note_counts_the_lines_this_mdma_cannot_read() {
-        let lines = [r#"["from-a-newer-node"]"#, "garbage"];
+    fn the_note_counts_the_lines_of_kinds_a_newer_mdma_wrote() {
+        let newer = line_with(r#"{"t":"FileTag","v":"x"}"#);
+        let undecodable = line_with(r#"{"t":"Title","v":{"parts":[]}}"#);
+        let lines = [newer.as_str(), undecodable.as_str(), "garbage"];
         let unreadable = view(Some(1_000), Some(1_000), 0, &lines);
 
         assert_eq!(
             note(unreadable, 1_005).as_deref(),
             Some("replica of mdma-stage, synced 5 s ago\n2 lines this mdma cannot read; upgrade mdma")
+        );
+    }
+
+    #[test]
+    fn corrupt_lines_and_service_kinds_do_not_say_upgrade() {
+        let service = line_with(r#"{"t":"recordings.take","v":{"n":1}}"#);
+        let lines = [service.as_str(), "garbage", r#"["not-a-fact"]"#];
+        let quiet = view(Some(1_000), Some(1_000), 0, &lines);
+
+        assert_eq!(
+            note(quiet, 1_005).as_deref(),
+            Some("replica of mdma-stage, synced 5 s ago")
         );
     }
 

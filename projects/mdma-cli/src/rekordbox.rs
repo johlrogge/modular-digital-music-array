@@ -198,13 +198,24 @@ impl ExportTags {
     }
 }
 
+/// Whether `text` is a JSON object or array.
+fn is_json_structure(text: &str) -> bool {
+    matches!(
+        serde_json::from_str::<serde_json::Value>(text),
+        Ok(serde_json::Value::Object(_) | serde_json::Value::Array(_))
+    )
+}
+
 /// The tags of `track` for export, from its `facts` (display name and value pairs), falling
 /// back to what the node projects for genre and label.
+///
+/// A value that parses as a JSON object or array is not a tag: it is a fact of a newer
+/// build, listed as its compact JSON (ADR-053), and is passed over.
 pub(crate) fn export_tags(track: &TrackInfo, facts: &[(String, String)]) -> ExportTags {
     let find_fact = |name: &str| -> Option<String> {
         facts
             .iter()
-            .find(|(k, _)| k == name)
+            .find(|(k, v)| k == name && !is_json_structure(v))
             .map(|(_, v)| v.clone())
     };
     ExportTags {
@@ -1618,6 +1629,32 @@ mod tests {
         assert_eq!(year("2019-05-02"), Some(2019));
         assert_eq!(year("soon"), None);
         assert_eq!(year(""), None);
+    }
+
+    /// ADR-053: `get_facts` lists a fact of a kind the node's build knows but this one
+    /// does not as its tag and compact JSON. A JSON object or array is never a tag
+    /// value, so an export takes the projected field, or nothing, instead of it.
+    #[test]
+    fn export_tags_ignore_the_json_of_facts_this_build_cannot_read() {
+        let mut track = crate::test_support::track("abcd1234");
+        track.genre = Some("House".into());
+        track.label = Some("Projected".into());
+        let tags = super::export_tags(
+            &track,
+            &facts(&[
+                ("MainGenre", r#"{"parts":["Techno"]}"#),
+                ("Label", r#"["L"]"#),
+                ("Year", r#"{"y":2003}"#),
+                ("Comment", r#"{"text":"nice"}"#),
+            ]),
+        );
+        assert_eq!(tags.genre.as_deref(), Some("House"));
+        assert_eq!(tags.label.as_deref(), Some("Projected"));
+        assert_eq!(tags.year, None);
+        assert_eq!(tags.comment, None);
+        // A tag value that merely looks like JSON text stays a tag value.
+        let tags = super::export_tags(&track, &facts(&[("Comment", "{not json")]));
+        assert_eq!(tags.comment.as_deref(), Some("{not json"));
     }
 
     #[test]

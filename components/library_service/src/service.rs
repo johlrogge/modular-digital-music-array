@@ -16,9 +16,9 @@ use event_protocol::{acid_event_from_topic_message, AcidEvent, TOPIC_ACID};
 use library_projection::recordings::RecordingsProjection;
 use library_projection::{
     apply_fact, distinct_retractions, entity_facts, fact_values, hash_key, is_play_event,
-    is_provenance_tracked, project, remove_cancelled, resolve_prefix, resolve_visible, retain_live,
-    retract_matches, search, track_info, try_parse_fact_line, unresolved_error, visible,
-    AlbumCovers, IndexedTrackInfo, LineageLog, MusicFact, Unresolved,
+    is_provenance_tracked, parse_fact_line, parse_lines, project, remove_cancelled, resolve_prefix,
+    resolve_visible, retain_live, retract_matches, search, track_info, unresolved_error, visible,
+    AlbumCovers, IndexedTrackInfo, LineageLog, MusicFact, SkippedLines, Unresolved,
 };
 #[cfg(test)]
 use library_projection::{apply_fact_to_track, blob_path_for, IndexedCue};
@@ -71,6 +71,8 @@ pub struct LibraryService {
     facts_count: AtomicUsize,
     /// Fact-log lines skipped since startup because they did not parse
     unparseable_lines: AtomicUsize,
+    /// Fact-log lines skipped since startup because a newer build wrote the kind (ADR-053)
+    newer_kinds: AtomicUsize,
     /// In-memory index of tracks for fast search (rebuilt from facts on startup)
     tracks: Mutex<Vec<IndexedTrackInfo>>,
     /// ACID client for writing and reading facts
@@ -671,44 +673,28 @@ struct LoadResult {
     facts_count: usize,
     /// Lines of the stream that were not facts and were skipped
     unparseable_lines: usize,
+    /// Lines of library kinds a newer build wrote, skipped (ADR-053)
+    newer_kinds: usize,
     fact_index: HashMap<FactType, HashSet<String>>,
     /// Content hashes of tracks that already have a Format fact
     has_format: HashSet<String>,
 }
 
-/// One line of a fact stream, or `None` for a line that is not a fact. Never dropped
-/// silently: a line this library cannot read (written by a newer one, say) is a fact
-/// it does not see.
-fn parse_fact_line(line: &str) -> Option<MusicFact> {
-    match try_parse_fact_line(line) {
-        Ok(fact) => Some(fact),
-        Err(e) => {
-            tracing::debug!(error = %e, "Skipping a fact-log line that does not parse");
-            None
-        }
+/// Warn how many fact-log lines were skipped, if any. A caller that parses in pages
+/// warns once for all of them. Service-owned kinds are normal
+/// and stay silent (ADR-053 §4).
+fn warn_skipped(skipped: &SkippedLines) {
+    if skipped.unparseable > 0 {
+        tracing::warn!(
+            count = skipped.unparseable,
+            "Fact-log lines skipped because they do not parse"
+        );
     }
-}
-
-/// Every fact among `lines`, and the number of lines that are not facts. Does not warn
-/// about the count: a caller that parses in pages warns once for all of them with
-/// `warn_unparseable`.
-fn parse_fact_lines_quietly(lines: &[String]) -> (Vec<MusicFact>, usize) {
-    let facts: Vec<_> = lines.iter().filter_map(|l| parse_fact_line(l)).collect();
-    let unparseable = lines.len() - facts.len();
-    (facts, unparseable)
-}
-
-/// [`parse_fact_lines_quietly`], warning about the count of lines that did not parse.
-fn parse_fact_lines(lines: &[String]) -> (Vec<MusicFact>, usize) {
-    let (facts, unparseable) = parse_fact_lines_quietly(lines);
-    warn_unparseable(unparseable);
-    (facts, unparseable)
-}
-
-/// Warn how many fact-log lines were skipped because they do not parse, if any.
-fn warn_unparseable(count: usize) {
-    if count > 0 {
-        tracing::warn!(count, "Fact-log lines skipped because they do not parse");
+    if skipped.newer_kinds > 0 {
+        tracing::warn!(
+            count = skipped.newer_kinds,
+            "Fact-log lines skipped because they are kinds of a newer mdma; upgrade"
+        );
     }
 }
 
@@ -927,6 +913,7 @@ impl LibraryService {
             tracks_indexed: AtomicUsize::new(tracks_count),
             facts_count: AtomicUsize::new(loaded.facts_count),
             unparseable_lines: AtomicUsize::new(loaded.unparseable_lines),
+            newer_kinds: AtomicUsize::new(loaded.newer_kinds),
             tracks: Mutex::new(loaded.tracks),
             acid_client,
             album_cover_cache: Mutex::new(album_cover_cache),
@@ -1025,7 +1012,7 @@ impl LibraryService {
         // Phase 1: collect all raw fact lines from ACID (paged reads)
         let mut all_facts: Vec<MusicFact> = Vec::new();
         let mut total = 0usize;
-        let mut unparseable = 0usize;
+        let mut skipped_total = SkippedLines::default();
         let mut current_cursor = start_cursor;
         let final_cursor;
 
@@ -1041,8 +1028,8 @@ impl LibraryService {
             }
 
             let lines_count = chunk.lines.len();
-            let (facts, skipped) = parse_fact_lines_quietly(&chunk.lines);
-            unparseable += skipped;
+            let (facts, skipped) = parse_lines(chunk.lines.iter().map(String::as_str));
+            skipped_total += skipped;
             total += facts.len();
             all_facts.extend(facts);
             current_cursor = Some(chunk.cursor.clone());
@@ -1053,7 +1040,7 @@ impl LibraryService {
             }
         }
 
-        warn_unparseable(unparseable);
+        warn_skipped(&skipped_total);
         if total > 0 {
             tracing::info!("Loaded {} facts from ACID stream", total);
         }
@@ -1063,7 +1050,8 @@ impl LibraryService {
         let loaded = LoadResult {
             tracks: projection.tracks,
             facts_count: total,
-            unparseable_lines: unparseable,
+            unparseable_lines: skipped_total.unparseable,
+            newer_kinds: skipped_total.newer_kinds,
             fact_index: projection.fact_index,
             has_format: projection.has_format,
         };
@@ -1091,6 +1079,7 @@ impl LibraryService {
                         tracks: vec![],
                         facts_count: 0,
                         unparseable_lines: 0,
+                        newer_kinds: 0,
                         fact_index: HashMap::new(),
                         has_format: HashSet::new(),
                     };
@@ -1178,6 +1167,7 @@ impl LibraryService {
             tracks: tracks_map.into_values().collect(),
             facts_count: total,
             unparseable_lines: 0,
+            newer_kinds: 0,
             fact_index,
             has_format,
         }
@@ -1837,11 +1827,15 @@ impl LibraryService {
     /// the in-memory track index.
     ///
     /// Each line is a JSON-serialised `Fact<ContentHash, MusicValue, FactSource>`.
-    /// Lines that do not parse are warned about and skipped.
+    /// Lines this build does not read as a fact are skipped and counted: corrupt lines
+    /// and kinds of a newer build are warned about, service kinds are silent.
     fn apply_stream_lines(&self, lines: &[String]) {
-        let (facts, unparseable) = parse_fact_lines(lines);
+        let (facts, skipped) = parse_lines(lines.iter().map(String::as_str));
+        warn_skipped(&skipped);
         self.unparseable_lines
-            .fetch_add(unparseable, Ordering::Relaxed);
+            .fetch_add(skipped.unparseable, Ordering::Relaxed);
+        self.newer_kinds
+            .fetch_add(skipped.newer_kinds, Ordering::Relaxed);
 
         let mut tracks = self.tracks.lock().unwrap();
         let mut fact_index = self.fact_index.lock().unwrap();
@@ -2039,6 +2033,7 @@ impl LibraryService {
                     inbox_queue_size: self.get_inbox_queue_internal().len(),
                     uptime_seconds: self.start_time.elapsed().as_secs(),
                     unparseable_lines: self.unparseable_lines.load(Ordering::Relaxed),
+                    newer_kinds: self.newer_kinds.load(Ordering::Relaxed),
                     conversions: self.conversion_status(),
                 };
                 LibraryResponse::Status(status)
@@ -5417,6 +5412,49 @@ mod tests {
         );
     }
 
+    /// ADR-053: the startup load counts the kinds a newer build wrote apart from corrupt
+    /// lines (a malformed service key is one), and a service kind in neither. The fold
+    /// reads only what it knows.
+    #[test]
+    fn load_from_acid_stream_counts_newer_kinds_apart_from_the_other_skipped_lines() {
+        let (acid_handle, facts_addr, _events_addr) = spawn_acid_server();
+        let acid_client = AcidClient::connect(&facts_addr).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        let hash = ContentHash::new("sha256:acidnewerkinds01");
+        let source = FactSource::new("test", "1.0.0", "Unknown");
+        acid_client
+            .write_music_facts(
+                &hash,
+                &[(MusicValue::Title(Title::new("Known")), source.clone())],
+            )
+            .unwrap();
+        let source_json = serde_json::to_string(&source).unwrap();
+        let raw = |value_json: &str| acid_client::FactEntry {
+            value_json: value_json.to_string(),
+            source_json: source_json.clone(),
+        };
+        acid_client
+            .write_facts(
+                hash.as_str(),
+                &[
+                    raw(r#"{"t":"FileTag","v":"x"}"#),
+                    raw(r#"{"t":"recordings.take","v":1}"#),
+                    raw(r#"{"t":"Not.A.Key","v":1}"#),
+                ],
+            )
+            .unwrap();
+
+        let (loaded, _cursor) = LibraryService::load_from_acid_stream(&acid_client, None)
+            .expect("load_from_acid_stream must succeed with reachable ACID server");
+        drop(acid_handle);
+
+        assert_eq!(loaded.tracks.len(), 1);
+        assert_eq!(loaded.newer_kinds, 1);
+        assert_eq!(loaded.unparseable_lines, 1);
+        assert_eq!(loaded.facts_count, 1);
+    }
+
     /// Library always does a full bootstrap (cursor=None) from ACID on startup.
     ///
     /// Even when a stale `facts.cursor` file exists on disk, it is ignored.
@@ -7292,6 +7330,40 @@ mod tests {
 
         match service.handle_request(LibraryRequest::GetStatus) {
             LibraryResponse::Status(status) => assert_eq!(status.unparseable_lines, 2),
+            other => panic!("unexpected response: {other:?}"),
+        }
+    }
+
+    /// ADR-053: kinds a newer build wrote are counted apart from corrupt lines, and a
+    /// service-owned kind (dotted tag) is in neither count.
+    #[test]
+    fn newer_kinds_are_counted_apart_from_corrupt_and_service_lines() {
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let line = |attribute: &str| {
+            let known: MusicFact = Fact::new(
+                ContentHash::new("sha256:aa"),
+                MusicValue::Title(music_facts::Title::new("T")),
+                chrono::Utc::now(),
+                music_facts::FactSource::new("t", "1", "Unknown"),
+                Operation::Assert,
+            );
+            let mut parts: serde_json::Value =
+                serde_json::from_str(&serde_json::to_string(&known).unwrap()).unwrap();
+            parts[1] = serde_json::from_str(attribute).unwrap();
+            parts.to_string()
+        };
+        service.apply_stream_lines(&[
+            "not a fact".to_string(),
+            line(r#"{"t":"FileTag","v":"x"}"#),
+            line(r#"{"t":"Title","v":{"surprise":1}}"#),
+            line(r#"{"t":"recordings.take","v":1}"#),
+        ]);
+
+        match service.handle_request(LibraryRequest::GetStatus) {
+            LibraryResponse::Status(status) => {
+                assert_eq!(status.unparseable_lines, 1);
+                assert_eq!(status.newer_kinds, 2);
+            }
             other => panic!("unexpected response: {other:?}"),
         }
     }
