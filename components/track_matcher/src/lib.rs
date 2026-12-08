@@ -17,6 +17,21 @@ pub enum MatchConfidence {
     ArtistTitleOnly,
     /// No artist on one side: the title matched and both durations agree (ADR-047).
     TitleDuration,
+    /// "artist title" is the same word sequence on both sides, split at a different place
+    /// or a file name for a title, and both durations agree (ADR-047 amendment).
+    WordsDuration,
+}
+
+impl std::fmt::Display for MatchConfidence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Isrc => "matched by ISRC",
+            Self::ArtistTitleDuration => "matched by artist+title and duration",
+            Self::ArtistTitleOnly => "matched by artist+title",
+            Self::TitleDuration => "matched by title and duration",
+            Self::WordsDuration => "matched by artist+title words and duration",
+        })
+    }
 }
 
 /// Why nothing matched.
@@ -66,6 +81,8 @@ pub enum AmbiguityReason {
     /// Several tracks with this artist+title, none within tolerance; the closest
     /// is off by `closest_offset_secs`.
     DurationOff { closest_offset_secs: u32 },
+    /// Several tracks have the same artist+title words, within [`DURATION_TOLERANCE_SECS`].
+    WordsWithinTolerance,
 }
 
 impl AmbiguityReason {
@@ -79,6 +96,10 @@ impl AmbiguityReason {
             Self::NoDurationToCompare => {
                 format!("{count} candidates with this title, no duration to tell them apart")
             }
+            Self::WordsWithinTolerance => format!(
+                "{count} candidates match artist+title words and duration \
+                 (within {DURATION_TOLERANCE_SECS} s)"
+            ),
             Self::DurationOff {
                 closest_offset_secs,
             } => format!(
@@ -120,6 +141,10 @@ pub trait TrackLookup {
     /// (content_hash, duration_secs). Used when an artist was given and found nothing.
     /// Data only: the matching policy is in `match_track`.
     fn find_artistless_by_title(&self, title: &str) -> Vec<(ContentHash, Option<u32>)>;
+    /// The library tracks whose [`words`] of artist and title are exactly `words`, as
+    /// (content_hash, duration_secs). The last rung (ADR-047 amendment). Data only: the
+    /// matching policy is in `match_track`.
+    fn find_by_words(&self, words: &[String]) -> Vec<(ContentHash, Option<u32>)>;
 }
 
 pub const DURATION_TOLERANCE_SECS: u32 = 2;
@@ -137,8 +162,55 @@ pub fn normalize(s: &str) -> String {
     trimmed.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// "artist title" as one word sequence: [`normalize`]d, then split at everything that is
+/// not a letter or digit (`-`, `_`, `–`, `'`, punctuation, whitespace). Where the split
+/// between artist and title falls, and how a file name spells its separators, is lost on
+/// purpose. Implementors of [`TrackLookup::find_by_words`] compare with this function.
+pub fn words(artist: &str, title: &str) -> Vec<String> {
+    normalize(&format!("{artist} {title}"))
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 fn duration_matches(a: u32, b: u32, tolerance: u32) -> bool {
     a.abs_diff(b) <= tolerance
+}
+
+/// The tracks whose known duration is within [`DURATION_TOLERANCE_SECS`] of `wanted`.
+fn within_tolerance(wanted: u32, found: &[(ContentHash, Option<u32>)]) -> Vec<ContentHash> {
+    found
+        .iter()
+        .filter(|(_, d)| d.is_some_and(|d| duration_matches(wanted, d, DURATION_TOLERANCE_SECS)))
+        .map(|(h, _)| h.clone())
+        .collect()
+}
+
+/// The words rung (ADR-047 amendment): the same "artist title" word sequence, however it
+/// is split, confirmed by both durations known and within tolerance. One track is
+/// definitive, several are ambiguous, never `Weak`. `None`: nothing to say.
+fn match_words(candidate: &CandidateTrack, lookup: &impl TrackLookup) -> Option<MatchResult> {
+    let wanted = candidate.duration_secs?;
+    let words = words(
+        candidate.artist.as_deref().unwrap_or(""),
+        candidate.title.as_deref().unwrap_or(""),
+    );
+    if words.is_empty() {
+        return None;
+    }
+    let within = within_tolerance(wanted, &lookup.find_by_words(&words));
+    match within.len() {
+        0 => None,
+        1 => Some(MatchResult::Definitive(
+            within.into_iter().next().unwrap(),
+            MatchConfidence::WordsDuration,
+        )),
+        _ => Some(MatchResult::Ambiguous(
+            within,
+            AmbiguityReason::WordsWithinTolerance,
+        )),
+    }
 }
 
 /// The title-only rules (ADR-047): a title alone is weak evidence, so the duration must
@@ -155,11 +227,7 @@ fn match_title_only(
     let Some(wanted) = source_secs else {
         return Err(NoMatchReason::NoDurationToConfirmTitle);
     };
-    let within: Vec<ContentHash> = found
-        .iter()
-        .filter(|(_, d)| d.is_some_and(|d| duration_matches(wanted, d, DURATION_TOLERANCE_SECS)))
-        .map(|(h, _)| h.clone())
-        .collect();
+    let within = within_tolerance(wanted, &found);
     match within.len() {
         0 => {}
         1 => {
@@ -202,7 +270,18 @@ pub fn match_track(candidate: &CandidateTrack, lookup: &impl TrackLookup) -> Mat
         }
     }
 
-    // Phase 2: Artist + title lookup (ADR-047).
+    // Phase 2: Artist + title lookup (ADR-047). Only when it finds nothing is the same
+    // "artist title" tried as one word sequence, whatever the split.
+    match match_artist_title(candidate, lookup) {
+        MatchResult::NoMatch(reason) if reason != NoMatchReason::NoArtistOrTitle => {
+            match_words(candidate, lookup).unwrap_or(MatchResult::NoMatch(reason))
+        }
+        result => result,
+    }
+}
+
+/// The artist+title rungs and the title-only rungs (ADR-047).
+fn match_artist_title(candidate: &CandidateTrack, lookup: &impl TrackLookup) -> MatchResult {
     let artist = candidate
         .artist
         .as_deref()
@@ -378,6 +457,20 @@ mod tests {
                 .filter(|(t, _, _)| t == title)
                 .map(|(_, h, d)| (h.clone(), *d))
                 .collect()
+        }
+
+        fn find_by_words(&self, wanted: &[String]) -> Vec<(ContentHash, Option<u32>)> {
+            let with_artist = self
+                .artist_title_entries
+                .iter()
+                .filter(|(a, t, _, _)| words(a, t) == wanted)
+                .map(|(_, _, h, d)| (h.clone(), *d));
+            let artistless = self
+                .artistless_entries
+                .iter()
+                .filter(|(t, _, _)| words("", t) == wanted)
+                .map(|(_, h, d)| (h.clone(), *d));
+            with_artist.chain(artistless).collect()
         }
     }
 
@@ -785,6 +878,220 @@ mod tests {
         assert_eq!(
             match_track(&c, &lookup),
             MatchResult::Definitive(h("correct_hash"), MatchConfidence::ArtistTitleOnly)
+        );
+    }
+
+    // ---------------------------------------------------------------------------
+    // Last rung: the same "artist title" words, split elsewhere (ADR-047 amendment)
+    // ---------------------------------------------------------------------------
+
+    const SOULECTRO: (&str, &str) = ("Soulectro Music", "A.K.D - Purifying Release");
+    const ELEVE: &str = "Eleve, Mahaputra, Galexis, Dean fuel, MOKX, Stil & Bense";
+
+    fn words_match(
+        lookup: &MockLookup,
+        artist: Option<&str>,
+        title: &str,
+        secs: Option<u32>,
+    ) -> MatchResult {
+        match_track(&cand(artist, Some(title), secs), lookup)
+    }
+
+    #[test]
+    fn words_are_split_at_separators_and_punctuation() {
+        assert_eq!(
+            words("Slimmah Sound, Danny Red", "It's Your  Choice"),
+            vec!["slimmah", "sound", "danny", "red", "it", "s", "your", "choice"]
+        );
+        assert_eq!(
+            words("", "Slimmah-Sound_-Danny-Red-It_s-Your-Choice"),
+            vec!["slimmah", "sound", "danny", "red", "it", "s", "your", "choice"]
+        );
+        assert_eq!(words("A – B", "C"), vec!["a", "b", "c"]);
+        assert!(words(" ", "-_").is_empty());
+    }
+
+    #[test]
+    fn a_split_at_another_place_matches_by_words_and_duration() {
+        let lookup = MockLookup::new().with_artist_title_duration(
+            SOULECTRO.0,
+            SOULECTRO.1,
+            "soulectro",
+            300,
+        );
+        assert_eq!(
+            words_match(
+                &lookup,
+                Some("Soulectro Music - A.K.D"),
+                "Purifying Release",
+                Some(301)
+            ),
+            MatchResult::Definitive(h("soulectro"), MatchConfidence::WordsDuration)
+        );
+    }
+
+    #[test]
+    fn a_long_artist_list_split_at_another_place_matches() {
+        let lookup = MockLookup::new().with_artist_title_duration(
+            ELEVE,
+            "Aphoteosis - Good Time",
+            "eleve",
+            300,
+        );
+        let rekordbox_artist = format!("{ELEVE} - Aphoteosis");
+        assert_eq!(
+            words_match(&lookup, Some(&rekordbox_artist), "Good Time", Some(300)),
+            MatchResult::Definitive(h("eleve"), MatchConfidence::WordsDuration)
+        );
+    }
+
+    #[test]
+    fn the_split_may_fall_the_other_way_too() {
+        let lookup = MockLookup::new().with_artist_title_duration(
+            "Soulectro Music - A.K.D",
+            "Purifying Release",
+            "soulectro",
+            300,
+        );
+        assert_eq!(
+            words_match(&lookup, Some(SOULECTRO.0), SOULECTRO.1, Some(300)),
+            MatchResult::Definitive(h("soulectro"), MatchConfidence::WordsDuration)
+        );
+    }
+
+    #[test]
+    fn a_file_name_as_the_title_matches_by_words_and_duration() {
+        let lookup = MockLookup::new().with_artist_title_duration(
+            "Slimmah Sound, Danny Red",
+            "It's Your  Choice",
+            "slimmah",
+            214,
+        );
+        for artist in [None, Some("")] {
+            assert_eq!(
+                words_match(
+                    &lookup,
+                    artist,
+                    "Slimmah-Sound_-Danny-Red-It_s-Your-Choice",
+                    Some(214)
+                ),
+                MatchResult::Definitive(h("slimmah"), MatchConfidence::WordsDuration),
+                "artist {artist:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_name_matches_an_artistless_library_track_too() {
+        let lookup = MockLookup::new().with_artistless("Purifying Release", "h1", Some(300));
+        assert_eq!(
+            words_match(&lookup, None, "Purifying_Release", Some(300)),
+            MatchResult::Definitive(h("h1"), MatchConfidence::WordsDuration)
+        );
+    }
+
+    #[test]
+    fn words_need_both_durations_known_and_within_tolerance() {
+        let lookup = MockLookup::new().with_artist_title_duration(
+            SOULECTRO.0,
+            SOULECTRO.1,
+            "soulectro",
+            300,
+        );
+        let unknown_library = MockLookup::new().with_artist_title(SOULECTRO.0, SOULECTRO.1, "u");
+        let rb_artist = Some("Soulectro Music - A.K.D");
+        let no_match = |r: MatchResult| matches!(r, MatchResult::NoMatch(_));
+        assert!(no_match(words_match(
+            &lookup,
+            rb_artist,
+            "Purifying Release",
+            Some(303)
+        )));
+        assert!(no_match(words_match(
+            &lookup,
+            rb_artist,
+            "Purifying Release",
+            None
+        )));
+        assert!(no_match(words_match(
+            &unknown_library,
+            rb_artist,
+            "Purifying Release",
+            Some(300)
+        )));
+    }
+
+    #[test]
+    fn several_tracks_with_the_same_words_are_ambiguous_never_weak() {
+        let lookup = MockLookup::new()
+            .with_artist_title_duration(SOULECTRO.0, SOULECTRO.1, "h1", 300)
+            .with_artist_title_duration("Soulectro", "Music - A.K.D - Purifying Release", "h2", 301)
+            .with_artist_title_duration(SOULECTRO.0, SOULECTRO.1, "far", 400);
+        assert_eq!(
+            words_match(
+                &lookup,
+                Some("Soulectro Music - A.K.D"),
+                "Purifying Release",
+                Some(300)
+            ),
+            MatchResult::Ambiguous(
+                vec![h("h1"), h("h2")],
+                AmbiguityReason::WordsWithinTolerance
+            )
+        );
+        assert_eq!(
+            AmbiguityReason::WordsWithinTolerance.describe(2),
+            "2 candidates match artist+title words and duration (within 2 s)"
+        );
+        assert_eq!(
+            MatchConfidence::WordsDuration.to_string(),
+            "matched by artist+title words and duration"
+        );
+    }
+
+    #[test]
+    fn the_exact_artist_title_rung_still_wins_first() {
+        let lookup = MockLookup::new()
+            .with_artist_title_duration("artist", "title", "exact", 300)
+            // The same words, but not the same artist: the words rung would call it
+            // ambiguous with "exact" if it ran.
+            .with_artist_title_duration("artist!", "title", "same_words", 300);
+        assert_eq!(
+            match_track(&at(Some(300)), &lookup),
+            MatchResult::Definitive(h("exact"), MatchConfidence::ArtistTitleDuration)
+        );
+        // Found by artist+title but another version: Weak stays Weak, no words rung.
+        assert_eq!(
+            match_track(&at(Some(350)), &lookup),
+            MatchResult::Weak {
+                hash: h("exact"),
+                library_secs: 300
+            }
+        );
+    }
+
+    #[test]
+    fn a_short_title_is_not_a_substring_match() {
+        let lookup = MockLookup::new()
+            .with_artist_title_duration("Someone", "Dub Time", "h1", 300)
+            .with_artist_title_duration("Someone", "Dub", "h2", 300)
+            .with_artist_title_duration("Other", "Time", "h3", 300);
+        // Neither "dub" nor "time" alone is the whole sequence of the other tracks.
+        for (artist, title) in [(None, "Dub"), (None, "Time"), (Some("Someone"), "Time")] {
+            let result = words_match(&lookup, artist, title, Some(300));
+            assert!(
+                !matches!(
+                    result,
+                    MatchResult::Definitive(_, MatchConfidence::WordsDuration)
+                        | MatchResult::Ambiguous(_, AmbiguityReason::WordsWithinTolerance)
+                ),
+                "{artist:?} {title}: {result:?}"
+            );
+        }
+        // "Someone - Dub Time" has the words of ("Someone Dub", "Time") and no others.
+        assert_eq!(
+            words_match(&lookup, Some("Someone Dub"), "Time", Some(300)),
+            MatchResult::Definitive(h("h1"), MatchConfidence::WordsDuration)
         );
     }
 

@@ -25,6 +25,13 @@ impl TrackLookup for FakePlaylistLookup {
     fn find_artistless_by_title(&self, title: &str) -> Vec<(ContentHash, Option<u32>)> {
         self.find_by_artist_title("", title)
     }
+    fn find_by_words(&self, wanted: &[String]) -> Vec<(ContentHash, Option<u32>)> {
+        self.entries
+            .iter()
+            .filter(|(a, t, _)| track_matcher::words(a, t) == wanted)
+            .flat_map(|(_, _, c)| c.clone())
+            .collect()
+    }
 }
 
 pub(crate) fn pl_track(

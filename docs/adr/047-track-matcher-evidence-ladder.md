@@ -34,6 +34,20 @@ Accepted, 2026-12-07.
    - `find_by_artist_title(artist, title)`: an empty `artist` is a wildcard, "any artist".
    - `find_artistless_by_title(title)`: the library tracks with no artist and this exact title.
 
+## Amendment 2026-12-08: artist+title words and duration
+
+- **Found by:** a beta tester's `mdma rekordbox import` missed tracks that are in the library, in two patterns.
+  - The artist and the title are split at a different place. rekordbox has "Soulectro Music - A.K.D" / "Purifying Release"; Bandcamp gave "Soulectro Music" / "A.K.D - Purifying Release". The text "artist - title" is the same.
+  - A file name is the title and there is no artist: "Slimmah-Sound_-Danny-Red-It_s-Your-Choice" (214 s) against "Slimmah Sound, Danny Red" / "It's Your  Choice" (3:34).
+- **One more rung, after all of the above, used only when they find nothing** (`NoMatch`; a `Weak` or `Ambiguous` result is kept as it is).
+  1. "artist title" is normalised on both sides into one word sequence (`track_matcher::words`): `normalize` (lowercase, whitespace collapsed), then split at everything that is not a letter or a digit. `-`, `_`, `–`, `'` and other punctuation are separators, so `It_s` and `It's` are both `it s`.
+  2. A library track matches when its word sequence **equals** the source's, whole sequence, never a substring. "Dub" and "Time" do not match "Dub Time".
+  3. Both durations must be known and within ±2 s. One track is `Definitive(WordsDuration)`; several are `Ambiguous(WordsWithinTolerance)`; none is the `NoMatch` of the earlier rungs.
+  4. Never `Weak`, as for title-only: a duration that disagrees is evidence against.
+- **One rule.** The file-name case is not special: an empty artist and a title holding everything give the same word sequence.
+- **Where it lives.** The rule is `track_matcher::match_track`; `TrackLookup::find_by_words(words)` is data only. `LibraryTrackLookup` searches every text field for the longest word, then keeps the tracks whose own `words` are equal.
+- **The report** says "matched by artist+title words and duration" (`MatchConfidence` display) and, for several, "N candidates match artist+title words and duration (within 2 s)".
+
 ## Consequences
 
 - A rekordbox track with no artist matches by title and duration, and the report says why when it does not.
