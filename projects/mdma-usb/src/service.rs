@@ -616,6 +616,66 @@ mod tests {
     }
 
     #[test]
+    fn a_drive_with_no_medium_number_is_ejected_without_a_power_off_call_and_says_why() {
+        let rig = rig();
+        let card = recorder_card();
+        rig.mounts.hardware().plug(
+            "sda",
+            "sda1",
+            Some("DR-40X"),
+            Filesystem::Exfat,
+            card.path(),
+        );
+        {
+            let mut state = rig.mounts.hardware().state.lock().unwrap();
+            for (_, _, seq) in state.disks.values_mut() {
+                *seq = None;
+            }
+            for device in state.devices.iter_mut() {
+                device.diskseq = None;
+            }
+        }
+        rig.poll();
+        rig.mounts.hardware().clear_log();
+        let DevicesResponse::Ejected { power, .. } = eject(&rig, "DR-40X") else {
+            panic!("expected Ejected");
+        };
+        assert_eq!(
+            power,
+            PowerOutcome::Skipped {
+                reason: "the kernel reports no medium number for the drive".into()
+            }
+        );
+        assert!(
+            !rig.mounts
+                .hardware()
+                .log()
+                .iter()
+                .any(|l| l.starts_with("power_off")),
+            "{:?}",
+            rig.mounts.hardware().log()
+        );
+    }
+
+    #[test]
+    fn an_eject_that_cannot_ask_the_admin_service_fails_with_its_words_and_powers_nothing_off() {
+        let rig = rig();
+        let _card = plugged_card(&rig);
+        rig.mounts.hardware().state.lock().unwrap().fail_list = true;
+        rig.mounts.hardware().clear_log();
+        assert_eq!(
+            eject(&rig, "DR-40X"),
+            DevicesResponse::Error {
+                error: DevicesError::EjectFailed {
+                    device: KernelName::new("sda1").unwrap(),
+                    message: "admin is down".into()
+                }
+            }
+        );
+        assert_eq!(rig.mounts.hardware().log(), ["list"]);
+    }
+
+    #[test]
     fn an_eject_whose_power_off_fails_is_still_an_eject_and_says_it_was_not_powered_off() {
         let rig = rig();
         let _card = plugged_card(&rig);

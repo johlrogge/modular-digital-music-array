@@ -905,4 +905,155 @@ mod tests {
         assert_eq!(log(&mounts), ["mount sda1", "unmount sda1"]);
         assert!(mounts.held().is_empty());
     }
+
+    #[test]
+    fn the_admin_service_saying_busy_in_words_or_as_errno_is_busy_and_nothing_else_is() {
+        for text in [
+            "Device or resource busy (os error 16)",
+            "target is BUSY",
+            "failed: os error 16",
+        ] {
+            assert!(HardwareError(text.into()).is_busy(), "{text}");
+        }
+        assert!(!HardwareError("no such device".into()).is_busy());
+    }
+
+    #[test]
+    fn a_lease_for_import_asks_for_the_import_mount_and_shares_a_held_device() {
+        let (mounts, card) = rig();
+        let first = mounts.lease_for_import(&name("sda1"), seq(1)).unwrap();
+        assert_eq!(first.path(), card.path());
+        // Held already: shared, whichever mount it was made with.
+        let second = mounts.lease(&name("sda1"), seq(1)).unwrap();
+        assert_eq!(log(&mounts), ["mount-for-import sda1"]);
+        drop(first);
+        drop(second);
+        assert_eq!(log(&mounts), ["mount-for-import sda1", "unmount sda1"]);
+    }
+
+    #[test]
+    fn an_eject_of_a_device_that_is_leased_is_refused_and_asks_nothing() {
+        let (mounts, _card) = rig();
+        let _lease = mounts.lease(&name("sda1"), seq(1)).unwrap();
+        mounts.hardware().clear_log();
+        assert_eq!(
+            mounts.eject(&name("sda1"), seq(1)),
+            Err(MountError::Leased {
+                device: name("sda1")
+            })
+        );
+        assert_eq!(log(&mounts), Vec::<String>::new());
+        assert!(!mounts.is_ejected(&name("sda1"), seq(1)));
+    }
+
+    #[test]
+    fn an_eject_that_cannot_list_the_devices_fails_and_does_not_mark_the_medium_ejected() {
+        let (mounts, _card) = rig();
+        mounts.hardware().state.lock().unwrap().fail_list = true;
+        assert_eq!(
+            mounts.eject(&name("sda1"), seq(1)),
+            Err(MountError::Hardware(HardwareError("admin is down".into())))
+        );
+        assert!(!mounts.is_ejected(&name("sda1"), seq(1)));
+    }
+
+    #[test]
+    fn an_eject_whose_unmount_fails_is_an_error_and_the_medium_stays_leasable() {
+        let (mounts, _card) = rig();
+        mounts.hardware().leave_mounted("sda1");
+        mounts.hardware().state.lock().unwrap().fail_unmount_request = true;
+        let error = mounts.eject(&name("sda1"), seq(1)).unwrap_err();
+        assert_eq!(error.to_string(), "failed to unmount sda1: busy");
+        assert!(!mounts.is_ejected(&name("sda1"), seq(1)));
+    }
+
+    #[test]
+    fn an_ejected_medium_is_refused_a_lease_until_the_device_is_cleared() {
+        let (mounts, _card) = rig();
+        mounts.hardware().leave_mounted("sda1");
+        assert_eq!(mounts.eject(&name("sda1"), seq(1)), Ok(true));
+        assert!(mounts.is_ejected(&name("sda1"), seq(1)));
+        assert!(!mounts.is_ejected(&name("sda1"), seq(2)));
+        mounts.hardware().clear_log();
+
+        let error = mounts.lease(&name("sda1"), seq(1)).err().unwrap();
+        assert_eq!(
+            error,
+            MountError::Ejected {
+                device: name("sda1")
+            }
+        );
+        assert_eq!(
+            error.to_string(),
+            "sda1 was ejected; take the medium out and put it in again to use it"
+        );
+        assert!(matches!(
+            mounts.lease_for_import(&name("sda1"), seq(1)),
+            Err(MountError::Ejected { .. })
+        ));
+        assert_eq!(log(&mounts), Vec::<String>::new());
+
+        mounts.clear_ejected(&name("sda1"));
+        assert!(!mounts.is_ejected(&name("sda1"), seq(1)));
+        assert!(mounts.lease(&name("sda1"), seq(1)).is_ok());
+    }
+
+    #[test]
+    fn an_eject_of_an_unmounted_medium_unmounts_nothing_and_says_so() {
+        let (mounts, _card) = rig();
+        assert_eq!(mounts.eject(&name("sda1"), seq(1)), Ok(false));
+        assert_eq!(log(&mounts), ["list"]);
+    }
+
+    #[test]
+    fn a_marker_the_admin_service_cannot_write_or_leaves_mounted_says_which() {
+        let (mounts, card) = rig();
+        let id: DeviceId = "67e55044-10b1-426f-9247-bb680e5fe0c8".parse().unwrap();
+        mounts.hardware().state.lock().unwrap().fail_write = true;
+        assert_eq!(
+            mounts.write_marker(&name("sda1"), id, DiskSeq::new(1)),
+            Err(MountError::Hardware(HardwareError(
+                "failed to mount sda1: read-only".into()
+            )))
+        );
+        mounts.hardware().state.lock().unwrap().fail_write = false;
+        // Another medium than the one that was listed: nothing is written.
+        assert!(mounts
+            .write_marker(&name("sda1"), id, DiskSeq::new(9))
+            .is_err());
+        assert_eq!(device_registry::read_marker(card.path()), None);
+
+        mounts.hardware().state.lock().unwrap().fail_unmount = true;
+        assert_eq!(
+            mounts.write_marker(&name("sda1"), id, DiskSeq::new(1)),
+            Ok(Written::LeftMounted {
+                cause: "failed to unmount sda1: busy".into()
+            })
+        );
+    }
+
+    #[test]
+    fn a_power_off_is_logged_done_skipped_or_refused_by_the_fake_as_the_admin_service_would() {
+        let hardware = FakeHardware::default();
+        let sda = name("sda");
+        assert_eq!(
+            hardware.power_off(&sda, DiskSeq::new(1)),
+            Ok(PowerOutcome::Done)
+        );
+        hardware.state.lock().unwrap().skip_power_off = Some("a card reader".into());
+        assert_eq!(
+            hardware.power_off(&sda, DiskSeq::new(1)),
+            Ok(PowerOutcome::Skipped {
+                reason: "a card reader".into()
+            })
+        );
+        hardware.state.lock().unwrap().fail_power_off = true;
+        assert_eq!(
+            hardware.power_off(&sda, DiskSeq::new(1)),
+            Err(HardwareError(
+                "failed to power off sda: sda1 is still mounted".into()
+            ))
+        );
+        assert_eq!(hardware.log().len(), 3);
+    }
 }
