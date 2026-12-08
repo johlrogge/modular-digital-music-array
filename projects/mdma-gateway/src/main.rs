@@ -1092,7 +1092,7 @@ mod tests {
         probe_timeout: Duration,
     ) -> (String, Arc<Gateway>) {
         let unused = format!("ipc://{}/none.sock", dir.display());
-        start_gateway_with_backends(dir, BackendSlot::service(&unused), playback)
+        start_gateway_with_backends(dir, BackendSlot::service(&unused), playback, probe_timeout)
     }
 
     /// Like [`start_gateway_with`], with `library` as the library backend too.
@@ -1100,6 +1100,7 @@ mod tests {
         dir: &Path,
         library: BackendSlot,
         playback: BackendSlot,
+        probe_timeout: Duration,
     ) -> (String, Arc<Gateway>) {
         let unused = format!("ipc://{}/none.sock", dir.display());
         let gateway = Arc::new(Gateway {
@@ -1305,8 +1306,12 @@ mod tests {
         });
         let slot = BackendSlot::new(&address, Duration::from_millis(300), Duration::from_secs(5));
         let unused = format!("ipc://{}/none.sock", dir.display());
-        let (gateway_address, _gateway) =
-            start_gateway_with_backends(&dir, slot, BackendSlot::service(&unused));
+        let (gateway_address, _gateway) = start_gateway_with_backends(
+            &dir,
+            slot,
+            BackendSlot::service(&unused),
+            SOURCE_PROBE_TIMEOUT,
+        );
 
         let source = r#"{"tool":"mdma-usb","version":"1.0.0","origin":{"type":"Import"}}"#;
         let unknown = r#"{"t":"recordings.take","v":{"n":1,"tags":["a","b"],"nested":{"z":null}}}"#;
@@ -1384,8 +1389,12 @@ mod tests {
         });
         let slot = BackendSlot::new(&address, Duration::from_millis(300), Duration::from_secs(5));
         let unused = format!("ipc://{}/none.sock", dir.display());
-        let (gateway_address, _gateway) =
-            start_gateway_with_backends(&dir, slot, BackendSlot::service(&unused));
+        let (gateway_address, _gateway) = start_gateway_with_backends(
+            &dir,
+            slot,
+            BackendSlot::service(&unused),
+            SOURCE_PROBE_TIMEOUT,
+        );
 
         let reply_through = ask(
             &gateway_address,
