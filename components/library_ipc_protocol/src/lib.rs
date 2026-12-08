@@ -648,6 +648,16 @@ pub enum ProtocolError {
     /// A `GetRecording` of an id the recordings layer holds no facts for.
     #[error("recording not found: {id}")]
     RecordingNotFound { id: RecordingId },
+
+    /// A merge or replace whose loser holds a live fact of a library kind this build
+    /// does not know (ADR-053 §7): retiring the loser would leave that fact behind for
+    /// a newer reader to find. Nothing was written. `hash` is the loser that holds it,
+    /// `kind` the tag of the fact.
+    #[error(
+        "{hash} holds a '{kind}' fact from a newer mdma that this library cannot retire; \
+         upgrade mdma on the node and try again"
+    )]
+    FactKindTooNew { hash: String, kind: String },
 }
 
 impl ProtocolError {

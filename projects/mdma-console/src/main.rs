@@ -2102,6 +2102,14 @@ mod tests {
             }),
             StatusCode::UNPROCESSABLE_ENTITY
         );
+        // A merge refused for a fact kind from a newer mdma is a state conflict, never a 200.
+        assert_eq!(
+            protocol(ProtocolError::FactKindTooNew {
+                hash: "sha256:abc".into(),
+                kind: "FileTag".into()
+            }),
+            StatusCode::CONFLICT
+        );
         assert_eq!(
             protocol(ProtocolError::InvalidRequest {
                 message: "x".into()
