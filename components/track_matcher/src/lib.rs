@@ -149,6 +149,9 @@ pub trait TrackLookup {
 
 pub const DURATION_TOLERANCE_SECS: u32 = 2;
 
+/// The words rung is skipped unless its longest word has at least this many characters.
+const MIN_LONGEST_WORD_CHARS: usize = 3;
+
 /// Normalize a string for lookup comparison: lowercase, trim leading/trailing
 /// whitespace, and collapse internal whitespace runs to a single space.
 ///
@@ -196,7 +199,10 @@ fn match_words(candidate: &CandidateTrack, lookup: &impl TrackLookup) -> Option<
         candidate.artist.as_deref().unwrap_or(""),
         candidate.title.as_deref().unwrap_or(""),
     );
-    if words.is_empty() {
+    // Short words ("a", "dj", "1") say too little: the whole sequence would match anything.
+    // An empty sequence has a longest word of 0 and is skipped too.
+    let longest = words.iter().map(|w| w.chars().count()).max().unwrap_or(0);
+    if longest < MIN_LONGEST_WORD_CHARS {
         return None;
     }
     let within = within_tolerance(wanted, &lookup.find_by_words(&words));
@@ -308,6 +314,8 @@ fn match_artist_title(candidate: &CandidateTrack, lookup: &impl TrackLookup) -> 
         }
 
         if let Some(candidate_duration) = candidate.duration_secs {
+            // Not `within_tolerance`: here a library track of unknown duration passes, as the
+            // artist+title already agrees. The words rung needs both durations known.
             // Filter by duration — include entries where track duration is unknown
             let duration_filtered: Vec<ContentHash> = raw_results
                 .iter()
@@ -897,6 +905,14 @@ mod tests {
         match_track(&cand(artist, Some(title), secs), lookup)
     }
 
+    fn is_words_match(r: &MatchResult) -> bool {
+        matches!(
+            r,
+            MatchResult::Definitive(_, MatchConfidence::WordsDuration)
+                | MatchResult::Ambiguous(_, AmbiguityReason::WordsWithinTolerance)
+        )
+    }
+
     #[test]
     fn words_are_split_at_separators_and_punctuation() {
         assert_eq!(
@@ -1079,18 +1095,44 @@ mod tests {
         // Neither "dub" nor "time" alone is the whole sequence of the other tracks.
         for (artist, title) in [(None, "Dub"), (None, "Time"), (Some("Someone"), "Time")] {
             let result = words_match(&lookup, artist, title, Some(300));
-            assert!(
-                !matches!(
-                    result,
-                    MatchResult::Definitive(_, MatchConfidence::WordsDuration)
-                        | MatchResult::Ambiguous(_, AmbiguityReason::WordsWithinTolerance)
-                ),
-                "{artist:?} {title}: {result:?}"
-            );
+            assert!(!is_words_match(&result), "{artist:?} {title}: {result:?}");
         }
         // "Someone - Dub Time" has the words of ("Someone Dub", "Time") and no others.
+        let result = words_match(&lookup, Some("Someone Dub"), "Time", Some(300));
+        assert!(is_words_match(&result), "{result:?}");
         assert_eq!(
-            words_match(&lookup, Some("Someone Dub"), "Time", Some(300)),
+            result,
+            MatchResult::Definitive(h("h1"), MatchConfidence::WordsDuration)
+        );
+    }
+
+    #[test]
+    fn the_words_rung_needs_a_word_of_at_least_three_characters() {
+        let lookup = MockLookup::new()
+            .with_artist_title_duration("DJ", "A", "short", 300)
+            .with_artist_title_duration("Xy", "Dub", "long", 300);
+        // "dj a" matches the library words exactly, but every word is too short to trust.
+        assert_eq!(
+            words_match(&lookup, Some("DJ A"), "-", Some(300)),
+            MatchResult::NoMatch(NoMatchReason::NoTrackWithArtistTitle)
+        );
+        // Only separators: no words at all.
+        assert_eq!(
+            words_match(&lookup, Some("-"), "_", Some(300)),
+            MatchResult::NoMatch(NoMatchReason::NoTrackWithArtistTitle)
+        );
+        // A three-character word is enough.
+        assert_eq!(
+            words_match(&lookup, Some("Xy"), "-Dub", Some(300)),
+            MatchResult::Definitive(h("long"), MatchConfidence::WordsDuration)
+        );
+    }
+
+    #[test]
+    fn the_longest_word_may_be_only_in_the_artist() {
+        let lookup = MockLookup::new().with_artist_title_duration("Soulectro A", "B", "h1", 300);
+        assert_eq!(
+            words_match(&lookup, Some("Soulectro"), "A B", Some(300)),
             MatchResult::Definitive(h("h1"), MatchConfidence::WordsDuration)
         );
     }
@@ -1098,6 +1140,28 @@ mod tests {
     // ---------------------------------------------------------------------------
     // Reasons read as sentences
     // ---------------------------------------------------------------------------
+
+    #[test]
+    fn confidences_read_as_sentences() {
+        for (confidence, text) in [
+            (MatchConfidence::Isrc, "matched by ISRC"),
+            (
+                MatchConfidence::ArtistTitleDuration,
+                "matched by artist+title and duration",
+            ),
+            (MatchConfidence::ArtistTitleOnly, "matched by artist+title"),
+            (
+                MatchConfidence::TitleDuration,
+                "matched by title and duration",
+            ),
+            (
+                MatchConfidence::WordsDuration,
+                "matched by artist+title words and duration",
+            ),
+        ] {
+            assert_eq!(confidence.to_string(), text);
+        }
+    }
 
     #[test]
     fn reasons_read_as_sentences() {

@@ -4,6 +4,15 @@ All notable changes to MDMA are documented here.
 
 ---
 
+## [0.58.1] — 2026-12-08
+
+### Fixed
+
+- 0.58.0 was tagged but never published (a coverage check failed in CI); 0.58.1 is the same release with the missing matcher tests.
+- The rekordbox words-match rung now skips a candidate whose longest word is under 3 characters.
+
+---
+
 ## [0.58.0] — 2026-12-08
 
 ### Upgrade note
