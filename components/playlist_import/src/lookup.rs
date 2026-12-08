@@ -2,7 +2,7 @@
 
 use library_ipc_client::{ContentHash, TrackInfo};
 use library_search::{StringQuery, TrackQuery};
-use track_matcher::{normalize, TrackLookup};
+use track_matcher::{normalize, words, TrackLookup};
 
 /// A library lookup failed; the import must stop before writing.
 #[derive(Debug, thiserror::Error)]
@@ -159,6 +159,28 @@ where
             .map(|h| (h.hash, h.duration))
             .collect()
     }
+
+    /// Searches every text field for the longest of the words (a track with these words
+    /// has that word whole in one field), then keeps the tracks whose words are exactly
+    /// these.
+    fn find_by_words(&self, wanted: &[String]) -> Vec<(ContentHash, Option<u32>)> {
+        let Some(longest) = wanted.iter().max_by_key(|w| w.chars().count()) else {
+            return vec![];
+        };
+        let query = TrackQuery {
+            any_text: Some(StringQuery::Contains(longest.clone())),
+            ..Default::default()
+        };
+        self.search_or_record(&query)
+            .into_iter()
+            .filter(|t| {
+                let artist = t.artist.as_deref().unwrap_or("");
+                let title = t.title.as_deref().unwrap_or("");
+                words(artist, title) == wanted
+            })
+            .map(|t| (t.content_hash, t.duration.map(|d| d.value())))
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -215,6 +237,11 @@ mod tests {
             Ok(tracks
                 .iter()
                 .filter(|t| has(&q.artist, &t.artist) && has(&q.title, &t.title))
+                .filter(|t| {
+                    q.any_text.is_none()
+                        || has(&q.any_text, &t.artist)
+                        || has(&q.any_text, &t.title)
+                })
                 .cloned()
                 .collect())
         }
@@ -347,6 +374,67 @@ mod tests {
             match_with(other, Some("Someone"), "Sunrise", 300),
             MatchResult::NoMatch(NoMatchReason::NoTrackWithArtistTitle)
         );
+    }
+
+    #[test]
+    fn a_split_at_another_place_matches_by_words_through_the_library() {
+        let tracks = vec![
+            lib_track(
+                "h1",
+                Some("Soulectro Music"),
+                "A.K.D - Purifying Release",
+                300,
+            ),
+            lib_track("h2", Some("Soulectro Music"), "Another Track", 300),
+        ];
+        assert_eq!(
+            match_with(
+                tracks,
+                Some("Soulectro Music - A.K.D"),
+                "Purifying Release",
+                301
+            ),
+            MatchResult::Definitive(ContentHash::new("h1"), MatchConfidence::WordsDuration)
+        );
+    }
+
+    #[test]
+    fn a_file_name_title_matches_by_words_through_the_library() {
+        let tracks = vec![lib_track(
+            "h1",
+            Some("Slimmah Sound, Danny Red"),
+            "It's Your  Choice",
+            214,
+        )];
+        assert_eq!(
+            match_with(
+                tracks.clone(),
+                None,
+                "Slimmah-Sound_-Danny-Red-It_s-Your-Choice",
+                214
+            ),
+            MatchResult::Definitive(ContentHash::new("h1"), MatchConfidence::WordsDuration)
+        );
+        assert_eq!(
+            match_with(
+                tracks,
+                None,
+                "Slimmah-Sound_-Danny-Red-It_s-Your-Choice",
+                230
+            ),
+            MatchResult::NoMatch(NoMatchReason::NoTrackWithTitle)
+        );
+    }
+
+    #[test]
+    fn a_failed_words_search_is_recorded() {
+        let lookup = LibraryTrackLookup::new(|_: &TrackQuery| -> Result<Vec<TrackInfo>, String> {
+            Err("down".to_string())
+        });
+        assert!(lookup.find_by_words(&["a".to_string()]).is_empty());
+        assert!(lookup.check().is_err());
+        assert!(lookup.find_by_words(&[]).is_empty());
+        assert!(lookup.check().is_ok());
     }
 
     #[test]

@@ -4,6 +4,27 @@ All notable changes to MDMA are documented here.
 
 ---
 
+## [0.58.0] — 2026-12-08
+
+### Upgrade note
+
+Use "Update all" on every node, then `mdma self-update`. Both are needed: the new `mdma upload` requires a node on 0.58.0 and an older node refuses it.
+
+### Added
+
+- **`mdma upload` over HTTP (ADR-046 slice 3, Accepted):** sends only the files the node does not have (the plan of `--dry-run [--list]`) and ingests each as it lands. Single files and ZIPs go the same way. SHA-256 checked, retries, a stalled transfer times out, stops on a full disk. Progress on stderr, summary on stdout, exit 1 if any file failed.
+- **Console:** resizable track list columns (drag a header edge, remembered per list, double-click resets); hover shows full titles.
+
+### Changed
+
+- **Console (ADR-040 amendment):** every track list (library, Up next, albums, artists, Marked, playlists, the playlist editor) is one `trackList` component and looks and works the same. Up next shows BPM, key and energy and has the full track menu. The drag handle is always on the left. In narrow windows columns drop out by priority, action buttons become icons and compact rows wrap titles to two lines.
+
+### Removed
+
+- **`mdma upload`:** `--ssh-key`, `--ssh-user` and `--inbox-dir`, and scp. Old command lines get a usage error.
+
+---
+
 ## [0.57.0] — 2026-12-08
 
 ### Upgrade note
