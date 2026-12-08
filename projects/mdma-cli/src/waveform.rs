@@ -20,7 +20,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use ::waveform::{
-    Channels, Envelope, EnvelopeBuilder, SampleRate, HIGH_CROSSOVER_HZ, LOW_CROSSOVER_HZ,
+    Channels, Envelope, EnvelopeBuilder, Mix, SampleRate, HIGH_CROSSOVER_HZ, LOW_CROSSOVER_HZ,
     PER_SECOND,
 };
 
@@ -42,8 +42,24 @@ pub(crate) struct OutDir(pub PathBuf);
 #[arg(positional = "FILE", complete = files)]
 pub(crate) struct Files(pub Vec<PathBuf>);
 
+/// Take peak and bands from the mono sum (L+R)/2, as rekordbox draws them, not the loudest channel
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Arg)]
+#[arg(long = "mono-sum")]
+pub(crate) struct MonoSum(pub bool);
+
+impl MonoSum {
+    fn mix(self) -> Mix {
+        if self.0 {
+            Mix::MonoSum
+        } else {
+            Mix::LoudestChannel
+        }
+    }
+}
+
 /// What decoding and analysing a file gave.
 struct Analysis {
+    mix: Mix,
     sample_rate: u32,
     channels: u8,
     frames: u64,
@@ -55,6 +71,9 @@ struct Analysis {
 struct WaveformFile {
     format: &'static str,
     version: u32,
+    /// Where `peak`, `low`, `mid` and `high` come from: "loudest-channel" or "mono-sum". Added
+    /// to version 1 as an extra field; readers that ignore unknown fields are unaffected.
+    mix: &'static str,
     source: String,
     source_sha256: String,
     audio_hash: String,
@@ -90,6 +109,7 @@ impl WaveformFile {
         Self {
             format: FORMAT,
             version: VERSION,
+            mix: analysis.mix.as_str(),
             source: source.name,
             source_sha256: source.sha256,
             audio_hash: source.audio_hash,
@@ -108,36 +128,36 @@ impl WaveformFile {
 }
 
 /// Decode `path` and build its envelope. The format is told by the first bytes, not the name.
-fn analyse_path(path: &Path) -> Result<Analysis> {
+fn analyse_path(path: &Path, mix: Mix) -> Result<Analysis> {
     let mut magic = [0u8; 4];
     File::open(path)
         .and_then(|mut file| file.read_exact(&mut magic))
         .wrap_err("cannot read the file")?;
     match &magic {
-        b"FORM" => analyse_aiff(path),
-        b"fLaC" => analyse_flac(path),
+        b"FORM" => analyse_aiff(path, mix),
+        b"fLaC" => analyse_flac(path, mix),
         _ => Err(eyre!(
             "not an AIFF or FLAC file (other formats are not supported yet)"
         )),
     }
 }
 
-fn analyse_aiff(path: &Path) -> Result<Analysis> {
+fn analyse_aiff(path: &Path, mix: Mix) -> Result<Analysis> {
     let mut file = File::open(path)?;
     let layout = aiff_pcm_layout_lenient(&mut file).wrap_err("cannot read the AIFF layout")?;
     let (channels, rate) = shape(layout.channels(), layout.sample_rate())?;
-    let mut builder = EnvelopeBuilder::new(channels, rate);
+    let mut builder = EnvelopeBuilder::with_mix(channels, rate, mix);
 
     layout
         .read_f32(&mut file, AIFF_CHUNK_FRAMES, |chunk| builder.push(chunk))
         .wrap_err("the file ends inside its sample data")?;
-    finish(builder, channels, rate)
+    finish(builder, channels, rate, mix)
 }
 
-fn analyse_flac(path: &Path) -> Result<Analysis> {
+fn analyse_flac(path: &Path, mix: Mix) -> Result<Analysis> {
     let info = stream_info(path).wrap_err("cannot read the FLAC stream info")?;
     let (channels, rate) = shape(info.channels, info.sample_rate)?;
-    let mut builder = EnvelopeBuilder::new(channels, rate);
+    let mut builder = EnvelopeBuilder::with_mix(channels, rate, mix);
     let scale = 1.0 / (1u64 << (info.bits_per_sample - 1)) as f64;
     let mut floats = Vec::new();
     decode_flac(path, |block| {
@@ -147,7 +167,7 @@ fn analyse_flac(path: &Path) -> Result<Analysis> {
         Ok::<(), Infallible>(())
     })
     .wrap_err("cannot decode the FLAC")?;
-    finish(builder, channels, rate)
+    finish(builder, channels, rate, mix)
 }
 
 fn shape(channels: u8, rate: u32) -> Result<(Channels, SampleRate)> {
@@ -156,9 +176,15 @@ fn shape(channels: u8, rate: u32) -> Result<(Channels, SampleRate)> {
     Ok((channels, rate))
 }
 
-fn finish(builder: EnvelopeBuilder, channels: Channels, rate: SampleRate) -> Result<Analysis> {
+fn finish(
+    builder: EnvelopeBuilder,
+    channels: Channels,
+    rate: SampleRate,
+    mix: Mix,
+) -> Result<Analysis> {
     let frames = builder.frames();
     Ok(Analysis {
+        mix,
         sample_rate: rate.get(),
         channels: channels.get() as u8,
         frames,
@@ -167,12 +193,12 @@ fn finish(builder: EnvelopeBuilder, channels: Channels, rate: SampleRate) -> Res
 }
 
 /// Analyse one file and write `<out>/<stem>.waveform.json`; the path written.
-fn analyse_file(path: &Path, out: &Path) -> Result<PathBuf> {
+fn analyse_file(path: &Path, out: &Path, mix: Mix) -> Result<PathBuf> {
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| eyre!("the file name is not valid UTF-8"))?;
-    let analysis = analyse_path(path)?;
+    let analysis = analyse_path(path, mix)?;
     let source = Source {
         name: name.to_string(),
         sha256: audio_hash::content_hash(path)?.hex().to_string(),
@@ -211,15 +237,21 @@ fn output_name(path: &Path) -> String {
 /// Reads integer PCM AIFF/AIFF-C and FLAC. Local only: it needs no node. A file that fails is
 /// reported and the others are still done; the exit code is then 1.
 ///
+/// With --mono-sum, `peak`, `low`, `mid` and `high` are computed from the mean of the channels
+/// ((L+R)/2) instead of the loudest channel; `rms` is unchanged. The JSON says which in its `mix`
+/// field: "loudest-channel" or "mono-sum".
+///
 /// # Examples
 ///
 /// ```sh
 /// mdma waveform analyse track.aiff --out waveforms
 /// mdma waveform analyse *.aiff --out waveforms
+/// mdma waveform analyse track.aiff --out waveforms --mono-sum
 /// ```
 #[hicli::command]
-pub(crate) fn analyse(out: OutDir, files: Files) -> Result<()> {
+pub(crate) fn analyse(out: OutDir, mono_sum: MonoSum, files: Files) -> Result<()> {
     let (OutDir(out), Files(files)) = (out, files);
+    let mix = mono_sum.mix();
     if files.is_empty() {
         bail!("give at least one FILE to analyse");
     }
@@ -234,7 +266,7 @@ pub(crate) fn analyse(out: OutDir, files: Files) -> Result<()> {
     std::fs::create_dir_all(&out).wrap_err_with(|| format!("cannot create {}", out.display()))?;
     let mut failed = 0;
     for file in &files {
-        match analyse_file(file, &out) {
+        match analyse_file(file, &out, mix) {
             Ok(written) => println!("{} -> {}", file.display(), written.display()),
             Err(error) => {
                 failed += 1;
@@ -298,12 +330,13 @@ mod tests {
         let out = dir.path().join("out");
         std::fs::create_dir(&out).unwrap();
 
-        let written = analyse_file(&input, &out).unwrap();
+        let written = analyse_file(&input, &out, Mix::LoudestChannel).unwrap();
 
         assert_eq!(written, out.join("Some Track.waveform.json"));
         let json = read_json(&written);
         assert_eq!(json["format"], "mdma-waveform-envelope");
         assert_eq!(json["version"], 1);
+        assert_eq!(json["mix"], "loudest-channel");
         assert_eq!(json["source"], "Some Track.aiff");
         let sha256 = audio_hash::content_hash(&input).unwrap();
         assert_eq!(json["source_sha256"], sha256.hex());
@@ -346,7 +379,7 @@ mod tests {
                 builder = builder.aifc(codec);
             }
             let input = write(dir.path(), name, &builder);
-            let analysis = analyse_path(&input).unwrap();
+            let analysis = analyse_path(&input, Mix::LoudestChannel).unwrap();
             assert_eq!(analysis.frames, 4410, "{name}");
             let peak = max_of(analysis.envelope.peak());
             assert!(peak > 0.999 && peak <= 1.0, "{name}: {peak}");
@@ -356,7 +389,7 @@ mod tests {
             if codec.is_some() {
                 let plain = AiffBuilder::new().bits(bits).pcm(samples);
                 let plain = write(dir.path(), &format!("plain-{name}"), &plain);
-                let expected = analyse_path(&plain).unwrap();
+                let expected = analyse_path(&plain, Mix::LoudestChannel).unwrap();
                 assert_eq!(analysis.envelope, expected.envelope, "{name}");
             }
         }
@@ -365,7 +398,7 @@ mod tests {
     #[test]
     fn a_flac_gets_its_envelope() {
         let info = audio_hash::stream_info(Path::new(S16_L8_FLAC)).unwrap();
-        let analysis = analyse_path(Path::new(S16_L8_FLAC)).unwrap();
+        let analysis = analyse_path(Path::new(S16_L8_FLAC), Mix::LoudestChannel).unwrap();
         assert_eq!(analysis.channels, info.channels);
         assert_eq!(analysis.sample_rate, info.sample_rate);
         assert_eq!(analysis.frames, info.frames);
@@ -373,6 +406,25 @@ mod tests {
         assert_eq!(analysis.envelope.len() as u64, entries);
         let peak = max_of(analysis.envelope.peak());
         assert!(peak > 0.0 && peak <= 1.0, "{peak}");
+    }
+
+    #[test]
+    fn mono_sum_is_recorded_in_the_json_and_halves_a_one_sided_peak() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = tone_file(dir.path(), "t.aiff", 16, 44_100);
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+
+        let written = analyse_file(&input, &out, MonoSum(true).mix()).unwrap();
+
+        let json = read_json(&written);
+        assert_eq!(json["mix"], "mono-sum");
+        assert_eq!(json["version"], 1);
+        // R at half scale, L silent: the mean peaks at a quarter. rms is unchanged (0.25).
+        let peak = json["peak"][100].as_f64().unwrap();
+        assert!((peak - 0.25).abs() < 0.01, "{peak}");
+        let rms = json["rms"][100].as_f64().unwrap();
+        assert!((rms - 0.25).abs() < 0.02, "{rms}");
     }
 
     #[test]
@@ -385,7 +437,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("notes.txt");
         std::fs::write(&path, b"hello world").unwrap();
-        let error = analyse_file(&path, dir.path()).unwrap_err().to_string();
+        let error = analyse_file(&path, dir.path(), Mix::LoudestChannel)
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("not an AIFF or FLAC"), "{error}");
     }
 
@@ -396,7 +450,7 @@ mod tests {
         let bad = dir.path().join("bad.aiff");
         std::fs::write(&bad, b"nope").unwrap();
         let out = dir.path().join("out");
-        let failed = analyse(OutDir(out.clone()), Files(vec![bad, good]));
+        let failed = analyse(OutDir(out.clone()), MonoSum(false), Files(vec![bad, good]));
         assert_eq!(
             crate::test_support::failure_text(failed),
             "1 of 2 files failed"
@@ -410,6 +464,7 @@ mod tests {
         let out = dir.path().join("out");
         let failed = analyse(
             OutDir(out.clone()),
+            MonoSum(false),
             Files(vec!["a/x.aiff".into(), "b/x.flac".into()]),
         );
         assert_eq!(
@@ -427,6 +482,17 @@ mod tests {
         );
         assert_eq!(
             parses(&["waveform", "analyse", "--out", "dir", "a.aiff"]),
+            ["waveform", "analyse"]
+        );
+        assert_eq!(
+            parses(&[
+                "waveform",
+                "analyse",
+                "--mono-sum",
+                "--out",
+                "dir",
+                "a.aiff"
+            ]),
             ["waveform", "analyse"]
         );
         usage_error(&["waveform", "analyse", "a.aiff"]);

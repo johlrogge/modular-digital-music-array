@@ -108,9 +108,37 @@ pub fn window_start(index: u64, rate: SampleRate) -> u64 {
     index * u64::from(rate.get()) / u64::from(PER_SECOND)
 }
 
-/// The envelope of interleaved `samples` (a trailing partial frame is ignored).
+/// Which samples feed the peak and the band filters. The RMS is over every sample of every
+/// channel in both modes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Mix {
+    /// Peak and bands are the largest over the channels, each channel filtered on its own.
+    #[default]
+    LoudestChannel,
+    /// Each frame is averaged over its channels ((L+R)/2) before the peak and the filters, which
+    /// then run once, on the mono signal. This is what rekordbox draws.
+    MonoSum,
+}
+
+impl Mix {
+    /// The name written in JSON.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Mix::LoudestChannel => "loudest-channel",
+            Mix::MonoSum => "mono-sum",
+        }
+    }
+}
+
+/// The envelope of interleaved `samples` (a trailing partial frame is ignored), taking the
+/// loudest channel.
 pub fn envelope(samples: &[f32], channels: Channels, rate: SampleRate) -> Envelope {
-    let mut builder = EnvelopeBuilder::new(channels, rate);
+    envelope_mixed(samples, channels, rate, Mix::LoudestChannel)
+}
+
+/// [`envelope`] with a choice of [`Mix`].
+pub fn envelope_mixed(samples: &[f32], channels: Channels, rate: SampleRate, mix: Mix) -> Envelope {
+    let mut builder = EnvelopeBuilder::with_mix(channels, rate, mix);
     builder.push(samples);
     builder.finish()
 }
@@ -119,6 +147,7 @@ pub fn envelope(samples: &[f32], channels: Channels, rate: SampleRate) -> Envelo
 /// memory. A chunk may end in the middle of a frame.
 pub struct EnvelopeBuilder {
     channels: usize,
+    mix: Mix,
     rate: SampleRate,
     filters: Vec<ChannelFilters>,
     /// The samples of a frame that a chunk ended in the middle of.
@@ -164,13 +193,21 @@ struct Window {
 }
 
 impl EnvelopeBuilder {
+    /// A builder that takes the loudest channel ([`Mix::LoudestChannel`]).
     pub fn new(channels: Channels, rate: SampleRate) -> Self {
+        Self::with_mix(channels, rate, Mix::LoudestChannel)
+    }
+
+    pub fn with_mix(channels: Channels, rate: SampleRate, mix: Mix) -> Self {
+        let chains = match mix {
+            Mix::LoudestChannel => channels.get(),
+            Mix::MonoSum => 1,
+        };
         Self {
             channels: channels.get(),
+            mix,
             rate,
-            filters: (0..channels.get())
-                .map(|_| ChannelFilters::new(rate))
-                .collect(),
+            filters: (0..chains).map(|_| ChannelFilters::new(rate)).collect(),
             partial: Vec::new(),
             frames: 0,
             open: Window::default(),
@@ -213,13 +250,23 @@ impl EnvelopeBuilder {
             self.close();
         }
         let open = &mut self.open;
-        for (filters, sample) in self.filters.iter_mut().zip(frame) {
+        // The stream that feeds the peak and the filters: every channel, or their mean.
+        let mean = [(frame.iter().map(|s| f64::from(*s)).sum::<f64>() / frame.len() as f64) as f32];
+        let signal: &[f32] = match self.mix {
+            Mix::LoudestChannel => frame,
+            Mix::MonoSum => &mean,
+        };
+        for (filters, sample) in self.filters.iter_mut().zip(signal) {
             let x = f64::from(*sample);
             open.peak = open.peak.max(x.abs());
             open.low = open.low.max(filters.low.process(x).abs());
             let band = filters.mid[0].process(x);
             open.mid = open.mid.max(filters.mid[1].process(band).abs());
             open.high = open.high.max(filters.high.process(x).abs());
+        }
+        // The RMS is over every sample of every channel in both modes.
+        for sample in frame {
+            let x = f64::from(*sample);
             open.sum_sq += x * x;
         }
         open.frames += 1;
@@ -507,6 +554,87 @@ mod tests {
         let e = envelope(&[0.5, 0.5, 0.5], stereo(), rate(44_100));
         assert_eq!(e.len(), 1);
         assert_eq!(e.peak(), [0.5]);
+    }
+
+    fn interleave(l: &[f32], r: &[f32]) -> Vec<f32> {
+        l.iter().zip(r).flat_map(|(l, r)| [*l, *r]).collect()
+    }
+
+    fn mixed(samples: &[f32], mix: Mix) -> Envelope {
+        envelope_mixed(samples, stereo(), rate(44_100), mix)
+    }
+
+    #[test]
+    fn mono_sum_halves_a_one_sided_signal() {
+        let r = sine(1000.0, 44_100, 1, 0.5);
+        let samples = interleave(&vec![0.0; r.len()], &r);
+        let loudest = mixed(&samples, Mix::LoudestChannel);
+        let sum = mixed(&samples, Mix::MonoSum);
+        assert!((settled_max(loudest.peak()) - 0.5).abs() < 0.01);
+        assert!((settled_max(sum.peak()) - 0.25).abs() < 0.01);
+    }
+
+    #[test]
+    fn antiphase_channels_cancel_in_mono_sum() {
+        let l = sine(1000.0, 44_100, 1, 0.8);
+        let r: Vec<f32> = l.iter().map(|v| -v).collect();
+        let e = mixed(&interleave(&l, &r), Mix::MonoSum);
+        for plane in [e.peak(), e.low(), e.mid(), e.high()] {
+            assert!(plane.iter().all(|v| v.abs() < 1e-6));
+        }
+    }
+
+    #[test]
+    fn identical_channels_are_the_same_in_both_modes() {
+        let l = sine(1000.0, 44_100, 1, 0.7);
+        let samples = interleave(&l, &l);
+        assert_eq!(
+            mixed(&samples, Mix::LoudestChannel),
+            mixed(&samples, Mix::MonoSum)
+        );
+    }
+
+    #[test]
+    fn the_rms_is_the_same_in_both_modes() {
+        let l = sine(440.0, 44_100, 1, 0.9);
+        let r = sine(5000.0, 44_100, 1, 0.3);
+        let samples = interleave(&l, &r);
+        assert_eq!(
+            mixed(&samples, Mix::LoudestChannel).rms(),
+            mixed(&samples, Mix::MonoSum).rms()
+        );
+    }
+
+    #[test]
+    fn mono_sum_bands_are_the_bands_of_the_mean_as_a_mono_file() {
+        let l = sine(150.0, 44_100, 1, 0.9);
+        let r = sine(3000.0, 44_100, 1, 0.4);
+        let mean: Vec<f32> = l
+            .iter()
+            .zip(&r)
+            .map(|(l, r)| ((f64::from(*l) + f64::from(*r)) / 2.0) as f32)
+            .collect();
+        let sum = mixed(&interleave(&l, &r), Mix::MonoSum);
+        let want = envelope(&mean, mono(), rate(44_100));
+        assert_eq!(sum.peak(), want.peak());
+        assert_eq!(sum.low(), want.low());
+        assert_eq!(sum.mid(), want.mid());
+        assert_eq!(sum.high(), want.high());
+    }
+
+    #[test]
+    fn a_mono_file_is_the_same_in_both_modes() {
+        let samples = sine(1000.0, 44_100, 1, 0.6);
+        let loudest = envelope_mixed(&samples, mono(), rate(44_100), Mix::LoudestChannel);
+        let sum = envelope_mixed(&samples, mono(), rate(44_100), Mix::MonoSum);
+        assert_eq!(loudest, sum);
+    }
+
+    #[test]
+    fn the_mix_names_are_stable() {
+        assert_eq!(Mix::default(), Mix::LoudestChannel);
+        assert_eq!(Mix::LoudestChannel.as_str(), "loudest-channel");
+        assert_eq!(Mix::MonoSum.as_str(), "mono-sum");
     }
 
     #[test]
