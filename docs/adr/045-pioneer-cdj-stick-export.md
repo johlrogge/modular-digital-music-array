@@ -161,6 +161,12 @@ The pipeline:
 - **Tags.** One helper (`export_tags`) gives the genre, label, year and comment of both the rekordbox export and the stick.
 - **Key spelling.** `KeyNotation` (`key.rs`): Camelot (default), Open Key, or standard, which is `Key::to_short_flat` (`Abm`, `Bb`). The `rekordbox-hw1` fixture holds `Abm` and `C` in standard notation and no sharp key, so sharps are still unconfirmed on hardware.
 
+## Amendment 2026-12-08: cdj-media 0.2.0, mono-sum envelopes
+
+- The pin is cdj-media 0.2.0, which recalibrated every waveform constant on **mono-sum** envelopes: peak, low, mid and high are computed from (L+R)/2; the rms is unchanged. The API did not change (values only).
+- Why: rekordbox draws from the mono sum. Fitting on mono-sum envelopes brings the PWV3 height error (MAE) from 1.81 to 0.36.
+- So `components/waveform` has one path: `EnvelopeBuilder` and `envelope` always take the mono sum. The loudest-channel mode and `mdma waveform analyse --mono-sum` are removed; the JSON's `mix` is always `"mono-sum"` (version stays 1). Loudest-channel envelopes would map too high with 0.2.0.
+
 ## Open questions
 
 1. **Key spelling:** flats only (`Abm`, `Bb`) or rekordbox's mix of sharps and flats (`F#m`, `Dbm`)? Check against the hw1 rekordbox export.

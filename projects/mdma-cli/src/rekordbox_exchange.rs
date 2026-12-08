@@ -304,7 +304,7 @@ mod tests {
     use crate::test_support::{serve, track};
     use library_ipc_client::{
         energy_sources, user_fact_source, EnergyLevel, FactSource, LibraryRequest, LibraryResponse,
-        ProtocolError, TrackInfo,
+        OpenMusicValue, ProtocolError, TrackInfo,
     };
     use pretty_assertions::assert_eq;
     use std::collections::HashMap;
@@ -355,7 +355,7 @@ mod tests {
                     },
                     LibraryRequest::WriteFact {
                         hash,
-                        fact: MusicValue::Energy(level),
+                        fact: OpenMusicValue::Known(MusicValue::Energy(level)),
                         source,
                         ..
                     } => {
@@ -367,7 +367,7 @@ mod tests {
                     }
                     LibraryRequest::RetractFact {
                         hash,
-                        fact: MusicValue::Energy(level),
+                        fact: OpenMusicValue::Known(MusicValue::Energy(level)),
                         source,
                         ..
                     } => {
@@ -471,7 +471,7 @@ mod tests {
         assert_eq!(writes.len(), 1);
         match &writes[0] {
             LibraryRequest::WriteFact { fact, source, .. } => {
-                assert_eq!(*fact, MusicValue::Energy(level(8)));
+                assert_eq!(*fact, MusicValue::Energy(level(8)).into());
                 let source = source.as_ref().expect("the import states its source");
                 assert!(source.same_source(&rekordbox_source("any")));
                 assert!(!source.same_source(&user_fact_source("any")));

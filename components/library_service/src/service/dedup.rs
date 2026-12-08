@@ -17,7 +17,7 @@ use crate::ipc::{
 };
 use chrono::{DateTime, Utc};
 use library_projection::{try_parse_fact_line, FactLine};
-use music_facts::{FactSource, FactTag, OpenMusicValue};
+use music_facts::{FactSource, FactTag, OpenMusicValue, UnknownKind};
 #[cfg(test)]
 use stainless_facts::UnknownAttribute;
 use stainless_facts::{Attr, Operation};
@@ -59,7 +59,7 @@ pub(super) fn live_open_facts(lines: &[String]) -> Vec<LiveFact<OpenMusicValue>>
                 f.operation(),
             ),
             FactLine::Unknown(f) => {
-                if matches!(FactTag::of_unknown(f.value()), FactTag::Malformed(_)) {
+                if matches!(FactTag::of_unknown(f.value()), UnknownKind::Malformed(_)) {
                     continue;
                 }
                 (
@@ -138,7 +138,7 @@ pub(super) fn refuse_newer_kinds(
 ) -> Result<(), ProtocolError> {
     let newer = live.iter().find_map(|f| match &f.value {
         Attr::Unknown(u) => match FactTag::of_unknown(u) {
-            FactTag::NewerLibrary(kind) => Some(kind),
+            UnknownKind::NewerLibrary(kind) => Some(kind),
             _ => None,
         },
         Attr::Known(_) => None,
@@ -248,8 +248,8 @@ pub(super) fn open_carry_rule(v: &OpenMusicValue) -> CarryRule {
     match v {
         Attr::Known(v) => carry_rule(v),
         Attr::Unknown(u) => match FactTag::of_unknown(u) {
-            FactTag::Service(_) => CarryRule::Union,
-            FactTag::Library | FactTag::NewerLibrary(_) | FactTag::Malformed(_) => CarryRule::Skip,
+            UnknownKind::Service(_) => CarryRule::Union,
+            UnknownKind::NewerLibrary(_) | UnknownKind::Malformed(_) => CarryRule::Skip,
         },
     }
 }
@@ -602,7 +602,7 @@ impl LibraryService {
                     .provenance
                     .iter()
                     .map(|(value, source)| LeftoverFact {
-                        value: value.clone(),
+                        value: value.clone().into(),
                         source: source.clone(),
                     })
                     .collect(),

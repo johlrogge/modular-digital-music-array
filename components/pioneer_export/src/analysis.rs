@@ -31,7 +31,7 @@ pub(crate) enum WaveformError {
 
 /// The envelope of the AIFF at `path`, whose layout is `layout` (parsed once by the caller):
 /// 150 entries a second, `ceil(frames * 150 / rate)` of them, peak plus the low, mid and high
-/// bands.
+/// bands, all of the mono sum (L+R)/2 as cdj-media 0.2.0 is calibrated on.
 pub(crate) fn envelope_of(path: &Path, layout: &AiffPcmLayout) -> Result<Envelope, WaveformError> {
     let channels = Channels::new(layout.channels()).ok_or(WaveformError::Params)?;
     let rate = SampleRate::new(layout.sample_rate()).ok_or(WaveformError::Params)?;
@@ -101,9 +101,14 @@ mod tests {
             [bands.low.len(), bands.mid.len(), bands.high.len()],
             [want; 3]
         );
-        // The tone has half scale.
+        // The tone has half scale; the stereo channels are phase shifted, so their mean is lower.
         let max = envelope.peak().iter().copied().fold(0.0, f32::max);
-        assert!((0.45..=0.51).contains(&max), "{max}");
+        let range = if channels == 1 {
+            0.45..=0.51
+        } else {
+            0.05..=0.51
+        };
+        assert!(range.contains(&max), "{max}");
     }
 
     #[rstest]
@@ -117,7 +122,8 @@ mod tests {
             AiffBuilder::new().bits(bits).rate(44_100).pcm(samples),
         );
         let envelope = envelope_of(&path, &layout).unwrap();
-        assert!(envelope.peak().iter().all(|p| *p == 0.5));
+        // The stick's envelope is of the mono sum (L+R)/2, as cdj-media 0.2.0 expects.
+        assert!(envelope.peak().iter().all(|p| (*p - 0.25).abs() < 1e-6));
     }
 
     #[test]

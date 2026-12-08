@@ -267,8 +267,6 @@ pub mod xml {
     pub enum TempoKind {
         /// No TEMPO.
         Absent,
-        /// Exactly the placeholder older MDMA exports wrote: carries no grid.
-        Placeholder,
         /// One anchor, or several that the first anchor's grid reproduces: the set
         /// collapses to a single grid within 5 ms of every anchor.
         Constant,
@@ -311,21 +309,6 @@ pub mod xml {
             self.0.len() == 1
         }
 
-        /// Exactly one anchor, at `Inizio` 0.000, on beat 1 of a 4/4 bar: the
-        /// placeholder that older MDMA exports wrote for every track with a BPM.
-        /// It carries no grid information. A real grid whose first beat is at 0 ms
-        /// in 4/4 is indistinguishable from it.
-        pub fn is_placeholder(&self) -> bool {
-            match self.0.as_slice() {
-                [a] => {
-                    a.inizio_seconds.abs() < 0.0005
-                        && a.beat_in_bar() == 1
-                        && a.beats_per_bar() == 4
-                }
-                _ => false,
-            }
-        }
-
         /// Classify the set. A multi-anchor set is [`TempoKind::Constant`] when every
         /// later anchor has the first anchor's `Bpm` (to 2 decimals; a missing `Bpm`
         /// reads as `average_bpm`) and `Metro`, sits within [`GRID_TOLERANCE_MS`] of
@@ -335,9 +318,6 @@ pub mod xml {
             let Some(first) = self.first() else {
                 return TempoKind::Absent;
             };
-            if self.is_placeholder() {
-                return TempoKind::Placeholder;
-            }
             let hundredths = |a: &TempoAnchor| {
                 a.bpm
                     .or(average_bpm)
@@ -710,7 +690,7 @@ pub mod xml {
             );
         }
 
-        // ── TempoSet: placeholder and classification ─────────────────────────────
+        // ── TempoSet: classification ─────────────────────────────────────────────
 
         fn at(inizio: f64, bpm: f32, metro: u8, battito: u8) -> TempoAnchor {
             TempoAnchor {
@@ -727,33 +707,28 @@ pub mod xml {
         }
 
         #[test]
-        fn the_export_placeholder_is_a_placeholder() {
+        fn a_single_anchor_at_zero_on_beat_one_is_a_real_grid() {
+            // Rekordbox is the source of truth for grids: 0.000, beat 1, 4/4 is a
+            // grid like any other (it used to be skipped as an old-export placeholder).
             let set = TempoSet::single(at(0.0, 128.0, 4, 1));
-            assert!(set.is_placeholder());
-            assert_eq!(set.classify(None), TempoKind::Placeholder);
+            assert_eq!(set.classify(None), TempoKind::Constant);
             // Missing Metro and Battito, and Battito 0, read as 4/4 and beat 1.
-            assert!(TempoSet::single(TempoAnchor::default()).is_placeholder());
-            assert!(TempoSet::single(at(0.0, 128.0, 4, 0)).is_placeholder());
+            assert_eq!(
+                TempoSet::single(at(0.0, 128.0, 4, 0)).classify(None),
+                TempoKind::Constant
+            );
         }
 
         #[test]
-        fn a_real_single_anchor_is_not_a_placeholder() {
+        fn a_real_single_anchor_is_constant() {
             let set = TempoSet::single(at(0.018, 128.0, 4, 1));
-            assert!(!set.is_placeholder());
             assert!(set.is_single());
             assert_eq!(set.classify(None), TempoKind::Constant);
         }
 
         #[test]
-        fn an_anchor_on_another_beat_or_meter_is_not_a_placeholder() {
-            assert!(!TempoSet::single(at(0.0, 128.0, 4, 2)).is_placeholder());
-            assert!(!TempoSet::single(at(0.0, 128.0, 3, 1)).is_placeholder());
-        }
-
-        #[test]
-        fn several_anchors_starting_at_zero_are_not_a_placeholder() {
+        fn several_anchors_starting_at_zero_are_constant_when_the_grid_reproduces_them() {
             let set = two(at(30.0, 120.0, 4, 1));
-            assert!(!set.is_placeholder());
             assert_eq!(set.classify(None), TempoKind::Constant);
         }
 
@@ -2104,7 +2079,7 @@ pub mod merge {
         pub sample_rate: Option<u32>,
         pub location: String,
         /// MDMA's stored beat grid as TEMPO; empty when MDMA has none (the existing
-        /// TEMPO of the track is then kept, unless it is a placeholder).
+        /// TEMPO of the track is then kept).
         pub tempo: TempoSet,
         /// The `Rating` to write: 0, 51, 102, 153, 204 or 255.
         pub rating: u32,
@@ -2240,17 +2215,9 @@ pub mod merge {
             .map(|t| (t.track_id, t.location.clone()))
             .collect();
 
-        // The existing XML is usually MDMA's own previous export, where older versions
-        // wrote a placeholder TEMPO for every track with a BPM. It carries no grid, so
-        // it is dropped here: neither the fallback below nor a pass-through copies it.
         let mut existing_tracks_by_location: HashMap<String, RekordboxTrack> = existing_tracks
             .into_iter()
-            .map(|mut t| {
-                if t.tempo.is_placeholder() {
-                    t.tempo = TempoSet::default();
-                }
-                (t.location.clone(), t)
-            })
+            .map(|t| (t.location.clone(), t))
             .collect();
 
         // Ordered locations: existing first, then new from refreshed.
@@ -2272,8 +2239,8 @@ pub mod merge {
             // by lowercased location.
             let track: RekordboxTrack =
                 if let Some(r) = refreshed_by_location.remove(&loc.to_lowercase()) {
-                    // MDMA owns the grid: its own wins; with none, the (non-placeholder)
-                    // TEMPO that rekordbox has for this track stays.
+                    // MDMA's own grid wins; with none, the TEMPO that rekordbox has for
+                    // this track stays.
                     let existing_tempo = existing_tracks_by_location
                         .remove(loc)
                         .map(|t| t.tempo)
@@ -2609,8 +2576,8 @@ pub mod merge {
             TempoSet::single(anchor(inizio_seconds))
         }
 
-        /// What older MDMA exports wrote for every track with a BPM.
-        fn placeholder() -> TempoSet {
+        /// A grid whose first beat is at 0.000, in 4/4.
+        fn zero_grid() -> TempoSet {
             TempoSet::single(TempoAnchor {
                 inizio_seconds: 0.0,
                 bpm: Some(128.0),
@@ -2654,24 +2621,23 @@ pub mod merge {
         }
 
         #[test]
-        fn merge_export_does_not_carry_an_existing_placeholder_forward() {
+        fn merge_export_carries_an_existing_grid_at_zero_forward() {
+            // 0.000, beat 1, 4/4 is a real grid (rekordbox is the source of truth).
             let mut existing_track = make_track(1, LOC_A);
-            existing_track.tempo = placeholder();
+            existing_track.tempo = zero_grid();
             let refreshed = make_refreshed("Track A", LOC_A);
             let lib = merge_export(
                 Some(make_library(vec![existing_track], vec![])),
                 vec![refreshed],
                 &[],
             );
-            assert!(lib.tracks[0].tempo.is_empty());
-            assert!(!lib.to_xml().contains("<TEMPO"));
+            assert_eq!(lib.tracks[0].tempo, zero_grid());
         }
 
         #[test]
-        fn merge_export_drops_a_placeholder_on_pass_through_too() {
-            // LOC_A is not refreshed: the track passes through, but not its placeholder.
+        fn merge_export_passes_a_grid_at_zero_through_too() {
             let mut untouched = make_track(1, LOC_A);
-            untouched.tempo = placeholder();
+            untouched.tempo = zero_grid();
             let mut real = make_track(2, LOC_B);
             real.tempo = set(0.018);
             let lib = merge_export(
@@ -2679,12 +2645,8 @@ pub mod merge {
                 vec![],
                 &[],
             );
-            assert!(lib.tracks[0].tempo.is_empty());
-            assert_eq!(
-                lib.tracks[1].tempo,
-                set(0.018),
-                "a real grid passes through"
-            );
+            assert_eq!(lib.tracks[0].tempo, zero_grid());
+            assert_eq!(lib.tracks[1].tempo, set(0.018));
         }
 
         #[test]

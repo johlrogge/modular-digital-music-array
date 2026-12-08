@@ -31,6 +31,8 @@ const DECIMALS: f32 = 10_000.0;
 /// What the JSON is, and which version of its layout.
 const FORMAT: &str = "mdma-waveform-envelope";
 const VERSION: u32 = 1;
+/// Peak and bands are of the mono sum (L+R)/2.
+const MIX: &str = "mono-sum";
 
 /// Directory to write the envelopes in (created if missing)
 #[derive(Debug, Clone, PartialEq, Eq, Arg)]
@@ -55,6 +57,9 @@ struct Analysis {
 struct WaveformFile {
     format: &'static str,
     version: u32,
+    /// Where `peak`, `low`, `mid` and `high` come from: always "mono-sum" (cdj-media's tools
+    /// refuse anything else). An extra field of version 1.
+    mix: &'static str,
     source: String,
     source_sha256: String,
     audio_hash: String,
@@ -90,6 +95,7 @@ impl WaveformFile {
         Self {
             format: FORMAT,
             version: VERSION,
+            mix: MIX,
             source: source.name,
             source_sha256: source.sha256,
             audio_hash: source.audio_hash,
@@ -200,16 +206,20 @@ fn output_name(path: &Path) -> String {
 /// Compute waveform envelopes for cdj-media
 ///
 /// Writes one `<name>.waveform.json` per file into --out: the peak of the audio in 150 entries
-/// per second (`peak`, the largest absolute sample over all channels, 0 to 1 with 1 at full
-/// scale), and the same peak after splitting each channel into `low` (below 200 Hz), `mid` (200
-/// Hz to 2.5 kHz) and `high` (above 2.5 kHz) with 2nd-order Butterworth filters, and `rms` (over
-/// every sample of every channel). Entry i covers frames floor(i*rate/150) up to
+/// per second (`peak`, the largest absolute sample of the mono sum, 0 to 1 with 1 at full
+/// scale), and the same peak after splitting it into `low` (below 200 Hz), `mid` (200 Hz to 2.5
+/// kHz) and `high` (above 2.5 kHz) with 2nd-order Butterworth filters, and `rms` (over every
+/// sample of every channel). Entry i covers frames floor(i*rate/150) up to
 /// floor((i+1)*rate/150); there are ceil(frames*150/rate) entries. Values are rounded to 4
 /// decimals. The JSON also carries its format and version, the source file name, the SHA-256 of
 /// its bytes, its AudioHash, the sample rate, channels and frames.
 ///
 /// Reads integer PCM AIFF/AIFF-C and FLAC. Local only: it needs no node. A file that fails is
 /// reported and the others are still done; the exit code is then 1.
+///
+/// `peak`, `low`, `mid` and `high` are computed from the mono sum, the mean of the channels
+/// ((L+R)/2), as rekordbox draws them and cdj-media 0.2.0 is calibrated on; `rms` is over every
+/// sample of every channel. The JSON's `mix` field says "mono-sum".
 ///
 /// # Examples
 ///
@@ -293,7 +303,7 @@ mod tests {
     #[test]
     fn a_24_bit_aiff_gets_its_envelope_with_the_source_and_its_hashes() {
         let dir = tempfile::tempdir().unwrap();
-        // R carries a 1 kHz sine at half scale, L is silent: the peak is R's.
+        // R carries a 1 kHz sine at half scale, L is silent.
         let input = tone_file(dir.path(), "Some Track.aiff", 24, 44_100);
         let out = dir.path().join("out");
         std::fs::create_dir(&out).unwrap();
@@ -304,6 +314,7 @@ mod tests {
         let json = read_json(&written);
         assert_eq!(json["format"], "mdma-waveform-envelope");
         assert_eq!(json["version"], 1);
+        assert_eq!(json["mix"], "mono-sum");
         assert_eq!(json["source"], "Some Track.aiff");
         let sha256 = audio_hash::content_hash(&input).unwrap();
         assert_eq!(json["source_sha256"], sha256.hex());
@@ -317,10 +328,11 @@ mod tests {
         for plane in ["peak", "low", "mid", "high", "rms"] {
             assert_eq!(json[plane].as_array().unwrap().len(), 150, "{plane}");
         }
+        // Mono sum: R at half scale, L silent, so the mean peaks at a quarter.
         let peak = json["peak"][100].as_f64().unwrap();
-        assert!((peak - 0.5).abs() < 0.01, "{peak}");
+        assert!((peak - 0.25).abs() < 0.01, "{peak}");
         let mid = json["mid"][100].as_f64().unwrap();
-        assert!(mid > 0.4, "{mid}");
+        assert!(mid > 0.2, "{mid}");
         // Half scale on one of two channels: sqrt(0.5 * 0.25 / 2) = 0.25.
         let rms = json["rms"][100].as_f64().unwrap();
         assert!((rms - 0.25).abs() < 0.02, "{rms}");
@@ -348,8 +360,9 @@ mod tests {
             let input = write(dir.path(), name, &builder);
             let analysis = analyse_path(&input).unwrap();
             assert_eq!(analysis.frames, 4410, "{name}");
+            // R at full scale and L silent: the mean peaks at half of the file's full scale.
             let peak = max_of(analysis.envelope.peak());
-            assert!(peak > 0.999 && peak <= 1.0, "{name}: {peak}");
+            assert!(peak > 0.499 && peak <= 0.5, "{name}: {peak}");
 
             // The same samples in a plain big-endian AIFF give the same envelope: this is
             // what proves the byte order (twos is big-endian, sowt little-endian).
@@ -429,6 +442,15 @@ mod tests {
             parses(&["waveform", "analyse", "--out", "dir", "a.aiff"]),
             ["waveform", "analyse"]
         );
+        // The mono sum is the only mix; the old flag is gone.
+        usage_error(&[
+            "waveform",
+            "analyse",
+            "--mono-sum",
+            "--out",
+            "dir",
+            "a.aiff",
+        ]);
         usage_error(&["waveform", "analyse", "a.aiff"]);
         usage_error(&["waveform"]);
     }

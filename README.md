@@ -230,8 +230,8 @@ mdma cdj stick friday-set --to /run/media/me/CDJ --replace
 - **Waveforms:** computed from the AIFF written to the stick (150 entries a second: peak and
   low, mid and high bands), which reads each file once more. `--no-waveforms` keeps them flat
   and is faster. A track whose analysis fails gets a flat waveform, and the summary says how many
-  tracks got a real one and how many fell back. The mapping is cdj-media 0.1.2's, calibrated
-  against rekordbox's own waveforms.
+  tracks got a real one and how many fell back. The mapping is cdj-media 0.2.0's, calibrated
+  against rekordbox's own waveforms on the mono sum (L+R)/2 of the channels.
 - **Tempo:** a track with a BPM but no beat grid still shows its BPM on the players; the summary
   counts those tracks.
 - **Artwork:** each track's cover is fetched from the node and put on the stick as a 240 by 240
@@ -424,9 +424,9 @@ mdma ping
 
 ```bash
 mdma self-update            # the version of the connected node
-mdma self-update --check    # only say: mdma 0.55.0 → 0.56.0
+mdma self-update --check    # only say: mdma 0.56.0 → 0.57.0
 mdma self-update --latest   # the latest release
-mdma self-update 0.56.0     # a given release
+mdma self-update 0.57.0     # a given release
 ```
 
 Without a node that answers, the latest release is used, and it says so. Already at the target version, it says so and exits 0. If the install directory is not writable (for example `/usr/local/bin`), it tells you to run `sudo mdma self-update <version>`; it never runs sudo itself. In `mdma-tui`, `U` (or `:update`) does the same: it leaves the screen, runs `mdma self-update`, waits for Enter and starts the TUI again.
@@ -474,7 +474,7 @@ Quick install is at the [top](#install). Every `vX.Y.Z` release publishes `mdma-
 
 ```bash
 # Install a specific release
-curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s v0.56.0
+curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s v0.57.0
 
 # Install to a user-writable location (no sudo), and remember your node
 curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s -- --prefix "$HOME/.local/bin" --node mynode
@@ -494,6 +494,16 @@ cp target/release/mdma /usr/local/bin/
 ---
 
 See [ROADMAP.md](ROADMAP.md) for detailed status and planned work.
+
+---
+
+## What's new in 0.57
+
+Use "Update all" on every node. After updating, update the CLI with `mdma self-update`.
+
+- **CDJ stick waveforms match rekordbox:** they are taken from the mono sum (L+R)/2, as rekordbox draws them (cdj-media 0.2.0). `mdma waveform analyse` now always writes mono-sum envelopes.
+- **Rekordbox is the master for beat grids:** the import takes rekordbox's grids, including grids at 0 ms, and lists every grid it changes or keeps (old to new, with the reason) and any conflict.
+- **Newer fact kinds are tolerated:** readers accept fact kinds from newer versions, and services can attach their own facts to the library.
 
 ---
 

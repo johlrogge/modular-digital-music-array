@@ -95,7 +95,7 @@ mod tests {
         bare_track, body_json, library_ok, send_post_json, test_app_with, FakeGateway,
     };
     use gateway_client::{GatewayRequest, GatewayResponse, LibraryRequest, LibraryResponse};
-    use library_ipc_client::{FactSource, ProtocolError};
+    use library_ipc_client::{FactSource, OpenMusicValue, ProtocolError};
     use serde_json::json;
     use std::collections::HashMap;
     use std::sync::Mutex;
@@ -151,7 +151,7 @@ mod tests {
                     request:
                         LibraryRequest::WriteFact {
                             hash,
-                            fact: MusicValue::Energy(level),
+                            fact: OpenMusicValue::Known(MusicValue::Energy(level)),
                             ..
                         },
                 } if fail_on.is_some_and(|c| hash.as_str() == full(c)) => {
@@ -163,7 +163,7 @@ mod tests {
                     request:
                         LibraryRequest::WriteFact {
                             hash,
-                            fact: MusicValue::Energy(level),
+                            fact: OpenMusicValue::Known(MusicValue::Energy(level)),
                             source,
                             ..
                         },
@@ -179,7 +179,7 @@ mod tests {
                     request:
                         LibraryRequest::RetractFact {
                             hash,
-                            fact: MusicValue::Energy(level),
+                            fact: OpenMusicValue::Known(MusicValue::Energy(level)),
                             source,
                             ..
                         },
@@ -232,7 +232,10 @@ mod tests {
         assert_eq!(sent.len(), 1);
         match &sent[0] {
             LibraryRequest::WriteFact { fact, source, .. } => {
-                assert_eq!(*fact, MusicValue::Energy(EnergyLevel::new(7).unwrap()));
+                assert_eq!(
+                    *fact,
+                    MusicValue::Energy(EnergyLevel::new(7).unwrap()).into()
+                );
                 let source = source.as_ref().expect("the writer states its source");
                 assert!(source.same_source(&user_fact_source("any")));
             }

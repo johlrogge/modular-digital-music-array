@@ -56,7 +56,9 @@ type Outcome = (
 struct JobContext {
     path: PathBuf,
     writer: Option<music_facts::FactSource>,
-    facts: Vec<MusicValue>,
+    /// Open: a service's own kinds wait with the job (ADR-053 §6). A sidecar written
+    /// before them holds known values, which decode as before.
+    facts: Vec<music_facts::OpenMusicValue>,
 }
 
 #[cfg(test)]
@@ -133,7 +135,7 @@ pub(super) struct Job {
     path: PathBuf,
     /// The client of the ingest request, and the facts it states (as in `IngestFile`).
     writer: Option<music_facts::FactSource>,
-    facts: Vec<MusicValue>,
+    facts: Vec<music_facts::OpenMusicValue>,
     /// Failures so far.
     attempt: u32,
     /// Not before this, for a job waiting to retry.
@@ -145,7 +147,7 @@ impl Job {
     pub(super) fn new(
         path: PathBuf,
         writer: Option<music_facts::FactSource>,
-        facts: Vec<MusicValue>,
+        facts: Vec<music_facts::OpenMusicValue>,
     ) -> Self {
         Self {
             path,

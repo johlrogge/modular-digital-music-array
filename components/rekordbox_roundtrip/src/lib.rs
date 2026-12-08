@@ -6,8 +6,8 @@
 //! - [`build_hash_to_location`] — map content hashes to export location URIs (three hash forms)
 //! - [`location_to_hash`] — reverse map: location URI → full content hash
 //! - [`grid_from_tempo`] — convert a Rekordbox [`TempoAnchor`] + BPM to a [`MusicValue::BeatGrid`]
-//! - [`tempo_from_grid`] — the inverse, used by the export (the placeholder and
-//!   variable-tempo checks live on `rekordbox_xml::xml::TempoSet`)
+//! - [`tempo_from_grid`] — the inverse, used by the export (the variable-tempo
+//!   check lives on `rekordbox_xml::xml::TempoSet`)
 //! - [`cues_from_position_marks`] — convert Rekordbox [`PositionMark`]s to [`MusicValue::MemoryCue`] facts
 //! - [`position_marks_from_cues`] — exact inverse of `cues_from_position_marks`
 //! - [`Stars`] and [`decide`] — Rekordbox `Rating` ↔ energy, and the three-way merge of
@@ -625,17 +625,22 @@ mod tests {
                 beats_per_bar: 4
             })
         );
-        let set = rekordbox_xml::xml::TempoSet::single(tempo_from_grid(18, bpm, 4));
-        assert!(!set.is_placeholder());
     }
 
     #[test]
-    fn a_grid_at_zero_ms_looks_like_a_placeholder() {
-        // The known limit of the placeholder rule: a real grid whose first beat is
-        // at 0 ms, in 4/4, is skipped by the import. Joakim accepted this.
+    fn a_grid_at_zero_ms_is_a_real_grid() {
+        // Rekordbox is the source of truth for grids: 0.000, beat 1, 4/4 is imported
+        // like any other grid (it used to be skipped as an old-export placeholder).
         let bpm = Bpm::from_f32(128.0).unwrap();
-        let set = rekordbox_xml::xml::TempoSet::single(tempo_from_grid(0, bpm, 4));
-        assert!(set.is_placeholder());
+        let anchor = tempo_from_grid(0, bpm, 4);
+        assert_eq!(
+            grid_from_tempo(&anchor, None),
+            Some(MusicValue::BeatGrid {
+                first_beat_ms: 0,
+                bpm,
+                beats_per_bar: 4
+            })
+        );
     }
 
     #[test]
@@ -664,6 +669,14 @@ mod tests {
                 "battito {battito}"
             );
         }
+    }
+
+    #[test]
+    fn battito_2_at_0_491_s_moves_to_the_downbeat_at_1966_ms() {
+        // Unchanged by the grid-truth rule: beat 2 of a 122 BPM bar, three beats
+        // (0.4918 s each) before the next downbeat.
+        let anchor = tempo(0.491, Some(122.0), Some(4), Some(2));
+        assert_eq!(first_beat_ms_of(grid_from_tempo(&anchor, None)), 1_966);
     }
 
     #[test]

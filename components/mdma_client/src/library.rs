@@ -207,7 +207,7 @@ impl LibraryBackend {
                     path: path.clone(),
                     source: None,
                     writer: Some(writer.clone()),
-                    facts,
+                    facts: facts.into_iter().map(Into::into).collect(),
                 })?)
             }
         }
@@ -390,7 +390,7 @@ impl LibraryBackend {
     ) -> Result<(), ClientError> {
         interpret_fact_written(self.request(&LibraryRequest::WriteFact {
             hash: hash.clone(),
-            fact,
+            fact: fact.into(),
             source: Some(source.clone()),
             layer: LayerName::default(),
         })?)
@@ -406,7 +406,7 @@ impl LibraryBackend {
     ) -> Result<bool, ClientError> {
         interpret_fact_retracted(self.request(&LibraryRequest::RetractFact {
             hash: hash.clone(),
-            fact,
+            fact: fact.into(),
             source: Some(source.clone()),
             layer: LayerName::default(),
         })?)

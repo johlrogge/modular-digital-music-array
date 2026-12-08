@@ -752,6 +752,34 @@ fn layer_error(layer: LayerName, e: acid_client::LogError) -> ProtocolError {
     }
 }
 
+/// `facts` as open facts: a known value is `Known`, and serializes as it always did.
+fn open_facts(
+    facts: &[(MusicValue, music_facts::FactSource)],
+) -> Vec<(music_facts::OpenMusicValue, music_facts::FactSource)> {
+    facts
+        .iter()
+        .map(|(value, source)| (value.clone().into(), source.clone()))
+        .collect()
+}
+
+/// The write rule for a fact value written into `layer` (ADR-053 §6): the protocol's
+/// `admit_open_fact`, and a `Service` wrapper never goes in the owned log, whose service
+/// kinds are dotted tags (the wrapper is the shape of the layer logs, ADR-035).
+fn admit_fact_in(
+    layer: LayerName,
+    fact: &music_facts::OpenMusicValue,
+) -> Result<(), ProtocolError> {
+    library_ipc_protocol::admit_open_fact(fact)?;
+    match fact {
+        music_facts::OpenMusicValue::Unknown(unknown)
+            if layer.is_library() && music_facts::FactTag::is_service_wrapper(unknown) =>
+        {
+            Err(ProtocolError::ServiceFactsToOwnedLayer)
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Wrap an ACID client failure as a protocol-level internal error.
 fn acid_error(e: acid_client::ClientError) -> ProtocolError {
     ProtocolError::Internal {
@@ -1949,9 +1977,8 @@ impl LibraryService {
         hash: &ContentHash,
         facts: &[(MusicValue, music_facts::FactSource)],
     ) -> Result<usize, acid_client::ClientError> {
-        let written = client.write_music_facts(hash, facts)?;
-        self.catch_up_after_write_with(client);
-        Ok(written)
+        // The one write: a known value is the open value it serializes as.
+        Ok(self.write_open_and_project_with(client, hash, &open_facts(facts))?)
     }
 
     /// Batch form of [`write_and_project_with`](Self::write_and_project_with): `f`
@@ -1994,9 +2021,7 @@ impl LibraryService {
         hash: &ContentHash,
         facts: &[(MusicValue, music_facts::FactSource)],
     ) -> Result<usize, acid_client::ClientError> {
-        let retracted = client.retract_music_facts(hash, facts)?;
-        self.catch_up_after_write_with(client);
-        Ok(retracted)
+        Ok(self.retract_open_and_project_with(client, hash, &open_facts(facts))?)
     }
 
     /// [`write_and_project_with`](Self::write_and_project_with) for facts whose attribute
@@ -2009,7 +2034,7 @@ impl LibraryService {
     ) -> Result<usize, acid_client::LogError> {
         let written = client
             .log(&LogName::library())
-            .write_open_facts(hash, facts)?;
+            .write_values(hash.as_str(), facts)?;
         self.catch_up_after_write_with(client);
         Ok(written)
     }
@@ -2024,7 +2049,7 @@ impl LibraryService {
     ) -> Result<usize, acid_client::LogError> {
         let retracted = client
             .log(&LogName::library())
-            .retract_open_facts(hash, facts)?;
+            .retract_values(hash.as_str(), facts)?;
         self.catch_up_after_write_with(client);
         Ok(retracted)
     }
@@ -2119,6 +2144,13 @@ impl LibraryService {
                     return LibraryResponse::IngestResult(IngestResult::Failure {
                         message: "IngestFile carries facts but no writer to state them".to_string(),
                     });
+                }
+                // Refused before anything is ingested (ADR-053 §6).
+                if let Err(e) = facts
+                    .iter()
+                    .try_for_each(|fact| admit_fact_in(LayerName::Library, fact))
+                {
+                    return LibraryResponse::Error(e);
                 }
                 let result = self.ingest_inbox_file(&path, writer.as_ref(), &facts);
                 LibraryResponse::IngestResult(result)
@@ -2497,7 +2529,7 @@ impl LibraryService {
         &self,
         layer: LayerName,
         key: &ContentHash,
-        fact: &MusicValue,
+        fact: &music_facts::OpenMusicValue,
         source: &music_facts::FactSource,
     ) -> Result<bool, ProtocolError> {
         let lines = self
@@ -2505,7 +2537,7 @@ impl LibraryService {
             .log(&log_of(layer))
             .read_entity(key.as_str())
             .map_err(|e| layer_error(layer, e))?;
-        Ok(dedup::live_facts(&lines)
+        Ok(dedup::live_open_facts(&lines)
             .iter()
             .any(|f| retract_matches(&f.value, &f.source, fact, source)))
     }
@@ -2514,7 +2546,7 @@ impl LibraryService {
     ///
     /// Only the owned layer has an index, so only there is a (partial) hash
     /// resolved against it. In every other layer the key is used as given. This
-    /// and [`append_in`](Self::append_in) are where the owned layer differs from
+    /// and [`append_open_in`](Self::append_open_in) are where the owned layer differs from
     /// the others; everything else treats all layers alike.
     fn key_in(&self, layer: LayerName, hash: &ContentHash) -> Result<ContentHash, ProtocolError> {
         match layer {
@@ -2523,37 +2555,36 @@ impl LibraryService {
         }
     }
 
-    /// Append `facts` of `key` to the log of `layer`. An owned append is also
-    /// projected into the index (read-your-writes); any other layer's log has no
-    /// fold yet, and the owned log and its index are left alone.
-    fn append_in(
+    /// Append `facts` of `key` to the log of `layer`, known or not: a known value
+    /// serializes as it always did, an unknown one as the JSON it was sent as. An owned
+    /// append is followed by a catch-up of the index (read-your-writes; the index holds
+    /// the known values, so an unknown fact changes nothing in it); any other layer's log
+    /// has no fold yet, and the owned log and its index are left alone.
+    fn append_open_in(
         &self,
         layer: LayerName,
         key: &ContentHash,
-        facts: &[(MusicValue, music_facts::FactSource)],
+        facts: &[(music_facts::OpenMusicValue, music_facts::FactSource)],
         op: Op,
     ) -> Result<usize, ProtocolError> {
-        let appended = match (layer, op) {
-            (LayerName::Library, Op::Assert) => self
-                .write_and_project(key, facts)
-                .map_err(acid_client::LogError::from),
-            (LayerName::Library, Op::Retract) => self
-                .retract_and_project(key, facts)
-                .map_err(acid_client::LogError::from),
-            (other, Op::Assert) => self
-                .acid_client
+        let client = &self.acid_client;
+        match (layer, op) {
+            (LayerName::Library, Op::Assert) => {
+                self.write_open_and_project_with(client, key, facts)
+            }
+            (LayerName::Library, Op::Retract) => {
+                self.retract_open_and_project_with(client, key, facts)
+            }
+            (other, Op::Assert) => client.log(&log_of(other)).write_values(key.as_str(), facts),
+            (other, Op::Retract) => client
                 .log(&log_of(other))
-                .write_music_facts(key, facts),
-            (other, Op::Retract) => self
-                .acid_client
-                .log(&log_of(other))
-                .retract_music_facts(key, facts),
-        };
-        appended.map_err(|e| layer_error(layer, e))
+                .retract_values(key.as_str(), facts),
+        }
+        .map_err(|e| layer_error(layer, e))
     }
 
     /// Append service facts about `subject` to the log of `layer`, in one ACID
-    /// batch. The sibling of [`append_in`](Self::append_in) for facts the library
+    /// batch. The sibling of [`append_open_in`](Self::append_open_in) for facts the library
     /// never interprets (ADR-035 §2), so it has only the non-owned arm: the owned
     /// layer's facts are typed and folded into the index, and a service's opaque
     /// ones have no place there (ADR-038 §4). A recording's facts belong in the
@@ -2574,7 +2605,7 @@ impl LibraryService {
         let batch: Vec<_> = facts.into_iter().map(|f| (f, source.clone())).collect();
         self.acid_client
             .log(&log_of(layer))
-            .write_service_facts(subject, &batch)
+            .write_values(&subject.entity(), &batch)
             .map_err(|e| layer_error(layer, e))
     }
 
@@ -2627,11 +2658,14 @@ impl LibraryService {
         &self,
         layer: LayerName,
         hash: &ContentHash,
-        fact: MusicValue,
+        fact: music_facts::OpenMusicValue,
         source: music_facts::FactSource,
     ) -> Result<(), ProtocolError> {
+        // Refused before anything is resolved or written (ADR-053 §6): a bad kind is
+        // refused as such, whatever the hash.
+        admit_fact_in(layer, &fact)?;
         let key = self.key_in(layer, hash)?;
-        self.append_in(layer, &key, &[(fact, source)], Op::Assert)
+        self.append_open_in(layer, &key, &[(fact, source)], Op::Assert)
             .map(drop)
     }
 
@@ -2641,14 +2675,15 @@ impl LibraryService {
         &self,
         layer: LayerName,
         hash: &ContentHash,
-        fact: MusicValue,
+        fact: music_facts::OpenMusicValue,
         source: music_facts::FactSource,
     ) -> Result<bool, ProtocolError> {
+        admit_fact_in(layer, &fact)?;
         let key = self.key_in(layer, hash)?;
         if !self.has_live_assertion(layer, &key, &fact, &source)? {
             return Ok(false);
         }
-        self.append_in(layer, &key, &[(fact, source)], Op::Retract)
+        self.append_open_in(layer, &key, &[(fact, source)], Op::Retract)
             .map(|_| true)
     }
 
@@ -3710,7 +3745,7 @@ impl LibraryService {
         &self,
         inbox_path: &InboxPath,
         writer: Option<&music_facts::FactSource>,
-        facts: &[MusicValue],
+        facts: &[music_facts::OpenMusicValue],
     ) -> IngestResult {
         let path = match self.checked_inbox_file(inbox_path) {
             Ok(path) => path,
@@ -3790,7 +3825,7 @@ impl LibraryService {
         &self,
         path: &Path,
         writer: Option<&music_facts::FactSource>,
-        facts: &[MusicValue],
+        facts: &[music_facts::OpenMusicValue],
     ) -> Result<ContentHash, ServiceError> {
         match self.ingest_file_reporting(path, writer, facts)? {
             IngestOutcome::Stored { hash, .. } => Ok(hash),
@@ -3808,7 +3843,7 @@ impl LibraryService {
         &self,
         path: &Path,
         writer: Option<&music_facts::FactSource>,
-        facts: &[MusicValue],
+        facts: &[music_facts::OpenMusicValue],
     ) -> Result<IngestOutcome, ServiceError> {
         if !path.exists() {
             return Err(ServiceError::Io(std::io::Error::new(
@@ -3863,8 +3898,8 @@ impl LibraryService {
     fn client_provenance(
         &self,
         writer: Option<&music_facts::FactSource>,
-        facts: &[MusicValue],
-    ) -> Vec<(MusicValue, music_facts::FactSource)> {
+        facts: &[music_facts::OpenMusicValue],
+    ) -> Vec<(music_facts::OpenMusicValue, music_facts::FactSource)> {
         let content = writer.cloned().unwrap_or_else(|| self.sources.scan.clone());
         facts.iter().map(|f| (f.clone(), content.clone())).collect()
     }
@@ -3892,7 +3927,7 @@ impl LibraryService {
         validated: crate::pipeline::ValidatedAudio,
         entity: &ContentHash,
         writer: Option<&music_facts::FactSource>,
-        provenance: Vec<(MusicValue, music_facts::FactSource)>,
+        provenance: Vec<(music_facts::OpenMusicValue, music_facts::FactSource)>,
     ) -> (ContentHash, bool) {
         let path = validated.path.clone();
         let content_hash = validated.content_hash.clone();
@@ -3950,6 +3985,24 @@ impl LibraryService {
             return (entity.clone(), false);
         };
 
+        // A service kind follows the union rule: it is added when no equal JSON value
+        // from the same source is live on the entity. The live facts are read only
+        // when the request carries one.
+        let held: Vec<_> = if new_facts
+            .iter()
+            .any(|(v, _)| matches!(v, music_facts::OpenMusicValue::Unknown(_)))
+        {
+            match client.read_entity(entity.as_str()) {
+                Ok(lines) => dedup::live_open_facts(&lines),
+                Err(e) => {
+                    tracing::warn!(error = %e, "Could not read a duplicate's facts; nothing written");
+                    return (entity.clone(), false);
+                }
+            }
+        } else {
+            Vec::new()
+        };
+
         // Keep only the facts the track does not hold yet: an ItemId it lacks,
         // a Source only if it has none, a client fact only if no equal value from
         // the same source is live, and a tag fact only if its attribute has no
@@ -3971,15 +4024,22 @@ impl LibraryService {
             match target {
                 Some(t) => {
                     new_facts.retain(|(v, s)| match v {
-                        MusicValue::ItemId(id) => !t.item_ids().any(|held| held == id.as_str()),
-                        MusicValue::Source(_) => t.source.is_none(),
-                        _ => !t.is_live_from(v, s),
+                        music_facts::OpenMusicValue::Known(MusicValue::ItemId(id)) => {
+                            !t.item_ids().any(|held| held == id.as_str())
+                        }
+                        music_facts::OpenMusicValue::Known(MusicValue::Source(_)) => {
+                            t.source.is_none()
+                        }
+                        music_facts::OpenMusicValue::Known(v) => !t.is_live_from(v, s),
+                        unknown => !held
+                            .iter()
+                            .any(|f| retract_matches(&f.value, &f.source, unknown, s)),
                     });
                     tag_facts.retain(|(v, _)| !t.has_live_attribute(v));
-                    new_facts.extend(tag_facts);
-                    new_facts
-                        .iter()
-                        .any(|(v, _)| matches!(v, MusicValue::ItemId(_)))
+                    new_facts.extend(tag_facts.into_iter().map(|(v, s)| (v.into(), s)));
+                    new_facts.iter().any(|(v, _)| {
+                        matches!(v, music_facts::OpenMusicValue::Known(MusicValue::ItemId(_)))
+                    })
                 }
                 None => {
                     new_facts.clear();
@@ -3990,7 +4050,7 @@ impl LibraryService {
         let entity = &entity;
         if !new_facts.is_empty()
             && self
-                .write_and_project_with(client, entity, &new_facts)
+                .write_open_and_project_with(client, entity, &new_facts)
                 .is_ok()
         {
             tracing::info!(
@@ -4011,7 +4071,7 @@ impl LibraryService {
         client: &AcidClient,
         validated: crate::pipeline::ValidatedAudio,
         writer: Option<&music_facts::FactSource>,
-        facts: &[MusicValue],
+        facts: &[music_facts::OpenMusicValue],
     ) -> Result<(ContentHash, Vec<library_ingestion::IngestWarning>), ServiceError> {
         let content_source = writer.cloned().unwrap_or_else(|| self.sources.scan.clone());
         // Stage 3: Extract metadata
@@ -4034,7 +4094,7 @@ impl LibraryService {
         client: &AcidClient,
         extracted: crate::pipeline::ExtractedTrack,
         extra: Vec<(MusicValue, music_facts::FactSource)>,
-        provenance: Vec<(MusicValue, music_facts::FactSource)>,
+        provenance: Vec<(music_facts::OpenMusicValue, music_facts::FactSource)>,
     ) -> Result<(ContentHash, Vec<library_ingestion::IngestWarning>), ServiceError> {
         let content_hash = extracted.content_hash.clone();
         let mut facts = extracted.facts.clone();
@@ -4066,7 +4126,13 @@ impl LibraryService {
         );
         facts.extend(extra);
 
-        // Add the client's provenance facts
+        // The client's provenance facts, a service's own kinds among them (ADR-053 §6):
+        // in the same batch as everything else, so a crash leaves the track with all of
+        // its facts or with none.
+        let mut facts: Vec<(music_facts::OpenMusicValue, music_facts::FactSource)> = facts
+            .into_iter()
+            .map(|(value, source)| (value.into(), source))
+            .collect();
         facts.extend(provenance);
 
         // Write facts via the fact store and project them through the single stream
@@ -4076,7 +4142,8 @@ impl LibraryService {
         //
         // blob_path is derived from the FilePath fact via blob_path_for — always
         // RELATIVE (blobs/<2ch>/<hash>.<ext>), identical to every other projection.
-        self.write_and_project_with(client, &content_hash, &facts)?;
+        self.write_open_and_project_with(client, &content_hash, &facts)
+            .map_err(acid_client::ClientError::from)?;
         Ok((content_hash, warnings))
     }
 }
@@ -6257,10 +6324,10 @@ mod tests {
     }
 
     /// The provenance facts a client states about the file it ingests.
-    fn client_facts() -> Vec<MusicValue> {
+    fn client_facts() -> Vec<music_facts::OpenMusicValue> {
         vec![
-            MusicValue::Source("test-client".to_string()),
-            MusicValue::ItemId("p42".to_string()),
+            MusicValue::Source("test-client".to_string()).into(),
+            MusicValue::ItemId("p42".to_string()).into(),
         ]
     }
 
@@ -6614,7 +6681,7 @@ mod tests {
         let stated = FactSource::new("test-client", "7.7.7", "Client");
         let resp = service.handle_request(LibraryRequest::WriteFact {
             hash: hash.clone(),
-            fact: MusicValue::ItemId("p77".to_string()),
+            fact: MusicValue::ItemId("p77".to_string()).into(),
             source: Some(stated.clone()),
             layer: LayerName::Library,
         });
@@ -6632,7 +6699,7 @@ mod tests {
         seed_track(&service, &hash, "Plain");
         service.handle_request(LibraryRequest::WriteFact {
             hash: hash.clone(),
-            fact: MusicValue::ItemId("p78".to_string()),
+            fact: MusicValue::ItemId("p78".to_string()).into(),
             source: None,
             layer: LayerName::Library,
         });
@@ -6640,6 +6707,429 @@ mod tests {
         let source = live_item_id_source(&service, &hash).expect("ItemId is live");
         assert_eq!(source.tool, "mdma");
         assert_eq!(source.origin.kind, "User");
+    }
+
+    // ---- fact kinds the library does not know (ADR-053 §6) -----------------------
+
+    fn open_fact(json: &str) -> music_facts::OpenMusicValue {
+        serde_json::from_str(json).unwrap()
+    }
+
+    fn write_open(service: &LibraryService, hash: &ContentHash, json: &str) -> LibraryResponse {
+        service.handle_request(LibraryRequest::WriteFact {
+            hash: hash.clone(),
+            fact: open_fact(json),
+            source: Some(client_source()),
+            layer: LayerName::Library,
+        })
+    }
+
+    fn retract_open(service: &LibraryService, hash: &ContentHash, json: &str) -> LibraryResponse {
+        service.handle_request(LibraryRequest::RetractFact {
+            hash: hash.clone(),
+            fact: open_fact(json),
+            source: Some(client_source()),
+            layer: LayerName::Library,
+        })
+    }
+
+    const SERVICE_FACT: &str = r#"{"t":"recordings.take","v":{"n":1,"tags":["a"]}}"#;
+
+    #[test]
+    fn a_dotted_service_kind_is_written_stored_and_retracted() {
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let hash = ContentHash::new("sha256:service_kind_01");
+        seed_track(&service, &hash, "Service");
+
+        let track_before = serde_json::to_value(service.get_track(&hash).unwrap()).unwrap();
+        let (tracks_before, facts_before) = (service.tracks_count(), service.facts_count());
+        let resp = write_open(&service, &hash, SERVICE_FACT);
+        assert!(matches!(resp, LibraryResponse::FactWritten), "{resp:?}");
+        // Not projected: the index, the fact counts and the track as clients see it are
+        // as they were.
+        assert_eq!(
+            serde_json::to_value(service.get_track(&hash).unwrap()).unwrap(),
+            track_before
+        );
+        assert_eq!(
+            (service.tracks_count(), service.facts_count()),
+            (tracks_before, facts_before)
+        );
+
+        let lines = service.acid_client.read_entity(hash.as_str()).unwrap();
+        let live = dedup::live_open_facts(&lines);
+        let stored = live
+            .iter()
+            .find(|f| music_facts::FactTag::of(&f.value) != music_facts::FactTag::Library)
+            .expect("the service fact is live");
+        assert_eq!(stored.value, open_fact(SERVICE_FACT));
+        assert_eq!(stored.source, client_source());
+        // The track index holds known values only: the track is still there, unchanged.
+        assert_eq!(service.tracks_count(), 1);
+
+        let resp = retract_open(&service, &hash, SERVICE_FACT);
+        assert!(matches!(resp, LibraryResponse::FactRetracted), "{resp:?}");
+        let lines = service.acid_client.read_entity(hash.as_str()).unwrap();
+        assert!(dedup::live_open_facts(&lines)
+            .iter()
+            .all(|f| music_facts::FactTag::of(&f.value) == music_facts::FactTag::Library));
+        let again = retract_open(&service, &hash, SERVICE_FACT);
+        assert!(
+            matches!(again, LibraryResponse::NothingToRetract),
+            "{again:?}"
+        );
+    }
+
+    /// A refused write or retract leaves the entity's log as it was.
+    fn assert_refused_and_nothing_stored(
+        service: &LibraryService,
+        hash: &ContentHash,
+        refuse: impl Fn(&LibraryResponse) -> bool,
+        json: &str,
+    ) {
+        let before = service.acid_client.read_entity(hash.as_str()).unwrap();
+        for resp in [
+            write_open(service, hash, json),
+            retract_open(service, hash, json),
+        ] {
+            assert!(refuse(&resp), "{resp:?}");
+        }
+        assert_eq!(
+            service.acid_client.read_entity(hash.as_str()).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn an_undotted_unknown_kind_is_refused_with_unknown_fact_kind_and_nothing_is_stored() {
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let hash = ContentHash::new("sha256:service_kind_02");
+        seed_track(&service, &hash, "Newer");
+        assert_refused_and_nothing_stored(
+            &service,
+            &hash,
+            |r| {
+                matches!(
+                    r,
+                    LibraryResponse::Error(ProtocolError::UnknownFactKind { kind })
+                        if kind == "FileTag"
+                )
+            },
+            r#"{"t":"FileTag","v":{"x":1}}"#,
+        );
+    }
+
+    #[test]
+    fn a_malformed_kind_is_refused_as_invalid_input_and_nothing_is_stored() {
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let hash = ContentHash::new("sha256:service_kind_03");
+        seed_track(&service, &hash, "Malformed");
+        for json in [
+            r#"{"t":"a.b.c.","v":1}"#,
+            r#"{"t":"Service","v":{"k":"nodot","v":1}}"#,
+        ] {
+            assert_refused_and_nothing_stored(
+                &service,
+                &hash,
+                |r| matches!(r, LibraryResponse::Error(ProtocolError::InvalidFact { .. })),
+                json,
+            );
+        }
+    }
+
+    #[test]
+    fn a_service_value_over_64_kib_is_refused_and_nothing_is_stored() {
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let hash = ContentHash::new("sha256:service_kind_04");
+        seed_track(&service, &hash, "Big");
+        let big = serde_json::json!({"t": "recordings.take", "v": "x".repeat(64 * 1024)});
+        assert_refused_and_nothing_stored(
+            &service,
+            &hash,
+            |r| matches!(r, LibraryResponse::Error(ProtocolError::InvalidFact { .. })),
+            &big.to_string(),
+        );
+    }
+
+    // ---- service kinds in IngestFile (ADR-053 §6) --------------------------------
+
+    const TAKE_FACT: &str = r#"{"t":"recordings.take","v":{"n":1}}"#;
+    const OTHER_FACT: &str = r#"{"t":"recordings.cue","v":{"at":12}}"#;
+
+    /// Ingest a FLAC of `seed` as the client, with `facts` (known values and service kinds).
+    fn ingest_flac_with(
+        service: &LibraryService,
+        seed: i16,
+        facts: &[music_facts::OpenMusicValue],
+    ) -> ContentHash {
+        let inbox = service.music_dir.join("inbox");
+        std::fs::create_dir_all(&inbox).unwrap();
+        let path = inbox.join(format!("{seed}.flac"));
+        write_test_flac(&path, seed);
+        service
+            .ingest_file_internal(&path, Some(&client_source()), facts)
+            .unwrap()
+    }
+
+    fn live_service_facts(
+        service: &LibraryService,
+        hash: &ContentHash,
+    ) -> Vec<dedup::LiveFact<music_facts::OpenMusicValue>> {
+        let lines = service.acid_client.read_entity(hash.as_str()).unwrap();
+        dedup::live_open_facts(&lines)
+            .into_iter()
+            .filter(|f| music_facts::FactTag::of(&f.value) != music_facts::FactTag::Library)
+            .collect()
+    }
+
+    fn entity_line_count(service: &LibraryService, hash: &ContentHash) -> usize {
+        service
+            .acid_client
+            .read_entity(hash.as_str())
+            .unwrap()
+            .len()
+    }
+
+    #[test]
+    fn an_ingest_stores_a_service_fact_in_the_same_batch_as_the_track() {
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let mut facts = client_facts();
+        facts.push(open_fact(TAKE_FACT));
+        let hash = ingest_flac_with(&service, 11, &facts);
+
+        let lines = service.acid_client.read_entity(hash.as_str()).unwrap();
+        let live = dedup::live_open_facts(&lines);
+        let stored = live
+            .iter()
+            .find(|f| f.value == open_fact(TAKE_FACT))
+            .expect("the service fact is live");
+        assert_eq!(stored.source, client_source());
+        // One ACID write stamps all of its lines alike: the service fact is in the write
+        // that stored the track's file path and the client's ItemId.
+        let stamp_of = |is: fn(&MusicValue) -> bool| {
+            live.iter()
+                .find(|f| matches!(&f.value, music_facts::OpenMusicValue::Known(v) if is(v)))
+                .map(|f| f.timestamp)
+                .expect("the fact is live")
+        };
+        assert_eq!(
+            stored.timestamp,
+            stamp_of(|v| matches!(v, MusicValue::FilePath(_)))
+        );
+        assert_eq!(
+            stored.timestamp,
+            stamp_of(|v| matches!(v, MusicValue::ItemId(_)))
+        );
+        assert_eq!(service.tracks_count(), 1);
+    }
+
+    #[test]
+    fn an_ingest_of_an_undotted_unknown_kind_is_refused_and_nothing_is_ingested() {
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let inbox = service.music_dir.join("inbox");
+        std::fs::create_dir_all(&inbox).unwrap();
+        let path = inbox.join("refused.flac");
+        write_test_flac(&path, 12);
+        let resp = service.handle_request(LibraryRequest::IngestFile {
+            path: InboxPath::new("refused.flac").unwrap(),
+            source: None,
+            writer: Some(client_source()),
+            facts: vec![open_fact(TAKE_FACT), open_fact(r#"{"t":"FileTag","v":1}"#)],
+        });
+        assert!(
+            matches!(
+                resp,
+                LibraryResponse::Error(ProtocolError::UnknownFactKind { ref kind }) if kind == "FileTag"
+            ),
+            "{resp:?}"
+        );
+        assert!(path.exists(), "the file stays in the inbox");
+        assert_eq!(service.tracks_count(), 0);
+        assert!(!service
+            .acid_client
+            .read_stream(None, 100)
+            .unwrap()
+            .lines
+            .iter()
+            .any(|l| l.contains("recordings.take")));
+    }
+
+    #[test]
+    fn a_duplicate_ingest_adds_a_missing_service_fact_once() {
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let mut facts = client_facts();
+        facts.push(open_fact(TAKE_FACT));
+        let hash = ingest_flac_with(&service, 13, &facts);
+        let lines_after_first = entity_line_count(&service, &hash);
+
+        // The same ingest again: every fact is held, nothing is written.
+        assert_eq!(ingest_flac_with(&service, 13, &facts), hash);
+        assert_eq!(entity_line_count(&service, &hash), lines_after_first);
+
+        // With one more service fact: only that one is added, and only once.
+        facts.push(open_fact(OTHER_FACT));
+        assert_eq!(ingest_flac_with(&service, 13, &facts), hash);
+        assert_eq!(entity_line_count(&service, &hash), lines_after_first + 1);
+        assert_eq!(ingest_flac_with(&service, 13, &facts), hash);
+        assert_eq!(entity_line_count(&service, &hash), lines_after_first + 1);
+        let held: Vec<_> = live_service_facts(&service, &hash)
+            .into_iter()
+            .map(|f| f.value)
+            .collect();
+        assert_eq!(held, vec![open_fact(TAKE_FACT), open_fact(OTHER_FACT)]);
+    }
+
+    #[test]
+    fn a_service_kind_is_stored_in_a_named_layer_too() {
+        let (service, _metadata_dir, _acid, addrs) = make_empty_service_with_addrs();
+        let owned = ContentHash::new("sha256:owned_for_service_kind");
+        seed_track(&service, &owned, "Owned");
+        let owned_before = owned_stream(&addrs);
+        let hash = ContentHash::new("sha256:service_kind_05");
+        let resp = service.handle_request(LibraryRequest::WriteFact {
+            hash: hash.clone(),
+            fact: open_fact(SERVICE_FACT),
+            source: Some(client_source()),
+            layer: LayerName::Recordings,
+        });
+        assert!(matches!(resp, LibraryResponse::FactWritten), "{resp:?}");
+        // The fact is in the recordings log, as sent; the owned log is as it was.
+        let recordings = service
+            .acid_client
+            .log(&log_of(LayerName::Recordings))
+            .read_entity(hash.as_str())
+            .unwrap();
+        let live = dedup::live_open_facts(&recordings);
+        assert_eq!(live.len(), 1, "{recordings:?}");
+        assert_eq!(live[0].value, open_fact(SERVICE_FACT));
+        assert_eq!(owned_stream(&addrs), owned_before);
+
+        let refused = service.handle_request(LibraryRequest::WriteFact {
+            hash: hash.clone(),
+            fact: open_fact(r#"{"t":"FileTag","v":1}"#),
+            source: Some(client_source()),
+            layer: LayerName::Recordings,
+        });
+        assert!(
+            matches!(
+                refused,
+                LibraryResponse::Error(ProtocolError::UnknownFactKind { .. })
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(
+            service
+                .acid_client
+                .log(&log_of(LayerName::Recordings))
+                .read_entity(hash.as_str())
+                .unwrap(),
+            recordings
+        );
+    }
+
+    /// The write rule comes before the hash is looked at: a bad kind is refused as such
+    /// for a hash that is unknown, ambiguous or fine, never as `TrackNotFound` or
+    /// `AmbiguousHash`.
+    #[test]
+    fn a_bad_kind_is_refused_as_a_bad_kind_whatever_the_hash() {
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        seed_track(&service, &ContentHash::new("sha256:ambiguous_0001"), "A");
+        seed_track(&service, &ContentHash::new("sha256:ambiguous_0002"), "B");
+        let write = |hash: &str, json: &str| write_open(&service, &ContentHash::new(hash), json);
+        let retract =
+            |hash: &str, json: &str| retract_open(&service, &ContentHash::new(hash), json);
+        // The good fact meets the hash's own error ...
+        let nobody = write("sha256:nobody", SERVICE_FACT);
+        assert!(
+            matches!(
+                nobody,
+                LibraryResponse::Error(ProtocolError::TrackNotFound { .. })
+            ),
+            "{nobody:?}"
+        );
+        let ambiguous = write("sha256:ambiguous", SERVICE_FACT);
+        assert!(
+            matches!(
+                ambiguous,
+                LibraryResponse::Error(ProtocolError::AmbiguousHash { .. })
+            ),
+            "{ambiguous:?}"
+        );
+        // ... the bad kind never gets that far.
+        for hash in ["sha256:nobody", "sha256:ambiguous"] {
+            for resp in [
+                write(hash, r#"{"t":"FileTag","v":1}"#),
+                retract(hash, r#"{"t":"FileTag","v":1}"#),
+            ] {
+                assert!(
+                    matches!(
+                        resp,
+                        LibraryResponse::Error(ProtocolError::UnknownFactKind { .. })
+                    ),
+                    "{hash}: {resp:?}"
+                );
+            }
+            for resp in [
+                write(hash, r#"{"t":"a.b.c.","v":1}"#),
+                retract(hash, r#"{"t":"a.b.c.","v":1}"#),
+            ] {
+                assert!(
+                    matches!(
+                        resp,
+                        LibraryResponse::Error(ProtocolError::InvalidFact { .. })
+                    ),
+                    "{hash}: {resp:?}"
+                );
+            }
+        }
+    }
+
+    /// The `Service` wrapper is the shape of the layer logs; the owned log holds dotted
+    /// tags only.
+    #[test]
+    fn the_service_wrapper_is_refused_in_the_owned_layer_and_stored_in_a_named_one() {
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let hash = ContentHash::new("sha256:service_kind_06");
+        seed_track(&service, &hash, "Wrapped");
+        let wrapped = r#"{"t":"Service","v":{"k":"recordings.parts","v":["sha256:aa"]}}"#;
+        let before = service.acid_client.read_entity(hash.as_str()).unwrap();
+        for resp in [
+            write_open(&service, &hash, wrapped),
+            retract_open(&service, &hash, wrapped),
+        ] {
+            assert!(
+                matches!(
+                    resp,
+                    LibraryResponse::Error(ProtocolError::ServiceFactsToOwnedLayer)
+                ),
+                "{resp:?}"
+            );
+        }
+        let ingest = service.handle_request(LibraryRequest::IngestFile {
+            path: InboxPath::new("wrapped.flac").unwrap(),
+            source: None,
+            writer: Some(client_source()),
+            facts: vec![open_fact(wrapped)],
+        });
+        assert!(
+            matches!(
+                ingest,
+                LibraryResponse::Error(ProtocolError::ServiceFactsToOwnedLayer)
+            ),
+            "{ingest:?}"
+        );
+        assert_eq!(
+            service.acid_client.read_entity(hash.as_str()).unwrap(),
+            before
+        );
+
+        let resp = service.handle_request(LibraryRequest::WriteFact {
+            hash,
+            fact: open_fact(wrapped),
+            source: Some(client_source()),
+            layer: LayerName::Recordings,
+        });
+        assert!(matches!(resp, LibraryResponse::FactWritten), "{resp:?}");
     }
 
     // ---- layers (ADR-038 §5) ----------------------------------------------------
@@ -6661,7 +7151,7 @@ mod tests {
     ) -> LibraryResponse {
         service.handle_request(LibraryRequest::WriteFact {
             hash: hash.clone(),
-            fact,
+            fact: fact.into(),
             source: None,
             layer,
         })
@@ -6808,7 +7298,7 @@ mod tests {
         assert!(absent(service.handle_request(
             LibraryRequest::RetractFact {
                 hash: hash.clone(),
-                fact: MusicValue::Title(Title::new("X")),
+                fact: MusicValue::Title(Title::new("X")).into(),
                 source: None,
                 layer: LayerName::Explore,
             }
@@ -6828,7 +7318,7 @@ mod tests {
         let retract = |layer| {
             service.handle_request(LibraryRequest::RetractFact {
                 hash: hash.clone(),
-                fact: fact(),
+                fact: fact().into(),
                 source: None,
                 layer,
             })
@@ -7267,14 +7757,14 @@ mod tests {
         let title = || MusicValue::Title(Title::new("Shared"));
         service.handle_request(LibraryRequest::WriteFact {
             hash: hash.clone(),
-            fact: title(),
+            fact: title().into(),
             source: Some(client_source()),
             layer: LayerName::Library,
         });
 
         let resp = service.handle_request(LibraryRequest::RetractFact {
             hash: hash.clone(),
-            fact: title(),
+            fact: title().into(),
             source: Some(client_source()),
             layer: LayerName::Library,
         });
@@ -7308,7 +7798,7 @@ mod tests {
 
         let resp = service.handle_request(LibraryRequest::RetractFact {
             hash: hash.clone(),
-            fact: MusicValue::Title(Title::new("Only By The User")),
+            fact: MusicValue::Title(Title::new("Only By The User")).into(),
             source: Some(client_source()),
             layer: LayerName::Library,
         });
@@ -7325,7 +7815,7 @@ mod tests {
 
         let resp = service.handle_request(LibraryRequest::RetractFact {
             hash: hash.clone(),
-            fact: MusicValue::Title(Title::new("Only By The User")),
+            fact: MusicValue::Title(Title::new("Only By The User")).into(),
             source: None,
             layer: LayerName::Library,
         });
@@ -7440,7 +7930,7 @@ mod tests {
         seed_track(&service, &hash, "Kept");
         service.handle_request(LibraryRequest::WriteFact {
             hash: hash.clone(),
-            fact: MusicValue::ItemId("p79".to_string()),
+            fact: MusicValue::ItemId("p79".to_string()).into(),
             source: Some(client_source()),
             layer: LayerName::Library,
         });
@@ -7466,7 +7956,7 @@ mod tests {
         let hash = ingest_client_wav(&service);
         service.handle_request(LibraryRequest::WriteFact {
             hash: hash.clone(),
-            fact: MusicValue::ItemId("p99".to_string()),
+            fact: MusicValue::ItemId("p99".to_string()).into(),
             source: Some(client_source()),
             layer: LayerName::Library,
         });
@@ -7607,7 +8097,7 @@ mod tests {
         });
         service.handle_request(LibraryRequest::WriteFact {
             hash: hash.clone(),
-            fact: MusicValue::Label("My Label".to_string()),
+            fact: MusicValue::Label("My Label".to_string()).into(),
             source: Some(user_source()),
             layer: LayerName::Library,
         });
@@ -8692,7 +9182,7 @@ mod tests {
         // Seed: assert a fact via WriteFact
         let write_resp = service.handle_request(LibraryRequest::WriteFact {
             hash: hash.clone(),
-            fact: MusicValue::Title(Title::new("Retractable Title")),
+            fact: MusicValue::Title(Title::new("Retractable Title")).into(),
             source: None,
             layer: LayerName::Library,
         });
@@ -8705,7 +9195,7 @@ mod tests {
         // Retract the same fact
         let retract_resp = service.handle_request(LibraryRequest::RetractFact {
             hash: hash.clone(),
-            fact: MusicValue::Title(Title::new("Retractable Title")),
+            fact: MusicValue::Title(Title::new("Retractable Title")).into(),
             source: None,
             layer: LayerName::Library,
         });
@@ -9060,7 +9550,7 @@ mod tests {
         let fact = live_bookmarks(&service).remove(0);
         let resp = service.handle_request(LibraryRequest::RetractFact {
             hash: ContentHash::new(MARK_TRACK),
-            fact,
+            fact: fact.into(),
             source: None,
             layer: LayerName::Library,
         });
@@ -13119,7 +13609,7 @@ mod tests {
         ] {
             let resp = service.handle_request(LibraryRequest::WriteFact {
                 hash: hash.clone(),
-                fact,
+                fact: fact.into(),
                 source: None,
                 layer: LayerName::Library,
             });
@@ -13149,13 +13639,13 @@ mod tests {
         let style = MusicValue::StyleDescriptor("Deep".to_string());
         service.handle_request(LibraryRequest::WriteFact {
             hash: hash.clone(),
-            fact: style.clone(),
+            fact: style.clone().into(),
             source: None,
             layer: LayerName::Library,
         });
         let resp = service.handle_request(LibraryRequest::RetractFact {
             hash: hash.clone(),
-            fact: style,
+            fact: style.into(),
             source: None,
             layer: LayerName::Library,
         });

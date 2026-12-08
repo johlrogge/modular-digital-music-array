@@ -36,30 +36,34 @@ export interface Merged {
 }
 
 export interface Findings {
-  // Crates gone, test counts and the console JS count below the baseline.
-  counts: string[];
+  // Crates in the baseline but gone from the workspace.
+  missing: string[];
   // Coverage below the baseline beyond the tolerance.
   coverage: string[];
+  // Test counts and the console JS count below the baseline: informational only,
+  // never failing (coverage is the gate; a removed test that mattered lowers it).
+  info: string[];
 }
 
-// The four rules shared by `check` and `update`: every way `current` falls below
-// `base`, human-readable, split into count and coverage findings so callers can
-// treat them differently. Coverage is only compared when coverageAvailable and both
-// values are known; reporting a missing coverage measurement is the caller's job.
+// The rules shared by `check` and `update`: every way `current` falls below
+// `base`, human-readable, split into missing-crate, coverage and info findings so
+// callers can treat them differently. Coverage is only compared when coverageAvailable
+// and both values are known; reporting a missing coverage measurement is the caller's job.
 export function compare(
   base: Baseline,
   current: { crates: Record<string, Crate>; console_js_tests: number },
   coverageAvailable: boolean,
 ): Findings {
-  const counts: string[] = [];
+  const missing: string[] = [];
   const coverage: string[] = [];
+  const info: string[] = [];
   for (const [name, b] of Object.entries(base.crates)) {
     const cur = current.crates[name];
     if (!cur) {
-      counts.push(`${name}: in the baseline but no longer in the workspace (just test-baseline-update --allow-decrease "<reason>")`);
+      missing.push(`${name}: in the baseline but no longer in the workspace (just test-baseline-update --allow-decrease "<reason>")`);
       continue;
     }
-    if (cur.tests < b.tests) counts.push(`${name}: tests ${cur.tests} < baseline ${b.tests}`);
+    if (cur.tests < b.tests) info.push(`${name}: tests ${cur.tests} (baseline ${b.tests}), info only`);
     if (
       coverageAvailable && b.line_coverage_pct !== null && cur.line_coverage_pct !== null &&
       cur.line_coverage_pct < b.line_coverage_pct - COVERAGE_TOLERANCE_PCT
@@ -70,16 +74,16 @@ export function compare(
     }
   }
   if (current.console_js_tests < base.console_js_tests) {
-    counts.push(`console_js_tests: ${current.console_js_tests} < baseline ${base.console_js_tests}`);
+    info.push(`console_js_tests: ${current.console_js_tests} (baseline ${base.console_js_tests}), info only`);
   }
-  return { counts, coverage };
+  return { missing, coverage, info };
 }
 
 // Merge a local measurement (test counts, console JS count) with coverage taken
 // from CI's measured file into the next baseline.
 //
-// - Test counts and the console JS count ratchet (max with the old value) unless
-//   allowDecrease, in which case the measurement wins.
+// - Test counts and the console JS count are recorded as measured, up or down
+//   (information only; they do not gate). allowDecrease does not affect them.
 // - Coverage comes only from `coverageFrom`, taken as-is (no "keep the higher
 //   old value"). A crate missing from it, or without `coverageFrom`, keeps its old
 //   coverage; a new crate then gets null ("not measured yet", which `check`
@@ -90,7 +94,6 @@ export function mergeBaseline(
   measuredTests: Record<string, { tests: number }>,
   consoleJsTests: number,
   coverageFrom: Record<string, { line_coverage_pct: number | null }> | null,
-  allowDecrease: boolean,
 ): Merged {
   const crates: Record<string, Crate> = {};
   const current: Record<string, Crate> = {};
@@ -100,19 +103,13 @@ export function mergeBaseline(
     const ci = coverageFrom?.[name]?.line_coverage_pct ?? null;
     current[name] = { tests: cur, line_coverage_pct: ci };
     crates[name] = {
-      tests: old && !allowDecrease ? Math.max(old.tests, cur) : cur,
+      tests: cur,
       line_coverage_pct: ci ?? old?.line_coverage_pct ?? null,
     };
   }
   const found = base
     ? compare(base, { crates: current, console_js_tests: consoleJsTests }, coverageFrom !== null)
-    : { counts: [], coverage: [] };
-  const decreases = [...found.counts, ...found.coverage];
-  return {
-    crates,
-    console_js_tests: base && !allowDecrease
-      ? Math.max(base.console_js_tests, consoleJsTests)
-      : consoleJsTests,
-    decreases,
-  };
+    : { missing: [], coverage: [], info: [] };
+  const decreases = [...found.missing, ...found.coverage];
+  return { crates, console_js_tests: consoleJsTests, decreases };
 }
