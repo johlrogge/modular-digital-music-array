@@ -80,6 +80,15 @@ mdma usb show DR-40X                # a kernel name (sda1) or a label, any case
 # connected drive, a dot for ready / busy / needs attention, an eject button per line). Its page plans
 # an import into the inbox, shows the plan (the CLI's words), starts it on OK, follows it, and ejects.
 
+# Import a USB drive's music into the inbox, and make a drive safe to unplug — new in 0.56.0
+mdma usb import --dry-run           # plan only
+mdma usb import                     # copy into the inbox; ingest it from the console
+mdma usb eject DR-40X               # unmounts; a USB stick is also powered off, a card reader only unmounted
+
+# Upload files, a ZIP or a folder to the node by diff: what the node already has is skipped — new in 0.56.0
+mdma upload ~/Music/new --dry-run   # scan and show the plan, send nothing
+mdma upload ~/Music/new
+
 # Import a registered DR-40X card (runs on the node, idle priority) — new in 0.46.0
 # Needs flac >= 1.5 (mdma-usb, mdma-library). flac uses cores-1 when nothing plays, one core while a
 # deck plays (mdma-usb --playback-socket, default ipc:///run/mdma/playback.sock).
@@ -221,7 +230,7 @@ mdma cdj stick friday-set --to /run/media/me/CDJ --replace
 - **Waveforms:** computed from the AIFF written to the stick (150 entries a second: peak and
   low, mid and high bands), which reads each file once more. `--no-waveforms` keeps them flat
   and is faster. A track whose analysis fails gets a flat waveform, and the summary says how many
-  tracks got a real one and how many fell back. The mapping is cdj-media 0.1.1's, calibrated
+  tracks got a real one and how many fell back. The mapping is cdj-media 0.1.2's, calibrated
   against rekordbox's own waveforms.
 - **Tempo:** a track with a BPM but no beat grid still shows its BPM on the players; the summary
   counts those tracks.
@@ -415,9 +424,9 @@ mdma ping
 
 ```bash
 mdma self-update            # the version of the connected node
-mdma self-update --check    # only say: mdma 0.54.1 → 0.55.0
+mdma self-update --check    # only say: mdma 0.55.0 → 0.56.0
 mdma self-update --latest   # the latest release
-mdma self-update 0.55.0     # a given release
+mdma self-update 0.56.0     # a given release
 ```
 
 Without a node that answers, the latest release is used, and it says so. Already at the target version, it says so and exits 0. If the install directory is not writable (for example `/usr/local/bin`), it tells you to run `sudo mdma self-update <version>`; it never runs sudo itself. In `mdma-tui`, `U` (or `:update`) does the same: it leaves the screen, runs `mdma self-update`, waits for Enter and starts the TUI again.
@@ -465,7 +474,7 @@ Quick install is at the [top](#install). Every `vX.Y.Z` release publishes `mdma-
 
 ```bash
 # Install a specific release
-curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s v0.55.0
+curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s v0.56.0
 
 # Install to a user-writable location (no sudo), and remember your node
 curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s -- --prefix "$HOME/.local/bin" --node mynode
@@ -485,6 +494,47 @@ cp target/release/mdma /usr/local/bin/
 ---
 
 See [ROADMAP.md](ROADMAP.md) for detailed status and planned work.
+
+---
+
+## What's new in 0.56
+
+Use "Update all". After updating, update the CLI with `mdma self-update`.
+
+### CDJ sticks
+
+- **Real waveforms:** calibrated against rekordbox's own (cdj-media 0.1.2).
+- **Artwork:** each track's cover goes on the stick as a 240 by 240 JPEG.
+- **BPM without a grid:** tracks with a BPM but no beat grid show their BPM on the players.
+- **Keys in Camelot by default;** `--key-notation camelot|standard|open-key` changes it.
+- **The INFO screen works.**
+
+### USB drives in the console
+
+- **Drives entry in the menu** (needs mdma-usb): a line per drive with its state: ready, copying, waiting for your OK (with an "i" for details) or needs attention.
+- **Import a drive into the inbox:** plan it, start it, cancel it, dismiss the result.
+- **Eject per drive:** the line shows "Ejected, safe to remove". A USB stick is powered off on eject; a card reader is only unmounted.
+
+### Console plugins
+
+- **Optional plugins bring their own console UI.** The Record panel now comes from mdma-capture.
+- **"Optional" badge** on plugins in Updates.
+- **Content Security Policy** on the console.
+
+### CLI
+
+- **`mdma usb import` and `mdma usb eject`.**
+- **`mdma upload --dry-run`:** uploads go by diff, so files the node already has are not sent again.
+- **`mdma library dedup --deep`:** computes missing fingerprints, then merges.
+
+### Library
+
+- **WAV is stored as FLAC too,** like AIFF. AIFFs with BPM and key in TXXX tags now convert to FLAC.
+- **Tags read the same everywhere:** every known tag field gives the same facts from AIFF/ID3, FLAC, MP4 and APE.
+- **Dedup:** a purchase absorbs identical uploads.
+- **Bandcamp:** a single-track purchase already in the library is not downloaded again.
+- **Rekordbox:** the matcher no longer fails on tracks with an empty artist.
+- **stainless-facts 0.5.1:** readers tolerate fact kinds from newer versions instead of failing.
 
 ---
 
