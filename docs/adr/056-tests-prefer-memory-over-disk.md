@@ -47,7 +47,12 @@ Production behaviour does not change: the same ACID server and client code runs,
 3. Remaining hardcoded `/tmp` sockets.
 4. Gateway.
 5. Replace sleeps with readiness.
-6. `fact-store` epoch and log identity.
+6. `fact-store` epoch and log identity. **Done, 2026-12-09.**
+   - Both `fact_store_memory` and `fact_store_file` expose `LogStore` (`new`, `create_log`, `log_exists`, `open_log`, and with the `test-support` feature `temporary`) and `FactStorage::epoch`. The memory store holds epochs and the set of logs in memory (no disk, epoch from the std random hasher); the file store reproduces the old ACID files byte for byte (same `facts.epoch`, tmp+rename, `/dev/urandom`, `layers/<name>/`), proven by tests that read the old on-disk shapes.
+   - `acid_service` has no `std::fs` left; `start_with_store` takes the store, `start` builds one over the metadata dir (the binary's path). Tests use `LogStore::temporary()` (diskless in dev, a self-removing directory under the file store).
+   - One contract-test list, `fact_store_contract::fact_store_contract_tests!`, is expanded by both implementations and by the contract crate's own tests (so its lines are covered where they are defined).
+   - `create_log` and `seed_log(&LogName, &Path)` exist only with `test-support`, so production code cannot create a log (ADR-038 §1.2 is a compile-time guarantee). `open_owned` makes the owned log mandatory. `replay_from_file` is gone: tests seed a log through `seed_log` (memory: push the lines; file: append to that log's `facts.jsonl`). A memory batch write is parsed whole before anything is stored, as in the file store.
+   - `library_service` and `acid_client` test servers no longer make an ACID metadata TempDir. The scratch directory of the services started over a test server is made on first use rather than at server start. Seeded fixtures (`make_service_with_facts`) seed a `LogStore::temporary()`; their TempDir holds only the service's own files.
 7. `playback_engine` config as a value.
 8. Pure plans in `library_service`.
 9. Sysfs parsing from `&str`.

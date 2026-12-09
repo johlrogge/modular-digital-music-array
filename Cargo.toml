@@ -30,6 +30,7 @@ members = [
     "components/device_registry",
     "components/event_protocol",
     "components/fact_replica",
+    "components/fact_store_contract",
     "components/fact_store_memory",
     "components/gateway_client",
     "components/gateway_protocol",
@@ -142,6 +143,7 @@ device-registry = { path = "components/device_registry" }
 event-protocol = { path = "components/event_protocol" }
 fact-replica = { path = "components/fact_replica" }
 fact-store = { path = "components/fact_store_memory" }
+fact-store-contract = { path = "components/fact_store_contract" }
 fact-store-file = { path = "components/fact_store_file" }
 gateway-client = { path = "components/gateway_client" }
 gateway-protocol = { path = "components/gateway_protocol" }

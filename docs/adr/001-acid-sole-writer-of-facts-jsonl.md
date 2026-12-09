@@ -106,6 +106,29 @@ not drift back into bypass territory.
   since the cursor. This makes restart cost proportional to deltas, not
   to total fact count.
 
+## Amendment, 2026-12-09: log identity lives behind `fact-store`
+
+ADR-056 slice 6. ACID itself no longer touches the disk for log identity.
+`acid_service` used to write `facts.epoch` (tmp file + rename, seeded from
+`/dev/urandom`) and decide whether a named log exists by checking for the
+directory `layers/<name>/`. Both now belong to the `fact-store` interface, which
+both implementations expose as `LogStore` (`new`, `create_log`, `log_exists`,
+`open_log`) and `FactStorage::epoch`:
+
+- `fact_store_file` (production) keeps the files, the tmp+rename write, the
+  `/dev/urandom` seed and the `layers/<name>/` layout exactly as they were, so
+  existing nodes need no migration.
+- `fact_store_memory` (dev, tests) keeps the epochs and the set of logs in memory.
+
+Under the memory profile a restart now gets a new epoch (it used to keep the
+file's). That is an improvement: a replica detects the reset and re-reads
+(ADR-021). The memory store's epoch is not for production identity.
+
+`acid_service` serves whatever `LogStore` it is given (`start_with_store`; `start`
+builds one over the metadata dir) and makes no `std::fs` calls. This is an
+interface change, not a change of the rule: ACID is still the sole writer, and the
+file layout is still ACID's to own (decision 4), now through its fact store.
+
 ## Counter-examples (what this ADR does NOT propose)
 
 - **Not a "shared file" with cooperative multi-writer protocols.** We are

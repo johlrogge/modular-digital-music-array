@@ -124,6 +124,10 @@
       "tests": 14,
       "line_coverage_pct": 99.22
     },
+    "fact-store-contract": {
+      "tests": 11,
+      "line_coverage_pct": 100
+    },
     "gateway-client": {
       "tests": 17,
       "line_coverage_pct": 88.09

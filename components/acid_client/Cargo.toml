@@ -30,7 +30,7 @@ optional = true
 [dev-dependencies]
 pretty_assertions = "1"
 acid-service = { workspace = true }
-tempfile = { workspace = true }
+fact-store = { workspace = true, features = ["test-support"] }
 nng-transport = { workspace = true, features = ["test-support"] }
 
 [dependencies.playback-primitives]

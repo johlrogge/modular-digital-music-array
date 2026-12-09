@@ -363,6 +363,7 @@ mod music {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fact_store::LogStore;
     use pretty_assertions::assert_eq;
 
     /// Verify that ClientError::Service variant is constructable and displays correctly.
@@ -408,29 +409,21 @@ mod tests {
 
     // ---- Integration tests (spin up real in-process ACID server) ---------------
 
-    /// An in-process ACID server plus the private directory it stores facts in.
-    /// Dropping it stops the server first (field order), then removes the directory.
-    /// The sockets are inproc (ADR-056), so there is nothing on disk to clean for them.
+    /// An in-process ACID server over its own fact store. The sockets are inproc
+    /// (ADR-056) and the memory fact store keeps nothing on disk; the file store
+    /// (production-profile run) keeps its logs in a directory that removes itself.
     struct AcidGuard {
         _handle: acid_service::ServerHandle,
-        _dir: tempfile::TempDir,
     }
 
     fn spawn_acid() -> (AcidGuard, String) {
-        // Own metadata dir per server: a shared one would mix facts across parallel
-        // tests and runs under the file-backed fact store.
-        let dir = tempfile::tempdir().expect("acid metadata dir");
-        let (handle, addr) = spawn_acid_at(dir.path());
-        (
-            AcidGuard {
-                _handle: handle,
-                _dir: dir,
-            },
-            addr,
-        )
+        // Own store per server: a shared one would mix facts across parallel tests.
+        let store = LogStore::temporary().expect("acid fact store");
+        let (handle, addr) = spawn_acid_over(store);
+        (AcidGuard { _handle: handle }, addr)
     }
 
-    fn spawn_acid_at(dir: &std::path::Path) -> (acid_service::ServerHandle, String) {
+    fn spawn_acid_over(store: LogStore) -> (acid_service::ServerHandle, String) {
         let addr = nng_transport::unique_inproc("acid-facts");
         let events_addr = nng_transport::unique_inproc("acid-events");
 
@@ -439,8 +432,9 @@ mod tests {
         let pub_sock = nng::Socket::new(nng::Protocol::Pub0).expect("pub socket");
         pub_sock.listen(&events_addr).expect("pub listen");
 
-        let handle = acid_service::start(rep, pub_sock, dir).expect("start acid service");
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        let handle =
+            acid_service::start_with_store(rep, pub_sock, store).expect("start acid service");
+        // inproc listens synchronously: no wait is needed before a client dials.
         (handle, addr)
     }
 
@@ -564,8 +558,8 @@ mod tests {
     }
 
     #[test]
-    fn epoch_survives_restart_on_same_dir() {
-        let dir = tempfile::tempdir().unwrap();
+    fn epoch_survives_restart_over_the_same_store() {
+        let store = LogStore::temporary().unwrap();
         let epoch_of = |guard_addr: &str| {
             let client = AcidClient::connect(guard_addr).unwrap();
             client.write_facts("entity:x", &one_fact("1")).unwrap();
@@ -582,10 +576,10 @@ mod tests {
                 other => panic!("unexpected: {other:?}"),
             }
         };
-        let (h1, addr1) = spawn_acid_at(dir.path());
+        let (h1, addr1) = spawn_acid_over(store.clone());
         let e1 = epoch_of(&addr1);
         drop(h1);
-        let (_h2, addr2) = spawn_acid_at(dir.path());
+        let (_h2, addr2) = spawn_acid_over(store);
         let e2 = epoch_of(&addr2);
         assert_eq!(e1, e2);
     }
@@ -598,9 +592,9 @@ mod tests {
 
     #[test]
     fn named_log_is_separate_from_the_owned_log_through_the_wire() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("layers").join("recordings")).unwrap();
-        let (_handle, addr) = spawn_acid_at(dir.path());
+        let store = LogStore::temporary().unwrap();
+        store.create_log(&recordings()).unwrap();
+        let (_handle, addr) = spawn_acid_over(store);
         let client = AcidClient::connect(&addr).unwrap();
 
         client.write_facts("owned:1", &one_fact("o")).unwrap();

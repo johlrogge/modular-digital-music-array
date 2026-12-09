@@ -1,0 +1,17 @@
+[package]
+name = "fact-store-contract"
+version = "0.10.1"
+edition = "2021"
+authors = ["MDMA Development Team"]
+repository = "https://github.com/your-org/mdma"
+license = "MIT"
+
+[package.metadata.polylith]
+interface = "fact-store-contract"
+
+# Test-only: one macro that states the `fact-store` contract once. Each
+# implementation (`fact_store_memory`, `fact_store_file`) expands it in its own
+# tests, and so do this crate's, over whichever implementation the profile picks.
+[dev-dependencies]
+acid-protocol = { workspace = true }
+fact-store = { workspace = true, features = ["test-support"] }

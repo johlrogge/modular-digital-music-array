@@ -94,6 +94,7 @@ version = "0.10.1"
 dependencies = [
  "acid-protocol",
  "acid-service",
+ "fact-store",
  "music-facts",
  "nng",
  "nng-transport",
@@ -101,7 +102,6 @@ dependencies = [
  "pretty_assertions",
  "serde",
  "serde_json",
- "tempfile",
  "thiserror 1.0.69",
 ]
 
@@ -124,8 +124,8 @@ dependencies = [
  "event-protocol",
  "fact-store",
  "nng",
+ "nng-transport",
  "serde_json",
- "tempfile",
  "thiserror 1.0.69",
  "tracing",
 ]
@@ -4202,10 +4202,19 @@ version = "0.10.1"
 dependencies = [
  "acid-protocol",
  "chrono",
+ "fact-store-contract",
  "serde_json",
  "stainless-facts",
  "tempfile",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "fact-store-contract"
+version = "0.10.1"
+dependencies = [
+ "acid-protocol",
+ "fact-store",
 ]
 
 [[package]]
@@ -5915,6 +5924,7 @@ dependencies = [
  "chrono",
  "cover-store",
  "event-protocol",
+ "fact-store",
  "libc",
  "library-ingestion",
  "library-ipc-protocol",

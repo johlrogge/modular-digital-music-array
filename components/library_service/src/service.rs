@@ -4955,42 +4955,61 @@ mod tests {
     // Playlist handler tests
     // =========================================================================
 
-    /// An in-process ACID server plus the private directory it stores facts in.
-    /// Dropping it stops the server first (field order), then removes the directory.
+    /// The directory that holds the scratch directories of the services started over
+    /// a test ACID server. Made on first use, so a test that needs none touches no disk.
+    type Scratch = Arc<std::sync::OnceLock<tempfile::TempDir>>;
+
+    /// An in-process ACID server (ADR-056). Its fact store is the profile's: memory in
+    /// the dev profile, so the server touches no disk; a self-removing directory under
+    /// the file store. Dropping it stops the server and releases its scratch directory.
     pub(super) struct AcidGuard {
         _handle: acid_service::ServerHandle,
-        _dir: tempfile::TempDir,
+        _scratch: Scratch,
     }
 
-    impl AcidGuard {
-        /// The directory the server keeps its logs in.
-        pub(super) fn dir(&self) -> &Path {
-            self._dir.path()
-        }
-    }
-
-    /// The addresses of a test ACID server (in-process: ADR-056) and the directory
-    /// that holds the scratch directories of the services started over it.
+    /// The addresses of a test ACID server (in-process: ADR-056) and its scratch
+    /// directory.
     pub(super) struct AcidAddrs {
         pub(super) facts: String,
         pub(super) events: String,
-        scratch_root: PathBuf,
+        scratch: Scratch,
     }
 
     impl AcidAddrs {
-        /// A fresh, empty directory that lives as long as the server's `AcidGuard`
-        /// (which removes it on drop, also when a test panics). For the directories of
-        /// services started over that server, whose callers hold no directory of their own.
+        /// A fresh, empty directory that lives until the last holder of the scratch
+        /// root is dropped: the server's `AcidGuard` or any `AcidAddrs` clone (also
+        /// when a test panics). For the directories of services started over that
+        /// server, whose callers hold no directory of their own.
         fn scratch_dir(&self) -> PathBuf {
             static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let dir = self.scratch_root.join(format!("scratch-{n}"));
+            let root = self
+                .scratch
+                .get_or_init(|| tempfile::tempdir().expect("scratch root"));
+            let dir = root.path().join(format!("scratch-{n}"));
             std::fs::create_dir(&dir).expect("scratch directory");
             dir
         }
     }
 
     fn spawn_acid_server() -> (AcidGuard, AcidAddrs) {
+        // The recordings log exists, as the mdma-usb INSTALL leaves it. Explore does
+        // not, so a write to it is refused.
+        spawn_acid_server_with(&[LogName::new("recordings").unwrap()])
+    }
+
+    /// A test ACID server over a fresh fact store in which exactly `logs` exist
+    /// besides the owned log. Every server has its own store: a shared one would mix
+    /// facts across parallel tests.
+    fn spawn_acid_server_with(logs: &[LogName]) -> (AcidGuard, AcidAddrs) {
+        let store = fact_store::LogStore::temporary().expect("acid fact store");
+        for log in logs {
+            store.create_log(log).expect("create log");
+        }
+        spawn_acid_server_over(store)
+    }
+
+    fn spawn_acid_server_over(store: fact_store::LogStore) -> (AcidGuard, AcidAddrs) {
         let facts_addr = nng_transport::unique_inproc("acid-facts");
         let events_addr = nng_transport::unique_inproc("acid-events");
 
@@ -5000,27 +5019,20 @@ mod tests {
         let pub_sock = nng::Socket::new(nng::Protocol::Pub0).expect("pub socket");
         pub_sock.listen(&events_addr).expect("pub listen");
 
-        // Every server gets its own metadata dir: under the file-backed fact store a
-        // shared directory would mix facts across parallel tests and across runs.
-        let dir = tempfile::tempdir().expect("acid metadata dir");
-        // The recordings log exists, as the mdma-usb INSTALL leaves it. Explore does
-        // not, so a write to it is refused.
-        std::fs::create_dir_all(dir.path().join("layers").join("recordings"))
-            .expect("recordings log directory");
-        let handle =
-            acid_service::start(rep, pub_sock, dir.path()).expect("failed to start acid server");
+        let handle = acid_service::start_with_store(rep, pub_sock, store)
+            .expect("failed to start acid server");
         // inproc listens synchronously (the sockets above are already listening), so
         // no wait is needed before a client dials.
-        let scratch_root = dir.path().to_path_buf();
+        let scratch = Scratch::default();
         (
             AcidGuard {
                 _handle: handle,
-                _dir: dir,
+                _scratch: Arc::clone(&scratch),
             },
             AcidAddrs {
                 facts: facts_addr,
                 events: events_addr,
-                scratch_root,
+                scratch,
             },
         )
     }
@@ -5081,8 +5093,23 @@ mod tests {
     /// service on the same log (`restart_service`).
     pub(super) fn make_empty_service_with_addrs(
     ) -> (Arc<LibraryService>, tempfile::TempDir, AcidGuard, AcidAddrs) {
+        make_empty_service_over(spawn_acid_server())
+    }
+
+    /// `make_empty_service` over an ACID server where the recordings log does not
+    /// exist (the package is not installed).
+    pub(super) fn make_empty_service_without_recordings(
+    ) -> (Arc<LibraryService>, tempfile::TempDir, AcidGuard) {
+        let (service, metadata_dir, acid, _addrs) =
+            make_empty_service_over(spawn_acid_server_with(&[]));
+        (service, metadata_dir, acid)
+    }
+
+    fn make_empty_service_over(
+        acid: (AcidGuard, AcidAddrs),
+    ) -> (Arc<LibraryService>, tempfile::TempDir, AcidGuard, AcidAddrs) {
         let metadata_dir = tempfile::tempdir().unwrap();
-        let (acid_handle, addrs) = spawn_acid_server();
+        let (acid_handle, addrs) = acid;
         // The service goes on writing in its music dir (the cover store) after this
         // returns, so the dir must outlive it: it lives with the ACID guard.
         let music_dir = addrs.scratch_dir();
@@ -5809,8 +5836,9 @@ mod tests {
     /// Helper: build a minimal service backed by a real (in-process) ACID server
     /// and pre-load it with a given facts file.
     ///
-    /// The facts file is replayed into the ACID memory server at startup so the
-    /// library bootstrap reads them via the ACID stream (no file fallback).
+    /// The facts file is seeded into the ACID server's owned log (`LogStore::seed_log`)
+    /// before it starts, so the library bootstrap reads them via the ACID stream (no
+    /// file fallback).
     fn make_service_with_facts(
         facts_file: &std::path::Path,
     ) -> (Arc<LibraryService>, tempfile::TempDir) {
@@ -5821,16 +5849,13 @@ mod tests {
     /// Like `make_service_with_facts` but also returns the ACID request socket address
     /// so the caller can connect an external AcidClient and write additional facts.
     ///
-    /// The metadata dir is shared by ACID and the service so that
-    /// `acid_service::start()` can replay the facts file from it. The ACID server
+    /// ACID has its own fact store; the metadata dir is the service's. The ACID server
     /// handle is leaked so its background thread outlives the test; in a test process
     /// that is benign, the process exits when tests finish.
     fn make_service_with_facts_and_addr(
         facts_file: &std::path::Path,
     ) -> (Arc<LibraryService>, tempfile::TempDir, String) {
         let metadata_dir = tempfile::tempdir().unwrap();
-        let facts_dest = metadata_dir.path().join("facts.jsonl");
-        std::fs::copy(facts_file, &facts_dest).unwrap();
         // The service keeps writing in its music dir after this returns: it lives in
         // the returned metadata dir.
         let music_dir = metadata_dir.path().join("music");
@@ -5842,7 +5867,12 @@ mod tests {
         rep.listen(&facts_addr).expect("rep listen");
         let pub_sock = nng::Socket::new(nng::Protocol::Pub0).expect("pub socket");
         pub_sock.listen(&events_addr).expect("pub listen");
-        let handle = acid_service::start(rep, pub_sock, metadata_dir.path())
+        // ACID's fact store is the profile's, seeded from the fixture.
+        let store = fact_store::LogStore::temporary().expect("acid fact store");
+        store
+            .seed_log(&LogName::library(), facts_file)
+            .expect("seed the owned log");
+        let handle = acid_service::start_with_store(rep, pub_sock, store)
             .expect("failed to start acid server");
 
         let service = LibraryService::new_with_events(
@@ -7855,8 +7885,7 @@ mod tests {
         /// `LayerAbsent`, not an empty answer.
         #[test]
         fn a_missing_recordings_log_is_layer_absent() {
-            let (service, _metadata_dir, acid) = make_empty_service();
-            std::fs::remove_dir_all(acid._dir.path().join("layers").join("recordings")).unwrap();
+            let (service, _metadata_dir, _acid) = make_empty_service_without_recordings();
             let absent = |e: ProtocolError| {
                 assert!(
                     matches!(
