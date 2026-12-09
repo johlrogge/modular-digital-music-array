@@ -5924,6 +5924,7 @@ dependencies = [
  "music-facts",
  "music-primitives",
  "nng",
+ "nng-transport",
  "notify",
  "playlist-edit",
  "pretty_assertions",
