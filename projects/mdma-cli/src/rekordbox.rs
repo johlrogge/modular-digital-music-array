@@ -2835,7 +2835,6 @@ mod enrich_tests {
         backend: LibraryBackend,
         /// Every write and retract the library was sent.
         writes: Arc<Mutex<Vec<LibraryRequest>>>,
-        _dir: tempfile::TempDir,
     }
 
     impl FakeLibrary {
@@ -2843,8 +2842,7 @@ mod enrich_tests {
             let facts: Mutex<HashMap<String, Vec<MusicValue>>> = Mutex::new(HashMap::new());
             let writes = Arc::new(Mutex::new(Vec::new()));
             let log = writes.clone();
-            let dir = tempfile::tempdir().expect("temp dir");
-            let address = format!("ipc://{}/library.sock", dir.path().display());
+            let address = nng_transport::unique_inproc("rekordbox-library");
             serve(&address, move |request| {
                 let request: LibraryRequest = serde_json::from_slice(request).expect("a request");
                 let mut facts = facts.lock().unwrap();
@@ -2882,7 +2880,6 @@ mod enrich_tests {
             Self {
                 backend: LibraryBackend::connect_direct(&address).expect("connect"),
                 writes,
-                _dir: dir,
             }
         }
 

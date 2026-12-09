@@ -3677,22 +3677,22 @@ mod tests {
             writer.write_batch(&facts).expect("failed to write facts");
         }
 
-        /// Spin up a stub library IPC server on a temp socket. It is listening
-        /// when this returns.
+        /// Spin up a stub library server on a fresh inproc address (ADR-056), which
+        /// it returns with the thread. It is listening when this returns.
         fn start_stub_library(
             metadata_dir: &std::path::Path,
-            socket_path: &std::path::Path,
-        ) -> std::thread::JoinHandle<()> {
+            tag: &str,
+        ) -> (String, std::thread::JoinHandle<()>) {
             let svc = LibraryService::from_metadata_dir(metadata_dir.to_path_buf());
-            let addr = format!("ipc://{}", socket_path.display());
-            spawn_ipc_server(svc, &addr).expect("stub library listens")
+            let addr = nng_transport::unique_inproc(tag);
+            let server = spawn_ipc_server(svc, &addr).expect("stub library listens");
+            (addr, server)
         }
 
         #[test]
         fn work_identity_dedup_skips_duplicate_purchase_and_backfills_item_id() {
             let temp = tempfile::TempDir::new().expect("tempdir");
             let metadata_dir = temp.path().to_path_buf();
-            let socket_path = temp.path().join("library.sock");
 
             // Seed: track with ItemId="p_vinyl_111"
             seed_track_with_item_id(
@@ -3704,9 +3704,7 @@ mod tests {
             );
 
             // Start stub server
-            let _srv = start_stub_library(&metadata_dir, &socket_path);
-
-            let lib_socket = format!("ipc://{}", socket_path.display());
+            let (lib_socket, _srv) = start_stub_library(&metadata_dir, "work-identity");
 
             // Verify the stub has the seeded track via ItemId
             let client = LibraryClient::connect(&lib_socket).expect("connect");
@@ -3838,9 +3836,7 @@ mod tests {
                     item_id,
                 );
             }
-            let socket_path = temp.path().join(socket_name);
-            let _srv = start_stub_library(temp.path(), &socket_path);
-            let lib_socket = format!("ipc://{}", socket_path.display());
+            let (lib_socket, _srv) = start_stub_library(temp.path(), socket_name);
             let service = make_service_with_library(
                 temp.path(),
                 temp.path().join("missing.json"),
@@ -4386,8 +4382,8 @@ mod tests {
 
         /// A library that accepts connections but answers every request with
         /// a protocol error. Returns its address; the server thread is leaked.
-        fn start_failing_library(dir: &std::path::Path) -> String {
-            let addr = format!("ipc://{}", dir.join("failing.sock").display());
+        fn start_failing_library() -> String {
+            let addr = nng_transport::unique_inproc("failing");
             let socket = nng::Socket::new(nng::Protocol::Rep0).expect("rep socket");
             socket.listen(&addr).expect("listen");
             std::thread::spawn(move || {
@@ -4408,8 +4404,8 @@ mod tests {
 
         /// A library that relays every request to the real one at `upstream`
         /// except `Ping`, which it answers with a protocol error.
-        fn start_pingless_library(dir: &std::path::Path, upstream: &str) -> String {
-            let addr = format!("ipc://{}", dir.join("pingless.sock").display());
+        fn start_pingless_library(upstream: &str) -> String {
+            let addr = nng_transport::unique_inproc("pingless");
             let socket = nng::Socket::new(nng::Protocol::Rep0).expect("rep socket");
             socket.listen(&addr).expect("listen");
             let relay = nng::Socket::new(nng::Protocol::Req0).expect("req socket");
@@ -4484,8 +4480,7 @@ mod tests {
 
         #[test]
         fn forced_resync_with_failing_retract_errors_and_changes_nothing() {
-            let dir = tempfile::TempDir::new().expect("tempdir");
-            let addr = start_failing_library(dir.path());
+            let addr = start_failing_library();
             let (_temp, service) = cached_service(&addr);
             assert_forced_resync_refused(&service);
         }
@@ -4574,7 +4569,7 @@ mod tests {
         #[tokio::test]
         async fn import_with_sync_deferred_writes_first_pass_matches_and_finishes() {
             let (temp, upstream, client) = service_with_library("import-upstream.sock");
-            let addr = start_pingless_library(temp.path(), &upstream.library_socket);
+            let addr = start_pingless_library(&upstream.library_socket);
             let service =
                 make_service_with_library(temp.path(), temp.path().join("missing.json"), &addr);
             let job_id = service.begin_import_job(false).unwrap();
@@ -4649,7 +4644,7 @@ mod tests {
         #[test]
         fn sync_with_failing_has_facts_defers_and_queues_nothing() {
             let dir = tempfile::TempDir::new().expect("tempdir");
-            let addr = start_failing_library(dir.path());
+            let addr = start_failing_library();
             let service = make_service_with_library(dir.path(), dir.path().join("m.json"), &addr);
             assert_sync_deferred(&service);
         }
@@ -4732,7 +4727,6 @@ mod tests {
         fn work_identity_dedup_does_not_skip_when_only_contains_match() {
             let temp = tempfile::TempDir::new().expect("tempdir");
             let metadata_dir = temp.path().to_path_buf();
-            let socket_path = temp.path().join("library2.sock");
 
             // Seed: "The Flashbulb" / "Arboreal"
             seed_track_with_item_id(
@@ -4743,9 +4737,7 @@ mod tests {
                 "p_flashbulb_111",
             );
 
-            let _srv = start_stub_library(&metadata_dir, &socket_path);
-
-            let lib_socket = format!("ipc://{}", socket_path.display());
+            let (lib_socket, _srv) = start_stub_library(&metadata_dir, "contains-only");
             let client = LibraryClient::connect(&lib_socket).expect("connect");
 
             // Collection item: "The" / "Arbor" — substring match only

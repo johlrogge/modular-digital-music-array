@@ -1365,8 +1365,7 @@ mod tests {
     #[test]
     fn unparsable_request_gets_an_error_reply_and_the_server_keeps_serving() {
         use nng::options::{Options, RecvTimeout};
-        let dir = tempfile::tempdir().unwrap();
-        let address = format!("ipc://{}/stub-invalid-request.sock", dir.path().display());
+        let address = nng_transport::unique_inproc("stub-invalid-request");
         let svc = empty_service();
         spawn_ipc_server(svc, &address).expect("bind the stub server");
 

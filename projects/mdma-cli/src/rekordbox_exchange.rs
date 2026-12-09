@@ -319,7 +319,6 @@ mod tests {
     struct FakeLibrary {
         backend: LibraryBackend,
         requests: Arc<Mutex<Vec<LibraryRequest>>>,
-        _dir: tempfile::TempDir,
     }
 
     impl FakeLibrary {
@@ -337,8 +336,7 @@ mod tests {
             );
             let requests = Arc::new(Mutex::new(Vec::new()));
             let log = requests.clone();
-            let dir = tempfile::tempdir().expect("temp dir");
-            let address = format!("ipc://{}/library.sock", dir.path().display());
+            let address = nng_transport::unique_inproc("exchange-library");
             serve(&address, move |request| {
                 let request: LibraryRequest = serde_json::from_slice(request).expect("a request");
                 log.lock().unwrap().push(request.clone());
@@ -390,7 +388,6 @@ mod tests {
             Self {
                 backend: LibraryBackend::connect_direct(&address).expect("connect"),
                 requests,
-                _dir: dir,
             }
         }
 

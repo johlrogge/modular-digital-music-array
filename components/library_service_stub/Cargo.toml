@@ -30,6 +30,7 @@ stainless-facts = { version = "0.5.1", features = ["io"] }
 
 [dev-dependencies]
 tempfile = "3"
+nng-transport = { workspace = true, features = ["test-support"] }
 music-primitives = { workspace = true }
 recordings-facts = { workspace = true }
 playlist-edit = { workspace = true, features = ["test-support"] }

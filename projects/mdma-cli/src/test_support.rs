@@ -131,7 +131,7 @@ pub(crate) fn strip_ansi(s: &str) -> String {
     out
 }
 
-/// Fake library and playback services over IPC, for commands that talk to both.
+/// Fake library and playback services over inproc (ADR-056), for commands that talk to both.
 ///
 /// The library knows the tracks given and resolves a hash the way the real one
 /// does: a unique prefix (with or without `sha256:`) is its track, anything else
@@ -142,7 +142,6 @@ pub(crate) fn strip_ansi(s: &str) -> String {
 /// sent, as JSON. A request either fake does not understand gets an error
 /// response, so a failure shows as itself rather than as a timeout.
 pub(crate) struct FakeServices {
-    _dir: tempfile::TempDir,
     pub(crate) library: mdma_client::LibraryBackend,
     pub(crate) playback: mdma_client::PlaybackBackend,
     sent: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
@@ -194,9 +193,8 @@ impl FakeServices {
             grid,
             library,
         } = setup;
-        let dir = tempfile::tempdir().expect("temp dir");
-        let library_addr = format!("ipc://{}/library.sock", dir.path().display());
-        let playback_addr = format!("ipc://{}/playback.sock", dir.path().display());
+        let library_addr = nng_transport::unique_inproc("cli-library");
+        let playback_addr = nng_transport::unique_inproc("cli-playback");
         let tracks: Vec<String> = tracks.iter().map(|t| t.to_string()).collect();
         let queue: Vec<ContentHash> = queue.iter().map(|h| ContentHash::new(*h)).collect();
         let answer: LibraryHandler = library.unwrap_or_else(|| {
@@ -250,7 +248,6 @@ impl FakeServices {
                 .expect("connect to the fake library"),
             playback: mdma_client::PlaybackBackend::connect_direct(&playback_addr)
                 .expect("connect to the fake playback"),
-            _dir: dir,
             sent,
         }
     }

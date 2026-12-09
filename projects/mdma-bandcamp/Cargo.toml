@@ -40,6 +40,7 @@ tokio = { version = "1.36", features = ["full", "test-util"] }
 pretty_assertions = "1"
 rstest = "0.26"
 tempfile = "3"
+nng-transport = { workspace = true, features = ["test-support"] }
 library-service-stub = { workspace = true }
 music-facts = { workspace = true }
 stainless-facts = { version = "0.5.1", features = ["io"] }
