@@ -184,10 +184,8 @@ pub fn binning_a_binned_track_again_changes_nothing_and_one_restore_brings_it_ba
     assert!(matches!(resp, LibraryResponse::TrackRestored), "{resp:?}");
     assert!(listed(&handler).is_empty(), "one restore is enough");
     assert_eq!(visible(&handler).len(), 2);
-    assert!(matches!(
-        handler(LibraryRequest::TrackRestore { hash: one() }),
-        LibraryResponse::Error(ProtocolError::TrackNotBinned { .. })
-    ));
+    let e = refusal(handler(LibraryRequest::TrackRestore { hash: one() }));
+    assert!(matches!(e, ProtocolError::TrackNotBinned { .. }), "{e:?}");
 }
 
 pub fn purging_frees_the_file_hides_the_track_and_refuses_a_restore(setup: Setup) {
