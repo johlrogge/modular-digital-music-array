@@ -200,11 +200,27 @@ where
 /// Connections to source services, made on demand and shared by all workers.
 type SourceCache = Mutex<HashMap<String, Arc<BackendSlot>>>;
 
+/// Where to dial a source. Discovery (which sources exist) is the sources
+/// directory; addressing (where one is dialled) is this function, so a test can
+/// serve its sources in memory (ADR-056).
+type SourceAddress = Box<dyn Fn(&SourceName) -> String + Send + Sync>;
+
+/// The socket file of a source in the sources directory. A `SourceName` cannot
+/// name a path outside it.
+fn source_socket_path(sources_dir: &Path, name: &SourceName) -> PathBuf {
+    sources_dir.join(format!("{}.sock", name))
+}
+
+/// Production addressing: the source's socket in the sources directory.
+fn ipc_source_address(sources_dir: PathBuf) -> SourceAddress {
+    Box::new(move |name| format!("ipc://{}", source_socket_path(&sources_dir, name).display()))
+}
+
 /// Get or create the connection slot of a source service. `None`: no socket, so
-/// the source is not installed (or has stopped). A `SourceName` cannot name a path
-/// outside the sources directory.
+/// the source is not installed (or has stopped).
 fn get_or_connect_source(
     sources_dir: &Path,
+    source_address: &SourceAddress,
     name: &SourceName,
     cache: &SourceCache,
 ) -> Option<Arc<BackendSlot>> {
@@ -212,8 +228,7 @@ fn get_or_connect_source(
     let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
 
     // A source whose socket file is gone has stopped: evict its slot.
-    let socket_path = sources_dir.join(format!("{}.sock", name));
-    if !socket_path.exists() {
+    if !source_socket_path(sources_dir, name).exists() {
         cache.remove(name.as_str());
         return None;
     }
@@ -222,10 +237,7 @@ fn get_or_connect_source(
         return Some(Arc::clone(slot));
     }
 
-    let slot = Arc::new(BackendSlot::source(&format!(
-        "ipc://{}",
-        socket_path.display()
-    )));
+    let slot = Arc::new(BackendSlot::source(&source_address(name)));
     cache.insert(name.to_string(), Arc::clone(&slot));
     Some(slot)
 }
@@ -446,6 +458,7 @@ fn main() -> Result<()> {
         acid: core_slot("acid", &args.acid_socket)?,
         admin: core_slot("admin", &args.admin_socket)?,
         sources_dir: args.sources_dir.clone(),
+        source_address: ipc_source_address(args.sources_dir.clone()),
         source_cache: Mutex::new(HashMap::new()),
         probe_timeout: SOURCE_PROBE_TIMEOUT,
     });
@@ -466,17 +479,28 @@ struct Gateway {
     acid: BackendSlot,
     admin: BackendSlot,
     sources_dir: PathBuf,
+    source_address: SourceAddress,
     source_cache: SourceCache,
     /// How long a probe waits for a source (`SOURCE_PROBE_TIMEOUT`; a test injects its own).
     probe_timeout: Duration,
 }
 
 impl Gateway {
+    /// The connection slot of the named source; `None` when it is not installed.
+    fn source_slot(&self, name: &SourceName) -> Option<Arc<BackendSlot>> {
+        get_or_connect_source(
+            &self.sources_dir,
+            &self.source_address,
+            name,
+            &self.source_cache,
+        )
+    }
+
     /// Ask the named source `request`, waiting at most `probe_timeout` for
     /// the reply. The one short, bounded question to a source, for liveness
     /// (`ListSources`) and for `DescribeSources`.
     fn probe_source(&self, name: &SourceName, request: &SourceRequest) -> Probe {
-        let Some(slot) = get_or_connect_source(&self.sources_dir, name, &self.source_cache) else {
+        let Some(slot) = self.source_slot(name) else {
             return Probe::NotInstalled;
         };
         let bytes = serde_json::to_vec(request)
@@ -535,7 +559,7 @@ impl Gateway {
                 name,
                 request,
                 reply_within,
-            } => match get_or_connect_source(&self.sources_dir, &name, &self.source_cache) {
+            } => match self.source_slot(&name) {
                 Some(slot) => {
                     let svc = format!("source '{}'", name);
                     let budget =
@@ -1020,44 +1044,102 @@ mod tests {
         }
     }
 
-    /// A private test directory, removed with its sockets when dropped, also
-    /// when the test panics. Derefs to the sources dir (`<root>/sources`); the
-    /// gateway's own socket goes beside it in `<root>`, so it is removed too.
-    struct TestDir {
-        sources: PathBuf,
-        _root: tempfile::TempDir,
+    /// An address nobody listens on, in memory.
+    fn unused_address() -> String {
+        nng_transport::unique_inproc("gw-unused")
     }
 
-    impl std::ops::Deref for TestDir {
-        type Target = Path;
-        fn deref(&self) -> &Path {
-            &self.sources
+    /// The sources a test gateway discovers, and where they are dialled. Discovery
+    /// is the real thing, a directory of `<name>.sock` files; addressing is in
+    /// memory (ADR-056): [`TestSources::install`] leaves an empty marker file in
+    /// the directory and returns the inproc address the source listens on.
+    /// A directory is made only for a test that installs sources; it is removed
+    /// when dropped, also when the test panics.
+    struct TestSources {
+        dir: PathBuf,
+        /// The inproc address of a source is this, then `-<name>`.
+        prefix: String,
+        _root: Option<tempfile::TempDir>,
+    }
+
+    impl TestSources {
+        /// No sources: the directory does not exist, so none is found.
+        fn none() -> Self {
+            Self {
+                dir: PathBuf::from("/nonexistent-mdma-sources"),
+                prefix: nng_transport::unique_inproc("gw-src"),
+                _root: None,
+            }
+        }
+
+        /// An empty sources directory, for sources to be installed in.
+        fn new() -> Self {
+            let root = tempfile::Builder::new()
+                .prefix("mdma-gw-")
+                .tempdir()
+                .unwrap();
+            let dir = root.path().join("sources");
+            std::fs::create_dir(&dir).unwrap();
+            Self {
+                dir,
+                prefix: nng_transport::unique_inproc("gw-src"),
+                _root: Some(root),
+            }
+        }
+
+        fn address(&self, name: &str) -> String {
+            inproc_source(&self.prefix, name)
+        }
+
+        /// Make `name` discoverable and return the address to listen on.
+        fn install(&self, name: &str) -> String {
+            std::fs::write(self.dir.join(format!("{name}.sock")), b"").unwrap();
+            self.address(name)
+        }
+
+        /// The addressing of this test's gateway.
+        fn source_address(&self) -> SourceAddress {
+            let prefix = self.prefix.clone();
+            Box::new(move |name| inproc_source(&prefix, name.as_str()))
         }
     }
 
-    fn temp_dir(tag: &str) -> TestDir {
-        let root = tempfile::Builder::new()
-            .prefix(&format!("mdma-gw-{tag}-"))
-            .tempdir()
-            .unwrap();
-        let sources = root.path().join("sources");
-        std::fs::create_dir(&sources).unwrap();
-        TestDir {
-            sources,
-            _root: root,
-        }
+    /// The inproc address of source `name` among the sources of one test.
+    fn inproc_source(prefix: &str, name: &str) -> String {
+        format!("{prefix}-{name}")
+    }
+
+    /// A gateway over `sources_dir`, dialling sources at `source_address`.
+    fn test_gateway(
+        sources_dir: PathBuf,
+        source_address: SourceAddress,
+        library: BackendSlot,
+        playback: BackendSlot,
+        probe_timeout: Duration,
+    ) -> Arc<Gateway> {
+        Arc::new(Gateway {
+            identity: build_identity(Some("test"), None),
+            library,
+            playback,
+            acid: BackendSlot::service(&unused_address()),
+            admin: BackendSlot::service(&unused_address()),
+            sources_dir,
+            source_address,
+            source_cache: Mutex::new(HashMap::new()),
+            probe_timeout,
+        })
     }
 
     /// A fake source answering every request with `Pong` once `gate` lets it,
     /// serving up to `slots` requests at once.
-    fn spawn_fake_source(sources_dir: &Path, name: &str, gate: &Arc<Gate>, slots: usize) {
+    fn spawn_fake_source(sources: &TestSources, name: &str, gate: &Arc<Gate>, slots: usize) {
         let pong = serde_json::to_vec(&SourceResponse::Pong).unwrap();
-        spawn_fake_source_replying(sources_dir, name, gate, slots, pong);
+        spawn_fake_source_replying(sources, name, gate, slots, pong);
     }
 
     /// Like [`spawn_fake_source`], answering every request with the bytes `reply`.
     fn spawn_fake_source_replying(
-        sources_dir: &Path,
+        sources: &TestSources,
         name: &str,
         gate: &Arc<Gate>,
         slots: usize,
@@ -1067,12 +1149,7 @@ mod tests {
         let slots: Vec<_> = (0..slots)
             .map(|_| BlockingContext::new(&socket).unwrap())
             .collect();
-        socket
-            .listen(&format!(
-                "ipc://{}",
-                sources_dir.join(format!("{name}.sock")).display()
-            ))
-            .unwrap();
+        socket.listen(&sources.install(name)).unwrap();
         for io in slots {
             // Keep the socket alive as long as any slot thread runs.
             let socket = socket.clone();
@@ -1089,61 +1166,63 @@ mod tests {
     }
 
     /// Start a gateway on a fresh frontend; returns its address.
-    fn start_gateway(dir: &Path) -> String {
-        let unused = format!("ipc://{}/none.sock", dir.display());
-        start_gateway_with_playback(dir, &unused)
+    fn start_gateway(sources: &TestSources) -> String {
+        start_gateway_with(sources, BackendSlot::service(&unused_address())).0
     }
 
-    /// Like [`start_gateway`], with playback at `playback_address`.
-    fn start_gateway_with_playback(dir: &Path, playback_address: &str) -> String {
+    /// Like [`start_gateway`], with playback at `playback_address`, and no sources.
+    fn start_gateway_with_playback(playback_address: &str) -> String {
         let playback = BackendSlot::service(playback_address);
-        start_gateway_with(dir, playback).0
+        start_gateway_with(&TestSources::none(), playback).0
     }
 
     /// Like [`start_gateway`], with `playback` as the playback backend; also
     /// returns the gateway, so a test can reach its slots.
-    fn start_gateway_with(dir: &Path, playback: BackendSlot) -> (String, Arc<Gateway>) {
-        start_gateway_probing(dir, playback, SOURCE_PROBE_TIMEOUT)
+    fn start_gateway_with(sources: &TestSources, playback: BackendSlot) -> (String, Arc<Gateway>) {
+        start_gateway_probing(sources, playback, SOURCE_PROBE_TIMEOUT)
     }
 
     /// Like [`start_gateway_with`], with sources probed for at most `probe_timeout`.
     fn start_gateway_probing(
-        dir: &Path,
+        sources: &TestSources,
         playback: BackendSlot,
         probe_timeout: Duration,
     ) -> (String, Arc<Gateway>) {
-        let unused = format!("ipc://{}/none.sock", dir.display());
-        start_gateway_with_backends(dir, BackendSlot::service(&unused), playback, probe_timeout)
+        start_gateway_with_backends(
+            sources,
+            BackendSlot::service(&unused_address()),
+            playback,
+            probe_timeout,
+        )
     }
 
     /// Like [`start_gateway_with`], with `library` as the library backend too.
     fn start_gateway_with_backends(
-        dir: &Path,
+        sources: &TestSources,
         library: BackendSlot,
         playback: BackendSlot,
         probe_timeout: Duration,
     ) -> (String, Arc<Gateway>) {
-        let unused = format!("ipc://{}/none.sock", dir.display());
-        let gateway = Arc::new(Gateway {
-            identity: build_identity(Some("test"), None),
+        let gateway = test_gateway(
+            sources.dir.clone(),
+            sources.source_address(),
             library,
             playback,
-            acid: BackendSlot::service(&unused),
-            admin: BackendSlot::service(&unused),
-            sources_dir: dir.to_path_buf(),
-            source_cache: Mutex::new(HashMap::new()),
             probe_timeout,
-        });
+        );
+        serve_on_inproc(gateway)
+    }
+
+    /// Serve `gateway` on a fresh in-memory frontend; returns its address.
+    fn serve_on_inproc(gateway: Arc<Gateway>) -> (String, Arc<Gateway>) {
+        let address = nng_transport::unique_inproc("gw-frontend");
+        serve_on(gateway, address)
+    }
+
+    /// Serve `gateway` on the frontend `address`.
+    fn serve_on(gateway: Arc<Gateway>, address: String) -> (String, Arc<Gateway>) {
         let frontend = nng::Socket::new(nng::Protocol::Rep0).unwrap();
         let workers = serve(&frontend, &gateway, MAX_CONCURRENT_REQUESTS).unwrap();
-        // Next to the sources dir (in `TestDir`'s parent), not in it, or it would be
-        // discovered as a source.
-        let address = format!(
-            "ipc://{}/gateway.sock",
-            dir.parent()
-                .expect("the sources dir has a parent")
-                .display()
-        );
         frontend.listen(&address).unwrap();
         std::thread::spawn(move || {
             let _frontend = frontend;
@@ -1204,11 +1283,11 @@ mod tests {
 
     /// A playback service that records the commands it parses and answers
     /// `GetTransport` with a fixed status and everything else with `Ok`.
-    fn spawn_fake_playback(dir: &Path) -> FakePlayback {
+    fn spawn_fake_playback(address: &str) -> FakePlayback {
         use media_protocol::{
             Command, PositionMs, Response, ResponseData, Transport, TransportStatus,
         };
-        let address = format!("ipc://{}/playback.sock", dir.display());
+        let address = address.to_string();
         let socket = nng::Socket::new(nng::Protocol::Rep0).unwrap();
         socket.listen(&address).unwrap();
         let (seen, commands) = std::sync::mpsc::channel();
@@ -1271,9 +1350,8 @@ mod tests {
 
     /// A playback that reads one request, reports it and closes without replying.
     fn spawn_fake_playback_dropping_request(
-        dir: &Path,
     ) -> (String, std::sync::mpsc::Receiver<media_protocol::Command>) {
-        let address = format!("ipc://{}/playback.sock", dir.display());
+        let address = nng_transport::unique_inproc("gw-playback");
         let socket = nng::Socket::new(nng::Protocol::Rep0).unwrap();
         socket.listen(&address).unwrap();
         let (seen, commands) = std::sync::mpsc::channel();
@@ -1290,14 +1368,13 @@ mod tests {
     #[test]
     fn a_request_the_service_took_is_not_retried_after_a_recv_failure() {
         let _deadline = Deadline::start();
-        let dir = temp_dir("no-retry");
-        let (address, commands) = spawn_fake_playback_dropping_request(&dir);
+        let (address, commands) = spawn_fake_playback_dropping_request();
         let slot = BackendSlot::new(
             &address,
             Duration::from_millis(300),
             Duration::from_millis(500),
         );
-        let (gateway_address, _gateway) = start_gateway_with(&dir, slot);
+        let (gateway_address, _gateway) = start_gateway_with(&TestSources::none(), slot);
 
         match ask_playback(&gateway_address) {
             GatewayResponse::Error { message } => assert!(
@@ -1317,8 +1394,7 @@ mod tests {
     fn a_service_fact_passes_through_the_gateway_to_the_library_unchanged() {
         use library_ipc_protocol::{LibraryRequest, LibraryResponse};
         let _deadline = Deadline::start();
-        let dir = temp_dir("service-fact");
-        let address = format!("ipc://{}/library.sock", dir.display());
+        let address = nng_transport::unique_inproc("gw-library");
         let socket = nng::Socket::new(nng::Protocol::Rep0).unwrap();
         socket.listen(&address).unwrap();
         let (seen, received) = mpsc::channel();
@@ -1332,11 +1408,10 @@ mod tests {
             }
         });
         let slot = BackendSlot::new(&address, Duration::from_millis(300), Duration::from_secs(5));
-        let unused = format!("ipc://{}/none.sock", dir.display());
         let (gateway_address, _gateway) = start_gateway_with_backends(
-            &dir,
+            &TestSources::none(),
             slot,
-            BackendSlot::service(&unused),
+            BackendSlot::service(&unused_address()),
             SOURCE_PROBE_TIMEOUT,
         );
 
@@ -1379,8 +1454,7 @@ mod tests {
     fn an_unknown_leftover_fact_in_a_library_reply_passes_through_the_gateway_unchanged() {
         use library_ipc_protocol::{DedupScanReport, LibraryRequest, LibraryResponse};
         let _deadline = Deadline::start();
-        let dir = temp_dir("leftover-reply");
-        let address = format!("ipc://{}/library.sock", dir.display());
+        let address = nng_transport::unique_inproc("gw-library");
         let leftover =
             r#"{"t":"recordings.take","v":{"x":0.12345678901234568,"one":1,"one_f":1.0}}"#;
         let source = r#"{"tool":"mdma-usb","version":"1.0.0","origin":{"type":"Import"}}"#;
@@ -1415,11 +1489,10 @@ mod tests {
             }
         });
         let slot = BackendSlot::new(&address, Duration::from_millis(300), Duration::from_secs(5));
-        let unused = format!("ipc://{}/none.sock", dir.display());
         let (gateway_address, _gateway) = start_gateway_with_backends(
-            &dir,
+            &TestSources::none(),
             slot,
-            BackendSlot::service(&unused),
+            BackendSlot::service(&unused_address()),
             SOURCE_PROBE_TIMEOUT,
         );
 
@@ -1442,26 +1515,83 @@ mod tests {
     /// A source whose socket file is gone is no longer found, and its slot is evicted.
     #[test]
     fn a_source_whose_socket_file_is_gone_is_evicted() {
-        let dir = temp_dir("evict");
-        std::fs::write(dir.join("gone.sock"), b"").unwrap();
+        let sources = TestSources::new();
+        sources.install("gone");
         let cache: SourceCache = Mutex::new(HashMap::new());
         let gone = SourceName::new("gone").unwrap();
-        assert!(get_or_connect_source(&dir, &gone, &cache).is_some());
+        let address = sources.source_address();
+        assert!(get_or_connect_source(&sources.dir, &address, &gone, &cache).is_some());
         assert!(cache.lock().unwrap().contains_key("gone"));
 
-        std::fs::remove_file(dir.join("gone.sock")).unwrap();
-        assert!(get_or_connect_source(&dir, &gone, &cache).is_none());
+        std::fs::remove_file(sources.dir.join("gone.sock")).unwrap();
+        assert!(get_or_connect_source(&sources.dir, &address, &gone, &cache).is_none());
         assert!(cache.lock().unwrap().is_empty());
     }
 
     #[test]
     fn list_sources_names_valid_sockets_in_order_and_skips_other_files() {
-        let dir = temp_dir("list-names");
+        let sources = TestSources::new();
         for file in ["b.sock", "a.sock", "Bad Name.sock", "notes.txt"] {
-            std::fs::write(dir.join(file), b"").unwrap();
+            std::fs::write(sources.dir.join(file), b"").unwrap();
         }
-        let names: Vec<_> = list_sources(&dir).iter().map(|n| n.to_string()).collect();
+        let names: Vec<_> = list_sources(&sources.dir)
+            .iter()
+            .map(|n| n.to_string())
+            .collect();
         assert_eq!(names, ["a", "b"]);
+    }
+
+    /// The one real-transport smoke test (ADR-056): a source found by listing the
+    /// sources directory and dialled at its production ipc address, through a
+    /// gateway listening on ipc.
+    #[test]
+    fn a_source_is_discovered_and_dialled_over_real_ipc() {
+        let _deadline = Deadline::start();
+        let sources = TestSources::new();
+        let production = ipc_source_address(sources.dir.clone());
+        let source_address = production(&SourceName::new("usb").unwrap());
+        let socket = nng::Socket::new(nng::Protocol::Rep0).unwrap();
+        socket.listen(&source_address).unwrap();
+        let pong = serde_json::to_vec(&SourceResponse::Pong).unwrap();
+        let served = socket.clone();
+        std::thread::spawn(move || {
+            while let Ok(_request) = served.recv() {
+                let _ = served.send(&pong[..]);
+            }
+            served.close();
+        });
+
+        let gateway = test_gateway(
+            sources.dir.clone(),
+            production,
+            BackendSlot::service(&unused_address()),
+            BackendSlot::service(&unused_address()),
+            SOURCE_PROBE_TIMEOUT,
+        );
+        // Beside the sources directory, not in it, or it would be discovered as a source.
+        let frontend = format!(
+            "ipc://{}/gateway.sock",
+            sources.dir.parent().expect("a parent").display()
+        );
+        let (address, _gateway) = serve_on(gateway, frontend);
+
+        assert_eq!(ping_source(&address, "usb"), "usb");
+        match ask(&address, &GatewayRequest::ListSources) {
+            GatewayResponse::Sources { names } => {
+                let names: Vec<_> = names.iter().map(|n| n.as_str()).collect();
+                assert_eq!(names, ["usb"]);
+            }
+            other => panic!("unexpected reply: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn production_addressing_is_the_socket_in_the_sources_directory() {
+        let address = ipc_source_address(PathBuf::from("/run/mdma/sources"));
+        assert_eq!(
+            address(&SourceName::new("usb").unwrap()),
+            "ipc:///run/mdma/sources/usb.sock"
+        );
     }
 
     #[test]
@@ -1511,9 +1641,9 @@ mod tests {
     #[test]
     fn a_stale_socket_is_unreachable_not_failed() {
         let _deadline = Deadline::start();
-        let dir = temp_dir("stale");
-        std::fs::write(dir.join("stale.sock"), b"").unwrap();
-        let address = start_gateway(&dir);
+        let sources = TestSources::new();
+        sources.install("stale");
+        let address = start_gateway(&sources);
         match ask(&address, &GatewayRequest::DescribeSources) {
             GatewayResponse::SourceEntries { entries } => {
                 assert_eq!(entries.len(), 1);
@@ -1542,17 +1672,12 @@ mod tests {
 
     /// A source that records the bytes of each request and answers with `reply`.
     fn spawn_recording_source(
-        sources_dir: &Path,
+        sources: &TestSources,
         name: &str,
         reply: Vec<u8>,
     ) -> mpsc::Receiver<Vec<u8>> {
         let socket = nng::Socket::new(nng::Protocol::Rep0).unwrap();
-        socket
-            .listen(&format!(
-                "ipc://{}",
-                sources_dir.join(format!("{name}.sock")).display()
-            ))
-            .unwrap();
+        socket.listen(&sources.install(name)).unwrap();
         let (seen, requests) = mpsc::channel();
         std::thread::spawn(move || {
             while let Ok(msg) = socket.recv() {
@@ -1573,10 +1698,10 @@ mod tests {
     #[test]
     fn an_unknown_source_request_and_its_reply_are_relayed_unchanged() {
         let _deadline = Deadline::start();
-        let dir = temp_dir("relay-raw");
+        let sources = TestSources::new();
         let reply = br#"{"type":"Recordings","data":{"future":[1,2.5,{"x":null}]}}"#.to_vec();
-        let requests = spawn_recording_source(&dir, "usb", reply.clone());
-        let address = start_gateway(&dir);
+        let requests = spawn_recording_source(&sources, "usb", reply.clone());
+        let address = start_gateway(&sources);
 
         let request = r#"{"type":"QuantumFlux","filter":{"device":"d1","limit":3}}"#;
         let envelope = format!(r#"{{"service":"source","name":"usb","request":{request}}}"#);
@@ -1596,7 +1721,7 @@ mod tests {
     #[test]
     fn a_description_with_an_unknown_capability_survives_the_gateway() {
         let _deadline = Deadline::start();
-        let dir = temp_dir("describe-future");
+        let sources = TestSources::new();
         let description = serde_json::json!({
             "name": "usb",
             "version": "9.9.9",
@@ -1608,8 +1733,8 @@ mod tests {
         let reply =
             serde_json::to_vec(&serde_json::json!({"type": "Description", "data": description}))
                 .unwrap();
-        let _requests = spawn_recording_source(&dir, "usb", reply);
-        let address = start_gateway(&dir);
+        let _requests = spawn_recording_source(&sources, "usb", reply);
+        let address = start_gateway(&sources);
 
         let answer = json(&ask_bytes(&address, br#"{"service":"describe_sources"}"#));
         let entry = &answer["entries"][0];
@@ -1621,8 +1746,7 @@ mod tests {
     #[test]
     fn an_invalid_source_name_is_an_invalid_request() {
         let _deadline = Deadline::start();
-        let dir = temp_dir("bad-name");
-        let address = start_gateway(&dir);
+        let address = start_gateway(&TestSources::none());
         let envelope = br#"{"service":"source","name":"../etc","request":{"type":"Ping"}}"#;
         match serde_json::from_slice::<GatewayResponse>(&ask_bytes(&address, envelope)).unwrap() {
             GatewayResponse::Error { message } => {
@@ -1640,8 +1764,7 @@ mod tests {
     #[test]
     fn a_request_to_a_source_without_a_socket_is_answered_not_installed_at_once() {
         let _deadline = Deadline::start();
-        let dir = temp_dir("not-installed");
-        let address = start_gateway(&dir);
+        let address = start_gateway(&TestSources::none());
 
         let started = std::time::Instant::now();
         let reply = ask(
@@ -1760,13 +1883,15 @@ mod tests {
     /// Ask `DescribeSources` of a gateway probing for `probe_timeout`; `during`
     /// runs while the request is outstanding. Returns the entries by name.
     fn describe_sources_with(
-        dir: &Path,
+        sources: &TestSources,
         probe_timeout: Duration,
         during: impl FnOnce(),
     ) -> Vec<SourceEntry> {
-        let unused = format!("ipc://{}/none.sock", dir.display());
-        let (address, _gateway) =
-            start_gateway_probing(dir, BackendSlot::service(&unused), probe_timeout);
+        let (address, _gateway) = start_gateway_probing(
+            sources,
+            BackendSlot::service(&unused_address()),
+            probe_timeout,
+        );
         let asker = std::thread::spawn(move || ask(&address, &GatewayRequest::DescribeSources));
         during();
         let GatewayResponse::SourceEntries { entries } = asker.join().unwrap() else {
@@ -1786,15 +1911,15 @@ mod tests {
     #[test]
     fn describe_sources_asks_all_sockets_in_parallel_and_orders_the_answers() {
         let _deadline = Deadline::start();
-        let dir = temp_dir("describe");
+        let sources = TestSources::new();
         let gate = Gate::new(false);
-        spawn_fake_source_replying(&dir, "good", &gate, 1, describe_reply("good"));
+        spawn_fake_source_replying(&sources, "good", &gate, 1, describe_reply("good"));
         let old =
             serde_json::to_vec(&SourceResponse::Error(SourceError::unsupported("x"))).unwrap();
-        spawn_fake_source_replying(&dir, "old", &gate, 1, old);
-        spawn_fake_source_replying(&dir, "garbled", &gate, 1, b"not json".to_vec());
+        spawn_fake_source_replying(&sources, "old", &gate, 1, old);
+        spawn_fake_source_replying(&sources, "garbled", &gate, 1, b"not json".to_vec());
 
-        let entries = describe_sources_with(&dir, Duration::from_secs(30), || {
+        let entries = describe_sources_with(&sources, Duration::from_secs(30), || {
             gate.wait_in_flight(3);
             gate.open();
         });
@@ -1815,12 +1940,12 @@ mod tests {
     #[test]
     fn describe_sources_reports_the_sources_that_do_not_answer_as_timed_out() {
         let _deadline = Deadline::start();
-        let dir = temp_dir("describe-hung");
+        let sources = TestSources::new();
         let hung = Gate::new(false);
-        spawn_fake_source_replying(&dir, "hung1", &hung, 1, describe_reply("hung1"));
-        spawn_fake_source_replying(&dir, "hung2", &hung, 1, describe_reply("hung2"));
+        spawn_fake_source_replying(&sources, "hung1", &hung, 1, describe_reply("hung1"));
+        spawn_fake_source_replying(&sources, "hung2", &hung, 1, describe_reply("hung2"));
 
-        let entries = describe_sources_with(&dir, Duration::from_millis(100), || {
+        let entries = describe_sources_with(&sources, Duration::from_millis(100), || {
             hung.wait_in_flight(2);
         });
         hung.open();
@@ -1834,8 +1959,7 @@ mod tests {
     #[test]
     fn describe_sources_without_any_socket_is_an_empty_list() {
         let _deadline = Deadline::start();
-        let dir = temp_dir("describe-none");
-        let address = start_gateway(&dir);
+        let address = start_gateway(&TestSources::none());
         match ask(&address, &GatewayRequest::DescribeSources) {
             GatewayResponse::SourceEntries { entries } => assert!(entries.is_empty()),
             other => panic!("unexpected reply: {other:?}"),
@@ -1845,9 +1969,8 @@ mod tests {
     #[test]
     fn a_playback_that_is_down_is_reported_unreachable_with_the_failed_phase() {
         let _deadline = Deadline::start();
-        let dir = temp_dir("playback-down");
-        let address = format!("ipc://{}/playback.sock", dir.display());
-        let (gateway, _) = start_gateway_with(&dir, quick_playback_slot(&address));
+        let address = unused_address();
+        let (gateway, _) = start_gateway_with(&TestSources::none(), quick_playback_slot(&address));
 
         match ask_playback(&gateway) {
             GatewayResponse::Error { message } => assert!(
@@ -1861,11 +1984,10 @@ mod tests {
     #[test]
     fn a_playback_that_starts_after_the_gateway_is_found() {
         let _deadline = Deadline::start();
-        let dir = temp_dir("playback-late");
-        let address = format!("ipc://{}/playback.sock", dir.display());
-        let (gateway, _) = start_gateway_with(&dir, quick_playback_slot(&address));
+        let address = unused_address();
+        let (gateway, _) = start_gateway_with(&TestSources::none(), quick_playback_slot(&address));
 
-        let late = spawn_fake_playback(&dir);
+        let late = spawn_fake_playback(&address);
         assert_playback_ok(ask_playback(&gateway));
         late.stop();
     }
@@ -1873,9 +1995,7 @@ mod tests {
     #[test]
     fn a_core_slot_needs_a_valid_address_but_not_a_running_service() {
         let _deadline = Deadline::start();
-        let dir = temp_dir("core-slot");
-        let down = format!("ipc://{}/down.sock", dir.display());
-        assert!(core_slot("playback", &down).is_ok());
+        assert!(core_slot("playback", &unused_address()).is_ok());
 
         let error = core_slot("playback", "not an address")
             .err()
@@ -1890,13 +2010,14 @@ mod tests {
 
     #[test]
     fn the_slot_of_a_source_is_shared_by_every_request() {
-        let dir = temp_dir("shared-source");
-        std::fs::write(dir.join("shared.sock"), b"").unwrap();
+        let sources = TestSources::new();
+        sources.install("shared");
         let cache: SourceCache = Mutex::new(HashMap::new());
         let name = SourceName::new("shared").unwrap();
+        let address = sources.source_address();
 
-        let first = get_or_connect_source(&dir, &name, &cache).unwrap();
-        let second = get_or_connect_source(&dir, &name, &cache).unwrap();
+        let first = get_or_connect_source(&sources.dir, &address, &name, &cache).unwrap();
+        let second = get_or_connect_source(&sources.dir, &address, &name, &cache).unwrap();
 
         assert!(Arc::ptr_eq(&first, &second));
     }
@@ -1914,13 +2035,14 @@ mod tests {
     #[test]
     fn playback_restart_between_requests_still_answers() {
         let _deadline = Deadline::start();
-        let dir = temp_dir("restart");
-        let first = spawn_fake_playback(&dir);
-        let (address, _gateway) = start_gateway_with(&dir, quick_playback_slot(&first.address));
+        let playback = nng_transport::unique_inproc("gw-playback");
+        let first = spawn_fake_playback(&playback);
+        let (address, _gateway) =
+            start_gateway_with(&TestSources::none(), quick_playback_slot(&first.address));
         assert_playback_ok(ask_playback(&address));
 
         first.stop();
-        let _second = spawn_fake_playback(&dir);
+        let _second = spawn_fake_playback(&playback);
         assert_playback_ok(ask_playback(&address));
     }
 
@@ -1932,13 +2054,12 @@ mod tests {
             Command, Deck, PositionMs, Response, ResponseData, Transport, TransportStatus,
         };
         let _deadline = Deadline::start();
-        let dir = temp_dir("transport");
         let FakePlayback {
             address: playback,
             commands,
             ..
-        } = spawn_fake_playback(&dir);
-        let address = start_gateway_with_playback(&dir, &playback);
+        } = spawn_fake_playback(&nng_transport::unique_inproc("gw-playback"));
+        let address = start_gateway_with_playback(&playback);
 
         let seek = ask(
             &address,
@@ -2004,13 +2125,12 @@ mod tests {
     fn preview_and_end_preview_pass_through_the_gateway() {
         use media_protocol::{Command, ContentHash, Deck, Response};
         let _deadline = Deadline::start();
-        let dir = temp_dir("preview");
         let FakePlayback {
             address: playback,
             commands,
             ..
-        } = spawn_fake_playback(&dir);
-        let address = start_gateway_with_playback(&dir, &playback);
+        } = spawn_fake_playback(&nng_transport::unique_inproc("gw-playback"));
+        let address = start_gateway_with_playback(&playback);
         let hash = ContentHash::new(format!("sha256:{}", "b".repeat(64)));
 
         let preview = ask(
@@ -2060,11 +2180,11 @@ mod tests {
     #[test]
     fn slow_source_does_not_delay_a_fast_one() {
         let _deadline = Deadline::start();
-        let dir = temp_dir("slow-fast");
+        let sources = TestSources::new();
         let slow_gate = Gate::new(false);
-        spawn_fake_source(&dir, "slow", &slow_gate, 1);
-        spawn_fake_source(&dir, "fast", &Gate::new(true), 1);
-        let address = start_gateway(&dir);
+        spawn_fake_source(&sources, "slow", &slow_gate, 1);
+        spawn_fake_source(&sources, "fast", &Gate::new(true), 1);
+        let address = start_gateway(&sources);
 
         let slow_address = address.clone();
         let slow = std::thread::spawn(move || ping_source(&slow_address, "slow"));
@@ -2081,11 +2201,11 @@ mod tests {
     #[test]
     fn concurrent_requests_to_one_backend_run_in_parallel_and_reach_their_requesters() {
         let _deadline = Deadline::start();
-        let dir = temp_dir("parallel");
+        let sources = TestSources::new();
         let gate = Gate::new(false);
-        spawn_fake_source(&dir, "a", &gate, 8);
-        spawn_fake_source(&dir, "b", &gate, 8);
-        let address = start_gateway(&dir);
+        spawn_fake_source(&sources, "a", &gate, 8);
+        spawn_fake_source(&sources, "b", &gate, 8);
+        let address = start_gateway(&sources);
 
         let clients: Vec<_> = ["a", "b", "a", "b", "a", "b"]
             .into_iter()
@@ -2106,11 +2226,11 @@ mod tests {
     #[test]
     fn list_sources_omits_a_hung_source_after_the_short_ping_timeout() {
         let _deadline = Deadline::start();
-        let dir = temp_dir("list");
+        let sources = TestSources::new();
         let hung_gate = Gate::new(false);
-        spawn_fake_source(&dir, "hung", &hung_gate, 1);
-        spawn_fake_source(&dir, "live", &Gate::new(true), 1);
-        let address = start_gateway(&dir);
+        spawn_fake_source(&sources, "hung", &hung_gate, 1);
+        spawn_fake_source(&sources, "live", &Gate::new(true), 1);
+        let address = start_gateway(&sources);
 
         let started = std::time::Instant::now();
         let reply = ask(&address, &GatewayRequest::ListSources);
@@ -2148,10 +2268,10 @@ mod tests {
     #[test]
     fn a_stated_budget_bounds_the_wait_for_a_source_that_never_answers() {
         let _deadline = Deadline::start();
-        let dir = temp_dir("budget");
+        let sources = TestSources::new();
         let gate = Gate::new(false);
-        spawn_fake_source(&dir, "silent", &gate, 1);
-        let address = start_gateway(&dir);
+        spawn_fake_source(&sources, "silent", &gate, 1);
+        let address = start_gateway(&sources);
 
         let request = GatewayRequest::source_within(
             SourceName::new("silent").unwrap(),

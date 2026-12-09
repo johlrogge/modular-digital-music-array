@@ -29,4 +29,5 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
+nng-transport = { path = "../../components/nng_transport", features = ["test-support"] }
 tempfile = "3"
