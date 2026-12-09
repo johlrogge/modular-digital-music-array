@@ -31,6 +31,8 @@ pub struct TestEnv {
     pub library_addr: String,
     pub playback_addr: String,
     pub _temp_dir: tempfile::TempDir,
+    /// Where the two ipc sockets live (under the MDMA test-socket root, ADR-056).
+    pub _socket_dir: tempfile::TempDir,
     pub _library_thread: std::thread::JoinHandle<()>,
     pub _playback_thread: std::thread::JoinHandle<()>,
 }
@@ -146,15 +148,16 @@ pub fn boot_test_env(tracks: &[SeedTrack]) -> TestEnv {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .subsec_nanos();
+    let socket_dir = nng_transport::test_support::socket_dir("bdd");
     let library_addr = format!(
-        "ipc://{}/mdma-bdd-library-{}-{}.sock",
-        temp_dir.path().display(),
+        "ipc://{}/lib-{}-{}.sock",
+        socket_dir.path().display(),
         id,
         ts
     );
     let playback_addr = format!(
-        "ipc://{}/mdma-bdd-playback-{}-{}.sock",
-        temp_dir.path().display(),
+        "ipc://{}/pb-{}-{}.sock",
+        socket_dir.path().display(),
         id,
         ts
     );
@@ -181,6 +184,7 @@ pub fn boot_test_env(tracks: &[SeedTrack]) -> TestEnv {
         library_addr,
         playback_addr,
         _temp_dir: temp_dir,
+        _socket_dir: socket_dir,
         _library_thread: library_thread,
         _playback_thread: playback_thread,
     }

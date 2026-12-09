@@ -5029,7 +5029,7 @@ mod tests {
     /// an ACID server on ipc sockets, as in production. The sockets live in a TempDir.
     #[test]
     fn a_service_starts_over_an_acid_server_on_ipc_sockets() {
-        let sockets = tempfile::tempdir().unwrap();
+        let sockets = nng_transport::test_support::socket_dir("acid");
         let facts_addr = format!("ipc://{}/facts.sock", sockets.path().display());
         let events_addr = format!("ipc://{}/events.sock", sockets.path().display());
         let rep = nng::Socket::new(nng::Protocol::Rep0).unwrap();

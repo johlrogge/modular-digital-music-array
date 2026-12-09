@@ -50,6 +50,13 @@ always removed afterwards. Paths hard-coded under `/tmp` are not caught; there
 should be none. `just test-tmp-leaks` runs only this check (uninstrumented tests,
 same code in `scripts/ci/test-baseline.ts` and `scripts/ci/tmp-leaks.ts`).
 
+Tests that keep ipc sockets on disk take their directory from
+`nng_transport::test_support::socket_dir` (ADR-056), which puts it under
+`$TMPDIR/mdma-ts-<uid>/<pid>-<tag>-<random>/`, so inside the private
+`TMPDIR` the leak check watches. Before the run starts, `scripts/ci/socket-sweep.ts`
+removes dirs of dead pids from the real `$TMPDIR` (those a killed run left), never
+those of a live run; `just test-sockets-sweep` does the same by hand.
+
 Coverage baselines come only from CI, never from a local run: coverage depends
 on timing and environment, so a laptop value can be higher than CI's and turn
 CI red. To raise them, download the `test-baseline-measured` artifact from the

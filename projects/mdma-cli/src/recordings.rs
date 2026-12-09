@@ -831,7 +831,7 @@ mod tests {
         patience: usize,
         answer: impl Fn(RecordingsRequest) -> SourceResponse + Send + 'static,
     ) -> (Result<Followed>, Vec<Output>, Vec<RecordingsRequest>) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::sources_dir();
         let received = fake_source_answering(
             dir.path(),
             "usb",
@@ -1348,7 +1348,7 @@ mod tests {
 
     #[test]
     fn the_source_is_found_by_the_recordings_capability_and_none_or_several_is_an_error() {
-        let none = tempfile::tempdir().unwrap();
+        let none = crate::test_support::sources_dir();
         let _bandcamp = crate::test_support::fake_source(
             none.path(),
             "bandcamp",
@@ -1363,7 +1363,7 @@ mod tests {
             "no source on this node has the 'recordings' capability (is its plugin installed?)"
         );
 
-        let two = tempfile::tempdir().unwrap();
+        let two = crate::test_support::sources_dir();
         for name in ["usb", "stick"] {
             let _ = crate::test_support::fake_source(
                 two.path(),
@@ -1382,7 +1382,7 @@ mod tests {
         assert!(text.contains("usb") && text.contains("stick"), "{text}");
 
         // Whatever it is called, the one that can is the one.
-        let one = tempfile::tempdir().unwrap();
+        let one = crate::test_support::sources_dir();
         let _ = crate::test_support::fake_source(
             one.path(),
             "recorders",

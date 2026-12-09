@@ -315,6 +315,12 @@ pub(crate) fn serve(address: &str, handler: impl Fn(&[u8]) -> Vec<u8> + Send + '
     });
 }
 
+/// A fresh sources directory for fake sources to listen in: under the MDMA test-socket
+/// root (ADR-056), removed on drop.
+pub(crate) fn sources_dir() -> tempfile::TempDir {
+    nng_transport::test_support::socket_dir("cli")
+}
+
 /// A context whose sources directory is `dir`, where fake sources can listen.
 pub(crate) fn ctx_with_sources(dir: &std::path::Path) -> Ctx {
     ctx_with_sources_on(dir, None)

@@ -594,7 +594,7 @@ mod tests {
 
     #[test]
     fn devices_are_asked_of_the_source_that_can_list_them_whatever_it_is_called() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::sources_dir();
         let received = fake_source(
             dir.path(),
             "sticks",
@@ -627,7 +627,7 @@ mod tests {
 
     #[test]
     fn an_answer_that_says_no_such_device_is_the_failure() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::sources_dir();
         let missing: DeviceRef = "nothing".parse().unwrap();
         let _received = fake_source(
             dir.path(),
@@ -651,7 +651,7 @@ mod tests {
 
     #[test]
     fn a_node_where_no_source_lists_devices_says_so() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::sources_dir();
         let _other = fake_source(
             dir.path(),
             "bandcamp",
@@ -842,7 +842,7 @@ mod tests {
 
     #[test]
     fn register_asks_the_devices_source_and_gets_the_registration_back() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::sources_dir();
         let received = fake_source(
             dir.path(),
             "usb",
@@ -876,7 +876,7 @@ mod tests {
 
     #[test]
     fn a_refused_registration_is_the_failure_with_the_reason() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::sources_dir();
         let _received = fake_source(
             dir.path(),
             "usb",
@@ -896,7 +896,7 @@ mod tests {
 
     #[test]
     fn eject_asks_the_devices_source_and_says_it_is_safe_to_unplug() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::sources_dir();
         let received = fake_source(
             dir.path(),
             "usb",
@@ -945,7 +945,7 @@ mod tests {
     #[test]
     fn an_eject_that_is_busy_is_the_failure_with_the_reason_and_the_wait_is_longer_than_the_nodes()
     {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::sources_dir();
         let _received = fake_source(
             dir.path(),
             "usb",
@@ -969,7 +969,7 @@ mod tests {
 
     #[test]
     fn an_answer_that_is_not_a_registration_is_unexpected() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::sources_dir();
         let _received = fake_source(
             dir.path(),
             "usb",

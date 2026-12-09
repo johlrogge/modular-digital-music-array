@@ -83,6 +83,7 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     fn listener(dir: &tempfile::TempDir) -> (nng::Socket, String) {
+        // `dir` comes from `socket_dir` (ADR-056).
         let address = format!("ipc://{}/usb.sock", dir.path().display());
         let socket = nng::Socket::new(nng::Protocol::Rep0).unwrap();
         // A bound answer that never comes must fail the test, not hang it.
@@ -95,7 +96,7 @@ mod tests {
 
     #[test]
     fn the_adoption_is_asked_of_the_recordings_source_by_session() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = nng_transport::test_support::socket_dir("capture");
         let (source, address) = listener(&dir);
         let notifier = Notifier::connect(&address).unwrap();
         let session: SessionId = "20261205T101500Z".parse().unwrap();

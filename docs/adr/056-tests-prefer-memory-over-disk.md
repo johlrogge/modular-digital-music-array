@@ -27,6 +27,7 @@ Accepted, 2026-12-09 (Joakim). Builds on ADR-001. Links #209 (tests leaked temp 
 5. **Source discovery stays a directory of sockets in production.** Addressing becomes a separate function, so tests can use inproc.
 6. **Loopback TCP on port 0 is allowed** in tests. Tests that need the real network or avahi are `#[ignore]` by default, with an explicit opt-in recipe.
 7. **The coverage ratchet applies to every slice.**
+8. **On-disk test sockets live under one MDMA-owned root.** Every test dir that holds ipc sockets (a fake source in the CLI, an ipc smoke test, source-discovery marker dirs) comes from `nng_transport::test_support::socket_dir(tag)` (same `test-support` feature): `$TMPDIR/mdma-ts-<uid>/<pid>-<tag>-<random>/`, an RAII `TempDir`. The root is short (unix socket paths stay under about 107 bytes), only MDMA tests write to it, and the pid in the name tells a live run from a dead one. At the start of a test run, `scripts/ci/socket-sweep.ts` (run by `test-baseline.ts` and by `just test-sockets-sweep`) removes the dirs of dead pids from the real `$TMPDIR` and never touches a live run's (parallel worktrees share the root); on hosts without `/proc`, dirs older than an hour go. The sweep is only in the script; the Rust helper just creates dirs. The TMPDIR guard of the leak check moves `$TMPDIR`, and with it the root, to a fresh dir per run, so a leak inside the root is still caught.
 
 Production behaviour does not change: the same ACID server and client code runs, only the address differs.
 

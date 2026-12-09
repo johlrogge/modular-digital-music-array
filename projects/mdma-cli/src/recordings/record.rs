@@ -290,7 +290,7 @@ mod tests {
         answer: impl Fn(CaptureRequest) -> CaptureResponse + Send + 'static,
         with: impl FnOnce(&SourceClient, &SourceName) -> R,
     ) -> (R, Vec<CaptureRequest>) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::sources_dir();
         let received = fake_source_answering(
             dir.path(),
             "capture",
@@ -511,7 +511,7 @@ mod tests {
 
     #[test]
     fn a_node_without_a_capture_source_says_so() {
-        let none = tempfile::tempdir().unwrap();
+        let none = crate::test_support::sources_dir();
         let ctx = ctx_with_sources(none.path());
         let args = run_arg::<StartArgs>(&[]).unwrap();
         let failure = failure_text(start(args, &ctx));

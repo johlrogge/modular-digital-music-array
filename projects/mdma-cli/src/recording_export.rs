@@ -1713,7 +1713,7 @@ mod tests {
         patience: usize,
         answer: impl Fn(RecordingsRequest) -> SourceResponse + Send + 'static,
     ) -> Ran {
-        let sources = tempfile::tempdir().unwrap();
+        let sources = crate::test_support::sources_dir();
         let received = fake_source_answering(
             sources.path(),
             "usb",

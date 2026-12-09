@@ -37,6 +37,7 @@ wav-parts = { workspace = true }
 
 [dev-dependencies]
 console-extension = { workspace = true }
+nng-transport = { workspace = true, features = ["test-support"] }
 pretty_assertions = { workspace = true }
 serde = { workspace = true }
 tempfile = { workspace = true }

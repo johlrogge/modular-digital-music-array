@@ -959,7 +959,7 @@ mod tests {
 
     #[test]
     fn two_library_calls_dial_once() {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = nng_transport::test_support::socket_dir("node");
         let address = format!("ipc://{}/library.sock", dir.path().display());
         let server = nng::Socket::new(nng::Protocol::Rep0).expect("server socket");
         server.listen(&address).expect("listen");
@@ -1015,7 +1015,7 @@ mod tests {
 
     #[test]
     fn a_failed_connect_is_not_cached() {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = nng_transport::test_support::socket_dir("node");
         let node = local_node_in(&dir);
         assert!(node.library().is_err());
         assert!(locked(&node.library).is_none());
@@ -1040,7 +1040,7 @@ mod tests {
 
     #[test]
     fn a_timed_out_library_request_makes_the_next_library_fail_without_dialling() {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = nng_transport::test_support::socket_dir("node");
         let (server, address) = silent_service(&dir, "library");
         let (node, fake) = local_node(NodeOptions {
             library_socket: Some(address),
@@ -1081,7 +1081,7 @@ mod tests {
     /// playback with it.
     #[test]
     fn on_local_ipc_a_library_timeout_leaves_playback_usable() {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = nng_transport::test_support::socket_dir("node");
         let (_library_server, library) = silent_service(&dir, "library");
         let (_playback_server, playback) = silent_service(&dir, "playback");
         let (node, _fake) = local_node(NodeOptions {
@@ -1107,7 +1107,7 @@ mod tests {
 
     #[test]
     fn a_timed_out_playback_request_makes_the_next_playback_fail_without_dialling() {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = nng_transport::test_support::socket_dir("node");
         let (server, address) = silent_service(&dir, "playback");
         let (node, fake) = local_node(NodeOptions {
             playback_socket: Some(address),
@@ -1272,7 +1272,7 @@ mod tests {
         assert_eq!(empty.sources_dir().unwrap(), DEFAULT_SOURCES_DIR);
         assert!(!empty.sockets_given());
 
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = nng_transport::test_support::socket_dir("node");
         let given = local_node_in(&dir);
         assert!(given.library_socket().ends_with("/none.sock"));
         assert!(given.playback_socket().ends_with("/none-playback.sock"));
@@ -1282,7 +1282,7 @@ mod tests {
 
     #[test]
     fn library_connect_failure_over_ipc_says_what_to_start() {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = nng_transport::test_support::socket_dir("node");
         let text = local_node_in(&dir).library().err().unwrap().to_string();
         assert_eq!(
             text,
@@ -1297,7 +1297,7 @@ mod tests {
 
     #[test]
     fn playback_connect_failure_over_ipc_says_what_to_start() {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = nng_transport::test_support::socket_dir("node");
         let text = local_node_in(&dir).playback().err().unwrap().to_string();
         assert_eq!(
             text,
@@ -1313,7 +1313,7 @@ mod tests {
 
     #[test]
     fn source_connect_failure_names_the_source() {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = nng_transport::test_support::socket_dir("node");
         let text = local_node_in(&dir)
             .source("bandcamp", None)
             .err()
@@ -1346,7 +1346,7 @@ mod tests {
 
     #[test]
     fn a_node_keeps_the_env_it_was_built_with() {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = nng_transport::test_support::socket_dir("node");
         let node = Node::with_target(
             NodeOptions {
                 env: ClientEnv::under(dir.path()),

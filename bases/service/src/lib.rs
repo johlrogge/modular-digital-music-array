@@ -107,7 +107,7 @@ mod tests {
 
     #[test]
     fn create_sockets_creates_ipc_directory() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = nng_transport::test_support::socket_dir("svc");
         let addr = format!("ipc://{}/nested/dir/test.sock", dir.path().display());
         let config = ServiceConfig {
             socket_address: addr.clone(),
@@ -122,7 +122,7 @@ mod tests {
 
     #[test]
     fn ensure_ipc_dir_creates_nested_parent_for_ipc_address() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = nng_transport::test_support::socket_dir("svc");
         let parent = dir.path().join("a/b");
         let addr = format!("ipc://{}/x.sock", parent.display());
         let result = ensure_ipc_dir(&addr);
@@ -136,7 +136,7 @@ mod tests {
 
     #[test]
     fn ensure_ipc_dir_reports_error_when_parent_is_a_file() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = nng_transport::test_support::socket_dir("svc");
         let file = dir.path().join("f");
         std::fs::write(&file, b"x").expect("write");
         let result = ensure_ipc_dir(&format!("ipc://{}/sub/x.sock", file.display()));
@@ -145,7 +145,7 @@ mod tests {
 
     #[test]
     fn create_sockets_creates_event_ipc_directory_and_binds_both() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = nng_transport::test_support::socket_dir("svc");
         let req = dir.path().join("r/req.sock");
         let evt = dir.path().join("e/evt.sock");
         let config = ServiceConfig {
@@ -159,7 +159,7 @@ mod tests {
 
     #[test]
     fn create_sockets_io_error_when_ipc_parent_is_a_file() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = nng_transport::test_support::socket_dir("svc");
         let file = dir.path().join("f");
         std::fs::write(&file, b"x").expect("write");
         let config = ServiceConfig {
@@ -172,7 +172,7 @@ mod tests {
 
     #[test]
     fn create_sockets_nng_error_when_rep_address_already_bound() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = nng_transport::test_support::socket_dir("svc");
         let addr = format!("ipc://{}/dup.sock", dir.path().display());
         let config = ServiceConfig {
             socket_address: addr,
@@ -185,7 +185,7 @@ mod tests {
 
     #[test]
     fn create_sockets_nng_error_when_event_address_already_bound() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = nng_transport::test_support::socket_dir("svc");
         let evt = format!("ipc://{}/evt.sock", dir.path().display());
         let _first = create_sockets(&ServiceConfig {
             socket_address: format!("ipc://{}/r1.sock", dir.path().display()),

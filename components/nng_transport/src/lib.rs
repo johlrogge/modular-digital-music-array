@@ -353,6 +353,37 @@ pub fn unique_inproc(tag: &str) -> String {
     format!("inproc://{tag}-{}", NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
+/// Where on-disk test sockets live (ADR-056). Every test that keeps a real ipc socket on
+/// disk takes its directory from here, so the sockets end up in one place that only MDMA
+/// tests write to and that a run can sweep of the leftovers of dead runs at its start
+/// (`scripts/ci/socket-sweep.ts`).
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support {
+    use std::path::PathBuf;
+
+    /// The root of all test socket dirs: `$TMPDIR/mdma-ts-<uid>` (`/tmp` without
+    /// `TMPDIR`). Kept short: a unix socket path may only be about 107 bytes. The name
+    /// is mirrored in `scripts/ci/socket-sweep.ts`.
+    pub fn socket_root() -> PathBuf {
+        // SAFETY: getuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::getuid() };
+        std::env::temp_dir().join(format!("mdma-ts-{uid}"))
+    }
+
+    /// A fresh directory for a test's ipc sockets, `<root>/<pid>-<tag>-<random>/`, removed
+    /// when dropped (also on unwind). The pid tells the sweeper a live run from a dead
+    /// one. `tag` only makes a leftover readable; keep it short.
+    pub fn socket_dir(tag: &str) -> tempfile::TempDir {
+        let root = socket_root();
+        std::fs::create_dir_all(&root).expect("create the test socket root");
+        tempfile::Builder::new()
+            .prefix(&format!("{}-{tag}-", std::process::id()))
+            .rand_bytes(4)
+            .tempdir_in(&root)
+            .expect("create a test socket dir")
+    }
+}
+
 /// Send a request and receive a response over an existing NNG socket.
 ///
 /// This is the shared serialize→send→recv→deserialize pattern used by all NNG clients.
@@ -636,10 +667,56 @@ mod tests {
         let _server = echo.join().unwrap();
     }
 
+    #[test]
+    fn a_socket_dir_is_made_under_the_socket_root_and_named_after_the_pid_and_tag() {
+        let dir = test_support::socket_dir("probe");
+        let root = test_support::socket_root();
+        assert_eq!(dir.path().parent().unwrap(), root);
+        let name = dir
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        assert!(
+            name.starts_with(&format!("{}-probe-", std::process::id())),
+            "{name}"
+        );
+        assert!(root
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("mdma-ts-"));
+    }
+
+    /// Unix socket paths hold about 107 bytes: under the leak guard's TMPDIR (about 20
+    /// bytes) a socket dir and a typical socket name must stay well below that.
+    #[test]
+    fn a_socket_path_stays_well_under_the_unix_limit_under_a_20_byte_tmpdir() {
+        let dir = test_support::socket_dir("gw-src");
+        let root = test_support::socket_root();
+        let under_root = dir.path().strip_prefix(root.parent().unwrap()).unwrap();
+        let path = format!(
+            "/tmp/mdma-tl.AbCdEf/{}/{}",
+            under_root.display(),
+            "x".repeat(20)
+        );
+        assert!(path.len() < 90, "{} bytes: {path}", path.len());
+    }
+
+    #[test]
+    fn a_socket_dir_is_removed_when_dropped() {
+        let dir = test_support::socket_dir("drop");
+        let path = dir.path().to_path_buf();
+        assert!(path.is_dir());
+        drop(dir);
+        assert!(!path.exists());
+    }
+
     /// The transport contract over a real ipc socket (everything else runs inproc).
     #[test]
     fn a_req_rep_pair_works_over_a_real_ipc_socket() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = test_support::socket_dir("smoke");
         let addr = format!("ipc://{}/smoke.sock", dir.path().display());
         let server = nng::Socket::new(nng::Protocol::Rep0).unwrap();
         server.listen(&addr).unwrap();

@@ -4343,7 +4343,8 @@ mod tests {
                 "p_1",
             );
             let stub = LibraryService::from_metadata_dir(temp.path().to_path_buf());
-            let socket_path = temp.path().join("drop-known.sock");
+            let sockets = nng_transport::test_support::socket_dir("bc");
+            let socket_path = sockets.path().join("drop-known.sock");
             let socket = format!("ipc://{}", socket_path.display());
             let _srv = spawn_ipc_server(Arc::clone(&stub), &socket).expect("stub library listens");
             let client = LibraryClient::connect(&socket).expect("connect");

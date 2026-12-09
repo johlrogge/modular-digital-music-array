@@ -27,6 +27,7 @@ music-facts = { path = "../../components/music_facts" }
 library-search = { path = "../../components/library_search" }
 chrono = "0.4"
 nng = "1.0"
+nng-transport = { path = "../../components/nng_transport", features = ["test-support"] }
 serde_json = "1.0"
 library-service = { path = "../../components/library_service_stub", package = "library-service-stub" }
 bdd-runner = { path = "../../bases/bdd-runner" }

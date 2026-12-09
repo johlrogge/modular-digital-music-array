@@ -25,6 +25,17 @@ Deno.test("the listing is capped at 50 and says how many more", () => {
   assertEquals(f[f.length - 1], "  ... and 25 more");
 });
 
+Deno.test("an empty socket root is not a leak", () => {
+  assertEquals(leakFindings(["mdma-ts-1000"], 1), []);
+});
+
+Deno.test("what is inside the socket root is a leak, listed relative to TMPDIR", () => {
+  const f = leakFindings(["mdma-ts-1000", "mdma-ts-1000/123-cli-ab12"], 2);
+  assertEquals(f.length, 2);
+  assertEquals(f[0].includes("1 entries"), true);
+  assertEquals(f[1], "  mdma-ts-1000/123-cli-ab12");
+});
+
 const found = (over: Partial<CheckFindings>): CheckFindings => ({
   missing: [],
   coverage: [],

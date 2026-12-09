@@ -2986,6 +2986,7 @@ dependencies = [
  "mdma-client",
  "music-facts",
  "nng",
+ "nng-transport",
  "node-discovery",
  "pretty_assertions",
  "private-file",
@@ -6313,6 +6314,7 @@ dependencies = [
  "media-protocol",
  "music-facts",
  "nng",
+ "nng-transport",
  "playback-primitives",
  "serde_json",
  "stainless-facts",
@@ -6970,6 +6972,7 @@ name = "nng-transport"
 version = "0.10.1"
 dependencies = [
  "dirs",
+ "libc",
  "nng",
  "pretty_assertions",
  "serde",

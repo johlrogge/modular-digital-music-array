@@ -465,7 +465,7 @@ mod tests {
         node: Option<&'static str>,
         with: impl Fn(&LibraryBackend, &SourceClient, &SourceName, &dyn Fn(&str) -> String) -> R,
     ) -> (R, Vec<RecordingsRequest>) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::sources_dir();
         let received = fake_source_answering(
             dir.path(),
             "usb",
@@ -710,7 +710,7 @@ mod tests {
 
     #[test]
     fn a_node_that_predates_the_bin_refuses_and_nothing_is_deleted() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::sources_dir();
         let services = library(vec![recording(1, "active", None, None)], vec![]);
         let received = fake_source_answering(dir.path(), "usb", &[Capability::Recordings], |_| {
             SourceResponse::Error(source_protocol::SourceError::unsupported(
@@ -902,7 +902,7 @@ mod tests {
             vec![],
             vec![recording(1, "purged", Some("Friday night"), None)],
         );
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::sources_dir();
         let looks = Mutex::new(VecDeque::from(looks));
         let received = fake_source_answering(
             dir.path(),
@@ -1282,7 +1282,7 @@ mod tests {
 
     #[test]
     fn a_node_that_predates_the_purge_refuses_and_nothing_is_deleted() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::sources_dir();
         let services = library(vec![], vec![weighing(1, "binned", "Friday night", 1_000)]);
         let received = fake_source_answering(dir.path(), "usb", &[Capability::Recordings], |_| {
             SourceResponse::Error(source_protocol::SourceError::unsupported(

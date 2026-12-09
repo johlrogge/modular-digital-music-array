@@ -15,7 +15,14 @@ export type CheckFindings = Findings & {
 
 // Findings for the entries (relative paths) left behind; `total` counts every entry
 // under the scratch dir, `entries` is what the listing is built from.
-export function leakFindings(entries: string[], total: number): string[] {
+// The socket root (`mdma-ts-<uid>`, ADR-056) is a predictable home for test sockets: the
+// directory itself is not a leak, what is inside it is.
+const SOCKET_ROOT = /^mdma-ts-\d+$/;
+
+export function leakFindings(allEntries: string[], allTotal: number): string[] {
+  const roots = allEntries.filter((e) => SOCKET_ROOT.test(e));
+  const entries = allEntries.filter((e) => !SOCKET_ROOT.test(e));
+  const total = allTotal - roots.length;
   if (total === 0) return [];
   const sorted = [...entries].sort();
   const listed = sorted.slice(0, MAX_LISTED_LEAKS).map((e) => `  ${e}`);

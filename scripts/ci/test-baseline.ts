@@ -25,6 +25,7 @@ import {
   mergeBaseline,
   nextCoverageCommit,
 } from "./baseline-merge.ts";
+import { sweepCurrentRoot } from "./socket-sweep.ts";
 import { type CheckFindings, fatalFindings, leakFindings } from "./tmp-leaks.ts";
 
 const BASELINE_PATH = "quality/test-baseline.json";
@@ -78,7 +79,22 @@ const cargo = (args: string) => `cargo ${PROFILE.join(" ")} ${args}`;
 // socket path is limited to about 107 bytes (a TMPDIR under target/ is too long).
 // Always removed afterwards.
 async function withScratchTmp<T>(fn: () => Promise<T>): Promise<{ value: T; leaks: string[] }> {
-  const scratch = await Deno.makeTempDir({ dir: "/tmp", prefix: "mdma-tl." });
+  // Sweep the real test-socket root of dead runs first (ADR-056): the tests below put theirs
+  // under the scratch TMPDIR, which is removed whole afterwards.
+  await sweepCurrentRoot();
+  // /tmp/mdma-tl.XXXXXX: 6 random chars, as short as it gets (Deno.makeTempDir adds 16).
+  const chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+  let scratch = "";
+  for (;;) {
+    const suffix = Array.from(crypto.getRandomValues(new Uint8Array(6)), (b) => chars[b % chars.length]).join("");
+    scratch = `/tmp/mdma-tl.${suffix}`;
+    try {
+      await Deno.mkdir(scratch, { mode: 0o700 });
+      break;
+    } catch (e) {
+      if (!(e instanceof Deno.errors.AlreadyExists)) throw e;
+    }
+  }
   const previous = Deno.env.get("TMPDIR");
   Deno.env.set("TMPDIR", scratch);
   console.log(`Running tests with TMPDIR=${scratch}`);

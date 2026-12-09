@@ -1074,10 +1074,7 @@ mod tests {
 
         /// An empty sources directory, for sources to be installed in.
         fn new() -> Self {
-            let root = tempfile::Builder::new()
-                .prefix("mdma-gw-")
-                .tempdir()
-                .unwrap();
+            let root = nng_transport::test_support::socket_dir("gw");
             let dir = root.path().join("sources");
             std::fs::create_dir(&dir).unwrap();
             Self {
