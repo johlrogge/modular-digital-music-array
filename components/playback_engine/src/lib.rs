@@ -315,7 +315,7 @@ pub struct PlaybackEngine {
     /// drives position accounting; `gain` is the linear volume.
     shared: OutputShared,
     mix_thread_running: Arc<AtomicBool>,
-    config_path: PathBuf,
+    config_path: Option<PathBuf>,
     audio_config: AudioOutputConfig,
 }
 
@@ -437,20 +437,23 @@ type SinkLookup = Box<dyn Fn(Option<&str>) -> Result<Option<AudioSink>, AudioOut
 
 impl PlaybackEngine {
     pub fn new(config_path: PathBuf) -> Result<Self, PlaybackError> {
-        Self::build(
-            config_path,
+        let audio_config = load_audio_config(&config_path)?;
+        Ok(Self::build(
+            Some(config_path),
+            audio_config,
             Box::new(pipewire_devices::lookup_sink),
             Drive::Threads,
-        )
+        ))
     }
 
+    /// `config_path` is where a chosen output is saved; `None` keeps the
+    /// config in memory only.
     fn build(
-        config_path: PathBuf,
+        config_path: Option<PathBuf>,
+        audio_config: AudioOutputConfig,
         lookup: SinkLookup,
         drive: Drive,
-    ) -> Result<Self, PlaybackError> {
-        let audio_config = load_audio_config(&config_path)?;
-
+    ) -> Self {
         let (command_sender, command_receiver) = std::sync::mpsc::channel();
 
         // Create ringbuffer for mixer output.
@@ -478,7 +481,7 @@ impl PlaybackEngine {
             })),
         };
 
-        Ok(Self {
+        Self {
             tracks: HashMap::new(),
             playhead: Playhead::default(),
             preload: None,
@@ -496,7 +499,7 @@ impl PlaybackEngine {
             mix_thread_running,
             config_path,
             audio_config,
-        })
+        }
     }
 
     /// An engine that never opens an audio output, so the real decoder, mixer
@@ -511,7 +514,20 @@ impl PlaybackEngine {
     /// test sees exactly the state it caused.
     #[cfg(any(test, feature = "test-support"))]
     pub fn new_headless(config_path: PathBuf) -> Result<Self, PlaybackError> {
-        Self::build(config_path, Box::new(|_| Ok(None)), Drive::Manual)
+        let audio_config = load_audio_config(&config_path)?;
+        Ok(Self::build(
+            Some(config_path),
+            audio_config,
+            Box::new(|_| Ok(None)),
+            Drive::Manual,
+        ))
+    }
+
+    /// [`new_headless`](Self::new_headless) with the config given as a value:
+    /// nothing is read from or saved to disk.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new_headless_with_config(config: AudioOutputConfig) -> Self {
+        Self::build(None, config, Box::new(|_| Ok(None)), Drive::Manual)
     }
 
     /// Run the work the threads would have done, until there is nothing left
@@ -655,7 +671,9 @@ impl PlaybackEngine {
             device_name: Some(device_name.clone()),
             sample_rate: None,
         };
-        save_audio_config(&self.config_path, &new_config)?;
+        if let Some(path) = &self.config_path {
+            save_audio_config(path, &new_config)?;
+        }
 
         self.apply_output(device_name, rates)?;
         Ok(self.audio_config.clone())
@@ -1543,7 +1561,7 @@ mod tests {
 
     #[test]
     fn seek_ms_with_no_track_returns_error() {
-        let (mut engine, _tmp) = engine_with_tempdir();
+        let mut engine = headless_engine();
         assert!(matches!(
             engine.seek_ms(PositionMs::new(1_000)),
             Err(PlaybackError::NoTrackLoaded)
@@ -1570,18 +1588,16 @@ mod tests {
 
     /// A headless engine playing the 30 s fixture, as the output callback
     /// would consume it (see `pull_for_test`).
-    fn headless_engine_playing_medium() -> (PlaybackEngine, tempfile::TempDir) {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let mut engine =
-            PlaybackEngine::new_headless(tmp.path().join("audio_config.json")).expect("engine");
+    fn headless_engine_playing_medium() -> PlaybackEngine {
+        let mut engine = headless_engine();
         block_on(engine.load_track(&fixture("medium.flac"))).expect("load the fixture");
         engine.play().expect("play");
-        (engine, tmp)
+        engine
     }
 
     #[test]
     fn a_track_plays_on_after_a_seek_while_playing() {
-        let (mut engine, _tmp) = headless_engine_playing_medium();
+        let mut engine = headless_engine_playing_medium();
         engine.pull_until_for_test("the start to play", |s| {
             s.position_ms.is_some_and(|p| p >= 500)
         });
@@ -1597,9 +1613,7 @@ mod tests {
     /// Restoring a held track: load it (stopped), seek while not playing, then play.
     #[test]
     fn a_track_loaded_then_seeked_while_stopped_plays_from_the_target() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let mut engine =
-            PlaybackEngine::new_headless(tmp.path().join("audio_config.json")).expect("engine");
+        let mut engine = headless_engine();
         block_on(engine.load_track(&fixture("medium.flac"))).expect("load the fixture");
 
         engine.seek_ms(PositionMs::new(10_000)).expect("seek");
@@ -1612,7 +1626,7 @@ mod tests {
 
     #[test]
     fn a_track_finishes_after_a_seek_near_its_end() {
-        let (mut engine, _tmp) = headless_engine_playing_medium();
+        let mut engine = headless_engine_playing_medium();
         let duration = engine.status().duration_ms.expect("a duration");
 
         engine
@@ -1623,11 +1637,8 @@ mod tests {
         engine.pull_until_for_test("the track to finish", |s| s.finished);
     }
 
-    fn engine_with_tempdir() -> (PlaybackEngine, tempfile::TempDir) {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let config_path = tmp.path().join("audio_config.json");
-        let engine = PlaybackEngine::new_headless(config_path).expect("engine created");
-        (engine, tmp)
+    fn headless_engine() -> PlaybackEngine {
+        PlaybackEngine::new_headless_with_config(AudioOutputConfig::default())
     }
 
     impl PlaybackEngine {
@@ -1842,8 +1853,18 @@ mod tests {
     /// taking the consumer leaves it as None (simulating the post-hot-swap state
     /// where audio_output is Some and mixer_consumer is None).
     #[test]
+    fn a_config_given_as_a_value_is_the_engines_output() {
+        let config = AudioOutputConfig {
+            device_name: Some("test-device".to_string()),
+            sample_rate: None,
+        };
+        let engine = PlaybackEngine::new_headless_with_config(config.clone());
+        assert_eq!(engine.get_output(), &config);
+    }
+
+    #[test]
     fn mixer_consumer_is_some_after_new_and_none_after_take() {
-        let (mut engine, _tmp) = engine_with_tempdir();
+        let mut engine = headless_engine();
         // Fresh engine: consumer present, no output yet
         assert!(
             engine.mixer_consumer.is_some(),
@@ -1865,7 +1886,7 @@ mod tests {
     /// play() with no track loaded returns NoTrackLoaded error.
     #[test]
     fn play_with_no_track_returns_error() {
-        let (mut engine, _tmp) = engine_with_tempdir();
+        let mut engine = headless_engine();
         let result = engine.play();
         assert!(
             matches!(result, Err(PlaybackError::NoTrackLoaded)),
@@ -1877,7 +1898,7 @@ mod tests {
     /// stop() with no track loaded returns NoTrackLoaded error.
     #[test]
     fn stop_with_no_track_returns_error() {
-        let (mut engine, _tmp) = engine_with_tempdir();
+        let mut engine = headless_engine();
         let result = engine.stop();
         assert!(
             matches!(result, Err(PlaybackError::NoTrackLoaded)),
@@ -1889,20 +1910,20 @@ mod tests {
     /// unload_track() with no track loaded returns Ok (no-op).
     #[test]
     fn unload_track_with_no_track_is_ok() {
-        let (mut engine, _tmp) = engine_with_tempdir();
+        let mut engine = headless_engine();
         let result = engine.unload_track();
         assert!(result.is_ok(), "expected Ok, got {:?}", result);
     }
 
     #[test]
     fn engine_starts_paused() {
-        let (engine, _tmp) = engine_with_tempdir();
+        let engine = headless_engine();
         assert!(engine.is_paused());
     }
 
     #[test]
     fn play_clears_and_stop_sets_paused_flag() {
-        let (mut engine, _tmp) = engine_with_tempdir();
+        let mut engine = headless_engine();
         engine.insert_audible_test_track();
         engine.play().unwrap();
         assert!(!engine.is_paused(), "play must unpause");
@@ -1912,7 +1933,7 @@ mod tests {
 
     #[test]
     fn unload_leaves_engine_paused() {
-        let (mut engine, _tmp) = engine_with_tempdir();
+        let mut engine = headless_engine();
         engine.insert_audible_test_track();
         engine.play().unwrap();
         engine.unload_track().unwrap();
@@ -1923,7 +1944,7 @@ mod tests {
 
     #[test]
     fn set_volume_stores_linear_gain() {
-        let (mut engine, _tmp) = engine_with_tempdir();
+        let mut engine = headless_engine();
         engine.set_volume(Volume::new(-20.0).unwrap()).unwrap();
         let gain = f32::from_bits(engine.shared.gain.load(Ordering::Acquire));
         assert!((gain - 0.1).abs() < 1e-6, "gain {gain}");
@@ -1934,11 +1955,8 @@ mod tests {
 
     #[test]
     fn position_follows_consumed_samples_and_freezes_without_consumption() {
-        let (engine, _tmp) = {
-            let (mut e, t) = engine_with_tempdir();
-            e.insert_audible_test_track();
-            (e, t)
-        };
+        let mut engine = headless_engine();
+        engine.insert_audible_test_track();
         assert_eq!(engine.status().position_ms, Some(0));
         // 48 kHz stereo: 96_000 samples = 1 s.
         engine
@@ -1955,14 +1973,14 @@ mod tests {
 
     #[test]
     fn preload_requires_a_loaded_track() {
-        let (mut engine, _tmp) = engine_with_tempdir();
+        let mut engine = headless_engine();
         let r = engine.preload_track(Path::new("/nonexistent.flac"));
         assert!(matches!(r, Err(PlaybackError::NoTrackLoaded)));
     }
 
     #[test]
     fn replacing_a_parked_preload_drops_the_old_track() {
-        let (mut engine, _tmp) = engine_with_tempdir();
+        let mut engine = headless_engine();
         engine.insert_audible_test_track();
         let old = engine.insert_test_track();
         engine.preload = Some(Preload {
@@ -1980,7 +1998,7 @@ mod tests {
 
     #[test]
     fn unload_drops_the_preload_too() {
-        let (mut engine, _tmp) = engine_with_tempdir();
+        let mut engine = headless_engine();
         engine.insert_audible_test_track();
         let pre = engine.insert_test_track();
         engine.preload = Some(Preload {
@@ -1997,7 +2015,7 @@ mod tests {
     /// audible track switches exactly at the boundary.
     #[test]
     fn clear_next_after_promotion_is_harmless() {
-        let (mut engine, _tmp) = engine_with_tempdir();
+        let mut engine = headless_engine();
         let a = engine.insert_audible_test_track();
         let b = engine.insert_test_track();
         // A: 100 samples, complete. B: 50 samples.
@@ -2054,7 +2072,7 @@ mod tests {
     /// once, with nothing queued after it, and A is dropped.
     #[test]
     fn a_promotion_first_seen_after_its_boundary_was_consumed_switches_at_once() {
-        let (mut engine, _tmp) = engine_with_tempdir();
+        let mut engine = headless_engine();
         let a = engine.insert_audible_test_track();
         let b = engine.insert_test_track();
         engine
@@ -2095,7 +2113,7 @@ mod tests {
     /// become audible; only then is A dropped and `next` empty.
     #[test]
     fn promoted_track_is_reported_next_and_live_until_audible() {
-        let (mut engine, _tmp) = engine_with_tempdir();
+        let mut engine = headless_engine();
         let a = engine.insert_audible_test_track();
         let b = engine.insert_test_track();
         engine
@@ -2139,7 +2157,7 @@ mod tests {
 
     #[test]
     fn status_is_one_consistent_read() {
-        let (mut engine, _tmp) = engine_with_tempdir();
+        let mut engine = headless_engine();
         let a = engine.insert_audible_test_track();
         // 48 kHz stereo: 96_000 samples = 1 s.
         engine
@@ -2162,7 +2180,7 @@ mod tests {
     /// never runs the callback, so nothing is consumed.
     #[test]
     fn played_track_with_no_callbacks_reports_stalled() {
-        let (mut engine, _tmp) = engine_with_tempdir();
+        let mut engine = headless_engine();
         let t0 = Instant::now();
         engine.insert_audible_test_track();
         engine.play().unwrap();
@@ -2176,7 +2194,7 @@ mod tests {
 
     #[test]
     fn output_is_starting_before_the_stall_threshold() {
-        let (mut engine, _tmp) = engine_with_tempdir();
+        let mut engine = headless_engine();
         let t0 = Instant::now();
         engine.start_output_watch_at(t0);
         engine.reconcile_at(t0 + Duration::from_millis(500));
@@ -2185,7 +2203,7 @@ mod tests {
 
     #[test]
     fn advancing_callbacks_report_running() {
-        let (mut engine, _tmp) = engine_with_tempdir();
+        let mut engine = headless_engine();
         let t0 = Instant::now();
         engine.start_output_watch_at(t0);
         engine.shared.callbacks.fetch_add(1, Ordering::Release);
@@ -2198,14 +2216,14 @@ mod tests {
 
     #[test]
     fn no_output_created_reports_absent() {
-        let (mut engine, _tmp) = engine_with_tempdir();
+        let mut engine = headless_engine();
         engine.reconcile_at(Instant::now() + Duration::from_secs(60));
         assert_eq!(engine.status().output, OutputHealth::Absent);
     }
 
     #[test]
     fn watch_after_recreation_is_starting_not_running() {
-        let (mut engine, _tmp) = engine_with_tempdir();
+        let mut engine = headless_engine();
         let t0 = Instant::now();
         // The heartbeat survives output re-creation.
         engine.shared.callbacks.store(500, Ordering::Release);
@@ -2272,7 +2290,7 @@ mod tests {
 
     #[test]
     fn switching_output_mid_track_plans_the_rate_for_the_new_sink() {
-        let (mut engine, _tmp) = headless_engine_playing_medium();
+        let mut engine = headless_engine_playing_medium();
         engine.pull_until_for_test("the start to play", |s| {
             s.position_ms.is_some_and(|p| p >= 1_000)
         });
@@ -2316,7 +2334,7 @@ mod tests {
 
     #[test]
     fn a_wide_range_sink_gets_the_track_rate_never_its_maximum() {
-        let (mut engine, _tmp) = headless_engine_playing_medium();
+        let mut engine = headless_engine_playing_medium();
         engine
             .apply_output("fosi".to_string(), SinkRates::range(44_100, 768_000))
             .expect("switch output");
@@ -2338,7 +2356,7 @@ mod tests {
     /// registers it with the new output.
     #[test]
     fn gapless_preload_is_planned_again_after_an_output_switch() {
-        let (mut engine, _tmp) = headless_engine_playing_medium();
+        let mut engine = headless_engine_playing_medium();
         let first = engine
             .preload_track(&fixture("short.flac"))
             .expect("preload");
@@ -2384,7 +2402,7 @@ mod tests {
     /// certain and the test does not wait.
     #[test]
     fn a_mixer_that_never_acknowledges_makes_a_preload_load_normally() {
-        let (mut engine, _tmp) = headless_engine_playing_medium();
+        let mut engine = headless_engine_playing_medium();
         let short = fixture("short.flac");
         let preloaded = engine.preload_track(&short).expect("preload");
         assert!(engine.preload.is_some());
@@ -2452,12 +2470,10 @@ mod tests {
     }
 
     /// A headless engine that asks `pw` about sinks.
-    fn headless_engine_on(pw: &FakePipewire) -> (PlaybackEngine, tempfile::TempDir) {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let mut engine =
-            PlaybackEngine::new_headless(tmp.path().join("audio_config.json")).expect("engine");
+    fn headless_engine_on(pw: &FakePipewire) -> PlaybackEngine {
+        let mut engine = headless_engine();
         engine.lookup = pw.lookup();
-        (engine, tmp)
+        engine
     }
 
     fn load_medium(engine: &mut PlaybackEngine) {
@@ -2469,7 +2485,7 @@ mod tests {
     #[test]
     fn a_sink_that_is_not_up_at_the_first_track_is_resolved_for_the_next() {
         let pw = FakePipewire::default();
-        let (mut engine, _tmp) = headless_engine_on(&pw);
+        let mut engine = headless_engine_on(&pw);
 
         load_medium(&mut engine);
         assert_eq!(engine.status().conversion, Some(Conversion::Unchecked));
@@ -2490,7 +2506,7 @@ mod tests {
     #[test]
     fn a_sink_that_does_not_exist_yet_stays_unresolved_and_is_asked_again() {
         let pw = FakePipewire::up_with(None);
-        let (mut engine, _tmp) = headless_engine_on(&pw);
+        let mut engine = headless_engine_on(&pw);
 
         load_medium(&mut engine);
         load_medium(&mut engine);
@@ -2505,7 +2521,7 @@ mod tests {
     #[test]
     fn a_resolved_sink_is_not_asked_again() {
         let pw = FakePipewire::up_with(usb_dac(SinkRates::range(44_100, 96_000)));
-        let (mut engine, _tmp) = headless_engine_on(&pw);
+        let mut engine = headless_engine_on(&pw);
 
         load_medium(&mut engine);
         load_medium(&mut engine);
@@ -2521,7 +2537,7 @@ mod tests {
     #[test]
     fn re_creating_a_stalled_output_asks_for_the_sink_again() {
         let pw = FakePipewire::up_with(usb_dac(SinkRates::range(44_100, 96_000)));
-        let (mut engine, _tmp) = headless_engine_on(&pw);
+        let mut engine = headless_engine_on(&pw);
         load_medium(&mut engine);
         engine.play().expect("play");
         let t0 = Instant::now();
@@ -2547,7 +2563,7 @@ mod tests {
     #[test]
     fn a_sink_that_lists_no_rates_is_resolved_as_unknown_not_asked_again() {
         let pw = FakePipewire::up_with(usb_dac(SinkRates::Unknown));
-        let (mut engine, _tmp) = headless_engine_on(&pw);
+        let mut engine = headless_engine_on(&pw);
 
         load_medium(&mut engine);
         load_medium(&mut engine);
@@ -2559,7 +2575,7 @@ mod tests {
     #[test]
     fn without_a_selected_device_the_default_sink_is_asked_for() {
         let pw = FakePipewire::up_with(usb_dac(SinkRates::discrete(&[96_000])));
-        let (mut engine, _tmp) = headless_engine_on(&pw);
+        let mut engine = headless_engine_on(&pw);
 
         load_medium(&mut engine);
 
@@ -2570,7 +2586,7 @@ mod tests {
     #[test]
     fn with_a_selected_device_that_device_is_asked_for() {
         let pw = FakePipewire::up_with(usb_dac(SinkRates::discrete(&[96_000])));
-        let (mut engine, _tmp) = headless_engine_on(&pw);
+        let mut engine = headless_engine_on(&pw);
         engine.audio_config.device_name = Some("dac".to_string());
 
         load_medium(&mut engine);
@@ -2581,7 +2597,7 @@ mod tests {
     #[test]
     fn a_preload_is_planned_for_a_sink_resolved_by_then() {
         let pw = FakePipewire::default();
-        let (mut engine, _tmp) = headless_engine_on(&pw);
+        let mut engine = headless_engine_on(&pw);
         load_medium(&mut engine);
 
         pw.set(true, usb_dac(SinkRates::discrete(&[96_000])));
@@ -2598,7 +2614,7 @@ mod tests {
     #[test]
     fn set_output_looks_the_sink_up_and_plays_on_at_its_rate() {
         let pw = FakePipewire::up_with(usb_dac(SinkRates::discrete(&[96_000])));
-        let (mut engine, _tmp) = headless_engine_on(&pw);
+        let mut engine = headless_engine_on(&pw);
         load_medium(&mut engine);
         engine.play().expect("play");
 
@@ -2611,10 +2627,25 @@ mod tests {
         assert_eq!(pw.asked().last(), Some(&Some("dac".to_string())));
     }
 
+    /// The file shell: a chosen output is saved to the config path.
+    #[test]
+    fn set_output_saves_the_choice_to_the_config_file() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("audio_config.json");
+        let pw = FakePipewire::up_with(usb_dac(SinkRates::discrete(&[96_000])));
+        let mut engine = PlaybackEngine::new_headless(path.clone()).expect("engine");
+        engine.lookup = pw.lookup();
+
+        engine.set_output("dac".to_string()).expect("set output");
+
+        let saved = load_audio_config(&path).expect("load");
+        assert_eq!(saved.device_name.as_deref(), Some("dac"));
+    }
+
     #[test]
     fn set_output_to_a_missing_sink_changes_nothing() {
         let pw = FakePipewire::up_with(None);
-        let (mut engine, _tmp) = headless_engine_on(&pw);
+        let mut engine = headless_engine_on(&pw);
         load_medium(&mut engine);
 
         let result = engine.set_output("gone".to_string());
@@ -2629,7 +2660,7 @@ mod tests {
 
     #[test]
     fn switching_output_while_paused_stays_paused_at_the_same_place() {
-        let (mut engine, _tmp) = headless_engine_playing_medium();
+        let mut engine = headless_engine_playing_medium();
         engine.pull_until_for_test("the start to play", |s| {
             s.position_ms.is_some_and(|p| p >= 1_000)
         });
@@ -2650,7 +2681,7 @@ mod tests {
 
     #[test]
     fn switching_output_with_nothing_loaded_only_records_the_device() {
-        let (mut engine, _tmp) = engine_with_tempdir();
+        let mut engine = headless_engine();
         engine
             .apply_output("dac".to_string(), SinkRates::Unknown)
             .expect("switch output");
@@ -2672,7 +2703,7 @@ mod tests {
 
     #[test]
     fn closing_with_discard_empties_the_ring_and_counts_it() {
-        let (mut engine, _tmp) = engine_with_tempdir();
+        let mut engine = headless_engine();
         // Stand in for a stalled output's full ring.
         let (mut producer, consumer) = HeapRb::<f32>::new(64).split();
         for _ in 0..10 {
@@ -2686,7 +2717,7 @@ mod tests {
 
     #[test]
     fn failed_open_keeps_the_consumer_reports_absent_and_retries() {
-        let (mut engine, _tmp) = engine_with_tempdir();
+        let mut engine = headless_engine();
         for _ in 0..2 {
             let r = engine.open_output_on(hz(44_100), None, Some("mdma-test-no-such-remote"));
             assert!(
@@ -2706,7 +2737,7 @@ mod tests {
 
     #[test]
     fn open_without_a_consumer_is_an_error_not_ok() {
-        let (mut engine, _tmp) = engine_with_tempdir();
+        let mut engine = headless_engine();
         engine.mixer_consumer = None;
         let r = engine.open_output(hz(44_100), None);
         assert!(
@@ -2717,7 +2748,7 @@ mod tests {
 
     #[test]
     fn status_without_track_is_empty() {
-        let (engine, _tmp) = engine_with_tempdir();
+        let engine = headless_engine();
         let st = engine.status();
         assert_eq!(st.audible, None);
         assert_eq!(st.next, None);
