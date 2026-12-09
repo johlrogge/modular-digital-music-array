@@ -51,6 +51,12 @@ test-tmp-leaks:
 test-sockets-sweep:
     deno run --allow-run --allow-read --allow-write --allow-env scripts/ci/socket-sweep.ts
 
+# Prune stale cargo artifacts in a target dir (default target): drop incremental, keep newest 2 hash variants per crate; --dry-run, --coverage
+[group('test')]
+[positional-arguments]
+target-prune *args:
+    deno run --allow-read --allow-write scripts/ci/target-prune.ts "$@"
+
 # Run the console's JS unit tests (deno)
 [group('test')]
 console-js-test:
