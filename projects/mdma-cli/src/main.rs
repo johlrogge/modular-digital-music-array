@@ -10,6 +10,21 @@ mod admin;
 mod args;
 mod backfill;
 mod background;
+/// The bin: tracks, playlists and recordings you removed, in one list
+///
+/// `ls` shows what is in it; `restore` takes an item out, `purge` deletes one for good and
+/// `empty` deletes everything for good. A track's audio is deleted but its facts are kept.
+///
+/// # Examples
+///
+/// ```sh
+/// mdma bin ls
+/// mdma bin restore 3fa9c1
+/// mdma bin purge 3fa9c1
+/// mdma bin empty --yes
+/// ```
+#[hicli::group]
+mod bin;
 /// Pioneer CDJ sticks
 ///
 /// Makes USB sticks the CDJ-2000/NXS players play without rekordbox.
@@ -175,7 +190,7 @@ fn app() -> hicli::App<ctx::Globals, ctx::Ctx> {
             transfer::upload, transfer::export, rekordbox, playlist, library,
             tracks::mark, tracks::unmark, tracks::marked, fact, tracks::view,
             completions::generate_completions, admin, node, replica, plays::plays, usb,
-            recordings, self_update::self_update, waveform, cdj,
+            recordings, self_update::self_update, waveform, cdj, bin,
         ]
     }
     // Fixed, so usage reads `mdma ...` however the binary was invoked (a

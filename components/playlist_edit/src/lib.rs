@@ -16,6 +16,8 @@ pub mod contract;
 mod fixtures;
 mod ops_between;
 mod plan;
+#[cfg(any(test, feature = "test-support"))]
+pub mod track_bin_contract;
 
 pub use bin::{bin_entry, bin_id_error, fresh_bin_id, restore_target, sort_newest_first};
 pub use ops_between::{ops_between, OpsBetweenError};
@@ -272,6 +274,15 @@ impl From<EditError> for ProtocolError {
                 ProtocolError::HashNotCanonical {
                     hash: hash.to_string(),
                     found: found.to_string(),
+                }
+            }
+            EditError::Unresolved(EntryError::Purged { hash }) => ProtocolError::TrackPurged {
+                hash: hash.to_string(),
+            },
+            EditError::Unresolved(EntryError::Other { hash, reason }) => {
+                ProtocolError::InvalidEdit {
+                    op: 0,
+                    reason: format!("{hash} is unavailable ({reason})"),
                 }
             }
         }
@@ -861,6 +872,31 @@ mod tests {
             }
             other => panic!("expected HashNotCanonical, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_purged_track_is_answered_as_track_purged_with_its_hash() {
+        let error = EditError::Unresolved(EntryError::Purged {
+            hash: ContentHash::new("abc123"),
+        });
+        let protocol = ProtocolError::from(error);
+        let is_purged =
+            matches!(&protocol, ProtocolError::TrackPurged { hash } if hash == "abc123");
+        assert!(is_purged, "{protocol:?}");
+    }
+
+    #[test]
+    fn an_unknown_refusal_is_answered_as_invalid_edit_naming_the_hash() {
+        let error = EditError::Unresolved(EntryError::Other {
+            hash: ContentHash::new("abc123"),
+            reason: "frozen".to_string(),
+        });
+        let protocol = ProtocolError::from(error);
+        let is_expected = matches!(
+            &protocol,
+            ProtocolError::InvalidEdit { op: 0, reason } if reason == "abc123 is unavailable (frozen)"
+        );
+        assert!(is_expected, "{protocol:?}");
     }
 
     #[test]

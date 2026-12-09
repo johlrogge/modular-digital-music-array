@@ -44,9 +44,9 @@ mod read;
 pub mod recordings;
 
 pub use read::{
-    entity_facts, fact_values, format_fact_for_display, known_content, known_files, marked,
-    referenced_covers, search, search_fields, sort_catalog, track_info, visible, AlbumCovers,
-    ContentKeys,
+    binned_row, binned_tracks, entity_facts, fact_values, format_fact_for_display, known_content,
+    known_files, marked, playlist_refs, referenced_covers, search, search_fields, sort_catalog,
+    track_info, visible, AlbumCovers, ContentKeys,
 };
 
 use library_ipc_protocol::{CanonicalHash, EntryError, FactType, PlaylistEntry, ProtocolError};
@@ -107,6 +107,8 @@ pub struct IndexedTrackInfo {
     pub item_id: Option<String>,
     /// Set when a Deleted fact has been asserted (track is hidden).
     pub deleted_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Set when a Purged fact has been asserted: the audio was deleted for good (ADR-055).
+    pub purged_at: Option<chrono::DateTime<chrono::Utc>>,
     /// DJ curation role (Opener, BuildUp, Peak, etc.) — typed for query-consistency.
     pub role: Option<music_facts::TrackRole>,
     /// Energy level 1–10
@@ -251,6 +253,7 @@ impl IndexedTrackInfo {
             added_at: None,
             item_id: None,
             deleted_at: None,
+            purged_at: None,
             role: None,
             energy: None,
             beat_grid: None,
@@ -330,7 +333,35 @@ impl IndexedTrackInfo {
 
     /// Returns true if this track is hidden from default views.
     pub fn is_hidden(&self) -> bool {
-        self.deleted_at.is_some()
+        self.deleted_at.is_some() || self.purged_at.is_some()
+    }
+
+    /// Whether the track is in the bin (ADR-055): hidden by a `Deleted` fact and not a retired
+    /// merge loser. A purged track is still in the bin (its facts stay); it is just empty.
+    pub fn in_bin(&self) -> bool {
+        self.deleted_at.is_some() && !self.is_retired()
+    }
+
+    /// What a `TrackRestore` of this track does (the one decision of the library and its stub):
+    /// the `Deleted` time to retract, or why it is refused: purged (its audio is gone) or not in
+    /// the bin at all.
+    pub fn restore_plan(&self) -> Result<chrono::DateTime<chrono::Utc>, ProtocolError> {
+        if self.is_purged() {
+            return Err(ProtocolError::TrackPurged {
+                hash: self.content_hash.as_str().to_owned(),
+            });
+        }
+        match self.deleted_at {
+            Some(at) if !self.is_retired() => Ok(at),
+            _ => Err(ProtocolError::TrackNotBinned {
+                hash: self.content_hash.as_str().to_owned(),
+            }),
+        }
+    }
+
+    /// Returns true if the track's audio was purged (ADR-055): the facts stay, the blob is gone.
+    pub fn is_purged(&self) -> bool {
+        self.purged_at.is_some()
     }
 
     /// Returns true if this track holds a live mark admitted by `filter`. Reads
@@ -659,6 +690,9 @@ fn apply_assert_scalar(
         MusicValue::Deleted { timestamp } => {
             entry.deleted_at = Some(*timestamp);
         }
+        MusicValue::Purged { timestamp } => {
+            entry.purged_at = Some(*timestamp);
+        }
         MusicValue::Role(v) => entry.role = Some(*v),
         MusicValue::Energy(v) => entry.energy = Some(*v),
         MusicValue::BeatGrid {
@@ -835,6 +869,12 @@ fn apply_retract_scalar(entry: &mut IndexedTrackInfo, retracted: &MusicValue) {
         MusicValue::Deleted { .. } => {
             entry.deleted_at = last_surviving_map(&entry.provenance, |v| match v {
                 MusicValue::Deleted { timestamp } => Some(*timestamp),
+                _ => None,
+            });
+        }
+        MusicValue::Purged { .. } => {
+            entry.purged_at = last_surviving_map(&entry.provenance, |v| match v {
+                MusicValue::Purged { timestamp } => Some(*timestamp),
                 _ => None,
             });
         }
@@ -1881,9 +1921,19 @@ pub trait HashedTrack {
     fn content_hash(&self) -> &str;
     fn title(&self) -> Option<&str>;
     fn is_hidden(&self) -> bool;
+
+    /// Whether the track's audio was purged from the bin (ADR-055). A record that cannot be
+    /// purged keeps the default.
+    fn is_purged(&self) -> bool {
+        false
+    }
 }
 
 impl HashedTrack for IndexedTrackInfo {
+    fn is_purged(&self) -> bool {
+        IndexedTrackInfo::is_purged(self)
+    }
+
     fn content_hash(&self) -> &str {
         self.content_hash.as_str()
     }
@@ -2032,7 +2082,18 @@ pub fn resolve_entry_track<'a, T: HashedTrack>(
     tracks: &'a [T],
     token: &str,
 ) -> Result<(CanonicalHash, &'a T), EntryError> {
-    match resolve_visible(tracks, token) {
+    // `resolve_visible`, except that a purged track is told apart from an unknown one.
+    let resolved = match resolve_prefix(tracks, token) {
+        // the stored token, as every other refusal names it, not the full hash
+        Ok(track) if track.is_purged() => {
+            return Err(EntryError::Purged {
+                hash: ContentHash::new(token),
+            })
+        }
+        Ok(track) if track.is_hidden() => Err(Unresolved::NotFound),
+        other => other,
+    };
+    match resolved {
         Err(Unresolved::NotFound) => Err(EntryError::Unknown {
             hash: ContentHash::new(token),
         }),
@@ -2311,6 +2372,23 @@ mod tests {
         apply_fact_to_track(&mut entry, &deleted, ts(1), Operation::Retract, &source);
         assert!(!entry.is_hidden());
         assert_eq!(entry.deleted_at, None);
+    }
+
+    #[test]
+    fn purged_sets_purged_at_hides_and_keeps_every_other_fact() {
+        let mut entry = IndexedTrackInfo::new_empty("sha256:toPurge".to_owned());
+        let source = src("test", "1.0.0");
+        let energy = MusicValue::Energy(music_facts::EnergyLevel::new(7).unwrap());
+        apply_fact_to_track(&mut entry, &energy, ts(1), Operation::Assert, &source);
+        let purged = MusicValue::Purged { timestamp: ts(2) };
+        apply_fact_to_track(&mut entry, &purged, ts(2), Operation::Assert, &source);
+        assert_eq!(entry.purged_at, Some(ts(2)));
+        assert!(entry.is_purged());
+        assert!(entry.is_hidden(), "a purged track is never shown");
+        assert_eq!(entry.energy.map(|e| e.value()), Some(7));
+        apply_fact_to_track(&mut entry, &purged, ts(2), Operation::Retract, &source);
+        assert_eq!(entry.purged_at, None);
+        assert!(!entry.is_hidden());
     }
 
     #[test]

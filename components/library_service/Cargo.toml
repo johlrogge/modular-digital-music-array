@@ -34,6 +34,7 @@ library-ipc-protocol = { workspace = true }
 acid-client = { workspace = true, features = ["music"] }
 event-protocol = { workspace = true }
 retry = { workspace = true }
+storage_primitives = { workspace = true }
 
 # Fact stream
 stainless-facts = { version = "0.5.1", features = ["io"] }

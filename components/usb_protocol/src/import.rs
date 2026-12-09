@@ -128,6 +128,13 @@ pub struct ImportSummary {
     pub retagged: usize,
     /// In the library and deleted there: skipped.
     pub deleted: usize,
+    /// In the library with its audio purged, and not restorable from this file: skipped.
+    #[serde(default)]
+    pub purged: usize,
+    /// In the library with its audio purged, and brought back by copying this file (also in
+    /// `new`).
+    #[serde(default)]
+    pub restored: usize,
     /// The same bytes as an earlier file of the drive.
     pub twins: usize,
     /// Files and folders that could not be read, and empty files.

@@ -1,6 +1,6 @@
 // Destructive flows: bin with Undo, and irreversible actions behind a confirm.
 // Toast, confirm and the requests are fakes, so nothing here needs a page or a timer.
-import { binWithUndo, confirmIrreversible, confirmText, refusalsFrom, runRestore } from "../static/js/destructive.js";
+import { binWithUndo, confirmIrreversible, confirmText, refusalsFrom, restoreRefused, runRestore } from "../static/js/destructive.js";
 
 function same(actual, expected) {
   const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
@@ -150,6 +150,17 @@ Deno.test("irreversible: asks first, and a declined confirm does nothing", async
   same(confirm.asked[0], { title: "Purge “mix”?", text: confirmText("the playlist"), ok: "Purge", fn: confirm.asked[0].fn });
   same(performed, 0);
   same(toast.said(), []);
+});
+
+Deno.test("irreversible: a text of its own replaces the standard sentence", () => {
+  const confirm = fakeConfirm();
+  confirmIrreversible({ confirm, toast: fakeToast(), title: "Purge?", text: "Its audio goes for good.", okLabel: "Purge", failWhat: "purge", perform: async () => 1 });
+  same(confirm.asked[0].text, "Its audio goes for good.");
+});
+
+Deno.test("a restore no refusal explains says the same for each noun", () => {
+  same(restoreRefused("track"), "The node could not restore that track right now.");
+  same(restoreRefused("recording"), "The node could not restore that recording right now.");
 });
 
 Deno.test("irreversible: an accepted confirm performs and reports", async () => {

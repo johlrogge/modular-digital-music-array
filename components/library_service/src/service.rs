@@ -223,6 +223,13 @@ pub struct LibraryService {
     /// the tracks, to inject a concurrent change in that window.
     #[cfg(test)]
     cover_sweep_refreshed_hook: Mutex<Option<CoverSweepRefreshedHook>>,
+    /// Test-only: makes the retract that ends a restore-on-ingest fail.
+    #[cfg(test)]
+    restore_retract_fails: AtomicBool,
+    /// Test-only: called by `track_bin_empty` before each track (with its index), outside the
+    /// gate, to inject a concurrent restore or a job that holds the gate.
+    #[cfg(test)]
+    bin_empty_hook: Mutex<Option<BinEmptyHook>>,
 }
 
 impl Drop for LibraryService {
@@ -375,6 +382,9 @@ type CoverSweepHook = Box<dyn Fn(&Path) + Send + Sync>;
 type CoverSweepRefreshedHook = Box<dyn Fn(&LibraryService) + Send + Sync>;
 
 #[cfg(test)]
+type BinEmptyHook = Box<dyn Fn(&LibraryService, usize) + Send + Sync>;
+
+#[cfg(test)]
 type CoverWriteHook = Box<dyn Fn(&LibraryService, &ContentHash) + Send + Sync>;
 
 mod backfill;
@@ -392,6 +402,9 @@ mod dedup_tests;
 mod known_files;
 #[cfg(test)]
 mod known_files_tests;
+mod track_bin;
+#[cfg(test)]
+mod track_bin_tests;
 
 /// The payload of `retire_gate`. It can only be made by `new_gate`, so a
 /// `MutexGuard<RetireToken>` is proof of holding the real gate.
@@ -975,12 +988,20 @@ impl LibraryService {
             cover_sweep_moved_hook: Mutex::new(None),
             #[cfg(test)]
             cover_sweep_refreshed_hook: Mutex::new(None),
+            #[cfg(test)]
+            restore_retract_fails: AtomicBool::new(false),
+            #[cfg(test)]
+            bin_empty_hook: Mutex::new(None),
         });
 
         // The covers of recordings now live in the shared cover store (ADR-042); the ones
         // mdma-usb and the console kept under `recordings/covers` move in before anything is
         // answered, so a `recordings.cover` fact never names a file that is in neither place.
         adopt_recordings_covers(&service.music_dir);
+
+        // A purge that a crash cut short (the tombstone is written, files remain) is finished
+        // before anything is answered (ADR-055).
+        service.finish_purges_at_start();
 
         // Backfill Format facts for tracks that don't have one yet
         service.backfill_format_facts(&loaded.has_format);
@@ -1208,7 +1229,7 @@ impl LibraryService {
         // Find tracks needing backfill; a track a `Replaces` retired gets nothing.
         let needs_backfill: Vec<_> = tracks
             .iter()
-            .filter(|t| !t.is_retired())
+            .filter(|t| !t.is_retired() && !t.is_purged())
             .filter(|t| !has_format.contains(t.content_hash.as_str()))
             .filter(|t| !t.blob_path.as_os_str().is_empty())
             .filter_map(|t| {
@@ -1447,6 +1468,8 @@ impl LibraryService {
             .unwrap()
             .iter()
             .filter(|t| !t.is_retired())
+            // A purged track has no blob to read a cover from (the cover itself stays).
+            .filter(|t| !t.is_purged())
             .filter(|t| !t.blob_path.as_os_str().is_empty())
             .map(|t| {
                 (
@@ -2495,6 +2518,9 @@ impl LibraryService {
             LibraryRequest::TrackDelete { hash } => self.handle_track_delete(&hash),
 
             LibraryRequest::TrackRestore { hash } => self.handle_track_restore(&hash),
+            LibraryRequest::TrackBinList => self.track_bin_list(),
+            LibraryRequest::TrackPurge { hash } => self.track_purge(&hash),
+            LibraryRequest::TrackBinEmpty => self.track_bin_empty(),
 
             LibraryRequest::TrackReplace {
                 old_hash,
@@ -2827,12 +2853,30 @@ impl LibraryService {
     // Track lifecycle handlers
     // =========================================================================
 
-    /// Assert a `Deleted` fact on the track identified by `hash`.
+    /// Assert a `Deleted` fact on the track identified by `hash`. Idempotent: a track already in
+    /// the bin (purged or not) is left as it is and the answer is success, so one restore always
+    /// brings it back, whatever the number of binning requests (a double click, a retry).
     fn handle_track_delete(&self, hash: &ContentHash) -> LibraryResponse {
+        // The check and the write are one step against a restore or a purge of the same track.
+        // Taken with `try_lock` as the purge does (ADR-055 §7): a long merge answers "busy, try
+        // again", not a console timeout.
+        let _gate = match self.try_gate() {
+            Ok(gate) => gate,
+            Err(busy) => return LibraryResponse::Error(busy),
+        };
         let full_hash = match self.resolve_hash(hash) {
             Ok(h) => h,
             Err(e) => return LibraryResponse::Error(e),
         };
+        let binned = self
+            .tracks
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|t| t.content_hash.as_str() == full_hash.as_str() && t.in_bin());
+        if binned {
+            return LibraryResponse::TrackDeleted;
+        }
 
         let fact = MusicValue::Deleted {
             timestamp: chrono::Utc::now(),
@@ -2846,6 +2890,14 @@ impl LibraryService {
 
     /// Retract the `Deleted` fact from the track identified by `hash`.
     fn handle_track_restore(&self, hash: &ContentHash) -> LibraryResponse {
+        // A purge and a restore of one track must not interleave: the purge checks the bin
+        // and writes its tombstone under this gate, so a restore either comes first (the
+        // purge then finds a live track) or sees the tombstone (ADR-055). `try_lock`, as the
+        // purge: busy, not a wait behind a long merge (§7).
+        let _gate = match self.try_gate() {
+            Ok(gate) => gate,
+            Err(busy) => return LibraryResponse::Error(busy),
+        };
         // resolve_hash scans ALL tracks including hidden ones — that's intentional
         let full_hash = match self.resolve_hash(hash) {
             Ok(h) => h,
@@ -2853,20 +2905,21 @@ impl LibraryService {
         };
 
         // Find the current deleted_at timestamp so we can retract the same value
-        let deleted_at = {
+        let plan = {
             let tracks = self.tracks.lock().unwrap();
             tracks
                 .iter()
                 .find(|t| t.content_hash.as_str() == full_hash.as_str())
-                .and_then(|t| t.deleted_at)
+                .map(|t| t.restore_plan())
         };
-
-        let timestamp = match deleted_at {
-            Some(ts) => ts,
+        // the projection's one decision: purged, not in the bin, or the time to retract
+        let timestamp = match plan {
+            Some(Ok(ts)) => ts,
+            Some(Err(e)) => return LibraryResponse::Error(e),
             None => {
-                return LibraryResponse::Error(ProtocolError::Internal {
-                    message: "Track is not deleted".to_string(),
-                });
+                return LibraryResponse::Error(ProtocolError::TrackNotFound {
+                    hash: full_hash.as_str().to_owned(),
+                })
             }
         };
 
@@ -3058,6 +3111,19 @@ impl LibraryService {
                     message: format!(
                         "{winner} is retired by an unfinished merge; run mdma library dedup --apply"
                     ),
+                });
+            }
+
+            // A winner whose audio was purged would leave the group with no file (ADR-055).
+            let winner_purged = self
+                .tracks
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|t| t.is_purged() && hash_key(t.content_hash.as_str()) == winner_key);
+            if winner_purged {
+                return Err(ProtocolError::TrackPurged {
+                    hash: winner.as_str().to_owned(),
                 });
             }
 
@@ -3958,6 +4024,28 @@ impl LibraryService {
         } else {
             Vec::new()
         };
+        // A purged track whose own file is added again gets the audio back (ADR-055).
+        // Only after the restore is done is the inbox file removed: when it fails, that file
+        // stays, and it is still the user's one copy.
+        if *entity != content_hash
+            && self
+                .tracks
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|t| t.content_hash == *entity && t.is_purged())
+        {
+            // The original of a converted track (or the same audio under other bytes) does not
+            // bring a purged track back yet: the user's file is not thrown away for it.
+            tracing::warn!(entity = %entity.as_str(), "The file stands behind a purged track and is kept in the inbox");
+            return (entity.clone(), false);
+        }
+        if *entity == content_hash {
+            if let Err(message) = self.restore_purged_with(&content_hash, &path) {
+                tracing::warn!(hash = %content_hash.as_str(), %message, "A purged track was not brought back; the file stays in the inbox");
+                return (entity.clone(), false);
+            }
+        }
         let _ = std::fs::remove_file(&path);
         self.remove_emptied_inbox_folders(&path);
 

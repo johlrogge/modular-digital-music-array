@@ -31,6 +31,7 @@ pub mod source_request;
 pub mod sources;
 pub mod system;
 pub mod timeline;
+pub mod track_bin;
 
 /// All `/api/...` routes.
 ///
@@ -43,6 +44,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/api/tracks", get(library::tracks))
         .route("/api/keys", get(library::keys))
         .route("/api/tracks/match", get(library::tracks_match))
+        .route("/api/tracks/:hash", delete(track_bin::bin))
         .route("/api/tracks/:hash/timeline", get(timeline::timeline))
         .route("/api/library/match", get(library::library_match))
         .route("/api/marks", post(marks::marks))
@@ -157,6 +159,14 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/api/bin", get(bin::list).delete(bin::empty))
         .route("/api/bin/:id", delete(bin::purge))
         .route("/api/bin/:id/restore", post(bin::restore))
+        // The track bin (ADR-055): static `tracks` beside the playlist bin's `:id` (a bin id
+        // always has a `.`, so no playlist entry can be called `tracks`).
+        .route(
+            "/api/bin/tracks",
+            get(track_bin::list).delete(track_bin::empty),
+        )
+        .route("/api/bin/tracks/:hash", delete(track_bin::purge))
+        .route("/api/bin/tracks/:hash/restore", post(track_bin::restore))
         .route("/api/playlists/:name/edit", post(playlists::edit))
         .route("/api/playlists/:name/revert", post(playlists::revert))
         .route("/api/playlists/:name/queue", post(player::playlist_queue))
@@ -485,8 +495,14 @@ pub fn library_failure_status(error: &ClientError) -> StatusCode {
         ClientError::Protocol(
             ProtocolError::PlaylistAlreadyExists { .. }
             | ProtocolError::FactKindTooNew { .. }
-            | ProtocolError::UnknownFactKind { .. },
+            | ProtocolError::UnknownFactKind { .. }
+            | ProtocolError::TrackNotBinned { .. }
+            | ProtocolError::TrackPurged { .. }
+            | ProtocolError::BinBusy,
         ) => StatusCode::CONFLICT,
+        ClientError::Protocol(ProtocolError::TrackPurgeFailed { .. }) => {
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
         ClientError::Protocol(
             ProtocolError::IngestionFailed { .. }
             | ProtocolError::Internal { .. }

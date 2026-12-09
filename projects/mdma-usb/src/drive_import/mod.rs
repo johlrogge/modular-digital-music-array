@@ -230,6 +230,8 @@ fn wire_plan(summary: &Summary, scan: &Scan, planned: &[Planned]) -> ImportPlan 
         converted,
         retagged,
         deleted,
+        purged,
+        restored,
         twins,
         unreadable: unreadable_count,
         unsupported: unsupported_count,
@@ -243,6 +245,8 @@ fn wire_plan(summary: &Summary, scan: &Scan, planned: &[Planned]) -> ImportPlan 
             converted: *converted,
             retagged: *retagged,
             deleted: *deleted,
+            purged: *purged,
+            restored: *restored,
             twins: *twins,
             unreadable: *unreadable_count,
             unsupported: *unsupported_count,
@@ -574,7 +578,8 @@ impl<H: Hardware + 'static> Core<H> {
         let copies: Vec<Copy> = planned
             .iter()
             .filter_map(|planned| match &planned.outcome {
-                Outcome::New { hashes } => Some(Copy {
+                // a purged track's own file is copied again: the ingest brings it back
+                Outcome::New { hashes } | Outcome::Restore { hashes, .. } => Some(Copy {
                     file: planned.file.clone(),
                     content: hashes.content.clone(),
                 }),

@@ -538,7 +538,11 @@ pub enum PlaylistEntry {
 }
 
 /// Why a playlist line did not resolve to a track. `hash` is the stored token.
+///
+/// Decoding is tolerant (ADR-055): a refusal of a newer node that this build does not know reads
+/// as [`EntryError::Other`], so one new reason does not fail a whole playlist read.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Error)]
+#[serde(remote = "Self")]
 pub enum EntryError {
     #[error("unknown track {hash}")]
     Unknown { hash: ContentHash },
@@ -554,6 +558,45 @@ pub enum EntryError {
         hash: ContentHash,
         found: ContentHash,
     },
+
+    /// The line names a track whose audio was purged from the bin (ADR-055): the line stays
+    /// in the file, and is unavailable until the file is added again.
+    #[error("track {hash} was purged")]
+    Purged { hash: ContentHash },
+
+    /// A refusal this build does not know (from a newer node): its tag as `reason`.
+    #[error("track {hash} is unavailable ({reason})")]
+    Other { hash: ContentHash, reason: String },
+}
+
+impl Serialize for EntryError {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        EntryError::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for EntryError {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Ok(EntryError::deserialize(&value).unwrap_or_else(|_| {
+            let (reason, body) = match &value {
+                serde_json::Value::Object(map) if map.len() == 1 => map
+                    .iter()
+                    .next()
+                    .map(|(k, v)| (k.clone(), Some(v)))
+                    .unwrap_or_default(),
+                other => (other.to_string(), None),
+            };
+            let hash = body
+                .and_then(|b| b.get("hash"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            EntryError::Other {
+                hash: ContentHash::new(hash),
+                reason,
+            }
+        }))
+    }
 }
 
 /// The hashes as one space-separated list, for error messages.
@@ -571,7 +614,9 @@ impl EntryError {
         match self {
             EntryError::Unknown { hash }
             | EntryError::Ambiguous { hash, .. }
-            | EntryError::NotCanonical { hash, .. } => hash,
+            | EntryError::NotCanonical { hash, .. }
+            | EntryError::Purged { hash }
+            | EntryError::Other { hash, .. } => hash,
         }
     }
 }
@@ -598,6 +643,28 @@ pub enum ProtocolError {
     /// non-full hash: `hash` as given, `found` as stored.
     #[error("library holds only a non-full hash {found} for {hash}")]
     HashNotCanonical { hash: String, found: String },
+
+    /// A `TrackPurge` of a track that is not in the bin (ADR-055). Nothing was deleted.
+    #[error("track {hash} is not in the bin; bin it first")]
+    TrackNotBinned { hash: String },
+
+    /// A `TrackRestore` of a purged track: the facts are kept, the audio is not.
+    #[error("track {hash}: its audio was purged; upload or import the same file again to bring it back (the original of a converted track does not restore it yet)")]
+    TrackPurged { hash: String },
+
+    /// A purge, or an emptying, that finds another one (or a restore, an ingest or a dedup)
+    /// holding the library's store lock. Nothing was done; try again.
+    #[error("the track bin is busy; try again when the other job has ended")]
+    BinBusy,
+
+    /// A purge that stopped before it finished: `done` is what it had removed. The tombstone
+    /// is written, so a repeat finishes it.
+    #[error("purging {hash} stopped: {message}; run it again to finish")]
+    TrackPurgeFailed {
+        hash: String,
+        done: BinTotals,
+        message: String,
+    },
 
     #[error("inbox file not found: {path}")]
     InboxFileNotFound { path: String },
@@ -1271,8 +1338,19 @@ pub enum LibraryRequest {
     /// File/blob is retained and the track is recoverable via TrackRestore.
     TrackDelete { hash: ContentHash },
 
-    /// Restore a soft-deleted track: retract the Deleted fact.
+    /// Restore a soft-deleted track: retract the Deleted fact. A purged track is refused
+    /// (`TrackPurged`).
     TrackRestore { hash: ContentHash },
+
+    /// List the binned tracks (ADR-055), newest binned first. Answers `BinnedTracks`.
+    TrackBinList,
+
+    /// Delete the audio of one binned track for good, keeping every fact. Answers
+    /// `TrackPurged`; `TrackNotFound`, `TrackNotBinned`, `BinBusy` or `TrackPurgeFailed`.
+    TrackPurge { hash: ContentHash },
+
+    /// Purge every binned track. Answers `TrackBinEmptied`; `BinBusy` or `TrackPurgeFailed`.
+    TrackBinEmpty,
 
     /// Replace an old track with a new one: ingest new file (path must be on the
     /// device, accessible by the library service), retract ALL old track facts
@@ -1471,6 +1549,15 @@ pub enum LibraryResponse {
 
     /// Track restored (Deleted fact retracted) successfully.
     TrackRestored,
+
+    /// Answer to `TrackBinList`.
+    BinnedTracks(Vec<BinnedTrack>),
+
+    /// Answer to `TrackPurge`: the audio is gone (a second purge answers zero totals).
+    TrackPurged { totals: BinTotals },
+
+    /// Answer to `TrackBinEmpty`: `tracks` were purged (or finished), with these totals.
+    TrackBinEmptied { tracks: usize, totals: BinTotals },
 
     /// Track replaced: new hash, and number of playlist lines rewritten.
     TrackReplaced {
@@ -1846,6 +1933,55 @@ pub enum TrackState {
     Live,
     /// Soft-deleted: the client skips the file and reports it.
     Deleted,
+    /// Purged from the bin (ADR-055): the audio is gone and the library keeps the facts. The
+    /// client skips the file and says it was purged; adding it again is a restore.
+    Purged,
+    /// A state of a newer node that this build does not know: the client skips the file.
+    #[serde(other)]
+    Unknown,
+}
+
+/// One binned track, as `TrackBinList` lists it (ADR-055). A purged track is not listed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BinnedTrack {
+    pub hash: ContentHash,
+    pub artist: Option<String>,
+    pub title: Option<String>,
+    /// When it was binned: RFC 3339.
+    pub binned_at: String,
+    /// What a purge would free: the size of the blob on disk (0 when it is not there).
+    pub bytes: u64,
+    /// How many playlist lines name the track (they stay, and read "purged" after a purge).
+    pub playlist_refs: usize,
+}
+
+/// What a track purge took off the disk. The same shape as the recordings' `PurgeTotals`,
+/// with names that do not say "takes": that type lives in `recordings_protocol`, whose
+/// field names are on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BinTotals {
+    /// The bytes of the files removed: blobs and derived caches.
+    pub freed: storage_primitives::ByteSize,
+    /// The files deleted.
+    pub deleted: usize,
+    /// The files that stayed, because something outside the purged tracks still holds them.
+    pub kept_shared: usize,
+}
+
+impl BinTotals {
+    pub const fn none() -> Self {
+        Self {
+            freed: storage_primitives::ByteSize::new(0),
+            deleted: 0,
+            kept_shared: 0,
+        }
+    }
+
+    pub fn add(&mut self, other: BinTotals) {
+        self.freed = self.freed.saturating_add(other.freed);
+        self.deleted += other.deleted;
+        self.kept_shared += other.kept_shared;
+    }
 }
 
 /// What the library holds of one file asked about in `KnownFiles`.
@@ -4181,6 +4317,134 @@ mod tests {
             LibraryRequest::TrackRestore { hash } => assert_eq!(hash.as_str(), "sha256:abc123"),
             _ => panic!("wrong variant"),
         }
+    }
+
+    // ── track bin (ADR-055) ───────────────────────────────────────────────────
+
+    fn totals() -> BinTotals {
+        BinTotals {
+            freed: storage_primitives::ByteSize::new(1_500),
+            deleted: 3,
+            kept_shared: 1,
+        }
+    }
+
+    #[test]
+    fn track_bin_requests_have_a_golden_wire_form() {
+        use serde_json::json;
+        let hash = ContentHash::new("sha256:abc123");
+        let list = serde_json::to_value(LibraryRequest::TrackBinList).unwrap();
+        assert_eq!(list, json!({"type": "TrackBinList"}));
+        let purge = serde_json::to_value(LibraryRequest::TrackPurge { hash }).unwrap();
+        assert_eq!(
+            purge,
+            json!({"type": "TrackPurge", "hash": "sha256:abc123"})
+        );
+        let empty = serde_json::to_value(LibraryRequest::TrackBinEmpty).unwrap();
+        assert_eq!(empty, json!({"type": "TrackBinEmpty"}));
+        for v in [list, purge, empty] {
+            serde_json::from_value::<LibraryRequest>(v).unwrap();
+        }
+    }
+
+    #[test]
+    fn track_bin_responses_round_trip_with_a_golden_wire_form() {
+        use serde_json::json;
+        let listed = LibraryResponse::BinnedTracks(vec![BinnedTrack {
+            hash: ContentHash::new("sha256:abc123"),
+            artist: Some("A".into()),
+            title: None,
+            binned_at: "2026-12-08T10:00:00+00:00".into(),
+            bytes: 42,
+            playlist_refs: 2,
+        }]);
+        let value = serde_json::to_value(&listed).unwrap();
+        assert_eq!(
+            value,
+            json!({"type": "BinnedTracks", "data": [{
+                "hash": "sha256:abc123", "artist": "A", "title": null,
+                "binned_at": "2026-12-08T10:00:00+00:00", "bytes": 42, "playlist_refs": 2
+            }]})
+        );
+        assert!(matches!(
+            serde_json::from_value::<LibraryResponse>(value).unwrap(),
+            LibraryResponse::BinnedTracks(rows) if rows.len() == 1 && rows[0].playlist_refs == 2
+        ));
+
+        let purged = serde_json::to_value(LibraryResponse::TrackPurged { totals: totals() });
+        assert_eq!(
+            purged.unwrap(),
+            json!({"type": "TrackPurged", "data": {
+                   "totals": {"freed": 1500, "deleted": 3, "kept_shared": 1}}})
+        );
+        let emptied = LibraryResponse::TrackBinEmptied {
+            tracks: 4,
+            totals: totals(),
+        };
+        let value = serde_json::to_value(&emptied).unwrap();
+        assert_eq!(value["data"]["tracks"], 4);
+        assert!(matches!(
+            serde_json::from_value::<LibraryResponse>(value).unwrap(),
+            LibraryResponse::TrackBinEmptied { tracks: 4, totals: t } if t == totals()
+        ));
+    }
+
+    #[test]
+    fn track_bin_refusals_round_trip_and_say_what_to_do() {
+        let cases = [
+            ProtocolError::TrackNotBinned {
+                hash: "sha256:a".into(),
+            },
+            ProtocolError::BinBusy,
+            ProtocolError::TrackPurgeFailed {
+                hash: "sha256:a".into(),
+                done: totals(),
+                message: "disk".into(),
+            },
+            ProtocolError::TrackPurged {
+                hash: "sha256:a".into(),
+            },
+        ];
+        for case in cases {
+            let json = serde_json::to_string(&LibraryResponse::Error(case.clone())).unwrap();
+            let back: LibraryResponse = serde_json::from_str(&json).unwrap();
+            assert!(matches!(back, LibraryResponse::Error(e) if e.to_string() == case.to_string()));
+        }
+        assert!(ProtocolError::TrackPurged { hash: "x".into() }
+            .to_string()
+            .contains("same file again"));
+    }
+
+    #[test]
+    fn a_refusal_or_state_of_a_newer_node_decodes_as_unknown_not_as_an_error() {
+        let e: EntryError =
+            serde_json::from_value(serde_json::json!({"Frozen": {"hash": "ab12"}})).unwrap();
+        assert_eq!(
+            e,
+            EntryError::Other {
+                hash: ContentHash::new("ab12"),
+                reason: "Frozen".into()
+            }
+        );
+        let known: EntryError =
+            serde_json::from_value(serde_json::json!({"Purged": {"hash": "ab12"}})).unwrap();
+        assert!(matches!(known, EntryError::Purged { .. }));
+        let state: TrackState = serde_json::from_value(serde_json::json!("frozen")).unwrap();
+        assert_eq!(state, TrackState::Unknown);
+        // and an Other survives a round trip
+        let back: EntryError = serde_json::from_value(serde_json::to_value(&e).unwrap()).unwrap();
+        assert!(matches!(back, EntryError::Other { .. }));
+    }
+
+    #[test]
+    fn a_purged_known_file_is_state_purged() {
+        let m = FileMatch::Known {
+            entity: ContentHash::new("sha256:a"),
+            by: MatchTier::Content,
+            state: TrackState::Purged,
+            others: 0,
+        };
+        assert_eq!(serde_json::to_value(&m).unwrap()["state"], "purged");
     }
 
     #[test]

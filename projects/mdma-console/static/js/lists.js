@@ -4,10 +4,12 @@
 // exception is a preview row (opts.preview, the playlist workbench), which can always go Back.
 // Play now is always offered (idle, playing, paused or previewing): a deliberate click on it plays,
 // the server cuts to the set and keeps Up next. Opening a row, a menu or a card never plays.
-import { $$, typing, h, icon, store, actions, setOf, enc, plural, openMenu, on, playlistHref, marksOf, macroForKey, keyText, api, toast, loadPlaylists, editPlaylist, revertPlaylist } from "./core.js";
+import { $$, typing, h, icon, store, actions, setOf, enc, plural, openMenu, on, playlistHref, marksOf, macroForKey, keyText, api, toast, loadCatalogue, loadPlaylists, editPlaylist, revertPlaylist } from "./core.js";
 import { conflictCurrent, failure, reason } from "./errors.js";
+import { binWithUndo, restoreRefused } from "./destructive.js";
+import { binMany, restoreMany, movedText, movingText, restoredText, TRACK_REFUSALS, TRACK_OWN } from "./binLogic.js";
 import { art } from "./art.js";
-import { bpmText, fmt, fmtTotal, songCounts } from "./format.js";
+import { bpmText, fmt, songCounts } from "./format.js";
 import { isIdle, groupAlbums, trackTitle, placeholderTrack, albumCovers, coverOf, coverUrlOf, LIKED, markLabel, appendOps, editOutcome, addedAndSkipped } from "./logic.js";
 import { COLUMNS, columnsFor, techLine } from "./trackListLogic.js";
 
@@ -100,7 +102,58 @@ export function trackMenuItems(anchor, track, extra) {
   if (track.album) nav.push(["disc", "Go to album", () => (location.hash = "#/album/" + enc(track.album))]);
   if (track.artist) nav.push(["user", "Go to artist", () => (location.hash = "#/artist/" + enc(track.artist))]);
   if (nav.length) items.push("-", ...nav);
+  // A line the catalogue lacks (a placeholder) is not a track the console can name: it is not offered.
+  if (store.tracks.has(track.hash)) items.push("-", ["bin", "Move to bin", () => moveToBin(track)]);
   return items;
+}
+
+/* ------------------------------------------------------------ the bin */
+
+const binTrackPath = (hash) => "/api/tracks/" + enc(hash);
+const restoreTrackPath = (hash) => "/api/bin/tracks/" + enc(hash) + "/restore";
+const binOne = (hash) => api(binTrackPath(hash), { method: "DELETE" });
+const restoreOne = (hash) => api(restoreTrackPath(hash), { method: "POST" });
+
+/** A track went into or out of the bin: the catalogue and the playlists (a line's availability) are read again. */
+export const reloadAfterBin = () => Promise.all([loadCatalogue(), loadPlaylists()]);
+
+/**
+ * Move one track to the bin at once (ADR-055: no confirm, the toast's Undo restores it) and read the
+ * lists again. Resolves true when it was binned.
+ */
+export const moveToBin = (track) =>
+  binWithUndo({
+    toast,
+    bin: () => binOne(track.hash),
+    restore: () => restoreOne(track.hash),
+    failWhat: "move to bin",
+    binnedText: "Moved to bin",
+    restoredText: () => "Restored “" + trackTitle(track) + "”",
+    takenText: restoreRefused("track"),
+    onBinned: reloadAfterBin,
+    onRestored: reloadAfterBin,
+    reasons: TRACK_REFUSALS,
+    own: TRACK_OWN,
+    restoreOwn: TRACK_OWN,
+  });
+
+/**
+ * Move every track of a set to the bin (each one tried, in order); one toast says how it went, and its
+ * Undo restores what was binned. Partial failures are said in the toast.
+ */
+export async function moveSetToBin(tracks) {
+  toast(movingText(tracks.length));
+  const out = await binMany(
+    tracks.map((t) => t.hash),
+    binOne,
+  );
+  if (out.binned.length) await reloadAfterBin();
+  const undo = async () => {
+    const back = await restoreMany(out.binned, restoreOne);
+    await reloadAfterBin();
+    toast(restoredText(out.binned.length, back));
+  };
+  toast(movedText(tracks.length, out), out.binned.length ? undo : null);
 }
 
 /**
@@ -186,22 +239,6 @@ export function playlistMenu(anchor, tracks, label) {
   });
   if (!items.length) items.push([null, "No playlists yet", () => {}, null, true]);
   openMenu(anchor, items, ["Add to playlist", label]);
-}
-
-/** Menu for a set of tracks (a card or a collection): Play now, Queue next, Queue last, Replace queue. */
-export function collMenu(anchor, tracks, label) {
-  openMenu(anchor, collMenuItems(tracks, label), [label, plural(tracks.length, "song") + " · " + fmtTotal(tracks)]);
-}
-
-/** The items of collMenu. Building them sends nothing. */
-export function collMenuItems(tracks, label) {
-  const set = setOf(tracks);
-  return [
-    ["play", "Play now", () => actions.playNow(set, label), "primary"],
-    ["next-up", "Queue next", () => actions.queueNext(set, label)],
-    ["plus", "Queue last", () => actions.queueLast(set, label)],
-    ["queue", "Replace queue", () => actions.replaceQueue(set, label)],
-  ];
 }
 
 /** What Enter does on a focused row: Shift+Enter plays it now (deliberate); plain Enter only opens the menu. */

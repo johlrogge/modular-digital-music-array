@@ -158,6 +158,19 @@ pub(crate) fn list_line(planned: &Planned) -> String {
                 short_hash(entity)
             )
         }
+        Outcome::Restore { entity, .. } => {
+            format!(
+                "restore   {name}  (purged on the node: {}; sending it brings the track back, {})",
+                short_hash(entity),
+                ByteSize::new(planned.file.size)
+            )
+        }
+        Outcome::Purged { entity } => {
+            format!(
+                "purged    {name}  (purged on the node: {}; skipped, re-adding this original does not restore a converted track yet)",
+                short_hash(entity)
+            )
+        }
         Outcome::SameAsEarlier { first } => {
             format!("twin      {name}  (the same file as {first})")
         }
@@ -364,7 +377,8 @@ pub(crate) fn upload_on(
         .any(|planned| matches!(planned.outcome, Outcome::Unreadable(_)));
     let mut files = Vec::new();
     for planned in planned {
-        if let Outcome::New { hashes } = planned.outcome {
+        // a purged track's own file is sent again: the ingest brings the track back
+        if let Outcome::New { hashes } | Outcome::Restore { hashes, .. } = planned.outcome {
             let content = CanonicalHash::try_from(hashes.content)
                 .map_err(|e| eyre!("{}: {e}", planned.file.name))?;
             files.push(ToSend {

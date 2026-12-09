@@ -152,6 +152,14 @@ fn capability_word(capability: Capability) -> String {
         .unwrap_or_else(|| format!("{capability:?}"))
 }
 
+/// The failure of [`pick_with`] for a node with no source of the capability; `mdma bin` finds it
+/// with `downcast_ref` and says "not installed".
+#[derive(Debug, thiserror::Error)]
+#[error("no source on this node has the '{word}' capability (is its plugin installed?)")]
+pub(crate) struct NoSourceWithCapability {
+    pub(crate) word: String,
+}
+
 /// The one of `described` whose capabilities include `capability`. Clients address what a source
 /// can do, not what it is called (ADR-038 §6.5.5): none is "not installed", several is not a
 /// guess.
@@ -166,9 +174,7 @@ pub(crate) fn pick_with(
         .map(|(name, _)| name);
     match (found.next(), found.next()) {
         (Some(name), None) => Ok(name.clone()),
-        (None, _) => Err(eyre!(
-            "no source on this node has the '{word}' capability (is its plugin installed?)"
-        )),
+        (None, _) => Err(color_eyre::Report::new(NoSourceWithCapability { word })),
         (Some(first), Some(second)) => {
             let names: Vec<String> = [first, second]
                 .into_iter()

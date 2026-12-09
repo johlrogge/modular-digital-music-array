@@ -12,8 +12,8 @@ use axum::{
 };
 use gateway_client::{GatewayClient, LibraryRequest, LibraryResponse};
 use library_ipc_client::{
-    track_hashes, unresolved_entries, ClientError, Key, Mark, Mode, PlaylistEntry, PlaylistName,
-    PlaylistSnapshot, PlaylistVersion, StringQuery, TrackInfo, TrackQuery,
+    track_hashes, unresolved_entries, ClientError, EntryError, Key, Mark, Mode, PlaylistEntry,
+    PlaylistName, PlaylistSnapshot, PlaylistVersion, StringQuery, TrackInfo, TrackQuery,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -120,8 +120,24 @@ impl ApiPlaylist {
 enum ApiEntry {
     /// The line resolved to this track.
     Track { hash: String },
-    /// The line did not resolve: the token as stored, and why.
-    Unresolved { token: String, reason: String },
+    /// The line did not resolve: the token as stored, and why (`reason` is a sentence, `reason_kind`
+    /// the tag to decide on: "unknown", "ambiguous", "not_canonical", "purged" or "other").
+    Unresolved {
+        token: String,
+        reason: String,
+        reason_kind: &'static str,
+    },
+}
+
+/// The tag of why a line did not resolve, for the browser to decide on without reading the sentence.
+fn reason_kind(error: &EntryError) -> &'static str {
+    match error {
+        EntryError::Unknown { .. } => "unknown",
+        EntryError::Ambiguous { .. } => "ambiguous",
+        EntryError::NotCanonical { .. } => "not_canonical",
+        EntryError::Purged { .. } => "purged",
+        EntryError::Other { .. } => "other",
+    }
 }
 
 impl From<&PlaylistEntry> for ApiEntry {
@@ -133,6 +149,7 @@ impl From<&PlaylistEntry> for ApiEntry {
             PlaylistEntry::Unresolved { error } => ApiEntry::Unresolved {
                 token: error.hash().as_str().to_owned(),
                 reason: error.to_string(),
+                reason_kind: reason_kind(error),
             },
         }
     }
@@ -894,12 +911,30 @@ mod tests {
                 "entries": [
                     {"status": "Track", "hash": full('a')},
                     {"status": "Unresolved", "token": "0badc0de",
-                     "reason": "unknown track 0badc0de"},
+                     "reason": "unknown track 0badc0de", "reason_kind": "unknown"},
                     {"status": "Track", "hash": full('b')},
                     {"status": "Track", "hash": full('a')},
                 ],
             })
         );
+    }
+
+    #[tokio::test]
+    async fn api_playlist_says_why_a_purged_line_is_unavailable_as_a_tag() {
+        let purged = PlaylistEntry::Unresolved {
+            error: EntryError::Purged {
+                hash: ContentHash::new(full('a')),
+            },
+        };
+        let gw = playlist_gateway(vec![("set", vec![purged])]);
+        let res = send_get(test_app_with(gw.addr()), "/api/playlists/set", None).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_json(res).await;
+        assert_eq!(body["entries"][0]["reason_kind"], "purged");
+        assert!(body["entries"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .ends_with("was purged"));
     }
 
     #[tokio::test]

@@ -12,7 +12,7 @@ import { init as initNarrow } from "./narrow.js";
 import { init as initLists } from "./lists.js";
 import { init as initQueue } from "./queue.js";
 import { init as initCollections } from "./collections.js";
-import { init as initBin } from "./bin.js";
+import { init as initBin } from "./binView.js";
 import { init as initPlaylist } from "./playlist.js";
 import { init as initRecordings } from "./recordings.js";
 import { init as initViews } from "./views.js";

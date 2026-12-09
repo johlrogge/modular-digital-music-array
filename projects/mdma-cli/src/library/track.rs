@@ -24,7 +24,8 @@ pub(crate) struct ReplaceArgs {
 
 /// Soft-delete a track (hidden from default views; file retained; recoverable)
 ///
-/// The track is hidden from list/search results. To undo, use `mdma library track restore <hash>`.
+/// The track is in the bin, hidden from list/search results. To undo, use `mdma bin restore
+/// <hash>` (`mdma library track restore <hash>` does the same); `mdma bin purge` deletes it for good.
 /// Give `-` instead of a hash to soft-delete every track whose hash is read from stdin
 /// (each hash once). One line per track; a track that fails is reported on stderr, the
 /// rest still run, and the exit code is 1.
@@ -40,16 +41,25 @@ pub(crate) fn delete(hash: HashInput, ctx: &Ctx) -> Result<hicli::Success> {
     let library = ctx.node().library()?;
     let hashes = dedup_hashes(hashes_of_input(hash)?);
     for_each_track(hashes, |ch| {
-        library.track_delete(ch).map(|()| soft_deleted_message(ctx))
+        library
+            .track_delete(ch)
+            .map(|()| soft_deleted_message(ctx, ch))
     })
 }
 
-/// What a soft-deleted track says, with the command that undoes it (naming the node the user
-/// named).
-fn soft_deleted_message(ctx: &Ctx) -> String {
+/// What a track moved to the bin says, with the command that undoes it (naming the node the user
+/// named): the start of its hash is the id `mdma bin ls` shows.
+fn soft_deleted_message(ctx: &Ctx, hash: &library_ipc_client::ContentHash) -> String {
+    let id: String = hash
+        .as_str()
+        .strip_prefix("sha256:")
+        .unwrap_or(hash.as_str())
+        .chars()
+        .take(12)
+        .collect();
     format!(
-        "soft-deleted; recover with `{}`",
-        ctx.command("library track restore")
+        "moved to the bin; restore with `{}`",
+        ctx.command(&format!("bin restore {id}"))
     )
 }
 
@@ -146,13 +156,14 @@ mod tests {
     #[test]
     fn the_soft_delete_hint_repeats_the_node_given_on_the_command_line() {
         use crate::test_support::ctx_named;
+        let hash = library_ipc_client::ContentHash::new(format!("sha256:{}", "ab".repeat(32)));
         assert_eq!(
-            super::soft_deleted_message(&ctx_named(None)),
-            "soft-deleted; recover with `mdma library track restore`"
+            super::soft_deleted_message(&ctx_named(None), &hash),
+            "moved to the bin; restore with `mdma bin restore abababababab`"
         );
         assert_eq!(
-            super::soft_deleted_message(&ctx_named(Some("mdma-stage2.local"))),
-            "soft-deleted; recover with `mdma --node mdma-stage2.local library track restore`"
+            super::soft_deleted_message(&ctx_named(Some("mdma-stage2.local")), &hash),
+            "moved to the bin; restore with `mdma --node mdma-stage2.local bin restore abababababab`"
         );
     }
 

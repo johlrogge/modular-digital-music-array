@@ -76,6 +76,8 @@ export interface ApiPlaylistEntry {
   hash?: string;
   token?: string;
   reason?: string;
+  /** Why an Unresolved line did not resolve, as a tag: "unknown", "ambiguous", "not_canonical", "purged" or "other". */
+  reason_kind?: string;
 }
 
 /** GET /bandcamp/status. */

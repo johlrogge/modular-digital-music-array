@@ -5,10 +5,10 @@
 //! ACID, ingestion, or file-system side effects.
 
 use crate::ipc::{
-    bookmark_scope_mark, parse_request, BinId, ContentHash, FactType, IpcServer, LayerName,
-    LibraryRequest, LibraryResponse, Mark, MarkWrite, OrphanInfo, OrphanReason, PlaylistName,
-    PlaylistVersion, ProtocolError, ServiceStatus, ServiceValue, Subject, TrackInfo, TrackQuery,
-    Unmark,
+    bookmark_scope_mark, parse_request, BinId, BinTotals, ContentHash, FactType, IpcServer,
+    LayerName, LibraryRequest, LibraryResponse, Mark, MarkWrite, OrphanInfo, OrphanReason,
+    PlaylistName, PlaylistVersion, ProtocolError, ServiceStatus, ServiceValue, Subject, TrackInfo,
+    TrackQuery, Unmark,
 };
 use library_projection::recordings::RecordingsProjection;
 use library_projection::{
@@ -25,6 +25,7 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+use storage_primitives::ByteSize;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -150,6 +151,9 @@ pub struct LibraryService {
     /// (`WriteFact`, `RetractFact`, `WriteSubjectFacts`): what the real layer's log holds,
     /// and what a fold of that layer reads. Kept apart from the owned index.
     recordings_log: Mutex<Vec<String>>,
+    /// The tracks whose stored file (the stub has no disk: the size its `FileSizeBytes` fact
+    /// gives) a purge has deleted. Lock order: after `tracks`.
+    freed_files: Mutex<HashSet<String>>,
     tracks_count: usize,
     facts_count: usize,
     /// Release version the host binary passed at construction; reported by `GetStatus`.
@@ -427,6 +431,7 @@ impl LibraryService {
             playlists: Mutex::new(Playlists::default()),
             written: Mutex::new(Vec::new()),
             recordings_log: Mutex::new(Vec::new()),
+            freed_files: Mutex::new(HashSet::new()),
             facts_count,
             version,
             start_time: Instant::now(),
@@ -683,10 +688,11 @@ impl LibraryService {
                         ),
                     })
                 } else {
-                    LibraryResponse::KnownFilesResult(vec![
-                        library_ipc_protocol::FileMatch::New;
-                        files.len()
-                    ])
+                    // The projection's own read, as the real service answers it.
+                    let tracks = self.tracks.lock().unwrap();
+                    LibraryResponse::KnownFilesResult(library_projection::known_files(
+                        &tracks, &files,
+                    ))
                 }
             }
 
@@ -837,31 +843,52 @@ impl LibraryService {
             // Like the real service: assert `Deleted`, and retract the current one.
             LibraryRequest::TrackDelete { hash } => match self.resolve_hash(&hash) {
                 Ok(full_hash) => {
-                    let fact = MusicValue::Deleted {
-                        timestamp: chrono::Utc::now(),
-                    };
-                    self.project(&full_hash, fact, self.user_source(), Operation::Assert);
+                    // Idempotent, as in the real service: a track already in the bin is left alone.
+                    let binned = self
+                        .tracks
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|t| t.content_hash == full_hash && t.in_bin());
+                    if !binned {
+                        let fact = MusicValue::Deleted {
+                            timestamp: chrono::Utc::now(),
+                        };
+                        self.project(&full_hash, fact, self.user_source(), Operation::Assert);
+                    }
                     LibraryResponse::TrackDeleted
                 }
                 Err(e) => LibraryResponse::Error(e),
             },
+
+            LibraryRequest::TrackBinList => self.track_bin_list(),
+            LibraryRequest::TrackPurge { hash } => match self.purge_track(&hash) {
+                Ok(purged) => LibraryResponse::TrackPurged { totals: purged.0 },
+                Err(e) => LibraryResponse::Error(e),
+            },
+            LibraryRequest::TrackBinEmpty => self.track_bin_empty(),
 
             LibraryRequest::TrackRestore { hash } => {
                 let full_hash = match self.resolve_hash(&hash) {
                     Ok(h) => h,
                     Err(e) => return LibraryResponse::Error(e),
                 };
-                let deleted_at = self
-                    .tracks
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .find(|t| t.content_hash == full_hash)
-                    .and_then(|t| t.deleted_at);
-                let Some(timestamp) = deleted_at else {
-                    return LibraryResponse::Error(ProtocolError::Internal {
-                        message: "Track is not deleted".to_string(),
-                    });
+                // the projection's one decision, as in the real service
+                let plan = {
+                    let tracks = self.tracks.lock().unwrap();
+                    tracks
+                        .iter()
+                        .find(|t| t.content_hash == full_hash)
+                        .map(|t| t.restore_plan())
+                };
+                let timestamp = match plan {
+                    Some(Ok(ts)) => ts,
+                    Some(Err(e)) => return LibraryResponse::Error(e),
+                    None => {
+                        return LibraryResponse::Error(ProtocolError::TrackNotFound {
+                            hash: full_hash.as_str().to_owned(),
+                        })
+                    }
                 };
                 let fact = MusicValue::Deleted { timestamp };
                 self.project(&full_hash, fact, self.user_source(), Operation::Retract);
@@ -931,6 +958,109 @@ impl LibraryService {
                 LibraryResponse::OrphansList(orphans)
             }
         }
+    }
+
+    /// The size of the stored file of `track` as the stub keeps it: the track's
+    /// `FileSizeBytes` fact, until a purge has deleted the (virtual) file. A track with no
+    /// such fact has no file.
+    fn stored_bytes(&self, track: &IndexedTrackInfo) -> u64 {
+        if self
+            .freed_files
+            .lock()
+            .unwrap()
+            .contains(track.content_hash.as_str())
+        {
+            return 0;
+        }
+        track
+            .provenance
+            .iter()
+            .rev()
+            .find_map(|(v, _)| match v {
+                MusicValue::FileSizeBytes(size) => Some(size.bytes()),
+                _ => None,
+            })
+            .unwrap_or(0)
+    }
+
+    /// `TrackBinList`, from the projection's own `binned_tracks`, as the real service does.
+    fn track_bin_list(&self) -> LibraryResponse {
+        let texts: Vec<String> = {
+            let playlists = self.playlists.lock().unwrap();
+            playlists.live.values().cloned().collect()
+        };
+        let tracks = self.tracks.lock().unwrap();
+        let rows = library_projection::binned_tracks(&tracks)
+            .into_iter()
+            .map(|track| {
+                let refs = library_projection::playlist_refs(
+                    &tracks,
+                    texts.iter().map(String::as_str),
+                    &track.content_hash,
+                );
+                library_projection::binned_row(track, self.stored_bytes(track), refs)
+            })
+            .collect();
+        LibraryResponse::BinnedTracks(rows)
+    }
+
+    /// Purge one binned track like the real service: tombstone first, then the (virtual)
+    /// file. Answers the totals and whether anything was done.
+    fn purge_track(&self, hash: &ContentHash) -> Result<(BinTotals, bool), ProtocolError> {
+        let full = self.resolve_hash(hash)?;
+        let (binned, purged, bytes) = {
+            let tracks = self.tracks.lock().unwrap();
+            let track = tracks
+                .iter()
+                .find(|t| t.content_hash == full)
+                .expect("resolved above");
+            (track.in_bin(), track.is_purged(), self.stored_bytes(track))
+        };
+        if !binned {
+            return Err(ProtocolError::TrackNotBinned {
+                hash: full.as_str().to_owned(),
+            });
+        }
+        if !purged {
+            let fact = MusicValue::Purged {
+                timestamp: chrono::Utc::now(),
+            };
+            self.project(&full, fact, self.user_source(), Operation::Assert);
+        }
+        let mut totals = BinTotals::none();
+        if bytes > 0 {
+            self.freed_files
+                .lock()
+                .unwrap()
+                .insert(full.as_str().to_owned());
+            totals.freed = ByteSize::new(bytes);
+            totals.deleted = 1;
+        }
+        Ok((totals, !purged || bytes > 0))
+    }
+
+    /// `TrackBinEmpty`: every binned track, and every half-done purge.
+    fn track_bin_empty(&self) -> LibraryResponse {
+        let hashes: Vec<ContentHash> = self
+            .tracks
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|t| t.in_bin())
+            .map(|t| t.content_hash.clone())
+            .collect();
+        let mut tracks = 0;
+        let mut totals = BinTotals::none();
+        for hash in hashes {
+            match self.purge_track(&hash) {
+                Ok((done, worked)) => {
+                    totals.add(done);
+                    tracks += usize::from(worked);
+                }
+                Err(e) => return LibraryResponse::Error(e),
+            }
+        }
+        LibraryResponse::TrackBinEmptied { tracks, totals }
     }
 
     /// What the stub's own writes state as their source when they state none: the
@@ -1940,7 +2070,10 @@ mod tests {
 
         let resp = svc.handle_request(LibraryRequest::TrackRestore { hash });
         assert!(
-            matches!(resp, LibraryResponse::Error(ProtocolError::Internal { .. })),
+            matches!(
+                resp,
+                LibraryResponse::Error(ProtocolError::TrackNotBinned { .. })
+            ),
             "{resp:?}"
         );
     }
@@ -2627,6 +2760,26 @@ mod tests {
     }
 
     playlist_edit::playlist_contract_tests!(contract_setup);
+
+    // The ADR-055 track bin contract, stated once in `playlist_edit::track_bin_contract`.
+
+    fn track_bin_setup() -> playlist_edit::contract::Handler {
+        use playlist_edit::track_bin_contract::{one, two, BLOB_BYTES};
+        let svc = empty_service();
+        for (hash, title) in [(one(), "One"), (two(), "Two")] {
+            let facts = [
+                MusicValue::Artist(music_facts::Artist::new("Artist")),
+                MusicValue::Title(music_facts::Title::new(title)),
+                MusicValue::FileSizeBytes(storage_primitives::ByteSize::new(BLOB_BYTES)),
+            ];
+            for fact in facts {
+                svc.project(&hash, fact, svc.user_source(), Operation::Assert);
+            }
+        }
+        Box::new(move |request| svc.handle_request(request))
+    }
+
+    playlist_edit::track_bin_contract_tests!(track_bin_setup);
 
     #[test]
     fn playlist_replace_creates_a_missing_playlist_like_the_real_service() {

@@ -91,6 +91,12 @@ mdma usb eject DR-40X               # unmounts; a USB stick is also powered off,
 mdma upload ~/Music/new --dry-run   # scan and show the plan, send nothing
 mdma upload ~/Music/new             # send only the new files (progress on stderr, summary on stdout), ingest each as it lands; exit 1 if any failed
 
+# The bin: tracks, playlists and recordings in one list — new in 0.59.0 (needs a 0.59.0 node)
+mdma bin ls                         # all kinds; --kind track|playlist|recording, --json
+mdma bin restore 3fa9c1d2           # a track's hash prefix, a playlist's bin id or a recording's uuid prefix
+mdma bin purge 3fa9c1d2             # deletes the audio for good; a track keeps its facts (plays, cues, grid)
+mdma bin empty --yes                # purge everything in the bin; without --yes it only states the counts
+
 # Import a registered DR-40X card (runs on the node, idle priority) — new in 0.46.0
 # Needs flac >= 1.5 (mdma-usb, mdma-library). flac uses cores-1 when nothing plays, one core while a
 # deck plays (mdma-usb --playback-socket, default ipc:///run/mdma/playback.sock).
@@ -426,9 +432,9 @@ mdma ping
 
 ```bash
 mdma self-update            # the version of the connected node
-mdma self-update --check    # only say: mdma 0.57.0 → 0.58.1
+mdma self-update --check    # only say: mdma 0.58.1 → 0.59.0
 mdma self-update --latest   # the latest release
-mdma self-update 0.58.1     # a given release
+mdma self-update 0.59.0     # a given release
 ```
 
 Without a node that answers, the latest release is used, and it says so. Already at the target version, it says so and exits 0. If the install directory is not writable (for example `/usr/local/bin`), it tells you to run `sudo mdma self-update <version>`; it never runs sudo itself. In `mdma-tui`, `U` (or `:update`) does the same: it leaves the screen, runs `mdma self-update`, waits for Enter and starts the TUI again.
@@ -476,7 +482,7 @@ Quick install is at the [top](#install). Every `vX.Y.Z` release publishes `mdma-
 
 ```bash
 # Install a specific release
-curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s v0.58.1
+curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s v0.59.0
 
 # Install to a user-writable location (no sudo), and remember your node
 curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s -- --prefix "$HOME/.local/bin" --node mynode
@@ -499,6 +505,18 @@ See [ROADMAP.md](ROADMAP.md) for detailed status and planned work.
 
 ---
 
+## What's new in 0.59
+
+Use "Update all" on every node, and update the CLI and TUI with `mdma self-update`. Do both together: clients older than 0.59.0 cannot read a playlist or an upload plan that contains a purged track. The gateway and the library are deployed together (the library package depends on the gateway).
+
+- **The track bin (ADR-055):** "Move to bin" ends every track's menu and is on album and artist pages. It acts at once and offers Undo (one Undo for a whole set).
+- **One Bin page at `#/bin`** for tracks, playlists and recordings, with Restore, Purge and one "Empty bin". Emptying is irreversible and is confirmed with counts and sizes.
+- **Purging a track deletes its audio for good but keeps its facts:** plays, cues, grid and the Bandcamp item, so it is not downloaded again. Playlists are not rewritten; a purged line shows as "Purged: add the file again to bring it back".
+- **Upload and USB import skip purged files and say why.** Adding the track's own file again restores it. Dedup never picks a purged copy as the winner.
+- **`mdma bin ls|restore|purge|empty --yes`** works on all three kinds (`--kind track|playlist|recording`, `--json`). `library track delete|restore`, `playlist bin …` and `recordings bin …` still work.
+
+---
+
 ## What's new in 0.58
 
 Use "Update all" on every node, and update the CLI with `mdma self-update`. Both are needed: the new `mdma upload` talks to a 0.58.0 node, and an older node refuses it.
@@ -508,6 +526,7 @@ Use "Update all" on every node, and update the CLI with `mdma self-update`. Both
 - **Every track list looks and works the same** in the console: library, Up next, albums, artists, Marked, playlists and the playlist editor. Up next now shows BPM, key and energy and has the full track menu. The drag handle is always on the left.
 - **Resizable columns:** drag a header edge; the width is remembered per list; double-click resets it.
 - **Narrow windows:** columns drop out by priority, action buttons become icons, and compact rows wrap titles to two lines. Hover shows the full title.
+- **Rekordbox import matches more tracks:** it also pairs tracks whose artist/title split differs, or whose title is a file name with no artist, when the words and the duration (±2 s) agree.
 
 ---
 
@@ -610,7 +629,7 @@ Use "Update all". After updating, update the CLI with `mdma self-update`.
 
 ### Playlist bin, energy, rekordbox ratings, Bandcamp playlist sync
 
-- **Playlist bin** (ADR-033): deleting a playlist moves it to a bin, with Undo. The `#/bin` view restores, restores under a new name, purges or empties; `mdma playlist rm` bins, and `mdma playlist bin ls|restore|purge|empty --yes` manages it.
+- **Playlist bin** (ADR-033): deleting a playlist moves it to a bin, with Undo. The `#/bin` view restores, restores under a new name, purges or empties; `mdma playlist rm` bins, and `mdma playlist bin ls|restore|purge|empty --yes` manages it. Since ADR-055 the `#/bin` view holds tracks, playlists and recordings in one page with one "Empty bin" (`#/recordings/bin` goes there); "Move to bin" is in every track's menu and on album and artist pages, with Undo.
 - **Energy in the console:** From/To filter, Energy column and sorts, set or clear per track or for all narrowed tracks (with Undo). `mdma search --energy` shares the check. Blanks sort last everywhere.
 - **Rekordbox rating ↔ energy** (ADR-034): `mdma rekordbox import --enrich` merges stars into energy (stars × 2) with a three-way merge; local changes win, export writes stars back. Run import before export.
 - **Bandcamp playlist sync** (ADR-032): link a local playlist to a Bandcamp one and Sync. Your local changes win, Bandcamp's changes are applied; it runs as a background job and ends with a toast with counts and Undo.

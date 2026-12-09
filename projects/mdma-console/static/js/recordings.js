@@ -1,6 +1,6 @@
 // Recordings (#174): the recorder imports with their cover and metadata. The list has Edit (title,
 // artist, genre, description, cover), Export (pick a preset, follow the render, download) and Delete
-// (into the bin, with Undo); the bin page restores and purges. Everything it decides or says is in
+// (into the bin, with Undo); the Bin page (binView.js) restores and purges. Everything it decides or says is in
 // recordingsLogic.js; this file only draws and calls the node.
 import { fill, h, icon, kicker, route, api, enc, toast, confirmDlg } from "./core.js";
 import { isGone, failure } from "./errors.js";
@@ -8,14 +8,14 @@ import { confirmIrreversible, binWithUndo, runRestore } from "./destructive.js";
 import { followJob, lifetime } from "./poll.js";
 import { art } from "./art.js";
 import { topbar, emptyNote, failedNote } from "./lists.js";
-import { binPage } from "./bin.js";
 import { mountPanels } from "./extensionsUi.js";
 import {
   LIST_POLL_MS,
   hasAppeared,
   listGiveUp,
   REFUSALS,
-  RESTORE_OWN,
+  RECORDING_RESTORE_OWN,
+  BIN_REFUSALS,
   RESTORE_REFUSED,
   NO_RECORDINGS,
   EMPTY_BIN,
@@ -38,7 +38,6 @@ import {
   metadataPlan,
   clearedText,
   purgeText,
-  emptyText,
 } from "./recordingsLogic.js";
 
 const BASE = "/api/recordings";
@@ -76,7 +75,7 @@ function viewRecordings(root) {
   const life = lifetime();
   const stops = []; // the exports being followed; a redraw drops them
   const body = h("div");
-  const bin = h("a", { class: "btn ghost", href: "#/recordings/bin", style: "text-decoration:none" }, [icon("trash", "sm"), "Bin"]);
+  const bin = h("a", { class: "btn ghost", href: "#/bin", style: "text-decoration:none" }, [icon("trash", "sm"), "Bin"]);
   let listed = 0; // how many recordings the list showed last
   let awaiting = null; // reads the list until it has the recording that was just stopped
   const awaitRecording = () => {
@@ -304,8 +303,8 @@ function viewRecordings(root) {
       takenText: RESTORE_REFUSED,
       onBinned: () => draw(),
       onRestored: () => !life.gone && draw(),
-      reasons: REFUSALS,
-      restoreOwn: RESTORE_OWN,
+      reasons: BIN_REFUSALS,
+      restoreOwn: RECORDING_RESTORE_OWN,
     });
 
   /** Open the edit form of `rec` in `panel`; `saved(rec)` gets the node's answer. */
@@ -399,7 +398,7 @@ function viewRecordings(root) {
 /** A binned recording's row: Restore (following the copy back from the card) and Purge. */
 function binRow(rec, draw, life) {
   const say = h("div", { class: "rec-panel idle-note", role: "status" });
-  const restoreBtn = h("button", { class: "btn", onclick: () => restore() }, [icon("undo", "sm"), "Restore"]);
+  const restoreBtn = h("button", { class: "btn", "aria-label": "Restore “" + titleOf(rec) + "”", onclick: () => restore() }, [icon("undo", "sm"), "Restore"]);
   const purge = () =>
     confirmIrreversible({
       confirm: confirmDlg,
@@ -410,13 +409,13 @@ function binRow(rec, draw, life) {
       perform: () => api(BASE + "/bin/" + enc(rec.id) + "?confirm=true", { method: "DELETE" }),
       done: purgeText,
       failWhat: "purge",
-      reasons: REFUSALS,
+      reasons: BIN_REFUSALS,
       ignore: isGone,
       after: () => draw(true),
     });
   async function restore() {
     restoreBtn.disabled = true;
-    const out = await runRestore(() => api(at(rec.id, "restore"), { method: "POST" }), { reasons: REFUSALS, own: RESTORE_OWN });
+    const out = await runRestore(() => api(at(rec.id, "restore"), { method: "POST" }), { reasons: BIN_REFUSALS, own: RECORDING_RESTORE_OWN });
     if (out.kind === "restored" && out.value.restoring) {
       const show = (view) => {
         say.textContent = view.text;
@@ -437,28 +436,29 @@ function binRow(rec, draw, life) {
   }
   return h("div", { class: "bin-row rec-row" }, [
     ...rowHead(rec, binSub(rec)),
-    h("div", { class: "btn-row" }, [restoreBtn, h("button", { class: "btn danger", onclick: purge }, [icon("trash", "sm"), "Purge"])]),
+    h("div", { class: "btn-row" }, [restoreBtn, h("button", { class: "btn danger", "aria-label": "Purge “" + titleOf(rec) + "”", onclick: purge }, [icon("trash", "sm"), "Purge"])]),
     say,
   ]);
 }
 
-const viewRecordingsBin = (root) =>
-  binPage(root, {
-    back: { href: "#/recordings", text: "Recordings" },
-    kind: "Recordings",
-    load: () => api(BASE + "/bin"),
-    row: binRow,
-    emptyBin: {
-      what: (list) => (list.length === 1 ? "the recording and its audio" : "all " + list.length + " recordings and their audio"),
-      perform: () => api(BASE + "/bin?confirm=true", { method: "DELETE" }),
-      done: emptyText,
-      reasons: REFUSALS,
-    },
-    note: EMPTY_BIN,
-  });
+/**
+ * The recordings' part of the Bin page (binView.js): how the section lists, draws a row, and
+ * empties. Emptying purges every binned recording's audio (the page asks first).
+ */
+export const recordingsBin = {
+  load: () => api(BASE + "/bin"),
+  row: binRow,
+  empty: () => api(BASE + "/bin?confirm=true", { method: "DELETE" }),
+  note: EMPTY_BIN,
+};
 
-/** Register the recordings page and its bin. app.js calls it. */
+/** The recordings' own bin page moved into the one Bin page (ADR-055): the old address goes there. */
+function viewRecordingsBin() {
+  location.replace("#/bin");
+}
+
+/** Register the recordings page and the old address of its bin. app.js calls it. */
 export function init() {
   route("recordings", viewRecordings, { nav: "recordings" });
-  route("recordings/bin", viewRecordingsBin, { nav: "recordings" });
+  route("recordings/bin", viewRecordingsBin, { nav: "bin" });
 }
