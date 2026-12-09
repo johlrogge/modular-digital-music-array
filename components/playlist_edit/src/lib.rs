@@ -875,6 +875,31 @@ mod tests {
     }
 
     #[test]
+    fn a_purged_track_is_answered_as_track_purged_with_its_hash() {
+        let error = EditError::Unresolved(EntryError::Purged {
+            hash: ContentHash::new("abc123"),
+        });
+        let protocol = ProtocolError::from(error);
+        let is_purged =
+            matches!(&protocol, ProtocolError::TrackPurged { hash } if hash == "abc123");
+        assert!(is_purged, "{protocol:?}");
+    }
+
+    #[test]
+    fn an_unknown_refusal_is_answered_as_invalid_edit_naming_the_hash() {
+        let error = EditError::Unresolved(EntryError::Other {
+            hash: ContentHash::new("abc123"),
+            reason: "frozen".to_string(),
+        });
+        let protocol = ProtocolError::from(error);
+        let is_expected = matches!(
+            &protocol,
+            ProtocolError::InvalidEdit { op: 0, reason } if reason == "abc123 is unavailable (frozen)"
+        );
+        assert!(is_expected, "{protocol:?}");
+    }
+
+    #[test]
     fn stored_line_accepts_one_entry_line_verbatim() {
         let line = StoredLine::new("  9fb4  Artist - Title\r").unwrap();
         assert_eq!(line.as_str(), "  9fb4  Artist - Title\r");

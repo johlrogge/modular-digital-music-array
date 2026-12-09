@@ -72,6 +72,17 @@ mod tests {
     }
 
     #[test]
+    fn an_unnameable_bin_entry_is_answered_as_internal() {
+        let error = BinId::new(name(), UNIX_EPOCH - Duration::from_millis(1)).unwrap_err();
+        let detail = error.to_string();
+        let protocol = bin_id_error(error);
+        let expected = format!("Cannot name the bin entry: {detail}");
+        let is_expected =
+            matches!(&protocol, ProtocolError::Internal { message } if *message == expected);
+        assert!(is_expected, "{protocol:?}");
+    }
+
+    #[test]
     fn a_free_id_is_used_as_it_is() {
         let id = fresh_bin_id(&name(), at(42), |_| false).unwrap();
         assert_eq!(id.to_string(), "set.42");
