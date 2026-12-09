@@ -4,6 +4,31 @@ All notable changes to MDMA are documented here.
 
 ---
 
+## [0.59.0] — 2026-12-09
+
+### Upgrade note
+
+Use "Update all" on every node and run `mdma self-update` for the CLI and TUI, together. Clients older than 0.59.0 cannot read a playlist or an upload plan that contains a purged track. The gateway and the library are deployed together (the `mdma-library` package depends on `mdma-gateway`).
+
+### Added
+
+- **Track bin (ADR-055):** "Move to bin" in every track menu and on album and artist pages, at once, with Undo (one Undo for a set).
+- **One Bin page at `#/bin`** for tracks, playlists and recordings, with Restore, Purge and one "Empty bin" (irreversible, confirmed with counts and sizes). `#/recordings/bin` redirects to it.
+- **Purging a track** (`TrackPurge`) deletes its audio for good and keeps its facts (plays, cues, grid, Bandcamp item, so it is not downloaded again). The tombstone `Purged` is written first, then the files; a half-done purge is finished by a repeat, by `empty` or by a sweep at library start.
+- **`mdma bin ls [--kind track|playlist|recording] [--json] | restore <id> | purge <id> | empty --yes`.** An id is resolved across kinds; an ambiguous one is refused with the matches listed.
+- **Console routes:** `GET|DELETE /api/bin/tracks`, `POST /api/bin/tracks/{hash}/restore`, `DELETE /api/bin/tracks/{hash}`; refusals carry real statuses (404, 409, 422, 500, 502, 503).
+
+### Changed
+
+- **Playlists are never rewritten by a purge:** a purged track's line shows as "Purged: add the file again to bring it back". The playlists API sends `reason_kind` beside `reason`.
+- **Upload and USB import** skip purged files and say why; adding the track's own file again restores it.
+- **Dedup** never picks a purged copy as the winner, and a merge into a purged winner is refused.
+- **Binning a binned track again** changes nothing and succeeds, so one Undo always restores.
+- **Compatibility:** `TrackState` and `EntryError` decode an unknown value (`Unknown`, `Other`), so the next new reason does not break older clients.
+- The old `library track delete|restore`, `playlist bin …`, `playlist rm` and `recordings …` commands still work as aliases.
+
+---
+
 ## [0.58.1] — 2026-12-08
 
 ### Fixed
