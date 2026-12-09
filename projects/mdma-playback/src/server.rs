@@ -1623,6 +1623,9 @@ mod tests {
         /// Every command the audio stub received, in order.
         sent: Arc<std::sync::Mutex<Vec<StreamCommand>>>,
         event_addr: String,
+        /// One message per pipe the event publisher has added. A test must call
+        /// `subscribe()` once per dial of the event address.
+        subscribed: std::sync::mpsc::Receiver<()>,
     }
 
     impl Harness {
@@ -1648,8 +1651,11 @@ mod tests {
             sub.set_opt::<RecvTimeout>(Some(Duration::from_secs(2)))
                 .unwrap();
             sub.dial(&self.event_addr).unwrap();
-            // A publisher drops what it sends before the pipe is up.
-            std::thread::sleep(Duration::from_millis(200));
+            // A publisher drops what it sends before the pipe is up: wait for
+            // the publisher to report the pipe (the timeout only guards failure).
+            self.subscribed
+                .recv_timeout(Duration::from_secs(5))
+                .expect("publisher never saw the subscriber's pipe");
             sub
         }
     }
@@ -1659,6 +1665,14 @@ mod tests {
         let socket = nng::Socket::new(nng::Protocol::Rep0).unwrap();
         let event_pub = nng::Socket::new(nng::Protocol::Pub0).unwrap();
         let event_addr = nng_transport::unique_inproc("playback-events");
+        let (pipe_added, subscribed) = std::sync::mpsc::channel();
+        event_pub
+            .pipe_notify(move |_, event| {
+                if matches!(event, nng::PipeEvent::AddPost) {
+                    let _ = pipe_added.send(());
+                }
+            })
+            .unwrap();
         event_pub.listen(&event_addr).unwrap();
         // Create a dummy ACID listener so the client can connect.
         let acid_listen = nng::Socket::new(nng::Protocol::Rep0).unwrap();
@@ -1699,6 +1713,7 @@ mod tests {
             server: TestServer { server, _dir: dir },
             sent,
             event_addr,
+            subscribed,
         }
     }
 
