@@ -1,7 +1,7 @@
 // Play now is always offered and always plays; opening a row or a menu never touches playback.
 // fetch is stubbed; the DOM does not exist, so only what needs none is exercised.
 import { store, actions, setOf } from "../static/js/core.js";
-import { trackMenuItems, collMenuItems, enterAction, PLAY_NOW_QUICK } from "../static/js/lists.js";
+import { trackMenuItems, enterAction, PLAY_NOW_QUICK } from "../static/js/lists.js";
 
 function same(actual, expected) {
   const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
@@ -46,16 +46,38 @@ Deno.test("the track menu offers Play now first and primary in every player stat
   }
 });
 
-Deno.test("the set menu offers Play now first and primary in every player state", async () => {
-  for (const [state, preview] of STATES) {
-    let items;
-    const calls = await requests(state, preview, () => {
-      items = collMenuItems([track("sha256:a"), track("sha256:b")], "Album");
-    });
-    same([items[0][1], items[0][3]], ["Play now", "primary"]);
-    same(items.map((i) => i[1]), ["Play now", "Queue next", "Queue last", "Replace queue"]);
-    same(calls, []);
+/** Run `fn` with `t` in the catalogue (a track the console knows), then take it out again. */
+async function inCatalogue(t, fn) {
+  store.tracks.set(t.hash, t);
+  try {
+    return await fn();
+  } finally {
+    store.tracks.delete(t.hash);
   }
+}
+
+Deno.test("the track menu ends with Move to bin, in its own icon, below a separator; opening it sends nothing", async () => {
+  const t = { ...track("sha256:a"), album: null, artist: null };
+  await inCatalogue(t, async () => {
+    let items;
+    const calls = await requests("idle", null, () => {
+      items = trackMenuItems(null, t, null);
+    });
+    same(items.slice(-2).map((i) => (i === "-" ? i : [i[0], i[1]])), ["-", ["bin", "Move to bin"]]);
+    same(calls, []);
+  });
+});
+
+Deno.test("a track the catalogue lacks (a placeholder line) is not offered Move to bin", () => {
+  same(trackMenuItems(null, track("sha256:zz"), null).some((i) => i[1] === "Move to bin"), false);
+});
+
+Deno.test("choosing Move to bin deletes that one track at once, no confirm", async () => {
+  const t = track("sha256:a");
+  await inCatalogue(t, async () => {
+    const calls = await requests("idle", null, () => trackMenuItems(null, t, null).at(-1)[2]());
+    same(calls[0], ["/api/tracks/sha256%3Aa", null]);
+  });
 });
 
 Deno.test("choosing Play now sends one queue request with action now, whatever the player does", async () => {

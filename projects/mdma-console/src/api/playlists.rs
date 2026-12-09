@@ -280,7 +280,7 @@ mod tests {
             "version": version(text).as_str(),
             "entries": [
                 {"status": "Track", "hash": full('a')},
-                {"status": "Unresolved", "token": "0badc0de", "reason": "unknown track 0badc0de"},
+                {"status": "Unresolved", "token": "0badc0de", "reason": "unknown track 0badc0de", "reason_kind": "unknown"},
             ],
         })
     }

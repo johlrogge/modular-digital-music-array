@@ -1,6 +1,6 @@
 // Run with `just console-js-test`. Kept out of static/, which is all served.
 import { barTarget, appendOps, editOutcome, insertedCount, addedAndSkipped, speakerRows, metaLine, bandcampSummary, bandcampLine, uploadRows, ingestSummary, inboxFiles, isConverting, fileNote, canActOn, ingestedOne, doneRows, packageRows, packageBadge, consoleChanged, pluginRows, updatesSummary, updateProgress, UPDATE_JOB, installJob, jobName, jobBusy, pendingFor, shown, ownedLogEvent } from "../static/js/logic.js";
-import { trackComparator, sortTracks, albumOrder, groupAlbums, groupArtists, visiblePlaylists, removeAt, moveToNext, reorder, filterGroups, isNarrowedBy, rangeOn, RANGES, playlistRows, albumCovers, outputDown, isIdle, trackTitle, markLabel, fnv, initials, placeholderTrack, coverOf, coverUrlOf, artKey } from "../static/js/logic.js";
+import { trackComparator, sortTracks, albumOrder, groupAlbums, groupArtists, visiblePlaylists, removeAt, moveToNext, reorder, filterGroups, isNarrowedBy, rangeOn, RANGES, playlistRows, unavailableReason, albumCovers, outputDown, isIdle, trackTitle, markLabel, fnv, initials, placeholderTrack, coverOf, coverUrlOf, artKey } from "../static/js/logic.js";
 
 import { fill } from "../static/js/core.js";
 
@@ -657,6 +657,14 @@ Deno.test("playlist rows: one per line in file order, duplicates kept, `at` is t
   eq(rows[2].hash, "h1");
   eq(rows[1].token, "abc");
   eq(rows[1].reason, "NotFound");
+});
+
+Deno.test("playlist rows: a purged track's line says purged, other reasons stay as the node said them", () => {
+  const hash = "sha256:" + "ab".repeat(32);
+  const rows = playlistRows([{ status: "Unresolved", token: "t1", reason: "track " + hash + " was purged", reason_kind: "purged" }, { status: "Unresolved", token: "t2", reason: "unknown track 0badc0de", reason_kind: "unknown" }], () => null);
+  eq(rows[0].reason, "Purged: add the file again to bring it back");
+  eq(rows[1].reason, "unknown track 0badc0de");
+  eq(unavailableReason(undefined), "");
 });
 
 Deno.test("playlist rows: a hash the catalogue lacks becomes a placeholder track", () => {

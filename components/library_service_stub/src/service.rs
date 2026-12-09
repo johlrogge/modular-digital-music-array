@@ -843,10 +843,19 @@ impl LibraryService {
             // Like the real service: assert `Deleted`, and retract the current one.
             LibraryRequest::TrackDelete { hash } => match self.resolve_hash(&hash) {
                 Ok(full_hash) => {
-                    let fact = MusicValue::Deleted {
-                        timestamp: chrono::Utc::now(),
-                    };
-                    self.project(&full_hash, fact, self.user_source(), Operation::Assert);
+                    // Idempotent, as in the real service: a track already in the bin is left alone.
+                    let binned = self
+                        .tracks
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|t| t.content_hash == full_hash && t.in_bin());
+                    if !binned {
+                        let fact = MusicValue::Deleted {
+                            timestamp: chrono::Utc::now(),
+                        };
+                        self.project(&full_hash, fact, self.user_source(), Operation::Assert);
+                    }
                     LibraryResponse::TrackDeleted
                 }
                 Err(e) => LibraryResponse::Error(e),

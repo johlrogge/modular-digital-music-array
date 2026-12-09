@@ -611,7 +611,7 @@ Use "Update all". After updating, update the CLI with `mdma self-update`.
 
 ### Playlist bin, energy, rekordbox ratings, Bandcamp playlist sync
 
-- **Playlist bin** (ADR-033): deleting a playlist moves it to a bin, with Undo. The `#/bin` view restores, restores under a new name, purges or empties; `mdma playlist rm` bins, and `mdma playlist bin ls|restore|purge|empty --yes` manages it.
+- **Playlist bin** (ADR-033): deleting a playlist moves it to a bin, with Undo. The `#/bin` view restores, restores under a new name, purges or empties; `mdma playlist rm` bins, and `mdma playlist bin ls|restore|purge|empty --yes` manages it. Since ADR-055 the `#/bin` view holds tracks, playlists and recordings in one page with one "Empty bin" (`#/recordings/bin` goes there); "Move to bin" is in every track's menu and on album and artist pages, with Undo.
 - **Energy in the console:** From/To filter, Energy column and sorts, set or clear per track or for all narrowed tracks (with Undo). `mdma search --energy` shares the check. Blanks sort last everywhere.
 - **Rekordbox rating ↔ energy** (ADR-034): `mdma rekordbox import --enrich` merges stars into energy (stars × 2) with a three-way merge; local changes win, export writes stars back. Run import before export.
 - **Bandcamp playlist sync** (ADR-032): link a local playlist to a Bandcamp one and Sync. Your local changes win, Bandcamp's changes are applied; it runs as a background job and ends with a toast with counts and Undo.
