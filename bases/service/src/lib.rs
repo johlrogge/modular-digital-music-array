@@ -83,17 +83,12 @@ pub fn create_sockets(config: &ServiceConfig) -> Result<ServiceSockets, ServiceE
 mod tests {
     use super::*;
 
-    /// A socket address inside `dir`; the directory's removal takes the socket along.
-    fn tmp_ipc_path(dir: &tempfile::TempDir, name: &str) -> String {
-        format!("ipc://{}/{name}.sock", dir.path().display())
-    }
+    use nng_transport::unique_inproc;
 
     #[test]
     fn create_sockets_without_event_address_returns_none_event_socket() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let addr = tmp_ipc_path(&dir, "no_event");
         let config = ServiceConfig {
-            socket_address: addr,
+            socket_address: unique_inproc("no-event"),
             event_address: None,
         };
         let sockets = create_sockets(&config).expect("sockets should bind");
@@ -102,12 +97,9 @@ mod tests {
 
     #[test]
     fn create_sockets_with_event_address_returns_some_event_socket() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let req_addr = tmp_ipc_path(&dir, "with_event_req");
-        let event_addr = tmp_ipc_path(&dir, "with_event_pub");
         let config = ServiceConfig {
-            socket_address: req_addr,
-            event_address: Some(event_addr),
+            socket_address: unique_inproc("with-event-req"),
+            event_address: Some(unique_inproc("with-event-pub")),
         };
         let sockets = create_sockets(&config).expect("sockets should bind");
         assert!(sockets.event_socket.is_some());

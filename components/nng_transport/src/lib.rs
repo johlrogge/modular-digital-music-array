@@ -636,6 +636,26 @@ mod tests {
         let _server = echo.join().unwrap();
     }
 
+    /// The transport contract over a real ipc socket (everything else runs inproc).
+    #[test]
+    fn a_req_rep_pair_works_over_a_real_ipc_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let addr = format!("ipc://{}/smoke.sock", dir.path().display());
+        let server = nng::Socket::new(nng::Protocol::Rep0).unwrap();
+        server.listen(&addr).unwrap();
+        let echo = std::thread::spawn(move || {
+            let request = server.recv().unwrap();
+            server.send(request).map_err(|(_, e)| e).unwrap();
+            server
+        });
+
+        let client = connect(&addr).unwrap();
+        let reply: String = request_response(&client, &"ping".to_string()).unwrap();
+
+        assert_eq!(reply, "ping");
+        let _server = echo.join().unwrap();
+    }
+
     #[test]
     fn req_sockets_never_resend_requests() {
         let socket = new_req_socket(Some(Duration::from_secs(60))).unwrap();
@@ -644,11 +664,7 @@ mod tests {
 
     #[test]
     fn clones_of_a_shared_socket_get_their_own_replies() {
-        let addr = format!(
-            "ipc://{}/nng-transport-echo-{}",
-            std::env::temp_dir().display(),
-            std::process::id()
-        );
+        let addr = unique_inproc("echo-clones");
         // Echoes each request after a delay that makes the replies overlap.
         let server = nng::Socket::new(nng::Protocol::Rep0).unwrap();
         server.listen(&addr).unwrap();
@@ -698,10 +714,7 @@ mod tests {
     #[test]
     fn dial_failure_reports_the_cause_once() {
         use std::error::Error;
-        let addr = format!(
-            "ipc://{}/nng-transport-none.sock",
-            std::env::temp_dir().display()
-        );
+        let addr = unique_inproc("none");
         let err = connect(&addr).unwrap_err();
         assert!(matches!(err, ConnectionError::Dial { .. }));
         assert_eq!(err.to_string(), format!("{addr}: Connection refused"));
@@ -733,11 +746,7 @@ mod tests {
     /// A request that times out is remembered by every clone, once.
     #[test]
     fn a_timed_out_request_is_recorded_for_the_clones_and_taken_once() {
-        let addr = format!(
-            "ipc://{}/nng-transport-sticky-{}",
-            std::env::temp_dir().display(),
-            std::process::id()
-        );
+        let addr = unique_inproc("sticky");
         let server = nng::Socket::new(nng::Protocol::Rep0).unwrap();
         server.listen(&addr).unwrap();
         let socket = SharedSocket::connect_with_timeout(&addr, Duration::from_millis(150)).unwrap();
@@ -777,11 +786,7 @@ mod tests {
 
     #[test]
     fn connect_with_timeout_bounds_waiting_for_a_reply() {
-        let addr = format!(
-            "ipc://{}/nng-transport-silent-{}",
-            std::env::temp_dir().display(),
-            std::process::id()
-        );
+        let addr = unique_inproc("silent");
         // A server that accepts requests and never answers.
         let server = nng::Socket::new(nng::Protocol::Rep0).unwrap();
         server.listen(&addr).unwrap();
@@ -798,11 +803,7 @@ mod tests {
 
     #[test]
     fn a_request_within_a_budget_gives_up_at_the_budget_and_restores_the_socket_timeout() {
-        let addr = format!(
-            "ipc://{}/nng-transport-within-{}",
-            std::env::temp_dir().display(),
-            std::process::id()
-        );
+        let addr = unique_inproc("within");
         let server = nng::Socket::new(nng::Protocol::Rep0).unwrap();
         server.listen(&addr).unwrap();
 
@@ -912,7 +913,7 @@ mod tests {
     #[test]
     fn connect_configures_send_and_recv_timeouts() {
         // Bind a Rep0 server so connect()'s blocking dial() can succeed.
-        let addr = format!("ipc:///tmp/mdma-test-timeouts-{}.sock", std::process::id());
+        let addr = unique_inproc("timeouts");
         let server = nng::Socket::new(nng::Protocol::Rep0).unwrap();
         server.listen(&addr).unwrap();
 
@@ -927,10 +928,7 @@ mod tests {
 
     #[test]
     fn connect_with_request_timeout_waits_to_dial_and_bounds_the_reply() {
-        let addr = format!(
-            "ipc:///tmp/mdma-test-request-timeout-{}.sock",
-            std::process::id()
-        );
+        let addr = unique_inproc("request-timeout");
         let server = nng::Socket::new(nng::Protocol::Rep0).unwrap();
         server.listen(&addr).unwrap();
 
@@ -950,10 +948,7 @@ mod tests {
 
     #[test]
     fn connect_with_request_timeout_to_nothing_fails_at_once_like_connect() {
-        let addr = format!(
-            "ipc:///tmp/mdma-test-nobody-listens-{}.sock",
-            std::process::id()
-        );
+        let addr = unique_inproc("nobody-listens");
         let result = connect_with_request_timeout(&addr, Duration::from_secs(120));
         assert!(matches!(result, Err(ConnectionError::Dial { .. })));
     }
@@ -993,10 +988,7 @@ mod tests {
     #[test]
     fn recv_on_unresponsive_server_times_out() {
         // Server accepts connection but never replies.
-        let addr = format!(
-            "ipc:///tmp/mdma-test-timeout-fires-{}.sock",
-            std::process::id()
-        );
+        let addr = unique_inproc("timeout-fires");
         let server = nng::Socket::new(nng::Protocol::Rep0).unwrap();
         server.listen(&addr).unwrap();
 

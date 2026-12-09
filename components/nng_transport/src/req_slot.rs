@@ -255,18 +255,11 @@ impl Drop for BlockingContext {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use crate::unique_inproc;
     use std::thread::JoinHandle;
 
-    static COUNTER: AtomicUsize = AtomicUsize::new(0);
-
     fn unique_addr() -> String {
-        format!(
-            "ipc://{}/nng-transport-slot-{}-{}.sock",
-            std::env::temp_dir().display(),
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        )
+        unique_inproc("slot")
     }
 
     const SHORT: Duration = Duration::from_millis(300);

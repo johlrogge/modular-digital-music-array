@@ -6246,6 +6246,7 @@ dependencies = [
  "library-ipc-client",
  "music-primitives",
  "nng",
+ "nng-transport",
  "playback-engine",
  "playback-primitives",
  "pretty_assertions",
@@ -9319,6 +9320,7 @@ name = "service"
 version = "0.1.0"
 dependencies = [
  "nng",
+ "nng-transport",
  "tempfile",
  "thiserror 1.0.69",
  "tracing",

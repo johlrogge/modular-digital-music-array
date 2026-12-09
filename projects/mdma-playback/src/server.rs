@@ -1595,9 +1595,9 @@ mod tests {
         make_harness(|_| StreamResponse::Ok).server
     }
 
-    /// A [`Server`] together with the directory holding its stub sockets and queue
-    /// file. The directory is removed on drop (also when a test panics), after the
-    /// server is gone.
+    /// A [`Server`] together with the directory holding its queue file (the stub
+    /// sockets are inproc). The directory is removed on drop (also when a test
+    /// panics), after the server is gone.
     struct TestServer {
         server: Server,
         _dir: tempfile::TempDir,
@@ -1658,11 +1658,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let socket = nng::Socket::new(nng::Protocol::Rep0).unwrap();
         let event_pub = nng::Socket::new(nng::Protocol::Pub0).unwrap();
-        let event_addr = format!("ipc://{}/events.sock", dir.path().display());
+        let event_addr = nng_transport::unique_inproc("playback-events");
         event_pub.listen(&event_addr).unwrap();
         // Create a dummy ACID listener so the client can connect.
         let acid_listen = nng::Socket::new(nng::Protocol::Rep0).unwrap();
-        let acid_addr = format!("ipc://{}/acid.sock", dir.path().display());
+        let acid_addr = nng_transport::unique_inproc("playback-acid");
         acid_listen.listen(&acid_addr).unwrap();
         let acid_client = Arc::new(AcidClient::connect(&acid_addr).unwrap());
         std::mem::forget(acid_listen);
@@ -1670,7 +1670,7 @@ mod tests {
         // Create a dummy audio source (Rep0 stub) that auto-replies with Ok so that
         // tests which trigger NNG effects don't block waiting for a timeout.
         let audio_stub = nng::Socket::new(nng::Protocol::Rep0).unwrap();
-        let audio_addr = format!("ipc://{}/audio.sock", dir.path().display());
+        let audio_addr = nng_transport::unique_inproc("playback-audio");
         audio_stub.listen(&audio_addr).unwrap();
 
         let sent = Arc::new(std::sync::Mutex::new(Vec::new()));

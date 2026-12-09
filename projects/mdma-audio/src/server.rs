@@ -499,7 +499,7 @@ mod tests {
         let server = Server::new(
             engine,
             socket,
-            format!("ipc://{}/lib.sock", dir.path().display()),
+            nng_transport::unique_inproc("audio-lib"),
             PathBuf::from("/music"),
         );
         TestServer { server, _dir: dir }

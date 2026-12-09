@@ -36,4 +36,5 @@ music-primitives = { path = "../../components/music_primitives" }
 client-facts = { workspace = true, features = ["test-support"] }
 mdma-client = { path = "../../components/mdma_client", features = ["test-support"] }
 music-facts = { workspace = true }
+nng-transport = { workspace = true, features = ["test-support"] }
 tempfile = { workspace = true }

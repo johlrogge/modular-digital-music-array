@@ -408,17 +408,11 @@ mod tests {
 
     // ---- Integration tests (spin up real in-process ACID server) ---------------
 
-    /// A running in-process ACID server plus the directory holding its sockets.
-    /// Dropping it stops the server first (field order), then removes the sockets.
-    struct RunningAcid {
-        _handle: acid_service::ServerHandle,
-        _sockets: tempfile::TempDir,
-    }
-
     /// An in-process ACID server plus the private directory it stores facts in.
     /// Dropping it stops the server first (field order), then removes the directory.
+    /// The sockets are inproc (ADR-056), so there is nothing on disk to clean for them.
     struct AcidGuard {
-        _handle: RunningAcid,
+        _handle: acid_service::ServerHandle,
         _dir: tempfile::TempDir,
     }
 
@@ -436,10 +430,9 @@ mod tests {
         )
     }
 
-    fn spawn_acid_at(dir: &std::path::Path) -> (RunningAcid, String) {
-        let sockets = tempfile::tempdir().expect("acid socket dir");
-        let addr = format!("ipc://{}/facts.sock", sockets.path().display());
-        let events_addr = format!("ipc://{}/events.sock", sockets.path().display());
+    fn spawn_acid_at(dir: &std::path::Path) -> (acid_service::ServerHandle, String) {
+        let addr = nng_transport::unique_inproc("acid-facts");
+        let events_addr = nng_transport::unique_inproc("acid-events");
 
         let rep = nng::Socket::new(nng::Protocol::Rep0).expect("rep socket");
         rep.listen(&addr).expect("rep listen");
@@ -448,13 +441,7 @@ mod tests {
 
         let handle = acid_service::start(rep, pub_sock, dir).expect("start acid service");
         std::thread::sleep(std::time::Duration::from_millis(20));
-        (
-            RunningAcid {
-                _handle: handle,
-                _sockets: sockets,
-            },
-            addr,
-        )
+        (handle, addr)
     }
 
     // ---- pinned reads -----------------------------------------------------------
@@ -797,8 +784,7 @@ mod tests {
 
     #[test]
     fn the_client_starts_before_acid_and_finds_a_restarted_acid() {
-        let dir = tempfile::tempdir().unwrap();
-        let addr = format!("ipc://{}/restart.sock", dir.path().display());
+        let addr = nng_transport::unique_inproc("restart");
         let client = AcidClient::connect(&addr).expect("connect needs no acid");
 
         let (first, first_thread) = spawn_pong(&addr);
@@ -819,8 +805,7 @@ mod tests {
 
     #[test]
     fn a_request_while_acid_is_down_is_unreachable() {
-        let dir = tempfile::tempdir().unwrap();
-        let addr = format!("ipc://{}/down.sock", dir.path().display());
+        let addr = nng_transport::unique_inproc("down");
         let client = AcidClient::connect(&addr).unwrap();
         let error = client.ping().expect_err("nobody listens");
         assert!(error.is_unreachable(), "{error}");

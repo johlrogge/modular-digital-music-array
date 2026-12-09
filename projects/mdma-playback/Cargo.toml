@@ -33,6 +33,7 @@ thiserror = "1.0"
 
 [dev-dependencies]
 pretty_assertions = "1"
+nng-transport = { workspace = true, features = ["test-support"] }
 # Placeholder dependent: nothing uses panel-protocol yet, and a component that no project
 # reaches is not built or tested. Remove when projects/mdma-panel (ADR-023) depends on it.
 panel-protocol = { workspace = true }

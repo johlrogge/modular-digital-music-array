@@ -150,17 +150,9 @@ fn unreachable(address: &str, cause: ExchangeError) -> ServerError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
     fn unique_addr() -> String {
-        format!(
-            "ipc://{}/test_stream_client_{}_{}.sock",
-            std::env::temp_dir().display(),
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        )
+        nng_transport::unique_inproc("stream-client")
     }
 
     /// A source that answers every command with `Loaded` (nothing loaded), until
