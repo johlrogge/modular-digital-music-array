@@ -29,6 +29,7 @@ storage_primitives = { workspace = true }
 stainless-facts = { version = "0.5.1", features = ["io"] }
 
 [dev-dependencies]
+tempfile = "3"
 music-primitives = { workspace = true }
 recordings-facts = { workspace = true }
 playlist-edit = { workspace = true, features = ["test-support"] }

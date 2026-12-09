@@ -83,21 +83,15 @@ pub fn create_sockets(config: &ServiceConfig) -> Result<ServiceSockets, ServiceE
 mod tests {
     use super::*;
 
-    fn tmp_ipc_path(name: &str) -> String {
-        format!(
-            "ipc:///tmp/test_service_{}_{}_{}.sock",
-            std::process::id(),
-            name,
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .subsec_nanos()
-        )
+    /// A socket address inside `dir`; the directory's removal takes the socket along.
+    fn tmp_ipc_path(dir: &tempfile::TempDir, name: &str) -> String {
+        format!("ipc://{}/{name}.sock", dir.path().display())
     }
 
     #[test]
     fn create_sockets_without_event_address_returns_none_event_socket() {
-        let addr = tmp_ipc_path("no_event");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let addr = tmp_ipc_path(&dir, "no_event");
         let config = ServiceConfig {
             socket_address: addr,
             event_address: None,
@@ -108,8 +102,9 @@ mod tests {
 
     #[test]
     fn create_sockets_with_event_address_returns_some_event_socket() {
-        let req_addr = tmp_ipc_path("with_event_req");
-        let event_addr = tmp_ipc_path("with_event_pub");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let req_addr = tmp_ipc_path(&dir, "with_event_req");
+        let event_addr = tmp_ipc_path(&dir, "with_event_pub");
         let config = ServiceConfig {
             socket_address: req_addr,
             event_address: Some(event_addr),

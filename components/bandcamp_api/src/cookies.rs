@@ -409,10 +409,9 @@ mod tests {
 
     #[test]
     fn load_cookies_and_valid_cookies_agree() {
-        let dir = std::env::temp_dir().join(format!("bandcamp-cookies-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = tempfile::tempdir().unwrap();
         for content in [GOOD, NO_IDENTITY, "[]", "not json", ""] {
-            let path = dir.join("cookies.json");
+            let path = dir.path().join("cookies.json");
             std::fs::write(&path, content).unwrap();
             assert_eq!(
                 load_cookies(&path).is_ok(),
@@ -420,7 +419,6 @@ mod tests {
                 "{content:?}"
             );
         }
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

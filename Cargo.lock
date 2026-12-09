@@ -5957,6 +5957,7 @@ dependencies = [
  "serde_json",
  "stainless-facts",
  "storage_primitives",
+ "tempfile",
  "thiserror 1.0.69",
  "tracing",
 ]
@@ -6533,6 +6534,7 @@ dependencies = [
  "serde_json",
  "service",
  "source-protocol",
+ "tempfile",
  "tracing",
  "tracing-subscriber",
 ]

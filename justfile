@@ -41,6 +41,11 @@ bdd:
 test-file-store:
     cargo polylith cargo --profile production test -p acid-service -p acid-client -p fact-store-file -p library-service -p capture-input-pipewire
 
+# Run the workspace tests with a private TMPDIR; fail if tests leave files or sockets there (#209)
+[group('test')]
+test-tmp-leaks *args:
+    bash scripts/ci/test-tmp-leaks.sh {{args}}
+
 # Run the console's JS unit tests (deno)
 [group('test')]
 console-js-test:

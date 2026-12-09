@@ -4955,13 +4955,13 @@ mod tests {
     // Playlist handler tests
     // =========================================================================
 
-    static ACID_SERVER_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
     /// An in-process ACID server plus the private directory it stores facts in.
     /// Dropping it stops the server first (field order), then removes the directory.
     pub(super) struct AcidGuard {
         _handle: acid_service::ServerHandle,
         _dir: tempfile::TempDir,
+        /// Holds the server's socket files; removed on drop, even when a test panics.
+        _sockets: tempfile::TempDir,
     }
 
     impl AcidGuard {
@@ -4972,10 +4972,9 @@ mod tests {
     }
 
     fn spawn_acid_server() -> (AcidGuard, String, String) {
-        let id = ACID_SERVER_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let pid = std::process::id();
-        let facts_addr = format!("ipc:///tmp/mdma-test-acid-facts-{}-{}.sock", pid, id);
-        let events_addr = format!("ipc:///tmp/mdma-test-acid-events-{}-{}.sock", pid, id);
+        let sockets = tempfile::tempdir().expect("acid socket dir");
+        let facts_addr = format!("ipc://{}/facts.sock", sockets.path().display());
+        let events_addr = format!("ipc://{}/events.sock", sockets.path().display());
 
         let rep = nng::Socket::new(nng::Protocol::Rep0).expect("rep socket");
         rep.listen(&facts_addr).expect("rep listen");
@@ -4997,6 +4996,7 @@ mod tests {
             AcidGuard {
                 _handle: handle,
                 _dir: dir,
+                _sockets: sockets,
             },
             facts_addr,
             events_addr,
@@ -5019,23 +5019,21 @@ mod tests {
     /// service on the same log (`restart_service`).
     pub(super) fn make_empty_service_with_addrs(
     ) -> (Arc<LibraryService>, tempfile::TempDir, AcidGuard, AcidAddrs) {
-        let music_dir = tempfile::tempdir().unwrap();
         let metadata_dir = tempfile::tempdir().unwrap();
         let (acid_handle, facts_addr, events_addr) = spawn_acid_server();
+        let addrs = (facts_addr, events_addr);
+        // The service goes on writing in its music dir (the cover store) after this
+        // returns, so the dir must outlive it: it lives with the ACID guard.
+        let music_dir = scratch_dir(&addrs.0);
         let service = LibraryService::new_with_events(
-            music_dir.path().to_path_buf(),
+            music_dir,
             metadata_dir.path().to_path_buf(),
-            &facts_addr,
-            &events_addr,
+            &addrs.0,
+            &addrs.1,
             test_version(),
         )
         .unwrap();
-        (
-            service,
-            metadata_dir,
-            acid_handle,
-            (facts_addr, events_addr),
-        )
+        (service, metadata_dir, acid_handle, addrs)
     }
 
     /// A new in-process ACID server: its guard and addresses.
@@ -5053,7 +5051,7 @@ mod tests {
     ) -> Arc<LibraryService> {
         LibraryService::new_with_conversion(
             music_dir.to_path_buf(),
-            tempfile::tempdir().unwrap().keep(),
+            scratch_dir(&addrs.0),
             &addrs.0,
             &addrs.1,
             test_version(),
@@ -5062,12 +5060,28 @@ mod tests {
         .unwrap()
     }
 
+    /// A fresh, empty directory that lives as long as the ACID server at `addrs`:
+    /// inside the server's socket directory, which its `AcidGuard` removes on drop
+    /// (also when a test panics). For the directories of services started over that
+    /// server, whose callers hold no directory of their own.
+    fn scratch_dir(facts_addr: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let socket = Path::new(facts_addr.trim_start_matches("ipc://"));
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = socket
+            .parent()
+            .expect("the socket sits in a directory")
+            .join(format!("scratch-{n}"));
+        std::fs::create_dir(&dir).expect("scratch directory");
+        dir
+    }
+
     /// A fresh service over the log of a running ACID server: a restart, which
     /// loads the index by bootstrapping from the stream.
     pub(super) fn restart_service(addrs: &AcidAddrs) -> Arc<LibraryService> {
         LibraryService::new_with_events(
-            tempfile::tempdir().unwrap().keep(),
-            tempfile::tempdir().unwrap().keep(),
+            scratch_dir(&addrs.0),
+            scratch_dir(&addrs.0),
             &addrs.0,
             &addrs.1,
             test_version(),
@@ -5077,13 +5091,14 @@ mod tests {
 
     pub(super) fn make_service_with_playlists_dir(
     ) -> (Arc<LibraryService>, tempfile::TempDir, AcidGuard) {
-        let music_dir = tempfile::tempdir().unwrap();
         let metadata_dir = tempfile::tempdir().unwrap();
         // create the playlists sub-directory
         std::fs::create_dir_all(metadata_dir.path().join("playlists")).unwrap();
         let (acid_handle, facts_addr, events_addr) = spawn_acid_server();
+        // Outlives the service, which keeps writing there: it lives with the ACID guard.
+        let music_dir = scratch_dir(&facts_addr);
         let service = LibraryService::new_with_events(
-            music_dir.path().to_path_buf(),
+            music_dir,
             metadata_dir.path().to_path_buf(),
             &facts_addr,
             &events_addr,
@@ -5770,15 +5785,17 @@ mod tests {
     fn make_service_with_facts_and_addr(
         facts_file: &std::path::Path,
     ) -> (Arc<LibraryService>, tempfile::TempDir, String) {
-        let music_dir = tempfile::tempdir().unwrap();
         let metadata_dir = tempfile::tempdir().unwrap();
         let facts_dest = metadata_dir.path().join("facts.jsonl");
         std::fs::copy(facts_file, &facts_dest).unwrap();
+        // The service keeps writing in its music dir after this returns: it lives in
+        // the returned metadata dir.
+        let music_dir = metadata_dir.path().join("music");
+        std::fs::create_dir(&music_dir).unwrap();
 
-        let id = ACID_SERVER_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let pid = std::process::id();
-        let facts_addr = format!("ipc:///tmp/mdma-test-acid-facts-{}-{}.sock", pid, id);
-        let events_addr = format!("ipc:///tmp/mdma-test-acid-events-{}-{}.sock", pid, id);
+        // The sockets live in the returned metadata dir, so dropping it removes them.
+        let facts_addr = format!("ipc://{}/acid-facts.sock", metadata_dir.path().display());
+        let events_addr = format!("ipc://{}/acid-events.sock", metadata_dir.path().display());
         let rep = nng::Socket::new(nng::Protocol::Rep0).expect("rep socket");
         rep.listen(&facts_addr).expect("rep listen");
         let pub_sock = nng::Socket::new(nng::Protocol::Pub0).expect("pub socket");
@@ -5788,7 +5805,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(20));
 
         let service = LibraryService::new_with_events(
-            music_dir.path().to_path_buf(),
+            music_dir,
             metadata_dir.path().to_path_buf(),
             &facts_addr,
             &events_addr,
@@ -11648,12 +11665,13 @@ mod tests {
         live_tracks: &[(ContentHash, &str)],
         replaces_pairs: &[(ContentHash, ContentHash)],
     ) -> (Arc<LibraryService>, tempfile::TempDir, AcidGuard) {
-        let music_dir = tempfile::tempdir().unwrap();
         let metadata_dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(metadata_dir.path().join("playlists")).unwrap();
         let (acid_handle, facts_addr, events_addr) = spawn_acid_server();
+        // Outlives the service, which keeps writing there: it lives with the ACID guard.
+        let music_dir = scratch_dir(&facts_addr);
         let service = LibraryService::new_with_events(
-            music_dir.path().to_path_buf(),
+            music_dir,
             metadata_dir.path().to_path_buf(),
             &facts_addr,
             &events_addr,

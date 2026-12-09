@@ -1020,11 +1020,32 @@ mod tests {
         }
     }
 
-    fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("mdma-gw-{}-{}", tag, std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    /// A private test directory, removed with its sockets when dropped, also
+    /// when the test panics. Derefs to the sources dir (`<root>/sources`); the
+    /// gateway's own socket goes beside it in `<root>`, so it is removed too.
+    struct TestDir {
+        sources: PathBuf,
+        _root: tempfile::TempDir,
+    }
+
+    impl std::ops::Deref for TestDir {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.sources
+        }
+    }
+
+    fn temp_dir(tag: &str) -> TestDir {
+        let root = tempfile::Builder::new()
+            .prefix(&format!("mdma-gw-{tag}-"))
+            .tempdir()
+            .unwrap();
+        let sources = root.path().join("sources");
+        std::fs::create_dir(&sources).unwrap();
+        TestDir {
+            sources,
+            _root: root,
+        }
     }
 
     /// A fake source answering every request with `Pong` once `gate` lets it,
@@ -1115,8 +1136,14 @@ mod tests {
         });
         let frontend = nng::Socket::new(nng::Protocol::Rep0).unwrap();
         let workers = serve(&frontend, &gateway, MAX_CONCURRENT_REQUESTS).unwrap();
-        // Next to the sources dir, not in it, or it would be discovered as a source.
-        let address = format!("ipc://{}.gateway.sock", dir.display());
+        // Next to the sources dir (in `TestDir`'s parent), not in it, or it would be
+        // discovered as a source.
+        let address = format!(
+            "ipc://{}/gateway.sock",
+            dir.parent()
+                .expect("the sources dir has a parent")
+                .display()
+        );
         frontend.listen(&address).unwrap();
         std::thread::spawn(move || {
             let _frontend = frontend;
