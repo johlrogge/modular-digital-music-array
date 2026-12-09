@@ -1,0 +1,58 @@
+# ADR-056: Tests prefer memory over disk
+
+## Status
+
+Accepted, 2026-12-09 (Joakim). Builds on ADR-001. Links #209 (tests leaked temp files and sockets into /tmp).
+
+## Context
+
+- #209: tests left files and sockets in `/tmp`. The leaks were fixed one by one; the cause is that most tests reach for the disk when memory would do.
+- Joakim (2026-12-09): test as much as possible without touching the disk; use polylith; add no traits only for tests.
+- NNG's inproc transport lives in the process, needs no socket file, listens synchronously and is already used in some tests. About 385 `library_service` tests go through an in-process ACID server whose sockets were files in a TempDir.
+
+## Decision
+
+1. **inproc is the default test transport.** Names come from `nng_transport::unique_inproc(tag)` (`inproc://<tag>-<n>`, a process-wide counter), behind the `test-support` Cargo feature of `nng_transport`, enabled as a dev-dependency spelled in each crate's own manifest. inproc names are global to the process, so every test takes its own. Addresses stay strings; there is no new address type.
+   - ipc is for cross-process tests, and for one real-transport smoke test per crate that has ipc code. Those always live in a TempDir.
+   - Pub/sub keeps its slow-joiner behaviour: a subscriber needs a readiness handshake, never a sleep.
+2. **The order of ways to avoid I/O:**
+   1. extract the pure part (a plan, a parse, a decision) and test that;
+   2. a same-interface memory component swapped at build time (polylith), never a trait on top;
+   3. a value or a function as the seam;
+   4. `std::io` `Read`/`Write` (a `Cursor`).
+
+   No trait is added only for tests.
+3. **"I/O is the thing" suites** (the file store, blob moves, the inbox) stay on disk, in an RAII `TempDir`, never in a raw `/tmp` path.
+4. **`fact-store` owns log identity** (the epoch and whether a log exists). The memory implementation is diskless; the file and memory implementations pass one shared contract-test list.
+5. **Source discovery stays a directory of sockets in production.** Addressing becomes a separate function, so tests can use inproc.
+6. **Loopback TCP on port 0 is allowed** in tests. Tests that need the real network or avahi are `#[ignore]` by default, with an explicit opt-in recipe.
+7. **The coverage ratchet applies to every slice.**
+
+Production behaviour does not change: the same ACID server and client code runs, only the address differs.
+
+## Decided defaults (Joakim, 2026-12-09)
+
+1. `unique_inproc()` lives in `nng_transport` behind a `test-support` feature (the pattern `retry` and `playlist-edit` use).
+2. No new address type.
+3. An in-memory blob/cover store is postponed; pure plans are extracted first.
+4. In tests ACID's epoch stays in memory (behind `fact-store`).
+5. A small CI job with the production profile.
+6. avahi/real-DNS tests become `#[ignore]` with an opt-in recipe.
+
+## Slices
+
+1. `library_service` ACID helper on inproc.
+2. CLI FakeServices, library stub, bandcamp.
+3. Remaining hardcoded `/tmp` sockets.
+4. Gateway.
+5. Replace sleeps with readiness.
+6. `fact-store` epoch and log identity.
+7. `playback_engine` config as a value.
+8. Pure plans in `library_service`.
+9. Sysfs parsing from `&str`.
+10. `Cursor` I/O.
+
+## Consequences
+
+- Tests that only needed sockets stop creating directories; the remaining TempDirs hold data the service really writes.
+- Production code that is ipc-specific (`ensure_ipc_dir`, `create_sockets`, `secure_ipc_socket`, `local_ipc_for`) is covered by the per-crate ipc smoke tests, not by the bulk of the tests. `local_ipc_for` treats a non-existing path as remote, so a test passing inproc sets `sockets_given`.
