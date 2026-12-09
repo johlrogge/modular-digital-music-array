@@ -39,6 +39,17 @@ Outside CI, `test-baseline-check` only warns about coverage below the baseline
 crates missing from the baseline. In CI (`CI` set) coverage findings fail as well.
 Lower test or console JS counts are only printed.
 
+## Temp-file leak check (#209)
+
+`check` runs the test suite (cargo and the console JS tests) with `TMPDIR` set to a
+fresh short directory under `/tmp` (`/tmp/mdma-tl.XXXXXX`; short because unix
+socket paths are limited to about 107 bytes). If anything is left in it afterwards,
+the check fails, locally and in CI, listing the first 50 entries. Tests must clean
+up what they create, also on panic: use `tempfile::TempDir`. The directory is
+always removed afterwards. Paths hard-coded under `/tmp` are not caught; there
+should be none. `just test-tmp-leaks` runs only this check (uninstrumented tests,
+same code in `scripts/ci/test-baseline.ts` and `scripts/ci/tmp-leaks.ts`).
+
 Coverage baselines come only from CI, never from a local run: coverage depends
 on timing and environment, so a laptop value can be higher than CI's and turn
 CI red. To raise them, download the `test-baseline-measured` artifact from the

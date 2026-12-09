@@ -22,10 +22,10 @@ import {
   type Baseline,
   compare,
   type Crate,
-  type Findings,
   mergeBaseline,
   nextCoverageCommit,
 } from "./baseline-merge.ts";
+import { type CheckFindings, fatalFindings, leakFindings } from "./tmp-leaks.ts";
 
 const BASELINE_PATH = "quality/test-baseline.json";
 const MEASURED_PATH = "target/test-baseline-measured.json";
@@ -71,6 +71,37 @@ async function sh(script: string, env: Record<string, string> = {}) {
 }
 
 const cargo = (args: string) => `cargo ${PROFILE.join(" ")} ${args}`;
+
+// Runs `fn` with TMPDIR pointing at a fresh private dir (inherited by every test
+// process it starts) and returns what the tests left in it as leak findings (#209).
+// The dir is under /tmp and short: tests put unix sockets in their temp dirs, and a
+// socket path is limited to about 107 bytes (a TMPDIR under target/ is too long).
+// Always removed afterwards.
+async function withScratchTmp<T>(fn: () => Promise<T>): Promise<{ value: T; leaks: string[] }> {
+  const scratch = await Deno.makeTempDir({ dir: "/tmp", prefix: "mdma-tl." });
+  const previous = Deno.env.get("TMPDIR");
+  Deno.env.set("TMPDIR", scratch);
+  console.log(`Running tests with TMPDIR=${scratch}`);
+  try {
+    const value = await fn();
+    const entries: string[] = [];
+    let total = 0;
+    const walk = async (dir: string, rel: string, depth: number) => {
+      for await (const e of Deno.readDir(dir)) {
+        total++;
+        const path = rel === "" ? e.name : `${rel}/${e.name}`;
+        if (depth <= 2) entries.push(path);
+        if (e.isDirectory) await walk(`${dir}/${e.name}`, path, depth + 1);
+      }
+    };
+    await walk(scratch, "", 1);
+    return { value, leaks: leakFindings(entries, total) };
+  } finally {
+    if (previous === undefined) Deno.env.delete("TMPDIR");
+    else Deno.env.set("TMPDIR", previous);
+    await Deno.remove(scratch, { recursive: true }).catch(() => {});
+  }
+}
 
 function basename(p: string): string {
   return p.split("/").pop() ?? p;
@@ -364,7 +395,7 @@ async function loadBaseline(): Promise<Baseline> {
 // Every way the measurement falls below the baseline, as human-readable lines,
 // split into missing-crate findings (always fatal), coverage findings (fatal only
 // in CI) and info findings (lower test counts; never fatal).
-function regressions(base: Baseline, m: Measurement): Findings {
+function regressions(base: Baseline, m: Measurement, leaks: string[]): CheckFindings {
   const missing: string[] = [];
   const coverage: string[] = [];
   for (const name of Object.keys(m.crates)) {
@@ -383,6 +414,7 @@ function regressions(base: Baseline, m: Measurement): Findings {
     missing: [...missing, ...found.missing],
     coverage: [...coverage, ...found.coverage],
     info: found.info,
+    leaks,
   };
 }
 
@@ -394,7 +426,7 @@ async function check() {
     if (!(e instanceof Deno.errors.NotFound)) throw e;
   }
   const base = await loadBaseline();
-  const m = await measure(true);
+  const { value: m, leaks } = await withScratchTmp(() => measure(true));
   // Written before comparing so CI can upload it even when the check fails.
   // This is the only source of coverage for `update --coverage-from`.
   const commit = await headCommit();
@@ -414,9 +446,9 @@ async function check() {
       2,
     ) + "\n",
   );
-  const found = regressions(base, m);
+  const found = regressions(base, m, leaks);
   // CI's measurement is the reference for coverage; laptop numbers differ slightly.
-  const bad = IN_CI ? [...found.missing, ...found.coverage] : [...found.missing];
+  const bad = fatalFindings(found, IN_CI);
   for (const i of found.info) console.log("info: " + i);
   if (!IN_CI && found.coverage.length > 0) {
     console.warn("Coverage below CI baseline (warning only outside CI; CI is the reference):");
@@ -433,6 +465,18 @@ async function check() {
     Deno.exit(1);
   }
   console.log(`Test baseline check passed (${Object.keys(m.crates).length} crates, ${m.console_js_tests} console JS tests).`);
+}
+
+// Standalone leak check (just test-tmp-leaks): uninstrumented test run, same check as `check`.
+async function tmpLeaks() {
+  const { value: m, leaks } = await withScratchTmp(() => measure(false));
+  if (m.tests_failed) throw new Error("cargo test failed; fix the failing tests first");
+  if (leaks.length > 0) {
+    console.error("Temp-file leak check FAILED:");
+    for (const l of leaks) console.error("  - " + l);
+    Deno.exit(1);
+  }
+  console.log("OK: tests left nothing in TMPDIR");
 }
 
 // Test counts are recorded as measured (information only); coverage only ever comes
@@ -511,6 +555,8 @@ const [mode, ...rest] = Deno.args;
 try {
   if (mode === "check") {
     await check();
+  } else if (mode === "tmp-leaks") {
+    await tmpLeaks();
   } else if (mode === "update") {
     let coverageFile: string | null = null;
     const c = rest.indexOf("--coverage-from");
@@ -535,7 +581,7 @@ try {
     await update(reason, coverageFile, allowLocal);
   } else {
     throw new Error(
-      "usage: test-baseline.ts check | update [--coverage-from <file> [--allow-local-coverage]] [--allow-decrease \"<reason>\"]",
+      "usage: test-baseline.ts check | tmp-leaks | update [--coverage-from <file> [--allow-local-coverage]] [--allow-decrease \"<reason>\"]",
     );
   }
 } catch (e) {

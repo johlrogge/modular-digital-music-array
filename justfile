@@ -43,8 +43,8 @@ test-file-store:
 
 # Run the workspace tests with a private TMPDIR; fail if tests leave files or sockets there (#209)
 [group('test')]
-test-tmp-leaks *args:
-    bash scripts/ci/test-tmp-leaks.sh {{args}}
+test-tmp-leaks:
+    deno run --allow-run --allow-read --allow-write --allow-env scripts/ci/test-baseline.ts tmp-leaks
 
 # Run the console's JS unit tests (deno)
 [group('test')]
