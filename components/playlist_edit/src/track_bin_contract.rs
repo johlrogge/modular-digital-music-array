@@ -79,6 +79,36 @@ fn purged_totals(resp: LibraryResponse) -> BinTotals {
     }
 }
 
+/// The refusal a response is; anything else fails the scenario.
+fn refusal(resp: LibraryResponse) -> ProtocolError {
+    match resp {
+        LibraryResponse::Error(e) => e,
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+/// What `TrackBinEmpty` reports: the tracks purged and what that freed.
+fn emptied(handler: &Handler) -> (usize, BinTotals) {
+    match handler(LibraryRequest::TrackBinEmpty) {
+        LibraryResponse::TrackBinEmptied { tracks, totals } => (tracks, totals),
+        other => panic!("expected TrackBinEmptied, got {other:?}"),
+    }
+}
+
+fn entries_of(handler: &Handler, name: &PlaylistName) -> Vec<PlaylistEntry> {
+    match handler(LibraryRequest::PlaylistEntries { name: name.clone() }) {
+        LibraryResponse::PlaylistEntries(entries) => entries,
+        other => panic!("expected PlaylistEntries, got {other:?}"),
+    }
+}
+
+fn content_of(handler: &Handler, name: &PlaylistName) -> String {
+    match handler(LibraryRequest::PlaylistGet { name: name.clone() }) {
+        LibraryResponse::PlaylistContent(content) => content,
+        other => panic!("expected PlaylistContent, got {other:?}"),
+    }
+}
+
 fn visible(handler: &Handler) -> Vec<TrackInfo> {
     match handler(LibraryRequest::ListTracks { limit: None }) {
         LibraryResponse::Tracks(tracks) => tracks,
@@ -170,13 +200,9 @@ pub fn purging_frees_the_file_hides_the_track_and_refuses_a_restore(setup: Setup
         listed(&handler).is_empty(),
         "a purged track leaves the bin list"
     );
-    let resp = handler(LibraryRequest::TrackRestore { hash: one() });
-    match resp {
-        LibraryResponse::Error(e @ ProtocolError::TrackPurged { .. }) => {
-            assert!(e.to_string().contains("same file again"), "{e}");
-        }
-        other => panic!("expected TrackPurged, got {other:?}"),
-    }
+    let e = refusal(handler(LibraryRequest::TrackRestore { hash: one() }));
+    assert!(matches!(e, ProtocolError::TrackPurged { .. }), "{e:?}");
+    assert!(e.to_string().contains("same file again"), "{e}");
 }
 
 pub fn a_purged_track_is_known_as_purged(setup: Setup) {
@@ -214,20 +240,13 @@ pub fn a_purged_tracks_playlist_line_reads_purged_and_the_file_is_untouched(setu
     let name = set_playlist(&handler, &text);
     bin(&handler, &one());
     purge(&handler, &one());
-    let entries = match handler(LibraryRequest::PlaylistEntries { name: name.clone() }) {
-        LibraryResponse::PlaylistEntries(entries) => entries,
-        other => panic!("expected PlaylistEntries, got {other:?}"),
-    };
     assert_eq!(
-        entries,
+        entries_of(&handler, &name),
         vec![PlaylistEntry::Unresolved {
             error: EntryError::Purged { hash: one() }
         }]
     );
-    match handler(LibraryRequest::PlaylistGet { name }) {
-        LibraryResponse::PlaylistContent(content) => assert_eq!(content, text),
-        other => panic!("expected PlaylistContent, got {other:?}"),
-    }
+    assert_eq!(content_of(&handler, &name), text);
 }
 
 pub fn a_short_playlist_line_reads_purged_under_the_token_it_was_written_with(setup: Setup) {
@@ -235,17 +254,14 @@ pub fn a_short_playlist_line_reads_purged_under_the_token_it_was_written_with(se
     let name = set_playlist(&handler, "c0de1111  Artist - One\n");
     bin(&handler, &one());
     purge(&handler, &one());
-    match handler(LibraryRequest::PlaylistEntries { name }) {
-        LibraryResponse::PlaylistEntries(entries) => assert_eq!(
-            entries,
-            vec![PlaylistEntry::Unresolved {
-                error: EntryError::Purged {
-                    hash: ContentHash::new("c0de1111")
-                }
-            }]
-        ),
-        other => panic!("expected PlaylistEntries, got {other:?}"),
-    }
+    assert_eq!(
+        entries_of(&handler, &name),
+        vec![PlaylistEntry::Unresolved {
+            error: EntryError::Purged {
+                hash: ContentHash::new("c0de1111")
+            }
+        }]
+    );
 }
 
 pub fn restoring_a_live_track_is_not_binned(setup: Setup) {
@@ -282,22 +298,12 @@ pub fn empty_purges_every_binned_track_and_nothing_else(setup: Setup) {
     let handler = setup();
     bin(&handler, &one());
     bin(&handler, &two());
-    let resp = handler(LibraryRequest::TrackBinEmpty);
-    match resp {
-        LibraryResponse::TrackBinEmptied { tracks, totals } => {
-            assert_eq!(tracks, 2);
-            assert_eq!(totals.freed.bytes(), 2 * BLOB_BYTES);
-            assert_eq!(totals.deleted, 2);
-        }
-        other => panic!("expected TrackBinEmptied, got {other:?}"),
-    }
+    let (tracks, totals) = emptied(&handler);
+    assert_eq!(tracks, 2);
+    assert_eq!(totals.freed.bytes(), 2 * BLOB_BYTES);
+    assert_eq!(totals.deleted, 2);
     assert!(listed(&handler).is_empty());
-    match handler(LibraryRequest::TrackBinEmpty) {
-        LibraryResponse::TrackBinEmptied { tracks, totals } => {
-            assert_eq!((tracks, totals), (0, BinTotals::none()));
-        }
-        other => panic!("expected TrackBinEmptied, got {other:?}"),
-    }
+    assert_eq!(emptied(&handler), (0, BinTotals::none()));
 }
 
 pub fn a_purged_track_is_absent_from_the_views(setup: Setup) {
@@ -309,8 +315,74 @@ pub fn a_purged_track_is_absent_from_the_views(setup: Setup) {
         .map(|t| t.content_hash)
         .collect();
     assert_eq!(shown, vec![two()]);
-    match handler(LibraryRequest::GetTrack { hash: one() }) {
-        LibraryResponse::Error(ProtocolError::TrackNotFound { .. }) => {}
-        other => panic!("a binned track is not got: {other:?}"),
+    let e = refusal(handler(LibraryRequest::GetTrack { hash: one() }));
+    assert!(
+        matches!(e, ProtocolError::TrackNotFound { .. }),
+        "a binned track is not got: {e:?}"
+    );
+}
+
+/// The contract's own failure paths: a service that answers every request with the wrong
+/// kind of response fails a scenario with a message naming what was expected, rather than
+/// passing or failing obscurely. No service is needed, so no disk either.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wrong() -> Handler {
+        Box::new(|_| LibraryResponse::TrackDeleted)
+    }
+
+    #[test]
+    #[should_panic(expected = "expected BinnedTracks")]
+    fn listing_fails_on_another_response() {
+        listed(&wrong());
+    }
+
+    #[test]
+    #[should_panic(expected = "expected TrackPurged")]
+    fn purging_fails_on_another_response() {
+        purged_totals(LibraryResponse::TrackDeleted);
+    }
+
+    #[test]
+    #[should_panic(expected = "expected a refusal")]
+    fn a_refusal_is_required() {
+        refusal(LibraryResponse::TrackDeleted);
+    }
+
+    #[test]
+    #[should_panic(expected = "expected TrackBinEmptied")]
+    fn emptying_fails_on_another_response() {
+        emptied(&wrong());
+    }
+
+    #[test]
+    #[should_panic(expected = "expected PlaylistEntries")]
+    fn entries_fail_on_another_response() {
+        entries_of(&wrong(), &PlaylistName::new("set").unwrap());
+    }
+
+    #[test]
+    #[should_panic(expected = "expected PlaylistContent")]
+    fn content_fails_on_another_response() {
+        content_of(&wrong(), &PlaylistName::new("set").unwrap());
+    }
+
+    #[test]
+    #[should_panic(expected = "expected Tracks")]
+    fn visible_fails_on_another_response() {
+        visible(&wrong());
+    }
+
+    #[test]
+    #[should_panic(expected = "expected KnownFilesResult")]
+    fn known_fails_on_another_response() {
+        known(&wrong(), &one());
+    }
+
+    #[test]
+    fn the_two_tracks_differ() {
+        assert_ne!(one(), two());
     }
 }
