@@ -8,7 +8,7 @@ import { h, icon, route, store, catalogue, enc, plural, setOf } from "./core.js"
 import { fmtTotal } from "./format.js";
 import { art } from "./art.js";
 import { albumOrder, groupAlbums, coverOf } from "./logic.js";
-import { queueButtons, albumCard, topbar } from "./lists.js";
+import { queueButtons, albumCard, topbar, moveSetToBin } from "./lists.js";
 import { narrowedTracks } from "./trackList.js";
 import { SETTINGS_LINK } from "./links.js";
 
@@ -17,7 +17,7 @@ export const LIBRARY_LINK = { href: "#/library", text: "Back to Library" };
 /**
  * Header of a collection page.
  * cfg: { label (kicker), name, art: { round, cover(all) -> cover url|null, covers(all) -> [cover url] (a mosaic when enough) }, byline(all) -> node|text|null,
- * stats(all) -> text, queueSet(rows, narrowed) -> set, actions() -> fresh buttons that end the button row }. `all`: every track of the collection (for
+ * stats(all) -> text, queueSet(rows, narrowed) -> set, actions() -> fresh buttons that end the button row, binnable (adds "Move N songs to bin" for the displayed rows) }. `all`: every track of the collection (for
  * the facts). `rows`: the tracks displayed, in displayed order. `narrowed`: rows are a subset.
  * The buttons act on `queueSet(rows, narrowed)`, by default exactly the displayed rows.
  */
@@ -26,6 +26,19 @@ export function collectionHeader(cfg, all, rows, narrowed) {
   const set = (cfg.queueSet || setOf)(rows, narrowed);
   const btns = rows.length ? queueButtons(set, subject, { suffix: narrowed ? " · " + rows.length : "" }) : h("div", { class: "btn-row" });
   for (const a of cfg.actions ? cfg.actions() : []) btns.appendChild(a);
+  // A set of tracks can go to the bin (one Undo restores it); a playlist's lines are not the tracks' to bin.
+  if (cfg.binnable && rows.length) {
+    const move = h("button", { class: "btn" }, [icon("bin", "sm"), "Move " + plural(rows.length, "song") + " to bin"]);
+    move.onclick = async () => {
+      move.disabled = true; // the moves go one track at a time: a second click would start them again
+      try {
+        await moveSetToBin(rows);
+      } finally {
+        move.disabled = false;
+      }
+    };
+    btns.appendChild(move);
+  }
   const byline = cfg.byline ? cfg.byline(all) : null;
   return h("div", { class: "coll" }, [
     art(cfg.name, { round: cfg.art && cfg.art.round, cover: cfg.art && cfg.art.cover ? cfg.art.cover(all) : null, covers: cfg.art && cfg.art.covers ? cfg.art.covers(all) : null }),
@@ -95,6 +108,7 @@ function viewAlbum(root, params) {
     back: { href: "#/library/albums", text: "Library" },
     header: {
       label: "Album",
+      binnable: true,
       name,
       art: { round: false, cover: coverOf },
       byline: albumByline,
@@ -135,6 +149,7 @@ function viewArtist(root, params) {
     back: { href: "#/library/artists", text: "Library" },
     header: {
       label: "Artist",
+      binnable: true,
       name,
       art: { round: true },
       stats: (all) => plural(groupAlbums(all).length, "album") + " · " + plural(all.length, "song"),

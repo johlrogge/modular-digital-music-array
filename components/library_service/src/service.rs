@@ -2853,12 +2853,30 @@ impl LibraryService {
     // Track lifecycle handlers
     // =========================================================================
 
-    /// Assert a `Deleted` fact on the track identified by `hash`.
+    /// Assert a `Deleted` fact on the track identified by `hash`. Idempotent: a track already in
+    /// the bin (purged or not) is left as it is and the answer is success, so one restore always
+    /// brings it back, whatever the number of binning requests (a double click, a retry).
     fn handle_track_delete(&self, hash: &ContentHash) -> LibraryResponse {
+        // The check and the write are one step against a restore or a purge of the same track.
+        // Taken with `try_lock` as the purge does (ADR-055 §7): a long merge answers "busy, try
+        // again", not a console timeout.
+        let _gate = match self.try_gate() {
+            Ok(gate) => gate,
+            Err(busy) => return LibraryResponse::Error(busy),
+        };
         let full_hash = match self.resolve_hash(hash) {
             Ok(h) => h,
             Err(e) => return LibraryResponse::Error(e),
         };
+        let binned = self
+            .tracks
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|t| t.content_hash.as_str() == full_hash.as_str() && t.in_bin());
+        if binned {
+            return LibraryResponse::TrackDeleted;
+        }
 
         let fact = MusicValue::Deleted {
             timestamp: chrono::Utc::now(),
@@ -2874,8 +2892,12 @@ impl LibraryService {
     fn handle_track_restore(&self, hash: &ContentHash) -> LibraryResponse {
         // A purge and a restore of one track must not interleave: the purge checks the bin
         // and writes its tombstone under this gate, so a restore either comes first (the
-        // purge then finds a live track) or sees the tombstone (ADR-055).
-        let _gate = self.retire_gate.lock().unwrap();
+        // purge then finds a live track) or sees the tombstone (ADR-055). `try_lock`, as the
+        // purge: busy, not a wait behind a long merge (§7).
+        let _gate = match self.try_gate() {
+            Ok(gate) => gate,
+            Err(busy) => return LibraryResponse::Error(busy),
+        };
         // resolve_hash scans ALL tracks including hidden ones — that's intentional
         let full_hash = match self.resolve_hash(hash) {
             Ok(h) => h,

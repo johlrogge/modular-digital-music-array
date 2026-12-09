@@ -14,7 +14,7 @@ import { phaseText, reportText, songCounts } from "./format.js";
 import { failure, isConflict, isGone, nodeWords, reason } from "./errors.js";
 import { followJob, lifetime } from "./poll.js";
 import { binWithUndo } from "./destructive.js";
-import { restoreRequest, RESTORE_OWN } from "./bin.js";
+import { restoreRequest, PLAYLIST_RESTORE_OWN } from "./bin.js";
 import { collectionPage, missing, LIBRARY_LINK, NO_MUSIC, NONE } from "./collections.js";
 
 /** The page's state: "loading" until the fetch answers, then "ready", "notfound" or "failed", with the snapshot's `version` and `entries` when ready. */
@@ -62,7 +62,7 @@ function binPlaylist(name, version) {
     },
     binnedText: "Moved “" + name + "” to the bin",
     restore: (binned) => restoreRequest(binned.id),
-    restoreOwn: RESTORE_OWN,
+    restoreOwn: PLAYLIST_RESTORE_OWN,
     restoredText: (res) => "Restored “" + res.name + "”",
     onRestored: (res) => (location.hash = playlistHref(res.name)),
     takenText: "There is already a playlist called “" + name + "”. Restore it from the Bin under another name.",

@@ -13,8 +13,7 @@ import {
   metadataPlan,
   clearedText,
   purgeText,
-  emptyText,
-  unexplainedConflict,
+  BIN_REFUSALS,
   partLengths,
   locate,
   globalPosition,
@@ -70,10 +69,10 @@ Deno.test("refusals: both 409 reasons are explained, others are not", () => {
   same(REFUSALS(apiError(409, {})), null);
 });
 
-Deno.test("an unexplained 409 is told apart from the explained ones", () => {
-  same(unexplainedConflict(apiError(409, { reason: "other" })), true);
-  same(unexplainedConflict(apiError(409, { reason: "job_running" })), false);
-  same(unexplainedConflict(apiError(404, {})), false);
+Deno.test("the bin's refusals add the recordings source not running (503) to the 409 table", () => {
+  same(BIN_REFUSALS(apiError(503, { error: "the node's recordings source cannot be reached" })), "The recordings source is not running on this node.");
+  same(BIN_REFUSALS(apiError(409, { reason: "job_running" })), REFUSALS(apiError(409, { reason: "job_running" })));
+  same(BIN_REFUSALS(apiError(500, {})), null);
 });
 
 Deno.test("export start: a busy node is explained, anything else is the standard failure", () => {
@@ -156,10 +155,9 @@ Deno.test("cleared fields are told once, in words", () => {
   same(clearedText(["title", "genre"]), "The node can't clear title, genre, only replace them.");
 });
 
-Deno.test("purge and empty answers say the node's words for what was freed", () => {
+Deno.test("a purge answer says the node's words for what was freed", () => {
   const text = "freed 1.4 GB: 2 takes; 1 kept because other recordings use them";
   same(purgeText({ id: "x", freed: 1, takes_deleted: 2, takes_kept_shared: 1, freed_text: text }), "Purged: " + text);
-  same(emptyText({ recordings: 2, freed: 1, takes_deleted: 2, takes_kept_shared: 1, freed_text: text }), "Bin emptied: 2 recordings purged, " + text);
 });
 
 Deno.test("export view: an idle node has no such export (lost, missing)", () => {

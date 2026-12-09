@@ -102,10 +102,17 @@ export async function attempt({ toast, perform, failWhat, done, reasons = () => 
 }
 
 /**
- * Ask before an irreversible action (`confirmText(what)` is the dialog's text); only an accepted
- * confirm performs it, with `attempt`'s reporting. `title` and `okLabel` are the dialog's.
- * @param {{ confirm: Confirm, title: string, what: string, okLabel: string } & Parameters<typeof attempt>[0]} opts
+ * Ask before an irreversible action (`confirmText(what)` is the dialog's text, unless `text` gives
+ * the whole of it); only an accepted confirm performs it, with `attempt`'s reporting. `title` and
+ * `okLabel` are the dialog's.
+ * @param {{ confirm: Confirm, title: string, what?: string, text?: string, okLabel: string } & Parameters<typeof attempt>[0]} opts
  */
-export function confirmIrreversible({ confirm, title, what, okLabel, ...rest }) {
-  confirm(title, confirmText(what), okLabel, () => attempt(rest));
+export function confirmIrreversible({ confirm, title, what = "", text, okLabel, ...rest }) {
+  confirm(title, text ?? confirmText(what), okLabel, () => attempt(rest));
 }
+
+/**
+ * What a restore says when the node refused it with no reason we know (a 409 nothing explains).
+ * @param {string} noun "recording", "track"
+ */
+export const restoreRefused = (noun) => "The node could not restore that " + noun + " right now.";

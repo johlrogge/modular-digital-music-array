@@ -101,7 +101,7 @@ impl LibraryService {
     }
 
     /// The gate, or `BinBusy` when a merge, dedup, ingest or another purge holds it.
-    fn try_gate(&self) -> Result<RetireGuard<'_>, ProtocolError> {
+    pub(super) fn try_gate(&self) -> Result<RetireGuard<'_>, ProtocolError> {
         match self.retire_gate.try_lock() {
             Ok(gate) => Ok(gate),
             Err(TryLockError::Poisoned(poisoned)) => Ok(poisoned.into_inner()),

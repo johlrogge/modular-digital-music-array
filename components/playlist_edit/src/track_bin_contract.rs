@@ -35,6 +35,7 @@ macro_rules! track_bin_contract_tests {
             a_purged_track_is_absent_from_the_views,
             a_short_playlist_line_reads_purged_under_the_token_it_was_written_with,
             restoring_a_live_track_is_not_binned,
+            binning_a_binned_track_again_changes_nothing_and_one_restore_brings_it_back,
         );
     };
     (@scenarios $setup:expr; $($scenario:ident),* $(,)?) => {
@@ -163,6 +164,28 @@ pub fn a_binned_track_is_listed_with_its_size_and_playlist_refs_and_restores(set
     assert!(matches!(resp, LibraryResponse::TrackRestored), "{resp:?}");
     assert!(listed(&handler).is_empty());
     assert_eq!(visible(&handler).len(), 2);
+}
+
+/// Binning is idempotent (a double click, or a retry, must not need two Undos): the second answer
+/// is success, writes nothing (the bin row keeps its time), and one restore brings the track back.
+pub fn binning_a_binned_track_again_changes_nothing_and_one_restore_brings_it_back(setup: Setup) {
+    let handler = setup();
+    bin(&handler, &one());
+    let before = listed(&handler);
+    bin(&handler, &one());
+    let after = listed(&handler);
+    assert_eq!(after.len(), 1);
+    assert_eq!(
+        after[0].binned_at, before[0].binned_at,
+        "a second bin writes nothing"
+    );
+
+    let resp = handler(LibraryRequest::TrackRestore { hash: one() });
+    assert!(matches!(resp, LibraryResponse::TrackRestored), "{resp:?}");
+    assert!(listed(&handler).is_empty(), "one restore is enough");
+    assert_eq!(visible(&handler).len(), 2);
+    let e = refusal(handler(LibraryRequest::TrackRestore { hash: one() }));
+    assert!(matches!(e, ProtocolError::TrackNotBinned { .. }), "{e:?}");
 }
 
 pub fn purging_frees_the_file_hides_the_track_and_refuses_a_restore(setup: Setup) {

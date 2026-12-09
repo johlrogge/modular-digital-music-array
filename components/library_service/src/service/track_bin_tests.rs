@@ -87,6 +87,48 @@ fn contract_setup() -> playlist_edit::contract::Handler {
 playlist_edit::track_bin_contract_tests!(contract_setup);
 
 #[test]
+fn a_bin_or_a_restore_that_finds_the_gate_taken_is_busy_and_does_nothing() {
+    let rig = rig();
+    bin(&rig.service, &one());
+    let held = rig.service.retire_gate.lock().unwrap();
+    assert!(matches!(
+        ask(&rig.service, LibraryRequest::TrackDelete { hash: two() }),
+        LibraryResponse::Error(ProtocolError::BinBusy)
+    ));
+    assert!(matches!(
+        ask(&rig.service, LibraryRequest::TrackRestore { hash: one() }),
+        LibraryResponse::Error(ProtocolError::BinBusy)
+    ));
+    drop(held);
+    // nothing was written meanwhile: the one is still binned, the two still live
+    let rows = match ask(&rig.service, LibraryRequest::TrackBinList) {
+        LibraryResponse::BinnedTracks(rows) => rows,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        rows.iter().map(|r| r.hash.clone()).collect::<Vec<_>>(),
+        vec![one()]
+    );
+    bin(&rig.service, &two());
+}
+
+#[test]
+fn binning_a_binned_track_again_writes_no_fact() {
+    let rig = rig();
+    let lines = |rig: &Rig| {
+        rig.service
+            .acid_client
+            .read_entity(one().as_str())
+            .unwrap()
+            .len()
+    };
+    bin(&rig.service, &one());
+    let after_first = lines(&rig);
+    bin(&rig.service, &one());
+    assert_eq!(lines(&rig), after_first, "the second bin wrote a fact line");
+}
+
+#[test]
 fn a_purge_deletes_the_file_and_keeps_every_fact() {
     let rig = rig();
     bin(&rig.service, &one());

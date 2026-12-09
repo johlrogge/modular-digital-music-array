@@ -604,7 +604,7 @@ button.bc-badge{cursor:pointer}
 }
 
 /* ================= MARKS (hearts, chips, the Marked view) ================= */
-.icon-btn[hidden]{display:none}
+.icon-btn[hidden],.btn[hidden]{display:none}
 @media (max-width:599px){ .wb .heart-btn{display:none} }
 .heart-btn.on,[data-like-now].on{color:var(--accent-strong)}
 .mk{display:inline-block;margin-left:6px;padding:0 5px;border-radius:var(--r-xs);font:500 10px/16px var(--font-mono);letter-spacing:.06em;text-transform:uppercase;color:var(--text-2);box-shadow:inset 0 0 0 1px var(--line);vertical-align:1px}

@@ -560,6 +560,14 @@ export const insertedCount = (ops) => ops.reduce((n, o) => n + (o.op === "Insert
 export const addedAndSkipped = (added, skipped, name) => "Added " + added + " · " + skipped + " already in " + name;
 
 /**
+ * The reason a playlist line is unavailable, for a person: a purged track (`kind` "purged", the
+ * entry's `reason_kind`) says so in short (ADR-055); any other reason stays as the node said it.
+ * @param {string | undefined} why the node's sentence
+ * @param {string | undefined} kind the node's tag of it
+ */
+export const unavailableReason = (why, kind) => (kind === "purged" ? "Purged: add the file again to bring it back" : why || "");
+
+/**
  * The rows of a playlist page, one per line of GET /api/playlists/{name} in file order (duplicates
  * kept), each tagged by `kind`. `entries` is [{ status: "Track", hash } | { status: "Unresolved",
  * token, reason }]; `trackOf(hash)` is the catalogue lookup. A resolved line is
@@ -573,7 +581,7 @@ export function playlistRows(entries, trackOf) {
   /** @type {Record<string, (e: any, at: number) => any>} */
   const ROW = {
     Track: (e, at) => ({ kind: "track", at, ...(trackOf(e.hash) || placeholderTrack(e.hash)) }),
-    Unresolved: (e, at) => ({ kind: "unresolved", at, token: e.token, reason: e.reason }),
+    Unresolved: (e, at) => ({ kind: "unresolved", at, token: e.token, reason: unavailableReason(e.reason, e.reason_kind) }),
   };
   return entries.map((e, i) => ROW[e.status](e, i));
 }

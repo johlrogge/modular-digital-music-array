@@ -2,8 +2,8 @@
 // What the recordings pages decide and say, with no page: which preset to offer, how an export or a
 // restore job reads against what was asked, the refusals of the bin routes in words, and the lines
 // of a row. Pure: recordings.js is the thin DOM view over it. Tested in tests-js/recordings.test.js.
-import { failure, isConflict } from "./errors.js";
-import { refusalsFrom } from "./destructive.js";
+import { failure } from "./errors.js";
+import { refusalsFrom, restoreRefused } from "./destructive.js";
 import { formatDuration, plural } from "./format.js";
 
 /**
@@ -40,11 +40,20 @@ export const REFUSALS = refusalsFrom({
   purged_needs_card: (body) => "The audio is only on the recorder's card: attach the card" + (body.device_name ? " " + body.device_name : "") + " and try again.",
 });
 
+/** What the recordings' bin routes say, in words, when the console cannot reach the recordings source (503). */
+export const RECORDINGS_DOWN = "The recordings source is not running on this node.";
+
+/**
+ * The words of a refused recordings bin request: the 409 table (REFUSALS), and a 503 as "not running".
+ * @type {import("./destructive.js").Reasons}
+ */
+export const BIN_REFUSALS = (e) => (e && e.status === 503 ? RECORDINGS_DOWN : REFUSALS(e));
+
 /** The sentences of a restore request's own failures, by status. */
-export const RESTORE_OWN = { 404: "That recording is no longer in the bin" };
+export const RECORDING_RESTORE_OWN = { 404: "That recording is no longer in the bin" };
 
 /** What a refused restore says when the node refused it with no reason we know. */
-export const RESTORE_REFUSED = "The node could not restore that recording right now.";
+export const RESTORE_REFUSED = restoreRefused("recording");
 
 /**
  * Why an export could not start, in words.
@@ -141,7 +150,7 @@ export const subLine = (row) => [row.artist, row.recorded, row.length, partsText
 export const NO_RECORDINGS = ["No recordings yet", "Recordings imported from a recorder's card show up here."];
 
 /** The empty bin's note: [title, text]. */
-export const EMPTY_BIN = ["The bin is empty", "Recordings you delete wait here until you purge them."];
+export const EMPTY_BIN = ["No recordings in the bin","Recordings you delete wait here until you purge them."];
 
 /**
  * The fields to send for a metadata form: only the ones that changed to a text. The node only
@@ -289,18 +298,7 @@ export const progressText = (lengths, position) => clock(position) + " / " + clo
 export const purgeText = (a) => "Purged: " + a.freed_text;
 
 /**
- * @param {EmptyAnswer} a
- */
-export const emptyText = (a) => "Bin emptied: " + plural(a.recordings, "recording") + " purged, " + a.freed_text;
-
-/**
  * The line under a binned row: what state it is in.
  * @param {ApiRecording} row
  */
 export const binSub = (row) => [row.state === "purged" ? "audio purged: restoring copies it back from the card" : "in the bin", row.artist, row.recorded, row.length].filter(Boolean).join(" · ");
-
-/**
- * Whether a failure is a 409 the table does not explain (the restore reports it as "taken").
- * @param {Failure} e
- */
-export const unexplainedConflict = (e) => isConflict(e) && !REFUSALS(e);

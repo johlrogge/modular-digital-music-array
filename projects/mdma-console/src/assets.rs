@@ -133,9 +133,19 @@ const ASSETS: &[Asset] = &[
         body: include_str!("../static/js/recordings.js"),
     },
     Asset {
+        path: "js/binLogic.js",
+        content_type: JS,
+        body: include_str!("../static/js/binLogic.js"),
+    },
+    Asset {
         path: "js/bin.js",
         content_type: JS,
         body: include_str!("../static/js/bin.js"),
+    },
+    Asset {
+        path: "js/binView.js",
+        content_type: JS,
+        body: include_str!("../static/js/binView.js"),
     },
     Asset {
         path: "js/workbench.js",
