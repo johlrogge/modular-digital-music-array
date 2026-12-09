@@ -121,6 +121,85 @@ mod tests {
     }
 
     #[test]
+    fn ensure_ipc_dir_creates_nested_parent_for_ipc_address() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let parent = dir.path().join("a/b");
+        let addr = format!("ipc://{}/x.sock", parent.display());
+        let result = ensure_ipc_dir(&addr);
+        assert!(result.is_ok() && parent.is_dir());
+    }
+
+    #[test]
+    fn ensure_ipc_dir_ignores_non_ipc_address() {
+        assert!(ensure_ipc_dir("tcp://127.0.0.1:1").is_ok());
+    }
+
+    #[test]
+    fn ensure_ipc_dir_reports_error_when_parent_is_a_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("f");
+        std::fs::write(&file, b"x").expect("write");
+        let result = ensure_ipc_dir(&format!("ipc://{}/sub/x.sock", file.display()));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn create_sockets_creates_event_ipc_directory_and_binds_both() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let req = dir.path().join("r/req.sock");
+        let evt = dir.path().join("e/evt.sock");
+        let config = ServiceConfig {
+            socket_address: format!("ipc://{}", req.display()),
+            event_address: Some(format!("ipc://{}", evt.display())),
+        };
+        let sockets = create_sockets(&config);
+        let ok = sockets.as_ref().map(|s| s.event_socket.is_some());
+        assert!(ok.unwrap_or(false) && evt.parent().unwrap().is_dir());
+    }
+
+    #[test]
+    fn create_sockets_io_error_when_ipc_parent_is_a_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("f");
+        std::fs::write(&file, b"x").expect("write");
+        let config = ServiceConfig {
+            socket_address: format!("ipc://{}/sub/x.sock", file.display()),
+            event_address: None,
+        };
+        let result = create_sockets(&config);
+        assert!(matches!(result, Err(ServiceError::Io(_))));
+    }
+
+    #[test]
+    fn create_sockets_nng_error_when_rep_address_already_bound() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let addr = format!("ipc://{}/dup.sock", dir.path().display());
+        let config = ServiceConfig {
+            socket_address: addr,
+            event_address: None,
+        };
+        let _first = create_sockets(&config).expect("first bind");
+        let second = create_sockets(&config);
+        assert!(matches!(second, Err(ServiceError::Nng(_))));
+    }
+
+    #[test]
+    fn create_sockets_nng_error_when_event_address_already_bound() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let evt = format!("ipc://{}/evt.sock", dir.path().display());
+        let _first = create_sockets(&ServiceConfig {
+            socket_address: format!("ipc://{}/r1.sock", dir.path().display()),
+            event_address: Some(evt.clone()),
+        })
+        .expect("first bind");
+        let second = create_sockets(&ServiceConfig {
+            socket_address: format!("ipc://{}/r2.sock", dir.path().display()),
+            event_address: Some(evt),
+        });
+        assert!(matches!(second, Err(ServiceError::Nng(_))));
+    }
+
+    #[test]
     fn create_sockets_non_ipc_address_does_not_create_directory() {
         // TCP addresses should not trigger directory creation
         // This test just confirms no panic/error for non-ipc:// address
