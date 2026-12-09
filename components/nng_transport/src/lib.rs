@@ -343,6 +343,16 @@ fn resolve_with_std(host: &str) -> Option<String> {
         .map(|addr| addr.ip().to_string())
 }
 
+/// A fresh in-process address for a test (ADR-056): `inproc://<tag>-<n>`, where `n` counts
+/// up across the whole process. inproc names are global to the process, so every test
+/// takes its own; `tag` only makes a failing test's address readable.
+#[cfg(any(test, feature = "test-support"))]
+pub fn unique_inproc(tag: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    format!("inproc://{tag}-{}", NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
 /// Send a request and receive a response over an existing NNG socket.
 ///
 /// This is the shared serialize→send→recv→deserialize pattern used by all NNG clients.
@@ -592,6 +602,38 @@ mod tests {
 
     fn temp_cache_path(dir: &std::path::Path) -> PathBuf {
         dir.join("mdma").join("dns-cache")
+    }
+
+    #[test]
+    fn unique_inproc_addresses_differ_across_threads() {
+        let threads: Vec<_> = (0..8)
+            .map(|_| std::thread::spawn(|| (0..50).map(|_| unique_inproc("t")).collect::<Vec<_>>()))
+            .collect();
+        let all: Vec<String> = threads
+            .into_iter()
+            .flat_map(|t| t.join().unwrap())
+            .collect();
+        let distinct: std::collections::HashSet<_> = all.iter().collect();
+        assert_eq!(distinct.len(), all.len());
+        assert!(all.iter().all(|a| a.starts_with("inproc://t-")));
+    }
+
+    #[test]
+    fn a_req_rep_pair_works_over_a_unique_inproc_address() {
+        let addr = unique_inproc("echo");
+        let server = nng::Socket::new(nng::Protocol::Rep0).unwrap();
+        server.listen(&addr).unwrap();
+        let echo = std::thread::spawn(move || {
+            let request = server.recv().unwrap();
+            server.send(request).map_err(|(_, e)| e).unwrap();
+            server
+        });
+
+        let client = connect(&addr).unwrap();
+        let reply: String = request_response(&client, &"ping".to_string()).unwrap();
+
+        assert_eq!(reply, "ping");
+        let _server = echo.join().unwrap();
     }
 
     #[test]

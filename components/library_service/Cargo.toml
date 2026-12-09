@@ -57,6 +57,8 @@ tempfile = "3"
 playlist-edit = { workspace = true, features = ["test-support"] }
 acid-service = { workspace = true }
 retry = { workspace = true, features = ["test-support"] }
+# unique inproc addresses for the ACID server of each test (ADR-056)
+nng-transport = { workspace = true, features = ["test-support"] }
 # Tags the fixture blobs of the cover heal tests with a picture
 lofty = "0.18"
 # Builds the AIFF files of the conversion worker tests in memory
