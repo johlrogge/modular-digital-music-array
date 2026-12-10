@@ -82,11 +82,27 @@ impl ImportInput {
         }
     }
 
-    /// A rekordbox USB stick, written as `rekordbox_usb_source` of `writer_version`.
+    /// A rekordbox USB stick, written as `rekordbox_source` of `writer_version`, the
+    /// same source as the XML input (one rekordbox source; ADR-057).
     pub fn stick(writer_version: &str) -> Self {
         Self {
-            source: library_ipc_client::rekordbox_usb_source(writer_version),
+            source: library_ipc_client::rekordbox_source(writer_version),
             precision: Precision::STICK,
         }
+    }
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+
+    #[test]
+    fn xml_and_stick_inputs_write_the_same_rekordbox_source() {
+        let xml = ImportInput::xml("1");
+        let stick = ImportInput::stick("2");
+        assert!(xml.source.same_source(&stick.source));
+        assert!(xml
+            .source
+            .same_source(&library_ipc_client::rekordbox_source("0")));
     }
 }

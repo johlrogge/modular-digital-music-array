@@ -193,7 +193,7 @@ pub(crate) fn add(args: FactArgs, ctx: &Ctx) -> Result<hicli::Success> {
     })
 }
 
-/// Origin kind of the fact to retract (default: User; Rekordbox for imported values, RekordboxUsb for a rekordbox USB stick's, Upload for uploaded files' tags)
+/// Origin kind of the fact to retract (default: User; Rekordbox for imported values, Upload for uploaded files' tags)
 #[derive(Debug, Clone, PartialEq, Eq, Arg)]
 #[arg(long = "origin", metavar = "KIND", complete = complete_origins)]
 pub(crate) struct OriginArg(pub OriginKind);
@@ -211,11 +211,10 @@ pub(crate) fn complete_origins_in(
     typed: &str,
 ) -> Vec<hicli::Candidate> {
     use crate::origins::UPLOAD_ORIGIN;
-    use library_ipc_client::{REKORDBOX_ORIGIN, REKORDBOX_USB_ORIGIN};
+    use library_ipc_client::REKORDBOX_ORIGIN;
     let written = [
         (USER_ORIGIN, "manual edits"),
         (REKORDBOX_ORIGIN, "imported from Rekordbox"),
-        (REKORDBOX_USB_ORIGIN, "imported from a rekordbox USB stick"),
         (UPLOAD_ORIGIN, "tags of uploaded files"),
     ]
     .into_iter()
@@ -435,14 +434,9 @@ mod tests {
     #[test]
     fn retract_help_names_the_origins_it_knows() {
         use crate::origins::UPLOAD_ORIGIN;
-        use library_ipc_client::{REKORDBOX_ORIGIN, REKORDBOX_USB_ORIGIN};
+        use library_ipc_client::REKORDBOX_ORIGIN;
         let help = crate::test_support::help(&["fact", "retract", "--help"]);
-        for origin in [
-            USER_ORIGIN,
-            REKORDBOX_ORIGIN,
-            REKORDBOX_USB_ORIGIN,
-            UPLOAD_ORIGIN,
-        ] {
+        for origin in [USER_ORIGIN, REKORDBOX_ORIGIN, UPLOAD_ORIGIN] {
             assert!(help.contains(origin), "{origin}: {help}");
         }
     }

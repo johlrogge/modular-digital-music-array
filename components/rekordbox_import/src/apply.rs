@@ -486,8 +486,7 @@ mod enrich_tests {
     use crate::grid::GridCase;
     use crate::precision::Precision;
     use library_ipc_client::{
-        rekordbox_source, rekordbox_usb_source, BeatGridInfo, CueInfo, LibraryRequest,
-        LibraryResponse, ProtocolError,
+        rekordbox_source, BeatGridInfo, CueInfo, LibraryRequest, LibraryResponse, ProtocolError,
     };
     use library_ipc_client::{Bpm, FactSource};
     use mdma_client::test_support::{serve, track};
@@ -890,7 +889,7 @@ mod enrich_tests {
 
     fn usb_input() -> ImportInput {
         ImportInput {
-            source: rekordbox_usb_source("test"),
+            source: rekordbox_source("test"),
             precision: Precision::STICK,
         }
     }
@@ -910,12 +909,11 @@ mod enrich_tests {
     }
 
     #[test]
-    fn a_stick_input_writes_and_retracts_every_fact_as_the_usb_source() {
+    fn a_stick_input_writes_and_retracts_every_fact_as_the_rekordbox_source() {
         let lib = FakeLibrary::new();
         lib.enrich_from(&[rb("Someone", 500)], false, usb_input());
         lib.enrich_from(&[rb("Someone", 750)], false, usb_input());
-        assert!(all_from(&lib, &rekordbox_usb_source("any")));
-        assert!(!all_from(&lib, &rekordbox_source("any")));
+        assert!(all_from(&lib, &rekordbox_source("any")));
     }
 
     #[test]
@@ -935,7 +933,7 @@ mod enrich_tests {
             })
             .count();
         assert_eq!(energy_writes, 1);
-        assert!(all_from(&lib, &rekordbox_usb_source("any")));
+        assert!(all_from(&lib, &rekordbox_source("any")));
     }
 
     // ── precision: compare at the precision of the incoming input ────────────────
@@ -1386,7 +1384,7 @@ mod enrich_tests {
     }
 
     #[test]
-    fn a_stick_import_writes_to_the_matched_tracks_only_as_the_usb_source() {
+    fn a_stick_import_writes_to_the_matched_tracks_only_as_the_rekordbox_source() {
         let lib = FakeLibrary::new();
         let (out, err) = import_stick_into(&lib, false);
 
@@ -1398,8 +1396,7 @@ mod enrich_tests {
                 .map(|h| h.as_str().to_owned())
                 .collect()
         );
-        assert!(all_from(&lib, &rekordbox_usb_source("any")));
-        assert!(!all_from(&lib, &rekordbox_source("any")));
+        assert!(all_from(&lib, &rekordbox_source("any")));
 
         // The buckets are said, each with the tier or the reason.
         for line in [
