@@ -157,27 +157,114 @@ pub struct BpmTolerance {
     pub direction: ToleranceDirection,
 }
 
+impl fmt::Display for Micros {
+    /// Plain decimal, trailing zeros trimmed (`128`, `126.505`): what `parse_micros` reads.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (whole, frac) = (self.0 / 1_000_000, self.0 % 1_000_000);
+        write!(f, "{whole}")?;
+        if frac > 0 {
+            write!(f, ".{}", format!("{frac:06}").trim_end_matches('0'))?;
+        }
+        Ok(())
+    }
+}
+
+/// Which relative dimension a resolution is about; on the wire `"bpm"` or `"key"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Dimension {
+    Bpm,
+    Key,
+}
+
+/// A BPM window in exact fixed point: `centre` with `up` and `down` reaches. The
+/// floating point of [`NumericQuery`] is reached only through [`ResolvedBpm::query`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedBpm {
+    centre: Micros,
+    up: Micros,
+    down: Micros,
+}
+
+impl ResolvedBpm {
+    pub fn centre(&self) -> Micros {
+        self.centre
+    }
+
+    pub fn up(&self) -> Micros {
+        self.up
+    }
+
+    pub fn down(&self) -> Micros {
+        self.down
+    }
+
+    /// The absolute query, converting to `f32` only here.
+    pub fn query(&self) -> BpmQuery {
+        let bound = |m: Micros| (m.0 as f64 / 1_000_000.0) as f32;
+        BpmQuery(NumericQuery::Tolerance {
+            value: bound(self.centre),
+            up: bound(self.up),
+            down: bound(self.down),
+        })
+    }
+}
+
+impl fmt::Display for ResolvedBpm {
+    /// The forms `parse_numeric_query` reads: `126.505+-5`, `128+3`, `128-3`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { centre, up, down } = self;
+        match (up.0, down.0) {
+            (u, d) if u == d => write!(f, "{centre}+-{up}"),
+            (u, 0) if u > 0 => write!(f, "{centre}+{up}"),
+            // `window` only makes these three shapes.
+            _ => write!(f, "{centre}-{down}"),
+        }
+    }
+}
+
 impl BpmTolerance {
-    /// The absolute [`NumericQuery::Tolerance`] around `centre`. A percent is resolved
-    /// against the centre in whole micro-units (128 ±2% reaches 2.56), rounded down.
-    pub fn around(&self, centre: Micros) -> NumericQuery {
+    /// How far the tolerance reaches `(up, down)` from `centre`. A percent is of the
+    /// centre in whole micro-units (128 ±2% reaches 2.56), rounded down.
+    pub fn reach(&self, centre: Micros) -> (Micros, Micros) {
         let reach = match self.unit {
-            ToleranceUnit::Bpm => self.amount.0,
+            ToleranceUnit::Bpm => self.amount,
             ToleranceUnit::Percent => {
-                (u128::from(centre.0) * u128::from(self.amount.0) / 100_000_000) as u64
+                Micros((u128::from(centre.0) * u128::from(self.amount.0) / 100_000_000) as u64)
             }
         };
-        let bound = |m: u64| (m as f64 / 1_000_000.0) as f32;
-        let (up, down) = match self.direction {
+        match self.direction {
             ToleranceDirection::Both => (reach, reach),
-            ToleranceDirection::Up => (reach, 0),
-            ToleranceDirection::Down => (0, reach),
-        };
-        NumericQuery::Tolerance {
-            value: bound(centre.0),
-            up: bound(up),
-            down: bound(down),
+            ToleranceDirection::Up => (reach, Micros(0)),
+            ToleranceDirection::Down => (Micros(0), reach),
         }
+    }
+
+    /// The exact window around `centre`.
+    pub fn window(&self, centre: Micros) -> ResolvedBpm {
+        let (up, down) = self.reach(centre);
+        ResolvedBpm { centre, up, down }
+    }
+
+    /// The absolute [`NumericQuery::Tolerance`] around `centre`.
+    pub fn around(&self, centre: Micros) -> NumericQuery {
+        self.window(centre).query().0
+    }
+}
+
+impl fmt::Display for BpmTolerance {
+    /// The centreless form (`+-5`, `+2%`, `-2.5`) that `parse_relative_bpm` reads back.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let op = match self.direction {
+            ToleranceDirection::Both => "+-",
+            ToleranceDirection::Up => "+",
+            ToleranceDirection::Down => "-",
+        };
+        write!(f, "{op}{}", self.amount)?;
+        if self.unit == ToleranceUnit::Percent {
+            f.write_str("%")?;
+        }
+        Ok(())
     }
 }
 
@@ -212,17 +299,132 @@ pub enum DurationUnit {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(into = "String", try_from = "String")]
 pub enum KeyQuery {
-    /// `centre` and how far from it to reach, in which shape, plus exact `jumps`:
-    /// wheel steps from the centre (`,+7`), keeping the letter, as a union.
-    Steps {
-        centre: Key,
-        reach: Reach,
-        shape: Shape,
-        jumps: Vec<i8>,
-    },
+    /// `centre` and how far from it to reach (see [`KeyReach`]).
+    Steps { centre: Key, reach: KeyReach },
     /// `"6A..10B"`: numbers run clockwise from `from` to `to` (inclusive, wrapping);
     /// letters are the set {from's, to's}.
     Span { from: Key, to: Key },
+    /// `"8A+-1&9A+-1"`: a key matches when every term does.
+    All(KeyTerms),
+}
+
+/// One operand of an `&`: a `Steps` or a `Span`, never an `All`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyTerm {
+    Steps { centre: Key, reach: KeyReach },
+    Span { from: Key, to: Key },
+}
+
+impl KeyTerm {
+    pub fn matches(&self, key: Key) -> bool {
+        match self {
+            KeyTerm::Steps { centre, reach } => steps_match(*centre, reach, key),
+            KeyTerm::Span { from, to } => span_match(*from, *to, key),
+        }
+    }
+}
+
+impl From<KeyTerm> for KeyQuery {
+    fn from(term: KeyTerm) -> KeyQuery {
+        match term {
+            KeyTerm::Steps { centre, reach } => KeyQuery::Steps { centre, reach },
+            KeyTerm::Span { from, to } => KeyQuery::Span { from, to },
+        }
+    }
+}
+
+impl TryFrom<KeyQuery> for KeyTerm {
+    /// An `All` is not a term; it comes back unchanged.
+    type Error = KeyQuery;
+
+    fn try_from(query: KeyQuery) -> Result<KeyTerm, KeyQuery> {
+        match query {
+            KeyQuery::Steps { centre, reach } => Ok(KeyTerm::Steps { centre, reach }),
+            KeyQuery::Span { from, to } => Ok(KeyTerm::Span { from, to }),
+            all @ KeyQuery::All(_) => Err(all),
+        }
+    }
+}
+
+impl fmt::Display for KeyTerm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            KeyTerm::Steps { centre, reach } => fmt_steps(f, *centre, reach),
+            KeyTerm::Span { from, to } => fmt_span(f, *from, *to),
+        }
+    }
+}
+
+/// The terms of a [`KeyQuery::All`]: at least two, by construction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyTerms(Vec<KeyTerm>);
+
+impl KeyTerms {
+    pub fn new(first: KeyTerm, second: KeyTerm, rest: impl IntoIterator<Item = KeyTerm>) -> Self {
+        KeyTerms([first, second].into_iter().chain(rest).collect())
+    }
+
+    /// From a list: `None` unless it holds at least two terms.
+    pub fn from_vec(terms: Vec<KeyTerm>) -> Option<Self> {
+        (terms.len() >= 2).then_some(KeyTerms(terms))
+    }
+
+    pub fn as_slice(&self) -> &[KeyTerm] {
+        &self.0
+    }
+}
+
+/// How far from a centre a [`KeyQuery::Steps`] reaches: the steps, their shape, and
+/// exact `jumps` (wheel steps from the centre, `,+7`, keeping the letter, as a union).
+///
+/// A reach without a centre is a relative key filter; [`KeyReach::around`] gives it one.
+/// Text form: the query text after the centre (`+-2d,+7`; an exact reach is `+-0`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyReach {
+    pub reach: Reach,
+    pub shape: Shape,
+    pub jumps: Vec<i8>,
+}
+
+impl KeyReach {
+    /// The one way to give a reach a centre.
+    pub fn around(&self, centre: Key) -> KeyQuery {
+        self.term(centre).into()
+    }
+
+    /// [`KeyReach::around`], as an operand of an `&`.
+    pub fn term(&self, centre: Key) -> KeyTerm {
+        KeyTerm::Steps {
+            centre,
+            reach: self.clone(),
+        }
+    }
+
+    /// The text after a centre: empty for the exact key, else as [`Display`](fmt::Display).
+    fn after_centre(&self) -> String {
+        if self.reach == Reach::Both(0) {
+            self.jumps.iter().map(|j| format!(",{j:+}")).collect()
+        } else {
+            self.to_string()
+        }
+    }
+}
+
+impl fmt::Display for KeyReach {
+    /// Canonical form that parses back to an equal reach.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let d = if self.shape == Shape::AnyPath {
+            "d"
+        } else {
+            ""
+        };
+        match self.reach {
+            Reach::Both(n) => write!(f, "+-{n}{d}")?,
+            Reach::Up(n) => write!(f, "+{n}{d}")?,
+            Reach::Down(n) => write!(f, "-{n}{d}")?,
+        }
+        self.jumps.iter().try_for_each(|j| write!(f, ",{j:+}"))
+    }
 }
 
 /// How many wheel steps a `KeyQuery::Steps` reaches from its centre.
@@ -262,64 +464,68 @@ impl KeyQuery {
     /// Whether `key` satisfies the query.
     pub fn matches(&self, key: Key) -> bool {
         match self {
-            KeyQuery::Steps {
-                centre,
-                reach,
-                shape,
-                jumps,
-            } => {
-                let centre = *centre;
-                let (up, down) = reach.up_down();
-                let cw = key.camelot_steps_from(centre);
-                let ccw = centre.camelot_steps_from(key);
-                let switch = u8::from(key.mode_differs(centre));
-                let in_reach = match shape {
-                    Shape::AnyPath => cw + switch <= up || ccw + switch <= down,
-                    // Round the wheel in one letter, or the relative alone (cost 1).
-                    Shape::Straight => {
-                        if switch == 1 {
-                            cw == 0 && (up >= 1 || down >= 1)
-                        } else {
-                            cw <= up || ccw <= down
-                        }
-                    }
-                };
-                in_reach
-                    || (!key.mode_differs(centre)
-                        && jumps
-                            .iter()
-                            .any(|&j| i16::from(cw) == i16::from(j).rem_euclid(12)))
-            }
-            KeyQuery::Span { from, to } => {
-                key.camelot_steps_from(*from) <= to.camelot_steps_from(*from)
-                    && (key.mode() == from.mode() || key.mode() == to.mode())
-            }
+            KeyQuery::All(terms) => terms.as_slice().iter().all(|t| t.matches(key)),
+            KeyQuery::Steps { centre, reach } => steps_match(*centre, reach, key),
+            KeyQuery::Span { from, to } => span_match(*from, *to, key),
         }
     }
+}
+
+fn steps_match(centre: Key, reach: &KeyReach, key: Key) -> bool {
+    let KeyReach {
+        reach,
+        shape,
+        jumps,
+    } = reach;
+    let (up, down) = reach.up_down();
+    let cw = key.camelot_steps_from(centre);
+    let ccw = centre.camelot_steps_from(key);
+    let switch = u8::from(key.mode_differs(centre));
+    let in_reach = match shape {
+        Shape::AnyPath => cw + switch <= up || ccw + switch <= down,
+        // Round the wheel in one letter, or the relative alone (cost 1).
+        Shape::Straight => {
+            if switch == 1 {
+                cw == 0 && (up >= 1 || down >= 1)
+            } else {
+                cw <= up || ccw <= down
+            }
+        }
+    };
+    in_reach
+        || (!key.mode_differs(centre)
+            && jumps
+                .iter()
+                .any(|&j| i16::from(cw) == i16::from(j).rem_euclid(12)))
+}
+
+fn span_match(from: Key, to: Key, key: Key) -> bool {
+    key.camelot_steps_from(from) <= to.camelot_steps_from(from)
+        && (key.mode() == from.mode() || key.mode() == to.mode())
+}
+
+fn fmt_steps(f: &mut fmt::Formatter<'_>, centre: Key, reach: &KeyReach) -> fmt::Result {
+    write!(f, "{}{}", centre.to_camelot(), reach.after_centre())
+}
+
+fn fmt_span(f: &mut fmt::Formatter<'_>, from: Key, to: Key) -> fmt::Result {
+    write!(f, "{}..{}", from.to_camelot(), to.to_camelot())
 }
 
 impl fmt::Display for KeyQuery {
     /// Canonical form that parses back to an equal query.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            KeyQuery::Steps {
-                centre,
-                reach,
-                shape,
-                jumps,
-            } => {
-                let c = centre.to_camelot();
-                let d = if *shape == Shape::AnyPath { "d" } else { "" };
-                match reach {
-                    Reach::Both(0) => write!(f, "{c}")?,
-                    Reach::Both(n) => write!(f, "{c}+-{n}{d}")?,
-                    Reach::Up(n) => write!(f, "{c}+{n}{d}")?,
-                    Reach::Down(n) => write!(f, "{c}-{n}{d}")?,
+            KeyQuery::Steps { centre, reach } => fmt_steps(f, *centre, reach),
+            KeyQuery::Span { from, to } => fmt_span(f, *from, *to),
+            KeyQuery::All(terms) => {
+                for (i, t) in terms.as_slice().iter().enumerate() {
+                    if i > 0 {
+                        f.write_str("&")?;
+                    }
+                    write!(f, "{t}")?;
                 }
-                jumps.iter().try_for_each(|j| write!(f, ",{j:+}"))
-            }
-            KeyQuery::Span { from, to } => {
-                write!(f, "{}..{}", from.to_camelot(), to.to_camelot())
+                Ok(())
             }
         }
     }
