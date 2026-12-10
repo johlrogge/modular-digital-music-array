@@ -3,7 +3,7 @@
 use crate::world::MdmaWorld;
 use cucumber::when;
 use library_ipc_protocol::TrackQuery;
-use library_search::{parse_numeric_query, parse_string_query};
+use library_search::{parse_bpm_query, parse_string_query};
 
 #[when(regex = r#"^I search with artist "([^"]*)"$"#)]
 async fn search_by_artist(world: &mut MdmaWorld, artist: String) {
@@ -29,7 +29,7 @@ async fn search_by_bpm_tolerance(world: &mut MdmaWorld, bpm: String, tolerance: 
     world.ensure_env();
     let bpm_str = format!("{}+-{}", bpm, tolerance);
     let query = TrackQuery {
-        bpm: parse_numeric_query(&bpm_str).ok(),
+        bpm: parse_bpm_query(&bpm_str).ok().map(|q| q.0),
         ..Default::default()
     };
     match world.library().search(&query) {
@@ -49,7 +49,7 @@ async fn search_by_artist_and_bpm(world: &mut MdmaWorld, artist: String, bpm: St
     world.ensure_env();
     let query = TrackQuery {
         artist: Some(parse_string_query(&artist)),
-        bpm: parse_numeric_query(&bpm).ok(),
+        bpm: parse_bpm_query(&bpm).ok().map(|q| q.0),
         ..Default::default()
     };
     match world.library().search(&query) {

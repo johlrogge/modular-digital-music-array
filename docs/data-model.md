@@ -109,6 +109,14 @@ source    → exact string (case-insensitive)
 
 See `components/library_search/src/query.rs` for full type definitions.
 
+### BPM query grammar
+
+- `128` exact; `124..132` range; `128+-4`, `128+4`, `128-4` absolute tolerance (BPM).
+- A percent tolerance, BPM only: `128+-2%`, `128+2%`, `128-2%`. The percent is resolved
+  against the centre at parse time in exact decimal arithmetic (128 ±2% is
+  125.44..130.56), so `TrackQuery.bpm` always carries an absolute
+  `NumericQuery::Tolerance`. Year and energy do not accept `%`.
+
 ### Key query grammar
 
 - `8A` exact; `8A+-2`, `8A+2`, `8A-1` steps round the Camelot wheel; `6A..10B` a span.

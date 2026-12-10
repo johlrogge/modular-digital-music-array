@@ -1,6 +1,6 @@
 use crate::query::{
-    DatePrecision, DateQuery, DurationQuery, DurationUnit, EnergyQuery, KeyQuery, NumericQuery,
-    Reach, Shape, StringQuery,
+    BpmQuery, BpmTolerance, DatePrecision, DateQuery, DurationQuery, DurationUnit, EnergyQuery,
+    KeyQuery, Micros, NumericQuery, Reach, Shape, StringQuery, ToleranceDirection, ToleranceUnit,
 };
 use chrono::NaiveDate;
 use music_primitives::{EnergyLevel, TrackRole};
@@ -12,6 +12,8 @@ use thiserror::Error;
 pub enum ParseError {
     #[error("invalid numeric query '{0}': expected a number, 'lo..hi', 'val+-tol', 'val+tol', or 'val-tol'")]
     InvalidNumeric(String),
+    #[error("invalid bpm query '{0}': expected a number, 'lo..hi', 'val+-tol', 'val+tol', 'val-tol', or a percent tolerance 'val+-2%', 'val+2%', 'val-2%'")]
+    InvalidBpm(String),
     #[error("invalid energy query '{0}': {1}")]
     InvalidEnergy(String, &'static str),
     #[error("invalid duration query '{0}': expected e.g. '7m15s', '7m', '>5m', '<8m', '6m..8m'")]
@@ -33,6 +35,9 @@ impl ParseError {
         match self {
             Self::InvalidNumeric(_) => {
                 "expected a number, `lo..hi`, `val+-tol`, `val+tol` or `val-tol`"
+            }
+            Self::InvalidBpm(_) => {
+                "expected a number, `lo..hi`, `val+-tol`, `val+tol`, `val-tol` or a percent tolerance (`val+-2%`, `val+2%`, `val-2%`)"
             }
             Self::InvalidEnergy(_, phrase) => phrase,
             Self::InvalidDuration(_) => {
@@ -69,6 +74,7 @@ macro_rules! from_str_query {
 }
 
 from_str_query!(NumericQuery, parse_numeric_query);
+from_str_query!(BpmQuery, parse_bpm_query);
 from_str_query!(EnergyQuery, parse_energy_query);
 from_str_query!(DurationQuery, parse_duration_query);
 from_str_query!(KeyQuery, parse_key_query);
@@ -176,6 +182,56 @@ pub fn parse_numeric_query(s: &str) -> Result<NumericQuery, ParseError> {
         .parse()
         .map_err(|_| ParseError::InvalidNumeric(s.to_string()))?;
     Ok(NumericQuery::Exact(value))
+}
+
+/// A plain decimal (`128`, `2.5`, up to six decimals) as exact [`Micros`].
+fn parse_micros(s: &str) -> Option<Micros> {
+    let (whole, frac) = match s.split_once('.') {
+        Some((w, f)) if !f.is_empty() => (w, f),
+        Some(_) => return None,
+        None => (s, ""),
+    };
+    let digits = |d: &str| d.bytes().all(|b| b.is_ascii_digit());
+    if whole.is_empty() || !digits(whole) || !digits(frac) || frac.len() > 6 {
+        return None;
+    }
+    let whole: u64 = whole.parse().ok()?;
+    let frac_micros: u64 = format!("{frac:0<6}").parse().ok()?;
+    whole
+        .checked_mul(1_000_000)?
+        .checked_add(frac_micros)
+        .map(Micros)
+}
+
+/// Parse a BPM query: every [`parse_numeric_query`] format, plus a percent tolerance
+/// around the centre, resolved to an absolute tolerance (percent is BPM-only; year and
+/// energy keep rejecting it).
+///
+/// - `"128+-2%"` → `Tolerance { value: 128.0, up: 2.56, down: 2.56 }`
+/// - `"128+2%"` → `Tolerance { value: 128.0, up: 2.56, down: 0.0 }`
+/// - `"128-2%"` → `Tolerance { value: 128.0, up: 0.0, down: 2.56 }`
+pub fn parse_bpm_query(s: &str) -> Result<BpmQuery, ParseError> {
+    let s = s.trim();
+    let reject = || ParseError::InvalidBpm(s.to_string());
+    let Some(body) = s.strip_suffix('%') else {
+        return parse_numeric_query(s).map(BpmQuery).map_err(|_| reject());
+    };
+    let (centre, direction, amount_s) = if let Some(i) = body.find("+-") {
+        (&body[..i], ToleranceDirection::Both, &body[i + 2..])
+    } else if let Some(i) = body.get(1..).and_then(|t| t.find('+')).map(|i| i + 1) {
+        (&body[..i], ToleranceDirection::Up, &body[i + 1..])
+    } else if let Some(i) = body.get(1..).and_then(|t| t.find('-')).map(|i| i + 1) {
+        (&body[..i], ToleranceDirection::Down, &body[i + 1..])
+    } else {
+        return Err(reject());
+    };
+    let tolerance = BpmTolerance {
+        amount: parse_micros(amount_s).ok_or_else(reject)?,
+        unit: ToleranceUnit::Percent,
+        direction,
+    };
+    let centre = parse_micros(centre).ok_or_else(reject)?;
+    Ok(BpmQuery(tolerance.around(centre)))
 }
 
 /// Parse an energy query (1-10): the numeric formats, with every bound a valid
@@ -631,6 +687,95 @@ mod tests {
         assert!(matches!(q, NumericQuery::Tolerance { value, up, down } if
             (value - 128.0).abs() < 0.01 && up == 0.0 && (down - 2.0).abs() < 0.01
         ));
+    }
+
+    fn tol(value: f32, up: f32, down: f32) -> NumericQuery {
+        NumericQuery::Tolerance { value, up, down }
+    }
+
+    #[rstest]
+    #[case("128+-2%", tol(128.0, 2.56, 2.56))]
+    #[case("128+2%", tol(128.0, 2.56, 0.0))]
+    #[case("128-2%", tol(128.0, 0.0, 2.56))]
+    #[case(" 120+-2% ", tol(120.0, 2.4, 2.4))]
+    #[case("120+-6.5%", tol(120.0, 7.8, 7.8))]
+    #[case("0+-2%", tol(0.0, 0.0, 0.0))]
+    fn bpm_percent_resolves_to_an_absolute_tolerance(
+        #[case] text: &str,
+        #[case] expected: NumericQuery,
+    ) {
+        assert_eq!(parse_bpm_query(text).unwrap().0, expected);
+    }
+
+    #[test]
+    fn bpm_percent_bounds_are_exact() {
+        let NumericQuery::Tolerance { value, up, down } = parse_bpm_query("128+-2%").unwrap().0
+        else {
+            panic!("not a tolerance");
+        };
+        assert_eq!((value - down, value + up), (125.44, 130.56));
+    }
+
+    #[rstest]
+    #[case("128")]
+    #[case("128.5")]
+    #[case("124..132")]
+    #[case("128+-4")]
+    #[case("128+4")]
+    #[case("128-4")]
+    #[case("128+-0.5")]
+    fn bpm_query_keeps_the_numeric_forms(#[case] text: &str) {
+        assert_eq!(
+            parse_bpm_query(text).unwrap().0,
+            parse_numeric_query(text).unwrap()
+        );
+    }
+
+    #[rstest]
+    #[case("128+-%")]
+    #[case("128+-2%%")]
+    #[case("%")]
+    #[case("128%")]
+    #[case("124..132%")]
+    #[case("%128+-2")]
+    #[case("128+-2.%")]
+    #[case("128+-x%")]
+    #[case("fast")]
+    fn bpm_query_rejects(#[case] text: &str) {
+        assert!(
+            matches!(parse_bpm_query(text), Err(ParseError::InvalidBpm(_))),
+            "{text}"
+        );
+    }
+
+    #[rstest]
+    #[case("2026+-2%")]
+    #[case("128+-2%")]
+    fn numeric_query_still_rejects_percent(#[case] text: &str) {
+        assert!(parse_numeric_query(text).is_err());
+    }
+
+    #[rstest]
+    #[case("7+-2%")]
+    #[case("7%")]
+    fn energy_query_rejects_percent(#[case] text: &str) {
+        assert!(parse_energy_query(text).is_err());
+    }
+
+    #[test]
+    fn tolerance_in_bpm_resolves_percent_against_the_centre() {
+        let t = BpmTolerance {
+            amount: Micros(2_000_000),
+            unit: ToleranceUnit::Percent,
+            direction: ToleranceDirection::Both,
+        };
+        assert_eq!(t.around(Micros(120_000_000)), tol(120.0, 2.4, 2.4));
+        let t = BpmTolerance {
+            unit: ToleranceUnit::Bpm,
+            direction: ToleranceDirection::Up,
+            ..t
+        };
+        assert_eq!(t.around(Micros(120_000_000)), tol(120.0, 2.0, 0.0));
     }
 
     #[test]

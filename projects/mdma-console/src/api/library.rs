@@ -51,7 +51,11 @@ pub fn track_query_from(params: &SearchParams) -> Result<TrackQuery, String> {
         query.artist = Some(library_search::parse_string_query(&artist));
     }
     if let Some(bpm) = given(&params.bpm) {
-        query.bpm = Some(library_search::parse_numeric_query(&bpm).map_err(|e| e.to_string())?);
+        query.bpm = Some(
+            library_search::parse_bpm_query(&bpm)
+                .map_err(|e| e.to_string())?
+                .0,
+        );
     }
     if let Some(energy) = given(&params.energy) {
         query.energy = Some(
@@ -1034,6 +1038,33 @@ mod tests {
         .await;
         assert_eq!(res.status(), StatusCode::OK);
         assert_eq!(body_json(res).await, json!(["sha256:a", "sha256:b"]));
+    }
+
+    #[tokio::test]
+    async fn match_resolves_an_encoded_percent_bpm_tolerance() {
+        let gw = FakeGateway::start(|req| match req {
+            GatewayRequest::Library {
+                request: LibraryRequest::Search { query },
+            } if matches!(
+                query.bpm,
+                Some(library_search::NumericQuery::Tolerance { value, up, down })
+                    if value == 128.0 && up == 2.56 && down == 2.56
+            ) =>
+            {
+                library_ok(LibraryResponse::SearchResults(vec![bare("sha256:a")]))
+            }
+            other => GatewayResponse::Error {
+                message: format!("unexpected {other:?}"),
+            },
+        });
+        let res = send_get(
+            test_app_with(gw.addr()),
+            "/api/tracks/match?bpm=128%2B-2%25",
+            None,
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(body_json(res).await, json!(["sha256:a"]));
     }
 
     #[tokio::test]

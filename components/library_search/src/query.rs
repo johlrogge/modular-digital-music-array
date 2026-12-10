@@ -97,7 +97,7 @@ pub enum StringQuery {
 }
 
 /// Numeric field matching (BPM, Year; f32 covers both).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum NumericQuery {
     Exact(f32),
     /// `"125..130"` → \[125, 130\] inclusive
@@ -116,6 +116,70 @@ pub enum NumericQuery {
 /// `parse_energy_query` makes one. `TrackQuery.energy` carries the inner query.
 #[derive(Debug, Clone)]
 pub struct EnergyQuery(pub NumericQuery);
+
+/// A BPM query: the numeric formats, plus a percent tolerance (`128+-2%`, `128+2%`,
+/// `128-2%`). `TrackQuery.bpm` carries the inner query: a percent is resolved against its
+/// centre when parsed, so the wire form is an absolute `Tolerance`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BpmQuery(pub NumericQuery);
+
+/// A fixed-point number in millionths: exact decimal arithmetic for tolerances, with no
+/// floating point until the final [`NumericQuery`] bound.
+///
+/// A stand-in until the micro-BPM ADR (ADR-059) defines `Bpm`'s fixed-point type; merge
+/// into that type then, rather than duplicating it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Micros(pub u64);
+
+/// What a [`BpmTolerance`] amount is measured in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToleranceUnit {
+    /// Beats per minute.
+    Bpm,
+    /// Percent of the centre.
+    Percent,
+}
+
+/// Which way a [`BpmTolerance`] reaches from its centre.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToleranceDirection {
+    Both,
+    Up,
+    Down,
+}
+
+/// A BPM tolerance: `amount` in `unit`, reaching in `direction` (`±2%` is
+/// `{ 2, Percent, Both }`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BpmTolerance {
+    pub amount: Micros,
+    pub unit: ToleranceUnit,
+    pub direction: ToleranceDirection,
+}
+
+impl BpmTolerance {
+    /// The absolute [`NumericQuery::Tolerance`] around `centre`. A percent is resolved
+    /// against the centre in whole micro-units (128 ±2% reaches 2.56), rounded down.
+    pub fn around(&self, centre: Micros) -> NumericQuery {
+        let reach = match self.unit {
+            ToleranceUnit::Bpm => self.amount.0,
+            ToleranceUnit::Percent => {
+                (u128::from(centre.0) * u128::from(self.amount.0) / 100_000_000) as u64
+            }
+        };
+        let bound = |m: u64| (m as f64 / 1_000_000.0) as f32;
+        let (up, down) = match self.direction {
+            ToleranceDirection::Both => (reach, reach),
+            ToleranceDirection::Up => (reach, 0),
+            ToleranceDirection::Down => (0, reach),
+        };
+        NumericQuery::Tolerance {
+            value: bound(centre.0),
+            up: bound(up),
+            down: bound(down),
+        }
+    }
+}
 
 /// Duration matching with precision semantics.
 #[derive(Debug, Clone, Serialize, Deserialize)]
