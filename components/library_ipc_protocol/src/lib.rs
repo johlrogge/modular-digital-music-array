@@ -11,7 +11,7 @@ pub use music_facts::{
     RecordingId, SampleRate, ServiceKey, ServiceValue, Subject,
 };
 pub use music_primitives::{
-    AudioHash, BeatGrid, CanonicalHash, CoverHash, EnergyLevel, Mode, PcmHash, TrackRole,
+    AudioHash, BeatGrid, CanonicalHash, CoverHash, EnergyLevel, MatchTier, Mode, PcmHash, TrackRole,
 };
 // The values of the recordings answers, so a client reads them without depending on the facts crate
 pub use recordings_facts::{
@@ -1923,21 +1923,6 @@ pub struct FileIdentity {
     /// The PcmHash of its decoded samples, when the client decoded the file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pcm: Option<PcmHash>,
-}
-
-/// How the library recognised a file; the tiers are tried in this order and the
-/// first hit wins.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MatchTier {
-    /// A track has this very file (same ContentHash).
-    Content,
-    /// A track was encoded from this file (an AIFF that became FLAC, `EncodedFrom`).
-    EncodedFrom,
-    /// A track has the same audio payload under other tags (same AudioHash).
-    Audio,
-    /// A track has the same decoded samples (same PcmHash).
-    Pcm,
 }
 
 /// Whether a matched track is in the library or in the bin.

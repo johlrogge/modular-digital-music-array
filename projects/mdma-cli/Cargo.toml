@@ -30,6 +30,7 @@ audio-hash = { workspace = true }
 audio-metadata = { path = "../../components/audio_metadata" }
 waveform = { workspace = true }
 pioneer-export = { workspace = true }
+pioneer-import = { workspace = true }
 audio-transcoder = { path = "../../components/audio_transcoder" }
 library-ipc-client = { path = "../../components/library_ipc_client" }
 library-scan = { workspace = true }
@@ -65,6 +66,8 @@ flate2 = "1"
 tar = { version = "0.4", default-features = false }
 
 [dev-dependencies]
+# Builds the sticks of the stick import's tests in memory; the same pin as pioneer-export's.
+cdj-media = { git = "https://github.com/johlrogge/cdj-media", tag = "0.2.0" }
 library-scan = { workspace = true, features = ["test-support"] }
 audio-fixtures = { workspace = true }
 music-primitives = { workspace = true }

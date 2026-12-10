@@ -37,6 +37,15 @@ use rekordbox_xml::{RekordboxPlaylist, RekordboxTrack};
 use std::collections::HashMap;
 use track_matcher::{AmbiguityReason, MatchResult, NoMatchReason};
 
+/// `Artist - Title`, or the title alone when rekordbox has no artist.
+pub(crate) fn who(track: &RekordboxTrack) -> String {
+    if track.artist.trim().is_empty() {
+        track.name.clone()
+    } else {
+        format!("{} - {}", track.artist, track.name)
+    }
+}
+
 /// What the matcher said about each collection track.
 pub(crate) type Results<'a> = [(&'a RekordboxTrack, MatchResult)];
 
@@ -926,6 +935,30 @@ mod tests {
             playlists: vec![],
             issues: NameIssues::default(),
         }
+    }
+
+    /// A track the node has as a file is a definitive match like any other: it is counted
+    /// as matched, goes into playlists, and is no report row.
+    #[test]
+    fn a_same_file_match_is_matched_in_every_summary() {
+        let same_file = |s: &str| {
+            MatchResult::Definitive(
+                hash(s),
+                MatchConfidence::SameFile(library_ipc_client::MatchTier::Content),
+            )
+        };
+        let (a, b, c) = (rb(1, "A", "One"), rb(2, "A", "Two"), rb(3, "A", "Three"));
+        let results = [
+            (&a, same_file("h1")),
+            (&b, same_file("h2")),
+            (&c, unmatched()),
+        ];
+        let summary = summarize(&results);
+        assert_eq!((summary.matched, summary.unmatched), (2, 1));
+        assert_eq!(summary.total(), 3);
+        assert_eq!(matched(&results).len(), 2);
+        let rows = problems(&results, bare);
+        assert_eq!(rows.len(), 1, "only the unmatched track is a row");
     }
 
     // ── rows ────────────────────────────────────────────────────────────────────

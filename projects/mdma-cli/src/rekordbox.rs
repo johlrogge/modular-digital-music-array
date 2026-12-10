@@ -1,10 +1,9 @@
-use crate::args::{
-    DryRun, ExistingFileArg, OutputDir, PlaylistArg, SanitizedPlaylistName, StdinDash,
-};
+use crate::args::{DryRun, OutputDir, PlaylistArg, SanitizedPlaylistName, StdinDash};
 use crate::ctx::Ctx;
 use crate::output::library_error;
 use crate::rekordbox_exchange;
-use crate::rekordbox_report::{self, Candidate, Problem};
+use crate::rekordbox_report::{self, who, Candidate, Problem};
+use crate::rekordbox_stick::{self, ImportPath, ImportSource};
 use crate::stdin::{require_stdin_hashes_or_usage, resolve_tracks_or_abort};
 use crate::transfer::{
     build_http_client, download_tracks, existing_location_set, export_dest_path_checked,
@@ -95,8 +94,9 @@ pub(crate) struct Enrich(pub bool);
 #[arg(long = "report", metavar = "FILE", complete = files)]
 pub(crate) struct ReportFile(pub Option<std::path::PathBuf>);
 
-// Values of `rekordbox import`; the file must exist and the playlist name is
-// sanitised, both at parse time. The file is a positional, so it comes last.
+// Values of `rekordbox import`; the path must be an XML file or a stick's root folder and
+// the playlist name is sanitised, both at parse time. The path is a positional, so it comes
+// last.
 #[derive(Debug, Clone, PartialEq, Eq, Arg)]
 pub(crate) struct RekordboxImportArgs {
     pub(crate) playlist: ImportPlaylist,
@@ -104,7 +104,7 @@ pub(crate) struct RekordboxImportArgs {
     pub(crate) enrich: Enrich,
     pub(crate) report: ReportFile,
     pub(crate) dry_run: DryRun,
-    pub(crate) path: ExistingFileArg,
+    pub(crate) path: ImportPath,
 }
 
 /// The key of a rekordbox `Tonality`. rekordbox writes Camelot (`8A`) as well as
@@ -817,10 +817,6 @@ pub(crate) struct Precision {
 
 impl Precision {
     /// A rekordbox USB stick: whole ms, hundredths of a BPM (ANLZ holds nothing finer).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the stick input (ADR-057 S4b) is not added yet")
-    )]
     pub(crate) const STICK: Self = Self::new(1, 1);
 
     /// A rekordbox XML export: `Inizio` and `Start` with 3 decimals of seconds (1 ms),
@@ -883,6 +879,14 @@ impl ImportInput {
         Self {
             source: library_ipc_client::rekordbox_source(env!("CARGO_PKG_VERSION")),
             precision: Precision::XML,
+        }
+    }
+
+    /// A rekordbox USB stick, written as `rekordbox_usb_source`.
+    pub(crate) fn stick() -> Self {
+        Self {
+            source: library_ipc_client::rekordbox_usb_source(env!("CARGO_PKG_VERSION")),
+            precision: Precision::STICK,
         }
     }
 }
@@ -1162,15 +1166,6 @@ impl EnrichReport {
         );
         lines.push(self.memory_cues.describe("Memory cues", dry_run));
         lines.join("\n")
-    }
-}
-
-/// `Artist - Title`, or the title alone when rekordbox has no artist.
-pub(crate) fn who(track: &RekordboxTrack) -> String {
-    if track.artist.trim().is_empty() {
-        track.name.clone()
-    } else {
-        format!("{} - {}", track.artist, track.name)
     }
 }
 
@@ -1506,10 +1501,14 @@ impl Enricher<'_> {
     }
 }
 
-/// Import tracks and playlists from a Rekordbox XML file
+/// Import tracks and playlists from a Rekordbox XML file or a Rekordbox USB stick
 ///
-/// Matches Rekordbox tracks to MDMA library tracks by metadata,
-/// creates playlists, and optionally enriches BPM/Key facts.
+/// Matches Rekordbox tracks to MDMA library tracks, creates playlists, and
+/// optionally enriches BPM, key, beat grid, cues and energy. An XML file is matched by
+/// metadata. A stick (the folder that holds PIONEER/) is read only, never written to: its
+/// audio files are matched by hash first (what the node already has is the same file),
+/// then by metadata. What the node deleted or purged is skipped and reported; what it does
+/// not have at all is listed (its audio is not imported yet).
 ///
 /// # Examples
 ///
@@ -1517,6 +1516,7 @@ impl Enricher<'_> {
 /// mdma rekordbox import rekordbox.xml
 /// mdma rekordbox import rekordbox.xml --playlist imported-set
 /// mdma rekordbox import rekordbox.xml --enrich --dry-run
+/// mdma rekordbox import /run/media/me/STICK --all-playlists --enrich --dry-run
 /// ```
 #[hicli::command]
 pub(crate) fn import(args: RekordboxImportArgs, ctx: &Ctx) -> Result<()> {
@@ -1526,12 +1526,29 @@ pub(crate) fn import(args: RekordboxImportArgs, ctx: &Ctx) -> Result<()> {
         enrich: Enrich(enrich),
         report: ReportFile(report),
         dry_run: DryRun(dry_run),
-        path,
+        path: ImportPath(source),
     } = args;
+    let options = ImportOptions {
+        playlist,
+        all_playlists,
+        report,
+        dry_run,
+    };
+    match source {
+        ImportSource::Xml(path) => import_xml(&path, options, enrich, ctx),
+        ImportSource::Stick(root) => import_stick(&root, options, enrich, ctx),
+    }
+}
 
+/// `import` of a rekordbox XML file.
+fn import_xml(
+    path: &std::path::Path,
+    options: ImportOptions,
+    enrich: bool,
+    ctx: &Ctx,
+) -> Result<()> {
     // Read and parse the XML file
-    let ExistingFileArg(path) = path;
-    let content = std::fs::read_to_string(&path)
+    let content = std::fs::read_to_string(path)
         .map_err(|e| eyre!("Failed to read {}: {}", path.display(), e))?;
 
     let parsed = parse_xml(&content).map_err(|e| eyre!("Failed to parse rekordbox XML: {}", e))?;
@@ -1555,23 +1572,23 @@ pub(crate) fn import(args: RekordboxImportArgs, ctx: &Ctx) -> Result<()> {
             rekordbox_exchange::Exchange::load(&path, &rekordbox_exchange::node_key(ctx.node())?)?;
         (
             Some(path),
-            Some(rekordbox_exchange::EnergySync::new(exchange, dry_run)),
+            Some(rekordbox_exchange::EnergySync::new(
+                exchange,
+                options.dry_run,
+            )),
         )
     } else {
         (None, None)
     };
 
     let exchange = apply_import(
-        &parsed.playlists,
-        &results,
-        ImportOptions {
+        Collection {
+            playlists: &parsed.playlists,
+            results: &results,
             // The XML input: its source, and the precision rekordbox writes it at.
             input: ImportInput::xml(),
-            playlist,
-            all_playlists,
-            report,
-            dry_run,
         },
+        options,
         &library,
         energy,
         &mut std::io::stdout(),
@@ -1583,78 +1600,183 @@ pub(crate) fn import(args: RekordboxImportArgs, ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
-/// Match each rekordbox track to the node's library.
+/// `import` of a rekordbox USB stick (ADR-057): detect, read, identify, resolve, apply.
+fn import_stick(
+    root: &std::path::Path,
+    options: ImportOptions,
+    enrich: bool,
+    ctx: &Ctx,
+) -> Result<()> {
+    // The node comes first: it fails before any reading or hashing when it is not there.
+    let library = ctx.node().library()?;
+    let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
+
+    // The root is made canonical once: every file read below it must stay below it.
+    let root = rekordbox_stick::StickRoot::open(root)?;
+    let stick = rekordbox_stick::read_stick_root(&root, &mut err)?;
+    if stick.tracks.is_empty() {
+        writeln!(err, "No tracks found on {}", root.path().display())?;
+        return Ok(());
+    }
+    let states = rekordbox_stick::identify(
+        &library,
+        &root,
+        &stick.tracks,
+        crate::upload_plan::default_cache_file(),
+        &mut err,
+    )?;
+    let resolution = with_metadata_matcher(ctx, |by_metadata| {
+        rekordbox_stick::resolve(&stick.tracks, &states, by_metadata)
+    })?;
+    apply_resolved(
+        &stick.playlists,
+        &resolution,
+        options,
+        enrich,
+        &library,
+        &mut out,
+        &mut err,
+    )
+}
+
+/// Say what the resolution decided, then apply the stick like any collection. The stick has
+/// no exchange state: energy is merged against a fresh exchange (every base 0 stars) that is
+/// never loaded or saved (ADR-057 decision 6).
+fn apply_resolved(
+    playlists: &[rekordbox_xml::RekordboxPlaylist],
+    resolution: &rekordbox_stick::Resolution<'_>,
+    options: ImportOptions,
+    enrich: bool,
+    library: &mdma_client::LibraryBackend,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<()> {
+    for line in resolution.summary_lines() {
+        writeln!(out, "{line}")?;
+    }
+    for line in resolution.detail_lines() {
+        writeln!(err, "{line}")?;
+    }
+    let energy = enrich.then(|| {
+        rekordbox_exchange::EnergySync::new(
+            rekordbox_exchange::Exchange::unrecorded(),
+            options.dry_run,
+        )
+    });
+    // The exchange it gives back is dropped, not saved: nothing is remembered of a stick.
+    apply_import(
+        Collection {
+            playlists,
+            results: &resolution.results,
+            input: ImportInput::stick(),
+        },
+        options,
+        library,
+        energy,
+        out,
+        err,
+    )?;
+    Ok(())
+}
+
+/// The metadata ladder for one rekordbox track, as a matcher over the node's library.
+fn match_by_metadata(
+    track: &RekordboxTrack,
+    lookup: &impl track_matcher::TrackLookup,
+) -> MatchResult {
+    let candidate = CandidateTrack {
+        isrc: None,
+        artist: if track.artist.is_empty() {
+            None
+        } else {
+            Some(track.artist.clone())
+        },
+        title: if track.name.is_empty() {
+            None
+        } else {
+            Some(track.name.clone())
+        },
+        duration_secs: if track.total_time > 0 {
+            Some(track.total_time)
+        } else {
+            None
+        },
+    };
+    track_matcher::match_track(&candidate, lookup)
+}
+
+/// Run `matching` with the metadata ladder over the node's library.
 ///
 /// The matches become writes to the node, so they are asked of the node whatever
 /// --facts says (ADR-030 §5): a stale replica would give fewer matches and the import
-/// would replace a good playlist with a partial one.
+/// would replace a good playlist with a partial one. A failed library search is an error,
+/// never "not in library".
+fn with_metadata_matcher<T>(
+    ctx: &Ctx,
+    matching: impl FnOnce(&dyn Fn(&RekordboxTrack) -> MatchResult) -> T,
+) -> Result<T> {
+    let facts = Facts::Node(ctx.node());
+    let lookup = LibraryTrackLookup::new(|q| facts.search(q));
+    let matched = matching(&|track| match_by_metadata(track, &lookup));
+    lookup.check()?;
+    Ok(matched)
+}
+
+/// Match each rekordbox track to the node's library.
+///
+/// The one matching pass: everything in `apply_import` (summary, playlists, enrichment,
+/// report) is derived from these results.
 fn match_tracks<'a>(
     tracks: &'a [RekordboxTrack],
     ctx: &Ctx,
 ) -> Result<Vec<(&'a RekordboxTrack, MatchResult)>> {
-    let facts = Facts::Node(ctx.node());
-    let lookup = LibraryTrackLookup::new(|q| facts.search(q));
-
-    // The one matching pass: everything in `apply_import` (summary, playlists,
-    // enrichment, report) is derived from these results.
-    let mut results: Vec<(&RekordboxTrack, MatchResult)> = Vec::new();
-
-    for track in tracks {
-        let candidate = CandidateTrack {
-            isrc: None,
-            artist: if track.artist.is_empty() {
-                None
-            } else {
-                Some(track.artist.clone())
-            },
-            title: if track.name.is_empty() {
-                None
-            } else {
-                Some(track.name.clone())
-            },
-            duration_secs: if track.total_time > 0 {
-                Some(track.total_time)
-            } else {
-                None
-            },
-        };
-
-        results.push((track, track_matcher::match_track(&candidate, &lookup)));
-    }
-
-    // A failed library search must not look like "not in library"
-    lookup.check()?;
-    Ok(results)
+    with_metadata_matcher(ctx, |by_metadata| {
+        tracks
+            .iter()
+            .map(|track| (track, by_metadata(track)))
+            .collect()
+    })
 }
 
 /// What an import does with the matched collection.
 struct ImportOptions {
-    /// What the input stage chose: the source the facts are written as, and the
-    /// precision they are compared at (ADR-057 decisions 3 and 8).
-    input: ImportInput,
     playlist: Option<SanitizedPlaylistName>,
     all_playlists: bool,
     report: Option<std::path::PathBuf>,
     dry_run: bool,
 }
 
+/// What an input stage hands the apply stage, whichever input it read: the playlists, the
+/// match result of each track, and how the input states its facts. There is nothing here
+/// that names an input; the apply stage has no branch on one.
+struct Collection<'a> {
+    playlists: &'a [rekordbox_xml::RekordboxPlaylist],
+    results: &'a [(&'a RekordboxTrack, MatchResult)],
+    /// The source the facts are written as, and the precision they are compared at
+    /// (ADR-057 decisions 3 and 8).
+    input: ImportInput,
+}
+
 /// Everything after matching: summary, report, playlists, enrichment and energy.
-/// Works on the playlists and match results of a collection, wherever they came from.
+/// Works on the collection of any input.
 ///
 /// With `enrich` (the exchange state, loaded) the facts and the energy are written too,
 /// and the exchange to save is returned (none for a dry run, or without `enrich`). The
 /// report, summaries, warnings and per-fact lines go to `out` and `err`.
 fn apply_import(
-    playlists: &[rekordbox_xml::RekordboxPlaylist],
-    results: &[(&RekordboxTrack, MatchResult)],
+    collection: Collection<'_>,
     options: ImportOptions,
     library: &mdma_client::LibraryBackend,
     enrich: Option<rekordbox_exchange::EnergySync>,
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> Result<Option<rekordbox_exchange::Exchange>> {
-    let ImportOptions {
+    let Collection {
+        playlists,
+        results,
         input,
+    } = collection;
+    let ImportOptions {
         playlist,
         all_playlists,
         report,
@@ -1975,6 +2097,7 @@ fn apply_import(
 #[cfg(test)]
 mod tests {
     use super::playlist_locations;
+    use crate::rekordbox_stick::ImportSource;
     use library_ipc_client::ContentHash;
     use music_facts::MusicValue;
     use pretty_assertions::assert_eq;
@@ -2140,7 +2263,7 @@ mod tests {
         .unwrap();
         assert_eq!(args.playlist.0.unwrap().name().as_str(), "My-Set");
         assert!(args.all_playlists.0 && args.enrich.0 && args.dry_run.0);
-        assert_eq!(args.path.0, file.path());
+        assert_eq!(args.path.0, ImportSource::Xml(file.path().to_path_buf()));
 
         assert_eq!(args.report.0, None);
 
@@ -2249,10 +2372,17 @@ mod tests {
     }
 
     #[test]
-    fn import_rejects_a_directory() {
+    fn import_rejects_a_directory_that_is_not_a_stick() {
         let dir = tempfile::tempdir().unwrap();
-        let err = usage_error(&["rekordbox", "import", dir.path().to_str().unwrap()]);
-        assert!(err.contains("`PATH`: not a file"), "message: {err}");
+        let path = dir.path().to_str().unwrap();
+        let err = usage_error(&["rekordbox", "import", path]);
+        assert!(
+            err.contains(&format!(
+                "`PATH`: not a rekordbox stick: {path}/PIONEER/rekordbox/export.pdb not found \
+                 (an XML import takes the .xml file)"
+            )),
+            "message: {err}"
+        );
     }
 
     #[test]
@@ -2272,7 +2402,7 @@ mod tests {
         let argv = ["rekordbox", "import", path, "--playlist", "My Set!"];
         assert_eq!(parses(&argv), ["rekordbox", "import"]);
         let args = run_arg::<super::RekordboxImportArgs>(&["--playlist", "My Set!", path]).unwrap();
-        assert_eq!(args.path.0, file.path());
+        assert_eq!(args.path.0, ImportSource::Xml(file.path().to_path_buf()));
         let playlist = args.playlist.0.unwrap();
         assert_eq!(
             playlist.change_note().as_deref(),
@@ -3050,8 +3180,8 @@ mod enrich_tests {
         ContentHash::new(format!("sha256:{}", "a".repeat(64)))
     }
 
-    /// Projects what was written the way the library does: the last BPM, key and grid,
-    /// every distinct cue.
+    /// Projects what was written the way the library does: the last BPM, key, grid and
+    /// energy, every distinct cue.
     fn project(facts: &[MusicValue]) -> TrackInfo {
         let mut t = track(hash().as_str());
         for fact in facts {
@@ -3069,6 +3199,7 @@ mod enrich_tests {
                         beats_per_bar,
                     })
                 }
+                MusicValue::Energy(energy) => t.energy = Some(energy),
                 MusicValue::MemoryCue {
                     position_ms,
                     kind,
@@ -3464,11 +3595,8 @@ mod enrich_tests {
     #[test]
     fn the_energy_is_written_as_the_source_the_input_chose() {
         let lib = FakeLibrary::new();
-        let options = ImportOptions {
-            input: usb_input(),
-            ..options(false)
-        };
-        let (_, _, exchange) = applied(&lib, options, Some(fresh_energy(false)));
+        let (_, _, exchange) =
+            applied_from(&lib, usb_input(), options(false), Some(fresh_energy(false)));
         assert!(exchange.is_some());
         let energy_writes = lib
             .writes
@@ -3719,6 +3847,16 @@ mod enrich_tests {
         options: ImportOptions,
         enrich: Option<rekordbox_exchange::EnergySync>,
     ) -> (String, String, Option<rekordbox_exchange::Exchange>) {
+        applied_from(lib, ImportInput::xml(), options, enrich)
+    }
+
+    /// [`applied`] for a collection that came from `input`.
+    fn applied_from(
+        lib: &FakeLibrary,
+        input: ImportInput,
+        options: ImportOptions,
+        enrich: Option<rekordbox_exchange::EnergySync>,
+    ) -> (String, String, Option<rekordbox_exchange::Exchange>) {
         let (tracks, playlists) = collection();
         let results = vec![
             (
@@ -3732,8 +3870,11 @@ mod enrich_tests {
         ];
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let exchange = apply_import(
-            &playlists,
-            &results,
+            Collection {
+                playlists: &playlists,
+                results: &results,
+                input,
+            },
             options,
             &lib.backend,
             enrich,
@@ -3750,7 +3891,6 @@ mod enrich_tests {
 
     fn options(dry_run: bool) -> ImportOptions {
         ImportOptions {
-            input: ImportInput::xml(),
             playlist: None,
             all_playlists: false,
             report: None,
@@ -3805,6 +3945,276 @@ mod enrich_tests {
         assert!(!out.contains("Enrich"), "{out}");
         assert_eq!(lib.writes(), 0);
         assert_eq!(exchange, None);
+    }
+
+    // ── the stick input (ADR-057): a stick built in memory, the node's answers faked ─────
+
+    use crate::rekordbox_stick::{resolve, stick_of, FileState, Skip};
+    use cdj_media::anlz::{CueSpan, HotCueSlot};
+    use cdj_media::encoding::{Bpm as StickBpm, Millis};
+    use cdj_media::export::{Grid, NewTrack};
+    use library_ipc_client::MatchTier;
+
+    fn hash_b() -> ContentHash {
+        ContentHash::new(format!("sha256:{}", "b".repeat(64)))
+    }
+
+    fn path_of(title: &str) -> String {
+        format!("/Contents/Artist/Album/{title}.aiff")
+    }
+
+    /// A four star track with a key, a tempo, a constant grid, a hot cue A and a memory cue.
+    fn stick_track(title: &str) -> NewTrack {
+        NewTrack {
+            title: title.to_string(),
+            artist: "Artist".to_string(),
+            album: "Album".to_string(),
+            file_name: format!("{title}.aiff"),
+            sample_rate: 44_100,
+            frames: 44_100 * 240,
+            sample_depth: 16,
+            file_size: 1_000,
+            rating: 4,
+            key: "8A".to_string(),
+            tempo: Some(StickBpm::from_centi(12_800)),
+            grid: Grid::Constant {
+                first_beat: Millis::new(500),
+                tempo: StickBpm::from_centi(12_800),
+            },
+            hot_cues: vec![(HotCueSlot::A, CueSpan::Point(Millis::new(1_234)))],
+            memory_cues: vec![CueSpan::Point(Millis::new(777))],
+            ..NewTrack::default()
+        }
+    }
+
+    /// Five tracks, one in each bucket the node can put a file in, and what it says of them.
+    fn stick_and_states() -> (pioneer_import::StickCollection, HashMap<String, FileState>) {
+        let stick = stick_of(
+            ["Same", "Other", "Gone", "Bin", "Lost"]
+                .map(stick_track)
+                .to_vec(),
+        );
+        let states = HashMap::from([
+            (
+                path_of("Same"),
+                FileState::Live {
+                    tier: MatchTier::Content,
+                    entity: hash(),
+                },
+            ),
+            (path_of("Other"), FileState::New),
+            (path_of("Gone"), FileState::Skipped(Skip::Deleted)),
+            (path_of("Bin"), FileState::Skipped(Skip::Purged)),
+            (path_of("Lost"), FileState::New),
+        ]);
+        (stick, states)
+    }
+
+    /// The metadata ladder: the library has "Other" (as a different file), nothing else.
+    fn ladder(track: &RekordboxTrack) -> MatchResult {
+        if track.name == "Other" {
+            MatchResult::Definitive(hash_b(), MatchConfidence::ArtistTitleDuration)
+        } else {
+            MatchResult::NoMatch(track_matcher::NoMatchReason::NoTrackWithArtistTitle)
+        }
+    }
+
+    /// Import the stick of `stick_and_states()` with `--enrich`; what went to stdout and stderr.
+    fn import_stick_into(lib: &FakeLibrary, dry_run: bool) -> (String, String) {
+        let (stick, states) = stick_and_states();
+        let resolution = resolve(&stick.tracks, &states, ladder);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        apply_resolved(
+            &stick.playlists,
+            &resolution,
+            options(dry_run),
+            true,
+            &lib.backend,
+            &mut out,
+            &mut err,
+        )
+        .expect("the import");
+        (
+            String::from_utf8(out).expect("utf-8"),
+            String::from_utf8(err).expect("utf-8"),
+        )
+    }
+
+    /// The library tracks a fact was written to, by hash.
+    fn written_to(lib: &FakeLibrary) -> std::collections::BTreeSet<String> {
+        lib.writes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|request| match request {
+                LibraryRequest::WriteFact { hash, .. } => Some(hash.as_str().to_owned()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_stick_import_writes_to_the_matched_tracks_only_as_the_usb_source() {
+        let lib = FakeLibrary::new();
+        let (out, err) = import_stick_into(&lib, false);
+
+        // The same file and the other file get facts; the skipped and the unmatched get none.
+        assert_eq!(
+            written_to(&lib),
+            [hash(), hash_b()]
+                .iter()
+                .map(|h| h.as_str().to_owned())
+                .collect()
+        );
+        assert!(all_from(&lib, &rekordbox_usb_source("any")));
+        assert!(!all_from(&lib, &rekordbox_source("any")));
+
+        // The buckets are said, each with the tier or the reason.
+        for line in [
+            "Stick: 5 tracks",
+            "  1 same file (content)",
+            "  1 matched by metadata (different file)",
+            "  1 skipped (deleted on the node; not matched, not uploaded)",
+            "  1 skipped (purged on the node; not matched, not uploaded)",
+            "Matched:     2 tracks",
+            "Unmatched:   1 tracks",
+        ] {
+            assert!(out.contains(line), "{line}\n{out}");
+        }
+        for line in [
+            "Matched by metadata (different file):\n  Artist - Other",
+            "Skipped (deleted on the node):\n  Artist - Gone",
+            "Skipped (purged on the node):\n  Artist - Bin",
+            "1 tracks are not in the library; their audio is not imported yet",
+            "Unmatched tracks:\n  Artist - Lost (Lost.aiff)",
+        ] {
+            assert!(err.contains(line), "{line}\n{err}");
+        }
+    }
+
+    #[test]
+    fn a_stick_import_carries_every_fact_of_the_stick() {
+        let lib = FakeLibrary::new();
+        import_stick_into(&lib, false);
+        let facts: Vec<MusicValue> = lib
+            .writes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|request| match request {
+                LibraryRequest::WriteFact { hash: h, fact, .. } if *h == hash() => {
+                    Some(known(fact.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(facts.contains(&MusicValue::Bpm(Bpm::from_f32(128.0).unwrap())));
+        assert!(facts.contains(&MusicValue::BeatGrid {
+            first_beat_ms: 500,
+            bpm: Bpm::from_f32(128.0).unwrap(),
+            beats_per_bar: 4,
+        }));
+        // four stars: energy 8 (ADR-034)
+        assert!(
+            facts.contains(&MusicValue::Energy(
+                library_ipc_client::EnergyLevel::new(8).unwrap()
+            )),
+            "{facts:?}"
+        );
+        let cues = facts
+            .iter()
+            .filter(|f| matches!(f, MusicValue::MemoryCue { .. }))
+            .count();
+        assert_eq!(cues, 2, "the hot cue and the memory cue");
+    }
+
+    #[test]
+    fn a_stick_dry_run_writes_nothing() {
+        let lib = FakeLibrary::new();
+        let (out, _) = import_stick_into(&lib, true);
+        assert_eq!(lib.writes(), 0);
+        assert!(out.contains("Enrich (dry run"), "{out}");
+        // what it would do is what the real run does
+        let real = FakeLibrary::new();
+        import_stick_into(&real, false);
+        // (energy has its own line, not the Enrich count: count the other writes)
+        let not_energy = real
+            .writes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| {
+                !matches!(request, LibraryRequest::WriteFact { fact, .. }
+                    if matches!(fact, library_ipc_client::OpenMusicValue::Known(MusicValue::Energy(_))))
+            })
+            .count();
+        assert!(
+            out.contains(&format!("{not_energy} fact(s) would be written")),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_second_stick_import_writes_nothing() {
+        let lib = FakeLibrary::new();
+        import_stick_into(&lib, false);
+        let written = lib.writes();
+        let (out, _) = import_stick_into(&lib, false);
+        assert_eq!(lib.writes(), written, "{out}");
+        assert!(out.contains("Enrich (0 fact(s) written):"), "{out}");
+        assert!(out.contains("Energy: applied 0, cleared 0, kept local 0 (conflict)"));
+    }
+
+    /// No base is kept for a stick: an energy that disagrees is reported again on every run.
+    #[test]
+    fn a_stick_energy_conflict_is_reported_on_every_run() {
+        let lib = FakeLibrary::new();
+        lib.backend
+            .write_fact_as(
+                &hash(),
+                MusicValue::Energy(library_ipc_client::EnergyLevel::new(2).unwrap()),
+                &rekordbox_source("any"),
+            )
+            .unwrap();
+        for _ in 0..2 {
+            let (out, err) = import_stick_into(&lib, false);
+            assert!(out.contains("kept local 1 (conflict)"), "{out}");
+            assert!(err.contains("Energy conflicts (kept MDMA):"), "{err}");
+        }
+    }
+
+    /// A stick holds hot cues A to C only (ADR-057): importing it must not take away the cues
+    /// D to H an XML import gave the track. The import never retracts a cue.
+    #[test]
+    fn a_stick_import_never_retracts_the_cues_it_cannot_express() {
+        let hot = |num: i32, start_seconds: f64| PositionMark {
+            name: String::new(),
+            mark_type: 0,
+            start_seconds,
+            end_seconds: None,
+            num,
+        };
+        let with_cues = |marks: Vec<PositionMark>| RekordboxTrack {
+            position_marks: marks,
+            ..rb("Someone", 500)
+        };
+        let lib = FakeLibrary::new();
+        // The XML has hot cues A and D (`Num` 0 and 3).
+        lib.enrich(&[with_cues(vec![hot(0, 1.0), hot(3, 2.0)])], false);
+        let before = lib.writes();
+
+        // The stick has A, and moved it.
+        let report = lib.enrich_from(&[with_cues(vec![hot(0, 1.5)])], false, ImportInput::stick());
+        assert_eq!(report.memory_cues, tally(1, 0), "the moved cue is written");
+        let requests = lib.writes.lock().unwrap();
+        assert!(
+            requests[before..].iter().all(|request| !matches!(
+                request,
+                LibraryRequest::RetractFact { fact, .. }
+                    if matches!(fact, library_ipc_client::OpenMusicValue::Known(MusicValue::MemoryCue { .. }))
+            )),
+            "no cue is retracted: {requests:?}"
+        );
     }
 
     const EXPECTED_OUT_ENRICH: &str = concat!(

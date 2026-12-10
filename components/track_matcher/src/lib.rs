@@ -1,4 +1,4 @@
-use music_primitives::ContentHash;
+use music_primitives::{ContentHash, MatchTier};
 
 /// Metadata from an external source (Rekordbox, Serato, etc.)
 #[derive(Debug, Clone, PartialEq)]
@@ -20,17 +20,32 @@ pub enum MatchConfidence {
     /// "artist title" is the same word sequence on both sides, split at a different place
     /// or a file name for a title, and both durations agree (ADR-047 amendment).
     WordsDuration,
+    /// The library already has this very file (found by hashing it, not by its metadata):
+    /// definitive, and the metadata ladder is not asked (ADR-057 decision 4).
+    SameFile(MatchTier),
+}
+
+/// The word for how the library recognised a file, as `same file (<word>)` says it.
+fn tier_word(tier: MatchTier) -> &'static str {
+    match tier {
+        MatchTier::Content => "content",
+        MatchTier::EncodedFrom => "converted",
+        MatchTier::Audio => "audio",
+        MatchTier::Pcm => "pcm",
+    }
 }
 
 impl std::fmt::Display for MatchConfidence {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
+        let text = match self {
+            Self::SameFile(tier) => return write!(f, "same file ({})", tier_word(*tier)),
             Self::Isrc => "matched by ISRC",
             Self::ArtistTitleDuration => "matched by artist+title and duration",
             Self::ArtistTitleOnly => "matched by artist+title",
             Self::TitleDuration => "matched by title and duration",
             Self::WordsDuration => "matched by artist+title words and duration",
-        })
+        };
+        f.write_str(text)
     }
 }
 
@@ -1160,6 +1175,18 @@ mod tests {
             ),
         ] {
             assert_eq!(confidence.to_string(), text);
+        }
+    }
+
+    #[test]
+    fn a_same_file_match_names_the_tier_that_found_it() {
+        for (tier, text) in [
+            (MatchTier::Content, "same file (content)"),
+            (MatchTier::EncodedFrom, "same file (converted)"),
+            (MatchTier::Audio, "same file (audio)"),
+            (MatchTier::Pcm, "same file (pcm)"),
+        ] {
+            assert_eq!(MatchConfidence::SameFile(tier).to_string(), text);
         }
     }
 
