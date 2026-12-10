@@ -14,7 +14,7 @@ import { h, store, onView } from "./core.js";
 import { sortTracks } from "./logic.js";
 import { pagedList, emptyNote, setRove, rowFocus, rowRove, rowsOfKey, STEP } from "./lists.js";
 import { narrowedView, matchSet, setSort, searchFailedNote, FILTERS_EMPTY_NOTE } from "./narrow.js";
-import { columnsFor, gridTemplate, visibleColumns, actionsPxFor, tradeWidths, tradePartner, resetWidth, parseWidths, serializeWidths, widthsKey, ariaSort, dropIndex, dropEdge, stepTarget, moveTargets, isCompact, ICONS_PX, MAX_PX } from "./trackListLogic.js";
+import { columnsFor, gridTemplate, visibleColumns, actionsPxFor, tradeWidths, tradePartner, resetWidth, parseWidths, serializeWidths, widthsKey, ariaSort, dropIndex, dropEdge, stepTarget, moveTargets, isCompact, MAX_PX } from "./trackListLogic.js";
 
 /** localStorage that never throws (private mode, quota): a width that cannot be kept is just not kept. */
 const browserStorage = {
@@ -186,12 +186,10 @@ export function trackList(container, rows, o = {}) {
     const px = wrap.clientWidth;
     lastW = px;
     const compact = isCompact(px);
-    const icons = px > 0 && px < ICONS_PX;
-    const opts = { handle: !!reorder, actionsPx: actionsPxFor(listId) };
+    const opts = { handle: !!reorder, actionsPx: actionsPxFor(!!o.end) };
     const shown = compact || !px ? all : visibleColumns(all, px, widths, opts);
     shownCols = shown;
     wrap.classList.toggle("compact", compact);
-    wrap.classList.toggle("icons", icons);
     const now = new Set(all.filter((c) => !shown.includes(c)).map((c) => c.id));
     if (now.size !== hidden.size || [...now].some((id) => !hidden.has(id))) {
       hidden = now;
