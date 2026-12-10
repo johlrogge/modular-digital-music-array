@@ -3,8 +3,10 @@
 //!
 //! An input stage (a rekordbox XML file, a rekordbox USB stick) hands over a
 //! [`Collection`]: the playlists, the match result of each track, and how the input
-//! states its facts ([`ImportInput`]). [`apply_import`] does everything after matching:
-//! summary, report, playlists, enrichment ([`EnrichReport`]) and energy ([`EnergySync`]).
+//! states its facts ([`ImportInput`]). [`import_collection`] does everything after matching:
+//! summary, report, playlists, enrichment and energy ([`EnergySync`]), and returns what it
+//! did as data (`rekordbox_import_report::ImportReport`). [`words`] is the one wording of
+//! that data; [`apply_import`] is `import_collection` followed by printing those lines.
 //!
 //! - [`stick`]: reading a stick below its canonical root, and resolving its tracks by
 //!   file first, then by the metadata ladder.
@@ -22,11 +24,13 @@ mod report;
 pub mod stick;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
+pub mod words;
 
 pub use apply::{
-    apply_import, apply_resolved, match_tracks, with_metadata_matcher, Collection, ImportOptions,
+    apply_import, apply_resolved, import_collection, match_tracks, no_progress,
+    with_metadata_matcher, Collection, ImportOptions, ImportRun, Phase, Progress,
 };
-pub use energy::{Bases, Conflict, EnergyReport, EnergySync};
+pub use energy::{Bases, EnergyReport, EnergySync};
 pub use precision::ImportInput;
 
 use std::path::PathBuf;

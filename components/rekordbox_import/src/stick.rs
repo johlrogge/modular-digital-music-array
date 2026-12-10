@@ -12,16 +12,17 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use library_ipc_client::{ContentHash, MatchTier};
 use library_scan::{Outcome, Planned};
 use pioneer_import::{read_stick, StickCollection, StickTrack};
+use rekordbox_import_report::{Buckets, SameFile, SkipKind, Skipped, Warning, WarningKind};
 use rekordbox_xml::RekordboxTrack;
 use track_matcher::{MatchConfidence, MatchResult};
 
-use crate::report::who;
+use crate::report::track_ref;
 use crate::ImportError;
 
 /// Where a stick keeps its database, below its root.
@@ -82,12 +83,10 @@ impl StickRoot {
     }
 }
 
-/// The stick at `root`, read; what could not be read is warned about on `err`. Each track's
-/// `location` is its audio file on the stick, as the report names it.
-pub fn read_stick_root(
-    root: &StickRoot,
-    err: &mut dyn Write,
-) -> Result<StickCollection, ImportError> {
+/// The stick at `root`, read. What could not be read is in the collection's `warnings`, for
+/// the host to hand to the import ([`stick_warnings`]). Each track's `location` is its audio
+/// file on the stick, as the report names it.
+pub fn read_stick_root(root: &StickRoot) -> Result<StickCollection, ImportError> {
     let pdb = root.read(EXPORT_PDB).map_err(|error| ImportError::Read {
         path: root.path().join(EXPORT_PDB),
         error,
@@ -97,11 +96,22 @@ pub fn read_stick_root(
             path: root.path().join(EXPORT_PDB),
             error,
         })?;
-    for warning in &collection.warnings {
-        writeln!(err, "warning: {warning}")?;
-    }
     locate_tracks(&mut collection, root.path());
     Ok(collection)
+}
+
+/// The warnings of a stick read, as the report states them (`Resolution::with_warnings_of`).
+pub fn stick_warnings(collection: &StickCollection) -> Vec<Warning> {
+    collection
+        .warnings
+        .iter()
+        .map(|warning| Warning {
+            track: None,
+            kind: WarningKind::StickRead {
+                text: warning.to_string(),
+            },
+        })
+        .collect()
 }
 
 /// Each track's `location`: its audio file on the stick at `root`, as a `file://` URI (the
@@ -124,15 +134,6 @@ pub enum Skip {
     Deleted,
     /// Purged on the node: the audio is gone (or this file stands behind a purged track).
     Purged,
-}
-
-impl Skip {
-    fn describe(self) -> &'static str {
-        match self {
-            Self::Deleted => "deleted on the node",
-            Self::Purged => "purged on the node",
-        }
-    }
 }
 
 /// What the node says about one audio file of the stick.
@@ -213,6 +214,8 @@ pub struct Resolution<'a> {
     skipped: Vec<(&'a RekordboxTrack, Skip)>,
     /// New by hash, and nothing in the library matched by metadata.
     unmatched: usize,
+    /// What the stick reader could not read or left out, as warnings of the report.
+    warnings: Vec<Warning>,
 }
 
 /// Match each track of a stick: by its file when the node knows it, otherwise by
@@ -229,6 +232,7 @@ pub fn resolve<'a>(
         different_file: Vec::new(),
         skipped: Vec::new(),
         unmatched: 0,
+        warnings: Vec::new(),
     };
     for stick_track in tracks {
         let track = &stick_track.track;
@@ -261,75 +265,53 @@ pub fn resolve<'a>(
 }
 
 impl Resolution<'_> {
-    /// What the resolution decided, for stdout.
-    pub fn summary_lines(&self) -> Vec<String> {
-        let mut lines = vec![format!(
-            "Stick: {} tracks",
-            self.results.len() + self.skipped.len()
-        )];
-        for tier in [
-            MatchTier::Content,
-            MatchTier::EncodedFrom,
-            MatchTier::Audio,
-            MatchTier::Pcm,
-        ] {
-            let count = self.same_file.iter().filter(|t| **t == tier).count();
-            if count > 0 {
-                lines.push(format!("  {count} {}", MatchConfidence::SameFile(tier)));
-            }
-        }
-        if !self.different_file.is_empty() {
-            lines.push(format!("  {} {DIFFERENT_FILE}", self.different_file.len()));
-        }
-        for skip in [Skip::Deleted, Skip::Purged] {
-            let count = self.skipped.iter().filter(|(_, s)| *s == skip).count();
-            if count > 0 {
-                lines.push(format!(
-                    "  {count} skipped ({}; not matched, not uploaded)",
-                    skip.describe()
-                ));
-            }
-        }
-        lines
+    /// The same resolution, carrying the warnings of the read of `collection`: they lead the
+    /// report of the import.
+    pub fn with_warnings_of(mut self, collection: &StickCollection) -> Self {
+        self.warnings = stick_warnings(collection);
+        self
     }
 
-    /// The tracks that are skipped or matched to another file, one per line, and how many
-    /// are not in the library at all, for stderr.
-    pub fn detail_lines(&self) -> Vec<String> {
-        let mut lines = Vec::new();
-        if !self.different_file.is_empty() {
-            lines.push(String::new());
-            lines.push(format!("{}:", capitalised(DIFFERENT_FILE)));
-            lines.extend(self.different_file.iter().map(|t| format!("  {}", who(t))));
-        }
-        for skip in [Skip::Deleted, Skip::Purged] {
-            let skipped: Vec<_> = self.skipped.iter().filter(|(_, s)| *s == skip).collect();
-            if !skipped.is_empty() {
-                lines.push(String::new());
-                lines.push(format!("Skipped ({}):", skip.describe()));
-                lines.extend(skipped.iter().map(|(t, _)| format!("  {}", who(t))));
-            }
-        }
-        if self.unmatched > 0 {
-            lines.push(String::new());
-            lines.push(format!(
-                "{} tracks are not in the library; their audio is not imported yet",
-                self.unmatched
-            ));
-        }
-        lines
+    /// The warnings of the read of the stick, if any were handed over.
+    pub fn warnings(&self) -> &[Warning] {
+        &self.warnings
     }
-}
 
-/// How a track found by its metadata, under a file the node does not have, is reported.
-const DIFFERENT_FILE: &str = "matched by metadata (different file)";
-
-fn capitalised(text: &str) -> String {
-    let mut chars = text.chars();
-    chars
-        .next()
-        .map(|first| first.to_uppercase().chain(chars).collect())
-        .unwrap_or_default()
+    /// What the resolution decided, as data (`words::bucket_summary` and
+    /// `words::bucket_detail` say it).
+    pub fn buckets(&self) -> Buckets {
+        Buckets {
+            total: self.results.len() + self.skipped.len(),
+            same_file: [
+                MatchTier::Content,
+                MatchTier::EncodedFrom,
+                MatchTier::Audio,
+                MatchTier::Pcm,
+            ]
+            .into_iter()
+            .filter_map(|tier| {
+                let count = self.same_file.iter().filter(|t| **t == tier).count();
+                (count > 0).then(|| SameFile {
+                    tier: MatchConfidence::SameFile(tier).to_string(),
+                    count,
+                })
+            })
+            .collect(),
+            different_file: self.different_file.iter().map(|t| track_ref(t)).collect(),
+            skipped: self
+                .skipped
+                .iter()
+                .map(|(track, skip)| Skipped {
+                    track: track_ref(track),
+                    why: match skip {
+                        Skip::Deleted => SkipKind::Deleted,
+                        Skip::Purged => SkipKind::Purged,
+                    },
+                })
+                .collect(),
+            not_in_library: self.unmatched,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -557,7 +539,7 @@ mod tests {
         assert_eq!(resolution.results.len(), 4);
 
         assert_eq!(
-            resolution.summary_lines(),
+            crate::words::bucket_summary(&resolution.buckets()),
             [
                 "Stick: 7 tracks",
                 "  1 same file (content)",
@@ -567,7 +549,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            resolution.detail_lines(),
+            crate::words::bucket_detail(&resolution.buckets()),
             [
                 "",
                 "Matched by metadata (different file):",
@@ -593,7 +575,7 @@ mod tests {
         });
         assert_eq!(resolution.results.len(), 1);
         assert_eq!(
-            resolution.summary_lines(),
+            crate::words::bucket_summary(&resolution.buckets()),
             ["Stick: 1 tracks"],
             "not hashed, so not known to be another file"
         );

@@ -17,6 +17,7 @@ mdma-client = { workspace = true }
 music-facts = { workspace = true }
 pioneer-import = { workspace = true }
 playlist-import = { workspace = true }
+rekordbox-import-report = { workspace = true }
 rekordbox-roundtrip = { workspace = true }
 rekordbox-xml = { workspace = true }
 serde = { workspace = true }

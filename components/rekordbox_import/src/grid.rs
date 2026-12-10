@@ -4,6 +4,7 @@
 use crate::precision::Precision;
 use library_ipc_client::ContentHash;
 use music_facts::BeatGrid;
+use rekordbox_import_report::ChangeWhy;
 
 /// What enrich does about the beat grid at one matched rekordbox track.
 #[derive(Debug, PartialEq)]
@@ -51,8 +52,6 @@ pub(crate) enum GridCase {
     /// MDMA's grid and rekordbox's both differ from the last import's: a conflict.
     /// Rekordbox's is taken; MDMA's old value stays in the fact log.
     EditedInBoth,
-    /// MDMA's grid was edited in MDMA; rekordbox's is what the last import wrote.
-    EditedInMdma,
 }
 
 /// What the three-way rule decides for one library track.
@@ -115,9 +114,9 @@ pub(crate) fn last_import_grid(_hash: &ContentHash) -> Option<BeatGrid> {
     None
 }
 
-/// `first beat 156 ms, 128.00 bpm, 4/bar`: a grid as a change line shows it, without
-/// the method (the "why" of the line says where it comes from).
-fn describe(grid: &BeatGrid) -> String {
+/// `first beat 156 ms, 128.00 bpm, 4/bar`: a grid as a change shows it, without the
+/// method (the change's `why` says where it comes from, its `via` how it was obtained).
+pub(crate) fn describe(grid: &BeatGrid) -> String {
     BeatGrid {
         method: None,
         ..*grid
@@ -125,50 +124,33 @@ fn describe(grid: &BeatGrid) -> String {
     .to_string()
 }
 
-/// The line the import report gives for a grid it changes (or, with an MDMA edit,
-/// keeps): `Artist - Title: old -> new (why)`.
-pub(crate) fn describe_grid_change(
-    who: &str,
-    case: GridCase,
-    mdma: Option<&BeatGrid>,
-    rekordbox: &BeatGrid,
-) -> String {
-    let old = mdma.map_or_else(|| "no grid".to_string(), describe);
-    let new = describe(rekordbox);
-    match case {
-        GridCase::New => format!("{who}: {old} \u{2192} {new} (no grid in MDMA)"),
-        GridCase::EditedInRekordbox => {
-            format!("{who}: {old} \u{2192} {new} (edited in rekordbox)")
+impl GridCase {
+    /// The case as the report states it.
+    pub(crate) fn why(self) -> ChangeWhy {
+        match self {
+            Self::New => ChangeWhy::NoGrid,
+            Self::EditedInRekordbox => ChangeWhy::EditedInRekordbox,
+            Self::NoEarlierImport => ChangeWhy::SourceOfTruth,
+            Self::EditedInBoth => ChangeWhy::EditedInBoth,
         }
-        GridCase::NoEarlierImport => {
-            format!("{who}: {old} \u{2192} {new} (rekordbox is the source of truth)")
-        }
-        GridCase::EditedInBoth => format!(
-            "conflict: {who}: edited in both since the last import; rekordbox has {new}, \
-             MDMA has {old}; rekordbox's is taken, MDMA's edit is replaced (it stays in the \
-             fact log)"
-        ),
-        GridCase::EditedInMdma => format!(
-            "{who}: edited in MDMA after the last import; will be exported to rekordbox \
-             (MDMA has {old}, rekordbox has {new})"
-        ),
     }
 }
 
 /// The grid decision for one library track, taken the first time one of its
-/// rekordbox copies is visited (`decided` remembers which have been), so the grid is
-/// written, retracted or reported once however many copies there are. `base` is the
-/// grid the last rekordbox import wrote, when known (see [`decide_grid`]).
-pub(crate) fn plan_grid_action<'a>(
-    decided: &mut std::collections::HashSet<&'a ContentHash>,
-    hash: &'a ContentHash,
+/// rekordbox copies is visited (`decided` remembers which have been, by the library's
+/// own hash of the track), so the grid is written, retracted or reported once however many
+/// copies there are. `base` is the grid the last rekordbox import wrote, when known (see
+/// [`decide_grid`]).
+pub(crate) fn plan_grid_action(
+    decided: &mut std::collections::HashSet<ContentHash>,
+    hash: &ContentHash,
     choice: &crate::report::GridChoice<'_>,
     base: Option<&BeatGrid>,
     current: Option<&BeatGrid>,
     precision: Precision,
 ) -> GridAction {
     use crate::report::GridChoice;
-    if !decided.insert(hash) {
+    if !decided.insert(hash.clone()) {
         return GridAction::Nothing;
     }
     match choice {
@@ -201,6 +183,7 @@ mod tests {
     use library_ipc_client::ContentHash;
     use music_facts::BeatGrid;
     use pretty_assertions::assert_eq;
+    use rekordbox_import_report::ChangeWhy;
 
     // ── beat grid re-import ──────────────────────────────────────────────────────
 
@@ -451,16 +434,6 @@ mod tests {
                 rekordbox: grid_value(156)
             }
         );
-        let line = super::describe_grid_change(
-            "A - T",
-            GridCase::EditedInMdma,
-            Some(&grid_info(300)),
-            &grid_value(156),
-        );
-        assert!(
-            line.contains("edited in MDMA after the last import; will be exported to rekordbox"),
-            "{line}"
-        );
     }
 
     /// Case 3: both changed since the last import: a conflict, rekordbox wins, said so.
@@ -470,19 +443,7 @@ mod tests {
             decide(Some(156), Some(300), 0),
             GridDecision::Take(GridCase::EditedInBoth)
         );
-        let line = super::describe_grid_change(
-            "A - T",
-            GridCase::EditedInBoth,
-            Some(&grid_info(300)),
-            &grid_value(0),
-        );
-        assert!(
-            line.starts_with("conflict: A - T: edited in both since the last import"),
-            "{line}"
-        );
-        assert!(line.contains("rekordbox has first beat 0 ms"), "{line}");
-        assert!(line.contains("MDMA has first beat 300 ms"), "{line}");
-        assert!(line.contains("fact log"), "{line}");
+        assert_eq!(GridCase::EditedInBoth.why(), ChangeWhy::EditedInBoth);
     }
 
     /// Case 4: nothing edited in MDMA (no rekordbox-origin grid yet: the old August
@@ -496,17 +457,10 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_grid_is_listed_old_to_new_with_first_beat_and_bpm() {
-        let line = super::describe_grid_change(
-            "Public Enemy - Fight",
-            GridCase::NoEarlierImport,
-            Some(&grid_info(156)),
-            &grid_value(0),
-        );
+    fn a_grid_is_described_by_first_beat_and_bpm_without_its_method() {
         assert_eq!(
-            line,
-            "Public Enemy - Fight: first beat 156 ms, 120.00 bpm, 4/bar \u{2192} first beat \
-             0 ms, 120.00 bpm, 4/bar (rekordbox is the source of truth)"
+            super::describe(&stick_info(156)),
+            "first beat 156 ms, 120.00 bpm, 4/bar"
         );
     }
 

@@ -8833,6 +8833,7 @@ dependencies = [
  "pioneer-import",
  "playlist-import",
  "pretty_assertions",
+ "rekordbox-import-report",
  "rekordbox-roundtrip",
  "rekordbox-xml",
  "rstest",
@@ -8841,6 +8842,15 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "track-matcher",
+]
+
+[[package]]
+name = "rekordbox-import-report"
+version = "0.59.2"
+dependencies = [
+ "pretty_assertions",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

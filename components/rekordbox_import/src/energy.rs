@@ -6,12 +6,12 @@
 //! (`rekordbox_roundtrip::decide`). Where the bases are kept between runs is the caller's.
 
 use std::collections::HashMap;
-use std::io::Write;
 
-use library_ipc_client::{
-    ClientError, ContentHash, EnergyLevel, FactSource, MusicValue, TrackInfo,
-};
+use library_ipc_client::{ClientError, ContentHash, FactSource, MusicValue, TrackInfo};
 use mdma_client::LibraryBackend;
+use rekordbox_import_report::{
+    Change, ChangeAction, EnergyConflict, EnergyTally, ValueKind, Warning, WarningKind,
+};
 use rekordbox_roundtrip::{decide, Decision, Stars};
 use rekordbox_xml::RekordboxTrack;
 use serde::{Deserialize, Serialize};
@@ -41,52 +41,23 @@ impl Bases {
     }
 }
 
-/// A track whose energy was left alone though Rekordbox changed its rating.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Conflict {
-    /// `Artist - Title`.
-    pub track: String,
-    pub ours: EnergyLevel,
-    pub theirs: Stars,
-}
-
-impl Conflict {
-    /// `  Artist - Title: kept MDMA 7 (4★), rekordbox has 2★`
-    pub fn line(&self) -> String {
-        let stars = Stars::from_energy(Some(self.ours));
-        format!(
-            "  {}: kept MDMA {} ({stars}), rekordbox has {}",
-            self.track, self.ours, self.theirs
-        )
-    }
-}
-
 /// What an import did, or with `--dry-run` would do, to the energy of the matched tracks.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct EnergyReport {
-    pub applied: usize,
-    pub cleared: usize,
-    pub kept_local: usize,
-    pub unchanged: usize,
-    /// Tracks the library would not answer for or accept: nothing was done to them.
-    pub failed: usize,
-    pub conflicts: Vec<Conflict>,
-    /// `Would ...` lines of a dry run.
-    pub would: Vec<String>,
+    /// What was done to the tracks; `failed` counts the tracks the library would not answer
+    /// for or accept: nothing was done to them.
+    pub tally: EnergyTally,
+    /// Tracks whose energy was left alone though rekordbox changed its rating.
+    pub conflicts: Vec<EnergyConflict>,
+    /// The energy written or cleared (with a dry run, that would be), per track.
+    pub changes: Vec<Change>,
+    pub warnings: Vec<Warning>,
 }
 
 impl EnergyReport {
     /// The one line for stdout.
     pub fn summary(&self, dry_run: bool) -> String {
-        let (apply, clear) = if dry_run {
-            ("would apply", "would clear")
-        } else {
-            ("applied", "cleared")
-        };
-        format!(
-            "Energy: {apply} {}, {clear} {}, kept local {} (conflict), unchanged {}, failed {}",
-            self.applied, self.cleared, self.kept_local, self.unchanged, self.failed
-        )
+        crate::words::energy_summary(&self.tally, dry_run)
     }
 }
 
@@ -105,6 +76,11 @@ pub struct EnergySync {
     bases: Bases,
     dry_run: bool,
     report: EnergyReport,
+    /// The library tracks merged so far: a track is merged once, however many rekordbox
+    /// copies matched it (the hash is the library's own, see `canonical_results`).
+    seen: std::collections::HashSet<ContentHash>,
+    /// Library tracks whose rekordbox copies rate it differently: left alone, reported.
+    disputed: std::collections::HashSet<ContentHash>,
 }
 
 impl EnergySync {
@@ -113,12 +89,49 @@ impl EnergySync {
             bases,
             dry_run,
             report: EnergyReport::default(),
+            seen: Default::default(),
+            disputed: Default::default(),
         }
     }
 
+    /// Tell the merge which rekordbox tracks matched which library tracks, before any
+    /// `track`: a library track whose copies rate it differently has no one rating to merge,
+    /// so it is a conflict and its energy is left as it is.
+    pub fn note_copies<'t>(
+        &mut self,
+        copies: impl IntoIterator<Item = (&'t RekordboxTrack, &'t ContentHash)>,
+    ) {
+        let mut first: HashMap<&ContentHash, Stars> = HashMap::new();
+        for (track, hash) in copies {
+            let theirs = Stars::from_rating(track.rating);
+            match first.get(hash) {
+                None => {
+                    first.insert(hash, theirs);
+                }
+                Some(earlier) if *earlier == theirs => {}
+                Some(earlier) => {
+                    if self.disputed.insert(hash.clone()) {
+                        self.report.conflicts.push(EnergyConflict {
+                            track: crate::report::track_ref(track),
+                            ours: None,
+                            ours_stars: earlier.to_string(),
+                            theirs: theirs.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// The warnings so far, taken: a caller that interleaves them with others asks after
+    /// each track. What it does not take stays in the [`EnergyReport`].
+    pub fn take_warnings(&mut self) -> Vec<Warning> {
+        std::mem::take(&mut self.report.warnings)
+    }
+
     /// Merge the rating of one matched track. `shown` is the track as the library has
-    /// it, which the caller already fetched; the error when it could not be. Warnings go
-    /// to `err`.
+    /// it, which the caller already fetched; the error when it could not be. What goes
+    /// wrong is a warning in the report.
     pub fn track(
         &mut self,
         library: &LibraryBackend,
@@ -126,17 +139,29 @@ impl EnergySync {
         rb_track: &RekordboxTrack,
         hash: &ContentHash,
         shown: Result<&TrackInfo, &ClientError>,
-        err: &mut dyn Write,
     ) {
-        let who = crate::report::who(rb_track);
+        // Once per library track: a later copy of it finds what the first one did.
+        if !self.seen.insert(hash.clone()) {
+            if !self.disputed.contains(hash) {
+                self.report.tally.unchanged += 1;
+            }
+            return;
+        }
+        if self.disputed.contains(hash) {
+            self.report.tally.kept_local += 1;
+            return;
+        }
+        let who = crate::report::track_ref(rb_track);
         let shown = match shown {
             Ok(track) => track.energy,
             Err(e) => {
-                let _ = writeln!(
-                    err,
-                    "Failed to read {who} from the library: {e}; its energy was not merged"
-                );
-                self.report.failed += 1;
+                self.report.warnings.push(Warning {
+                    track: Some(who),
+                    kind: WarningKind::EnergyReadFailed {
+                        error: e.to_string(),
+                    },
+                });
+                self.report.tally.failed += 1;
                 return;
             }
         };
@@ -150,17 +175,26 @@ impl EnergySync {
         let version = source.version.as_str();
         let theirs = Stars::from_rating(rb_track.rating);
         let ours = Stars::from_energy(shown);
+        let change = |action, new: Option<String>| Change::Value {
+            track: who.clone(),
+            entity: hash.as_str().to_string(),
+            kind: ValueKind::Energy,
+            action,
+            old: shown.map(|energy| energy.to_string()),
+            new,
+        };
         let outcome = match (decide(bases.base(hash), theirs, ours), shown) {
             (Decision::Keep | Decision::Converged, _) => {
-                report.unchanged += 1;
+                report.tally.unchanged += 1;
                 Ok(())
             }
             (Decision::Conflict, Some(ours)) => {
-                report.kept_local += 1;
-                report.conflicts.push(Conflict {
+                report.tally.kept_local += 1;
+                report.conflicts.push(EnergyConflict {
                     track: who.clone(),
-                    ours,
-                    theirs,
+                    ours: Some(ours.value()),
+                    ours_stars: Stars::from_energy(Some(ours)).to_string(),
+                    theirs: theirs.to_string(),
                 });
                 Ok(())
             }
@@ -169,31 +203,44 @@ impl EnergySync {
             }
             (Decision::Take(stars), _) => match stars.to_energy() {
                 None if dry_run => {
-                    report.cleared += 1;
-                    report.would.push(format!("Would clear energy for {who}"));
+                    report.tally.cleared += 1;
+                    report.changes.push(change(ChangeAction::Retract, None));
                     Ok(())
                 }
-                None => library
-                    .retract_energy(hash, version)
-                    .map(|_| report.cleared += 1),
+                None => library.retract_energy(hash, version).map(|_| {
+                    report.tally.cleared += 1;
+                    report.changes.push(change(ChangeAction::Retract, None));
+                }),
                 Some(energy) if dry_run => {
-                    report.applied += 1;
-                    report
-                        .would
-                        .push(format!("Would apply energy {energy} ({stars}) for {who}"));
+                    report.tally.applied += 1;
+                    report.changes.push(change(
+                        ChangeAction::Write,
+                        Some(format!("{energy} ({stars})")),
+                    ));
                     Ok(())
                 }
                 Some(energy) => library
                     .write_fact_as(hash, MusicValue::Energy(energy), source)
-                    .map(|()| report.applied += 1),
+                    .map(|()| {
+                        report.tally.applied += 1;
+                        report.changes.push(change(
+                            ChangeAction::Write,
+                            Some(format!("{energy} ({stars})")),
+                        ));
+                    }),
             },
         };
         match outcome {
             Ok(()) if !dry_run => bases.set_base(hash, theirs),
             Ok(()) => {}
             Err(e) => {
-                let _ = writeln!(err, "Failed to write the energy of {who}: {e}");
-                report.failed += 1;
+                report.warnings.push(Warning {
+                    track: Some(who),
+                    kind: WarningKind::EnergyWriteFailed {
+                        error: e.to_string(),
+                    },
+                });
+                report.tally.failed += 1;
             }
         }
     }
@@ -231,7 +278,6 @@ mod tests {
                 &rb(&format!("Track {c}"), *rating),
                 &hash(*c),
                 shown.as_ref(),
-                &mut std::io::sink(),
             );
         }
         let (report, kept) = sync.finish();
@@ -249,7 +295,11 @@ mod tests {
         let mut bases = Bases::unrecorded();
         let report = import(&lib, &mut bases, &[('a', 204)], false);
         assert_eq!(
-            (report.applied, report.cleared, report.unchanged),
+            (
+                report.tally.applied,
+                report.tally.cleared,
+                report.tally.unchanged
+            ),
             (1, 0, 0)
         );
         assert_eq!(lib.energy('a'), Some(level(8)));
@@ -281,7 +331,7 @@ mod tests {
         bases.set_base(&hash('a'), stars(3));
 
         let report = import(&lib, &mut bases, &[('a', 0)], false);
-        assert_eq!((report.applied, report.cleared), (0, 1));
+        assert_eq!((report.tally.applied, report.tally.cleared), (0, 1));
         assert_eq!(lib.energy('a'), None, "nothing resurfaces");
         // Retracted from every source that writes energy.
         let retracted_by: Vec<FactSource> = lib
@@ -303,7 +353,7 @@ mod tests {
         let lib = FakeLibrary::with(&[('a', Some(7))]);
         let mut bases = Bases::unrecorded();
         let report = import(&lib, &mut bases, &[('a', 204)], false);
-        assert_eq!((report.applied, report.unchanged), (0, 1));
+        assert_eq!((report.tally.applied, report.tally.unchanged), (0, 1));
         assert!(lib.writes().is_empty());
         assert_eq!(lib.energy('a'), Some(level(7)), "7 is not rounded to 8");
     }
@@ -314,7 +364,7 @@ mod tests {
         let mut bases = Bases::unrecorded();
         bases.set_base(&hash('a'), stars(2));
         let report = import(&lib, &mut bases, &[('a', 102)], false);
-        assert_eq!((report.unchanged, report.kept_local), (1, 0));
+        assert_eq!((report.tally.unchanged, report.tally.kept_local), (1, 0));
         assert!(report.conflicts.is_empty());
         assert!(lib.writes().is_empty());
     }
@@ -327,10 +377,10 @@ mod tests {
 
         // Rekordbox went 1 to 2 stars; the user had 7 (4 stars).
         let first = import(&lib, &mut bases, &[('a', 102)], false);
-        assert_eq!(first.kept_local, 1);
+        assert_eq!(first.tally.kept_local, 1);
         assert_eq!(first.conflicts.len(), 1);
         assert_eq!(
-            first.conflicts[0].line(),
+            crate::words::energy_conflict_line(&first.conflicts[0]),
             "  Artist - Track a: kept MDMA 7 (4★), rekordbox has 2★"
         );
         assert!(lib.writes().is_empty(), "local wins");
@@ -339,7 +389,7 @@ mod tests {
         // The base moved on to what Rekordbox has, so the next import is quiet.
         let second = import(&lib, &mut bases, &[('a', 102)], false);
         assert!(second.conflicts.is_empty());
-        assert_eq!((second.kept_local, second.unchanged), (0, 1));
+        assert_eq!((second.tally.kept_local, second.tally.unchanged), (0, 1));
     }
 
     #[test]
@@ -348,12 +398,16 @@ mod tests {
         let mut bases = Bases::unrecorded();
         let ratings = [('a', 153), ('b', 0)];
         let first = import(&lib, &mut bases, &ratings, false);
-        assert_eq!(first.applied, 1);
+        assert_eq!(first.tally.applied, 1);
         let writes_after_first = lib.writes().len();
 
         let second = import(&lib, &mut bases, &ratings, false);
         assert_eq!(
-            (second.applied, second.cleared, second.unchanged),
+            (
+                second.tally.applied,
+                second.tally.cleared,
+                second.tally.unchanged
+            ),
             (0, 0, 2)
         );
         assert_eq!(lib.writes().len(), writes_after_first);
@@ -365,8 +419,76 @@ mod tests {
         let mut bases = Bases::unrecorded();
         bases.set_base(&hash('a'), stars(2));
         let report = import(&lib, &mut bases, &[('a', 255)], false);
-        assert_eq!(report.applied, 1);
+        assert_eq!(report.tally.applied, 1);
         assert_eq!(lib.energy('a'), Some(level(10)));
+    }
+
+    // ── copies and failures ──────────────────────────────────────────────────
+
+    #[test]
+    fn a_track_the_library_cannot_give_is_a_failure_with_a_warning() {
+        let lib = FakeLibrary::with(&[('a', None)]);
+        let mut bases = Bases::unrecorded();
+        let report = import(&lib, &mut bases, &[('a', 204), ('z', 204)], false);
+        assert_eq!((report.tally.applied, report.tally.failed), (1, 1));
+        assert_eq!(report.warnings.len(), 1);
+        assert!(matches!(
+            report.warnings[0].kind,
+            WarningKind::EnergyReadFailed { .. }
+        ));
+        assert_eq!(bases.base(&hash('z')), Stars::NONE, "no base for it");
+    }
+
+    #[test]
+    fn copies_of_a_track_are_merged_once_and_warnings_are_taken_when_asked() {
+        let lib = FakeLibrary::with(&[('a', None)]);
+        let mut sync = EnergySync::new(Bases::unrecorded(), false);
+        let copies = [rb("One", 204), rb("Two", 204)];
+        let a = hash('a');
+        sync.note_copies(copies.iter().map(|t| (t, &a)));
+        for copy in &copies {
+            let shown = lib.backend.get_track(&hash('a'));
+            sync.track(
+                &lib.backend,
+                &rekordbox_source("any"),
+                copy,
+                &hash('a'),
+                shown.as_ref(),
+            );
+        }
+        assert!(sync.take_warnings().is_empty());
+        let (report, _) = sync.finish();
+        assert_eq!((report.tally.applied, report.tally.unchanged), (1, 1));
+        assert!(report.conflicts.is_empty());
+    }
+
+    #[test]
+    fn copies_that_rate_a_track_differently_are_one_conflict_and_no_write() {
+        let lib = FakeLibrary::with(&[('a', None)]);
+        let mut sync = EnergySync::new(Bases::unrecorded(), false);
+        let copies = [rb("One", 204), rb("Two", 102), rb("Three", 51)];
+        let a = hash('a');
+        sync.note_copies(copies.iter().map(|t| (t, &a)));
+        for copy in &copies {
+            let shown = lib.backend.get_track(&hash('a'));
+            sync.track(
+                &lib.backend,
+                &rekordbox_source("any"),
+                copy,
+                &hash('a'),
+                shown.as_ref(),
+            );
+        }
+        let (report, bases) = sync.finish();
+        assert_eq!((report.tally.applied, report.tally.kept_local), (0, 1));
+        assert_eq!(
+            report.conflicts.len(),
+            1,
+            "once, however many copies differ"
+        );
+        assert_eq!(report.conflicts[0].ours, None);
+        assert!(lib.writes().is_empty());
+        assert_eq!(bases.unwrap().base(&hash('a')), Stars::NONE);
     }
 
     // ── reporting ────────────────────────────────────────────────────────────
@@ -374,10 +496,13 @@ mod tests {
     #[test]
     fn the_summary_is_one_line_with_the_counts() {
         let report = EnergyReport {
-            applied: 12,
-            cleared: 1,
-            kept_local: 3,
-            unchanged: 240,
+            tally: EnergyTally {
+                applied: 12,
+                cleared: 1,
+                kept_local: 3,
+                unchanged: 240,
+                failed: 0,
+            },
             ..EnergyReport::default()
         };
         assert_eq!(

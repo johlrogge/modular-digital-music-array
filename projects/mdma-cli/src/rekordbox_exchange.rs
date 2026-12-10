@@ -179,7 +179,6 @@ mod tests {
                 &rb(&format!("Track {c}"), *rating),
                 &hash(*c),
                 shown.as_ref(),
-                &mut std::io::sink(),
             );
         }
         let (report, bases) = sync.finish();
@@ -205,9 +204,12 @@ mod tests {
         let before = std::fs::read_to_string(&path).unwrap();
 
         let report = import(&lib, &path, &[('a', 204), ('b', 0)], true);
-        assert_eq!((report.applied, report.cleared), (1, 1));
-        assert_eq!(report.would.len(), 2);
-        assert!(report.would.iter().all(|line| line.contains("Would")));
+        assert_eq!((report.tally.applied, report.tally.cleared), (1, 1));
+        assert_eq!(report.changes.len(), 2);
+        assert!(report
+            .changes
+            .iter()
+            .all(|change| change.track().who.starts_with("Artist - Track")));
         assert!(lib.writes().is_empty());
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
@@ -297,7 +299,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = state_in(&dir);
         let report = import(&lib, &path, &[('a', 204), ('z', 204)], false);
-        assert_eq!((report.applied, report.failed), (1, 1));
+        assert_eq!((report.tally.applied, report.tally.failed), (1, 1));
         assert!(report.summary(false).ends_with(", failed 1"));
         let saved = Exchange::load(&path, "node.local").unwrap();
         assert_eq!(saved.base(&hash('a')), stars(4));
