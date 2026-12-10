@@ -80,6 +80,36 @@ export interface ApiPlaylistEntry {
   reason_kind?: string;
 }
 
+/** A relative dimension that does not filter (library.rs ApiDropped). */
+export interface ApiDropped {
+  dimension: "bpm" | "key";
+  /** "no_bpm", "no_key" or "no_reference_tracks". */
+  reason: "no_bpm" | "no_key" | "no_reference_tracks";
+  /** The neighbour lacking the value, as the browser sent it in `near` (a playlist line that did not resolve is "unresolved:<token>"); null for no_reference_tracks. */
+  track: string | null;
+}
+
+/** What the relative filters of GET /api/library/match resolved to (library.rs ApiResolved). */
+export interface ApiResolved {
+  /** The BPM window as parse_bpm_query reads it ("126.505+-5"); null when not asked for or dropped. */
+  bpm: string | null;
+  /** The key query as parse_key_query reads it ("8A+-1&9A+-1"); null when not asked for or dropped. */
+  key: string | null;
+  dropped: ApiDropped[];
+}
+
+/** GET /api/library/match (library.rs LibraryMatch). */
+export interface ApiLibraryMatch {
+  /** Null when `everything`. */
+  tracks: string[] | null;
+  /** True (else omitted): every relative filter was dropped and nothing else narrows, so every track matches. */
+  everything?: boolean;
+  filter_tracks: string[] | null;
+  playlists: string[] | null;
+  /** Present exactly when the request had `near`. */
+  resolved?: ApiResolved;
+}
+
 /** GET /bandcamp/status. */
 export interface BandcampStatus {
   connected?: boolean;

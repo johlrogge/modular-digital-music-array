@@ -34,6 +34,8 @@ import { trackTitle, placeholderTrack, editOutcome, insertedCount, addedAndSkipp
 import { endCursor, followFocus, escapeCursor, markerFor, gapOf, clampCursor, stepCursor, advance, insertOps, insertedVisible, travelHistory, cursorStatus } from "./cursorLogic.js";
 import { emptyNote, rowStep, setRove } from "./lists.js";
 import { narrowedTracks } from "./trackList.js";
+import { WORKBENCH_LIB_KEY, filtersOf, matchRelative } from "./narrow.js";
+import { nearHashes, nearKey, shouldRequery, sidesOf, emptyHint } from "./relativeLogic.js";
 import { reorderAllowed } from "./trackListLogic.js";
 import { NO_MUSIC, NONE, backLink } from "./collections.js";
 import { conflictCurrent, failure } from "./errors.js";
@@ -41,7 +43,7 @@ import { lifetime } from "./poll.js";
 import { load, notes, rowsOf, PLAYLIST_ROW } from "./playlist.js";
 import { timeline } from "./timeline.js";
 
-const LIB_KEY = "workbench-lib";
+const LIB_KEY = WORKBENCH_LIB_KEY;
 const PL_KEY = "workbench-pl";
 /** Add `keys` to the row's aria-keyshortcuts (lists.js gave it the row navigation keys). */
 const addKeys = (row, keys) => row.setAttribute("aria-keyshortcuts", [row.getAttribute("aria-keyshortcuts"), keys].filter(Boolean).join(" "));
@@ -113,7 +115,21 @@ function viewWorkbench(root, params) {
   const setCursor = (next, announce = false) => {
     cursor = next;
     paintCursor(announce);
+    syncLibrary();
   };
+
+  // Relative filters (ADR-062 section 3): the library pane asks with the neighbours of the cursor, in the
+  // full playlist. `askedNear` is what it last asked with; when the cursor moves or the playlist changes
+  // to other neighbours, it asks again (debounced, and a slower earlier answer is dropped: narrowedView).
+  let askedNear = null;
+  const gap = () => gapOf(cursor, snap.entries.length);
+  const lookup = (text, f) => {
+    askedNear = nearKey(snap.entries, gap());
+    return matchRelative(text, f, nearHashes(snap.entries, gap()));
+  };
+  function syncLibrary() {
+    if (libPane && snap && shouldRequery(filtersOf(LIB_KEY), snap.entries, gap(), askedNear)) libPane.refreshSoon({ keep: true });
+  }
 
   /** Make the drawn playlist row at full index `at` the list's Tab stop, so tabbing back does not move the cursor. */
   const roveTo = (at) => {
@@ -172,6 +188,7 @@ function viewWorkbench(root, params) {
     await plPane.refresh({ keep: true });
     if (at !== null) focusRow(at);
     paintCursor();
+    syncLibrary(); // the neighbours may be other tracks now
   }
 
   /**
@@ -341,6 +358,10 @@ function viewWorkbench(root, params) {
       placeholder: "Search the library",
       tracks: catalogue,
       order: "global",
+      fetch: lookup,
+      setOf: (data) => (data instanceof Set ? data : data.tracks),
+      relative: { sides: () => sidesOf(snap.entries, gap()) },
+      filtersHint: (state, { text, f }) => emptyHint(f, state.data && state.data.resolved, text),
       row: {
         ...previewRow,
         decorate: withTimeline,
