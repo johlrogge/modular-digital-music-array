@@ -165,6 +165,7 @@ mod tests {
                 marker: marker.map(|m| m.parse().unwrap()),
                 suggestion: None,
             },
+            content: None,
             pending: false,
         }
     }

@@ -33,6 +33,7 @@ recorder-import = { workspace = true }
 recording-render = { workspace = true }
 recordings-facts = { workspace = true }
 recordings-protocol = { workspace = true }
+rekordbox-import = { workspace = true }
 removable-media = { workspace = true }
 retry = { workspace = true }
 source-protocol = { workspace = true }

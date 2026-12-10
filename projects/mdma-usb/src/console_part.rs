@@ -35,6 +35,7 @@ fn the_json_the_javascript_tests_use_is_what_the_protocol_writes() {
     round_trips::<DeviceEntry>("device_entry.json");
     round_trips::<DeviceEntry>("device_entry_ejected.json");
     round_trips::<DeviceEntry>("device_entry_no_medium.json");
+    round_trips::<DeviceEntry>("device_entry_rekordbox_stick.json");
     round_trips::<UsbImportStatus>("import_status.json");
     round_trips::<UsbImportStatus>("import_status_planned.json");
     // and the envelopes the console forwards them in

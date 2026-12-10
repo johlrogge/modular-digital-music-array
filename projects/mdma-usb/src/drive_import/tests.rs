@@ -1150,6 +1150,7 @@ fn entry(label: Option<&str>) -> DeviceEntry {
             marker: None,
             suggestion: None,
         },
+        content: None,
         ejected: false,
     }
 }

@@ -430,6 +430,7 @@ mod tests {
                     profile: RecorderProfile::Dr40x,
                 }),
             },
+            content: None,
             ejected: false,
         }
     }

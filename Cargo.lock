@@ -6661,6 +6661,7 @@ dependencies = [
  "recording-render",
  "recordings-facts",
  "recordings-protocol",
+ "rekordbox-import",
  "removable-media",
  "retry",
  "rstest",
