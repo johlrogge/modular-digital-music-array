@@ -57,6 +57,11 @@ Related: ADR-009 §4, ADR-004, ADR-022 §4 (one fold).
 - **Highlighting is the server's.** `GET /api/keys?reach=<key query>` marks each of the 24 keys `included` through `KeyQuery::matches`, so the browser never works the wheel out and the one-matcher rule holds. The plain list is in wheel order (`Key::camelot_wheel`, 1A..12A then 1B..12B) and the sheet shows it as two aligned rows.
 - **Wire semantics.** A new CLI talking to an old node silently gets the old any-path meaning for `8A+-2`, while `d` and `,+7` fail loudly as unparseable; acceptable under redeploy-together.
 
+## Amendment 2026-12-10: BPM as centre ± tolerance, relative filters (ADR-062)
+
+- **The sheet's BPM filter is a centre and a tolerance** (bpm or percent, default ±5 bpm), written as `128+-5` or `128+-2%`; percent is resolved by `library_search::parse_bpm_query`. Ranges stay accepted by the CLI and the API. Saved filters move from `mdma-f.v2` to `mdma-f.v3`: a range `lo..hi` becomes `(lo+hi)/2 ± (hi-lo)/2`, an exact value ± 0, any other form is kept raw and still sent.
+- **In `workbench-lib`, BPM and key can be From cursor:** centreless (`+-5`, `+-2%`, `+-1`, `+-2d`, `+-1,+7`) and resolved on the server from the cursor's neighbours (`near=`), which answers `resolved` for the chips. See ADR-062. The one-matcher rule holds: the browser composes no centred query.
+
 ## Alternatives considered
 
 - Global filters with per-view overrides: two layers of state and a rule for which wins; clearing becomes ambiguous.
