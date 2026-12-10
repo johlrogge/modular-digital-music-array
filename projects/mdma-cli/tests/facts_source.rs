@@ -8,7 +8,10 @@
 
 use std::process::{Command, Output};
 
-use client_facts::test_support::{asserted, nodes_dir, replica_with_lines_at, spawn_lock};
+use client_facts::test_support::{
+    asserted, decline_first_sync, nodes_dir, replica_with_lines_at, spawn_lock,
+};
+use client_facts::{NodeId, Replica};
 
 const BLUE: &str = "sha256:aaaa000000000001";
 const ATOMIC: &str = "sha256:cccc000000000003";
@@ -30,7 +33,7 @@ fn catalog() -> Vec<String> {
 }
 
 /// Runs `mdma` with a replica of the catalog under a cache of its own for every run.
-/// The replica is fresh, so a run spawns no detached sync that would outlive the test.
+/// No run spawns a detached sync that would outlive the test (see `mdma_env`).
 struct Lab {
     _lock: std::sync::MutexGuard<'static, ()>,
 }
@@ -65,7 +68,16 @@ impl Lab {
             .duration_since(std::time::UNIX_EPOCH)
             .expect("after the epoch")
             .as_secs();
-        replica_with_lines_at(&nodes_dir(dir.path()), "stage", "127.0.0.1", catalog(), now);
+        let nodes = nodes_dir(dir.path());
+        replica_with_lines_at(&nodes, "stage", "127.0.0.1", catalog(), now);
+        // A command that writes asks for a refresh whatever the throttle says, and a
+        // node with no replica asks for a first sync: either would detach an
+        // `mdma replica sync` that can still be writing under `dir` when it is removed
+        // (#211). Held, the replica's sync lock reads as a sync already running, and a
+        // fresh first attempt is on record for the other node; so none is spawned.
+        decline_first_sync(dir.path());
+        let replica = Replica::new(&nodes, &NodeId::new("stage").expect("a node id"));
+        let _running = replica.try_lock().expect("took the lock");
         let mut command = Command::new(env!("CARGO_BIN_EXE_mdma"));
         command
             .args(args)
