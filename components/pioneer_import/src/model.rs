@@ -67,14 +67,20 @@ impl std::fmt::Display for StickWarning {
                 "track {track_id}: a cue in hot cue slot {slot} is left out (A to H only)"
             ),
             Self::UnknownCueSpan { track_id } => {
-                write!(f, "track {track_id}: a cue that is no point or loop is left out")
+                write!(
+                    f,
+                    "track {track_id}: a cue that is no point or loop is left out"
+                )
             }
             Self::ZeroTempo { track_id, beats } => write!(
                 f,
                 "track {track_id}: {beats} beats with a tempo of 0 are left out of the grid"
             ),
             Self::PlaylistEntry { playlist, track_id } => {
-                write!(f, "playlist {playlist}: track {track_id} is not on the stick")
+                write!(
+                    f,
+                    "playlist {playlist}: track {track_id} is not on the stick"
+                )
             }
             Self::UnreachablePlaylist { playlist_id, name } => write!(
                 f,

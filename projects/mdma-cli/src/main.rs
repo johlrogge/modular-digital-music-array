@@ -104,6 +104,7 @@ mod recordings;
 mod rekordbox;
 mod rekordbox_exchange;
 mod rekordbox_report;
+mod rekordbox_stick;
 /// Local copy of the node's facts, kept for offline use
 ///
 /// Synced in the background; `status` shows it and `reset` deletes it.

@@ -8,7 +8,7 @@ use cdj_media::anlz::{AnlzFile, CueList, CueSpan};
 use cdj_media::pdb::model::Track;
 use cdj_media::pdb::{Database, Pdb};
 use rekordbox_xml::xml::{
-    flatten_playlists, PlaylistNode, PositionMark, RATING_PER_STAR, TempoSet,
+    flatten_playlists, PlaylistNode, PositionMark, TempoSet, RATING_PER_STAR,
 };
 use rekordbox_xml::{ext_to_kind, RekordboxPlaylist, RekordboxTrack};
 
@@ -269,12 +269,7 @@ fn tree_node(nodes: &[Node], node: &Node, seen: &mut BTreeSet<u32>) -> Option<Pl
             node.track_ids.clone(),
         ));
     }
-    let inside = sorted(
-        nodes
-            .iter()
-            .filter(|n| n.parent == Some(node.id))
-            .collect(),
-    );
+    let inside = sorted(nodes.iter().filter(|n| n.parent == Some(node.id)).collect());
     let children = inside
         .into_iter()
         .filter_map(|child| tree_node(nodes, child, seen))
@@ -402,9 +397,7 @@ mod tests {
     }
 
     #[rstest]
-    fn rating_is_stars_times_51_and_stays_one_conversion(
-        #[values(0u8, 1, 2, 3, 4, 5)] stars: u8,
-    ) {
+    fn rating_is_stars_times_51_and_stays_one_conversion(#[values(0u8, 1, 2, 3, 4, 5)] stars: u8) {
         let t = read_one(NewTrack {
             rating: stars,
             ..track("Rated")
@@ -510,7 +503,15 @@ mod tests {
             .track
             .position_marks
             .iter()
-            .map(|m| (m.mark_type, m.num, m.start_seconds, m.end_seconds, m.name.as_str()))
+            .map(|m| {
+                (
+                    m.mark_type,
+                    m.num,
+                    m.start_seconds,
+                    m.end_seconds,
+                    m.name.as_str(),
+                )
+            })
             .collect();
         assert_eq!(
             marks,
@@ -802,7 +803,9 @@ mod tests {
         let mut anchor_counts = BTreeMap::<usize, usize>::new();
         let mut kinds = BTreeMap::<String, usize>::new();
         for t in &stick.tracks {
-            *anchor_counts.entry(t.track.tempo.anchors().len()).or_default() += 1;
+            *anchor_counts
+                .entry(t.track.tempo.anchors().len())
+                .or_default() += 1;
             let kind = match t.track.tempo.classify(t.track.average_bpm) {
                 rekordbox_xml::xml::TempoKind::Variable(d) => format!("Variable({:?})", d.cause),
                 other => format!("{other:?}"),

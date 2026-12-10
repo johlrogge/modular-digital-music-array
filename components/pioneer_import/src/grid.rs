@@ -224,7 +224,11 @@ mod tests {
         prop_assert_eq!(skipped, 0);
         for beat in grid {
             let (error, position) = rebuilt(&set, beat.time().get());
-            prop_assert!(error <= 1.0, "beat at {} ms is {error} ms off", beat.time().get());
+            prop_assert!(
+                error <= 1.0,
+                "beat at {} ms is {error} ms off",
+                beat.time().get()
+            );
             prop_assert_eq!(u16::from(position), beat.bar_position().number());
         }
         Ok(())

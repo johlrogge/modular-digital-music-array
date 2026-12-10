@@ -58,6 +58,7 @@ members = [
     "components/playlist_edit",
     "components/playlist_import",
     "components/pioneer_export",
+    "components/pioneer_import",
     "components/panel_protocol",
     "components/private_file",
     "components/recorder_import",
@@ -166,6 +167,7 @@ nng-transport = { path = "components/nng_transport" }
 node-discovery = { path = "components/node_discovery" }
 panel-protocol = { path = "components/panel_protocol" }
 pioneer-export = { path = "components/pioneer_export" }
+pioneer-import = { path = "components/pioneer_import" }
 pipewire-dump = { path = "components/pipewire_dump" }
 playback-engine = { path = "components/playback_engine" }
 playback-primitives = { path = "components/playback_primitives" }

@@ -74,6 +74,13 @@ impl Exchange {
         }
     }
 
+    /// An exchange for an input that is not an exchange MDMA took part in (a USB stick,
+    /// ADR-057 decision 6): every base is 0 stars. It is never loaded from or saved to the
+    /// state file; callers drop what `EnergySync::finish` gives back.
+    pub(crate) fn unrecorded() -> Self {
+        Self::new("unrecorded")
+    }
+
     /// The state of `node` in `path`. Nothing there, or nothing of this node, is a fresh
     /// start (every base is 0 stars); a file that cannot be read, or holds a value that
     /// is not 0 to 5 stars, is an error, so that a damaged file never passes for
@@ -231,7 +238,7 @@ impl EnergySync {
         shown: Result<&TrackInfo, &ClientError>,
         err: &mut dyn Write,
     ) {
-        let who = crate::rekordbox::who(rb_track);
+        let who = crate::rekordbox_report::who(rb_track);
         let shown = match shown {
             Ok(track) => track.energy,
             Err(e) => {
