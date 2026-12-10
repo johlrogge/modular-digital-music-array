@@ -1,0 +1,52 @@
+{
+  "_comment": "Centreless filter strings as the browser writes them (ADR-062 S4, ADR-040 section 3). Read by a Rust test here and, in S5, by a Deno test. bpm: amount_micros is exact fixed point; unit is bpm|percent; direction is both|up|down. key: the reaches the console sheet writes (narrow.js keyReach) with the centre taken off: steps 0 is written +-0 (never empty), the d suffix only from 1 step, ,+7 for the power jump; the sheet writes direction both only, up and down are the grammar's. key_query: strings the server resolves to, with their operand count.",
+  "bpm": [
+    { "input": "+-5", "amount_micros": 5000000, "unit": "bpm", "direction": "both" },
+    { "input": "+5", "amount_micros": 5000000, "unit": "bpm", "direction": "up" },
+    { "input": "-5", "amount_micros": 5000000, "unit": "bpm", "direction": "down" },
+    { "input": "+-2%", "amount_micros": 2000000, "unit": "percent", "direction": "both" },
+    { "input": "+2%", "amount_micros": 2000000, "unit": "percent", "direction": "up" },
+    { "input": "-2%", "amount_micros": 2000000, "unit": "percent", "direction": "down" },
+    { "input": "+-2.5", "amount_micros": 2500000, "unit": "bpm", "direction": "both" },
+    { "input": "+-100%", "amount_micros": 100000000, "unit": "percent", "direction": "both" },
+    { "input": "+-0", "amount_micros": 0, "unit": "bpm", "direction": "both" }
+  ],
+  "bpm_rejected": ["", "5", "+-", "+-%", "+-5d", "128+-5", "120..130", "+-x", "+-101%"],
+  "key": [
+    { "input": "+-0", "direction": "both", "steps": 0, "shape": "straight", "jumps": [] },
+    { "input": "+-0,+7", "direction": "both", "steps": 0, "shape": "straight", "jumps": [7] },
+    { "input": "+-1", "direction": "both", "steps": 1, "shape": "straight", "jumps": [] },
+    { "input": "+-1,+7", "direction": "both", "steps": 1, "shape": "straight", "jumps": [7] },
+    { "input": "+-1d", "direction": "both", "steps": 1, "shape": "any_path", "jumps": [] },
+    { "input": "+-1d,+7", "direction": "both", "steps": 1, "shape": "any_path", "jumps": [7] },
+    { "input": "+-2", "direction": "both", "steps": 2, "shape": "straight", "jumps": [] },
+    { "input": "+-2,+7", "direction": "both", "steps": 2, "shape": "straight", "jumps": [7] },
+    { "input": "+-2d", "direction": "both", "steps": 2, "shape": "any_path", "jumps": [] },
+    { "input": "+-2d,+7", "direction": "both", "steps": 2, "shape": "any_path", "jumps": [7] },
+    { "input": "+-3", "direction": "both", "steps": 3, "shape": "straight", "jumps": [] },
+    { "input": "+-3,+7", "direction": "both", "steps": 3, "shape": "straight", "jumps": [7] },
+    { "input": "+-3d", "direction": "both", "steps": 3, "shape": "any_path", "jumps": [] },
+    { "input": "+-3d,+7", "direction": "both", "steps": 3, "shape": "any_path", "jumps": [7] },
+    { "input": "+-4", "direction": "both", "steps": 4, "shape": "straight", "jumps": [] },
+    { "input": "+-4,+7", "direction": "both", "steps": 4, "shape": "straight", "jumps": [7] },
+    { "input": "+-4d", "direction": "both", "steps": 4, "shape": "any_path", "jumps": [] },
+    { "input": "+-4d,+7", "direction": "both", "steps": 4, "shape": "any_path", "jumps": [7] },
+    { "input": "+-5", "direction": "both", "steps": 5, "shape": "straight", "jumps": [] },
+    { "input": "+-5,+7", "direction": "both", "steps": 5, "shape": "straight", "jumps": [7] },
+    { "input": "+-5d", "direction": "both", "steps": 5, "shape": "any_path", "jumps": [] },
+    { "input": "+-5d,+7", "direction": "both", "steps": 5, "shape": "any_path", "jumps": [7] },
+    { "input": "+-6", "direction": "both", "steps": 6, "shape": "straight", "jumps": [] },
+    { "input": "+-6,+7", "direction": "both", "steps": 6, "shape": "straight", "jumps": [7] },
+    { "input": "+-6d", "direction": "both", "steps": 6, "shape": "any_path", "jumps": [] },
+    { "input": "+-6d,+7", "direction": "both", "steps": 6, "shape": "any_path", "jumps": [7] },
+    { "input": "+2", "direction": "up", "steps": 2, "shape": "straight", "jumps": [] },
+    { "input": "-1d", "direction": "down", "steps": 1, "shape": "any_path", "jumps": [] }
+  ],
+  "key_rejected": ["", "1", "+-", "+-d", "+-1%", ",+7", "8A+-1", "8A", "6A..10B", "+-1&+-1"],
+  "key_query": [
+    { "input": "8A+-1&9A+-1", "operands": 2 },
+    { "input": "8A+-1,+7&3B+-1,+7", "operands": 2 },
+    { "input": "8A+-1", "operands": 1 }
+  ],
+  "key_query_rejected": ["8A&", "&8A", "8A&&9A", "8A&x"]
+}

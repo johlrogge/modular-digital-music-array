@@ -29,14 +29,17 @@
 pub mod eval;
 pub mod parse;
 pub mod query;
+pub mod relative;
 
 pub use eval::{matches_query, StringMatcher, TrackFields, TrackMatcher};
 pub use parse::{
     parse_bpm_query, parse_date_query, parse_duration_query, parse_energy_query, parse_key_query,
-    parse_numeric_query, parse_role_query, parse_string_query, ParseError,
+    parse_key_reach, parse_numeric_query, parse_relative_bpm, parse_role_query, parse_string_query,
+    ParseError,
 };
 pub use query::{
-    BpmQuery, BpmTolerance, DatePrecision, DateQuery, DurationQuery, DurationUnit, EnergyQuery,
-    KeyQuery, Micros, NumericQuery, Reach, Shape, StringQuery, ToleranceDirection, ToleranceUnit,
-    TrackQuery,
+    BpmQuery, BpmTolerance, DatePrecision, DateQuery, Dimension, DurationQuery, DurationUnit,
+    EnergyQuery, KeyQuery, KeyReach, KeyTerm, KeyTerms, Micros, NumericQuery, Reach, ResolvedBpm,
+    Shape, StringQuery, ToleranceDirection, ToleranceUnit, TrackQuery,
 };
+pub use relative::{resolve, DropReason, Dropped, Neighbour, Neighbours, Relative, Resolution};

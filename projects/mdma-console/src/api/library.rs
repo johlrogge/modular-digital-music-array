@@ -741,6 +741,40 @@ mod tests {
         }
     }
 
+    /// The golden strings `bpmParam` (logic.js) writes, shared with tests-js/logic.test.js:
+    /// the server parses each to the query the fixture says (ADR-040 section 3).
+    #[test]
+    fn bpm_params_the_console_writes_parse_to_the_golden_queries() {
+        let golden: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../../tests-js/fixtures/bpm_params.json")).unwrap();
+        assert!(!golden.is_empty());
+        for case in golden {
+            let param = case["param"].as_str().unwrap();
+            let q = track_query_from(&SearchParams {
+                bpm: Some(param.into()),
+                ..Default::default()
+            })
+            .unwrap_or_else(|e| panic!("bpm {param}: {e}"));
+            let want = &case["query"];
+            let close = |got: f32, key: &str| {
+                let w = want[key].as_f64().unwrap() as f32;
+                assert!((got - w).abs() < 1e-3, "bpm {param}: {key} {got} != {w}");
+            };
+            match q.bpm.unwrap_or_else(|| panic!("bpm {param}: no query")) {
+                library_search::NumericQuery::Tolerance { value, up, down } => {
+                    close(value, "value");
+                    close(up, "up");
+                    close(down, "down");
+                }
+                library_search::NumericQuery::Exact(v) => close(v, "exact"),
+                library_search::NumericQuery::Range(lo, hi) => {
+                    close(lo, "lo");
+                    close(hi, "hi");
+                }
+            }
+        }
+    }
+
     #[test]
     fn energy_out_of_range_or_garbage_is_rejected() {
         for bad in ["0", "11", "0..5", "5..11", "loud", "7.5"] {

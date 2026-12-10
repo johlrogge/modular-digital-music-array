@@ -8,6 +8,7 @@
 
 import { bpmText, plural } from "./format.js";
 import { classify, reason } from "./errors.js";
+import { insertOps } from "./cursorLogic.js";
 
 /** @typedef {import("../../types/api.d.ts").ApiTrack} Track */
 /** @typedef {import("../../types/api.d.ts").ApiPlayer} Player */
@@ -537,7 +538,7 @@ export function albumCovers(tracks, max = MOSAIC) {
  * @param {string[]} hashes
  * @param {string} duplicates
  */
-export const appendOps = (snap, hashes, duplicates) => [{ op: "Insert", at: snap.entries.length, hashes, duplicates }];
+export const appendOps = (snap, hashes, duplicates) => insertOps(snap.entries.length, hashes, duplicates);
 
 /**
  * What an edit's answer `res` did: `wrote` (it has a `previous`) and `skipped`, the duplicate hashes it left out.
@@ -591,9 +592,76 @@ export function playlistRows(entries, trackOf) {
  * the server is sent, an optional cap on what can be typed, and the chip text around the span).
  */
 export const RANGES = [
-  { lo: "bmin", hi: "bmax", param: "bpm", floor: "0", ceil: "999", pre: "", post: " BPM" },
   { lo: "emin", hi: "emax", param: "energy", floor: "1", ceil: "10", cap: 10, pre: "Energy ", post: "" },
 ];
+
+/** The tolerance a tempo filter starts with: plus or minus this many BPM. */
+export const BPM_DEFAULT_TOLERANCE = "5";
+
+/**
+ * True when the tempo filter of `f` is on: it has a centre (`bc`; the tolerance is `bt`, in `bu`: "bpm" or "%").
+ * @param {Filters} f
+ */
+export const bpmOn = (f) => !!(f.bc || f.braw);
+
+/**
+ * The `bpm` query param of the tempo filter of `f`, in the grammar the server's parse_bpm_query reads:
+ * "122+-4" (BPM), "128+-2%" (percent), the centre alone without a tolerance; a kept raw range (`braw`,
+ * from an old open-ended one) as it is; null when the filter is off.
+ * @param {Filters} f
+ */
+export function bpmParam(f) {
+  if (!bpmOn(f)) return null;
+  if (f.braw) return f.braw;
+  const t = Number(f.bt);
+  return t > 0 ? f.bc + "+-" + f.bt + (f.bu === "%" ? "%" : "") : String(f.bc);
+}
+
+/**
+ * The chip text of the tempo filter of `f`: "122 ±4 BPM" or "128 ±2%"; null when it is off.
+ * @param {Filters} f
+ */
+export function bpmChip(f) {
+  if (!bpmOn(f)) return null;
+  if (f.braw) return f.braw + " BPM";
+  const t = Number(f.bt);
+  if (!(t > 0)) return f.bc + " BPM";
+  return f.bc + " ±" + f.bt + (f.bu === "%" ? "%" : " BPM");
+}
+
+/** The tempo presets as { name, bc, bt } (BPM tolerance), derived from the ranges they used to be. */
+export const BPM_PRESETS = [
+  { name: "Slow", bc: "80", bt: "20" },
+  { name: "House", bc: "122", bt: "4" },
+  { name: "Techno", bc: "133", bt: "7" },
+  { name: "Fast", bc: "160", bt: "20" },
+];
+
+/**
+ * Move a persisted tempo range (`bmin`, `bmax`, as the console kept it before) onto the centre and
+ * tolerance: a closed range becomes its midpoint and half width in BPM, exactly (halves stay as ".5");
+ * an exact value (both ends equal) becomes the centre with tolerance 0; any other form (open-ended) is
+ * kept as its raw range string in `braw`, which is still sent and shown until it is replaced. Removes
+ * `bmin` and `bmax`; returns the same object. Filters already on centre and tolerance are left alone.
+ * @param {any} f
+ */
+export function migrateBpmRange(f) {
+  if (!f || !("bmin" in f || "bmax" in f)) return f;
+  const { bmin, bmax } = f;
+  delete f.bmin;
+  delete f.bmax;
+  if (f.bc || f.braw || (!bmin && !bmax)) return f;
+  const lo = Number(bmin);
+  const hi = Number(bmax);
+  if (bmin && bmax && Number.isFinite(lo) && Number.isFinite(hi) && hi >= lo) {
+    f.bc = String((lo + hi) / 2);
+    f.bt = String((hi - lo) / 2);
+    f.bu = "bpm";
+  } else {
+    f.braw = (bmin || "0") + ".." + (bmax || "999"); // what the old console sent for an open end
+  }
+  return f;
+}
 
 /**
  * True when either end of range `r` is set in filters `f`.
@@ -603,12 +671,12 @@ export const RANGES = [
 export const rangeOn = (f, r) => !!(f[r.lo] || f[r.hi]);
 
 /**
- * Number of active filter groups in `f` ({ bmin, bmax, emin, emax, key, steps, shape, jump, added, mark,
+ * Number of active filter groups in `f` ({ bc, bt, bu, emin, emax, key, steps, shape, jump, added, mark,
  * unanalysed }, all fields present): tempo, energy, key, added, mark and unanalysed each count once.
  * @param {Filters} f
  */
 export function filterGroups(f) {
-  return RANGES.filter((r) => rangeOn(f, r)).length + (f.key ? 1 : 0) + (f.added !== "any" ? 1 : 0) + (f.mark ? 1 : 0) + (f.unanalysed ? 1 : 0);
+  return (bpmOn(f) ? 1 : 0) + RANGES.filter((r) => rangeOn(f, r)).length + (f.key ? 1 : 0) + (f.added !== "any" ? 1 : 0) + (f.mark ? 1 : 0) + (f.unanalysed ? 1 : 0);
 }
 
 /** The default mark's name: what the server calls the heart. Every other mark is a named one. */

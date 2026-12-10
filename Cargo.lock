@@ -9719,9 +9719,9 @@ dependencies = [
 
 [[package]]
 name = "stainless-facts"
-version = "0.5.1"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f28a9be32bd1116cd10ef50376cdad96fad6cb8faad017f80e1c35fd422f8bf1"
+checksum = "52f9fd25a86a7047e2160075ce8d5d1c04b99cba96603ee95269a7705bea5b03"
 dependencies = [
  "chrono",
  "fs2",

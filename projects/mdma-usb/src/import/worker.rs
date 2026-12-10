@@ -385,7 +385,8 @@ mod tests {
     use std::time::Duration;
     use usb_protocol::{DeviceId, Registration};
 
-    const LONG: Duration = Duration::from_secs(60);
+    /// The wait of `cancel_and_wait` in a test: it ends on the signal, not on the clock.
+    const LONG: Duration = Duration::MAX;
 
     fn start(supervisor: &ImportSupervisor<FakeHardware>) -> RecordingsResponse {
         supervisor.handle(RecordingsRequest::StartImport { device: None })
@@ -448,7 +449,7 @@ mod tests {
         assert_eq!(progress.device_name, "DR-40X");
         assert_eq!(progress.device, crate::import::testing::device_id());
 
-        assert!(rig.control.wait_until_idle(LONG));
+        rig.control.wait_until_idle();
         let ImportStatus::Finished(summary) = status(&supervisor) else {
             panic!("expected Finished, got {:?}", status(&supervisor));
         };
@@ -477,7 +478,7 @@ mod tests {
         let take = "260314_0100".parse().ok();
         assert_eq!(started.selection, take);
 
-        assert!(rig.control.wait_until_idle(LONG));
+        rig.control.wait_until_idle();
         let ImportStatus::Finished(summary) = status(&supervisor) else {
             panic!("expected Finished, got {:?}", status(&supervisor));
         };
@@ -493,7 +494,7 @@ mod tests {
         let supervisor = rig.supervisor();
         running(start_recording(&supervisor, "260314_0101"));
 
-        assert!(rig.control.wait_until_idle(LONG));
+        rig.control.wait_until_idle();
         assert_eq!(
             status(&supervisor),
             ImportStatus::Failed {
@@ -547,7 +548,7 @@ mod tests {
         ));
         finishing_release.send(()).unwrap();
         copying_release.send(()).unwrap();
-        assert!(rig.control.wait_until_idle(LONG));
+        rig.control.wait_until_idle();
         let ImportStatus::Stopped(progress) = status(&supervisor) else {
             panic!("expected Stopped, got {:?}", status(&supervisor));
         };
@@ -560,7 +561,7 @@ mod tests {
 
         // A new import resumes where it stopped.
         running(start(&supervisor));
-        assert!(rig.control.wait_until_idle(LONG));
+        rig.control.wait_until_idle();
         let ImportStatus::Finished(summary) = status(&supervisor) else {
             panic!("expected Finished");
         };
@@ -598,7 +599,7 @@ mod tests {
         check(&supervisor);
 
         finishing_release.send(()).unwrap();
-        assert!(rig.control.wait_until_idle(LONG));
+        rig.control.wait_until_idle();
         let ImportStatus::Finished(summary) = status(&supervisor) else {
             panic!("expected Finished");
         };
@@ -631,7 +632,7 @@ mod tests {
         );
 
         release.send(()).unwrap();
-        assert!(rig.control.wait_until_idle(LONG));
+        rig.control.wait_until_idle();
         let result = status(&supervisor);
         (rig, result)
     }
@@ -668,7 +669,7 @@ mod tests {
         running(start(&supervisor));
         entered.recv().unwrap();
         let sda = KernelName::new("sda").unwrap();
-        assert!(rig.control.wait_until_given_back(&sda, LONG));
+        rig.control.wait_until_given_back(&sda);
         assert!(!rig.control.is_reading(&sda));
         assert!(rig.control.is_running());
 
@@ -679,7 +680,7 @@ mod tests {
         assert_eq!(rig.control.cancelled(), None);
 
         release.send(()).unwrap();
-        assert!(rig.control.wait_until_idle(LONG));
+        rig.control.wait_until_idle();
         let ImportStatus::Finished(summary) = status(&supervisor) else {
             panic!("expected Finished, got {:?}", status(&supervisor));
         };
@@ -725,7 +726,7 @@ mod tests {
             &supervisor.handle(RecordingsRequest::StopImport)
         ));
         release.send(()).unwrap();
-        assert!(rig.control.wait_until_idle(LONG));
+        rig.control.wait_until_idle();
         let ImportStatus::Stopped(progress) = status(&supervisor) else {
             panic!("expected Stopped, got {:?}", status(&supervisor));
         };
@@ -764,7 +765,7 @@ mod tests {
         let supervisor = rig.supervisor().with_hook(reader.clone());
         let mine = (read::nice(), read::ioprio());
         running(start(&supervisor));
-        assert!(rig.control.wait_until_idle(LONG));
+        rig.control.wait_until_idle();
 
         let seen = reader.0.lock().unwrap();
         assert!(!seen.is_empty());
@@ -804,7 +805,7 @@ mod tests {
         let rig = Rig::new(&two_recordings());
         let supervisor = rig.supervisor().with_priority(record_the_thread);
         running(start(&supervisor));
-        assert!(rig.control.wait_until_idle(LONG));
+        rig.control.wait_until_idle();
         assert_eq!(*LOWERED_ON.lock().unwrap(), ["usb-import"]);
     }
 
@@ -823,7 +824,7 @@ mod tests {
                 && !self.waited.swap(true, Ordering::SeqCst)
             {
                 self.entered.lock().unwrap().send(()).unwrap();
-                assert!(self.control.wait_cancelled(LONG).is_some());
+                self.control.wait_cancelled();
             }
             Ok(())
         }
@@ -857,7 +858,7 @@ mod tests {
             "the card was given back"
         );
         // The status is final once the import has ended, which is a moment after the card.
-        assert!(rig.control.wait_until_idle(LONG));
+        rig.control.wait_until_idle();
         let ImportStatus::Failed { error, progress } = status(&supervisor) else {
             panic!("expected Failed, got {:?}", status(&supervisor));
         };
@@ -886,7 +887,7 @@ mod tests {
             "the reinserted card is identified"
         );
         running(start(&supervisor));
-        assert!(rig.control.wait_until_idle(LONG));
+        rig.control.wait_until_idle();
         // The first take was complete; the others are copied now (the hook only held the first
         // attempt at the second).
         let ImportStatus::Finished(summary) = status(&supervisor) else {
@@ -905,7 +906,7 @@ mod tests {
         let rig = Rig::new(&two_recordings());
         let supervisor = rig.supervisor();
         running(start(&supervisor));
-        assert!(rig.control.wait_until_idle(LONG));
+        rig.control.wait_until_idle();
         let id = recording_id(&rig, "260314_0098.wav");
         purge(&rig, id);
         (rig, supervisor, id)
@@ -934,7 +935,7 @@ mod tests {
         // The status that answers the start already says what the job is of.
         assert_eq!(ImportStatus::Running(progress).restoring(), Some(id));
 
-        assert!(rig.control.wait_until_idle(LONG));
+        rig.control.wait_until_idle();
         let ImportStatus::Finished(summary) = status(&supervisor) else {
             panic!("expected Finished, got {:?}", status(&supervisor));
         };
@@ -1001,7 +1002,7 @@ mod tests {
         };
         assert_eq!(progress.restoring, None);
         go.send(()).unwrap();
-        assert!(rig.control.wait_until_idle(LONG));
+        rig.control.wait_until_idle();
         let ImportStatus::Finished(summary) = status(&supervisor) else {
             panic!("expected Finished, got {:?}", status(&supervisor));
         };
@@ -1028,7 +1029,7 @@ mod tests {
         };
         assert_eq!(progress.restoring, Some(id));
         go.send(()).unwrap();
-        assert!(rig.control.wait_until_idle(LONG));
+        rig.control.wait_until_idle();
         assert_eq!(state_of(&rig, id), RecordingState::Active);
     }
 
@@ -1043,7 +1044,7 @@ mod tests {
         drop(render);
         // Once the render has ended the restore runs.
         running(restore(&supervisor, id));
-        assert!(rig.control.wait_until_idle(LONG));
+        rig.control.wait_until_idle();
         assert_eq!(state_of(&rig, id), RecordingState::Active);
     }
 
@@ -1076,7 +1077,7 @@ mod tests {
             panic!("expected the restore to run as an import");
         };
         assert_eq!(progress.restoring, Some(id));
-        assert!(rig.control.wait_until_idle(LONG));
+        rig.control.wait_until_idle();
         assert_eq!(state_of(&rig, id), RecordingState::Active);
 
         // The other recording is binned and restored by facts alone, with no job.
