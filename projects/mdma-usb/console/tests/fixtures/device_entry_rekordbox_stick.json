@@ -1,0 +1,14 @@
+{
+  "device": "sdb1",
+  "fingerprint": {
+    "usb_id": "058f:6335",
+    "usb_serial": null,
+    "fs": "vfat",
+    "fs_uuid": null,
+    "label": "CDJ",
+    "size": 32000000000
+  },
+  "state": { "state": "unregistered", "marker": null, "suggestion": null },
+  "content": "rekordbox_stick",
+  "ejected": false
+}
