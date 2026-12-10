@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use hicli::{Arg, Failure, Outcome};
+use mdma_client::Version;
 use sha2::{Digest, Sha256};
 
 use crate::ctx::Ctx;
@@ -88,57 +89,11 @@ pub(crate) enum UpdateError {
     },
 }
 
-/// A release version, `MAJOR.MINOR.PATCH`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct Version {
-    major: u64,
-    minor: u64,
-    patch: u64,
-}
-
-impl Version {
-    /// The version of this build.
-    fn current() -> Result<Self, UpdateError> {
-        let own = env!("CARGO_PKG_VERSION");
-        own.parse()
-            .map_err(|_| UpdateError::OwnVersion(own.to_string()))
-    }
-
-    /// The git tag of the release: `v0.55.0`.
-    fn tag(self) -> String {
-        format!("v{self}")
-    }
-}
-
-impl FromStr for Version {
-    type Err = &'static str;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        const WHAT: &str = "is not a release version like 0.55.0";
-        let number = |part: &str| {
-            if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(WHAT);
-            }
-            part.parse::<u64>().map_err(|_| WHAT)
-        };
-        let mut parts = s.strip_prefix('v').unwrap_or(s).split('.');
-        let (Some(major), Some(minor), Some(patch), None) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
-            return Err(WHAT);
-        };
-        Ok(Self {
-            major: number(major)?,
-            minor: number(minor)?,
-            patch: number(patch)?,
-        })
-    }
-}
-
-impl fmt::Display for Version {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
-    }
+/// The version of this build.
+fn current_version() -> Result<Version, UpdateError> {
+    let own = env!("CARGO_PKG_VERSION");
+    own.parse()
+        .map_err(|_| UpdateError::OwnVersion(own.to_string()))
 }
 
 /// A SHA-256 sum.
@@ -661,7 +616,7 @@ pub(crate) fn self_update(
     let asset =
         asset_name(std::env::consts::OS, std::env::consts::ARCH).map_err(|e| failure(e, None))?;
     let dir = install_dir().map_err(|e| failure(e, None))?;
-    let current = Version::current().map_err(|e| failure(e, None))?;
+    let current = current_version().map_err(|e| failure(e, None))?;
 
     let fetcher = Http::new().map_err(|e| failure(e, None))?;
     let (target, note) =
@@ -696,27 +651,6 @@ mod tests {
 
     fn v(text: &str) -> Version {
         text.parse().unwrap()
-    }
-
-    // --- version ---------------------------------------------------------------
-
-    #[test]
-    fn a_version_is_three_numbers_with_an_optional_v() {
-        assert_eq!(v("0.55.0").to_string(), "0.55.0");
-        assert_eq!(v("v0.55.0"), v("0.55.0"));
-        assert_eq!(v("0.55.0").tag(), "v0.55.0");
-        for bad in [
-            "", "0.55", "0.55.0.1", "a.b.c", "0.55.x", "v", "0..1", "-1.0.0", "+1.0.0",
-        ] {
-            assert!(bad.parse::<Version>().is_err(), "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn versions_compare_by_number_not_by_text() {
-        assert!(v("0.9.0") < v("0.10.0"));
-        assert!(v("0.54.1") < v("0.55.0"));
-        assert!(v("1.0.0") > v("0.99.99"));
     }
 
     // --- target ----------------------------------------------------------------

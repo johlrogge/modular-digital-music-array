@@ -6,6 +6,7 @@
 //! The context holds an `mdma_client::Node` ([`Ctx::node`]) and where the reads of
 //! facts come from (`--facts`, ADR-030 §2.3); this module parses the options.
 
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use client_facts::{Facts, FactsChoice, FactsError, FactsWord, UnixSecs};
@@ -27,10 +28,9 @@ impl Ctx {
     /// A context whose node errors say `needed_by` needed it.
     pub(crate) fn needed_by(needed_by: NeededBy, globals: Globals, env: ClientEnv) -> Self {
         let facts = globals.facts.choice().unwrap_or_default();
-        Self {
-            node: Node::needed_by(needed_by, node_options(globals, env)),
-            facts,
-        }
+        let node = Node::needed_by(needed_by, node_options(globals, env));
+        node.on_first_answer(say_newer_node);
+        Self { node, facts }
     }
 
     /// A context for a node already resolved to `target`, in an environment with
@@ -84,6 +84,27 @@ impl Ctx {
         note_source(&facts);
         outcome
     }
+}
+
+/// Say on stderr, once, that the node is newer than this CLI: the moment the node has
+/// first answered, so a long-running command shows it up front.
+fn say_newer_node(node: &Node) {
+    if let Some(hint) = newer_node_hint(
+        node,
+        env!("CARGO_PKG_VERSION"),
+        std::io::stderr().is_terminal(),
+    ) {
+        eprintln!("{hint}");
+    }
+}
+
+/// The line that says `node` is newer than this CLI (version `own`), if it is. Nothing
+/// when stderr is not a terminal: what runs in a script is not interrupted by advice
+/// (the same rule as the other notes meant for a person).
+fn newer_node_hint(node: &Node, own: &str, stderr_is_terminal: bool) -> Option<String> {
+    stderr_is_terminal
+        .then(|| node.newer_node_line("CLI", own))
+        .flatten()
 }
 
 /// `mdma [--node N] rest`: the command of a hint, naming the node the user named.
@@ -251,6 +272,65 @@ mod tests {
         assert_eq!(
             failure_text(local_ctx().node().admin().map_err(Into::into)),
             "admin commands need a gateway; use --node (or MDMA_NODE) to name the node"
+        );
+    }
+
+    /// A node that answered "who are you" with `version`.
+    fn node_saying(version: &'static str) -> Node {
+        use mdma_client::node::{Answer, NodeEffects};
+        let effects = NodeEffects {
+            now: Box::new(std::time::Instant::now),
+            resolve: Box::new(|_, _, _, _, _| unreachable!("the target is given")),
+            probe: Box::new(move |_| {
+                Ok(Answer::Identity(gateway_client::NodeIdentity {
+                    id: None,
+                    name: None,
+                    version: version.to_string(),
+                    proto: 1,
+                }))
+            }),
+        };
+        let target = node_discovery::Target::Remote(node_discovery::RemoteTarget {
+            host: "mdma-909.local".to_string(),
+            ip: Some(std::net::Ipv4Addr::new(192, 168, 0, 9)),
+            port: 5555,
+            source: node_discovery::Source::Cache,
+        });
+        let node = Node::with_target(node_options(no_globals(), ClientEnv::nowhere()), target)
+            .with_effects(effects);
+        node.gateway().expect("the node answers");
+        node
+    }
+
+    #[test]
+    fn a_newer_node_is_said_once_with_both_versions_on_a_terminal() {
+        assert_eq!(
+            newer_node_hint(&node_saying("0.60.0"), "0.59.2", true).as_deref(),
+            Some("node mdma-909.local is 0.60.0, this CLI is 0.59.2 — run `mdma self-update`")
+        );
+    }
+
+    #[test]
+    fn the_same_or_an_older_node_is_not_said() {
+        for version in ["0.59.2", "0.58.0"] {
+            assert_eq!(newer_node_hint(&node_saying(version), "0.59.2", true), None);
+        }
+    }
+
+    #[test]
+    fn nothing_is_said_when_stderr_is_not_a_terminal() {
+        assert_eq!(
+            newer_node_hint(&node_saying("0.60.0"), "0.59.2", false),
+            None
+        );
+    }
+
+    #[test]
+    fn a_node_that_was_never_reached_says_nothing() {
+        assert_eq!(
+            newer_node_hint(&local_ctx().node, "0.59.2", true),
+            None,
+            "local services have no version to compare"
         );
     }
 

@@ -6,7 +6,9 @@ use colored::Colorize;
 use gateway_client::AdminResponse;
 use library_ipc_client::{ClientError, LibraryResponse, ProtocolError, TrackInfo};
 pub use mdma_client::source_label;
-use mdma_client::{upgrade_node_text, Mark, MarkFilter, MarkWrite, Unmark};
+use mdma_client::{
+    unreadable_answer_text, upgrade_node_text, Mark, MarkFilter, MarkWrite, NodeAge, Unmark,
+};
 use source_protocol::{SourceError, SourceResponse};
 use track_formatter::{
     format_track_line as format_track_line_shared, render_for_user, ALL_COLUMNS,
@@ -98,6 +100,11 @@ pub fn request_failed(what: &str, err: &dyn std::fmt::Display) -> color_eyre::Re
 
 /// The failure for a library client error (without hicli's `Error: ` prefix).
 pub fn library_error(err: ClientError) -> color_eyre::Report {
+    // The node's version is not at hand here, so an answer that cannot be decoded is
+    // taken to be from a node that may be newer (see `unreadable_answer_text`).
+    if let Some(text) = unreadable_answer_text(&err, "CLI", NodeAge::Unknown) {
+        return eyre!("{}", text);
+    }
     let text = match err {
         ClientError::Protocol(ProtocolError::TrackNotFound { hash }) => {
             format!("Track not found: {}", hash)
@@ -585,6 +592,16 @@ mod tests {
             message: "unknown variant".to_string(),
         });
         assert_eq!(lib_text(err), upgrade_node_text("CLI"));
+    }
+
+    #[test]
+    fn library_undecodable_answer_says_the_node_may_be_newer() {
+        let err = ClientError::from(serde_json::from_str::<u32>("{").unwrap_err());
+        assert_eq!(
+            lib_text(err),
+            "The node's answer could not be understood; it may be newer than this CLI \
+             — run `mdma self-update`."
+        );
     }
 
     #[test]
