@@ -296,6 +296,20 @@ pub fn blob_path_for(content_hash: &str, file_path: &std::path::Path) -> Option<
 }
 
 impl IndexedTrackInfo {
+    /// The beat grid as the read side shows it: `None` when there is none, or when its
+    /// tempo is not a valid BPM. The one notion of "has a beat grid": what `TrackInfo`
+    /// carries, what an export writes as TEMPO, and what the unanalysed search tests.
+    pub fn beat_grid_info(&self) -> Option<library_ipc_protocol::BeatGridInfo> {
+        let (first_beat_ms, bpm, beats_per_bar) = self.beat_grid?;
+        library_ipc_protocol::Bpm::from_f32(bpm).ok().map(|bpm| {
+            library_ipc_protocol::BeatGridInfo {
+                first_beat_ms,
+                bpm,
+                beats_per_bar,
+            }
+        })
+    }
+
     /// Every ItemId this track holds. A confirmed merge unions them, so anything that
     /// matches on an ItemId must use this set, never the last-wins scalar `item_id`
     /// (which is for display).
@@ -607,7 +621,10 @@ pub fn is_provenance_tracked(value: &MusicValue) -> bool {
 fn is_audio_property(v: &MusicValue) -> bool {
     matches!(
         v,
-        MusicValue::DurationMs(_) | MusicValue::Bitrate(_) | MusicValue::SampleRate(_)
+        MusicValue::DurationMs(_)
+            | MusicValue::Bitrate(_)
+            | MusicValue::SampleRate(_)
+            | MusicValue::FileSizeBytes(_)
     )
 }
 
@@ -618,6 +635,7 @@ fn take_audio_property(audio: &mut library_ipc_protocol::AudioProperties, v: &Mu
         MusicValue::DurationMs(d) => audio.duration_ms = Some(*d),
         MusicValue::Bitrate(b) => audio.bitrate = Some(*b),
         MusicValue::SampleRate(s) => audio.sample_rate = Some(*s),
+        MusicValue::FileSizeBytes(s) => audio.file_size = Some(*s),
         _ => return false,
     }
     true

@@ -40,6 +40,13 @@ export function importCommand({ dryRun = false } = {}) {
 }
 
 /**
+ * `mdma rekordbox export` of the tracks without a beat grid, for rekordbox to analyse, a batch
+ * of at most `size` at a time.
+ * @param {string} [size]
+ */
+export const exportUnanalysedCommand = (size = "20G") => "mdma rekordbox export --unanalysed --max-size " + size;
+
+/**
  * `mdma rekordbox export` of one playlist, the name quoted for the shell.
  * @param {string} [playlist]
  */

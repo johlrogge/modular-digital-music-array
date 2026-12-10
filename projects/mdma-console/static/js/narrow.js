@@ -127,7 +127,7 @@ const BPM_PRESETS = [
 
 // steps: how far round the key wheel mixes well (0 = the key alone), shape "straight" | "any" (any
 // path; only means something from 2 steps), jump: also the power jump (seven steps up).
-const emptyFilters = () => ({ bmin: "", bmax: "", emin: "", emax: "", key: "", steps: 0, shape: "straight", jump: false, added: "any", mark: "" });
+const emptyFilters = () => ({ bmin: "", bmax: "", emin: "", emax: "", key: "", steps: 0, shape: "straight", jump: false, added: "any", mark: "", unanalysed: false });
 
 /**
  * The key query for a key filter, in the grammar the server's parse_key_query reads ("8A+-2d,+7").
@@ -149,7 +149,7 @@ export function filtersOf(key) {
   return { ...emptyFilters(), ...store.f[key] };
 }
 
-/** Number of active filter groups (tempo, key, added, mark) of view `key`. */
+/** Number of active filter groups (tempo, energy, key, added, mark, unanalysed) of view `key`. */
 export function filterCount(key) {
   return filterGroups(filtersOf(key));
 }
@@ -166,6 +166,7 @@ export function matchQuery(f, text = "") {
     p.set("added", ">" + new Date(Date.now() - days * 864e5).toISOString().slice(0, 10));
   }
   if (f.mark) p.set("mark", f.mark);
+  if (f.unanalysed) p.set("unanalysed", "true");
   return p.toString();
 }
 
@@ -389,6 +390,12 @@ function paintFilters() {
   for (const m of ["", LIKED, ...store.macros]) {
     marks.appendChild(h("button", { class: "chip", "aria-pressed": String(draft.mark === m), onclick: () => ((draft.mark = m), paintFilters()) }, [m ? markLabel(m) : "Any"]));
   }
+
+  const analysis = $("#f-unanalysed");
+  analysis.innerHTML = "";
+  for (const [on, label] of [[false, "Any"], [true, "Unanalysed (no beat grid)"]]) {
+    analysis.appendChild(h("button", { class: "chip", "aria-pressed": String(!!draft.unanalysed === on), onclick: () => ((draft.unanalysed = on), paintFilters()) }, [label]));
+  }
 }
 
 /* ============================================================ init */
@@ -524,6 +531,7 @@ function narrowBar(o) {
     chip(a ? a[1] : f.added, (x) => (x.added = "any"));
   }
   if (f.mark) chip(markLabel(f.mark), (x) => (x.mark = ""));
+  if (f.unanalysed) chip("Unanalysed", (x) => (x.unanalysed = false));
   const bar = h("div", { class: "nb" }, [row, chips]);
   if (o.hint) bar.appendChild(h("div", { class: "hint", text: o.hint }));
   bar.focusInput = () => input.focus();

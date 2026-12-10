@@ -39,9 +39,15 @@ pub struct TrackQuery {
     #[serde(default)]
     pub energy: Option<NumericQuery>,
     /// Only tracks carrying this mark live (ADR-016). Absent on the wire from clients
-    /// that predate it; a library that predates it ignores it and answers unfiltered.
+    /// that predate it.
     #[serde(default)]
     pub mark: Option<Mark>,
+    /// Only tracks that are unanalysed: without a beat grid. The one definition of
+    /// "unanalysed" (`rekordbox export --unanalysed` and the console filter use it);
+    /// such a track is one rekordbox has yet to analyse for key and grid. Not sent
+    /// when false, so a node that predates it still accepts the query.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unanalysed: bool,
     /// When true, invert the match — return tracks that do NOT match the other filters.
     #[serde(default)]
     pub not: bool,
@@ -68,6 +74,7 @@ impl TrackQuery {
             && self.role.is_none()
             && self.energy.is_none()
             && self.mark.is_none()
+            && !self.unanalysed
     }
 }
 

@@ -36,7 +36,9 @@ pub use speed::{bytes_progress_text, rate_text};
 ///
 /// The inner value is PRIVATE to ensure all construction goes through
 /// validated methods.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 #[serde(transparent)]
 pub struct ByteSize(u64);
 
@@ -152,6 +154,64 @@ impl fmt::Display for ByteSize {
     }
 }
 
+/// Text that is not a size.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseByteSizeError;
+
+impl fmt::Display for ParseByteSizeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("expected a size such as 500M or 20G (units K, M, G, T are decimal)")
+    }
+}
+
+impl std::error::Error for ParseByteSizeError {}
+
+impl std::str::FromStr for ByteSize {
+    type Err = ParseByteSizeError;
+
+    /// A number (decimals allowed) and an optional unit: `B`, `K`, `M`, `G`, `T`, with
+    /// an optional trailing `B`, any case, as [`Display`](fmt::Display) counts (1 GB is
+    /// 10^9 bytes). No unit means bytes.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let text = text.trim();
+        let split = text
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(text.len());
+        let (number, unit) = text.split_at(split);
+        let factor: u64 = match unit.trim().to_ascii_uppercase().as_str() {
+            "" | "B" => 1,
+            "K" | "KB" => 1_000,
+            "M" | "MB" => 1_000_000,
+            "G" | "GB" => 1_000_000_000,
+            "T" | "TB" => 1_000_000_000_000,
+            _ => return Err(ParseByteSizeError),
+        };
+        if number.is_empty() {
+            return Err(ParseByteSizeError);
+        }
+        let bytes = match number.split_once('.') {
+            None => number
+                .parse::<u64>()
+                .ok()
+                .and_then(|n| n.checked_mul(factor)),
+            Some((whole, fraction)) => {
+                let digits = fraction.len() as u32;
+                let whole: u64 = if whole.is_empty() {
+                    0
+                } else {
+                    whole.parse().map_err(|_| ParseByteSizeError)?
+                };
+                let fraction: u64 = fraction.parse().map_err(|_| ParseByteSizeError)?;
+                let scale = 10u64.checked_pow(digits).ok_or(ParseByteSizeError)?;
+                whole
+                    .checked_mul(factor)
+                    .and_then(|w| w.checked_add(fraction.checked_mul(factor)? / scale))
+            }
+        };
+        bytes.map(ByteSize).ok_or(ParseByteSizeError)
+    }
+}
+
 impl From<u64> for ByteSize {
     fn from(bytes: u64) -> Self {
         ByteSize(bytes)
@@ -204,6 +264,32 @@ mod tests {
     #[case(ByteSize::new(500), "500 bytes")]
     fn display_formatting(#[case] size: ByteSize, #[case] expected: &str) {
         assert_eq!(size.to_string(), expected);
+    }
+
+    #[rstest]
+    #[case("20G", 20_000_000_000)]
+    #[case("20GB", 20_000_000_000)]
+    #[case("20 gb", 20_000_000_000)]
+    #[case("500M", 500_000_000)]
+    #[case("1.5G", 1_500_000_000)]
+    #[case("2T", 2_000_000_000_000)]
+    #[case("64K", 64_000)]
+    #[case("1234", 1_234)]
+    #[case("1234B", 1_234)]
+    fn parses_sizes(#[case] text: &str, #[case] bytes: u64) {
+        assert_eq!(text.parse::<ByteSize>(), Ok(ByteSize::new(bytes)));
+    }
+
+    #[rstest]
+    #[case("")]
+    #[case("G")]
+    #[case("-5G")]
+    #[case("5X")]
+    #[case("5 GB extra")]
+    #[case("1e3G")]
+    #[case("99999999999999999999T")]
+    fn rejects_bad_sizes(#[case] text: &str) {
+        assert!(text.parse::<ByteSize>().is_err(), "{text:?}");
     }
 
     #[test]
