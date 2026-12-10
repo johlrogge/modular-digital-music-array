@@ -4,6 +4,14 @@ All notable changes to MDMA are documented here.
 
 ---
 
+## [0.59.2] — 2026-12-10
+
+### Fixed
+
+- **Console track list:** the last column now fits the buttons that are always there (heart and more, plus the add/remove button in the workbench) instead of reserving room for the preview button. The preview button shows at the right end of the title while a track previews.
+
+---
+
 ## [0.59.1] — 2026-12-10
 
 ### Fixed

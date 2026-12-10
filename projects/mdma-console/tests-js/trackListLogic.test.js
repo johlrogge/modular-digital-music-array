@@ -47,6 +47,7 @@ Deno.test("presets: the columns of each list", () => {
 
 Deno.test("every column has what the grid and header need", () => {
   for (const c of Object.values(COLUMNS)) {
+    if (c.id === "actions") continue; // its width is actionsPxFor's alone
     if (!(c.minPx > 0)) throw new Error(c.id + " has no minPx");
     if (!(c.defaultPx > 0 || c.flex > 0)) throw new Error(c.id + " has neither defaultPx nor flex");
     if (typeof c.text !== "function") throw new Error(c.id + " has no text()");
@@ -68,10 +69,10 @@ Deno.test("text: what each cell shows", () => {
 
 Deno.test("gridTemplate: title is the one flexible track, the others exact px, actions fixed", () => {
   const cols = columnsFor("queue");
-  eq(gridTemplate(cols, {}), "44px minmax(160px,1fr) 64px 72px 72px 56px 124px");
-  eq(gridTemplate(cols, { bpm: 90 }), "44px minmax(160px,1fr) 90px 72px 72px 56px 124px");
+  eq(gridTemplate(cols, {}), "44px minmax(160px,1fr) 64px 72px 72px 56px 82px");
+  eq(gridTemplate(cols, { bpm: 90 }), "44px minmax(160px,1fr) 90px 72px 72px 56px 82px");
   // The title's width is whatever is left: a stored one is not read.
-  eq(gridTemplate(cols, { title: 321 }), "44px minmax(160px,1fr) 64px 72px 72px 56px 124px");
+  eq(gridTemplate(cols, { title: 321 }), "44px minmax(160px,1fr) 64px 72px 72px 56px 82px");
 });
 
 Deno.test("gridTemplate: for every preset only title is fr, actions has no fr", () => {
@@ -133,28 +134,22 @@ Deno.test("gridTemplate: a handle column goes first when asked", () => {
 });
 
 Deno.test("gridTemplate: actions holds only the always-shown buttons (the quick ones overlay), so it is narrow", () => {
-  eq(gridTemplate(columnsFor("library"), {}).endsWith(" 124px"), true);
-  eq(gridTemplate(columnsFor("wb-lib"), {}, { actionsPx: actionsPxFor("wb-lib") }).endsWith(" 168px"), true);
-  if (COLUMNS.actions.defaultPx > 130) throw new Error("actions is wide again");
+  eq(gridTemplate(columnsFor("library"), {}).endsWith(" 82px"), true);
+  eq(gridTemplate(columnsFor("wb-lib"), {}, { actionsPx: actionsPxFor(true) }).endsWith(" 124px"), true);
 });
 
-Deno.test("actionsPxFor: every preset has room for the buttons that list always shows", () => {
-  // 40px buttons with a 2px gap. Always shown: preview, the heart and more, and in the workbench its own tool as well.
-  const room = (n) => n * 40 + (n - 1) * 2;
-  for (const id of Object.keys(PRESETS)) {
-    const buttons = id.startsWith("wb-") ? 4 : 3;
-    if (actionsPxFor(id) < room(buttons)) throw new Error(id + ": " + actionsPxFor(id) + " < " + room(buttons));
-  }
-  eq(actionsPxFor("library"), 124);
-  eq(actionsPxFor("wb-pl"), 168);
-  eq(actionsPxFor("nonsense"), 124);
+Deno.test("actionsPxFor: the heart and more, plus one when the rows add an end button", () => {
+  // 40px buttons with a 2px gap. The preview button overlays the title (.qas) and reserves nothing.
+  eq(actionsPxFor(false), 82);
+  eq(actionsPxFor(true), 124);
+  eq(actionsPxFor(undefined), 82);
 });
 
-Deno.test("visibleColumns: the narrow actions column leaves room for more columns than the old 236px did", () => {
+Deno.test("visibleColumns: the narrow actions column fits the library preset from 894 px", () => {
   const cols = columnsFor("library");
-  // The whole library preset needs 936 px (columns 824, gaps 96, padding 16) with 124px actions.
-  eq(visibleColumns(cols, 936, {}).length, cols.length);
-  eq(visibleColumns(cols, 935, {}).length, cols.length - 1);
+  // The whole library preset needs 894 px (columns 782, gaps 96, padding 16) with 82px actions.
+  eq(visibleColumns(cols, 894, {}).length, cols.length);
+  eq(visibleColumns(cols, 893, {}).length, cols.length - 1);
 });
 
 Deno.test("visibleColumns: everything when wide, the always-shown ones never go", () => {
@@ -172,8 +167,8 @@ Deno.test("visibleColumns: the handle column and the actions width count", () =>
   while (visibleColumns(cols, px - 1, {}).length === cols.length) px--;
   eq(visibleColumns(cols, px, {}).length, cols.length);
   if (visibleColumns(cols, px, {}, { handle: true }).length >= cols.length) throw new Error("the handle takes room");
-  if (visibleColumns(cols, px, {}, { actionsPx: 168 }).length >= cols.length) throw new Error("wider actions take room");
-  eq(visibleColumns(cols, px - 40, {}, { actionsPx: 84 }).length, cols.length);
+  if (visibleColumns(cols, px, {}, { actionsPx: 124 }).length >= cols.length) throw new Error("wider actions take room");
+  eq(visibleColumns(cols, px - 40, {}, { actionsPx: 42 }).length, cols.length);
 });
 
 Deno.test("the width ceiling: stored and dragged widths never pass MAX_PX", () => {
