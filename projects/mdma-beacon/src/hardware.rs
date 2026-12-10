@@ -151,20 +151,16 @@ async fn get_pi_serial() -> Result<Option<String>> {
 async fn get_memory_mb() -> Result<Option<u64>> {
     let meminfo = fs::read_to_string("/proc/meminfo").await.ok();
 
-    if let Some(content) = meminfo {
-        for line in content.lines() {
-            if line.starts_with("MemTotal:") {
-                let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() >= 2 {
-                    if let Ok(kb) = parts[1].parse::<u64>() {
-                        return Ok(Some(kb / 1024));
-                    }
-                }
-            }
-        }
-    }
+    Ok(meminfo.and_then(|content| parse_mem_total_mb(&content)))
+}
 
-    Ok(None)
+/// The `MemTotal` of the text of `/proc/meminfo`, in MB.
+fn parse_mem_total_mb(meminfo: &str) -> Option<u64> {
+    meminfo
+        .lines()
+        .filter(|line| line.starts_with("MemTotal:"))
+        .find_map(|line| line.split_whitespace().nth(1)?.parse::<u64>().ok())
+        .map(|kb| kb / 1024)
 }
 
 /// Detect all hardware information
@@ -180,4 +176,22 @@ pub async fn detect_hardware() -> Result<HardwareInfo> {
         memory_mb,
         nvme_drives,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mem_total_is_read_in_mb() {
+        let meminfo = "MemFree:  100 kB\nMemTotal:       8142336 kB\nMemAvailable: 5 kB\n";
+        assert_eq!(parse_mem_total_mb(meminfo), Some(7951));
+    }
+
+    #[test]
+    fn mem_total_missing_or_malformed_is_none() {
+        assert_eq!(parse_mem_total_mb("MemFree: 1 kB\n"), None);
+        assert_eq!(parse_mem_total_mb("MemTotal:\n"), None);
+        assert_eq!(parse_mem_total_mb("MemTotal: lots kB\n"), None);
+    }
 }
