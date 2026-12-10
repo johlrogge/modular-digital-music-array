@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use color_eyre::eyre::{eyre, Context};
 use color_eyre::Result;
 use library_ipc_client::{
-    rekordbox_source, ClientError, ContentHash, EnergyLevel, MusicValue, TrackInfo,
+    ClientError, ContentHash, EnergyLevel, FactSource, MusicValue, TrackInfo,
 };
 use mdma_client::{LibraryBackend, Locations};
 use rekordbox_roundtrip::{decide, Decision, Stars};
@@ -199,10 +199,11 @@ impl EnergyReport {
 ///
 /// For each track the three stars are the base in the exchange, the rating in Rekordbox
 /// now, and the energy the library shows. A change taken from Rekordbox is written as
-/// `rekordbox_source`, or retracted from every source that writes energy when it is a
-/// clear. Afterwards the base of every matched track is the rating, conflicts included
-/// so that each is reported once. A dry run writes neither facts nor base. Loading and
-/// saving the exchange is the caller's: this only merges.
+/// the source the input stage chose (`source`: `rekordbox_source` for XML), or
+/// retracted from every source that writes energy when it is a clear. Afterwards the
+/// base of every matched track is the rating, conflicts included, so that each is
+/// reported once. A dry run writes neither facts nor base. Loading and saving the
+/// exchange is the caller's: this only merges.
 pub(crate) struct EnergySync {
     exchange: Exchange,
     dry_run: bool,
@@ -224,6 +225,7 @@ impl EnergySync {
     pub(crate) fn track(
         &mut self,
         library: &LibraryBackend,
+        source: &FactSource,
         rb_track: &RekordboxTrack,
         hash: &ContentHash,
         shown: Result<&TrackInfo, &ClientError>,
@@ -249,7 +251,6 @@ impl EnergySync {
         } = self;
         let dry_run = *dry_run;
         let version = env!("CARGO_PKG_VERSION");
-        let source = rekordbox_source(version);
         let theirs = Stars::from_rating(rb_track.rating);
         let ours = Stars::from_energy(shown);
         let outcome = match (decide(exchange.base(hash), theirs, ours), shown) {
@@ -286,7 +287,7 @@ impl EnergySync {
                     Ok(())
                 }
                 Some(energy) => library
-                    .write_fact_as(hash, MusicValue::Energy(energy), &source)
+                    .write_fact_as(hash, MusicValue::Energy(energy), source)
                     .map(|()| report.applied += 1),
             },
         };
@@ -315,8 +316,8 @@ mod tests {
     use super::*;
     use crate::test_support::{serve, track};
     use library_ipc_client::{
-        energy_sources, user_fact_source, EnergyLevel, FactSource, LibraryRequest, LibraryResponse,
-        OpenMusicValue, ProtocolError, TrackInfo,
+        energy_sources, rekordbox_source, user_fact_source, EnergyLevel, FactSource,
+        LibraryRequest, LibraryResponse, OpenMusicValue, ProtocolError, TrackInfo,
     };
     use pretty_assertions::assert_eq;
     use std::collections::HashMap;
@@ -452,6 +453,7 @@ mod tests {
             let shown = lib.backend.get_track(&hash(*c));
             sync.track(
                 &lib.backend,
+                &rekordbox_source("any"),
                 &rb(&format!("Track {c}"), *rating),
                 &hash(*c),
                 shown.as_ref(),

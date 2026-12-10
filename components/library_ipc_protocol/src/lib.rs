@@ -1031,10 +1031,24 @@ pub fn rekordbox_source(version: impl Into<String>) -> FactSource {
     FactSource::new(USER_TOOL, version, REKORDBOX_ORIGIN)
 }
 
-/// Every source that writes energy: the user's and Rekordbox's. A clear retracts the
-/// energy of all of them, or one it left behind would show again (ADR-034 §4).
-pub fn energy_sources(version: &str) -> [FactSource; 2] {
-    [user_fact_source(version), rekordbox_source(version)]
+/// Origin kind of facts imported from a rekordbox USB stick (ADR-057).
+pub const REKORDBOX_USB_ORIGIN: &str = "RekordboxUsb";
+
+/// The source of facts a rekordbox stick import writes (ADR-057 §3). Its identity is
+/// tool plus origin kind, so the library can tell stick facts from XML facts.
+pub fn rekordbox_usb_source(version: impl Into<String>) -> FactSource {
+    FactSource::new(USER_TOOL, version, REKORDBOX_USB_ORIGIN)
+}
+
+/// Every source that writes energy: the user's, Rekordbox's (XML) and the rekordbox
+/// stick's. A clear retracts the energy of all of them, or one it left behind would
+/// show again (ADR-034 §4).
+pub fn energy_sources(version: &str) -> [FactSource; 3] {
+    [
+        user_fact_source(version),
+        rekordbox_source(version),
+        rekordbox_usb_source(version),
+    ]
 }
 
 // ============================================================================
@@ -3627,9 +3641,22 @@ mod tests {
     #[test]
     fn every_source_that_writes_energy_is_listed() {
         let sources = energy_sources("9");
-        assert_eq!(sources.len(), 2);
+        assert_eq!(sources.len(), 3);
         assert!(sources[0].same_source(&user_fact_source("0")));
         assert!(sources[1].same_source(&rekordbox_source("0")));
+        assert!(sources[2].same_source(&rekordbox_usb_source("0")));
+    }
+
+    #[test]
+    fn rekordbox_usb_is_its_own_source_apart_from_the_xml_one() {
+        let source = rekordbox_usb_source("1.2.3");
+        assert_eq!(source.tool, USER_TOOL);
+        assert_eq!(source.origin.kind, REKORDBOX_USB_ORIGIN);
+        assert_eq!(source.version, "1.2.3");
+        assert!(!source.same_source(&rekordbox_source("1.2.3")));
+        assert!(!source.same_source(&user_fact_source("1.2.3")));
+        // The version is never identity.
+        assert!(source.same_source(&rekordbox_usb_source("9")));
     }
 
     fn named(s: &str) -> Mark {
