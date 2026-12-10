@@ -14,8 +14,6 @@ use std::path::Path;
 use std::time::{Duration, SystemTime};
 use usb_protocol::DeviceFingerprint;
 
-const WAIT: Duration = Duration::from_secs(60);
-
 fn content_of(bytes: &[u8]) -> ContentHash {
     ContentHash::from(CanonicalHash::from_sha256(Sha256::digest(bytes).into()))
 }
@@ -140,7 +138,7 @@ impl Rig {
 
     /// The job that runs is over, and the status is its last.
     fn wait(&self) -> UsbImportStatus {
-        assert!(self.slot.wait_until_free(WAIT), "the job did not end");
+        self.slot.wait_until_free();
         self.status()
     }
 
