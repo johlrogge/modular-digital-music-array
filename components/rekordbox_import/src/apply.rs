@@ -638,6 +638,36 @@ mod enrich_tests {
             dry_run: bool,
             input: ImportInput,
         ) -> EnrichReport {
+            self.enrich_to(
+                tracks,
+                dry_run,
+                input,
+                &mut std::io::sink(),
+                &mut std::io::sink(),
+            )
+        }
+
+        /// What an XML import of `tracks` writes to `err`.
+        fn err_of(&self, tracks: &[RekordboxTrack]) -> String {
+            let mut err = Vec::new();
+            self.enrich_to(
+                tracks,
+                false,
+                ImportInput::xml(env!("CARGO_PKG_VERSION")),
+                &mut std::io::sink(),
+                &mut err,
+            );
+            String::from_utf8(err).expect("utf-8")
+        }
+
+        fn enrich_to(
+            &self,
+            tracks: &[RekordboxTrack],
+            dry_run: bool,
+            input: ImportInput,
+            out: &mut dyn std::io::Write,
+            err: &mut dyn std::io::Write,
+        ) -> EnrichReport {
             let results: Vec<(&RekordboxTrack, track_matcher::MatchResult)> = tracks
                 .iter()
                 .map(|t| {
@@ -652,9 +682,7 @@ mod enrich_tests {
                 .collect();
             let matched = report::matched(&results);
             let choices = report::grid_choices(&results);
-            let (mut out, mut err) = (std::io::sink(), std::io::sink());
-            Enricher::new(&self.backend, input, dry_run, &mut out, &mut err)
-                .matched(&matched, &choices, None)
+            Enricher::new(&self.backend, input, dry_run, out, err).matched(&matched, &choices, None)
         }
     }
 
@@ -740,6 +768,19 @@ mod enrich_tests {
         let again = lib.enrich(&[rb("Someone", 0)], false);
         assert_eq!(again.beat_grid, tally(0, 1));
         assert!(again.grid_changes.is_empty());
+    }
+
+    #[test]
+    fn a_key_that_does_not_parse_is_named_in_the_report() {
+        let mut track = rb("Someone", 500);
+        track.tonality = Some("H#m".to_string());
+        let lib = FakeLibrary::new();
+        let err = lib.err_of(&[track.clone()]);
+        assert!(
+            err.contains("Someone - Sunrise: key \"H#m\" not understood"),
+            "{err}"
+        );
+        assert_eq!(lib.enrich(&[track], false).key.failed, 1);
     }
 
     #[test]
