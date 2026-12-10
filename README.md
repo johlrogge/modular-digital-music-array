@@ -168,8 +168,20 @@ mdma rekordbox import --enrich rekordbox.xml
 # Same, with a TSV report of unmatched, weak and shared tracks (works with --dry-run)
 mdma rekordbox import --enrich --report import-report.tsv rekordbox.xml
 
-# Export to Rekordbox (cues, and the stored MDMA beat grid as TEMPO)
-mdma rekordbox export --output rekordbox-out.xml
+# Import from a rekordbox-exported USB stick (read-only) — new in 0.60.0
+mdma rekordbox import /Volumes/MYSTICK
+
+# Export to Rekordbox (cues, and the stored MDMA beat grid as TEMPO): a playlist, or tracks on stdin
+mdma rekordbox export --playlist my-set
+mdma search --artist CBL | mdma rekordbox export -
+
+# Hand the tracks without a beat grid to rekordbox for key and grid analysis, 20 GB at a time
+# (no playlists are written; the batch is oldest added first; the rest is reported)
+mdma rekordbox export --unanalysed --max-size 20G
+mdma rekordbox export --unanalysed --playlist my-set
+
+# The same set as a search (with --not: the tracks that have a grid)
+mdma search --unanalysed
 
 # The console's Settings > Library > Rekordbox page walks through both directions
 # (export from rekordbox, import into MDMA, read MDMA's export in rekordbox) — new in 0.55.0
@@ -432,9 +444,9 @@ mdma ping
 
 ```bash
 mdma self-update            # the version of the connected node
-mdma self-update --check    # only say: mdma 0.59.1 → 0.59.2
+mdma self-update --check    # only say: mdma 0.59.2 → 0.60.0
 mdma self-update --latest   # the latest release
-mdma self-update 0.59.2     # a given release
+mdma self-update 0.60.0     # a given release
 ```
 
 Without a node that answers, the latest release is used, and it says so. Already at the target version, it says so and exits 0. If the install directory is not writable (for example `/usr/local/bin`), it tells you to run `sudo mdma self-update <version>`; it never runs sudo itself. In `mdma-tui`, `U` (or `:update`) does the same: it leaves the screen, runs `mdma self-update`, waits for Enter and starts the TUI again.
@@ -482,7 +494,7 @@ Quick install is at the [top](#install). Every `vX.Y.Z` release publishes `mdma-
 
 ```bash
 # Install a specific release
-curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s v0.59.2
+curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s v0.60.0
 
 # Install to a user-writable location (no sudo), and remember your node
 curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s -- --prefix "$HOME/.local/bin" --node mynode
@@ -502,6 +514,20 @@ cp target/release/mdma /usr/local/bin/
 ---
 
 See [ROADMAP.md](ROADMAP.md) for detailed status and planned work.
+
+---
+
+## What's new in 0.60
+
+Use "Update all" on every node, and update the CLI and TUI with `mdma self-update`. Do both together: the search protocol gained relative filters and key queries with `&`.
+
+- **Import from a rekordbox USB stick:** `mdma rekordbox import <stick-root>` reads the stick read-only (`export.pdb` and analysis files), matches tracks by file hash first and then by metadata, and imports BPM, key, beat grids, cues, energy (from ratings) and playlists. A folder without `PIONEER/rekordbox/export.pdb` is refused. mdma-usb recognises such a stick when it is plugged in and never registers it; nothing is written to it.
+- **Every rekordbox key notation is understood:** classic (with ♯/♭ and enharmonic spellings), alphanumeric (Camelot) and Open Key. A key that cannot be read is named in the report.
+- **One import pass for XML and stick:** each library track is decided once, the report is structured, and a terminal shows a progress line. A repeated import of the same data reports 0 writes. Playlists keep a `# missing: …` line where a track could not come in.
+- **Analysis helpers:** `mdma rekordbox export --unanalysed` exports only tracks without a beat grid, `--max-size 20G` caps an export by total size and reports what is left, and `mdma search --unanalysed` and a console "Analysis" filter list the same tracks. Beat grids record how they were obtained (rekordbox stick or XML).
+- **BPM as centre ± tolerance:** in the console (122 ±4 BPM or 128 ±2%, default ±5) and in `mdma search --bpm 128+-2%`. Saved BPM range filters convert once.
+- **Workbench cursor and relative filters:** the playlist has an insertion cursor that follows the selected track; adding inserts at the cursor and moves past what was added (Escape returns it to the end). BPM and key filters can follow the cursor: tracks within tolerance of the midpoint of the neighbours' BPM and whose key mixes with both. Choose Both, Track before or Track after.
+- **Fixed:** dry runs no longer count or list grid writes the real run would not make (#204), and an unlabelled rekordbox cue no longer replaces the label of the same cue imported earlier.
 
 ---
 

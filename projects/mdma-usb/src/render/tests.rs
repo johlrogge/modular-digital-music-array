@@ -1102,9 +1102,6 @@ mod supervisor {
         ImportError, ImportStatus, RecordingsRequest, RecordingsResponse, RenderStatus,
     };
     use std::sync::mpsc;
-    use std::time::Duration;
-
-    const LONG: Duration = Duration::from_secs(60);
 
     fn supervisor(fixture: &Fixture, slot: &Arc<JobSlot>) -> RenderSupervisor {
         RenderSupervisor::new(Arc::new(fixture.job()), Arc::clone(slot))
@@ -1195,7 +1192,7 @@ mod supervisor {
         assert_eq!(started.recording, id());
         assert_eq!(started.phase, RenderPhase::Preparing);
 
-        assert!(slot.wait_until_free(LONG));
+        slot.wait_until_free();
         let RenderStatus::Finished(done) = current(&supervisor) else {
             panic!("expected Finished, got {:?}", current(&supervisor));
         };
@@ -1204,7 +1201,7 @@ mod supervisor {
         // The status stays until the next render starts, which finds the file.
         assert!(matches!(current(&supervisor), RenderStatus::Finished(_)));
         running(start(&supervisor, SHARE));
-        assert!(slot.wait_until_free(LONG));
+        slot.wait_until_free();
         let RenderStatus::Finished(again) = current(&supervisor) else {
             panic!("expected Finished");
         };
@@ -1224,7 +1221,7 @@ mod supervisor {
             format: SHARE,
             normalize: Normalize::None,
         }));
-        assert!(slot.wait_until_free(LONG));
+        slot.wait_until_free();
 
         let RenderStatus::Failed { error, progress } = current(&supervisor) else {
             panic!("expected Failed");
@@ -1268,7 +1265,7 @@ mod supervisor {
         assert!(progress.frames_done > 0 && progress.frames_done <= fixture.frames());
 
         release.send(()).unwrap();
-        assert!(rig.slot.wait_until_free(LONG));
+        rig.slot.wait_until_free();
         assert!(matches!(current(&supervisor), RenderStatus::Finished(_)));
         // The import that was refused is not started by the end of the render, and can be.
         assert!(matches!(
@@ -1277,7 +1274,7 @@ mod supervisor {
                 status: ImportStatus::Running(_)
             }
         ));
-        assert!(rig.control.wait_until_idle(LONG));
+        rig.control.wait_until_idle();
     }
 
     /// Holds the import at the encode of its first take, until the test lets it go.
@@ -1322,10 +1319,10 @@ mod supervisor {
         assert_eq!(rig.slot.running(), Some(Job::Import));
 
         release_tx.send(()).unwrap();
-        assert!(rig.control.wait_until_idle(LONG));
-        assert!(rig.slot.wait_until_free(LONG));
+        rig.control.wait_until_idle();
+        rig.slot.wait_until_free();
         running(start(&renders, SHARE));
-        assert!(rig.slot.wait_until_free(LONG));
+        rig.slot.wait_until_free();
         assert!(matches!(current(&renders), RenderStatus::Finished(_)));
     }
 
@@ -1344,7 +1341,7 @@ mod supervisor {
             RenderStatus::Running(_)
         ));
         release.send(()).unwrap();
-        assert!(slot.wait_until_free(LONG));
+        slot.wait_until_free();
 
         let RenderStatus::Stopped(progress) = current(&supervisor) else {
             panic!("expected Stopped, got {:?}", current(&supervisor));
@@ -1355,7 +1352,7 @@ mod supervisor {
 
         // A new render is not stopped by the old request.
         running(start(&supervisor, SHARE));
-        assert!(slot.wait_until_free(LONG));
+        slot.wait_until_free();
         assert!(matches!(current(&supervisor), RenderStatus::Finished(_)));
     }
 
@@ -1369,7 +1366,7 @@ mod supervisor {
             RenderStatus::Idle
         );
         running(start(&supervisor, SHARE));
-        assert!(slot.wait_until_free(LONG));
+        slot.wait_until_free();
         assert!(matches!(current(&supervisor), RenderStatus::Finished(_)));
         assert!(matches!(
             status(&supervisor, RecordingsRequest::StopRender),
@@ -1412,7 +1409,7 @@ mod supervisor {
         let mine = (read::nice(), read::ioprio());
 
         running(start(&supervisor, SHARE));
-        assert!(slot.wait_until_free(LONG));
+        slot.wait_until_free();
         assert!(matches!(current(&supervisor), RenderStatus::Finished(_)));
 
         let seen = reader.0.lock().unwrap();
@@ -1436,7 +1433,7 @@ mod supervisor {
         let supervisor = RenderSupervisor::new(Arc::new(job), Arc::clone(&slot));
 
         running(start(&supervisor, SHARE));
-        assert!(slot.wait_until_free(LONG));
+        slot.wait_until_free();
 
         let RenderStatus::Failed { error, .. } = current(&supervisor) else {
             panic!("expected Failed");

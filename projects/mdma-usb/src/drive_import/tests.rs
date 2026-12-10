@@ -14,8 +14,6 @@ use std::path::Path;
 use std::time::{Duration, SystemTime};
 use usb_protocol::DeviceFingerprint;
 
-const WAIT: Duration = Duration::from_secs(60);
-
 fn content_of(bytes: &[u8]) -> ContentHash {
     ContentHash::from(CanonicalHash::from_sha256(Sha256::digest(bytes).into()))
 }
@@ -140,7 +138,7 @@ impl Rig {
 
     /// The job that runs is over, and the status is its last.
     fn wait(&self) -> UsbImportStatus {
-        assert!(self.slot.wait_until_free(WAIT), "the job did not end");
+        self.slot.wait_until_free();
         self.status()
     }
 
@@ -503,6 +501,44 @@ fn the_hashes_of_a_drive_are_kept_and_its_second_plan_reads_none_of_it() {
     let second = rig.plan();
     assert_eq!(second.progress.cache_hits, 3);
     assert_eq!(second.plan.unwrap().summary.new.files, 3);
+}
+
+#[test]
+fn a_survey_with_a_filter_scans_and_hashes_only_the_listed_paths() {
+    let rig = rig();
+    rig.put("a.flac", b"song a");
+    rig.put("sub/b.flac", b"song b");
+    rig.put("c.flac", b"song c");
+    let entry = rig.table.entries().remove(0);
+    let label = label_of(&entry);
+    let cancel = AtomicBool::new(false);
+    let filter: BTreeSet<PathBuf> = ["a.flac", "sub/b.flac"]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+
+    let survey = rig
+        .importer
+        .core
+        .survey(&entry, &label, None, &cancel, Some(&filter))
+        .unwrap()
+        .expect("not cancelled");
+    let names = |files: &[ScanFile]| files.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+    assert_eq!(
+        names(&survey.scan.files),
+        vec!["MUSIC/a.flac", "MUSIC/sub/b.flac"]
+    );
+    assert_eq!(names(&survey.hashed.files), names(&survey.scan.files));
+    assert_eq!(survey.planned.len(), 2);
+    drop(survey);
+
+    let all = rig
+        .importer
+        .core
+        .survey(&entry, &label, None, &cancel, None)
+        .unwrap()
+        .expect("not cancelled");
+    assert_eq!(all.scan.files.len(), 3);
 }
 
 // ---- start ------------------------------------------------------------------------------------
@@ -1112,6 +1148,7 @@ fn entry(label: Option<&str>) -> DeviceEntry {
             marker: None,
             suggestion: None,
         },
+        content: None,
         ejected: false,
     }
 }

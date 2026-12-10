@@ -52,6 +52,7 @@ storage_primitives = { workspace = true }
 sha2 = { workspace = true }
 
 [dev-dependencies]
+nng-transport = { path = "../../components/nng_transport", features = ["test-support"] }
 pretty_assertions = "1"
 rstest = "0.26"
 flate2 = "1"

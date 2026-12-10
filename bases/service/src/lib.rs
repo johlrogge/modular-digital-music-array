@@ -83,23 +83,12 @@ pub fn create_sockets(config: &ServiceConfig) -> Result<ServiceSockets, ServiceE
 mod tests {
     use super::*;
 
-    fn tmp_ipc_path(name: &str) -> String {
-        format!(
-            "ipc:///tmp/test_service_{}_{}_{}.sock",
-            std::process::id(),
-            name,
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .subsec_nanos()
-        )
-    }
+    use nng_transport::unique_inproc;
 
     #[test]
     fn create_sockets_without_event_address_returns_none_event_socket() {
-        let addr = tmp_ipc_path("no_event");
         let config = ServiceConfig {
-            socket_address: addr,
+            socket_address: unique_inproc("no-event"),
             event_address: None,
         };
         let sockets = create_sockets(&config).expect("sockets should bind");
@@ -108,11 +97,9 @@ mod tests {
 
     #[test]
     fn create_sockets_with_event_address_returns_some_event_socket() {
-        let req_addr = tmp_ipc_path("with_event_req");
-        let event_addr = tmp_ipc_path("with_event_pub");
         let config = ServiceConfig {
-            socket_address: req_addr,
-            event_address: Some(event_addr),
+            socket_address: unique_inproc("with-event-req"),
+            event_address: Some(unique_inproc("with-event-pub")),
         };
         let sockets = create_sockets(&config).expect("sockets should bind");
         assert!(sockets.event_socket.is_some());
@@ -120,7 +107,7 @@ mod tests {
 
     #[test]
     fn create_sockets_creates_ipc_directory() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = nng_transport::test_support::socket_dir("svc");
         let addr = format!("ipc://{}/nested/dir/test.sock", dir.path().display());
         let config = ServiceConfig {
             socket_address: addr.clone(),
@@ -131,6 +118,85 @@ mod tests {
             .parent()
             .unwrap();
         assert!(parent.exists(), "IPC parent directory should be created");
+    }
+
+    #[test]
+    fn ensure_ipc_dir_creates_nested_parent_for_ipc_address() {
+        let dir = nng_transport::test_support::socket_dir("svc");
+        let parent = dir.path().join("a/b");
+        let addr = format!("ipc://{}/x.sock", parent.display());
+        let result = ensure_ipc_dir(&addr);
+        assert!(result.is_ok() && parent.is_dir());
+    }
+
+    #[test]
+    fn ensure_ipc_dir_ignores_non_ipc_address() {
+        assert!(ensure_ipc_dir("tcp://127.0.0.1:1").is_ok());
+    }
+
+    #[test]
+    fn ensure_ipc_dir_reports_error_when_parent_is_a_file() {
+        let dir = nng_transport::test_support::socket_dir("svc");
+        let file = dir.path().join("f");
+        std::fs::write(&file, b"x").expect("write");
+        let result = ensure_ipc_dir(&format!("ipc://{}/sub/x.sock", file.display()));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn create_sockets_creates_event_ipc_directory_and_binds_both() {
+        let dir = nng_transport::test_support::socket_dir("svc");
+        let req = dir.path().join("r/req.sock");
+        let evt = dir.path().join("e/evt.sock");
+        let config = ServiceConfig {
+            socket_address: format!("ipc://{}", req.display()),
+            event_address: Some(format!("ipc://{}", evt.display())),
+        };
+        let sockets = create_sockets(&config);
+        let ok = sockets.as_ref().map(|s| s.event_socket.is_some());
+        assert!(ok.unwrap_or(false) && evt.parent().unwrap().is_dir());
+    }
+
+    #[test]
+    fn create_sockets_io_error_when_ipc_parent_is_a_file() {
+        let dir = nng_transport::test_support::socket_dir("svc");
+        let file = dir.path().join("f");
+        std::fs::write(&file, b"x").expect("write");
+        let config = ServiceConfig {
+            socket_address: format!("ipc://{}/sub/x.sock", file.display()),
+            event_address: None,
+        };
+        let result = create_sockets(&config);
+        assert!(matches!(result, Err(ServiceError::Io(_))));
+    }
+
+    #[test]
+    fn create_sockets_nng_error_when_rep_address_already_bound() {
+        let dir = nng_transport::test_support::socket_dir("svc");
+        let addr = format!("ipc://{}/dup.sock", dir.path().display());
+        let config = ServiceConfig {
+            socket_address: addr,
+            event_address: None,
+        };
+        let _first = create_sockets(&config).expect("first bind");
+        let second = create_sockets(&config);
+        assert!(matches!(second, Err(ServiceError::Nng(_))));
+    }
+
+    #[test]
+    fn create_sockets_nng_error_when_event_address_already_bound() {
+        let dir = nng_transport::test_support::socket_dir("svc");
+        let evt = format!("ipc://{}/evt.sock", dir.path().display());
+        let _first = create_sockets(&ServiceConfig {
+            socket_address: format!("ipc://{}/r1.sock", dir.path().display()),
+            event_address: Some(evt.clone()),
+        })
+        .expect("first bind");
+        let second = create_sockets(&ServiceConfig {
+            socket_address: format!("ipc://{}/r2.sock", dir.path().display()),
+            event_address: Some(evt),
+        });
+        assert!(matches!(second, Err(ServiceError::Nng(_))));
     }
 
     #[test]

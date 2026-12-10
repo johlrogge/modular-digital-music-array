@@ -1,7 +1,7 @@
 //! Pioneer CDJ stick export (ADR-045): MDMA's playlists to a USB stick a CDJ-2000/NXS plays
 //! without rekordbox.
 //!
-//! The only crate that uses `cdj-media`. It holds the mapping of a track to cdj-media's
+//! The writing side of `cdj-media` (`pioneer_import` is the reading side, ADR-057). It holds the mapping of a track to cdj-media's
 //! `NewTrack` ([`map_track`]), the reader of the written AIFF's properties ([`AiffAudio`]) and
 //! the pipeline: [`plan`] (preflight and its warnings, before anything is downloaded), then
 //! [`build_stick`]. How the audio gets to the stick is the caller's: a function argument, not

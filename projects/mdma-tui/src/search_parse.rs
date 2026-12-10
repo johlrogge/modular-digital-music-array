@@ -1,6 +1,6 @@
 use library_search::{
-    parse_date_query, parse_duration_query, parse_key_query, parse_numeric_query,
-    parse_string_query, StringQuery, TrackQuery,
+    parse_bpm_query, parse_date_query, parse_duration_query, parse_key_query, parse_numeric_query,
+    parse_string_query, BpmQuery, StringQuery, TrackQuery,
 };
 
 /// Parse a simple query language into a `TrackQuery`.
@@ -153,8 +153,8 @@ fn apply_field(query: &mut TrackQuery, field: &str, value: &str) -> bool {
             query.source = Some(value.to_string());
             true
         }
-        "bpm" => match parse_numeric_query(value) {
-            Ok(q) => {
+        "bpm" => match parse_bpm_query(value) {
+            Ok(BpmQuery(q)) => {
                 query.bpm = Some(q);
                 true
             }
@@ -378,6 +378,17 @@ mod tests {
         assert!(matches!(
             q.bpm,
             Some(NumericQuery::Exact(v)) if (v - 120.0).abs() < 0.01
+        ));
+        assert!(q.any_text.is_none());
+    }
+
+    #[test]
+    fn bpm_percent_tolerance() {
+        let q = parse_query(":bpm '120+-2%'");
+        assert!(matches!(
+            q.bpm,
+            Some(NumericQuery::Tolerance { value, up, down })
+                if value == 120.0 && up == 2.4 && down == 2.4
         ));
         assert!(q.any_text.is_none());
     }

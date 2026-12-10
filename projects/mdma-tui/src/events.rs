@@ -67,11 +67,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     fn address(name: &str) -> String {
-        format!(
-            "ipc://{}/mdma-tui-events-{name}-{}.sock",
-            std::env::temp_dir().display(),
-            std::process::id()
-        )
+        nng_transport::unique_inproc(&format!("tui-events-{name}"))
     }
 
     fn publisher(address: &str) -> nng::Socket {

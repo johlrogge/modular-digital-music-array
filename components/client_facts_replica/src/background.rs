@@ -46,6 +46,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_missing_mdma_binary_is_an_error_not_a_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("no-such-mdma");
+
+        let error = spawn_background_sync(&missing, None).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
     fn the_sync_child_is_told_the_node_the_command_named() {
         assert_eq!(sync_args(None), ["replica", "sync", "--quiet"]);
         let node: NodeSpec = "mdma-stage.local:5555".parse().unwrap();

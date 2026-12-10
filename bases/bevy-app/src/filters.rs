@@ -1,5 +1,5 @@
 use bevy::prelude::*;
-use library_search::{parse_energy_query, parse_key_query, parse_numeric_query, TrackQuery};
+use library_search::{parse_bpm_query, parse_energy_query, parse_key_query, TrackQuery};
 use music_primitives::TrackRole;
 
 /// Filter input state for the DJ Workspace side panel.
@@ -27,7 +27,11 @@ pub fn build_track_query(state: &FilterState) -> Result<TrackQuery, String> {
     let bpm = if state.bpm_text.trim().is_empty() {
         None
     } else {
-        Some(parse_numeric_query(state.bpm_text.trim()).map_err(|e| format!("BPM: {e}"))?)
+        Some(
+            parse_bpm_query(state.bpm_text.trim())
+                .map_err(|e| format!("BPM: {e}"))?
+                .0,
+        )
     };
 
     let key = if state.key_text.trim().is_empty() {
@@ -136,9 +140,9 @@ mod tests {
         let s = state_with("", "8A+-1", None, "");
         let q = build_track_query(&s).unwrap();
         match q.key {
-            Some(KeyQuery::Steps { centre, reach, .. }) => {
+            Some(KeyQuery::Steps { centre, reach }) => {
                 assert_eq!(centre.to_camelot(), "8A");
-                assert_eq!(reach, Reach::Both(1));
+                assert_eq!(reach.reach, Reach::Both(1));
             }
             other => panic!("Expected Steps key, got {:?}", other),
         }

@@ -197,6 +197,9 @@ struct Queue {
     /// Paths claimed by `try_reserve`, not queued yet.
     reserved: std::collections::HashSet<PathBuf>,
     shutdown: bool,
+    /// The worker is inside a condvar wait. Set under the lock before the wait
+    /// releases it, so seeing it set under the lock means the worker is parked.
+    waiting: bool,
 }
 
 /// The job queue and what the worker needs to run it.
@@ -278,6 +281,7 @@ impl Conversions {
                 return Some(job);
             }
             let next_due = queue.pending.iter().filter_map(|j| j.not_before).min();
+            queue.waiting = true;
             queue = match next_due {
                 Some(at) => {
                     self.wake
@@ -287,6 +291,7 @@ impl Conversions {
                 }
                 None => self.wake.wait(queue).unwrap(),
             };
+            queue.waiting = false;
         }
     }
 
@@ -1014,8 +1019,19 @@ mod queue_tests {
         let c = Arc::new(conversions(3));
         let waiting = Arc::clone(&c);
         let handle = std::thread::spawn(move || waiting.next_job().is_none());
-        std::thread::sleep(Duration::from_millis(50));
+        // `waiting` is set under the lock that the wait releases, so seeing it
+        // set means the worker is parked and the shutdown has to wake it.
+        while !c.lock().waiting {
+            std::thread::yield_now();
+        }
         c.request_shutdown();
         assert!(handle.join().unwrap());
+    }
+
+    #[test]
+    fn shutdown_requested_before_next_job_returns_none() {
+        let c = conversions(3);
+        c.request_shutdown();
+        assert!(c.next_job().is_none());
     }
 }

@@ -358,6 +358,9 @@ export function trackList(container, rows, o = {}) {
  * o.order: "natural" keeps o.tracks() order (no sortable header); "global" follows the global sort.
  * o.row: { sub: "artist"|"album", number(t), extra(t, i), quick, end(t, i), decorate(li, row, t, i),
  * reorder } as for trackList.
+ * o.fetch(text, f): the lookup instead of narrow.js matchSet, with o.setOf(data) the Set of hashes in its
+ * answer (default: the answer is the Set). o.relative (see narrowedView) and o.filtersHint(state, { text, f,
+ * nFilters }): a line for filters that leave nothing, or null for the standard note. refreshSoon(opts) is refresh, debounced.
  * o.above(rows): node between the bar and the column header, or null.
  * o.empty: { missing() -> [title, text, link?] when o.tracks() is empty, none: [title, text] when
  * the text leaves nothing }. Filters and failed searches use the standard notes.
@@ -401,11 +404,11 @@ export function narrowedTracks(o) {
     }
     const region = h("div");
 
-    function draw(state, { keep, narrowed, nFilters }) {
+    function draw(state, { keep, narrowed, nFilters, text, f }) {
       const everything = o.tracks();
       const failed = state.kind === "failed";
       isNarrowed = narrowed && !failed;
-      const set = state.kind === "matched" ? state.data : null;
+      const set = state.kind === "matched" ? (o.setOf ? o.setOf(state.data) : state.data) : null;
       // The server's set covers text, tempo, key and added; here it is only intersected.
       const ts = failed ? [] : everything.filter((t) => !set || set.has(t.hash));
       const rows = global ? sortTracks(ts, store.sort.by, store.sort.dir) : ts;
@@ -422,7 +425,8 @@ export function narrowedTracks(o) {
       if (failed) {
         region.appendChild(emptyNote(...searchFailedNote(state.error)));
       } else if (!rows.length) {
-        region.appendChild(emptyNote(...(nFilters ? FILTERS_EMPTY_NOTE : o.empty.none)));
+        const hint = nFilters && o.filtersHint ? o.filtersHint(state, { text, f, nFilters }) : null; // a line of its own for these filters
+        region.appendChild(emptyNote(...(hint ? [FILTERS_EMPTY_NOTE[0], hint] : nFilters ? FILTERS_EMPTY_NOTE : o.empty.none)));
       } else {
         const above = o.above ? o.above(rows) : null;
         if (above) region.appendChild(above);
@@ -438,7 +442,7 @@ export function narrowedTracks(o) {
       report({ all: everything, rows, narrowed: isNarrowed, failed });
     }
 
-    view = narrowedView({ key: o.key, instance: o.instance, placeholder: o.placeholder, sort: global, fetch: matchSet, render: draw });
+    view = narrowedView({ key: o.key, instance: o.instance, placeholder: o.placeholder, sort: global, fetch: o.fetch || matchSet, relative: o.relative, render: draw });
     el.appendChild(view.el);
     el.appendChild(region);
     return view.refresh({ bar: true });
@@ -464,6 +468,7 @@ export function narrowedTracks(o) {
     rows: () => shown,
     narrowed: () => isNarrowed,
     refresh: redraw,
+    refreshSoon: (opts) => view && view.refreshSoon(opts),
     dispose() {
       for (const off of offs) off();
       stop();

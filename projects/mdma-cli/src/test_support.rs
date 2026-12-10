@@ -95,7 +95,7 @@ pub(crate) fn local_ctx() -> Ctx {
     )
 }
 
-pub(crate) use mdma_client::test_support::dead_node;
+pub(crate) use mdma_client::test_support::{dead_node, serve, track};
 
 /// The text hicli would print (after its `Error: ` prefix) for a failed command result.
 pub(crate) fn failure_text<T>(r: color_eyre::Result<T>) -> String {
@@ -131,7 +131,7 @@ pub(crate) fn strip_ansi(s: &str) -> String {
     out
 }
 
-/// Fake library and playback services over IPC, for commands that talk to both.
+/// Fake library and playback services over inproc (ADR-056), for commands that talk to both.
 ///
 /// The library knows the tracks given and resolves a hash the way the real one
 /// does: a unique prefix (with or without `sha256:`) is its track, anything else
@@ -142,7 +142,6 @@ pub(crate) fn strip_ansi(s: &str) -> String {
 /// sent, as JSON. A request either fake does not understand gets an error
 /// response, so a failure shows as itself rather than as a timeout.
 pub(crate) struct FakeServices {
-    _dir: tempfile::TempDir,
     pub(crate) library: mdma_client::LibraryBackend,
     pub(crate) playback: mdma_client::PlaybackBackend,
     sent: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
@@ -194,9 +193,8 @@ impl FakeServices {
             grid,
             library,
         } = setup;
-        let dir = tempfile::tempdir().expect("temp dir");
-        let library_addr = format!("ipc://{}/library.sock", dir.path().display());
-        let playback_addr = format!("ipc://{}/playback.sock", dir.path().display());
+        let library_addr = nng_transport::unique_inproc("cli-library");
+        let playback_addr = nng_transport::unique_inproc("cli-playback");
         let tracks: Vec<String> = tracks.iter().map(|t| t.to_string()).collect();
         let queue: Vec<ContentHash> = queue.iter().map(|h| ContentHash::new(*h)).collect();
         let answer: LibraryHandler = library.unwrap_or_else(|| {
@@ -250,7 +248,6 @@ impl FakeServices {
                 .expect("connect to the fake library"),
             playback: mdma_client::PlaybackBackend::connect_direct(&playback_addr)
                 .expect("connect to the fake playback"),
-            _dir: dir,
             sent,
         }
     }
@@ -304,18 +301,10 @@ fn resolve_get_track(
     }
 }
 
-/// Answer each request on `address` with `handler`'s reply, on a thread of its own.
-pub(crate) fn serve(address: &str, handler: impl Fn(&[u8]) -> Vec<u8> + Send + 'static) {
-    let socket = nng::Socket::new(nng::Protocol::Rep0).expect("a socket");
-    socket.listen(address).expect("listen");
-    std::thread::spawn(move || {
-        while let Ok(request) = socket.recv() {
-            let reply = handler(&request);
-            if socket.send(nng::Message::from(&reply[..])).is_err() {
-                break;
-            }
-        }
-    });
+/// A fresh sources directory for fake sources to listen in: under the MDMA test-socket
+/// root (ADR-056), removed on drop.
+pub(crate) fn sources_dir() -> tempfile::TempDir {
+    nng_transport::test_support::socket_dir("cli")
 }
 
 /// A context whose sources directory is `dir`, where fake sources can listen.
@@ -449,11 +438,4 @@ pub(crate) fn progress(
         skipped: 0,
         last_error: (failed > 0).then(|| "boom".to_owned()),
     }
-}
-
-/// A track with only its content hash set: everything optional is `None`,
-/// collections are empty (`TrackInfo::new`). Build variations with
-/// `TrackInfo { .., ..track(hash) }`.
-pub(crate) fn track(hash: &str) -> TrackInfo {
-    TrackInfo::new(ContentHash::new(hash))
 }

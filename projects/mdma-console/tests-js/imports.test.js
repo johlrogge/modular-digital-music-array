@@ -49,6 +49,7 @@ const MODULES = {
   extensions: () => import("../static/js/extensions.js"),
   extensionsLogic: () => import("../static/js/extensionsLogic.js"),
   extensionsUi: () => import("../static/js/extensionsUi.js"),
+  cursorLogic: () => import("../static/js/cursorLogic.js"),
   navLogic: () => import("../static/js/navLogic.js"),
   navUi: () => import("../static/js/navUi.js"),
 };

@@ -8,6 +8,7 @@
 
 import { bpmText, plural } from "./format.js";
 import { classify, reason } from "./errors.js";
+import { insertOps } from "./cursorLogic.js";
 
 /** @typedef {import("../../types/api.d.ts").ApiTrack} Track */
 /** @typedef {import("../../types/api.d.ts").ApiPlayer} Player */
@@ -537,7 +538,7 @@ export function albumCovers(tracks, max = MOSAIC) {
  * @param {string[]} hashes
  * @param {string} duplicates
  */
-export const appendOps = (snap, hashes, duplicates) => [{ op: "Insert", at: snap.entries.length, hashes, duplicates }];
+export const appendOps = (snap, hashes, duplicates) => insertOps(snap.entries.length, hashes, duplicates);
 
 /**
  * What an edit's answer `res` did: `wrote` (it has a `previous`) and `skipped`, the duplicate hashes it left out.
@@ -591,9 +592,141 @@ export function playlistRows(entries, trackOf) {
  * the server is sent, an optional cap on what can be typed, and the chip text around the span).
  */
 export const RANGES = [
-  { lo: "bmin", hi: "bmax", param: "bpm", floor: "0", ceil: "999", pre: "", post: " BPM" },
   { lo: "emin", hi: "emax", param: "energy", floor: "1", ceil: "10", cap: 10, pre: "Energy ", post: "" },
 ];
+
+/** The tolerance a tempo filter starts with: plus or minus this many BPM. */
+export const BPM_DEFAULT_TOLERANCE = "5";
+
+/**
+ * The mode (`bmode` for tempo, `kmode` for key) of a relative filter: its centre comes from the
+ * neighbours of the playlist cursor (ADR-062), only in the workbench library. Any other value is a
+ * fixed filter.
+ */
+export const FROM_CURSOR = "cursor";
+
+/**
+ * True when the tempo filter of `f` takes its centre from the cursor.
+ * @param {Filters} f
+ */
+export const bpmFromCursor = (f) => f.bmode === FROM_CURSOR;
+
+/**
+ * True when the key filter of `f` takes its centre keys from the cursor.
+ * @param {Filters} f
+ */
+export const keyFromCursor = (f) => f.kmode === FROM_CURSOR;
+
+/**
+ * True when the tempo or the key filter of `f` takes its centre from the cursor.
+ * @param {Filters} f
+ */
+export const anyFromCursor = (f) => bpmFromCursor(f) || keyFromCursor(f);
+
+/**
+ * The reach of a key filter in the grammar the server's parse_key_query reads, without a centre:
+ * "+-2d,+7" (steps 0 is nothing; `shape` "any" adds the d; `jump` the power jump). The one place the
+ * sheet writes a reach: keyReach gives it a centre, relativeLogic.js writes it centreless.
+ * @param {number} steps
+ * @param {string} shape "straight" or "any"
+ * @param {boolean} jump
+ */
+export const reachSuffix = (steps, shape, jump) => (steps ? "+-" + steps + (shape === "any" ? "d" : "") : "") + (jump ? ",+7" : "");
+
+/**
+ * The key query for a key filter, in the grammar the server's parse_key_query reads ("8A+-2d,+7").
+ * Writing it is all the browser does with the grammar: what it includes is the server's to say.
+ * @param {string} note
+ * @param {string} mode "min" or "maj"
+ * @param {number} steps
+ * @param {string} shape
+ * @param {boolean} jump
+ */
+export function keyReach(note, mode, steps, shape, jump) {
+  return note + (mode === "min" ? "m" : "") + reachSuffix(steps, shape, jump);
+}
+
+/**
+ * How far a key filter reaches, for a chip: "±2 · any path · +jump" ("±1", "+jump"); "" for the key
+ * alone. The shape only means something from 2 steps. One wording for a fixed key and a relative one.
+ * @param {number} steps
+ * @param {string} shape "straight" or "any"
+ * @param {boolean} jump
+ */
+export function reachLabel(steps, shape, jump) {
+  const parts = [];
+  if (steps) parts.push("±" + steps);
+  if (steps > 1) parts.push(shape === "any" ? "any path" : "straight");
+  if (jump) parts.push("+jump");
+  return parts.join(" · ");
+}
+
+/**
+ * True when the tempo filter of `f` is on: it has a centre (`bc`; the tolerance is `bt`, in `bu`: "bpm" or "%"),
+ * or takes it from the cursor.
+ * @param {Filters} f
+ */
+export const bpmOn = (f) => !!(f.bc || f.braw || bpmFromCursor(f));
+
+/**
+ * The `bpm` query param of the fixed tempo filter of `f`, in the grammar the server's parse_bpm_query reads:
+ * "122+-4" (BPM), "128+-2%" (percent), the centre alone without a tolerance; a kept raw range (`braw`,
+ * from an old open-ended one) as it is; null when the filter is off or takes its centre from the cursor
+ * (relativeLogic.js writes that one).
+ * @param {Filters} f
+ */
+export function bpmParam(f) {
+  if (!bpmOn(f) || bpmFromCursor(f)) return null;
+  if (f.braw) return f.braw;
+  const t = Number(f.bt);
+  return t > 0 ? f.bc + "+-" + f.bt + (f.bu === "%" ? "%" : "") : String(f.bc);
+}
+
+/**
+ * The chip text of the tempo filter of `f`: "122 ±4 BPM" or "128 ±2%"; null when it is off.
+ * @param {Filters} f
+ */
+export function bpmChip(f) {
+  if (!bpmOn(f) || bpmFromCursor(f)) return null;
+  if (f.braw) return f.braw + " BPM";
+  const t = Number(f.bt);
+  if (!(t > 0)) return f.bc + " BPM";
+  return f.bc + " ±" + f.bt + (f.bu === "%" ? "%" : " BPM");
+}
+
+/** The tempo presets as { name, bc, bt } (BPM tolerance), derived from the ranges they used to be. */
+export const BPM_PRESETS = [
+  { name: "Slow", bc: "80", bt: "20" },
+  { name: "House", bc: "122", bt: "4" },
+  { name: "Techno", bc: "133", bt: "7" },
+  { name: "Fast", bc: "160", bt: "20" },
+];
+
+/**
+ * Move a persisted tempo range (`bmin`, `bmax`, as the console kept it before) onto the centre and
+ * tolerance: a closed range becomes its midpoint and half width in BPM, exactly (halves stay as ".5");
+ * an exact value (both ends equal) becomes the centre with tolerance 0; any other form (open-ended) is
+ * kept as its raw range string in `braw`, which is still sent and shown until it is replaced. Removes
+ * `bmin` and `bmax`; returns the same object. Filters already on centre and tolerance are left alone.
+ * @param {any} f
+ */
+export function migrateBpmRange(f) {
+  if (!f || !("bmin" in f || "bmax" in f)) return f;
+  const { bmin, bmax } = f;
+  delete f.bmin;
+  delete f.bmax;
+  if (f.bc || f.braw || (!bmin && !bmax)) return f;
+  const lo = Number(bmin);
+  const hi = Number(bmax);
+  if (bmin && bmax && Number.isFinite(lo) && Number.isFinite(hi) && hi >= lo) {
+    f.bc = String((lo + hi) / 2);
+    f.bt = String((hi - lo) / 2);
+    f.bu = "bpm";
+  } else {
+    f.braw = (bmin || "0") + ".." + (bmax || "999"); // what the old console sent for an open end
+  }
+  return f;
+}
 
 /**
  * True when either end of range `r` is set in filters `f`.
@@ -603,12 +736,12 @@ export const RANGES = [
 export const rangeOn = (f, r) => !!(f[r.lo] || f[r.hi]);
 
 /**
- * Number of active filter groups in `f` ({ bmin, bmax, emin, emax, key, steps, shape, jump, added, mark },
- * all fields present): tempo, energy, key, added and mark each count once.
+ * Number of active filter groups in `f` ({ bc, bt, bu, emin, emax, key, steps, shape, jump, added, mark,
+ * unanalysed }, all fields present): tempo, energy, key, added, mark and unanalysed each count once.
  * @param {Filters} f
  */
 export function filterGroups(f) {
-  return RANGES.filter((r) => rangeOn(f, r)).length + (f.key ? 1 : 0) + (f.added !== "any" ? 1 : 0) + (f.mark ? 1 : 0);
+  return (bpmOn(f) ? 1 : 0) + RANGES.filter((r) => rangeOn(f, r)).length + (f.key || keyFromCursor(f) ? 1 : 0) + (f.added !== "any" ? 1 : 0) + (f.mark ? 1 : 0) + (f.unanalysed ? 1 : 0);
 }
 
 /** The default mark's name: what the server calls the heart. Every other mark is a named one. */

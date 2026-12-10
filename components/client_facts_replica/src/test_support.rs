@@ -83,7 +83,8 @@ impl World {
     /// `lines`; with `None` there is no replica.
     pub fn new(lines: Option<Vec<String>>) -> Self {
         let lock = spawn_lock();
-        let dir = tempfile::tempdir().unwrap();
+        // Its library and playback sockets live here: under the test-socket root (ADR-056).
+        let dir = nng_transport::test_support::socket_dir("world");
         let world = World {
             env: mdma_client::ClientEnv::under(dir.path()),
             dir,

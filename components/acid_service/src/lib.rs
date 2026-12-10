@@ -5,33 +5,30 @@
 //!
 //! One process serves every named log (ADR-038 §1). Each log has its own
 //! storage, epoch, line count and cursor space, and (with the file backend) its
-//! own writer lock, which is per file. The owned log is `library` and lives in
-//! `metadata_dir`; any other log lives in `metadata_dir/layers/<name>/`.
+//! own writer lock, which is per file.
+//!
+//! Which logs exist, and the epoch of each, belong to `fact-store` (ADR-056 /
+//! ADR-001 amendment): the owned log is `library`, any other log exists only when
+//! the installer made it, and ACID never creates one. This crate does no file I/O.
 
 use acid_protocol::{
     cursor_from_offset, line_digest, offset_from_cursor, AcidRequest, AcidResponse, EntityFacts,
     FactEntry, LinePin, LogName, StreamChunk,
 };
 use event_protocol::{acid_event_to_topic_message, AcidEvent};
-use fact_store::FactStorage;
+use fact_store::{FactStorage, LogStore};
 use nng::options::{Options, RecvTimeout, SendTimeout};
 use std::collections::HashMap;
-use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 use thiserror::Error;
 
-/// Directory under the metadata dir that holds the non-owned logs.
-const LAYERS_DIR: &str = "layers";
-
 #[derive(Debug, Error)]
 pub enum ServiceError {
     #[error("NNG error: {0}")]
     Nng(#[from] nng::Error),
-    #[error("IO error: {0}")]
-    Io(#[from] io::Error),
     #[error("serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
     #[error("storage error: {0}")]
@@ -81,46 +78,30 @@ impl Op {
     }
 }
 
-/// The directory a log's files live in: the metadata dir for the owned log,
-/// `layers/<name>/` under it for any other.
-fn log_dir(metadata_dir: &Path, name: &LogName) -> PathBuf {
-    if name.is_library() {
-        metadata_dir.to_path_buf()
-    } else {
-        metadata_dir.join(LAYERS_DIR).join(name.as_str())
-    }
-}
-
 /// One fact log: its name, storage, identity and length.
 struct Log {
     name: LogName,
     storage: FactStorage,
-    /// Identity of the log. Stable across restarts, changes only if the epoch
-    /// file is removed (the log was replaced).
+    /// Identity of the log (from the fact store). Stable across restarts, changes
+    /// only if the log is replaced.
     epoch: String,
     /// Number of lines in the log.
     line_count: usize,
 }
 
 impl Log {
-    /// Open the log whose files live in `dir`: replay it (memory backend) and
-    /// read or create its epoch.
-    fn open(name: LogName, dir: &Path) -> Result<Self, ServiceError> {
-        let storage = FactStorage::new(dir)?;
+    /// Serve the log `name` held by `storage`.
+    fn open(name: LogName, storage: FactStorage) -> Self {
         tracing::info!("ACID backend: {}", storage.backend_name());
-        let replayed = storage.replay_from_file(&dir.join("facts.jsonl"))?;
-        if replayed > 0 {
-            tracing::info!(dir = %dir.display(), "ACID startup: replayed {replayed} facts");
-        }
-        let epoch = load_or_create_epoch(dir)?;
-        tracing::info!(dir = %dir.display(), "ACID epoch: {epoch}");
+        let epoch = storage.epoch().to_string();
+        tracing::info!(log = %name, "ACID epoch: {epoch}");
         let line_count = storage.line_count();
-        Ok(Self {
+        Self {
             name,
             storage,
             epoch,
             line_count,
-        })
+        }
     }
 
     /// Append `facts` of `entity` to the log, as assertions or retractions.
@@ -196,37 +177,30 @@ impl Log {
 
 /// Every log this process serves.
 ///
-/// A log exists if its directory exists. The owned log is opened at start and
-/// its directory is the metadata dir. Any other log is opened on first use, and
-/// only when its directory is already there: ACID never creates the directory
-/// of a log (that is the installer's job, ADR-038 §1.2).
+/// The fact store says which logs exist. The owned log is opened at start. Any
+/// other log is opened on first use, and only when it already exists: ACID never
+/// creates a log (that is the installer's job, ADR-038 §1.2).
 struct Logs {
-    metadata_dir: PathBuf,
+    store: LogStore,
     open: HashMap<LogName, Log>,
 }
 
 impl Logs {
-    fn new(metadata_dir: &Path) -> Result<Self, ServiceError> {
-        // The owned log's directory is the metadata dir itself: it exists once
-        // the service runs, so the owned log needs no rule of its own.
-        std::fs::create_dir_all(metadata_dir)?;
-        let mut logs = Self {
-            metadata_dir: metadata_dir.to_path_buf(),
-            open: HashMap::new(),
-        };
-        logs.get(&LogName::library())?;
-        Ok(logs)
+    fn new(store: LogStore) -> Result<Self, ServiceError> {
+        let owned = LogName::library();
+        let storage = store.open_owned()?;
+        let open = HashMap::from([(owned.clone(), Log::open(owned, storage))]);
+        Ok(Self { store, open })
     }
 
     /// The log `name`, or `None` when it does not exist.
     fn get(&mut self, name: &LogName) -> Result<Option<&mut Log>, ServiceError> {
         if !self.open.contains_key(name) {
-            let dir = log_dir(&self.metadata_dir, name);
-            if !dir.is_dir() {
+            let Some(storage) = self.store.open_log(name)? else {
                 return Ok(None);
-            }
+            };
             self.open
-                .insert(name.clone(), Log::open(name.clone(), &dir)?);
+                .insert(name.clone(), Log::open(name.clone(), storage));
         }
         Ok(self.open.get_mut(name))
     }
@@ -267,17 +241,29 @@ fn log_absent(log: LogName) -> AcidResponse {
 ///
 /// - `rep`: bound NNG Rep0 socket (e.g. listening on `"ipc:///run/mdma/acid.sock"`)
 /// - `pub_sock`: bound NNG Pub0 socket (e.g. listening on `"ipc:///run/mdma/acid-events.sock"`)
-/// - `metadata_dir`: the owned log's directory; other logs are under `layers/`
+/// - `metadata_dir`: where the fact store keeps its logs (the file store: the owned
+///   log in it, others under `layers/`; the memory store ignores it)
 pub fn start(
     rep: nng::Socket,
     pub_sock: nng::Socket,
     metadata_dir: &Path,
 ) -> Result<ServerHandle, ServiceError> {
+    start_with_store(rep, pub_sock, LogStore::new(metadata_dir)?)
+}
+
+/// `start` over a fact store the caller built: a test makes the logs it needs
+/// exist (`LogStore::create_log`) or seeds one (`LogStore::seed_log`) before
+/// handing the store over.
+pub fn start_with_store(
+    rep: nng::Socket,
+    pub_sock: nng::Socket,
+    store: LogStore,
+) -> Result<ServerHandle, ServiceError> {
     // acid_service owns these socket settings for correct shutdown and flow control
     rep.set_opt::<RecvTimeout>(Some(Duration::from_secs(1)))?;
     rep.set_opt::<SendTimeout>(Some(Duration::from_secs(5)))?;
 
-    let mut logs = Logs::new(metadata_dir)?;
+    let mut logs = Logs::new(store)?;
 
     let shutdown = Arc::new(());
     let shutdown_clone = Arc::clone(&shutdown);
@@ -322,28 +308,6 @@ pub fn start(
     Ok(ServerHandle {
         _shutdown: shutdown,
     })
-}
-
-/// Read `dir/facts.epoch`, or create it with a random 128-bit hex id.
-///
-/// The epoch identifies the fact log: it is stable across restarts and changes
-/// only if the file is removed (the log was replaced).
-fn load_or_create_epoch(dir: &Path) -> io::Result<String> {
-    let path = dir.join("facts.epoch");
-    match std::fs::read_to_string(&path) {
-        Ok(s) if !s.trim().is_empty() => return Ok(s.trim().to_string()),
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
-    let mut bytes = [0u8; 16];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    let epoch: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    std::fs::create_dir_all(dir)?;
-    let tmp = dir.join("facts.epoch.tmp");
-    std::fs::write(&tmp, &epoch)?;
-    std::fs::rename(&tmp, &path)?;
-    Ok(epoch)
 }
 
 /// Append facts to `log` and answer with the count, and the event that calls for.
@@ -451,8 +415,12 @@ mod tests {
         }
     }
 
-    fn open_log(dir: &Path) -> Log {
-        Log::open(LogName::library(), dir).unwrap()
+    /// The owned log, and the store that holds it (which must outlive the log: a
+    /// temporary store owns its storage).
+    fn open_log() -> (LogStore, Log) {
+        let store = LogStore::temporary().unwrap();
+        let storage = store.open_log(&LogName::library()).unwrap().unwrap();
+        (store, Log::open(LogName::library(), storage))
     }
 
     fn read(
@@ -474,34 +442,13 @@ mod tests {
         }
     }
 
-    // ---- epochs --------------------------------------------------------------
-
-    #[test]
-    fn epoch_is_stable_across_loads_of_same_dir() {
-        let dir = tempfile::tempdir().unwrap();
-        let first = load_or_create_epoch(dir.path()).unwrap();
-        let second = load_or_create_epoch(dir.path()).unwrap();
-        assert_eq!(first, second);
-        assert_eq!(first.len(), 32);
-        assert!(first.chars().all(|c| c.is_ascii_hexdigit()));
-    }
-
-    #[test]
-    fn epoch_differs_between_dirs() {
-        let a = tempfile::tempdir().unwrap();
-        let b = tempfile::tempdir().unwrap();
-        assert_ne!(
-            load_or_create_epoch(a.path()).unwrap(),
-            load_or_create_epoch(b.path()).unwrap()
-        );
-    }
+    // Epochs, and which logs exist, are the fact store's: its contract tests state them.
 
     // ---- pinned reads (one log) ----------------------------------------------
 
     #[test]
     fn unpinned_read_carries_epoch_and_total() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut log = open_log(dir.path());
+        let (_store, mut log) = open_log();
         write_n(&mut log, 3);
         let AcidResponse::StreamChunk(c) = read(&log, None, 2, None) else {
             panic!("expected chunk");
@@ -514,8 +461,7 @@ mod tests {
 
     #[test]
     fn correct_pin_returns_following_lines() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut log = open_log(dir.path());
+        let (_store, mut log) = open_log();
         write_n(&mut log, 5);
         let pin = pin_of(&log, 1);
         let AcidResponse::StreamChunk(c) = read(&log, Some("line:2"), 2, Some(pin)) else {
@@ -530,8 +476,7 @@ mod tests {
 
     #[test]
     fn correct_pin_at_end_returns_empty_chunk() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut log = open_log(dir.path());
+        let (_store, mut log) = open_log();
         write_n(&mut log, 2);
         let pin = pin_of(&log, 1);
         let AcidResponse::StreamChunk(c) = read(&log, Some("line:2"), 10, Some(pin)) else {
@@ -543,8 +488,7 @@ mod tests {
 
     #[test]
     fn wrong_digest_is_diverged() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut log = open_log(dir.path());
+        let (_store, mut log) = open_log();
         write_n(&mut log, 3);
         let pin = LinePin {
             line: 1,
@@ -563,8 +507,7 @@ mod tests {
 
     #[test]
     fn pin_past_end_is_diverged() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut log = open_log(dir.path());
+        let (_store, mut log) = open_log();
         write_n(&mut log, 2);
         let pin = LinePin {
             line: 5,
@@ -578,8 +521,7 @@ mod tests {
 
     #[test]
     fn pin_not_matching_cursor_is_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut log = open_log(dir.path());
+        let (_store, mut log) = open_log();
         write_n(&mut log, 3);
         let pin = pin_of(&log, 0);
         assert!(matches!(
@@ -594,12 +536,11 @@ mod tests {
         LogName::new("recordings").unwrap()
     }
 
-    /// A metadata dir whose `layers/recordings/` exists, as the mdma-usb INSTALL
-    /// leaves it.
-    fn metadata_with_recordings() -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join(LAYERS_DIR).join("recordings")).unwrap();
-        dir
+    /// A store whose `recordings` log exists, as the mdma-usb INSTALL leaves it.
+    fn store_with_recordings() -> LogStore {
+        let store = LogStore::temporary().unwrap();
+        store.create_log(&recordings()).unwrap();
+        store
     }
 
     fn write_to(logs: &mut Logs, log: &LogName, entity: &str, v: &str) -> AcidResponse {
@@ -634,34 +575,14 @@ mod tests {
         }
     }
 
-    /// The owned log's files, as bytes: `None` where the backend keeps no file.
-    fn owned_files(dir: &Path) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
-        (
-            std::fs::read(dir.join("facts.jsonl")).ok(),
-            std::fs::read(dir.join("facts.epoch")).ok(),
-        )
-    }
-
-    #[test]
-    fn log_dir_is_the_metadata_dir_for_the_owned_log_and_under_layers_for_others() {
-        let meta = Path::new("/metadata");
-        assert_eq!(log_dir(meta, &LogName::library()), Path::new("/metadata"));
-        assert_eq!(
-            log_dir(meta, &recordings()),
-            Path::new("/metadata/layers/recordings")
-        );
-    }
-
     #[test]
     fn writing_to_recordings_leaves_the_owned_log_untouched() {
-        let dir = metadata_with_recordings();
-        let mut logs = Logs::new(dir.path()).unwrap();
+        let mut logs = Logs::new(store_with_recordings()).unwrap();
         let library = LogName::library();
         for i in 0..3 {
             let reply = write_to(&mut logs, &library, &format!("owned:{i}"), "o");
             assert!(matches!(reply, AcidResponse::WriteOk { .. }));
         }
-        let files_before = owned_files(dir.path());
         let stream_before = chunk_of(stream_of(&mut logs, &library));
 
         for i in 0..4 {
@@ -679,21 +600,8 @@ mod tests {
         .0;
         assert!(matches!(retract, AcidResponse::RetractOk { .. }));
 
-        // The owned log's files are byte-identical (when the backend keeps files).
-        assert_eq!(owned_files(dir.path()), files_before);
-        // On the file backend (what production runs) this is not vacuous: the
-        // owned log is a real file, and the recordings log is a different one.
-        // The dev profile uses the memory store, which keeps no log file; the
-        // production-profile run (`just test-file-store`) exercises this branch.
-        if logs.open[&library].storage.backend_name() == "file" {
-            assert!(files_before.0.is_some(), "the owned log file exists");
-            let recordings_file = log_dir(dir.path(), &recordings()).join("facts.jsonl");
-            assert!(recordings_file.is_file(), "the recordings log file exists");
-            let recorded = std::fs::read_to_string(recordings_file).unwrap();
-            assert_eq!(recorded.lines().count(), 5, "4 writes and 1 retract");
-            assert!(recorded.lines().all(|l| l.contains("recording:")));
-        }
-        // And its stream, epoch and length are unchanged on every backend.
+        // Its stream, epoch and length are unchanged. (That the files of the file
+        // store are separate and byte-identical is `fact_store_file`'s test.)
         let stream_after = chunk_of(stream_of(&mut logs, &library));
         assert_eq!(stream_after.lines, stream_before.lines);
         assert_eq!(stream_after.cursor, stream_before.cursor);
@@ -704,8 +612,7 @@ mod tests {
 
     #[test]
     fn each_log_returns_only_its_own_facts() {
-        let dir = metadata_with_recordings();
-        let mut logs = Logs::new(dir.path()).unwrap();
+        let mut logs = Logs::new(store_with_recordings()).unwrap();
         write_to(&mut logs, &LogName::library(), "owned:1", "o");
         write_to(&mut logs, &recordings(), "recording:1", "r");
 
@@ -742,8 +649,8 @@ mod tests {
 
     #[test]
     fn epochs_are_independent_and_stable_per_log() {
-        let dir = metadata_with_recordings();
-        let mut logs = Logs::new(dir.path()).unwrap();
+        let store = store_with_recordings();
+        let mut logs = Logs::new(store.clone()).unwrap();
         let owned_epoch = chunk_of(stream_of(&mut logs, &LogName::library()))
             .epoch
             .unwrap();
@@ -762,9 +669,9 @@ mod tests {
             Some(rec_epoch.clone())
         );
 
-        // A restart keeps both, each in its own epoch file.
+        // A restart over the same store keeps both.
         drop(logs);
-        let mut logs = Logs::new(dir.path()).unwrap();
+        let mut logs = Logs::new(store).unwrap();
         assert_eq!(
             chunk_of(stream_of(&mut logs, &LogName::library())).epoch,
             Some(owned_epoch)
@@ -777,8 +684,7 @@ mod tests {
 
     #[test]
     fn cursors_and_totals_belong_to_one_log() {
-        let dir = metadata_with_recordings();
-        let mut logs = Logs::new(dir.path()).unwrap();
+        let mut logs = Logs::new(store_with_recordings()).unwrap();
         for i in 0..5 {
             write_to(&mut logs, &recordings(), &format!("recording:{i}"), "r");
         }
@@ -795,8 +701,7 @@ mod tests {
 
     #[test]
     fn a_write_event_names_its_log_and_cursor() {
-        let dir = metadata_with_recordings();
-        let mut logs = Logs::new(dir.path()).unwrap();
+        let mut logs = Logs::new(store_with_recordings()).unwrap();
         write_to(&mut logs, &LogName::library(), "owned:0", "o");
         let (_, event) = handle_request(
             &AcidRequest::WriteFacts {
@@ -819,8 +724,8 @@ mod tests {
 
     #[test]
     fn a_log_without_a_directory_is_unknown_to_writes_and_absent_to_reads() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut logs = Logs::new(dir.path()).unwrap();
+        let store = LogStore::temporary().unwrap();
+        let mut logs = Logs::new(store.clone()).unwrap();
         assert!(matches!(
             write_to(&mut logs, &recordings(), "recording:0", "r"),
             AcidResponse::UnknownLog { log } if log == recordings()
@@ -830,44 +735,49 @@ mod tests {
             AcidResponse::LogAbsent { log } if log == recordings()
         ));
         // Naming a log creates nothing.
-        assert!(!dir.path().join(LAYERS_DIR).exists());
+        assert!(!store.log_exists(&recordings()));
     }
 
-    /// An existing directory is an empty log, not an absent one.
+    /// An existing log is an empty log, not an absent one.
     #[test]
-    fn an_existing_log_directory_is_an_empty_log() {
-        let dir = metadata_with_recordings();
-        let mut logs = Logs::new(dir.path()).unwrap();
+    fn an_existing_log_is_an_empty_log() {
+        let mut logs = Logs::new(store_with_recordings()).unwrap();
         let chunk = chunk_of(stream_of(&mut logs, &recordings()));
         assert!(chunk.lines.is_empty());
         assert_eq!(chunk.total_lines, Some(0));
     }
 
-    /// Existing data on a node: an owned log written before named logs existed
-    /// opens exactly as it was, with no migration and nothing rewritten.
+    /// The service started over a store serves the owned log it holds, with that
+    /// log's epoch (`start_with_store`; `start` is the same over `LogStore::new`).
     #[test]
-    fn an_existing_owned_log_opens_unchanged() {
-        use std::io::Write;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("facts.jsonl");
-        let mut f = std::fs::File::create(&path).unwrap();
-        for i in 0..3 {
-            writeln!(
-                f,
-                r#"["entity:{i}","2024-01-01T00:00:00Z","val","src","Assert"]"#
-            )
+    fn a_service_started_over_a_store_serves_the_epoch_of_the_store() {
+        let store = LogStore::temporary().unwrap();
+        let epoch = store
+            .open_log(&LogName::library())
+            .unwrap()
+            .unwrap()
+            .epoch()
+            .to_string();
+        let addr = nng_transport::unique_inproc("acid-service-test");
+        let rep = nng::Socket::new(nng::Protocol::Rep0).unwrap();
+        rep.listen(&addr).unwrap();
+        let pub_sock = nng::Socket::new(nng::Protocol::Pub0).unwrap();
+        pub_sock
+            .listen(&nng_transport::unique_inproc("acid-service-test-events"))
             .unwrap();
-        }
-        drop(f);
-        std::fs::write(dir.path().join("facts.epoch"), "feedface\n").unwrap();
-        let bytes_before = std::fs::read(&path).unwrap();
+        let _handle = start_with_store(rep, pub_sock, store).unwrap();
 
-        let mut logs = Logs::new(dir.path()).unwrap();
-        let chunk = chunk_of(stream_of(&mut logs, &LogName::library()));
-        assert_eq!(chunk.lines.len(), 3);
-        assert_eq!(chunk.epoch.as_deref(), Some("feedface"));
-        assert_eq!(chunk.total_lines, Some(3));
-        assert_eq!(std::fs::read(&path).unwrap(), bytes_before);
-        assert!(!dir.path().join(LAYERS_DIR).exists());
+        let req = nng::Socket::new(nng::Protocol::Req0).unwrap();
+        req.dial(&addr).unwrap();
+        let request = AcidRequest::ReadStream {
+            log: LogName::library(),
+            cursor: None,
+            limit: 10,
+            expect: None,
+        };
+        let bytes = serde_json::to_vec(&request).unwrap();
+        req.send(nng::Message::from(&bytes[..])).unwrap();
+        let reply: AcidResponse = serde_json::from_slice(&req.recv().unwrap()).unwrap();
+        assert_eq!(chunk_of(reply).epoch, Some(epoch));
     }
 }

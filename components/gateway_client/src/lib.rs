@@ -343,7 +343,7 @@ mod tests {
 
     #[test]
     fn an_unreachable_gateway_fails_to_connect_whatever_the_request_timeout() {
-        let address = format!("ipc:///tmp/mdma-gw-nobody-{}.sock", std::process::id());
+        let address = nng_transport::unique_inproc("gw-nobody");
         let result = GatewayClient::connect_with_request_timeout(
             &address,
             std::time::Duration::from_secs(120),

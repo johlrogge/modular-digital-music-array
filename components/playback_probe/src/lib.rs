@@ -267,7 +267,7 @@ mod tests {
     #[test]
     fn no_listener_counts_as_playing() {
         bounded(|| {
-            let dir = TempDir::new().unwrap();
+            let dir = nng_transport::test_support::socket_dir("probe");
             assert_eq!(probe(&dir, IMPATIENT).verdict(), Verdict::Unreachable);
         });
     }
@@ -275,7 +275,7 @@ mod tests {
     #[test]
     fn an_idle_playback_gives_an_idle_verdict() {
         bounded(|| {
-            let dir = TempDir::new().unwrap();
+            let dir = nng_transport::test_support::socket_dir("probe");
             let _playback = FakePlayback::listen(&address(&dir));
             assert_eq!(probe(&dir, PATIENT).verdict(), Verdict::Idle);
         });
@@ -288,7 +288,7 @@ mod tests {
         // nng_transport's dead-dialer test). Either way the answer is Idle within PATIENT. The
         // impatient probe also gives the old pipe time to be gone, so no request goes out on it.
         bounded(|| {
-            let dir = TempDir::new().unwrap();
+            let dir = nng_transport::test_support::socket_dir("probe");
             let patient = probe(&dir, PATIENT);
             let first = FakePlayback::listen(&address(&dir));
             assert_eq!(patient.verdict(), Verdict::Idle);

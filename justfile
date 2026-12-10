@@ -41,6 +41,22 @@ bdd:
 test-file-store:
     cargo polylith cargo --profile production test -p acid-service -p acid-client -p fact-store-file -p library-service -p capture-input-pipewire
 
+# Run the workspace tests with a private TMPDIR; fail if tests leave files or sockets there (#209)
+[group('test')]
+test-tmp-leaks:
+    deno run --allow-run --allow-read --allow-write --allow-env scripts/ci/test-baseline.ts tmp-leaks
+
+# Remove test socket dirs of dead runs from $TMPDIR/mdma-ts-<uid> (ADR-056); live runs are left alone
+[group('test')]
+test-sockets-sweep:
+    deno run --allow-run --allow-read --allow-write --allow-env scripts/ci/socket-sweep.ts
+
+# Prune stale cargo artifacts in a target dir (default target): drop incremental, keep newest 2 hash variants per crate; --dry-run, --coverage
+[group('test')]
+[positional-arguments]
+target-prune *args:
+    deno run --allow-read --allow-write scripts/ci/target-prune.ts "$@"
+
 # Run the console's JS unit tests (deno)
 [group('test')]
 console-js-test:
@@ -77,7 +93,7 @@ test-baseline-check:
 # Run the Deno tests for the baseline script's merge logic
 [group('test')]
 test-baseline-script-test:
-    deno test scripts/ci/
+    deno test --allow-read --allow-write --allow-run scripts/ci/
 
 # Update quality/test-baseline.json: test counts as measured; coverage only via --coverage-from <CI file>;
 # a coverage decrease needs --allow-decrease "<reason>"

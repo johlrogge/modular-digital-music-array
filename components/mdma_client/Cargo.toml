@@ -39,6 +39,7 @@ libc = { workspace = true, optional = true }
 test-support = ["dep:libc"]
 
 [dev-dependencies]
+nng-transport = { workspace = true, features = ["test-support"] }
 # cfg(test) compiles test_support without the test-support feature, so libc is needed here too.
 libc = { workspace = true }
 pretty_assertions = { workspace = true }

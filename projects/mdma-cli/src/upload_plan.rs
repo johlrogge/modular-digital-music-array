@@ -63,8 +63,9 @@ pub(crate) fn default_scratch_base() -> Option<PathBuf> {
     dirs::cache_dir().map(|dir| dir.join("mdma"))
 }
 
-/// `<cache dir>/mdma/upload-hashes.json`, if the system has a cache directory.
-fn default_cache_file() -> Option<PathBuf> {
+/// `<cache dir>/mdma/upload-hashes.json`, if the system has a cache directory: the OS hash
+/// cache, never a place on the media that is read (ADR-048 §8).
+pub(crate) fn default_cache_file() -> Option<PathBuf> {
     dirs::cache_dir().map(|dir| dir.join("mdma").join("upload-hashes.json"))
 }
 
@@ -216,14 +217,42 @@ fn hash_with_progress(files: Vec<ScanFile>, cache: &mut HashCache) -> Result<Has
     Ok(results)
 }
 
-/// A file that no hash of can match, to ask the node about before any hashing: a node
-/// that does not know `KnownFiles` fails here, not after an hour.
-fn probe_identity() -> FileIdentity {
-    FileIdentity {
+/// Ask the node about a file that no hash of can match, before any hashing: a node that
+/// does not know `KnownFiles` fails here, with the words for it, not after an hour.
+pub(crate) fn require_known_files(library: &LibraryBackend) -> Result<()> {
+    let probe = FileIdentity {
         content: ContentHash::from(CanonicalHash::from_sha256([0; 32])),
         audio: None,
         pcm: None,
+    };
+    ask_known(&[probe], |batch| {
+        library.known_files(batch).map_err(Into::into)
+    })?;
+    Ok(())
+}
+
+/// Hash `files` (keeping hashes in `cache_file`), ask `library` about them and plan what an
+/// import does with each. With `forget_under`, hashes kept for files under that folder that
+/// are not among `files` are dropped.
+pub(crate) fn plan_files(
+    library: &LibraryBackend,
+    files: Vec<ScanFile>,
+    cache_file: Option<PathBuf>,
+    forget_under: Option<&Path>,
+) -> Result<Vec<Planned>> {
+    let mut cache = HashCache::load(cache_file, KeyScheme::path());
+    let hashed = hash_with_progress(files.clone(), &mut cache)?;
+    if let Some(root) = forget_under {
+        cache.forget_unseen_under(root, &files);
     }
+    if let Err(e) = cache.save() {
+        eprintln!("Could not keep the hashes for next time: {e}");
+    }
+
+    let matches = ask_known(&hashed.identities(), |batch| {
+        library.known_files(batch).map_err(Into::into)
+    })?;
+    Ok(plan(hashed, matches)?)
 }
 
 /// `mdma upload PATH --dry-run`: say what an upload would do, and send nothing.
@@ -269,9 +298,7 @@ fn make_plan(
     out: &mut dyn Write,
 ) -> Result<Plan> {
     // An old node fails now, with the words for it.
-    ask_known(&[probe_identity()], |batch| {
-        library.known_files(batch).map_err(Into::into)
-    })?;
+    require_known_files(library)?;
 
     let scanned = scan_input(path, input, scratch_base)?;
     let (scan, cacheable) = (&scanned.scan, scanned.cacheable);
@@ -288,17 +315,12 @@ fn make_plan(
         ByteSize::new(scan.bytes())
     );
 
-    let mut cache = HashCache::load(cache_file.filter(|_| cacheable), KeyScheme::path());
-    let hashed = hash_with_progress(scan.files.clone(), &mut cache)?;
-    cache.forget_unseen_under(&scan.root, &scan.files);
-    if let Err(e) = cache.save() {
-        eprintln!("Could not keep the hashes for next time: {e}");
-    }
-
-    let matches = ask_known(&hashed.identities(), |batch| {
-        library.known_files(batch).map_err(Into::into)
-    })?;
-    let planned = plan(hashed, matches)?;
+    let planned = plan_files(
+        library,
+        scan.files.clone(),
+        cache_file.filter(|_| cacheable),
+        Some(&scan.root),
+    )?;
     Ok(Plan { scanned, planned })
 }
 

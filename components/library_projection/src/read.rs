@@ -10,8 +10,8 @@ use crate::{
 };
 use acid_protocol::is_entity_match;
 use library_ipc_protocol::{
-    BeatGridInfo, Bpm, CueInfo, DurationSeconds, FactType, FileIdentity, FileMatch, MatchTier,
-    TrackInfo, TrackQuery, TrackState,
+    Bpm, CueInfo, DurationSeconds, FactType, FileIdentity, FileMatch, MatchTier, TrackInfo,
+    TrackQuery, TrackState,
 };
 use library_search::{matches_query, TrackFields};
 use music_facts::{ContentHash, MarkFilter, MusicValue};
@@ -149,15 +149,7 @@ pub fn track_info(t: &IndexedTrackInfo, covers: &AlbumCovers) -> TrackInfo {
                 index: c.index,
             })
             .collect(),
-        beat_grid: t
-            .beat_grid
-            .and_then(|(first_beat_ms, bpm_f32, beats_per_bar)| {
-                Bpm::from_f32(bpm_f32).ok().map(|bpm| BeatGridInfo {
-                    first_beat_ms,
-                    bpm,
-                    beats_per_bar,
-                })
-            }),
+        beat_grid: t.beat_grid,
         role: t.role,
         energy: t.energy,
         genre: t.genre.clone(),
@@ -188,6 +180,7 @@ pub fn search_fields(t: &IndexedTrackInfo) -> TrackFields<'_> {
         role: t.role,
         energy: t.energy.map(u8::from),
         marks: t.marks(),
+        has_beat_grid: t.beat_grid.is_some(),
     }
 }
 
@@ -1195,6 +1188,57 @@ mod tests {
         };
         assert_eq!(by(named("banger")), vec!["sha256:a"]);
         assert!(by(Mark::Default).is_empty());
+    }
+
+    #[test]
+    fn search_unanalysed_finds_the_tracks_without_a_beat_grid() {
+        let mut gridded = indexed("sha256:a");
+        gridded.beat_grid = Some(grid());
+        let tracks = vec![gridded, indexed("sha256:b")];
+        let covers = AlbumCovers::build(&tracks);
+        let query = TrackQuery {
+            unanalysed: true,
+            ..TrackQuery::default()
+        };
+        assert_eq!(hashes(&search(&tracks, &covers, &query)), vec!["sha256:b"]);
+    }
+
+    fn grid() -> music_facts::BeatGrid {
+        music_facts::BeatGrid {
+            first_beat_ms: 18,
+            bpm: music_facts::Bpm::from_u32(128).unwrap(),
+            beats_per_bar: 4,
+            method: None,
+        }
+    }
+
+    /// One notion of "has a grid": the read shows the stored grid exactly when the
+    /// search counts the track as analysed.
+    #[test]
+    fn the_read_grid_and_the_search_has_beat_grid_agree() {
+        let mut gridded = indexed("sha256:a");
+        gridded.beat_grid = Some(grid());
+        let bare = indexed("sha256:b");
+        assert_eq!(info(&gridded).beat_grid, Some(grid()));
+        assert_eq!(info(&bare).beat_grid, None);
+        for t in [&gridded, &bare] {
+            assert_eq!(info(t).beat_grid.is_some(), search_fields(t).has_beat_grid);
+        }
+    }
+
+    #[test]
+    fn the_file_size_fact_is_carried_and_dropped_on_retract() {
+        use music_facts::FileSizeBytes;
+        let source = FactSource::new("test", "1.0.0", "Unknown");
+        let at = chrono::Utc::now();
+        let mut t = indexed("h1");
+        let size = FileSizeBytes::new(42_000_000);
+        assert_eq!(info(&t).audio.file_size, None);
+        let fact = MusicValue::FileSizeBytes(size);
+        crate::apply_fact_to_track(&mut t, &fact, at, Operation::Assert, &source);
+        assert_eq!(info(&t).audio.file_size, Some(size));
+        crate::apply_fact_to_track(&mut t, &fact, at, Operation::Retract, &source);
+        assert_eq!(info(&t).audio.file_size, None);
     }
 
     // ---- order ------------------------------------------------------------------

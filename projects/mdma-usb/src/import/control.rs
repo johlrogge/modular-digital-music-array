@@ -135,39 +135,41 @@ impl ImportControl {
         self.changed.notify_all();
     }
 
-    /// Wait up to `timeout` until the import is asked to stop, and say why: a test holds a stage
-    /// until then, without spinning.
+    /// Wait until the import is asked to stop, and say why: a test holds a stage until then,
+    /// without spinning. No deadline: the wait ends on the signal (`changed`), never on the
+    /// clock, so a slow machine cannot fail a test.
     #[cfg(test)]
-    pub fn wait_cancelled(&self, timeout: Duration) -> Option<Cancel> {
+    pub fn wait_cancelled(&self) -> Cancel {
         let state = self.state();
-        let (state, _) = self
+        let state = self
             .changed
-            .wait_timeout_while(state, timeout, |state| state.cancel.is_none())
+            .wait_while(state, |state| state.cancel.is_none())
             .unwrap_or_else(|p| p.into_inner());
-        state.cancel
+        state.cancel.expect("the wait ends with a reason to stop")
     }
 
-    /// Wait up to `timeout` until the import no longer reads the card of `disk`.
+    /// Wait until the import no longer reads the card of `disk` (no deadline, see
+    /// [`Self::wait_cancelled`]).
     #[cfg(test)]
-    pub fn wait_until_given_back(&self, disk: &KernelName, timeout: Duration) -> bool {
+    pub fn wait_until_given_back(&self, disk: &KernelName) {
         let state = self.state();
-        let (state, _) = self
-            .changed
-            .wait_timeout_while(state, timeout, |state| state.reading.as_ref() == Some(disk))
-            .unwrap_or_else(|p| p.into_inner());
-        state.reading.as_ref() != Some(disk)
+        drop(
+            self.changed
+                .wait_while(state, |state| state.reading.as_ref() == Some(disk))
+                .unwrap_or_else(|p| p.into_inner()),
+        );
     }
 
-    /// Wait up to `timeout` for no import to be running, without asking one to stop: a test waits
-    /// for the end of the import it started.
+    /// Wait for no import to be running, without asking one to stop: a test waits for the end of
+    /// the import it started (no deadline, see [`Self::wait_cancelled`]).
     #[cfg(test)]
-    pub fn wait_until_idle(&self, timeout: Duration) -> bool {
+    pub fn wait_until_idle(&self) {
         let state = self.state();
-        let (state, _) = self
-            .changed
-            .wait_timeout_while(state, timeout, |state| state.running.is_some())
-            .unwrap_or_else(|p| p.into_inner());
-        state.running.is_none()
+        drop(
+            self.changed
+                .wait_while(state, |state| state.running.is_some())
+                .unwrap_or_else(|p| p.into_inner()),
+        );
     }
 
     /// `StopImport`: whether an import was running to be asked.
@@ -272,17 +274,13 @@ mod tests {
                 let run = control.begin(&disk("sda")).unwrap();
                 seen_cancel.send(()).unwrap();
                 // The import looks between buffers until it is told to stop.
-                let why = control.wait_cancelled(Duration::from_secs(60));
+                let why = control.wait_cancelled();
                 drop(run);
-                why
+                Some(why)
             })
         };
         seen_cancel_rx.recv().unwrap();
-        assert!(control.cancel_and_wait(
-            &disk("sda"),
-            Cancel::CardRemoved,
-            Duration::from_secs(60)
-        ));
+        assert!(control.cancel_and_wait(&disk("sda"), Cancel::CardRemoved, Duration::MAX));
         assert_eq!(import.join().unwrap(), Some(Cancel::CardRemoved));
         assert!(!control.is_running());
     }
@@ -312,10 +310,10 @@ mod tests {
         let hold = control.hold_card();
         let waited = std::thread::scope(|scope| {
             let waiter = scope.spawn(|| {
-                control.cancel_and_wait(&disk("sda"), Cancel::CardRemoved, Duration::from_secs(60))
+                control.cancel_and_wait(&disk("sda"), Cancel::CardRemoved, Duration::MAX)
             });
             // The reader of the card looks between buffers until it is told to stop.
-            assert!(control.wait_cancelled(Duration::from_secs(60)).is_some());
+            control.wait_cancelled();
             assert!(control.is_running());
             drop(hold);
             waiter.join().unwrap()

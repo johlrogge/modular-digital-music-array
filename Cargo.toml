@@ -30,6 +30,7 @@ members = [
     "components/device_registry",
     "components/event_protocol",
     "components/fact_replica",
+    "components/fact_store_contract",
     "components/fact_store_memory",
     "components/gateway_client",
     "components/gateway_protocol",
@@ -57,6 +58,9 @@ members = [
     "components/playlist_edit",
     "components/playlist_import",
     "components/pioneer_export",
+    "components/pioneer_import",
+    "components/rekordbox_import",
+    "components/rekordbox_import_report",
     "components/panel_protocol",
     "components/private_file",
     "components/recorder_import",
@@ -107,7 +111,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.59.2"
+version = "0.60.0"
 edition = "2021"
 authors = ["MDMA Development Team"]
 license = "MIT"
@@ -142,6 +146,7 @@ device-registry = { path = "components/device_registry" }
 event-protocol = { path = "components/event_protocol" }
 fact-replica = { path = "components/fact_replica" }
 fact-store = { path = "components/fact_store_memory" }
+fact-store-contract = { path = "components/fact_store_contract" }
 fact-store-file = { path = "components/fact_store_file" }
 gateway-client = { path = "components/gateway_client" }
 gateway-protocol = { path = "components/gateway_protocol" }
@@ -164,6 +169,9 @@ nng-transport = { path = "components/nng_transport" }
 node-discovery = { path = "components/node_discovery" }
 panel-protocol = { path = "components/panel_protocol" }
 pioneer-export = { path = "components/pioneer_export" }
+pioneer-import = { path = "components/pioneer_import" }
+rekordbox-import = { path = "components/rekordbox_import" }
+rekordbox-import-report = { path = "components/rekordbox_import_report" }
 pipewire-dump = { path = "components/pipewire_dump" }
 playback-engine = { path = "components/playback_engine" }
 playback-primitives = { path = "components/playback_primitives" }

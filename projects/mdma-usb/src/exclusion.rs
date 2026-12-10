@@ -129,13 +129,13 @@ impl JobSlot {
     /// Wait up to `timeout` for no job to hold the slot, without asking one to stop: a test waits
     /// for the end of the job it started.
     #[cfg(test)]
-    pub fn wait_until_free(&self, timeout: std::time::Duration) -> bool {
+    pub fn wait_until_free(&self) {
         let held = self.held();
-        let (held, _) = self
-            .freed
-            .wait_timeout_while(held, timeout, |held| held.is_some())
-            .unwrap_or_else(|p| p.into_inner());
-        held.is_none()
+        drop(
+            self.freed
+                .wait_while(held, |held| held.is_some())
+                .unwrap_or_else(|p| p.into_inner()),
+        );
     }
 }
 

@@ -47,8 +47,20 @@ fn edit_text_with(editor: Option<&str>, prefix: &str, initial: &str) -> Result<S
 
 /// Keep `text` in a file that is not removed, so work the user did in the
 /// editor survives a rejected save. Returns its path (`None` if it cannot be written).
-pub(crate) fn keep_text(prefix: &str, text: &str) -> Option<std::path::PathBuf> {
-    let file = create_temp(prefix, text).ok()?;
+/// The file goes in `dir` (the system temp dir for the real command), so a test can
+/// keep it in a directory it removes.
+pub(crate) fn keep_text(
+    dir: &std::path::Path,
+    prefix: &str,
+    text: &str,
+) -> Option<std::path::PathBuf> {
+    let mut file = tempfile::Builder::new()
+        .prefix(prefix)
+        .suffix(SUFFIX)
+        .tempfile_in(dir)
+        .ok()?;
+    file.write_all(text.as_bytes()).ok()?;
+    file.flush().ok()?;
     file.keep().ok().map(|(_, path)| path)
 }
 

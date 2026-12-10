@@ -12,4 +12,5 @@ thiserror = "1.0"
 tracing = "0.1"
 
 [dev-dependencies]
+nng-transport = { workspace = true, features = ["test-support"] }
 tempfile = "3"

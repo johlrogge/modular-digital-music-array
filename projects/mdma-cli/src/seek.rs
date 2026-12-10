@@ -217,6 +217,7 @@ mod tests {
             first_beat_ms: 100,
             bpm: Bpm::from_u32(120).unwrap(),
             beats_per_bar: 4,
+            method: None,
         }
     }
 

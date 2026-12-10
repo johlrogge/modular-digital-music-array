@@ -1365,11 +1365,7 @@ mod tests {
     #[test]
     fn unparsable_request_gets_an_error_reply_and_the_server_keeps_serving() {
         use nng::options::{Options, RecvTimeout};
-        let address = format!(
-            "ipc://{}/stub-invalid-request-{}.sock",
-            std::env::temp_dir().display(),
-            std::process::id()
-        );
+        let address = nng_transport::unique_inproc("stub-invalid-request");
         let svc = empty_service();
         spawn_ipc_server(svc, &address).expect("bind the stub server");
 
@@ -1386,7 +1382,6 @@ mod tests {
             LibraryResponse::Pong => {}
             other => panic!("expected Pong after garbage, got {other:?}"),
         }
-        let _ = std::fs::remove_file(address.trim_start_matches("ipc://"));
     }
 
     fn name(s: &str) -> PlaylistName {
@@ -2548,12 +2543,13 @@ mod tests {
     ) -> Arc<LibraryService> {
         use stainless_facts::{Fact, FactStreamWriter};
 
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        // Unique per call: tests sharing a `test` name run in parallel.
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("mdma-stub-{test}-{}-{n}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        // Unique per call (tests sharing a `test` name run in parallel), removed on
+        // drop, also when this panics.
+        let tmp = tempfile::Builder::new()
+            .prefix(&format!("mdma-stub-{test}-"))
+            .tempdir()
+            .unwrap();
+        let dir = tmp.path().to_path_buf();
         let source = FactSource::new("test", "1.0.0", "Unknown");
         let ts = chrono::Utc::now();
         let batch: Vec<Fact<ContentHash, MusicValue, FactSource>> = facts
@@ -2566,9 +2562,7 @@ mod tests {
             .unwrap()
             .write_batch(&batch)
             .unwrap();
-        let svc = LibraryService::from_metadata_dir(dir.clone());
-        std::fs::remove_dir_all(&dir).unwrap();
-        svc
+        LibraryService::from_metadata_dir(dir)
     }
 
     fn a_bookmark() -> MusicValue {

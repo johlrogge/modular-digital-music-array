@@ -1,4 +1,4 @@
-//! The missing-tracks report of `rekordbox import --report`.
+//! The missing-tracks report of a rekordbox import (`mdma rekordbox import --report`).
 //!
 //! Built from the match results the import already has (nothing is matched
 //! twice); this module only turns them into rows.
@@ -6,7 +6,7 @@
 //! The point of the report is completeness: nothing rekordbox has may silently fail
 //! to reach MDMA. Every collection track is exactly one of matched, weak, shared,
 //! ambiguous or unmatched ([`Summary`]); every playlist entry is either written or
-//! dropped for a stated cause ([`Dropped`]).
+//! dropped for a stated cause ([`DroppedEntries`]).
 //!
 //! Format: TSV, one header row, one schema ([`Row`]).
 //! - `unmatched`, `ambiguous`, `weak` and `shared` rows are per rekordbox track. A
@@ -29,19 +29,38 @@
 //! A tab, CR or LF inside a field is replaced by a single space (TSV has no
 //! quoting), so every row stays one line of exactly [`COLUMNS`] cells.
 
-use crate::args::SanitizedPlaylistName;
 use library_ipc_client::{Bpm, ContentHash, PlaylistName, TrackInfo};
-use music_facts::MusicValue;
+use music_facts::BeatGrid;
+use playlist_import::SanitizedPlaylistName;
+use rekordbox_import_report::{DroppedEntries, NameCollision, SkippedPlaylist, TrackRef};
 use rekordbox_xml::xml::{Deviation, DeviationCause, TempoKind};
 use rekordbox_xml::{RekordboxPlaylist, RekordboxTrack};
 use std::collections::HashMap;
 use track_matcher::{AmbiguityReason, MatchResult, NoMatchReason};
 
+/// `Artist - Title`, or the title alone when rekordbox has no artist.
+pub fn who(track: &RekordboxTrack) -> String {
+    if track.artist.trim().is_empty() {
+        track.name.clone()
+    } else {
+        format!("{} - {}", track.artist, track.name)
+    }
+}
+
+/// The track as the report names it.
+pub fn track_ref(track: &RekordboxTrack) -> TrackRef {
+    TrackRef {
+        who: who(track),
+        rekordbox_id: track.track_id,
+        location: location_path(track),
+    }
+}
+
 /// What the matcher said about each collection track.
-pub(crate) type Results<'a> = [(&'a RekordboxTrack, MatchResult)];
+pub type Results<'a> = [(&'a RekordboxTrack, MatchResult)];
 
 /// The tracks that go into playlists and get enriched: definitive and weak matches.
-pub(crate) fn matched<'a>(results: &Results<'a>) -> Vec<(&'a RekordboxTrack, ContentHash)> {
+pub fn matched<'a>(results: &Results<'a>) -> Vec<(&'a RekordboxTrack, ContentHash)> {
     results
         .iter()
         .filter_map(|(track, result)| match result {
@@ -61,24 +80,24 @@ pub(crate) fn matched<'a>(results: &Results<'a>) -> Vec<(&'a RekordboxTrack, Con
 /// a variable tempo is matched (or weak, or shared) like any other and is in one of
 /// the classes above as well, so they are not part of [`Summary::total`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct Summary {
-    pub(crate) matched: usize,
-    pub(crate) weak: usize,
+pub struct Summary {
+    pub matched: usize,
+    pub weak: usize,
     /// Tracks that matched a library track another rekordbox track matched too.
-    pub(crate) shared: usize,
-    pub(crate) ambiguous: usize,
-    pub(crate) unmatched: usize,
+    pub shared: usize,
+    pub ambiguous: usize,
+    pub unmatched: usize,
     /// The library tracks those `shared` tracks matched.
-    pub(crate) shared_groups: usize,
+    pub shared_groups: usize,
     /// Library tracks whose rekordbox copies disagree on the grid; no grid is imported.
-    pub(crate) grid_conflicts: usize,
+    pub grid_conflicts: usize,
     /// Matched tracks with a variable tempo (several TEMPO anchors that the first
     /// anchor's grid does not reproduce); their grid is not imported.
-    pub(crate) variable_tempos: usize,
+    pub variable_tempos: usize,
 }
 
 impl Summary {
-    pub(crate) fn total(&self) -> usize {
+    pub fn total(&self) -> usize {
         self.matched + self.weak + self.shared + self.ambiguous + self.unmatched
     }
 }
@@ -99,11 +118,11 @@ fn matched_by_hash<'r, 'a>(
 /// The grid the import writes for a library track, decided once from every
 /// rekordbox track that matched it.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum GridChoice<'a> {
+pub enum GridChoice<'a> {
     /// No usable grid: no TEMPO. MDMA's grid stays.
     Keep,
     /// Exactly one distinct grid among the copies.
-    Write(MusicValue),
+    Write(BeatGrid),
     /// Two or more distinct grids: none is written. The rekordbox tracks that
     /// have a grid, in collection order.
     Conflict(Vec<&'a RekordboxTrack>),
@@ -115,12 +134,12 @@ pub(crate) enum GridChoice<'a> {
 
 /// A rekordbox track whose several TEMPO anchors are not one constant grid.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct VariableCopy<'a> {
-    pub(crate) track: &'a RekordboxTrack,
-    pub(crate) deviation: Deviation,
+pub struct VariableCopy<'a> {
+    pub track: &'a RekordboxTrack,
+    pub deviation: Deviation,
     /// The grid its first anchor alone would give: what an earlier import may have
     /// written to the library, and what must go if it is still there.
-    pub(crate) first_anchor_grid: Option<MusicValue>,
+    pub first_anchor_grid: Option<BeatGrid>,
 }
 
 /// What one rekordbox track says about the grid.
@@ -128,11 +147,11 @@ enum TrackGrid<'a> {
     /// No TEMPO (or no BPM to build a grid from): no information.
     Nothing,
     /// One anchor, or several the first anchor's grid reproduces.
-    Grid(MusicValue),
+    Grid(BeatGrid),
     Variable(VariableCopy<'a>),
 }
 
-fn first_anchor_grid(track: &RekordboxTrack) -> Option<MusicValue> {
+fn first_anchor_grid(track: &RekordboxTrack) -> Option<BeatGrid> {
     let average_bpm = track.average_bpm.and_then(|b| Bpm::from_f32(b).ok());
     rekordbox_roundtrip::grid_from_tempo(track.tempo.first()?, average_bpm)
 }
@@ -158,8 +177,8 @@ fn variable_deviation(track: &RekordboxTrack) -> Option<Deviation> {
 
 /// Copies without a TEMPO are ignored. A variable-tempo copy means no grid. Otherwise one
 /// distinct grid is used and several are a conflict.
-pub(crate) fn choose_grid<'a>(copies: &[&'a RekordboxTrack]) -> GridChoice<'a> {
-    let mut grids: Vec<(&'a RekordboxTrack, MusicValue)> = Vec::new();
+pub fn choose_grid<'a>(copies: &[&'a RekordboxTrack]) -> GridChoice<'a> {
+    let mut grids: Vec<(&'a RekordboxTrack, BeatGrid)> = Vec::new();
     let mut variable: Vec<VariableCopy<'a>> = Vec::new();
     for &t in copies {
         match track_grid(t) {
@@ -171,31 +190,29 @@ pub(crate) fn choose_grid<'a>(copies: &[&'a RekordboxTrack]) -> GridChoice<'a> {
     if !variable.is_empty() {
         return GridChoice::Variable(variable);
     }
-    let mut distinct: Vec<&MusicValue> = Vec::new();
+    let mut distinct: Vec<&BeatGrid> = Vec::new();
     for (_, grid) in &grids {
-        if !distinct.contains(&grid) {
+        if !distinct.iter().any(|seen| seen.same_grid_as(grid)) {
             distinct.push(grid);
         }
     }
     match distinct.as_slice() {
         [] => GridChoice::Keep,
-        [one] => GridChoice::Write((*one).clone()),
+        [one] => GridChoice::Write(**one),
         _ => GridChoice::Conflict(grids.into_iter().map(|(t, _)| t).collect()),
     }
 }
 
 /// [`choose_grid`] for each library track the results matched, over the same
 /// grouping as the `shared` rows.
-pub(crate) fn grid_choices<'r, 'a>(
-    results: &'r Results<'a>,
-) -> HashMap<&'r ContentHash, GridChoice<'a>> {
+pub fn grid_choices<'r, 'a>(results: &'r Results<'a>) -> HashMap<&'r ContentHash, GridChoice<'a>> {
     matched_by_hash(results)
         .into_iter()
         .map(|(hash, copies)| (hash, choose_grid(&copies)))
         .collect()
 }
 
-pub(crate) fn summarize(results: &Results<'_>) -> Summary {
+pub fn summarize(results: &Results<'_>) -> Summary {
     let groups = matched_by_hash(results);
     let mut summary = Summary {
         shared_groups: groups.values().filter(|g| g.len() >= 2).count(),
@@ -230,20 +247,20 @@ pub(crate) fn summarize(results: &Results<'_>) -> Summary {
 
 /// A library track, as far as it is known.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Candidate {
-    pub(crate) hash: ContentHash,
-    pub(crate) artist: Option<String>,
-    pub(crate) title: Option<String>,
-    pub(crate) duration_secs: Option<u32>,
+pub struct Candidate {
+    pub hash: ContentHash,
+    pub artist: Option<String>,
+    pub title: Option<String>,
+    pub duration_secs: Option<u32>,
     /// The library's (relative) blob path, when the projection has one.
-    pub(crate) path: Option<String>,
+    pub path: Option<String>,
     /// Why the details could not be fetched; shown in the row, never swallowed.
-    pub(crate) lookup_error: Option<String>,
+    pub lookup_error: Option<String>,
 }
 
 impl Candidate {
     /// Only the hash: the details were not asked for.
-    pub(crate) fn bare(hash: ContentHash) -> Self {
+    pub fn bare(hash: ContentHash) -> Self {
         Self {
             hash,
             artist: None,
@@ -254,14 +271,14 @@ impl Candidate {
         }
     }
 
-    pub(crate) fn failed(hash: ContentHash, error: String) -> Self {
+    pub fn failed(hash: ContentHash, error: String) -> Self {
         Self {
             lookup_error: Some(error),
             ..Self::bare(hash)
         }
     }
 
-    pub(crate) fn from_track(track: &TrackInfo) -> Self {
+    pub fn from_track(track: &TrackInfo) -> Self {
         Self {
             hash: track.content_hash.clone(),
             artist: track.artist.clone(),
@@ -272,13 +289,13 @@ impl Candidate {
         }
     }
 
-    pub(crate) fn lookup_failed(&self) -> bool {
+    pub fn lookup_failed(&self) -> bool {
         self.lookup_error.is_some()
     }
 }
 
 /// A rekordbox track the report lists, with why. The status is the variant.
-pub(crate) enum Problem<'a> {
+pub enum Problem<'a> {
     Unmatched {
         track: &'a RekordboxTrack,
         reason: NoMatchReason,
@@ -354,7 +371,7 @@ fn describe_variable_tempo(track: &RekordboxTrack, deviation: &Deviation) -> Str
 }
 
 impl<'a> Problem<'a> {
-    pub(crate) fn track(&self) -> &'a RekordboxTrack {
+    pub fn track(&self) -> &'a RekordboxTrack {
         match self {
             Self::Unmatched { track, .. }
             | Self::Ambiguous { track, .. }
@@ -376,7 +393,7 @@ impl<'a> Problem<'a> {
         }
     }
 
-    fn reason(&self) -> String {
+    pub(crate) fn reason(&self) -> String {
         match self {
             Self::Unmatched { reason, .. } => reason.to_string(),
             Self::Ambiguous {
@@ -416,7 +433,7 @@ impl<'a> Problem<'a> {
         }
     }
 
-    pub(crate) fn candidates(&self) -> &[Candidate] {
+    pub fn candidates(&self) -> &[Candidate] {
         match self {
             Self::Unmatched { .. } | Self::VariableTempo { .. } => &[],
             Self::Ambiguous { candidates, .. } => candidates,
@@ -429,7 +446,7 @@ impl<'a> Problem<'a> {
 
 /// The report's track rows, from the match results. `describe` gives the details of
 /// a library track (the CLI fetches them for a report only). Ordered by `TrackID`.
-pub(crate) fn problems<'a>(
+pub fn problems<'a>(
     results: &Results<'a>,
     mut describe: impl FnMut(&ContentHash) -> Candidate,
 ) -> Vec<Problem<'a>> {
@@ -505,42 +522,14 @@ enum Fate {
     Ambiguous,
 }
 
-/// How the entries of one rekordbox playlist fared. `written + dropped() == total`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Dropped {
-    pub(crate) playlist: String,
-    pub(crate) total: usize,
-    pub(crate) written: usize,
-    pub(crate) unmatched: usize,
-    pub(crate) ambiguous: usize,
-    /// The entry's `TrackID` has no `<TRACK>` in the COLLECTION.
-    pub(crate) not_in_collection: usize,
-}
-
-impl Dropped {
-    pub(crate) fn dropped(&self) -> usize {
-        self.unmatched + self.ambiguous + self.not_in_collection
-    }
-
-    /// `4 of 12 entries (2 unmatched, 1 ambiguous, 1 not in collection)`
-    pub(crate) fn describe(&self) -> String {
-        format!(
-            "{} of {} entries ({} unmatched, {} ambiguous, {} not in collection)",
-            self.dropped(),
-            self.total,
-            self.unmatched,
-            self.ambiguous,
-            self.not_in_collection
-        )
-    }
-}
-
 /// Every playlist's entries, each counted once as written or dropped by cause. A
 /// track listed twice counts twice. Callers show the ones with `dropped() > 0`.
-pub(crate) fn tally_playlists(
+/// `written + dropped() == total`; `not_in_collection` entries have a `TrackID` with no
+/// `<TRACK>` in the COLLECTION.
+pub fn tally_playlists(
     playlists: &[RekordboxPlaylist],
     results: &Results<'_>,
-) -> Vec<Dropped> {
+) -> Vec<DroppedEntries> {
     let fates: HashMap<u32, Fate> = results
         .iter()
         .map(|(track, result)| {
@@ -555,7 +544,7 @@ pub(crate) fn tally_playlists(
     playlists
         .iter()
         .map(|playlist| {
-            let mut tally = Dropped {
+            let mut tally = DroppedEntries {
                 playlist: playlist.name.clone(),
                 total: playlist.track_ids.len(),
                 written: 0,
@@ -576,49 +565,37 @@ pub(crate) fn tally_playlists(
         .collect()
 }
 
-/// A playlist that is not imported at all.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SkippedPlaylist {
-    pub(crate) playlist: String,
-    pub(crate) reason: &'static str,
-}
-
-/// Several rekordbox playlists that become the same MDMA playlist: rekordbox folders
-/// are flattened and names are sanitised, and each write replaces the playlist
-/// before it, so only the last survives.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct NameCollision {
-    pub(crate) name: String,
-    pub(crate) playlists: Vec<String>,
-}
-
+/// What goes wrong with the names of the playlists: one that is not imported at all
+/// (`skipped`), and several rekordbox playlists that become the same MDMA playlist
+/// (`collisions`; rekordbox folders are flattened and names are sanitised, and each write
+/// replaces the playlist before it, so only the last survives).
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct NameIssues {
-    pub(crate) skipped: Vec<SkippedPlaylist>,
-    pub(crate) collisions: Vec<NameCollision>,
+pub struct NameIssues {
+    pub skipped: Vec<SkippedPlaylist>,
+    pub collisions: Vec<NameCollision>,
 }
 
 /// A rekordbox playlist as an `--all-playlists` import writes it.
-pub(crate) struct PlannedPlaylist<'a> {
-    pub(crate) source: &'a RekordboxPlaylist,
-    pub(crate) target: SanitizedPlaylistName,
+pub struct PlannedPlaylist<'a> {
+    pub source: &'a RekordboxPlaylist,
+    pub target: SanitizedPlaylistName,
     /// The matched entries, in playlist order.
-    pub(crate) hashes: Vec<ContentHash>,
+    pub hashes: Vec<ContentHash>,
 }
 
 /// What an `--all-playlists` import does with the rekordbox playlists: the one
 /// decision, used both to write them and to report what goes wrong.
-pub(crate) struct PlaylistPlan<'a> {
-    pub(crate) writes: Vec<PlannedPlaylist<'a>>,
+pub struct PlaylistPlan<'a> {
+    pub writes: Vec<PlannedPlaylist<'a>>,
     /// Playlists with no matched entry: nothing to write (their entries are in the
-    /// [`Dropped`] tallies).
-    pub(crate) nothing_matched: Vec<&'a RekordboxPlaylist>,
-    pub(crate) issues: NameIssues,
+    /// [`DroppedEntries`] tallies).
+    pub nothing_matched: Vec<&'a RekordboxPlaylist>,
+    pub issues: NameIssues,
 }
 
 /// Plan the playlists. `import_target` is the `--playlist NAME` the import writes as
 /// well: a rekordbox playlist that becomes the same name collides with it.
-pub(crate) fn plan_playlists<'a>(
+pub fn plan_playlists<'a>(
     playlists: &'a [RekordboxPlaylist],
     results: &Results<'_>,
     import_target: Option<&PlaylistName>,
@@ -652,7 +629,7 @@ pub(crate) fn plan_playlists<'a>(
         match SanitizedPlaylistName::new(&source.name) {
             Err(reason) => plan.issues.skipped.push(SkippedPlaylist {
                 playlist: source.name.clone(),
-                reason,
+                reason: reason.to_string(),
             }),
             Ok(target) => {
                 let name = target.name().as_str();
@@ -677,10 +654,10 @@ pub(crate) fn plan_playlists<'a>(
 }
 
 /// Everything the report lists.
-pub(crate) struct Report<'a> {
-    pub(crate) problems: Vec<Problem<'a>>,
-    pub(crate) playlists: Vec<Dropped>,
-    pub(crate) issues: NameIssues,
+pub struct Report<'a> {
+    pub problems: Vec<Problem<'a>>,
+    pub playlists: Vec<DroppedEntries>,
+    pub issues: NameIssues,
 }
 
 const COLUMNS: [&str; 14] = [
@@ -798,12 +775,12 @@ impl Row {
 
 /// The decoded file path of a rekordbox `Location`; the raw value if it is not a
 /// `file://` URI.
-pub(crate) fn location_path(track: &RekordboxTrack) -> String {
+pub fn location_path(track: &RekordboxTrack) -> String {
     rekordbox_xml::parse_location(&track.location).unwrap_or_else(|| track.location.clone())
 }
 
 /// The report: header, then the tracks, then the playlist rows.
-pub(crate) fn render_tsv(report: &Report) -> String {
+pub fn render_tsv(report: &Report) -> String {
     let mut rows: Vec<Row> = Vec::new();
 
     for p in &report.problems {
@@ -816,7 +793,7 @@ pub(crate) fn render_tsv(report: &Report) -> String {
     for d in report.playlists.iter().filter(|d| d.dropped() > 0) {
         rows.push(Row::of_playlist(
             "dropped-from-playlist",
-            d.describe(),
+            crate::words::dropped_description(d),
             &d.playlist,
         ));
     }
@@ -926,6 +903,30 @@ mod tests {
             playlists: vec![],
             issues: NameIssues::default(),
         }
+    }
+
+    /// A track the node has as a file is a definitive match like any other: it is counted
+    /// as matched, goes into playlists, and is no report row.
+    #[test]
+    fn a_same_file_match_is_matched_in_every_summary() {
+        let same_file = |s: &str| {
+            MatchResult::Definitive(
+                hash(s),
+                MatchConfidence::SameFile(library_ipc_client::MatchTier::Content),
+            )
+        };
+        let (a, b, c) = (rb(1, "A", "One"), rb(2, "A", "Two"), rb(3, "A", "Three"));
+        let results = [
+            (&a, same_file("h1")),
+            (&b, same_file("h2")),
+            (&c, unmatched()),
+        ];
+        let summary = summarize(&results);
+        assert_eq!((summary.matched, summary.unmatched), (2, 1));
+        assert_eq!(summary.total(), 3);
+        assert_eq!(matched(&results).len(), 2);
+        let rows = problems(&results, bare);
+        assert_eq!(rows.len(), 1, "only the unmatched track is a row");
     }
 
     // ── rows ────────────────────────────────────────────────────────────────────
@@ -1147,7 +1148,7 @@ mod tests {
         let tallies = tally_playlists(&playlists, &results);
         assert_eq!(
             tallies[0],
-            Dropped {
+            DroppedEntries {
                 playlist: "set".into(),
                 total: 5,
                 written: 1,
@@ -1159,7 +1160,7 @@ mod tests {
         assert_eq!(tallies[1].dropped(), 0);
         assert_eq!(tallies[2].total, 0);
         assert_eq!(
-            tallies[0].describe(),
+            crate::words::dropped_description(&tallies[0]),
             "4 of 5 entries (2 unmatched, 1 ambiguous, 1 not in collection)"
         );
     }
@@ -1169,7 +1170,7 @@ mod tests {
         let rep = Report {
             problems: vec![],
             playlists: vec![
-                Dropped {
+                DroppedEntries {
                     playlist: "My\tSet".into(),
                     total: 12,
                     written: 9,
@@ -1177,7 +1178,7 @@ mod tests {
                     ambiguous: 1,
                     not_in_collection: 0,
                 },
-                Dropped {
+                DroppedEntries {
                     playlist: "clean".into(),
                     total: 3,
                     written: 3,
@@ -1231,7 +1232,7 @@ mod tests {
             issues.skipped,
             [SkippedPlaylist {
                 playlist: "///".into(),
-                reason: "name sanitizes to empty"
+                reason: "name sanitizes to empty".into()
             }]
         );
         assert_eq!(
@@ -1323,11 +1324,12 @@ mod tests {
 
     // ── grids ───────────────────────────────────────────────────────────────────
 
-    fn grid_at(ms: u32) -> MusicValue {
-        MusicValue::BeatGrid {
+    fn grid_at(ms: u32) -> BeatGrid {
+        BeatGrid {
             first_beat_ms: ms,
             bpm: Bpm::from_f32(128.0).unwrap(),
             beats_per_bar: 4,
+            method: None,
         }
     }
 
@@ -1547,7 +1549,7 @@ mod tests {
         }
         let entries: usize = playlists.iter().map(|p| p.track_ids.len()).sum();
         let written: usize = tallies.iter().map(|t| t.written).sum();
-        let dropped: usize = tallies.iter().map(Dropped::dropped).sum();
+        let dropped: usize = tallies.iter().map(DroppedEntries::dropped).sum();
         assert_eq!(written + dropped, entries);
         assert_eq!(tallies[1].not_in_collection, 1);
     }

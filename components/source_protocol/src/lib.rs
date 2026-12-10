@@ -1337,7 +1337,7 @@ fn devices_kind(error: &usb_protocol::DevicesError) -> RefusalKind {
     use RefusalKind as K;
     match error {
         E::NotFound { .. } => K::NotFound,
-        E::Ambiguous { .. } | E::Unreadable { .. } => K::Invalid,
+        E::Ambiguous { .. } | E::Unreadable { .. } | E::NotRegistrable { .. } => K::Invalid,
         E::Conflict { .. } | E::AlreadyRegistered { .. } => K::Conflict,
         E::Busy { .. } => K::Busy,
         E::MarkerNotWritten { .. } | E::RegistryNotSaved { .. } | E::EjectFailed { .. } => {
@@ -1545,6 +1545,12 @@ mod refusal_tests {
                 Invalid,
             ),
             (
+                devices(
+                    json!({"error": "not_registrable", "device": "sda1", "content": "rekordbox_stick"}),
+                ),
+                Invalid,
+            ),
+            (
                 devices(json!({"error": "conflict", "device": "sda1", "id": ID})),
                 Conflict,
             ),
@@ -1589,6 +1595,12 @@ mod refusal_tests {
                     json!({"error": "device", "cause": {"error": "registry_not_saved", "message": "x"}}),
                 ),
                 Failed,
+            ),
+            (
+                import(
+                    json!({"error": "device", "cause": {"error": "not_registrable", "device": "sda1", "content": "rekordbox_stick"}}),
+                ),
+                Invalid,
             ),
             (
                 import(json!({"error": "busy", "running": "a render"})),
@@ -1756,8 +1768,9 @@ mod refusal_tests {
     #[test]
     fn every_error_variant_of_every_protocol_has_its_kind() {
         let rows = table();
-        // 13 source + 9 devices + 8 import + 9 capture + 19 + 4 + 7 + 12 + 5 recordings.
-        assert_eq!(rows.len(), 86);
+        // 13 source + 10 devices + 9 import (one per cause kind it forwards) + 9 capture + 19 + 4
+        // + 7 + 12 + 5 recordings.
+        assert_eq!(rows.len(), 88);
         for (value, kind) in rows {
             let refusal = answer(value.clone())
                 .refusal()

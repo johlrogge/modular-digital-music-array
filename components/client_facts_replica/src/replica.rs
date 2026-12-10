@@ -1093,6 +1093,100 @@ mod tests {
         assert_eq!(meta_of(dir.path(), "n").failures, 0);
     }
 
+    // --- the whole sync, failing before the store ------------------------------
+
+    /// A node named `--node host` whose resolution fails with `error`.
+    fn unresolvable(dir: &Path, host: &str) -> Node {
+        let mut effects = mdma_client::node::NodeEffects::real();
+        effects.resolve = Box::new(|_, _, _, _, _| {
+            Err(NodeError::Resolve(node_discovery::ResolveError::Cancelled))
+        });
+        let options = NodeOptions {
+            node: Some(host.parse().unwrap()),
+            env: ClientEnv::under(dir),
+            ..NodeOptions::default()
+        };
+        Node::needed_by(mdma_client::NeededBy::new("mdma"), options).with_effects(effects)
+    }
+
+    /// A remote node that refuses to answer "who are you", without any network.
+    fn refusing(dir: &Path, host: &str) -> Node {
+        let mut effects = mdma_client::node::NodeEffects::real();
+        effects.probe = Box::new(|_| Err("connection refused".to_string()));
+        let options = NodeOptions {
+            node: Some(host.parse().unwrap()),
+            env: ClientEnv::under(dir),
+            ..NodeOptions::default()
+        };
+        let target = node_discovery::Target::Remote(node_discovery::RemoteTarget {
+            host: host.to_string(),
+            ip: Some(std::net::Ipv4Addr::LOCALHOST),
+            port: 5555,
+            source: node_discovery::Source::Explicit,
+        });
+        Node::with_target(options, target).with_effects(effects)
+    }
+
+    #[test]
+    fn a_sync_that_cannot_resolve_the_node_counts_a_failure_on_the_replica_the_throttle_ran_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let nodes_dir = nodes_dir(dir.path());
+        replica_with_host(&nodes_dir, "stage", "mdma-stage2.local");
+        let node = unresolvable(dir.path(), "mdma-stage2.local");
+
+        let error = failure_text(sync(&node, true));
+
+        assert!(!error.is_empty());
+        let meta = meta_of(&nodes_dir, "stage");
+        assert_eq!(meta.failures, 1);
+        assert!(meta.last_attempt.is_some());
+    }
+
+    #[test]
+    fn a_sync_that_cannot_reach_the_node_counts_a_failure_and_keeps_the_replica() {
+        let dir = tempfile::tempdir().unwrap();
+        let nodes_dir = nodes_dir(dir.path());
+        replica_with_host(&nodes_dir, "stage", "mdma-stage2.local");
+        let node = refusing(dir.path(), "mdma-stage2.local");
+
+        let error = failure_text(sync(&node, false));
+
+        assert!(error.contains("connection refused"), "{error}");
+        let meta = meta_of(&nodes_dir, "stage");
+        assert_eq!(meta.failures, 1);
+        assert!(meta.synced_at.is_some(), "what was synced is kept");
+        assert!(!should_attempt(meta.last_attempt.unwrap(), Some(&meta)));
+    }
+
+    #[test]
+    fn a_sync_of_a_node_with_no_replica_fails_without_creating_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = refusing(dir.path(), "mdma-new.local");
+
+        let error = failure_text(sync(&node, true));
+
+        assert!(error.contains("connection refused"), "{error}");
+        assert!(
+            !nodes_dir(dir.path()).exists(),
+            "the unresolved record is the throttle's, not the sync's"
+        );
+    }
+
+    #[test]
+    fn a_sync_without_a_cache_directory_says_so() {
+        let node = Node::with_target(
+            NodeOptions {
+                env: ClientEnv::nowhere(),
+                ..NodeOptions::default()
+            },
+            node_discovery::Target::LocalIpc,
+        );
+
+        let error = failure_text(sync(&node, true));
+
+        assert_eq!(error, FactsError::NoCacheDir.to_string());
+    }
+
     // --- status --------------------------------------------------------------
 
     #[test]

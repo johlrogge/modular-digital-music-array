@@ -12,7 +12,8 @@ use color_eyre::Result;
 use hicli::{Arg, Candidate, Choice};
 use library_ipc_client::{ContentHash, TrackInfo};
 use library_search::{
-    DateQuery, DurationQuery, EnergyQuery, KeyQuery, NumericQuery, StringQuery, TrackQuery,
+    BpmQuery, DateQuery, DurationQuery, EnergyQuery, KeyQuery, NumericQuery, StringQuery,
+    TrackQuery,
 };
 use mdma_client::Node;
 use music_facts::{Mark, TrackRole};
@@ -39,6 +40,7 @@ pub(crate) struct SearchArgs {
     role: Option<RoleArg>,
     energy: Option<EnergyArg>,
     mark: Option<MarkedArg>,
+    unanalysed: UnanalysedFilter,
     not: Invert,
     input: SearchInput,
 }
@@ -221,10 +223,15 @@ pub(crate) struct EnergyArg(pub EnergyQuery);
 #[arg(long = "mark", metavar = "MARK", complete = complete_marks)]
 pub(crate) struct MarkedArg(pub Mark);
 
-/// Filter by BPM (formats: 128  128+-4  124..132  128+2  128-2)
+/// Only unanalysed tracks: those without a beat grid (what rekordbox has yet to analyse)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Arg)]
+#[arg(long = "unanalysed")]
+pub(crate) struct UnanalysedFilter(pub bool);
+
+/// Filter by BPM (formats: 128  128+-4  124..132  128+2  128-2  128+-2%  128+2%  128-2%)
 #[derive(Debug, Clone, Arg)]
 #[arg(long = "bpm", metavar = "BPM")]
-pub(crate) struct BpmArg(pub NumericQuery);
+pub(crate) struct BpmArg(pub BpmQuery);
 
 /// Filter by release year (formats: 2022  2019..2022)
 #[derive(Debug, Clone, Arg)]
@@ -282,6 +289,7 @@ fn build_track_query(args: SearchArgs) -> TrackQuery {
         role,
         energy,
         mark,
+        unanalysed: UnanalysedFilter(unanalysed),
         not,
         input: SearchInput {
             query: any_text, ..
@@ -301,7 +309,7 @@ fn build_track_query(args: SearchArgs) -> TrackQuery {
         label: label.map(|LabelFilter(q)| q),
         genre: genre.map(|GenreFilter(q)| q),
         style: style.map(|StyleFilter(q)| q),
-        bpm: bpm.map(|BpmArg(q)| q),
+        bpm: bpm.map(|BpmArg(BpmQuery(q))| q),
         key: key.map(|KeyArg(q)| q),
         duration: duration.map(|DurationArg(q)| q),
         year: year.map(|YearArg(q)| q),
@@ -312,6 +320,7 @@ fn build_track_query(args: SearchArgs) -> TrackQuery {
         role: role.map(TrackRole::from),
         energy: energy.map(|EnergyArg(EnergyQuery(q))| q),
         mark: mark.map(|MarkedArg(m)| m),
+        unanalysed,
         not: not.0,
     }
 }
@@ -508,7 +517,12 @@ mod tests {
     fn numeric_filter_parsers_are_named_options() {
         assert!(matches!(
             run_arg::<BpmArg>(&["--bpm", "128"]),
-            Ok(BpmArg(NumericQuery::Exact(v))) if v == 128.0
+            Ok(BpmArg(BpmQuery(NumericQuery::Exact(v)))) if v == 128.0
+        ));
+        assert!(matches!(
+            run_arg::<BpmArg>(&["--bpm", "128+-2%"]),
+            Ok(BpmArg(BpmQuery(NumericQuery::Tolerance { value, up, down })))
+                if value == 128.0 && up == 2.56 && down == 2.56
         ));
         assert!(matches!(
             run_arg::<YearArg>(&["--year=2019..2022"]),
@@ -529,7 +543,7 @@ mod tests {
         let cases = [
             (
                 run_arg::<BpmArg>(&["--bpm", "garbage"]).map(|_| ()),
-                reason::<NumericQuery>(),
+                reason::<BpmQuery>(),
             ),
             (
                 run_arg::<YearArg>(&["--year", "garbage"]).map(|_| ()),
@@ -709,6 +723,17 @@ mod tests {
     }
 
     #[test]
+    fn search_unanalysed_selects_tracks_without_a_beat_grid() {
+        let query = build_track_query(parse_search(&["--unanalysed"]).unwrap());
+        assert!(query.unanalysed);
+        assert!(!query.not);
+        assert!(!build_track_query(SearchArgs::default()).unanalysed);
+        // With --not, the tracks that do have a grid.
+        let query = build_track_query(parse_search(&["--unanalysed", "--not"]).unwrap());
+        assert!(query.unanalysed && query.not);
+    }
+
+    #[test]
     fn search_mark_rejects_an_invalid_name() {
         assert!(parse_search(&["--mark", " "]).is_err());
     }
@@ -749,7 +774,7 @@ mod tests {
     fn search_bpm_parses_into_numeric_query() {
         let args = parse_search(&["--bpm", "124..132"]).unwrap();
         assert!(
-            matches!(args.bpm, Some(BpmArg(NumericQuery::Range(lo, hi))) if lo == 124.0 && hi == 132.0),
+            matches!(args.bpm, Some(BpmArg(BpmQuery(NumericQuery::Range(lo, hi)))) if lo == 124.0 && hi == 132.0),
             "got {:?}",
             args.bpm
         );

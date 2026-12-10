@@ -4955,27 +4955,63 @@ mod tests {
     // Playlist handler tests
     // =========================================================================
 
-    static ACID_SERVER_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    /// The directory that holds the scratch directories of the services started over
+    /// a test ACID server. Made on first use, so a test that needs none touches no disk.
+    type Scratch = Arc<std::sync::OnceLock<tempfile::TempDir>>;
 
-    /// An in-process ACID server plus the private directory it stores facts in.
-    /// Dropping it stops the server first (field order), then removes the directory.
+    /// An in-process ACID server (ADR-056). Its fact store is the profile's: memory in
+    /// the dev profile, so the server touches no disk; a self-removing directory under
+    /// the file store. Dropping it stops the server and releases its scratch directory.
     pub(super) struct AcidGuard {
         _handle: acid_service::ServerHandle,
-        _dir: tempfile::TempDir,
+        _scratch: Scratch,
     }
 
-    impl AcidGuard {
-        /// The directory the server keeps its logs in.
-        pub(super) fn dir(&self) -> &Path {
-            self._dir.path()
+    /// The addresses of a test ACID server (in-process: ADR-056) and its scratch
+    /// directory.
+    pub(super) struct AcidAddrs {
+        pub(super) facts: String,
+        pub(super) events: String,
+        scratch: Scratch,
+    }
+
+    impl AcidAddrs {
+        /// A fresh, empty directory that lives until the last holder of the scratch
+        /// root is dropped: the server's `AcidGuard` or any `AcidAddrs` clone (also
+        /// when a test panics). For the directories of services started over that
+        /// server, whose callers hold no directory of their own.
+        fn scratch_dir(&self) -> PathBuf {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let root = self
+                .scratch
+                .get_or_init(|| tempfile::tempdir().expect("scratch root"));
+            let dir = root.path().join(format!("scratch-{n}"));
+            std::fs::create_dir(&dir).expect("scratch directory");
+            dir
         }
     }
 
-    fn spawn_acid_server() -> (AcidGuard, String, String) {
-        let id = ACID_SERVER_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let pid = std::process::id();
-        let facts_addr = format!("ipc:///tmp/mdma-test-acid-facts-{}-{}.sock", pid, id);
-        let events_addr = format!("ipc:///tmp/mdma-test-acid-events-{}-{}.sock", pid, id);
+    fn spawn_acid_server() -> (AcidGuard, AcidAddrs) {
+        // The recordings log exists, as the mdma-usb INSTALL leaves it. Explore does
+        // not, so a write to it is refused.
+        spawn_acid_server_with(&[LogName::new("recordings").unwrap()])
+    }
+
+    /// A test ACID server over a fresh fact store in which exactly `logs` exist
+    /// besides the owned log. Every server has its own store: a shared one would mix
+    /// facts across parallel tests.
+    fn spawn_acid_server_with(logs: &[LogName]) -> (AcidGuard, AcidAddrs) {
+        let store = fact_store::LogStore::temporary().expect("acid fact store");
+        for log in logs {
+            store.create_log(log).expect("create log");
+        }
+        spawn_acid_server_over(store)
+    }
+
+    fn spawn_acid_server_over(store: fact_store::LogStore) -> (AcidGuard, AcidAddrs) {
+        let facts_addr = nng_transport::unique_inproc("acid-facts");
+        let events_addr = nng_transport::unique_inproc("acid-events");
 
         let rep = nng::Socket::new(nng::Protocol::Rep0).expect("rep socket");
         rep.listen(&facts_addr).expect("rep listen");
@@ -4983,24 +5019,65 @@ mod tests {
         let pub_sock = nng::Socket::new(nng::Protocol::Pub0).expect("pub socket");
         pub_sock.listen(&events_addr).expect("pub listen");
 
-        // Every server gets its own metadata dir: under the file-backed fact store a
-        // shared directory would mix facts across parallel tests and across runs.
-        let dir = tempfile::tempdir().expect("acid metadata dir");
-        // The recordings log exists, as the mdma-usb INSTALL leaves it. Explore does
-        // not, so a write to it is refused.
-        std::fs::create_dir_all(dir.path().join("layers").join("recordings"))
-            .expect("recordings log directory");
-        let handle =
-            acid_service::start(rep, pub_sock, dir.path()).expect("failed to start acid server");
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        let handle = acid_service::start_with_store(rep, pub_sock, store)
+            .expect("failed to start acid server");
+        // inproc listens synchronously (the sockets above are already listening), so
+        // no wait is needed before a client dials.
+        let scratch = Scratch::default();
         (
             AcidGuard {
                 _handle: handle,
-                _dir: dir,
+                _scratch: Arc::clone(&scratch),
             },
-            facts_addr,
-            events_addr,
+            AcidAddrs {
+                facts: facts_addr,
+                events: events_addr,
+                scratch,
+            },
         )
+    }
+
+    /// The one real-transport smoke test of this crate (ADR-056): a service starts over
+    /// an ACID server on ipc sockets, as in production. The sockets live in a TempDir.
+    #[test]
+    fn a_service_starts_over_an_acid_server_on_ipc_sockets() {
+        let sockets = nng_transport::test_support::socket_dir("acid");
+        let facts_addr = format!("ipc://{}/facts.sock", sockets.path().display());
+        let events_addr = format!("ipc://{}/events.sock", sockets.path().display());
+        let rep = nng::Socket::new(nng::Protocol::Rep0).unwrap();
+        rep.listen(&facts_addr).unwrap();
+        let pub_sock = nng::Socket::new(nng::Protocol::Pub0).unwrap();
+        pub_sock.listen(&events_addr).unwrap();
+        let acid_dir = tempfile::tempdir().unwrap();
+        let _acid = acid_service::start(rep, pub_sock, acid_dir.path()).unwrap();
+        let music_dir = tempfile::tempdir().unwrap();
+        let metadata_dir = tempfile::tempdir().unwrap();
+
+        let service = LibraryService::new_with_events(
+            music_dir.path().to_path_buf(),
+            metadata_dir.path().to_path_buf(),
+            &facts_addr,
+            &events_addr,
+            test_version(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            service
+                .tracks_indexed
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+    }
+
+    /// inproc listens synchronously, so a client dialled right after the server
+    /// started gets an answer: no wait after `spawn_acid_server`.
+    #[test]
+    fn an_acid_server_answers_a_client_dialled_right_after_it_started() {
+        let (_acid, addrs) = spawn_acid_server();
+        let client = AcidClient::connect(&addrs.facts).unwrap();
+        let (loaded, _cursor) = LibraryService::load_from_acid_stream(&client, None).unwrap();
+        assert!(loaded.tracks.is_empty());
     }
 
     /// Helper: build an empty service backed by a real (in-process) ACID server.
@@ -5012,36 +5089,44 @@ mod tests {
         (service, metadata_dir, acid_handle)
     }
 
-    /// The ACID addresses of a test server: facts, then events.
-    pub(super) type AcidAddrs = (String, String);
-
     /// `make_empty_service`, plus the ACID addresses so a test can start a second
     /// service on the same log (`restart_service`).
     pub(super) fn make_empty_service_with_addrs(
     ) -> (Arc<LibraryService>, tempfile::TempDir, AcidGuard, AcidAddrs) {
-        let music_dir = tempfile::tempdir().unwrap();
+        make_empty_service_over(spawn_acid_server())
+    }
+
+    /// `make_empty_service` over an ACID server where the recordings log does not
+    /// exist (the package is not installed).
+    pub(super) fn make_empty_service_without_recordings(
+    ) -> (Arc<LibraryService>, tempfile::TempDir, AcidGuard) {
+        let (service, metadata_dir, acid, _addrs) =
+            make_empty_service_over(spawn_acid_server_with(&[]));
+        (service, metadata_dir, acid)
+    }
+
+    fn make_empty_service_over(
+        acid: (AcidGuard, AcidAddrs),
+    ) -> (Arc<LibraryService>, tempfile::TempDir, AcidGuard, AcidAddrs) {
         let metadata_dir = tempfile::tempdir().unwrap();
-        let (acid_handle, facts_addr, events_addr) = spawn_acid_server();
+        let (acid_handle, addrs) = acid;
+        // The service goes on writing in its music dir (the cover store) after this
+        // returns, so the dir must outlive it: it lives with the ACID guard.
+        let music_dir = addrs.scratch_dir();
         let service = LibraryService::new_with_events(
-            music_dir.path().to_path_buf(),
+            music_dir,
             metadata_dir.path().to_path_buf(),
-            &facts_addr,
-            &events_addr,
+            &addrs.facts,
+            &addrs.events,
             test_version(),
         )
         .unwrap();
-        (
-            service,
-            metadata_dir,
-            acid_handle,
-            (facts_addr, events_addr),
-        )
+        (service, metadata_dir, acid_handle, addrs)
     }
 
     /// A new in-process ACID server: its guard and addresses.
     pub(super) fn new_acid() -> (AcidGuard, AcidAddrs) {
-        let (guard, facts_addr, events_addr) = spawn_acid_server();
-        (guard, (facts_addr, events_addr))
+        spawn_acid_server()
     }
 
     /// A service over `music_dir` (which the caller keeps) and the log of the ACID
@@ -5053,9 +5138,9 @@ mod tests {
     ) -> Arc<LibraryService> {
         LibraryService::new_with_conversion(
             music_dir.to_path_buf(),
-            tempfile::tempdir().unwrap().keep(),
-            &addrs.0,
-            &addrs.1,
+            addrs.scratch_dir(),
+            &addrs.facts,
+            &addrs.events,
             test_version(),
             conversion,
         )
@@ -5066,10 +5151,10 @@ mod tests {
     /// loads the index by bootstrapping from the stream.
     pub(super) fn restart_service(addrs: &AcidAddrs) -> Arc<LibraryService> {
         LibraryService::new_with_events(
-            tempfile::tempdir().unwrap().keep(),
-            tempfile::tempdir().unwrap().keep(),
-            &addrs.0,
-            &addrs.1,
+            addrs.scratch_dir(),
+            addrs.scratch_dir(),
+            &addrs.facts,
+            &addrs.events,
             test_version(),
         )
         .unwrap()
@@ -5077,16 +5162,17 @@ mod tests {
 
     pub(super) fn make_service_with_playlists_dir(
     ) -> (Arc<LibraryService>, tempfile::TempDir, AcidGuard) {
-        let music_dir = tempfile::tempdir().unwrap();
         let metadata_dir = tempfile::tempdir().unwrap();
         // create the playlists sub-directory
         std::fs::create_dir_all(metadata_dir.path().join("playlists")).unwrap();
-        let (acid_handle, facts_addr, events_addr) = spawn_acid_server();
+        let (acid_handle, addrs) = spawn_acid_server();
+        // Outlives the service, which keeps writing there: it lives with the ACID guard.
+        let music_dir = addrs.scratch_dir();
         let service = LibraryService::new_with_events(
-            music_dir.path().to_path_buf(),
+            music_dir,
             metadata_dir.path().to_path_buf(),
-            &facts_addr,
-            &events_addr,
+            &addrs.facts,
+            &addrs.events,
             test_version(),
         )
         .unwrap();
@@ -5281,12 +5367,12 @@ mod tests {
         let music_dir = tempfile::tempdir().unwrap();
         let metadata_dir = tempfile::tempdir().unwrap();
         // Deliberately do NOT create metadata_dir/playlists — that is the regression scenario.
-        let (acid_handle, facts_addr, events_addr) = spawn_acid_server();
+        let (acid_handle, addrs) = spawn_acid_server();
         let service = LibraryService::new_with_events(
             music_dir.path().to_path_buf(),
             metadata_dir.path().to_path_buf(),
-            &facts_addr,
-            &events_addr,
+            &addrs.facts,
+            &addrs.events,
             test_version(),
         )
         .expect("service construction must succeed even without playlists dir");
@@ -5589,10 +5675,10 @@ mod tests {
     /// for both backends without a compatibility shim.
     #[test]
     fn load_from_acid_stream_parses_facts_via_memory_storage() {
-        let (acid_handle, facts_addr, _events_addr) = spawn_acid_server();
+        let (acid_handle, addrs) = spawn_acid_server();
 
-        let acid_client = AcidClient::connect(&facts_addr).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        // inproc listens synchronously: the client connects and is answered at once.
+        let acid_client = AcidClient::connect(&addrs.facts).unwrap();
 
         let hash = ContentHash::new("sha256:acidstreamtest01");
         let source = FactSource::new("test", "1.0.0", "Unknown");
@@ -5625,9 +5711,8 @@ mod tests {
     /// reads only what it knows.
     #[test]
     fn load_from_acid_stream_counts_newer_kinds_apart_from_the_other_skipped_lines() {
-        let (acid_handle, facts_addr, _events_addr) = spawn_acid_server();
-        let acid_client = AcidClient::connect(&facts_addr).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        let (acid_handle, addrs) = spawn_acid_server();
+        let acid_client = AcidClient::connect(&addrs.facts).unwrap();
 
         let hash = ContentHash::new("sha256:acidnewerkinds01");
         let source = FactSource::new("test", "1.0.0", "Unknown");
@@ -5751,8 +5836,9 @@ mod tests {
     /// Helper: build a minimal service backed by a real (in-process) ACID server
     /// and pre-load it with a given facts file.
     ///
-    /// The facts file is replayed into the ACID memory server at startup so the
-    /// library bootstrap reads them via the ACID stream (no file fallback).
+    /// The facts file is seeded into the ACID server's owned log (`LogStore::seed_log`)
+    /// before it starts, so the library bootstrap reads them via the ACID stream (no
+    /// file fallback).
     fn make_service_with_facts(
         facts_file: &std::path::Path,
     ) -> (Arc<LibraryService>, tempfile::TempDir) {
@@ -5763,32 +5849,34 @@ mod tests {
     /// Like `make_service_with_facts` but also returns the ACID request socket address
     /// so the caller can connect an external AcidClient and write additional facts.
     ///
-    /// The metadata dir is shared by ACID and the service so that
-    /// `acid_service::start()` can replay the facts file from it. The ACID server
+    /// ACID has its own fact store; the metadata dir is the service's. The ACID server
     /// handle is leaked so its background thread outlives the test; in a test process
     /// that is benign, the process exits when tests finish.
     fn make_service_with_facts_and_addr(
         facts_file: &std::path::Path,
     ) -> (Arc<LibraryService>, tempfile::TempDir, String) {
-        let music_dir = tempfile::tempdir().unwrap();
         let metadata_dir = tempfile::tempdir().unwrap();
-        let facts_dest = metadata_dir.path().join("facts.jsonl");
-        std::fs::copy(facts_file, &facts_dest).unwrap();
+        // The service keeps writing in its music dir after this returns: it lives in
+        // the returned metadata dir.
+        let music_dir = metadata_dir.path().join("music");
+        std::fs::create_dir(&music_dir).unwrap();
 
-        let id = ACID_SERVER_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let pid = std::process::id();
-        let facts_addr = format!("ipc:///tmp/mdma-test-acid-facts-{}-{}.sock", pid, id);
-        let events_addr = format!("ipc:///tmp/mdma-test-acid-events-{}-{}.sock", pid, id);
+        let facts_addr = nng_transport::unique_inproc("acid-facts");
+        let events_addr = nng_transport::unique_inproc("acid-events");
         let rep = nng::Socket::new(nng::Protocol::Rep0).expect("rep socket");
         rep.listen(&facts_addr).expect("rep listen");
         let pub_sock = nng::Socket::new(nng::Protocol::Pub0).expect("pub socket");
         pub_sock.listen(&events_addr).expect("pub listen");
-        let handle = acid_service::start(rep, pub_sock, metadata_dir.path())
+        // ACID's fact store is the profile's, seeded from the fixture.
+        let store = fact_store::LogStore::temporary().expect("acid fact store");
+        store
+            .seed_log(&LogName::library(), facts_file)
+            .expect("seed the owned log");
+        let handle = acid_service::start_with_store(rep, pub_sock, store)
             .expect("failed to start acid server");
-        std::thread::sleep(std::time::Duration::from_millis(20));
 
         let service = LibraryService::new_with_events(
-            music_dir.path().to_path_buf(),
+            music_dir,
             metadata_dir.path().to_path_buf(),
             &facts_addr,
             &events_addr,
@@ -6003,11 +6091,12 @@ mod tests {
         );
         put(
             "sha256:eq_a1",
-            MusicValue::BeatGrid {
+            MusicValue::BeatGrid(music_facts::BeatGrid {
                 first_beat_ms: 500,
                 bpm: BpmValue::from_f32(128.0).unwrap(),
                 beats_per_bar: 4,
-            },
+                method: None,
+            }),
             1,
         );
         on_album(&mut put, "sha256:eq_a2", "Two", "Zed", "Alpha");
@@ -7224,7 +7313,7 @@ mod tests {
 
     /// The whole owned log as ACID serves it: its lines, epoch and length.
     fn owned_stream(addrs: &AcidAddrs) -> (Vec<String>, Option<String>, Option<usize>) {
-        let chunk = AcidClient::connect(&addrs.0)
+        let chunk = AcidClient::connect(&addrs.facts)
             .unwrap()
             .read_stream(None, 100_000)
             .unwrap();
@@ -7424,6 +7513,83 @@ mod tests {
             retract(LayerName::Library),
             LibraryResponse::FactRetracted
         ));
+    }
+
+    /// A grid fact with a method reads back through `GetTrack` with its method, and one
+    /// without reads back without.
+    #[test]
+    fn get_track_carries_the_method_of_the_grid() {
+        use music_facts::GridMethod;
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let hash = ContentHash::new("sha256:grid_method_read");
+        seed_track(&service, &hash, "Grid");
+        let grid = |first_beat_ms, method| {
+            MusicValue::BeatGrid(music_facts::BeatGrid {
+                first_beat_ms,
+                bpm: music_facts::Bpm::from_f32(128.0).unwrap(),
+                beats_per_bar: 4,
+                method,
+            })
+        };
+        let grid_of =
+            || match service.handle_request(LibraryRequest::GetTrack { hash: hash.clone() }) {
+                LibraryResponse::Track(track) => track.beat_grid.expect("a grid"),
+                other => panic!("{other:?}"),
+            };
+        write_to_layer(
+            &service,
+            LayerName::Library,
+            &hash,
+            grid(500, Some(GridMethod::RekordboxXml)),
+        );
+        assert_eq!(grid_of().method, Some(GridMethod::RekordboxXml));
+        write_to_layer(&service, LayerName::Library, &hash, grid(600, None));
+        let latest = grid_of();
+        assert_eq!((latest.first_beat_ms, latest.method), (600, None));
+    }
+
+    /// A retract matches the parsed value, not the stored text: a grid with a method
+    /// retracts when named with it, and a retract naming another method (or none) finds
+    /// nothing. A grid stored without a method retracts when named without one.
+    #[test]
+    fn a_grid_retracts_by_value_method_included() {
+        use music_facts::GridMethod;
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let hash = ContentHash::new("sha256:grid_method");
+        seed_track(&service, &hash, "Grid");
+        let grid = |method| {
+            MusicValue::BeatGrid(music_facts::BeatGrid {
+                first_beat_ms: 500,
+                bpm: music_facts::Bpm::from_f32(128.0).unwrap(),
+                beats_per_bar: 4,
+                method,
+            })
+        };
+        let retract = |method| {
+            service.handle_request(LibraryRequest::RetractFact {
+                hash: hash.clone(),
+                fact: grid(method).into(),
+                source: None,
+                layer: LayerName::Library,
+            })
+        };
+        let nothing = |resp| matches!(resp, LibraryResponse::NothingToRetract);
+        let retracted = |resp| matches!(resp, LibraryResponse::FactRetracted);
+
+        write_to_layer(
+            &service,
+            LayerName::Library,
+            &hash,
+            grid(Some(GridMethod::RekordboxStick)),
+        );
+        assert!(nothing(retract(None)));
+        assert!(nothing(retract(Some(GridMethod::RekordboxXml))));
+        assert!(retracted(retract(Some(GridMethod::RekordboxStick))));
+        assert!(nothing(retract(Some(GridMethod::RekordboxStick))));
+
+        write_to_layer(&service, LayerName::Library, &hash, grid(None));
+        assert!(nothing(retract(Some(GridMethod::RekordboxStick))));
+        assert!(retracted(retract(None)));
     }
 
     // ---- service facts about a subject (ADR-035 §2, ADR-039 §6.6) ---------------
@@ -7797,8 +7963,7 @@ mod tests {
         /// `LayerAbsent`, not an empty answer.
         #[test]
         fn a_missing_recordings_log_is_layer_absent() {
-            let (service, _metadata_dir, acid) = make_empty_service();
-            std::fs::remove_dir_all(acid._dir.path().join("layers").join("recordings")).unwrap();
+            let (service, _metadata_dir, _acid) = make_empty_service_without_recordings();
             let absent = |e: ProtocolError| {
                 assert!(
                     matches!(
@@ -9044,12 +9209,12 @@ mod tests {
         std::fs::write(inbox_dir.join("._track.mp3"), b"AppleDouble metadata").unwrap();
 
         let metadata_dir = tempfile::tempdir().unwrap();
-        let (acid_handle, facts_addr, events_addr) = spawn_acid_server();
+        let (acid_handle, addrs) = spawn_acid_server();
         let service = LibraryService::new_with_events(
             music_dir.path().to_path_buf(),
             metadata_dir.path().to_path_buf(),
-            &facts_addr,
-            &events_addr,
+            &addrs.facts,
+            &addrs.events,
             test_version(),
         )
         .unwrap();
@@ -9105,8 +9270,8 @@ mod tests {
         let result = LibraryService::new_with_startup_retry(
             music_dir.path().to_path_buf(),
             metadata_dir.path().to_path_buf(),
-            "ipc:///tmp/mdma-test-acid-nonexistent-bootstrap.sock",
-            "ipc:///tmp/mdma-test-acid-nonexistent-bootstrap-events.sock",
+            &nng_transport::unique_inproc("acid-nobody-facts"),
+            &nng_transport::unique_inproc("acid-nobody-events"),
             test_version(),
             ConversionConfig::default(),
             &no_retry(),
@@ -9146,8 +9311,8 @@ mod tests {
         let result = LibraryService::new_with_startup_retry(
             music_dir.path().to_path_buf(),
             metadata_dir.path().to_path_buf(),
-            "ipc:///tmp/mdma-test-acid-fail-loud.sock",
-            "ipc:///tmp/mdma-test-acid-fail-loud-events.sock",
+            &nng_transport::unique_inproc("acid-nobody-facts"),
+            &nng_transport::unique_inproc("acid-nobody-events"),
             test_version(),
             ConversionConfig::default(),
             &no_retry(),
@@ -9246,13 +9411,14 @@ mod tests {
 
         let music_dir = tempfile::tempdir().unwrap();
         let metadata_dir = tempfile::tempdir().unwrap();
-        let (acid_handle, facts_addr, events_addr) = spawn_acid_server();
+        let (acid_handle, addrs) = spawn_acid_server();
+        let (facts_addr, events_addr) = (&addrs.facts, &addrs.events);
 
         let service = LibraryService::new_with_events(
             music_dir.path().to_path_buf(),
             metadata_dir.path().to_path_buf(),
-            &facts_addr,
-            &events_addr,
+            facts_addr,
+            events_addr,
             test_version(),
         )
         .unwrap();
@@ -9294,7 +9460,7 @@ mod tests {
         );
 
         // Verify ACID contains one Assert and one Retract record
-        let verifier = AcidClient::connect(&facts_addr).unwrap();
+        let verifier = AcidClient::connect(facts_addr).unwrap();
         let lines = verifier.read_entity(hash.as_str()).unwrap();
         drop(acid_handle);
 
@@ -11307,11 +11473,12 @@ mod tests {
             ),
             (
                 hash.clone(),
-                MusicValue::BeatGrid {
+                MusicValue::BeatGrid(music_facts::BeatGrid {
                     first_beat_ms: 500,
                     bpm: bpm_128,
                     beats_per_bar: 4,
-                },
+                    method: None,
+                }),
                 ts,
                 Operation::Assert,
                 source.clone(),
@@ -11359,7 +11526,12 @@ mod tests {
         );
         assert_eq!(
             file_result.beat_grid,
-            Some((500, 128.0, 4)),
+            Some(music_facts::BeatGrid {
+                first_beat_ms: 500,
+                bpm: bpm_128,
+                beats_per_bar: 4,
+                method: None,
+            }),
             "file path: beat_grid mismatch"
         );
         assert_eq!(
@@ -11446,17 +11618,26 @@ mod tests {
                 &hash,
                 &[(
                     hash.clone(),
-                    MusicValue::BeatGrid {
+                    MusicValue::BeatGrid(music_facts::BeatGrid {
                         first_beat_ms: 200,
                         bpm,
                         beats_per_bar: 4,
-                    },
+                        method: None,
+                    }),
                     ts,
                     Operation::Assert,
                     source.clone(),
                 )],
             );
-            assert_eq!(track.beat_grid, Some((200, 140.0, 4)));
+            assert_eq!(
+                track.beat_grid,
+                Some(music_facts::BeatGrid {
+                    first_beat_ms: 200,
+                    bpm,
+                    beats_per_bar: 4,
+                    method: None,
+                })
+            );
         }
 
         // MemoryCue (Loop variant)
@@ -11648,15 +11829,16 @@ mod tests {
         live_tracks: &[(ContentHash, &str)],
         replaces_pairs: &[(ContentHash, ContentHash)],
     ) -> (Arc<LibraryService>, tempfile::TempDir, AcidGuard) {
-        let music_dir = tempfile::tempdir().unwrap();
         let metadata_dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(metadata_dir.path().join("playlists")).unwrap();
-        let (acid_handle, facts_addr, events_addr) = spawn_acid_server();
+        let (acid_handle, addrs) = spawn_acid_server();
+        // Outlives the service, which keeps writing there: it lives with the ACID guard.
+        let music_dir = addrs.scratch_dir();
         let service = LibraryService::new_with_events(
-            music_dir.path().to_path_buf(),
+            music_dir,
             metadata_dir.path().to_path_buf(),
-            &facts_addr,
-            &events_addr,
+            &addrs.facts,
+            &addrs.events,
             test_version(),
         )
         .unwrap();
@@ -14285,11 +14467,12 @@ mod tests {
             ),
             (
                 hash.clone(),
-                MusicValue::BeatGrid {
+                MusicValue::BeatGrid(music_facts::BeatGrid {
                     first_beat_ms: 250,
                     bpm,
                     beats_per_bar: 4,
-                },
+                    method: None,
+                }),
             ),
             (
                 hash.clone(),

@@ -82,6 +82,16 @@ impl<H: Hardware> Registrar<H> {
     ) -> Result<Registration, DevicesError> {
         let entries = self.table.entries();
         let entry = resolve(&entries, device)?;
+        // A rekordbox stick is only ever read: no marker, no registration, no read-write mount.
+        if let Some(content) = entry
+            .content
+            .filter(|content| content.refuses_registration())
+        {
+            return Err(DevicesError::NotRegistrable {
+                device: entry.device.clone(),
+                content,
+            });
+        }
         // The medium that was looked at: every write, and every note of its marker, is for that
         // one, never for whatever is in the device by the time the request comes.
         let Some(diskseq) = self.table.diskseq(&entry.device) else {
@@ -540,6 +550,43 @@ mod tests {
             DevicesError::NotFound { .. }
         ));
         assert_eq!(rig.writes(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_rekordbox_stick_is_refused_and_nothing_is_mounted_read_write_or_written() {
+        let mut rig = rig();
+        let stick = card(None);
+        fs::create_dir_all(stick.path().join("PIONEER/rekordbox")).unwrap();
+        fs::write(stick.path().join("PIONEER/rekordbox/export.pdb"), b"pdb").unwrap();
+        rig.plug("sda", "sda1", Some("CDJ"), stick.path());
+        rig.poll();
+        rig.mounts.hardware().clear_log();
+        let error = rig.register("sda1").unwrap_err();
+        assert_eq!(
+            error,
+            DevicesError::NotRegistrable {
+                device: removable_media::KernelName::new("sda1").unwrap(),
+                content: usb_protocol::MediumContent::RekordboxStick,
+            }
+        );
+        assert_eq!(rig.mounts.hardware().log(), Vec::<String>::new());
+        assert_eq!(read_marker(stick.path()), None);
+        assert!(rig.store().load().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_rekordbox_stick_without_a_diskseq_is_still_refused_as_a_stick() {
+        let mut rig = rig();
+        let stick = card(None);
+        fs::create_dir_all(stick.path().join("PIONEER/rekordbox")).unwrap();
+        fs::write(stick.path().join("PIONEER/rekordbox/export.pdb"), b"pdb").unwrap();
+        rig.plug("sda", "sda1", Some("CDJ"), stick.path());
+        rig.mounts.hardware().state.lock().unwrap().devices[0].diskseq = None;
+        rig.poll();
+        assert!(matches!(
+            rig.register("sda1").unwrap_err(),
+            DevicesError::NotRegistrable { .. }
+        ));
     }
 
     #[test]

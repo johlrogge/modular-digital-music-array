@@ -30,6 +30,7 @@ audio-hash = { workspace = true }
 audio-metadata = { path = "../../components/audio_metadata" }
 waveform = { workspace = true }
 pioneer-export = { workspace = true }
+pioneer-import = { workspace = true }
 audio-transcoder = { path = "../../components/audio_transcoder" }
 library-ipc-client = { path = "../../components/library_ipc_client" }
 library-scan = { workspace = true }
@@ -37,6 +38,7 @@ library-search = { path = "../../components/library_search" }
 source-protocol = { path = "../../components/source_protocol" }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 gateway-client = { workspace = true }
+rekordbox-import = { workspace = true }
 rekordbox-roundtrip = { path = "../../components/rekordbox_roundtrip" }
 rekordbox-xml = { path = "../../components/rekordbox_xml" }
 playlist-import = { workspace = true }
@@ -75,4 +77,6 @@ pretty_assertions = "1"
 zip = "2"
 library-service-stub = { workspace = true }
 mdma-client = { workspace = true, features = ["test-support"] }
+nng-transport = { workspace = true, features = ["test-support"] }
 recorder-import = { workspace = true, features = ["test-support"] }
+rekordbox-import = { workspace = true, features = ["test-support"] }

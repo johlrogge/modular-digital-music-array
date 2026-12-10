@@ -239,38 +239,21 @@ mod tests {
         // Write initial content.
         tokio::fs::write(&current, b"old1\nold2\n").await.unwrap();
 
-        let stream = Box::pin(follow(current.clone(), 100));
+        let mut stream = Box::pin(follow(current.clone(), 100));
 
-        let current2 = current.clone();
-        let rotated2 = rotated.clone();
-        let rotator = tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            // Rotate: rename current → @x.s, create new current with new content.
-            tokio::fs::rename(&current2, &rotated2).await.unwrap();
-            let mut f = tokio::fs::File::create(&current2).await.unwrap();
-            f.write_all(b"new1\nnew2\n").await.unwrap();
-        });
+        // The backfill is yielded once the old file is open: rotate only then.
+        let mut lines = collect_n(&mut stream, 2, 4000).await;
+        assert_eq!(lines.len(), 2, "backfill: {lines:?}");
+        // Rotate: rename current → @x.s, create new current with new content.
+        tokio::fs::rename(&current, &rotated).await.unwrap();
+        let mut f = tokio::fs::File::create(&current).await.unwrap();
+        f.write_all(b"new1\nnew2\n").await.unwrap();
+        drop(f);
 
         // Expect old lines from backfill + new lines from new file.
-        let lines = collect_n(stream, 4, 4000).await;
-        rotator.await.unwrap();
+        lines.extend(collect_n(&mut stream, 2, 4000).await);
 
-        assert!(
-            lines.contains(&"old1".to_string()),
-            "missing old1: {lines:?}"
-        );
-        assert!(
-            lines.contains(&"old2".to_string()),
-            "missing old2: {lines:?}"
-        );
-        assert!(
-            lines.contains(&"new1".to_string()),
-            "missing new1: {lines:?}"
-        );
-        assert!(
-            lines.contains(&"new2".to_string()),
-            "missing new2: {lines:?}"
-        );
+        assert_eq!(lines, ["old1", "old2", "new1", "new2"]);
     }
 
     #[tokio::test]

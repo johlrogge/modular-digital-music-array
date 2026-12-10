@@ -25,6 +25,19 @@ pub struct Repaired {
 pub fn repair(path: &Path) -> Result<Repaired, WavPartsError> {
     let mut file = OpenOptions::new().read(true).write(true).open(path)?;
     let len = file.metadata()?.len();
+    let repaired = repair_stream(&mut file, len, |file, len| file.set_len(len))?;
+    file.sync_all()?;
+    Ok(repaired)
+}
+
+/// `repair` on any seekable stream of `len` bytes. `set_len` cuts the stream to a length
+/// (`File::set_len`, or `Vec::truncate` for a `Cursor`); making the result durable is the
+/// caller's.
+pub(crate) fn repair_stream<S: Read + Write + Seek>(
+    file: &mut S,
+    len: u64,
+    set_len: impl FnOnce(&mut S, u64) -> std::io::Result<()>,
+) -> Result<Repaired, WavPartsError> {
     if len < HEADER_LEN {
         // Our own part, if what is there is the start of a part header: the file is created
         // (and its name made durable) before its header is written.
@@ -49,7 +62,7 @@ pub fn repair(path: &Path) -> Result<Repaired, WavPartsError> {
     }
 
     // Cut the partial frame, then pad an odd data chunk as a finished part is.
-    file.set_len(HEADER_LEN + data)?;
+    set_len(file, HEADER_LEN + data)?;
     if data & 1 == 1 {
         file.seek(SeekFrom::End(0))?;
         file.write_all(&[0])?;
@@ -58,7 +71,6 @@ pub fn repair(path: &Path) -> Result<Repaired, WavPartsError> {
     file.write_all(&riff_size(data).to_le_bytes())?;
     file.seek(SeekFrom::Start(DATA_SIZE_AT))?;
     file.write_all(&(data as u32).to_le_bytes())?;
-    file.sync_all()?;
     Ok(Repaired {
         frames,
         truncated_bytes: audio - data,
@@ -80,55 +92,61 @@ fn is_header_prefix(bytes: &[u8]) -> bool {
 mod tests {
     use super::*;
     use crate::format::{PartCap, PcmFormat};
-    use crate::writer::{DirSinks, PartWriter};
+    use crate::writer::testing::Store;
+    use crate::writer::PartWriter;
     use pretty_assertions::assert_eq;
     use recorder_import::parse_wav;
-    use std::fs::{self, OpenOptions};
-    use std::io::Write;
+    use std::io::Cursor;
 
     fn counting(len: usize) -> Vec<u8> {
         (0..len).map(|i| (i % 251) as u8).collect()
     }
 
+    /// `repair_stream` on `bytes` held in memory: the verdict and the bytes afterwards.
+    fn repair_bytes(bytes: Vec<u8>) -> (Result<Repaired, WavPartsError>, Vec<u8>) {
+        let len = bytes.len() as u64;
+        let mut cursor = Cursor::new(bytes);
+        let result = repair_stream(&mut cursor, len, |c, len| {
+            c.get_mut().truncate(len as usize);
+            Ok(())
+        });
+        (result, cursor.into_inner())
+    }
+
     /// A session killed mid-write: three parts, the last never synced or finished, ending
-    /// in `extra` stray bytes. Returns the path of the last part.
-    fn crashed(dir: &Path, format: PcmFormat, stream: &[u8], extra: &[u8]) -> std::path::PathBuf {
-        let mut w = PartWriter::new(DirSinks::new(dir), "s", format, PartCap::new(40)).unwrap();
+    /// in `extra` stray bytes. Returns the bytes of the last part.
+    fn crashed(format: PcmFormat, stream: &[u8], extra: &[u8]) -> Vec<u8> {
+        let store = Store::default();
+        let mut w = PartWriter::new(store.factory(), "s", format, PartCap::new(40)).unwrap();
         w.write(stream).unwrap();
         drop(w);
-        let last = dir.join("s_0003.wav");
-        OpenOptions::new()
-            .append(true)
-            .open(&last)
-            .unwrap()
-            .write_all(extra)
-            .unwrap();
+        assert_eq!(store.names()[2], "s_0003.wav");
+        let mut last = store.file(2);
+        last.extend_from_slice(extra);
         last
     }
 
     #[test]
     fn stale_sizes_and_a_half_frame_are_repaired_to_the_whole_frame_prefix() {
         let format = PcmFormat::new(96_000, 2, 24).unwrap();
-        let dir = tempfile::tempdir().unwrap();
         // 40 bytes cap rounds to 36 (6 frames): parts of 36, 36 and 20 bytes.
         let stream = counting(92);
-        let last = crashed(dir.path(), format, &stream[..92 / 6 * 6], &[9, 9, 9]);
+        let last = crashed(format, &stream[..92 / 6 * 6], &[9, 9, 9]);
         // The header still says no data at all.
-        let stale = parse_wav(&mut fs::File::open(&last).unwrap()).unwrap();
+        let stale = parse_wav(&mut Cursor::new(&last)).unwrap();
         assert_eq!(stale.data_size, 0);
 
-        let repaired = repair(&last).unwrap();
+        let (repaired, file) = repair_bytes(last);
         // 15 whole frames in all: 6 + 6 + 3, a 3-byte stray half frame cut.
         assert_eq!(
-            repaired,
+            repaired.unwrap(),
             Repaired {
                 frames: 3,
                 truncated_bytes: 3
             }
         );
 
-        let file = fs::read(&last).unwrap();
-        let info = parse_wav(&mut fs::File::open(&last).unwrap()).unwrap();
+        let info = parse_wav(&mut Cursor::new(&file)).unwrap();
         assert_eq!(info.data_size, 18);
         assert_eq!(&file[654..], &stream[72..90]);
         // bext TimeReference kept: this part starts at frame 12.
@@ -142,41 +160,38 @@ mod tests {
     #[test]
     fn repair_is_idempotent_and_leaves_a_finished_part_alone() {
         let format = PcmFormat::new(48_000, 2, 16).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let mut w =
-            PartWriter::new(DirSinks::new(dir.path()), "s", format, PartCap::new(40)).unwrap();
+        let store = Store::default();
+        let mut w = PartWriter::new(store.factory(), "s", format, PartCap::new(40)).unwrap();
         w.write(&counting(40)).unwrap();
         w.finish().unwrap();
-        let path = dir.path().join("s_0001.wav");
-        let before = fs::read(&path).unwrap();
-        let repaired = repair(&path).unwrap();
+        let before = store.file(0);
+        let (repaired, after) = repair_bytes(before.clone());
         assert_eq!(
-            repaired,
+            repaired.unwrap(),
             Repaired {
                 frames: 10,
                 truncated_bytes: 0
             }
         );
-        assert_eq!(fs::read(&path).unwrap(), before);
-        repair(&path).unwrap();
-        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(after, before);
+        let (again, after) = repair_bytes(after);
+        again.unwrap();
+        assert_eq!(after, before);
     }
 
     #[test]
     fn a_part_with_a_synced_header_but_more_audio_after_it_gets_all_whole_frames() {
         let format = PcmFormat::new(48_000, 2, 16).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let mut w =
-            PartWriter::new(DirSinks::new(dir.path()), "s", format, PartCap::new(400)).unwrap();
+        let store = Store::default();
+        let mut w = PartWriter::new(store.factory(), "s", format, PartCap::new(400)).unwrap();
         w.write(&counting(20)).unwrap();
         w.sync().unwrap();
         w.write(&counting(30)).unwrap();
         drop(w);
-        let path = dir.path().join("s_0001.wav");
-        let repaired = repair(&path).unwrap();
+        let (repaired, _) = repair_bytes(store.file(0));
         // 50 bytes written: 12 whole frames in the file, the other 2 bytes held by the writer.
         assert_eq!(
-            repaired,
+            repaired.unwrap(),
             Repaired {
                 frames: 12,
                 truncated_bytes: 0
@@ -185,57 +200,91 @@ mod tests {
     }
 
     #[test]
+    fn an_odd_data_chunk_is_padded_as_a_finished_part_is() {
+        // Mono 24-bit: 3 bytes a frame, so 3 frames are 9 bytes of data.
+        let format = PcmFormat::new(48_000, 1, 24).unwrap();
+        let store = Store::default();
+        let mut w = PartWriter::new(store.factory(), "s", format, PartCap::new(400)).unwrap();
+        w.write(&counting(9)).unwrap();
+        drop(w);
+        let (repaired, file) = repair_bytes(store.file(0));
+        assert_eq!(repaired.unwrap().frames, 3);
+        assert_eq!(file.len(), 654 + 9 + 1);
+        assert_eq!(file.last(), Some(&0));
+        assert_eq!(
+            u32::from_le_bytes(file[4..8].try_into().unwrap()) as usize,
+            file.len() - 8
+        );
+    }
+
+    #[test]
     fn a_part_cut_short_of_its_header_is_reported_not_refused() {
         // A crash after the file was created and its name made durable, before or during the
         // header write: 0 to 653 bytes of our own part.
         let format = PcmFormat::new(48_000, 2, 16).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let mut w =
-            PartWriter::new(DirSinks::new(dir.path()), "s", format, PartCap::new(40)).unwrap();
+        let store = Store::default();
+        let mut w = PartWriter::new(store.factory(), "s", format, PartCap::new(40)).unwrap();
         w.write(&counting(8)).unwrap();
-        let whole = fs::read(dir.path().join("s_0001.wav")).unwrap();
+        let whole = store.file(0);
 
-        let empty = dir.path().join("empty.wav");
-        fs::write(&empty, []).unwrap();
+        let (result, bytes) = repair_bytes(Vec::new());
         assert!(matches!(
-            repair(&empty),
+            result,
             Err(WavPartsError::IncompleteHeader { len: 0 })
         ));
-        assert_eq!(fs::read(&empty).unwrap(), [0u8; 0]);
+        assert_eq!(bytes, [0u8; 0]);
 
-        let cut = dir.path().join("cut.wav");
-        fs::write(&cut, &whole[..300]).unwrap();
+        let (result, bytes) = repair_bytes(whole[..300].to_vec());
         assert!(matches!(
-            repair(&cut),
+            result,
             Err(WavPartsError::IncompleteHeader { len: 300 })
         ));
-        assert_eq!(fs::read(&cut).unwrap(), &whole[..300]);
+        assert_eq!(bytes, &whole[..300]);
 
         // One byte short of a header is still ours.
-        fs::write(&cut, &whole[..653]).unwrap();
+        let (result, _) = repair_bytes(whole[..653].to_vec());
         assert!(matches!(
-            repair(&cut),
+            result,
             Err(WavPartsError::IncompleteHeader { len: 653 })
         ));
     }
 
     #[test]
     fn a_short_file_that_is_not_the_start_of_a_part_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("x.wav");
-        fs::write(&path, b"RIFF\0\0\0\0AVI LIST").unwrap();
-        assert!(matches!(repair(&path), Err(WavPartsError::NotAPart(_))));
+        let (result, _) = repair_bytes(b"RIFF\0\0\0\0AVI LIST".to_vec());
+        assert!(matches!(result, Err(WavPartsError::NotAPart(_))));
     }
 
     #[test]
     fn a_file_that_is_not_a_part_is_refused_and_untouched() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("x.wav");
         let bytes = vec![1u8; 700];
-        fs::write(&path, &bytes).unwrap();
-        assert!(matches!(repair(&path), Err(WavPartsError::NotAPart(_))));
-        fs::write(&path, [0u8; 10]).unwrap();
-        assert!(matches!(repair(&path), Err(WavPartsError::NotAPart(_))));
-        assert_eq!(fs::read(&path).unwrap(), [0u8; 10]);
+        let (result, after) = repair_bytes(bytes.clone());
+        assert!(matches!(result, Err(WavPartsError::NotAPart(_))));
+        assert_eq!(after, bytes);
+        let (result, after) = repair_bytes(vec![0u8; 10]);
+        assert!(matches!(result, Err(WavPartsError::NotAPart(_))));
+        assert_eq!(after, [0u8; 10]);
+    }
+
+    /// The path wrapper: opens the file, cuts it on disk and syncs.
+    #[test]
+    fn repair_by_path_cuts_the_file_on_disk() {
+        let format = PcmFormat::new(96_000, 2, 24).unwrap();
+        let stream = counting(92);
+        let last = crashed(format, &stream[..92 / 6 * 6], &[9, 9, 9]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s_0003.wav");
+        std::fs::write(&path, &last).unwrap();
+        let repaired = repair(&path).unwrap();
+        assert_eq!(
+            repaired,
+            Repaired {
+                frames: 3,
+                truncated_bytes: 3
+            }
+        );
+        let (_, expected) = repair_bytes(last);
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+        assert!(repair(&dir.path().join("missing.wav")).is_err());
     }
 }

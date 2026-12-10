@@ -11,9 +11,22 @@
 use crate::hardware::{Hardware, MountError, Mounts};
 use device_registry::{read_marker, Reading};
 use recorder_import::RecorderProfile;
+use rekordbox_import::stick::EXPORT_PDB;
 use removable_media::{DiskSeq, Filesystem, KernelName, RemovableDevice};
+use std::path::Path;
 use std::sync::Arc;
-use usb_protocol::{DeviceEntry, DeviceFingerprint, DeviceState, RoleSuggestion, UnreadableCause};
+use usb_protocol::{
+    DeviceEntry, DeviceFingerprint, DeviceState, MediumContent, RoleSuggestion, UnreadableCause,
+};
+
+/// What the layout under `root` says the medium holds. Read-only: a symlink is not followed (it
+/// could point anywhere), so only a regular file counts.
+fn content_of(root: &Path) -> Option<MediumContent> {
+    std::fs::symlink_metadata(root.join(EXPORT_PDB))
+        .ok()
+        .filter(|meta| meta.file_type().is_file())
+        .map(|_| MediumContent::RekordboxStick)
+}
 
 /// One attached medium, as it was looked at.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +36,8 @@ pub struct Seen {
     /// Which medium was in the device: a write is only ever made to this one.
     pub diskseq: Option<DiskSeq>,
     pub reading: Reading,
+    /// What its layout says it holds, if recognised: see [`MediumContent`].
+    pub content: Option<MediumContent>,
     /// The medium could not be looked at because the device is held (by an import) for another
     /// one, so `reading` only says so. Identify it again when the hold is gone: the poller does,
     /// at its next poll, with no change event to wait for.
@@ -36,6 +51,7 @@ impl Seen {
             device: self.device.clone(),
             fingerprint: self.fingerprint.clone(),
             state,
+            content: self.content,
             // whether it was ejected is the mounts' to say, when the service lists it
             ejected: false,
         }
@@ -57,18 +73,23 @@ fn cannot_be_read(device: &RemovableDevice) -> Option<UnreadableCause> {
 
 /// What `device` looks like, found by mounting it read-only and looking.
 pub fn observe<H: Hardware>(mounts: &Arc<Mounts<H>>, device: &RemovableDevice) -> Seen {
-    let (reading, pending) = match cannot_be_read(device) {
-        Some(cause) => (Reading::Unreadable(cause), false),
+    let (reading, content, pending) = match cannot_be_read(device) {
+        Some(cause) => (Reading::Unreadable(cause), None, false),
         None => {
             let label = device.label.as_ref().map(|label| label.as_str());
             match mounts.with_mounted(&device.device, device.diskseq, |root| {
-                (read_marker(root), RecorderProfile::suggest(label, root))
+                (
+                    read_marker(root),
+                    RecorderProfile::suggest(label, root),
+                    content_of(root),
+                )
             }) {
-                Ok((marker, profile)) => (
+                Ok((marker, profile, content)) => (
                     Reading::Read {
                         marker,
                         suggestion: profile.map(|profile| RoleSuggestion::Recordings { profile }),
                     },
+                    content,
                     false,
                 ),
                 // Another medium is being read in this device: not a verdict on this one.
@@ -76,12 +97,14 @@ pub fn observe<H: Hardware>(mounts: &Arc<Mounts<H>>, device: &RemovableDevice) -
                     Reading::Unreadable(UnreadableCause::Failed {
                         message: format!("{e}; it is identified when that is done"),
                     }),
+                    None,
                     true,
                 ),
                 Err(e) => (
                     Reading::Unreadable(UnreadableCause::Failed {
                         message: e.to_string(),
                     }),
+                    None,
                     false,
                 ),
             }
@@ -92,6 +115,7 @@ pub fn observe<H: Hardware>(mounts: &Arc<Mounts<H>>, device: &RemovableDevice) -
         fingerprint: DeviceFingerprint::from(device),
         diskseq: device.diskseq,
         reading,
+        content,
         pending,
     }
 }
@@ -231,6 +255,41 @@ mod tests {
                 suggestion: None
             }
         );
+    }
+
+    fn with_pdb(card: &Path) {
+        fs::create_dir_all(card.join("PIONEER/rekordbox")).unwrap();
+        fs::write(card.join(EXPORT_PDB), b"pdb").unwrap();
+    }
+
+    #[test]
+    fn a_stick_with_the_rekordbox_database_is_recognised_read_only() {
+        let card = card(false, None);
+        with_pdb(card.path());
+        let mounts = plugged(Some("CDJ"), Filesystem::Vfat, card.path());
+        let entry = identified(&mounts);
+        assert_eq!(entry.content, Some(MediumContent::RekordboxStick));
+        assert_eq!(mounts.hardware().log(), ["mount sda1", "unmount sda1"]);
+    }
+
+    #[test]
+    fn a_medium_without_the_database_holds_nothing_special() {
+        let card = card(true, None);
+        fs::create_dir_all(card.path().join("PIONEER/rekordbox")).unwrap();
+        let mounts = plugged(Some("DR-40X"), Filesystem::Exfat, card.path());
+        assert_eq!(identified(&mounts).content, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_database_that_is_a_symlink_does_not_count() {
+        let card = card(false, None);
+        fs::create_dir_all(card.path().join("PIONEER/rekordbox")).unwrap();
+        let target = card.path().join("elsewhere");
+        fs::write(&target, b"pdb").unwrap();
+        std::os::unix::fs::symlink(&target, card.path().join(EXPORT_PDB)).unwrap();
+        let mounts = plugged(Some("CDJ"), Filesystem::Vfat, card.path());
+        assert_eq!(identified(&mounts).content, None);
     }
 
     #[test]

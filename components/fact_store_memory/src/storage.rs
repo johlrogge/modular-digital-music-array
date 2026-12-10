@@ -2,64 +2,188 @@
 use acid_protocol::{cursor_from_offset, is_entity_match, FactEntry, LogName, StreamChunk};
 use chrono::Utc;
 use stainless_facts::{Fact, Operation};
-use std::io::{self, BufRead, BufReader};
+use std::collections::hash_map::RandomState;
+use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher};
+#[cfg(any(test, feature = "test-support"))]
+use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
+    #[error("IO error: {0}")]
+    Io(#[from] std::io::Error),
     #[error("serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
 }
 
-/// In-memory storage for the ACID service. Thread-safe.
-pub struct FactStorage {
-    lines: Mutex<Vec<String>>,
+/// The logs of one ACID process, in memory: which exist, and each one's facts
+/// and epoch. Nothing is read from or written to disk.
+///
+/// A store is cheap to clone; clones are the same store (they share the logs), so
+/// "restarting" a service over a clone sees the same epochs and facts, as a restart
+/// over the same directory does for the file implementation.
+///
+/// The epochs of this store are not for production identity: they live only as long
+/// as the process (a restart gets new ones), so a node must run the file store.
+#[derive(Clone)]
+pub struct LogStore {
+    owned: Arc<Inner>,
+    named: Arc<Mutex<HashMap<LogName, Arc<Inner>>>>,
 }
 
-impl FactStorage {
-    /// Create a new in-memory storage. `metadata_dir` is accepted for API
-    /// compatibility with the file-backed implementation but is ignored.
-    pub fn new(_metadata_dir: &Path) -> Result<Self, StorageError> {
+impl LogStore {
+    /// A store holding the owned log (`library`), empty. `root` is accepted for API
+    /// compatibility with the file-backed implementation and is ignored.
+    pub fn new(_root: &Path) -> Result<Self, StorageError> {
         Ok(Self {
-            lines: Mutex::new(Vec::new()),
+            owned: Inner::empty(),
+            named: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
-    /// Append facts for `entity`. Returns the count of facts written.
-    pub fn write_facts(&self, entity: &str, facts: &[FactEntry]) -> Result<usize, StorageError> {
-        let mut lines = self.lines.lock().unwrap();
-        let now = Utc::now();
-        let count = facts.len();
-        for fact in facts {
-            let value: serde_json::Value = serde_json::from_str(&fact.value_json)?;
-            let source: serde_json::Value = serde_json::from_str(&fact.source_json)?;
-            let fact_struct: Fact<String, serde_json::Value, serde_json::Value> =
-                Fact::new(entity.to_string(), value, now, source, Operation::Assert);
-            lines.push(serde_json::to_string(&fact_struct)?);
+    /// A store for tests (`test-support`): the same as `new`, with nothing to clean up.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn temporary() -> Result<Self, StorageError> {
+        Self::new(Path::new(""))
+    }
+
+    /// Make the log `name` exist. Only a test (`test-support`) or the installer
+    /// makes a log; production code cannot, so ACID never creates one (ADR-038
+    /// §1.2). Creating a log that exists changes nothing.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn create_log(&self, name: &LogName) -> Result<(), StorageError> {
+        if !name.is_library() {
+            self.named
+                .lock()
+                .unwrap()
+                .entry(name.clone())
+                .or_insert_with(Inner::empty);
         }
+        Ok(())
+    }
+
+    /// Put the lines of the file `path` (a `facts.jsonl`) at the end of the existing
+    /// log `name`; returns how many. A test seeds a log from a fixture this way,
+    /// before handing the store to a service.
+    ///
+    /// The lines are pushed as they are, so the file must have the format
+    /// `write_facts` produces. A log that does not exist, or a file that is not
+    /// there, is an error.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn seed_log(&self, name: &LogName, path: &Path) -> Result<usize, StorageError> {
+        let log = self.find(name).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, format!("no such log: {name}"))
+        })?;
+        let reader = BufReader::new(std::fs::File::open(path)?);
+        let seeded = reader.lines().collect::<Result<Vec<String>, _>>()?;
+        let count = seeded.len();
+        log.lines.lock().unwrap().extend(seeded);
         Ok(count)
     }
 
-    /// Append retraction facts for `entity`. Returns the count of retractions written.
-    pub fn retract_facts(&self, entity: &str, facts: &[FactEntry]) -> Result<usize, StorageError> {
-        let mut lines = self.lines.lock().unwrap();
-        let now = Utc::now();
-        let count = facts.len();
-        for fact in facts {
-            let value: serde_json::Value = serde_json::from_str(&fact.value_json)?;
-            let source: serde_json::Value = serde_json::from_str(&fact.source_json)?;
-            let fact_struct: Fact<String, serde_json::Value, serde_json::Value> =
-                Fact::new(entity.to_string(), value, now, source, Operation::Retract);
-            lines.push(serde_json::to_string(&fact_struct)?);
+    /// The log `name` if it exists.
+    fn find(&self, name: &LogName) -> Option<Arc<Inner>> {
+        if name.is_library() {
+            Some(Arc::clone(&self.owned))
+        } else {
+            self.named.lock().unwrap().get(name).cloned()
         }
+    }
+
+    /// Whether the log `name` exists. The owned log always does.
+    pub fn log_exists(&self, name: &LogName) -> bool {
+        self.find(name).is_some()
+    }
+
+    /// The owned log (`library`), which every store has.
+    pub fn open_owned(&self) -> Result<FactStorage, StorageError> {
+        Ok(FactStorage {
+            inner: Arc::clone(&self.owned),
+        })
+    }
+
+    /// The log `name`, or `None` when it does not exist. Every open of a log is the
+    /// same log: the same facts and the same epoch.
+    pub fn open_log(&self, name: &LogName) -> Result<Option<FactStorage>, StorageError> {
+        Ok(self.find(name).map(|inner| FactStorage { inner }))
+    }
+}
+
+/// A random 128-bit id as 32 hex digits, from the standard library's per-instance
+/// random hasher keys (no disk, no `/dev/urandom`).
+fn new_epoch() -> String {
+    let half = || RandomState::new().build_hasher().finish();
+    format!("{:016x}{:016x}", half(), half())
+}
+
+struct Inner {
+    lines: Mutex<Vec<String>>,
+    /// Identity of the log: created with it, never changes.
+    epoch: String,
+}
+
+impl Inner {
+    fn empty() -> Arc<Self> {
+        Arc::new(Self {
+            lines: Mutex::new(Vec::new()),
+            epoch: new_epoch(),
+        })
+    }
+}
+
+/// In-memory storage of one log for the ACID service. Thread-safe; every open of
+/// a log is the same log.
+pub struct FactStorage {
+    inner: Arc<Inner>,
+}
+
+impl FactStorage {
+    /// Identity of the log: 32 hex digits, created once with the log. In memory it
+    /// lasts only as long as the process, so it is not for production identity.
+    pub fn epoch(&self) -> &str {
+        &self.inner.epoch
+    }
+
+    /// Append facts for `entity`. Returns the count of facts written. The whole
+    /// batch is checked before any of it is stored.
+    pub fn write_facts(&self, entity: &str, facts: &[FactEntry]) -> Result<usize, StorageError> {
+        self.append(entity, facts, Operation::Assert)
+    }
+
+    /// Append retraction facts for `entity`. Returns the count of retractions
+    /// written. The whole batch is checked before any of it is stored.
+    pub fn retract_facts(&self, entity: &str, facts: &[FactEntry]) -> Result<usize, StorageError> {
+        self.append(entity, facts, Operation::Retract)
+    }
+
+    fn append(
+        &self,
+        entity: &str,
+        facts: &[FactEntry],
+        operation: Operation,
+    ) -> Result<usize, StorageError> {
+        let now = Utc::now();
+        let new_lines = facts
+            .iter()
+            .map(|fact| {
+                let value: serde_json::Value = serde_json::from_str(&fact.value_json)?;
+                let source: serde_json::Value = serde_json::from_str(&fact.source_json)?;
+                let fact_struct: Fact<String, serde_json::Value, serde_json::Value> =
+                    Fact::new(entity.to_string(), value, now, source, operation);
+                serde_json::to_string(&fact_struct)
+            })
+            .collect::<Result<Vec<String>, serde_json::Error>>()?;
+        let count = new_lines.len();
+        self.inner.lines.lock().unwrap().extend(new_lines);
         Ok(count)
     }
 
     /// Read all stored facts for a single entity. Returns matching JSONL lines.
     pub fn read_entity(&self, entity: &str) -> Result<Vec<String>, StorageError> {
-        let lines = self.lines.lock().unwrap();
+        let lines = self.inner.lines.lock().unwrap();
         let matches = lines
             .iter()
             .filter(|line| is_entity_match(line, entity))
@@ -74,7 +198,7 @@ impl FactStorage {
         after_line: usize,
         limit: usize,
     ) -> Result<StreamChunk, StorageError> {
-        let lines = self.lines.lock().unwrap();
+        let lines = self.inner.lines.lock().unwrap();
         let chunk_lines: Vec<String> = lines.iter().skip(after_line).take(limit).cloned().collect();
         let new_offset = after_line + chunk_lines.len();
         Ok(StreamChunk {
@@ -87,31 +211,9 @@ impl FactStorage {
         })
     }
 
-    /// Pre-populate in-memory storage from an existing `facts.jsonl` file.
-    ///
-    /// Call once at startup, before serving any requests and before any `write_facts` call.
-    /// Pushes raw lines without re-parsing; the file format must match what `write_facts`
-    /// produces (array-format JSON).  Missing file is not an error — returns `Ok(0)`.
-    /// Returns the number of lines replayed.
-    pub fn replay_from_file(&self, path: &Path) -> io::Result<usize> {
-        let file = match std::fs::File::open(path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
-            Err(e) => return Err(e),
-        };
-        let reader = BufReader::new(file);
-        let mut lines = self.lines.lock().unwrap();
-        let mut count = 0usize;
-        for line in reader.lines() {
-            lines.push(line?);
-            count += 1;
-        }
-        Ok(count)
-    }
-
     /// Return the total number of stored lines (for cursor initialisation).
     pub fn line_count(&self) -> usize {
-        self.lines.lock().unwrap().len()
+        self.inner.lines.lock().unwrap().len()
     }
 
     /// Returns the name of this storage backend for logging purposes.
@@ -125,21 +227,41 @@ mod tests {
     use super::*;
     use acid_protocol::offset_from_cursor;
 
+    fact_store_contract::fact_store_contract_tests!();
+
+    fn storage() -> FactStorage {
+        let store = LogStore::temporary().unwrap();
+        store.open_log(&LogName::library()).unwrap().unwrap()
+    }
+
+    #[test]
+    fn a_clone_of_a_store_is_the_same_store() {
+        let store = LogStore::temporary().unwrap();
+        let clone = store.clone();
+        clone
+            .create_log(&LogName::new("recordings").unwrap())
+            .unwrap();
+        assert!(store.log_exists(&LogName::new("recordings").unwrap()));
+        let owned = LogName::library();
+        let epoch = store.open_log(&owned).unwrap().unwrap().epoch().to_string();
+        assert_eq!(clone.open_log(&owned).unwrap().unwrap().epoch(), epoch);
+    }
+
     #[test]
     fn backend_name_returns_memory() {
-        let storage = FactStorage::new(Path::new("/tmp")).unwrap();
+        let storage = storage();
         assert_eq!(storage.backend_name(), "memory");
     }
 
     #[test]
     fn new_creates_empty_storage() {
-        let storage = FactStorage::new(Path::new("/tmp")).unwrap();
+        let storage = storage();
         assert_eq!(storage.line_count(), 0);
     }
 
     #[test]
     fn write_and_read_roundtrip() {
-        let storage = FactStorage::new(Path::new("/tmp")).unwrap();
+        let storage = storage();
 
         let facts = vec![FactEntry {
             value_json: r#"{"Title":"Test"}"#.to_string(),
@@ -156,7 +278,7 @@ mod tests {
 
     #[test]
     fn read_stream_pagination() {
-        let storage = FactStorage::new(Path::new("/tmp")).unwrap();
+        let storage = storage();
 
         for i in 0..5 {
             let facts = vec![FactEntry {
@@ -186,7 +308,7 @@ mod tests {
 
     #[test]
     fn line_count_reflects_writes() {
-        let storage = FactStorage::new(Path::new("/tmp")).unwrap();
+        let storage = storage();
 
         let facts = vec![
             FactEntry {
@@ -205,7 +327,7 @@ mod tests {
 
     #[test]
     fn write_facts_returns_error_on_bad_value_json() {
-        let storage = FactStorage::new(Path::new("/tmp")).unwrap();
+        let storage = storage();
         let facts = vec![FactEntry {
             value_json: "not valid json{{".to_string(),
             source_json: r#""src""#.to_string(),
@@ -216,7 +338,7 @@ mod tests {
 
     #[test]
     fn write_facts_returns_error_on_bad_source_json() {
-        let storage = FactStorage::new(Path::new("/tmp")).unwrap();
+        let storage = storage();
         let facts = vec![FactEntry {
             value_json: r#""val""#.to_string(),
             source_json: "not valid json{{".to_string(),
@@ -226,7 +348,7 @@ mod tests {
     }
 
     #[test]
-    fn replay_from_file_loads_lines() {
+    fn seed_log_loads_lines_into_the_log() {
         use std::io::Write;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("facts.jsonl");
@@ -241,22 +363,40 @@ mod tests {
         }
         drop(f);
 
-        let storage = FactStorage::new(dir.path()).unwrap();
-        let replayed = storage.replay_from_file(&path).unwrap();
-        assert_eq!(replayed, 100);
+        let store = LogStore::temporary().unwrap();
+        let seeded = store.seed_log(&LogName::library(), &path).unwrap();
+        assert_eq!(seeded, 100);
+        let storage = store.open_owned().unwrap();
         assert_eq!(storage.line_count(), 100);
+        // Seeding appends: a second seed puts the lines after the first.
+        store.seed_log(&LogName::library(), &path).unwrap();
+        assert_eq!(storage.line_count(), 200);
     }
 
     #[test]
-    fn replay_from_file_missing_file_returns_ok_zero() {
-        let storage = FactStorage::new(Path::new("/tmp")).unwrap();
-        let result = storage.replay_from_file(Path::new("/tmp/nonexistent_facts_xyz.jsonl"));
-        assert_eq!(result.unwrap(), 0);
+    fn seed_log_refuses_a_missing_file_and_a_missing_log() {
+        let store = LogStore::temporary().unwrap();
+        let missing = Path::new("/nonexistent/facts_xyz.jsonl");
+        assert!(store.seed_log(&LogName::library(), missing).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("facts.jsonl");
+        std::fs::write(&path, "[\"e\"]\n").unwrap();
+        let recordings = LogName::new("recordings").unwrap();
+        assert!(store.seed_log(&recordings, &path).is_err());
+        assert!(!store.log_exists(&recordings));
+    }
+
+    #[test]
+    fn the_owned_log_opens_without_an_option() {
+        let store = LogStore::temporary().unwrap();
+        let owned = store.open_owned().unwrap();
+        let opened = store.open_log(&LogName::library()).unwrap().unwrap();
+        assert_eq!(owned.epoch(), opened.epoch());
     }
 
     #[test]
     fn retract_facts_appends_retract_operation() {
-        let storage = FactStorage::new(Path::new("/tmp")).unwrap();
+        let storage = storage();
 
         let facts = vec![FactEntry {
             value_json: r#"{"bpm": 128}"#.to_string(),
@@ -278,7 +418,7 @@ mod tests {
 
     #[test]
     fn read_entity_returns_matching_lines() {
-        let storage = FactStorage::new(Path::new("/tmp")).unwrap();
+        let storage = storage();
 
         storage
             .write_facts(
@@ -320,7 +460,7 @@ mod tests {
 
     #[test]
     fn read_entity_mixed_entities_filtered_correctly() {
-        let storage = FactStorage::new(Path::new("/tmp")).unwrap();
+        let storage = storage();
 
         for i in 0..5 {
             storage
@@ -341,7 +481,7 @@ mod tests {
 
     #[test]
     fn read_entity_empty_storage_returns_empty() {
-        let storage = FactStorage::new(Path::new("/tmp")).unwrap();
+        let storage = storage();
         let lines = storage.read_entity("entity:none").unwrap();
         assert!(lines.is_empty());
     }
@@ -354,7 +494,7 @@ mod tests {
     ///   `{"entity":"...","value":{...},"timestamp":"...","source":{...},"operation":"Assert"}`
     #[test]
     fn write_facts_produces_array_format() {
-        let storage = FactStorage::new(Path::new("/tmp")).unwrap();
+        let storage = storage();
         let facts = vec![FactEntry {
             value_json: r#"{"t":"Test Track"}"#.to_string(),
             source_json: r#"{"name":"analyser"}"#.to_string(),

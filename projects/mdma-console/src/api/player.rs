@@ -1748,6 +1748,7 @@ mod tests {
             first_beat_ms: 100,
             bpm: Bpm::from_u32(120).unwrap(),
             beats_per_bar: 4,
+            method: None,
         }
     }
 
@@ -1781,7 +1782,7 @@ mod tests {
                 request: LibraryRequest::GetTrack { hash },
             } => {
                 let mut track = crate::test_support::bare_track(hash.as_str());
-                track.beat_grid = grid.clone();
+                track.beat_grid = grid;
                 library_ok(LibraryResponse::Track(Box::new(track)))
             }
             _ => playback_ok(None),

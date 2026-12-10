@@ -364,7 +364,7 @@ impl FakeGateway {
         U: FnMut(&GatewayRequest) -> bool + Send + 'static,
         F: FnMut(&GatewayRequest) -> GatewayResponse + Send + 'static,
     {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = nng_transport::test_support::socket_dir("console");
         let addr = format!("ipc://{}/gw.sock", dir.path().display());
         let socket = nng::Socket::new(nng::Protocol::Rep0).unwrap();
         socket

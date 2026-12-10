@@ -514,19 +514,23 @@ mod tests {
     }
 
     /// What is done to a held file between the put's touch and its second look at it.
-    fn put_after_touch_does(change: impl FnOnce(&Path)) -> (CoverStore, Vec<u8>, StoredCover) {
-        let dir = tempfile::tempdir().unwrap().keep();
-        let store = CoverStore::under_music(&dir);
+    /// The last element is the music directory: keep it alive while the store is used.
+    fn put_after_touch_does(
+        change: impl FnOnce(&Path),
+    ) -> (CoverStore, Vec<u8>, StoredCover, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CoverStore::under_music(dir.path());
         let image = png();
         let first = store.put(&image).unwrap();
         let path = store.path(&first.hash, CoverKind::Png);
         let again = store.put_with(&image, || change(&path)).unwrap();
-        (store, image, again)
+        (store, image, again, dir)
     }
 
     #[test]
     fn a_held_file_moved_away_after_the_touch_is_written_again() {
-        let (store, image, again) = put_after_touch_does(|path| fs::remove_file(path).unwrap());
+        let (store, image, again, _dir) =
+            put_after_touch_does(|path| fs::remove_file(path).unwrap());
         assert!(again.created, "the touch was of a file that is gone now");
         assert_eq!(
             fs::read(store.path(&again.hash, CoverKind::Png)).unwrap(),
@@ -543,7 +547,7 @@ mod tests {
                 std::os::unix::fs::symlink("/nonexistent", path).unwrap();
             },
         ] {
-            let (store, image, again) = put_after_touch_does(swap);
+            let (store, image, again, _dir) = put_after_touch_does(swap);
             assert!(again.created);
             let place = store.path(&again.hash, CoverKind::Png);
             assert!(fs::symlink_metadata(&place).unwrap().file_type().is_file());
@@ -553,7 +557,7 @@ mod tests {
 
     #[test]
     fn a_held_file_that_stays_is_only_touched() {
-        let (_store, _image, again) = put_after_touch_does(|_| {});
+        let (_store, _image, again, _dir) = put_after_touch_does(|_| {});
         assert!(!again.created);
     }
 

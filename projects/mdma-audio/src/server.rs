@@ -469,25 +469,40 @@ mod tests {
         assert!(!is_read_only(&StreamCommand::ClearPreload));
     }
 
-    fn make_server() -> Server {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+    /// A [`Server`] plus the directory holding its engine config. The directory
+    /// outlives the engine and is removed on drop, also when a test panics.
+    struct TestServer {
+        server: Server,
+        _dir: tempfile::TempDir,
+    }
 
-        let tmp = tempfile::tempdir().unwrap();
-        let config_path = tmp.path().join("audio_config.json");
-        // Leak the tempdir so the config file is available for the engine lifetime.
-        std::mem::forget(tmp);
+    impl std::ops::Deref for TestServer {
+        type Target = Server;
+        fn deref(&self) -> &Server {
+            &self.server
+        }
+    }
+
+    impl std::ops::DerefMut for TestServer {
+        fn deref_mut(&mut self) -> &mut Server {
+            &mut self.server
+        }
+    }
+
+    fn make_server() -> TestServer {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("audio_config.json");
 
         // No audio output: CI has no sound server, and nothing here is heard.
         let engine = PlaybackEngine::new_headless(config_path).unwrap();
         let socket = nng::Socket::new(nng::Protocol::Rep0).unwrap();
-        Server::new(
+        let server = Server::new(
             engine,
             socket,
-            format!("ipc:///tmp/test_lib_{}_{}.sock", std::process::id(), id),
+            nng_transport::unique_inproc("audio-lib"),
             PathBuf::from("/music"),
-        )
+        );
+        TestServer { server, _dir: dir }
     }
 
     /// Ping → Pong serialization roundtrip.

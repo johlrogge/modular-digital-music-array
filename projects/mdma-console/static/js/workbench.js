@@ -10,7 +10,14 @@
 // History: `undo` holds the `previous` of every edit that wrote, newest last (the server leaves
 // `previous` out when nothing was written). Undo sends the newest as a revert; the revert's own
 // `previous` goes on `redo`, and Redo sends it back the same way. A new edit empties `redo`. A
-// conflict empties both: those files are older than what the playlist is now.
+// conflict empties both: those files are older than what the playlist is now. Each entry also
+// holds the insertion cursor saved with it: Undo restores the cursor from before the edit, Redo
+// the one after it.
+//
+// The insertion cursor (ADR-062 section 2, cursorLogic.js) is a gap in the full playlist that
+// follows the focus of the playlist pane: after the row that has it, before the first row after one
+// step up from it. Adding inserts at that gap and moves the cursor past what was inserted. It lives
+// here, in the browser, per open playlist; nothing is stored on the node.
 //
 // One request at a time: while one is out (and the list is being redrawn from its answer) every
 // other edit, Undo or Redo is dropped, never queued. A queued Remove would be sent with a fresh
@@ -23,9 +30,12 @@
 // and so is which track is the preview: every row of it shows as previewing. The previewing row
 // expands into a timeline (timeline.js): seek, cues, bar lines and beat steps.
 import { $, $$, h, icon, route, store, playlistHref, plural, toast, catalogue, loadPlaylists, actions, editPlaylist, revertPlaylist } from "./core.js";
-import { trackTitle, appendOps, editOutcome, insertedCount, addedAndSkipped } from "./logic.js";
-import { emptyNote } from "./lists.js";
+import { trackTitle, placeholderTrack, editOutcome, insertedCount, addedAndSkipped } from "./logic.js";
+import { endCursor, followFocus, escapeCursor, markerFor, gapOf, clampCursor, stepCursor, advance, insertOps, insertedVisible, travelHistory, cursorStatus } from "./cursorLogic.js";
+import { emptyNote, rowStep, setRove } from "./lists.js";
 import { narrowedTracks } from "./trackList.js";
+import { WORKBENCH_LIB_KEY, filtersOf, matchRelative } from "./narrow.js";
+import { nearHashes, nearKey, shouldRequery, sidesOf, sideOf, emptyHint } from "./relativeLogic.js";
 import { reorderAllowed } from "./trackListLogic.js";
 import { NO_MUSIC, NONE, backLink } from "./collections.js";
 import { conflictCurrent, failure } from "./errors.js";
@@ -33,7 +43,7 @@ import { lifetime } from "./poll.js";
 import { load, notes, rowsOf, PLAYLIST_ROW } from "./playlist.js";
 import { timeline } from "./timeline.js";
 
-const LIB_KEY = "workbench-lib";
+const LIB_KEY = WORKBENCH_LIB_KEY;
 const PL_KEY = "workbench-pl";
 /** Add `keys` to the row's aria-keyshortcuts (lists.js gave it the row navigation keys). */
 const addKeys = (row, keys) => row.setAttribute("aria-keyshortcuts", [row.getAttribute("aria-keyshortcuts"), keys].filter(Boolean).join(" "));
@@ -77,6 +87,55 @@ function viewWorkbench(root, params) {
   const life = lifetime();
   let libPane = null;
   let plPane = null;
+  let cursor = endCursor(); // nothing selected: the end, so adding appends
+  const status = h("div", { class: "kicker wb-cursor", role: "status", "aria-live": "polite" });
+
+  const titleOf = (entry) => (entry.status === "Track" ? trackTitle(store.tracks.get(entry.hash) || placeholderTrack(entry.hash)) : "an unavailable line");
+
+  /**
+   * Say where an add goes, and draw the marker (cursorLogic markerFor). The status line is read out
+   * (`announce`) only when the cursor moved for a reason other than the focus moving, which the
+   * screen reader already says: an add, Undo or Redo, a step before the first track, a conflict.
+   */
+  function paintCursor(announce = false) {
+    if (!plPane || !snap) return;
+    status.setAttribute("aria-live", announce ? "polite" : "off");
+    status.textContent = cursorStatus(cursor, snap.entries, titleOf);
+    const items = $$("ul.trows > li[data-at]", plPane.el);
+    for (const li of items) li.classList.remove("ins-before", "ins-after");
+    const rows = plPane.rows();
+    const mark = markerFor(
+      gapOf(cursor, snap.entries.length),
+      items.map((li) => Number(li.dataset.at)),
+      rows.length ? rows[rows.length - 1].at : null,
+    );
+    const li = mark && items.find((it) => Number(it.dataset.at) === mark.at);
+    if (li) li.classList.add(mark.side === "before" ? "ins-before" : "ins-after");
+  }
+  const setCursor = (next, announce = false) => {
+    cursor = next;
+    paintCursor(announce);
+    syncLibrary();
+  };
+
+  // Relative filters (ADR-062 section 3): the library pane asks with the neighbours of the cursor, in the
+  // full playlist. `askedNear` is what it last asked with; when the cursor moves or the playlist changes
+  // to other neighbours, it asks again (debounced, and a slower earlier answer is dropped: narrowedView).
+  let askedNear = null;
+  const gap = () => gapOf(cursor, snap.entries.length);
+  const lookup = (text, f) => {
+    askedNear = nearKey(snap.entries, gap(), sideOf(f));
+    return matchRelative(text, f, nearHashes(snap.entries, gap(), sideOf(f)));
+  };
+  function syncLibrary() {
+    if (libPane && snap && shouldRequery(filtersOf(LIB_KEY), snap.entries, gap(), askedNear)) libPane.refreshSoon({ keep: true });
+  }
+
+  /** Make the drawn playlist row at full index `at` the list's Tab stop, so tabbing back does not move the cursor. */
+  const roveTo = (at) => {
+    const row = $(`ul.trows > li[data-at="${at}"] .trow[tabindex]`, plPane.el);
+    if (row) setRove(row);
+  };
 
   // A row is previewing when the node says its track is the preview: every row of that track, in
   // both panes, whoever started the preview and however the page got here.
@@ -123,10 +182,13 @@ function viewWorkbench(root, params) {
    */
   async function show(next, at = focusedAt()) {
     snap = next;
+    cursor = clampCursor(cursor, next.entries.length); // a new snapshot: the selection stays by index
     loadPlaylists(); // the Library's playlist cards show the new count
     if (life.gone) return; // an answer that arrives after leaving the page draws nothing
     await plPane.refresh({ keep: true });
     if (at !== null) focusRow(at);
+    paintCursor();
+    syncLibrary(); // the neighbours may be other tracks now
   }
 
   /**
@@ -150,6 +212,7 @@ function viewWorkbench(root, params) {
         if (current) {
           undo.length = redo.length = 0;
           await show(current);
+          paintCursor(true);
           toast("This playlist changed elsewhere", retry, "Try again");
         } else {
           toast(failure("change the playlist", e));
@@ -166,32 +229,34 @@ function viewWorkbench(root, params) {
   }
 
   /** Send the ops `ops()` returns. `said` is the toast for a change; `retry` is offered after a conflict. */
-  async function edit(ops, said, retry, at) {
+  async function edit(ops, said, retry, at, applied) {
     let sent = [];
+    const before = cursor; // saved with the undo entry
     const res = await send((version) => editPlaylist(name, version, (sent = ops())), retry, at);
     if (!res) return;
     const { wrote, skipped } = editOutcome(res);
     if (wrote) {
-      undo.push(res.previous);
+      undo.push({ previous: res.previous, cursor: before });
       redo.length = 0;
       paintHistory();
     }
+    const note = applied ? applied(res) : "";
     // Each edit is a step of the history, so Undo here takes back the newest one only: after
     // "Add again" it is the toast's, or the toolbar's, once more for the first.
     if (skipped.length) {
       const text = wrote ? addedAndSkipped(insertedCount(sent) - skipped.length, skipped.length, name) : plural(skipped.length, "track") + " already in " + name;
-      toast(text, [...(wrote ? [["Undo", undoIt]] : []), ["Add again", () => add(skipped, "Keep", "Added again")]]);
-    } else if (wrote) toast(said, undoIt);
+      toast(text + note, [...(wrote ? [["Undo", undoIt]] : []), ["Add again", () => add(skipped, "Keep", "Added again")]]);
+    } else if (wrote) toast(said + note, undoIt);
     else toast("Nothing changed");
   }
 
   /** Put the newest of `from` back as the playlist; what it replaced goes on `to`. */
   async function travel(from, to, said, back, label) {
     if (!from.length) return;
-    const res = await send((version) => revertPlaylist(name, version, from[from.length - 1]));
+    const current = cursor; // the live cursor is clamped against the reverted snapshot by then
+    const res = await send((version) => revertPlaylist(name, version, from[from.length - 1].previous));
     if (!res) return;
-    from.pop();
-    if (res.previous != null) to.push(res.previous);
+    setCursor(clampCursor(travelHistory(from, to, current, res.previous), snap.entries.length), true);
     paintHistory();
     toast(said, back, label);
   }
@@ -200,8 +265,24 @@ function viewWorkbench(root, params) {
 
   // The ops. Rows carry their own position (`at`, 0-based, as the server counts), so they are
   // right even in a narrowed pane. The server says whether an op is valid.
-  const add = (hashes, duplicates, said) =>
-    edit(() => appendOps(snap, hashes, duplicates), said, () => add(hashes, duplicates, said));
+  // Adding inserts at the cursor's gap in the full playlist (also while the pane is narrowed), then
+  // moves the cursor past what was inserted. Nothing is refocused: the focus is in the library.
+  function add(hashes, duplicates, said) {
+    let gap = 0;
+    let lenBefore = 0;
+    const ops = () => {
+      lenBefore = snap.entries.length;
+      gap = gapOf(cursor, lenBefore);
+      return insertOps(gap, hashes, duplicates);
+    };
+    const applied = (res) => {
+      const added = res.snapshot.entries.length - lenBefore;
+      setCursor(advance(cursor, gap, lenBefore, res.snapshot.entries.length), true);
+      if (added > 0) roveTo(cursor.selected);
+      return added > 0 && plPane.narrowed() && !insertedVisible(plPane.rows(), gap, added) ? " (hidden by the filter)" : "";
+    };
+    return edit(ops, said, () => add(hashes, duplicates, said), null, applied);
+  }
   const addTrack = (t) => add([t.hash], "Skip", "Added " + quoted(t));
   const remove = (t) => edit(() => [{ op: "Remove", at: t.at }], "Removed " + quoted(t), undefined, t.at);
   const move = (from, to) => edit(() => [{ op: "Move", from, to }], "Moved to position " + (to + 1), undefined, to);
@@ -212,7 +293,6 @@ function viewWorkbench(root, params) {
    * the whole playlist in view, so it exists only while the pane is not narrowed.
    */
   function editable(li, row, t) {
-    li.dataset.at = t.at;
     addKeys(row, "Delete");
     row.addEventListener("keydown", (e) => {
       if (e.target !== row) return;
@@ -235,6 +315,42 @@ function viewWorkbench(root, params) {
   const count = h("span", { class: "kicker" });
   const tabCount = h("span", { class: "n" });
 
+  /**
+   * The cursor follows the focus of `pane`: a row that takes it selects that row (its `at` is its
+   * place in the full playlist, narrowed or not), except that the focus coming back to the row the
+   * cursor is before keeps it there (a redraw refocuses). Up from the first focusable shown row goes
+   * before it, and down from there selects it again: the focus does not move, so the keys are taken
+   * here. Escape lets go of the selection: the cursor returns to the end.
+   */
+  function followCursor(pane) {
+    const rowOf = (el) => el.closest && el.closest(".trow");
+    const atOf = (el) => {
+      const li = el.closest("li[data-at]");
+      return li ? Number(li.dataset.at) : null;
+    };
+    pane.el.addEventListener("focusin", (e) => {
+      const row = rowOf(e.target);
+      const at = row && atOf(row);
+      if (at !== null && at !== undefined) setCursor(followFocus(cursor, at));
+    });
+    pane.el.addEventListener("keydown", (e) => {
+      if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || e.target !== rowOf(e.target)) return;
+      if (e.key === "Escape") {
+        setCursor(escapeCursor(cursor), true);
+        return;
+      }
+      const dir = rowStep(e);
+      const at = atOf(e.target);
+      if (!dir || at === null) return;
+      // An unavailable first row has no tabindex: the first row the keys can reach is the first.
+      const first = pane.rows().find((r) => $(`ul.trows > li[data-at="${r.at}"] .trow[tabindex]`, pane.el));
+      const next = stepCursor(cursor, dir, first ? [first] : [], at);
+      if (!next) return;
+      e.preventDefault();
+      setCursor(next, next.selected === null);
+    });
+  }
+
   function build() {
     libPane = narrowedTracks({
       key: LIB_KEY,
@@ -242,6 +358,10 @@ function viewWorkbench(root, params) {
       placeholder: "Search the library",
       tracks: catalogue,
       order: "global",
+      fetch: lookup,
+      setOf: (data) => (data instanceof Set ? data : data.tracks),
+      relative: { sides: () => sidesOf(snap.entries, gap(), sideOf(filtersOf(LIB_KEY))) },
+      filtersHint: (state, { text, f }) => emptyHint(f, state.data && state.data.resolved, text),
       row: {
         ...previewRow,
         decorate: withTimeline,
@@ -274,13 +394,17 @@ function viewWorkbench(root, params) {
       onChange: ({ all, narrowed }) => {
         count.textContent = tabCount.textContent = String(all.length);
         hint.hidden = !narrowed;
+        paintCursor();
       },
     });
 
+    followCursor(plPane);
+
     wb.append(
       h("section", { class: "wb-pane", "data-pane": "lib" }, [h("h2", { text: "Library" }), libPane.el]),
-      h("section", { class: "wb-pane", "data-pane": "pl" }, [h("h2", {}, ["In the playlist", count]), hint, plPane.el]),
+      h("section", { class: "wb-pane", "data-pane": "pl" }, [h("h2", {}, ["In the playlist", count]), status, hint, plPane.el]),
     );
+    paintCursor();
     // Below 1024px one pane shows at a time.
     const tabs = h("div", { class: "seg", role: "group", "aria-label": "Pane" });
     for (const [id, label, n] of [["lib", "Library"], ["pl", "Playlist", tabCount]]) {

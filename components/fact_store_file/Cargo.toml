@@ -11,10 +11,16 @@ interface = "fact-store"
 
 [dependencies]
 acid-protocol = { workspace = true }
-stainless-facts = { version = "0.5.1", features = ["io"] }
+stainless-facts = { version = "0.6.0", features = ["io"] }
 serde_json = "1.0"
 thiserror = "1.0"
 chrono = "0.4"
+tempfile = { version = "3", optional = true }
+
+[features]
+# `LogStore::temporary()`: a store in a directory that removes itself, for tests.
+test-support = ["dep:tempfile"]
 
 [dev-dependencies]
+fact-store-contract = { workspace = true }
 tempfile = "3"

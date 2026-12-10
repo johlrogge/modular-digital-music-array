@@ -343,6 +343,47 @@ fn resolve_with_std(host: &str) -> Option<String> {
         .map(|addr| addr.ip().to_string())
 }
 
+/// A fresh in-process address for a test (ADR-056): `inproc://<tag>-<n>`, where `n` counts
+/// up across the whole process. inproc names are global to the process, so every test
+/// takes its own; `tag` only makes a failing test's address readable.
+#[cfg(any(test, feature = "test-support"))]
+pub fn unique_inproc(tag: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    format!("inproc://{tag}-{}", NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Where on-disk test sockets live (ADR-056). Every test that keeps a real ipc socket on
+/// disk takes its directory from here, so the sockets end up in one place that only MDMA
+/// tests write to and that a run can sweep of the leftovers of dead runs at its start
+/// (`scripts/ci/socket-sweep.ts`).
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support {
+    use std::path::PathBuf;
+
+    /// The root of all test socket dirs: `$TMPDIR/mdma-ts-<uid>` (`/tmp` without
+    /// `TMPDIR`). Kept short: a unix socket path may only be about 107 bytes. The name
+    /// is mirrored in `scripts/ci/socket-sweep.ts`.
+    pub fn socket_root() -> PathBuf {
+        // SAFETY: getuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::getuid() };
+        std::env::temp_dir().join(format!("mdma-ts-{uid}"))
+    }
+
+    /// A fresh directory for a test's ipc sockets, `<root>/<pid>-<tag>-<random>/`, removed
+    /// when dropped (also on unwind). The pid tells the sweeper a live run from a dead
+    /// one. `tag` only makes a leftover readable; keep it short.
+    pub fn socket_dir(tag: &str) -> tempfile::TempDir {
+        let root = socket_root();
+        std::fs::create_dir_all(&root).expect("create the test socket root");
+        tempfile::Builder::new()
+            .prefix(&format!("{}-{tag}-", std::process::id()))
+            .rand_bytes(4)
+            .tempdir_in(&root)
+            .expect("create a test socket dir")
+    }
+}
+
 /// Send a request and receive a response over an existing NNG socket.
 ///
 /// This is the shared serialize→send→recv→deserialize pattern used by all NNG clients.
@@ -595,6 +636,104 @@ mod tests {
     }
 
     #[test]
+    fn unique_inproc_addresses_differ_across_threads() {
+        let threads: Vec<_> = (0..8)
+            .map(|_| std::thread::spawn(|| (0..50).map(|_| unique_inproc("t")).collect::<Vec<_>>()))
+            .collect();
+        let all: Vec<String> = threads
+            .into_iter()
+            .flat_map(|t| t.join().unwrap())
+            .collect();
+        let distinct: std::collections::HashSet<_> = all.iter().collect();
+        assert_eq!(distinct.len(), all.len());
+        assert!(all.iter().all(|a| a.starts_with("inproc://t-")));
+    }
+
+    #[test]
+    fn a_req_rep_pair_works_over_a_unique_inproc_address() {
+        let addr = unique_inproc("echo");
+        let server = nng::Socket::new(nng::Protocol::Rep0).unwrap();
+        server.listen(&addr).unwrap();
+        let echo = std::thread::spawn(move || {
+            let request = server.recv().unwrap();
+            server.send(request).map_err(|(_, e)| e).unwrap();
+            server
+        });
+
+        let client = connect(&addr).unwrap();
+        let reply: String = request_response(&client, &"ping".to_string()).unwrap();
+
+        assert_eq!(reply, "ping");
+        let _server = echo.join().unwrap();
+    }
+
+    #[test]
+    fn a_socket_dir_is_made_under_the_socket_root_and_named_after_the_pid_and_tag() {
+        let dir = test_support::socket_dir("probe");
+        let root = test_support::socket_root();
+        assert_eq!(dir.path().parent().unwrap(), root);
+        let name = dir
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        assert!(
+            name.starts_with(&format!("{}-probe-", std::process::id())),
+            "{name}"
+        );
+        assert!(root
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("mdma-ts-"));
+    }
+
+    /// Unix socket paths hold about 107 bytes: under the leak guard's TMPDIR (about 20
+    /// bytes) a socket dir and a typical socket name must stay well below that.
+    #[test]
+    fn a_socket_path_stays_well_under_the_unix_limit_under_a_20_byte_tmpdir() {
+        let dir = test_support::socket_dir("gw-src");
+        let root = test_support::socket_root();
+        let under_root = dir.path().strip_prefix(root.parent().unwrap()).unwrap();
+        let path = format!(
+            "/tmp/mdma-tl.AbCdEf/{}/{}",
+            under_root.display(),
+            "x".repeat(20)
+        );
+        assert!(path.len() < 90, "{} bytes: {path}", path.len());
+    }
+
+    #[test]
+    fn a_socket_dir_is_removed_when_dropped() {
+        let dir = test_support::socket_dir("drop");
+        let path = dir.path().to_path_buf();
+        assert!(path.is_dir());
+        drop(dir);
+        assert!(!path.exists());
+    }
+
+    /// The transport contract over a real ipc socket (everything else runs inproc).
+    #[test]
+    fn a_req_rep_pair_works_over_a_real_ipc_socket() {
+        let dir = test_support::socket_dir("smoke");
+        let addr = format!("ipc://{}/smoke.sock", dir.path().display());
+        let server = nng::Socket::new(nng::Protocol::Rep0).unwrap();
+        server.listen(&addr).unwrap();
+        let echo = std::thread::spawn(move || {
+            let request = server.recv().unwrap();
+            server.send(request).map_err(|(_, e)| e).unwrap();
+            server
+        });
+
+        let client = connect(&addr).unwrap();
+        let reply: String = request_response(&client, &"ping".to_string()).unwrap();
+
+        assert_eq!(reply, "ping");
+        let _server = echo.join().unwrap();
+    }
+
+    #[test]
     fn req_sockets_never_resend_requests() {
         let socket = new_req_socket(Some(Duration::from_secs(60))).unwrap();
         assert_eq!(socket.get_opt::<ResendTime>().unwrap(), None);
@@ -602,11 +741,7 @@ mod tests {
 
     #[test]
     fn clones_of_a_shared_socket_get_their_own_replies() {
-        let addr = format!(
-            "ipc://{}/nng-transport-echo-{}",
-            std::env::temp_dir().display(),
-            std::process::id()
-        );
+        let addr = unique_inproc("echo-clones");
         // Echoes each request after a delay that makes the replies overlap.
         let server = nng::Socket::new(nng::Protocol::Rep0).unwrap();
         server.listen(&addr).unwrap();
@@ -656,10 +791,7 @@ mod tests {
     #[test]
     fn dial_failure_reports_the_cause_once() {
         use std::error::Error;
-        let addr = format!(
-            "ipc://{}/nng-transport-none.sock",
-            std::env::temp_dir().display()
-        );
+        let addr = unique_inproc("none");
         let err = connect(&addr).unwrap_err();
         assert!(matches!(err, ConnectionError::Dial { .. }));
         assert_eq!(err.to_string(), format!("{addr}: Connection refused"));
@@ -691,11 +823,7 @@ mod tests {
     /// A request that times out is remembered by every clone, once.
     #[test]
     fn a_timed_out_request_is_recorded_for_the_clones_and_taken_once() {
-        let addr = format!(
-            "ipc://{}/nng-transport-sticky-{}",
-            std::env::temp_dir().display(),
-            std::process::id()
-        );
+        let addr = unique_inproc("sticky");
         let server = nng::Socket::new(nng::Protocol::Rep0).unwrap();
         server.listen(&addr).unwrap();
         let socket = SharedSocket::connect_with_timeout(&addr, Duration::from_millis(150)).unwrap();
@@ -735,11 +863,7 @@ mod tests {
 
     #[test]
     fn connect_with_timeout_bounds_waiting_for_a_reply() {
-        let addr = format!(
-            "ipc://{}/nng-transport-silent-{}",
-            std::env::temp_dir().display(),
-            std::process::id()
-        );
+        let addr = unique_inproc("silent");
         // A server that accepts requests and never answers.
         let server = nng::Socket::new(nng::Protocol::Rep0).unwrap();
         server.listen(&addr).unwrap();
@@ -756,11 +880,7 @@ mod tests {
 
     #[test]
     fn a_request_within_a_budget_gives_up_at_the_budget_and_restores_the_socket_timeout() {
-        let addr = format!(
-            "ipc://{}/nng-transport-within-{}",
-            std::env::temp_dir().display(),
-            std::process::id()
-        );
+        let addr = unique_inproc("within");
         let server = nng::Socket::new(nng::Protocol::Rep0).unwrap();
         server.listen(&addr).unwrap();
 
@@ -870,7 +990,7 @@ mod tests {
     #[test]
     fn connect_configures_send_and_recv_timeouts() {
         // Bind a Rep0 server so connect()'s blocking dial() can succeed.
-        let addr = format!("ipc:///tmp/mdma-test-timeouts-{}.sock", std::process::id());
+        let addr = unique_inproc("timeouts");
         let server = nng::Socket::new(nng::Protocol::Rep0).unwrap();
         server.listen(&addr).unwrap();
 
@@ -885,10 +1005,7 @@ mod tests {
 
     #[test]
     fn connect_with_request_timeout_waits_to_dial_and_bounds_the_reply() {
-        let addr = format!(
-            "ipc:///tmp/mdma-test-request-timeout-{}.sock",
-            std::process::id()
-        );
+        let addr = unique_inproc("request-timeout");
         let server = nng::Socket::new(nng::Protocol::Rep0).unwrap();
         server.listen(&addr).unwrap();
 
@@ -908,10 +1025,7 @@ mod tests {
 
     #[test]
     fn connect_with_request_timeout_to_nothing_fails_at_once_like_connect() {
-        let addr = format!(
-            "ipc:///tmp/mdma-test-nobody-listens-{}.sock",
-            std::process::id()
-        );
+        let addr = unique_inproc("nobody-listens");
         let result = connect_with_request_timeout(&addr, Duration::from_secs(120));
         assert!(matches!(result, Err(ConnectionError::Dial { .. })));
     }
@@ -951,10 +1065,7 @@ mod tests {
     #[test]
     fn recv_on_unresponsive_server_times_out() {
         // Server accepts connection but never replies.
-        let addr = format!(
-            "ipc:///tmp/mdma-test-timeout-fires-{}.sock",
-            std::process::id()
-        );
+        let addr = unique_inproc("timeout-fires");
         let server = nng::Socket::new(nng::Protocol::Rep0).unwrap();
         server.listen(&addr).unwrap();
 

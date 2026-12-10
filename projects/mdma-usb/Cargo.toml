@@ -33,6 +33,7 @@ recorder-import = { workspace = true }
 recording-render = { workspace = true }
 recordings-facts = { workspace = true }
 recordings-protocol = { workspace = true }
+rekordbox-import = { workspace = true }
 removable-media = { workspace = true }
 retry = { workspace = true }
 source-protocol = { workspace = true }
@@ -63,5 +64,5 @@ pretty_assertions = { workspace = true }
 recorder-import = { workspace = true, features = ["test-support"] }
 retry = { workspace = true, features = ["test-support"] }
 rstest = { workspace = true }
-stainless-facts = { version = "0.5.1" }
+stainless-facts = { version = "0.6.0" }
 tempfile = { workspace = true }

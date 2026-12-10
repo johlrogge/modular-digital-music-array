@@ -17,10 +17,18 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "1.0"
 dirs = "6"
+tempfile = { version = "3", optional = true }
+libc = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 
+
+[features]
+# `unique_inproc` and `socket_dir`, for tests in other crates (ADR-056)
+test-support = ["dep:tempfile", "dep:libc"]
+
 [dev-dependencies]
 pretty_assertions = "1"
+libc = { workspace = true }
 tempfile = "3"

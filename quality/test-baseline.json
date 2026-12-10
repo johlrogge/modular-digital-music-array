@@ -124,6 +124,10 @@
       "tests": 14,
       "line_coverage_pct": 99.22
     },
+    "fact-store-contract": {
+      "tests": 11,
+      "line_coverage_pct": 100
+    },
     "gateway-client": {
       "tests": 17,
       "line_coverage_pct": 88.09
@@ -205,8 +209,8 @@
       "line_coverage_pct": 87.31
     },
     "mdma-cli": {
-      "tests": 904,
-      "line_coverage_pct": 85.12
+      "tests": 877,
+      "line_coverage_pct": 85.11
     },
     "mdma-client": {
       "tests": 125,
@@ -268,6 +272,10 @@
       "tests": 86,
       "line_coverage_pct": 95.89
     },
+    "pioneer-import": {
+      "tests": 39,
+      "line_coverage_pct": 89.4
+    },
     "pipewire-dump": {
       "tests": 22,
       "line_coverage_pct": 96.15
@@ -289,8 +297,8 @@
       "line_coverage_pct": 98.04
     },
     "playlist-import": {
-      "tests": 49,
-      "line_coverage_pct": 98.63
+      "tests": 54,
+      "line_coverage_pct": 98.53
     },
     "private-file": {
       "tests": 8,
@@ -315,6 +323,14 @@
     "recordings-view": {
       "tests": 79,
       "line_coverage_pct": 99.62
+    },
+    "rekordbox-import": {
+      "tests": 104,
+      "line_coverage_pct": 93.47
+    },
+    "rekordbox-import-report": {
+      "tests": 2,
+      "line_coverage_pct": 100
     },
     "rekordbox-roundtrip": {
       "tests": 94,

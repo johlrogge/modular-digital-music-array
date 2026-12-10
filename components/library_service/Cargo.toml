@@ -37,7 +37,7 @@ retry = { workspace = true }
 storage_primitives = { workspace = true }
 
 # Fact stream
-stainless-facts = { version = "0.5.1", features = ["io"] }
+stainless-facts = { version = "0.6.0", features = ["io"] }
 
 # IPC
 nng = "1.0"
@@ -56,7 +56,11 @@ rstest = "0.26"
 tempfile = "3"
 playlist-edit = { workspace = true, features = ["test-support"] }
 acid-service = { workspace = true }
+# the fact store of each test's ACID server: memory in the dev profile, no directory (ADR-056)
+fact-store = { workspace = true, features = ["test-support"] }
 retry = { workspace = true, features = ["test-support"] }
+# unique inproc addresses for the ACID server of each test (ADR-056)
+nng-transport = { workspace = true, features = ["test-support"] }
 # Tags the fixture blobs of the cover heal tests with a picture
 lofty = "0.18"
 # Builds the AIFF files of the conversion worker tests in memory

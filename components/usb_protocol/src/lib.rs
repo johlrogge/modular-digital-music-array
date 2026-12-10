@@ -250,12 +250,43 @@ pub enum DeviceState {
     },
 }
 
+/// What a medium holds that is not a role to register it for (ADR-057): seen by looking at its
+/// layout, read-only, and never written to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediumContent {
+    /// A stick rekordbox exported (`PIONEER/rekordbox/export.pdb`). It is a source to import
+    /// from, never registered: no marker is written to it.
+    RekordboxStick,
+}
+
+impl MediumContent {
+    /// Whether a medium holding this is never registered (nothing is written to it).
+    pub fn refuses_registration(self) -> bool {
+        match self {
+            MediumContent::RekordboxStick => true,
+        }
+    }
+}
+
+impl fmt::Display for MediumContent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MediumContent::RekordboxStick => f.write_str("a rekordbox stick"),
+        }
+    }
+}
+
 /// One attached medium.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceEntry {
     pub device: KernelName,
     pub fingerprint: DeviceFingerprint,
     pub state: DeviceState,
+    /// What the medium holds, when it is recognised as something that is not registered. Absent
+    /// in an answer of an older node (then `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<MediumContent>,
     /// The medium was ejected and is still in: it is safe to unplug, and nothing is mounted from it
     /// until it is out and in again. Absent in an answer of an older node (then `false`).
     #[serde(default)]
@@ -274,13 +305,19 @@ impl DeviceEntry {
     /// One line: `DR-40X (unregistered, suggested: recordings)`, or for a registered medium
     /// `Recordings: DR-40X (registered)`.
     pub fn summary(&self) -> String {
+        if let (Some(content), DeviceState::Unregistered { .. }) = (self.content, &self.state) {
+            return format!("{} ({content}, not registered)", self.name());
+        }
         let state = match &self.state {
             DeviceState::Registered { registration } => {
+                let content = self
+                    .content
+                    .map_or(String::new(), |content| format!(", {content}"));
                 return format!(
-                    "{}: {} (registered)",
+                    "{}: {} (registered{content})",
                     registration.role.title(),
                     registration.name
-                )
+                );
             }
             DeviceState::Conflict { id } => {
                 format!("conflict: another attached medium carries the id {id}")
@@ -400,6 +437,12 @@ pub enum DevicesError {
         id: DeviceId,
         name: DisplayName,
         role: Role,
+    },
+    /// The medium is not something that is registered (a rekordbox stick): nothing was written.
+    #[error("{device} is {content} and is not registered: nothing is ever written to it")]
+    NotRegistrable {
+        device: KernelName,
+        content: MediumContent,
     },
     #[error("cannot write the marker to {device}: {message}")]
     MarkerNotWritten { device: KernelName, message: String },
@@ -551,8 +594,58 @@ mod tests {
                 size: ByteSize::new(31_914_983_424),
             },
             state,
+            content: None,
             ejected: false,
         }
+    }
+
+    #[test]
+    fn an_entry_of_an_older_node_has_no_content_and_a_stick_says_what_it_holds() {
+        let mut json = serde_json::to_value(entry("sda1", Some("MUSIC"), suggested())).unwrap();
+        assert!(json.get("content").is_none());
+        let read: DeviceEntry = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(read.content, None);
+        json["content"] = serde_json::json!("rekordbox_stick");
+        let read: DeviceEntry = serde_json::from_value(json).unwrap();
+        assert_eq!(read.content, Some(MediumContent::RekordboxStick));
+        assert_eq!(
+            serde_json::to_value(&read).unwrap()["content"],
+            "rekordbox_stick"
+        );
+    }
+
+    #[test]
+    fn a_summary_says_what_a_medium_holds() {
+        let mut stick = entry("sdb1", Some("CDJ"), suggested());
+        stick.content = Some(MediumContent::RekordboxStick);
+        assert_eq!(stick.summary(), "CDJ (a rekordbox stick, not registered)");
+        assert!(MediumContent::RekordboxStick.refuses_registration());
+        let mut registered = entry(
+            "sda1",
+            Some("DR-40X"),
+            DeviceState::Registered {
+                registration: registration("DR-40X"),
+            },
+        );
+        registered.content = Some(MediumContent::RekordboxStick);
+        assert_eq!(
+            registered.summary(),
+            "Recordings: DR-40X (registered, a rekordbox stick)"
+        );
+    }
+
+    #[test]
+    fn registering_a_rekordbox_stick_is_a_typed_refusal_that_roundtrips() {
+        let error = DevicesError::NotRegistrable {
+            device: KernelName::new("sda1").unwrap(),
+            content: MediumContent::RekordboxStick,
+        };
+        assert_eq!(
+            error.to_string(),
+            "sda1 is a rekordbox stick and is not registered: nothing is ever written to it"
+        );
+        let json = serde_json::to_string(&error).unwrap();
+        assert_eq!(serde_json::from_str::<DevicesError>(&json).unwrap(), error);
     }
 
     #[test]

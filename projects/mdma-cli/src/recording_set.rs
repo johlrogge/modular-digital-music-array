@@ -640,7 +640,7 @@ mod tests {
     fn set_against(
         answer: impl Fn(RecordingsRequest) -> SourceResponse + Send + 'static,
     ) -> (Result<()>, Vec<RecordingsRequest>) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::sources_dir();
         let received = fake_source_answering(
             dir.path(),
             "usb",

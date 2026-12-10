@@ -3,7 +3,7 @@
 
 use super::cover_sweep::{assemble_references, RecordingCovers, COVER_GRACE};
 use super::cover_tests::{file_names, merge_into_heir, state, title};
-use super::tests::make_empty_service;
+use super::tests::{make_empty_service, make_empty_service_without_recordings};
 use super::*;
 use crate::ipc::{CoverSweepCounts, CoverSweepOutcome, CoverSweepReport};
 use cover_store::CoverHash;
@@ -635,9 +635,8 @@ fn references_that_cannot_be_computed_archive_nothing_and_say_why() {
 
 #[test]
 fn a_missing_recordings_log_means_no_recording_refers_to_a_cover() {
-    let (service, _meta, acid) = make_empty_service();
+    let (service, _meta, _acid) = make_empty_service_without_recordings();
     let unused = put(&service, 1, OLD);
-    std::fs::remove_dir_all(acid.dir().join("layers").join("recordings")).unwrap();
 
     let report = sweep(&service, true);
 

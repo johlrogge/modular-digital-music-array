@@ -260,7 +260,7 @@ pub(crate) fn replace(_stdin: StdinDash, ctx: &Ctx) -> Result<()> {
 pub(crate) fn edit(ctx: &Ctx) -> Result<()> {
     let library = ctx.node().library()?;
     let playback = ctx.node().playback()?;
-    let count = edit_queue(&library, &playback, |content| {
+    let count = edit_queue(&library, &playback, &std::env::temp_dir(), |content| {
         crate::editor::edit_text("mdma-queue-", content)
     })?;
     println!("Queue updated: {} tracks", count);
@@ -269,10 +269,11 @@ pub(crate) fn edit(ctx: &Ctx) -> Result<()> {
 
 /// Show the queue as playlist text to `edit`, and make what comes back the queue.
 /// Returns how many tracks the queue holds. When the new queue is rejected the
-/// edited text is kept in a file whose path is in the error.
+/// edited text is kept in a file in `keep_in` whose path is in the error.
 fn edit_queue(
     library: &LibraryBackend,
     playback: &PlaybackBackend,
+    keep_in: &std::path::Path,
     edit: impl FnOnce(&str) -> Result<String>,
 ) -> Result<usize> {
     // 1. Get current queue hashes.
@@ -310,7 +311,7 @@ fn edit_queue(
 
     // 6. Replace queue with reordered hashes (the lines carry short hashes).
     queue_replace_resolved(library, playback, &hashes, &edited_hashes).map_err(|e| {
-        match crate::editor::keep_text("mdma-queue-", &edited) {
+        match crate::editor::keep_text(keep_in, "mdma-queue-", &edited) {
             Some(path) => eyre!("{e}; your edits are kept in {}", path.display()),
             None => e,
         }
@@ -490,7 +491,8 @@ mod tests {
     fn edit_round_trip_keeps_an_unavailable_entry_by_its_full_hash() {
         let fake = FakeServices::with_queue(&[A, B], &[A, GONE, B]);
         let mut shown = String::new();
-        let count = edit_queue(&fake.library, &fake.playback, |text| {
+        let dir = tempfile::tempdir().unwrap();
+        let count = edit_queue(&fake.library, &fake.playback, dir.path(), |text| {
             shown = text.to_string();
             Ok(text.to_string())
         })
@@ -515,7 +517,8 @@ mod tests {
     fn edit_refuses_a_new_unknown_full_hash() {
         // GONE is not queued and not in the library: a new entry must exist.
         let fake = FakeServices::with_queue(&[A], &[A]);
-        let err = edit_queue(&fake.library, &fake.playback, |text| {
+        let dir = tempfile::tempdir().unwrap();
+        let err = edit_queue(&fake.library, &fake.playback, dir.path(), |text| {
             Ok(format!("{text}{GONE}\n"))
         })
         .unwrap_err();
@@ -526,7 +529,8 @@ mod tests {
     #[test]
     fn a_rejected_edit_names_the_file_that_keeps_it() {
         let fake = FakeServices::with_queue(&[A], &[A]);
-        let err = edit_queue(&fake.library, &fake.playback, |_| {
+        let dir = tempfile::tempdir().unwrap();
+        let err = edit_queue(&fake.library, &fake.playback, dir.path(), |_| {
             Ok("deadbeef  my careful work\n".to_string())
         })
         .unwrap_err()
@@ -537,7 +541,6 @@ mod tests {
             std::fs::read_to_string(path).unwrap(),
             "deadbeef  my careful work\n"
         );
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

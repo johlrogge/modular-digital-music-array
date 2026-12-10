@@ -192,6 +192,7 @@ mod tests {
             first_beat_ms: 100,
             bpm: library_ipc_client::Bpm::from_u32(120).unwrap(),
             beats_per_bar: 4,
+            method: None,
         }
         .grid()
         .unwrap()
@@ -236,6 +237,7 @@ mod tests {
             first_beat_ms: 100,
             bpm: library_ipc_client::Bpm::from_u32(120).unwrap(),
             beats_per_bar: 4,
+            method: None,
         };
         let a = Audible::of(&loaded(Some(90_000), Some(240_000)), |hash| {
             assert_eq!(hash, &ContentHash::new("a"));
@@ -252,6 +254,7 @@ mod tests {
             first_beat_ms: 0,
             bpm: library_ipc_client::Bpm::from_u32(120).unwrap(),
             beats_per_bar: 0,
+            method: None,
         };
         assert_eq!(grid_of(&track_with(Some(zero))), None);
     }

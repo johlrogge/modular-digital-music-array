@@ -246,6 +246,7 @@ mod tests {
             first_beat_ms,
             bpm: MdmaBpm::from_f32(bpm).unwrap(),
             beats_per_bar,
+            method: None,
         }
     }
 

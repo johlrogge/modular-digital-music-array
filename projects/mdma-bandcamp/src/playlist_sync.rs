@@ -567,10 +567,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         seed_library(dir.path());
         let stub = LibraryService::from_metadata_dir(dir.path().to_path_buf());
-        let address = format!(
-            "ipc://{}",
-            dir.path().join(format!("{name}.sock")).display()
-        );
+        let address = nng_transport::unique_inproc(name);
         spawn_ipc_server(stub, &address).expect("stub library listens");
         let client = LibraryClient::connect(&address).expect("connect");
         let local = PlaylistName::new("mine").unwrap();

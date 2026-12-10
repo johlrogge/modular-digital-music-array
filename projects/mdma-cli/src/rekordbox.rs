@@ -1,57 +1,266 @@
-use crate::args::{
-    DryRun, ExistingFileArg, OutputDir, PlaylistArg, SanitizedPlaylistName, StdinDash,
-};
+use crate::args::{DryRun, OutputDir, PlaylistArg, StdinDash};
 use crate::ctx::Ctx;
 use crate::output::library_error;
 use crate::rekordbox_exchange;
-use crate::rekordbox_report::{self, Candidate, Problem};
+use crate::rekordbox_stick::{self, ImportPath, ImportSource};
 use crate::stdin::{require_stdin_hashes_or_usage, resolve_tracks_or_abort};
 use crate::transfer::{
     build_http_client, download_tracks, existing_location_set, export_dest_path_checked,
     export_extension, path_cost, DownloadOutcome, ExportFormat, MAX_LOCATION_URI_BYTES,
 };
 use bpaf::{construct, Parser};
-use client_facts::Facts;
+use client_facts::{Facts, FactsError};
 use color_eyre::eyre::{bail, eyre};
 use color_eyre::Result;
 use hicli::Arg;
 use library_ipc_client::{track_hashes, unresolved_entries};
-use library_ipc_client::{Bpm, ContentHash, FactSource, Key, PlaylistEntry, TrackInfo};
+use library_ipc_client::{ContentHash, PlaylistEntry, TrackInfo};
+use library_search::TrackQuery;
+use mdma_client::LibraryBackend;
 use music_facts::MusicValue;
-use playlist_import::{format_write_outcome, write_playlist, LibraryTrackLookup};
+use playlist_import::{LibraryTrackLookup, SanitizedPlaylistName};
+use rekordbox_import::stick::{read_stick_root, resolve, StickRoot};
+use rekordbox_import::{
+    apply_import, apply_resolved, match_tracks, with_metadata_matcher, Collection, EnergySync,
+    ImportInput, ImportOptions, Phase, Progress,
+};
 use rekordbox_roundtrip::Stars;
+use rekordbox_xml::parse_xml;
 use rekordbox_xml::xml::TempoSet;
-use rekordbox_xml::{parse_xml, RekordboxTrack};
-use track_matcher::{CandidateTrack, MatchResult};
+use std::collections::HashSet;
+use std::io::Write;
+use storage_primitives::ByteSize;
 
 /// MDMA playlist to export; repeat for several (or give `-` instead to read hashes from stdin)
 #[derive(Debug, Clone, PartialEq, Eq, Arg)]
 #[arg(long = "playlist", metavar = "PLAYLIST")]
 pub(crate) struct ExportPlaylists(pub Vec<PlaylistArg>);
 
-/// Where `rekordbox export` takes its tracks from: one or more playlists, or the
-/// hashes on stdin. Exactly one of the two, decided at parse time.
+/// Export only the unanalysed tracks (those without a beat grid, which rekordbox then
+/// analyses for key and grid). Narrows --playlist or `-`; given alone, takes every
+/// unanalysed track in the library, oldest added first. Playlists are not written to
+/// rekordbox.xml in this mode: the run only adds tracks for analysis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Arg)]
+#[arg(long = "unanalysed")]
+pub(crate) struct ExportUnanalysed(pub bool);
+
+/// Export at most SIZE of audio (e.g. 500M, 20G; decimal units), counted as the size of
+/// the files in the library, in the order of the playlists or stdin (alone: oldest added
+/// first). The first track that would pass SIZE ends the selection; what is left is
+/// reported, for a later run. Tracks already on disk count too. With --format aiff or
+/// wav the files come out larger than the sizes counted. Playlists are not written when
+/// the selection was cut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Arg)]
+#[arg(long = "max-size", metavar = "SIZE")]
+pub(crate) struct MaxSize(pub Option<ByteSize>);
+
+/// Where the tracks of an export come from when the user names them.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ExportSource {
+pub(crate) enum GivenSource {
     /// At least one playlist.
     Playlists(Vec<PlaylistArg>),
     /// `-`: hashes read from stdin.
     Stdin,
 }
 
-impl Arg for ExportSource {
-    /// `--playlist PLAYLIST ...` or `-`.
+/// Which of the given tracks an export keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AnalysisFilter {
+    All,
+    /// Only those without a beat grid.
+    Unanalysed,
+}
+
+/// The tracks `rekordbox export` takes: what the user names, narrowed or not, or (only
+/// `--unanalysed` alone) every unanalysed track of the library. A selection without a
+/// source that keeps everything is not one: it cannot be built.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ExportSelection {
+    Given {
+        source: GivenSource,
+        filter: AnalysisFilter,
+    },
+    UnanalysedLibrary,
+}
+
+impl Arg for ExportSelection {
+    /// `--playlist PLAYLIST ...`, or `-`, and/or `--unanalysed`. A playlist and `-` do
+    /// not combine; no source at all is only valid with `--unanalysed`.
     fn parser() -> impl Parser<Self> {
-        let playlists = <ExportPlaylists as Arg>::parser().parse(|ExportPlaylists(playlists)| {
-            if playlists.is_empty() {
-                Err("expected --playlist PLAYLIST or `-` (read hashes from stdin)")
-            } else {
-                Ok(Self::Playlists(playlists))
-            }
-        });
-        let stdin = <StdinDash as Arg>::parser().map(|_| Self::Stdin);
-        construct!([playlists, stdin])
+        let playlists = <ExportPlaylists as Arg>::parser();
+        let stdin = <StdinDash as Arg>::parser().optional();
+        let unanalysed = <ExportUnanalysed as Arg>::parser();
+        construct!(playlists, unanalysed, stdin).parse(
+            |(ExportPlaylists(playlists), ExportUnanalysed(unanalysed), stdin)| {
+                let filter = if unanalysed {
+                    AnalysisFilter::Unanalysed
+                } else {
+                    AnalysisFilter::All
+                };
+                match (playlists.is_empty(), stdin, filter) {
+                    (false, None, filter) => Ok(Self::Given {
+                        source: GivenSource::Playlists(playlists),
+                        filter,
+                    }),
+                    (true, Some(_), filter) => Ok(Self::Given {
+                        source: GivenSource::Stdin,
+                        filter,
+                    }),
+                    (true, None, AnalysisFilter::Unanalysed) => Ok(Self::UnanalysedLibrary),
+                    (false, Some(_), _) => Err("give --playlist or `-`, not both"),
+                    (true, None, AnalysisFilter::All) => Err(
+                        "expected --playlist PLAYLIST, `-` (read hashes from stdin) or --unanalysed",
+                    ),
+                }
+            },
+        )
     }
+}
+
+/// The tracks chosen for an export, in export order, and what that means for the
+/// playlists.
+#[derive(Debug)]
+pub(crate) struct Chosen {
+    pub(crate) tracks: Vec<TrackInfo>,
+    /// The playlists (name and hashes) the tracks were chosen from; one unnamed entry for
+    /// stdin or the library.
+    pub(crate) groups: Vec<(String, Vec<ContentHash>)>,
+    /// What `--max-size` left out.
+    pub(crate) left: Size,
+    /// What was chosen.
+    pub(crate) taken: Size,
+    /// Whether the tracks are all that was asked for: only then do playlists describe
+    /// what is exported. A narrowed or cut selection would overwrite a playlist in
+    /// rekordbox with a part of it.
+    pub(crate) whole: bool,
+}
+
+/// A number of tracks and their size.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Size {
+    pub(crate) tracks: usize,
+    pub(crate) bytes: ByteSize,
+    /// Tracks of the count whose size the library does not know (counted as nothing).
+    pub(crate) unknown: usize,
+}
+
+/// What a selection comes to.
+#[derive(Debug)]
+pub(crate) enum Selected {
+    Tracks(Chosen),
+    /// Nothing to export, and why: not a failure.
+    Nothing(&'static str),
+}
+
+const NO_UNANALYSED_IN_LIBRARY: &str = "No unanalysed tracks in the library: nothing to export.";
+const NONE_OF_THEM_UNANALYSED: &str =
+    "None of the selected tracks is unanalysed: nothing to export.";
+
+/// The size of `track`'s file in the library (nothing when it does not say).
+fn size_of(track: &TrackInfo) -> ByteSize {
+    track.audio.file_size.unwrap_or(ByteSize::new(0))
+}
+
+/// The tracks that fit `cap` in order, and the rest: the first track that would pass it
+/// ends the selection. No cap takes everything.
+fn within_cap(tracks: Vec<TrackInfo>, cap: Option<ByteSize>) -> (Vec<TrackInfo>, Size, Size) {
+    let mut taken = Size::default();
+    let mut left = Size::default();
+    let mut kept = Vec::with_capacity(tracks.len());
+    let mut full = false;
+    for track in tracks {
+        let size = size_of(&track);
+        let unknown = usize::from(track.audio.file_size.is_none());
+        let would_be = taken.bytes.saturating_add(size);
+        full = full || cap.is_some_and(|cap| would_be > cap);
+        let (to, keep) = if full {
+            (&mut left, false)
+        } else {
+            (&mut taken, true)
+        };
+        to.tracks += 1;
+        to.bytes = to.bytes.saturating_add(size);
+        to.unknown += unknown;
+        if keep {
+            kept.push(track);
+        }
+    }
+    (kept, taken, left)
+}
+
+/// The tracks `selection` asks for, as the export takes them.
+///
+/// What the user names (playlists, stdin) is resolved first; the library is asked for the
+/// unanalysed tracks only after, by the same query as `mdma search --unanalysed`, and the
+/// named tracks are narrowed to those by full hash (a short hash on stdin is resolved by
+/// the library first). `stdin` is called only when the selection reads it.
+pub(crate) fn select_tracks(
+    library: &LibraryBackend,
+    selection: &ExportSelection,
+    max_size: Option<ByteSize>,
+    stdin: impl FnOnce() -> Result<Vec<ContentHash>>,
+) -> Result<Selected> {
+    let unanalysed_query = TrackQuery {
+        unanalysed: true,
+        ..TrackQuery::default()
+    };
+    let (groups, tracks, whole) = match selection {
+        ExportSelection::UnanalysedLibrary => {
+            let mut found = library.search(&unanalysed_query).map_err(library_error)?;
+            if found.is_empty() {
+                return Ok(Selected::Nothing(NO_UNANALYSED_IN_LIBRARY));
+            }
+            // Oldest added first, a stable order whatever the library answers in.
+            found.sort_by(|a, b| (&a.added, &a.content_hash).cmp(&(&b.added, &b.content_hash)));
+            let hashes = found.iter().map(|t| t.content_hash.clone()).collect();
+            (vec![(String::new(), hashes)], found, false)
+        }
+        ExportSelection::Given { source, filter } => {
+            let groups = match source {
+                GivenSource::Playlists(playlists) => resolve_playlist_hashes(library, playlists)?,
+                GivenSource::Stdin => vec![(String::new(), stdin()?)],
+            };
+            let hashes = union_hashes(&groups);
+            if hashes.is_empty() {
+                bail!("All specified playlists are empty.");
+            }
+            let tracks = resolve_tracks_or_abort(library, hashes)?;
+            match filter {
+                AnalysisFilter::All => (groups, tracks, true),
+                AnalysisFilter::Unanalysed => {
+                    let found: HashSet<ContentHash> = library
+                        .search(&unanalysed_query)
+                        .map_err(library_error)?
+                        .into_iter()
+                        .map(|t| t.content_hash)
+                        .collect();
+                    let tracks: Vec<TrackInfo> = tracks
+                        .into_iter()
+                        .filter(|t| found.contains(&t.content_hash))
+                        .collect();
+                    if tracks.is_empty() {
+                        return Ok(Selected::Nothing(NONE_OF_THEM_UNANALYSED));
+                    }
+                    (groups, tracks, false)
+                }
+            }
+        }
+    };
+    let (tracks, taken, left) = within_cap(tracks, max_size);
+    if tracks.is_empty() {
+        bail!(
+            "The first track is larger ({}) than --max-size ({}): nothing fits.",
+            left.bytes,
+            max_size.unwrap_or_default()
+        );
+    }
+    Ok(Selected::Tracks(Chosen {
+        tracks,
+        groups,
+        left,
+        taken,
+        whole: whole && left.tracks == 0,
+    }))
 }
 
 /// Force a fresh XML and re-download everything (discards incremental sync). Also skips
@@ -68,7 +277,8 @@ pub(crate) struct RekordboxExportArgs {
     pub(crate) output: OutputDir,
     pub(crate) format: Option<ExportFormat>,
     pub(crate) replace: ReplaceXml,
-    pub(crate) source: ExportSource,
+    pub(crate) max_size: MaxSize,
+    pub(crate) selection: ExportSelection,
 }
 
 /// Create an MDMA playlist with the matched tracks. Invalid characters (spaces,
@@ -94,8 +304,9 @@ pub(crate) struct Enrich(pub bool);
 #[arg(long = "report", metavar = "FILE", complete = files)]
 pub(crate) struct ReportFile(pub Option<std::path::PathBuf>);
 
-// Values of `rekordbox import`; the file must exist and the playlist name is
-// sanitised, both at parse time. The file is a positional, so it comes last.
+// Values of `rekordbox import`; the path must be an XML file or a stick's root folder and
+// the playlist name is sanitised, both at parse time. The path is a positional, so it comes
+// last.
 #[derive(Debug, Clone, PartialEq, Eq, Arg)]
 pub(crate) struct RekordboxImportArgs {
     pub(crate) playlist: ImportPlaylist,
@@ -103,13 +314,7 @@ pub(crate) struct RekordboxImportArgs {
     pub(crate) enrich: Enrich,
     pub(crate) report: ReportFile,
     pub(crate) dry_run: DryRun,
-    pub(crate) path: ExistingFileArg,
-}
-
-/// The key of a rekordbox `Tonality`. rekordbox writes Camelot (`8A`) as well as
-/// traditional notation (`Abm`, `C`, `F#m`, `Bb`); `Key`'s parser takes both.
-fn parse_tonality(tonality: &str) -> Option<Key> {
-    tonality.parse::<Key>().ok()
+    pub(crate) path: ImportPath,
 }
 
 /// The `BitRate` (kbps) and `SampleRate` (Hz) the export XML states for a track.
@@ -378,35 +583,76 @@ fn playlist_locations(
         .collect()
 }
 
+const PLAYLISTS_NOT_WRITTEN: &str =
+    "Playlists were not written to rekordbox.xml: only part of the selection was exported.";
+
+/// What rekordbox.xml is told of the playlists: each playlist's tracks that made it into the
+/// export, but only when `whole` (the export is all that was asked for). A part of a
+/// playlist would overwrite the playlist in rekordbox.
+fn playlist_updates(
+    groups: &[(String, Vec<ContentHash>)],
+    whole: bool,
+    hash_to_location: &std::collections::HashMap<String, String>,
+    refreshed_locations: &HashSet<String>,
+) -> Vec<rekordbox_xml::PlaylistUpdate> {
+    if !whole {
+        return Vec::new();
+    }
+    groups
+        .iter()
+        .map(|(name, hashes)| rekordbox_xml::PlaylistUpdate {
+            name: name.clone(),
+            locations: playlist_locations(hashes, hash_to_location, refreshed_locations),
+        })
+        .collect()
+}
+
+/// `N tracks (X) exported, M tracks (Y) left for a later run.` when a cap was given.
+fn cap_report(cap: Option<ByteSize>, taken: &Size, left: &Size) -> Option<String> {
+    cap?;
+    let unknown = taken.unknown + left.unknown;
+    let note = if unknown > 0 {
+        format!(" ({unknown} tracks of unknown size count as nothing)")
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "{} tracks ({}) exported, {} tracks ({}) left for a later run.{note}",
+        taken.tracks, taken.bytes, left.tracks, left.bytes
+    ))
+}
+
 /// Export tracks to Rekordbox-compatible XML + audio files
 ///
 /// Pass one or more --playlist flags to export named playlists, or `-` to read
-/// hashes from stdin (stdin is read only for `-`). Exactly one of the two. The rating of
+/// hashes from stdin (stdin is read only for `-`); not both. The rating of
 /// each track is written from its energy (energy 7 is 4 stars). Run
 /// `mdma rekordbox import --enrich` before exporting: a rating changed in rekordbox
-/// and not yet imported is overwritten by the export.
+/// and not yet imported is overwritten by the export. With --unanalysed only the tracks
+/// without a beat grid are exported: they get no TEMPO, so rekordbox analyses them. They
+/// are taken from the playlists or stdin given, or, with neither, from the whole library.
+/// Such a run only adds tracks to the collection for analysis: no playlist is written to
+/// rekordbox.xml (an existing one would be overwritten by a part of itself). With
+/// --max-size the export stops before passing the size, and says how much is left for a
+/// later run.
 ///
 /// # Examples
 ///
 /// ```sh
 /// mdma rekordbox export --playlist my-set
+/// mdma rekordbox export --unanalysed --max-size 20G
+/// mdma rekordbox export --unanalysed --playlist my-set
 /// mdma search --artist CBL | mdma rekordbox export -
 /// ```
 #[hicli::command]
 pub(crate) fn export(args: RekordboxExportArgs, ctx: &Ctx) -> Result<()> {
-    use std::collections::HashSet;
-
     let RekordboxExportArgs {
         output: OutputDir(output),
         format,
         replace: ReplaceXml(replace),
-        source,
+        max_size: MaxSize(max_size),
+        selection,
     } = args;
-    // No playlists means the hashes come from stdin (`-`).
-    let playlists = match source {
-        ExportSource::Playlists(playlists) => playlists,
-        ExportSource::Stdin => Vec::new(),
-    };
     let library = ctx.node().library()?;
     let output = output.unwrap_or_else(|| {
         dirs::audio_dir()
@@ -416,28 +662,27 @@ pub(crate) fn export(args: RekordboxExportArgs, ctx: &Ctx) -> Result<()> {
 
     let (node, node_ip) = ctx.node().require_node()?;
 
-    // Collect hashes per playlist, or from stdin when no playlists given.
-    //
-    // hashes_per_playlist: ordered list of (playlist_name, ordered_hashes).
-    // When stdin mode, one entry with empty name.
-    let hashes_per_playlist: Vec<(String, Vec<ContentHash>)> = if !playlists.is_empty() {
-        resolve_playlist_hashes(&library, &playlists)?
-    } else {
-        let hashes = require_stdin_hashes_or_usage(&[
+    // The tracks, from the library the export reads and writes through (one backend for
+    // the playlists, the tracks and the unanalysed search, so they agree).
+    let Chosen {
+        tracks,
+        groups,
+        left,
+        taken,
+        whole,
+    } = match select_tracks(&library, &selection, max_size, || {
+        require_stdin_hashes_or_usage(&[
             "Usage: mdma search --artist CBL | mdma rekordbox export -",
             "       mdma rekordbox export --playlist my-set",
-        ])?;
-        vec![("".to_string(), hashes)]
+            "       mdma rekordbox export --unanalysed",
+        ])
+    })? {
+        Selected::Tracks(chosen) => chosen,
+        Selected::Nothing(why) => {
+            eprintln!("{why}");
+            return Ok(());
+        }
     };
-
-    let all_hashes = union_hashes(&hashes_per_playlist);
-
-    if all_hashes.is_empty() {
-        bail!("All specified playlists are empty.");
-    }
-
-    // Resolve each unique hash to full TrackInfo
-    let tracks = resolve_tracks_or_abort(&library, all_hashes)?;
 
     let http = build_http_client(&node, node_ip)?;
 
@@ -672,13 +917,8 @@ pub(crate) fn export(args: RekordboxExportArgs, ctx: &Ctx) -> Result<()> {
     // Build PlaylistUpdate per playlist. Each playlist references its own full track list
     // (not the deduplicated union), so overlapping tracks appear in both playlists.
     // Unresolved hashes (failed downloads) are dropped.
-    let playlist_updates: Vec<rekordbox_xml::PlaylistUpdate> = hashes_per_playlist
-        .iter()
-        .map(|(pname, hs)| rekordbox_xml::PlaylistUpdate {
-            name: pname.clone(),
-            locations: playlist_locations(hs, &hash_to_location, &refreshed_locations),
-        })
-        .collect();
+    let playlist_updates =
+        playlist_updates(&groups, whole, &hash_to_location, &refreshed_locations);
 
     let merged = rekordbox_xml::merge_export(existing, refreshed, &playlist_updates);
 
@@ -701,36 +941,39 @@ pub(crate) fn export(args: RekordboxExportArgs, ctx: &Ctx) -> Result<()> {
     let mode_prefix = if replace { "Replace" } else { "Sync" };
     let total_desired = desired.len();
 
-    if playlists.is_empty() {
-        // stdin mode
-        eprintln!(
+    let named: Vec<&(String, Vec<ContentHash>)> =
+        groups.iter().filter(|(name, _)| !name.is_empty()).collect();
+    match named.as_slice() {
+        [] => eprintln!(
             "{}: {} tracks ({} new, {} already on disk).",
             mode_prefix, total_desired, new_count, unchanged_count
-        );
-    } else if playlists.len() == 1 {
-        eprintln!(
+        ),
+        [(name, _)] => eprintln!(
             "{}: {} tracks in playlist '{}' ({} new, {} already on disk).",
-            mode_prefix,
-            total_desired,
-            playlists[0].0.as_str(),
-            new_count,
-            unchanged_count
-        );
-    } else {
+            mode_prefix, total_desired, name, new_count, unchanged_count
+        ),
         // Multi-playlist summary: show per-playlist track counts.
-        let per_playlist: Vec<String> = hashes_per_playlist
-            .iter()
-            .map(|(name, hs)| format!("{}: {}", name, hs.len()))
-            .collect();
-        eprintln!(
-            "{}: {} tracks across {} playlists ({}) ({} new, {} already on disk).",
-            mode_prefix,
-            total_desired,
-            playlists.len(),
-            per_playlist.join(", "),
-            new_count,
-            unchanged_count
-        );
+        _ => {
+            let per_playlist: Vec<String> = named
+                .iter()
+                .map(|(name, hs)| format!("{}: {}", name, hs.len()))
+                .collect();
+            eprintln!(
+                "{}: {} tracks across {} playlists ({}) ({} new, {} already on disk).",
+                mode_prefix,
+                total_desired,
+                named.len(),
+                per_playlist.join(", "),
+                new_count,
+                unchanged_count
+            );
+        }
+    }
+    if !whole {
+        eprintln!("{PLAYLISTS_NOT_WRITTEN}");
+    }
+    if let Some(line) = cap_report(max_size, &taken, &left) {
+        eprintln!("{line}");
     }
 
     eprintln!(
@@ -742,640 +985,14 @@ pub(crate) fn export(args: RekordboxExportArgs, ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
-/// What enrich does about the beat grid at one matched rekordbox track.
-#[derive(Debug, PartialEq)]
-enum GridAction {
-    /// Nothing: no TEMPO (`GridChoice::Keep`), or the library track was already
-    /// decided at an earlier copy. Counted in no tally.
-    Nothing,
-    /// The library already has rekordbox's grid: nothing is written.
-    Unchanged,
-    /// Assert this grid; `case` says why it replaces the library's grid, for the
-    /// report. `retract` is the grid it supersedes (if any), retracted first so the
-    /// old one cannot resurface when the new one is later retracted. A retract only
-    /// cancels a grid from the same source, so grids of other sources stay.
-    Write {
-        grid: MusicValue,
-        case: GridCase,
-        retract: Option<MusicValue>,
-    },
-    /// MDMA's grid was edited in MDMA after the last import and rekordbox's is what
-    /// that import wrote: MDMA's stays, to be exported to rekordbox. Counted as kept
-    /// MDMA edit, not as a conflict. `rekordbox` is the grid the XML has.
-    KeepMdma { rekordbox: MusicValue },
-    /// The copies disagree: no grid is written.
-    Conflict { copies: usize },
-    /// Variable tempo: no grid is written, and the library's grid is the first
-    /// anchor alone, a truncation, so it is retracted.
-    RetractTruncation(MusicValue),
-}
-
-/// Why the import replaces, or keeps, a library grid that differs from rekordbox's.
-/// Rekordbox is the source of truth for grids (ADR-005, amended 2026-12-08); the base
-/// of the three-way decision is the grid the last rekordbox import wrote.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GridCase {
-    /// The library had no grid.
-    New,
-    /// MDMA's grid is the one the last import wrote; rekordbox's differs: it was
-    /// edited in rekordbox.
-    EditedInRekordbox,
-    /// No import is on record that the import can see (the library does not yet
-    /// expose it, and the old August imports were tagged User): MDMA's is treated as
-    /// unedited, so rekordbox wins.
-    NoEarlierImport,
-    /// MDMA's grid and rekordbox's both differ from the last import's: a conflict.
-    /// Rekordbox's is taken; MDMA's old value stays in the fact log.
-    EditedInBoth,
-    /// MDMA's grid was edited in MDMA; rekordbox's is what the last import wrote.
-    EditedInMdma,
-}
-
-/// What the three-way rule decides for one library track.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GridDecision {
-    /// The library already has rekordbox's grid.
-    Current,
-    /// Replace the library's grid with rekordbox's.
-    Take(GridCase),
-    /// Keep MDMA's grid ([`GridCase::EditedInMdma`]).
-    KeepMdma,
-}
-
-fn same_grid(info: &library_ipc_client::BeatGridInfo, grid: &MusicValue) -> bool {
-    matches!(
-        grid,
-        MusicValue::BeatGrid { first_beat_ms, bpm, beats_per_bar }
-            if info.first_beat_ms == *first_beat_ms
-                && info.bpm == *bpm
-                && info.beats_per_bar == *beats_per_bar
-    )
-}
-
-/// The three-way rule: `base` is the grid the last rekordbox import wrote (the latest
-/// grid fact with the rekordbox origin), `mdma` the library's grid now, `rekordbox`
-/// the grid of the XML. With no `base`, MDMA's grid counts as unedited.
-fn decide_grid(
-    base: Option<&library_ipc_client::BeatGridInfo>,
-    mdma: Option<&library_ipc_client::BeatGridInfo>,
-    rekordbox: &MusicValue,
-) -> GridDecision {
-    let Some(mdma) = mdma else {
-        return GridDecision::Take(GridCase::New);
-    };
-    if same_grid(mdma, rekordbox) {
-        return GridDecision::Current;
-    }
-    let Some(base) = base else {
-        return GridDecision::Take(GridCase::NoEarlierImport);
-    };
-    if mdma == base {
-        GridDecision::Take(GridCase::EditedInRekordbox)
-    } else if same_grid(base, rekordbox) {
-        GridDecision::KeepMdma
-    } else {
-        GridDecision::Take(GridCase::EditedInBoth)
-    }
-}
-
-/// The grid the last rekordbox import wrote for this track: the base of the
-/// three-way rule ([`decide_grid`]). The library does not yet tell the import which
-/// source asserted a grid fact (`GetFacts` and `TrackInfo` carry no provenance), so
-/// no base can be known and MDMA's grid always counts as unedited: rekordbox wins.
-/// When the library exposes the latest grid fact with the rekordbox origin (issue
-/// #203, "Library: expose the last rekordbox-imported beat grid per track"), it
-/// belongs here.
-fn last_import_grid(_hash: &ContentHash) -> Option<library_ipc_client::BeatGridInfo> {
-    None
-}
-
-/// `first beat 156 ms, 128.00 bpm, 4/bar`.
-fn describe_grid(first_beat_ms: u32, bpm: Bpm, beats_per_bar: u8) -> String {
-    format!(
-        "first beat {first_beat_ms} ms, {:.2} bpm, {beats_per_bar}/bar",
-        bpm.as_f32()
-    )
-}
-
-fn describe_value(grid: &MusicValue) -> String {
-    match grid {
-        MusicValue::BeatGrid {
-            first_beat_ms,
-            bpm,
-            beats_per_bar,
-        } => describe_grid(*first_beat_ms, *bpm, *beats_per_bar),
-        other => format!("{other:?}"),
-    }
-}
-
-fn describe_info(info: &library_ipc_client::BeatGridInfo) -> String {
-    describe_grid(info.first_beat_ms, info.bpm, info.beats_per_bar)
-}
-
-/// The line the import report gives for a grid it changes (or, with an MDMA edit,
-/// keeps): `Artist - Title: old -> new (why)`.
-fn describe_grid_change(
-    who: &str,
-    case: GridCase,
-    mdma: Option<&library_ipc_client::BeatGridInfo>,
-    rekordbox: &MusicValue,
-) -> String {
-    let old = mdma.map_or_else(|| "no grid".to_string(), describe_info);
-    let new = describe_value(rekordbox);
-    match case {
-        GridCase::New => format!("{who}: {old} \u{2192} {new} (no grid in MDMA)"),
-        GridCase::EditedInRekordbox => {
-            format!("{who}: {old} \u{2192} {new} (edited in rekordbox)")
-        }
-        GridCase::NoEarlierImport => {
-            format!("{who}: {old} \u{2192} {new} (rekordbox is the source of truth)")
-        }
-        GridCase::EditedInBoth => format!(
-            "conflict: {who}: edited in both since the last import; rekordbox has {new}, \
-             MDMA has {old}; rekordbox's is taken, MDMA's edit is replaced (it stays in the \
-             fact log)"
-        ),
-        GridCase::EditedInMdma => format!(
-            "{who}: edited in MDMA after the last import; will be exported to rekordbox \
-             (MDMA has {old}, rekordbox has {new})"
-        ),
-    }
-}
-
-fn grid_value_of(info: &library_ipc_client::BeatGridInfo) -> MusicValue {
-    MusicValue::BeatGrid {
-        first_beat_ms: info.first_beat_ms,
-        bpm: info.bpm,
-        beats_per_bar: info.beats_per_bar,
-    }
-}
-
-/// The grid decision for one library track, taken the first time one of its
-/// rekordbox copies is visited (`decided` remembers which have been), so the grid is
-/// written, retracted or reported once however many copies there are. `base` is the
-/// grid the last rekordbox import wrote, when known (see [`decide_grid`]).
-fn plan_grid_action<'a>(
-    decided: &mut std::collections::HashSet<&'a ContentHash>,
-    hash: &'a ContentHash,
-    choice: &rekordbox_report::GridChoice<'_>,
-    base: Option<&library_ipc_client::BeatGridInfo>,
-    current: Option<&library_ipc_client::BeatGridInfo>,
-) -> GridAction {
-    use rekordbox_report::GridChoice;
-    if !decided.insert(hash) {
-        return GridAction::Nothing;
-    }
-    match choice {
-        GridChoice::Keep => GridAction::Nothing,
-        GridChoice::Write(grid) => match decide_grid(base, current, grid) {
-            GridDecision::Current => GridAction::Unchanged,
-            GridDecision::Take(case) => GridAction::Write {
-                grid: grid.clone(),
-                case,
-                retract: current.map(grid_value_of),
-            },
-            GridDecision::KeepMdma => GridAction::KeepMdma {
-                rekordbox: grid.clone(),
-            },
-        },
-        GridChoice::Conflict(copies) => GridAction::Conflict {
-            copies: copies.len(),
-        },
-        GridChoice::Variable(copies) => copies
-            .iter()
-            .filter_map(|c| c.first_anchor_grid.as_ref())
-            .find(|g| current.is_some_and(|c| same_grid(c, g)))
-            .map_or(GridAction::Nothing, |g| {
-                GridAction::RetractTruncation(g.clone())
-            }),
-    }
-}
-
-/// What `--enrich` did, or with `--dry-run` would do, for one kind of fact. Every fact
-/// the import acts on lands in exactly one of the five. A track with no such fact (no
-/// TEMPO, no BPM, a BPM of 0) is in none: there is nothing to count.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Tally {
-    /// Written (retracted, for a grid that was only the first anchor).
-    pub(crate) applied: usize,
-    /// Already what the library shows, or already written for another copy of the track:
-    /// nothing written.
-    pub(crate) unchanged: usize,
-    /// The rekordbox copies disagree: the library is left as it is.
-    pub(crate) kept_local: usize,
-    /// A grid edited in MDMA after the last import: MDMA's stays, to be exported.
-    pub(crate) kept_mdma_edit: usize,
-    /// A value that does not parse (a BPM or Tonality), or that the library would not
-    /// read or accept: nothing was done.
-    pub(crate) failed: usize,
-}
-
-/// What the playlist writes of an import did, or with `--dry-run` would do.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PlaylistTally {
-    /// Playlists written, new and replaced.
-    pub(crate) written: usize,
-    /// Of those, the ones that replaced an existing playlist.
-    pub(crate) replaced: usize,
-    /// Playlists not written: nothing matched, or a name that cannot be used.
-    pub(crate) skipped: usize,
-    pub(crate) failed: usize,
-}
-
-impl PlaylistTally {
-    pub(crate) fn summary(&self, dry_run: bool) -> String {
-        if dry_run {
-            format!(
-                "Playlists (dry run): would write {}, skipped {}",
-                self.written, self.skipped
-            )
-        } else {
-            format!(
-                "Playlists: written {} (replaced {}), skipped {}, failed {}",
-                self.written, self.replaced, self.skipped, self.failed
-            )
-        }
-    }
-}
-
-impl Tally {
-    fn describe(&self, label: &str, dry_run: bool) -> String {
-        let apply = if dry_run { "would apply" } else { "applied" };
-        format!(
-            "  {label:<12} {apply} {}, unchanged {}, kept local {} (conflict), kept MDMA edit {}, \
-             failed {}",
-            self.applied, self.unchanged, self.kept_local, self.kept_mdma_edit, self.failed
-        )
-    }
-}
-
-/// The tallies of an `--enrich`, per kind of fact. Energy has its own report
-/// ([`rekordbox_exchange::EnergyReport`]); playlists have [`PlaylistTally`].
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(crate) struct EnrichReport {
-    pub(crate) bpm: Tally,
-    pub(crate) key: Tally,
-    pub(crate) beat_grid: Tally,
-    pub(crate) memory_cues: Tally,
-    /// One entry per grid the import changed or kept: old to new first beat and bpm,
-    /// with why ([`describe_grid_change`]).
-    pub(crate) grid_changes: Vec<GridChange>,
-}
-
-/// A line of the import report about one grid, and the case that applied.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct GridChange {
-    case: GridCase,
-    line: String,
-}
-
-impl GridChange {
-    /// Edited in both MDMA and rekordbox since the last import.
-    pub(crate) fn is_conflict(&self) -> bool {
-        self.case == GridCase::EditedInBoth
-    }
-
-    pub(crate) fn line(&self) -> &str {
-        &self.line
-    }
-}
-
-impl EnrichReport {
-    /// The facts written: what the library receives, which is what the user sees change.
-    pub(crate) fn applied(&self) -> usize {
-        self.bpm.applied + self.key.applied + self.beat_grid.applied + self.memory_cues.applied
-    }
-
-    pub(crate) fn summary(&self, dry_run: bool) -> String {
-        let head = if dry_run {
-            format!(
-                "Enrich (dry run, nothing written; {} fact(s) would be written):",
-                self.applied()
-            )
-        } else {
-            format!("Enrich ({} fact(s) written):", self.applied())
-        };
-        let mut lines = vec![
-            head,
-            self.bpm.describe("BPM", dry_run),
-            self.key.describe("Key", dry_run),
-            self.beat_grid.describe("Beat grid", dry_run),
-        ];
-        lines.extend(
-            self.grid_changes
-                .iter()
-                .map(|change| format!("    grid: {}", change.line())),
-        );
-        lines.push(self.memory_cues.describe("Memory cues", dry_run));
-        lines.join("\n")
-    }
-}
-
-/// `Artist - Title`, or the title alone when rekordbox has no artist.
-pub(crate) fn who(track: &RekordboxTrack) -> String {
-    if track.artist.trim().is_empty() {
-        track.name.clone()
-    } else {
-        format!("{} - {}", track.artist, track.name)
-    }
-}
-
-/// Writes the facts of matched rekordbox tracks to the library, and counts each one in
-/// the [`EnrichReport`] as written, unchanged, kept local or failed.
-struct Enricher<'a> {
-    library: &'a mdma_client::LibraryBackend,
-    source: FactSource,
-    dry_run: bool,
-    /// Dry run only: the facts (library track, what) already counted as written.
-    planned: std::cell::RefCell<std::collections::HashSet<(ContentHash, String)>>,
-}
-
-impl<'a> Enricher<'a> {
-    fn new(library: &'a mdma_client::LibraryBackend, source: FactSource, dry_run: bool) -> Self {
-        Self {
-            library,
-            source,
-            dry_run,
-            planned: Default::default(),
-        }
-    }
-}
-
-impl Enricher<'_> {
-    /// Write `fact` unless this is a dry run; either way count it as applied (or failed).
-    fn write(
-        &self,
-        tally: &mut Tally,
-        hash: &ContentHash,
-        kind: &str,
-        what: &str,
-        who: &str,
-        fact: MusicValue,
-    ) {
-        if self.dry_run {
-            // Nothing is written, so a second copy would still find the library as it was:
-            // a fact already planned is what the real run's second copy sees as unchanged.
-            if self
-                .planned
-                .borrow_mut()
-                .insert((hash.clone(), what.to_string()))
-            {
-                println!("[dry-run] Would write {what} for {who}");
-                tally.applied += 1;
-            } else {
-                tally.unchanged += 1;
-            }
-            return;
-        }
-        match self.library.write_fact_as(hash, fact, &self.source) {
-            Ok(()) => tally.applied += 1,
-            Err(e) => {
-                eprintln!("Failed to write {kind} for {who}: {e}");
-                tally.failed += 1;
-            }
-        }
-    }
-
-    /// The facts (and, with `energy`, the rating) of every matched rekordbox track.
-    fn matched(
-        &self,
-        matched: &[(&RekordboxTrack, ContentHash)],
-        grid_choices: &std::collections::HashMap<&ContentHash, rekordbox_report::GridChoice<'_>>,
-        mut energy: Option<&mut rekordbox_exchange::EnergySync>,
-    ) -> EnrichReport {
-        let mut report = EnrichReport::default();
-        let mut grid_decided: std::collections::HashSet<&ContentHash> =
-            std::collections::HashSet::new();
-        for (rb_track, hash) in matched {
-            // The current facts; when they cannot be fetched everything is written.
-            let fetched = self.library.get_track(hash);
-            let existing = fetched.as_ref().ok();
-
-            // The BeatGrid is decided once per library track, from the choice over all
-            // its rekordbox copies (see `plan_grid_action`).
-            let grid_action = plan_grid_action(
-                &mut grid_decided,
-                hash,
-                &grid_choices[hash],
-                last_import_grid(hash).as_ref(),
-                existing.and_then(|t| t.beat_grid.as_ref()),
-            );
-            self.track(rb_track, hash, existing, grid_action, &mut report);
-
-            if let Some(energy) = energy.as_deref_mut() {
-                energy.track(self.library, rb_track, hash, fetched.as_ref());
-            }
-        }
-        report
-    }
-
-    /// The facts of one matched rekordbox track. `existing` is the library track as it is
-    /// now (none when it could not be fetched: everything is then written).
-    fn track(
-        &self,
-        rb_track: &RekordboxTrack,
-        hash: &ContentHash,
-        existing: Option<&TrackInfo>,
-        grid_action: GridAction,
-        report: &mut EnrichReport,
-    ) {
-        let who = who(rb_track);
-
-        // rekordbox writes AverageBpm="0.00" for a track it has not analysed: no BPM.
-        if let Some(bpm_f32) = rb_track.average_bpm.filter(|b| *b != 0.0) {
-            match Bpm::from_f32(bpm_f32) {
-                Err(e) => {
-                    eprintln!(
-                        "warning: unusable AverageBpm {bpm_f32} for {who} ({e}); no BPM written"
-                    );
-                    report.bpm.failed += 1;
-                }
-                Ok(bpm) if existing.and_then(|t| t.bpm) == Some(bpm) => report.bpm.unchanged += 1,
-                Ok(bpm) => {
-                    let what = format!("BPM {bpm_f32}");
-                    self.write(
-                        &mut report.bpm,
-                        hash,
-                        "BPM",
-                        &what,
-                        &who,
-                        MusicValue::Bpm(bpm),
-                    );
-                }
-            }
-        }
-
-        if let Some(tonality) = rb_track
-            .tonality
-            .as_deref()
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-        {
-            match parse_tonality(tonality) {
-                None => {
-                    eprintln!(
-                        "warning: unrecognised Tonality '{tonality}' for {who}; no Key written"
-                    );
-                    report.key.failed += 1;
-                }
-                Some(key) if existing.and_then(|t| t.key) == Some(key) => report.key.unchanged += 1,
-                Some(key) => {
-                    let what = format!("Key {tonality}");
-                    self.write(
-                        &mut report.key,
-                        hash,
-                        "Key",
-                        &what,
-                        &who,
-                        MusicValue::Key(key),
-                    );
-                }
-            }
-        }
-
-        self.beat_grid(
-            hash,
-            &who,
-            existing,
-            grid_action,
-            &mut report.beat_grid,
-            &mut report.grid_changes,
-        );
-
-        // Guard: a cue that already exists identically in the projection is not written.
-        let cues = rekordbox_roundtrip::cues_from_position_marks(&rb_track.position_marks);
-        for cue in cues {
-            let already_current = match (&cue, existing) {
-                (
-                    MusicValue::MemoryCue {
-                        position_ms,
-                        kind,
-                        label,
-                        index,
-                    },
-                    Some(t),
-                ) => t.memory_cues.iter().any(|c| {
-                    c.position_ms == *position_ms
-                        && &c.kind == kind
-                        && c.label == *label
-                        && c.index == *index
-                }),
-                _ => false,
-            };
-            if already_current {
-                report.memory_cues.unchanged += 1;
-            } else {
-                let what = cue.to_string();
-                self.write(&mut report.memory_cues, hash, "MemoryCue", &what, &who, cue);
-            }
-        }
-    }
-
-    fn beat_grid(
-        &self,
-        hash: &ContentHash,
-        who: &str,
-        existing: Option<&TrackInfo>,
-        grid_action: GridAction,
-        tally: &mut Tally,
-        changes: &mut Vec<GridChange>,
-    ) {
-        let current = existing.and_then(|t| t.beat_grid.as_ref());
-        match grid_action {
-            GridAction::Nothing => {}
-            GridAction::Conflict { copies } => {
-                tally.kept_local += 1;
-                if self.dry_run {
-                    println!(
-                        "[dry-run] Would write no BeatGrid for {who}: {copies} rekordbox tracks \
-                         have different grids"
-                    );
-                }
-            }
-            // The dry run cannot know whether the retract finds the fact (it may be another
-            // source's grid): it counts "would apply", where the real run may find
-            // "unchanged" when there was nothing to retract.
-            GridAction::RetractTruncation(old) if self.dry_run => {
-                println!(
-                    "[dry-run] Would retract {old:?} for {who}: variable tempo, the grid is \
-                     only the first anchor"
-                );
-                tally.applied += 1;
-            }
-            GridAction::RetractTruncation(old) => {
-                match self.library.retract_fact_as(hash, old, &self.source) {
-                    Ok(true) => tally.applied += 1,
-                    // Nothing to retract: the grid came from another source.
-                    Ok(false) => tally.unchanged += 1,
-                    Err(e) => {
-                        eprintln!("Failed to retract BeatGrid for {who}: {e}");
-                        tally.failed += 1;
-                    }
-                }
-            }
-            GridAction::Unchanged => tally.unchanged += 1,
-            GridAction::KeepMdma { rekordbox } => {
-                tally.kept_mdma_edit += 1;
-                let change = GridChange {
-                    case: GridCase::EditedInMdma,
-                    line: describe_grid_change(who, GridCase::EditedInMdma, current, &rekordbox),
-                };
-                if self.dry_run {
-                    println!("[dry-run] Would keep MDMA's grid: {}", change.line());
-                }
-                changes.push(change);
-            }
-            GridAction::Write {
-                grid: new_grid,
-                case,
-                retract,
-            } => {
-                let change = GridChange {
-                    case,
-                    line: describe_grid_change(who, case, current, &new_grid),
-                };
-                if self.dry_run {
-                    println!("[dry-run] Would write {new_grid:?} for {who}");
-                    tally.applied += 1;
-                    changes.push(change);
-                    return;
-                }
-                // Retract the superseded grid first, so it cannot resurface when the
-                // new one is retracted later.
-                let retracted = match retract {
-                    Some(old) => self
-                        .library
-                        .retract_fact_as(hash, old, &self.source)
-                        .map(|_| ()),
-                    None => Ok(()),
-                };
-                match retracted {
-                    Ok(()) => {
-                        let applied_before = tally.applied;
-                        self.write(tally, hash, "BeatGrid", "BeatGrid", who, new_grid);
-                        if tally.applied > applied_before {
-                            changes.push(change);
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("Failed to write BeatGrid for {who}: {e}");
-                        tally.failed += 1;
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Report the outcome of [`write_playlist`], warning after a replace.
-fn print_write_outcome(name: &str, track_count: usize, created: bool) {
-    println!("{}", format_write_outcome(name, track_count, created));
-}
-
-/// Import tracks and playlists from a Rekordbox XML file
+/// Import tracks and playlists from a Rekordbox XML file or a Rekordbox USB stick
 ///
-/// Matches Rekordbox tracks to MDMA library tracks by metadata,
-/// creates playlists, and optionally enriches BPM/Key facts.
+/// Matches Rekordbox tracks to MDMA library tracks, creates playlists, and
+/// optionally enriches BPM, key, beat grid, cues and energy. An XML file is matched by
+/// metadata. A stick (the folder that holds PIONEER/) is read only, never written to: its
+/// audio files are matched by hash first (what the node already has is the same file),
+/// then by metadata. What the node deleted or purged is skipped and reported; what it does
+/// not have at all is listed (its audio is not imported yet).
 ///
 /// # Examples
 ///
@@ -1383,6 +1000,7 @@ fn print_write_outcome(name: &str, track_count: usize, created: bool) {
 /// mdma rekordbox import rekordbox.xml
 /// mdma rekordbox import rekordbox.xml --playlist imported-set
 /// mdma rekordbox import rekordbox.xml --enrich --dry-run
+/// mdma rekordbox import /run/media/me/STICK --all-playlists --enrich --dry-run
 /// ```
 #[hicli::command]
 pub(crate) fn import(args: RekordboxImportArgs, ctx: &Ctx) -> Result<()> {
@@ -1392,12 +1010,29 @@ pub(crate) fn import(args: RekordboxImportArgs, ctx: &Ctx) -> Result<()> {
         enrich: Enrich(enrich),
         report: ReportFile(report),
         dry_run: DryRun(dry_run),
-        path,
+        path: ImportPath(source),
     } = args;
+    let options = ImportOptions {
+        playlist,
+        all_playlists,
+        report,
+        dry_run,
+    };
+    match source {
+        ImportSource::Xml(path) => import_xml(&path, options, enrich, ctx),
+        ImportSource::Stick(root) => import_stick(&root, options, enrich, ctx),
+    }
+}
 
-    // 1. Read and parse XML file
-    let ExistingFileArg(path) = path;
-    let content = std::fs::read_to_string(&path)
+/// `import` of a rekordbox XML file.
+fn import_xml(
+    path: &std::path::Path,
+    options: ImportOptions,
+    enrich: bool,
+    ctx: &Ctx,
+) -> Result<()> {
+    // Read and parse the XML file
+    let content = std::fs::read_to_string(path)
         .map_err(|e| eyre!("Failed to read {}: {}", path.display(), e))?;
 
     let parsed = parse_xml(&content).map_err(|e| eyre!("Failed to parse rekordbox XML: {}", e))?;
@@ -1407,362 +1042,198 @@ pub(crate) fn import(args: RekordboxImportArgs, ctx: &Ctx) -> Result<()> {
         return Ok(());
     }
 
-    // 2. Create lookup and match tracks. The matches become writes to the node, so
-    // they are asked of the node whatever --facts says (ADR-030 §5): a stale replica
-    // would give fewer matches and the import would replace a good playlist with a
-    // partial one.
-    let facts = Facts::Node(ctx.node());
-    let lookup = LibraryTrackLookup::new(|q| facts.search(q));
-
-    // The one matching pass: everything below (summary, playlists, enrichment, report)
-    // is derived from these results.
-    let mut results: Vec<(&RekordboxTrack, MatchResult)> = Vec::new();
-
-    for track in &parsed.tracks {
-        let candidate = CandidateTrack {
-            isrc: None,
-            artist: if track.artist.is_empty() {
-                None
-            } else {
-                Some(track.artist.clone())
-            },
-            title: if track.name.is_empty() {
-                None
-            } else {
-                Some(track.name.clone())
-            },
-            duration_secs: if track.total_time > 0 {
-                Some(track.total_time)
-            } else {
-                None
-            },
-        };
-
-        results.push((track, track_matcher::match_track(&candidate, &lookup)));
-    }
-
-    // A failed library search must not look like "not in library"
-    lookup.check()?;
+    let results = match_tracks(&parsed.tracks, &node_lookup(ctx))?;
+    debug_assert_eq!(results.len(), parsed.tracks.len());
 
     // The writes (playlists, enrichment) go through the node too.
     let library = ctx.node().library()?;
 
     // The exchange state is read before anything is written, so that a damaged file
-    // stops the import before it has changed anything (ADR-034).
-    let mut energy = if enrich {
-        Some(rekordbox_exchange::EnergySync::load(
-            &rekordbox_exchange::state_file(&ctx.node().env().locations)?,
-            &rekordbox_exchange::node_key(ctx.node())?,
-            dry_run,
-        )?)
+    // stops the import before it has changed anything (ADR-034). It is saved after.
+    let (saved, energy) = if enrich {
+        let path = rekordbox_exchange::state_file(&ctx.node().env().locations)?;
+        let exchange =
+            rekordbox_exchange::Exchange::load(&path, &rekordbox_exchange::node_key(ctx.node())?)?;
+        let energy = EnergySync::new(exchange.bases().clone(), options.dry_run);
+        (Some((path, exchange)), Some(energy))
     } else {
-        None
+        (None, None)
     };
 
-    // 3. Print summary
-    let summary = rekordbox_report::summarize(&results);
-    debug_assert_eq!(summary.total(), parsed.tracks.len());
-    // Definitive and weak matches both go into playlists and get enriched.
-    let matched = rekordbox_report::matched(&results);
-    println!("Matched:   {:3} tracks", matched.len());
-    println!(
-        "Ambiguous: {:3} tracks (need manual resolution)",
-        summary.ambiguous
-    );
-    println!("Unmatched: {:3} tracks", summary.unmatched);
-    println!(
-        "{} variable tempos, {} grid conflicts (no grid imported for those)",
-        summary.variable_tempos, summary.grid_conflicts
-    );
-    // The grid per library track: decided once, from all its rekordbox copies.
-    let grid_choices = rekordbox_report::grid_choices(&results);
-
-    // 4. The report rows, from the same match results. The candidates' details are
-    // only fetched for a report: they are not needed otherwise.
-    let problems = rekordbox_report::problems(&results, |hash| {
-        if report.is_none() {
-            return Candidate::bare(hash.clone());
-        }
-        match library.get_track(hash) {
-            Ok(info) => Candidate::from_track(&info),
-            Err(e) => Candidate::failed(hash.clone(), e.to_string()),
-        }
-    });
-    let lookup_failures = problems
-        .iter()
-        .flat_map(|p| p.candidates())
-        .filter(|c| c.lookup_failed())
-        .count();
-    // What `--all-playlists` would do with the playlists: written below, and the
-    // source of the name problems in the report.
-    let mut plan = rekordbox_report::plan_playlists(
-        &parsed.playlists,
-        &results,
-        playlist.as_ref().map(|p| p.name()),
-    );
-    let covers_playlists = all_playlists || report.is_some();
-    let report_data = rekordbox_report::Report {
-        problems,
-        // What each playlist loses; the report covers every playlist of the XML.
-        playlists: if covers_playlists {
-            rekordbox_report::tally_playlists(&parsed.playlists, &results)
-        } else {
-            vec![]
+    let bases = apply_import(
+        Collection {
+            playlists: &parsed.playlists,
+            results: &results,
+            // The XML input: its source, and the precision rekordbox writes it at.
+            input: ImportInput::xml(env!("CARGO_PKG_VERSION")),
         },
-        // The playlists an `--all-playlists` import would write.
-        issues: if covers_playlists {
-            std::mem::take(&mut plan.issues)
-        } else {
-            rekordbox_report::NameIssues::default()
-        },
-    };
-
-    if let Some(report_path) = &report {
-        // Written with --dry-run too: it is a report, not a change to the library.
-        std::fs::write(report_path, rekordbox_report::render_tsv(&report_data))
-            .map_err(|e| eyre!("Failed to write report {}: {}", report_path.display(), e))?;
-        println!(
-            "{} unmatched, {} ambiguous, {} weak, {} shared, \
-             {} variable tempos, {} grid conflicts \u{2192} report written to {}",
-            summary.unmatched,
-            summary.ambiguous,
-            summary.weak,
-            summary.shared,
-            summary.variable_tempos,
-            summary.grid_conflicts,
-            report_path.display()
-        );
-        if lookup_failures > 0 {
-            eprintln!(
-                "{lookup_failures} candidate lookup(s) failed; marked `<lookup failed: ..>` in the report"
-            );
-        }
-    } else {
-        // 4a. Print unmatched tracks to stderr
-        let unmatched: Vec<&RekordboxTrack> = report_data
-            .problems
-            .iter()
-            .filter_map(|p| match p {
-                Problem::Unmatched { track, .. } => Some(*track),
-                _ => None,
-            })
-            .collect();
-        if !unmatched.is_empty() {
-            eprintln!();
-            eprintln!("Unmatched tracks:");
-            for t in &unmatched {
-                let location = rekordbox_report::location_path(t);
-                let filename = std::path::Path::new(&location)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(&location);
-                eprintln!("  {} ({})", who(t), filename);
-            }
-        }
-
-        // 4b. Print ambiguous tracks to stderr
-        let ambiguous: Vec<(&RekordboxTrack, &[Candidate])> = report_data
-            .problems
-            .iter()
-            .filter_map(|p| match p {
-                Problem::Ambiguous {
-                    track, candidates, ..
-                } => Some((*track, candidates.as_slice())),
-                _ => None,
-            })
-            .collect();
-        if !ambiguous.is_empty() {
-            eprintln!();
-            eprintln!("Ambiguous tracks (multiple candidates):");
-            for (t, candidates) in &ambiguous {
-                eprintln!("  {}", who(t));
-                for c in candidates.iter().take(3) {
-                    let h = c.hash.as_str();
-                    eprintln!("    candidate: {}", h.get(..16).unwrap_or(h));
-                }
-            }
-        }
-        if summary.weak + summary.shared > 0 {
-            eprintln!();
-            eprintln!(
-                "{} weak (duration differs) and {} shared (several tracks, one library track) \
-                 matches are not listed; use --report to see them",
-                summary.weak, summary.shared
-            );
-        }
-        // Grid conflicts change what the import writes, so they are listed.
-        let conflicts: Vec<&Problem> = report_data
-            .problems
-            .iter()
-            .filter(|p| matches!(p, Problem::GridConflict { .. }))
-            .collect();
-        if !conflicts.is_empty() {
-            eprintln!();
-            eprintln!("Grid conflicts (copies disagree; no grid imported):");
-            for p in conflicts {
-                eprintln!("  {}", who(p.track()));
-            }
-        }
+        options,
+        &library,
+        energy,
+        &mut ProgressLine::new().reporter(),
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    )?;
+    if let (Some((path, mut exchange)), Some(bases)) = (saved, bases) {
+        exchange.record_import(bases);
+        exchange.save(&path)?;
     }
-
-    let losing: Vec<_> = report_data
-        .playlists
-        .iter()
-        .filter(|d| d.dropped() > 0)
-        .collect();
-    if !losing.is_empty() {
-        eprintln!();
-        eprintln!(
-            "Playlist entries dropped (track unmatched, ambiguous or not in the collection):"
-        );
-        for d in losing {
-            eprintln!("  {}: {}", d.playlist, d.describe());
-        }
-    }
-    for c in report_data
-        .issues
-        .collisions
-        .iter()
-        .filter(|_| all_playlists)
-    {
-        eprintln!(
-            "Playlists {} all become '{}'; each replaces the one before",
-            c.playlists
-                .iter()
-                .map(|p| format!("'{p}'"))
-                .collect::<Vec<_>>()
-                .join(", "),
-            c.name
-        );
-    }
-
-    let mut playlists_done = PlaylistTally::default();
-    let wrote_playlists = playlist.is_some() || all_playlists;
-
-    // 6. Create --playlist if requested
-    if let Some(arg) = playlist {
-        if let Some(note) = arg.change_note() {
-            eprintln!("{note}");
-        }
-        let name = arg.name();
-        let sanitized = name.as_str();
-        let hashes: Vec<ContentHash> = matched.iter().map(|(_, h)| h.clone()).collect();
-
-        if dry_run {
-            println!(
-                "[dry-run] Would create playlist '{}' with {} tracks",
-                sanitized,
-                hashes.len()
-            );
-            playlists_done.written += 1;
-        } else {
-            let created = write_playlist(&library, name, &hashes)
-                .map_err(|e| eyre!("Failed to write playlist: {}", e))?;
-            print_write_outcome(sanitized, hashes.len(), created);
-            playlists_done.written += 1;
-            playlists_done.replaced += usize::from(!created);
-        }
-    }
-
-    // 7. Create --all-playlists
-    if all_playlists {
-        for rb_playlist in &plan.nothing_matched {
-            eprintln!(
-                "Skipping playlist '{}': no matched tracks",
-                rb_playlist.name
-            );
-            playlists_done.skipped += 1;
-        }
-        for skipped in &report_data.issues.skipped {
-            eprintln!(
-                "Skipping playlist '{}': {}",
-                skipped.playlist, skipped.reason
-            );
-            playlists_done.skipped += 1;
-        }
-        for planned in &plan.writes {
-            let rb_playlist = planned.source;
-            let target = &planned.target;
-            let resolved = &planned.hashes;
-            let sanitized = target.name().as_str();
-
-            if dry_run {
-                println!(
-                    "[dry-run] Would create playlist '{}' (from '{}') with {} tracks",
-                    sanitized,
-                    rb_playlist.name,
-                    resolved.len()
-                );
-                playlists_done.written += 1;
-            } else {
-                match write_playlist(&library, target.name(), resolved) {
-                    Ok(created) => {
-                        print_write_outcome(sanitized, resolved.len(), created);
-                        playlists_done.written += 1;
-                        playlists_done.replaced += usize::from(!created);
-                    }
-                    Err(e) => {
-                        eprintln!("Failed to write playlist '{}': {}", sanitized, e);
-                        playlists_done.failed += 1;
-                    }
-                }
-            }
-        }
-    }
-    if wrote_playlists {
-        println!("{}", playlists_done.summary(dry_run));
-    }
-
-    // 8. Enrich BPM/Key facts
-    if enrich {
-        let enricher = Enricher::new(
-            &library,
-            library_ipc_client::rekordbox_source(env!("CARGO_PKG_VERSION")),
-            dry_run,
-        );
-        let report = enricher.matched(&matched, &grid_choices, energy.as_mut());
-
-        // What was written (or, with --dry-run, would be), per kind of fact.
-        println!("{}", report.summary(dry_run));
-        let grid_conflicts: Vec<&GridChange> = report
-            .grid_changes
-            .iter()
-            .filter(|c| c.is_conflict())
-            .collect();
-        if !grid_conflicts.is_empty() {
-            eprintln!();
-            eprintln!("Grid conflicts (rekordbox taken):");
-            for conflict in grid_conflicts {
-                eprintln!("{}", conflict.line());
-            }
-        }
-
-        // Rating ↔ energy (ADR-034): stdout gets the summary, stderr the conflicts.
-        if let Some(energy) = energy {
-            let report = energy.finish()?;
-            for line in &report.would {
-                println!("[dry-run] {line}");
-            }
-            println!("{}", report.summary(dry_run));
-            if !report.conflicts.is_empty() {
-                eprintln!();
-                eprintln!("Energy conflicts (kept MDMA):");
-                for conflict in &report.conflicts {
-                    eprintln!("{}", conflict.line());
-                }
-            }
-        }
-    }
-
     Ok(())
+}
+
+/// `import` of a rekordbox USB stick (ADR-057): detect, read, identify, resolve, apply.
+fn import_stick(
+    root: &std::path::Path,
+    options: ImportOptions,
+    enrich: bool,
+    ctx: &Ctx,
+) -> Result<()> {
+    // The node comes first: it fails before any reading or hashing when it is not there.
+    let library = ctx.node().library()?;
+    let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
+
+    // The root is made canonical once: every file read below it must stay below it.
+    let root = StickRoot::open(root)?;
+    let stick = read_stick_root(&root)?;
+    if stick.tracks.is_empty() {
+        for line in rekordbox_import::words::stick_warning_lines(&stick) {
+            writeln!(err, "{line}")?;
+        }
+        writeln!(err, "No tracks found on {}", root.path().display())?;
+        return Ok(());
+    }
+    let identified = rekordbox_stick::identify(
+        &library,
+        &root,
+        &stick.tracks,
+        crate::upload_plan::default_cache_file(),
+        &mut err,
+    );
+    let states = warnings_before_error(identified, &stick, &mut err)?;
+    let resolved = with_metadata_matcher(&node_lookup(ctx), |by_metadata| {
+        resolve(&stick.tracks, &states, by_metadata)
+    });
+    let resolution = warnings_before_error(resolved, &stick, &mut err)?.with_warnings_of(&stick);
+    apply_resolved(
+        &stick.playlists,
+        &resolution,
+        options,
+        enrich,
+        env!("CARGO_PKG_VERSION"),
+        &library,
+        &mut ProgressLine::new().reporter(),
+        &mut out,
+        &mut err,
+    )?;
+    Ok(())
+}
+
+/// `result` as it is; when it is an error, what the reader of `stick` could not read is said
+/// on `err` first, because the import that would have carried those warnings never starts.
+fn warnings_before_error<T, E>(
+    result: std::result::Result<T, E>,
+    stick: &pioneer_import::StickCollection,
+    err: &mut impl Write,
+) -> std::result::Result<T, E> {
+    if result.is_err() {
+        for line in rekordbox_import::words::stick_warning_lines(stick) {
+            // The error is what matters now: a failed write of a warning does not hide it.
+            let _ = writeln!(err, "{line}");
+        }
+    }
+    result
+}
+
+/// A single updating progress line on stderr, only when stderr is a terminal (the same
+/// convention as the hashing and upload progress): `\r\x1b[K` rewrites it, and the import
+/// says when it is over so that the line is cleared before the report is printed.
+struct ProgressLine {
+    on: bool,
+    shown: bool,
+}
+
+impl ProgressLine {
+    fn new() -> Self {
+        use std::io::IsTerminal;
+        Self {
+            on: std::io::stderr().is_terminal(),
+            shown: false,
+        }
+    }
+
+    fn update(&mut self, progress: Progress) {
+        if !self.on {
+            return;
+        }
+        if progress.phase == Phase::Done {
+            if self.shown {
+                eprint!("\r\x1b[K");
+                self.shown = false;
+            }
+            return;
+        }
+        eprint!(
+            "\r\x1b[K{} {}/{}",
+            progress.phase, progress.done, progress.total
+        );
+        self.shown = true;
+    }
+
+    /// The callback the import takes.
+    fn reporter(mut self) -> impl FnMut(Progress) {
+        move |progress| self.update(progress)
+    }
+}
+
+/// The metadata ladder's lookup over the node's library.
+///
+/// The matches become writes to the node, so they are asked of the node whatever
+/// --facts says (ADR-030 §5): a stale replica would give fewer matches and the import
+/// would replace a good playlist with a partial one.
+fn node_lookup(
+    ctx: &Ctx,
+) -> LibraryTrackLookup<impl Fn(&TrackQuery) -> Result<Vec<TrackInfo>, FactsError> + '_> {
+    let facts = Facts::Node(ctx.node());
+    LibraryTrackLookup::new(move |query: &TrackQuery| facts.search(query))
 }
 
 #[cfg(test)]
 mod tests {
     use super::playlist_locations;
+    use crate::rekordbox_stick::ImportSource;
     use library_ipc_client::ContentHash;
-    use music_facts::MusicValue;
     use pretty_assertions::assert_eq;
+    use rekordbox_xml::xml::TempoSet;
+
+    // ── stick warnings ───────────────────────────────────────────────────────────
+
+    fn stick_with_a_warning() -> pioneer_import::StickCollection {
+        pioneer_import::StickCollection {
+            tracks: vec![],
+            playlists: vec![],
+            warnings: vec![pioneer_import::StickWarning::NoAnalysisPath { track_id: 3 }],
+        }
+    }
+
+    #[test]
+    fn stick_warnings_are_said_before_an_error_that_stops_the_import() {
+        let mut err = Vec::new();
+        let result: Result<(), &str> =
+            super::warnings_before_error(Err("identify failed"), &stick_with_a_warning(), &mut err);
+        assert_eq!(result, Err("identify failed"));
+        let said = String::from_utf8(err).unwrap();
+        assert!(said.starts_with("warning: "), "{said}");
+        assert_eq!(said.lines().count(), 1, "{said}");
+    }
+
+    #[test]
+    fn stick_warnings_are_left_for_the_import_when_nothing_failed() {
+        let mut err = Vec::new();
+        let result: Result<u8, &str> =
+            super::warnings_before_error(Ok(1), &stick_with_a_warning(), &mut err);
+        assert_eq!(result, Ok(1));
+        assert!(err.is_empty());
+    }
 
     // ── argv parsing ─────────────────────────────────────────────────────────────
 
@@ -1881,8 +1352,12 @@ mod tests {
             "--replace",
         ])
         .unwrap();
-        let super::ExportSource::Playlists(playlists) = &args.source else {
-            panic!("playlists expected: {:?}", args.source);
+        let super::ExportSelection::Given {
+            source: super::GivenSource::Playlists(playlists),
+            filter: super::AnalysisFilter::All,
+        } = &args.selection
+        else {
+            panic!("playlists expected: {:?}", args.selection);
         };
         let names: Vec<&str> = playlists.iter().map(|p| p.0.as_str()).collect();
         assert_eq!(names, ["set-1", "set_2"]);
@@ -1891,7 +1366,8 @@ mod tests {
         assert!(args.replace.0);
 
         let none = run_arg::<super::RekordboxExportArgs>(&["-"]).unwrap();
-        assert_eq!(none.source, super::ExportSource::Stdin);
+        assert_eq!(none.selection, stdin(super::AnalysisFilter::All));
+        assert_eq!(none.max_size.0, None);
         assert_eq!(none.output.0, None);
         assert_eq!(none.format, None);
         assert!(!none.replace.0);
@@ -1925,7 +1401,7 @@ mod tests {
         .unwrap();
         assert_eq!(args.playlist.0.unwrap().name().as_str(), "My-Set");
         assert!(args.all_playlists.0 && args.enrich.0 && args.dry_run.0);
-        assert_eq!(args.path.0, file.path());
+        assert_eq!(args.path.0, ImportSource::Xml(file.path().to_path_buf()));
 
         assert_eq!(args.report.0, None);
 
@@ -2003,7 +1479,477 @@ mod tests {
         );
         usage_error(&["rekordbox", "export", "-", "-"]);
         let dash = run_arg::<super::RekordboxExportArgs>(&["-"]).unwrap();
-        assert_eq!(dash.source, super::ExportSource::Stdin);
+        assert_eq!(dash.selection, stdin(super::AnalysisFilter::All));
+    }
+
+    fn stdin(filter: super::AnalysisFilter) -> super::ExportSelection {
+        super::ExportSelection::Given {
+            source: super::GivenSource::Stdin,
+            filter,
+        }
+    }
+
+    #[test]
+    fn export_unanalysed_alone_takes_the_whole_library() {
+        let args = run_arg::<super::RekordboxExportArgs>(&["--unanalysed"]).unwrap();
+        assert_eq!(args.selection, super::ExportSelection::UnanalysedLibrary);
+        assert_eq!(
+            parses(&["rekordbox", "export", "--unanalysed", "--format", "aiff"]),
+            ["rekordbox", "export"]
+        );
+    }
+
+    #[test]
+    fn export_unanalysed_narrows_a_playlist_or_stdin() {
+        let args =
+            run_arg::<super::RekordboxExportArgs>(&["--playlist", "set", "--unanalysed"]).unwrap();
+        assert!(matches!(
+            args.selection,
+            super::ExportSelection::Given {
+                source: super::GivenSource::Playlists(_),
+                filter: super::AnalysisFilter::Unanalysed,
+            }
+        ));
+        let args = run_arg::<super::RekordboxExportArgs>(&["--unanalysed", "-"]).unwrap();
+        assert_eq!(args.selection, stdin(super::AnalysisFilter::Unanalysed));
+        // Without the flag nothing is filtered.
+        let args = run_arg::<super::RekordboxExportArgs>(&["--playlist", "set"]).unwrap();
+        assert!(matches!(
+            args.selection,
+            super::ExportSelection::Given {
+                filter: super::AnalysisFilter::All,
+                ..
+            }
+        ));
+        // Still not both a playlist and stdin.
+        usage_error(&[
+            "rekordbox",
+            "export",
+            "--unanalysed",
+            "--playlist",
+            "set",
+            "-",
+        ]);
+    }
+
+    #[test]
+    fn export_max_size_reads_a_size_and_rejects_text_that_is_none() {
+        let args =
+            run_arg::<super::RekordboxExportArgs>(&["--unanalysed", "--max-size", "20G"]).unwrap();
+        assert_eq!(args.max_size.0, Some(ByteSize::new(20_000_000_000)));
+        let args = run_arg::<super::RekordboxExportArgs>(&["--max-size", "500M", "-"]).unwrap();
+        assert_eq!(args.max_size.0, Some(ByteSize::new(500_000_000)));
+        let err = run_arg::<super::RekordboxExportArgs>(&["--max-size", "lots", "-"]).unwrap_err();
+        assert!(err.contains("`--max-size`"), "{err}");
+        assert!(err.contains("expected a size such as 500M or 20G"), "{err}");
+    }
+
+    #[test]
+    fn export_help_says_what_unanalysed_and_max_size_do() {
+        let help = crate::test_support::help(&["rekordbox", "export", "--help"]);
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(help.contains("--unanalysed"), "{help}");
+        assert!(help.contains("--max-size"), "{help}");
+        assert!(help.contains("no playlist is written"), "{help}");
+        assert!(!help.contains("Exactly one of the two"), "{help}");
+    }
+
+    // ── what is selected, against a scripted library ─────────────────────────────
+
+    use crate::test_support::{FakeServices, Setup};
+    use library_ipc_client::{
+        AudioProperties, CanonicalHash, LibraryRequest, LibraryResponse, PlaylistEntry,
+        ProtocolError, TrackQuery,
+    };
+    use std::sync::{Arc, Mutex};
+    use storage_primitives::ByteSize;
+
+    fn full(c: char) -> ContentHash {
+        ContentHash::new(format!("sha256:{}", c.to_string().repeat(64)))
+    }
+
+    /// A track with its size and when it was added.
+    fn sized(c: char, megabytes: u64, added: &str) -> library_ipc_client::TrackInfo {
+        library_ipc_client::TrackInfo {
+            audio: AudioProperties {
+                file_size: Some(ByteSize::from_mb(megabytes)),
+                ..AudioProperties::default()
+            },
+            added: Some(added.to_string()),
+            ..crate::test_support::track(full(c).as_str())
+        }
+    }
+
+    /// What the scripted library was asked.
+    #[derive(Default)]
+    struct Asked {
+        /// The kind of every request, in order (`GetTrack`, `Search`, ...).
+        kinds: Vec<String>,
+        searches: Vec<TrackQuery>,
+    }
+
+    /// A library that knows `tracks`, answers a search for the unanalysed with
+    /// `unanalysed` (in the order given), and the playlist `friday` with `friday`.
+    fn library(
+        tracks: Vec<library_ipc_client::TrackInfo>,
+        unanalysed: Vec<char>,
+        friday: Vec<char>,
+    ) -> (FakeServices, Arc<Mutex<Asked>>) {
+        let asked = Arc::new(Mutex::new(Asked::default()));
+        let log = asked.clone();
+        let fake = FakeServices::start(Setup {
+            library: Some(Box::new(move |request| {
+                let kind = format!("{request:?}");
+                let kind = kind.split([' ', '{', '(']).next().unwrap().to_string();
+                log.lock().unwrap().kinds.push(kind);
+                let by_hash = |hash: &ContentHash| {
+                    let wanted = hash.as_str().trim_start_matches("sha256:");
+                    tracks
+                        .iter()
+                        .find(|t| {
+                            t.content_hash
+                                .as_str()
+                                .trim_start_matches("sha256:")
+                                .starts_with(wanted)
+                        })
+                        .cloned()
+                };
+                match request {
+                    LibraryRequest::GetTrack { hash } => match by_hash(&hash) {
+                        Some(track) => LibraryResponse::Track(Box::new(track)),
+                        None => LibraryResponse::Error(ProtocolError::TrackNotFound {
+                            hash: hash.to_string(),
+                        }),
+                    },
+                    LibraryRequest::Search { query } => {
+                        log.lock().unwrap().searches.push(query);
+                        LibraryResponse::SearchResults(
+                            unanalysed
+                                .iter()
+                                .filter_map(|c| by_hash(&full(*c)))
+                                .collect(),
+                        )
+                    }
+                    LibraryRequest::PlaylistEntries { .. } => LibraryResponse::PlaylistEntries(
+                        friday
+                            .iter()
+                            .map(|c| PlaylistEntry::Track {
+                                hash: CanonicalHash::try_from(full(*c)).unwrap(),
+                            })
+                            .collect(),
+                    ),
+                    other => panic!("unexpected {other:?}"),
+                }
+            })),
+            ..Setup::default()
+        });
+        (fake, asked)
+    }
+
+    fn friday() -> super::ExportSelection {
+        let playlists = run_arg::<super::ExportPlaylists>(&["--playlist", "friday"]).unwrap();
+        super::ExportSelection::Given {
+            source: super::GivenSource::Playlists(playlists.0),
+            filter: super::AnalysisFilter::All,
+        }
+    }
+
+    fn unanalysed_only(selection: super::ExportSelection) -> super::ExportSelection {
+        match selection {
+            super::ExportSelection::Given { source, .. } => super::ExportSelection::Given {
+                source,
+                filter: super::AnalysisFilter::Unanalysed,
+            },
+            other => other,
+        }
+    }
+
+    fn no_stdin() -> color_eyre::Result<Vec<ContentHash>> {
+        panic!("stdin was not to be read")
+    }
+
+    fn chosen(selected: super::Selected) -> super::Chosen {
+        match selected {
+            super::Selected::Tracks(chosen) => chosen,
+            super::Selected::Nothing(why) => panic!("tracks expected, got: {why}"),
+        }
+    }
+
+    fn hashes_of(chosen: &super::Chosen) -> Vec<String> {
+        chosen
+            .tracks
+            .iter()
+            .map(|t| t.content_hash.as_str()[7..8].to_string())
+            .collect()
+    }
+
+    fn only_unanalysed() -> serde_json::Value {
+        serde_json::to_value(TrackQuery {
+            unanalysed: true,
+            ..TrackQuery::default()
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn the_unanalysed_library_is_one_search_for_that_alone_oldest_added_first() {
+        let tracks = vec![
+            sized('a', 10, "2026-03-01T00:00:00Z"),
+            sized('b', 10, "2025-01-01T00:00:00Z"),
+            sized('c', 10, "2026-01-01T00:00:00Z"),
+        ];
+        // The library answers in catalogue order; the export orders by when added.
+        let (fake, asked) = library(tracks, vec!['a', 'b', 'c'], vec![]);
+        let selected = super::select_tracks(
+            &fake.library,
+            &super::ExportSelection::UnanalysedLibrary,
+            None,
+            no_stdin,
+        )
+        .unwrap();
+        let chosen = chosen(selected);
+        assert_eq!(hashes_of(&chosen), ["b", "c", "a"]);
+        assert!(!chosen.whole, "the library is no playlist");
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked.kinds, ["Search"]);
+        assert_eq!(
+            serde_json::to_value(&asked.searches[0]).unwrap(),
+            only_unanalysed()
+        );
+    }
+
+    #[test]
+    fn stdin_hashes_short_ones_too_are_reduced_to_the_unanalysed_by_full_hash() {
+        let tracks = vec![
+            sized('a', 10, "2026-01-01T00:00:00Z"),
+            sized('b', 10, "2026-01-01T00:00:00Z"),
+            sized('c', 10, "2026-01-01T00:00:00Z"),
+        ];
+        let (fake, asked) = library(tracks, vec!['b', 'c'], vec![]);
+        // `a` and `b` short, `c` full; the order of stdin is kept.
+        let piped = vec![
+            ContentHash::new("cccccccc"),
+            ContentHash::new("aaaaaaaa"),
+            ContentHash::new("bbbbbbbb"),
+        ];
+        let selected = super::select_tracks(
+            &fake.library,
+            &stdin(super::AnalysisFilter::Unanalysed),
+            None,
+            || Ok(piped),
+        )
+        .unwrap();
+        let chosen = chosen(selected);
+        assert_eq!(hashes_of(&chosen), ["c", "b"]);
+        assert!(!chosen.whole, "playlists must not be written");
+        let asked = asked.lock().unwrap();
+        // What the user named is resolved first; the search comes after, once.
+        assert_eq!(
+            asked.kinds,
+            ["GetTrack", "GetTrack", "GetTrack", "Search"],
+            "{:?}",
+            asked.kinds
+        );
+        assert_eq!(
+            serde_json::to_value(&asked.searches[0]).unwrap(),
+            only_unanalysed()
+        );
+    }
+
+    #[test]
+    fn a_playlist_is_reduced_to_its_unanalysed_tracks_in_its_order() {
+        let tracks = ['a', 'b', 'c']
+            .map(|c| sized(c, 10, "2026-01-01T00:00:00Z"))
+            .to_vec();
+        let (fake, asked) = library(tracks, vec!['c', 'a'], vec!['a', 'b', 'c']);
+        let chosen = chosen(
+            super::select_tracks(&fake.library, &unanalysed_only(friday()), None, no_stdin)
+                .unwrap(),
+        );
+        assert_eq!(hashes_of(&chosen), ["a", "c"]);
+        assert!(!chosen.whole);
+        let kinds = asked.lock().unwrap().kinds.clone();
+        assert_eq!(kinds.first().map(String::as_str), Some("PlaylistEntries"));
+        assert_eq!(kinds.last().map(String::as_str), Some("Search"));
+    }
+
+    #[test]
+    fn without_the_flag_no_search_is_sent_and_the_playlists_are_kept_whole() {
+        let tracks = ['a', 'b']
+            .map(|c| sized(c, 10, "2026-01-01T00:00:00Z"))
+            .to_vec();
+        let (fake, asked) = library(tracks, vec![], vec!['a', 'b']);
+        let chosen =
+            chosen(super::select_tracks(&fake.library, &friday(), None, no_stdin).unwrap());
+        assert_eq!(hashes_of(&chosen), ["a", "b"]);
+        assert!(chosen.whole);
+        assert_eq!(chosen.groups.len(), 1);
+        let asked = asked.lock().unwrap();
+        assert!(
+            !asked.kinds.contains(&"Search".to_string()),
+            "{:?}",
+            asked.kinds
+        );
+        assert!(asked.searches.is_empty());
+    }
+
+    #[test]
+    fn nothing_unanalysed_is_nothing_to_export_not_an_error() {
+        let tracks = vec![sized('a', 10, "2026-01-01T00:00:00Z")];
+        let (fake, _) = library(tracks.clone(), vec![], vec!['a']);
+        let library_wide = super::select_tracks(
+            &fake.library,
+            &super::ExportSelection::UnanalysedLibrary,
+            None,
+            no_stdin,
+        )
+        .unwrap();
+        assert!(matches!(
+            library_wide,
+            super::Selected::Nothing("No unanalysed tracks in the library: nothing to export.")
+        ));
+        let named = super::select_tracks(&fake.library, &unanalysed_only(friday()), None, no_stdin)
+            .unwrap();
+        assert!(matches!(
+            named,
+            super::Selected::Nothing(
+                "None of the selected tracks is unanalysed: nothing to export."
+            )
+        ));
+    }
+
+    #[test]
+    fn a_node_that_predates_the_filter_is_told_to_be_upgraded() {
+        let fake = FakeServices::start(Setup {
+            library: Some(Box::new(|request| match request {
+                LibraryRequest::Search { .. } => {
+                    LibraryResponse::Error(ProtocolError::InvalidRequest {
+                        message: "unknown field `unanalysed`".into(),
+                    })
+                }
+                other => panic!("unexpected {other:?}"),
+            })),
+            ..Setup::default()
+        });
+        let err = super::select_tracks(
+            &fake.library,
+            &super::ExportSelection::UnanalysedLibrary,
+            None,
+            no_stdin,
+        )
+        .unwrap_err();
+        let text = crate::test_support::failure_text::<()>(Err(err));
+        assert!(text.contains("upgrade"), "{text}");
+    }
+
+    // ── the size cap ─────────────────────────────────────────────────────────────
+
+    #[test]
+    fn the_cap_ends_the_selection_at_the_first_track_that_would_pass_it() {
+        let tracks = vec![
+            sized('a', 10, "2026-01-01T00:00:00Z"),
+            sized('b', 40, "2026-01-02T00:00:00Z"),
+            sized('c', 5, "2026-01-03T00:00:00Z"),
+        ];
+        let (kept, taken, left) = super::within_cap(tracks.clone(), Some(ByteSize::from_mb(20)));
+        // The small `c` does not slip in behind the big `b`: the order is the order.
+        assert_eq!(kept.len(), 1);
+        assert_eq!((taken.tracks, taken.bytes), (1, ByteSize::from_mb(10)));
+        assert_eq!((left.tracks, left.bytes), (2, ByteSize::from_mb(45)));
+        // A size that is reached exactly still fits.
+        let (kept, _, left) = super::within_cap(tracks.clone(), Some(ByteSize::from_mb(50)));
+        assert_eq!((kept.len(), left.tracks), (2, 1));
+        // No cap takes all.
+        let (kept, taken, left) = super::within_cap(tracks, None);
+        assert_eq!((kept.len(), left.tracks), (3, 0));
+        assert_eq!(taken.bytes, ByteSize::from_mb(55));
+    }
+
+    #[test]
+    fn a_track_of_unknown_size_counts_as_nothing_and_is_said() {
+        let unsized_track = library_ipc_client::TrackInfo {
+            audio: AudioProperties::default(),
+            ..sized('a', 0, "2026-01-01T00:00:00Z")
+        };
+        let (kept, taken, left) =
+            super::within_cap(vec![unsized_track], Some(ByteSize::from_mb(1)));
+        assert_eq!((kept.len(), taken.unknown, left.tracks), (1, 1, 0));
+        let report = super::cap_report(Some(ByteSize::from_mb(1)), &taken, &left).unwrap();
+        assert!(report.contains("unknown size"), "{report}");
+    }
+
+    #[test]
+    fn the_cap_applies_to_what_the_user_named_in_their_order_and_is_reported() {
+        let tracks = vec![
+            sized('c', 400, "2026-01-01T00:00:00Z"),
+            sized('a', 500, "2025-01-01T00:00:00Z"),
+            sized('b', 300, "2025-06-01T00:00:00Z"),
+        ];
+        let (fake, _) = library(tracks, vec![], vec!['c', 'a', 'b']);
+        let chosen = chosen(
+            super::select_tracks(
+                &fake.library,
+                &friday(),
+                Some(ByteSize::from_mb(900)),
+                no_stdin,
+            )
+            .unwrap(),
+        );
+        // The playlist order, not the order added: c (400) and a (500) fit exactly.
+        assert_eq!(hashes_of(&chosen), ["c", "a"]);
+        assert_eq!(
+            (chosen.left.tracks, chosen.left.bytes),
+            (1, ByteSize::from_mb(300))
+        );
+        assert!(
+            !chosen.whole,
+            "a cut playlist must not overwrite the playlist"
+        );
+        let report =
+            super::cap_report(Some(ByteSize::from_mb(900)), &chosen.taken, &chosen.left).unwrap();
+        assert_eq!(
+            report,
+            "2 tracks (900 MB) exported, 1 tracks (300 MB) left for a later run."
+        );
+        assert_eq!(super::cap_report(None, &chosen.taken, &chosen.left), None);
+    }
+
+    #[test]
+    fn a_cap_smaller_than_the_first_track_is_an_error_naming_both() {
+        let (fake, _) = library(
+            vec![sized('a', 300, "2026-01-01T00:00:00Z")],
+            vec!['a'],
+            vec![],
+        );
+        let err = super::select_tracks(
+            &fake.library,
+            &super::ExportSelection::UnanalysedLibrary,
+            Some(ByteSize::from_mb(100)),
+            no_stdin,
+        )
+        .unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("300 MB") && text.contains("100 MB"), "{text}");
+    }
+
+    // ── playlists in the XML ─────────────────────────────────────────────────────
+
+    #[test]
+    fn a_partial_export_sends_no_playlist_updates() {
+        let hash = full('a');
+        let location = "file://localhost/tmp/export/a.aiff".to_string();
+        let hash_to_location =
+            rekordbox_roundtrip::build_hash_to_location(&[rekordbox_roundtrip::HashLocation {
+                hash: hash.clone(),
+                location: location.clone(),
+            }]);
+        let refreshed: std::collections::HashSet<String> = [location.clone()].into_iter().collect();
+        let groups = vec![("friday".to_string(), vec![hash])];
+        assert!(super::playlist_updates(&groups, false, &hash_to_location, &refreshed).is_empty());
+        let whole = super::playlist_updates(&groups, true, &hash_to_location, &refreshed);
+        assert_eq!(whole.len(), 1);
+        assert_eq!(whole[0].name, "friday");
+        assert_eq!(whole[0].locations, [location]);
     }
 
     #[test]
@@ -2034,10 +1980,17 @@ mod tests {
     }
 
     #[test]
-    fn import_rejects_a_directory() {
+    fn import_rejects_a_directory_that_is_not_a_stick() {
         let dir = tempfile::tempdir().unwrap();
-        let err = usage_error(&["rekordbox", "import", dir.path().to_str().unwrap()]);
-        assert!(err.contains("`PATH`: not a file"), "message: {err}");
+        let path = dir.path().to_str().unwrap();
+        let err = usage_error(&["rekordbox", "import", path]);
+        assert!(
+            err.contains(&format!(
+                "`PATH`: not a rekordbox stick: {path}/PIONEER/rekordbox/export.pdb not found \
+                 (an XML import takes the .xml file)"
+            )),
+            "message: {err}"
+        );
     }
 
     #[test]
@@ -2057,7 +2010,7 @@ mod tests {
         let argv = ["rekordbox", "import", path, "--playlist", "My Set!"];
         assert_eq!(parses(&argv), ["rekordbox", "import"]);
         let args = run_arg::<super::RekordboxImportArgs>(&["--playlist", "My Set!", path]).unwrap();
-        assert_eq!(args.path.0, file.path());
+        assert_eq!(args.path.0, ImportSource::Xml(file.path().to_path_buf()));
         let playlist = args.playlist.0.unwrap();
         assert_eq!(
             playlist.change_note().as_deref(),
@@ -2114,6 +2067,7 @@ mod tests {
                 first_beat_ms: 18,
                 bpm: library_ipc_client::Bpm::from_u32(128).unwrap(),
                 beats_per_bar: 4,
+                method: None,
             }),
             ..crate::test_support::track(&hash)
         };
@@ -2135,314 +2089,6 @@ mod tests {
         let xml = exported_xml(&track);
         assert!(xml.contains("AverageBpm=\"128.00\""), "{xml}");
         assert!(!xml.contains("<TEMPO"), "no placeholder: {xml}");
-    }
-
-    // ── beat grid re-import ──────────────────────────────────────────────────────
-
-    fn grid_value(first_beat_ms: u32) -> MusicValue {
-        MusicValue::BeatGrid {
-            first_beat_ms,
-            bpm: library_ipc_client::Bpm::from_u32(120).unwrap(),
-            beats_per_bar: 4,
-        }
-    }
-
-    fn grid_info(first_beat_ms: u32) -> library_ipc_client::BeatGridInfo {
-        library_ipc_client::BeatGridInfo {
-            first_beat_ms,
-            bpm: library_ipc_client::Bpm::from_u32(120).unwrap(),
-            beats_per_bar: 4,
-        }
-    }
-
-    // ── the grid decision per library track ──────────────────────────────────────
-
-    use crate::rekordbox_report::{GridChoice, VariableCopy};
-    use rekordbox_xml::xml::{Deviation, DeviationCause, TempoSet};
-    use rekordbox_xml::RekordboxTrack;
-
-    fn hash_of(c: char) -> ContentHash {
-        ContentHash::new(format!("sha256:{}", c.to_string().repeat(64)))
-    }
-
-    #[test]
-    fn the_grid_is_decided_once_per_library_track_however_many_copies() {
-        let (one, two) = (hash_of('a'), hash_of('b'));
-        let mut decided = std::collections::HashSet::new();
-        let choice = GridChoice::Write(grid_value(1_000));
-
-        // Two rekordbox copies of library track `one`: only the first acts.
-        let write = super::GridAction::Write {
-            grid: grid_value(1_000),
-            case: super::GridCase::New,
-            retract: None,
-        };
-        assert_eq!(
-            super::plan_grid_action(&mut decided, &one, &choice, None, None),
-            write
-        );
-        assert_eq!(
-            super::plan_grid_action(&mut decided, &one, &choice, None, None),
-            super::GridAction::Nothing,
-            "the second copy of the same library track does nothing"
-        );
-        // Another library track is decided on its own.
-        assert_eq!(
-            super::plan_grid_action(&mut decided, &two, &choice, None, None),
-            write
-        );
-    }
-
-    // ── the three-way rule: rekordbox is the source of truth for grids ───────────
-
-    use super::{GridAction, GridCase, GridDecision};
-
-    fn decide(base: Option<u32>, mdma: Option<u32>, rekordbox: u32) -> GridDecision {
-        super::decide_grid(
-            base.map(grid_info).as_ref(),
-            mdma.map(grid_info).as_ref(),
-            &grid_value(rekordbox),
-        )
-    }
-
-    /// The rekordbox grid at 0.000 replaces MDMA's stale 156 ms grid; with no
-    /// rekordbox-origin grid on record MDMA's counts as unedited.
-    #[test]
-    fn a_rekordbox_grid_at_zero_replaces_a_stale_mdma_grid() {
-        assert_eq!(
-            decide(None, Some(156), 0),
-            GridDecision::Take(GridCase::NoEarlierImport)
-        );
-        let one = hash_of('a');
-        let mut decided = std::collections::HashSet::new();
-        assert_eq!(
-            super::plan_grid_action(
-                &mut decided,
-                &one,
-                &GridChoice::Write(grid_value(0)),
-                None,
-                Some(&grid_info(156))
-            ),
-            GridAction::Write {
-                grid: grid_value(0),
-                case: GridCase::NoEarlierImport,
-                retract: Some(grid_value(156))
-            }
-        );
-    }
-
-    #[test]
-    fn an_equal_grid_writes_nothing() {
-        assert_eq!(decide(None, Some(156), 156), GridDecision::Current);
-        assert_eq!(decide(Some(156), Some(156), 156), GridDecision::Current);
-        let one = hash_of('a');
-        let mut decided = std::collections::HashSet::new();
-        assert_eq!(
-            super::plan_grid_action(
-                &mut decided,
-                &one,
-                &GridChoice::Write(grid_value(156)),
-                None,
-                Some(&grid_info(156))
-            ),
-            GridAction::Unchanged
-        );
-    }
-
-    #[test]
-    fn no_mdma_grid_takes_rekordboxs() {
-        assert_eq!(decide(None, None, 0), GridDecision::Take(GridCase::New));
-    }
-
-    /// Case 1: MDMA unchanged since the last import, rekordbox differs.
-    #[test]
-    fn edited_in_rekordbox_takes_rekordboxs_grid() {
-        assert_eq!(
-            decide(Some(156), Some(156), 0),
-            GridDecision::Take(GridCase::EditedInRekordbox)
-        );
-    }
-
-    /// Case 2: MDMA edited after the last import, rekordbox still what was imported.
-    #[test]
-    fn edited_in_mdma_keeps_mdmas_grid_and_reports_it() {
-        assert_eq!(decide(Some(156), Some(300), 156), GridDecision::KeepMdma);
-        let one = hash_of('a');
-        let mut decided = std::collections::HashSet::new();
-        assert_eq!(
-            super::plan_grid_action(
-                &mut decided,
-                &one,
-                &GridChoice::Write(grid_value(156)),
-                Some(&grid_info(156)),
-                Some(&grid_info(300))
-            ),
-            GridAction::KeepMdma {
-                rekordbox: grid_value(156)
-            }
-        );
-        let line = super::describe_grid_change(
-            "A - T",
-            GridCase::EditedInMdma,
-            Some(&grid_info(300)),
-            &grid_value(156),
-        );
-        assert!(
-            line.contains("edited in MDMA after the last import; will be exported to rekordbox"),
-            "{line}"
-        );
-    }
-
-    /// Case 3: both changed since the last import: a conflict, rekordbox wins, said so.
-    #[test]
-    fn edited_in_both_takes_rekordboxs_grid_and_says_so() {
-        assert_eq!(
-            decide(Some(156), Some(300), 0),
-            GridDecision::Take(GridCase::EditedInBoth)
-        );
-        let line = super::describe_grid_change(
-            "A - T",
-            GridCase::EditedInBoth,
-            Some(&grid_info(300)),
-            &grid_value(0),
-        );
-        assert!(
-            line.starts_with("conflict: A - T: edited in both since the last import"),
-            "{line}"
-        );
-        assert!(line.contains("rekordbox has first beat 0 ms"), "{line}");
-        assert!(line.contains("MDMA has first beat 300 ms"), "{line}");
-        assert!(line.contains("fact log"), "{line}");
-    }
-
-    /// Case 4: nothing edited in MDMA (no rekordbox-origin grid yet: the old August
-    /// imports): rekordbox wins.
-    #[test]
-    fn with_no_rekordbox_origin_grid_mdma_counts_as_unedited() {
-        assert_eq!(
-            decide(None, Some(300), 0),
-            GridDecision::Take(GridCase::NoEarlierImport)
-        );
-    }
-
-    #[test]
-    fn a_changed_grid_is_listed_old_to_new_with_first_beat_and_bpm() {
-        let line = super::describe_grid_change(
-            "Public Enemy - Fight",
-            GridCase::NoEarlierImport,
-            Some(&grid_info(156)),
-            &grid_value(0),
-        );
-        assert_eq!(
-            line,
-            "Public Enemy - Fight: first beat 156 ms, 120.00 bpm, 4/bar \u{2192} first beat \
-             0 ms, 120.00 bpm, 4/bar (rekordbox is the source of truth)"
-        );
-    }
-
-    #[test]
-    fn a_conflict_is_reported_once_and_writes_nothing() {
-        let one = hash_of('a');
-        let (a, b) = (RekordboxTrack::default(), RekordboxTrack::default());
-        let choice = GridChoice::Conflict(vec![&a, &b]);
-        let mut decided = std::collections::HashSet::new();
-        assert_eq!(
-            super::plan_grid_action(&mut decided, &one, &choice, None, None),
-            super::GridAction::Conflict { copies: 2 }
-        );
-        assert_eq!(
-            super::plan_grid_action(&mut decided, &one, &choice, None, None),
-            super::GridAction::Nothing
-        );
-    }
-
-    #[test]
-    fn keeping_the_library_grid_does_nothing() {
-        let one = hash_of('a');
-        let mut decided = std::collections::HashSet::new();
-        assert_eq!(
-            super::plan_grid_action(
-                &mut decided,
-                &one,
-                &GridChoice::Keep,
-                None,
-                Some(&grid_info(1_000))
-            ),
-            super::GridAction::Nothing
-        );
-    }
-
-    #[test]
-    fn a_variable_tempo_retracts_the_library_grid_only_if_it_is_the_first_anchor() {
-        let track = RekordboxTrack::default();
-        let copy = VariableCopy {
-            track: &track,
-            deviation: Deviation {
-                anchor: 1,
-                cause: DeviationCause::OffGrid,
-                worst_offset_ms: 20.0,
-            },
-            first_anchor_grid: Some(grid_value(1_000)),
-        };
-        let choice = GridChoice::Variable(vec![copy]);
-        let one = hash_of('a');
-
-        // The library has the truncated grid an earlier import wrote: it goes.
-        let mut decided = std::collections::HashSet::new();
-        assert_eq!(
-            super::plan_grid_action(&mut decided, &one, &choice, None, Some(&grid_info(1_000))),
-            super::GridAction::RetractTruncation(grid_value(1_000))
-        );
-        // A different library grid (corrected by hand, or another source) stays.
-        let mut decided = std::collections::HashSet::new();
-        assert_eq!(
-            super::plan_grid_action(&mut decided, &one, &choice, None, Some(&grid_info(2_500))),
-            super::GridAction::Nothing
-        );
-        // No library grid: nothing to retract.
-        let mut decided = std::collections::HashSet::new();
-        assert_eq!(
-            super::plan_grid_action(&mut decided, &one, &choice, None, None),
-            super::GridAction::Nothing
-        );
-    }
-
-    #[test]
-    fn a_first_grid_is_written_without_a_retract() {
-        let mut decided = std::collections::HashSet::new();
-        assert_eq!(
-            super::plan_grid_action(
-                &mut decided,
-                &hash_of('a'),
-                &GridChoice::Write(grid_value(1_000)),
-                None,
-                None
-            ),
-            GridAction::Write {
-                grid: grid_value(1_000),
-                case: GridCase::New,
-                retract: None
-            }
-        );
-    }
-
-    #[test]
-    fn a_corrected_grid_retracts_the_superseded_one() {
-        let mut decided = std::collections::HashSet::new();
-        assert_eq!(
-            super::plan_grid_action(
-                &mut decided,
-                &hash_of('a'),
-                &GridChoice::Write(grid_value(2_500)),
-                None,
-                Some(&grid_info(1_000))
-            ),
-            GridAction::Write {
-                grid: grid_value(2_500),
-                case: GridCase::NoEarlierImport,
-                retract: Some(grid_value(1_000))
-            }
-        );
     }
 
     /// #122: the bit rate and sample rate come from the projected track, not from
@@ -2563,33 +2209,6 @@ mod tests {
                 sample_rate: None
             }
         );
-    }
-
-    #[test]
-    fn tonality_in_any_notation_is_a_key() {
-        use library_ipc_client::Key;
-        for (tonality, expected) in [
-            ("Abm", "G#m"),
-            ("C", "C"),
-            ("F#m", "F#m"),
-            ("Bb", "A#"),
-            ("8A", "Am"),
-            ("11B", "A"),
-        ] {
-            let key = super::parse_tonality(tonality)
-                .unwrap_or_else(|| panic!("{tonality} should parse"));
-            assert_eq!(
-                key,
-                expected.parse::<Key>().unwrap(),
-                "{tonality} vs {expected}"
-            );
-        }
-    }
-
-    #[test]
-    fn unparseable_tonality_is_not_a_key() {
-        assert_eq!(super::parse_tonality("H#"), None);
-        assert_eq!(super::parse_tonality("nonsense"), None);
     }
 
     #[test]
@@ -2759,394 +2378,5 @@ mod tests {
                 .map(|t| &t.location)
                 .collect::<Vec<_>>()
         );
-    }
-}
-
-/// `--enrich` against a library that keeps the facts it is sent and projects them back:
-/// the summary must be exactly what was written, and an import repeated must write nothing.
-#[cfg(test)]
-mod enrich_tests {
-    use super::*;
-    use crate::test_support::{serve, track};
-    use library_ipc_client::{
-        rekordbox_source, BeatGridInfo, CueInfo, LibraryRequest, LibraryResponse, ProtocolError,
-    };
-    use mdma_client::LibraryBackend;
-    use pretty_assertions::assert_eq;
-    use rekordbox_xml::xml::PositionMark;
-    use std::collections::HashMap;
-    use std::sync::{Arc, Mutex};
-    use track_matcher::MatchConfidence;
-
-    fn hash() -> ContentHash {
-        ContentHash::new(format!("sha256:{}", "a".repeat(64)))
-    }
-
-    /// Projects what was written the way the library does: the last BPM, key and grid,
-    /// every distinct cue.
-    fn project(facts: &[MusicValue]) -> TrackInfo {
-        let mut t = track(hash().as_str());
-        for fact in facts {
-            match fact.clone() {
-                MusicValue::Bpm(b) => t.bpm = Some(b),
-                MusicValue::Key(k) => t.key = Some(k),
-                MusicValue::BeatGrid {
-                    first_beat_ms,
-                    bpm,
-                    beats_per_bar,
-                } => {
-                    t.beat_grid = Some(BeatGridInfo {
-                        first_beat_ms,
-                        bpm,
-                        beats_per_bar,
-                    })
-                }
-                MusicValue::MemoryCue {
-                    position_ms,
-                    kind,
-                    label,
-                    index,
-                } => {
-                    let cue = CueInfo {
-                        position_ms,
-                        kind,
-                        label,
-                        index,
-                    };
-                    if !t.memory_cues.contains(&cue) {
-                        t.memory_cues.push(cue);
-                    }
-                }
-                _ => {}
-            }
-        }
-        t
-    }
-
-    /// The value of a fact the fake library was sent: rekordbox writes known values only.
-    fn known(fact: library_ipc_client::OpenMusicValue) -> MusicValue {
-        match fact {
-            library_ipc_client::OpenMusicValue::Known(value) => value,
-            other => panic!("rekordbox wrote a fact this build does not know: {other:?}"),
-        }
-    }
-
-    struct FakeLibrary {
-        backend: LibraryBackend,
-        /// Every write and retract the library was sent.
-        writes: Arc<Mutex<Vec<LibraryRequest>>>,
-        _dir: tempfile::TempDir,
-    }
-
-    impl FakeLibrary {
-        fn new() -> Self {
-            let facts: Mutex<HashMap<String, Vec<MusicValue>>> = Mutex::new(HashMap::new());
-            let writes = Arc::new(Mutex::new(Vec::new()));
-            let log = writes.clone();
-            let dir = tempfile::tempdir().expect("temp dir");
-            let address = format!("ipc://{}/library.sock", dir.path().display());
-            serve(&address, move |request| {
-                let request: LibraryRequest = serde_json::from_slice(request).expect("a request");
-                let mut facts = facts.lock().unwrap();
-                let response = match request.clone() {
-                    LibraryRequest::GetTrack { hash } => LibraryResponse::Track(Box::new(project(
-                        facts.get(hash.as_str()).map_or(&[][..], Vec::as_slice),
-                    ))),
-                    LibraryRequest::WriteFact { hash, fact, .. } => {
-                        let fact = known(fact);
-                        log.lock().unwrap().push(request);
-                        facts
-                            .entry(hash.as_str().to_owned())
-                            .or_default()
-                            .push(fact);
-                        LibraryResponse::FactWritten
-                    }
-                    LibraryRequest::RetractFact { hash, fact, .. } => {
-                        let fact = known(fact);
-                        log.lock().unwrap().push(request);
-                        let stored = facts.entry(hash.as_str().to_owned()).or_default();
-                        match stored.iter().position(|f| *f == fact) {
-                            Some(at) => {
-                                stored.remove(at);
-                                LibraryResponse::FactRetracted
-                            }
-                            None => LibraryResponse::NothingToRetract,
-                        }
-                    }
-                    other => LibraryResponse::Error(ProtocolError::Internal {
-                        message: format!("unexpected {other:?}"),
-                    }),
-                };
-                serde_json::to_vec(&response).expect("a response")
-            });
-            Self {
-                backend: LibraryBackend::connect_direct(&address).expect("connect"),
-                writes,
-                _dir: dir,
-            }
-        }
-
-        fn writes(&self) -> usize {
-            self.writes.lock().unwrap().len()
-        }
-
-        fn enrich(&self, tracks: &[RekordboxTrack], dry_run: bool) -> EnrichReport {
-            let results: Vec<(&RekordboxTrack, track_matcher::MatchResult)> = tracks
-                .iter()
-                .map(|t| {
-                    (
-                        t,
-                        track_matcher::MatchResult::Definitive(
-                            hash(),
-                            MatchConfidence::ArtistTitleDuration,
-                        ),
-                    )
-                })
-                .collect();
-            let matched = rekordbox_report::matched(&results);
-            let choices = rekordbox_report::grid_choices(&results);
-            Enricher::new(&self.backend, rekordbox_source("test"), dry_run)
-                .matched(&matched, &choices, None)
-        }
-    }
-
-    fn rb(artist: &str, first_beat_ms: u32) -> RekordboxTrack {
-        RekordboxTrack {
-            name: "Sunrise".to_string(),
-            artist: artist.to_string(),
-            total_time: 300,
-            average_bpm: Some(128.0),
-            tonality: Some("8A".to_string()),
-            tempo: TempoSet::single(rekordbox_roundtrip::tempo_from_grid(
-                first_beat_ms,
-                Bpm::from_f32(128.0).unwrap(),
-                4,
-            )),
-            position_marks: vec![PositionMark {
-                name: String::new(),
-                mark_type: 0,
-                start_seconds: 1.0,
-                end_seconds: None,
-                num: -1,
-            }],
-            ..RekordboxTrack::default()
-        }
-    }
-
-    fn tally(applied: usize, unchanged: usize) -> Tally {
-        Tally {
-            applied,
-            unchanged,
-            ..Tally::default()
-        }
-    }
-
-    #[test]
-    fn the_summary_counts_exactly_the_facts_written() {
-        let lib = FakeLibrary::new();
-        let report = lib.enrich(&[rb("Someone", 500)], false);
-        assert_eq!(
-            report,
-            EnrichReport {
-                bpm: tally(1, 0),
-                key: tally(1, 0),
-                beat_grid: tally(1, 0),
-                memory_cues: tally(1, 0),
-                grid_changes: vec![GridChange {
-                    case: GridCase::New,
-                    line: "Someone - Sunrise: no grid \u{2192} first beat 500 ms, 128.00 bpm, \
-                           4/bar (no grid in MDMA)"
-                        .to_string()
-                }],
-            }
-        );
-        assert_eq!(report.applied(), lib.writes());
-    }
-
-    /// A rekordbox grid at 0.000 replaces MDMA's 156 ms grid, and the report lists it.
-    #[test]
-    fn a_grid_at_zero_replaces_mdmas_and_the_report_lists_the_change() {
-        let lib = FakeLibrary::new();
-        lib.enrich(&[rb("Someone", 156)], false);
-        let before = lib.writes();
-
-        let report = lib.enrich(&[rb("Someone", 0)], false);
-        assert_eq!(report.beat_grid, tally(1, 0));
-        assert_eq!(lib.writes() - before, 2, "one retract, one write");
-        assert_eq!(
-            report.grid_changes,
-            vec![GridChange {
-                case: GridCase::NoEarlierImport,
-                line: "Someone - Sunrise: first beat 156 ms, 128.00 bpm, 4/bar \u{2192} first \
-                       beat 0 ms, 128.00 bpm, 4/bar (rekordbox is the source of truth)"
-                    .to_string()
-            }]
-        );
-        let summary = report.summary(false);
-        assert!(
-            summary.contains("    grid: Someone - Sunrise: first beat 156 ms"),
-            "{summary}"
-        );
-
-        // The same XML again: equal grid, nothing written, nothing listed.
-        let again = lib.enrich(&[rb("Someone", 0)], false);
-        assert_eq!(again.beat_grid, tally(0, 1));
-        assert!(again.grid_changes.is_empty());
-    }
-
-    #[test]
-    fn a_dry_run_lists_the_grid_changes_too() {
-        let lib = FakeLibrary::new();
-        lib.enrich(&[rb("Someone", 156)], false);
-        let report = lib.enrich(&[rb("Someone", 0)], true);
-        assert_eq!(report.grid_changes.len(), 1);
-    }
-
-    #[test]
-    fn importing_the_same_xml_again_writes_nothing_and_applies_nothing() {
-        let lib = FakeLibrary::new();
-        let tracks = [rb("Someone", 500)];
-        lib.enrich(&tracks, false);
-        let written = lib.writes();
-
-        let again = lib.enrich(&tracks, false);
-        assert_eq!(lib.writes(), written, "no fact is written twice");
-        assert_eq!(again.applied(), 0);
-        assert_eq!(
-            again,
-            EnrichReport {
-                bpm: tally(0, 1),
-                key: tally(0, 1),
-                beat_grid: tally(0, 1),
-                memory_cues: tally(0, 1),
-                grid_changes: vec![],
-            }
-        );
-    }
-
-    #[test]
-    fn copies_of_one_track_write_each_fact_once() {
-        let lib = FakeLibrary::new();
-        let report = lib.enrich(&[rb("Someone", 500), rb("Someone", 500)], false);
-        assert_eq!(report.applied(), lib.writes());
-        assert_eq!(report.applied(), 4);
-        assert_eq!(report.bpm, tally(1, 1));
-    }
-
-    #[test]
-    fn a_changed_grid_retracts_the_old_one_and_counts_one_applied() {
-        let lib = FakeLibrary::new();
-        lib.enrich(&[rb("Someone", 500)], false);
-        let before = lib.writes();
-        let report = lib.enrich(&[rb("Someone", 750)], false);
-        assert_eq!(report.beat_grid, tally(1, 0));
-        assert_eq!(report.applied(), 1);
-        assert_eq!(lib.writes() - before, 2, "one retract, one write");
-    }
-
-    #[test]
-    fn copies_that_disagree_on_the_grid_are_kept_local_and_write_no_grid() {
-        let lib = FakeLibrary::new();
-        let report = lib.enrich(&[rb("Someone", 500), rb("Someone", 750)], false);
-        assert_eq!(
-            report.beat_grid,
-            Tally {
-                kept_local: 1,
-                ..Tally::default()
-            }
-        );
-        assert_eq!(report.applied(), lib.writes());
-    }
-
-    #[test]
-    fn a_dry_run_writes_nothing_and_says_what_it_would_apply() {
-        let lib = FakeLibrary::new();
-        let report = lib.enrich(&[rb("Someone", 500)], true);
-        assert_eq!(lib.writes(), 0);
-        assert_eq!(report.applied(), 4);
-        assert!(report.summary(true).contains("would apply 1"));
-    }
-
-    #[test]
-    fn a_dry_run_counts_each_fact_of_duplicate_copies_once() {
-        let lib = FakeLibrary::new();
-        let report = lib.enrich(&[rb("Someone", 500), rb("Someone", 500)], true);
-        assert_eq!(lib.writes(), 0);
-        assert_eq!(report.applied(), 4, "what the real import would write");
-        assert_eq!(report.bpm, tally(1, 1));
-        assert_eq!(report.memory_cues, tally(1, 1));
-        assert_eq!(
-            report.applied(),
-            {
-                let real = FakeLibrary::new();
-                real.enrich(&[rb("Someone", 500), rb("Someone", 500)], false)
-                    .applied()
-            },
-            "the dry run predicts the real run"
-        );
-    }
-
-    #[test]
-    fn a_bpm_that_does_not_parse_warns_and_counts_as_failed_but_zero_is_none() {
-        let lib = FakeLibrary::new();
-        let mut broken = rb("Someone", 500);
-        broken.average_bpm = Some(5000.0);
-        let report = lib.enrich(&[broken], false);
-        assert_eq!(report.bpm.failed, 1);
-        assert_eq!(report.bpm.applied, 0);
-
-        // rekordbox writes AverageBpm="0.00" for a track it has not analysed: no BPM.
-        let mut unanalysed = rb("Someone", 500);
-        unanalysed.average_bpm = Some(0.0);
-        let report = FakeLibrary::new().enrich(&[unanalysed], false);
-        assert_eq!(report.bpm, Tally::default());
-    }
-
-    #[test]
-    fn the_playlist_line_counts_written_replaced_skipped_and_failed() {
-        let playlists = PlaylistTally {
-            written: 3,
-            replaced: 1,
-            skipped: 2,
-            failed: 0,
-        };
-        assert_eq!(
-            playlists.summary(false),
-            "Playlists: written 3 (replaced 1), skipped 2, failed 0"
-        );
-        assert_eq!(
-            playlists.summary(true),
-            "Playlists (dry run): would write 3, skipped 2"
-        );
-    }
-
-    #[test]
-    fn the_summary_names_every_kind_and_outcome() {
-        let report = EnrichReport {
-            bpm: tally(3, 120),
-            ..EnrichReport::default()
-        };
-        let summary = report.summary(false);
-        assert!(
-            summary.starts_with("Enrich (3 fact(s) written):"),
-            "{summary}"
-        );
-        assert!(
-            summary.contains(
-                "BPM          applied 3, unchanged 120, kept local 0 (conflict), kept MDMA edit 0, \
-                 failed 0"
-            ),
-            "{summary}"
-        );
-        for kind in ["Key", "Beat grid", "Memory cues"] {
-            assert!(summary.contains(kind), "{summary}");
-        }
-    }
-
-    #[test]
-    fn a_track_without_artist_is_named_by_its_title() {
-        assert_eq!(who(&rb("", 0)), "Sunrise");
-        assert_eq!(who(&rb("  ", 0)), "Sunrise");
-        assert_eq!(who(&rb("Someone", 0)), "Someone - Sunrise");
     }
 }

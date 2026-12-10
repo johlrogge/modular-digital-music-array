@@ -113,8 +113,8 @@ pub struct IndexedTrackInfo {
     pub role: Option<music_facts::TrackRole>,
     /// Energy level 1–10
     pub energy: Option<music_facts::EnergyLevel>,
-    /// Beat-grid anchor as (first_beat_ms, bpm_f32, beats_per_bar)
-    pub beat_grid: Option<(u32, f32, u8)>,
+    /// Beat-grid anchor: the latest grid fact, method included
+    pub beat_grid: Option<music_facts::BeatGrid>,
     /// Memory/hot cue and loop points stored as typed structs.
     pub memory_cues: Vec<IndexedCue>,
     /// Per-source provenance: ordered list of (value, source) assertions still live.
@@ -607,7 +607,10 @@ pub fn is_provenance_tracked(value: &MusicValue) -> bool {
 fn is_audio_property(v: &MusicValue) -> bool {
     matches!(
         v,
-        MusicValue::DurationMs(_) | MusicValue::Bitrate(_) | MusicValue::SampleRate(_)
+        MusicValue::DurationMs(_)
+            | MusicValue::Bitrate(_)
+            | MusicValue::SampleRate(_)
+            | MusicValue::FileSizeBytes(_)
     )
 }
 
@@ -618,6 +621,7 @@ fn take_audio_property(audio: &mut library_ipc_protocol::AudioProperties, v: &Mu
         MusicValue::DurationMs(d) => audio.duration_ms = Some(*d),
         MusicValue::Bitrate(b) => audio.bitrate = Some(*b),
         MusicValue::SampleRate(s) => audio.sample_rate = Some(*s),
+        MusicValue::FileSizeBytes(s) => audio.file_size = Some(*s),
         _ => return false,
     }
     true
@@ -695,12 +699,8 @@ fn apply_assert_scalar(
         }
         MusicValue::Role(v) => entry.role = Some(*v),
         MusicValue::Energy(v) => entry.energy = Some(*v),
-        MusicValue::BeatGrid {
-            first_beat_ms,
-            bpm,
-            beats_per_bar,
-        } => {
-            entry.beat_grid = Some((*first_beat_ms, bpm.as_f32(), *beats_per_bar));
+        MusicValue::BeatGrid(grid) => {
+            entry.beat_grid = Some(*grid);
         }
         MusicValue::MemoryCue {
             position_ms,
@@ -890,13 +890,9 @@ fn apply_retract_scalar(entry: &mut IndexedTrackInfo, retracted: &MusicValue) {
                 _ => None,
             });
         }
-        MusicValue::BeatGrid { .. } => {
+        MusicValue::BeatGrid(_) => {
             entry.beat_grid = last_surviving_map(&entry.provenance, |v| match v {
-                MusicValue::BeatGrid {
-                    first_beat_ms,
-                    bpm,
-                    beats_per_bar,
-                } => Some((*first_beat_ms, bpm.as_f32(), *beats_per_bar)),
+                MusicValue::BeatGrid(grid) => Some(*grid),
                 _ => None,
             });
         }
@@ -2565,11 +2561,7 @@ mod tests {
     fn retracting_a_superseded_grid_keeps_it_from_resurfacing() {
         let ingest = src("ingest", "1.0.0");
         let rekordbox = FactSource::new("mdma", "1", "Rekordbox");
-        let grid = |first_beat_ms| MusicValue::BeatGrid {
-            first_beat_ms,
-            bpm: music_facts::Bpm::from_u32(120).unwrap(),
-            beats_per_bar: 4,
-        };
+        let grid = |first_beat_ms| grid_value(first_beat_ms, None);
         let track = |facts: Vec<MusicFact>| {
             let mut all = vec![
                 assert_fact("sha256:aabbcc", title("T"), 1, &ingest),
@@ -2589,13 +2581,107 @@ mod tests {
             assert_fact("sha256:aabbcc", grid(2_500), 4, &rekordbox),
         ];
         assert_eq!(
-            track(reimported.clone()).beat_grid.map(|g| g.0),
+            track(reimported.clone()).beat_grid.map(|g| g.first_beat_ms),
             Some(2_500)
         );
 
         let mut cleared = reimported;
         cleared.push(retract_fact("sha256:aabbcc", grid(2_500), 5, &rekordbox));
         assert_eq!(track(cleared).beat_grid, None);
+    }
+
+    fn grid_value(first_beat_ms: u32, method: Option<music_facts::GridMethod>) -> MusicValue {
+        MusicValue::BeatGrid(music_facts::BeatGrid {
+            first_beat_ms,
+            bpm: music_facts::Bpm::from_u32(120).unwrap(),
+            beats_per_bar: 4,
+            method,
+        })
+    }
+
+    /// A retract names the whole value: the right grid with the wrong method (or none)
+    /// cancels nothing and the grid stays.
+    #[test]
+    fn a_retract_with_the_wrong_method_leaves_the_grid() {
+        use music_facts::GridMethod;
+        let ingest = src("ingest", "1.0.0");
+        let rekordbox = FactSource::new("mdma", "1", "Rekordbox");
+        let grid_of = |retract: Option<MusicValue>| {
+            let mut all = vec![
+                assert_fact("sha256:aabbcc", title("T"), 1, &ingest),
+                assert_fact(
+                    "sha256:aabbcc",
+                    MusicValue::FilePath(PathBuf::from("x/y.flac")),
+                    1,
+                    &ingest,
+                ),
+                assert_fact(
+                    "sha256:aabbcc",
+                    grid_value(1_000, Some(GridMethod::RekordboxStick)),
+                    2,
+                    &rekordbox,
+                ),
+            ];
+            all.extend(retract.map(|v| retract_fact("sha256:aabbcc", v, 3, &rekordbox)));
+            project(all).tracks.remove(0).beat_grid
+        };
+        assert!(grid_of(None).is_some());
+        assert!(grid_of(Some(grid_value(1_000, None))).is_some());
+        assert!(grid_of(Some(grid_value(1_000, Some(GridMethod::RekordboxXml)))).is_some());
+        assert!(grid_of(Some(grid_value(1_000, Some(GridMethod::RekordboxStick)))).is_none());
+    }
+
+    #[test]
+    fn the_fold_carries_the_method_of_the_latest_grid_and_a_retract_restores_the_earlier() {
+        use music_facts::GridMethod;
+        let ingest = src("ingest", "1.0.0");
+        let rekordbox = FactSource::new("mdma", "1", "Rekordbox");
+        let grid = grid_value;
+        let method_of = |facts: Vec<MusicFact>| {
+            let mut all = vec![
+                assert_fact("sha256:aabbcc", title("T"), 1, &ingest),
+                assert_fact(
+                    "sha256:aabbcc",
+                    MusicValue::FilePath(PathBuf::from("x/y.flac")),
+                    1,
+                    &ingest,
+                ),
+            ];
+            all.extend(facts);
+            project(all).tracks.remove(0).beat_grid.map(|g| g.method)
+        };
+        let stick = grid(1_000, Some(GridMethod::RekordboxStick));
+        let xml = grid(2_000, Some(GridMethod::RekordboxXml));
+        let none = grid(3_000, None);
+        assert_eq!(
+            method_of(vec![assert_fact(
+                "sha256:aabbcc",
+                stick.clone(),
+                2,
+                &rekordbox
+            )]),
+            Some(Some(GridMethod::RekordboxStick))
+        );
+        assert_eq!(
+            method_of(vec![
+                assert_fact("sha256:aabbcc", stick.clone(), 2, &rekordbox),
+                assert_fact("sha256:aabbcc", xml.clone(), 3, &rekordbox),
+            ]),
+            Some(Some(GridMethod::RekordboxXml))
+        );
+        assert_eq!(
+            method_of(vec![assert_fact("sha256:aabbcc", none, 2, &rekordbox)]),
+            Some(None)
+        );
+        // retracting the latest brings the earlier grid, with its method, back
+        assert_eq!(
+            method_of(vec![
+                assert_fact("sha256:aabbcc", stick.clone(), 2, &rekordbox),
+                assert_fact("sha256:aabbcc", xml.clone(), 3, &rekordbox),
+                retract_fact("sha256:aabbcc", xml, 4, &rekordbox),
+            ]),
+            Some(Some(GridMethod::RekordboxStick))
+        );
     }
 
     #[test]

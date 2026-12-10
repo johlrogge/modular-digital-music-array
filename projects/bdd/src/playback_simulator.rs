@@ -23,19 +23,28 @@ pub fn start_playback_simulator(
     let state_clone = Arc::clone(&state);
     let addr = address.to_string();
 
+    let (bound, bound_rx) = std::sync::mpsc::channel();
     let handle = std::thread::spawn(move || {
-        run_simulator(&addr, &state_clone);
+        run_simulator(&addr, &state_clone, bound);
     });
 
-    // Give the server a moment to bind
-    std::thread::sleep(std::time::Duration::from_millis(50));
+    // Wait until the server has bound (a bind failure drops the sender).
+    bound_rx
+        .recv()
+        .expect("playback simulator failed to bind its address");
 
     (state, handle)
 }
 
-fn run_simulator(address: &str, state: &Arc<Mutex<PlaybackState>>) {
+fn run_simulator(
+    address: &str,
+    state: &Arc<Mutex<PlaybackState>>,
+    bound: std::sync::mpsc::Sender<()>,
+) {
     let socket = nng::Socket::new(nng::Protocol::Rep0).expect("failed to create nng socket");
     socket.listen(address).expect("failed to listen on address");
+    let _ = bound.send(());
+    drop(bound);
 
     loop {
         let msg = match socket.recv() {
