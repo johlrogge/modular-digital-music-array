@@ -22,7 +22,7 @@ use playlist_import::{LibraryTrackLookup, SanitizedPlaylistName};
 use rekordbox_import::stick::{read_stick_root, resolve, StickRoot};
 use rekordbox_import::{
     apply_import, apply_resolved, match_tracks, with_metadata_matcher, Collection, EnergySync,
-    ImportInput, ImportOptions,
+    ImportInput, ImportOptions, Phase, Progress,
 };
 use rekordbox_roundtrip::Stars;
 use rekordbox_xml::parse_xml;
@@ -1070,6 +1070,7 @@ fn import_xml(
         options,
         &library,
         energy,
+        &mut ProgressLine::new().reporter(),
         &mut std::io::stdout(),
         &mut std::io::stderr(),
     )?;
@@ -1093,21 +1094,26 @@ fn import_stick(
 
     // The root is made canonical once: every file read below it must stay below it.
     let root = StickRoot::open(root)?;
-    let stick = read_stick_root(&root, &mut err)?;
+    let stick = read_stick_root(&root)?;
     if stick.tracks.is_empty() {
+        for line in rekordbox_import::words::stick_warning_lines(&stick) {
+            writeln!(err, "{line}")?;
+        }
         writeln!(err, "No tracks found on {}", root.path().display())?;
         return Ok(());
     }
-    let states = rekordbox_stick::identify(
+    let identified = rekordbox_stick::identify(
         &library,
         &root,
         &stick.tracks,
         crate::upload_plan::default_cache_file(),
         &mut err,
-    )?;
-    let resolution = with_metadata_matcher(&node_lookup(ctx), |by_metadata| {
+    );
+    let states = warnings_before_error(identified, &stick, &mut err)?;
+    let resolved = with_metadata_matcher(&node_lookup(ctx), |by_metadata| {
         resolve(&stick.tracks, &states, by_metadata)
-    })?;
+    });
+    let resolution = warnings_before_error(resolved, &stick, &mut err)?.with_warnings_of(&stick);
     apply_resolved(
         &stick.playlists,
         &resolution,
@@ -1115,10 +1121,68 @@ fn import_stick(
         enrich,
         env!("CARGO_PKG_VERSION"),
         &library,
+        &mut ProgressLine::new().reporter(),
         &mut out,
         &mut err,
     )?;
     Ok(())
+}
+
+/// `result` as it is; when it is an error, what the reader of `stick` could not read is said
+/// on `err` first, because the import that would have carried those warnings never starts.
+fn warnings_before_error<T, E>(
+    result: std::result::Result<T, E>,
+    stick: &pioneer_import::StickCollection,
+    err: &mut impl Write,
+) -> std::result::Result<T, E> {
+    if result.is_err() {
+        for line in rekordbox_import::words::stick_warning_lines(stick) {
+            // The error is what matters now: a failed write of a warning does not hide it.
+            let _ = writeln!(err, "{line}");
+        }
+    }
+    result
+}
+
+/// A single updating progress line on stderr, only when stderr is a terminal (the same
+/// convention as the hashing and upload progress): `\r\x1b[K` rewrites it, and the import
+/// says when it is over so that the line is cleared before the report is printed.
+struct ProgressLine {
+    on: bool,
+    shown: bool,
+}
+
+impl ProgressLine {
+    fn new() -> Self {
+        use std::io::IsTerminal;
+        Self {
+            on: std::io::stderr().is_terminal(),
+            shown: false,
+        }
+    }
+
+    fn update(&mut self, progress: Progress) {
+        if !self.on {
+            return;
+        }
+        if progress.phase == Phase::Done {
+            if self.shown {
+                eprint!("\r\x1b[K");
+                self.shown = false;
+            }
+            return;
+        }
+        eprint!(
+            "\r\x1b[K{} {}/{}",
+            progress.phase, progress.done, progress.total
+        );
+        self.shown = true;
+    }
+
+    /// The callback the import takes.
+    fn reporter(mut self) -> impl FnMut(Progress) {
+        move |progress| self.update(progress)
+    }
 }
 
 /// The metadata ladder's lookup over the node's library.
@@ -1140,6 +1204,36 @@ mod tests {
     use library_ipc_client::ContentHash;
     use pretty_assertions::assert_eq;
     use rekordbox_xml::xml::TempoSet;
+
+    // ── stick warnings ───────────────────────────────────────────────────────────
+
+    fn stick_with_a_warning() -> pioneer_import::StickCollection {
+        pioneer_import::StickCollection {
+            tracks: vec![],
+            playlists: vec![],
+            warnings: vec![pioneer_import::StickWarning::NoAnalysisPath { track_id: 3 }],
+        }
+    }
+
+    #[test]
+    fn stick_warnings_are_said_before_an_error_that_stops_the_import() {
+        let mut err = Vec::new();
+        let result: Result<(), &str> =
+            super::warnings_before_error(Err("identify failed"), &stick_with_a_warning(), &mut err);
+        assert_eq!(result, Err("identify failed"));
+        let said = String::from_utf8(err).unwrap();
+        assert!(said.starts_with("warning: "), "{said}");
+        assert_eq!(said.lines().count(), 1, "{said}");
+    }
+
+    #[test]
+    fn stick_warnings_are_left_for_the_import_when_nothing_failed() {
+        let mut err = Vec::new();
+        let result: Result<u8, &str> =
+            super::warnings_before_error(Ok(1), &stick_with_a_warning(), &mut err);
+        assert_eq!(result, Ok(1));
+        assert!(err.is_empty());
+    }
 
     // ── argv parsing ─────────────────────────────────────────────────────────────
 

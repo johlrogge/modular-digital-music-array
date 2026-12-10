@@ -6,7 +6,7 @@
 //! The point of the report is completeness: nothing rekordbox has may silently fail
 //! to reach MDMA. Every collection track is exactly one of matched, weak, shared,
 //! ambiguous or unmatched ([`Summary`]); every playlist entry is either written or
-//! dropped for a stated cause ([`Dropped`]).
+//! dropped for a stated cause ([`DroppedEntries`]).
 //!
 //! Format: TSV, one header row, one schema ([`Row`]).
 //! - `unmatched`, `ambiguous`, `weak` and `shared` rows are per rekordbox track. A
@@ -32,6 +32,7 @@
 use library_ipc_client::{Bpm, ContentHash, PlaylistName, TrackInfo};
 use music_facts::BeatGrid;
 use playlist_import::SanitizedPlaylistName;
+use rekordbox_import_report::{DroppedEntries, NameCollision, SkippedPlaylist, TrackRef};
 use rekordbox_xml::xml::{Deviation, DeviationCause, TempoKind};
 use rekordbox_xml::{RekordboxPlaylist, RekordboxTrack};
 use std::collections::HashMap;
@@ -43,6 +44,15 @@ pub fn who(track: &RekordboxTrack) -> String {
         track.name.clone()
     } else {
         format!("{} - {}", track.artist, track.name)
+    }
+}
+
+/// The track as the report names it.
+pub fn track_ref(track: &RekordboxTrack) -> TrackRef {
+    TrackRef {
+        who: who(track),
+        rekordbox_id: track.track_id,
+        location: location_path(track),
     }
 }
 
@@ -383,7 +393,7 @@ impl<'a> Problem<'a> {
         }
     }
 
-    fn reason(&self) -> String {
+    pub(crate) fn reason(&self) -> String {
         match self {
             Self::Unmatched { reason, .. } => reason.to_string(),
             Self::Ambiguous {
@@ -512,39 +522,14 @@ enum Fate {
     Ambiguous,
 }
 
-/// How the entries of one rekordbox playlist fared. `written + dropped() == total`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Dropped {
-    pub playlist: String,
-    pub total: usize,
-    pub written: usize,
-    pub unmatched: usize,
-    pub ambiguous: usize,
-    /// The entry's `TrackID` has no `<TRACK>` in the COLLECTION.
-    pub not_in_collection: usize,
-}
-
-impl Dropped {
-    pub fn dropped(&self) -> usize {
-        self.unmatched + self.ambiguous + self.not_in_collection
-    }
-
-    /// `4 of 12 entries (2 unmatched, 1 ambiguous, 1 not in collection)`
-    pub fn describe(&self) -> String {
-        format!(
-            "{} of {} entries ({} unmatched, {} ambiguous, {} not in collection)",
-            self.dropped(),
-            self.total,
-            self.unmatched,
-            self.ambiguous,
-            self.not_in_collection
-        )
-    }
-}
-
 /// Every playlist's entries, each counted once as written or dropped by cause. A
 /// track listed twice counts twice. Callers show the ones with `dropped() > 0`.
-pub fn tally_playlists(playlists: &[RekordboxPlaylist], results: &Results<'_>) -> Vec<Dropped> {
+/// `written + dropped() == total`; `not_in_collection` entries have a `TrackID` with no
+/// `<TRACK>` in the COLLECTION.
+pub fn tally_playlists(
+    playlists: &[RekordboxPlaylist],
+    results: &Results<'_>,
+) -> Vec<DroppedEntries> {
     let fates: HashMap<u32, Fate> = results
         .iter()
         .map(|(track, result)| {
@@ -559,7 +544,7 @@ pub fn tally_playlists(playlists: &[RekordboxPlaylist], results: &Results<'_>) -
     playlists
         .iter()
         .map(|playlist| {
-            let mut tally = Dropped {
+            let mut tally = DroppedEntries {
                 playlist: playlist.name.clone(),
                 total: playlist.track_ids.len(),
                 written: 0,
@@ -580,22 +565,10 @@ pub fn tally_playlists(playlists: &[RekordboxPlaylist], results: &Results<'_>) -
         .collect()
 }
 
-/// A playlist that is not imported at all.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SkippedPlaylist {
-    pub playlist: String,
-    pub reason: &'static str,
-}
-
-/// Several rekordbox playlists that become the same MDMA playlist: rekordbox folders
-/// are flattened and names are sanitised, and each write replaces the playlist
-/// before it, so only the last survives.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NameCollision {
-    pub name: String,
-    pub playlists: Vec<String>,
-}
-
+/// What goes wrong with the names of the playlists: one that is not imported at all
+/// (`skipped`), and several rekordbox playlists that become the same MDMA playlist
+/// (`collisions`; rekordbox folders are flattened and names are sanitised, and each write
+/// replaces the playlist before it, so only the last survives).
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct NameIssues {
     pub skipped: Vec<SkippedPlaylist>,
@@ -615,7 +588,7 @@ pub struct PlannedPlaylist<'a> {
 pub struct PlaylistPlan<'a> {
     pub writes: Vec<PlannedPlaylist<'a>>,
     /// Playlists with no matched entry: nothing to write (their entries are in the
-    /// [`Dropped`] tallies).
+    /// [`DroppedEntries`] tallies).
     pub nothing_matched: Vec<&'a RekordboxPlaylist>,
     pub issues: NameIssues,
 }
@@ -656,7 +629,7 @@ pub fn plan_playlists<'a>(
         match SanitizedPlaylistName::new(&source.name) {
             Err(reason) => plan.issues.skipped.push(SkippedPlaylist {
                 playlist: source.name.clone(),
-                reason,
+                reason: reason.to_string(),
             }),
             Ok(target) => {
                 let name = target.name().as_str();
@@ -683,7 +656,7 @@ pub fn plan_playlists<'a>(
 /// Everything the report lists.
 pub struct Report<'a> {
     pub problems: Vec<Problem<'a>>,
-    pub playlists: Vec<Dropped>,
+    pub playlists: Vec<DroppedEntries>,
     pub issues: NameIssues,
 }
 
@@ -820,7 +793,7 @@ pub fn render_tsv(report: &Report) -> String {
     for d in report.playlists.iter().filter(|d| d.dropped() > 0) {
         rows.push(Row::of_playlist(
             "dropped-from-playlist",
-            d.describe(),
+            crate::words::dropped_description(d),
             &d.playlist,
         ));
     }
@@ -1175,7 +1148,7 @@ mod tests {
         let tallies = tally_playlists(&playlists, &results);
         assert_eq!(
             tallies[0],
-            Dropped {
+            DroppedEntries {
                 playlist: "set".into(),
                 total: 5,
                 written: 1,
@@ -1187,7 +1160,7 @@ mod tests {
         assert_eq!(tallies[1].dropped(), 0);
         assert_eq!(tallies[2].total, 0);
         assert_eq!(
-            tallies[0].describe(),
+            crate::words::dropped_description(&tallies[0]),
             "4 of 5 entries (2 unmatched, 1 ambiguous, 1 not in collection)"
         );
     }
@@ -1197,7 +1170,7 @@ mod tests {
         let rep = Report {
             problems: vec![],
             playlists: vec![
-                Dropped {
+                DroppedEntries {
                     playlist: "My\tSet".into(),
                     total: 12,
                     written: 9,
@@ -1205,7 +1178,7 @@ mod tests {
                     ambiguous: 1,
                     not_in_collection: 0,
                 },
-                Dropped {
+                DroppedEntries {
                     playlist: "clean".into(),
                     total: 3,
                     written: 3,
@@ -1259,7 +1232,7 @@ mod tests {
             issues.skipped,
             [SkippedPlaylist {
                 playlist: "///".into(),
-                reason: "name sanitizes to empty"
+                reason: "name sanitizes to empty".into()
             }]
         );
         assert_eq!(
@@ -1576,7 +1549,7 @@ mod tests {
         }
         let entries: usize = playlists.iter().map(|p| p.track_ids.len()).sum();
         let written: usize = tallies.iter().map(|t| t.written).sum();
-        let dropped: usize = tallies.iter().map(Dropped::dropped).sum();
+        let dropped: usize = tallies.iter().map(DroppedEntries::dropped).sum();
         assert_eq!(written + dropped, entries);
         assert_eq!(tallies[1].not_in_collection, 1);
     }

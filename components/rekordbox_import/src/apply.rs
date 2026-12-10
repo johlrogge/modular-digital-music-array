@@ -1,21 +1,21 @@
 //! The apply stage: everything after matching, for the collection of any input.
 
 use crate::energy::{Bases, EnergySync};
-use crate::enrich::{Enricher, GridChange, PlaylistTally};
+use crate::enrich::Enricher;
 use crate::precision::ImportInput;
-use crate::report::{self, who, Candidate, Problem};
+use crate::report::{self, track_ref, Candidate, Problem};
 use crate::stick;
+use crate::words;
 use crate::ImportError;
 use library_ipc_client::{ContentHash, TrackInfo};
 use library_search::TrackQuery;
-use playlist_import::{
-    format_write_outcome, write_playlist, LibraryTrackLookup, LookupError, SanitizedPlaylistName,
-};
+use playlist_import::{write_playlist, LibraryTrackLookup, LookupError, SanitizedPlaylistName};
+use rekordbox_import_report as data;
 use rekordbox_xml::RekordboxTrack;
 use std::io::Write;
 use track_matcher::{CandidateTrack, MatchResult};
 
-/// Say what the resolution decided, then apply the stick like any collection. The stick has
+/// Apply the stick like any collection, and say what the resolution decided. The stick has
 /// no exchange state: energy is merged against fresh bases (every base 0 stars) that are
 /// never loaded or saved (ADR-057 decision 6). The facts are written as the stick source
 /// of `writer_version`.
@@ -27,31 +27,72 @@ pub fn apply_resolved(
     enrich: bool,
     writer_version: &str,
     library: &mdma_client::LibraryBackend,
+    progress: &mut dyn FnMut(Progress),
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> Result<(), ImportError> {
-    for line in resolution.summary_lines() {
-        writeln!(out, "{line}")?;
-    }
-    for line in resolution.detail_lines() {
-        writeln!(err, "{line}")?;
-    }
     let energy = enrich.then(|| EnergySync::new(Bases::unrecorded(), options.dry_run));
     // The bases it gives back are dropped, not kept: nothing is remembered of a stick.
-    apply_import(
+    let mut run = import_collection(
         Collection {
             playlists,
             results: &resolution.results,
             input: ImportInput::stick(writer_version),
         },
+        Some(resolution.buckets()),
         options,
         library,
         energy,
-        out,
-        err,
-    )?;
-    Ok(())
+        &mut *progress,
+    );
+    done(progress);
+    // What the reader could not read was said before the import; it leads the report.
+    run.report
+        .warnings
+        .splice(0..0, resolution.warnings().iter().cloned());
+    run.finish(out, err).map(|_| ())
 }
+
+/// Where an import is, for a host that shows progress: `done` of `total` in a phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Progress {
+    pub phase: Phase,
+    pub done: usize,
+    pub total: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    /// Writing the playlists.
+    Playlists,
+    /// Enriching the matched tracks with their facts.
+    Facts,
+    /// The import is over and its lines are about to be printed: a host that shows a
+    /// progress line clears it now.
+    Done,
+}
+
+impl std::fmt::Display for Phase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Playlists => "playlists",
+            Self::Facts => "tracks",
+            Self::Done => "done",
+        })
+    }
+}
+
+/// The import is over: tell `progress`, before the lines are printed.
+fn done(progress: &mut dyn FnMut(Progress)) {
+    progress(Progress {
+        phase: Phase::Done,
+        done: 0,
+        total: 0,
+    });
+}
+
+/// For callers that show no progress.
+pub fn no_progress(_: Progress) {}
 
 /// The metadata ladder for one rekordbox track, as a matcher over the node's library.
 pub(crate) fn match_by_metadata(
@@ -138,19 +179,171 @@ pub struct Collection<'a> {
     pub input: ImportInput,
 }
 
+/// What an import did, as data, and what stopped it, if anything. The report is filled as far
+/// as the import got.
+pub struct ImportRun {
+    pub report: data::ImportReport,
+    /// The bases to keep (see [`apply_import`]).
+    pub bases: Option<Bases>,
+    error: Option<ImportError>,
+}
+
+impl ImportRun {
+    /// The lines of the report ([`words::render`]).
+    pub fn lines(&self) -> words::Lines {
+        words::render(&self.report)
+    }
+
+    /// Print what was done, and give the bases to keep, or the error that stopped the
+    /// import: that error comes before a failure to print.
+    pub fn finish(
+        self,
+        out: &mut impl Write,
+        err: &mut impl Write,
+    ) -> Result<Option<Bases>, ImportError> {
+        let printed = self.lines().print(out, err);
+        match self.error {
+            Some(error) => Err(error),
+            None => printed.map(|()| self.bases).map_err(ImportError::from),
+        }
+    }
+}
+
 /// Everything after matching: summary, report, playlists, enrichment and energy.
-/// Works on the collection of any input.
+/// Works on the collection of any input, and prints what it did.
 ///
 /// With `enrich` (the energy merge, from the loaded bases) the facts and the energy are
 /// written too, and the bases to keep are returned (none for a dry run, or without
-/// `enrich`). The report, summaries, warnings and per-fact lines go to `out` and `err`.
+/// `enrich`). The report, summaries, warnings and per-fact lines go to `out` and `err`,
+/// worded by [`words`] from the data [`import_collection`] returns.
 pub fn apply_import(
     collection: Collection<'_>,
     options: ImportOptions,
     library: &mdma_client::LibraryBackend,
     enrich: Option<EnergySync>,
+    progress: &mut dyn FnMut(Progress),
     out: &mut impl Write,
     err: &mut impl Write,
+) -> Result<Option<Bases>, ImportError> {
+    let run = import_collection(collection, None, options, library, enrich, &mut *progress);
+    done(progress);
+    run.finish(out, err)
+}
+
+/// [`apply_import`] without the printing: what was done (or, with `dry_run`, would be) as an
+/// [`data::ImportReport`]. `buckets` is how the input resolved its files, when it did.
+/// `progress` is told how far the import is, as it goes.
+pub fn import_collection(
+    collection: Collection<'_>,
+    buckets: Option<data::Buckets>,
+    options: ImportOptions,
+    library: &mdma_client::LibraryBackend,
+    enrich: Option<EnergySync>,
+    progress: &mut dyn FnMut(Progress),
+) -> ImportRun {
+    let mut report = data::ImportReport {
+        dry_run: options.dry_run,
+        buckets,
+        ..data::ImportReport::default()
+    };
+    let (bases, error) =
+        match import_into(&mut report, collection, options, library, enrich, progress) {
+            Ok(bases) => (bases, None),
+            Err(error) => (None, Some(error)),
+        };
+    ImportRun {
+        report,
+        bases,
+        error,
+    }
+}
+
+/// The problems of the match as the report states them (`words` decides which it says).
+fn problems_of(problems: &[Problem<'_>]) -> Vec<data::Problem> {
+    problems
+        .iter()
+        .map(|p| match p {
+            Problem::Unmatched { track, .. } => data::Problem::Unmatched {
+                track: track_ref(track),
+            },
+            Problem::Ambiguous {
+                track, candidates, ..
+            } => data::Problem::Ambiguous {
+                track: track_ref(track),
+                candidates: candidates
+                    .iter()
+                    .map(|c| c.hash.as_str().to_string())
+                    .collect(),
+            },
+            Problem::Weak {
+                track, candidate, ..
+            } => data::Problem::Weak {
+                track: track_ref(track),
+                reason: p.reason(),
+                library: candidate.hash.as_str().to_string(),
+            },
+            Problem::Shared {
+                track, candidate, ..
+            } => data::Problem::Shared {
+                track: track_ref(track),
+                reason: p.reason(),
+                library: candidate.hash.as_str().to_string(),
+            },
+            Problem::GridConflict { track, .. } => data::Problem::GridConflict {
+                track: track_ref(track),
+            },
+            Problem::VariableTempo { track, .. } => data::Problem::VariableTempo {
+                track: track_ref(track),
+                reason: p.reason(),
+            },
+        })
+        .collect()
+}
+
+/// Every matched hash as the library's own hash of that track, asked once per distinct hash.
+///
+/// A hash can be spelled in more than one way (a short hash, a hash the library merged into
+/// another); the library answers to all of them with the same track. Facts, grids, energy,
+/// the summary and the report must all see one identity per library track, so the match
+/// results are rewritten to the library's hash before anything is derived from them. A hash
+/// the library cannot answer for stays as it is.
+///
+/// **Invariant:** from here on, everything is decided once per library track (a grid, an
+/// energy, a dry-run plan), however many rekordbox tracks matched it.
+pub(crate) fn canonical_results<'a>(
+    results: &[(&'a RekordboxTrack, MatchResult)],
+    library: &mdma_client::LibraryBackend,
+) -> Vec<(&'a RekordboxTrack, MatchResult)> {
+    let mut known: std::collections::HashMap<ContentHash, ContentHash> = Default::default();
+    let mut canonical = |hash: &ContentHash| -> ContentHash {
+        known
+            .entry(hash.clone())
+            .or_insert_with(|| {
+                library
+                    .get_track(hash)
+                    .map_or_else(|_| hash.clone(), |track| track.content_hash)
+            })
+            .clone()
+    };
+    results
+        .iter()
+        .map(|(track, result)| {
+            let mut result = result.clone();
+            if let MatchResult::Definitive(hash, _) | MatchResult::Weak { hash, .. } = &mut result {
+                *hash = canonical(hash);
+            }
+            (*track, result)
+        })
+        .collect()
+}
+
+fn import_into(
+    doc: &mut data::ImportReport,
+    collection: Collection<'_>,
+    options: ImportOptions,
+    library: &mdma_client::LibraryBackend,
+    enrich: Option<EnergySync>,
+    progress: &mut dyn FnMut(Progress),
 ) -> Result<Option<Bases>, ImportError> {
     let Collection {
         playlists,
@@ -160,33 +353,32 @@ pub fn apply_import(
     let ImportOptions {
         playlist,
         all_playlists,
-        report,
+        report: report_path,
         dry_run,
     } = options;
 
+    let canonical = canonical_results(results, library);
+    let results = canonical.as_slice();
     let summary = report::summarize(results);
     debug_assert_eq!(summary.total(), results.len());
     // Definitive and weak matches both go into playlists and get enriched.
     let matched = report::matched(results);
-    writeln!(out, "Matched:   {:3} tracks", matched.len())?;
-    writeln!(
-        out,
-        "Ambiguous: {:3} tracks (need manual resolution)",
-        summary.ambiguous
-    )?;
-    writeln!(out, "Unmatched: {:3} tracks", summary.unmatched)?;
-    writeln!(
-        out,
-        "{} variable tempos, {} grid conflicts (no grid imported for those)",
-        summary.variable_tempos, summary.grid_conflicts
-    )?;
+    doc.matches = data::MatchCounts {
+        matched: matched.len(),
+        ambiguous: summary.ambiguous,
+        unmatched: summary.unmatched,
+        weak: summary.weak,
+        shared: summary.shared,
+        variable_tempos: summary.variable_tempos,
+        grid_conflicts: summary.grid_conflicts,
+    };
     // The grid per library track: decided once, from all its rekordbox copies.
     let grid_choices = report::grid_choices(results);
 
     // The report rows, from the same match results. The candidates' details are
     // only fetched for a report: they are not needed otherwise.
     let problems = report::problems(results, |hash| {
-        if report.is_none() {
+        if report_path.is_none() {
             return Candidate::bare(hash.clone());
         }
         match library.get_track(hash) {
@@ -199,10 +391,11 @@ pub fn apply_import(
         .flat_map(|p| p.candidates())
         .filter(|c| c.lookup_failed())
         .count();
+    doc.problems = problems_of(&problems);
     // What `--all-playlists` would do with the playlists: written below, and the
     // source of the name problems in the report.
     let mut plan = report::plan_playlists(playlists, results, playlist.as_ref().map(|p| p.name()));
-    let covers_playlists = all_playlists || report.is_some();
+    let covers_playlists = all_playlists || report_path.is_some();
     let report_data = report::Report {
         problems,
         // What each playlist loses; the report covers every playlist of the collection.
@@ -219,7 +412,7 @@ pub fn apply_import(
         },
     };
 
-    if let Some(report_path) = &report {
+    if let Some(report_path) = &report_path {
         // Written with --dry-run too: it is a report, not a change to the library.
         std::fs::write(report_path, report::render_tsv(&report_data)).map_err(|error| {
             ImportError::Report {
@@ -227,204 +420,106 @@ pub fn apply_import(
                 error,
             }
         })?;
-        writeln!(
-            out,
-            "{} unmatched, {} ambiguous, {} weak, {} shared, \
-             {} variable tempos, {} grid conflicts \u{2192} report written to {}",
-            summary.unmatched,
-            summary.ambiguous,
-            summary.weak,
-            summary.shared,
-            summary.variable_tempos,
-            summary.grid_conflicts,
-            report_path.display()
-        )?;
-        if lookup_failures > 0 {
-            writeln!(
-                err,
-                "{lookup_failures} candidate lookup(s) failed; marked `<lookup failed: ..>` in the report"
-            )?;
-        }
-    } else {
-        // Print unmatched tracks to stderr
-        let unmatched: Vec<&RekordboxTrack> = report_data
-            .problems
-            .iter()
-            .filter_map(|p| match p {
-                Problem::Unmatched { track, .. } => Some(*track),
-                _ => None,
-            })
-            .collect();
-        if !unmatched.is_empty() {
-            writeln!(err)?;
-            writeln!(err, "Unmatched tracks:")?;
-            for t in &unmatched {
-                let location = report::location_path(t);
-                let filename = std::path::Path::new(&location)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(&location);
-                writeln!(err, "  {} ({})", who(t), filename)?;
-            }
-        }
-
-        // Print ambiguous tracks to stderr
-        let ambiguous: Vec<(&RekordboxTrack, &[Candidate])> = report_data
-            .problems
-            .iter()
-            .filter_map(|p| match p {
-                Problem::Ambiguous {
-                    track, candidates, ..
-                } => Some((*track, candidates.as_slice())),
-                _ => None,
-            })
-            .collect();
-        if !ambiguous.is_empty() {
-            writeln!(err)?;
-            writeln!(err, "Ambiguous tracks (multiple candidates):")?;
-            for (t, candidates) in &ambiguous {
-                writeln!(err, "  {}", who(t))?;
-                for c in candidates.iter().take(3) {
-                    let h = c.hash.as_str();
-                    writeln!(err, "    candidate: {}", h.get(..16).unwrap_or(h))?;
-                }
-            }
-        }
-        if summary.weak + summary.shared > 0 {
-            writeln!(err)?;
-            writeln!(
-                err,
-                "{} weak (duration differs) and {} shared (several tracks, one library track) \
-                 matches are not listed; use --report to see them",
-                summary.weak, summary.shared
-            )?;
-        }
-        // Grid conflicts change what the import writes, so they are listed.
-        let conflicts: Vec<&Problem> = report_data
-            .problems
-            .iter()
-            .filter(|p| matches!(p, Problem::GridConflict { .. }))
-            .collect();
-        if !conflicts.is_empty() {
-            writeln!(err)?;
-            writeln!(err, "Grid conflicts (copies disagree; no grid imported):")?;
-            for p in conflicts {
-                writeln!(err, "  {}", who(p.track()))?;
-            }
-        }
+        doc.tsv = Some(data::TsvReport {
+            path: report_path.display().to_string(),
+            lookup_failures,
+        });
     }
 
-    let losing: Vec<_> = report_data
+    doc.playlists.dropped = report_data
         .playlists
         .iter()
         .filter(|d| d.dropped() > 0)
+        .cloned()
         .collect();
-    if !losing.is_empty() {
-        writeln!(err)?;
-        writeln!(
-            err,
-            "Playlist entries dropped (track unmatched, ambiguous or not in the collection):"
-        )?;
-        for d in losing {
-            writeln!(err, "  {}: {}", d.playlist, d.describe())?;
-        }
-    }
-    for c in report_data
-        .issues
-        .collisions
-        .iter()
-        .filter(|_| all_playlists)
-    {
-        writeln!(
-            err,
-            "Playlists {} all become '{}'; each replaces the one before",
-            c.playlists
-                .iter()
-                .map(|p| format!("'{p}'"))
-                .collect::<Vec<_>>()
-                .join(", "),
-            c.name
-        )?;
+    if all_playlists {
+        doc.playlists.collisions = report_data.issues.collisions.clone();
     }
 
-    let mut playlists_done = PlaylistTally::default();
+    let mut playlists_done = data::PlaylistTally::default();
     let wrote_playlists = playlist.is_some() || all_playlists;
 
     // Create --playlist if requested
     if let Some(arg) = playlist {
         if let Some(note) = arg.change_note() {
-            writeln!(err, "{note}")?;
+            doc.warnings.push(data::Warning {
+                track: None,
+                kind: data::WarningKind::PlaylistNameChanged { note },
+            });
         }
         let name = arg.name();
-        let sanitized = name.as_str();
         let hashes: Vec<ContentHash> = matched.iter().map(|(_, h)| h.clone()).collect();
+        let mut change = data::PlaylistChange {
+            name: name.as_str().to_string(),
+            from: None,
+            tracks: hashes.len(),
+            replaces: None,
+            dropped: 0,
+        };
 
-        if dry_run {
-            writeln!(
-                out,
-                "[dry-run] Would create playlist '{}' with {} tracks",
-                sanitized,
-                hashes.len()
-            )?;
-            playlists_done.written += 1;
-        } else {
+        if !dry_run {
             let created = write_playlist(library, name, &hashes).map_err(ImportError::Playlist)?;
-            writeln!(
-                out,
-                "{}",
-                format_write_outcome(sanitized, hashes.len(), created)
-            )?;
-            playlists_done.written += 1;
+            change.replaces = Some(!created);
             playlists_done.replaced += usize::from(!created);
         }
+        playlists_done.written += 1;
+        doc.playlists.changes.push(change);
     }
 
     // Create --all-playlists
     if all_playlists {
         for rb_playlist in &plan.nothing_matched {
-            writeln!(
-                err,
-                "Skipping playlist '{}': no matched tracks",
-                rb_playlist.name
-            )?;
+            doc.playlists.skipped.push(data::SkippedPlaylist {
+                playlist: rb_playlist.name.clone(),
+                reason: "no matched tracks".to_string(),
+            });
             playlists_done.skipped += 1;
         }
         for skipped in &report_data.issues.skipped {
-            writeln!(
-                err,
-                "Skipping playlist '{}': {}",
-                skipped.playlist, skipped.reason
-            )?;
+            doc.playlists.skipped.push(skipped.clone());
             playlists_done.skipped += 1;
         }
-        for planned in &plan.writes {
+        for (done, planned) in plan.writes.iter().enumerate() {
+            progress(Progress {
+                phase: Phase::Playlists,
+                done,
+                total: plan.writes.len(),
+            });
             let rb_playlist = planned.source;
             let target = &planned.target;
             let resolved = &planned.hashes;
-            let sanitized = target.name().as_str();
+            let dropped = playlists
+                .iter()
+                .position(|p| std::ptr::eq(p, rb_playlist))
+                .and_then(|at| report_data.playlists.get(at))
+                .map_or(0, |d| d.dropped());
+            let mut change = data::PlaylistChange {
+                name: target.name().as_str().to_string(),
+                from: Some(rb_playlist.name.clone()),
+                tracks: resolved.len(),
+                replaces: None,
+                dropped,
+            };
 
             if dry_run {
-                writeln!(
-                    out,
-                    "[dry-run] Would create playlist '{}' (from '{}') with {} tracks",
-                    sanitized,
-                    rb_playlist.name,
-                    resolved.len()
-                )?;
                 playlists_done.written += 1;
+                doc.playlists.changes.push(change);
             } else {
                 match write_playlist(library, target.name(), resolved) {
                     Ok(created) => {
-                        writeln!(
-                            out,
-                            "{}",
-                            format_write_outcome(sanitized, resolved.len(), created)
-                        )?;
+                        change.replaces = Some(!created);
                         playlists_done.written += 1;
                         playlists_done.replaced += usize::from(!created);
+                        doc.playlists.changes.push(change);
                     }
                     Err(e) => {
-                        writeln!(err, "Failed to write playlist '{}': {}", sanitized, e)?;
+                        doc.warnings.push(data::Warning {
+                            track: None,
+                            kind: data::WarningKind::PlaylistWriteFailed {
+                                playlist: change.name,
+                                error: e.to_string(),
+                            },
+                        });
                         playlists_done.failed += 1;
                     }
                 }
@@ -432,45 +527,36 @@ pub fn apply_import(
         }
     }
     if wrote_playlists {
-        writeln!(out, "{}", playlists_done.summary(dry_run))?;
+        doc.playlists.tally = Some(playlists_done);
     }
 
     // Enrich BPM/Key facts
     let mut bases = None;
     if let Some(mut energy) = enrich {
-        let report = {
-            let enricher = Enricher::new(library, input, dry_run, &mut *out, &mut *err);
-            enricher.matched(&matched, &grid_choices, Some(&mut energy))
-        };
+        let enriched = Enricher::new(library, input, dry_run).matched(
+            &matched,
+            &grid_choices,
+            Some(&mut energy),
+            &mut |done, total| {
+                progress(Progress {
+                    phase: Phase::Facts,
+                    done,
+                    total,
+                })
+            },
+        );
+        doc.changes.extend(enriched.changes.iter().cloned());
+        doc.warnings.extend(enriched.warnings.iter().cloned());
 
-        // What was written (or, with --dry-run, would be), per kind of fact.
-        writeln!(out, "{}", report.summary(dry_run))?;
-        let grid_conflicts: Vec<&GridChange> = report
-            .grid_changes
-            .iter()
-            .filter(|c| c.is_conflict())
-            .collect();
-        if !grid_conflicts.is_empty() {
-            writeln!(err)?;
-            writeln!(err, "Grid conflicts (rekordbox taken):")?;
-            for conflict in grid_conflicts {
-                writeln!(err, "{}", conflict.line())?;
-            }
-        }
-
-        // Rating ↔ energy (ADR-034): stdout gets the summary, stderr the conflicts.
-        let (report, to_save) = energy.finish();
-        for line in &report.would {
-            writeln!(out, "[dry-run] {line}")?;
-        }
-        writeln!(out, "{}", report.summary(dry_run))?;
-        if !report.conflicts.is_empty() {
-            writeln!(err)?;
-            writeln!(err, "Energy conflicts (kept MDMA):")?;
-            for conflict in &report.conflicts {
-                writeln!(err, "{}", conflict.line())?;
-            }
-        }
+        // Rating and energy (ADR-034): the merge's own report.
+        let (merged, to_save) = energy.finish();
+        doc.facts = Some(data::FactTallies {
+            energy: merged.tally,
+            ..enriched.facts
+        });
+        doc.changes.extend(merged.changes);
+        doc.warnings.extend(merged.warnings);
+        doc.energy_conflicts = merged.conflicts;
         bases = to_save;
     }
 
@@ -482,15 +568,11 @@ pub fn apply_import(
 #[cfg(test)]
 mod enrich_tests {
     use super::*;
-    use crate::enrich::{EnrichReport, Tally};
-    use crate::grid::GridCase;
+    use crate::enrich::EnrichReport;
     use crate::precision::Precision;
-    use library_ipc_client::{
-        rekordbox_source, CueInfo, LibraryRequest, LibraryResponse, ProtocolError,
-    };
+    use crate::test_support::FakeLibrary;
+    use library_ipc_client::{rekordbox_source, LibraryRequest};
     use library_ipc_client::{Bpm, FactSource};
-    use mdma_client::test_support::{serve, track};
-    use mdma_client::LibraryBackend;
     use music_facts::{BeatGrid, CueKind, GridMethod, MusicValue};
     use pretty_assertions::assert_eq;
     use rekordbox_roundtrip::Stars;
@@ -498,129 +580,20 @@ mod enrich_tests {
     use rekordbox_xml::xml::TempoSet;
     use rstest::rstest;
     use std::collections::HashMap;
-    use std::sync::{Arc, Mutex};
     use track_matcher::MatchConfidence;
 
     fn hash() -> ContentHash {
         ContentHash::new(format!("sha256:{}", "a".repeat(64)))
     }
 
-    /// Projects what was written the way the library does: the last BPM, key, grid and
-    /// energy, every distinct cue.
-    fn project(facts: &[MusicValue]) -> TrackInfo {
-        let mut t = track(hash().as_str());
-        for fact in facts {
-            match fact.clone() {
-                MusicValue::Bpm(b) => t.bpm = Some(b),
-                MusicValue::Key(k) => t.key = Some(k),
-                MusicValue::BeatGrid(grid) => t.beat_grid = Some(grid),
-                MusicValue::Energy(energy) => t.energy = Some(energy),
-                MusicValue::MemoryCue {
-                    position_ms,
-                    kind,
-                    label,
-                    index,
-                } => {
-                    let cue = CueInfo {
-                        position_ms,
-                        kind,
-                        label,
-                        index,
-                    };
-                    if !t.memory_cues.contains(&cue) {
-                        t.memory_cues.push(cue);
-                    }
-                }
-                _ => {}
-            }
-        }
-        t
-    }
-
-    /// The value of a fact the fake library was sent: rekordbox writes known values only.
-    fn known(fact: library_ipc_client::OpenMusicValue) -> MusicValue {
-        match fact {
-            library_ipc_client::OpenMusicValue::Known(value) => value,
-            other => panic!("rekordbox wrote a fact this build does not know: {other:?}"),
-        }
-    }
-
-    type Stored = Arc<Mutex<HashMap<String, Vec<MusicValue>>>>;
-
-    struct FakeLibrary {
-        backend: LibraryBackend,
-        /// Every write and retract the library was sent.
-        writes: Arc<Mutex<Vec<LibraryRequest>>>,
-        /// The facts the library holds now: a retract removes a fact equal to the
-        /// value it names, as the real store does.
-        stored: Stored,
-    }
-
+    /// The import-specific helpers of the shared fake library.
     impl FakeLibrary {
-        fn new() -> Self {
-            let stored: Stored = Arc::new(Mutex::new(HashMap::new()));
-            let facts = stored.clone();
-            let writes = Arc::new(Mutex::new(Vec::new()));
-            let log = writes.clone();
-            let address = nng_transport::unique_inproc("rekordbox-library");
-            serve(&address, move |request| {
-                let request: LibraryRequest = serde_json::from_slice(request).expect("a request");
-                let mut facts = facts.lock().unwrap();
-                let response = match request.clone() {
-                    LibraryRequest::GetTrack { hash } => LibraryResponse::Track(Box::new(project(
-                        facts.get(hash.as_str()).map_or(&[][..], Vec::as_slice),
-                    ))),
-                    LibraryRequest::WriteFact { hash, fact, .. } => {
-                        let fact = known(fact);
-                        log.lock().unwrap().push(request);
-                        facts
-                            .entry(hash.as_str().to_owned())
-                            .or_default()
-                            .push(fact);
-                        LibraryResponse::FactWritten
-                    }
-                    LibraryRequest::RetractFact { hash, fact, .. } => {
-                        let fact = known(fact);
-                        log.lock().unwrap().push(request);
-                        let stored = facts.entry(hash.as_str().to_owned()).or_default();
-                        match stored.iter().position(|f| *f == fact) {
-                            Some(at) => {
-                                stored.remove(at);
-                                LibraryResponse::FactRetracted
-                            }
-                            None => LibraryResponse::NothingToRetract,
-                        }
-                    }
-                    other => LibraryResponse::Error(ProtocolError::Internal {
-                        message: format!("unexpected {other:?}"),
-                    }),
-                };
-                serde_json::to_vec(&response).expect("a response")
-            });
-            Self {
-                backend: LibraryBackend::connect_direct(&address).expect("connect"),
-                writes,
-                stored,
-            }
-        }
-
-        fn writes(&self) -> usize {
-            self.writes.lock().unwrap().len()
-        }
-
         /// The beat-grid facts the library holds for the test track.
         fn stored_grids(&self) -> Vec<MusicValue> {
-            self.stored
-                .lock()
-                .unwrap()
-                .get(hash().as_str())
-                .map_or_else(Vec::new, |facts| {
-                    facts
-                        .iter()
-                        .filter(|f| matches!(f, MusicValue::BeatGrid { .. }))
-                        .cloned()
-                        .collect()
-                })
+            self.facts_of(&hash())
+                .into_iter()
+                .filter(|f| matches!(f, MusicValue::BeatGrid { .. }))
+                .collect()
         }
 
         /// The XML input: its source and its precision.
@@ -630,9 +603,7 @@ mod enrich_tests {
 
         /// Every source the library was sent a write or retract as, in order.
         fn sources(&self) -> Vec<FactSource> {
-            self.writes
-                .lock()
-                .unwrap()
+            self.writes()
                 .iter()
                 .map(|request| match request {
                     LibraryRequest::WriteFact { source, .. }
@@ -650,52 +621,88 @@ mod enrich_tests {
             dry_run: bool,
             input: ImportInput,
         ) -> EnrichReport {
-            self.enrich_to(
-                tracks,
-                dry_run,
-                input,
-                &mut std::io::sink(),
-                &mut std::io::sink(),
-            )
+            let hashes = vec![hash(); tracks.len()];
+            self.enrich_hashes(tracks, &hashes, dry_run, input)
         }
 
-        /// What an XML import of `tracks` writes to `err`.
-        fn err_of(&self, tracks: &[RekordboxTrack]) -> String {
-            let mut err = Vec::new();
-            self.enrich_to(
-                tracks,
-                false,
-                ImportInput::xml(env!("CARGO_PKG_VERSION")),
-                &mut std::io::sink(),
-                &mut err,
-            );
-            String::from_utf8(err).expect("utf-8")
-        }
-
-        fn enrich_to(
+        /// `enrich_from` for tracks matched to the given library hashes, one each.
+        fn enrich_hashes(
             &self,
             tracks: &[RekordboxTrack],
+            hashes: &[ContentHash],
             dry_run: bool,
             input: ImportInput,
-            out: &mut dyn std::io::Write,
-            err: &mut dyn std::io::Write,
         ) -> EnrichReport {
-            let results: Vec<(&RekordboxTrack, track_matcher::MatchResult)> = tracks
+            self.enrich_with(tracks, hashes, dry_run, input, None)
+        }
+
+        /// `enrich_hashes` that merges the ratings too, with `energy`.
+        fn enrich_with(
+            &self,
+            tracks: &[RekordboxTrack],
+            hashes: &[ContentHash],
+            dry_run: bool,
+            input: ImportInput,
+            energy: Option<&mut EnergySync>,
+        ) -> EnrichReport {
+            let raw: Vec<(&RekordboxTrack, track_matcher::MatchResult)> = tracks
                 .iter()
-                .map(|t| {
+                .zip(hashes)
+                .map(|(t, h)| {
                     (
                         t,
                         track_matcher::MatchResult::Definitive(
-                            hash(),
+                            h.clone(),
                             MatchConfidence::ArtistTitleDuration,
                         ),
                     )
                 })
                 .collect();
+            // As the import does, before anything is derived from the results.
+            let results = canonical_results(&raw, &self.backend);
             let matched = report::matched(&results);
             let choices = report::grid_choices(&results);
-            Enricher::new(&self.backend, input, dry_run, out, err).matched(&matched, &choices, None)
+            Enricher::new(&self.backend, input, dry_run).matched(
+                &matched,
+                &choices,
+                energy,
+                &mut |_, _| {},
+            )
         }
+
+        /// What the energy merge of an XML import of `tracks` (matched to `hashes`) does.
+        fn energy_of(
+            &self,
+            tracks: &[RekordboxTrack],
+            hashes: &[ContentHash],
+            dry_run: bool,
+        ) -> crate::EnergyReport {
+            let mut energy = fresh_energy(dry_run);
+            self.enrich_with(
+                tracks,
+                hashes,
+                dry_run,
+                ImportInput::xml(env!("CARGO_PKG_VERSION")),
+                Some(&mut energy),
+            );
+            energy.finish().0
+        }
+    }
+
+    /// The lines the grid changes of a report are listed as.
+    fn grid_lines(report: &EnrichReport) -> Vec<String> {
+        report.grid_changes().filter_map(words::grid_line).collect()
+    }
+
+    /// The lines of stdout an enrichment `report` is worded as.
+    fn said(report: &EnrichReport, dry_run: bool) -> words::Lines {
+        words::render(&data::ImportReport {
+            dry_run,
+            facts: Some(report.facts),
+            changes: report.changes.clone(),
+            warnings: report.warnings.clone(),
+            ..data::ImportReport::default()
+        })
     }
 
     fn rb(artist: &str, first_beat_ms: u32) -> RekordboxTrack {
@@ -721,6 +728,8 @@ mod enrich_tests {
         }
     }
 
+    type Tally = data::FactTally;
+
     fn tally(applied: usize, unchanged: usize) -> Tally {
         Tally {
             applied,
@@ -734,21 +743,24 @@ mod enrich_tests {
         let lib = FakeLibrary::new();
         let report = lib.enrich(&[rb("Someone", 500)], false);
         assert_eq!(
-            report,
-            EnrichReport {
-                bpm: tally(1, 0),
-                key: tally(1, 0),
-                beat_grid: tally(1, 0),
-                memory_cues: tally(1, 0),
-                grid_changes: vec![GridChange {
-                    case: GridCase::New,
-                    line: "Someone - Sunrise: no grid \u{2192} first beat 500 ms, 128.00 bpm, \
-                           4/bar (no grid in MDMA)"
-                        .to_string()
-                }],
-            }
+            (
+                report.facts.bpm,
+                report.facts.key,
+                report.facts.beat_grid,
+                report.facts.cues
+            ),
+            (tally(1, 0), tally(1, 0), tally(1, 0), tally(1, 0))
         );
-        assert_eq!(report.applied(), lib.writes());
+        assert_eq!(
+            grid_lines(&report),
+            vec![
+                "Someone - Sunrise: no grid \u{2192} first beat 500 ms, 128.00 bpm, 4/bar (no \
+                 grid in MDMA)"
+                    .to_string()
+            ]
+        );
+        assert_eq!(report.changes.len(), report.applied(), "one line per write");
+        assert_eq!(report.applied(), lib.write_count());
     }
 
     /// A rekordbox grid at 0.000 replaces MDMA's 156 ms grid, and the report lists it.
@@ -756,21 +768,20 @@ mod enrich_tests {
     fn a_grid_at_zero_replaces_mdmas_and_the_report_lists_the_change() {
         let lib = FakeLibrary::new();
         lib.enrich(&[rb("Someone", 156)], false);
-        let before = lib.writes();
+        let before = lib.write_count();
 
         let report = lib.enrich(&[rb("Someone", 0)], false);
-        assert_eq!(report.beat_grid, tally(1, 0));
-        assert_eq!(lib.writes() - before, 2, "one retract, one write");
+        assert_eq!(report.facts.beat_grid, tally(1, 0));
+        assert_eq!(lib.write_count() - before, 2, "one retract, one write");
         assert_eq!(
-            report.grid_changes,
-            vec![GridChange {
-                case: GridCase::NoEarlierImport,
-                line: "Someone - Sunrise: first beat 156 ms, 128.00 bpm, 4/bar \u{2192} first \
-                       beat 0 ms, 128.00 bpm, 4/bar (rekordbox is the source of truth)"
+            grid_lines(&report),
+            vec![
+                "Someone - Sunrise: first beat 156 ms, 128.00 bpm, 4/bar \u{2192} first beat 0 \
+                 ms, 128.00 bpm, 4/bar (rekordbox is the source of truth)"
                     .to_string()
-            }]
+            ]
         );
-        let summary = report.summary(false);
+        let summary = said(&report, false).out.join("\n");
         assert!(
             summary.contains("    grid: Someone - Sunrise: first beat 156 ms"),
             "{summary}"
@@ -778,8 +789,8 @@ mod enrich_tests {
 
         // The same XML again: equal grid, nothing written, nothing listed.
         let again = lib.enrich(&[rb("Someone", 0)], false);
-        assert_eq!(again.beat_grid, tally(0, 1));
-        assert!(again.grid_changes.is_empty());
+        assert_eq!(again.facts.beat_grid, tally(0, 1));
+        assert_eq!(again.grid_changes().count(), 0);
     }
 
     #[test]
@@ -787,12 +798,13 @@ mod enrich_tests {
         let mut track = rb("Someone", 500);
         track.tonality = Some("H#m".to_string());
         let lib = FakeLibrary::new();
-        let err = lib.err_of(&[track.clone()]);
+        let report = lib.enrich(&[track], false);
+        let err = said(&report, false).err;
         assert!(
-            err.contains("Someone - Sunrise: key \"H#m\" not understood"),
-            "{err}"
+            err.contains(&"Someone - Sunrise: key \"H#m\" not understood".to_string()),
+            "{err:?}"
         );
-        assert_eq!(lib.enrich(&[track], false).key.failed, 1);
+        assert_eq!(report.facts.key.failed, 1);
     }
 
     #[test]
@@ -800,7 +812,7 @@ mod enrich_tests {
         let lib = FakeLibrary::new();
         lib.enrich(&[rb("Someone", 156)], false);
         let report = lib.enrich(&[rb("Someone", 0)], true);
-        assert_eq!(report.grid_changes.len(), 1);
+        assert_eq!(report.grid_changes().count(), 1);
     }
 
     #[test]
@@ -808,19 +820,22 @@ mod enrich_tests {
         let lib = FakeLibrary::new();
         let tracks = [rb("Someone", 500)];
         lib.enrich(&tracks, false);
-        let written = lib.writes();
+        let written = lib.write_count();
 
         let again = lib.enrich(&tracks, false);
-        assert_eq!(lib.writes(), written, "no fact is written twice");
+        assert_eq!(lib.write_count(), written, "no fact is written twice");
         assert_eq!(again.applied(), 0);
         assert_eq!(
             again,
             EnrichReport {
-                bpm: tally(0, 1),
-                key: tally(0, 1),
-                beat_grid: tally(0, 1),
-                memory_cues: tally(0, 1),
-                grid_changes: vec![],
+                facts: data::FactTallies {
+                    bpm: tally(0, 1),
+                    key: tally(0, 1),
+                    beat_grid: tally(0, 1),
+                    cues: tally(0, 1),
+                    ..data::FactTallies::default()
+                },
+                ..EnrichReport::default()
             }
         );
     }
@@ -842,7 +857,7 @@ mod enrich_tests {
     fn cue_writes_of_second(first: &str, second: &str) -> usize {
         let lib = FakeLibrary::new();
         lib.enrich(&[rb_cue(first)], false);
-        lib.enrich(&[rb_cue(second)], false).memory_cues.applied
+        lib.enrich(&[rb_cue(second)], false).facts.cues.applied
     }
 
     #[test]
@@ -864,20 +879,20 @@ mod enrich_tests {
     fn copies_of_one_track_write_each_fact_once() {
         let lib = FakeLibrary::new();
         let report = lib.enrich(&[rb("Someone", 500), rb("Someone", 500)], false);
-        assert_eq!(report.applied(), lib.writes());
+        assert_eq!(report.applied(), lib.write_count());
         assert_eq!(report.applied(), 4);
-        assert_eq!(report.bpm, tally(1, 1));
+        assert_eq!(report.facts.bpm, tally(1, 1));
     }
 
     #[test]
     fn a_changed_grid_retracts_the_old_one_and_counts_one_applied() {
         let lib = FakeLibrary::new();
         lib.enrich(&[rb("Someone", 500)], false);
-        let before = lib.writes();
+        let before = lib.write_count();
         let report = lib.enrich(&[rb("Someone", 750)], false);
-        assert_eq!(report.beat_grid, tally(1, 0));
+        assert_eq!(report.facts.beat_grid, tally(1, 0));
         assert_eq!(report.applied(), 1);
-        assert_eq!(lib.writes() - before, 2, "one retract, one write");
+        assert_eq!(lib.write_count() - before, 2, "one retract, one write");
     }
 
     #[test]
@@ -885,32 +900,35 @@ mod enrich_tests {
         let lib = FakeLibrary::new();
         let report = lib.enrich(&[rb("Someone", 500), rb("Someone", 750)], false);
         assert_eq!(
-            report.beat_grid,
+            report.facts.beat_grid,
             Tally {
                 kept_local: 1,
                 ..Tally::default()
             }
         );
-        assert_eq!(report.applied(), lib.writes());
+        assert_eq!(report.applied(), lib.write_count());
     }
 
     #[test]
     fn a_dry_run_writes_nothing_and_says_what_it_would_apply() {
         let lib = FakeLibrary::new();
         let report = lib.enrich(&[rb("Someone", 500)], true);
-        assert_eq!(lib.writes(), 0);
+        assert_eq!(lib.write_count(), 0);
         assert_eq!(report.applied(), 4);
-        assert!(report.summary(true).contains("would apply 1"));
+        assert!(said(&report, true)
+            .out
+            .iter()
+            .any(|line| line.contains("would apply 1")));
     }
 
     #[test]
     fn a_dry_run_counts_each_fact_of_duplicate_copies_once() {
         let lib = FakeLibrary::new();
         let report = lib.enrich(&[rb("Someone", 500), rb("Someone", 500)], true);
-        assert_eq!(lib.writes(), 0);
+        assert_eq!(lib.write_count(), 0);
         assert_eq!(report.applied(), 4, "what the real import would write");
-        assert_eq!(report.bpm, tally(1, 1));
-        assert_eq!(report.memory_cues, tally(1, 1));
+        assert_eq!(report.facts.bpm, tally(1, 1));
+        assert_eq!(report.facts.cues, tally(1, 1));
         assert_eq!(
             report.applied(),
             {
@@ -922,20 +940,234 @@ mod enrich_tests {
         );
     }
 
+    // ── #204: the counts and the change lines agree, dry run and real ────────────
+
+    /// The grid change lines of a report, and how many grid writes it counts.
+    fn grid_lines_and_count(report: &EnrichReport) -> (usize, usize) {
+        (
+            report.grid_changes().count(),
+            report.facts.beat_grid.applied,
+        )
+    }
+
+    /// A rekordbox track whose second TEMPO anchor is off the first one's grid: a
+    /// variable tempo, whose first-anchor grid at `first_beat_ms` is only a truncation.
+    fn rb_variable(first_beat_ms: u32) -> RekordboxTrack {
+        let mut track = rb("Someone", first_beat_ms);
+        let first =
+            rekordbox_roundtrip::tempo_from_grid(first_beat_ms, Bpm::from_f32(128.0).unwrap(), 4);
+        let mut second = first.clone();
+        second.inizio_seconds += 60.1;
+        track.tempo = TempoSet::new(vec![first, second]);
+        track
+    }
+
+    fn truncation(first_beat_ms: u32) -> MusicValue {
+        grid_with(first_beat_ms, None)
+    }
+
+    /// Two rekordbox tracks matched to one library track by two spellings of its hash
+    /// are one grid write, and the dry run counts and lists it once, as the real run does.
+    #[test]
+    fn a_library_track_met_by_two_hashes_is_written_and_listed_once_in_a_dry_run() {
+        let tracks = [rb("Kohra", 500), rb("Kohra", 500)];
+        let spellings = [hash(), hash_b()];
+        let run = |dry_run| {
+            let lib = FakeLibrary::new();
+            lib.alias(&hash_b(), &hash());
+            let report = lib.enrich_hashes(
+                &tracks,
+                &spellings,
+                dry_run,
+                ImportInput::xml(env!("CARGO_PKG_VERSION")),
+            );
+            (grid_lines_and_count(&report), report.applied())
+        };
+        let (dry, real) = (run(true), run(false));
+        assert_eq!(real.0, (1, 1), "the real run writes and lists it once");
+        assert_eq!(dry, real, "the dry run predicts the real run");
+    }
+
+    /// A truncation grid that another source asserted cannot be retracted by the
+    /// import: it is not a write, in a real run or in a dry run, however often it runs.
+    #[test]
+    fn a_truncation_grid_of_another_source_is_never_counted_as_applied() {
+        let lib = FakeLibrary::new();
+        lib.seed(
+            &hash(),
+            truncation(500),
+            library_ipc_client::user_fact_source("0"),
+        );
+        let tracks = [rb_variable(500)];
+
+        for _ in 0..2 {
+            let real = lib.enrich(&tracks, false);
+            assert_eq!(
+                real.facts.beat_grid,
+                tally(0, 1),
+                "the retract finds nothing"
+            );
+        }
+        let dry = lib.enrich(&tracks, true);
+        assert_eq!(
+            grid_lines_and_count(&dry).1,
+            0,
+            "a dry run cannot tell whose grid it is: it counts no write"
+        );
+        assert_eq!(
+            (
+                dry.facts.beat_grid.unknown_source,
+                grid_lines_and_count(&dry).0
+            ),
+            (1, 1),
+            "it lists the retract as conditional, and counts it as unknown"
+        );
+        assert_eq!(lib.stored_grids(), vec![truncation(500)]);
+    }
+
+    /// A stored grid with a method was written by a rekordbox import (both inputs write as
+    /// the rekordbox source), so a retract finds it: the dry run counts and lists it, as the
+    /// real run does.
+    #[test]
+    fn a_truncation_grid_with_a_method_is_a_certain_retract_in_a_dry_run() {
+        let tracks = [rb_variable(500)];
+        let run = |dry_run| {
+            let lib = FakeLibrary::new();
+            lib.seed(
+                &hash(),
+                grid_with(500, Some(GridMethod::RekordboxXml)),
+                rekordbox_source("any"),
+            );
+            grid_lines_and_count(&lib.enrich(&tracks, dry_run))
+        };
+        assert_eq!(run(true), (1, 1));
+        assert_eq!(run(false), (1, 1));
+    }
+
+    /// Two spellings of one library track, whose rekordbox copies disagree on the grid:
+    /// one conflict, nothing written, in a dry run as in a real run.
+    #[test]
+    fn spellings_of_one_track_with_disagreeing_grids_are_one_conflict() {
+        let tracks = [rb("Kohra", 500), rb("Kohra", 750)];
+        let spellings = [hash(), hash_b()];
+        for dry_run in [true, false] {
+            let lib = FakeLibrary::new();
+            lib.alias(&hash_b(), &hash());
+            let report = lib.enrich_hashes(
+                &tracks,
+                &spellings,
+                dry_run,
+                ImportInput::xml(env!("CARGO_PKG_VERSION")),
+            );
+            assert_eq!(report.facts.beat_grid.kept_local, 1, "dry_run {dry_run}");
+            assert_eq!(report.facts.beat_grid.applied, 0);
+            let conflicts = report
+                .changes
+                .iter()
+                .filter(|c| c.action() == data::ChangeAction::Conflict)
+                .count();
+            assert_eq!(conflicts, 1);
+            assert_eq!(lib.stored_grids(), vec![]);
+        }
+    }
+
+    /// No `grid:` line is listed twice, whatever mix of spellings and copies matched a track.
+    #[test]
+    fn no_grid_line_is_listed_twice() {
+        let tracks = [rb("Kohra", 500), rb("Kohra", 500), rb("Kohra", 500)];
+        let spellings = [hash(), hash_b(), hash()];
+        for dry_run in [true, false] {
+            let lib = FakeLibrary::new();
+            lib.alias(&hash_b(), &hash());
+            let report = lib.enrich_hashes(
+                &tracks,
+                &spellings,
+                dry_run,
+                ImportInput::xml(env!("CARGO_PKG_VERSION")),
+            );
+            assert_eq!(grid_lines(&report).len(), 1, "dry_run {dry_run}");
+        }
+    }
+
+    /// Energy is merged once per library track: a dry run predicts the real run when several
+    /// rekordbox copies (and spellings) matched it.
+    #[test]
+    fn energy_of_copies_of_one_track_is_merged_once_and_a_dry_run_predicts_it() {
+        let tracks = [rb("Someone", 500), rb("Someone", 500)];
+        let spellings = [hash(), hash_b()];
+        let with_rating = |rating| tracks.clone().map(|t| RekordboxTrack { rating, ..t });
+        let run = |dry_run| {
+            let lib = FakeLibrary::new();
+            lib.alias(&hash_b(), &hash());
+            let report = lib.energy_of(&with_rating(204), &spellings, dry_run);
+            (
+                report.tally.applied,
+                report.tally.unchanged,
+                report.changes.len(),
+            )
+        };
+        assert_eq!(run(false), (1, 1, 1));
+        assert_eq!(run(true), run(false));
+    }
+
+    /// Copies that rate a library track differently are a conflict: no energy is written.
+    #[test]
+    fn copies_rating_a_track_differently_are_an_energy_conflict() {
+        let mut tracks = [rb("Someone", 500), rb("Someone", 500)];
+        tracks[0].rating = 204;
+        tracks[1].rating = 102;
+        let spellings = [hash(), hash_b()];
+        for dry_run in [true, false] {
+            let lib = FakeLibrary::new();
+            lib.alias(&hash_b(), &hash());
+            let report = lib.energy_of(&tracks, &spellings, dry_run);
+            assert_eq!(
+                (report.tally.applied, report.tally.kept_local),
+                (0, 1),
+                "dry {dry_run}"
+            );
+            assert_eq!(report.conflicts.len(), 1);
+            assert_eq!(report.conflicts[0].ours, None);
+            let energy_writes = lib.writes().iter().filter(|r| {
+                matches!(r, LibraryRequest::WriteFact { fact, .. }
+                    if matches!(fact, library_ipc_client::OpenMusicValue::Known(MusicValue::Energy(_))))
+            }).count();
+            assert_eq!(energy_writes, 0);
+        }
+    }
+
+    /// A truncation the import itself wrote is retracted: counted once, listed once, and
+    /// a repeat finds nothing to do.
+    #[test]
+    fn a_truncation_retract_is_counted_and_listed_once_and_a_repeat_is_quiet() {
+        let lib = FakeLibrary::new();
+        lib.seed(&hash(), truncation(500), rekordbox_source("any"));
+        let tracks = [rb_variable(500)];
+
+        let real = lib.enrich(&tracks, false);
+        assert_eq!(grid_lines_and_count(&real), (1, 1));
+        assert_eq!(lib.stored_grids(), vec![]);
+
+        for dry_run in [true, false] {
+            let again = lib.enrich(&tracks, dry_run);
+            assert_eq!(grid_lines_and_count(&again), (0, 0), "dry_run {dry_run}");
+        }
+    }
+
     #[test]
     fn a_bpm_that_does_not_parse_warns_and_counts_as_failed_but_zero_is_none() {
         let lib = FakeLibrary::new();
         let mut broken = rb("Someone", 500);
         broken.average_bpm = Some(5000.0);
         let report = lib.enrich(&[broken], false);
-        assert_eq!(report.bpm.failed, 1);
-        assert_eq!(report.bpm.applied, 0);
+        assert_eq!(report.facts.bpm.failed, 1);
+        assert_eq!(report.facts.bpm.applied, 0);
 
         // rekordbox writes AverageBpm="0.00" for a track it has not analysed: no BPM.
         let mut unanalysed = rb("Someone", 500);
         unanalysed.average_bpm = Some(0.0);
         let report = FakeLibrary::new().enrich(&[unanalysed], false);
-        assert_eq!(report.bpm, Tally::default());
+        assert_eq!(report.facts.bpm, Tally::default());
     }
 
     // ── provenance: the input stage chooses the source ───────────────────────────
@@ -973,9 +1205,7 @@ mod enrich_tests {
             applied_from(&lib, usb_input(), options(false), Some(fresh_energy(false)));
         assert!(exchange.is_some());
         let energy_writes = lib
-            .writes
-            .lock()
-            .unwrap()
+            .writes()
             .iter()
             .filter(|r| {
                 matches!(r, LibraryRequest::WriteFact { fact, .. }
@@ -1055,23 +1285,19 @@ mod enrich_tests {
     fn an_equal_grid_at_the_xml_precision_writes_nothing_and_a_different_one_is_listed() {
         let lib = FakeLibrary::new();
         lib.enrich(&[rb("Someone", 1234)], false);
-        let before = lib.writes();
+        let before = lib.write_count();
 
         // XML Inizio "1.234" is 1234 ms: the fact is current.
         let same = lib.enrich(&[rb("Someone", 1234)], false);
-        assert_eq!(same.beat_grid, tally(0, 1));
-        assert_eq!(lib.writes(), before);
+        assert_eq!(same.facts.beat_grid, tally(0, 1));
+        assert_eq!(lib.write_count(), before);
 
         // "1.235" is beyond the XML's precision: written, listed old -> new.
         let other = lib.enrich(&[rb("Someone", 1235)], false);
-        assert_eq!(other.beat_grid, tally(1, 0));
-        assert_eq!(lib.writes() - before, 2, "one retract, one write");
+        assert_eq!(other.facts.beat_grid, tally(1, 0));
+        assert_eq!(lib.write_count() - before, 2, "one retract, one write");
         assert_eq!(
-            other
-                .grid_changes
-                .iter()
-                .map(GridChange::line)
-                .collect::<Vec<_>>(),
+            grid_lines(&other),
             vec![
                 "Someone - Sunrise: first beat 1234 ms, 128.00 bpm, 4/bar \u{2192} first beat \
                  1235 ms, 128.00 bpm, 4/bar (rekordbox is the source of truth)"
@@ -1109,12 +1335,12 @@ mod enrich_tests {
     fn an_xml_grid_equal_to_a_stored_stick_grid_writes_nothing() {
         let lib = FakeLibrary::new();
         lib.enrich_from(&[rb("Someone", 1234)], false, usb_input());
-        let before = lib.writes();
+        let before = lib.write_count();
 
         let report = lib.enrich(&[rb("Someone", 1234)], false);
-        assert_eq!(report.beat_grid, tally(0, 1));
-        assert!(report.grid_changes.is_empty());
-        assert_eq!(lib.writes(), before, "0 writes");
+        assert_eq!(report.facts.beat_grid, tally(0, 1));
+        assert_eq!(report.grid_changes().count(), 0);
+        assert_eq!(lib.write_count(), before, "0 writes");
         assert_eq!(
             lib.stored_grids(),
             vec![grid_with(1_234, Some(GridMethod::RekordboxStick))],
@@ -1151,25 +1377,24 @@ mod enrich_tests {
     fn a_grid_that_agrees_within_the_incoming_precision_writes_nothing() {
         let lib = FakeLibrary::new();
         lib.enrich(&[rb("Someone", 1234)], false);
-        let before = lib.writes();
+        let before = lib.write_count();
         let coarse = input_at(steps(10, 1));
 
         // 1234 rounds to 1230 at 10 ms: the incoming 1230 is current, the finer fact stays.
         let agrees = lib.enrich_from(&[rb("Someone", 1230)], false, coarse.clone());
-        assert_eq!(agrees.beat_grid, tally(0, 1));
-        assert!(agrees.grid_changes.is_empty());
-        assert_eq!(lib.writes(), before, "0 writes");
+        assert_eq!(agrees.facts.beat_grid, tally(0, 1));
+        assert_eq!(agrees.grid_changes().count(), 0);
+        assert_eq!(lib.write_count(), before, "0 writes");
 
         // 1250 differs beyond the precision: written, old -> new.
         let differs = lib.enrich_from(&[rb("Someone", 1250)], false, coarse);
-        assert_eq!(differs.beat_grid, tally(1, 0));
-        assert_eq!(differs.grid_changes.len(), 1);
+        assert_eq!(differs.facts.beat_grid, tally(1, 0));
+        let lines = grid_lines(&differs);
+        assert_eq!(lines.len(), 1);
         assert!(
-            differs.grid_changes[0]
-                .line()
-                .contains("first beat 1234 ms, 128.00 bpm, 4/bar \u{2192} first beat 1250 ms"),
+            lines[0].contains("first beat 1234 ms, 128.00 bpm, 4/bar \u{2192} first beat 1250 ms"),
             "{}",
-            differs.grid_changes[0].line()
+            lines[0]
         );
     }
 
@@ -1186,9 +1411,9 @@ mod enrich_tests {
 
         // 32004 rounds to 32000 at 10 ms.
         let agrees = lib.enrich_from(&[at(32.000)], false, coarse.clone());
-        assert_eq!(agrees.memory_cues, tally(0, 1));
+        assert_eq!(agrees.facts.cues, tally(0, 1));
         let differs = lib.enrich_from(&[at(32.020)], false, coarse);
-        assert_eq!(differs.memory_cues, tally(1, 0));
+        assert_eq!(differs.facts.cues, tally(1, 0));
     }
 
     #[test]
@@ -1200,49 +1425,32 @@ mod enrich_tests {
         let lib = FakeLibrary::new();
         lib.enrich(&[with_bpm(128.04)], false);
         let coarse = input_at(steps(1, 10));
-        let before = lib.writes();
+        let before = lib.write_count();
 
         assert_eq!(
             lib.enrich_from(&[with_bpm(128.0)], false, coarse.clone())
+                .facts
                 .bpm,
             tally(0, 1)
         );
-        assert_eq!(lib.writes(), before, "0 writes");
+        assert_eq!(lib.write_count(), before, "0 writes");
         assert_eq!(
-            lib.enrich_from(&[with_bpm(128.2)], false, coarse).bpm,
+            lib.enrich_from(&[with_bpm(128.2)], false, coarse).facts.bpm,
             tally(1, 0)
-        );
-    }
-
-    #[test]
-    fn the_playlist_line_counts_written_replaced_skipped_and_failed() {
-        let playlists = PlaylistTally {
-            written: 3,
-            replaced: 1,
-            skipped: 2,
-            failed: 0,
-        };
-        assert_eq!(
-            playlists.summary(false),
-            "Playlists: written 3 (replaced 1), skipped 2, failed 0"
-        );
-        assert_eq!(
-            playlists.summary(true),
-            "Playlists (dry run): would write 3, skipped 2"
         );
     }
 
     #[test]
     fn the_summary_names_every_kind_and_outcome() {
         let report = EnrichReport {
-            bpm: tally(3, 120),
+            facts: data::FactTallies {
+                bpm: tally(3, 120),
+                ..data::FactTallies::default()
+            },
             ..EnrichReport::default()
         };
-        let summary = report.summary(false);
-        assert!(
-            summary.starts_with("Enrich (3 fact(s) written):"),
-            "{summary}"
-        );
+        let summary = said(&report, false).out.join("\n");
+        assert!(summary.contains("Enrich (3 fact(s) written):"), "{summary}");
         assert!(
             summary.contains(
                 "BPM          applied 3, unchanged 120, kept local 0 (conflict), kept MDMA edit 0, \
@@ -1257,9 +1465,9 @@ mod enrich_tests {
 
     #[test]
     fn a_track_without_artist_is_named_by_its_title() {
-        assert_eq!(who(&rb("", 0)), "Sunrise");
-        assert_eq!(who(&rb("  ", 0)), "Sunrise");
-        assert_eq!(who(&rb("Someone", 0)), "Someone - Sunrise");
+        assert_eq!(report::who(&rb("", 0)), "Sunrise");
+        assert_eq!(report::who(&rb("  ", 0)), "Sunrise");
+        assert_eq!(report::who(&rb("Someone", 0)), "Someone - Sunrise");
     }
 
     /// One matched track (id 1, a rekordbox grid at 0 ms and four stars), one the library
@@ -1325,6 +1533,7 @@ mod enrich_tests {
             options,
             &lib.backend,
             enrich,
+            &mut no_progress,
             &mut out,
             &mut err,
         )
@@ -1354,7 +1563,7 @@ mod enrich_tests {
     fn an_import_with_enrich_prints_the_summary_the_unmatched_and_the_grid_change() {
         let lib = FakeLibrary::new();
         lib.enrich(&[rb("Someone", 156)], false);
-        let before = lib.writes();
+        let before = lib.write_count();
 
         let (out, err, exchange) = applied(&lib, options(false), Some(fresh_energy(false)));
         assert_eq!(
@@ -1362,7 +1571,7 @@ mod enrich_tests {
             (EXPECTED_OUT_ENRICH, EXPECTED_ERR_ENRICH)
         );
         // The grid is retracted and written, and the energy written.
-        assert_eq!(lib.writes() - before, 3);
+        assert_eq!(lib.write_count() - before, 3);
         let exchange = exchange.expect("a real run gives the exchange to save");
         assert_eq!(exchange.base(&hash()), Stars::from_rating(204));
     }
@@ -1381,7 +1590,7 @@ mod enrich_tests {
             (out.as_str(), err.as_str()),
             (EXPECTED_OUT_DRY, EXPECTED_ERR_DRY)
         );
-        assert_eq!(lib.writes(), 0, "a dry run writes nothing");
+        assert_eq!(lib.write_count(), 0, "a dry run writes nothing");
         assert_eq!(exchange, None, "a dry run saves no base");
     }
 
@@ -1390,7 +1599,7 @@ mod enrich_tests {
         let lib = FakeLibrary::new();
         let (out, _, exchange) = applied(&lib, options(false), None);
         assert!(!out.contains("Enrich"), "{out}");
-        assert_eq!(lib.writes(), 0);
+        assert_eq!(lib.write_count(), 0);
         assert_eq!(exchange, None);
     }
 
@@ -1478,6 +1687,7 @@ mod enrich_tests {
             true,
             env!("CARGO_PKG_VERSION"),
             &lib.backend,
+            &mut no_progress,
             &mut out,
             &mut err,
         )
@@ -1490,9 +1700,7 @@ mod enrich_tests {
 
     /// The library tracks a fact was written to, by hash.
     fn written_to(lib: &FakeLibrary) -> std::collections::BTreeSet<String> {
-        lib.writes
-            .lock()
-            .unwrap()
+        lib.writes()
             .iter()
             .filter_map(|request| match request {
                 LibraryRequest::WriteFact { hash, .. } => Some(hash.as_str().to_owned()),
@@ -1544,14 +1752,14 @@ mod enrich_tests {
         let lib = FakeLibrary::new();
         import_stick_into(&lib, false);
         let facts: Vec<MusicValue> = lib
-            .writes
-            .lock()
-            .unwrap()
+            .writes()
             .iter()
             .filter_map(|request| match request {
-                LibraryRequest::WriteFact { hash: h, fact, .. } if *h == hash() => {
-                    Some(known(fact.clone()))
-                }
+                LibraryRequest::WriteFact {
+                    hash: h,
+                    fact: library_ipc_client::OpenMusicValue::Known(value),
+                    ..
+                } if *h == hash() => Some(value.clone()),
                 _ => None,
             })
             .collect();
@@ -1580,16 +1788,14 @@ mod enrich_tests {
     fn a_stick_dry_run_writes_nothing() {
         let lib = FakeLibrary::new();
         let (out, _) = import_stick_into(&lib, true);
-        assert_eq!(lib.writes(), 0);
+        assert_eq!(lib.write_count(), 0);
         assert!(out.contains("Enrich (dry run"), "{out}");
         // what it would do is what the real run does
         let real = FakeLibrary::new();
         import_stick_into(&real, false);
         // (energy has its own line, not the Enrich count: count the other writes)
         let not_energy = real
-            .writes
-            .lock()
-            .unwrap()
+            .writes()
             .iter()
             .filter(|request| {
                 !matches!(request, LibraryRequest::WriteFact { fact, .. }
@@ -1606,9 +1812,9 @@ mod enrich_tests {
     fn a_second_stick_import_writes_nothing() {
         let lib = FakeLibrary::new();
         import_stick_into(&lib, false);
-        let written = lib.writes();
+        let written = lib.write_count();
         let (out, _) = import_stick_into(&lib, false);
-        assert_eq!(lib.writes(), written, "{out}");
+        assert_eq!(lib.write_count(), written, "{out}");
         assert!(out.contains("Enrich (0 fact(s) written):"), "{out}");
         assert!(out.contains("Energy: applied 0, cleared 0, kept local 0 (conflict)"));
     }
@@ -1649,7 +1855,7 @@ mod enrich_tests {
         let lib = FakeLibrary::new();
         // The XML has hot cues A and D (`Num` 0 and 3).
         lib.enrich(&[with_cues(vec![hot(0, 1.0), hot(3, 2.0)])], false);
-        let before = lib.writes();
+        let before = lib.write_count();
 
         // The stick has A, and moved it.
         let report = lib.enrich_from(
@@ -1657,8 +1863,8 @@ mod enrich_tests {
             false,
             ImportInput::stick(env!("CARGO_PKG_VERSION")),
         );
-        assert_eq!(report.memory_cues, tally(1, 0), "the moved cue is written");
-        let requests = lib.writes.lock().unwrap();
+        assert_eq!(report.facts.cues, tally(1, 0), "the moved cue is written");
+        let requests = lib.writes();
         assert!(
             requests[before..].iter().all(|request| !matches!(
                 request,
