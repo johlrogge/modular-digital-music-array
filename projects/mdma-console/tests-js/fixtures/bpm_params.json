@@ -1,0 +1,10 @@
+[
+  { "filter": { "bc": "120", "bt": "6", "bu": "bpm" }, "param": "120+-6", "query": { "value": 120.0, "up": 6.0, "down": 6.0 } },
+  { "filter": { "bc": "122", "bt": "4", "bu": "bpm" }, "param": "122+-4", "query": { "value": 122.0, "up": 4.0, "down": 4.0 } },
+  { "filter": { "bc": "128", "bt": "2", "bu": "%" }, "param": "128+-2%", "query": { "value": 128.0, "up": 2.56, "down": 2.56 } },
+  { "filter": { "bc": "100", "bt": "5", "bu": "%" }, "param": "100+-5%", "query": { "value": 100.0, "up": 5.0, "down": 5.0 } },
+  { "filter": { "bc": "80.5", "bt": "20.5", "bu": "bpm" }, "param": "80.5+-20.5", "query": { "value": 80.5, "up": 20.5, "down": 20.5 } },
+  { "filter": { "bc": "128", "bt": "", "bu": "bpm" }, "param": "128", "query": { "exact": 128.0 } },
+  { "filter": { "braw": "120..999" }, "param": "120..999", "query": { "lo": 120.0, "hi": 999.0 } },
+  { "filter": { "braw": "0..130" }, "param": "0..130", "query": { "lo": 0.0, "hi": 130.0 } }
+]
