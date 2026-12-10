@@ -170,7 +170,7 @@ File and line references below are as of 5d2cf8f.
   - `project_lines` is about 90% of the cost; a checkpoint, if ever needed, would target it.
   - The Pi 5 threshold and the node-side plays refresh round trip are still unmeasured.
 - `facts <hash>` reads raw lines with a byte prefilter on the full hash, confirmed by ACID's `is_entity_match`. An entity index waits for stainless_facts (johlrogge/stainless_facts#17) or a measurement that shows the need.
-- The replica fold must not stop silently at an unreadable line. MDMA counts such lines itself (ADR-021 §1); stainless_facts' `FactIterator` ends there without an error (johlrogge/stainless_facts#19), so MDMA does not use it for this.
+- The replica fold must not stop silently at an unreadable line. MDMA counts such lines itself (ADR-021 §1); stainless_facts' store iterators used to end there without an error (johlrogge/stainless_facts#19), which is why MDMA did not use them. That is fixed upstream as of stainless_facts 0.3.0 ("Store iterators no longer silently stop"), and MDMA can adopt `StreamPosition` and `EntityIndex` (planned).
 
 ### 7. Equivalence
 
