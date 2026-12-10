@@ -122,7 +122,10 @@
   <div class="grab" aria-hidden="true"></div>
   <header><h2 id="f-h">Filters</h2><button class="icon-btn" data-close-filters aria-label="Close"><svg class="i"><use href="#i-close"/></svg></button></header>
   <div class="q-scroll" style="padding:0 var(--s-5) var(--s-4)">
-    <div class="fgroup" style="margin-top:0" role="group" aria-labelledby="f-bpm-h"><span class="kicker" id="f-bpm-h">Tempo · BPM</span>
+    <div class="fgroup" style="margin-top:0" role="group" aria-labelledby="f-side-h" id="f-side-group" hidden><span class="kicker" id="f-side-h">Neighbours</span>
+      <div class="seg" role="group" aria-label="Neighbours" id="f-side"><button aria-pressed="true" data-side="both">Both</button><button aria-pressed="false" data-side="before">Track before</button><button aria-pressed="false" data-side="after">Track after</button></div>
+    </div>
+    <div class="fgroup" role="group" aria-labelledby="f-bpm-h"><span class="kicker" id="f-bpm-h">Tempo · BPM</span>
       <div class="seg" role="group" aria-label="Tempo centre" id="f-bmode" hidden style="margin-bottom:var(--s-2)"><button aria-pressed="true" data-mode="fixed">Fixed</button><button aria-pressed="false" data-mode="cursor">From cursor</button></div>
       <div id="f-braw" class="hint" hidden><span id="f-braw-text"></span><button class="btn ghost" id="f-braw-replace">Replace</button></div>
       <div class="range2">

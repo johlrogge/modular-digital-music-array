@@ -11,7 +11,7 @@
 // "sort"; typing only calls the bar's onChange.
 import { $, $$, h, icon, store, api, emit, on, openMenu, toast, keyText, renderRoute } from "./core.js";
 import { filterGroups, isNarrowedBy, LIKED, markLabel, RANGES, rangeOn, bpmParam, bpmChip, BPM_PRESETS, BPM_DEFAULT_TOLERANCE, migrateBpmRange, FROM_CURSOR, bpmFromCursor, keyFromCursor, anyFromCursor, keyReach, reachLabel } from "./logic.js";
-import { relativeParams, relativeChips, cursorSettings, fixedSettings, clearRelative } from "./relativeLogic.js";
+import { relativeParams, relativeChips, sideOf,cursorSettings, fixedSettings, clearRelative } from "./relativeLogic.js";
 import { failure, reason } from "./errors.js";
 import { lifetime } from "./poll.js";
 
@@ -140,8 +140,9 @@ function loadReach(query) {
 // braw: an old open-ended tempo range kept as the string it was sent as, until it is replaced.
 // bmode, kmode: "fixed", or "cursor" (the workbench library only): the tempo's centre / the key's centre
 // keys come from the neighbours of the playlist cursor, and bc / key are not used (ADR-062).
+// side: "both" | "before" | "after", which neighbour of the cursor the relative filters read (#214).
 // stepsBumped: switching the key to the cursor raised steps from 0 to 1; switching back undoes it.
-const emptyFilters = () => ({ bmode: "fixed", kmode: "fixed", stepsBumped: false, bc: "", bt: BPM_DEFAULT_TOLERANCE, bu: "bpm", braw: "", emin: "", emax: "", key: "", steps: 0, shape: "straight", jump: false, added: "any", mark: "", unanalysed: false });
+const emptyFilters = () => ({ bmode: "fixed", kmode: "fixed", side: "both", stepsBumped: false, bc: "", bt: BPM_DEFAULT_TOLERANCE, bu: "bpm", braw: "", emin: "", emax: "", key: "", steps: 0, shape: "straight", jump: false, added: "any", mark: "", unanalysed: false });
 
 /** The key query of filters `f` (their key and reach). */
 const reachOf = (f) => {
@@ -368,6 +369,12 @@ function paintFilters() {
       };
     });
   }
+  // Which neighbour of the cursor counts, when any dimension takes its centre from it (#214).
+  $("#f-side-group").hidden = !(bpmCursor || keyCursor);
+  $$("#f-side button").forEach((b) => {
+    b.setAttribute("aria-pressed", String(b.dataset.side === sideOf(draft)));
+    b.onclick = () => ((draft.side = b.dataset.side), paintFilters());
+  });
   $("#f-bc-field").hidden = $("#f-bc-pm").hidden = bpmCursor;
   $("#f-bpm-presets").hidden = bpmCursor;
   $("#f-keys").hidden = keyCursor;

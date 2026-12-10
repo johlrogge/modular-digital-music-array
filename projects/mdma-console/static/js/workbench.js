@@ -35,7 +35,7 @@ import { endCursor, followFocus, escapeCursor, markerFor, gapOf, clampCursor, st
 import { emptyNote, rowStep, setRove } from "./lists.js";
 import { narrowedTracks } from "./trackList.js";
 import { WORKBENCH_LIB_KEY, filtersOf, matchRelative } from "./narrow.js";
-import { nearHashes, nearKey, shouldRequery, sidesOf, emptyHint } from "./relativeLogic.js";
+import { nearHashes, nearKey, shouldRequery, sidesOf, sideOf, emptyHint } from "./relativeLogic.js";
 import { reorderAllowed } from "./trackListLogic.js";
 import { NO_MUSIC, NONE, backLink } from "./collections.js";
 import { conflictCurrent, failure } from "./errors.js";
@@ -124,8 +124,8 @@ function viewWorkbench(root, params) {
   let askedNear = null;
   const gap = () => gapOf(cursor, snap.entries.length);
   const lookup = (text, f) => {
-    askedNear = nearKey(snap.entries, gap());
-    return matchRelative(text, f, nearHashes(snap.entries, gap()));
+    askedNear = nearKey(snap.entries, gap(), sideOf(f));
+    return matchRelative(text, f, nearHashes(snap.entries, gap(), sideOf(f)));
   };
   function syncLibrary() {
     if (libPane && snap && shouldRequery(filtersOf(LIB_KEY), snap.entries, gap(), askedNear)) libPane.refreshSoon({ keep: true });
@@ -360,7 +360,7 @@ function viewWorkbench(root, params) {
       order: "global",
       fetch: lookup,
       setOf: (data) => (data instanceof Set ? data : data.tracks),
-      relative: { sides: () => sidesOf(snap.entries, gap()) },
+      relative: { sides: () => sidesOf(snap.entries, gap(), sideOf(filtersOf(LIB_KEY))) },
       filtersHint: (state, { text, f }) => emptyHint(f, state.data && state.data.resolved, text),
       row: {
         ...previewRow,

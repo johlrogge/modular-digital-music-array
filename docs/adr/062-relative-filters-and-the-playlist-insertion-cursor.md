@@ -108,3 +108,13 @@ Accepted, 2026-12-10 (Joakim).
 - **S4:** relative model in `library_search`: `KeyReach`, `KeyQuery::All` with `&`, centreless parsing, `resolve`, golden fixtures. Lockstep deploy.
 - **S5:** console relative filters live from the cursor: `near` and `resolved` on `/api/library/match`; sheet Fixed / From cursor per dimension in `workbench-lib` only; chips from `resolved`; the empty-result hint; debounced re-query on cursor or playlist change.
 - **S6 (optional):** CLI `--near <hash>[,<hash>]` on `mdma search`, resolved by the same `library_search::resolve`.
+
+## Amendment 2026-12-10: details decided while implementing S5 and #214
+
+Three details the decision above left open. None changes the grammar or the resolution rules.
+
+**Decided.**
+
+- **Every relative dimension dropped, nothing else filtering.** `GET /api/library/match` answers `everything: true` with `tracks: null`, and the catalogue is not fetched. `resolved` is still returned (with its `dropped` entries), so the chips can say why. This is the same answer an unfiltered search gets, plus `resolved`; the browser already reads `tracks: null` as "everything matches".
+- **An unresolved playlist line is a neighbour with neither BPM nor key.** The console sends it in `near` as `unresolved:<token>` (the token of the line). The server does not look it up; its facts are never read. It counts as a neighbour, so its dimensions are dropped with `no_bpm` and `no_key` and the chip names its side ("no BPM on the track before"), exactly as for a hash the library does not know (§3.5). The other neighbour alone is still not used.
+- **Which neighbour counts is a per-view choice** (#214). The sheet of the `workbench-lib` view shows, whenever any dimension is From cursor, Neighbours = Both (default) | Track before | Track after. The console sends only the chosen neighbour in `near`; the server is unchanged, since it already resolves one neighbour (§3.3, §3.4). A side that does not exist (before the first track, after the last) sends nothing, so the other side does not stand in: with the chosen side missing every relative dimension is dropped with `no_reference_tracks`, and the chip says "no track before the cursor". Chips name the side ("126.505 ±5 BPM around the track before"). The choice is stored with the other filter fields (`mdma-f.v3`, default `both`) and a change re-queries like a cursor move. This replaces the rejection of "Previous neighbour only" under Alternatives: previous-only is still not the default, because inserting in the middle must fit both sides, but when the head is not yet tied to the tail the DJ may ignore one side on purpose.

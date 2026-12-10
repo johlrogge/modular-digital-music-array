@@ -35,6 +35,24 @@ export const relativeBpm = (f) => "+-" + toleranceOf(f) + (f.bu === "%" ? "%" : 
  */
 export const relativeKey = (f) => (f.steps ? reachSuffix(f.steps, f.shape, f.jump) : "+-0" + reachSuffix(0, f.shape, f.jump));
 
+/** Which neighbour of the cursor counts for the relative filters (#214). */
+export const BOTH = "both";
+export const BEFORE = "before";
+export const AFTER = "after";
+export const SIDES = [[BOTH, "Both"], [BEFORE, "Track before"], [AFTER, "Track after"]];
+
+/**
+ * The side choice of `f`: "both" unless it is "before" or "after".
+ * @param {Filters} f
+ */
+export const sideOf = (f) => (f.side === BEFORE || f.side === AFTER ? f.side : BOTH);
+
+/**
+ * How a chip names the chosen side, " around the track before"; nothing for both.
+ * @param {Filters} f
+ */
+const aroundText = (f) => (sideOf(f) === BOTH ? "" : " around the track " + sideOf(f));
+
 /** What a `near` entry is prefixed with when the playlist line did not resolve: the neighbour counts as having neither BPM nor key. */
 export const UNRESOLVED = "unresolved:";
 
@@ -54,20 +72,24 @@ const nameOf = (entry) => (entry.status === "Track" ? /** @type {string} */ (ent
  * @param {number} gap
  * @returns {Sides}
  */
-export function sidesOf(entries, gap) {
+export function sidesOf(entries, gap, side = BOTH) {
   const { before, after } = neighbours(gap, entries);
-  return { before: before && nameOf(before), after: after && nameOf(after) };
+  return {
+    before: before && side !== AFTER ? nameOf(before) : null,
+    after: after && side !== BEFORE ? nameOf(after) : null,
+  };
 }
 
 /**
- * The neighbours as `near` hashes: the entry before, then the one after, whichever exist (none for an
- * empty playlist).
+ * The neighbours as `near` hashes: the entry before, then the one after, whichever exist and are counted
+ * (none for an empty playlist, or when the chosen side does not exist).
  * @param {Entry[]} entries
  * @param {number} gap
+ * @param {string} [side] which neighbour counts: "both" (default), "before" or "after"
  * @returns {string[]}
  */
-export function nearHashes(entries, gap) {
-  const { before, after } = sidesOf(entries, gap);
+export function nearHashes(entries, gap, side = BOTH) {
+  const { before, after } = sidesOf(entries, gap, side);
   return [before, after].filter((n) => n !== null);
 }
 
@@ -76,18 +98,19 @@ export function nearHashes(entries, gap) {
  * other neighbours.
  * @param {Entry[]} entries
  * @param {number} gap
+ * @param {string} [side]
  */
-export const nearKey = (entries, gap) => nearHashes(entries, gap).join(",");
+export const nearKey = (entries, gap, side = BOTH) => nearHashes(entries, gap, side).join(",");
 
 /**
  * Whether the library pane must ask again: a filter takes its centre from the cursor and the neighbours
- * are not the ones `asked` (a nearKey, null before the first ask).
+ * that count (by the side choice of `f`) are not the ones `asked` (a nearKey, null before the first ask).
  * @param {Filters} f
  * @param {Entry[]} entries
  * @param {number} gap
  * @param {string | null} asked
  */
-export const shouldRequery = (f, entries, gap, asked) => anyFromCursor(f) && nearKey(entries, gap) !== asked;
+export const shouldRequery = (f, entries, gap, asked) => anyFromCursor(f) && nearKey(entries, gap, sideOf(f)) !== asked;
 
 /**
  * The query params of the relative filters of `f` for `near`, as [name, value] pairs; none when nothing
@@ -231,12 +254,14 @@ const NAMES = { bpm: "BPM", key: "Key" };
  * @param {"bpm" | "key"} dimension
  * @param {{ dimension: string, reason: string, track: string | null }[]} dropped
  * @param {Sides} sides
+ * @param {string} [side] the side choice: with one chosen, a missing neighbour is named
  * @returns {string | null}
  */
-function droppedText(dimension, dropped, sides) {
+function droppedText(dimension, dropped, sides, side = BOTH) {
+  const none = side === BOTH ? "no tracks next to the cursor" : "no track " + side + " the cursor";
   const why = dropped
     .filter((d) => d.dimension === dimension)
-    .map((d) => (d.reason === "no_reference_tracks" ? "no tracks next to the cursor" : "no " + (dimension === "bpm" ? "BPM" : "key") + " on " + whereText(d.track, sides)));
+    .map((d) => (d.reason === "no_reference_tracks" ? none : "no " + (dimension === "bpm" ? "BPM" : "key") + " on " + whereText(d.track, sides)));
   return why.length ? NAMES[dimension] + " dropped: " + why.join(" and ") : null;
 }
 
@@ -252,16 +277,17 @@ function droppedText(dimension, dropped, sides) {
 export function relativeChips(f, resolved, sides) {
   /** @type {RelativeChip[]} */
   const chips = [];
+  const around = aroundText(f);
   if (bpmFromCursor(f)) {
-    const dropped = resolved && droppedText("bpm", resolved.dropped, sides);
-    const text = resolved && resolved.bpm ? bpmWindowText(resolved.bpm) : dropped || "Tempo from cursor ±" + toleranceOf(f) + (f.bu === "%" ? "%" : " BPM");
+    const dropped = resolved && droppedText("bpm", resolved.dropped, sides, sideOf(f));
+    const text = resolved && resolved.bpm ? bpmWindowText(resolved.bpm) + around : dropped || "Tempo from cursor ±" + toleranceOf(f) + (f.bu === "%" ? "%" : " BPM") + around;
     chips.push({ dimension: "bpm", text, dropped: !!dropped && !(resolved && resolved.bpm) });
   }
   if (keyFromCursor(f)) {
-    const dropped = resolved && droppedText("key", resolved.dropped, sides);
+    const dropped = resolved && droppedText("key", resolved.dropped, sides, sideOf(f));
     const text = resolved && resolved.key
-      ? keyOperands(resolved.key).map((o) => o.centre + " " + reachText(o.reach)).join(" & ")
-      : dropped || "Key from cursor " + reachText(relativeKey(f));
+      ? keyOperands(resolved.key).map((o) => o.centre + " " + reachText(o.reach)).join(" & ") + around
+      : dropped || "Key from cursor " + reachText(relativeKey(f)) + around;
     chips.push({ dimension: "key", text, dropped: !!dropped && !(resolved && resolved.key) });
   }
   return chips;

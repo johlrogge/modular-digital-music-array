@@ -71,6 +71,51 @@ Deno.test("nearKey and shouldRequery: ask again only for a relative filter whose
   eq(shouldRequery(rel, [], 0, ""), false); // an empty playlist asked with no neighbours stays asked
 });
 
+Deno.test("side choice: both, before or after, in the middle, at the start and end, and in an empty playlist", () => {
+  const entries = [{ status: "Track", hash: "sha256:a" }, { status: "Track", hash: "sha256:b" }, { status: "Track", hash: "sha256:c" }];
+  eq(nearHashes(entries, 1, "both"), ["sha256:a", "sha256:b"]);
+  eq(nearHashes(entries, 1, "before"), ["sha256:a"]);
+  eq(nearHashes(entries, 1, "after"), ["sha256:b"]);
+  eq(nearHashes(entries, 0, "both"), ["sha256:a"]);
+  eq(nearHashes(entries, 0, "before"), []); // no track before the start
+  eq(nearHashes(entries, 0, "after"), ["sha256:a"]);
+  eq(nearHashes(entries, 3, "both"), ["sha256:c"]);
+  eq(nearHashes(entries, 3, "before"), ["sha256:c"]);
+  eq(nearHashes(entries, 3, "after"), []); // no track after the end
+  for (const side of ["both", "before", "after"]) eq(nearHashes([], 0, side), []);
+  eq(nearHashes(entries, 1), ["sha256:a", "sha256:b"]); // both is the default
+  eq(sidesOf(entries, 1, "before"), { before: "sha256:a", after: null });
+  eq(sidesOf(entries, 1, "after"), { before: null, after: "sha256:b" });
+  eq(nearKey(entries, 1, "after"), "sha256:b");
+  const lines = [{ status: "Unresolved", token: "0bad" }, { status: "Track", hash: "sha256:c" }];
+  eq(nearHashes(lines, 1, "before"), ["unresolved:0bad"]);
+});
+
+Deno.test("shouldRequery reacts to the side choice", () => {
+  const entries = [{ status: "Track", hash: "sha256:a" }, { status: "Track", hash: "sha256:b" }];
+  const asked = nearKey(entries, 1, "both");
+  eq(shouldRequery(filters({ kmode: "cursor" }), entries, 1, asked), false);
+  eq(shouldRequery(filters({ kmode: "cursor", side: "before" }), entries, 1, asked), true);
+  eq(shouldRequery(filters({ kmode: "cursor", side: "before" }), entries, 1, nearKey(entries, 1, "before")), false);
+  eq(shouldRequery(filters({ side: "before" }), entries, 1, null), false); // nothing relative
+  eq(shouldRequery(filters({ kmode: "cursor", side: "after" }), entries, 2, asked), true); // after the end: no neighbour counts, but it was asked with some
+  eq(shouldRequery(filters({ kmode: "cursor", side: "after" }), entries, 2, ""), false); // already asked with none
+});
+
+Deno.test("relativeChips name the chosen side", () => {
+  const f = filters({ bmode: "cursor", kmode: "cursor", side: "before" });
+  const sides = { before: "sha256:a", after: null };
+  eq(relativeChips(f, null, sides)[0].text, "Tempo from cursor ±5 BPM around the track before");
+  eq(relativeChips(f, null, sides)[1].text.endsWith(" around the track before"), true);
+  const resolved = { bpm: "126.505+-5", key: "8A+-1", dropped: [] };
+  eq(relativeChips(f, resolved, sides)[0].text, "126.505 ±5 BPM around the track before");
+  eq(relativeChips(filters({ bmode: "cursor", side: "after" }), resolved, sides)[0].text, "126.505 ±5 BPM around the track after");
+  eq(relativeChips(filters({ bmode: "cursor" }), resolved, sides)[0].text, "126.505 ±5 BPM"); // both: as before
+  const none = { dropped: [{ dimension: "bpm", reason: "no_reference_tracks", track: null }] };
+  eq(relativeChips(filters({ bmode: "cursor", side: "before" }), none, { before: null, after: null })[0].text, "BPM dropped: no track before the cursor");
+  eq(relativeChips(filters({ bmode: "cursor" }), none, { before: null, after: null })[0].text, "BPM dropped: no tracks next to the cursor");
+});
+
 Deno.test("anyFromCursor and toleranceOf", () => {
   eq(anyFromCursor(filters()), false);
   eq(anyFromCursor(filters({ bmode: "cursor" })), true);
