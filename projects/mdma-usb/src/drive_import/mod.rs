@@ -37,11 +37,12 @@ use copy::{copy_into_inbox, CopyError, CHUNK};
 use library_ipc_client::{ContentHash, InboxPath, IngestResult};
 use library_scan::{
     ask_known, hash_all, hash_file_cancellable, open_strict, plan, scan_folder,
-    FsUuid as CacheUuid, HashCache, HashProgress, KeyScheme, Label, Links, Outcome, Planned, Scan,
-    ScanFile, Summary,
+    FsUuid as CacheUuid, HashCache, HashProgress, Hashed, KeyScheme, Label, Links, Outcome,
+    Planned, Scan, ScanFile, Summary,
 };
 use partition::{choose, Chosen};
 use removable_media::{DiskSeq, FsUuid, KernelName};
+use std::collections::BTreeSet;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -109,6 +110,33 @@ fn check_same_fs(
 struct Copy {
     file: ScanFile,
     content: ContentHash,
+}
+
+/// What a survey of a drive found: the mount it was made on (kept), the file system it is, what
+/// was scanned, hashed and planned, and where the hashes are kept.
+struct Survey<H: Hardware> {
+    lease: MountLease<H>,
+    fs: FsIdentity,
+    scan: Scan,
+    #[allow(dead_code)] // for the import kinds that read the hashes themselves
+    hashed: Hashed,
+    planned: Vec<Planned>,
+    evict: Option<(PathBuf, KeyScheme)>,
+}
+
+/// What is to be copied of a plan: the new files, and the purged ones the ingest brings back.
+fn copies_of(planned: &[Planned]) -> Vec<Copy> {
+    planned
+        .iter()
+        .filter_map(|planned| match &planned.outcome {
+            // a purged track's own file is copied again: the ingest brings it back
+            Outcome::New { hashes } | Outcome::Restore { hashes, .. } => Some(Copy {
+                file: planned.file.clone(),
+                content: hashes.content.clone(),
+            }),
+            _ => None,
+        })
+        .collect()
 }
 
 /// A plan that waits to be started: it keeps the mount it was made on.
@@ -504,6 +532,41 @@ impl<H: Hardware + 'static> Core<H> {
         id: PlanId,
         cancel: &AtomicBool,
     ) -> Result<Option<(Held<H>, ImportPlan)>, String> {
+        let Some(survey) = self.survey(entry, label, diskseq, cancel, None)? else {
+            return Ok(None);
+        };
+        let Survey {
+            lease,
+            fs,
+            scan,
+            planned,
+            evict,
+            ..
+        } = survey;
+        let summary = Summary::of(&planned, &scan);
+        let copies = copies_of(&planned);
+        let held = Held {
+            id,
+            device: entry.device.clone(),
+            fs,
+            copies,
+            evict,
+            lease,
+        };
+        Ok(Some((held, wire_plan(&summary, &scan, &planned))))
+    }
+
+    /// Mount the drive for import, scan it (only the files at `filter`, paths relative to the
+    /// mount, if given), hash what was found and ask the library what it holds. `None` if
+    /// cancelled on the way; the mount is given back then.
+    fn survey(
+        &self,
+        entry: &DeviceEntry,
+        label: &Label,
+        diskseq: Option<DiskSeq>,
+        cancel: &AtomicBool,
+        filter: Option<&BTreeSet<PathBuf>>,
+    ) -> Result<Option<Survey<H>>, String> {
         let device = &entry.device;
         let lease = self
             .mounts
@@ -524,7 +587,14 @@ impl<H: Hardware + 'static> Core<H> {
         };
 
         self.update(|s| s.phase = ImportPhase::Scanning);
-        let scan = scan_folder(&root, label, Links::Never);
+        let mut scan = scan_folder(&root, label, Links::Never);
+        if let Some(filter) = filter {
+            scan.files.retain(|f| {
+                f.path
+                    .strip_prefix(&root)
+                    .is_ok_and(|rel| filter.contains(rel))
+            });
+        }
         if cancel.load(Ordering::SeqCst) {
             return Ok(None);
         }
@@ -573,28 +643,14 @@ impl<H: Hardware + 'static> Core<H> {
         })
         .map_err(|e| e.to_string())?;
         let planned = plan(hashed.clone(), matches).map_err(|e| e.to_string())?;
-        let summary = Summary::of(&planned, &scan);
-
-        let copies: Vec<Copy> = planned
-            .iter()
-            .filter_map(|planned| match &planned.outcome {
-                // a purged track's own file is copied again: the ingest brings it back
-                Outcome::New { hashes } | Outcome::Restore { hashes, .. } => Some(Copy {
-                    file: planned.file.clone(),
-                    content: hashes.content.clone(),
-                }),
-                _ => None,
-            })
-            .collect();
-        let held = Held {
-            id,
-            device: device.clone(),
-            fs,
-            copies,
-            evict,
+        Ok(Some(Survey {
             lease,
-        };
-        Ok(Some((held, wire_plan(&summary, &scan, &planned))))
+            fs,
+            scan,
+            hashed,
+            planned,
+            evict,
+        }))
     }
 
     fn hashing(&self, progress: &HashProgress, started: Instant) {
@@ -753,34 +809,7 @@ impl<H: Hardware + 'static> Core<H> {
     }
 
     fn run_copy(&self, held: Held<H>, cancel: &AtomicBool) {
-        let started = Instant::now();
-        let mut cancelled = false;
-        let mut changed: Vec<&ScanFile> = Vec::new();
-        for copy in &held.copies {
-            if cancel.load(Ordering::SeqCst) {
-                cancelled = true;
-                break;
-            }
-            self.update(|s| s.progress.current = Some(copy.file.name.clone()));
-            match self.copy_one(copy, cancel, started) {
-                Ok(done) => self.update(|s| {
-                    s.imported += 1;
-                    if matches!(done, Done::Converting) {
-                        s.progress.converting += 1;
-                    }
-                }),
-                Err(Stop::Cancelled) => {
-                    cancelled = true;
-                    break;
-                }
-                Err(Stop::File(reason)) => self.record_failure(copy, reason),
-                Err(Stop::Changed(reason)) => {
-                    changed.push(&copy.file);
-                    self.record_failure(copy, reason);
-                }
-            }
-            self.update(|s| s.progress.files_done += 1);
-        }
+        let (cancelled, changed) = self.copy_all(&held.copies, cancel);
         // What the cache said of these files was not true: the next plan reads them again.
         if let (false, Some((file, keys))) = (changed.is_empty(), &held.evict) {
             let mut cache = HashCache::load(Some(file.clone()), keys.clone());
@@ -810,6 +839,40 @@ impl<H: Hardware + 'static> Core<H> {
                 ImportPhase::Done
             };
         });
+    }
+
+    /// Copy and ingest each of `copies` in turn. Whether it was cancelled, and the files whose copy
+    /// did not match what was hashed.
+    fn copy_all(&self, copies: &[Copy], cancel: &AtomicBool) -> (bool, Vec<ScanFile>) {
+        let started = Instant::now();
+        let mut cancelled = false;
+        let mut changed: Vec<ScanFile> = Vec::new();
+        for copy in copies {
+            if cancel.load(Ordering::SeqCst) {
+                cancelled = true;
+                break;
+            }
+            self.update(|s| s.progress.current = Some(copy.file.name.clone()));
+            match self.copy_one(copy, cancel, started) {
+                Ok(done) => self.update(|s| {
+                    s.imported += 1;
+                    if matches!(done, Done::Converting) {
+                        s.progress.converting += 1;
+                    }
+                }),
+                Err(Stop::Cancelled) => {
+                    cancelled = true;
+                    break;
+                }
+                Err(Stop::File(reason)) => self.record_failure(copy, reason),
+                Err(Stop::Changed(reason)) => {
+                    changed.push(copy.file.clone());
+                    self.record_failure(copy, reason);
+                }
+            }
+            self.update(|s| s.progress.files_done += 1);
+        }
+        (cancelled, changed)
     }
 
     fn record_failure(&self, copy: &Copy, reason: String) {
