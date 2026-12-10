@@ -1,5 +1,6 @@
 //! Test helpers for crates that test code talking to a node.
 
+use library_ipc_client::{ContentHash, TrackInfo};
 use node_discovery::{DiscoveredNode, NodeKind, RemoteTarget, Source, Target};
 
 /// A discovered node with a name and a version.
@@ -65,4 +66,25 @@ pub fn dead_node() -> (Target, u16, PortGuard) {
         source: Source::Cache,
     });
     (target, port, PortGuard(fd))
+}
+
+/// Answer each request on `address` with `handler`'s reply, on a thread of its own.
+pub fn serve(address: &str, handler: impl Fn(&[u8]) -> Vec<u8> + Send + 'static) {
+    let socket = nng::Socket::new(nng::Protocol::Rep0).expect("a socket");
+    socket.listen(address).expect("listen");
+    std::thread::spawn(move || {
+        while let Ok(request) = socket.recv() {
+            let reply = handler(&request);
+            if socket.send(nng::Message::from(&reply[..])).is_err() {
+                break;
+            }
+        }
+    });
+}
+
+/// A track with only its content hash set: everything optional is `None`,
+/// collections are empty (`TrackInfo::new`). Build variations with
+/// `TrackInfo { .., ..track(hash) }`.
+pub fn track(hash: &str) -> TrackInfo {
+    TrackInfo::new(ContentHash::new(hash))
 }

@@ -1,6 +1,6 @@
 mod import;
 
-use crate::args::{Apply, DryRun, NoWait, SanitizedPlaylistName};
+use crate::args::{Apply, DryRun, NoWait};
 use crate::ctx::Ctx;
 use crate::local_complete::{complete_sources_in, merge_unlisted};
 use crate::output::{display_error, interpret_library, interpret_source, source_label};
@@ -9,6 +9,7 @@ use color_eyre::eyre::eyre;
 use color_eyre::Result;
 use hicli::{Arg, Success};
 use mdma_client::{ClientEnv, SourceClient, SourceName, SourceRequestError};
+use playlist_import::SanitizedPlaylistName;
 use source_protocol::{
     Capability, CheckPhase, ItemCheckOutcome, ItemCheckResult, QueueState, QueueStatus,
     RequestKind, SourceConfig, SourceDescription, SourceError, SourceRequest, SourceResponse,

@@ -95,7 +95,7 @@ pub(crate) fn local_ctx() -> Ctx {
     )
 }
 
-pub(crate) use mdma_client::test_support::dead_node;
+pub(crate) use mdma_client::test_support::{dead_node, serve, track};
 
 /// The text hicli would print (after its `Error: ` prefix) for a failed command result.
 pub(crate) fn failure_text<T>(r: color_eyre::Result<T>) -> String {
@@ -301,20 +301,6 @@ fn resolve_get_track(
     }
 }
 
-/// Answer each request on `address` with `handler`'s reply, on a thread of its own.
-pub(crate) fn serve(address: &str, handler: impl Fn(&[u8]) -> Vec<u8> + Send + 'static) {
-    let socket = nng::Socket::new(nng::Protocol::Rep0).expect("a socket");
-    socket.listen(address).expect("listen");
-    std::thread::spawn(move || {
-        while let Ok(request) = socket.recv() {
-            let reply = handler(&request);
-            if socket.send(nng::Message::from(&reply[..])).is_err() {
-                break;
-            }
-        }
-    });
-}
-
 /// A fresh sources directory for fake sources to listen in: under the MDMA test-socket
 /// root (ADR-056), removed on drop.
 pub(crate) fn sources_dir() -> tempfile::TempDir {
@@ -452,11 +438,4 @@ pub(crate) fn progress(
         skipped: 0,
         last_error: (failed > 0).then(|| "boom".to_owned()),
     }
-}
-
-/// A track with only its content hash set: everything optional is `None`,
-/// collections are empty (`TrackInfo::new`). Build variations with
-/// `TrackInfo { .., ..track(hash) }`.
-pub(crate) fn track(hash: &str) -> TrackInfo {
-    TrackInfo::new(ContentHash::new(hash))
 }
