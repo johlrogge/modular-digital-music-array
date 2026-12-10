@@ -111,21 +111,32 @@ export function parseArgs(args: string[]): Options {
   return opts;
 }
 
-// Disk usage of a path without following symlinks.
+// Disk usage of a path without following symlinks. A directory's mtime is the newest mtime of the
+// files inside it (cargo rewrites those on a rebuild); the directory's own mtime, which also moves
+// when entries are merely created, is only the fallback when it holds no files.
 async function diskSize(
   path: string,
 ): Promise<{ size: number; mtime: number }> {
+  const r = await scan(path);
+  return { size: r.size, mtime: r.fileMtime ?? r.ownMtime };
+}
+
+async function scan(
+  path: string,
+): Promise<{ size: number; ownMtime: number; fileMtime: number | null }> {
   const st = await Deno.lstat(path);
   let size = st.blocks != null ? st.blocks * 512 : st.size;
-  let mtime = st.mtime?.getTime() ?? 0;
-  if (st.isDirectory) {
-    for await (const child of Deno.readDir(path)) {
-      const sub = await diskSize(`${path}/${child.name}`);
-      size += sub.size;
-      mtime = Math.max(mtime, sub.mtime);
+  const ownMtime = st.mtime?.getTime() ?? 0;
+  if (!st.isDirectory) return { size, ownMtime, fileMtime: ownMtime };
+  let fileMtime: number | null = null;
+  for await (const child of Deno.readDir(path)) {
+    const sub = await scan(`${path}/${child.name}`);
+    size += sub.size;
+    if (sub.fileMtime !== null) {
+      fileMtime = Math.max(fileMtime ?? -Infinity, sub.fileMtime);
     }
   }
-  return { size, mtime };
+  return { size, ownMtime, fileMtime };
 }
 
 async function listDir(dir: string): Promise<Entry[]> {
