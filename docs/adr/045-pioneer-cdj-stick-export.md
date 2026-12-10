@@ -44,7 +44,7 @@ Items 1, 4, 5, 6 and 7, and the grid and key rules, are **Decided**. The `Cdj` r
      - **Proposed:** the medium must be registered with a `Cdj` role (ADR-039 §2.5), because unregistered media are never written (ADR-019 §6).
      - Writing a CDJ stick is added to ADR-039 §3's list of read-write mounts.
      - Clearing `PIONEER/` and `Contents/` goes beyond ADR-019 §4's manifest-only deletion. That is acceptable for a medium the user gave the `Cdj` role, and every replace is confirmed.
-2. **Components.** `waveform` (ADR-036, amended) and a new `pioneer_export`, the only user of cdj-media. `pioneer_export` holds the mapping to `NewTrack`, an `aiff_pcm` reader and the pipeline.
+2. **Components.** `waveform` (ADR-036, amended) and a new `pioneer_export`, the only user of cdj-media. `pioneer_export` holds the mapping to `NewTrack`, an `aiff_pcm` reader and the pipeline. *(Amended 2026-12-10: ADR-057 adds `pioneer_import`.)*
 3. **Mapping.**
    - **Tags:** title, artist, album, genre, label, comment, year, track and disc number, date added. Passed raw: cdj-media sanitises names; MDMA must not.
    - **Key (Decided, amended 2026-12-07, Joakim):** a flag, `--key-notation camelot|standard|open-key`, **default Camelot** (`8A`). This supersedes the earlier fixed standard notation with flats (`Am`, rekordbox's default), which stays available as `standard`; `open-key` is `1m`. The conversions are music_primitives' own. `mdma rekordbox export` (the XML) is unchanged and does not share this function. The summary names the notation used.
@@ -166,6 +166,11 @@ The pipeline:
 - The pin is cdj-media 0.2.0, which recalibrated every waveform constant on **mono-sum** envelopes: peak, low, mid and high are computed from (L+R)/2; the rms is unchanged. The API did not change (values only).
 - Why: rekordbox draws from the mono sum. Fitting on mono-sum envelopes brings the PWV3 height error (MAE) from 1.81 to 0.36.
 - So `components/waveform` has one path: `EnvelopeBuilder` and `envelope` always take the mono sum. The loudest-channel mode and `mdma waveform analyse --mono-sum` are removed; the JSON's `mix` is always `"mono-sum"` (version stays 1). Loudest-channel envelopes would map too high with 0.2.0.
+
+## Amendment 2026-12-10: cdj-media has a second user
+
+- Item 2 says `pioneer_export` is "the only user of cdj-media". That is no longer true: ADR-057 adds `pioneer_import`, a pure reader of `export.pdb` and ANLZ for the rekordbox stick import.
+- The pin stays one tag for both components; a bump is checked against the export and the import.
 
 ## Open questions
 
