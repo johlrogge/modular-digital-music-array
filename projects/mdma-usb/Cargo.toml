@@ -64,5 +64,5 @@ pretty_assertions = { workspace = true }
 recorder-import = { workspace = true, features = ["test-support"] }
 retry = { workspace = true, features = ["test-support"] }
 rstest = { workspace = true }
-stainless-facts = { version = "0.5.1" }
+stainless-facts = { version = "0.6.0" }
 tempfile = { workspace = true }
