@@ -345,90 +345,41 @@ impl TakeStore {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        let write_error = |source| StageError::Write {
-            path: partial.clone(),
-            source,
-        };
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&partial)
-            .map_err(write_error)?;
-
-        // One byte more than expected is enough to tell a file that grew, and no more is read of
-        // one that is still being written.
-        let src = src.take(expected_len.saturating_add(1));
-        let mut whole = Sha256::new();
-        let mut audio = WavPcmStreamHasher::new();
-        let mut head = Sha256::new();
-        let mut head_len = 0;
-        let mut tail: Vec<u8> = Vec::new();
-        let mut copied = 0u64;
-        let copy_started = self.clock.elapsed();
-        // The read waits on the card, the rest on this machine: they run side by side, so the
-        // copy goes at the speed of the slower and not at that of the two in turn.
-        thread::scope(|scope| {
-            let (filled_tx, filled) = mpsc::sync_channel::<io::Result<Vec<u8>>>(2);
-            let (spent_tx, spent) = mpsc::channel::<Vec<u8>>();
-            thread::Builder::new()
-                .name("take-store-read".to_string())
-                .spawn_scoped(scope, move || read_ahead(src, &filled_tx, &spent))
-                // No thread to read with is this machine's doing, not the card's.
-                .map_err(write_error)?;
-            // Returning drops `filled`, which ends the reader (its `send` fails): the scope
-            // joins it afterwards.
-            loop {
-                if cancel() {
-                    return Err(StageError::Cancelled);
-                }
-                let Ok(chunk) = filled.recv() else {
-                    break;
-                };
-                let chunk = chunk.map_err(StageError::Read)?;
-                file.write_all(&chunk).map_err(write_error)?;
-                whole.update(&chunk);
-                audio.update(&chunk);
-                let in_head = chunk.len().min(MIB - head_len);
-                head.update(&chunk[..in_head]);
-                head_len += in_head;
-                keep_last_mib(&mut tail, &chunk);
-                copied += chunk.len() as u64;
-                progress(copied);
-                // The reader may have ended, at the end of the stream: then it wants no buffer.
-                let _ = spent_tx.send(chunk);
-            }
-            Ok(())
-        })?;
-        let copy = PhaseTiming {
-            phase: "copy",
-            elapsed: self.clock.elapsed().saturating_sub(copy_started),
-            bytes: Some(copied),
-        };
-        if copied != expected_len {
-            return Err(StageError::LengthMismatch {
-                expected: expected_len,
-                got: copied,
-            });
-        }
+            .map_err(|source| StageError::Write {
+                path: partial.clone(),
+                source,
+            })?;
+        let copied = copy_hashed(
+            &*self.clock,
+            src,
+            &mut file,
+            expected_len,
+            cancel,
+            progress,
+            &partial,
+        )?;
         drop(file);
 
-        let content_hash = CanonicalHash::from_sha256(whole.finalize().into());
         let path = self
             .layout
             .staging()
-            .join(format!("{}.wav", content_hash.hex()));
+            .join(format!("{}.wav", copied.content_hash.hex()));
         fs::rename(&partial, &path).map_err(|source| StageError::Write {
             path: path.clone(),
             source,
         })?;
         Ok(Staged {
             path,
-            content_hash,
-            pcm_hash: audio.finish(),
-            head_sha256: hex(head.finalize()),
-            tail_sha256: hex(Sha256::digest(&tail)),
-            bytes: copied,
-            timings: vec![copy],
+            content_hash: copied.content_hash,
+            pcm_hash: copied.pcm_hash,
+            head_sha256: copied.head_sha256,
+            tail_sha256: copied.tail_sha256,
+            bytes: copied.bytes,
+            timings: vec![copied.timing],
         })
     }
 
@@ -648,6 +599,96 @@ impl TakeStore {
     }
 }
 
+/// What a copy learned of the bytes it moved.
+struct Copied {
+    content_hash: CanonicalHash,
+    pcm_hash: Option<PcmHash>,
+    head_sha256: String,
+    tail_sha256: String,
+    bytes: u64,
+    timing: PhaseTiming,
+}
+
+/// The copy of [`TakeStore::stage`], into any writer: `src` (read ahead by a thread) is
+/// written to `dst` and hashed, in one pass. `partial` is only the name a write error carries.
+fn copy_hashed(
+    clock: &dyn Clock,
+    src: impl Read + Send,
+    dst: &mut impl Write,
+    expected_len: u64,
+    cancel: &dyn Fn() -> bool,
+    progress: &mut dyn FnMut(u64),
+    partial: &Path,
+) -> Result<Copied, StageError> {
+    let write_error = |source| StageError::Write {
+        path: partial.to_path_buf(),
+        source,
+    };
+    // One byte more than expected is enough to tell a file that grew, and no more is read of
+    // one that is still being written.
+    let src = src.take(expected_len.saturating_add(1));
+    let mut whole = Sha256::new();
+    let mut audio = WavPcmStreamHasher::new();
+    let mut head = Sha256::new();
+    let mut head_len = 0;
+    let mut tail: Vec<u8> = Vec::new();
+    let mut copied = 0u64;
+    let copy_started = clock.elapsed();
+    // The read waits on the card, the rest on this machine: they run side by side, so the
+    // copy goes at the speed of the slower and not at that of the two in turn.
+    thread::scope(|scope| {
+        let (filled_tx, filled) = mpsc::sync_channel::<io::Result<Vec<u8>>>(2);
+        let (spent_tx, spent) = mpsc::channel::<Vec<u8>>();
+        thread::Builder::new()
+            .name("take-store-read".to_string())
+            .spawn_scoped(scope, move || read_ahead(src, &filled_tx, &spent))
+            // No thread to read with is this machine's doing, not the card's.
+            .map_err(write_error)?;
+        // Returning drops `filled`, which ends the reader (its `send` fails): the scope
+        // joins it afterwards.
+        loop {
+            if cancel() {
+                return Err(StageError::Cancelled);
+            }
+            let Ok(chunk) = filled.recv() else {
+                break;
+            };
+            let chunk = chunk.map_err(StageError::Read)?;
+            dst.write_all(&chunk).map_err(write_error)?;
+            whole.update(&chunk);
+            audio.update(&chunk);
+            let in_head = chunk.len().min(MIB - head_len);
+            head.update(&chunk[..in_head]);
+            head_len += in_head;
+            keep_last_mib(&mut tail, &chunk);
+            copied += chunk.len() as u64;
+            progress(copied);
+            // The reader may have ended, at the end of the stream: then it wants no buffer.
+            let _ = spent_tx.send(chunk);
+        }
+        Ok(())
+    })?;
+    let timing = PhaseTiming {
+        phase: "copy",
+        elapsed: clock.elapsed().saturating_sub(copy_started),
+        bytes: Some(copied),
+    };
+    if copied != expected_len {
+        return Err(StageError::LengthMismatch {
+            expected: expected_len,
+            got: copied,
+        });
+    }
+    Ok(Copied {
+        content_hash: CanonicalHash::from_sha256(whole.finalize().into()),
+        pcm_hash: audio.finish(),
+        head_sha256: hex(head.finalize()),
+        tail_sha256: hex(Sha256::digest(&tail)),
+        bytes: copied,
+        timing,
+    })
+}
+
 /// The reader of a copy: fill buffers from `src` and send them on, until the end of the stream,
 /// an error, or the receiver is gone. Buffers that were spent come back on `spent` to be reused.
 fn read_ahead(
@@ -711,10 +752,7 @@ mod tests {
     use tempfile::TempDir;
 
     fn sha(bytes: &[u8]) -> String {
-        Sha256::digest(bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect()
+        hex(Sha256::digest(bytes))
     }
 
     fn open_with(dir: &TempDir, encoder: Encoder) -> TakeStore {
@@ -792,20 +830,56 @@ mod tests {
         assert_eq!(store.sweep().unwrap(), 0);
     }
 
+    /// The copy of `stage` into memory: its verdict and what it wrote.
+    fn copy_mem(
+        src: impl Read + Send,
+        expected_len: u64,
+        cancel: &dyn Fn() -> bool,
+        progress: &mut dyn FnMut(u64),
+    ) -> (Result<Copied, StageError>, Vec<u8>) {
+        let mut out = Cursor::new(Vec::new());
+        let result = copy_hashed(
+            &RealClock::start(),
+            src,
+            &mut out,
+            expected_len,
+            cancel,
+            progress,
+            Path::new("memory"),
+        );
+        (result, out.into_inner())
+    }
+
+    /// A whole, uncancelled copy of `data` through `src`.
+    fn copy_all(src: impl Read + Send, data_len: usize) -> (Copied, Vec<u8>) {
+        let (result, written) = copy_mem(src, data_len as u64, &never, &mut |_| {});
+        (result.unwrap(), written)
+    }
+
     #[test]
-    fn the_stage_hash_is_the_sha256_of_the_source_and_the_name_says_so() {
+    fn the_copy_hash_is_the_sha256_of_the_source_and_progress_ends_at_the_length() {
+        let data = bytes(2 * MIB + 12_345);
+        let mut seen = Vec::new();
+        let (copied, written) = copy_mem(
+            Cursor::new(data.clone()),
+            data.len() as u64,
+            &never,
+            &mut |n| seen.push(n),
+        );
+        let copied = copied.unwrap();
+        assert_eq!(copied.content_hash.hex(), sha(&data));
+        assert_eq!(copied.bytes, data.len() as u64);
+        assert_eq!(written, data);
+        // Progress counts the bytes copied so far, once per buffer, ending at the length.
+        assert_eq!(seen, [data.len() as u64]);
+    }
+
+    #[test]
+    fn staging_names_the_file_by_its_hash_and_leaves_no_partial() {
         let dir = tempfile::tempdir().unwrap();
         let store = open(&dir);
         let data = bytes(2 * MIB + 12_345);
-        let mut seen = Vec::new();
-        let staged = store
-            .stage(
-                Cursor::new(data.clone()),
-                data.len() as u64,
-                &never,
-                &mut |n| seen.push(n),
-            )
-            .unwrap();
+        let staged = stage_bytes(&store, &data);
         assert_eq!(staged.content_hash.hex(), sha(&data));
         assert_eq!(staged.bytes, data.len() as u64);
         assert_eq!(
@@ -818,25 +892,20 @@ mod tests {
             names(&store.layout().staging()),
             [format!("{}.wav", sha(&data))]
         );
-        // Progress counts the bytes copied so far, once per buffer, ending at the length.
-        assert_eq!(seen, [data.len() as u64]);
     }
 
     #[test]
     fn progress_is_once_per_4_mib_buffer_and_ends_at_the_length() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = open(&dir);
         let data = bytes(9 * MIB + 12_345);
         let mut seen = Vec::new();
         // Whatever size the source gives, the buffers are the reader's 4 MiB.
-        store
-            .stage(
-                Chunked(Cursor::new(data.clone()), 777),
-                data.len() as u64,
-                &never,
-                &mut |n| seen.push(n),
-            )
-            .unwrap();
+        let (result, _) = copy_mem(
+            Chunked(Cursor::new(data.clone()), 777),
+            data.len() as u64,
+            &never,
+            &mut |n| seen.push(n),
+        );
+        result.unwrap();
         let buffer = BUFFER as u64;
         assert_eq!(seen, [buffer, 2 * buffer, data.len() as u64]);
     }
@@ -847,46 +916,38 @@ mod tests {
         len: usize,
         #[values(1, 777, MIB, 5 * MIB)] chunk: usize,
     ) {
-        let dir = tempfile::tempdir().unwrap();
-        let store = open(&dir);
         let data = bytes(len);
-        let staged = store
-            .stage(
-                Chunked(Cursor::new(data.clone()), chunk),
-                len as u64,
-                &never,
-                &mut |_| {},
-            )
-            .unwrap();
+        let (copied, written) = copy_all(Chunked(Cursor::new(data.clone()), chunk), len);
         let mut audio = WavPcmStreamHasher::new();
         audio.update(&data);
-        assert_eq!(staged.content_hash.hex(), sha(&data));
-        assert_eq!(staged.pcm_hash, audio.finish());
-        assert_eq!(staged.head_sha256, sha(&data[..len.min(MIB)]));
-        assert_eq!(staged.tail_sha256, sha(&data[len.saturating_sub(MIB)..]));
-        assert_eq!(staged.bytes, len as u64);
-        assert_eq!(fs::read(&staged.path).unwrap(), data);
+        assert_eq!(copied.content_hash.hex(), sha(&data));
+        assert_eq!(copied.pcm_hash, audio.finish());
+        assert_eq!(copied.head_sha256, sha(&data[..len.min(MIB)]));
+        assert_eq!(copied.tail_sha256, sha(&data[len.saturating_sub(MIB)..]));
+        assert_eq!(copied.bytes, len as u64);
+        assert_eq!(written, data);
     }
 
     #[rstest]
     fn the_pcm_hash_of_a_wav_is_the_same_whatever_the_chunking(
         #[values(1, 777, MIB, 5 * MIB)] chunk: usize,
     ) {
-        let dir = tempfile::tempdir().unwrap();
-        let store = open(&dir);
         // A little over 9 MiB of audio.
         let wav = dr40x(1_572_864 + 2_057);
-        let staged = store
-            .stage(
-                Chunked(Cursor::new(wav.clone()), chunk),
-                wav.len() as u64,
-                &never,
-                &mut |_| {},
-            )
-            .unwrap();
-        assert!(staged.pcm_hash.is_some());
+        let (copied, _) = copy_all(Chunked(Cursor::new(wav.clone()), chunk), wav.len());
+        let (whole, _) = copy_all(Cursor::new(wav.clone()), wav.len());
+        assert!(copied.pcm_hash.is_some());
+        assert_eq!(copied.pcm_hash, whole.pcm_hash);
+        assert_eq!(copied.content_hash.hex(), sha(&wav));
+    }
+
+    #[test]
+    fn the_pcm_hash_taken_while_copying_is_the_one_read_from_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let wav = dr40x(1_572_864 + 2_057);
+        let staged = stage_bytes(&store, &wav);
         assert_eq!(staged.pcm_hash, Some(pcm_hash(&staged.path).unwrap()));
-        assert_eq!(staged.content_hash.hex(), sha(&wav));
     }
 
     /// Gives its data, then fails.
@@ -902,23 +963,39 @@ mod tests {
     }
 
     #[test]
-    fn a_read_that_fails_after_some_buffers_is_a_read_error_and_the_partial_stays() {
+    fn a_read_that_fails_after_some_buffers_is_a_read_error_after_their_progress() {
+        for buffers in [0, 1, 2] {
+            let data = bytes(buffers * BUFFER);
+            let mut seen = Vec::new();
+            let (result, written) = copy_mem(
+                FailsAfter(Cursor::new(data.clone())),
+                10 * MIB as u64,
+                &never,
+                &mut |n| seen.push(n),
+            );
+            let error = result.err().unwrap();
+            assert!(matches!(error, StageError::Read(_)), "{buffers}: {error:?}");
+            let want: Vec<u64> = (1..=buffers).map(|i| (i * BUFFER) as u64).collect();
+            assert_eq!(seen, want, "{buffers}");
+            assert_eq!(written, data, "{buffers}");
+        }
+    }
+
+    #[test]
+    fn a_read_that_fails_leaves_the_partial_for_the_sweep() {
         let dir = tempfile::tempdir().unwrap();
         let store = open(&dir);
         for buffers in [0, 1, 2] {
             let data = bytes(buffers * BUFFER);
-            let mut seen = Vec::new();
             let error = store
                 .stage(
                     FailsAfter(Cursor::new(data)),
                     10 * MIB as u64,
                     &never,
-                    &mut |n| seen.push(n),
+                    &mut |_| {},
                 )
                 .unwrap_err();
             assert!(matches!(error, StageError::Read(_)), "{buffers}: {error:?}");
-            let want: Vec<u64> = (1..=buffers).map(|i| (i * BUFFER) as u64).collect();
-            assert_eq!(seen, want, "{buffers}");
         }
         // `stage` returned, so the reader ended; what it left is partials, for the sweep.
         let left = names(&store.layout().staging());
@@ -946,8 +1023,6 @@ mod tests {
 
     #[test]
     fn the_next_buffer_is_read_while_the_last_one_is_hashed_and_written() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = open(&dir);
         let data = bytes(2 * BUFFER);
         let (started, second_read) = std::sync::mpsc::channel();
         let src = SignalsSecondRead {
@@ -958,49 +1033,56 @@ mod tests {
         // Handling buffer 1 (its progress) waits for the second read to have begun. A serial
         // loop only starts that read after the progress call returns, so it would wait for ever:
         // the timeout is only a hang guard. The pipeline's reader starts it on its own.
-        let staged = store
-            .stage(src, data.len() as u64, &never, &mut |n| {
-                if n == BUFFER as u64 {
-                    second_read.recv_timeout(Duration::from_secs(120)).expect(
-                        "the read did not start while buffer 1 was handled: no overlap, or a hang",
-                    );
-                }
-            })
-            .unwrap();
-        assert_eq!(staged.content_hash.hex(), sha(&data));
+        let (result, _) = copy_mem(src, data.len() as u64, &never, &mut |n| {
+            if n == BUFFER as u64 {
+                second_read.recv_timeout(Duration::from_secs(120)).expect(
+                    "the read did not start while buffer 1 was handled: no overlap, or a hang",
+                );
+            }
+        });
+        assert_eq!(result.unwrap().content_hash.hex(), sha(&data));
     }
 
     #[test]
     fn head_and_tail_hash_the_first_and_last_mib() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = open(&dir);
         let big = bytes(3 * MIB + 777);
-        let staged = stage_bytes(&store, &big);
-        assert_eq!(staged.head_sha256, sha(&big[..MIB]));
-        assert_eq!(staged.tail_sha256, sha(&big[big.len() - MIB..]));
+        let (copied, _) = copy_all(Cursor::new(big.clone()), big.len());
+        assert_eq!(copied.head_sha256, sha(&big[..MIB]));
+        assert_eq!(copied.tail_sha256, sha(&big[big.len() - MIB..]));
 
         // Exactly one MiB, and one byte over: the tail window slides, the head stays.
         for len in [MIB, MIB + 1, 2 * MIB] {
             let data = bytes(len);
-            let staged = stage_bytes(&store, &data);
-            assert_eq!(staged.head_sha256, sha(&data[..MIB]), "{len}");
-            assert_eq!(staged.tail_sha256, sha(&data[len - MIB..]), "{len}");
+            let (copied, _) = copy_all(Cursor::new(data.clone()), len);
+            assert_eq!(copied.head_sha256, sha(&data[..MIB]), "{len}");
+            assert_eq!(copied.tail_sha256, sha(&data[len - MIB..]), "{len}");
         }
     }
 
     #[test]
     fn a_file_shorter_than_a_mib_is_its_own_head_and_tail() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = open(&dir);
         let small = bytes(1000);
-        let staged = stage_bytes(&store, &small);
-        assert_eq!(staged.head_sha256, sha(&small));
-        assert_eq!(staged.tail_sha256, sha(&small));
-        assert_eq!(staged.content_hash.hex(), sha(&small));
+        let (copied, _) = copy_all(Cursor::new(small.clone()), small.len());
+        assert_eq!(copied.head_sha256, sha(&small));
+        assert_eq!(copied.tail_sha256, sha(&small));
+        assert_eq!(copied.content_hash.hex(), sha(&small));
 
-        let empty = stage_bytes(&store, &[]);
+        let (empty, _) = copy_all(Cursor::new(Vec::new()), 0);
         assert_eq!(empty.bytes, 0);
         assert_eq!(empty.content_hash.hex(), sha(&[]));
+    }
+
+    #[test]
+    fn a_source_of_the_wrong_length_is_not_copied_whole() {
+        let data = bytes(5000);
+        for expected in [4999, 5001] {
+            let (result, _) = copy_mem(Cursor::new(data.clone()), expected, &never, &mut |_| {});
+            let error = result.err().unwrap();
+            assert!(
+                matches!(error, StageError::LengthMismatch { expected: e, got } if e == expected && got == 5000.min(expected + 1)),
+                "{error:?}"
+            );
+        }
     }
 
     #[test]
@@ -1008,15 +1090,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = open(&dir);
         let data = bytes(5000);
-        for expected in [4999, 5001] {
-            let error = store
-                .stage(Cursor::new(data.clone()), expected, &never, &mut |_| {})
-                .unwrap_err();
-            assert!(
-                matches!(error, StageError::LengthMismatch { expected: e, got } if e == expected && got == 5000.min(expected + 1)),
-                "{error:?}"
-            );
-        }
+        let error = store
+            .stage(Cursor::new(data), 4999, &never, &mut |_| {})
+            .unwrap_err();
+        assert!(
+            matches!(error, StageError::LengthMismatch { .. }),
+            "{error:?}"
+        );
         // Nothing but partials, for the sweep: no staged file was made.
         assert!(names(&store.layout().staging())
             .iter()
@@ -1033,14 +1113,53 @@ mod tests {
                 Err(io::Error::other("card pulled"))
             }
         }
-        let dir = tempfile::tempdir().unwrap();
-        let store = open(&dir);
-        let error = store.stage(Broken, 10, &never, &mut |_| {}).unwrap_err();
+        let (result, _) = copy_mem(Broken, 10, &never, &mut |_| {});
+        let error = result.err().unwrap();
         assert!(matches!(error, StageError::Read(_)), "{error:?}");
     }
 
     #[test]
-    fn cancel_is_checked_per_buffer_and_leaves_the_partial_for_the_sweep() {
+    fn a_write_that_fails_is_a_write_error_naming_the_partial() {
+        // A slice with no room left: its `write_all` fails with `WriteZero`.
+        let mut full: &mut [u8] = &mut [];
+        let data = bytes(1000);
+        let mut calls = 0;
+        let result = copy_hashed(
+            &RealClock::start(),
+            Cursor::new(data.clone()),
+            &mut full,
+            data.len() as u64,
+            &never,
+            &mut |_| calls += 1,
+            Path::new("p"),
+        );
+        let error = result.err().unwrap();
+        assert!(
+            matches!(&error, StageError::Write { path, source }
+                if path == Path::new("p") && source.kind() == io::ErrorKind::WriteZero),
+            "{error:?}"
+        );
+        assert_eq!(calls, 0, "no progress for bytes that were not written");
+    }
+
+    #[test]
+    fn cancel_is_checked_per_buffer() {
+        let data = bytes(9 * MIB);
+        let copied = std::cell::Cell::new(0u64);
+        let cancel = || copied.get() >= BUFFER as u64;
+        let (result, written) = copy_mem(
+            Cursor::new(data.clone()),
+            data.len() as u64,
+            &cancel,
+            &mut |n| copied.set(n),
+        );
+        assert!(matches!(result.err(), Some(StageError::Cancelled)));
+        assert_eq!(copied.get(), BUFFER as u64, "stopped after one buffer");
+        assert_eq!(written, data[..BUFFER]);
+    }
+
+    #[test]
+    fn cancel_leaves_the_partial_for_the_sweep() {
         let dir = tempfile::tempdir().unwrap();
         let store = open(&dir);
         let data = bytes(9 * MIB);

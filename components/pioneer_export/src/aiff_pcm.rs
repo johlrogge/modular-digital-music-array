@@ -6,7 +6,7 @@
 //! which is checked here.
 
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use audio_hash::AiffPcmLayout;
@@ -46,15 +46,24 @@ impl AiffAudio {
     /// The audio properties and the layout they came from, which the waveform analysis reuses
     /// instead of parsing the file again.
     pub(crate) fn read_with_layout(path: &Path) -> Result<(Self, AiffPcmLayout), AiffError> {
-        let mut file = File::open(path)?;
-        let file_size = file.metadata()?.len();
+        Self::read_stream_with_layout(File::open(path)?)
+    }
+
+    /// [`read_with_layout`](Self::read_with_layout) of any seekable stream; its length is the
+    /// file's size.
+    pub(crate) fn read_stream_with_layout(
+        mut file: impl Read + Seek,
+    ) -> Result<(Self, AiffPcmLayout), AiffError> {
+        let file_size = file.seek(SeekFrom::End(0))?;
+        file.seek(SeekFrom::Start(0))?;
         let mut form = [0u8; 12];
         file.read_exact(&mut form)
             .map_err(|_| AiffError::NotPlainAiff)?;
         if &form[..4] != b"FORM" || &form[8..] != b"AIFF" {
             return Err(AiffError::NotPlainAiff);
         }
-        let layout = audio_hash::aiff_pcm_layout(File::open(path)?)?;
+        file.seek(SeekFrom::Start(0))?;
+        let layout = audio_hash::aiff_pcm_layout(file)?;
         let audio = Self {
             channels: u16::from(layout.channels()),
             frames: layout.frames(),
@@ -82,22 +91,19 @@ mod tests {
     use audio_fixtures::testkit::{AiffBuilder, Codec};
     use pretty_assertions::assert_eq;
 
-    fn write(dir: &Path, name: &str, bytes: &[u8]) -> std::path::PathBuf {
-        let path = dir.join(name);
-        std::fs::write(&path, bytes).unwrap();
-        path
+    /// `AiffAudio::read` of `bytes`, held in memory.
+    fn read(bytes: &[u8]) -> Result<AiffAudio, AiffError> {
+        AiffAudio::read_stream_with_layout(std::io::Cursor::new(bytes)).map(|(audio, _)| audio)
     }
 
     #[test]
     fn the_comm_chunk_gives_channels_frames_rate_and_depth() {
-        let dir = tempfile::tempdir().unwrap();
         let bytes = AiffBuilder::new()
             .bits(24)
             .rate(48_000)
             .frames(48_001)
             .build();
-        let path = write(dir.path(), "a.aiff", &bytes);
-        let audio = AiffAudio::read(&path).unwrap();
+        let audio = read(&bytes).unwrap();
         assert_eq!(
             audio,
             AiffAudio {
@@ -115,9 +121,8 @@ mod tests {
 
     #[test]
     fn mono_16_bit_44_1_khz_has_the_rekordbox_bitrate() {
-        let dir = tempfile::tempdir().unwrap();
         let bytes = AiffBuilder::new().channels(1).frames(441_000).build();
-        let audio = AiffAudio::read(&write(dir.path(), "a.aiff", &bytes)).unwrap();
+        let audio = read(&bytes).unwrap();
         assert_eq!((audio.depth, audio.sample_rate), (16, 44_100));
         assert_eq!(audio.duration_ms(), 10_000);
         assert_eq!(audio.bitrate_kbps(), 705);
@@ -125,29 +130,37 @@ mod tests {
 
     #[test]
     fn aiff_c_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
         let bytes = AiffBuilder::new().aifc(Codec::Twos).frames(10).build();
-        let err = AiffAudio::read(&write(dir.path(), "a.aifc", &bytes)).unwrap_err();
+        let err = read(&bytes).unwrap_err();
         assert!(matches!(err, AiffError::NotPlainAiff), "{err}");
     }
 
     #[test]
     fn something_else_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        let err = AiffAudio::read(&write(dir.path(), "a.aiff", b"RIFF....WAVEfmt ")).unwrap_err();
+        let err = read(b"RIFF....WAVEfmt ").unwrap_err();
         assert!(matches!(err, AiffError::NotPlainAiff), "{err}");
-        let err = AiffAudio::read(&write(dir.path(), "b.aiff", b"FORM")).unwrap_err();
+        let err = read(b"FORM").unwrap_err();
         assert!(matches!(err, AiffError::NotPlainAiff), "{err}");
-        let err = AiffAudio::read(&dir.path().join("missing.aiff")).unwrap_err();
-        assert!(matches!(err, AiffError::Io(_)), "{err}");
     }
 
     #[test]
     fn a_truncated_file_is_an_error_not_a_shorter_track() {
-        let dir = tempfile::tempdir().unwrap();
         let mut bytes = AiffBuilder::new().frames(1000).build();
         bytes.truncate(bytes.len() - 100);
-        let err = AiffAudio::read(&write(dir.path(), "a.aiff", &bytes)).unwrap_err();
+        let err = read(&bytes).unwrap_err();
         assert!(matches!(err, AiffError::Layout(_)), "{err}");
+    }
+
+    /// The path wrapper: a real file is read, and a missing one is an I/O error.
+    #[test]
+    fn a_file_is_read_by_path_and_a_missing_one_is_an_io_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = AiffBuilder::new().frames(100).build();
+        let path = dir.path().join("a.aiff");
+        std::fs::write(&path, &bytes).unwrap();
+        let audio = AiffAudio::read(&path).unwrap();
+        assert_eq!((audio.frames, audio.file_size), (100, bytes.len() as u64));
+        let err = AiffAudio::read(&dir.path().join("missing.aiff")).unwrap_err();
+        assert!(matches!(err, AiffError::Io(_)), "{err}");
     }
 }

@@ -6,6 +6,7 @@ use crate::writer::PartInfo;
 use chrono::{DateTime, Utc};
 use private_file::write_file_atomic;
 use serde::{Deserialize, Serialize};
+use std::io::{BufReader, Read, Write};
 use std::path::Path;
 
 /// Where a session is in its life.
@@ -30,14 +31,26 @@ pub struct SessionManifest {
 
 impl SessionManifest {
     pub fn read(path: &Path) -> Result<Self, WavPartsError> {
-        Ok(serde_json::from_slice(&std::fs::read(path)?)?)
+        Self::read_from(std::fs::File::open(path)?)
+    }
+
+    /// Read a manifest from any reader.
+    pub fn read_from(reader: impl Read) -> Result<Self, WavPartsError> {
+        Ok(serde_json::from_reader(BufReader::new(reader))?)
     }
 
     /// Replace the manifest at `path` atomically (mode 0644): a reader sees the old or the
     /// new, and the new one is durable when this returns. See `private_file`.
     pub fn write_atomic(&self, path: &Path) -> Result<(), WavPartsError> {
-        write_file_atomic(path, &serde_json::to_vec_pretty(self)?, 0o644)?;
+        let mut json = Vec::new();
+        self.write_to(&mut json)?;
+        write_file_atomic(path, &json, 0o644)?;
         Ok(())
+    }
+
+    /// Write the manifest, as `write_atomic` stores it, to any writer.
+    pub fn write_to(&self, writer: impl Write) -> Result<(), WavPartsError> {
+        Ok(serde_json::to_writer_pretty(writer, self)?)
     }
 }
 
@@ -62,11 +75,20 @@ mod tests {
     }
 
     #[test]
+    fn a_manifest_round_trips_through_bytes() {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        manifest().write_to(&mut bytes).unwrap();
+        bytes.set_position(0);
+        assert_eq!(SessionManifest::read_from(bytes).unwrap(), manifest());
+    }
+
+    #[test]
     fn a_manifest_round_trips_through_a_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("manifest.json");
         manifest().write_atomic(&path).unwrap();
         assert_eq!(SessionManifest::read(&path).unwrap(), manifest());
+        assert!(SessionManifest::read(&dir.path().join("missing.json")).is_err());
     }
 
     #[test]
