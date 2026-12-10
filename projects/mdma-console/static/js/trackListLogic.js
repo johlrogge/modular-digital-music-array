@@ -4,8 +4,6 @@
 
 /** Below this container width (px) a list is compact: lead, title and actions only. The single source: trackList.js toggles .compact from it. */
 export const COMPACT_PX = 640;
-/** Below this container width the actions column shows icons only. trackList.js toggles .icons from it. */
-export const ICONS_PX = 900;
 /** Column gap and row padding (px), as app.css draws them: what visibleColumns counts. */
 const GAP_PX = 12;
 const PAD_PX = 16;
@@ -17,15 +15,19 @@ export const isCompact = (containerPx) => containerPx > 0 && containerPx < COMPA
 
 /**
  * The actions column's width: room for the buttons a row always shows, 40px each (.more-btn) with a
- * 2px gap: preview (while previewing), the heart (when on) and more, so three. The workbench lists
- * add a tool of their own, so four. The quick buttons overlay the title on hover (app.css .qas), they reserve nothing.
+ * 2px gap: the heart and more, so two. A list whose rows add a button of their own (opts.end, the
+ * workbench's tool) has three. The quick buttons and the preview button overlay the title (app.css .qas),
+ * they reserve nothing. The one source of the actions column's width.
  */
-const ACTIONS_PX = 124;
-const ACTIONS_WORKBENCH_PX = 168;
+const BUTTON_PX = 40;
+const BUTTON_GAP_PX = 2;
+const ALWAYS_BUTTONS = 2;
+const actionsWidth = (buttons) => buttons * BUTTON_PX + (buttons - 1) * BUTTON_GAP_PX;
+const ACTIONS_PX = actionsWidth(ALWAYS_BUTTONS);
 const HANDLE_PX = 28;
 
-/** The actions column's width in list `listId` (an unknown list gets the default). */
-export const actionsPxFor = (listId) => (listId === "wb-lib" || listId === "wb-pl" ? ACTIONS_WORKBENCH_PX : ACTIONS_PX);
+/** The actions column's width for rows that add an `end` button (`hasEnd`) or not. */
+export const actionsPxFor = (hasEnd) => actionsWidth(ALWAYS_BUTTONS + (hasEnd ? 1 : 0));
 
 const dateOf = (added) => (added ? String(added).slice(0, 10) : "");
 
@@ -45,7 +47,7 @@ export const COLUMNS = {
   energy: { id: "energy", label: "Energy", sortKey: "energy", align: "left", minPx: 48, defaultPx: 72, priority: 2, text: (t) => (t.energy == null ? "" : String(t.energy)) },
   added: { id: "added", label: "Added", sortKey: "added", align: "left", minPx: 72, defaultPx: 92, priority: 1, text: (t) => dateOf(t.added) },
   duration: { id: "duration", label: "Time", align: "left", minPx: 44, defaultPx: 56, priority: 99, text: (t, f) => (t.duration_secs ? f.dur(t.duration_secs) : "") },
-  actions: { id: "actions", label: "", align: "right", minPx: ACTIONS_PX, defaultPx: ACTIONS_PX, priority: 99, fixed: true, text: () => "" },
+  actions: { id: "actions", label: "", align: "right", priority: 99, fixed: true, text: () => "" },
 };
 
 const LIBRARY = ["art", "title", "album", "bpm", "key", "energy", "added", "duration", "actions"];
@@ -75,7 +77,7 @@ const widthOf = (c, widths) => (c.flex ? c.minPx : Math.min(MAX_PX, Math.max(c.m
  * The CSS grid-template-columns of `cols`: title is the one flexible track (at least its minimum,
  * it takes all the slack), every other column an exact px width (stored `widths` (id -> px) win,
  * else its default) and actions a fixed one. opts: handle (a drag handle column first), actionsPx
- * (the actions column's width, actionsPxFor(listId)). A share (fr) on any other column made a
+ * (the actions column's width, actionsPxFor(hasEnd)). A share (fr) on any other column made a
  * divider repel or attract: a drag only set the share's floor.
  */
 export function gridTemplate(cols, widths = {}, { handle = false, actionsPx = ACTIONS_PX } = {}) {
