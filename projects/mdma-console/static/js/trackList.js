@@ -14,7 +14,7 @@ import { h, store, onView } from "./core.js";
 import { sortTracks } from "./logic.js";
 import { pagedList, emptyNote, setRove, rowFocus, rowRove, rowsOfKey, STEP } from "./lists.js";
 import { narrowedView, matchSet, setSort, searchFailedNote, FILTERS_EMPTY_NOTE } from "./narrow.js";
-import { columnsFor, gridTemplate, visibleColumns, resize, resetWidth, parseWidths, serializeWidths, widthsKey, ariaSort, dropIndex, dropEdge, stepTarget, moveTargets, isCompact, ICONS_PX, MAX_PX } from "./trackListLogic.js";
+import { columnsFor, gridTemplate, visibleColumns, actionsPxFor, tradeWidths, tradePartner, resetWidth, parseWidths, serializeWidths, widthsKey, ariaSort, dropIndex, dropEdge, stepTarget, moveTargets, isCompact, ICONS_PX, MAX_PX } from "./trackListLogic.js";
 
 /** localStorage that never throws (private mode, quota): a width that cannot be kept is just not kept. */
 const browserStorage = {
@@ -171,9 +171,11 @@ export function trackList(container, rows, o = {}) {
 
   let raf = 0;
   let lastW = -1;
+  let shownCols = all; // the columns that fit, as last painted
   let hidden = new Set(); // ids of the columns that do not fit
   let activeRz = null; // the separator being used: only its aria-valuenow is kept up to date
   const heads = new Map(); // column id -> its header cell
+  const rzs = new Map(); // column id -> its resizer
   const describe = (rz) => {
     const px = Math.round(heads.get(rz.dataset.col).getBoundingClientRect().width);
     rz.setAttribute("aria-valuenow", String(px));
@@ -185,7 +187,9 @@ export function trackList(container, rows, o = {}) {
     lastW = px;
     const compact = isCompact(px);
     const icons = px > 0 && px < ICONS_PX;
-    const shown = compact || !px ? all : visibleColumns(all, px, widths, { handle: !!reorder, icons });
+    const opts = { handle: !!reorder, actionsPx: actionsPxFor(listId) };
+    const shown = compact || !px ? all : visibleColumns(all, px, widths, opts);
+    shownCols = shown;
     wrap.classList.toggle("compact", compact);
     wrap.classList.toggle("icons", icons);
     const now = new Set(all.filter((c) => !shown.includes(c)).map((c) => c.id));
@@ -193,7 +197,9 @@ export function trackList(container, rows, o = {}) {
       hidden = now;
       for (const el of wrap.querySelectorAll("[data-col]")) el.hidden = hidden.has(el.dataset.col);
     }
-    wrap.style.setProperty("--tlist-cols", gridTemplate(shown, widths, { handle: !!reorder, icons }));
+    // A grip with nothing to trade with (the column before actions, or its neighbour is hidden) is not a control.
+    for (const [id, rz] of rzs) rz.hidden = !tradePartner(shown, id);
+    wrap.style.setProperty("--tlist-cols", gridTemplate(shown, widths, opts));
     if (activeRz) describe(activeRz);
   };
   const schedule = () => {
@@ -208,13 +214,22 @@ export function trackList(container, rows, o = {}) {
       activeRz = rz;
       describe(rz);
     };
-    const set = (px) => {
-      widths = resize(widths, c.id, px);
-      schedule();
+    // Drag this column's right divider by dx, trading room with the next column (its widths when the drag began).
+    const trade = () => {
+      const partner = tradePartner(shownCols, c.id);
+      if (!partner) return null;
+      // Whole px: a zoomed page measures fractions, which must not be stored.
+      const a = Math.round(width());
+      const b = Math.round(heads.get(partner).getBoundingClientRect().width);
+      return (dx) => {
+        widths = tradeWidths(widths, c.id, a, partner, b, dx);
+        schedule();
+      };
     };
     const release = () => {
       if (activeRz === rz) activeRz = null;
     };
+    rzs.set(c.id, rz);
     rz.addEventListener("focus", use);
     rz.addEventListener("blur", release);
     rz.addEventListener("click", (e) => e.stopPropagation());
@@ -225,9 +240,9 @@ export function trackList(container, rows, o = {}) {
       rz.setPointerCapture(e.pointerId);
       use();
       const x0 = e.clientX;
-      const w0 = width();
+      const dragBy = trade() || (() => {});
       let over = false;
-      const move = (ev) => set(w0 + ev.clientX - x0);
+      const move = (ev) => dragBy(ev.clientX - x0);
       const done = () => {
         if (over) return;
         over = true;
@@ -246,7 +261,13 @@ export function trackList(container, rows, o = {}) {
     rz.addEventListener("keydown", (e) => {
       if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
         e.preventDefault();
-        set(width() + (e.key === "ArrowLeft" ? -KEY_STEP : KEY_STEP));
+        const by = trade();
+        if (by) {
+          by(e.key === "ArrowLeft" ? -KEY_STEP : KEY_STEP);
+          // Paint now, not next frame: the next press measures what this one made, so two in a frame both count.
+          cancelAnimationFrame(raf);
+          paint();
+        }
       } else if (e.key === "Enter") {
         e.preventDefault();
         widths = resetWidth(widths, c.id);

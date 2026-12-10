@@ -344,11 +344,13 @@ function resolvedRow(t, opts, index) {
         return h("div", { style: "min-width:0", "data-col": "title" }, [
           h("div", { class: "t", title, text: title }),
           h("div", { class: "m", title: sub }, [sub, tech ? h("span", { class: "tech", text: tech }) : null, mks]),
+          // The quick buttons take no column: they overlay the right end of this cell on hover (app.css .qas).
+          h("span", { class: "qas" }, [pn, qn, ql]),
         ]);
       case "energy":
         return energyCell;
       case "actions":
-        return h("div", { class: "end", "data-col": "actions" }, [pv, ...(opts.end ? opts.end(t, index) : []), pn, qn, ql, heart, more]);
+        return h("div", { class: "end", "data-col": "actions" }, [pv, ...(opts.end ? opts.end(t, index) : []), heart, more]);
       default: {
         const text = c.text(t, CELL_FMT);
         return h("span", { class: "c" + (c.id === "album" ? "" : " num"), "data-col": c.id, title: c.id === "album" ? text : null, text });

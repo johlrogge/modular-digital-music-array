@@ -434,11 +434,15 @@ details.more summary{cursor:pointer;min-height:44px;display:flex;align-items:cen
 .thead:hover .rz::after,.thead .rz:focus-visible::after{opacity:1}
 .thead .rz:hover::after,.thead .rz:focus-visible::after{background:var(--accent-strong)}
 .tlist:not(.compact) .trow .end{justify-content:flex-end}
-.tlist:not(.compact) .trow .qa{display:inline-flex;visibility:hidden}
-.tlist:not(.compact) .trow:hover .qa,.tlist:not(.compact) .trow:focus-within .qa,.tlist:not(.compact) .trow.sel .qa{visibility:visible}
-/* Below 900px (ICONS_PX) the quick buttons show only their icons. */
-.tlist.icons .qa .lbl{display:none}
-.tlist.icons .qa{padding:0;width:36px;justify-content:center}
+/* The quick buttons (in the title cell) take no room: on hover, focus or selection they overlay the right end of the
+   title, which is flexible and already truncated, on the row's own hover colour so they cover the text under them.
+   They are icons only (the title says what each does), so they fit the narrowest title and never reach another column. */
+.tlist:not(.compact) .trow [data-col="title"]{position:relative}
+.qas{display:none}
+.tlist:not(.compact) .trow .qa{display:inline-flex}
+.tlist:not(.compact) .trow:hover .qas,.tlist:not(.compact) .trow:focus-within .qas,.tlist:not(.compact) .trow.sel .qas{display:flex;gap:2px;position:absolute;right:0;top:50%;transform:translateY(-50%);padding:2px;border-radius:var(--r-sm);background:var(--surface-2);z-index:2}
+.qas .qa .lbl{display:none}
+.qas .qa{padding:0;width:36px;justify-content:center}
 .qa{min-height:36px;padding:0 10px;border-radius:var(--r-sm);font-size:var(--fs-xs);font-weight:600;align-items:center;gap:6px;color:var(--text);box-shadow:inset 0 0 0 1px var(--line);background:var(--surface)}
 .qa:hover{box-shadow:inset 0 0 0 1px var(--text-2)}
 .more-btn{width:40px;height:40px}

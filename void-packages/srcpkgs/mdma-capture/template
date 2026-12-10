@@ -5,7 +5,7 @@
 # console offers it under "Optional plugins" because of its tag. `tags` is one space-separated
 # string.
 pkgname=mdma-capture
-version=0.59.0
+version=0.59.1
 revision=1
 archs="aarch64"
 depends="pipewire wireplumber libspa-alsa mdma-gateway>=0.52.0 mdma-usb>=0.53.0"

@@ -15,10 +15,17 @@ export const MAX_PX = 800;
 /** Whether a list `containerPx` wide is compact. An unmeasured list (0) is not. */
 export const isCompact = (containerPx) => containerPx > 0 && containerPx < COMPACT_PX;
 
-/** Actions column widths: three text buttons and two icons, or five icons. */
-const ACTIONS_PX = 236;
-const ACTIONS_ICONS_PX = 172;
+/**
+ * The actions column's width: room for the buttons a row always shows, 40px each (.more-btn) with a
+ * 2px gap: preview (while previewing), the heart (when on) and more, so three. The workbench lists
+ * add a tool of their own, so four. The quick buttons overlay the title on hover (app.css .qas), they reserve nothing.
+ */
+const ACTIONS_PX = 124;
+const ACTIONS_WORKBENCH_PX = 168;
 const HANDLE_PX = 28;
+
+/** The actions column's width in list `listId` (an unknown list gets the default). */
+export const actionsPxFor = (listId) => (listId === "wb-lib" || listId === "wb-pl" ? ACTIONS_WORKBENCH_PX : ACTIONS_PX);
 
 const dateOf = (added) => (added ? String(added).slice(0, 10) : "");
 
@@ -31,14 +38,14 @@ const dateOf = (added) => (added ? String(added).slice(0, 10) : "");
 export const COLUMNS = {
   art: { id: "art", label: "", align: "left", minPx: 44, defaultPx: 44, priority: 99, fixed: true, text: () => "" },
   num: { id: "num", label: "#", align: "right", minPx: 28, defaultPx: 28, priority: 99, fixed: true, text: () => "" },
-  title: { id: "title", label: "Title / Artist", sortKey: "title", align: "left", minPx: 160, flex: 2.2, priority: 99, text: (t, f) => f.title(t) },
-  album: { id: "album", label: "Album", align: "left", minPx: 100, flex: 1.3, priority: 3, text: (t) => t.album || "" },
+  title: { id: "title", label: "Title / Artist", sortKey: "title", align: "left", minPx: 160, flex: true, priority: 99, text: (t, f) => f.title(t) },
+  album: { id: "album", label: "Album", align: "left", minPx: 100, defaultPx: 140, priority: 3, text: (t) => t.album || "" },
   bpm: { id: "bpm", label: "BPM", sortKey: "bpm", align: "left", minPx: 48, defaultPx: 64, priority: 99, text: (t, f) => f.bpm(t) },
   key: { id: "key", label: "Key", align: "left", minPx: 48, defaultPx: 72, priority: 99, text: (t, f) => f.key(t.key) },
   energy: { id: "energy", label: "Energy", sortKey: "energy", align: "left", minPx: 48, defaultPx: 72, priority: 2, text: (t) => (t.energy == null ? "" : String(t.energy)) },
   added: { id: "added", label: "Added", sortKey: "added", align: "left", minPx: 72, defaultPx: 92, priority: 1, text: (t) => dateOf(t.added) },
   duration: { id: "duration", label: "Time", align: "left", minPx: 44, defaultPx: 56, priority: 99, text: (t, f) => (t.duration_secs ? f.dur(t.duration_secs) : "") },
-  actions: { id: "actions", label: "", align: "right", minPx: ACTIONS_ICONS_PX, defaultPx: ACTIONS_PX, priority: 99, fixed: true, text: () => "" },
+  actions: { id: "actions", label: "", align: "right", minPx: ACTIONS_PX, defaultPx: ACTIONS_PX, priority: 99, fixed: true, text: () => "" },
 };
 
 const LIBRARY = ["art", "title", "album", "bpm", "key", "energy", "added", "duration", "actions"];
@@ -61,30 +68,28 @@ export function columnsFor(listId) {
   return (PRESETS[listId] || PRESETS.library).map((id) => COLUMNS[id]);
 }
 
-const widthOf = (c, widths) => Math.min(MAX_PX, Math.max(c.minPx, widths[c.id] ?? c.defaultPx ?? c.minPx));
-
-/** The actions column's width. */
-const actionsPx = (icons) => (icons ? ACTIONS_ICONS_PX : ACTIONS_PX);
+// A flexible column (title) has no stored width: it is what the others leave, never less than minPx.
+const widthOf = (c, widths) => (c.flex ? c.minPx : Math.min(MAX_PX, Math.max(c.minPx, widths[c.id] ?? c.defaultPx ?? c.minPx)));
 
 /**
- * The CSS grid-template-columns of `cols`: stored `widths` (id -> px) win, else a fixed column is
- * its default px and a flex one a share of the rest. A flex column with a stored width keeps its
- * share with that width as its floor, so the rows still fill the list. opts: handle (a drag handle
- * column first), icons (the actions column is narrow).
+ * The CSS grid-template-columns of `cols`: title is the one flexible track (at least its minimum,
+ * it takes all the slack), every other column an exact px width (stored `widths` (id -> px) win,
+ * else its default) and actions a fixed one. opts: handle (a drag handle column first), actionsPx
+ * (the actions column's width, actionsPxFor(listId)). A share (fr) on any other column made a
+ * divider repel or attract: a drag only set the share's floor.
  */
-export function gridTemplate(cols, widths = {}, { handle = false, icons = false } = {}) {
+export function gridTemplate(cols, widths = {}, { handle = false, actionsPx = ACTIONS_PX } = {}) {
   const parts = cols.map((c) => {
-    if (c.id === "actions") return actionsPx(icons) + "px";
-    const px = widths[c.id] != null ? widthOf(c, widths) : c.minPx;
-    if (c.flex) return "minmax(" + px + "px," + c.flex + "fr)";
-    return (widths[c.id] != null ? px : c.defaultPx) + "px";
+    if (c.id === "actions") return actionsPx + "px";
+    if (c.flex) return "minmax(" + c.minPx + "px,1fr)";
+    return widthOf(c, widths) + "px";
   });
   return (handle ? [HANDLE_PX + "px", ...parts] : parts).join(" ");
 }
 
-/** What `cols` need, in px, with the stored widths (and the handle column, and narrow actions, when asked). */
-function needed(cols, widths, { handle = false, icons = false } = {}) {
-  const sum = cols.reduce((s, c) => s + (c.id === "actions" ? actionsPx(icons) : widthOf(c, widths)), 0);
+/** What `cols` need, in px, with the stored widths (and the handle column, and the actions width, when asked). */
+function needed(cols, widths, { handle = false, actionsPx = ACTIONS_PX } = {}) {
+  const sum = cols.reduce((s, c) => s + (c.id === "actions" ? actionsPx : widthOf(c, widths)), 0);
   const n = cols.length + (handle ? 1 : 0);
   return sum + (handle ? HANDLE_PX : 0) + GAP_PX * (n - 1) + PAD_PX;
 }
@@ -104,11 +109,31 @@ export function visibleColumns(cols, containerPx, widths = {}, opts = {}) {
   return out;
 }
 
-/** `widths` with column `id` at `px` (rounded, between its minimum and MAX_PX). An unknown column changes nothing. */
-export function resize(widths, id, px) {
-  const c = COLUMNS[id];
-  if (!c) return { ...widths };
-  return { ...widths, [id]: Math.round(Math.max(c.minPx, Math.min(MAX_PX, px))) };
+/** The column a divider right of `id` trades room with: the next of `cols` (the shown ones), unless it is fixed (art, num, actions) or there is none. */
+export function tradePartner(cols, id) {
+  const i = cols.findIndex((c) => c.id === id);
+  const next = i < 0 ? null : cols[i + 1];
+  return next && !next.fixed && next.id !== "actions" ? next.id : null;
+}
+
+/**
+ * `widths` after dragging the divider between `aId` (left) and `bId` (right) by `dx` px: A gets +dx
+ * and B -dx, so the divider follows the pointer 1:1 and nothing else moves. `aPx` and `bPx` are their
+ * widths when the drag began (never the current ones: that would accumulate). dx is rounded and
+ * clamped so that neither goes below its minimum nor A or B past MAX_PX; the divider then stops.
+ * Title is flexible: its width is what is left, so it is never stored, it just gives or takes the room.
+ * It is only ever A: it follows art or num, which have no divider (tradePartner never returns it).
+ */
+export function tradeWidths(widths, aId, aPx, bId, bPx, dx) {
+  const [a, b] = [COLUMNS[aId], COLUMNS[bId]];
+  if (!a || !b) return { ...widths };
+  const lo = Math.max(a.minPx - aPx, bPx - MAX_PX);
+  const hi = Math.min((a.flex ? Infinity : MAX_PX) - aPx, bPx - b.minPx);
+  const d = lo > hi ? 0 : Math.max(lo, Math.min(hi, Math.round(dx)));
+  const out = { ...widths };
+  if (!a.flex) out[aId] = aPx + d;
+  out[bId] = bPx - d;
+  return out;
 }
 
 /** `widths` without column `id`: it is back to its default. */
@@ -136,7 +161,7 @@ export function parseWidths(raw) {
 export const serializeWidths = (widths) => JSON.stringify(widths);
 
 /** The storage key of list `listId`'s widths. */
-export const widthsKey = (listId) => "mdma.tracklist.widths." + listId;
+export const widthsKey = (listId) => "mdma.tracklist.widths.v2." + listId; // v2: widths saved by the flex-floor model are not read
 
 /** aria-sort of the header for `sortKey`, given store.sort. */
 export function ariaSort(sortKey, sort) {

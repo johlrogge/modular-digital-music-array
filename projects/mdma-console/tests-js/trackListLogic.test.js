@@ -5,7 +5,9 @@ import {
   columnsFor,
   gridTemplate,
   visibleColumns,
-  resize,
+  actionsPxFor,
+  tradeWidths,
+  tradePartner,
   resetWidth,
   parseWidths,
   serializeWidths,
@@ -64,13 +66,65 @@ Deno.test("text: what each cell shows", () => {
   eq(COLUMNS.duration.text({}, fmt), "");
 });
 
-Deno.test("gridTemplate: fixed columns in px, flex ones as fr, stored widths win", () => {
+Deno.test("gridTemplate: title is the one flexible track, the others exact px, actions fixed", () => {
   const cols = columnsFor("queue");
-  const g = gridTemplate(cols, {});
-  eq(g, "44px minmax(160px,2.2fr) 64px 72px 72px 56px 236px");
-  // A resized flex column keeps its share, with the stored width as its floor, so rows still fill.
-  eq(gridTemplate(cols, { title: 321 }), "44px minmax(321px,2.2fr) 64px 72px 72px 56px 236px");
-  eq(gridTemplate(cols, { bpm: 90 }), "44px minmax(160px,2.2fr) 90px 72px 72px 56px 236px");
+  eq(gridTemplate(cols, {}), "44px minmax(160px,1fr) 64px 72px 72px 56px 124px");
+  eq(gridTemplate(cols, { bpm: 90 }), "44px minmax(160px,1fr) 90px 72px 72px 56px 124px");
+  // The title's width is whatever is left: a stored one is not read.
+  eq(gridTemplate(cols, { title: 321 }), "44px minmax(160px,1fr) 64px 72px 72px 56px 124px");
+});
+
+Deno.test("gridTemplate: for every preset only title is fr, actions has no fr", () => {
+  for (const id of Object.keys(PRESETS)) {
+    const cols = columnsFor(id);
+    const g = gridTemplate(cols, {});
+    eq(g.split(" ").filter((p) => p.includes("fr")).length, 1);
+    eq(g.includes("minmax(160px,1fr)"), true);
+    eq(g.endsWith("px") && !g.endsWith("fr)"), true);
+  }
+});
+
+Deno.test("tradePartner: the next shown column, unless it is fixed (art, num, actions) or there is none", () => {
+  const cols = columnsFor("library");
+  eq(tradePartner(cols, "title"), "album");
+  eq(tradePartner(cols, "album"), "bpm");
+  eq(tradePartner(cols, "duration"), null); // actions follows: it never gives or takes room
+  eq(tradePartner(visibleColumns(cols, 700, {}), "title"), "bpm"); // album is not shown
+  eq(tradePartner(cols, "nope"), null);
+});
+
+Deno.test("tradeWidths: the divider gives the left column +dx and the right one -dx", () => {
+  eq(tradeWidths({}, "bpm", 64, "key", 72, 10), { bpm: 74, key: 62 });
+  eq(tradeWidths({ album: 150 }, "bpm", 64, "key", 72, -8), { album: 150, bpm: 56, key: 80 });
+  eq(tradeWidths({}, "bpm", 64, "key", 72, 3.4), { bpm: 67, key: 69 });
+});
+
+Deno.test("tradeWidths: title is flexible, so only its neighbour is stored and the title gives or takes the room", () => {
+  // Title left of the divider: rendered width 400, album 140. Dragging right shrinks the album.
+  eq(tradeWidths({}, "title", 400, "album", 140, 20), { album: 120 });
+  eq(tradeWidths({}, "title", 400, "album", 140, -30), { album: 170 });
+  // Title is never on the right: it follows art or num, which have no divider to drag.
+  for (const id of Object.keys(PRESETS)) {
+    const cols = PRESETS[id];
+    eq(["art", "num"].includes(cols[cols.indexOf("title") - 1]), true);
+  }
+});
+
+Deno.test("tradeWidths: the divider stops when either side reaches its minimum", () => {
+  // The left one cannot go below its minimum ...
+  eq(tradeWidths({}, "bpm", 64, "key", 72, -500), { bpm: COLUMNS.bpm.minPx, key: 72 + (64 - COLUMNS.bpm.minPx) });
+  // ... nor the right one.
+  eq(tradeWidths({}, "bpm", 64, "key", 72, 500), { bpm: 64 + (72 - COLUMNS.key.minPx), key: COLUMNS.key.minPx });
+  // Title 10px above its minimum: the divider can only go 10px left, so album takes 10px.
+  eq(tradeWidths({}, "title", COLUMNS.title.minPx + 10, "album", 140, -500), { album: 150 });
+  // The right neighbour 10px above its minimum: title can only grow by 10px.
+  eq(tradeWidths({}, "title", 400, "album", COLUMNS.album.minPx + 10, 500), { album: COLUMNS.album.minPx });
+  // MAX_PX caps the one that grows.
+  eq(tradeWidths({}, "album", 790, "bpm", 300, 500), { album: MAX_PX, bpm: 300 - (MAX_PX - 790) });
+});
+
+Deno.test("widths are kept under a new key: those saved by the old flex-floor model are never read", () => {
+  eq(widthsKey("queue"), "mdma.tracklist.widths.v2.queue");
 });
 
 Deno.test("gridTemplate: a handle column goes first when asked", () => {
@@ -78,11 +132,29 @@ Deno.test("gridTemplate: a handle column goes first when asked", () => {
   if (!g.startsWith("28px 44px")) throw new Error(g);
 });
 
-Deno.test("gridTemplate: icon actions are narrower", () => {
-  const wide = gridTemplate(columnsFor("library"), {});
-  const icons = gridTemplate(columnsFor("library"), {}, { icons: true });
-  if (wide === icons) throw new Error("same");
-  if (!wide.endsWith("236px")) throw new Error(wide);
+Deno.test("gridTemplate: actions holds only the always-shown buttons (the quick ones overlay), so it is narrow", () => {
+  eq(gridTemplate(columnsFor("library"), {}).endsWith(" 124px"), true);
+  eq(gridTemplate(columnsFor("wb-lib"), {}, { actionsPx: actionsPxFor("wb-lib") }).endsWith(" 168px"), true);
+  if (COLUMNS.actions.defaultPx > 130) throw new Error("actions is wide again");
+});
+
+Deno.test("actionsPxFor: every preset has room for the buttons that list always shows", () => {
+  // 40px buttons with a 2px gap. Always shown: preview, the heart and more, and in the workbench its own tool as well.
+  const room = (n) => n * 40 + (n - 1) * 2;
+  for (const id of Object.keys(PRESETS)) {
+    const buttons = id.startsWith("wb-") ? 4 : 3;
+    if (actionsPxFor(id) < room(buttons)) throw new Error(id + ": " + actionsPxFor(id) + " < " + room(buttons));
+  }
+  eq(actionsPxFor("library"), 124);
+  eq(actionsPxFor("wb-pl"), 168);
+  eq(actionsPxFor("nonsense"), 124);
+});
+
+Deno.test("visibleColumns: the narrow actions column leaves room for more columns than the old 236px did", () => {
+  const cols = columnsFor("library");
+  // The whole library preset needs 936 px (columns 824, gaps 96, padding 16) with 124px actions.
+  eq(visibleColumns(cols, 936, {}).length, cols.length);
+  eq(visibleColumns(cols, 935, {}).length, cols.length - 1);
 });
 
 Deno.test("visibleColumns: everything when wide, the always-shown ones never go", () => {
@@ -93,14 +165,15 @@ Deno.test("visibleColumns: everything when wide, the always-shown ones never go"
   eq(narrow.includes("added"), false);
 });
 
-Deno.test("visibleColumns: the handle column and icon actions count", () => {
+Deno.test("visibleColumns: the handle column and the actions width count", () => {
   const cols = columnsFor("library");
   // Find a width where everything fits without a handle but not with one.
   let px = 2000;
   while (visibleColumns(cols, px - 1, {}).length === cols.length) px--;
   eq(visibleColumns(cols, px, {}).length, cols.length);
   if (visibleColumns(cols, px, {}, { handle: true }).length >= cols.length) throw new Error("the handle takes room");
-  if (visibleColumns(cols, px, {}, { icons: true }).length < cols.length) throw new Error("icon actions give room back");
+  if (visibleColumns(cols, px, {}, { actionsPx: 168 }).length >= cols.length) throw new Error("wider actions take room");
+  eq(visibleColumns(cols, px - 40, {}, { actionsPx: 84 }).length, cols.length);
 });
 
 Deno.test("the width ceiling: stored and dragged widths never pass MAX_PX", () => {
@@ -158,16 +231,6 @@ Deno.test("visibleColumns: wide stored widths drop columns sooner", () => {
   const base = ids(visibleColumns(cols, 1100, {}));
   const wide = ids(visibleColumns(cols, 1100, { title: 500, album: 400 }));
   if (wide.length >= base.length) throw new Error("expected fewer columns");
-});
-
-Deno.test("resize: clamped to the column's min and a ceiling, input untouched", () => {
-  const w = {};
-  eq(resize(w, "title", 300), { title: 300 });
-  eq(w, {});
-  eq(resize({}, "bpm", 1), { bpm: COLUMNS.bpm.minPx });
-  eq(resize({}, "bpm", 99999).bpm <= 800, true);
-  eq(resize({ a: 1 }, "bpm", 90.4), { a: 1, bpm: 90 });
-  eq(resize({}, "nope", 100), {});
 });
 
 Deno.test("resetWidth: forgets one column", () => {
