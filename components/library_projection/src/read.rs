@@ -149,7 +149,7 @@ pub fn track_info(t: &IndexedTrackInfo, covers: &AlbumCovers) -> TrackInfo {
                 index: c.index,
             })
             .collect(),
-        beat_grid: t.beat_grid_info(),
+        beat_grid: t.beat_grid,
         role: t.role,
         energy: t.energy,
         genre: t.genre.clone(),
@@ -180,7 +180,7 @@ pub fn search_fields(t: &IndexedTrackInfo) -> TrackFields<'_> {
         role: t.role,
         energy: t.energy.map(u8::from),
         marks: t.marks(),
-        has_beat_grid: t.beat_grid_info().is_some(),
+        has_beat_grid: t.beat_grid.is_some(),
     }
 }
 
@@ -1193,7 +1193,7 @@ mod tests {
     #[test]
     fn search_unanalysed_finds_the_tracks_without_a_beat_grid() {
         let mut gridded = indexed("sha256:a");
-        gridded.beat_grid = Some((18, 128.0, 4));
+        gridded.beat_grid = Some(grid());
         let tracks = vec![gridded, indexed("sha256:b")];
         let covers = AlbumCovers::build(&tracks);
         let query = TrackQuery {
@@ -1203,21 +1203,27 @@ mod tests {
         assert_eq!(hashes(&search(&tracks, &covers, &query)), vec!["sha256:b"]);
     }
 
-    /// A stored grid whose tempo is no tempo is shown as no grid (the export writes no
-    /// TEMPO for it), so it is unanalysed: one notion of "has a grid" for both.
+    fn grid() -> music_facts::BeatGrid {
+        music_facts::BeatGrid {
+            first_beat_ms: 18,
+            bpm: music_facts::Bpm::from_u32(128).unwrap(),
+            beats_per_bar: 4,
+            method: None,
+        }
+    }
+
+    /// One notion of "has a grid": the read shows the stored grid exactly when the
+    /// search counts the track as analysed.
     #[test]
-    fn a_grid_that_does_not_convert_is_no_grid_for_the_read_and_the_search() {
-        let mut broken = indexed("sha256:a");
-        broken.beat_grid = Some((0, f32::NAN, 4));
-        let covers = AlbumCovers::build(std::slice::from_ref(&broken));
-        assert_eq!(info(&broken).beat_grid, None);
-        assert!(!search_fields(&broken).has_beat_grid);
-        let tracks = vec![broken];
-        let query = TrackQuery {
-            unanalysed: true,
-            ..TrackQuery::default()
-        };
-        assert_eq!(hashes(&search(&tracks, &covers, &query)), vec!["sha256:a"]);
+    fn the_read_grid_and_the_search_has_beat_grid_agree() {
+        let mut gridded = indexed("sha256:a");
+        gridded.beat_grid = Some(grid());
+        let bare = indexed("sha256:b");
+        assert_eq!(info(&gridded).beat_grid, Some(grid()));
+        assert_eq!(info(&bare).beat_grid, None);
+        for t in [&gridded, &bare] {
+            assert_eq!(info(t).beat_grid.is_some(), search_fields(t).has_beat_grid);
+        }
     }
 
     #[test]

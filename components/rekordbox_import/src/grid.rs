@@ -2,8 +2,8 @@
 //! for grids, ADR-005 amended 2026-12-08) and what enrich does about it.
 
 use crate::precision::Precision;
-use library_ipc_client::{Bpm, ContentHash};
-use music_facts::MusicValue;
+use library_ipc_client::ContentHash;
+use music_facts::BeatGrid;
 
 /// What enrich does about the beat grid at one matched rekordbox track.
 #[derive(Debug, PartialEq)]
@@ -18,19 +18,20 @@ pub(crate) enum GridAction {
     /// old one cannot resurface when the new one is later retracted. A retract only
     /// cancels a grid from the same source, so grids of other sources stay.
     Write {
-        grid: MusicValue,
+        grid: BeatGrid,
         case: GridCase,
-        retract: Option<MusicValue>,
+        retract: Option<BeatGrid>,
     },
     /// MDMA's grid was edited in MDMA after the last import and rekordbox's is what
     /// that import wrote: MDMA's stays, to be exported to rekordbox. Counted as kept
     /// MDMA edit, not as a conflict. `rekordbox` is the grid the XML has.
-    KeepMdma { rekordbox: MusicValue },
+    KeepMdma { rekordbox: BeatGrid },
     /// The copies disagree: no grid is written.
     Conflict { copies: usize },
     /// Variable tempo: no grid is written, and the library's grid is the first
-    /// anchor alone, a truncation, so it is retracted.
-    RetractTruncation(MusicValue),
+    /// anchor alone, a truncation, so it is retracted (named as stored, method
+    /// included).
+    RetractTruncation(BeatGrid),
 }
 
 /// Why the import replaces, or keeps, a library grid that differs from rekordbox's.
@@ -65,18 +66,13 @@ pub(crate) enum GridDecision {
     KeepMdma,
 }
 
-pub(crate) fn same_grid(
-    info: &library_ipc_client::BeatGridInfo,
-    grid: &MusicValue,
-    precision: Precision,
-) -> bool {
-    matches!(
-        grid,
-        MusicValue::BeatGrid { first_beat_ms, bpm, beats_per_bar }
-            if precision.same_ms(*first_beat_ms, info.first_beat_ms)
-                && precision.same_bpm(*bpm, info.bpm)
-                && info.beats_per_bar == *beats_per_bar
-    )
+/// Is `info` the grid `grid`, at `precision`? The method is not compared (ADR-057
+/// decision 8): an XML grid equal to a stored stick grid at the XML precision is
+/// current, whatever method the stored one has.
+pub(crate) fn same_grid(info: &BeatGrid, grid: &BeatGrid, precision: Precision) -> bool {
+    precision.same_ms(grid.first_beat_ms, info.first_beat_ms)
+        && precision.same_bpm(grid.bpm, info.bpm)
+        && info.beats_per_bar == grid.beats_per_bar
 }
 
 /// The three-way rule: `base` is the grid the last rekordbox import wrote (the latest
@@ -84,9 +80,9 @@ pub(crate) fn same_grid(
 /// the grid of the input, compared at its `precision`. With no `base`, MDMA's grid
 /// counts as unedited.
 pub(crate) fn decide_grid(
-    base: Option<&library_ipc_client::BeatGridInfo>,
-    mdma: Option<&library_ipc_client::BeatGridInfo>,
-    rekordbox: &MusicValue,
+    base: Option<&BeatGrid>,
+    mdma: Option<&BeatGrid>,
+    rekordbox: &BeatGrid,
     precision: Precision,
 ) -> GridDecision {
     let Some(mdma) = mdma else {
@@ -98,7 +94,8 @@ pub(crate) fn decide_grid(
     let Some(base) = base else {
         return GridDecision::Take(GridCase::NoEarlierImport);
     };
-    if mdma == base {
+    // The method does not make a grid edited: only anchor, tempo and bar do.
+    if mdma.same_grid_as(base) {
         GridDecision::Take(GridCase::EditedInRekordbox)
     } else if same_grid(base, rekordbox, precision) {
         GridDecision::KeepMdma
@@ -114,31 +111,18 @@ pub(crate) fn decide_grid(
 /// When the library exposes the latest grid fact with the rekordbox origin (issue
 /// #203, "Library: expose the last rekordbox-imported beat grid per track"), it
 /// belongs here.
-pub(crate) fn last_import_grid(_hash: &ContentHash) -> Option<library_ipc_client::BeatGridInfo> {
+pub(crate) fn last_import_grid(_hash: &ContentHash) -> Option<BeatGrid> {
     None
 }
 
-/// `first beat 156 ms, 128.00 bpm, 4/bar`.
-fn describe_grid(first_beat_ms: u32, bpm: Bpm, beats_per_bar: u8) -> String {
-    format!(
-        "first beat {first_beat_ms} ms, {:.2} bpm, {beats_per_bar}/bar",
-        bpm.as_f32()
-    )
-}
-
-fn describe_value(grid: &MusicValue) -> String {
-    match grid {
-        MusicValue::BeatGrid {
-            first_beat_ms,
-            bpm,
-            beats_per_bar,
-        } => describe_grid(*first_beat_ms, *bpm, *beats_per_bar),
-        other => format!("{other:?}"),
+/// `first beat 156 ms, 128.00 bpm, 4/bar`: a grid as a change line shows it, without
+/// the method (the "why" of the line says where it comes from).
+fn describe(grid: &BeatGrid) -> String {
+    BeatGrid {
+        method: None,
+        ..*grid
     }
-}
-
-fn describe_info(info: &library_ipc_client::BeatGridInfo) -> String {
-    describe_grid(info.first_beat_ms, info.bpm, info.beats_per_bar)
+    .to_string()
 }
 
 /// The line the import report gives for a grid it changes (or, with an MDMA edit,
@@ -146,11 +130,11 @@ fn describe_info(info: &library_ipc_client::BeatGridInfo) -> String {
 pub(crate) fn describe_grid_change(
     who: &str,
     case: GridCase,
-    mdma: Option<&library_ipc_client::BeatGridInfo>,
-    rekordbox: &MusicValue,
+    mdma: Option<&BeatGrid>,
+    rekordbox: &BeatGrid,
 ) -> String {
-    let old = mdma.map_or_else(|| "no grid".to_string(), describe_info);
-    let new = describe_value(rekordbox);
+    let old = mdma.map_or_else(|| "no grid".to_string(), describe);
+    let new = describe(rekordbox);
     match case {
         GridCase::New => format!("{who}: {old} \u{2192} {new} (no grid in MDMA)"),
         GridCase::EditedInRekordbox => {
@@ -171,14 +155,6 @@ pub(crate) fn describe_grid_change(
     }
 }
 
-pub(crate) fn grid_value_of(info: &library_ipc_client::BeatGridInfo) -> MusicValue {
-    MusicValue::BeatGrid {
-        first_beat_ms: info.first_beat_ms,
-        bpm: info.bpm,
-        beats_per_bar: info.beats_per_bar,
-    }
-}
-
 /// The grid decision for one library track, taken the first time one of its
 /// rekordbox copies is visited (`decided` remembers which have been), so the grid is
 /// written, retracted or reported once however many copies there are. `base` is the
@@ -187,8 +163,8 @@ pub(crate) fn plan_grid_action<'a>(
     decided: &mut std::collections::HashSet<&'a ContentHash>,
     hash: &'a ContentHash,
     choice: &crate::report::GridChoice<'_>,
-    base: Option<&library_ipc_client::BeatGridInfo>,
-    current: Option<&library_ipc_client::BeatGridInfo>,
+    base: Option<&BeatGrid>,
+    current: Option<&BeatGrid>,
     precision: Precision,
 ) -> GridAction {
     use crate::report::GridChoice;
@@ -200,13 +176,12 @@ pub(crate) fn plan_grid_action<'a>(
         GridChoice::Write(grid) => match decide_grid(base, current, grid, precision) {
             GridDecision::Current => GridAction::Unchanged,
             GridDecision::Take(case) => GridAction::Write {
-                grid: grid.clone(),
+                grid: *grid,
                 case,
-                retract: current.map(grid_value_of),
+                // The stored grid, method included: a retract names it exactly.
+                retract: current.copied(),
             },
-            GridDecision::KeepMdma => GridAction::KeepMdma {
-                rekordbox: grid.clone(),
-            },
+            GridDecision::KeepMdma => GridAction::KeepMdma { rekordbox: *grid },
         },
         GridChoice::Conflict(copies) => GridAction::Conflict {
             copies: copies.len(),
@@ -217,34 +192,131 @@ pub(crate) fn plan_grid_action<'a>(
             .find(|g| current.is_some_and(|c| same_grid(c, g, precision)))
             // A retract names the stored value, which may be finer than the input's.
             .and(current)
-            .map_or(GridAction::Nothing, |c| {
-                GridAction::RetractTruncation(grid_value_of(c))
-            }),
+            .map_or(GridAction::Nothing, |c| GridAction::RetractTruncation(*c)),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use library_ipc_client::ContentHash;
-    use music_facts::MusicValue;
+    use music_facts::BeatGrid;
     use pretty_assertions::assert_eq;
 
     // ── beat grid re-import ──────────────────────────────────────────────────────
 
-    fn grid_value(first_beat_ms: u32) -> MusicValue {
-        MusicValue::BeatGrid {
+    fn grid_value(first_beat_ms: u32) -> BeatGrid {
+        BeatGrid {
             first_beat_ms,
             bpm: library_ipc_client::Bpm::from_u32(120).unwrap(),
             beats_per_bar: 4,
+            method: None,
         }
     }
 
-    fn grid_info(first_beat_ms: u32) -> library_ipc_client::BeatGridInfo {
-        library_ipc_client::BeatGridInfo {
-            first_beat_ms,
-            bpm: library_ipc_client::Bpm::from_u32(120).unwrap(),
-            beats_per_bar: 4,
+    fn grid_info(first_beat_ms: u32) -> BeatGrid {
+        grid_value(first_beat_ms)
+    }
+
+    use music_facts::GridMethod;
+
+    fn stick_info(first_beat_ms: u32) -> BeatGrid {
+        BeatGrid {
+            method: Some(GridMethod::RekordboxStick),
+            ..grid_info(first_beat_ms)
         }
+    }
+
+    #[test]
+    fn the_grid_comparison_ignores_the_method() {
+        assert!(super::same_grid(
+            &stick_info(1_000),
+            &grid_value(1_000),
+            super::Precision::XML
+        ));
+        assert!(super::same_grid(
+            &grid_info(1_000),
+            &BeatGrid {
+                method: Some(GridMethod::RekordboxXml),
+                ..grid_value(1_000)
+            },
+            super::Precision::STICK
+        ));
+        assert!(!super::same_grid(
+            &stick_info(1_000),
+            &grid_value(1_001),
+            super::Precision::XML
+        ));
+    }
+
+    #[test]
+    fn an_xml_grid_equal_to_a_stored_stick_grid_is_current() {
+        let mut decided = std::collections::HashSet::new();
+        assert_eq!(
+            super::plan_grid_action(
+                &mut decided,
+                &hash_of('a'),
+                &GridChoice::Write(grid_value(1_000)),
+                None,
+                Some(&stick_info(1_000)),
+                XML
+            ),
+            GridAction::Unchanged
+        );
+    }
+
+    #[test]
+    fn a_retract_names_the_stored_method() {
+        // A superseded grid is retracted exactly as stored, method included.
+        let mut decided = std::collections::HashSet::new();
+        let GridAction::Write { retract, .. } = super::plan_grid_action(
+            &mut decided,
+            &hash_of('a'),
+            &GridChoice::Write(grid_value(2_500)),
+            None,
+            Some(&stick_info(1_000)),
+            XML,
+        ) else {
+            panic!("a differing grid is written");
+        };
+        assert_eq!(retract, Some(stick_info(1_000)));
+        // A truncation retract names it too.
+        let track = RekordboxTrack::default();
+        let copy = VariableCopy {
+            track: &track,
+            deviation: Deviation {
+                anchor: 1,
+                cause: DeviationCause::OffGrid,
+                worst_offset_ms: 20.0,
+            },
+            first_anchor_grid: Some(grid_value(1_000)),
+        };
+        let mut decided = std::collections::HashSet::new();
+        assert_eq!(
+            super::plan_grid_action(
+                &mut decided,
+                &hash_of('a'),
+                &GridChoice::Variable(vec![copy]),
+                None,
+                Some(&stick_info(1_000)),
+                XML
+            ),
+            GridAction::RetractTruncation(stick_info(1_000))
+        );
+    }
+
+    /// A method alone does not make a grid edited: MDMA's method-less grid equals the
+    /// stick grid the last import wrote, so rekordbox's change is an edit in rekordbox.
+    #[test]
+    fn the_edited_test_ignores_the_method() {
+        assert_eq!(
+            super::decide_grid(
+                Some(&stick_info(156)),
+                Some(&grid_info(156)),
+                &grid_value(0),
+                XML
+            ),
+            GridDecision::Take(GridCase::EditedInRekordbox)
+        );
     }
 
     // ── the grid decision per library track ──────────────────────────────────────

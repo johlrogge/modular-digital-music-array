@@ -24,6 +24,6 @@ pub use service::{
 pub use source::{EmptyNameError, FactSource, Origin, OriginKind, SourceIdentity, ToolName};
 pub use subject::{Subject, SubjectParseError};
 pub use value::{
-    AlbumArtPresence, CueKind, FactKind, MusicFormat, MusicValue, StartReason, StopReason,
-    UnknownFactKind,
+    AlbumArtPresence, BeatGrid, CueKind, FactKind, GridMethod, MusicFormat, MusicValue,
+    StartReason, StopReason, UnknownFactKind,
 };

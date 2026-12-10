@@ -1172,6 +1172,7 @@ mod tests {
             first_beat_ms: 10,
             bpm: Bpm::from_f32(126.0).unwrap(),
             beats_per_bar: 4,
+            method: None,
         });
         let cue = |position_ms, kind, index| CueInfo {
             position_ms,

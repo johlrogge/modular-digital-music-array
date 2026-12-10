@@ -30,7 +30,7 @@
 //! quoting), so every row stays one line of exactly [`COLUMNS`] cells.
 
 use library_ipc_client::{Bpm, ContentHash, PlaylistName, TrackInfo};
-use music_facts::MusicValue;
+use music_facts::BeatGrid;
 use playlist_import::SanitizedPlaylistName;
 use rekordbox_xml::xml::{Deviation, DeviationCause, TempoKind};
 use rekordbox_xml::{RekordboxPlaylist, RekordboxTrack};
@@ -112,7 +112,7 @@ pub enum GridChoice<'a> {
     /// No usable grid: no TEMPO. MDMA's grid stays.
     Keep,
     /// Exactly one distinct grid among the copies.
-    Write(MusicValue),
+    Write(BeatGrid),
     /// Two or more distinct grids: none is written. The rekordbox tracks that
     /// have a grid, in collection order.
     Conflict(Vec<&'a RekordboxTrack>),
@@ -129,7 +129,7 @@ pub struct VariableCopy<'a> {
     pub deviation: Deviation,
     /// The grid its first anchor alone would give: what an earlier import may have
     /// written to the library, and what must go if it is still there.
-    pub first_anchor_grid: Option<MusicValue>,
+    pub first_anchor_grid: Option<BeatGrid>,
 }
 
 /// What one rekordbox track says about the grid.
@@ -137,11 +137,11 @@ enum TrackGrid<'a> {
     /// No TEMPO (or no BPM to build a grid from): no information.
     Nothing,
     /// One anchor, or several the first anchor's grid reproduces.
-    Grid(MusicValue),
+    Grid(BeatGrid),
     Variable(VariableCopy<'a>),
 }
 
-fn first_anchor_grid(track: &RekordboxTrack) -> Option<MusicValue> {
+fn first_anchor_grid(track: &RekordboxTrack) -> Option<BeatGrid> {
     let average_bpm = track.average_bpm.and_then(|b| Bpm::from_f32(b).ok());
     rekordbox_roundtrip::grid_from_tempo(track.tempo.first()?, average_bpm)
 }
@@ -168,7 +168,7 @@ fn variable_deviation(track: &RekordboxTrack) -> Option<Deviation> {
 /// Copies without a TEMPO are ignored. A variable-tempo copy means no grid. Otherwise one
 /// distinct grid is used and several are a conflict.
 pub fn choose_grid<'a>(copies: &[&'a RekordboxTrack]) -> GridChoice<'a> {
-    let mut grids: Vec<(&'a RekordboxTrack, MusicValue)> = Vec::new();
+    let mut grids: Vec<(&'a RekordboxTrack, BeatGrid)> = Vec::new();
     let mut variable: Vec<VariableCopy<'a>> = Vec::new();
     for &t in copies {
         match track_grid(t) {
@@ -180,15 +180,15 @@ pub fn choose_grid<'a>(copies: &[&'a RekordboxTrack]) -> GridChoice<'a> {
     if !variable.is_empty() {
         return GridChoice::Variable(variable);
     }
-    let mut distinct: Vec<&MusicValue> = Vec::new();
+    let mut distinct: Vec<&BeatGrid> = Vec::new();
     for (_, grid) in &grids {
-        if !distinct.contains(&grid) {
+        if !distinct.iter().any(|seen| seen.same_grid_as(grid)) {
             distinct.push(grid);
         }
     }
     match distinct.as_slice() {
         [] => GridChoice::Keep,
-        [one] => GridChoice::Write((*one).clone()),
+        [one] => GridChoice::Write(**one),
         _ => GridChoice::Conflict(grids.into_iter().map(|(t, _)| t).collect()),
     }
 }
@@ -1351,11 +1351,12 @@ mod tests {
 
     // ── grids ───────────────────────────────────────────────────────────────────
 
-    fn grid_at(ms: u32) -> MusicValue {
-        MusicValue::BeatGrid {
+    fn grid_at(ms: u32) -> BeatGrid {
+        BeatGrid {
             first_beat_ms: ms,
             bpm: Bpm::from_f32(128.0).unwrap(),
             beats_per_bar: 4,
+            method: None,
         }
     }
 

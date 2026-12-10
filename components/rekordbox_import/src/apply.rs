@@ -486,12 +486,12 @@ mod enrich_tests {
     use crate::grid::GridCase;
     use crate::precision::Precision;
     use library_ipc_client::{
-        rekordbox_source, BeatGridInfo, CueInfo, LibraryRequest, LibraryResponse, ProtocolError,
+        rekordbox_source, CueInfo, LibraryRequest, LibraryResponse, ProtocolError,
     };
     use library_ipc_client::{Bpm, FactSource};
     use mdma_client::test_support::{serve, track};
     use mdma_client::LibraryBackend;
-    use music_facts::{CueKind, MusicValue};
+    use music_facts::{BeatGrid, CueKind, GridMethod, MusicValue};
     use pretty_assertions::assert_eq;
     use rekordbox_roundtrip::Stars;
     use rekordbox_xml::xml::PositionMark;
@@ -513,17 +513,7 @@ mod enrich_tests {
             match fact.clone() {
                 MusicValue::Bpm(b) => t.bpm = Some(b),
                 MusicValue::Key(k) => t.key = Some(k),
-                MusicValue::BeatGrid {
-                    first_beat_ms,
-                    bpm,
-                    beats_per_bar,
-                } => {
-                    t.beat_grid = Some(BeatGridInfo {
-                        first_beat_ms,
-                        bpm,
-                        beats_per_bar,
-                    })
-                }
+                MusicValue::BeatGrid(grid) => t.beat_grid = Some(grid),
                 MusicValue::Energy(energy) => t.energy = Some(energy),
                 MusicValue::MemoryCue {
                     position_ms,
@@ -555,15 +545,21 @@ mod enrich_tests {
         }
     }
 
+    type Stored = Arc<Mutex<HashMap<String, Vec<MusicValue>>>>;
+
     struct FakeLibrary {
         backend: LibraryBackend,
         /// Every write and retract the library was sent.
         writes: Arc<Mutex<Vec<LibraryRequest>>>,
+        /// The facts the library holds now: a retract removes a fact equal to the
+        /// value it names, as the real store does.
+        stored: Stored,
     }
 
     impl FakeLibrary {
         fn new() -> Self {
-            let facts: Mutex<HashMap<String, Vec<MusicValue>>> = Mutex::new(HashMap::new());
+            let stored: Stored = Arc::new(Mutex::new(HashMap::new()));
+            let facts = stored.clone();
             let writes = Arc::new(Mutex::new(Vec::new()));
             let log = writes.clone();
             let address = nng_transport::unique_inproc("rekordbox-library");
@@ -604,11 +600,27 @@ mod enrich_tests {
             Self {
                 backend: LibraryBackend::connect_direct(&address).expect("connect"),
                 writes,
+                stored,
             }
         }
 
         fn writes(&self) -> usize {
             self.writes.lock().unwrap().len()
+        }
+
+        /// The beat-grid facts the library holds for the test track.
+        fn stored_grids(&self) -> Vec<MusicValue> {
+            self.stored
+                .lock()
+                .unwrap()
+                .get(hash().as_str())
+                .map_or_else(Vec::new, |facts| {
+                    facts
+                        .iter()
+                        .filter(|f| matches!(f, MusicValue::BeatGrid { .. }))
+                        .cloned()
+                        .collect()
+                })
         }
 
         /// The XML input: its source and its precision.
@@ -929,10 +941,7 @@ mod enrich_tests {
     // ── provenance: the input stage chooses the source ───────────────────────────
 
     fn usb_input() -> ImportInput {
-        ImportInput {
-            source: rekordbox_source("test"),
-            precision: Precision::STICK,
-        }
+        ImportInput::stick("test")
     }
 
     fn all_from(lib: &FakeLibrary, expected: &FactSource) -> bool {
@@ -1067,6 +1076,74 @@ mod enrich_tests {
                 "Someone - Sunrise: first beat 1234 ms, 128.00 bpm, 4/bar \u{2192} first beat \
                  1235 ms, 128.00 bpm, 4/bar (rekordbox is the source of truth)"
             ]
+        );
+    }
+
+    fn grid_with(first_beat_ms: u32, method: Option<GridMethod>) -> MusicValue {
+        MusicValue::BeatGrid(BeatGrid {
+            first_beat_ms,
+            bpm: Bpm::from_f32(128.0).unwrap(),
+            beats_per_bar: 4,
+            method,
+        })
+    }
+
+    #[test]
+    fn each_input_writes_its_grid_with_its_method() {
+        let xml = FakeLibrary::new();
+        xml.enrich(&[rb("Someone", 500)], false);
+        assert_eq!(
+            xml.stored_grids(),
+            vec![grid_with(500, Some(GridMethod::RekordboxXml))]
+        );
+
+        let stick = FakeLibrary::new();
+        stick.enrich_from(&[rb("Someone", 500)], false, usb_input());
+        assert_eq!(
+            stick.stored_grids(),
+            vec![grid_with(500, Some(GridMethod::RekordboxStick))]
+        );
+    }
+
+    #[test]
+    fn an_xml_grid_equal_to_a_stored_stick_grid_writes_nothing() {
+        let lib = FakeLibrary::new();
+        lib.enrich_from(&[rb("Someone", 1234)], false, usb_input());
+        let before = lib.writes();
+
+        let report = lib.enrich(&[rb("Someone", 1234)], false);
+        assert_eq!(report.beat_grid, tally(0, 1));
+        assert!(report.grid_changes.is_empty());
+        assert_eq!(lib.writes(), before, "0 writes");
+        assert_eq!(
+            lib.stored_grids(),
+            vec![grid_with(1_234, Some(GridMethod::RekordboxStick))],
+            "the stick grid stays, with its method"
+        );
+    }
+
+    #[test]
+    fn a_superseded_grid_is_retracted_by_its_stored_method_and_really_goes() {
+        let lib = FakeLibrary::new();
+        lib.enrich_from(&[rb("Someone", 500)], false, usb_input());
+        // An XML grid that differs supersedes the stick grid: the retract names the
+        // stored value, method included, so the fact goes.
+        lib.enrich(&[rb("Someone", 750)], false);
+        assert_eq!(
+            lib.stored_grids(),
+            vec![grid_with(750, Some(GridMethod::RekordboxXml))]
+        );
+
+        // A grid stored without a method (written before methods) is retracted as
+        // stored, without one.
+        let old = FakeLibrary::new();
+        old.backend
+            .write_fact_as(&hash(), grid_with(500, None), &rekordbox_source("any"))
+            .unwrap();
+        old.enrich(&[rb("Someone", 750)], false);
+        assert_eq!(
+            old.stored_grids(),
+            vec![grid_with(750, Some(GridMethod::RekordboxXml))]
         );
     }
 
@@ -1479,11 +1556,12 @@ mod enrich_tests {
             })
             .collect();
         assert!(facts.contains(&MusicValue::Bpm(Bpm::from_f32(128.0).unwrap())));
-        assert!(facts.contains(&MusicValue::BeatGrid {
+        assert!(facts.contains(&MusicValue::BeatGrid(BeatGrid {
             first_beat_ms: 500,
             bpm: Bpm::from_f32(128.0).unwrap(),
             beats_per_bar: 4,
-        }));
+            method: Some(GridMethod::RekordboxStick),
+        })));
         // four stars: energy 8 (ADR-034)
         assert!(
             facts.contains(&MusicValue::Energy(
@@ -1617,7 +1695,7 @@ mod enrich_tests {
         "Playlists (dry run): would write 2, skipped 0\n",
         "[dry-run] Would write BPM 128 for Someone - Sunrise\n",
         "[dry-run] Would write Key 8A for Someone - Sunrise\n",
-        "[dry-run] Would write BeatGrid { first_beat_ms: 0, bpm: Bpm(12800), beats_per_bar: 4 } \
+        "[dry-run] Would write beat grid first beat 0 ms, 128.00 bpm, 4/bar (rekordbox xml) \
          for Someone - Sunrise\n",
         "[dry-run] Would write Cue Memory @1000ms for Someone - Sunrise\n",
         "Enrich (dry run, nothing written; 4 fact(s) would be written):\n",

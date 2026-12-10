@@ -4,7 +4,7 @@ use crate::grid::{describe_grid_change, last_import_grid, plan_grid_action, Grid
 use crate::precision::ImportInput;
 use crate::report::who;
 use library_ipc_client::{Bpm, ContentHash, Key, TrackInfo};
-use music_facts::MusicValue;
+use music_facts::{BeatGrid, MusicValue};
 use rekordbox_xml::RekordboxTrack;
 use std::io::Write;
 
@@ -391,13 +391,17 @@ impl Enricher<'_> {
             // "unchanged" when there was nothing to retract.
             GridAction::RetractTruncation(old) if self.dry_run => {
                 self.say(format_args!(
-                    "[dry-run] Would retract {old:?} for {who}: variable tempo, the grid is \
-                     only the first anchor"
+                    "[dry-run] Would retract beat grid {old} for {who}: variable tempo, the \
+                     grid is only the first anchor"
                 ));
                 tally.applied += 1;
             }
             GridAction::RetractTruncation(old) => {
-                match self.library.retract_fact_as(hash, old, &self.input.source) {
+                match self.library.retract_fact_as(
+                    hash,
+                    MusicValue::BeatGrid(old),
+                    &self.input.source,
+                ) {
                     Ok(true) => tally.applied += 1,
                     // Nothing to retract: the grid came from another source.
                     Ok(false) => tally.unchanged += 1,
@@ -427,12 +431,19 @@ impl Enricher<'_> {
                 case,
                 retract,
             } => {
+                // The grid is written with the method this input obtained it by.
+                let new_grid = BeatGrid {
+                    method: Some(self.input.method),
+                    ..new_grid
+                };
                 let change = GridChange {
                     case,
                     line: describe_grid_change(who, case, current, &new_grid),
                 };
                 if self.dry_run {
-                    self.say(format_args!("[dry-run] Would write {new_grid:?} for {who}"));
+                    self.say(format_args!(
+                        "[dry-run] Would write beat grid {new_grid} for {who}"
+                    ));
                     tally.applied += 1;
                     changes.push(change);
                     return;
@@ -442,14 +453,21 @@ impl Enricher<'_> {
                 let retracted = match retract {
                     Some(old) => self
                         .library
-                        .retract_fact_as(hash, old, &self.input.source)
+                        .retract_fact_as(hash, MusicValue::BeatGrid(old), &self.input.source)
                         .map(|_| ()),
                     None => Ok(()),
                 };
                 match retracted {
                     Ok(()) => {
                         let applied_before = tally.applied;
-                        self.write(tally, hash, "BeatGrid", "BeatGrid", who, new_grid);
+                        self.write(
+                            tally,
+                            hash,
+                            "BeatGrid",
+                            "BeatGrid",
+                            who,
+                            MusicValue::BeatGrid(new_grid),
+                        );
                         if tally.applied > applied_before {
                             changes.push(change);
                         }
