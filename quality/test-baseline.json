@@ -272,6 +272,10 @@
       "tests": 86,
       "line_coverage_pct": 95.89
     },
+    "pioneer-import": {
+      "tests": 39,
+      "line_coverage_pct": 89.4
+    },
     "pipewire-dump": {
       "tests": 22,
       "line_coverage_pct": 96.15
