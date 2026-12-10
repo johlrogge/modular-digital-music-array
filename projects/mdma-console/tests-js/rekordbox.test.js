@@ -1,5 +1,5 @@
 // What the Rekordbox page tells the user to type: the commands and the node name, with no page.
-import { CLI_PAGE, exportCommand, importCommand, inboxAddress, nodeName, pingCommand, selectCommand } from "../static/js/rekordboxLogic.js";
+import { CLI_PAGE, exportCommand, exportUnanalysedCommand, importCommand, inboxAddress, nodeName, pingCommand, selectCommand } from "../static/js/rekordboxLogic.js";
 
 function same(actual, expected) {
   const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
@@ -39,6 +39,11 @@ Deno.test("importCommand: a dry run first, the real one without --dry-run", () =
   same(importCommand({ dryRun: true }), "mdma rekordbox import --enrich --all-playlists --dry-run --report ~/Desktop/mdma-unmatched.tsv ~/rekordbox.xml");
   same(importCommand({ dryRun: false }), "mdma rekordbox import --enrich --all-playlists --report ~/Desktop/mdma-unmatched.tsv ~/rekordbox.xml");
   same(importCommand(), importCommand({ dryRun: false }));
+});
+
+Deno.test("exportUnanalysedCommand: the tracks without a beat grid, in batches of a size", () => {
+  same(exportUnanalysedCommand(), "mdma rekordbox export --unanalysed --max-size 20G");
+  same(exportUnanalysedCommand("5G"), "mdma rekordbox export --unanalysed --max-size 5G");
 });
 
 Deno.test("exportCommand quotes the playlist name", () => {

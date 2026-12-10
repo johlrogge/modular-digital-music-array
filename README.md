@@ -168,8 +168,17 @@ mdma rekordbox import --enrich rekordbox.xml
 # Same, with a TSV report of unmatched, weak and shared tracks (works with --dry-run)
 mdma rekordbox import --enrich --report import-report.tsv rekordbox.xml
 
-# Export to Rekordbox (cues, and the stored MDMA beat grid as TEMPO)
-mdma rekordbox export --output rekordbox-out.xml
+# Export to Rekordbox (cues, and the stored MDMA beat grid as TEMPO): a playlist, or tracks on stdin
+mdma rekordbox export --playlist my-set
+mdma search --artist CBL | mdma rekordbox export -
+
+# Hand the tracks without a beat grid to rekordbox for key and grid analysis, 20 GB at a time
+# (no playlists are written; the batch is oldest added first; the rest is reported)
+mdma rekordbox export --unanalysed --max-size 20G
+mdma rekordbox export --unanalysed --playlist my-set
+
+# The same set as a search (with --not: the tracks that have a grid)
+mdma search --unanalysed
 
 # The console's Settings > Library > Rekordbox page walks through both directions
 # (export from rekordbox, import into MDMA, read MDMA's export in rekordbox) — new in 0.55.0

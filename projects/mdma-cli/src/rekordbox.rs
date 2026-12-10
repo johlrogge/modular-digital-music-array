@@ -16,6 +16,7 @@ use hicli::Arg;
 use library_ipc_client::{track_hashes, unresolved_entries};
 use library_ipc_client::{ContentHash, PlaylistEntry, TrackInfo};
 use library_search::TrackQuery;
+use mdma_client::LibraryBackend;
 use music_facts::MusicValue;
 use playlist_import::{LibraryTrackLookup, SanitizedPlaylistName};
 use rekordbox_import::stick::{read_stick_root, resolve, StickRoot};
@@ -26,36 +27,240 @@ use rekordbox_import::{
 use rekordbox_roundtrip::Stars;
 use rekordbox_xml::parse_xml;
 use rekordbox_xml::xml::TempoSet;
+use std::collections::HashSet;
 use std::io::Write;
+use storage_primitives::ByteSize;
 
 /// MDMA playlist to export; repeat for several (or give `-` instead to read hashes from stdin)
 #[derive(Debug, Clone, PartialEq, Eq, Arg)]
 #[arg(long = "playlist", metavar = "PLAYLIST")]
 pub(crate) struct ExportPlaylists(pub Vec<PlaylistArg>);
 
-/// Where `rekordbox export` takes its tracks from: one or more playlists, or the
-/// hashes on stdin. Exactly one of the two, decided at parse time.
+/// Export only the unanalysed tracks (those without a beat grid, which rekordbox then
+/// analyses for key and grid). Narrows --playlist or `-`; given alone, takes every
+/// unanalysed track in the library, oldest added first. Playlists are not written to
+/// rekordbox.xml in this mode: the run only adds tracks for analysis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Arg)]
+#[arg(long = "unanalysed")]
+pub(crate) struct ExportUnanalysed(pub bool);
+
+/// Export at most SIZE of audio (e.g. 500M, 20G; decimal units), counted as the size of
+/// the files in the library, in the order of the playlists or stdin (alone: oldest added
+/// first). The first track that would pass SIZE ends the selection; what is left is
+/// reported, for a later run. Tracks already on disk count too. With --format aiff or
+/// wav the files come out larger than the sizes counted. Playlists are not written when
+/// the selection was cut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Arg)]
+#[arg(long = "max-size", metavar = "SIZE")]
+pub(crate) struct MaxSize(pub Option<ByteSize>);
+
+/// Where the tracks of an export come from when the user names them.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ExportSource {
+pub(crate) enum GivenSource {
     /// At least one playlist.
     Playlists(Vec<PlaylistArg>),
     /// `-`: hashes read from stdin.
     Stdin,
 }
 
-impl Arg for ExportSource {
-    /// `--playlist PLAYLIST ...` or `-`.
+/// Which of the given tracks an export keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AnalysisFilter {
+    All,
+    /// Only those without a beat grid.
+    Unanalysed,
+}
+
+/// The tracks `rekordbox export` takes: what the user names, narrowed or not, or (only
+/// `--unanalysed` alone) every unanalysed track of the library. A selection without a
+/// source that keeps everything is not one: it cannot be built.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ExportSelection {
+    Given {
+        source: GivenSource,
+        filter: AnalysisFilter,
+    },
+    UnanalysedLibrary,
+}
+
+impl Arg for ExportSelection {
+    /// `--playlist PLAYLIST ...`, or `-`, and/or `--unanalysed`. A playlist and `-` do
+    /// not combine; no source at all is only valid with `--unanalysed`.
     fn parser() -> impl Parser<Self> {
-        let playlists = <ExportPlaylists as Arg>::parser().parse(|ExportPlaylists(playlists)| {
-            if playlists.is_empty() {
-                Err("expected --playlist PLAYLIST or `-` (read hashes from stdin)")
-            } else {
-                Ok(Self::Playlists(playlists))
-            }
-        });
-        let stdin = <StdinDash as Arg>::parser().map(|_| Self::Stdin);
-        construct!([playlists, stdin])
+        let playlists = <ExportPlaylists as Arg>::parser();
+        let stdin = <StdinDash as Arg>::parser().optional();
+        let unanalysed = <ExportUnanalysed as Arg>::parser();
+        construct!(playlists, unanalysed, stdin).parse(
+            |(ExportPlaylists(playlists), ExportUnanalysed(unanalysed), stdin)| {
+                let filter = if unanalysed {
+                    AnalysisFilter::Unanalysed
+                } else {
+                    AnalysisFilter::All
+                };
+                match (playlists.is_empty(), stdin, filter) {
+                    (false, None, filter) => Ok(Self::Given {
+                        source: GivenSource::Playlists(playlists),
+                        filter,
+                    }),
+                    (true, Some(_), filter) => Ok(Self::Given {
+                        source: GivenSource::Stdin,
+                        filter,
+                    }),
+                    (true, None, AnalysisFilter::Unanalysed) => Ok(Self::UnanalysedLibrary),
+                    (false, Some(_), _) => Err("give --playlist or `-`, not both"),
+                    (true, None, AnalysisFilter::All) => Err(
+                        "expected --playlist PLAYLIST, `-` (read hashes from stdin) or --unanalysed",
+                    ),
+                }
+            },
+        )
     }
+}
+
+/// The tracks chosen for an export, in export order, and what that means for the
+/// playlists.
+#[derive(Debug)]
+pub(crate) struct Chosen {
+    pub(crate) tracks: Vec<TrackInfo>,
+    /// The playlists (name and hashes) the tracks were chosen from; one unnamed entry for
+    /// stdin or the library.
+    pub(crate) groups: Vec<(String, Vec<ContentHash>)>,
+    /// What `--max-size` left out.
+    pub(crate) left: Size,
+    /// What was chosen.
+    pub(crate) taken: Size,
+    /// Whether the tracks are all that was asked for: only then do playlists describe
+    /// what is exported. A narrowed or cut selection would overwrite a playlist in
+    /// rekordbox with a part of it.
+    pub(crate) whole: bool,
+}
+
+/// A number of tracks and their size.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Size {
+    pub(crate) tracks: usize,
+    pub(crate) bytes: ByteSize,
+    /// Tracks of the count whose size the library does not know (counted as nothing).
+    pub(crate) unknown: usize,
+}
+
+/// What a selection comes to.
+#[derive(Debug)]
+pub(crate) enum Selected {
+    Tracks(Chosen),
+    /// Nothing to export, and why: not a failure.
+    Nothing(&'static str),
+}
+
+const NO_UNANALYSED_IN_LIBRARY: &str = "No unanalysed tracks in the library: nothing to export.";
+const NONE_OF_THEM_UNANALYSED: &str =
+    "None of the selected tracks is unanalysed: nothing to export.";
+
+/// The size of `track`'s file in the library (nothing when it does not say).
+fn size_of(track: &TrackInfo) -> ByteSize {
+    track.audio.file_size.unwrap_or(ByteSize::new(0))
+}
+
+/// The tracks that fit `cap` in order, and the rest: the first track that would pass it
+/// ends the selection. No cap takes everything.
+fn within_cap(tracks: Vec<TrackInfo>, cap: Option<ByteSize>) -> (Vec<TrackInfo>, Size, Size) {
+    let mut taken = Size::default();
+    let mut left = Size::default();
+    let mut kept = Vec::with_capacity(tracks.len());
+    let mut full = false;
+    for track in tracks {
+        let size = size_of(&track);
+        let unknown = usize::from(track.audio.file_size.is_none());
+        let would_be = taken.bytes.saturating_add(size);
+        full = full || cap.is_some_and(|cap| would_be > cap);
+        let (to, keep) = if full {
+            (&mut left, false)
+        } else {
+            (&mut taken, true)
+        };
+        to.tracks += 1;
+        to.bytes = to.bytes.saturating_add(size);
+        to.unknown += unknown;
+        if keep {
+            kept.push(track);
+        }
+    }
+    (kept, taken, left)
+}
+
+/// The tracks `selection` asks for, as the export takes them.
+///
+/// What the user names (playlists, stdin) is resolved first; the library is asked for the
+/// unanalysed tracks only after, by the same query as `mdma search --unanalysed`, and the
+/// named tracks are narrowed to those by full hash (a short hash on stdin is resolved by
+/// the library first). `stdin` is called only when the selection reads it.
+pub(crate) fn select_tracks(
+    library: &LibraryBackend,
+    selection: &ExportSelection,
+    max_size: Option<ByteSize>,
+    stdin: impl FnOnce() -> Result<Vec<ContentHash>>,
+) -> Result<Selected> {
+    let unanalysed_query = TrackQuery {
+        unanalysed: true,
+        ..TrackQuery::default()
+    };
+    let (groups, tracks, whole) = match selection {
+        ExportSelection::UnanalysedLibrary => {
+            let mut found = library.search(&unanalysed_query).map_err(library_error)?;
+            if found.is_empty() {
+                return Ok(Selected::Nothing(NO_UNANALYSED_IN_LIBRARY));
+            }
+            // Oldest added first, a stable order whatever the library answers in.
+            found.sort_by(|a, b| (&a.added, &a.content_hash).cmp(&(&b.added, &b.content_hash)));
+            let hashes = found.iter().map(|t| t.content_hash.clone()).collect();
+            (vec![(String::new(), hashes)], found, false)
+        }
+        ExportSelection::Given { source, filter } => {
+            let groups = match source {
+                GivenSource::Playlists(playlists) => resolve_playlist_hashes(library, playlists)?,
+                GivenSource::Stdin => vec![(String::new(), stdin()?)],
+            };
+            let hashes = union_hashes(&groups);
+            if hashes.is_empty() {
+                bail!("All specified playlists are empty.");
+            }
+            let tracks = resolve_tracks_or_abort(library, hashes)?;
+            match filter {
+                AnalysisFilter::All => (groups, tracks, true),
+                AnalysisFilter::Unanalysed => {
+                    let found: HashSet<ContentHash> = library
+                        .search(&unanalysed_query)
+                        .map_err(library_error)?
+                        .into_iter()
+                        .map(|t| t.content_hash)
+                        .collect();
+                    let tracks: Vec<TrackInfo> = tracks
+                        .into_iter()
+                        .filter(|t| found.contains(&t.content_hash))
+                        .collect();
+                    if tracks.is_empty() {
+                        return Ok(Selected::Nothing(NONE_OF_THEM_UNANALYSED));
+                    }
+                    (groups, tracks, false)
+                }
+            }
+        }
+    };
+    let (tracks, taken, left) = within_cap(tracks, max_size);
+    if tracks.is_empty() {
+        bail!(
+            "The first track is larger ({}) than --max-size ({}): nothing fits.",
+            left.bytes,
+            max_size.unwrap_or_default()
+        );
+    }
+    Ok(Selected::Tracks(Chosen {
+        tracks,
+        groups,
+        left,
+        taken,
+        whole: whole && left.tracks == 0,
+    }))
 }
 
 /// Force a fresh XML and re-download everything (discards incremental sync). Also skips
@@ -72,7 +277,8 @@ pub(crate) struct RekordboxExportArgs {
     pub(crate) output: OutputDir,
     pub(crate) format: Option<ExportFormat>,
     pub(crate) replace: ReplaceXml,
-    pub(crate) source: ExportSource,
+    pub(crate) max_size: MaxSize,
+    pub(crate) selection: ExportSelection,
 }
 
 /// Create an MDMA playlist with the matched tracks. Invalid characters (spaces,
@@ -377,35 +583,76 @@ fn playlist_locations(
         .collect()
 }
 
+const PLAYLISTS_NOT_WRITTEN: &str =
+    "Playlists were not written to rekordbox.xml: only part of the selection was exported.";
+
+/// What rekordbox.xml is told of the playlists: each playlist's tracks that made it into the
+/// export, but only when `whole` (the export is all that was asked for). A part of a
+/// playlist would overwrite the playlist in rekordbox.
+fn playlist_updates(
+    groups: &[(String, Vec<ContentHash>)],
+    whole: bool,
+    hash_to_location: &std::collections::HashMap<String, String>,
+    refreshed_locations: &HashSet<String>,
+) -> Vec<rekordbox_xml::PlaylistUpdate> {
+    if !whole {
+        return Vec::new();
+    }
+    groups
+        .iter()
+        .map(|(name, hashes)| rekordbox_xml::PlaylistUpdate {
+            name: name.clone(),
+            locations: playlist_locations(hashes, hash_to_location, refreshed_locations),
+        })
+        .collect()
+}
+
+/// `N tracks (X) exported, M tracks (Y) left for a later run.` when a cap was given.
+fn cap_report(cap: Option<ByteSize>, taken: &Size, left: &Size) -> Option<String> {
+    cap?;
+    let unknown = taken.unknown + left.unknown;
+    let note = if unknown > 0 {
+        format!(" ({unknown} tracks of unknown size count as nothing)")
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "{} tracks ({}) exported, {} tracks ({}) left for a later run.{note}",
+        taken.tracks, taken.bytes, left.tracks, left.bytes
+    ))
+}
+
 /// Export tracks to Rekordbox-compatible XML + audio files
 ///
 /// Pass one or more --playlist flags to export named playlists, or `-` to read
-/// hashes from stdin (stdin is read only for `-`). Exactly one of the two. The rating of
+/// hashes from stdin (stdin is read only for `-`); not both. The rating of
 /// each track is written from its energy (energy 7 is 4 stars). Run
 /// `mdma rekordbox import --enrich` before exporting: a rating changed in rekordbox
-/// and not yet imported is overwritten by the export.
+/// and not yet imported is overwritten by the export. With --unanalysed only the tracks
+/// without a beat grid are exported: they get no TEMPO, so rekordbox analyses them. They
+/// are taken from the playlists or stdin given, or, with neither, from the whole library.
+/// Such a run only adds tracks to the collection for analysis: no playlist is written to
+/// rekordbox.xml (an existing one would be overwritten by a part of itself). With
+/// --max-size the export stops before passing the size, and says how much is left for a
+/// later run.
 ///
 /// # Examples
 ///
 /// ```sh
 /// mdma rekordbox export --playlist my-set
+/// mdma rekordbox export --unanalysed --max-size 20G
+/// mdma rekordbox export --unanalysed --playlist my-set
 /// mdma search --artist CBL | mdma rekordbox export -
 /// ```
 #[hicli::command]
 pub(crate) fn export(args: RekordboxExportArgs, ctx: &Ctx) -> Result<()> {
-    use std::collections::HashSet;
-
     let RekordboxExportArgs {
         output: OutputDir(output),
         format,
         replace: ReplaceXml(replace),
-        source,
+        max_size: MaxSize(max_size),
+        selection,
     } = args;
-    // No playlists means the hashes come from stdin (`-`).
-    let playlists = match source {
-        ExportSource::Playlists(playlists) => playlists,
-        ExportSource::Stdin => Vec::new(),
-    };
     let library = ctx.node().library()?;
     let output = output.unwrap_or_else(|| {
         dirs::audio_dir()
@@ -415,28 +662,27 @@ pub(crate) fn export(args: RekordboxExportArgs, ctx: &Ctx) -> Result<()> {
 
     let (node, node_ip) = ctx.node().require_node()?;
 
-    // Collect hashes per playlist, or from stdin when no playlists given.
-    //
-    // hashes_per_playlist: ordered list of (playlist_name, ordered_hashes).
-    // When stdin mode, one entry with empty name.
-    let hashes_per_playlist: Vec<(String, Vec<ContentHash>)> = if !playlists.is_empty() {
-        resolve_playlist_hashes(&library, &playlists)?
-    } else {
-        let hashes = require_stdin_hashes_or_usage(&[
+    // The tracks, from the library the export reads and writes through (one backend for
+    // the playlists, the tracks and the unanalysed search, so they agree).
+    let Chosen {
+        tracks,
+        groups,
+        left,
+        taken,
+        whole,
+    } = match select_tracks(&library, &selection, max_size, || {
+        require_stdin_hashes_or_usage(&[
             "Usage: mdma search --artist CBL | mdma rekordbox export -",
             "       mdma rekordbox export --playlist my-set",
-        ])?;
-        vec![("".to_string(), hashes)]
+            "       mdma rekordbox export --unanalysed",
+        ])
+    })? {
+        Selected::Tracks(chosen) => chosen,
+        Selected::Nothing(why) => {
+            eprintln!("{why}");
+            return Ok(());
+        }
     };
-
-    let all_hashes = union_hashes(&hashes_per_playlist);
-
-    if all_hashes.is_empty() {
-        bail!("All specified playlists are empty.");
-    }
-
-    // Resolve each unique hash to full TrackInfo
-    let tracks = resolve_tracks_or_abort(&library, all_hashes)?;
 
     let http = build_http_client(&node, node_ip)?;
 
@@ -671,13 +917,8 @@ pub(crate) fn export(args: RekordboxExportArgs, ctx: &Ctx) -> Result<()> {
     // Build PlaylistUpdate per playlist. Each playlist references its own full track list
     // (not the deduplicated union), so overlapping tracks appear in both playlists.
     // Unresolved hashes (failed downloads) are dropped.
-    let playlist_updates: Vec<rekordbox_xml::PlaylistUpdate> = hashes_per_playlist
-        .iter()
-        .map(|(pname, hs)| rekordbox_xml::PlaylistUpdate {
-            name: pname.clone(),
-            locations: playlist_locations(hs, &hash_to_location, &refreshed_locations),
-        })
-        .collect();
+    let playlist_updates =
+        playlist_updates(&groups, whole, &hash_to_location, &refreshed_locations);
 
     let merged = rekordbox_xml::merge_export(existing, refreshed, &playlist_updates);
 
@@ -700,36 +941,39 @@ pub(crate) fn export(args: RekordboxExportArgs, ctx: &Ctx) -> Result<()> {
     let mode_prefix = if replace { "Replace" } else { "Sync" };
     let total_desired = desired.len();
 
-    if playlists.is_empty() {
-        // stdin mode
-        eprintln!(
+    let named: Vec<&(String, Vec<ContentHash>)> =
+        groups.iter().filter(|(name, _)| !name.is_empty()).collect();
+    match named.as_slice() {
+        [] => eprintln!(
             "{}: {} tracks ({} new, {} already on disk).",
             mode_prefix, total_desired, new_count, unchanged_count
-        );
-    } else if playlists.len() == 1 {
-        eprintln!(
+        ),
+        [(name, _)] => eprintln!(
             "{}: {} tracks in playlist '{}' ({} new, {} already on disk).",
-            mode_prefix,
-            total_desired,
-            playlists[0].0.as_str(),
-            new_count,
-            unchanged_count
-        );
-    } else {
+            mode_prefix, total_desired, name, new_count, unchanged_count
+        ),
         // Multi-playlist summary: show per-playlist track counts.
-        let per_playlist: Vec<String> = hashes_per_playlist
-            .iter()
-            .map(|(name, hs)| format!("{}: {}", name, hs.len()))
-            .collect();
-        eprintln!(
-            "{}: {} tracks across {} playlists ({}) ({} new, {} already on disk).",
-            mode_prefix,
-            total_desired,
-            playlists.len(),
-            per_playlist.join(", "),
-            new_count,
-            unchanged_count
-        );
+        _ => {
+            let per_playlist: Vec<String> = named
+                .iter()
+                .map(|(name, hs)| format!("{}: {}", name, hs.len()))
+                .collect();
+            eprintln!(
+                "{}: {} tracks across {} playlists ({}) ({} new, {} already on disk).",
+                mode_prefix,
+                total_desired,
+                named.len(),
+                per_playlist.join(", "),
+                new_count,
+                unchanged_count
+            );
+        }
+    }
+    if !whole {
+        eprintln!("{PLAYLISTS_NOT_WRITTEN}");
+    }
+    if let Some(line) = cap_report(max_size, &taken, &left) {
+        eprintln!("{line}");
     }
 
     eprintln!(
@@ -1014,8 +1258,12 @@ mod tests {
             "--replace",
         ])
         .unwrap();
-        let super::ExportSource::Playlists(playlists) = &args.source else {
-            panic!("playlists expected: {:?}", args.source);
+        let super::ExportSelection::Given {
+            source: super::GivenSource::Playlists(playlists),
+            filter: super::AnalysisFilter::All,
+        } = &args.selection
+        else {
+            panic!("playlists expected: {:?}", args.selection);
         };
         let names: Vec<&str> = playlists.iter().map(|p| p.0.as_str()).collect();
         assert_eq!(names, ["set-1", "set_2"]);
@@ -1024,7 +1272,8 @@ mod tests {
         assert!(args.replace.0);
 
         let none = run_arg::<super::RekordboxExportArgs>(&["-"]).unwrap();
-        assert_eq!(none.source, super::ExportSource::Stdin);
+        assert_eq!(none.selection, stdin(super::AnalysisFilter::All));
+        assert_eq!(none.max_size.0, None);
         assert_eq!(none.output.0, None);
         assert_eq!(none.format, None);
         assert!(!none.replace.0);
@@ -1136,7 +1385,477 @@ mod tests {
         );
         usage_error(&["rekordbox", "export", "-", "-"]);
         let dash = run_arg::<super::RekordboxExportArgs>(&["-"]).unwrap();
-        assert_eq!(dash.source, super::ExportSource::Stdin);
+        assert_eq!(dash.selection, stdin(super::AnalysisFilter::All));
+    }
+
+    fn stdin(filter: super::AnalysisFilter) -> super::ExportSelection {
+        super::ExportSelection::Given {
+            source: super::GivenSource::Stdin,
+            filter,
+        }
+    }
+
+    #[test]
+    fn export_unanalysed_alone_takes_the_whole_library() {
+        let args = run_arg::<super::RekordboxExportArgs>(&["--unanalysed"]).unwrap();
+        assert_eq!(args.selection, super::ExportSelection::UnanalysedLibrary);
+        assert_eq!(
+            parses(&["rekordbox", "export", "--unanalysed", "--format", "aiff"]),
+            ["rekordbox", "export"]
+        );
+    }
+
+    #[test]
+    fn export_unanalysed_narrows_a_playlist_or_stdin() {
+        let args =
+            run_arg::<super::RekordboxExportArgs>(&["--playlist", "set", "--unanalysed"]).unwrap();
+        assert!(matches!(
+            args.selection,
+            super::ExportSelection::Given {
+                source: super::GivenSource::Playlists(_),
+                filter: super::AnalysisFilter::Unanalysed,
+            }
+        ));
+        let args = run_arg::<super::RekordboxExportArgs>(&["--unanalysed", "-"]).unwrap();
+        assert_eq!(args.selection, stdin(super::AnalysisFilter::Unanalysed));
+        // Without the flag nothing is filtered.
+        let args = run_arg::<super::RekordboxExportArgs>(&["--playlist", "set"]).unwrap();
+        assert!(matches!(
+            args.selection,
+            super::ExportSelection::Given {
+                filter: super::AnalysisFilter::All,
+                ..
+            }
+        ));
+        // Still not both a playlist and stdin.
+        usage_error(&[
+            "rekordbox",
+            "export",
+            "--unanalysed",
+            "--playlist",
+            "set",
+            "-",
+        ]);
+    }
+
+    #[test]
+    fn export_max_size_reads_a_size_and_rejects_text_that_is_none() {
+        let args =
+            run_arg::<super::RekordboxExportArgs>(&["--unanalysed", "--max-size", "20G"]).unwrap();
+        assert_eq!(args.max_size.0, Some(ByteSize::new(20_000_000_000)));
+        let args = run_arg::<super::RekordboxExportArgs>(&["--max-size", "500M", "-"]).unwrap();
+        assert_eq!(args.max_size.0, Some(ByteSize::new(500_000_000)));
+        let err = run_arg::<super::RekordboxExportArgs>(&["--max-size", "lots", "-"]).unwrap_err();
+        assert!(err.contains("`--max-size`"), "{err}");
+        assert!(err.contains("expected a size such as 500M or 20G"), "{err}");
+    }
+
+    #[test]
+    fn export_help_says_what_unanalysed_and_max_size_do() {
+        let help = crate::test_support::help(&["rekordbox", "export", "--help"]);
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(help.contains("--unanalysed"), "{help}");
+        assert!(help.contains("--max-size"), "{help}");
+        assert!(help.contains("no playlist is written"), "{help}");
+        assert!(!help.contains("Exactly one of the two"), "{help}");
+    }
+
+    // ── what is selected, against a scripted library ─────────────────────────────
+
+    use crate::test_support::{FakeServices, Setup};
+    use library_ipc_client::{
+        AudioProperties, CanonicalHash, LibraryRequest, LibraryResponse, PlaylistEntry,
+        ProtocolError, TrackQuery,
+    };
+    use std::sync::{Arc, Mutex};
+    use storage_primitives::ByteSize;
+
+    fn full(c: char) -> ContentHash {
+        ContentHash::new(format!("sha256:{}", c.to_string().repeat(64)))
+    }
+
+    /// A track with its size and when it was added.
+    fn sized(c: char, megabytes: u64, added: &str) -> library_ipc_client::TrackInfo {
+        library_ipc_client::TrackInfo {
+            audio: AudioProperties {
+                file_size: Some(ByteSize::from_mb(megabytes)),
+                ..AudioProperties::default()
+            },
+            added: Some(added.to_string()),
+            ..crate::test_support::track(full(c).as_str())
+        }
+    }
+
+    /// What the scripted library was asked.
+    #[derive(Default)]
+    struct Asked {
+        /// The kind of every request, in order (`GetTrack`, `Search`, ...).
+        kinds: Vec<String>,
+        searches: Vec<TrackQuery>,
+    }
+
+    /// A library that knows `tracks`, answers a search for the unanalysed with
+    /// `unanalysed` (in the order given), and the playlist `friday` with `friday`.
+    fn library(
+        tracks: Vec<library_ipc_client::TrackInfo>,
+        unanalysed: Vec<char>,
+        friday: Vec<char>,
+    ) -> (FakeServices, Arc<Mutex<Asked>>) {
+        let asked = Arc::new(Mutex::new(Asked::default()));
+        let log = asked.clone();
+        let fake = FakeServices::start(Setup {
+            library: Some(Box::new(move |request| {
+                let kind = format!("{request:?}");
+                let kind = kind.split([' ', '{', '(']).next().unwrap().to_string();
+                log.lock().unwrap().kinds.push(kind);
+                let by_hash = |hash: &ContentHash| {
+                    let wanted = hash.as_str().trim_start_matches("sha256:");
+                    tracks
+                        .iter()
+                        .find(|t| {
+                            t.content_hash
+                                .as_str()
+                                .trim_start_matches("sha256:")
+                                .starts_with(wanted)
+                        })
+                        .cloned()
+                };
+                match request {
+                    LibraryRequest::GetTrack { hash } => match by_hash(&hash) {
+                        Some(track) => LibraryResponse::Track(Box::new(track)),
+                        None => LibraryResponse::Error(ProtocolError::TrackNotFound {
+                            hash: hash.to_string(),
+                        }),
+                    },
+                    LibraryRequest::Search { query } => {
+                        log.lock().unwrap().searches.push(query);
+                        LibraryResponse::SearchResults(
+                            unanalysed
+                                .iter()
+                                .filter_map(|c| by_hash(&full(*c)))
+                                .collect(),
+                        )
+                    }
+                    LibraryRequest::PlaylistEntries { .. } => LibraryResponse::PlaylistEntries(
+                        friday
+                            .iter()
+                            .map(|c| PlaylistEntry::Track {
+                                hash: CanonicalHash::try_from(full(*c)).unwrap(),
+                            })
+                            .collect(),
+                    ),
+                    other => panic!("unexpected {other:?}"),
+                }
+            })),
+            ..Setup::default()
+        });
+        (fake, asked)
+    }
+
+    fn friday() -> super::ExportSelection {
+        let playlists = run_arg::<super::ExportPlaylists>(&["--playlist", "friday"]).unwrap();
+        super::ExportSelection::Given {
+            source: super::GivenSource::Playlists(playlists.0),
+            filter: super::AnalysisFilter::All,
+        }
+    }
+
+    fn unanalysed_only(selection: super::ExportSelection) -> super::ExportSelection {
+        match selection {
+            super::ExportSelection::Given { source, .. } => super::ExportSelection::Given {
+                source,
+                filter: super::AnalysisFilter::Unanalysed,
+            },
+            other => other,
+        }
+    }
+
+    fn no_stdin() -> color_eyre::Result<Vec<ContentHash>> {
+        panic!("stdin was not to be read")
+    }
+
+    fn chosen(selected: super::Selected) -> super::Chosen {
+        match selected {
+            super::Selected::Tracks(chosen) => chosen,
+            super::Selected::Nothing(why) => panic!("tracks expected, got: {why}"),
+        }
+    }
+
+    fn hashes_of(chosen: &super::Chosen) -> Vec<String> {
+        chosen
+            .tracks
+            .iter()
+            .map(|t| t.content_hash.as_str()[7..8].to_string())
+            .collect()
+    }
+
+    fn only_unanalysed() -> serde_json::Value {
+        serde_json::to_value(TrackQuery {
+            unanalysed: true,
+            ..TrackQuery::default()
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn the_unanalysed_library_is_one_search_for_that_alone_oldest_added_first() {
+        let tracks = vec![
+            sized('a', 10, "2026-03-01T00:00:00Z"),
+            sized('b', 10, "2025-01-01T00:00:00Z"),
+            sized('c', 10, "2026-01-01T00:00:00Z"),
+        ];
+        // The library answers in catalogue order; the export orders by when added.
+        let (fake, asked) = library(tracks, vec!['a', 'b', 'c'], vec![]);
+        let selected = super::select_tracks(
+            &fake.library,
+            &super::ExportSelection::UnanalysedLibrary,
+            None,
+            no_stdin,
+        )
+        .unwrap();
+        let chosen = chosen(selected);
+        assert_eq!(hashes_of(&chosen), ["b", "c", "a"]);
+        assert!(!chosen.whole, "the library is no playlist");
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked.kinds, ["Search"]);
+        assert_eq!(
+            serde_json::to_value(&asked.searches[0]).unwrap(),
+            only_unanalysed()
+        );
+    }
+
+    #[test]
+    fn stdin_hashes_short_ones_too_are_reduced_to_the_unanalysed_by_full_hash() {
+        let tracks = vec![
+            sized('a', 10, "2026-01-01T00:00:00Z"),
+            sized('b', 10, "2026-01-01T00:00:00Z"),
+            sized('c', 10, "2026-01-01T00:00:00Z"),
+        ];
+        let (fake, asked) = library(tracks, vec!['b', 'c'], vec![]);
+        // `a` and `b` short, `c` full; the order of stdin is kept.
+        let piped = vec![
+            ContentHash::new("cccccccc"),
+            ContentHash::new("aaaaaaaa"),
+            ContentHash::new("bbbbbbbb"),
+        ];
+        let selected = super::select_tracks(
+            &fake.library,
+            &stdin(super::AnalysisFilter::Unanalysed),
+            None,
+            || Ok(piped),
+        )
+        .unwrap();
+        let chosen = chosen(selected);
+        assert_eq!(hashes_of(&chosen), ["c", "b"]);
+        assert!(!chosen.whole, "playlists must not be written");
+        let asked = asked.lock().unwrap();
+        // What the user named is resolved first; the search comes after, once.
+        assert_eq!(
+            asked.kinds,
+            ["GetTrack", "GetTrack", "GetTrack", "Search"],
+            "{:?}",
+            asked.kinds
+        );
+        assert_eq!(
+            serde_json::to_value(&asked.searches[0]).unwrap(),
+            only_unanalysed()
+        );
+    }
+
+    #[test]
+    fn a_playlist_is_reduced_to_its_unanalysed_tracks_in_its_order() {
+        let tracks = ['a', 'b', 'c']
+            .map(|c| sized(c, 10, "2026-01-01T00:00:00Z"))
+            .to_vec();
+        let (fake, asked) = library(tracks, vec!['c', 'a'], vec!['a', 'b', 'c']);
+        let chosen = chosen(
+            super::select_tracks(&fake.library, &unanalysed_only(friday()), None, no_stdin)
+                .unwrap(),
+        );
+        assert_eq!(hashes_of(&chosen), ["a", "c"]);
+        assert!(!chosen.whole);
+        let kinds = asked.lock().unwrap().kinds.clone();
+        assert_eq!(kinds.first().map(String::as_str), Some("PlaylistEntries"));
+        assert_eq!(kinds.last().map(String::as_str), Some("Search"));
+    }
+
+    #[test]
+    fn without_the_flag_no_search_is_sent_and_the_playlists_are_kept_whole() {
+        let tracks = ['a', 'b']
+            .map(|c| sized(c, 10, "2026-01-01T00:00:00Z"))
+            .to_vec();
+        let (fake, asked) = library(tracks, vec![], vec!['a', 'b']);
+        let chosen =
+            chosen(super::select_tracks(&fake.library, &friday(), None, no_stdin).unwrap());
+        assert_eq!(hashes_of(&chosen), ["a", "b"]);
+        assert!(chosen.whole);
+        assert_eq!(chosen.groups.len(), 1);
+        let asked = asked.lock().unwrap();
+        assert!(
+            !asked.kinds.contains(&"Search".to_string()),
+            "{:?}",
+            asked.kinds
+        );
+        assert!(asked.searches.is_empty());
+    }
+
+    #[test]
+    fn nothing_unanalysed_is_nothing_to_export_not_an_error() {
+        let tracks = vec![sized('a', 10, "2026-01-01T00:00:00Z")];
+        let (fake, _) = library(tracks.clone(), vec![], vec!['a']);
+        let library_wide = super::select_tracks(
+            &fake.library,
+            &super::ExportSelection::UnanalysedLibrary,
+            None,
+            no_stdin,
+        )
+        .unwrap();
+        assert!(matches!(
+            library_wide,
+            super::Selected::Nothing("No unanalysed tracks in the library: nothing to export.")
+        ));
+        let named = super::select_tracks(&fake.library, &unanalysed_only(friday()), None, no_stdin)
+            .unwrap();
+        assert!(matches!(
+            named,
+            super::Selected::Nothing(
+                "None of the selected tracks is unanalysed: nothing to export."
+            )
+        ));
+    }
+
+    #[test]
+    fn a_node_that_predates_the_filter_is_told_to_be_upgraded() {
+        let fake = FakeServices::start(Setup {
+            library: Some(Box::new(|request| match request {
+                LibraryRequest::Search { .. } => {
+                    LibraryResponse::Error(ProtocolError::InvalidRequest {
+                        message: "unknown field `unanalysed`".into(),
+                    })
+                }
+                other => panic!("unexpected {other:?}"),
+            })),
+            ..Setup::default()
+        });
+        let err = super::select_tracks(
+            &fake.library,
+            &super::ExportSelection::UnanalysedLibrary,
+            None,
+            no_stdin,
+        )
+        .unwrap_err();
+        let text = crate::test_support::failure_text::<()>(Err(err));
+        assert!(text.contains("upgrade"), "{text}");
+    }
+
+    // ── the size cap ─────────────────────────────────────────────────────────────
+
+    #[test]
+    fn the_cap_ends_the_selection_at_the_first_track_that_would_pass_it() {
+        let tracks = vec![
+            sized('a', 10, "2026-01-01T00:00:00Z"),
+            sized('b', 40, "2026-01-02T00:00:00Z"),
+            sized('c', 5, "2026-01-03T00:00:00Z"),
+        ];
+        let (kept, taken, left) = super::within_cap(tracks.clone(), Some(ByteSize::from_mb(20)));
+        // The small `c` does not slip in behind the big `b`: the order is the order.
+        assert_eq!(kept.len(), 1);
+        assert_eq!((taken.tracks, taken.bytes), (1, ByteSize::from_mb(10)));
+        assert_eq!((left.tracks, left.bytes), (2, ByteSize::from_mb(45)));
+        // A size that is reached exactly still fits.
+        let (kept, _, left) = super::within_cap(tracks.clone(), Some(ByteSize::from_mb(50)));
+        assert_eq!((kept.len(), left.tracks), (2, 1));
+        // No cap takes all.
+        let (kept, taken, left) = super::within_cap(tracks, None);
+        assert_eq!((kept.len(), left.tracks), (3, 0));
+        assert_eq!(taken.bytes, ByteSize::from_mb(55));
+    }
+
+    #[test]
+    fn a_track_of_unknown_size_counts_as_nothing_and_is_said() {
+        let unsized_track = library_ipc_client::TrackInfo {
+            audio: AudioProperties::default(),
+            ..sized('a', 0, "2026-01-01T00:00:00Z")
+        };
+        let (kept, taken, left) =
+            super::within_cap(vec![unsized_track], Some(ByteSize::from_mb(1)));
+        assert_eq!((kept.len(), taken.unknown, left.tracks), (1, 1, 0));
+        let report = super::cap_report(Some(ByteSize::from_mb(1)), &taken, &left).unwrap();
+        assert!(report.contains("unknown size"), "{report}");
+    }
+
+    #[test]
+    fn the_cap_applies_to_what_the_user_named_in_their_order_and_is_reported() {
+        let tracks = vec![
+            sized('c', 400, "2026-01-01T00:00:00Z"),
+            sized('a', 500, "2025-01-01T00:00:00Z"),
+            sized('b', 300, "2025-06-01T00:00:00Z"),
+        ];
+        let (fake, _) = library(tracks, vec![], vec!['c', 'a', 'b']);
+        let chosen = chosen(
+            super::select_tracks(
+                &fake.library,
+                &friday(),
+                Some(ByteSize::from_mb(900)),
+                no_stdin,
+            )
+            .unwrap(),
+        );
+        // The playlist order, not the order added: c (400) and a (500) fit exactly.
+        assert_eq!(hashes_of(&chosen), ["c", "a"]);
+        assert_eq!(
+            (chosen.left.tracks, chosen.left.bytes),
+            (1, ByteSize::from_mb(300))
+        );
+        assert!(
+            !chosen.whole,
+            "a cut playlist must not overwrite the playlist"
+        );
+        let report =
+            super::cap_report(Some(ByteSize::from_mb(900)), &chosen.taken, &chosen.left).unwrap();
+        assert_eq!(
+            report,
+            "2 tracks (900 MB) exported, 1 tracks (300 MB) left for a later run."
+        );
+        assert_eq!(super::cap_report(None, &chosen.taken, &chosen.left), None);
+    }
+
+    #[test]
+    fn a_cap_smaller_than_the_first_track_is_an_error_naming_both() {
+        let (fake, _) = library(
+            vec![sized('a', 300, "2026-01-01T00:00:00Z")],
+            vec!['a'],
+            vec![],
+        );
+        let err = super::select_tracks(
+            &fake.library,
+            &super::ExportSelection::UnanalysedLibrary,
+            Some(ByteSize::from_mb(100)),
+            no_stdin,
+        )
+        .unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("300 MB") && text.contains("100 MB"), "{text}");
+    }
+
+    // ── playlists in the XML ─────────────────────────────────────────────────────
+
+    #[test]
+    fn a_partial_export_sends_no_playlist_updates() {
+        let hash = full('a');
+        let location = "file://localhost/tmp/export/a.aiff".to_string();
+        let hash_to_location =
+            rekordbox_roundtrip::build_hash_to_location(&[rekordbox_roundtrip::HashLocation {
+                hash: hash.clone(),
+                location: location.clone(),
+            }]);
+        let refreshed: std::collections::HashSet<String> = [location.clone()].into_iter().collect();
+        let groups = vec![("friday".to_string(), vec![hash])];
+        assert!(super::playlist_updates(&groups, false, &hash_to_location, &refreshed).is_empty());
+        let whole = super::playlist_updates(&groups, true, &hash_to_location, &refreshed);
+        assert_eq!(whole.len(), 1);
+        assert_eq!(whole[0].name, "friday");
+        assert_eq!(whole[0].locations, [location]);
     }
 
     #[test]
