@@ -17,7 +17,7 @@ use color_eyre::Result;
 use hicli::Arg;
 use library_ipc_client::{track_hashes, unresolved_entries};
 use library_ipc_client::{Bpm, ContentHash, FactSource, Key, PlaylistEntry, TrackInfo};
-use music_facts::MusicValue;
+use music_facts::{CueKind, MusicValue};
 use playlist_import::{format_write_outcome, write_playlist, LibraryTrackLookup};
 use rekordbox_roundtrip::Stars;
 use rekordbox_xml::xml::TempoSet;
@@ -803,28 +803,118 @@ enum GridDecision {
     KeepMdma,
 }
 
-fn same_grid(info: &library_ipc_client::BeatGridInfo, grid: &MusicValue) -> bool {
+/// How finely one input states times and tempos (ADR-057 decision 8). The one rule
+/// of every comparison in [`apply_import`]: the incoming value is compared with the
+/// current fact rounded to the incoming precision; equal means current, and nothing
+/// is written. Nothing here is specific to a source: each input declares its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Precision {
+    /// The step of a time (a beat, a cue position, a loop length), in ms.
+    time_step_ms: u32,
+    /// The step of a tempo, in hundredths of a BPM.
+    bpm_step_hundredths: u32,
+}
+
+impl Precision {
+    /// A rekordbox USB stick: whole ms, hundredths of a BPM (ANLZ holds nothing finer).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the stick input (ADR-057 S4b) is not added yet")
+    )]
+    pub(crate) const STICK: Self = Self::new(1, 1);
+
+    /// A rekordbox XML export: `Inizio` and `Start` with 3 decimals of seconds (1 ms),
+    /// `Bpm` with 2 decimals (hundredths). These are the decimals this repository's
+    /// writer and parser fixtures use, which follow rekordbox's own XML; no real
+    /// rekordbox export is checked in to measure them on (ADR-057 names the
+    /// `CDJ_RB_HW1` pair for that). If measuring shows fewer decimals, only this
+    /// constant changes.
+    pub(crate) const XML: Self = Self::new(1, 1);
+
+    const fn new(time_step_ms: u32, bpm_step_hundredths: u32) -> Self {
+        assert!(time_step_ms > 0 && bpm_step_hundredths > 0);
+        Self {
+            time_step_ms,
+            bpm_step_hundredths,
+        }
+    }
+
+    /// `value` at the nearest multiple of `step` (halves round up).
+    fn round(value: u32, step: u32) -> u32 {
+        let step = u64::from(step);
+        let rounded = (u64::from(value) + step / 2) / step * step;
+        u32::try_from(rounded).unwrap_or(u32::MAX)
+    }
+
+    /// Is the `current` time the `incoming` one, at this precision?
+    fn same_ms(self, incoming: u32, current: u32) -> bool {
+        incoming == Self::round(current, self.time_step_ms)
+    }
+
+    /// Is the `current` tempo the `incoming` one, at this precision?
+    fn same_bpm(self, incoming: Bpm, current: Bpm) -> bool {
+        incoming.as_hundredths() == Self::round(current.as_hundredths(), self.bpm_step_hundredths)
+    }
+
+    /// Is the `current` cue kind the `incoming` one (a loop by its length), at this
+    /// precision?
+    fn same_cue_kind(self, incoming: &CueKind, current: &CueKind) -> bool {
+        match (incoming, current) {
+            (CueKind::Loop { length_ms: new }, CueKind::Loop { length_ms: old }) => {
+                self.same_ms(*new, *old)
+            }
+            (CueKind::Memory, CueKind::Memory) | (CueKind::Hot, CueKind::Hot) => true,
+            _ => false,
+        }
+    }
+}
+
+/// What the input stage tells the apply stage about its input: the source its facts
+/// are written as (ADR-057 decision 3) and how precisely it states them (decision 8).
+#[derive(Debug, Clone)]
+pub(crate) struct ImportInput {
+    source: FactSource,
+    precision: Precision,
+}
+
+impl ImportInput {
+    /// A rekordbox XML export, written as `rekordbox_source`.
+    pub(crate) fn xml() -> Self {
+        Self {
+            source: library_ipc_client::rekordbox_source(env!("CARGO_PKG_VERSION")),
+            precision: Precision::XML,
+        }
+    }
+}
+
+fn same_grid(
+    info: &library_ipc_client::BeatGridInfo,
+    grid: &MusicValue,
+    precision: Precision,
+) -> bool {
     matches!(
         grid,
         MusicValue::BeatGrid { first_beat_ms, bpm, beats_per_bar }
-            if info.first_beat_ms == *first_beat_ms
-                && info.bpm == *bpm
+            if precision.same_ms(*first_beat_ms, info.first_beat_ms)
+                && precision.same_bpm(*bpm, info.bpm)
                 && info.beats_per_bar == *beats_per_bar
     )
 }
 
 /// The three-way rule: `base` is the grid the last rekordbox import wrote (the latest
 /// grid fact with the rekordbox origin), `mdma` the library's grid now, `rekordbox`
-/// the grid of the XML. With no `base`, MDMA's grid counts as unedited.
+/// the grid of the input, compared at its `precision`. With no `base`, MDMA's grid
+/// counts as unedited.
 fn decide_grid(
     base: Option<&library_ipc_client::BeatGridInfo>,
     mdma: Option<&library_ipc_client::BeatGridInfo>,
     rekordbox: &MusicValue,
+    precision: Precision,
 ) -> GridDecision {
     let Some(mdma) = mdma else {
         return GridDecision::Take(GridCase::New);
     };
-    if same_grid(mdma, rekordbox) {
+    if same_grid(mdma, rekordbox, precision) {
         return GridDecision::Current;
     }
     let Some(base) = base else {
@@ -832,7 +922,7 @@ fn decide_grid(
     };
     if mdma == base {
         GridDecision::Take(GridCase::EditedInRekordbox)
-    } else if same_grid(base, rekordbox) {
+    } else if same_grid(base, rekordbox, precision) {
         GridDecision::KeepMdma
     } else {
         GridDecision::Take(GridCase::EditedInBoth)
@@ -921,6 +1011,7 @@ fn plan_grid_action<'a>(
     choice: &rekordbox_report::GridChoice<'_>,
     base: Option<&library_ipc_client::BeatGridInfo>,
     current: Option<&library_ipc_client::BeatGridInfo>,
+    precision: Precision,
 ) -> GridAction {
     use rekordbox_report::GridChoice;
     if !decided.insert(hash) {
@@ -928,7 +1019,7 @@ fn plan_grid_action<'a>(
     }
     match choice {
         GridChoice::Keep => GridAction::Nothing,
-        GridChoice::Write(grid) => match decide_grid(base, current, grid) {
+        GridChoice::Write(grid) => match decide_grid(base, current, grid, precision) {
             GridDecision::Current => GridAction::Unchanged,
             GridDecision::Take(case) => GridAction::Write {
                 grid: grid.clone(),
@@ -945,9 +1036,11 @@ fn plan_grid_action<'a>(
         GridChoice::Variable(copies) => copies
             .iter()
             .filter_map(|c| c.first_anchor_grid.as_ref())
-            .find(|g| current.is_some_and(|c| same_grid(c, g)))
-            .map_or(GridAction::Nothing, |g| {
-                GridAction::RetractTruncation(g.clone())
+            .find(|g| current.is_some_and(|c| same_grid(c, g, precision)))
+            // A retract names the stored value, which may be finer than the input's.
+            .and(current)
+            .map_or(GridAction::Nothing, |c| {
+                GridAction::RetractTruncation(grid_value_of(c))
             }),
     }
 }
@@ -1085,7 +1178,9 @@ pub(crate) fn who(track: &RekordboxTrack) -> String {
 /// the [`EnrichReport`] as written, unchanged, kept local or failed.
 struct Enricher<'a> {
     library: &'a mdma_client::LibraryBackend,
-    source: FactSource,
+    /// The source the facts are written as, and the precision they are compared at:
+    /// both chosen by the input stage.
+    input: ImportInput,
     dry_run: bool,
     /// Dry run only: the facts (library track, what) already counted as written.
     planned: std::cell::RefCell<std::collections::HashSet<(ContentHash, String)>>,
@@ -1097,14 +1192,14 @@ struct Enricher<'a> {
 impl<'a> Enricher<'a> {
     fn new(
         library: &'a mdma_client::LibraryBackend,
-        source: FactSource,
+        input: ImportInput,
         dry_run: bool,
         out: &'a mut dyn Write,
         err: &'a mut dyn Write,
     ) -> Self {
         Self {
             library,
-            source,
+            input,
             dry_run,
             planned: Default::default(),
             out: out.into(),
@@ -1150,7 +1245,7 @@ impl Enricher<'_> {
             }
             return;
         }
-        match self.library.write_fact_as(hash, fact, &self.source) {
+        match self.library.write_fact_as(hash, fact, &self.input.source) {
             Ok(()) => tally.applied += 1,
             Err(e) => {
                 self.warn(format_args!("Failed to write {kind} for {who}: {e}"));
@@ -1182,12 +1277,20 @@ impl Enricher<'_> {
                 &grid_choices[hash],
                 last_import_grid(hash).as_ref(),
                 existing.and_then(|t| t.beat_grid.as_ref()),
+                self.input.precision,
             );
             self.track(rb_track, hash, existing, grid_action, &mut report);
 
             if let Some(energy) = energy.as_deref_mut() {
                 let mut err = self.err.borrow_mut();
-                energy.track(self.library, rb_track, hash, fetched.as_ref(), &mut **err);
+                energy.track(
+                    self.library,
+                    &self.input.source,
+                    rb_track,
+                    hash,
+                    fetched.as_ref(),
+                    &mut **err,
+                );
             }
         }
         report
@@ -1214,7 +1317,13 @@ impl Enricher<'_> {
                     ));
                     report.bpm.failed += 1;
                 }
-                Ok(bpm) if existing.and_then(|t| t.bpm) == Some(bpm) => report.bpm.unchanged += 1,
+                Ok(bpm)
+                    if existing
+                        .and_then(|t| t.bpm)
+                        .is_some_and(|current| self.input.precision.same_bpm(bpm, current)) =>
+                {
+                    report.bpm.unchanged += 1
+                }
                 Ok(bpm) => {
                     let what = format!("BPM {bpm_f32}");
                     self.write(
@@ -1269,6 +1378,7 @@ impl Enricher<'_> {
         // Guard: a cue that already exists in the projection is not written. An incoming
         // cue without a label matches whatever label the existing cue has (USB sticks
         // carry no cue names).
+        let precision = self.input.precision;
         let cues = rekordbox_roundtrip::cues_from_position_marks(&rb_track.position_marks);
         for cue in cues {
             let already_current = match (&cue, existing) {
@@ -1281,8 +1391,8 @@ impl Enricher<'_> {
                     },
                     Some(t),
                 ) => t.memory_cues.iter().any(|c| {
-                    c.position_ms == *position_ms
-                        && &c.kind == kind
+                    precision.same_ms(*position_ms, c.position_ms)
+                        && precision.same_cue_kind(kind, &c.kind)
                         && (label.is_none() || c.label == *label)
                         && c.index == *index
                 }),
@@ -1329,7 +1439,7 @@ impl Enricher<'_> {
                 tally.applied += 1;
             }
             GridAction::RetractTruncation(old) => {
-                match self.library.retract_fact_as(hash, old, &self.source) {
+                match self.library.retract_fact_as(hash, old, &self.input.source) {
                     Ok(true) => tally.applied += 1,
                     // Nothing to retract: the grid came from another source.
                     Ok(false) => tally.unchanged += 1,
@@ -1374,7 +1484,7 @@ impl Enricher<'_> {
                 let retracted = match retract {
                     Some(old) => self
                         .library
-                        .retract_fact_as(hash, old, &self.source)
+                        .retract_fact_as(hash, old, &self.input.source)
                         .map(|_| ()),
                     None => Ok(()),
                 };
@@ -1455,6 +1565,8 @@ pub(crate) fn import(args: RekordboxImportArgs, ctx: &Ctx) -> Result<()> {
         &parsed.playlists,
         &results,
         ImportOptions {
+            // The XML input: its source, and the precision rekordbox writes it at.
+            input: ImportInput::xml(),
             playlist,
             all_playlists,
             report,
@@ -1517,6 +1629,9 @@ fn match_tracks<'a>(
 
 /// What an import does with the matched collection.
 struct ImportOptions {
+    /// What the input stage chose: the source the facts are written as, and the
+    /// precision they are compared at (ADR-057 decisions 3 and 8).
+    input: ImportInput,
     playlist: Option<SanitizedPlaylistName>,
     all_playlists: bool,
     report: Option<std::path::PathBuf>,
@@ -1539,6 +1654,7 @@ fn apply_import(
     err: &mut impl Write,
 ) -> Result<Option<rekordbox_exchange::Exchange>> {
     let ImportOptions {
+        input,
         playlist,
         all_playlists,
         report,
@@ -1818,13 +1934,7 @@ fn apply_import(
     let mut exchange = None;
     if let Some(mut energy) = enrich {
         let report = {
-            let enricher = Enricher::new(
-                library,
-                library_ipc_client::rekordbox_source(env!("CARGO_PKG_VERSION")),
-                dry_run,
-                &mut *out,
-                &mut *err,
-            );
+            let enricher = Enricher::new(library, input, dry_run, &mut *out, &mut *err);
             enricher.matched(&matched, &grid_choices, Some(&mut energy))
         };
 
@@ -2283,17 +2393,17 @@ mod tests {
             retract: None,
         };
         assert_eq!(
-            super::plan_grid_action(&mut decided, &one, &choice, None, None),
+            super::plan_grid_action(&mut decided, &one, &choice, None, None, XML),
             write
         );
         assert_eq!(
-            super::plan_grid_action(&mut decided, &one, &choice, None, None),
+            super::plan_grid_action(&mut decided, &one, &choice, None, None, XML),
             super::GridAction::Nothing,
             "the second copy of the same library track does nothing"
         );
         // Another library track is decided on its own.
         assert_eq!(
-            super::plan_grid_action(&mut decided, &two, &choice, None, None),
+            super::plan_grid_action(&mut decided, &two, &choice, None, None, XML),
             write
         );
     }
@@ -2302,11 +2412,14 @@ mod tests {
 
     use super::{GridAction, GridCase, GridDecision};
 
+    const XML: super::Precision = super::Precision::XML;
+
     fn decide(base: Option<u32>, mdma: Option<u32>, rekordbox: u32) -> GridDecision {
         super::decide_grid(
             base.map(grid_info).as_ref(),
             mdma.map(grid_info).as_ref(),
             &grid_value(rekordbox),
+            XML,
         )
     }
 
@@ -2326,7 +2439,8 @@ mod tests {
                 &one,
                 &GridChoice::Write(grid_value(0)),
                 None,
-                Some(&grid_info(156))
+                Some(&grid_info(156)),
+                XML
             ),
             GridAction::Write {
                 grid: grid_value(0),
@@ -2348,7 +2462,8 @@ mod tests {
                 &one,
                 &GridChoice::Write(grid_value(156)),
                 None,
-                Some(&grid_info(156))
+                Some(&grid_info(156)),
+                XML
             ),
             GridAction::Unchanged
         );
@@ -2380,7 +2495,8 @@ mod tests {
                 &one,
                 &GridChoice::Write(grid_value(156)),
                 Some(&grid_info(156)),
-                Some(&grid_info(300))
+                Some(&grid_info(300)),
+                XML
             ),
             GridAction::KeepMdma {
                 rekordbox: grid_value(156)
@@ -2452,11 +2568,11 @@ mod tests {
         let choice = GridChoice::Conflict(vec![&a, &b]);
         let mut decided = std::collections::HashSet::new();
         assert_eq!(
-            super::plan_grid_action(&mut decided, &one, &choice, None, None),
+            super::plan_grid_action(&mut decided, &one, &choice, None, None, XML),
             super::GridAction::Conflict { copies: 2 }
         );
         assert_eq!(
-            super::plan_grid_action(&mut decided, &one, &choice, None, None),
+            super::plan_grid_action(&mut decided, &one, &choice, None, None, XML),
             super::GridAction::Nothing
         );
     }
@@ -2471,7 +2587,8 @@ mod tests {
                 &one,
                 &GridChoice::Keep,
                 None,
-                Some(&grid_info(1_000))
+                Some(&grid_info(1_000)),
+                XML
             ),
             super::GridAction::Nothing
         );
@@ -2495,20 +2612,62 @@ mod tests {
         // The library has the truncated grid an earlier import wrote: it goes.
         let mut decided = std::collections::HashSet::new();
         assert_eq!(
-            super::plan_grid_action(&mut decided, &one, &choice, None, Some(&grid_info(1_000))),
+            super::plan_grid_action(
+                &mut decided,
+                &one,
+                &choice,
+                None,
+                Some(&grid_info(1_000)),
+                XML
+            ),
             super::GridAction::RetractTruncation(grid_value(1_000))
         );
         // A different library grid (corrected by hand, or another source) stays.
         let mut decided = std::collections::HashSet::new();
         assert_eq!(
-            super::plan_grid_action(&mut decided, &one, &choice, None, Some(&grid_info(2_500))),
+            super::plan_grid_action(
+                &mut decided,
+                &one,
+                &choice,
+                None,
+                Some(&grid_info(2_500)),
+                XML
+            ),
             super::GridAction::Nothing
         );
         // No library grid: nothing to retract.
         let mut decided = std::collections::HashSet::new();
         assert_eq!(
-            super::plan_grid_action(&mut decided, &one, &choice, None, None),
+            super::plan_grid_action(&mut decided, &one, &choice, None, None, XML),
             super::GridAction::Nothing
+        );
+    }
+
+    #[test]
+    fn a_variable_tempo_retracts_the_stored_grid_when_it_agrees_within_precision() {
+        let track = RekordboxTrack::default();
+        let copy = VariableCopy {
+            track: &track,
+            deviation: Deviation {
+                anchor: 1,
+                cause: DeviationCause::OffGrid,
+                worst_offset_ms: 20.0,
+            },
+            first_anchor_grid: Some(grid_value(1_230)),
+        };
+        let choice = GridChoice::Variable(vec![copy]);
+        let mut decided = std::collections::HashSet::new();
+        assert_eq!(
+            super::plan_grid_action(
+                &mut decided,
+                &hash_of('a'),
+                &choice,
+                None,
+                Some(&grid_info(1_234)),
+                super::Precision::new(10, 1)
+            ),
+            GridAction::RetractTruncation(grid_value(1_234)),
+            "the retract names the stored 1234 ms fact, not the input's 1230"
         );
     }
 
@@ -2521,7 +2680,8 @@ mod tests {
                 &hash_of('a'),
                 &GridChoice::Write(grid_value(1_000)),
                 None,
-                None
+                None,
+                XML
             ),
             GridAction::Write {
                 grid: grid_value(1_000),
@@ -2540,7 +2700,8 @@ mod tests {
                 &hash_of('a'),
                 &GridChoice::Write(grid_value(2_500)),
                 None,
-                Some(&grid_info(1_000))
+                Some(&grid_info(1_000)),
+                XML
             ),
             GridAction::Write {
                 grid: grid_value(2_500),
@@ -2874,11 +3035,13 @@ mod enrich_tests {
     use super::*;
     use crate::test_support::{serve, track};
     use library_ipc_client::{
-        rekordbox_source, BeatGridInfo, CueInfo, LibraryRequest, LibraryResponse, ProtocolError,
+        rekordbox_source, rekordbox_usb_source, BeatGridInfo, CueInfo, LibraryRequest,
+        LibraryResponse, ProtocolError,
     };
     use mdma_client::LibraryBackend;
     use pretty_assertions::assert_eq;
     use rekordbox_xml::xml::PositionMark;
+    use rstest::rstest;
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
     use track_matcher::MatchConfidence;
@@ -2992,7 +3155,33 @@ mod enrich_tests {
             self.writes.lock().unwrap().len()
         }
 
+        /// The XML input: its source and its precision.
         fn enrich(&self, tracks: &[RekordboxTrack], dry_run: bool) -> EnrichReport {
+            self.enrich_from(tracks, dry_run, ImportInput::xml())
+        }
+
+        /// Every source the library was sent a write or retract as, in order.
+        fn sources(&self) -> Vec<FactSource> {
+            self.writes
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|request| match request {
+                    LibraryRequest::WriteFact { source, .. }
+                    | LibraryRequest::RetractFact { source, .. } => {
+                        source.clone().expect("the import states its source")
+                    }
+                    other => panic!("not a write: {other:?}"),
+                })
+                .collect()
+        }
+
+        fn enrich_from(
+            &self,
+            tracks: &[RekordboxTrack],
+            dry_run: bool,
+            input: ImportInput,
+        ) -> EnrichReport {
             let results: Vec<(&RekordboxTrack, track_matcher::MatchResult)> = tracks
                 .iter()
                 .map(|t| {
@@ -3008,14 +3197,8 @@ mod enrich_tests {
             let matched = rekordbox_report::matched(&results);
             let choices = rekordbox_report::grid_choices(&results);
             let (mut out, mut err) = (std::io::sink(), std::io::sink());
-            Enricher::new(
-                &self.backend,
-                rekordbox_source("test"),
-                dry_run,
-                &mut out,
-                &mut err,
-            )
-            .matched(&matched, &choices, None)
+            Enricher::new(&self.backend, input, dry_run, &mut out, &mut err)
+                .matched(&matched, &choices, None)
         }
     }
 
@@ -3246,6 +3429,221 @@ mod enrich_tests {
         assert_eq!(report.bpm, Tally::default());
     }
 
+    // ── provenance: the input stage chooses the source ───────────────────────────
+
+    fn usb_input() -> ImportInput {
+        ImportInput {
+            source: rekordbox_usb_source("test"),
+            precision: Precision::STICK,
+        }
+    }
+
+    fn all_from(lib: &FakeLibrary, expected: &FactSource) -> bool {
+        let sources = lib.sources();
+        !sources.is_empty() && sources.iter().all(|s| s.same_source(expected))
+    }
+
+    #[test]
+    fn the_xml_input_writes_every_fact_as_the_rekordbox_source() {
+        let lib = FakeLibrary::new();
+        lib.enrich(&[rb("Someone", 500)], false);
+        // A changed grid: a retract and a write, both as the XML source.
+        lib.enrich(&[rb("Someone", 750)], false);
+        assert!(all_from(&lib, &rekordbox_source("any")));
+    }
+
+    #[test]
+    fn a_stick_input_writes_and_retracts_every_fact_as_the_usb_source() {
+        let lib = FakeLibrary::new();
+        lib.enrich_from(&[rb("Someone", 500)], false, usb_input());
+        lib.enrich_from(&[rb("Someone", 750)], false, usb_input());
+        assert!(all_from(&lib, &rekordbox_usb_source("any")));
+        assert!(!all_from(&lib, &rekordbox_source("any")));
+    }
+
+    #[test]
+    fn the_energy_is_written_as_the_source_the_input_chose() {
+        let lib = FakeLibrary::new();
+        let options = ImportOptions {
+            input: usb_input(),
+            ..options(false)
+        };
+        let (_, _, exchange) = applied(&lib, options, Some(fresh_energy(false)));
+        assert!(exchange.is_some());
+        let energy_writes = lib
+            .writes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| {
+                matches!(r, LibraryRequest::WriteFact { fact, .. }
+                    if matches!(fact, library_ipc_client::OpenMusicValue::Known(MusicValue::Energy(_))))
+            })
+            .count();
+        assert_eq!(energy_writes, 1);
+        assert!(all_from(&lib, &rekordbox_usb_source("any")));
+    }
+
+    // ── precision: compare at the precision of the incoming input ────────────────
+
+    /// A precision with the given steps, for inputs coarser than any real one.
+    fn steps(time_ms: u32, bpm_hundredths: u32) -> Precision {
+        Precision::new(time_ms, bpm_hundredths)
+    }
+
+    fn input_at(precision: Precision) -> ImportInput {
+        ImportInput {
+            precision,
+            ..ImportInput::xml()
+        }
+    }
+
+    #[rstest]
+    // whole ms (the stick, and the XML's 3 decimals of seconds): exact
+    #[case::whole_equal(1, 1234, 1234, true)]
+    #[case::whole_one_off(1, 1234, 1235, false)]
+    // 10 ms steps: the current fact is rounded to the nearest 10 first
+    #[case::tens_rounds_down(10, 1230, 1234, true)]
+    #[case::tens_rounds_up(10, 1240, 1236, true)]
+    #[case::tens_half_rounds_up(10, 1240, 1235, true)]
+    #[case::tens_beyond(10, 1230, 1236, false)]
+    #[case::tens_far(10, 1250, 1234, false)]
+    fn a_time_is_current_when_the_fact_rounded_to_the_precision_equals_it(
+        #[case] step: u32,
+        #[case] incoming: u32,
+        #[case] current: u32,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(steps(step, 1).same_ms(incoming, current), expected);
+    }
+
+    #[rstest]
+    #[case::hundredths_equal(1, 12800, 12800, true)]
+    #[case::hundredths_one_off(1, 12800, 12801, false)]
+    #[case::tenths_agree(10, 12800, 12804, true)]
+    #[case::tenths_beyond(10, 12800, 12806, false)]
+    fn a_tempo_is_current_when_the_fact_rounded_to_the_precision_equals_it(
+        #[case] step: u32,
+        #[case] incoming: u32,
+        #[case] current: u32,
+        #[case] expected: bool,
+    ) {
+        // `Bpm` is built from hundredths through its f32 form (exact, ADR-057 decision 2).
+        let at = |h: u32| Bpm::from_f32(h as f32 / 100.0).unwrap();
+        assert_eq!(steps(1, step).same_bpm(at(incoming), at(current)), expected);
+    }
+
+    #[test]
+    fn the_xml_and_stick_precisions_are_whole_ms_and_hundredths() {
+        assert_eq!(Precision::XML, steps(1, 1));
+        assert_eq!(Precision::STICK, steps(1, 1));
+    }
+
+    #[test]
+    fn a_loop_is_the_same_cue_when_its_length_agrees_at_the_precision() {
+        let at = steps(10, 1);
+        let looped = |length_ms| CueKind::Loop { length_ms };
+        assert!(at.same_cue_kind(&looped(2_000), &looped(2_004)));
+        assert!(!at.same_cue_kind(&looped(2_000), &looped(2_006)));
+        assert!(!at.same_cue_kind(&looped(2_000), &CueKind::Memory));
+        assert!(at.same_cue_kind(&CueKind::Hot, &CueKind::Hot));
+    }
+
+    #[test]
+    fn an_equal_grid_at_the_xml_precision_writes_nothing_and_a_different_one_is_listed() {
+        let lib = FakeLibrary::new();
+        lib.enrich(&[rb("Someone", 1234)], false);
+        let before = lib.writes();
+
+        // XML Inizio "1.234" is 1234 ms: the fact is current.
+        let same = lib.enrich(&[rb("Someone", 1234)], false);
+        assert_eq!(same.beat_grid, tally(0, 1));
+        assert_eq!(lib.writes(), before);
+
+        // "1.235" is beyond the XML's precision: written, listed old -> new.
+        let other = lib.enrich(&[rb("Someone", 1235)], false);
+        assert_eq!(other.beat_grid, tally(1, 0));
+        assert_eq!(lib.writes() - before, 2, "one retract, one write");
+        assert_eq!(
+            other
+                .grid_changes
+                .iter()
+                .map(GridChange::line)
+                .collect::<Vec<_>>(),
+            vec![
+                "Someone - Sunrise: first beat 1234 ms, 128.00 bpm, 4/bar \u{2192} first beat \
+                 1235 ms, 128.00 bpm, 4/bar (rekordbox is the source of truth)"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_grid_that_agrees_within_the_incoming_precision_writes_nothing() {
+        let lib = FakeLibrary::new();
+        lib.enrich(&[rb("Someone", 1234)], false);
+        let before = lib.writes();
+        let coarse = input_at(steps(10, 1));
+
+        // 1234 rounds to 1230 at 10 ms: the incoming 1230 is current, the finer fact stays.
+        let agrees = lib.enrich_from(&[rb("Someone", 1230)], false, coarse.clone());
+        assert_eq!(agrees.beat_grid, tally(0, 1));
+        assert!(agrees.grid_changes.is_empty());
+        assert_eq!(lib.writes(), before, "0 writes");
+
+        // 1250 differs beyond the precision: written, old -> new.
+        let differs = lib.enrich_from(&[rb("Someone", 1250)], false, coarse);
+        assert_eq!(differs.beat_grid, tally(1, 0));
+        assert_eq!(differs.grid_changes.len(), 1);
+        assert!(
+            differs.grid_changes[0]
+                .line()
+                .contains("first beat 1234 ms, 128.00 bpm, 4/bar \u{2192} first beat 1250 ms"),
+            "{}",
+            differs.grid_changes[0].line()
+        );
+    }
+
+    #[test]
+    fn a_cue_that_agrees_within_the_incoming_precision_writes_nothing() {
+        let at = |start_seconds: f64| {
+            let mut track = rb("Someone", 500);
+            track.position_marks[0].start_seconds = start_seconds;
+            track
+        };
+        let lib = FakeLibrary::new();
+        lib.enrich(&[at(32.004)], false);
+        let coarse = input_at(steps(10, 1));
+
+        // 32004 rounds to 32000 at 10 ms.
+        let agrees = lib.enrich_from(&[at(32.000)], false, coarse.clone());
+        assert_eq!(agrees.memory_cues, tally(0, 1));
+        let differs = lib.enrich_from(&[at(32.020)], false, coarse);
+        assert_eq!(differs.memory_cues, tally(1, 0));
+    }
+
+    #[test]
+    fn a_bpm_that_agrees_within_the_incoming_precision_writes_nothing() {
+        let with_bpm = |bpm: f32| RekordboxTrack {
+            average_bpm: Some(bpm),
+            ..rb("Someone", 500)
+        };
+        let lib = FakeLibrary::new();
+        lib.enrich(&[with_bpm(128.04)], false);
+        let coarse = input_at(steps(1, 10));
+        let before = lib.writes();
+
+        assert_eq!(
+            lib.enrich_from(&[with_bpm(128.0)], false, coarse.clone())
+                .bpm,
+            tally(0, 1)
+        );
+        assert_eq!(lib.writes(), before, "0 writes");
+        assert_eq!(
+            lib.enrich_from(&[with_bpm(128.2)], false, coarse).bpm,
+            tally(1, 0)
+        );
+    }
+
     #[test]
     fn the_playlist_line_counts_written_replaced_skipped_and_failed() {
         let playlists = PlaylistTally {
@@ -3352,6 +3750,7 @@ mod enrich_tests {
 
     fn options(dry_run: bool) -> ImportOptions {
         ImportOptions {
+            input: ImportInput::xml(),
             playlist: None,
             all_playlists: false,
             report: None,

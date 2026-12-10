@@ -271,8 +271,18 @@ mod tests {
     async fn clearing_retracts_a_level_rekordbox_asserted_too() {
         let user = user_fact_source("any");
         let rekordbox = library_ipc_client::rekordbox_source("any");
+        let usb = library_ipc_client::rekordbox_usb_source("any");
         let gw = gateway_seeded(
-            vec![('a', vec![(3, user), (8, rekordbox.clone()), (4, rekordbox)])],
+            vec![(
+                'a',
+                vec![
+                    (3, user),
+                    (8, rekordbox.clone()),
+                    (4, rekordbox),
+                    (6, usb.clone()),
+                    (2, usb),
+                ],
+            )],
             None,
         );
         let res = post(&gw, json!({"hashes": [full('a')], "level": null})).await;
