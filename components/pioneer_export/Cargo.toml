@@ -12,8 +12,9 @@ interface = "pioneer-export"
 [dependencies]
 audio-hash = { workspace = true }
 audio-transcoder = { workspace = true }
-# The only user of cdj-media (ADR-045). Git dependencies are spelled out in the crate, as
-# stainless-facts and corsett are; Polylith.toml's [libraries] holds the same line.
+# The writer's user of cdj-media (ADR-045); pioneer-import is the reader's (ADR-057). Git
+# dependencies are spelled out in the crate, as stainless-facts and corsett are;
+# Polylith.toml's [libraries] holds the same line.
 cdj-media = { git = "https://github.com/johlrogge/cdj-media", tag = "0.2.0" }
 # Only user of image (CDJ artwork). Spelled out in the crate because the generated workspace
 # manifest drops `default-features = false`, which would pull every codec.

@@ -7937,6 +7937,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "pioneer-import"
+version = "0.59.2"
+dependencies = [
+ "cdj-media",
+ "music-facts",
+ "pretty_assertions",
+ "proptest",
+ "rekordbox-roundtrip",
+ "rekordbox-xml",
+ "rstest",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "piper"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"

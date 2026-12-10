@@ -17,7 +17,7 @@ use std::collections::{hash_map::Entry, HashMap};
 use std::num::NonZeroU8;
 
 use music_facts::{Bpm, ContentHash, CueKind, EnergyLevel, MusicValue};
-use rekordbox_xml::xml::{PositionMark, TempoAnchor};
+use rekordbox_xml::xml::{PositionMark, TempoAnchor, RATING_PER_STAR};
 use sequence_merge::scalar::merge3_scalar;
 use serde::{Deserialize, Serialize};
 
@@ -330,9 +330,6 @@ impl From<Stars> for u8 {
         stars.0
     }
 }
-
-/// The distance between two ratings Rekordbox writes: 0, 51, 102, 153, 204, 255.
-const RATING_PER_STAR: u32 = 51;
 
 impl Stars {
     /// Unrated.

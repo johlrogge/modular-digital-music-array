@@ -1,0 +1,23 @@
+[package]
+name = "pioneer-import"
+version.workspace = true
+edition = "2021"
+authors = ["MDMA Development Team"]
+repository = "https://github.com/johlrogge/modular-digital-music-array"
+license = "MIT"
+
+[package.metadata.polylith]
+interface = "pioneer-import"
+
+[dependencies]
+# Pinned like pioneer-export's (ADR-045); Polylith.toml's [libraries] holds the same line.
+cdj-media = { git = "https://github.com/johlrogge/cdj-media", tag = "0.2.0" }
+rekordbox-xml = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+music-facts = { workspace = true }
+pretty_assertions = { workspace = true }
+proptest = { workspace = true }
+rekordbox-roundtrip = { workspace = true }
+rstest = { workspace = true }
