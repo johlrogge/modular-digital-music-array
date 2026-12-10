@@ -306,9 +306,7 @@ impl Enricher<'_> {
         {
             match parse_tonality(tonality) {
                 None => {
-                    self.warn(format_args!(
-                        "warning: unrecognised Tonality '{tonality}' for {who}; no Key written"
-                    ));
+                    self.warn(format_args!("{who}: key \"{tonality}\" not understood"));
                     report.key.failed += 1;
                 }
                 Some(key) if existing.and_then(|t| t.key) == Some(key) => report.key.unchanged += 1,

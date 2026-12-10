@@ -31,21 +31,22 @@ pub enum PitchClass {
 
 impl FromStr for PitchClass {
     type Err = KeyError;
-    /// Parse from traditional notation (supports sharps and flats)
+    /// Parse from traditional notation (supports sharps and flats, including the
+    /// enharmonic spellings Cb, Fb, E# and B#)
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            "C" => Ok(PitchClass::C),
+            "C" | "B#" => Ok(PitchClass::C),
             "C#" | "Db" => Ok(PitchClass::CSharp),
             "D" => Ok(PitchClass::D),
             "D#" | "Eb" => Ok(PitchClass::DSharp),
-            "E" => Ok(PitchClass::E),
-            "F" => Ok(PitchClass::F),
+            "E" | "Fb" => Ok(PitchClass::E),
+            "F" | "E#" => Ok(PitchClass::F),
             "F#" | "Gb" => Ok(PitchClass::FSharp),
             "G" => Ok(PitchClass::G),
             "G#" | "Ab" => Ok(PitchClass::GSharp),
             "A" => Ok(PitchClass::A),
             "A#" | "Bb" => Ok(PitchClass::ASharp),
-            "B" => Ok(PitchClass::B),
+            "B" | "Cb" => Ok(PitchClass::B),
             _ => Err(Self::Err::UnknownPitchClass(s.to_string())),
         }
     }
@@ -432,8 +433,10 @@ impl FromStr for Key {
         let letter = letter.filter(|c| ('A'..='G').contains(c));
         let letter = letter.ok_or_else(invalid)?;
         let rest = chars.as_str();
-        let (accidental, rest) = match rest.chars().next().map(|c| c.to_ascii_lowercase()) {
-            Some(a @ ('#' | 'b')) => (Some(a), &rest[1..]),
+        // (`♯`/`♭` are the same accidentals as `#`/`b`.)
+        let (accidental, rest) = match rest.chars().next() {
+            Some(a @ ('#' | '♯')) => (Some('#'), &rest[a.len_utf8()..]),
+            Some(a @ ('b' | 'B' | '♭')) => (Some('b'), &rest[a.len_utf8()..]),
             _ => (None, rest),
         };
         let pitch_name: String = std::iter::once(letter).chain(accidental).collect();
@@ -671,11 +674,6 @@ mod tests {
     #[case("8C")]
     #[case("13m")]
     #[case("A sideways")]
-    // Enharmonic spellings with a natural pitch name are deliberately not accepted.
-    #[case("Cb")]
-    #[case("Fb")]
-    #[case("E#")]
-    #[case("B#")]
     fn key_from_str_rejects_garbage(#[case] input: &str) {
         assert!(input.parse::<Key>().is_err(), "{input}");
     }
@@ -712,5 +710,65 @@ mod tests {
         let key_upper = Key::from_camelot("8B").unwrap();
         let key_lower = Key::from_camelot("8b").unwrap();
         assert_eq!(key_upper, key_lower);
+    }
+
+    /// Every key in every notation rekordbox can be set to (classic with sharps or
+    /// flats, alphanumeric = Camelot), plus Open Key and the long forms.
+    #[test]
+    fn every_key_parses_in_every_notation() {
+        for key in Key::all() {
+            let suffix = if key.mode() == Mode::Minor { "m" } else { "" };
+            let long_mode = key.mode().name();
+            let notations = [
+                format!("{}{suffix}", key.pitch().as_sharp()),
+                format!("{}{suffix}", key.pitch().as_flat()),
+                format!("{}{suffix}", key.pitch().as_sharp().replace('#', "♯")),
+                format!("{}{suffix}", key.pitch().as_flat().replace('b', "♭")),
+                key.to_camelot(),
+                key.to_open_key(),
+                key.to_traditional_sharp(),
+                key.to_traditional_flat(),
+                format!("{} {}", key.pitch().as_flat(), long_mode.to_lowercase()),
+            ];
+            for notation in notations {
+                assert_eq!(notation.parse::<Key>().unwrap(), key, "{notation}");
+            }
+        }
+    }
+
+    #[rstest]
+    #[case("Cb", "B")]
+    #[case("Cbm", "Bm")]
+    #[case("Fb", "E")]
+    #[case("Fbm", "Em")]
+    #[case("E#", "F")]
+    #[case("E#m", "Fm")]
+    #[case("B#", "C")]
+    #[case("B#m", "Cm")]
+    #[case("C♭", "B")]
+    #[case("E♯m", "Fm")]
+    #[case("A♭m", "G#m")]
+    #[case("B♭", "A#")]
+    #[case("F♯ minor", "F#m")]
+    #[case("Cb Major", "B")]
+    fn enharmonic_and_unicode_spellings(#[case] input: &str, #[case] same_as: &str) {
+        assert_eq!(
+            input.parse::<Key>().unwrap(),
+            same_as.parse::<Key>().unwrap()
+        );
+    }
+
+    #[rstest]
+    #[case("")]
+    #[case("H")]
+    #[case("H#")]
+    #[case("♯")]
+    #[case("C♯♯")]
+    #[case("Dx")]
+    #[case("13A")]
+    #[case("0B")]
+    #[case("nonsense")]
+    fn garbage_is_refused(#[case] input: &str) {
+        assert!(input.parse::<Key>().is_err(), "{input}");
     }
 }
