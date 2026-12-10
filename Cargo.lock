@@ -6402,7 +6402,6 @@ dependencies = [
  "audio-transcoder",
  "bpaf",
  "capture-protocol",
- "cdj-media",
  "chrono",
  "cli-base",
  "client-facts",
@@ -6436,11 +6435,11 @@ dependencies = [
  "recordings-facts",
  "recordings-protocol",
  "recordings-view",
+ "rekordbox-import",
  "rekordbox-roundtrip",
  "rekordbox-xml",
  "removable-media",
  "reqwest",
- "rstest",
  "serde",
  "serde_json",
  "sha2",
@@ -8818,6 +8817,30 @@ name = "regex-syntax"
 version = "0.8.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dc897dd8d9e8bd1ed8cdad82b5966c3e0ecae09fb1907d58efaa013543185d0a"
+
+[[package]]
+name = "rekordbox-import"
+version = "0.59.2"
+dependencies = [
+ "cdj-media",
+ "library-ipc-client",
+ "library-scan",
+ "library-search",
+ "mdma-client",
+ "music-facts",
+ "nng-transport",
+ "pioneer-import",
+ "playlist-import",
+ "pretty_assertions",
+ "rekordbox-roundtrip",
+ "rekordbox-xml",
+ "rstest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "track-matcher",
+]
 
 [[package]]
 name = "rekordbox-roundtrip"

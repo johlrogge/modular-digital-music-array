@@ -1,5 +1,8 @@
 //! Playlist names derived from user input or a source playlist.
 
+use library_ipc_client::{PlaylistName, PlaylistNameError};
+use std::str::FromStr;
+
 /// Sanitise a free-form name into a playlist name: every character outside
 /// `[a-zA-Z0-9_-]` becomes `-`, then leading/trailing `-` are trimmed.
 /// The result may be empty; callers decide how to handle that.
@@ -41,6 +44,64 @@ pub fn default_import_name(title: &str, slug_or_url: &str) -> String {
     }
 }
 
+/// Why `PlaylistName` refused a name, as a phrase.
+pub fn playlist_name_reason(error: &PlaylistNameError) -> &'static str {
+    match error {
+        PlaylistNameError::Empty => "playlist name cannot be empty",
+        PlaylistNameError::InvalidCharacters { .. } => {
+            "playlist name contains invalid characters (only a-z, A-Z, 0-9, _, - allowed)"
+        }
+    }
+}
+
+/// A playlist name for an imported playlist: sanitised on parse. Keeps the
+/// raw text so commands can note when it was changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SanitizedPlaylistName {
+    raw: String,
+    name: PlaylistName,
+}
+
+impl SanitizedPlaylistName {
+    /// Sanitise `raw` into a playlist name. The error is the reason only
+    /// (callers add context), so argv and XML names share this one path.
+    pub fn new(raw: &str) -> Result<Self, &'static str> {
+        let sanitized = sanitize_playlist_name(raw);
+        if sanitized.is_empty() {
+            return Err("name sanitizes to empty");
+        }
+        let name = PlaylistName::new(&sanitized).map_err(|e| playlist_name_reason(&e))?;
+        Ok(Self {
+            raw: raw.to_string(),
+            name,
+        })
+    }
+
+    /// The sanitised name.
+    pub fn name(&self) -> &PlaylistName {
+        &self.name
+    }
+
+    /// A note for the user when sanitising changed the text.
+    pub fn change_note(&self) -> Option<String> {
+        (self.name.as_str() != self.raw).then(|| {
+            format!(
+                "Note: playlist name sanitized from '{}' to '{}'",
+                self.raw,
+                self.name.as_str()
+            )
+        })
+    }
+}
+
+impl FromStr for SanitizedPlaylistName {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::new(s)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -67,5 +128,36 @@ mod tests {
             default_import_name("???", "https://bandcamp.com/u/x/playlists/cool-set/?a=1"),
             "cool-set"
         );
+    }
+
+    #[test]
+    fn sanitized_name_keeps_raw_and_sanitized() {
+        let arg: SanitizedPlaylistName = "Good Name".parse().unwrap();
+        assert_eq!(arg.name().as_str(), sanitize_playlist_name("Good Name"));
+        assert_eq!(
+            arg.change_note().as_deref(),
+            Some(
+                format!(
+                    "Note: playlist name sanitized from 'Good Name' to '{}'",
+                    arg.name().as_str()
+                )
+                .as_str()
+            )
+        );
+        let plain: SanitizedPlaylistName = "plain".parse().unwrap();
+        assert_eq!(plain.name().as_str(), "plain");
+        assert_eq!(plain.change_note(), None);
+    }
+
+    #[test]
+    fn sanitized_name_rejects_empty_result() {
+        assert_eq!(
+            "".parse::<SanitizedPlaylistName>(),
+            Err("name sanitizes to empty")
+        );
+        let all_bad = "///";
+        if sanitize_playlist_name(all_bad).is_empty() {
+            assert!(all_bad.parse::<SanitizedPlaylistName>().is_err());
+        }
     }
 }

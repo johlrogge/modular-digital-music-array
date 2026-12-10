@@ -38,6 +38,7 @@ library-search = { path = "../../components/library_search" }
 source-protocol = { path = "../../components/source_protocol" }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 gateway-client = { workspace = true }
+rekordbox-import = { workspace = true }
 rekordbox-roundtrip = { path = "../../components/rekordbox_roundtrip" }
 rekordbox-xml = { path = "../../components/rekordbox_xml" }
 playlist-import = { workspace = true }
@@ -66,8 +67,6 @@ flate2 = "1"
 tar = { version = "0.4", default-features = false }
 
 [dev-dependencies]
-# Builds the sticks of the stick import's tests in memory; the same pin as pioneer-export's.
-cdj-media = { git = "https://github.com/johlrogge/cdj-media", tag = "0.2.0" }
 library-scan = { workspace = true, features = ["test-support"] }
 audio-fixtures = { workspace = true }
 music-primitives = { workspace = true }
@@ -75,9 +74,9 @@ uuid = { workspace = true }
 client-facts = { workspace = true, features = ["test-support"] }
 fact-replica = { workspace = true, features = ["test-support"] }
 pretty_assertions = "1"
-rstest = { workspace = true }
 zip = "2"
 library-service-stub = { workspace = true }
 mdma-client = { workspace = true, features = ["test-support"] }
 nng-transport = { workspace = true, features = ["test-support"] }
 recorder-import = { workspace = true, features = ["test-support"] }
+rekordbox-import = { workspace = true, features = ["test-support"] }

@@ -4,8 +4,8 @@ use crate::local_complete::complete_playlists;
 use crate::stdin::is_hash_token;
 use bpaf::{positional, Parser};
 use hicli::{Arg, ArgHelp};
-use library_ipc_client::{ContentHash, PlaylistName, PlaylistNameError};
-use playlist_import::sanitize_playlist_name;
+use library_ipc_client::{ContentHash, PlaylistName};
+use playlist_import::playlist_name_reason;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -258,16 +258,6 @@ impl FromStr for NewPlaylistArg {
     }
 }
 
-/// Why `PlaylistName` refused a name, as a phrase.
-fn playlist_name_reason(error: &PlaylistNameError) -> &'static str {
-    match error {
-        PlaylistNameError::Empty => "playlist name cannot be empty",
-        PlaylistNameError::InvalidCharacters { .. } => {
-            "playlist name contains invalid characters (only a-z, A-Z, 0-9, _, - allowed)"
-        }
-    }
-}
-
 impl FromStr for PlaylistArg {
     type Err = &'static str;
 
@@ -275,54 +265,6 @@ impl FromStr for PlaylistArg {
         PlaylistName::new(s)
             .map(Self)
             .map_err(|e| playlist_name_reason(&e))
-    }
-}
-
-/// A playlist name for an imported playlist: sanitised on parse. Keeps the
-/// raw text so commands can note when it was changed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SanitizedPlaylistName {
-    raw: String,
-    name: PlaylistName,
-}
-
-impl SanitizedPlaylistName {
-    /// Sanitise `raw` into a playlist name. The error is the reason only
-    /// (callers add context), so argv and XML names share this one path.
-    pub(crate) fn new(raw: &str) -> Result<Self, &'static str> {
-        let sanitized = sanitize_playlist_name(raw);
-        if sanitized.is_empty() {
-            return Err("name sanitizes to empty");
-        }
-        let name = PlaylistName::new(&sanitized).map_err(|e| playlist_name_reason(&e))?;
-        Ok(Self {
-            raw: raw.to_string(),
-            name,
-        })
-    }
-
-    /// The sanitised name.
-    pub(crate) fn name(&self) -> &PlaylistName {
-        &self.name
-    }
-
-    /// A note for the user when sanitising changed the text.
-    pub(crate) fn change_note(&self) -> Option<String> {
-        (self.name.as_str() != self.raw).then(|| {
-            format!(
-                "Note: playlist name sanitized from '{}' to '{}'",
-                self.raw,
-                self.name.as_str()
-            )
-        })
-    }
-}
-
-impl FromStr for SanitizedPlaylistName {
-    type Err = &'static str;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::new(s)
     }
 }
 
@@ -527,37 +469,6 @@ mod tests {
         assert!("".parse::<PlaylistArg>().is_err());
         assert!("has space".parse::<PlaylistArg>().is_err());
         assert!("a/b".parse::<PlaylistArg>().is_err());
-    }
-
-    #[test]
-    fn sanitized_name_keeps_raw_and_sanitized() {
-        let arg: SanitizedPlaylistName = "Good Name".parse().unwrap();
-        assert_eq!(arg.name().as_str(), sanitize_playlist_name("Good Name"));
-        assert_eq!(
-            arg.change_note().as_deref(),
-            Some(
-                format!(
-                    "Note: playlist name sanitized from 'Good Name' to '{}'",
-                    arg.name().as_str()
-                )
-                .as_str()
-            )
-        );
-        let plain: SanitizedPlaylistName = "plain".parse().unwrap();
-        assert_eq!(plain.name().as_str(), "plain");
-        assert_eq!(plain.change_note(), None);
-    }
-
-    #[test]
-    fn sanitized_name_rejects_empty_result() {
-        assert_eq!(
-            "".parse::<SanitizedPlaylistName>(),
-            Err("name sanitizes to empty")
-        );
-        let all_bad = "///";
-        if sanitize_playlist_name(all_bad).is_empty() {
-            assert!(all_bad.parse::<SanitizedPlaylistName>().is_err());
-        }
     }
 
     #[test]

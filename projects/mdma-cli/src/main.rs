@@ -103,7 +103,6 @@ mod recordings;
 #[hicli::group]
 mod rekordbox;
 mod rekordbox_exchange;
-mod rekordbox_report;
 mod rekordbox_stick;
 /// Local copy of the node's facts, kept for offline use
 ///
