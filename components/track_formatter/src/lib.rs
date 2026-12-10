@@ -360,9 +360,41 @@ fn render_with_corsett<const N: usize, H: HashCell>(
 /// no separate hash slice, making it structurally impossible to produce a
 /// bare-hash line via this function.
 pub fn format_playlist_content(tracks: &[TrackInfo]) -> String {
+    join_lines(tracks.iter().map(format_track_line))
+}
+
+/// One line of a playlist being written: a track, or a comment standing in
+/// for a track that could not be resolved.
+#[derive(Debug, Clone)]
+pub enum PlaylistLine {
+    /// A resolved track, rendered by [`format_track_line`].
+    Track(Box<TrackInfo>),
+    /// A broken track, rendered as `# missing: {who} ({reason})`. Comment
+    /// lines are not entries, so readers skip it and edits keep it in place.
+    Missing { who: String, reason: String },
+}
+
+/// Format one playlist line. The only place that decides the missing format.
+fn format_playlist_line(line: &PlaylistLine) -> String {
+    match line {
+        PlaylistLine::Track(track) => format_track_line(track),
+        PlaylistLine::Missing { who, reason } => {
+            let one_line = |text: &str| text.replace(['\n', '\r'], " ");
+            format!("# missing: {} ({})", one_line(who), one_line(reason))
+        }
+    }
+}
+
+/// Build playlist file content from tracks and missing-track comments, in order.
+pub fn format_playlist_lines(lines: &[PlaylistLine]) -> String {
+    join_lines(lines.iter().map(format_playlist_line))
+}
+
+/// Join lines, each newline-terminated.
+fn join_lines(lines: impl Iterator<Item = String>) -> String {
     let mut out = String::new();
-    for track in tracks {
-        out.push_str(&format_track_line(track));
+    for line in lines {
+        out.push_str(&line);
         out.push('\n');
     }
     out
@@ -372,6 +404,47 @@ pub fn format_playlist_content(tracks: &[TrackInfo]) -> String {
 mod tests {
     use super::*;
     use library_ipc_protocol::{ContentHash, TrackInfo};
+
+    fn missing(who: &str, reason: &str) -> PlaylistLine {
+        PlaylistLine::Missing {
+            who: who.to_string(),
+            reason: reason.to_string(),
+        }
+    }
+
+    #[test]
+    fn missing_line_renders_as_comment_in_place() {
+        let track = make_track("sha256:8d4e7b2cabc12345", Some("A"), Some("T"), None);
+        let content = format_playlist_lines(&[
+            PlaylistLine::Track(Box::new(track.clone())),
+            missing("X - Y", "file gone; rekordbox stick DJ"),
+            PlaylistLine::Track(Box::new(track)),
+        ]);
+        assert_eq!(
+            content,
+            "8d4e7b2cabc1  A - T\n# missing: X - Y (file gone; rekordbox stick DJ)\n8d4e7b2cabc1  A - T\n"
+        );
+    }
+
+    #[test]
+    fn missing_line_newlines_cannot_create_entry_lines() {
+        let content = format_playlist_lines(&[missing(
+            "X\n8d4e7b2cabc1  fake",
+            "why\r\ndeadbeefdead  more",
+        )]);
+        assert_eq!(content.lines().count(), 1);
+        assert!(content.starts_with("# missing: "));
+        assert!(content.ends_with('\n'));
+    }
+
+    #[test]
+    fn format_playlist_content_matches_lines_of_tracks() {
+        let tracks = vec![make_track("sha256:8d4e7b2cabc12345", None, None, Some(61))];
+        assert_eq!(
+            format_playlist_content(&tracks),
+            format_playlist_lines(&[PlaylistLine::Track(Box::new(tracks[0].clone()))])
+        );
+    }
 
     #[test]
     fn unavailable_line_is_the_token_then_the_reason_as_a_comment() {
