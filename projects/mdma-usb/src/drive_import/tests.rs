@@ -505,6 +505,44 @@ fn the_hashes_of_a_drive_are_kept_and_its_second_plan_reads_none_of_it() {
     assert_eq!(second.plan.unwrap().summary.new.files, 3);
 }
 
+#[test]
+fn a_survey_with_a_filter_scans_and_hashes_only_the_listed_paths() {
+    let rig = rig();
+    rig.put("a.flac", b"song a");
+    rig.put("sub/b.flac", b"song b");
+    rig.put("c.flac", b"song c");
+    let entry = rig.table.entries().remove(0);
+    let label = label_of(&entry);
+    let cancel = AtomicBool::new(false);
+    let filter: BTreeSet<PathBuf> = ["a.flac", "sub/b.flac"]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+
+    let survey = rig
+        .importer
+        .core
+        .survey(&entry, &label, None, &cancel, Some(&filter))
+        .unwrap()
+        .expect("not cancelled");
+    let names = |files: &[ScanFile]| files.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+    assert_eq!(
+        names(&survey.scan.files),
+        vec!["MUSIC/a.flac", "MUSIC/sub/b.flac"]
+    );
+    assert_eq!(names(&survey.hashed.files), names(&survey.scan.files));
+    assert_eq!(survey.planned.len(), 2);
+    drop(survey);
+
+    let all = rig
+        .importer
+        .core
+        .survey(&entry, &label, None, &cancel, None)
+        .unwrap()
+        .expect("not cancelled");
+    assert_eq!(all.scan.files.len(), 3);
+}
+
 // ---- start ------------------------------------------------------------------------------------
 
 fn drive_of_four(rig: &Rig) {
