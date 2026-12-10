@@ -1266,7 +1266,9 @@ impl Enricher<'_> {
             &mut report.grid_changes,
         );
 
-        // Guard: a cue that already exists identically in the projection is not written.
+        // Guard: a cue that already exists in the projection is not written. An incoming
+        // cue without a label matches whatever label the existing cue has (USB sticks
+        // carry no cue names).
         let cues = rekordbox_roundtrip::cues_from_position_marks(&rb_track.position_marks);
         for cue in cues {
             let already_current = match (&cue, existing) {
@@ -1281,7 +1283,7 @@ impl Enricher<'_> {
                 ) => t.memory_cues.iter().any(|c| {
                     c.position_ms == *position_ms
                         && &c.kind == kind
-                        && c.label == *label
+                        && (label.is_none() || c.label == *label)
                         && c.index == *index
                 }),
                 _ => false,
@@ -3129,6 +3131,41 @@ mod enrich_tests {
                 grid_changes: vec![],
             }
         );
+    }
+
+    /// `rb` with its one cue replaced by a memory cue named `name` at 32000 ms.
+    fn rb_cue(name: &str) -> RekordboxTrack {
+        let mut track = rb("Someone", 500);
+        track.position_marks = vec![PositionMark {
+            name: name.to_string(),
+            mark_type: 0,
+            start_seconds: 32.0,
+            end_seconds: None,
+            num: -1,
+        }];
+        track
+    }
+
+    /// Cue writes made by importing `second` after `first`.
+    fn cue_writes_of_second(first: &str, second: &str) -> usize {
+        let lib = FakeLibrary::new();
+        lib.enrich(&[rb_cue(first)], false);
+        lib.enrich(&[rb_cue(second)], false).memory_cues.applied
+    }
+
+    #[test]
+    fn an_unlabelled_cue_matches_a_labelled_one_at_the_same_position() {
+        assert_eq!(cue_writes_of_second("Drop", ""), 0);
+    }
+
+    #[test]
+    fn two_different_labels_at_one_position_are_still_a_write() {
+        assert_eq!(cue_writes_of_second("Drop", "Break"), 1);
+    }
+
+    #[test]
+    fn a_labelled_cue_over_an_unlabelled_one_is_a_write() {
+        assert_eq!(cue_writes_of_second("", "Drop"), 1);
     }
 
     #[test]
