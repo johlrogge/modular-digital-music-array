@@ -20,12 +20,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 use usb_protocol::DeviceId;
 use uuid::Uuid;
 use wav_parts::{PartCap, PartInfo, PcmFormat, SessionManifest, SessionState};
 
-const LONG: Duration = Duration::from_secs(60);
 const TASCAM: &str = "alsa_input.usb-TASCAM_DR-40X.analog-stereo";
 const FIRST_SESSION: &str = "20261205T101500Z";
 
@@ -491,7 +489,7 @@ fn a_started_adoption_runs_in_the_background_holding_the_job_slot() {
             session: session(FIRST_SESSION)
         }
     );
-    assert!(rig.slot.wait_until_free(LONG));
+    rig.slot.wait_until_free();
     assert_eq!(rig.library.projection().recordings().len(), 1);
     assert!(!rig.in_spool(FIRST_SESSION));
 }

@@ -1003,7 +1003,7 @@ mod tests {
                 status: ImportStatus::Running(_)
             }
         ));
-        assert!(rig.control.wait_until_idle(Duration::from_secs(60)));
+        rig.control.wait_until_idle();
     }
 
     #[test]
@@ -1034,7 +1034,7 @@ mod tests {
                 status: ImportStatus::Running(_)
             }
         ));
-        assert!(rig.control.wait_until_idle(Duration::from_secs(60)));
+        rig.control.wait_until_idle();
         let RecordingsResponse::ImportStatus {
             status: ImportStatus::Failed { error, progress },
         } = recordings(&rig, RecordingsRequest::GetImportStatus)
@@ -1281,7 +1281,7 @@ mod tests {
                 status: RenderStatus::Running(_)
             }
         ));
-        assert!(rig.slot.wait_until_free(Duration::from_secs(60)));
+        rig.slot.wait_until_free();
         let RenderStatus::Failed { error, .. } = render_status(&rig) else {
             panic!("expected Failed, got {:?}", render_status(&rig));
         };
