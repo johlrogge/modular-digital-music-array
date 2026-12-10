@@ -4,6 +4,18 @@ All notable changes to MDMA are documented here.
 
 ---
 
+## [0.59.1] — 2026-12-10
+
+### Fixed
+
+- **Console track list:** dragging a column divider now follows the pointer exactly and trades width with the column to its right. Before, it jumped or pushed back, because a dragged width only worked as a minimum and title and album shared the leftover space.
+- Title is the only column that stretches.
+- The icon column shrinks from 236 px to 124 px (168 px in the workbench). The hover quick buttons now appear as icons over the right end of the title.
+- Column widths saved under 0.59.0 are reset once.
+- Dividers with nothing to trade with are hidden.
+
+---
+
 ## [0.59.0] — 2026-12-09
 
 ### Upgrade note

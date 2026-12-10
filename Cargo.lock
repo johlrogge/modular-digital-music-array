@@ -675,7 +675,7 @@ dependencies = [
 
 [[package]]
 name = "audio-fixtures"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "lofty",
  "pretty_assertions",
@@ -684,11 +684,11 @@ dependencies = [
 
 [[package]]
 name = "audio-format"
-version = "0.59.0"
+version = "0.59.1"
 
 [[package]]
 name = "audio-hash"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "audio-fixtures",
  "audio-format",
@@ -829,7 +829,7 @@ dependencies = [
 
 [[package]]
 name = "background-priority"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "libc",
  "tracing",
@@ -905,7 +905,7 @@ dependencies = [
 
 [[package]]
 name = "bevy-app"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "bevy",
  "bevy_egui",
@@ -2524,7 +2524,7 @@ dependencies = [
 
 [[package]]
 name = "boot-health"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "pretty_assertions",
  "serde",
@@ -2711,7 +2711,7 @@ dependencies = [
 
 [[package]]
 name = "capture-input"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "capture-protocol",
  "capture-session",
@@ -2720,7 +2720,7 @@ dependencies = [
 
 [[package]]
 name = "capture-protocol"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "pretty_assertions",
  "serde",
@@ -2731,7 +2731,7 @@ dependencies = [
 
 [[package]]
 name = "capture-session"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "capture-protocol",
  "chrono",
@@ -2748,7 +2748,7 @@ dependencies = [
 
 [[package]]
 name = "capture-view"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "capture-protocol",
  "pretty_assertions",
@@ -2967,7 +2967,7 @@ checksum = "4bfbf56724aa9eca8afa4fcfadeb479e722935bb2a0900c2d37e0cc477af0688"
 
 [[package]]
 name = "cli-base"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "color-eyre",
  "libc",
@@ -2975,7 +2975,7 @@ dependencies = [
 
 [[package]]
 name = "client-facts"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "acid-protocol",
  "color-eyre",
@@ -3351,7 +3351,7 @@ source = "git+https://github.com/johlrogge/corsett.git?rev=bf16c1aa2e8d6ba1f833e
 
 [[package]]
 name = "cover-store"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "audio-hash",
  "libc",
@@ -3788,7 +3788,7 @@ dependencies = [
 
 [[package]]
 name = "device-registry"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "pretty_assertions",
  "private-file",
@@ -3875,7 +3875,7 @@ checksum = "c9c272297e804878a2a4b707cfcfc6d2328b5bb936944613b4fdf2b9269afdfd"
 
 [[package]]
 name = "dj-workspace"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "bevy-app",
  "clap",
@@ -6104,7 +6104,7 @@ checksum = "5e5032e24019045c762d3c0f28f5b6b8bbf38563a65908389bf7978758920897"
 
 [[package]]
 name = "lossless-encoder"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "audio-fixtures",
  "audio-hash",
@@ -6213,7 +6213,7 @@ dependencies = [
 
 [[package]]
 name = "mdma-acid"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "acid-service",
  "clap",
@@ -6227,7 +6227,7 @@ dependencies = [
 
 [[package]]
 name = "mdma-admin"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "admin-ipc-protocol",
  "boot-health",
@@ -6250,7 +6250,7 @@ dependencies = [
 
 [[package]]
 name = "mdma-audio"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "clap",
  "color-eyre",
@@ -6272,7 +6272,7 @@ dependencies = [
 
 [[package]]
 name = "mdma-bandcamp"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "bandcamp-api",
  "chrono",
@@ -6334,7 +6334,7 @@ dependencies = [
 
 [[package]]
 name = "mdma-beacon"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "askama",
  "async-stream",
@@ -6367,7 +6367,7 @@ dependencies = [
 
 [[package]]
 name = "mdma-capture"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "capture-input",
  "capture-protocol",
@@ -6394,7 +6394,7 @@ dependencies = [
 
 [[package]]
 name = "mdma-cli"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "audio-fixtures",
  "audio-hash",
@@ -6484,7 +6484,7 @@ dependencies = [
 
 [[package]]
 name = "mdma-console"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "admin-ipc-protocol",
  "askama",
@@ -6534,7 +6534,7 @@ dependencies = [
 
 [[package]]
 name = "mdma-gateway"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "acid-protocol",
  "admin-ipc-protocol",
@@ -6557,7 +6557,7 @@ dependencies = [
 
 [[package]]
 name = "mdma-library"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "clap",
  "color-eyre",
@@ -6570,7 +6570,7 @@ dependencies = [
 
 [[package]]
 name = "mdma-playback"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "acid-client",
  "clap",
@@ -6598,7 +6598,7 @@ dependencies = [
 
 [[package]]
 name = "mdma-tui"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "clap",
  "client-facts",
@@ -6626,7 +6626,7 @@ dependencies = [
 
 [[package]]
 name = "mdma-usb"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "admin-ipc-protocol",
  "audio-fixtures",
@@ -7641,7 +7641,7 @@ checksum = "d211803b9b6b570f68772237e415a029d5a50c65d382910b879fb19d3271f94d"
 
 [[package]]
 name = "panel-protocol"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "cobs",
  "crc",
@@ -7919,7 +7919,7 @@ checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 
 [[package]]
 name = "pioneer-export"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "audio-fixtures",
  "audio-hash",
@@ -7966,7 +7966,7 @@ dependencies = [
 
 [[package]]
 name = "pipewire-dump"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "pretty_assertions",
  "serde",
@@ -8036,7 +8036,7 @@ dependencies = [
 
 [[package]]
 name = "playback-probe"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "lossless-encoder",
  "media-client",
@@ -8050,7 +8050,7 @@ dependencies = [
 
 [[package]]
 name = "playlist-edit"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "library-ipc-protocol",
  "library-projection",
@@ -8063,7 +8063,7 @@ dependencies = [
 
 [[package]]
 name = "playlist-import"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "library-ipc-client",
  "library-search",
@@ -8241,7 +8241,7 @@ dependencies = [
 
 [[package]]
 name = "private-file"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "tempfile",
 ]
@@ -8639,7 +8639,7 @@ dependencies = [
 
 [[package]]
 name = "recorder-import"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "audio-fixtures",
  "chrono",
@@ -8657,7 +8657,7 @@ dependencies = [
 
 [[package]]
 name = "recording-render"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "audio-fixtures",
  "audio-hash",
@@ -8673,7 +8673,7 @@ dependencies = [
 
 [[package]]
 name = "recordings-facts"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -8690,7 +8690,7 @@ dependencies = [
 
 [[package]]
 name = "recordings-protocol"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "audio-transcoder",
  "capture-protocol",
@@ -8709,7 +8709,7 @@ dependencies = [
 
 [[package]]
 name = "recordings-view"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "audio-transcoder",
  "capture-view",
@@ -8834,7 +8834,7 @@ checksum = "ba39f3699c378cd8970968dcbff9c43159ea4cfbd88d43c00b22f2ef10a435d2"
 
 [[package]]
 name = "removable-media"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "pretty_assertions",
  "proptest",
@@ -8897,7 +8897,7 @@ dependencies = [
 
 [[package]]
 name = "retry"
-version = "0.59.0"
+version = "0.59.1"
 
 [[package]]
 name = "ring"
@@ -8952,7 +8952,7 @@ dependencies = [
 
 [[package]]
 name = "rpi-eeprom"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "tempfile",
  "thiserror 1.0.69",
@@ -9237,7 +9237,7 @@ checksum = "cd0b0ec5f1c1ca621c432a25813d8d60c88abe6d3e08a3eb9cf37d97a0fe3d73"
 
 [[package]]
 name = "sequence-merge"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "proptest",
 ]
@@ -10124,7 +10124,7 @@ dependencies = [
 
 [[package]]
 name = "tag-vocabulary"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "audio-fixtures",
  "lofty",
@@ -10135,7 +10135,7 @@ dependencies = [
 
 [[package]]
 name = "take-store"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "audio-fixtures",
  "audio-hash",
@@ -10879,7 +10879,7 @@ dependencies = [
 
 [[package]]
 name = "usb-protocol"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "chrono",
  "pretty_assertions",
@@ -10894,7 +10894,7 @@ dependencies = [
 
 [[package]]
 name = "usb-view"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "library-scan",
  "pretty_assertions",
@@ -11150,7 +11150,7 @@ dependencies = [
 
 [[package]]
 name = "wav-parts"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "chrono",
  "pretty_assertions",
@@ -11164,7 +11164,7 @@ dependencies = [
 
 [[package]]
 name = "waveform"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "pretty_assertions",
 ]
@@ -11542,7 +11542,7 @@ dependencies = [
 
 [[package]]
 name = "wifi-config"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "pbkdf2",
  "proptest",

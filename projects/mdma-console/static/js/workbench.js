@@ -44,7 +44,7 @@ const tool = (id, label, run) =>
   h(
     "button",
     {
-      class: "icon-btn",
+      class: "icon-btn more-btn",
       title: label,
       "aria-label": label,
       tabindex: "-1",
