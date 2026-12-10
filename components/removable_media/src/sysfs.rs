@@ -73,10 +73,23 @@ pub(crate) fn read_trimmed(path: &Path) -> Option<String> {
         .map(|text| text.trim().to_string())
 }
 
+/// A `size` file's text: a count of sectors, 0 when it is not one.
+fn parse_sectors(text: &str) -> u64 {
+    text.trim().parse().unwrap_or(0)
+}
+
+/// A `diskseq` file's text, `None` when it is not a number.
+fn parse_diskseq(text: &str) -> Option<DiskSeq> {
+    text.trim().parse().ok()
+}
+
+/// The `vendor:product` id from the text of a USB device's `idVendor` and `idProduct` files.
+fn parse_usb_id(vendor: &str, product: &str) -> Option<UsbId> {
+    format!("{}:{}", vendor.trim(), product.trim()).parse().ok()
+}
+
 pub(crate) fn read_sectors(path: &Path) -> u64 {
-    read_trimmed(path)
-        .and_then(|text| text.parse().ok())
-        .unwrap_or(0)
+    read_trimmed(path).map_or(0, |text| parse_sectors(&text))
 }
 
 /// The USB device a block device hangs off: the nearest ancestor, below `sys`, that has an
@@ -87,7 +100,7 @@ fn usb_of(dir: &Path, sys: &Path) -> Option<(UsbId, Option<UsbSerial>, PathBuf)>
         .find_map(|ancestor| {
             let vendor = read_trimmed(&ancestor.join("idVendor"))?;
             let product = read_trimmed(&ancestor.join("idProduct"))?;
-            let id = format!("{vendor}:{product}").parse().ok()?;
+            let id = parse_usb_id(&vendor, &product)?;
             let serial = read_trimmed(&ancestor.join("serial")).map(UsbSerial::new);
             Some((id, serial, ancestor.to_path_buf()))
         })
@@ -124,7 +137,7 @@ pub(crate) fn disks(roots: &Roots) -> io::Result<Vec<Disk>> {
             usb_serial,
             sectors: read_sectors(&dir.join("size")),
             dev: read_trimmed(&dir.join("dev")),
-            diskseq: read_trimmed(&dir.join("diskseq")).and_then(|text| text.parse().ok()),
+            diskseq: read_trimmed(&dir.join("diskseq")).and_then(|text| parse_diskseq(&text)),
             has_holders: has_holders(&dir),
             dir,
         });
@@ -604,14 +617,19 @@ mod tests {
 
     #[test]
     fn a_diskseq_or_size_that_does_not_parse_is_unknown_and_empty() {
-        let sys = FakeSysfs::new();
-        sys.usb_disk("sda", "0781:5567", None, true, 1000);
-        let block = sys.roots().sys.join("block/sda");
-        fs::write(block.join("diskseq"), "junk\n").unwrap();
-        fs::write(block.join("size"), "junk\n").unwrap();
-        let found = scan(&sys.roots()).unwrap();
-        assert_eq!(found[0].diskseq, None);
-        assert!(!found[0].medium_present);
+        assert_eq!(parse_diskseq("junk\n"), None);
+        assert_eq!(parse_diskseq("250\n"), Some(DiskSeq::new(250)));
+        assert_eq!(parse_sectors("junk\n"), 0);
+        assert_eq!(parse_sectors("1000\n"), 1000);
+    }
+
+    #[test]
+    fn a_usb_id_is_vendor_and_product_trimmed_and_none_when_malformed() {
+        assert_eq!(
+            parse_usb_id("058f\n", "6335\n").unwrap().to_string(),
+            "058f:6335"
+        );
+        assert_eq!(parse_usb_id("zz\n", "6335\n"), None);
     }
 
     #[test]

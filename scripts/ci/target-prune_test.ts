@@ -199,6 +199,22 @@ Deno.test("prune on disk: dry run deletes nothing, a real run prunes and spares 
   }
 });
 
+Deno.test("a unit directory's own newer mtime does not override its older files", async () => {
+  const root = await Deno.makeTempDir({ prefix: "target-prune-test." });
+  try {
+    const t = `${root}/target`;
+    // H1's files are the oldest, but its directory looks the newest.
+    for (const [h, m] of [[H1, 1], [H2, 2], [H3, 3]] as const) {
+      await write(`${t}/debug/build/foo-${h}/out`, "out", m);
+    }
+    await Deno.utime(`${t}/debug/build/foo-${H1}`, 1000, 1000);
+    await prune({ target: t, coverage: false, dryRun: false, keep: 2 });
+    assertEquals(await names(`${t}/debug/build`), [`foo-${H2}`, `foo-${H3}`]);
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
 Deno.test("a target dir that does not exist is nothing to prune", async () => {
   const cats = await prune({
     target: "/nonexistent-mdma-target",
