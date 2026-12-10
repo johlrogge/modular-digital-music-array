@@ -4,6 +4,39 @@ All notable changes to MDMA are documented here.
 
 ---
 
+## [0.60.0] — 2026-12-10
+
+### Upgrade note
+
+Use "Update all" on every node and run `mdma self-update` for the CLI and TUI, together. The search protocol gained relative filters and key queries with `&`.
+
+### Added
+
+- **Rekordbox USB stick import:** `mdma rekordbox import <stick-root>` reads a rekordbox-exported stick read-only (`export.pdb` and analysis), matches tracks by file hash first and then by metadata, and imports BPM, key, beat grids, cues, energy (from ratings) and playlists. A folder without `PIONEER/rekordbox/export.pdb` is refused.
+- **Every rekordbox key notation is understood:** classic (with ♯/♭ and enharmonic spellings), alphanumeric (Camelot) and Open Key. A key that cannot be read is named in the report.
+- **`mdma rekordbox export --unanalysed`** exports only tracks without a beat grid (for analysis in rekordbox). **`--max-size 20G`** caps an export by total size and reports what is left.
+- **`mdma search --unanalysed`** and a console "Analysis" filter.
+- Beat grids record how they were obtained (rekordbox stick or rekordbox XML).
+- Playlists written by an import keep a `# missing: …` line where a track could not come in.
+- **Console BPM filter as centre ± tolerance** (for example 122 ±4 BPM or 128 ±2%, default ±5). `mdma search --bpm 128+-2%` does the same.
+- **Console workbench insertion cursor:** the cursor in the playlist follows the selected track. Adding inserts at the cursor and moves past what was added. Escape returns it to the end.
+- **Console workbench relative filters:** BPM and key can follow the cursor. They show tracks within tolerance of the midpoint of the two neighbours' BPM and whose key mixes with both. Choose Both, Track before or Track after.
+- **mdma-usb** recognises a rekordbox stick when it is plugged in and never registers it. Nothing is ever written to it.
+
+### Changed
+
+- **The rekordbox import (XML and stick)** decides everything once per library track, reports as structured data and shows a progress line on a terminal. A repeated import of the same data reports 0 writes.
+- Saved console BPM range filters convert once to centre ± tolerance.
+- stainless-facts 0.6.0.
+
+### Fixed
+
+- rekordbox import dry runs counted or listed grid writes the real run would not make (#204, "rekordbox import: grid counts and change lines disagree").
+- An unlabelled rekordbox cue no longer replaces the label of the same cue imported earlier.
+- Tests no longer leave temp files and sockets behind or fail on slow machines (internal).
+
+---
+
 ## [0.59.2] — 2026-12-10
 
 ### Fixed
