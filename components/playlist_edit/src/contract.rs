@@ -27,6 +27,7 @@ macro_rules! playlist_contract_tests {
             lines_an_edit_did_not_touch_stay_byte_identical,
             an_edit_that_skips_everything_changes_nothing,
             keep_adds_a_duplicate_again,
+            insert_at_zero_puts_the_track_before_the_first_entry,
             revert_restores_the_exact_bytes_and_its_own_previous_redoes_the_edit,
             stale_revert_conflicts_and_writes_nothing,
             versioned_delete_bins_the_playlist,
@@ -356,6 +357,45 @@ pub fn keep_adds_a_duplicate_again(setup: Setup) {
             unknown_entry()
         ]
     );
+}
+
+pub fn insert_at_zero_puts_the_track_before_the_first_entry(setup: Setup) {
+    let handler = setup(&content());
+    let version = snapshot(&handler).version;
+    let done = applied(edit(
+        &handler,
+        &version,
+        vec![insert(0, &track_b2(), Duplicates::Skip)],
+    ));
+    assert!(done.skipped.is_empty());
+    assert_eq!(
+        done.snapshot.entries,
+        vec![
+            track(&track_b2()),
+            track(&track_a()),
+            track(&track_b1()),
+            unknown_entry()
+        ]
+    );
+    assert_eq!(done.snapshot, snapshot(&handler));
+    assert_eq!(done.undo_point().as_str(), content());
+
+    // The new line comes before the first entry's line, and no other line changed.
+    let new = bytes(&handler);
+    let mut lines: Vec<&str> = new.lines().collect();
+    let old = content();
+    let old_lines: Vec<&str> = old.lines().collect();
+    let added = lines
+        .iter()
+        .position(|l| !old_lines.contains(l))
+        .expect("the inserted line is there");
+    let first = lines
+        .iter()
+        .position(|l| l.starts_with("aaaaaaaa"))
+        .expect("the first entry's line is there");
+    assert!(added < first, "inserted at 0 goes before the first entry");
+    lines.remove(added);
+    assert_eq!(format!("{}\n", lines.join("\n")), content());
 }
 
 pub fn revert_restores_the_exact_bytes_and_its_own_previous_redoes_the_edit(setup: Setup) {

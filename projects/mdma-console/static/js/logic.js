@@ -8,6 +8,7 @@
 
 import { bpmText, plural } from "./format.js";
 import { classify, reason } from "./errors.js";
+import { insertOps } from "./cursorLogic.js";
 
 /** @typedef {import("../../types/api.d.ts").ApiTrack} Track */
 /** @typedef {import("../../types/api.d.ts").ApiPlayer} Player */
@@ -537,7 +538,7 @@ export function albumCovers(tracks, max = MOSAIC) {
  * @param {string[]} hashes
  * @param {string} duplicates
  */
-export const appendOps = (snap, hashes, duplicates) => [{ op: "Insert", at: snap.entries.length, hashes, duplicates }];
+export const appendOps = (snap, hashes, duplicates) => insertOps(snap.entries.length, hashes, duplicates);
 
 /**
  * What an edit's answer `res` did: `wrote` (it has a `previous`) and `skipped`, the duplicate hashes it left out.

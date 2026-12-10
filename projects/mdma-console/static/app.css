@@ -601,6 +601,11 @@ button.bc-badge{cursor:pointer}
 .wb-bar .seg{margin-right:auto}
 .wb-pane h2{margin:var(--s-3) 0 0;font-size:var(--fs-lg)}
 .wb-pane h2 .kicker{margin-left:var(--s-2)}
+.wb-cursor{margin:var(--s-1) 0 var(--s-2);color:var(--text-2)}
+/* The insertion cursor (ADR-062): a line on the row boundary, drawn on the row, so no extra list item. */
+.trows > li.ins-before::before,.trows > li.ins-after::after{content:"";position:absolute;left:0;right:0;height:2px;background:var(--accent-strong);pointer-events:none;z-index:6}
+.trows > li.ins-before::before{top:-1px}
+.trows > li.ins-after::after{bottom:-1px}
 @media (min-width:1024px){
   .wb{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:var(--s-5);align-items:start}
   .wb-bar .seg{display:none}

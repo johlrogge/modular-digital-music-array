@@ -612,6 +612,9 @@ export const ROW_ACTION_KEYS = "Shift+Enter N L M";
 export const STEP = { ArrowUp: -1, ArrowDown: 1 };
 const VI_STEP = { j: 1, k: -1 };
 
+/** The step a row key asks for (-1 up, 1 down), or undefined: arrows, and j / k ignoring case. */
+export const rowStep = (e) => STEP[e.key] ?? VI_STEP[e.key.toLowerCase()];
+
 /** Rows that can take the focus: track rows, and unavailable lines that have buttons. A row with no actions has no tabindex. */
 const NAV = ".trow[tabindex]";
 const shownRows = (scope) => $$(NAV, scope).filter((r) => r.offsetParent !== null);
@@ -657,7 +660,7 @@ function rowNav(e) {
     return;
   }
   const vi = e.key.toLowerCase();
-  const step = STEP[e.key] ?? VI_STEP[vi];
+  const step = rowStep(e);
   const first = e.key === "Home" || e.key === "g";
   const end = e.key === "End" || e.key === "G";
   if (!cur && !(vi in VI_STEP || e.key === "g" || e.key === "G")) return;
