@@ -645,9 +645,8 @@ mod tests {
                 .map(|(origin, _)| origin)
                 .collect()
         };
-        assert_eq!(origins(""), ["User", "Rekordbox", "RekordboxUsb", "Upload"]);
-        assert_eq!(origins("Re"), ["Rekordbox", "RekordboxUsb"]);
-        assert_eq!(origins("RekordboxU"), ["RekordboxUsb"]);
+        assert_eq!(origins(""), ["User", "Rekordbox", "Upload"]);
+        assert_eq!(origins("Re"), ["Rekordbox"]);
         assert_eq!(
             complete(&["subscribe", "--topic", "playback/track_s"]),
             ["playback/track_started", "playback/track_stopped"]
