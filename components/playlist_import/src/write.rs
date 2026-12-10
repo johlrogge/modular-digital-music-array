@@ -3,7 +3,7 @@
 use library_ipc_client::{
     ClientError, ContentHash, LibraryClient, PlaylistName, ProtocolError, TrackInfo,
 };
-use track_formatter::format_playlist_content;
+use track_formatter::{format_playlist_content, format_playlist_lines, PlaylistLine};
 
 /// Minimal seam for the playlist-write path.
 ///
@@ -56,6 +56,26 @@ pub fn write_playlist(
     hashes: &[ContentHash],
 ) -> Result<bool, ClientError> {
     let content = backend.resolve_and_format_playlist(hashes)?;
+    write_content(backend, name, content)
+}
+
+/// Write a playlist of tracks and `# missing:` comments, in order.
+///
+/// Same create-or-replace rule as [`write_playlist`]. Resolved tracks come from
+/// the caller; no lookup happens here.
+pub fn write_playlist_lines(
+    backend: &dyn PlaylistWriteOps,
+    name: &PlaylistName,
+    lines: &[PlaylistLine],
+) -> Result<bool, ClientError> {
+    write_content(backend, name, format_playlist_lines(lines))
+}
+
+fn write_content(
+    backend: &dyn PlaylistWriteOps,
+    name: &PlaylistName,
+    content: String,
+) -> Result<bool, ClientError> {
     match backend.playlist_new(name, content.clone()) {
         Ok(()) => Ok(true),
         Err(ClientError::Protocol(ProtocolError::PlaylistAlreadyExists { .. })) => {
@@ -285,6 +305,35 @@ mod tests {
             lines[0],
             "8d4e7b2cabc1  Carbon Based Lifeforms - Polyrytmi  [6:07]"
         );
+    }
+
+    /// Lines with a missing comment reach `playlist_new` as-is, and `playlist_replace`
+    /// on conflict.
+    #[test]
+    fn write_playlist_lines_sends_the_missing_comment_in_place() {
+        let lines = vec![
+            PlaylistLine::Track(Box::new(make_rekordbox_track(
+                "sha256:8d4e7b2cabc12345",
+                "A",
+                "One",
+                60,
+            ))),
+            PlaylistLine::Missing {
+                who: "B - Two".to_string(),
+                reason: "no file; rekordbox stick DJ".to_string(),
+            },
+        ];
+        let expected =
+            "8d4e7b2cabc1  A - One  [1:00]\n# missing: B - Two (no file; rekordbox stick DJ)\n";
+        let name = PlaylistName::new("my-set").unwrap();
+
+        let fake = RecordingFake::new(vec![]);
+        assert!(write_playlist_lines(&fake, &name, &lines).unwrap());
+        assert_eq!(fake.new_calls.borrow().as_slice(), [expected]);
+
+        let fake = RecordingFake::with_conflict(vec![]);
+        assert!(!write_playlist_lines(&fake, &name, &lines).unwrap());
+        assert_eq!(fake.replace_calls.borrow().as_slice(), [expected]);
     }
 
     /// A resolve failure aborts before touching the playlist: neither
