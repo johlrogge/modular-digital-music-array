@@ -17,6 +17,41 @@ Accepted, 2026-12-10 (Joakim).
   - ADR-052: file tags win for title and artist.
   - ADR-056: tests prefer memory over disk.
 - **Issues:** #200 (import rekordbox analysis from a Pioneer USB stick), #205 (finer BPM precision; grids from ANLZ).
+- **Amended 2026-12-10 (Joakim): the node is the primary target; one rekordbox source; the grid records its method.** "I want the stick import to work from plugging into mdma, via mdma_usb."
+
+  - **Release 2 (node, Drives page) is the main way in; release 1 (laptop CLI) stays, and uploads audio too.** Both run one per-track pipeline over the same component. Release 1 is merged (S0, fe4da806).
+  - **The policy is the component `rekordbox_import`, extracted from mdma-cli (3c2d6268), never copied.** It holds `apply_import`, `Enricher`, the grid decision, `Precision`, `ImportInput`, the planning of `rekordbox_report`, the energy merge (`EnergySync` over an in-memory `Bases`), the metadata ladder over a `TrackLookup`, the stick stages `states_of` and `resolve`, and the read-only stick reader. The CLI keeps argument parsing, XML file reading, its own hashing (OS cache), `rekordbox-exchange.json`, the upload transport and printing; the node keeps the mount, the drive walk and the inbox copy.
+  - **The import reports data, not text.** `rekordbox_import_report` (serde only) holds the plan summary, pages, the selection and the job status; one wording, `rekordbox_import::words`, is printed by the CLI and sent as the status `lines` by the node. The old value's source (decision 7) is shown once the library exposes it (#203); until then old → new only.
+
+  - **Decision 3 is reversed: one rekordbox source for both inputs.** XML and stick facts are written as `rekordbox_source(version)`. `REKORDBOX_USB_ORIGIN` and `rekordbox_usb_source` are removed, `energy_sources()` is back to two (user, rekordbox), and the CLI's origin list loses "imported from a rekordbox USB stick". Two sources for one rekordbox did not sit right, and one source lets a later import retract a grid the other input wrote.
+  - **The beat grid records how it was obtained.** `MusicValue::BeatGrid` and `BeatGridInfo` gain `method: Option<GridMethod>`, with `GridMethod::{RekordboxStick, RekordboxXml}` (snake_case on the wire), written only when present. A grid without it (every grid written before this) reads as method unknown. The projection carries the method of the latest grid; a retract names the stored value, method included; comparing two grids (decision 8) ignores the method. The precision is not stored: it follows from the method (`ImportInput { method, precision }`, with the precision taken from the method), because precision is a property of the incoming data, not of the source. BPM, key, cues and energy carry no method.
+
+  - **Rekordbox is master for BPM and key data, nothing else (amends decisions 6, 7, 8).**
+    - *BPM data is BPM, key and beat grid*: the grid is the BPM's placement in time. For these, a real difference (beyond the incoming precision, decision 8) is taken from the import being run and listed old → new. XML and stick follow the same rule. On the stick path they cannot be deselected; for XML, `--enrich` still decides whether facts are applied at all.
+    - *Everything else is not master and is optional*, all three on by default:
+      - **playlists**: written per playlist, replacing a same-named MDMA playlist (marked "replaces" in the review);
+      - **cues**: added when not present at the incoming precision (decision 9's label rule); a local cue is never removed or moved;
+      - **energy**: ADR-034's merge against a 0★ base (decision 6), written as `rekordbox_source`: fill empty, agreement writes nothing, a conflict keeps MDMA's and is reported.
+    - Decision 7's "the stick wins over MDMA's own analysis" and decision 8's "the import being run wins real differences" apply to BPM, key and grid only.
+  - **Late grid conflict.** When ingest shows two stick tracks to be one library track (an auto-merge) with grids that differ, the first applied grid stays, the second is reported and nothing is written for it. *Future:* resolving it needs manual intervention (a review of the two grids), which is not built.
+
+  - **Selection.** An import takes a selection: every playlist with some first ("fast lane"), or only chosen playlists and, optionally, orphaned tracks (tracks in no playlist), all or some; and which optional kinds to apply. A playlist's tracks come with their audio and their facts. The plan is paged (playlists, a playlist's tracks, orphaned tracks, changes per kind, buckets, unlisted audio), never cut off at a fixed number of rows.
+
+  - **One per-track pipeline, gradual, with no timeout.** Tracks are processed in selection order. A track whose file the library has is applied at once. A track whose audio must come in is sent (node: copied from the import mount into the inbox and `IngestFile`; CLI: the `mdma upload` transport), followed through the library's conversion status (`GetStatus` conversions by inbox path, and `KnownFiles`), and applied the moment it is in the library. The status shows counts per stage, bytes, playlists written and recent items; the console and the CLI poll it, and the user may leave and come back. Cancel stops between files and between tracks; files already handed to the library finish converting and are applied by the next run.
+  - **Failures are broken or transient.**
+    - *Transient: retried automatically, never dropped:* a copy or upload interrupted (I/O error during the read or the transfer, a dropped connection, the node or library unreachable, HTTP 5xx or a timeout); a library conversion in `Retrying` (the library retries it; the job waits); a copy that does not hash to the plan's hash (a bad read on a read-only mount: read again, up to three times). Retries back off from 2 s to at most 60 s with no limit on attempts, shown as "retrying (attempt n: cause)". The user may cancel. A drive that is taken out ends the job as cancelled (the existing eject/unplug path), not as failed tracks.
+    - *Broken: permanent for this file:* the file the pdb names is not on the stick; it is empty or unreadable (`EACCES`, macOS decmpfs); a name the library cannot hold; the library refuses it at ingest as undecodable or unsupported; a conversion `Failed` (the library retried to its limit); still a hash mismatch after three reads. Ingest refusals carry a typed kind; a refusal of unknown kind counts as broken.
+    - *A playlist with a broken track is still written*, with a comment line in the broken track's place: `# missing: <Artist - Title> (<reason>; rekordbox stick <label>)`. The playlist format already treats `#` lines as non-entries, and edits keep them byte for byte. A later run that brings the track in replaces the playlist, and the comment disappears. A playlist is written once each of its selected tracks is applied or broken; transient tracks hold it back until they settle.
+  - **Resume is re-plan; no job state is kept.** If the job, mdma-usb or the CLI ends, the next plan finds what is done: applied facts compare as unchanged, copied files reuse their inbox path, and files still converting are seen in the library's conversion status and not sent again. The node hash cache (ADR-048 §8) keeps a re-plan to reading the database and a stat walk. Nothing starts on plug-in or after a restart (ADR-048 §2).
+
+  - **Node pipeline (mdma-usb, `Plan { kind: Rekordbox }`):** mount for import (read-only, `nosymfollow`); read `export.pdb` and ANLZ into memory; hash the audio the pdb lists through `library_scan` with the node hash cache; `KnownFiles` over local IPC; resolve (decision 4); dry run → the plan. Start with a selection runs the pipeline; the drive is unmounted after the last file is sent, so it can be ejected while conversions and facts finish. Audio the pdb does not list is counted, not imported; the music import of ADR-048 is offered for it.
+  - **CLI pipeline:** as release 1, plus audio. New-and-unmatched files are uploaded unless `--no-audio`, through the same pipeline, with the same per-track progress (amends decision 10's "before resolution": a track is applied when its own audio is in, not after all uploads). Flags: `--only-playlist NAME` and `--first-playlist NAME` (repeatable), `--orphaned all|none`, `--skip playlists,cues,energy`, `--no-audio`, `--dry-run`. Ctrl-C cancels; running again resumes.
+  - **Detection on plug-in is a hint, read-only** (3238c835). Identify marks a medium holding `PIONEER/rekordbox/export.pdb` (not followed through a link) as `MediumContent::RekordboxStick`; the plan decides for sure (HFS+ sticks are only mounted by the plan). A rekordbox stick cannot be registered (`NotRegistrable`): no marker is ever written to it.
+  - **Decision 11 holds unchanged.** On the node every mount of the stick is read-only; real runs happen only on `mdma-stage2.local`; `CDJ_RB_HW1` is never written.
+
+  - **"Future: selectable grids" is restated per method.** The library can hold one latest grid per method: rekordbox stick, rekordbox XML, later the node's analysis and user edits (new `GridMethod` variants), and grids written before methods existed (unknown). The user later selects the active grid per track (or a node default). Until then the latest grid is active (`library_projection` folds Latest), and an import retracts the grid it supersedes whatever its method. When selection arrives, an import retracts only a grid of its own method. Grids are never mixed: a grid is always whole, from one method.
+
+  - **Removed or replaced:** "Out of scope: the Pi path" is removed. In Consequences, "`energy_sources()` grows to three sources" and "the library can tell stick facts (`RekordboxUsb`) from XML facts" are replaced by "stick and XML grids are told apart by their method; every other rekordbox fact is one source". In the test plan, "Provenance: stick facts carry `rekordbox_usb_source`" becomes "both inputs write `rekordbox_source`; stick grids carry `method: rekordbox_stick`, XML grids `rekordbox_xml`; a grid without a method reads as unknown".
 
 ## Context
 
@@ -144,7 +179,6 @@ The pipeline (release 1):
 
 ## Out of scope
 
-- **The Pi path** (release 2).
 - **Cue names and colours.**
 - **Title and artist edits made in rekordbox:** file tags win (ADR-052).
 - **Comments, colour labels and play counts.**
@@ -169,8 +203,7 @@ The pipeline (release 1):
 ## Consequences
 
 - A DJ with only a stick can import playlists, grids, cues, BPM, key and energy, and bring the audio in.
-- The library can tell stick facts (`RekordboxUsb`) from XML facts (`Rekordbox`). A later XML import never coarsens a stick fact it agrees with.
-- `energy_sources()` grows to three sources, and the console clear retracts stick energy too.
+- Stick and XML grids are told apart by their method; every other rekordbox fact is one source. A later XML import never coarsens a stick fact it agrees with.
 - `MatchConfidence` gains "same file (<tier>)", and the report gains "matched by metadata (different file)".
 - Energy conflicts from a stick repeat on every run, by design.
 - cdj-media has two users, so a pin bump affects both.
@@ -188,7 +221,7 @@ The pipeline (release 1):
   - playlists in order;
   - a missing or garbage ANLZ keeps the track and gives a warning.
 - Directory rule: a directory without `export.pdb` is refused with the message.
-- Provenance: stick facts carry `rekordbox_usb_source`, XML facts `rekordbox_source`; `energy_sources()` includes both.
+- Provenance: both inputs write `rekordbox_source`; stick grids carry `method: rekordbox_stick`, XML grids `rekordbox_xml`; a grid without a method reads as unknown.
 - Precedence:
   - an XML grid or cue equal to a stick fact at XML precision writes nothing;
   - one beyond that precision is written and listed old → new with the old source;
