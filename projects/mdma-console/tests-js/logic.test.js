@@ -1,8 +1,9 @@
 // Run with `just console-js-test`. Kept out of static/, which is all served.
 import { barTarget, appendOps, editOutcome, insertedCount, addedAndSkipped, speakerRows, metaLine, bandcampSummary, bandcampLine, uploadRows, ingestSummary, inboxFiles, isConverting, fileNote, canActOn, ingestedOne, doneRows, packageRows, packageBadge, consoleChanged, pluginRows, updatesSummary, updateProgress, UPDATE_JOB, installJob, jobName, jobBusy, pendingFor, shown, ownedLogEvent } from "../static/js/logic.js";
-import { trackComparator, sortTracks, albumOrder, groupAlbums, groupArtists, visiblePlaylists, removeAt, moveToNext, reorder, filterGroups, isNarrowedBy, rangeOn, RANGES, playlistRows, unavailableReason, albumCovers, outputDown, isIdle, trackTitle, markLabel, fnv, initials, placeholderTrack, coverOf, coverUrlOf, artKey } from "../static/js/logic.js";
+import { trackComparator, sortTracks, albumOrder, groupAlbums, groupArtists, visiblePlaylists, removeAt, moveToNext, reorder, filterGroups, isNarrowedBy, rangeOn, RANGES, bpmParam, bpmChip, BPM_PRESETS, migrateBpmRange,playlistRows, unavailableReason, albumCovers, outputDown, isIdle, trackTitle, markLabel, fnv, initials, placeholderTrack, coverOf, coverUrlOf, artKey } from "../static/js/logic.js";
 
 import { fill } from "../static/js/core.js";
+import golden from "./fixtures/bpm_params.json" with { type: "json" }; // shared with the Rust test in src/api/library.rs
 
 function eq(actual, expected) {
   if (actual !== expected) throw new Error("expected " + expected + ", got " + actual);
@@ -611,15 +612,67 @@ Deno.test("reorder: a single-item queue cannot move", () => {
 
 // ---- Filters and narrowing ----
 
-const noFilters = () => ({ bmin: "", bmax: "", emin: "", emax: "", key: "", steps: "", shape: "", jump: "", added: "any", mark: "" });
+const noFilters = () => ({ bc: "", bt: "5", bu: "bpm", emin: "", emax: "", key: "", steps: "", shape: "", jump: "", added: "any", mark: "" });
 
 Deno.test("range on: either end set turns the range on", () => {
-  const [bpm, energy] = RANGES;
-  eq(rangeOn(noFilters(), bpm), false);
-  eq(rangeOn({ ...noFilters(), bmin: "120" }, bpm), true);
-  eq(rangeOn({ ...noFilters(), bmax: "130" }, bpm), true);
-  eq(rangeOn({ ...noFilters(), bmin: "120" }, energy), false);
+  const [energy] = RANGES;
+  eq(RANGES.length, 1);
+  eq(rangeOn(noFilters(), energy), false);
+  eq(rangeOn({ ...noFilters(), emin: "3" }, energy), true);
   eq(rangeOn({ ...noFilters(), emax: "5" }, energy), true);
+});
+
+Deno.test("bpmParam: centre and tolerance in BPM or percent; none without a centre", () => {
+  eq(bpmParam(noFilters()), null);
+  eq(bpmParam({ ...noFilters(), bt: "6" }), null);
+  eq(bpmParam({ ...noFilters(), bc: "120", bt: "6" }), "120+-6");
+  eq(bpmParam({ ...noFilters(), bc: "128", bt: "2", bu: "%" }), "128+-2%");
+  eq(bpmParam({ ...noFilters(), bc: "128", bt: "" }), "128");
+});
+
+Deno.test("bpmChip: reads '122 ±4 BPM' or '128 ±2%'", () => {
+  eq(bpmChip(noFilters()), null);
+  eq(bpmChip({ ...noFilters(), bc: "122", bt: "4" }), "122 ±4 BPM");
+  eq(bpmChip({ ...noFilters(), bc: "128", bt: "2", bu: "%" }), "128 ±2%");
+});
+
+Deno.test("bpm presets: centre and tolerance keep the old names", () => {
+  eq(JSON.stringify(BPM_PRESETS.map((p) => p.name)), '["Slow","House","Techno","Fast"]');
+  eq(JSON.stringify(BPM_PRESETS.map((p) => bpmParam({ ...noFilters(), bc: p.bc, bt: p.bt }))), '["80+-20","122+-4","133+-7","160+-20"]');
+});
+
+Deno.test("migrateBpmRange: a closed range becomes its midpoint and half width exactly", () => {
+  eq(JSON.stringify(migrateBpmRange({ bmin: "118", bmax: "126", key: "x" })), '{"key":"x","bc":"122","bt":"4","bu":"bpm"}');
+  eq(JSON.stringify(migrateBpmRange({ bmin: "60", bmax: "101" })), '{"bc":"80.5","bt":"20.5","bu":"bpm"}');
+});
+
+Deno.test("migrateBpmRange: an exact value becomes the centre with tolerance 0", () => {
+  const f = migrateBpmRange({ bmin: "128", bmax: "128" });
+  eq(JSON.stringify(f), '{"bc":"128","bt":"0","bu":"bpm"}');
+  eq(bpmParam({ ...noFilters(), ...f }), "128");
+});
+
+Deno.test("migrateBpmRange: an open-ended range is kept raw and still sent", () => {
+  const a = migrateBpmRange({ bmin: "120", bmax: "", emin: "3" });
+  eq(JSON.stringify(a), '{"emin":"3","braw":"120..999"}');
+  eq(bpmParam({ ...noFilters(), ...a }), "120..999");
+  eq(bpmChip({ ...noFilters(), ...a }), "120..999 BPM");
+  eq(filterGroups({ ...noFilters(), ...a }), 2);
+  const b = migrateBpmRange({ bmin: "", bmax: "130" });
+  eq(JSON.stringify(b), '{"braw":"0..130"}');
+  eq(bpmParam({ ...noFilters(), ...b }), "0..130");
+});
+
+Deno.test("migrateBpmRange: no tempo set leaves nothing behind", () => {
+  eq(JSON.stringify(migrateBpmRange({ bmin: "", bmax: "", emin: "3" })), '{"emin":"3"}');
+});
+
+Deno.test("migrateBpmRange: filters already on centre and tolerance are left alone", () => {
+  eq(JSON.stringify(migrateBpmRange({ bc: "120", bt: "3", bu: "%" })), '{"bc":"120","bt":"3","bu":"%"}');
+});
+
+Deno.test("bpmParam: every golden string is what the server is tested to parse", () => {
+  for (const { filter, param } of golden) eq(bpmParam({ ...noFilters(), ...filter }), param);
 });
 
 Deno.test("filter groups: none on is zero", () => {
@@ -627,7 +680,7 @@ Deno.test("filter groups: none on is zero", () => {
 });
 
 Deno.test("filter groups: tempo, energy, key, added and mark each count once", () => {
-  eq(filterGroups({ ...noFilters(), bmin: "120", bmax: "130" }), 1);
+  eq(filterGroups({ ...noFilters(), bc: "120", bt: "6" }), 1);
   eq(filterGroups({ ...noFilters(), emin: "3" }), 1);
   eq(filterGroups({ ...noFilters(), key: "8A" }), 1);
   eq(filterGroups({ ...noFilters(), added: "week" }), 1);
@@ -635,7 +688,7 @@ Deno.test("filter groups: tempo, energy, key, added and mark each count once", (
   eq(filterGroups({ ...noFilters(), unanalysed: true }), 1);
   eq(filterGroups({ ...noFilters(), unanalysed: false }), 0);
   eq(filterGroups({ ...noFilters(), mark: "liked", unanalysed: true }), 2);
-  eq(filterGroups({ ...noFilters(), bmin: "1", bmax: "2", emin: "1", emax: "2", key: "8A", added: "week", mark: "liked" }), 5);
+  eq(filterGroups({ ...noFilters(), bc: "1", emin: "1", emax: "2", key: "8A", added: "week", mark: "liked" }), 5);
 });
 
 Deno.test("filter groups: the key's step/shape/jump refinements do not count on their own", () => {

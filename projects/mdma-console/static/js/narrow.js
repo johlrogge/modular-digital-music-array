@@ -10,7 +10,7 @@
 // closes). Changing the filters of a view emits "filters" with its key; changing the sort emits
 // "sort"; typing only calls the bar's onChange.
 import { $, $$, h, icon, store, api, emit, on, openMenu, toast, keyText, renderRoute } from "./core.js";
-import { filterGroups, isNarrowedBy, LIKED, markLabel, RANGES, rangeOn } from "./logic.js";
+import { filterGroups, isNarrowedBy, LIKED, markLabel, RANGES, rangeOn, bpmParam, bpmChip, BPM_PRESETS, BPM_DEFAULT_TOLERANCE, migrateBpmRange } from "./logic.js";
 import { failure, reason } from "./errors.js";
 import { lifetime } from "./poll.js";
 
@@ -19,8 +19,10 @@ export const LIBRARY_KEY = "lib";
 
 /* ============================================================ persistence */
 
-// "mdma-f" held ONE filters object for the whole app; the map per view key is "mdma-f.v2".
-const STORE_KEYS = { nb: "mdma-nb", f: "mdma-f.v2", ni: "mdma-ni", sort: "mdma-sort" };
+// "mdma-f" held ONE filters object for the whole app; the map per view key was "mdma-f.v2" (tempo as
+// a min/max range) and is "mdma-f.v3" (tempo as a centre and tolerance).
+const STORE_KEYS = { nb: "mdma-nb", f: "mdma-f.v3", ni: "mdma-ni", sort: "mdma-sort" };
+const PREVIOUS_FILTERS = "mdma-f.v2";
 const LEGACY_FILTERS = "mdma-f";
 
 function restore() {
@@ -31,6 +33,16 @@ function restore() {
     } catch (e) {
       /* storage unavailable or corrupt: start fresh */
     }
+  }
+  // Once: v2 filters move to v3 (their tempo range migrated below), then the v2 entry is gone.
+  try {
+    const v2 = sessionStorage.getItem(PREVIOUS_FILTERS);
+    if (v2) {
+      store.f = { ...JSON.parse(v2), ...store.f };
+      sessionStorage.removeItem(PREVIOUS_FILTERS);
+    }
+  } catch (e) {
+    /* nothing to migrate */
   }
   // Once: the old global filters become the Library's, then the old entry is gone.
   try {
@@ -48,6 +60,7 @@ function restore() {
       if (f.compat && !f.steps) f.steps = 1;
       delete f.compat;
     }
+    migrateBpmRange(f); // the tempo range became a centre and a tolerance
   }
 }
 
@@ -118,16 +131,11 @@ function loadReach(query) {
   );
 }
 
-const BPM_PRESETS = [
-  ["Slow", "60", "100"],
-  ["House", "118", "126"],
-  ["Techno", "126", "140"],
-  ["Fast", "140", "180"],
-];
-
+// bc, bt, bu: the tempo filter, a centre BPM and a tolerance around it in "bpm" or "%".
 // steps: how far round the key wheel mixes well (0 = the key alone), shape "straight" | "any" (any
 // path; only means something from 2 steps), jump: also the power jump (seven steps up).
-const emptyFilters = () => ({ bmin: "", bmax: "", emin: "", emax: "", key: "", steps: 0, shape: "straight", jump: false, added: "any", mark: "", unanalysed: false });
+// braw: an old open-ended tempo range kept as the string it was sent as, until it is replaced.
+const emptyFilters = () => ({ bc: "", bt: BPM_DEFAULT_TOLERANCE, bu: "bpm", braw: "", emin: "", emax: "", key: "", steps: 0, shape: "straight", jump: false, added: "any", mark: "", unanalysed: false });
 
 /**
  * The key query for a key filter, in the grammar the server's parse_key_query reads ("8A+-2d,+7").
@@ -159,6 +167,8 @@ export function matchQuery(f, text = "") {
   const p = new URLSearchParams();
   const q = String(text || "").trim();
   if (q) p.set("q", q);
+  const bpm = bpmParam(f);
+  if (bpm) p.set("bpm", bpm);
   for (const r of RANGES) if (rangeOn(f, r)) p.set(r.param, (f[r.lo] || r.floor) + ".." + (f[r.hi] || r.ceil));
   if (f.key) p.set("key", reachOf(f));
   if (f.added !== "any") {
@@ -301,7 +311,7 @@ function openFilters(key) {
   paintFilters();
   $("#fsheet").classList.add("open");
   $("#f-scrim").classList.add("on");
-  $("#f-bmin").focus({ preventScroll: true });
+  $("#f-bc").focus({ preventScroll: true });
 }
 
 function closeFilters() {
@@ -318,6 +328,16 @@ function paintFilters() {
     setValue($("#f-" + lo), draft[lo]);
     setValue($("#f-" + hi), draft[hi]);
   }
+  const kept = $("#f-braw");
+  kept.hidden = !draft.braw;
+  $("#f-braw-text").textContent = draft.braw ? "Saved range " + draft.braw + " BPM is still applied. " : "";
+  $("#f-braw-replace").onclick = () => ((draft.braw = ""), paintFilters(), $("#f-bc").focus());
+  setValue($("#f-bc"), draft.bc);
+  setValue($("#f-bt"), draft.bt);
+  $$("#f-bu button").forEach((b) => {
+    b.setAttribute("aria-pressed", String(b.dataset.unit === draft.bu));
+    b.onclick = () => ((draft.bu = b.dataset.unit), paintFilters());
+  });
   $("#f-jump").checked = draft.jump;
   $$("#f-steps button").forEach((b) => {
     b.setAttribute("aria-pressed", String(Number(b.dataset.steps) === draft.steps));
@@ -334,8 +354,8 @@ function paintFilters() {
 
   const pre = $("#f-bpm-presets");
   pre.innerHTML = "";
-  for (const [name, lo, hi] of BPM_PRESETS) {
-    const on = draft.bmin === lo && draft.bmax === hi;
+  for (const { name, bc, bt } of BPM_PRESETS) {
+    const on = draft.bc === bc && draft.bt === bt && draft.bu === "bpm";
     pre.appendChild(
       h(
         "button",
@@ -343,12 +363,14 @@ function paintFilters() {
           class: "chip",
           "aria-pressed": String(on),
           onclick: () => {
-            draft.bmin = on ? "" : lo;
-            draft.bmax = on ? "" : hi;
+            draft.bc = on ? "" : bc;
+            draft.bt = on ? BPM_DEFAULT_TOLERANCE : bt;
+            draft.bu = "bpm";
+            draft.braw = "";
             paintFilters();
           },
         },
-        [name + " ", h("span", { class: "num", text: lo + "–" + hi })],
+        [name + " ", h("span", { class: "num", text: bc + " ±" + bt })],
       ),
     );
   }
@@ -426,6 +448,13 @@ export function init() {
         paintFilters();
       });
     }
+  }
+  for (const field of ["bc", "bt"]) {
+    $("#f-" + field).addEventListener("input", (e) => {
+      draft[field] = e.target.value.replace(/[^\d.]/g, "");
+      draft.braw = ""; // typing a centre replaces the saved range
+      paintFilters();
+    });
   }
   $("#f-jump").addEventListener("change", (e) => {
     draft.jump = e.target.checked;
@@ -518,6 +547,8 @@ function narrowBar(o) {
       ]),
     );
   const f = filtersOf(o.key);
+  const tempo = bpmChip(f);
+  if (tempo) chip(tempo, (x) => ((x.bc = ""), (x.bt = BPM_DEFAULT_TOLERANCE), (x.bu = "bpm"), (x.braw = "")));
   for (const r of RANGES) {
     if (rangeOn(f, r)) chip(r.pre + (f[r.lo] || "…") + "–" + (f[r.hi] || "…") + r.post, (x) => (x[r.lo] = x[r.hi] = ""));
   }
