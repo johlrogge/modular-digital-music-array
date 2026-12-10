@@ -6,7 +6,7 @@
 # is no usr/bin/<pkgname> and that the version is the workspace version in the root Cargo.toml.
 # `tags` is one space-separated string.
 pkgname=mdma-share
-version=0.59.2
+version=0.60.0
 revision=1
 archs="aarch64"
 config_only=yes

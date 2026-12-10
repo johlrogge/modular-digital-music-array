@@ -111,7 +111,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.59.2"
+version = "0.60.0"
 edition = "2021"
 authors = ["MDMA Development Team"]
 license = "MIT"
