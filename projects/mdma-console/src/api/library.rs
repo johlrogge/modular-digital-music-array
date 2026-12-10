@@ -30,6 +30,8 @@ pub struct SearchParams {
     pub added: Option<String>,
     /// A mark's name: "liked" is the default mark.
     pub mark: Option<String>,
+    /// `true`: only tracks without a beat grid.
+    pub unanalysed: Option<bool>,
 }
 
 /// Build the library query for `params`. Empty values count as absent; a value the library's
@@ -65,6 +67,7 @@ pub fn track_query_from(params: &SearchParams) -> Result<TrackQuery, String> {
         query.added = Some(library_search::parse_date_query(&added).map_err(|e| e.to_string())?);
     }
     query.mark = mark_param(params.mark.as_deref())?;
+    query.unanalysed = params.unanalysed.unwrap_or(false);
     Ok(query)
 }
 
@@ -228,7 +231,7 @@ pub async fn playlist(State(state): State<Arc<AppState>>, Path(name): Path<Strin
     )
 }
 
-/// `GET /api/tracks/match?bpm=&energy=&key=&added=&mark=&q=&artist=`: hashes of the tracks the library says
+/// `GET /api/tracks/match?bpm=&energy=&key=&added=&mark=&unanalysed=&q=&artist=` (`unanalysed=true`: only tracks without a beat grid): hashes of the tracks the library says
 /// match. 400 for a filter the library cannot parse, and for no filter at all (an empty match
 /// would otherwise look like "nothing matches").
 pub async fn tracks_match(
@@ -285,7 +288,7 @@ struct LibraryMatch {
     playlists: Option<Vec<String>>,
 }
 
-/// `GET /api/library/match?q=&bpm=&energy=&key=&added=&mark=&artist=`: everything the Library view needs for
+/// `GET /api/library/match?q=&bpm=&energy=&key=&added=&mark=&unanalysed=&artist=`: everything the Library view needs for
 /// one narrowing state, over one gateway connection: the matching tracks, the tracks passing the
 /// filters alone (only when text and filters are both given) and the playlists whose name
 /// matches the text (only with text). 400 for a filter the library cannot parse and for no
@@ -634,6 +637,22 @@ mod tests {
         assert_eq!(given(" ").unwrap().mark, None);
         assert!(given("a\u{200B}b").is_err());
         assert!(!given("banger").unwrap().is_empty());
+    }
+
+    #[test]
+    fn query_takes_the_unanalysed_filter() {
+        let given = |unanalysed: Option<bool>| {
+            track_query_from(&SearchParams {
+                unanalysed,
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        assert!(given(Some(true)).unanalysed);
+        assert!(!given(Some(true)).is_empty());
+        assert!(!given(Some(false)).unanalysed);
+        assert!(!given(None).unanalysed);
+        assert!(given(Some(false)).is_empty());
     }
 
     #[test]

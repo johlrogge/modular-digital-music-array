@@ -39,6 +39,7 @@ pub(crate) struct SearchArgs {
     role: Option<RoleArg>,
     energy: Option<EnergyArg>,
     mark: Option<MarkedArg>,
+    unanalysed: UnanalysedFilter,
     not: Invert,
     input: SearchInput,
 }
@@ -221,6 +222,11 @@ pub(crate) struct EnergyArg(pub EnergyQuery);
 #[arg(long = "mark", metavar = "MARK", complete = complete_marks)]
 pub(crate) struct MarkedArg(pub Mark);
 
+/// Only unanalysed tracks: those without a beat grid (what rekordbox has yet to analyse)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Arg)]
+#[arg(long = "unanalysed")]
+pub(crate) struct UnanalysedFilter(pub bool);
+
 /// Filter by BPM (formats: 128  128+-4  124..132  128+2  128-2)
 #[derive(Debug, Clone, Arg)]
 #[arg(long = "bpm", metavar = "BPM")]
@@ -282,6 +288,7 @@ fn build_track_query(args: SearchArgs) -> TrackQuery {
         role,
         energy,
         mark,
+        unanalysed: UnanalysedFilter(unanalysed),
         not,
         input: SearchInput {
             query: any_text, ..
@@ -312,6 +319,7 @@ fn build_track_query(args: SearchArgs) -> TrackQuery {
         role: role.map(TrackRole::from),
         energy: energy.map(|EnergyArg(EnergyQuery(q))| q),
         mark: mark.map(|MarkedArg(m)| m),
+        unanalysed,
         not: not.0,
     }
 }
@@ -706,6 +714,17 @@ mod tests {
         assert_eq!(mark("Banger"), Some("banger".parse().unwrap()));
         assert_eq!(mark("liked"), Some(Mark::Default));
         assert_eq!(build_track_query(SearchArgs::default()).mark, None);
+    }
+
+    #[test]
+    fn search_unanalysed_selects_tracks_without_a_beat_grid() {
+        let query = build_track_query(parse_search(&["--unanalysed"]).unwrap());
+        assert!(query.unanalysed);
+        assert!(!query.not);
+        assert!(!build_track_query(SearchArgs::default()).unanalysed);
+        // With --not, the tracks that do have a grid.
+        let query = build_track_query(parse_search(&["--unanalysed", "--not"]).unwrap());
+        assert!(query.unanalysed && query.not);
     }
 
     #[test]

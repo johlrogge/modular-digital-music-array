@@ -180,6 +180,7 @@ pub fn search_fields(t: &IndexedTrackInfo) -> TrackFields<'_> {
         role: t.role,
         energy: t.energy.map(u8::from),
         marks: t.marks(),
+        has_beat_grid: t.beat_grid.is_some(),
     }
 }
 
@@ -1187,6 +1188,57 @@ mod tests {
         };
         assert_eq!(by(named("banger")), vec!["sha256:a"]);
         assert!(by(Mark::Default).is_empty());
+    }
+
+    #[test]
+    fn search_unanalysed_finds_the_tracks_without_a_beat_grid() {
+        let mut gridded = indexed("sha256:a");
+        gridded.beat_grid = Some(grid());
+        let tracks = vec![gridded, indexed("sha256:b")];
+        let covers = AlbumCovers::build(&tracks);
+        let query = TrackQuery {
+            unanalysed: true,
+            ..TrackQuery::default()
+        };
+        assert_eq!(hashes(&search(&tracks, &covers, &query)), vec!["sha256:b"]);
+    }
+
+    fn grid() -> music_facts::BeatGrid {
+        music_facts::BeatGrid {
+            first_beat_ms: 18,
+            bpm: music_facts::Bpm::from_u32(128).unwrap(),
+            beats_per_bar: 4,
+            method: None,
+        }
+    }
+
+    /// One notion of "has a grid": the read shows the stored grid exactly when the
+    /// search counts the track as analysed.
+    #[test]
+    fn the_read_grid_and_the_search_has_beat_grid_agree() {
+        let mut gridded = indexed("sha256:a");
+        gridded.beat_grid = Some(grid());
+        let bare = indexed("sha256:b");
+        assert_eq!(info(&gridded).beat_grid, Some(grid()));
+        assert_eq!(info(&bare).beat_grid, None);
+        for t in [&gridded, &bare] {
+            assert_eq!(info(t).beat_grid.is_some(), search_fields(t).has_beat_grid);
+        }
+    }
+
+    #[test]
+    fn the_file_size_fact_is_carried_and_dropped_on_retract() {
+        use music_facts::FileSizeBytes;
+        let source = FactSource::new("test", "1.0.0", "Unknown");
+        let at = chrono::Utc::now();
+        let mut t = indexed("h1");
+        let size = FileSizeBytes::new(42_000_000);
+        assert_eq!(info(&t).audio.file_size, None);
+        let fact = MusicValue::FileSizeBytes(size);
+        crate::apply_fact_to_track(&mut t, &fact, at, Operation::Assert, &source);
+        assert_eq!(info(&t).audio.file_size, Some(size));
+        crate::apply_fact_to_track(&mut t, &fact, at, Operation::Retract, &source);
+        assert_eq!(info(&t).audio.file_size, None);
     }
 
     // ---- order ------------------------------------------------------------------

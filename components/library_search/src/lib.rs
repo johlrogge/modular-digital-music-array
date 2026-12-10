@@ -20,6 +20,7 @@
 //!     styles: &[], key: None, duration: None, year: None, source: None,
 //!     last_started: None, last_stopped: None, added: None,
 //!     role: None, energy: None, marks: vec![],
+//!     has_beat_grid: false,
 //! };
 //!
 //! assert!(matches_query(&query, &fields));

@@ -31,6 +31,8 @@ pub struct TrackFields<'a> {
     pub energy: Option<u8>,
     /// The marks the track carries live. Owned, because the fold derives them.
     pub marks: Vec<Mark>,
+    /// The track has a stored beat grid.
+    pub has_beat_grid: bool,
 }
 
 /// Evaluate a `TrackQuery` against a set of track fields, respecting `query.not`.
@@ -215,6 +217,10 @@ impl TrackMatcher {
             }
         }
 
+        if query.unanalysed && track.has_beat_grid {
+            return false;
+        }
+
         true
     }
 }
@@ -374,6 +380,7 @@ mod tests {
             role: None,
             energy: None,
             marks: Vec::new(),
+            has_beat_grid: false,
         }
     }
 
@@ -518,6 +525,35 @@ mod tests {
         let json = serde_json::to_string(&query).unwrap();
         let back: TrackQuery = serde_json::from_str(&json).unwrap();
         assert_eq!(back.mark, Some(named("banger")));
+    }
+
+    #[test]
+    fn an_unanalysed_query_selects_tracks_without_a_beat_grid() {
+        let query = TrackQuery {
+            unanalysed: true,
+            ..Default::default()
+        };
+        assert!(!query.is_empty());
+        let mut fields = empty_fields();
+        assert!(matches_query(&query, &fields));
+        fields.has_beat_grid = true;
+        assert!(!matches_query(&query, &fields));
+        let inverted = TrackQuery { not: true, ..query };
+        assert!(matches_query(&inverted, &fields));
+    }
+
+    #[test]
+    fn an_unanalysed_query_is_not_sent_unless_asked_for() {
+        // A node that predates the filter rejects unknown fields: leave it out by default.
+        let json = serde_json::to_string(&TrackQuery::default()).unwrap();
+        assert!(!json.contains("unanalysed"), "{json}");
+        let asked = TrackQuery {
+            unanalysed: true,
+            ..Default::default()
+        };
+        let back: TrackQuery =
+            serde_json::from_str(&serde_json::to_string(&asked).unwrap()).unwrap();
+        assert!(back.unanalysed);
     }
 
     #[test]

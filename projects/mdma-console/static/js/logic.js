@@ -603,12 +603,12 @@ export const RANGES = [
 export const rangeOn = (f, r) => !!(f[r.lo] || f[r.hi]);
 
 /**
- * Number of active filter groups in `f` ({ bmin, bmax, emin, emax, key, steps, shape, jump, added, mark },
- * all fields present): tempo, energy, key, added and mark each count once.
+ * Number of active filter groups in `f` ({ bmin, bmax, emin, emax, key, steps, shape, jump, added, mark,
+ * unanalysed }, all fields present): tempo, energy, key, added, mark and unanalysed each count once.
  * @param {Filters} f
  */
 export function filterGroups(f) {
-  return RANGES.filter((r) => rangeOn(f, r)).length + (f.key ? 1 : 0) + (f.added !== "any" ? 1 : 0) + (f.mark ? 1 : 0);
+  return RANGES.filter((r) => rangeOn(f, r)).length + (f.key ? 1 : 0) + (f.added !== "any" ? 1 : 0) + (f.mark ? 1 : 0) + (f.unanalysed ? 1 : 0);
 }
 
 /** The default mark's name: what the server calls the heart. Every other mark is a named one. */

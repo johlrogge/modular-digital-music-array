@@ -1633,6 +1633,8 @@ pub struct AudioProperties {
     pub bitrate: Option<Bitrate>,
     /// The `SampleRate` fact (Hz).
     pub sample_rate: Option<SampleRate>,
+    /// The `FileSize` fact: the size of the file in the library.
+    pub file_size: Option<storage_primitives::ByteSize>,
 }
 
 impl TrackInfo {
@@ -4779,6 +4781,7 @@ mod tests {
                 duration_ms: Some(DurationMs::new(180_250)),
                 bitrate: Some(Bitrate::new(320)),
                 sample_rate: Some(SampleRate::new(48000)),
+                file_size: Some(storage_primitives::ByteSize::new(9_000_000)),
             },
             bpm: Some(Bpm::from_u32(128).unwrap()),
             blob_path: Some("ab/abc123.flac".to_string()),
@@ -4805,10 +4808,12 @@ mod tests {
                 duration_ms: Some(DurationMs::new(367_123)),
                 bitrate: Some(Bitrate::new(1411)),
                 sample_rate: Some(SampleRate::new(44100)),
+                file_size: Some(storage_primitives::ByteSize::new(52_000_000)),
             },
             ..TrackInfo::new(ContentHash::new("sha256:abc123"))
         };
         let json = serde_json::to_value(&track).unwrap();
+        assert_eq!(json["file_size"], serde_json::json!(52_000_000));
         assert_eq!(json["duration_ms"], serde_json::json!(367_123));
         assert_eq!(json["bitrate"], serde_json::json!(1411));
         assert_eq!(json["sample_rate"], serde_json::json!(44100));

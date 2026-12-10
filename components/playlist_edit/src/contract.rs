@@ -32,6 +32,7 @@ macro_rules! playlist_contract_tests {
             versioned_delete_bins_the_playlist,
             stale_delete_conflicts_and_keeps_the_file,
             rename_is_refused_onto_an_existing_playlist,
+            a_missing_comment_is_no_entry_and_a_replace_drops_it,
             remove_bins_unconditionally,
             a_refused_insert_refuses_the_whole_edit_and_writes_nothing,
             a_missing_playlist_is_not_found_for_every_operation,
@@ -452,6 +453,34 @@ pub fn rename_is_refused_onto_an_existing_playlist(setup: Setup) {
     assert!(matches!(response, LibraryResponse::Pong), "{response:?}");
     assert_eq!(get(&handler, &renamed), content());
     assert_not_found(handler(LibraryRequest::PlaylistGet { name: set() }));
+}
+
+/// An import writes `# missing: ...` in place of a broken track: it is a comment, so it is
+/// no entry, and replacing the playlist with the full list drops it.
+pub fn a_missing_comment_is_no_entry_and_a_replace_drops_it(setup: Setup) {
+    let with_missing = format!(
+        "# missing: Artist - Gone (file gone; rekordbox stick DJ)\n{}\n",
+        track_b1()
+    );
+    let handler = setup(&with_missing);
+    assert_eq!(bytes(&handler), with_missing);
+    let version = snapshot(&handler).version;
+    let entries = snapshot(&handler).entries;
+    assert_eq!(entries, vec![track(&track_b1())]);
+
+    let full = format!("{}\n", track_b1());
+    let response = handler(LibraryRequest::PlaylistReplace {
+        name: set(),
+        content: full.clone(),
+    });
+    assert!(
+        !matches!(response, LibraryResponse::Error(_)),
+        "{response:?}"
+    );
+    assert_eq!(bytes(&handler), full);
+    let after = snapshot(&handler);
+    assert_ne!(after.version, version);
+    assert_eq!(after.entries, vec![track(&track_b1())]);
 }
 
 pub fn remove_bins_unconditionally(setup: Setup) {

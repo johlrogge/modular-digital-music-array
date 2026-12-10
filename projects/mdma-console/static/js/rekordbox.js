@@ -5,7 +5,7 @@
 import { h } from "./core.js";
 import { SETTINGS_LINK, pageHead } from "./collections.js";
 import { copyWithToast } from "./clipboard.js";
-import { CLI_PAGE, exportCommand, importCommand, inboxAddress, nodeName, pingCommand, selectCommand } from "./rekordboxLogic.js";
+import { CLI_PAGE, exportCommand, exportUnanalysedCommand, importCommand, inboxAddress, nodeName, pingCommand, selectCommand } from "./rekordboxLogic.js";
 
 /** A command to copy: the text, and a Copy button that says it was copied. @param {string} text */
 function command(text) {
@@ -45,6 +45,8 @@ export function viewRekordbox(root) {
         para("Import first. Ratings changed in rekordbox are overwritten by an export that comes before the import."),
         para("This downloads the playlist's audio as AIFF to ~/Music/mdma_rekordbox and writes rekordbox.xml there, with cues, beat grids and energy as stars. Run it again later to add what is new."),
         command(exportCommand()),
+        para("To have rekordbox analyse key and beat grid, export the tracks that have no beat grid in MDMA yet. They are added to the rekordbox collection without playlists, up to the size given; run it again for the next batch after you have analysed these and imported them (step 4)."),
+        command(exportUnanalysedCommand()),
       ]),
       step("6. Read it in rekordbox", [
         para("Open Preferences, Advanced, Database. Under rekordbox xml, set Imported Library to ~/Music/mdma_rekordbox/rekordbox.xml. The tracks appear under rekordbox xml in the sidebar."),

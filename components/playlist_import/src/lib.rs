@@ -22,4 +22,6 @@ pub use naming::{
 };
 pub use report::{format_import_status, format_write_outcome};
 pub use wire::{has_owned_missing, to_import_reports};
-pub use write::{resolve_and_format_playlist, write_playlist, PlaylistWriteOps};
+pub use write::{
+    resolve_and_format_playlist, write_playlist, write_playlist_lines, PlaylistWriteOps,
+};

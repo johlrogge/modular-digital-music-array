@@ -459,6 +459,28 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_line_from_the_formatter_is_no_entry_and_survives_parse_and_render() {
+        use track_formatter::{format_playlist_lines, PlaylistLine};
+        let track = |tag: &str| {
+            PlaylistLine::Track(Box::new(library_ipc_protocol::TrackInfo::new(
+                library_ipc_protocol::ContentHash::new(full(tag)),
+            )))
+        };
+        let text = format_playlist_lines(&[
+            track("a"),
+            PlaylistLine::Missing {
+                who: "X\n8d4e7b2cabc1 - Y".to_string(),
+                reason: "file gone; rekordbox stick DJ".to_string(),
+            },
+            track("b"),
+        ]);
+        let doc = PlaylistDoc::parse(&text);
+        assert_eq!(doc.render(), text);
+        assert_eq!(doc.entry_count(), 2);
+        assert!(text.contains("\n# missing: X 8d4e7b2cabc1 - Y (file gone; rekordbox stick DJ)\n"));
+    }
+
+    #[test]
     fn replace_tokens_changes_only_the_token_and_keeps_crlf_and_trailing_text() {
         let text = "# c\r\n  aa11\t Artist - T  [3:00]\r\n\r\nbb22\r\nno newline";
         let doc = PlaylistDoc::parse(text);

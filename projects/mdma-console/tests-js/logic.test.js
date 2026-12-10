@@ -632,6 +632,9 @@ Deno.test("filter groups: tempo, energy, key, added and mark each count once", (
   eq(filterGroups({ ...noFilters(), key: "8A" }), 1);
   eq(filterGroups({ ...noFilters(), added: "week" }), 1);
   eq(filterGroups({ ...noFilters(), mark: "liked" }), 1);
+  eq(filterGroups({ ...noFilters(), unanalysed: true }), 1);
+  eq(filterGroups({ ...noFilters(), unanalysed: false }), 0);
+  eq(filterGroups({ ...noFilters(), mark: "liked", unanalysed: true }), 2);
   eq(filterGroups({ ...noFilters(), bmin: "1", bmax: "2", emin: "1", emax: "2", key: "8A", added: "week", mark: "liked" }), 5);
 });
 

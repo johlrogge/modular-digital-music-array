@@ -607,7 +607,10 @@ pub fn is_provenance_tracked(value: &MusicValue) -> bool {
 fn is_audio_property(v: &MusicValue) -> bool {
     matches!(
         v,
-        MusicValue::DurationMs(_) | MusicValue::Bitrate(_) | MusicValue::SampleRate(_)
+        MusicValue::DurationMs(_)
+            | MusicValue::Bitrate(_)
+            | MusicValue::SampleRate(_)
+            | MusicValue::FileSizeBytes(_)
     )
 }
 
@@ -618,6 +621,7 @@ fn take_audio_property(audio: &mut library_ipc_protocol::AudioProperties, v: &Mu
         MusicValue::DurationMs(d) => audio.duration_ms = Some(*d),
         MusicValue::Bitrate(b) => audio.bitrate = Some(*b),
         MusicValue::SampleRate(s) => audio.sample_rate = Some(*s),
+        MusicValue::FileSizeBytes(s) => audio.file_size = Some(*s),
         _ => return false,
     }
     true
