@@ -143,6 +143,83 @@ macro_rules! music_value_enum {
     };
 }
 
+/// How a beat grid was obtained (ADR-057). A grid is whole and from one
+/// method; grids written before methods existed carry none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GridMethod {
+    /// Read from a rekordbox USB stick (every beat, whole ms)
+    RekordboxStick,
+    /// Read from a rekordbox XML export (anchors at the printed decimals)
+    RekordboxXml,
+}
+
+impl fmt::Display for GridMethod {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            GridMethod::RekordboxStick => write!(f, "rekordbox stick"),
+            GridMethod::RekordboxXml => write!(f, "rekordbox xml"),
+        }
+    }
+}
+
+/// A fixed-tempo beat-grid anchor: first beat position, tempo, and beats per bar.
+///
+/// Variable-tempo grids (multiple anchors) are out of scope. The one grid type: the
+/// fact payload ([`MusicValue::BeatGrid`]) and what the library projects and sends over
+/// IPC (`BeatGridInfo`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BeatGrid {
+    /// Position of the first beat in milliseconds from the start of the file
+    pub first_beat_ms: u32,
+    /// Grid tempo
+    pub bpm: Bpm,
+    /// Number of beats per bar (4 for 4/4 time)
+    pub beats_per_bar: u8,
+    /// How the grid was obtained (ADR-057); absent for grids written before methods
+    /// existed and for non-import writers
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<GridMethod>,
+}
+
+impl BeatGrid {
+    /// The same anchor, tempo and bar, whatever method each was obtained by
+    /// (ADR-057 decision 8: comparing two grids ignores the method).
+    pub fn same_grid_as(&self, other: &Self) -> bool {
+        self.first_beat_ms == other.first_beat_ms
+            && self.bpm == other.bpm
+            && self.beats_per_bar == other.beats_per_bar
+    }
+
+    /// The grid to snap and step with. The beat arithmetic lives in
+    /// `music_primitives::BeatGrid`; this is only the way from the fact form.
+    /// `None` for a grid of zero beats per bar, which is not a grid.
+    pub fn grid(&self) -> Option<music_primitives::BeatGrid> {
+        Some(music_primitives::BeatGrid::new(
+            self.first_beat_ms,
+            self.bpm,
+            std::num::NonZeroU8::new(self.beats_per_bar)?,
+        ))
+    }
+}
+
+impl fmt::Display for BeatGrid {
+    /// `first beat 156 ms, 128.00 bpm, 4/bar`, with the method when known.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "first beat {} ms, {:.2} bpm, {}/bar",
+            self.first_beat_ms,
+            self.bpm.as_f32(),
+            self.beats_per_bar
+        )?;
+        if let Some(method) = self.method {
+            write!(f, " ({method})")?;
+        }
+        Ok(())
+    }
+}
+
 music_value_enum! {
     // ========================================================================
     // File Location & Identity
@@ -205,18 +282,8 @@ music_value_enum! {
     /// Energy level on a scale from 1 (very mellow) to 10 (absolute peak)
     Energy(EnergyLevel),
 
-    /// Beat-grid anchor: first beat position, tempo, and beats per bar.
-    ///
-    /// Describes a single fixed-tempo grid anchor.  Variable-tempo grids
-    /// (multiple anchors) are out of scope for this variant.
-    BeatGrid {
-        /// Position of the first beat in milliseconds from the start of the file
-        first_beat_ms: u32,
-        /// Grid tempo
-        bpm: Bpm,
-        /// Number of beats per bar (4 for 4/4 time)
-        beats_per_bar: u8,
-    },
+    /// Beat-grid anchor: first beat position, tempo, beats per bar, and how it was obtained.
+    BeatGrid(BeatGrid),
 
     // ========================================================================
     // Cue Points
@@ -531,7 +598,7 @@ impl MusicValue {
             MusicValue::Purged { .. } => "Purged",
             MusicValue::Role(_) => "Role",
             MusicValue::Energy(_) => "Energy",
-            MusicValue::BeatGrid { .. } => "BeatGrid",
+            MusicValue::BeatGrid(_) => "BeatGrid",
             MusicValue::MemoryCue { .. } => "MemoryCue",
         }
     }
@@ -642,15 +709,17 @@ impl fmt::Display for MusicValue {
             MusicValue::Purged { timestamp } => write!(f, "Purged at {}", timestamp),
             MusicValue::Role(r) => write!(f, "{}", r),
             MusicValue::Energy(e) => write!(f, "{}", e),
-            MusicValue::BeatGrid {
-                first_beat_ms,
-                bpm,
-                beats_per_bar,
-            } => write!(
-                f,
-                "BeatGrid(first={}ms, bpm={}, {}/4)",
-                first_beat_ms, bpm, beats_per_bar
-            ),
+            MusicValue::BeatGrid(grid) => {
+                write!(
+                    f,
+                    "BeatGrid(first={}ms, bpm={}, {}/4",
+                    grid.first_beat_ms, grid.bpm, grid.beats_per_bar
+                )?;
+                if let Some(m) = grid.method {
+                    write!(f, ", {m}")?;
+                }
+                write!(f, ")")
+            }
             MusicValue::MemoryCue {
                 position_ms,
                 kind,
@@ -697,7 +766,7 @@ mod tests {
             | MusicValue::FullGenre(_)
             | MusicValue::Role(_)
             | MusicValue::Energy(_)
-            | MusicValue::BeatGrid { .. }
+            | MusicValue::BeatGrid(_)
             | MusicValue::MemoryCue { .. }
             | MusicValue::Isrc(_)
             | MusicValue::Label(_)
@@ -755,11 +824,12 @@ mod tests {
             MusicValue::FullGenre("g".into()),
             MusicValue::Role("peak".parse().unwrap()),
             MusicValue::Energy(EnergyLevel::new(5).unwrap()),
-            MusicValue::BeatGrid {
+            MusicValue::BeatGrid(BeatGrid {
                 first_beat_ms: 0,
                 bpm: Bpm::from_u32(128).unwrap(),
                 beats_per_bar: 4,
-            },
+                method: None,
+            }),
             MusicValue::MemoryCue {
                 position_ms: 0,
                 kind: CueKind::Memory,
@@ -1551,36 +1621,86 @@ mod tests {
 
     #[test]
     fn beat_grid_roundtrip() {
-        let bpm = Bpm::from_f32(128.0).unwrap();
-        let val = MusicValue::BeatGrid {
-            first_beat_ms: 450,
-            bpm,
-            beats_per_bar: 4,
-        };
+        let val = MusicValue::BeatGrid(grid_at(450, None));
         let json = serde_json::to_string(&val).unwrap();
         let back: MusicValue = serde_json::from_str(&json).unwrap();
         assert_eq!(val, back);
     }
 
+    /// 128 bpm, 4/bar, first beat at `first_beat_ms`.
+    fn grid_at(first_beat_ms: u32, method: Option<GridMethod>) -> BeatGrid {
+        BeatGrid {
+            first_beat_ms,
+            bpm: Bpm::from_f32(128.0).unwrap(),
+            beats_per_bar: 4,
+            method,
+        }
+    }
+
+    #[test]
+    fn same_grid_as_ignores_the_method_only() {
+        let stick = grid_at(450, Some(GridMethod::RekordboxStick));
+        assert!(stick.same_grid_as(&grid_at(450, None)));
+        assert!(stick.same_grid_as(&grid_at(450, Some(GridMethod::RekordboxXml))));
+        assert!(!stick.same_grid_as(&grid_at(451, Some(GridMethod::RekordboxStick))));
+        assert_ne!(stick, grid_at(450, None), "equality still sees the method");
+    }
+
+    #[test]
+    fn beat_grid_displays_with_its_method() {
+        assert_eq!(
+            grid_at(156, None).to_string(),
+            "first beat 156 ms, 128.00 bpm, 4/bar"
+        );
+        assert_eq!(
+            grid_at(156, Some(GridMethod::RekordboxXml)).to_string(),
+            "first beat 156 ms, 128.00 bpm, 4/bar (rekordbox xml)"
+        );
+    }
+
+    #[test]
+    fn beat_grid_roundtrip_with_method() {
+        for method in [GridMethod::RekordboxStick, GridMethod::RekordboxXml] {
+            let val = MusicValue::BeatGrid(grid_at(450, Some(method)));
+            let json = serde_json::to_string(&val).unwrap();
+            let back: MusicValue = serde_json::from_str(&json).unwrap();
+            assert_eq!(val, back);
+        }
+    }
+
+    #[test]
+    fn beat_grid_method_wire_format_is_snake_case() {
+        let val = MusicValue::BeatGrid(grid_at(450, Some(GridMethod::RekordboxStick)));
+        assert_eq!(
+            serde_json::to_string(&val).unwrap(),
+            r#"{"t":"BeatGrid","v":{"first_beat_ms":450,"bpm":12800,"beats_per_bar":4,"method":"rekordbox_stick"}}"#
+        );
+    }
+
+    #[test]
+    fn beat_grid_json_without_method_reads_none() {
+        let back: MusicValue = serde_json::from_str(
+            r#"{"t":"BeatGrid","v":{"first_beat_ms":450,"bpm":12800,"beats_per_bar":4}}"#,
+        )
+        .unwrap();
+        assert_eq!(back, MusicValue::BeatGrid(grid_at(450, None)));
+    }
+
+    #[test]
+    fn beat_grid_display_shows_method() {
+        let val = MusicValue::BeatGrid(grid_at(450, Some(GridMethod::RekordboxXml)));
+        assert!(val.to_string().contains("rekordbox xml"), "{}", val);
+    }
+
     #[test]
     fn beat_grid_display_name() {
-        let bpm = Bpm::from_f32(140.0).unwrap();
-        let val = MusicValue::BeatGrid {
-            first_beat_ms: 200,
-            bpm,
-            beats_per_bar: 4,
-        };
+        let val = MusicValue::BeatGrid(grid_at(200, None));
         assert_eq!(val.display_name(), "BeatGrid");
     }
 
     #[test]
     fn beat_grid_display() {
-        let bpm = Bpm::from_f32(128.0).unwrap();
-        let val = MusicValue::BeatGrid {
-            first_beat_ms: 450,
-            bpm,
-            beats_per_bar: 4,
-        };
+        let val = MusicValue::BeatGrid(grid_at(450, None));
         let s = val.to_string();
         assert!(s.contains("450ms"), "got: {}", s);
         assert!(s.contains("128.00"), "got: {}", s);
@@ -1590,22 +1710,12 @@ mod tests {
     #[test]
     fn beat_grid_fact_value_format() {
         // Wire format: {"t":"BeatGrid","v":{"first_beat_ms":450,"bpm":12800,"beats_per_bar":4}}
-        let bpm = Bpm::from_f32(128.0).unwrap();
-        assert_fact_value_format!(MusicValue::BeatGrid {
-            first_beat_ms: 450,
-            bpm,
-            beats_per_bar: 4,
-        });
+        assert_fact_value_format!(MusicValue::BeatGrid(grid_at(450, None)));
     }
 
     #[test]
     fn beat_grid_wire_format_contains_expected_fields() {
-        let bpm = Bpm::from_f32(128.0).unwrap();
-        let val = MusicValue::BeatGrid {
-            first_beat_ms: 450,
-            bpm,
-            beats_per_bar: 4,
-        };
+        let val = MusicValue::BeatGrid(grid_at(450, None));
         let json = serde_json::to_string(&val).unwrap();
         assert!(json.contains("\"first_beat_ms\""), "got: {}", json);
         assert!(json.contains("\"bpm\""), "got: {}", json);
@@ -1618,15 +1728,15 @@ mod tests {
     fn beat_grid_exact_wire_format() {
         // Exact golden wire format — any serde layout change breaks this.
         // bpm=128.0 → stored as hundredths = 12800
-        let bpm = Bpm::from_f32(128.0).unwrap();
-        let val = MusicValue::BeatGrid {
-            first_beat_ms: 450,
-            bpm,
-            beats_per_bar: 4,
-        };
+        let val = MusicValue::BeatGrid(grid_at(450, None));
         assert_eq!(
             serde_json::to_string(&val).unwrap(),
             r#"{"t":"BeatGrid","v":{"first_beat_ms":450,"bpm":12800,"beats_per_bar":4}}"#
+        );
+        // The bare grid (the IPC `BeatGridInfo`) has the same bytes as the fact payload.
+        assert_eq!(
+            serde_json::to_string(&grid_at(450, None)).unwrap(),
+            r#"{"first_beat_ms":450,"bpm":12800,"beats_per_bar":4}"#
         );
     }
 

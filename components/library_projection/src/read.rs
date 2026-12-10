@@ -10,8 +10,8 @@ use crate::{
 };
 use acid_protocol::is_entity_match;
 use library_ipc_protocol::{
-    BeatGridInfo, Bpm, CueInfo, DurationSeconds, FactType, FileIdentity, FileMatch, MatchTier,
-    TrackInfo, TrackQuery, TrackState,
+    Bpm, CueInfo, DurationSeconds, FactType, FileIdentity, FileMatch, MatchTier, TrackInfo,
+    TrackQuery, TrackState,
 };
 use library_search::{matches_query, TrackFields};
 use music_facts::{ContentHash, MarkFilter, MusicValue};
@@ -149,15 +149,7 @@ pub fn track_info(t: &IndexedTrackInfo, covers: &AlbumCovers) -> TrackInfo {
                 index: c.index,
             })
             .collect(),
-        beat_grid: t
-            .beat_grid
-            .and_then(|(first_beat_ms, bpm_f32, beats_per_bar)| {
-                Bpm::from_f32(bpm_f32).ok().map(|bpm| BeatGridInfo {
-                    first_beat_ms,
-                    bpm,
-                    beats_per_bar,
-                })
-            }),
+        beat_grid: t.beat_grid,
         role: t.role,
         energy: t.energy,
         genre: t.genre.clone(),

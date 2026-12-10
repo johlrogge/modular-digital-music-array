@@ -1254,6 +1254,7 @@ mod tests {
                 first_beat_ms: 18,
                 bpm: library_ipc_client::Bpm::from_u32(128).unwrap(),
                 beats_per_bar: 4,
+                method: None,
             }),
             ..crate::test_support::track(&hash)
         };

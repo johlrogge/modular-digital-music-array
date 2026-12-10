@@ -6091,11 +6091,12 @@ mod tests {
         );
         put(
             "sha256:eq_a1",
-            MusicValue::BeatGrid {
+            MusicValue::BeatGrid(music_facts::BeatGrid {
                 first_beat_ms: 500,
                 bpm: BpmValue::from_f32(128.0).unwrap(),
                 beats_per_bar: 4,
-            },
+                method: None,
+            }),
             1,
         );
         on_album(&mut put, "sha256:eq_a2", "Two", "Zed", "Alpha");
@@ -7512,6 +7513,83 @@ mod tests {
             retract(LayerName::Library),
             LibraryResponse::FactRetracted
         ));
+    }
+
+    /// A grid fact with a method reads back through `GetTrack` with its method, and one
+    /// without reads back without.
+    #[test]
+    fn get_track_carries_the_method_of_the_grid() {
+        use music_facts::GridMethod;
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let hash = ContentHash::new("sha256:grid_method_read");
+        seed_track(&service, &hash, "Grid");
+        let grid = |first_beat_ms, method| {
+            MusicValue::BeatGrid(music_facts::BeatGrid {
+                first_beat_ms,
+                bpm: music_facts::Bpm::from_f32(128.0).unwrap(),
+                beats_per_bar: 4,
+                method,
+            })
+        };
+        let grid_of =
+            || match service.handle_request(LibraryRequest::GetTrack { hash: hash.clone() }) {
+                LibraryResponse::Track(track) => track.beat_grid.expect("a grid"),
+                other => panic!("{other:?}"),
+            };
+        write_to_layer(
+            &service,
+            LayerName::Library,
+            &hash,
+            grid(500, Some(GridMethod::RekordboxXml)),
+        );
+        assert_eq!(grid_of().method, Some(GridMethod::RekordboxXml));
+        write_to_layer(&service, LayerName::Library, &hash, grid(600, None));
+        let latest = grid_of();
+        assert_eq!((latest.first_beat_ms, latest.method), (600, None));
+    }
+
+    /// A retract matches the parsed value, not the stored text: a grid with a method
+    /// retracts when named with it, and a retract naming another method (or none) finds
+    /// nothing. A grid stored without a method retracts when named without one.
+    #[test]
+    fn a_grid_retracts_by_value_method_included() {
+        use music_facts::GridMethod;
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let hash = ContentHash::new("sha256:grid_method");
+        seed_track(&service, &hash, "Grid");
+        let grid = |method| {
+            MusicValue::BeatGrid(music_facts::BeatGrid {
+                first_beat_ms: 500,
+                bpm: music_facts::Bpm::from_f32(128.0).unwrap(),
+                beats_per_bar: 4,
+                method,
+            })
+        };
+        let retract = |method| {
+            service.handle_request(LibraryRequest::RetractFact {
+                hash: hash.clone(),
+                fact: grid(method).into(),
+                source: None,
+                layer: LayerName::Library,
+            })
+        };
+        let nothing = |resp| matches!(resp, LibraryResponse::NothingToRetract);
+        let retracted = |resp| matches!(resp, LibraryResponse::FactRetracted);
+
+        write_to_layer(
+            &service,
+            LayerName::Library,
+            &hash,
+            grid(Some(GridMethod::RekordboxStick)),
+        );
+        assert!(nothing(retract(None)));
+        assert!(nothing(retract(Some(GridMethod::RekordboxXml))));
+        assert!(retracted(retract(Some(GridMethod::RekordboxStick))));
+        assert!(nothing(retract(Some(GridMethod::RekordboxStick))));
+
+        write_to_layer(&service, LayerName::Library, &hash, grid(None));
+        assert!(nothing(retract(Some(GridMethod::RekordboxStick))));
+        assert!(retracted(retract(None)));
     }
 
     // ---- service facts about a subject (ADR-035 §2, ADR-039 §6.6) ---------------
@@ -11395,11 +11473,12 @@ mod tests {
             ),
             (
                 hash.clone(),
-                MusicValue::BeatGrid {
+                MusicValue::BeatGrid(music_facts::BeatGrid {
                     first_beat_ms: 500,
                     bpm: bpm_128,
                     beats_per_bar: 4,
-                },
+                    method: None,
+                }),
                 ts,
                 Operation::Assert,
                 source.clone(),
@@ -11447,7 +11526,12 @@ mod tests {
         );
         assert_eq!(
             file_result.beat_grid,
-            Some((500, 128.0, 4)),
+            Some(music_facts::BeatGrid {
+                first_beat_ms: 500,
+                bpm: bpm_128,
+                beats_per_bar: 4,
+                method: None,
+            }),
             "file path: beat_grid mismatch"
         );
         assert_eq!(
@@ -11534,17 +11618,26 @@ mod tests {
                 &hash,
                 &[(
                     hash.clone(),
-                    MusicValue::BeatGrid {
+                    MusicValue::BeatGrid(music_facts::BeatGrid {
                         first_beat_ms: 200,
                         bpm,
                         beats_per_bar: 4,
-                    },
+                        method: None,
+                    }),
                     ts,
                     Operation::Assert,
                     source.clone(),
                 )],
             );
-            assert_eq!(track.beat_grid, Some((200, 140.0, 4)));
+            assert_eq!(
+                track.beat_grid,
+                Some(music_facts::BeatGrid {
+                    first_beat_ms: 200,
+                    bpm,
+                    beats_per_bar: 4,
+                    method: None,
+                })
+            );
         }
 
         // MemoryCue (Loop variant)
@@ -14374,11 +14467,12 @@ mod tests {
             ),
             (
                 hash.clone(),
-                MusicValue::BeatGrid {
+                MusicValue::BeatGrid(music_facts::BeatGrid {
                     first_beat_ms: 250,
                     bpm,
                     beats_per_bar: 4,
-                },
+                    method: None,
+                }),
             ),
             (
                 hash.clone(),

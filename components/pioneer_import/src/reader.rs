@@ -709,7 +709,7 @@ mod tests {
             battito: Some(2),
         };
         assert_eq!(t.track.tempo.anchors(), std::slice::from_ref(&xml_anchor));
-        let Some(MusicValue::BeatGrid { first_beat_ms, .. }) = grid_from_tempo(&xml_anchor, None)
+        let Some(music_facts::BeatGrid { first_beat_ms, .. }) = grid_from_tempo(&xml_anchor, None)
         else {
             panic!("a grid");
         };
@@ -772,7 +772,7 @@ mod tests {
             let fact = grid_from_tempo(t.track.tempo.first().unwrap(), None);
             prop_assert_eq!(
                 fact,
-                Some(MusicValue::BeatGrid { first_beat_ms: first, bpm, beats_per_bar: 4 })
+                Some(music_facts::BeatGrid { first_beat_ms: first, bpm, beats_per_bar: 4, method: None })
             );
         }
     }

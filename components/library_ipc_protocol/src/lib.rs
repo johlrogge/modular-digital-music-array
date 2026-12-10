@@ -6,9 +6,9 @@
 
 // Re-export types used in the protocol so clients don't need to depend on music-facts
 pub use music_facts::{
-    Bitrate, Bpm, ContentHash, CueKind, DurationMs, DurationSeconds, FactKind, FactSource, Key,
-    Mark, MarkFilter, MarkName, MarkNameError, MusicValue, OpaqueValue, OpenMusicValue,
-    RecordingId, SampleRate, ServiceKey, ServiceValue, Subject,
+    Bitrate, Bpm, ContentHash, CueKind, DurationMs, DurationSeconds, FactKind, FactSource,
+    GridMethod, Key, Mark, MarkFilter, MarkName, MarkNameError, MusicValue, OpaqueValue,
+    OpenMusicValue, RecordingId, SampleRate, ServiceKey, ServiceValue, Subject,
 };
 pub use music_primitives::{
     AudioHash, BeatGrid, CanonicalHash, CoverHash, EnergyLevel, MatchTier, Mode, PcmHash, TrackRole,
@@ -1612,26 +1612,10 @@ pub struct CueInfo {
     pub index: Option<u8>,
 }
 
-/// Projected beat-grid anchor for a track.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct BeatGridInfo {
-    pub first_beat_ms: u32,
-    pub bpm: Bpm,
-    pub beats_per_bar: u8,
-}
-
-impl BeatGridInfo {
-    /// The grid to snap and step with. The beat arithmetic lives in
-    /// `music_primitives::BeatGrid`; this is only the way from the wire form.
-    /// `None` for a grid of zero beats per bar, which is not a grid.
-    pub fn grid(&self) -> Option<BeatGrid> {
-        Some(BeatGrid::new(
-            self.first_beat_ms,
-            self.bpm,
-            std::num::NonZeroU8::new(self.beats_per_bar)?,
-        ))
-    }
-}
+/// Projected beat-grid anchor for a track: the one grid type of the fact
+/// (`music_facts::BeatGrid`), with the same wire bytes. `.grid()` gives the
+/// `music_primitives::BeatGrid` to snap and step with.
+pub type BeatGridInfo = music_facts::BeatGrid;
 
 /// The audio properties of a track's file, as the facts the library measures from it.
 ///
@@ -2566,6 +2550,7 @@ mod tests {
             first_beat_ms: 250,
             bpm: Bpm::from_u32(120).unwrap(),
             beats_per_bar: 4,
+            method: None,
         };
         let grid = info.grid().expect("a grid");
         assert_eq!(grid.first_beat_ms(), 250);
@@ -2580,8 +2565,31 @@ mod tests {
             first_beat_ms: 0,
             bpm: Bpm::from_u32(120).unwrap(),
             beats_per_bar: 0,
+            method: None,
         };
         assert_eq!(info.grid(), None);
+    }
+
+    #[test]
+    fn beat_grid_info_method_is_absent_on_the_wire_when_none_and_round_trips() {
+        let mut info = BeatGridInfo {
+            first_beat_ms: 250,
+            bpm: Bpm::from_u32(120).unwrap(),
+            beats_per_bar: 4,
+            method: None,
+        };
+        let json = serde_json::to_string(&info).unwrap();
+        // The exact bytes of the IPC grid (the fact payload has the same).
+        assert_eq!(
+            json,
+            r#"{"first_beat_ms":250,"bpm":12000,"beats_per_bar":4}"#
+        );
+        let old: BeatGridInfo = serde_json::from_str(&json).unwrap();
+        assert_eq!(old.method, None);
+        info.method = Some(GridMethod::RekordboxXml);
+        let json = serde_json::to_string(&info).unwrap();
+        assert!(json.contains(r#""method":"rekordbox_xml""#), "{json}");
+        assert_eq!(serde_json::from_str::<BeatGridInfo>(&json).unwrap(), info);
     }
 
     fn invalid_message(result: Result<LibraryRequest, ProtocolError>) -> String {
@@ -4892,6 +4900,7 @@ mod tests {
                 first_beat_ms: 250,
                 bpm: Bpm::from_u32(128).unwrap(),
                 beats_per_bar: 4,
+                method: None,
             }),
             ..TrackInfo::new(ContentHash::new("sha256:cuegrid01"))
         };

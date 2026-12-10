@@ -5,7 +5,7 @@
 //! - [`HashLocation`] — typed (hash, location) pair used by the hash↔location maps
 //! - [`build_hash_to_location`] — map content hashes to export location URIs (three hash forms)
 //! - [`location_to_hash`] — reverse map: location URI → full content hash
-//! - [`grid_from_tempo`] — convert a Rekordbox [`TempoAnchor`] + BPM to a [`MusicValue::BeatGrid`]
+//! - [`grid_from_tempo`] — convert a Rekordbox [`TempoAnchor`] + BPM to a [`BeatGrid`]
 //! - [`tempo_from_grid`] — the inverse, used by the export (the variable-tempo
 //!   check lives on `rekordbox_xml::xml::TempoSet`)
 //! - [`cues_from_position_marks`] — convert Rekordbox [`PositionMark`]s to [`MusicValue::MemoryCue`] facts
@@ -16,7 +16,7 @@
 use std::collections::{hash_map::Entry, HashMap};
 use std::num::NonZeroU8;
 
-use music_facts::{Bpm, ContentHash, CueKind, EnergyLevel, MusicValue};
+use music_facts::{BeatGrid, Bpm, ContentHash, CueKind, EnergyLevel, MusicValue};
 use rekordbox_xml::xml::{PositionMark, TempoAnchor, RATING_PER_STAR};
 use sequence_merge::scalar::merge3_scalar;
 use serde::{Deserialize, Serialize};
@@ -119,7 +119,7 @@ pub fn location_to_hash(entries: &[HashLocation]) -> HashMap<String, String> {
 ///
 /// On import rekordbox's grid is read with this; on export MDMA's stored grid is
 /// written back with [`tempo_from_grid`] (ADR-005, amended 2026-11-20).
-pub fn grid_from_tempo(anchor: &TempoAnchor, average_bpm: Option<Bpm>) -> Option<MusicValue> {
+pub fn grid_from_tempo(anchor: &TempoAnchor, average_bpm: Option<Bpm>) -> Option<BeatGrid> {
     let bpm = anchor
         .bpm
         .and_then(|b| Bpm::from_f32(b).ok())
@@ -134,10 +134,12 @@ pub fn grid_from_tempo(anchor: &TempoAnchor, average_bpm: Option<Bpm>) -> Option
     // Round to ms once, at the end. `BeatGrid` handles beats before the anchor
     // (negative beat numbers), so moving the anchor later loses nothing.
     let first_beat_ms = (downbeat_seconds * 1000.0).round().max(0.0) as u32;
-    Some(MusicValue::BeatGrid {
+    Some(BeatGrid {
         first_beat_ms,
         bpm,
         beats_per_bar,
+        // The importing side knows how the grid was read and stamps it.
+        method: None,
     })
 }
 
@@ -568,10 +570,10 @@ mod tests {
 
     // ── grid_from_tempo ───────────────────────────────────────────────────────
 
-    fn first_beat_ms_of(grid: Option<MusicValue>) -> u32 {
+    fn first_beat_ms_of(grid: Option<BeatGrid>) -> u32 {
         match grid {
-            Some(MusicValue::BeatGrid { first_beat_ms, .. }) => first_beat_ms,
-            other => panic!("expected BeatGrid, got {other:?}"),
+            Some(grid) => grid.first_beat_ms,
+            None => panic!("expected a BeatGrid"),
         }
     }
 
@@ -595,10 +597,11 @@ mod tests {
             (12.5, 99.99, 6),
         ] {
             let anchor = tempo(inizio, Some(bpm), Some(metro), Some(1));
-            let Some(MusicValue::BeatGrid {
+            let Some(BeatGrid {
                 first_beat_ms,
                 bpm: grid_bpm,
                 beats_per_bar,
+                ..
             }) = grid_from_tempo(&anchor, None)
             else {
                 panic!("no grid for {anchor:?}");
@@ -616,10 +619,11 @@ mod tests {
         let anchor = tempo_from_grid(18, bpm, 4);
         assert_eq!(
             grid_from_tempo(&anchor, None),
-            Some(MusicValue::BeatGrid {
+            Some(BeatGrid {
                 first_beat_ms: 18,
                 bpm,
-                beats_per_bar: 4
+                beats_per_bar: 4,
+                method: None,
             })
         );
     }
@@ -632,10 +636,11 @@ mod tests {
         let anchor = tempo_from_grid(0, bpm, 4);
         assert_eq!(
             grid_from_tempo(&anchor, None),
-            Some(MusicValue::BeatGrid {
+            Some(BeatGrid {
                 first_beat_ms: 0,
                 bpm,
-                beats_per_bar: 4
+                beats_per_bar: 4,
+                method: None,
             })
         );
     }
@@ -686,22 +691,20 @@ mod tests {
     fn tempo_bpm_is_preferred_over_average_bpm() {
         let anchor = tempo(0.0, Some(127.5), None, Some(1));
         let avg = Some(Bpm::from_f32(128.0).unwrap());
-        match grid_from_tempo(&anchor, avg) {
-            Some(MusicValue::BeatGrid { bpm, .. }) => {
-                assert_eq!(bpm, Bpm::from_f32(127.5).unwrap())
-            }
-            other => panic!("expected BeatGrid, got {other:?}"),
-        }
+        assert_eq!(
+            grid_from_tempo(&anchor, avg).map(|g| g.bpm),
+            Some(Bpm::from_f32(127.5).unwrap())
+        );
     }
 
     #[test]
     fn average_bpm_is_the_fallback_when_tempo_bpm_is_missing() {
         let anchor = tempo(0.0, None, None, Some(1));
         let avg = Bpm::from_f32(128.0).unwrap();
-        match grid_from_tempo(&anchor, Some(avg)) {
-            Some(MusicValue::BeatGrid { bpm, .. }) => assert_eq!(bpm, avg),
-            other => panic!("expected BeatGrid, got {other:?}"),
-        }
+        assert_eq!(
+            grid_from_tempo(&anchor, Some(avg)).map(|g| g.bpm),
+            Some(avg)
+        );
     }
 
     #[test]
@@ -714,26 +717,18 @@ mod tests {
     fn metro_numerator_gives_beats_per_bar_and_shapes_the_downbeat() {
         let anchor = tempo(1.0, Some(120.0), Some(3), Some(2));
         // bpb 3, battito 2: (3 - 2 + 1) % 3 = 2 beats on.
-        match grid_from_tempo(&anchor, None) {
-            Some(MusicValue::BeatGrid {
-                first_beat_ms,
-                beats_per_bar,
-                ..
-            }) => {
-                assert_eq!(beats_per_bar, 3);
-                assert_eq!(first_beat_ms, 2_000);
-            }
-            other => panic!("expected BeatGrid, got {other:?}"),
-        }
+        let grid = grid_from_tempo(&anchor, None).expect("a grid");
+        assert_eq!(grid.beats_per_bar, 3);
+        assert_eq!(grid.first_beat_ms, 2_000);
     }
 
     #[test]
     fn zero_metro_numerator_defaults_to_four() {
         let anchor = tempo(0.0, Some(120.0), Some(0), Some(1));
-        match grid_from_tempo(&anchor, None) {
-            Some(MusicValue::BeatGrid { beats_per_bar, .. }) => assert_eq!(beats_per_bar, 4),
-            other => panic!("expected BeatGrid, got {other:?}"),
-        }
+        assert_eq!(
+            grid_from_tempo(&anchor, None).map(|g| g.beats_per_bar),
+            Some(4)
+        );
     }
 
     #[test]
@@ -746,10 +741,11 @@ mod tests {
         let grid = grid_from_tempo(&anchor, Some(bpm)).unwrap();
         assert_eq!(
             grid,
-            MusicValue::BeatGrid {
+            BeatGrid {
                 first_beat_ms: 25,
                 bpm,
                 beats_per_bar: 4,
+                method: None,
             }
         );
     }
@@ -767,14 +763,10 @@ mod tests {
             ..Default::default()
         };
         let grid = grid_from_tempo(&anchor, Some(bpm)).unwrap();
-        if let MusicValue::BeatGrid { first_beat_ms, .. } = grid {
-            assert_eq!(
-                first_beat_ms, 1001,
-                "1.0009s should round to 1001ms, not truncate to 1000ms"
-            );
-        } else {
-            panic!("expected BeatGrid");
-        }
+        assert_eq!(
+            grid.first_beat_ms, 1001,
+            "1.0009s should round to 1001ms, not truncate to 1000ms"
+        );
     }
 
     #[test]
@@ -785,17 +777,8 @@ mod tests {
             ..Default::default()
         };
         let grid = grid_from_tempo(&anchor, Some(bpm)).unwrap();
-        if let MusicValue::BeatGrid {
-            first_beat_ms,
-            beats_per_bar,
-            ..
-        } = grid
-        {
-            assert_eq!(first_beat_ms, 0);
-            assert_eq!(beats_per_bar, 4, "4/4 when Metro is absent");
-        } else {
-            panic!("expected BeatGrid");
-        }
+        assert_eq!(grid.first_beat_ms, 0);
+        assert_eq!(grid.beats_per_bar, 4, "4/4 when Metro is absent");
     }
 
     #[test]
@@ -806,11 +789,7 @@ mod tests {
             ..Default::default()
         };
         let grid = grid_from_tempo(&anchor, Some(bpm)).unwrap();
-        if let MusicValue::BeatGrid { first_beat_ms, .. } = grid {
-            assert_eq!(first_beat_ms, 1500);
-        } else {
-            panic!("expected BeatGrid");
-        }
+        assert_eq!(grid.first_beat_ms, 1500);
     }
 
     // ── cues_from_position_marks ──────────────────────────────────────────────
