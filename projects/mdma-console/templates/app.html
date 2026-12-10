@@ -123,10 +123,11 @@
   <header><h2 id="f-h">Filters</h2><button class="icon-btn" data-close-filters aria-label="Close"><svg class="i"><use href="#i-close"/></svg></button></header>
   <div class="q-scroll" style="padding:0 var(--s-5) var(--s-4)">
     <div class="fgroup" style="margin-top:0" role="group" aria-labelledby="f-bpm-h"><span class="kicker" id="f-bpm-h">Tempo · BPM</span>
+      <div class="seg" role="group" aria-label="Tempo centre" id="f-bmode" hidden style="margin-bottom:var(--s-2)"><button aria-pressed="true" data-mode="fixed">Fixed</button><button aria-pressed="false" data-mode="cursor">From cursor</button></div>
       <div id="f-braw" class="hint" hidden><span id="f-braw-text"></span><button class="btn ghost" id="f-braw-replace">Replace</button></div>
       <div class="range2">
-        <label class="field">Around<input id="f-bc" class="num" inputmode="decimal" placeholder="122" maxlength="6"></label>
-        <span class="num" style="padding-bottom:12px;color:var(--text-3)">±</span>
+        <label class="field" id="f-bc-field">Around<input id="f-bc" class="num" inputmode="decimal" placeholder="122" maxlength="6"></label>
+        <span class="num" id="f-bc-pm" style="padding-bottom:12px;color:var(--text-3)">±</span>
         <label class="field">Tolerance<input id="f-bt" class="num" inputmode="decimal" placeholder="5" maxlength="5"></label>
       </div>
       <div class="seg" role="group" aria-label="Tolerance unit" id="f-bu" style="margin-top:var(--s-2)"><button aria-pressed="true" data-unit="bpm">BPM</button><button aria-pressed="false" data-unit="%">%</button></div>
@@ -140,6 +141,7 @@
       </div>
     </div>
     <div class="fgroup"><span class="kicker">Key</span>
+      <div class="seg" role="group" aria-label="Key centre" id="f-kmode" hidden style="margin-bottom:var(--s-2)"><button aria-pressed="true" data-mode="fixed">Fixed</button><button aria-pressed="false" data-mode="cursor">From cursor</button></div>
       <div class="keys" id="f-keys"></div>
       <span class="kicker" style="display:block;margin-top:var(--s-3)">Keys that mix well · steps</span>
       <div class="seg" role="group" aria-label="Steps" id="f-steps"><button aria-pressed="false" data-steps="0">Off</button><button aria-pressed="false" data-steps="1">1</button><button aria-pressed="false" data-steps="2">2</button><button aria-pressed="false" data-steps="3">3</button></div>

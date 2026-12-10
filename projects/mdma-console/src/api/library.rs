@@ -12,8 +12,9 @@ use axum::{
 };
 use gateway_client::{GatewayClient, LibraryRequest, LibraryResponse};
 use library_ipc_client::{
-    track_hashes, unresolved_entries, ClientError, EntryError, Key, Mark, Mode, PlaylistEntry,
-    PlaylistName, PlaylistSnapshot, PlaylistVersion, StringQuery, TrackInfo, TrackQuery,
+    track_hashes, unresolved_entries, ClientError, ContentHash, EntryError, Key, Mark, Mode,
+    PlaylistEntry, PlaylistName, PlaylistSnapshot, PlaylistVersion, ProtocolError, StringQuery,
+    TrackInfo, TrackQuery,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -32,6 +33,9 @@ pub struct SearchParams {
     pub mark: Option<String>,
     /// `true`: only tracks without a beat grid.
     pub unanalysed: Option<bool>,
+    /// `<hash>[,<hash>]`: the cursor's neighbours, which relative `bpm` and `key` resolve against
+    /// (`/api/library/match` only; empty means no neighbours).
+    pub near: Option<String>,
 }
 
 /// Build the library query for `params`. Empty values count as absent; a value the library's
@@ -284,34 +288,240 @@ fn playlist_search(client: &GatewayClient, query: StringQuery) -> Result<Vec<Str
 /// The body of `GET /api/library/match`.
 #[derive(Debug, Serialize)]
 struct LibraryMatch {
-    /// Tracks matching the text and the filters together.
-    tracks: Vec<String>,
+    /// Tracks matching the text and the filters together; null when `everything`.
+    tracks: Option<Vec<String>>,
+    /// Nothing narrows: the relative filters were all dropped and no text or other filter is
+    /// given, so every track matches and `tracks` is not listed. Omitted otherwise.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    everything: bool,
     /// Tracks matching the filters alone; null unless both text and filters are given.
     filter_tracks: Option<Vec<String>>,
     /// Playlists whose name matches the text; null without text.
     playlists: Option<Vec<String>>,
+    /// What the relative filters resolved to (ADR-062 section 3.6); present exactly when the
+    /// request had `near`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resolved: Option<ApiResolved>,
 }
 
-/// `GET /api/library/match?q=&bpm=&energy=&key=&added=&mark=&unanalysed=&artist=`: everything the Library view needs for
+/// The absolute filters the relative ones resolved to, as the browser shows them.
+#[derive(Debug, Serialize)]
+struct ApiResolved {
+    /// The BPM window as `parse_bpm_query` reads it (`126.505+-5`); null when not asked for or dropped.
+    bpm: Option<String>,
+    /// The key query as `parse_key_query` reads it (`8A+-1&9A+-1`); null when not asked for or dropped.
+    key: Option<String>,
+    dropped: Vec<ApiDropped>,
+}
+
+/// A relative dimension that does not filter, and why.
+#[derive(Debug, Serialize)]
+struct ApiDropped {
+    dimension: library_search::Dimension,
+    /// `no_bpm`, `no_key` or `no_reference_tracks`.
+    reason: &'static str,
+    /// The neighbour lacking the value; null for `no_reference_tracks`.
+    track: Option<String>,
+}
+
+impl From<&library_search::Resolution<ContentHash>> for ApiResolved {
+    fn from(r: &library_search::Resolution<ContentHash>) -> Self {
+        Self {
+            bpm: r.bpm.map(|b| b.to_string()),
+            key: r.key.as_ref().map(ToString::to_string),
+            dropped: r
+                .dropped
+                .iter()
+                .map(|d| ApiDropped {
+                    dimension: d.dimension,
+                    reason: d.reason_word(),
+                    track: d.track().map(|h| h.as_str().to_owned()),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// The relative (centreless) BPM and key of `params`, parsed, and `params` without them. A value
+/// is relative when it starts with a sign: an absolute one starts with its centre.
+fn split_relative(
+    mut params: SearchParams,
+) -> Result<(SearchParams, library_search::Relative), String> {
+    let relative_value = |v: &Option<String>| {
+        v.as_deref()
+            .map(str::trim)
+            .filter(|s| s.starts_with(['+', '-', '±'])) // the prefixes parse_key_reach accepts
+            .map(str::to_owned)
+    };
+    let mut relative = library_search::Relative::default();
+    if let Some(bpm) = relative_value(&params.bpm) {
+        relative.bpm = Some(library_search::parse_relative_bpm(&bpm).map_err(|e| e.to_string())?);
+        params.bpm = None;
+    }
+    if let Some(key) = relative_value(&params.key) {
+        relative.key = Some(library_search::parse_key_reach(&key).map_err(|e| e.to_string())?);
+        params.key = None;
+    }
+    Ok((params, relative))
+}
+
+/// The most neighbours a cursor has: the track before the gap and the one after it.
+const MAX_NEAR: usize = 2;
+
+/// The hashes of `near=<hash>[,<hash>]`: none for an empty value; more than two or a blank one
+/// is the message for a 400.
+fn parse_near(near: &str) -> Result<Vec<ContentHash>, String> {
+    let near = near.trim();
+    if near.is_empty() {
+        return Ok(vec![]);
+    }
+    let hashes = near
+        .split(',')
+        .map(|h| match h.trim() {
+            "" => Err("near has a blank hash".to_string()),
+            h => Ok(ContentHash::new(h)),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if hashes.len() > MAX_NEAR {
+        return Err(format!(
+            "near takes at most {MAX_NEAR} hashes, got {}",
+            hashes.len()
+        ));
+    }
+    Ok(hashes)
+}
+
+/// What a `near` entry is prefixed with when the playlist line did not resolve (unknown, ambiguous,
+/// purged ...): the neighbour counts as having neither BPM nor key (ADR-062 section 3.5) and the
+/// library is not asked about it, since a purged track still has facts it must not lend.
+const UNRESOLVED_PREFIX: &str = "unresolved:";
+
+/// The neighbours of the cursor as far as the filters care, read from the library with one
+/// `GetTrack` per neighbour (the protocol has no batch read) over the one connection. An
+/// `unresolved:` entry is not read. A hash the library does not know (or cannot pin to one
+/// track) is a neighbour with neither BPM nor key; any other failure is the caller's to answer.
+fn read_neighbours(
+    client: &GatewayClient,
+    near: &[ContentHash],
+) -> Result<library_search::Neighbours<ContentHash>, ClientError> {
+    use library_search::{Neighbour, Neighbours};
+    let mut read = near
+        .iter()
+        .map(|hash| {
+            if hash.as_str().starts_with(UNRESOLVED_PREFIX) {
+                return Ok(Neighbour {
+                    id: hash.clone(),
+                    bpm: None,
+                    key: None,
+                });
+            }
+            let (bpm, key) = match library(client, &LibraryRequest::GetTrack { hash: hash.clone() })
+            {
+                Ok(LibraryResponse::Track(t)) => (t.bpm, t.key),
+                Ok(_) => return Err(unexpected_library_response()),
+                Err(ClientError::Protocol(
+                    ProtocolError::TrackNotFound { .. }
+                    | ProtocolError::AmbiguousHash { .. }
+                    | ProtocolError::HashNotCanonical { .. },
+                )) => (None, None),
+                Err(e) => return Err(e),
+            };
+            Ok(Neighbour {
+                id: hash.clone(),
+                bpm,
+                key,
+            })
+        })
+        .collect::<Result<Vec<_>, ClientError>>()?
+        .into_iter();
+    Ok(match (read.next(), read.next()) {
+        (None, _) => Neighbours::None,
+        (Some(a), None) => Neighbours::One(a),
+        (Some(a), Some(b)) => Neighbours::Two(a, b),
+    })
+}
+
+/// `GET /api/library/match?q=&bpm=&energy=&key=&added=&mark=&unanalysed=&artist=&near=`: everything the Library view needs for
 /// one narrowing state, over one gateway connection: the matching tracks, the tracks passing the
 /// filters alone (only when text and filters are both given) and the playlists whose name
 /// matches the text (only with text). 400 for a filter the library cannot parse and for no
 /// filter or text at all.
+///
+/// `bpm` and `key` may be relative (ADR-062): centreless (`+-5`, `+-1`) and resolved against the
+/// cursor's neighbours, `near=<hash>[,<hash>]` (none, one or two). A relative filter without
+/// `near` is 400, as is a third hash. A neighbour the library does not know has neither BPM nor
+/// key, and so has one written `unresolved:<token>` (a playlist line that did not resolve),
+/// which is not read at all. The answer then also says what the filters resolved to
+/// (`resolved`), and a dimension that could not be resolved does not filter; when that leaves
+/// no text or filter, it says `everything: true` and lists no tracks. The neighbours are read
+/// with one `GetTrack` each, over the one gateway connection.
+///
+/// `/api/tracks/match` has no `near`: it ignores it, and a relative filter there is a 400
+/// (`parse_bpm_query` and `parse_key_query` do not read the centreless forms).
 pub async fn library_match(
     State(state): State<Arc<AppState>>,
     Query(params): Query<SearchParams>,
 ) -> Response {
-    let query = match required_query(&params) {
+    let bad = |message: String| fail(StatusCode::BAD_REQUEST, message);
+    let near = match params.near.as_deref().map(parse_near).transpose() {
+        Ok(near) => near,
+        Err(message) => return bad(message),
+    };
+    let (params, relative) = match split_relative(params) {
+        Ok(split) => split,
+        Err(message) => return bad(message),
+    };
+    let relative_on = relative.bpm.is_some() || relative.key.is_some();
+    if relative_on && near.is_none() {
+        return bad("a relative bpm or key needs near=<hash>[,<hash>]".to_string());
+    }
+    let mut query = match track_query_from(&params) {
         Ok(q) => q,
-        Err(response) => return response,
+        Err(message) => return bad(message),
     };
-    let filters = TrackQuery {
-        any_text: None,
-        ..query.clone()
-    };
-    let text = query.any_text.clone();
+    if query.is_empty() && !relative_on {
+        return bad("no filter given".to_string());
+    }
     json_or_failure(
         gw(&state, move |client| {
+            let resolved = match near {
+                Some(near) if relative_on => {
+                    let neighbours = read_neighbours(client, &near)?;
+                    Some(library_search::resolve(&relative, &neighbours))
+                }
+                // `near` with nothing relative to resolve: nothing read, nothing resolved.
+                Some(_) => Some(library_search::Resolution {
+                    bpm: None,
+                    key: None,
+                    dropped: vec![],
+                }),
+                None => None,
+            };
+            if let Some(r) = &resolved {
+                if let Some(bpm) = r.bpm {
+                    query.bpm = Some(bpm.query().0);
+                }
+                if let Some(key) = &r.key {
+                    query.key = Some(key.clone());
+                }
+            }
+            let resolved = resolved.as_ref().map(ApiResolved::from);
+            if query.is_empty() {
+                // Every relative dimension was dropped and nothing else filters: everything
+                // matches, which the browser knows without a list of the whole library.
+                return Ok::<_, ClientError>(LibraryMatch {
+                    tracks: None,
+                    everything: true,
+                    filter_tracks: None,
+                    playlists: None,
+                    resolved,
+                });
+            }
+            let filters = TrackQuery {
+                any_text: None,
+                ..query.clone()
+            };
+            let text = query.any_text.clone();
             let tracks = track_search(client, query)?;
             let filter_tracks = match &text {
                 Some(_) if !filters.is_empty() => Some(track_search(client, filters)?),
@@ -321,10 +531,12 @@ pub async fn library_match(
                 Some(text) => Some(playlist_search(client, text)?),
                 None => None,
             };
-            Ok::<_, ClientError>(LibraryMatch {
-                tracks,
+            Ok(LibraryMatch {
+                tracks: Some(tracks),
+                everything: false,
                 filter_tracks,
                 playlists,
+                resolved,
             })
         })
         .await,
@@ -1433,6 +1645,402 @@ mod tests {
         let res = send_get(test_app_with(gw.addr()), "/api/tracks/match?q=%20", None).await;
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
         assert!(gw.requests().is_empty());
+    }
+
+    // ---- relative filters: `near` and `resolved` (ADR-062 section 3.6) ----
+
+    /// A neighbour track: `bpm_h` in hundredths, `key` in traditional notation.
+    fn neighbour(
+        hash: &str,
+        bpm_h: Option<u32>,
+        key: Option<&str>,
+    ) -> library_ipc_client::TrackInfo {
+        let mut t = bare(hash);
+        t.bpm = bpm_h.map(|h| Bpm::try_from(h).unwrap());
+        t.key = key.map(|k| Key::from_traditional(k).unwrap());
+        t
+    }
+
+    /// A library knowing `known`: GetTrack answers them (an unknown hash is `TrackNotFound`),
+    /// ListTracks lists them, and a Search finds one track named after the query it was sent, so
+    /// two requests find the same tracks exactly when they forward the same query.
+    fn near_gateway(known: Vec<library_ipc_client::TrackInfo>) -> FakeGateway {
+        FakeGateway::start(move |req| match req {
+            GatewayRequest::Library {
+                request: LibraryRequest::GetTrack { hash },
+            } => library_ok(match known.iter().find(|t| t.content_hash == *hash) {
+                Some(t) => LibraryResponse::Track(Box::new(t.clone())),
+                None => LibraryResponse::Error(ProtocolError::TrackNotFound {
+                    hash: hash.as_str().to_owned(),
+                }),
+            }),
+            GatewayRequest::Library {
+                request: LibraryRequest::ListTracks { .. },
+            } => library_ok(LibraryResponse::Tracks(known.clone())),
+            GatewayRequest::Library {
+                request: LibraryRequest::Search { query },
+            } => library_ok(LibraryResponse::SearchResults(vec![bare(&format!(
+                "found:{}",
+                serde_json::to_string(query).unwrap()
+            ))])),
+            other => GatewayResponse::Error {
+                message: format!("unexpected {other:?}"),
+            },
+        })
+    }
+
+    /// 126.00 BPM in 8A, 127.01 BPM in 9A, and a track with neither.
+    fn near_library() -> FakeGateway {
+        near_gateway(vec![
+            neighbour("sha256:a", Some(12600), Some("A Minor")),
+            neighbour("sha256:b", Some(12701), Some("E Minor")),
+            neighbour("sha256:bare", None, None),
+        ])
+    }
+
+    async fn match_json(gw: &FakeGateway, qs: &str) -> (StatusCode, serde_json::Value) {
+        let res = send_get(
+            test_app_with(gw.addr()),
+            &format!("/api/library/match?{qs}"),
+            None,
+        )
+        .await;
+        (res.status(), body_json(res).await)
+    }
+
+    fn get_tracks(gw: &FakeGateway) -> usize {
+        gw.requests()
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r,
+                    GatewayRequest::Library {
+                        request: LibraryRequest::GetTrack { .. }
+                    }
+                )
+            })
+            .count()
+    }
+
+    #[tokio::test]
+    async fn near_with_two_neighbours_resolves_the_midpoint_window_and_both_keys() {
+        let gw = near_library();
+        let (status, body) = match_json(&gw, "bpm=%2B-5&key=%2B-1&near=sha256:a,sha256:b").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body["resolved"],
+            json!({"bpm": "126.505+-5", "key": "8A+-1&9A+-1", "dropped": []})
+        );
+        assert_eq!(body["tracks"].as_array().unwrap().len(), 1);
+        assert_eq!(get_tracks(&gw), 2);
+    }
+
+    #[tokio::test]
+    async fn near_with_one_neighbour_centres_on_it() {
+        let gw = near_library();
+        let (status, body) = match_json(&gw, "bpm=%2B-2%25&key=%2B-1&near=sha256:a").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body["resolved"],
+            json!({"bpm": "126+-2.52", "key": "8A+-1", "dropped": []})
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_near_drops_every_relative_dimension_and_lists_everything() {
+        let gw = near_library();
+        let (status, body) = match_json(&gw, "bpm=%2B-5&key=%2B-1&near=").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body["resolved"],
+            json!({
+                "bpm": null,
+                "key": null,
+                "dropped": [
+                    {"dimension": "bpm", "reason": "no_reference_tracks", "track": null},
+                    {"dimension": "key", "reason": "no_reference_tracks", "track": null},
+                ],
+            })
+        );
+        // A dropped dimension does not filter: nothing narrows, so every track is a match, and
+        // the answer says so instead of listing the library.
+        assert_eq!(body["everything"], json!(true));
+        assert_eq!(body["tracks"], json!(null));
+        assert_eq!(get_tracks(&gw), 0);
+        assert!(gw.requests().iter().all(|r| !matches!(
+            r,
+            GatewayRequest::Library {
+                request: LibraryRequest::ListTracks { .. } | LibraryRequest::Search { .. }
+            }
+        )));
+    }
+
+    #[tokio::test]
+    async fn everything_is_only_said_when_it_is_true() {
+        let gw = near_library();
+        let (_, body) = match_json(&gw, "bpm=%2B-5&near=sha256:a").await;
+        assert!(body.get("everything").is_none());
+        assert!(body["tracks"].is_array());
+    }
+
+    #[tokio::test]
+    async fn text_with_every_relative_dimension_dropped_still_searches_the_text() {
+        let gw = FakeGateway::start(|req| match req {
+            GatewayRequest::Library {
+                request: LibraryRequest::Search { query },
+            } if query.any_text.is_some() && query.bpm.is_none() && query.key.is_none() => {
+                library_ok(LibraryResponse::SearchResults(vec![bare("sha256:text")]))
+            }
+            GatewayRequest::Library {
+                request: LibraryRequest::PlaylistSearch { .. },
+            } => library_ok(LibraryResponse::PlaylistNames(vec![])),
+            other => GatewayResponse::Error {
+                message: format!("unexpected {other:?}"),
+            },
+        });
+        let (status, body) = match_json(&gw, "q=x&bpm=%2B-5&key=%2B-1&near=").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["tracks"], json!(["sha256:text"]));
+        assert!(body.get("everything").is_none());
+        assert_eq!(body["filter_tracks"], json!(null));
+        assert_eq!(body["resolved"]["dropped"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_unresolved_neighbour_counts_as_neither_and_is_not_read() {
+        // A purged track still has facts; an unresolved playlist line must not lend them.
+        let gw = near_library();
+        let (status, body) =
+            match_json(&gw, "bpm=%2B-5&key=%2B-1&near=sha256:a,unresolved:sha256:b").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body["resolved"],
+            json!({
+                "bpm": null,
+                "key": null,
+                "dropped": [
+                    {"dimension": "bpm", "reason": "no_bpm", "track": "unresolved:sha256:b"},
+                    {"dimension": "key", "reason": "no_key", "track": "unresolved:sha256:b"},
+                ],
+            })
+        );
+        assert_eq!(get_tracks(&gw), 1, "only the resolved neighbour is read");
+    }
+
+    #[tokio::test]
+    async fn a_plus_minus_sign_is_a_relative_prefix_like_the_server_grammar_has_it() {
+        let gw = near_library();
+        let (status, body) = match_json(&gw, "key=%C2%B11&near=sha256:a").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["resolved"]["key"], "8A+-1");
+        let (status, _) = match_json(&gw, "key=%C2%B11").await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "relative, so it needs near"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_relative_filter_without_near_is_400_and_never_reaches_the_library() {
+        let gw = near_library();
+        for qs in [
+            "bpm=%2B-5",
+            "key=%2B-1",
+            "bpm=-5&key=%2B-1",
+            "q=x&bpm=%2B-5",
+        ] {
+            let (status, body) = match_json(&gw, qs).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{qs}");
+            assert!(body["error"].as_str().unwrap().contains("near"), "{qs}");
+        }
+        assert!(gw.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn more_than_two_near_hashes_or_a_blank_one_is_400() {
+        let gw = near_library();
+        for qs in [
+            "bpm=%2B-5&near=sha256:a,sha256:b,sha256:bare",
+            "bpm=%2B-5&near=sha256:a,,sha256:b",
+            "bpm=%2B-5&near=sha256:a,",
+        ] {
+            let (status, body) = match_json(&gw, qs).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{qs}");
+            assert!(body["error"].is_string(), "{qs}");
+        }
+        assert!(gw.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_bad_centreless_value_is_400() {
+        let gw = near_library();
+        for qs in [
+            "bpm=%2B-x&near=",
+            "key=%2B-1%25&near=",
+            "key=%2B-1%26%2B-1&near=",
+        ] {
+            let (status, _) = match_json(&gw, qs).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{qs}");
+        }
+        assert!(gw.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unknown_neighbour_counts_as_one_with_neither_and_is_reported() {
+        let gw = near_library();
+        let (status, body) = match_json(&gw, "bpm=%2B-5&key=%2B-1&near=sha256:a,sha256:nope").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body["resolved"],
+            json!({
+                "bpm": null,
+                "key": null,
+                "dropped": [
+                    {"dimension": "bpm", "reason": "no_bpm", "track": "sha256:nope"},
+                    {"dimension": "key", "reason": "no_key", "track": "sha256:nope"},
+                ],
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_neighbour_lacking_one_value_drops_only_that_dimension() {
+        let gw = near_library();
+        let (_, body) = match_json(&gw, "bpm=%2B-5&key=%2B-1&near=sha256:bare").await;
+        assert_eq!(body["resolved"]["bpm"], json!(null));
+        assert_eq!(
+            body["resolved"]["dropped"][0],
+            json!({"dimension": "bpm", "reason": "no_bpm", "track": "sha256:bare"})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failing_neighbour_read_is_an_error_never_a_200() {
+        let gw = FakeGateway::start(|_| {
+            library_ok(LibraryResponse::Error(ProtocolError::Internal {
+                message: "disk".into(),
+            }))
+        });
+        let (status, body) = match_json(&gw, "bpm=%2B-5&near=sha256:a").await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(body["error"].is_string());
+    }
+
+    #[tokio::test]
+    async fn near_beside_only_absolute_filters_resolves_to_nothing_and_reads_nothing() {
+        let gw = near_library();
+        let (status, body) = match_json(&gw, "bpm=120..130&near=sha256:a").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body["resolved"],
+            json!({"bpm": null, "key": null, "dropped": []})
+        );
+        assert_eq!(get_tracks(&gw), 0);
+    }
+
+    #[tokio::test]
+    async fn without_near_there_is_no_resolved() {
+        let gw = near_library();
+        let (_, body) = match_json(&gw, "bpm=120..130").await;
+        assert!(body.get("resolved").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_resolved_search_returns_what_the_equivalent_absolute_query_does() {
+        let gw = near_library();
+        let (_, relative) = match_json(&gw, "bpm=%2B-5&key=%2B-1&near=sha256:a,sha256:b").await;
+        let absolute_qs = format!("bpm={}&key={}", "126.505%2B-5", "8A%2B-1%269A%2B-1");
+        let (status, absolute) = match_json(&gw, &absolute_qs).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(relative["tracks"], absolute["tracks"]);
+        // The absolute form is the one the relative one is sent to the library as.
+        let searches: Vec<_> = gw
+            .requests()
+            .into_iter()
+            .filter_map(|r| match r {
+                GatewayRequest::Library {
+                    request: LibraryRequest::Search { query },
+                } => Some(serde_json::to_value(query).unwrap()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(searches.len(), 2);
+        assert_eq!(searches[0], searches[1]);
+    }
+
+    #[tokio::test]
+    async fn a_relative_text_search_still_filters_the_playlists_and_text() {
+        let gw = FakeGateway::start(|req| match req {
+            GatewayRequest::Library {
+                request: LibraryRequest::GetTrack { hash },
+            } => library_ok(LibraryResponse::Track(Box::new(neighbour(
+                hash.as_str(),
+                Some(12800),
+                None,
+            )))),
+            GatewayRequest::Library {
+                request: LibraryRequest::Search { query },
+            } => library_ok(LibraryResponse::SearchResults(
+                match (query.any_text.is_some(), query.bpm.is_some()) {
+                    (true, true) => vec![bare("sha256:both")],
+                    (false, true) => vec![bare("sha256:both"), bare("sha256:tempo")],
+                    _ => vec![],
+                },
+            )),
+            GatewayRequest::Library {
+                request: LibraryRequest::PlaylistSearch { .. },
+            } => library_ok(LibraryResponse::PlaylistNames(vec![])),
+            other => GatewayResponse::Error {
+                message: format!("unexpected {other:?}"),
+            },
+        });
+        let (status, body) = match_json(&gw, "q=x&bpm=%2B-5&near=sha256:a").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["tracks"], json!(["sha256:both"]));
+        assert_eq!(
+            body["filter_tracks"],
+            json!(["sha256:both", "sha256:tempo"])
+        );
+        assert_eq!(body["resolved"]["bpm"], "128+-5");
+    }
+
+    /// The `resolved` answers the browser's chip tests read (tests-js/fixtures/resolved_responses.json)
+    /// are what this server can say: the shape of `ApiResolved`, windows and key queries the
+    /// grammar reads, and only the reasons it gives.
+    #[test]
+    fn the_resolved_fixture_the_browser_reads_is_what_the_server_can_say() {
+        let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../tests-js/fixtures/resolved_responses.json"
+        ))
+        .unwrap();
+        let mut resolved_seen = 0;
+        for case in cases {
+            let resolved = &case["resolved"];
+            if resolved.is_null() {
+                continue; // before the answer
+            }
+            resolved_seen += 1;
+            assert_eq!(
+                keys(resolved),
+                ["bpm", "dropped", "key"],
+                "{}",
+                case["name"]
+            );
+            if let Some(bpm) = resolved["bpm"].as_str() {
+                library_search::parse_bpm_query(bpm).unwrap_or_else(|e| panic!("{bpm}: {e}"));
+            }
+            if let Some(key) = resolved["key"].as_str() {
+                library_search::parse_key_query(key).unwrap_or_else(|e| panic!("{key}: {e}"));
+            }
+            for d in resolved["dropped"].as_array().unwrap() {
+                assert_eq!(keys(d), ["dimension", "reason", "track"], "{d}");
+                assert!(["bpm", "key"].contains(&d["dimension"].as_str().unwrap()));
+                assert!(["no_bpm", "no_key", "no_reference_tracks"]
+                    .contains(&d["reason"].as_str().unwrap()));
+            }
+        }
+        assert!(resolved_seen > 5);
     }
 
     #[tokio::test]

@@ -1,0 +1,145 @@
+[
+  {
+    "name": "two neighbours, both dimensions resolved",
+    "filters": { "bmode": "cursor", "kmode": "cursor", "bt": "5", "bu": "bpm", "steps": 1, "shape": "straight", "jump": false },
+    "sides": { "before": "sha256:a", "after": "sha256:b" },
+    "resolved": { "bpm": "126.505+-5", "key": "8A+-1&9A+-1", "dropped": [] },
+    "chips": [
+      { "dimension": "bpm", "text": "126.505 ±5 BPM", "dropped": false },
+      { "dimension": "key", "text": "8A ±1 & 9A ±1", "dropped": false }
+    ],
+    "hint": "No tracks mix with both 8A and 9A at ±1 and match your other filters; widen the key reach or loosen a filter."
+  },
+  {
+    "name": "the key alone: the reach is the thing to widen",
+    "filters": { "bmode": "fixed", "kmode": "cursor", "bt": "5", "bu": "bpm", "steps": 1, "shape": "straight", "jump": false },
+    "sides": { "before": "sha256:a", "after": "sha256:b" },
+    "resolved": { "bpm": null, "key": "8A+-1&9A+-1", "dropped": [] },
+    "chips": [{ "dimension": "key", "text": "8A ±1 & 9A ±1", "dropped": false }],
+    "hint": "No tracks mix with both 8A and 9A at ±1; widen the key reach."
+  },
+  {
+    "name": "steps off: the key itself, as the server writes it without a reach",
+    "filters": { "bmode": "fixed", "kmode": "cursor", "bt": "5", "bu": "bpm", "steps": 0, "shape": "straight", "jump": false },
+    "sides": { "before": "sha256:a", "after": null },
+    "resolved": { "bpm": null, "key": "8A", "dropped": [] },
+    "chips": [{ "dimension": "key", "text": "8A exact key", "dropped": false }],
+    "hint": "No tracks mix with 8A at exact key; widen the key reach."
+  },
+  {
+    "name": "steps off, two different keys",
+    "filters": { "bmode": "fixed", "kmode": "cursor", "bt": "5", "bu": "bpm", "steps": 0, "shape": "straight", "jump": false },
+    "sides": { "before": "sha256:a", "after": "sha256:b" },
+    "resolved": { "bpm": null, "key": "8A&9A", "dropped": [] },
+    "chips": [{ "dimension": "key", "text": "8A exact key & 9A exact key", "dropped": false }],
+    "hint": "No tracks mix with both 8A and 9A at exact key; widen the key reach."
+  },
+  {
+    "name": "steps off with the power jump",
+    "filters": { "bmode": "fixed", "kmode": "cursor", "bt": "5", "bu": "bpm", "steps": 0, "shape": "straight", "jump": true },
+    "sides": { "before": "sha256:a", "after": null },
+    "resolved": { "bpm": null, "key": "8A,+7", "dropped": [] },
+    "chips": [{ "dimension": "key", "text": "8A +jump", "dropped": false }],
+    "hint": "No tracks mix with 8A at +jump; widen the key reach."
+  },
+  {
+    "name": "one neighbour, a percent tolerance shows as the absolute window",
+    "filters": { "bmode": "cursor", "kmode": "cursor", "bt": "2", "bu": "%", "steps": 1, "shape": "straight", "jump": false },
+    "sides": { "before": "sha256:a", "after": null },
+    "resolved": { "bpm": "126+-2.52", "key": "8A+-1", "dropped": [] },
+    "chips": [
+      { "dimension": "bpm", "text": "126 ±2.52 BPM", "dropped": false },
+      { "dimension": "key", "text": "8A ±1", "dropped": false }
+    ],
+    "hint": "No tracks mix with 8A at ±1 and match your other filters; widen the key reach or loosen a filter."
+  },
+  {
+    "name": "directional windows and the any-path shape with the power jump",
+    "filters": { "bmode": "cursor", "kmode": "cursor", "bt": "3", "bu": "bpm", "steps": 2, "shape": "any", "jump": true },
+    "sides": { "before": "sha256:a", "after": "sha256:b" },
+    "resolved": { "bpm": "128+3", "key": "8A+-2d,+7&3B+-2d,+7", "dropped": [] },
+    "chips": [
+      { "dimension": "bpm", "text": "128 +3 BPM", "dropped": false },
+      { "dimension": "key", "text": "8A ±2 · any path · +jump & 3B ±2 · any path · +jump", "dropped": false }
+    ],
+    "hint": "No tracks mix with both 8A and 3B at ±2 · any path · +jump and match your other filters; widen the key reach or loosen a filter."
+  },
+  {
+    "name": "a downward window",
+    "filters": { "bmode": "cursor", "kmode": "fixed", "bt": "3", "bu": "bpm", "steps": 0, "shape": "straight", "jump": false },
+    "sides": { "before": "sha256:a", "after": "sha256:b" },
+    "resolved": { "bpm": "128-3", "key": null, "dropped": [] },
+    "chips": [{ "dimension": "bpm", "text": "128 −3 BPM", "dropped": false }],
+    "hint": null
+  },
+  {
+    "name": "the track after has neither: both dimensions dropped, and where",
+    "filters": { "bmode": "cursor", "kmode": "cursor", "bt": "5", "bu": "bpm", "steps": 1, "shape": "straight", "jump": false },
+    "sides": { "before": "sha256:a", "after": "sha256:nope" },
+    "resolved": {
+      "bpm": null,
+      "key": null,
+      "dropped": [
+        { "dimension": "bpm", "reason": "no_bpm", "track": "sha256:nope" },
+        { "dimension": "key", "reason": "no_key", "track": "sha256:nope" }
+      ]
+    },
+    "chips": [
+      { "dimension": "bpm", "text": "BPM dropped: no BPM on the track after", "dropped": true },
+      { "dimension": "key", "text": "Key dropped: no key on the track after", "dropped": true }
+    ],
+    "hint": null
+  },
+  {
+    "name": "both neighbours lack a BPM",
+    "filters": { "bmode": "cursor", "kmode": "fixed", "bt": "5", "bu": "bpm", "steps": 0, "shape": "straight", "jump": false },
+    "sides": { "before": "sha256:a", "after": "sha256:b" },
+    "resolved": {
+      "bpm": null,
+      "key": null,
+      "dropped": [
+        { "dimension": "bpm", "reason": "no_bpm", "track": "sha256:a" },
+        { "dimension": "bpm", "reason": "no_bpm", "track": "sha256:b" }
+      ]
+    },
+    "chips": [{ "dimension": "bpm", "text": "BPM dropped: no BPM on the track before and no BPM on the track after", "dropped": true }],
+    "hint": null
+  },
+  {
+    "name": "no neighbours at all",
+    "filters": { "bmode": "cursor", "kmode": "cursor", "bt": "5", "bu": "bpm", "steps": 1, "shape": "straight", "jump": false },
+    "sides": { "before": null, "after": null },
+    "resolved": {
+      "bpm": null,
+      "key": null,
+      "dropped": [
+        { "dimension": "bpm", "reason": "no_reference_tracks", "track": null },
+        { "dimension": "key", "reason": "no_reference_tracks", "track": null }
+      ]
+    },
+    "chips": [
+      { "dimension": "bpm", "text": "BPM dropped: no tracks next to the cursor", "dropped": true },
+      { "dimension": "key", "text": "Key dropped: no tracks next to the cursor", "dropped": true }
+    ],
+    "hint": null
+  },
+  {
+    "name": "before the answer: what was asked for",
+    "filters": { "bmode": "cursor", "kmode": "cursor", "bt": "5", "bu": "bpm", "steps": 1, "shape": "straight", "jump": false },
+    "sides": { "before": "sha256:a", "after": "sha256:b" },
+    "resolved": null,
+    "chips": [
+      { "dimension": "bpm", "text": "Tempo from cursor ±5 BPM", "dropped": false },
+      { "dimension": "key", "text": "Key from cursor ±1", "dropped": false }
+    ],
+    "hint": null
+  },
+  {
+    "name": "fixed filters have no relative chips",
+    "filters": { "bmode": "fixed", "kmode": "fixed", "bc": "128", "bt": "5", "bu": "bpm", "key": "A min", "steps": 1, "shape": "straight", "jump": false },
+    "sides": { "before": "sha256:a", "after": "sha256:b" },
+    "resolved": { "bpm": null, "key": null, "dropped": [] },
+    "chips": [],
+    "hint": null
+  }
+]

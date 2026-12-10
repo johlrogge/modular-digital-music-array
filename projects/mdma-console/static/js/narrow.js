@@ -10,12 +10,15 @@
 // closes). Changing the filters of a view emits "filters" with its key; changing the sort emits
 // "sort"; typing only calls the bar's onChange.
 import { $, $$, h, icon, store, api, emit, on, openMenu, toast, keyText, renderRoute } from "./core.js";
-import { filterGroups, isNarrowedBy, LIKED, markLabel, RANGES, rangeOn, bpmParam, bpmChip, BPM_PRESETS, BPM_DEFAULT_TOLERANCE, migrateBpmRange } from "./logic.js";
+import { filterGroups, isNarrowedBy, LIKED, markLabel, RANGES, rangeOn, bpmParam, bpmChip, BPM_PRESETS, BPM_DEFAULT_TOLERANCE, migrateBpmRange, FROM_CURSOR, bpmFromCursor, keyFromCursor, anyFromCursor, keyReach, reachLabel } from "./logic.js";
+import { relativeParams, relativeChips, cursorSettings, fixedSettings, clearRelative } from "./relativeLogic.js";
 import { failure, reason } from "./errors.js";
 import { lifetime } from "./poll.js";
 
 /** Key of the Library view's narrowing state. */
 export const LIBRARY_KEY = "lib";
+/** Key of the workbench library's narrowing state: the one view whose filters may take their centre from the cursor. */
+export const WORKBENCH_LIB_KEY = "workbench-lib";
 
 /* ============================================================ persistence */
 
@@ -135,16 +138,10 @@ function loadReach(query) {
 // steps: how far round the key wheel mixes well (0 = the key alone), shape "straight" | "any" (any
 // path; only means something from 2 steps), jump: also the power jump (seven steps up).
 // braw: an old open-ended tempo range kept as the string it was sent as, until it is replaced.
-const emptyFilters = () => ({ bc: "", bt: BPM_DEFAULT_TOLERANCE, bu: "bpm", braw: "", emin: "", emax: "", key: "", steps: 0, shape: "straight", jump: false, added: "any", mark: "", unanalysed: false });
-
-/**
- * The key query for a key filter, in the grammar the server's parse_key_query reads ("8A+-2d,+7").
- * Writing it is all the browser does with the grammar: what it includes is the server's to say.
- */
-export function keyReach(note, mode, steps, shape, jump) {
-  const centre = note + (mode === "min" ? "m" : "");
-  return centre + (steps ? "+-" + steps + (shape === "any" ? "d" : "") : "") + (jump ? ",+7" : "");
-}
+// bmode, kmode: "fixed", or "cursor" (the workbench library only): the tempo's centre / the key's centre
+// keys come from the neighbours of the playlist cursor, and bc / key are not used (ADR-062).
+// stepsBumped: switching the key to the cursor raised steps from 0 to 1; switching back undoes it.
+const emptyFilters = () => ({ bmode: "fixed", kmode: "fixed", stepsBumped: false, bc: "", bt: BPM_DEFAULT_TOLERANCE, bu: "bpm", braw: "", emin: "", emax: "", key: "", steps: 0, shape: "straight", jump: false, added: "any", mark: "", unanalysed: false });
 
 /** The key query of filters `f` (their key and reach). */
 const reachOf = (f) => {
@@ -162,15 +159,24 @@ export function filterCount(key) {
   return filterGroups(filtersOf(key));
 }
 
-/** Query string for GET /api/tracks/match: the search text as `q` plus the filters; "" when neither is on. */
-export function matchQuery(f, text = "") {
+/**
+ * Query string for GET /api/tracks/match: the search text as `q` plus the filters; "" when neither is on.
+ * With `near` (the hashes either side of the playlist cursor) the filters that take their centre from the
+ * cursor are written centreless and sent with it (GET /api/library/match, relativeLogic.js); without it
+ * they are not sent.
+ * @param {Record<string, any>} f
+ * @param {string} [text]
+ * @param {string[]} [near]
+ */
+export function matchQuery(f, text = "", near = undefined) {
   const p = new URLSearchParams();
   const q = String(text || "").trim();
   if (q) p.set("q", q);
   const bpm = bpmParam(f);
   if (bpm) p.set("bpm", bpm);
   for (const r of RANGES) if (rangeOn(f, r)) p.set(r.param, (f[r.lo] || r.floor) + ".." + (f[r.hi] || r.ceil));
-  if (f.key) p.set("key", reachOf(f));
+  if (f.key && !keyFromCursor(f)) p.set("key", reachOf(f));
+  if (near) for (const [name, value] of relativeParams(f, near)) p.set(name, value);
   if (f.added !== "any") {
     const days = Number(f.added);
     p.set("added", ">" + new Date(Date.now() - days * 864e5).toISOString().slice(0, 10));
@@ -189,9 +195,11 @@ const TRACKS_MATCH = { path: "/api/tracks/match", parse: (list) => new Set(list)
 const LIBRARY_MATCH = {
   path: "/api/library/match",
   parse: (body) => ({
-    tracks: new Set(body.tracks),
+    tracks: body.tracks ? new Set(body.tracks) : null, // null with `everything`
+    everything: !!body.everything,
     filterTracks: body.filter_tracks ? new Set(body.filter_tracks) : null,
     playlists: body.playlists ? new Set(body.playlists) : null,
+    resolved: body.resolved ?? null, // what the relative filters resolved to: only with `near`
   }),
 };
 
@@ -235,6 +243,19 @@ export function matchSet(text, f) {
 export function matchLibrary(text, f) {
   const qs = matchQuery(f, text);
   return qs ? lookup(LIBRARY_MATCH, qs) : Promise.resolve(null);
+}
+
+/**
+ * The workbench library's lookup: the Set of hashes matching, as matchSet gives it, until a filter takes
+ * its centre from the cursor; then one request to GET /api/library/match with the cursor's neighbours
+ * `near`, answering { tracks, filterTracks, playlists, resolved } (`near` is part of the cache key). Null
+ * when neither text nor filters are on. Rejects when the server could not answer.
+ * @param {string} text
+ * @param {Record<string, any>} f
+ * @param {string[]} near
+ */
+export function matchRelative(text, f, near) {
+  return anyFromCursor(f) ? lookup(LIBRARY_MATCH, matchQuery(f, text, near)) : matchSet(text, f);
 }
 
 /**
@@ -328,8 +349,30 @@ function paintFilters() {
     setValue($("#f-" + lo), draft[lo]);
     setValue($("#f-" + hi), draft[hi]);
   }
+  // Fixed or From cursor for the tempo and the key, in the workbench library only (ADR-062 section 3.8).
+  // From cursor has no centre to type or pick: the neighbours of the cursor give it.
+  const relativeSheet = sheetKey === WORKBENCH_LIB_KEY;
+  const bpmCursor = relativeSheet && bpmFromCursor(draft);
+  const keyCursor = relativeSheet && keyFromCursor(draft);
+  for (const [id, dimension, cursor] of [["#f-bmode", "bpm", bpmCursor], ["#f-kmode", "key", keyCursor]]) {
+    const seg = $(id);
+    seg.hidden = !relativeSheet;
+    seg.querySelectorAll("button").forEach((b) => {
+      const toCursor = b.dataset.mode === FROM_CURSOR;
+      b.setAttribute("aria-pressed", String(toCursor === cursor));
+      b.onclick = () => {
+        // A toggle, not a removal: Fixed keeps the centre typed or picked before.
+        if (toCursor) cursorSettings(draft, dimension);
+        else fixedSettings(draft, dimension);
+        paintFilters();
+      };
+    });
+  }
+  $("#f-bc-field").hidden = $("#f-bc-pm").hidden = bpmCursor;
+  $("#f-bpm-presets").hidden = bpmCursor;
+  $("#f-keys").hidden = keyCursor;
   const kept = $("#f-braw");
-  kept.hidden = !draft.braw;
+  kept.hidden = !draft.braw || bpmCursor;
   $("#f-braw-text").textContent = draft.braw ? "Saved range " + draft.braw + " BPM is still applied. " : "";
   $("#f-braw-replace").onclick = () => ((draft.braw = ""), paintFilters(), $("#f-bc").focus());
   setValue($("#f-bc"), draft.bc);
@@ -341,14 +384,14 @@ function paintFilters() {
   $("#f-jump").checked = draft.jump;
   $$("#f-steps button").forEach((b) => {
     b.setAttribute("aria-pressed", String(Number(b.dataset.steps) === draft.steps));
-    b.onclick = () => ((draft.steps = Number(b.dataset.steps)), paintFilters());
+    b.onclick = () => ((draft.steps = Number(b.dataset.steps)), (draft.stepsBumped = false), paintFilters());
   });
   $$("#f-shape button").forEach((b) => {
     b.disabled = draft.steps < 2; // the shapes are the same keys at one step
     b.setAttribute("aria-pressed", String(b.dataset.shape === draft.shape));
     b.onclick = () => ((draft.shape = b.dataset.shape), paintFilters());
   });
-  const reach = draft.key && (draft.steps || draft.jump) ? reachOf(draft) : null;
+  const reach = draft.key && !keyCursor && (draft.steps || draft.jump) ? reachOf(draft) : null;
   if (reach) loadReach(reach);
   const included = reach && reachMarks.get(reach);
 
@@ -539,23 +582,41 @@ function narrowBar(o) {
   row.appendChild(fb);
 
   const chips = h("div", { class: "chips" });
-  const chip = (label, clear) =>
-    chips.appendChild(
-      h("button", { class: "chip", "aria-pressed": "true", "aria-label": "Remove filter " + label, onclick: () => clearFilter(o.key, clear) }, [
-        label,
-        h("span", { class: "x", "aria-hidden": "true", text: "✕" }),
-      ]),
-    );
+  // Returns what rewrites the chip: its text, and whether the dimension it is about was dropped.
+  const chip = (label, clear) => {
+    const text = h("span", { text: label });
+    const el = h("button", { class: "chip", "aria-pressed": "true", "aria-label": "Remove filter " + label, onclick: () => clearFilter(o.key, clear) }, [
+      text,
+      h("span", { class: "x", "aria-hidden": "true", text: "✕" }),
+    ]);
+    chips.appendChild(el);
+    return (next, dropped = false) => {
+      text.textContent = next;
+      el.setAttribute("aria-label", "Remove filter " + next);
+      el.dataset.dropped = String(dropped);
+    };
+  };
   const f = filtersOf(o.key);
+  // The chips of the filters that take their centre from the cursor say what the server resolved them to
+  // (bar.showResolved), once it has answered; until then what was asked for.
+  const sides = () => (o.relative ? o.relative.sides() : { before: null, after: null });
+  const relative = {};
+  const relativeChip = (dimension, clear) => {
+    const first = relativeChips(f, null, sides()).find((c) => c.dimension === dimension);
+    if (first) relative[dimension] = chip(first.text, clear);
+  };
   const tempo = bpmChip(f);
   if (tempo) chip(tempo, (x) => ((x.bc = ""), (x.bt = BPM_DEFAULT_TOLERANCE), (x.bu = "bpm"), (x.braw = "")));
+  // Removing a relative chip removes the filter: the fixed value kept behind it (the sheet's Fixed) goes too.
+  relativeChip("bpm", (x) => clearRelative(x, "bpm"));
   for (const r of RANGES) {
     if (rangeOn(f, r)) chip(r.pre + (f[r.lo] || "…") + "–" + (f[r.hi] || "…") + r.post, (x) => (x[r.lo] = x[r.hi] = ""));
   }
-  if (f.key) {
+  relativeChip("key", (x) => clearRelative(x, "key"));
+  if (f.key && !keyFromCursor(f)) {
     const { note, mode } = parseKeyFilter(f.key);
-    const reach = (f.steps ? " ±" + f.steps : "") + (f.steps > 1 ? " · " + (f.shape === "any" ? "any path" : "straight") : "") + (f.jump ? " · +jump" : "");
-    chip((keyText(keyFor(note, mode)) || "Key") + reach, (x) => ((x.key = ""), (x.steps = 0), (x.shape = "straight"), (x.jump = false)));
+    const reach = reachLabel(f.steps, f.shape, f.jump);
+    chip((keyText(keyFor(note, mode)) || "Key") + (reach ? " " + reach : ""), (x) => ((x.key = ""), (x.steps = 0), (x.shape = "straight"), (x.jump = false), (x.stepsBumped = false)));
   }
   if (f.added !== "any") {
     const a = ADDED.find((x) => x[0] === f.added);
@@ -565,6 +626,10 @@ function narrowBar(o) {
   if (f.unanalysed) chip("Unanalysed", (x) => (x.unanalysed = false));
   const bar = h("div", { class: "nb" }, [row, chips]);
   if (o.hint) bar.appendChild(h("div", { class: "hint", text: o.hint }));
+  /** Say what the relative filters resolved to (the `resolved` of an answer; null for none). */
+  bar.showResolved = (resolved) => {
+    for (const c of relativeChips(f, resolved, sides())) if (relative[c.dimension]) relative[c.dimension](c.text, c.dropped);
+  };
   bar.focusInput = () => input.focus();
   bar.dispose = () => clearTimeout(timer); // call from the view's cleanup: no stray search after leaving
   return bar;
@@ -587,7 +652,13 @@ export const FILTERS_EMPTY_NOTE = ["Nothing matches these filters", "Try a wider
  * bar is built (see claimNarrowing). o.placeholder, o.hint: as for narrowBar; each may be a function, evaluated
  * whenever the bar is rebuilt. o.sort: boolean, true shows the Sort button and makes the view
  * follow the global sort; a view that keeps its own order leaves it off and never refreshes on
- * a sort change. o.fetch(text, f): Promise of the server's answer for the view's text and
+ * a sort change. o.relative: { sides() -> { before, after } } for a view whose filters may take their
+ * centre from the playlist cursor: the chips of those say what the server resolved them to
+ * (the `resolved` of an answer, also one that says `everything`), and refreshSoon(opts) is refresh,
+ * debounced (the cursor moved). With { keep: true } the bar and its text field are left alone (only the
+ * relative chips are rewritten from the answer) and render keeps scroll and the rows already drawn;
+ * a burst of calls asks once, with the last opts.
+ * o.fetch(text, f): Promise of the server's answer for the view's text and
  * filters (null when nothing is narrowed). o.render(state, ctx): draw the rows, where `state` is
  *   { kind: "all" }               nothing is narrowed: show everything;
  *   { kind: "matched", data }     the server's answer, as fetch parsed it;
@@ -639,6 +710,7 @@ export function narrowedView(o) {
         placeholder: val(o.placeholder),
         sort: o.sort,
         hint: val(o.hint),
+        relative: o.relative,
         onChange: () => refresh(),
       });
       el.appendChild(barEl);
@@ -650,11 +722,14 @@ export function narrowedView(o) {
     let state;
     try {
       const data = await o.fetch(text, f);
-      state = data === null || data === undefined ? { kind: "all" } : { kind: "matched", data };
+      // An answer that says `everything` (every relative filter dropped, nothing else on) narrows
+      // nothing: it is "all", but still carries the `resolved` the chips are drawn from.
+      state = data === null || data === undefined ? { kind: "all" } : data.everything ? { kind: "all", resolved: data.resolved } : { kind: "matched", data };
     } catch (e) {
       state = { kind: "failed", error: e };
     }
     if (life.gone || !fresh()) return;
+    if (barEl) barEl.showResolved((state.kind === "matched" ? state.data.resolved : state.kind === "all" ? state.resolved : null) ?? null);
     if (state.kind === "failed") {
       const qs = matchQuery(f, text);
       if (toastedFor !== qs) {
@@ -667,9 +742,17 @@ export function narrowedView(o) {
     o.render(state, ctx);
   }
 
+  // The same debounce as typing: a burst (the cursor stepping through rows, a run of edits) asks once.
+  let soonTimer;
+  function refreshSoon(opts) {
+    clearTimeout(soonTimer);
+    soonTimer = setTimeout(() => refresh(opts), 120);
+  }
+
   life.onEnd(on("filters", (key) => key === o.key && refresh({ bar: true })));
   if (o.sort) life.onEnd(on("sort", () => refresh({ bar: true })));
   life.onEnd(() => barEl && barEl.dispose());
+  life.onEnd(() => clearTimeout(soonTimer));
 
-  return { el, refresh, focus: () => barEl && barEl.focusInput(), dispose: life.end };
+  return { el, refresh, refreshSoon, focus: () => barEl && barEl.focusInput(), dispose: life.end };
 }

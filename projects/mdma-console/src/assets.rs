@@ -238,6 +238,11 @@ const ASSETS: &[Asset] = &[
         body: include_str!("../static/js/cursorLogic.js"),
     },
     Asset {
+        path: "js/relativeLogic.js",
+        content_type: JS,
+        body: include_str!("../static/js/relativeLogic.js"),
+    },
+    Asset {
         path: "js/navLogic.js",
         content_type: JS,
         body: include_str!("../static/js/navLogic.js"),
