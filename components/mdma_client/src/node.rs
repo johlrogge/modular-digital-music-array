@@ -16,7 +16,8 @@ use library_ipc_client::ClientError;
 use nng_transport::NngClientError;
 use node_discovery::{NodeSpec, RemoteTarget, ResolveError, Target};
 
-use crate::error::{connect_failure, connect_failure_text};
+use crate::error::{connect_failure, connect_failure_text, newer_node_text};
+use crate::version::NodeAge;
 use crate::{source_label, ClientEnv, LibraryBackend, PlaybackBackend, SourceClient};
 
 pub use crate::env::NODE_ENV;
@@ -220,6 +221,8 @@ enum Reach {
     Failed(Failure<String>),
 }
 
+type AnswerHook = Box<dyn FnOnce(&Node) + Send>;
+
 pub struct Node {
     needed_by: NeededBy,
     options: NodeOptions,
@@ -228,6 +231,8 @@ pub struct Node {
     effects: NodeEffects,
     resolution: Mutex<Resolution>,
     reach: Mutex<Reach>,
+    /// Runs once when the node's answer is first stored (see [`Node::on_first_answer`]).
+    on_answer: Mutex<Option<AnswerHook>>,
     // Each connection is made on first use and kept after the first success. A
     // failure is not kept. Handing out a connection hands out a clone that
     // shares the cached socket, which serialises requests. On a remote node the
@@ -305,6 +310,7 @@ impl Node {
             effects: NodeEffects::real(),
             resolution: Mutex::new(Resolution::default()),
             reach: Mutex::new(Reach::Untried),
+            on_answer: Mutex::new(None),
             library: Mutex::new(None),
             playback: Mutex::new(None),
             gateway_client: Mutex::new(None),
@@ -402,10 +408,15 @@ impl Node {
         ) {
             Ok(resolved) => {
                 resolution.failure = None;
+                let answered = resolved.answer.is_some();
                 if let Some(answer) = resolved.answer {
                     *locked(&self.reach) = Reach::Reached(answer);
                 }
-                Ok(self.target.get_or_init(|| resolved.target))
+                let target = self.target.get_or_init(|| resolved.target);
+                if answered {
+                    self.announce_answer();
+                }
+                Ok(target)
             }
             Err(NodeError::Resolve(error)) => {
                 resolution.failure = Some(Failure {
@@ -480,6 +491,8 @@ impl Node {
         match (self.effects.probe)(remote) {
             Ok(answer) => {
                 *reach = Reach::Reached(answer);
+                drop(reach);
+                self.announce_answer();
                 Ok(())
             }
             Err(text) => {
@@ -575,6 +588,46 @@ impl Node {
             Reach::Reached(answer) => Some(answer.clone()),
             Reach::Untried | Reach::Failed(_) => None,
         }
+    }
+
+    /// Have `hook` run once, right after the node's answer to "who are you" is
+    /// stored (so [`Node::identity`], [`Node::age`] and [`Node::newer_node_line`] can
+    /// be asked). However often the node is asked for, it runs at most once. It must
+    /// not call back into methods that connect.
+    pub fn on_first_answer(&self, hook: impl FnOnce(&Node) + Send + 'static) {
+        *locked(&self.on_answer) = Some(Box::new(hook));
+    }
+
+    /// Run the hook of [`Node::on_first_answer`], if there is one left. Called with
+    /// no lock held.
+    fn announce_answer(&self) {
+        let hook = locked(&self.on_answer).take();
+        if let Some(hook) = hook {
+            hook(self);
+        }
+    }
+
+    /// How the node's version compares with `own`, from the answer to "who are you"
+    /// that the node has given already (no new round trip): `Unknown` until it has
+    /// answered with a version.
+    pub fn age(&self, own: &str) -> NodeAge {
+        match self.identity() {
+            Some(Answer::Identity(identity)) => NodeAge::of(&identity.version, own),
+            _ => NodeAge::Unknown,
+        }
+    }
+
+    /// The line that says the node is newer than the client (`client` names the
+    /// program, `own` is its version), when it is known to be. For the caller to show
+    /// once, wherever its output for the user goes.
+    pub fn newer_node_line(&self, client: &str, own: &str) -> Option<String> {
+        let NodeAge::Newer(version) = self.age(own) else {
+            return None;
+        };
+        let Some(Target::Remote(remote)) = self.target.get() else {
+            return None;
+        };
+        Some(newer_node_text(client, &remote.host, version, own))
     }
 
     /// Host and IP of the resolved node, for tools that are not NNG (scp, HTTP).
@@ -824,6 +877,87 @@ mod tests {
         node.gateway().unwrap();
         assert_eq!(fake.probes(), 0);
         assert_eq!(node.identity(), Some(answer));
+    }
+
+    /// A remote node whose probe answers with `version`.
+    fn node_saying(version: &'static str) -> Node {
+        let (mut effects, _) = Fake::effects(None);
+        effects.probe = Box::new(move |_| {
+            Ok(Answer::Identity(NodeIdentity {
+                version: version.to_string(),
+                ..identity_fields()
+            }))
+        });
+        let node = Node::with_target(
+            NodeOptions::default(),
+            remote(Ipv4Addr::new(192, 168, 0, 9)),
+        )
+        .with_effects(effects);
+        node.gateway().unwrap();
+        node
+    }
+
+    #[test]
+    fn a_newer_node_gets_the_line_from_the_answer_it_already_gave() {
+        let node = node_saying("0.60.0");
+        assert_eq!(
+            node.newer_node_line("CLI", "0.59.2").as_deref(),
+            Some("node mdma-909.local is 0.60.0, this CLI is 0.59.2 — run `mdma self-update`")
+        );
+    }
+
+    #[test]
+    fn the_answer_hook_runs_once_however_often_the_node_is_asked() {
+        let (mut effects, _) = Fake::effects(None);
+        effects.probe = Box::new(|_| {
+            Ok(Answer::Identity(NodeIdentity {
+                version: "0.60.0".to_string(),
+                ..identity_fields()
+            }))
+        });
+        let node = Node::with_target(
+            NodeOptions::default(),
+            remote(Ipv4Addr::new(192, 168, 0, 9)),
+        )
+        .with_effects(effects);
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&lines);
+        node.on_first_answer(move |node| {
+            seen.lock()
+                .unwrap()
+                .push(node.newer_node_line("CLI", "0.59.2"));
+        });
+        assert!(
+            lines.lock().unwrap().is_empty(),
+            "nothing before the node is asked"
+        );
+        for _ in 0..3 {
+            node.gateway().unwrap();
+        }
+        assert_eq!(
+            *lines.lock().unwrap(),
+            vec![Some(
+                "node mdma-909.local is 0.60.0, this CLI is 0.59.2 — run `mdma self-update`"
+                    .to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_node_that_is_not_newer_gets_no_line() {
+        for version in ["0.59.2", "0.59.1", "0.9.0"] {
+            assert_eq!(node_saying(version).newer_node_line("CLI", "0.59.2"), None);
+        }
+    }
+
+    #[test]
+    fn a_node_that_has_not_answered_is_of_unknown_age() {
+        let (node, _) = remote_node("mdma", None);
+        assert_eq!(node.age("0.59.2"), NodeAge::Unknown);
+        assert_eq!(node.newer_node_line("CLI", "0.59.2"), None);
+        let (node, _) = remote_node("mdma", None);
+        node.gateway().unwrap();
+        assert_eq!(node.age("0.59.2"), NodeAge::Unknown, "it said nothing");
     }
 
     fn identity_fields() -> NodeIdentity {
