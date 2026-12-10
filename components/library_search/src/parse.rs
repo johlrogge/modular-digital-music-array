@@ -1,6 +1,7 @@
 use crate::query::{
     BpmQuery, BpmTolerance, DatePrecision, DateQuery, DurationQuery, DurationUnit, EnergyQuery,
-    KeyQuery, Micros, NumericQuery, Reach, Shape, StringQuery, ToleranceDirection, ToleranceUnit,
+    KeyQuery, KeyReach, KeyTerm, KeyTerms, Micros, NumericQuery, Reach, Shape, StringQuery,
+    ToleranceDirection, ToleranceUnit,
 };
 use chrono::NaiveDate;
 use music_primitives::{EnergyLevel, TrackRole};
@@ -20,6 +21,10 @@ pub enum ParseError {
     InvalidDuration(String),
     #[error("invalid key query '{0}': expected a key (8B, 1m, Am, C# major), steps (8A+-2, 8A+2, 8A-1; add d for any path: 8A+-2d; extra moves: 8A+-1,+7) or a span (6A..10B)")]
     InvalidKey(String),
+    #[error("invalid relative key reach '{0}': expected steps without a centre (+-1, +-2d, +1, -1; extra moves: +-1,+7)")]
+    InvalidKeyReach(String),
+    #[error("invalid relative bpm '{0}': expected a tolerance without a centre (+-5, +5, -5, +-2%, +2%, -2%)")]
+    InvalidRelativeBpm(String),
     #[error("key query '{0}': the `~` suffix is gone; use steps like `8A+-2` (round the wheel, or the relative key; `8A+-2d` for any path) or a span like `6A..10B`")]
     KeyTilde(String),
     #[error("invalid date query '{0}'")]
@@ -45,6 +50,12 @@ impl ParseError {
             }
             Self::InvalidKey(_) => {
                 "expected a key (`8B`, `1m`, `Am`, `C# major`), steps (`8A+-2`, `8A+2`, `8A-1`; add `d` for any path: `8A+-2d`; extra moves: `8A+-1,+7`) or a span (`6A..10B`)"
+            }
+            Self::InvalidKeyReach(_) => {
+                "expected steps without a centre (`+-1`, `+-2d`, `+1`, `-1`; extra moves: `+-1,+7`)"
+            }
+            Self::InvalidRelativeBpm(_) => {
+                "expected a tolerance without a centre (`+-5`, `+5`, `-5`, `+-2%`, `+2%`, `-2%`)"
             }
             Self::KeyTilde(_) => {
                 "the `~` suffix is gone; use steps like `8A+-2` (round the wheel, or the relative key; `8A+-2d` for any path) or a span like `6A..10B`"
@@ -78,6 +89,8 @@ from_str_query!(BpmQuery, parse_bpm_query);
 from_str_query!(EnergyQuery, parse_energy_query);
 from_str_query!(DurationQuery, parse_duration_query);
 from_str_query!(KeyQuery, parse_key_query);
+from_str_query!(KeyReach, parse_key_reach);
+from_str_query!(BpmTolerance, parse_relative_bpm);
 from_str_query!(DateQuery, parse_date_query);
 
 /// Lets `KeyQuery` serialise as its string form (`#[serde(try_from = "String")]`).
@@ -203,6 +216,11 @@ fn parse_micros(s: &str) -> Option<Micros> {
         .map(Micros)
 }
 
+/// A percent tolerance amount: a plain decimal of at most 100.
+fn parse_percent(s: &str) -> Option<Micros> {
+    parse_micros(s).filter(|m| m.0 <= 100_000_000)
+}
+
 /// Parse a BPM query: every [`parse_numeric_query`] format, plus a percent tolerance
 /// around the centre, resolved to an absolute tolerance (percent is BPM-only; year and
 /// energy keep rejecting it).
@@ -226,7 +244,7 @@ pub fn parse_bpm_query(s: &str) -> Result<BpmQuery, ParseError> {
         return Err(reject());
     };
     let tolerance = BpmTolerance {
-        amount: parse_micros(amount_s).ok_or_else(reject)?,
+        amount: parse_percent(amount_s).ok_or_else(reject)?,
         unit: ToleranceUnit::Percent,
         direction,
     };
@@ -359,42 +377,70 @@ fn parse_duration_parts(s: &str) -> Result<(u32, Option<DurationUnit>), ParseErr
 /// - `"8A+-1,+7"` → plus exact moves from the centre, keeping the letter (`,+7`
 ///   adds 3A); only after a steps term
 /// - `"6A..10B"` → numbers 6 to 10 clockwise, letters A or B
+/// - `"8A+-1&9A+-1"` → every operand must match: two or more steps or span terms
+///   joined by `&` (no nesting)
 ///
 /// The old `~` suffix is rejected with a pointer to the new syntax.
 pub fn parse_key_query(s: &str) -> Result<KeyQuery, ParseError> {
     let s = s.trim();
-    let invalid = || ParseError::InvalidKey(s.to_string());
-
     if s.contains('~') {
         return Err(ParseError::KeyTilde(s.to_string()));
     }
+    let invalid = || ParseError::InvalidKey(s.to_string());
+    if !s.contains('&') {
+        return parse_key_term(s).map(KeyQuery::from);
+    }
+    // `a&b`: every operand a Steps or Span, at least two, never nested.
+    let terms = s
+        .split('&')
+        .map(|operand| parse_key_term(operand.trim()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| invalid())?;
+    KeyTerms::from_vec(terms)
+        .map(KeyQuery::All)
+        .ok_or_else(invalid)
+}
 
+/// One `Steps` or `Span` (no `&`).
+fn parse_key_term(s: &str) -> Result<KeyTerm, ParseError> {
+    let invalid = || ParseError::InvalidKey(s.to_string());
+
+    if let Some((from, rest)) = s.split_once("..") {
+        // A span takes no extra moves.
+        if rest.contains(',') {
+            return Err(invalid());
+        }
+        let from = from.parse().map_err(|_| invalid())?;
+        let to = rest.parse().map_err(|_| invalid())?;
+        return Ok(KeyTerm::Span { from, to });
+    }
+
+    let at = s.find(['+', '-', '±', ',']).unwrap_or(s.len());
+    let (base, rest) = s.split_at(at);
+    let centre = base.parse().map_err(|_| invalid())?;
+    let reach = parse_reach(rest).ok_or_else(invalid)?;
+    Ok(reach.term(centre))
+}
+
+/// A reach as written after a centre: `+-2d,+7`, `,+7`, or nothing (the exact key).
+fn parse_reach(s: &str) -> Option<KeyReach> {
     let (term, extra_moves) = match s.split_once(',') {
         Some((term, rest)) => (term, Some(rest)),
         None => (s, None),
     };
-
-    if let Some((from, to)) = term.split_once("..") {
-        if extra_moves.is_some() {
-            return Err(invalid());
-        }
-        let from = from.parse().map_err(|_| invalid())?;
-        let to = to.parse().map_err(|_| invalid())?;
-        return Ok(KeyQuery::Span { from, to });
-    }
 
     // Each extra move is a signed wheel offset: digits only, like the steps.
     let jumps = extra_moves
         .into_iter()
         .flat_map(|rest| rest.split(','))
         .map(|m| {
-            let digits = m.strip_prefix(['+', '-']).ok_or_else(invalid)?;
+            let digits = m.strip_prefix(['+', '-'])?;
             if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(invalid());
+                return None;
             }
-            m.parse::<i8>().map_err(|_| invalid())
+            m.parse::<i8>().ok()
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Option<Vec<_>>>()?;
     // `,+7,+7` says one thing once.
     let jumps = jumps.into_iter().fold(Vec::new(), |mut seen, j| {
         if !seen.contains(&j) {
@@ -411,38 +457,70 @@ pub fn parse_key_query(s: &str) -> Result<KeyQuery, ParseError> {
         ("+", Reach::Up),
         ("-", Reach::Down),
     ];
-    let (base, reach, shape) = match term.find(['+', '-', '±']) {
-        Some(at) => {
-            let (base, op_and_steps) = term.split_at(at);
-            let (steps, reach) = STEP_OPERATORS
-                .iter()
-                .find_map(|(op, reach)| op_and_steps.strip_prefix(op).map(|steps| (steps, reach)))
-                .ok_or_else(invalid)?;
-            let (steps, any_path) = match steps.strip_suffix('d') {
-                Some(steps) => (steps, true),
-                None => (steps, false),
-            };
-            // Digits only: `u8::from_str` would accept a second sign (`8A-+1`).
-            if !steps.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(invalid());
-            }
-            let steps: u8 = steps.parse().map_err(|_| invalid())?;
-            // At 0 steps there is no path to take: the exact key, written without a `d`.
-            let shape = if any_path && steps > 0 {
-                Shape::AnyPath
-            } else {
-                Shape::Straight
-            };
-            (base, reach(steps), shape)
+    let (reach, shape) = if term.is_empty() {
+        (Reach::Both(0), Shape::Straight)
+    } else {
+        let (steps, reach) = STEP_OPERATORS
+            .iter()
+            .find_map(|(op, reach)| term.strip_prefix(op).map(|steps| (steps, reach)))?;
+        let (steps, any_path) = match steps.strip_suffix('d') {
+            Some(steps) => (steps, true),
+            None => (steps, false),
+        };
+        // Digits only: `u8::from_str` would accept a second sign (`8A-+1`).
+        if steps.is_empty() || !steps.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
         }
-        None => (term, Reach::Both(0), Shape::Straight),
+        let steps: u8 = steps.parse().ok()?;
+        // At 0 steps there is no path to take: the exact key, written without a `d`.
+        let shape = if any_path && steps > 0 {
+            Shape::AnyPath
+        } else {
+            Shape::Straight
+        };
+        (reach(steps), shape)
     };
-    let centre = base.parse().map_err(|_| invalid())?;
-    Ok(KeyQuery::Steps {
-        centre,
+    Some(KeyReach {
         reach,
         shape,
         jumps,
+    })
+}
+
+/// Parse a centreless key reach, as the browser writes a relative key filter: the
+/// steps, shape and jumps of [`parse_key_query`] without the centre (`+-1`, `+-2d`,
+/// `+-1,+7`; `+-0` is the exact key). A centre, a span, `&` and a bare `,+7` are errors.
+pub fn parse_key_reach(s: &str) -> Result<KeyReach, ParseError> {
+    let s = s.trim();
+    if !s.starts_with(['+', '-', '±']) {
+        return Err(ParseError::InvalidKeyReach(s.to_string()));
+    }
+    parse_reach(s).ok_or_else(|| ParseError::InvalidKeyReach(s.to_string()))
+}
+
+/// Parse a centreless BPM tolerance, as the browser writes a relative BPM filter:
+/// `+-5`, `+5`, `-5` in bpm, or `+-2%`, `+2%`, `-2%` in percent (of the centre it
+/// later gets, see [`BpmTolerance::around`]). A centre in front is an error.
+pub fn parse_relative_bpm(s: &str) -> Result<BpmTolerance, ParseError> {
+    let s = s.trim();
+    let reject = || ParseError::InvalidRelativeBpm(s.to_string());
+    let (direction, rest) = if let Some(rest) = s.strip_prefix("+-") {
+        (ToleranceDirection::Both, rest)
+    } else if let Some(rest) = s.strip_prefix('+') {
+        (ToleranceDirection::Up, rest)
+    } else if let Some(rest) = s.strip_prefix('-') {
+        (ToleranceDirection::Down, rest)
+    } else {
+        return Err(reject());
+    };
+    let (amount, unit) = match rest.strip_suffix('%') {
+        Some(amount) => (parse_percent(amount), ToleranceUnit::Percent),
+        None => (parse_micros(rest), ToleranceUnit::Bpm),
+    };
+    Ok(BpmTolerance {
+        amount: amount.ok_or_else(reject)?,
+        unit,
+        direction,
     })
 }
 
@@ -560,7 +638,10 @@ mod tests {
         assert!(matches!(
             "8B".parse::<KeyQuery>(),
             Ok(KeyQuery::Steps {
-                reach: Reach::Both(0),
+                reach: KeyReach {
+                    reach: Reach::Both(0),
+                    ..
+                },
                 ..
             })
         ));
@@ -1149,16 +1230,15 @@ mod tests {
         use super::*;
         use proptest::prelude::*;
 
-        /// Any steps query in the shape the parser produces: no `d` at 0 steps, jumps once each.
-        fn steps_query() -> impl Strategy<Value = KeyQuery> {
+        /// Any reach in the shape the parser produces: no `d` at 0 steps, jumps once each.
+        fn reach_strategy() -> impl Strategy<Value = KeyReach> {
             (
-                0usize..24,
                 0u8..=12,
                 0u8..3,
                 any::<bool>(),
                 proptest::collection::vec(-12i8..=12, 0..4),
             )
-                .prop_map(|(centre, n, direction, any_path, moves)| {
+                .prop_map(|(n, direction, any_path, moves)| {
                     let reach = match direction {
                         0 => Reach::Both(n),
                         1 => Reach::Up(n),
@@ -1170,8 +1250,7 @@ mod tests {
                             jumps.push(j);
                         }
                     }
-                    KeyQuery::Steps {
-                        centre: music_primitives::Key::camelot_wheel().nth(centre).unwrap(),
+                    KeyReach {
                         reach,
                         shape: if any_path && n > 0 {
                             Shape::AnyPath
@@ -1181,6 +1260,43 @@ mod tests {
                         jumps,
                     }
                 })
+        }
+
+        fn any_key() -> impl Strategy<Value = music_primitives::Key> {
+            (0usize..24).prop_map(|i| music_primitives::Key::camelot_wheel().nth(i).unwrap())
+        }
+
+        fn steps_term() -> impl Strategy<Value = KeyTerm> {
+            (reach_strategy(), any_key()).prop_map(|(r, c)| r.term(c))
+        }
+
+        fn steps_query() -> impl Strategy<Value = KeyQuery> {
+            steps_term().prop_map(KeyQuery::from)
+        }
+
+        proptest! {
+            #[test]
+            fn key_reach_displays_and_parses_back(r in reach_strategy()) {
+                prop_assert_eq!(parse_key_reach(&r.to_string()).unwrap(), r);
+            }
+
+            /// `around(c)` is what the centred grammar parses `c` + the reach text to.
+            #[test]
+            fn around_equals_the_centred_parse(r in reach_strategy(), c in any_key()) {
+                let centred = format!("{}{}", c.to_camelot(), r);
+                prop_assert_eq!(parse_key_query(&centred).unwrap(), r.around(c));
+            }
+
+            #[test]
+            fn all_matches_when_every_operand_matches(
+                a in steps_term(),
+                b in steps_term(),
+                k in any_key(),
+            ) {
+                let all = KeyQuery::All(KeyTerms::new(a.clone(), b.clone(), []));
+                prop_assert_eq!(all.matches(k), a.matches(k) && b.matches(k));
+                prop_assert_eq!(all.to_string().parse::<KeyQuery>().unwrap(), all);
+            }
         }
 
         proptest! {
@@ -1197,12 +1313,12 @@ mod tests {
     #[case("8A+3", Reach::Up(3))]
     #[case("8A-1", Reach::Down(1))]
     fn key_query_display_round_trips_every_reach(#[case] text: &str, #[case] reach: Reach) {
-        let q = KeyQuery::Steps {
-            centre: "8A".parse().unwrap(),
+        let q = KeyReach {
             reach,
             shape: Shape::Straight,
             jumps: vec![],
-        };
+        }
+        .around("8A".parse().unwrap());
         assert_eq!(q.to_string(), text);
         assert_eq!(text.parse::<KeyQuery>().unwrap(), q);
     }
@@ -1222,6 +1338,160 @@ mod tests {
     #[test]
     fn key_query_json_rejects_a_bad_string() {
         assert!(serde_json::from_str::<KeyQuery>("\"nonsense\"").is_err());
+    }
+
+    // --- KeyQuery::All (`&`) ---
+
+    #[rstest]
+    #[case("8A+-1&9A+-1")]
+    #[case("8A&9A&10A")]
+    #[case("8A+-2d,+7&6A..10B")]
+    #[case("6A..8A&1B..3B")]
+    fn key_query_all_round_trips(#[case] input: &str) {
+        let q: KeyQuery = input.parse().unwrap();
+        assert!(matches!(&q, KeyQuery::All(terms) if terms.as_slice().len() >= 2));
+        assert_eq!(q.to_string(), input);
+        let json = format!("\"{input}\"");
+        let back: KeyQuery = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, q);
+        assert_eq!(serde_json::to_string(&q).unwrap(), json);
+    }
+
+    #[rstest]
+    #[case("8A&")]
+    #[case("&8A")]
+    #[case("8A&&9A")]
+    #[case("8A&x")]
+    #[case("8A+-1&9A+-1&")]
+    #[case("+-1&9A")]
+    #[case("6A..10B,+7&8A")]
+    fn key_query_all_rejects_malformed(#[case] input: &str) {
+        assert!(input.parse::<KeyQuery>().is_err(), "{input}");
+    }
+
+    #[test]
+    fn key_query_all_matches_only_what_every_operand_matches() {
+        let q: KeyQuery = "8A+-1&9A+-1".parse().unwrap();
+        let key = |s: &str| s.parse::<music_primitives::Key>().unwrap();
+        // 8A and 9A are in both windows; 7A only in the first, 10A only in the second.
+        assert!(q.matches(key("8A")));
+        assert!(q.matches(key("9A")));
+        assert!(!q.matches(key("7A")));
+        assert!(!q.matches(key("10A")));
+    }
+
+    // --- Centreless: relative key reach ---
+
+    #[rstest]
+    #[case("+-1")]
+    #[case("+-2d")]
+    #[case("+-1,+7")]
+    #[case("+-2d,+7,-7")]
+    #[case("+3")]
+    #[case("-1")]
+    #[case("+2d")]
+    #[case("+-0")]
+    #[case("+-0,+7")]
+    fn key_reach_display_round_trips(#[case] input: &str) {
+        let r = parse_key_reach(input).unwrap();
+        assert_eq!(r.to_string(), input);
+    }
+
+    #[rstest]
+    #[case("")]
+    #[case("1")]
+    #[case("+-")]
+    #[case("+-d")]
+    #[case("+-x")]
+    #[case("+-1%")]
+    #[case("-+1")]
+    #[case(",+7")]
+    #[case("+-1,")]
+    #[case("+-1,7")]
+    #[case("+-1&+-1")]
+    #[case("8A+-1")]
+    #[case("8A")]
+    #[case("6A..10B")]
+    #[case("+-1~")]
+    fn key_reach_rejects(#[case] input: &str) {
+        assert!(parse_key_reach(input).is_err(), "{input}");
+        assert!(input.parse::<KeyReach>().is_err(), "{input}");
+    }
+
+    #[test]
+    fn key_reach_around_is_the_centred_parse() {
+        let reach = parse_key_reach("+-2d,+7").unwrap();
+        assert_eq!(
+            reach.around("8A".parse().unwrap()),
+            parse_key_query("8A+-2d,+7").unwrap()
+        );
+    }
+
+    // --- Centreless: relative bpm ---
+
+    #[rstest]
+    #[case("+-5", 5_000_000, ToleranceUnit::Bpm, ToleranceDirection::Both)]
+    #[case("+5", 5_000_000, ToleranceUnit::Bpm, ToleranceDirection::Up)]
+    #[case("-5", 5_000_000, ToleranceUnit::Bpm, ToleranceDirection::Down)]
+    #[case("+-2%", 2_000_000, ToleranceUnit::Percent, ToleranceDirection::Both)]
+    #[case("+2%", 2_000_000, ToleranceUnit::Percent, ToleranceDirection::Up)]
+    #[case("-2%", 2_000_000, ToleranceUnit::Percent, ToleranceDirection::Down)]
+    #[case("+-2.5", 2_500_000, ToleranceUnit::Bpm, ToleranceDirection::Both)]
+    #[case("+-0.125%", 125_000, ToleranceUnit::Percent, ToleranceDirection::Both)]
+    #[case("+-0", 0, ToleranceUnit::Bpm, ToleranceDirection::Both)]
+    fn relative_bpm_parses_and_displays(
+        #[case] input: &str,
+        #[case] micros: u64,
+        #[case] unit: ToleranceUnit,
+        #[case] direction: ToleranceDirection,
+    ) {
+        let t = parse_relative_bpm(input).unwrap();
+        assert_eq!(
+            t,
+            BpmTolerance {
+                amount: Micros(micros),
+                unit,
+                direction
+            }
+        );
+        assert_eq!(t.to_string(), input);
+    }
+
+    #[rstest]
+    #[case("")]
+    #[case("5")]
+    #[case("+-")]
+    #[case("+-%")]
+    #[case("+-5d")]
+    #[case("+-5%%")]
+    #[case("128+-5")]
+    #[case("128")]
+    #[case("120..130")]
+    #[case("+-1.1234567")]
+    #[case("+-100.000001%")]
+    #[case("+-101%")]
+    #[case("+-x")]
+    #[case("++5")]
+    #[case("+--5")]
+    fn relative_bpm_rejects(#[case] input: &str) {
+        assert!(parse_relative_bpm(input).is_err(), "{input}");
+        assert!(input.parse::<BpmTolerance>().is_err(), "{input}");
+    }
+
+    #[test]
+    fn percent_over_a_hundred_is_rejected_in_both_bpm_grammars() {
+        assert!(parse_bpm_query("128+-101%").is_err());
+        assert!(parse_bpm_query("128+-100%").is_ok());
+        assert!(parse_relative_bpm("+-100%").is_ok());
+    }
+
+    #[test]
+    fn relative_bpm_around_is_the_centred_parse() {
+        let t = parse_relative_bpm("+-2%").unwrap();
+        assert_eq!(
+            BpmQuery(t.around(Micros(128_000_000))),
+            parse_bpm_query("128+-2%").unwrap()
+        );
     }
 
     #[test]

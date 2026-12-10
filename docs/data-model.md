@@ -128,6 +128,23 @@ See `components/library_search/src/query.rs` for full type definitions.
 - `,+7` after a steps term adds an exact move from the centre, keeping the letter
   (`8A+-1,+7` adds 3A, the power jump). Any signed offset is accepted (`,-7`).
 
+**Relative filters (ADR-062):** a reach without a centre is a relative key filter, and a
+BPM tolerance without a centre a relative BPM filter. Their own entry points
+(`parse_key_reach`, `parse_relative_bpm`) read them, so `+5` is never ambiguous in the
+absolute grammars:
+
+- Key reach: `+-1`, `+-2d`, `+-1,+7`, `+2`, `-1` (the centred grammar minus the centre;
+  `+-0` is the exact key). `KeyReach::around(centre)` gives it a centre.
+- BPM tolerance: `+-5`, `+5`, `-5` in bpm; `+-2%`, `+2%`, `-2%` in percent.
+- `&` joins two or more steps or span terms, all of which must match: `8A+-1&9A+-1`
+  (`KeyQuery::All`). No nesting, no single operand. An older node fails to parse it.
+- `library_search::resolve(relative, neighbours)` turns relative filters plus the
+  cursor's one or two neighbours into absolute ones: BPM is the midpoint of the two
+  BPMs (exact, in micro-BPM) with the tolerance (a percent is of the midpoint); key is
+  `All[around(a), around(b)]` (one operand when equal). A neighbour without a BPM or key
+  drops that dimension, reported as `no_bpm` / `no_key`; no neighbours drops every
+  requested dimension (`no_reference_tracks`).
+
 **Amendment 2026-11-17:** `8A+-2` used to mean any path; it now means Straight, and the
 old meaning is spelled `8A+-2d`. At +-1 the two shapes give the same keys (7A 9A 8B),
 so `8A+-1` is unchanged. Spans are unchanged.
