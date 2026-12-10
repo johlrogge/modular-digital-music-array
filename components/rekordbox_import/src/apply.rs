@@ -1875,6 +1875,178 @@ mod enrich_tests {
         );
     }
 
+    // ── progress, canonical hashes, the stick's warnings ─────────────────────────
+
+    #[test]
+    fn progress_counts_the_playlists_and_the_tracks() {
+        let lib = FakeLibrary::new();
+        let (tracks, playlists) = collection();
+        let results = vec![
+            (
+                &tracks[0],
+                MatchResult::Definitive(hash(), MatchConfidence::ArtistTitleDuration),
+            ),
+            (
+                &tracks[1],
+                MatchResult::NoMatch(track_matcher::NoMatchReason::NoTrackWithArtistTitle),
+            ),
+        ];
+        let mut seen = Vec::new();
+        let run = import_collection(
+            Collection {
+                playlists: &playlists,
+                results: &results,
+                input: ImportInput::xml(env!("CARGO_PKG_VERSION")),
+            },
+            None,
+            ImportOptions {
+                all_playlists: true,
+                ..options(true)
+            },
+            &lib.backend,
+            Some(fresh_energy(true)),
+            &mut |p| seen.push((p.phase, p.done, p.total)),
+        );
+        assert!(run.report.facts.is_some());
+        assert_eq!(
+            seen,
+            [
+                (Phase::Playlists, 0, 1),
+                (Phase::Facts, 0, 1),
+                (Phase::Facts, 1, 1)
+            ]
+        );
+    }
+
+    #[test]
+    fn an_import_that_prints_says_when_it_is_done_and_phases_have_names() {
+        let lib = FakeLibrary::new();
+        let (tracks, playlists) = collection();
+        let results = vec![(
+            &tracks[0],
+            MatchResult::Definitive(hash(), MatchConfidence::ArtistTitleDuration),
+        )];
+        let mut phases = Vec::new();
+        apply_import(
+            Collection {
+                playlists: &playlists,
+                results: &results,
+                input: ImportInput::xml(env!("CARGO_PKG_VERSION")),
+            },
+            options(true),
+            &lib.backend,
+            None,
+            &mut |p| phases.push(p.phase),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .expect("the import");
+        assert_eq!(phases, [Phase::Done]);
+        let names: Vec<String> = [Phase::Playlists, Phase::Facts, Phase::Done]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(names, ["playlists", "tracks", "done"]);
+        no_progress(Progress {
+            phase: Phase::Done,
+            done: 0,
+            total: 0,
+        });
+    }
+
+    #[test]
+    fn a_hash_is_the_librarys_own_and_one_it_cannot_answer_for_stays() {
+        let lib = FakeLibrary::with(&[('a', None)]);
+        let (tracks, _) = collection();
+        let results = vec![
+            (
+                &tracks[0],
+                MatchResult::Definitive(hash(), MatchConfidence::ArtistTitleDuration),
+            ),
+            (
+                &tracks[1],
+                MatchResult::Weak {
+                    hash: hash_b(),
+                    library_secs: 1,
+                },
+            ),
+        ];
+        let canonical = canonical_results(&results, &lib.backend);
+        assert_eq!(canonical[0].1, results[0].1);
+        assert_eq!(canonical[1].1, results[1].1, "the library does not know it");
+    }
+
+    #[test]
+    fn the_warnings_of_a_stick_read_lead_the_report_of_its_import() {
+        let lib = FakeLibrary::new();
+        let (mut stick, states) = stick_and_states();
+        stick
+            .warnings
+            .push(pioneer_import::StickWarning::NoAnalysisPath { track_id: 3 });
+        let resolution = resolve(&stick.tracks, &states, ladder).with_warnings_of(&stick);
+        assert_eq!(resolution.warnings().len(), 1);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        apply_resolved(
+            &stick.playlists,
+            &resolution,
+            options(true),
+            false,
+            env!("CARGO_PKG_VERSION"),
+            &lib.backend,
+            &mut no_progress,
+            &mut out,
+            &mut err,
+        )
+        .expect("the import");
+        let err = String::from_utf8(err).unwrap();
+        assert!(err.starts_with("warning: "), "{err}");
+    }
+
+    #[test]
+    fn an_error_is_returned_whatever_the_printing_does() {
+        struct Broken;
+        impl std::io::Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("closed"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let lib = FakeLibrary::new();
+        let (tracks, playlists) = collection();
+        let results = vec![(
+            &tracks[0],
+            MatchResult::Definitive(hash(), MatchConfidence::ArtistTitleDuration),
+        )];
+        let failed = |report: Option<std::path::PathBuf>| {
+            apply_import(
+                Collection {
+                    playlists: &playlists,
+                    results: &results,
+                    input: ImportInput::xml(env!("CARGO_PKG_VERSION")),
+                },
+                ImportOptions {
+                    report,
+                    ..options(true)
+                },
+                &lib.backend,
+                None,
+                &mut no_progress,
+                &mut Broken,
+                &mut Broken,
+            )
+        };
+        // Nothing failed but the printing: that is the error.
+        assert!(matches!(failed(None), Err(ImportError::Io(_))));
+        // The import failed (no such directory for the report file): that is the error.
+        let missing = std::path::PathBuf::from("/nonexistent-dir-for-the-test/report.tsv");
+        assert!(matches!(
+            failed(Some(missing)),
+            Err(ImportError::Report { .. })
+        ));
+    }
+
     const EXPECTED_OUT_ENRICH: &str = concat!(
         "Matched:     1 tracks\n",
         "Ambiguous:   0 tracks (need manual resolution)\n",

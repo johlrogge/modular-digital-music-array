@@ -760,6 +760,445 @@ mod tests {
         );
     }
 
+    fn grid(action: ChangeAction, old: Option<&str>, new: Option<&str>, why: ChangeWhy) -> Change {
+        Change::Grid {
+            track: track("A - T"),
+            entity: "sha256:aa".into(),
+            action,
+            old: old.map(str::to_string),
+            new: new.map(str::to_string),
+            via: Some("rekordbox xml".into()),
+            why,
+        }
+    }
+
+    fn value(kind: ValueKind, action: ChangeAction, new: Option<&str>) -> Change {
+        Change::Value {
+            track: track("A - T"),
+            entity: "sha256:aa".into(),
+            kind,
+            action,
+            old: None,
+            new: new.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn a_dry_run_says_each_kind_of_grid_action() {
+        let say = |action, why| dry_run_line(&grid(action, Some("O"), Some("N"), why));
+        assert_eq!(
+            say(ChangeAction::Write, ChangeWhy::NoGrid),
+            "[dry-run] Would write beat grid N (rekordbox xml) for A - T"
+        );
+        assert!(say(ChangeAction::Retract, ChangeWhy::VariableTempo)
+            .starts_with("[dry-run] Would retract beat grid O for A - T: variable tempo"));
+        assert!(
+            say(ChangeAction::RetractIfImported, ChangeWhy::VariableTempo)
+                .contains("only if a rekordbox import wrote it")
+        );
+        assert!(say(ChangeAction::KeptMdma, ChangeWhy::EditedInMdma)
+            .starts_with("[dry-run] Would keep MDMA's grid: A - T: edited in MDMA"));
+        assert_eq!(
+            say(
+                ChangeAction::Conflict,
+                ChangeWhy::CopiesDisagree { copies: 2 }
+            ),
+            "[dry-run] Would write no BeatGrid for A - T: 2 rekordbox tracks have different grids"
+        );
+        // A grid written with no method says no method.
+        let bare = Change::Grid {
+            track: track("A - T"),
+            entity: "sha256:aa".into(),
+            action: ChangeAction::Write,
+            old: None,
+            new: Some("N".into()),
+            via: None,
+            why: ChangeWhy::NoGrid,
+        };
+        assert_eq!(
+            dry_run_line(&bare),
+            "[dry-run] Would write beat grid N for A - T"
+        );
+        assert_eq!(
+            dry_run_line(&value(ValueKind::Energy, ChangeAction::Retract, None)),
+            "[dry-run] Would clear energy for A - T"
+        );
+    }
+
+    #[test]
+    fn a_grid_the_import_retracts_or_that_copies_disagree_on_has_its_line() {
+        let line = |action, why| grid_line(&grid(action, Some("O"), None, why)).unwrap();
+        assert_eq!(
+            line(ChangeAction::RetractIfImported, ChangeWhy::VariableTempo),
+            "A - T: O \u{2192} no grid (variable tempo; retracted only if a rekordbox import \
+             wrote it)"
+        );
+        assert_eq!(
+            line(
+                ChangeAction::Conflict,
+                ChangeWhy::CopiesDisagree { copies: 3 }
+            ),
+            "A - T: 3 rekordbox tracks have different grids; MDMA's stays"
+        );
+        // A plain value has no grid line, and a conflict is not listed under `grid:`.
+        assert_eq!(
+            grid_line(&value(ValueKind::Bpm, ChangeAction::Write, Some("1"))),
+            None
+        );
+        assert_eq!(
+            listed_grid_line(&grid(
+                ChangeAction::Conflict,
+                None,
+                None,
+                ChangeWhy::CopiesDisagree { copies: 2 }
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn every_warning_is_worded_and_the_stick_and_playlist_ones_are_said_elsewhere() {
+        let warn = |kind| Warning {
+            track: Some(track("A - T")),
+            kind,
+        };
+        let line = |kind| warning_line(&warn(kind));
+        assert_eq!(
+            line(WarningKind::FactWriteFailed {
+                fact: FactKind::Cue,
+                error: "x".into()
+            }),
+            Some("Failed to write MemoryCue for A - T: x".into())
+        );
+        assert_eq!(
+            line(WarningKind::FactRetractFailed {
+                fact: FactKind::BeatGrid,
+                error: "x".into(),
+                before_write: true
+            }),
+            Some("Failed to write BeatGrid for A - T: x".into())
+        );
+        assert_eq!(
+            line(WarningKind::FactRetractFailed {
+                fact: FactKind::BeatGrid,
+                error: "x".into(),
+                before_write: false
+            }),
+            Some("Failed to retract BeatGrid for A - T: x".into())
+        );
+        assert_eq!(
+            line(WarningKind::BpmUnusable {
+                bpm: "5000".into(),
+                error: "e".into()
+            }),
+            Some("warning: unusable AverageBpm 5000 for A - T (e); no BPM written".into())
+        );
+        assert_eq!(
+            line(WarningKind::KeyNotUnderstood { key: "H#".into() }),
+            Some("A - T: key \"H#\" not understood".into())
+        );
+        assert_eq!(
+            line(WarningKind::EnergyReadFailed { error: "e".into() }),
+            Some("Failed to read A - T from the library: e; its energy was not merged".into())
+        );
+        assert_eq!(
+            line(WarningKind::EnergyWriteFailed { error: "e".into() }),
+            Some("Failed to write the energy of A - T: e".into())
+        );
+        for kind in [
+            WarningKind::StickRead { text: "t".into() },
+            WarningKind::PlaylistNameChanged { note: "n".into() },
+            WarningKind::PlaylistWriteFailed {
+                playlist: "p".into(),
+                error: "e".into(),
+            },
+        ] {
+            assert_eq!(line(kind), None);
+        }
+    }
+
+    #[test]
+    fn a_whole_report_is_worded_on_both_streams() {
+        let mut report = ImportReport {
+            matches: rekordbox_import_report::MatchCounts {
+                matched: 4,
+                ambiguous: 1,
+                unmatched: 1,
+                weak: 2,
+                shared: 3,
+                variable_tempos: 1,
+                grid_conflicts: 1,
+            },
+            problems: vec![
+                Problem::Unmatched {
+                    track: track("Nobody - Lost"),
+                },
+                Problem::Ambiguous {
+                    track: track("A - B"),
+                    candidates: vec!["sha256:0123456789abcdef0123".into(); 4],
+                },
+                Problem::Weak {
+                    track: track("W"),
+                    reason: "r".into(),
+                    library: "h".into(),
+                },
+                Problem::Shared {
+                    track: track("S"),
+                    reason: "r".into(),
+                    library: "h".into(),
+                },
+                Problem::GridConflict { track: track("G") },
+                Problem::VariableTempo {
+                    track: track("V"),
+                    reason: "r".into(),
+                },
+            ],
+            ..ImportReport::default()
+        };
+        report.playlists.dropped = vec![DroppedEntries {
+            playlist: "Set".into(),
+            total: 3,
+            written: 2,
+            unmatched: 1,
+            ambiguous: 0,
+            not_in_collection: 0,
+        }];
+        report.playlists.collisions = vec![rekordbox_import_report::NameCollision {
+            name: "Set".into(),
+            playlists: vec!["Set".into(), "set".into()],
+        }];
+        report.playlists.skipped = vec![rekordbox_import_report::SkippedPlaylist {
+            playlist: "x".into(),
+            reason: "no matched tracks".into(),
+        }];
+        report.playlists.changes = vec![
+            PlaylistChange {
+                name: "Set".into(),
+                from: Some("Set".into()),
+                tracks: 2,
+                replaces: Some(true),
+                dropped: 1,
+            },
+            PlaylistChange {
+                name: "New".into(),
+                from: None,
+                tracks: 1,
+                replaces: Some(false),
+                dropped: 0,
+            },
+        ];
+        report.playlists.tally = Some(PlaylistTally {
+            written: 2,
+            replaced: 1,
+            skipped: 1,
+            failed: 1,
+        });
+        report.warnings = vec![
+            Warning {
+                track: None,
+                kind: WarningKind::StickRead {
+                    text: "a track was left out".into(),
+                },
+            },
+            Warning {
+                track: None,
+                kind: WarningKind::PlaylistNameChanged {
+                    note: "Note: x".into(),
+                },
+            },
+            Warning {
+                track: None,
+                kind: WarningKind::PlaylistWriteFailed {
+                    playlist: "Bad".into(),
+                    error: "no".into(),
+                },
+            },
+        ];
+        let lines = render(&report);
+        for line in [
+            "Matched:     4 tracks",
+            "Ambiguous:   1 tracks (need manual resolution)",
+            "Unmatched:   1 tracks",
+            "1 variable tempos, 1 grid conflicts (no grid imported for those)",
+            "Playlists: written 2 (replaced 1), skipped 1, failed 1",
+        ] {
+            assert!(
+                lines.out.contains(&line.to_string()),
+                "{line}\n{:?}",
+                lines.out
+            );
+        }
+        assert!(lines.out.iter().any(|l| l.contains("Set")));
+        assert!(lines.out.iter().any(|l| l.contains("New")));
+        for line in [
+            "warning: a track was left out",
+            "  Nobody - Lost (a.mp3)",
+            "  A - B",
+            "    candidate: sha256:012345678",
+            "2 weak (duration differs) and 3 shared (several tracks, one library track) \
+             matches are not listed; use --report to see them",
+            "  G",
+            "  Set: 1 of 3 entries (1 unmatched, 0 ambiguous, 0 not in collection)",
+            "Playlists 'Set', 'set' all become 'Set'; each replaces the one before",
+            "Note: x",
+            "Skipping playlist 'x': no matched tracks",
+            "Failed to write playlist 'Bad': no",
+        ] {
+            assert!(
+                lines.err.contains(&line.to_string()),
+                "{line}\n{:#?}",
+                lines.err
+            );
+        }
+        // At most three candidates are shown.
+        assert_eq!(
+            lines
+                .err
+                .iter()
+                .filter(|l| l.starts_with("    candidate:"))
+                .count(),
+            3
+        );
+    }
+
+    #[test]
+    fn a_report_file_replaces_the_problem_lists_and_names_lookup_failures() {
+        let report = ImportReport {
+            tsv: Some(rekordbox_import_report::TsvReport {
+                path: "r.tsv".into(),
+                lookup_failures: 2,
+            }),
+            problems: vec![Problem::Unmatched { track: track("U") }],
+            ..ImportReport::default()
+        };
+        let lines = render(&report);
+        assert!(lines
+            .out
+            .iter()
+            .any(|l| l.ends_with("report written to r.tsv")));
+        assert_eq!(
+            lines.err,
+            ["2 candidate lookup(s) failed; marked `<lookup failed: ..>` in the report"]
+        );
+    }
+
+    #[test]
+    fn a_real_run_with_conflicts_says_what_was_taken_and_kept() {
+        let report = ImportReport {
+            facts: Some(rekordbox_import_report::FactTallies {
+                beat_grid: FactTally {
+                    applied: 2,
+                    unknown_source: 1,
+                    ..FactTally::default()
+                },
+                ..rekordbox_import_report::FactTallies::default()
+            }),
+            changes: vec![
+                grid(
+                    ChangeAction::Write,
+                    Some("O"),
+                    Some("N"),
+                    ChangeWhy::EditedInBoth,
+                ),
+                grid(
+                    ChangeAction::RetractIfImported,
+                    Some("O"),
+                    None,
+                    ChangeWhy::VariableTempo,
+                ),
+                value(ValueKind::Bpm, ChangeAction::Write, Some("128")),
+            ],
+            energy_conflicts: vec![
+                EnergyConflict {
+                    track: track("E - 1"),
+                    ours: Some(7),
+                    ours_stars: "4\u{2605}".into(),
+                    theirs: "2\u{2605}".into(),
+                },
+                EnergyConflict {
+                    track: track("E - 2"),
+                    ours: None,
+                    ours_stars: "4\u{2605}".into(),
+                    theirs: "2\u{2605}".into(),
+                },
+            ],
+            ..ImportReport::default()
+        };
+        let lines = render(&report);
+        assert!(lines
+            .out
+            .contains(&"Enrich (2 fact(s) written):".to_string()));
+        assert!(
+            lines.out.iter().any(|l| l.ends_with(", unknown source 1")),
+            "{:?}",
+            lines.out
+        );
+        assert_eq!(
+            lines
+                .out
+                .iter()
+                .filter(|l| l.starts_with("    grid: "))
+                .count(),
+            2
+        );
+        assert!(!lines.out.iter().any(|l| l.starts_with("[dry-run]")));
+        assert!(lines
+            .err
+            .contains(&"Grid conflicts (rekordbox taken):".to_string()));
+        assert!(lines
+            .err
+            .contains(&"Energy conflicts (kept MDMA):".to_string()));
+        assert!(lines
+            .err
+            .iter()
+            .any(|l| l.contains("E - 2: rekordbox copies disagree (4\u{2605} and 2\u{2605})")));
+    }
+
+    #[test]
+    fn a_dry_run_lists_its_facts_before_the_summary_and_the_energy_after_it() {
+        let report = ImportReport {
+            dry_run: true,
+            facts: Some(rekordbox_import_report::FactTallies::default()),
+            changes: vec![
+                value(ValueKind::Bpm, ChangeAction::Write, Some("128")),
+                value(
+                    ValueKind::Energy,
+                    ChangeAction::Write,
+                    Some("8 (4\u{2605})"),
+                ),
+            ],
+            ..ImportReport::default()
+        };
+        let out = render(&report).out;
+        let at = |text: &str| out.iter().position(|l| l.contains(text)).unwrap();
+        assert!(at("Would write BPM 128") < at("Enrich (dry run"));
+        assert!(at("Enrich (dry run") < at("Would apply energy 8"));
+        assert!(at("Would apply energy 8") < at("Energy: would apply"));
+    }
+
+    #[test]
+    fn the_warnings_of_a_stick_read_are_worded_for_a_host_that_stops_early() {
+        let stick = pioneer_import::StickCollection {
+            tracks: vec![],
+            playlists: vec![],
+            warnings: vec![pioneer_import::StickWarning::NoAnalysisPath { track_id: 3 }],
+        };
+        let lines = stick_warning_lines(&stick);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with("warning: "));
+    }
+
+    #[test]
+    fn lines_are_printed_to_their_streams() {
+        let lines = Lines {
+            out: vec!["a".into()],
+            err: vec!["b".into(), "c".into()],
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        lines.print(&mut out, &mut err).unwrap();
+        assert_eq!((out, err), (b"a\n".to_vec(), b"b\nc\n".to_vec()));
+    }
+
     #[test]
     fn the_playlist_line_counts_written_replaced_skipped_and_failed() {
         let tally = PlaylistTally {

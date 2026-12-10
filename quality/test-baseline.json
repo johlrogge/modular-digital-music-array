@@ -328,6 +328,10 @@
       "tests": 104,
       "line_coverage_pct": 93.47
     },
+    "rekordbox-import-report": {
+      "tests": 2,
+      "line_coverage_pct": 100
+    },
     "rekordbox-roundtrip": {
       "tests": 94,
       "line_coverage_pct": 97.69

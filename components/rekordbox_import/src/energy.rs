@@ -423,6 +423,74 @@ mod tests {
         assert_eq!(lib.energy('a'), Some(level(10)));
     }
 
+    // ── copies and failures ──────────────────────────────────────────────────
+
+    #[test]
+    fn a_track_the_library_cannot_give_is_a_failure_with_a_warning() {
+        let lib = FakeLibrary::with(&[('a', None)]);
+        let mut bases = Bases::unrecorded();
+        let report = import(&lib, &mut bases, &[('a', 204), ('z', 204)], false);
+        assert_eq!((report.tally.applied, report.tally.failed), (1, 1));
+        assert_eq!(report.warnings.len(), 1);
+        assert!(matches!(
+            report.warnings[0].kind,
+            WarningKind::EnergyReadFailed { .. }
+        ));
+        assert_eq!(bases.base(&hash('z')), Stars::NONE, "no base for it");
+    }
+
+    #[test]
+    fn copies_of_a_track_are_merged_once_and_warnings_are_taken_when_asked() {
+        let lib = FakeLibrary::with(&[('a', None)]);
+        let mut sync = EnergySync::new(Bases::unrecorded(), false);
+        let copies = [rb("One", 204), rb("Two", 204)];
+        let a = hash('a');
+        sync.note_copies(copies.iter().map(|t| (t, &a)));
+        for copy in &copies {
+            let shown = lib.backend.get_track(&hash('a'));
+            sync.track(
+                &lib.backend,
+                &rekordbox_source("any"),
+                copy,
+                &hash('a'),
+                shown.as_ref(),
+            );
+        }
+        assert!(sync.take_warnings().is_empty());
+        let (report, _) = sync.finish();
+        assert_eq!((report.tally.applied, report.tally.unchanged), (1, 1));
+        assert!(report.conflicts.is_empty());
+    }
+
+    #[test]
+    fn copies_that_rate_a_track_differently_are_one_conflict_and_no_write() {
+        let lib = FakeLibrary::with(&[('a', None)]);
+        let mut sync = EnergySync::new(Bases::unrecorded(), false);
+        let copies = [rb("One", 204), rb("Two", 102), rb("Three", 51)];
+        let a = hash('a');
+        sync.note_copies(copies.iter().map(|t| (t, &a)));
+        for copy in &copies {
+            let shown = lib.backend.get_track(&hash('a'));
+            sync.track(
+                &lib.backend,
+                &rekordbox_source("any"),
+                copy,
+                &hash('a'),
+                shown.as_ref(),
+            );
+        }
+        let (report, bases) = sync.finish();
+        assert_eq!((report.tally.applied, report.tally.kept_local), (0, 1));
+        assert_eq!(
+            report.conflicts.len(),
+            1,
+            "once, however many copies differ"
+        );
+        assert_eq!(report.conflicts[0].ours, None);
+        assert!(lib.writes().is_empty());
+        assert_eq!(bases.unwrap().base(&hash('a')), Stars::NONE);
+    }
+
     // ── reporting ────────────────────────────────────────────────────────────
 
     #[test]
