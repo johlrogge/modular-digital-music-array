@@ -22,6 +22,7 @@ use playlist_import::{format_write_outcome, write_playlist, LibraryTrackLookup};
 use rekordbox_roundtrip::Stars;
 use rekordbox_xml::xml::TempoSet;
 use rekordbox_xml::{parse_xml, RekordboxTrack};
+use std::io::Write;
 use track_matcher::{CandidateTrack, MatchResult};
 
 /// MDMA playlist to export; repeat for several (or give `-` instead to read hashes from stdin)
@@ -1088,20 +1089,42 @@ struct Enricher<'a> {
     dry_run: bool,
     /// Dry run only: the facts (library track, what) already counted as written.
     planned: std::cell::RefCell<std::collections::HashSet<(ContentHash, String)>>,
+    /// Where the `[dry-run]` lines go, and where the warnings and failures go.
+    out: std::cell::RefCell<&'a mut dyn Write>,
+    err: std::cell::RefCell<&'a mut dyn Write>,
 }
 
 impl<'a> Enricher<'a> {
-    fn new(library: &'a mdma_client::LibraryBackend, source: FactSource, dry_run: bool) -> Self {
+    fn new(
+        library: &'a mdma_client::LibraryBackend,
+        source: FactSource,
+        dry_run: bool,
+        out: &'a mut dyn Write,
+        err: &'a mut dyn Write,
+    ) -> Self {
         Self {
             library,
             source,
             dry_run,
             planned: Default::default(),
+            out: out.into(),
+            err: err.into(),
         }
     }
 }
 
 impl Enricher<'_> {
+    /// A line for `out`. These lines are diagnostics: a writer that has failed fails the
+    /// summary written to it next.
+    fn say(&self, line: std::fmt::Arguments<'_>) {
+        let _ = writeln!(self.out.borrow_mut(), "{line}");
+    }
+
+    /// A line for `err`.
+    fn warn(&self, line: std::fmt::Arguments<'_>) {
+        let _ = writeln!(self.err.borrow_mut(), "{line}");
+    }
+
     /// Write `fact` unless this is a dry run; either way count it as applied (or failed).
     fn write(
         &self,
@@ -1120,7 +1143,7 @@ impl Enricher<'_> {
                 .borrow_mut()
                 .insert((hash.clone(), what.to_string()))
             {
-                println!("[dry-run] Would write {what} for {who}");
+                self.say(format_args!("[dry-run] Would write {what} for {who}"));
                 tally.applied += 1;
             } else {
                 tally.unchanged += 1;
@@ -1130,7 +1153,7 @@ impl Enricher<'_> {
         match self.library.write_fact_as(hash, fact, &self.source) {
             Ok(()) => tally.applied += 1,
             Err(e) => {
-                eprintln!("Failed to write {kind} for {who}: {e}");
+                self.warn(format_args!("Failed to write {kind} for {who}: {e}"));
                 tally.failed += 1;
             }
         }
@@ -1163,7 +1186,8 @@ impl Enricher<'_> {
             self.track(rb_track, hash, existing, grid_action, &mut report);
 
             if let Some(energy) = energy.as_deref_mut() {
-                energy.track(self.library, rb_track, hash, fetched.as_ref());
+                let mut err = self.err.borrow_mut();
+                energy.track(self.library, rb_track, hash, fetched.as_ref(), &mut **err);
             }
         }
         report
@@ -1185,9 +1209,9 @@ impl Enricher<'_> {
         if let Some(bpm_f32) = rb_track.average_bpm.filter(|b| *b != 0.0) {
             match Bpm::from_f32(bpm_f32) {
                 Err(e) => {
-                    eprintln!(
+                    self.warn(format_args!(
                         "warning: unusable AverageBpm {bpm_f32} for {who} ({e}); no BPM written"
-                    );
+                    ));
                     report.bpm.failed += 1;
                 }
                 Ok(bpm) if existing.and_then(|t| t.bpm) == Some(bpm) => report.bpm.unchanged += 1,
@@ -1213,9 +1237,9 @@ impl Enricher<'_> {
         {
             match parse_tonality(tonality) {
                 None => {
-                    eprintln!(
+                    self.warn(format_args!(
                         "warning: unrecognised Tonality '{tonality}' for {who}; no Key written"
-                    );
+                    ));
                     report.key.failed += 1;
                 }
                 Some(key) if existing.and_then(|t| t.key) == Some(key) => report.key.unchanged += 1,
@@ -1286,20 +1310,20 @@ impl Enricher<'_> {
             GridAction::Conflict { copies } => {
                 tally.kept_local += 1;
                 if self.dry_run {
-                    println!(
+                    self.say(format_args!(
                         "[dry-run] Would write no BeatGrid for {who}: {copies} rekordbox tracks \
                          have different grids"
-                    );
+                    ));
                 }
             }
             // The dry run cannot know whether the retract finds the fact (it may be another
             // source's grid): it counts "would apply", where the real run may find
             // "unchanged" when there was nothing to retract.
             GridAction::RetractTruncation(old) if self.dry_run => {
-                println!(
+                self.say(format_args!(
                     "[dry-run] Would retract {old:?} for {who}: variable tempo, the grid is \
                      only the first anchor"
-                );
+                ));
                 tally.applied += 1;
             }
             GridAction::RetractTruncation(old) => {
@@ -1308,7 +1332,7 @@ impl Enricher<'_> {
                     // Nothing to retract: the grid came from another source.
                     Ok(false) => tally.unchanged += 1,
                     Err(e) => {
-                        eprintln!("Failed to retract BeatGrid for {who}: {e}");
+                        self.warn(format_args!("Failed to retract BeatGrid for {who}: {e}"));
                         tally.failed += 1;
                     }
                 }
@@ -1321,7 +1345,10 @@ impl Enricher<'_> {
                     line: describe_grid_change(who, GridCase::EditedInMdma, current, &rekordbox),
                 };
                 if self.dry_run {
-                    println!("[dry-run] Would keep MDMA's grid: {}", change.line());
+                    self.say(format_args!(
+                        "[dry-run] Would keep MDMA's grid: {}",
+                        change.line()
+                    ));
                 }
                 changes.push(change);
             }
@@ -1335,7 +1362,7 @@ impl Enricher<'_> {
                     line: describe_grid_change(who, case, current, &new_grid),
                 };
                 if self.dry_run {
-                    println!("[dry-run] Would write {new_grid:?} for {who}");
+                    self.say(format_args!("[dry-run] Would write {new_grid:?} for {who}"));
                     tally.applied += 1;
                     changes.push(change);
                     return;
@@ -1358,18 +1385,13 @@ impl Enricher<'_> {
                         }
                     }
                     Err(e) => {
-                        eprintln!("Failed to write BeatGrid for {who}: {e}");
+                        self.warn(format_args!("Failed to write BeatGrid for {who}: {e}"));
                         tally.failed += 1;
                     }
                 }
             }
         }
     }
-}
-
-/// Report the outcome of [`write_playlist`], warning after a replace.
-fn print_write_outcome(name: &str, track_count: usize, created: bool) {
-    println!("{}", format_write_outcome(name, track_count, created));
 }
 
 /// Import tracks and playlists from a Rekordbox XML file
@@ -1395,7 +1417,7 @@ pub(crate) fn import(args: RekordboxImportArgs, ctx: &Ctx) -> Result<()> {
         path,
     } = args;
 
-    // 1. Read and parse XML file
+    // Read and parse the XML file
     let ExistingFileArg(path) = path;
     let content = std::fs::read_to_string(&path)
         .map_err(|e| eyre!("Failed to read {}: {}", path.display(), e))?;
@@ -1407,18 +1429,63 @@ pub(crate) fn import(args: RekordboxImportArgs, ctx: &Ctx) -> Result<()> {
         return Ok(());
     }
 
-    // 2. Create lookup and match tracks. The matches become writes to the node, so
-    // they are asked of the node whatever --facts says (ADR-030 §5): a stale replica
-    // would give fewer matches and the import would replace a good playlist with a
-    // partial one.
+    let results = match_tracks(&parsed.tracks, ctx)?;
+    debug_assert_eq!(results.len(), parsed.tracks.len());
+
+    // The writes (playlists, enrichment) go through the node too.
+    let library = ctx.node().library()?;
+
+    // The exchange state is read before anything is written, so that a damaged file
+    // stops the import before it has changed anything (ADR-034). It is saved after.
+    let (state_path, energy) = if enrich {
+        let path = rekordbox_exchange::state_file(&ctx.node().env().locations)?;
+        let exchange =
+            rekordbox_exchange::Exchange::load(&path, &rekordbox_exchange::node_key(ctx.node())?)?;
+        (
+            Some(path),
+            Some(rekordbox_exchange::EnergySync::new(exchange, dry_run)),
+        )
+    } else {
+        (None, None)
+    };
+
+    let exchange = apply_import(
+        &parsed.playlists,
+        &results,
+        ImportOptions {
+            playlist,
+            all_playlists,
+            report,
+            dry_run,
+        },
+        &library,
+        energy,
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    )?;
+    if let (Some(path), Some(exchange)) = (state_path, exchange) {
+        exchange.save(&path)?;
+    }
+    Ok(())
+}
+
+/// Match each rekordbox track to the node's library.
+///
+/// The matches become writes to the node, so they are asked of the node whatever
+/// --facts says (ADR-030 §5): a stale replica would give fewer matches and the import
+/// would replace a good playlist with a partial one.
+fn match_tracks<'a>(
+    tracks: &'a [RekordboxTrack],
+    ctx: &Ctx,
+) -> Result<Vec<(&'a RekordboxTrack, MatchResult)>> {
     let facts = Facts::Node(ctx.node());
     let lookup = LibraryTrackLookup::new(|q| facts.search(q));
 
-    // The one matching pass: everything below (summary, playlists, enrichment, report)
-    // is derived from these results.
+    // The one matching pass: everything in `apply_import` (summary, playlists,
+    // enrichment, report) is derived from these results.
     let mut results: Vec<(&RekordboxTrack, MatchResult)> = Vec::new();
 
-    for track in &parsed.tracks {
+    for track in tracks {
         let candidate = CandidateTrack {
             isrc: None,
             artist: if track.artist.is_empty() {
@@ -1443,43 +1510,61 @@ pub(crate) fn import(args: RekordboxImportArgs, ctx: &Ctx) -> Result<()> {
 
     // A failed library search must not look like "not in library"
     lookup.check()?;
+    Ok(results)
+}
 
-    // The writes (playlists, enrichment) go through the node too.
-    let library = ctx.node().library()?;
+/// What an import does with the matched collection.
+struct ImportOptions {
+    playlist: Option<SanitizedPlaylistName>,
+    all_playlists: bool,
+    report: Option<std::path::PathBuf>,
+    dry_run: bool,
+}
 
-    // The exchange state is read before anything is written, so that a damaged file
-    // stops the import before it has changed anything (ADR-034).
-    let mut energy = if enrich {
-        Some(rekordbox_exchange::EnergySync::load(
-            &rekordbox_exchange::state_file(&ctx.node().env().locations)?,
-            &rekordbox_exchange::node_key(ctx.node())?,
-            dry_run,
-        )?)
-    } else {
-        None
-    };
+/// Everything after matching: summary, report, playlists, enrichment and energy.
+/// Works on the playlists and match results of a collection, wherever they came from.
+///
+/// With `enrich` (the exchange state, loaded) the facts and the energy are written too,
+/// and the exchange to save is returned (none for a dry run, or without `enrich`). The
+/// report, summaries, warnings and per-fact lines go to `out` and `err`.
+fn apply_import(
+    playlists: &[rekordbox_xml::RekordboxPlaylist],
+    results: &[(&RekordboxTrack, MatchResult)],
+    options: ImportOptions,
+    library: &mdma_client::LibraryBackend,
+    enrich: Option<rekordbox_exchange::EnergySync>,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<Option<rekordbox_exchange::Exchange>> {
+    let ImportOptions {
+        playlist,
+        all_playlists,
+        report,
+        dry_run,
+    } = options;
 
-    // 3. Print summary
-    let summary = rekordbox_report::summarize(&results);
-    debug_assert_eq!(summary.total(), parsed.tracks.len());
+    let summary = rekordbox_report::summarize(results);
+    debug_assert_eq!(summary.total(), results.len());
     // Definitive and weak matches both go into playlists and get enriched.
-    let matched = rekordbox_report::matched(&results);
-    println!("Matched:   {:3} tracks", matched.len());
-    println!(
+    let matched = rekordbox_report::matched(results);
+    writeln!(out, "Matched:   {:3} tracks", matched.len())?;
+    writeln!(
+        out,
         "Ambiguous: {:3} tracks (need manual resolution)",
         summary.ambiguous
-    );
-    println!("Unmatched: {:3} tracks", summary.unmatched);
-    println!(
+    )?;
+    writeln!(out, "Unmatched: {:3} tracks", summary.unmatched)?;
+    writeln!(
+        out,
         "{} variable tempos, {} grid conflicts (no grid imported for those)",
         summary.variable_tempos, summary.grid_conflicts
-    );
+    )?;
     // The grid per library track: decided once, from all its rekordbox copies.
-    let grid_choices = rekordbox_report::grid_choices(&results);
+    let grid_choices = rekordbox_report::grid_choices(results);
 
-    // 4. The report rows, from the same match results. The candidates' details are
+    // The report rows, from the same match results. The candidates' details are
     // only fetched for a report: they are not needed otherwise.
-    let problems = rekordbox_report::problems(&results, |hash| {
+    let problems = rekordbox_report::problems(results, |hash| {
         if report.is_none() {
             return Candidate::bare(hash.clone());
         }
@@ -1495,17 +1580,14 @@ pub(crate) fn import(args: RekordboxImportArgs, ctx: &Ctx) -> Result<()> {
         .count();
     // What `--all-playlists` would do with the playlists: written below, and the
     // source of the name problems in the report.
-    let mut plan = rekordbox_report::plan_playlists(
-        &parsed.playlists,
-        &results,
-        playlist.as_ref().map(|p| p.name()),
-    );
+    let mut plan =
+        rekordbox_report::plan_playlists(playlists, results, playlist.as_ref().map(|p| p.name()));
     let covers_playlists = all_playlists || report.is_some();
     let report_data = rekordbox_report::Report {
         problems,
-        // What each playlist loses; the report covers every playlist of the XML.
+        // What each playlist loses; the report covers every playlist of the collection.
         playlists: if covers_playlists {
-            rekordbox_report::tally_playlists(&parsed.playlists, &results)
+            rekordbox_report::tally_playlists(playlists, results)
         } else {
             vec![]
         },
@@ -1521,7 +1603,8 @@ pub(crate) fn import(args: RekordboxImportArgs, ctx: &Ctx) -> Result<()> {
         // Written with --dry-run too: it is a report, not a change to the library.
         std::fs::write(report_path, rekordbox_report::render_tsv(&report_data))
             .map_err(|e| eyre!("Failed to write report {}: {}", report_path.display(), e))?;
-        println!(
+        writeln!(
+            out,
             "{} unmatched, {} ambiguous, {} weak, {} shared, \
              {} variable tempos, {} grid conflicts \u{2192} report written to {}",
             summary.unmatched,
@@ -1531,14 +1614,15 @@ pub(crate) fn import(args: RekordboxImportArgs, ctx: &Ctx) -> Result<()> {
             summary.variable_tempos,
             summary.grid_conflicts,
             report_path.display()
-        );
+        )?;
         if lookup_failures > 0 {
-            eprintln!(
+            writeln!(
+                err,
                 "{lookup_failures} candidate lookup(s) failed; marked `<lookup failed: ..>` in the report"
-            );
+            )?;
         }
     } else {
-        // 4a. Print unmatched tracks to stderr
+        // Print unmatched tracks to stderr
         let unmatched: Vec<&RekordboxTrack> = report_data
             .problems
             .iter()
@@ -1548,19 +1632,19 @@ pub(crate) fn import(args: RekordboxImportArgs, ctx: &Ctx) -> Result<()> {
             })
             .collect();
         if !unmatched.is_empty() {
-            eprintln!();
-            eprintln!("Unmatched tracks:");
+            writeln!(err)?;
+            writeln!(err, "Unmatched tracks:")?;
             for t in &unmatched {
                 let location = rekordbox_report::location_path(t);
                 let filename = std::path::Path::new(&location)
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or(&location);
-                eprintln!("  {} ({})", who(t), filename);
+                writeln!(err, "  {} ({})", who(t), filename)?;
             }
         }
 
-        // 4b. Print ambiguous tracks to stderr
+        // Print ambiguous tracks to stderr
         let ambiguous: Vec<(&RekordboxTrack, &[Candidate])> = report_data
             .problems
             .iter()
@@ -1572,23 +1656,24 @@ pub(crate) fn import(args: RekordboxImportArgs, ctx: &Ctx) -> Result<()> {
             })
             .collect();
         if !ambiguous.is_empty() {
-            eprintln!();
-            eprintln!("Ambiguous tracks (multiple candidates):");
+            writeln!(err)?;
+            writeln!(err, "Ambiguous tracks (multiple candidates):")?;
             for (t, candidates) in &ambiguous {
-                eprintln!("  {}", who(t));
+                writeln!(err, "  {}", who(t))?;
                 for c in candidates.iter().take(3) {
                     let h = c.hash.as_str();
-                    eprintln!("    candidate: {}", h.get(..16).unwrap_or(h));
+                    writeln!(err, "    candidate: {}", h.get(..16).unwrap_or(h))?;
                 }
             }
         }
         if summary.weak + summary.shared > 0 {
-            eprintln!();
-            eprintln!(
+            writeln!(err)?;
+            writeln!(
+                err,
                 "{} weak (duration differs) and {} shared (several tracks, one library track) \
                  matches are not listed; use --report to see them",
                 summary.weak, summary.shared
-            );
+            )?;
         }
         // Grid conflicts change what the import writes, so they are listed.
         let conflicts: Vec<&Problem> = report_data
@@ -1597,10 +1682,10 @@ pub(crate) fn import(args: RekordboxImportArgs, ctx: &Ctx) -> Result<()> {
             .filter(|p| matches!(p, Problem::GridConflict { .. }))
             .collect();
         if !conflicts.is_empty() {
-            eprintln!();
-            eprintln!("Grid conflicts (copies disagree; no grid imported):");
+            writeln!(err)?;
+            writeln!(err, "Grid conflicts (copies disagree; no grid imported):")?;
             for p in conflicts {
-                eprintln!("  {}", who(p.track()));
+                writeln!(err, "  {}", who(p.track()))?;
             }
         }
     }
@@ -1611,12 +1696,13 @@ pub(crate) fn import(args: RekordboxImportArgs, ctx: &Ctx) -> Result<()> {
         .filter(|d| d.dropped() > 0)
         .collect();
     if !losing.is_empty() {
-        eprintln!();
-        eprintln!(
+        writeln!(err)?;
+        writeln!(
+            err,
             "Playlist entries dropped (track unmatched, ambiguous or not in the collection):"
-        );
+        )?;
         for d in losing {
-            eprintln!("  {}: {}", d.playlist, d.describe());
+            writeln!(err, "  {}: {}", d.playlist, d.describe())?;
         }
     }
     for c in report_data
@@ -1625,7 +1711,8 @@ pub(crate) fn import(args: RekordboxImportArgs, ctx: &Ctx) -> Result<()> {
         .iter()
         .filter(|_| all_playlists)
     {
-        eprintln!(
+        writeln!(
+            err,
             "Playlists {} all become '{}'; each replaces the one before",
             c.playlists
                 .iter()
@@ -1633,51 +1720,58 @@ pub(crate) fn import(args: RekordboxImportArgs, ctx: &Ctx) -> Result<()> {
                 .collect::<Vec<_>>()
                 .join(", "),
             c.name
-        );
+        )?;
     }
 
     let mut playlists_done = PlaylistTally::default();
     let wrote_playlists = playlist.is_some() || all_playlists;
 
-    // 6. Create --playlist if requested
+    // Create --playlist if requested
     if let Some(arg) = playlist {
         if let Some(note) = arg.change_note() {
-            eprintln!("{note}");
+            writeln!(err, "{note}")?;
         }
         let name = arg.name();
         let sanitized = name.as_str();
         let hashes: Vec<ContentHash> = matched.iter().map(|(_, h)| h.clone()).collect();
 
         if dry_run {
-            println!(
+            writeln!(
+                out,
                 "[dry-run] Would create playlist '{}' with {} tracks",
                 sanitized,
                 hashes.len()
-            );
+            )?;
             playlists_done.written += 1;
         } else {
-            let created = write_playlist(&library, name, &hashes)
+            let created = write_playlist(library, name, &hashes)
                 .map_err(|e| eyre!("Failed to write playlist: {}", e))?;
-            print_write_outcome(sanitized, hashes.len(), created);
+            writeln!(
+                out,
+                "{}",
+                format_write_outcome(sanitized, hashes.len(), created)
+            )?;
             playlists_done.written += 1;
             playlists_done.replaced += usize::from(!created);
         }
     }
 
-    // 7. Create --all-playlists
+    // Create --all-playlists
     if all_playlists {
         for rb_playlist in &plan.nothing_matched {
-            eprintln!(
+            writeln!(
+                err,
                 "Skipping playlist '{}': no matched tracks",
                 rb_playlist.name
-            );
+            )?;
             playlists_done.skipped += 1;
         }
         for skipped in &report_data.issues.skipped {
-            eprintln!(
+            writeln!(
+                err,
                 "Skipping playlist '{}': {}",
                 skipped.playlist, skipped.reason
-            );
+            )?;
             playlists_done.skipped += 1;
         }
         for planned in &plan.writes {
@@ -1687,22 +1781,27 @@ pub(crate) fn import(args: RekordboxImportArgs, ctx: &Ctx) -> Result<()> {
             let sanitized = target.name().as_str();
 
             if dry_run {
-                println!(
+                writeln!(
+                    out,
                     "[dry-run] Would create playlist '{}' (from '{}') with {} tracks",
                     sanitized,
                     rb_playlist.name,
                     resolved.len()
-                );
+                )?;
                 playlists_done.written += 1;
             } else {
-                match write_playlist(&library, target.name(), resolved) {
+                match write_playlist(library, target.name(), resolved) {
                     Ok(created) => {
-                        print_write_outcome(sanitized, resolved.len(), created);
+                        writeln!(
+                            out,
+                            "{}",
+                            format_write_outcome(sanitized, resolved.len(), created)
+                        )?;
                         playlists_done.written += 1;
                         playlists_done.replaced += usize::from(!created);
                     }
                     Err(e) => {
-                        eprintln!("Failed to write playlist '{}': {}", sanitized, e);
+                        writeln!(err, "Failed to write playlist '{}': {}", sanitized, e)?;
                         playlists_done.failed += 1;
                     }
                 }
@@ -1710,51 +1809,55 @@ pub(crate) fn import(args: RekordboxImportArgs, ctx: &Ctx) -> Result<()> {
         }
     }
     if wrote_playlists {
-        println!("{}", playlists_done.summary(dry_run));
+        writeln!(out, "{}", playlists_done.summary(dry_run))?;
     }
 
-    // 8. Enrich BPM/Key facts
-    if enrich {
-        let enricher = Enricher::new(
-            &library,
-            library_ipc_client::rekordbox_source(env!("CARGO_PKG_VERSION")),
-            dry_run,
-        );
-        let report = enricher.matched(&matched, &grid_choices, energy.as_mut());
+    // Enrich BPM/Key facts
+    let mut exchange = None;
+    if let Some(mut energy) = enrich {
+        let report = {
+            let enricher = Enricher::new(
+                library,
+                library_ipc_client::rekordbox_source(env!("CARGO_PKG_VERSION")),
+                dry_run,
+                &mut *out,
+                &mut *err,
+            );
+            enricher.matched(&matched, &grid_choices, Some(&mut energy))
+        };
 
         // What was written (or, with --dry-run, would be), per kind of fact.
-        println!("{}", report.summary(dry_run));
+        writeln!(out, "{}", report.summary(dry_run))?;
         let grid_conflicts: Vec<&GridChange> = report
             .grid_changes
             .iter()
             .filter(|c| c.is_conflict())
             .collect();
         if !grid_conflicts.is_empty() {
-            eprintln!();
-            eprintln!("Grid conflicts (rekordbox taken):");
+            writeln!(err)?;
+            writeln!(err, "Grid conflicts (rekordbox taken):")?;
             for conflict in grid_conflicts {
-                eprintln!("{}", conflict.line());
+                writeln!(err, "{}", conflict.line())?;
             }
         }
 
         // Rating ↔ energy (ADR-034): stdout gets the summary, stderr the conflicts.
-        if let Some(energy) = energy {
-            let report = energy.finish()?;
-            for line in &report.would {
-                println!("[dry-run] {line}");
-            }
-            println!("{}", report.summary(dry_run));
-            if !report.conflicts.is_empty() {
-                eprintln!();
-                eprintln!("Energy conflicts (kept MDMA):");
-                for conflict in &report.conflicts {
-                    eprintln!("{}", conflict.line());
-                }
+        let (report, to_save) = energy.finish();
+        for line in &report.would {
+            writeln!(out, "[dry-run] {line}")?;
+        }
+        writeln!(out, "{}", report.summary(dry_run))?;
+        if !report.conflicts.is_empty() {
+            writeln!(err)?;
+            writeln!(err, "Energy conflicts (kept MDMA):")?;
+            for conflict in &report.conflicts {
+                writeln!(err, "{}", conflict.line())?;
             }
         }
+        exchange = to_save;
     }
 
-    Ok(())
+    Ok(exchange)
 }
 
 #[cfg(test)]
@@ -2902,8 +3005,15 @@ mod enrich_tests {
                 .collect();
             let matched = rekordbox_report::matched(&results);
             let choices = rekordbox_report::grid_choices(&results);
-            Enricher::new(&self.backend, rekordbox_source("test"), dry_run)
-                .matched(&matched, &choices, None)
+            let (mut out, mut err) = (std::io::sink(), std::io::sink());
+            Enricher::new(
+                &self.backend,
+                rekordbox_source("test"),
+                dry_run,
+                &mut out,
+                &mut err,
+            )
+            .matched(&matched, &choices, None)
         }
     }
 
@@ -3146,4 +3256,166 @@ mod enrich_tests {
         assert_eq!(who(&rb("  ", 0)), "Sunrise");
         assert_eq!(who(&rb("Someone", 0)), "Someone - Sunrise");
     }
+
+    /// One matched track (id 1, a rekordbox grid at 0 ms and four stars), one the library
+    /// does not have (id 2), and a playlist of both.
+    fn collection() -> (Vec<RekordboxTrack>, Vec<rekordbox_xml::RekordboxPlaylist>) {
+        let mut matched = rb("Someone", 0);
+        matched.track_id = 1;
+        matched.rating = 204;
+        let lost = RekordboxTrack {
+            track_id: 2,
+            name: "Lost".to_string(),
+            artist: "Nobody".to_string(),
+            location: "file://localhost/music/lost.mp3".to_string(),
+            ..RekordboxTrack::default()
+        };
+        let playlist = rekordbox_xml::RekordboxPlaylist {
+            name: "Warm up".to_string(),
+            track_ids: vec![1, 2],
+        };
+        (vec![matched, lost], vec![playlist])
+    }
+
+    /// What `apply_import` printed to stdout and to stderr for `collection()`, and the
+    /// exchange it gave back to save.
+    fn applied(
+        lib: &FakeLibrary,
+        options: ImportOptions,
+        enrich: Option<rekordbox_exchange::EnergySync>,
+    ) -> (String, String, Option<rekordbox_exchange::Exchange>) {
+        let (tracks, playlists) = collection();
+        let results = vec![
+            (
+                &tracks[0],
+                MatchResult::Definitive(hash(), MatchConfidence::ArtistTitleDuration),
+            ),
+            (
+                &tracks[1],
+                MatchResult::NoMatch(track_matcher::NoMatchReason::NoTrackWithArtistTitle),
+            ),
+        ];
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let exchange = apply_import(
+            &playlists,
+            &results,
+            options,
+            &lib.backend,
+            enrich,
+            &mut out,
+            &mut err,
+        )
+        .expect("the import");
+        (
+            String::from_utf8(out).expect("utf-8"),
+            String::from_utf8(err).expect("utf-8"),
+            exchange,
+        )
+    }
+
+    fn options(dry_run: bool) -> ImportOptions {
+        ImportOptions {
+            playlist: None,
+            all_playlists: false,
+            report: None,
+            dry_run,
+        }
+    }
+
+    /// A fresh exchange with the node: every base is 0 stars.
+    fn fresh_energy(dry_run: bool) -> rekordbox_exchange::EnergySync {
+        rekordbox_exchange::EnergySync::new(rekordbox_exchange::Exchange::new("local"), dry_run)
+    }
+
+    #[test]
+    fn an_import_with_enrich_prints_the_summary_the_unmatched_and_the_grid_change() {
+        let lib = FakeLibrary::new();
+        lib.enrich(&[rb("Someone", 156)], false);
+        let before = lib.writes();
+
+        let (out, err, exchange) = applied(&lib, options(false), Some(fresh_energy(false)));
+        assert_eq!(
+            (out.as_str(), err.as_str()),
+            (EXPECTED_OUT_ENRICH, EXPECTED_ERR_ENRICH)
+        );
+        // The grid is retracted and written, and the energy written.
+        assert_eq!(lib.writes() - before, 3);
+        let exchange = exchange.expect("a real run gives the exchange to save");
+        assert_eq!(exchange.base(&hash()), Stars::from_rating(204));
+    }
+
+    #[test]
+    fn a_dry_run_names_the_playlist_and_the_energy_it_would_write() {
+        let lib = FakeLibrary::new();
+        let options = ImportOptions {
+            playlist: Some(SanitizedPlaylistName::new("imported").unwrap()),
+            all_playlists: true,
+            ..options(true)
+        };
+
+        let (out, err, exchange) = applied(&lib, options, Some(fresh_energy(true)));
+        assert_eq!(
+            (out.as_str(), err.as_str()),
+            (EXPECTED_OUT_DRY, EXPECTED_ERR_DRY)
+        );
+        assert_eq!(lib.writes(), 0, "a dry run writes nothing");
+        assert_eq!(exchange, None, "a dry run saves no base");
+    }
+
+    #[test]
+    fn an_import_without_enrich_writes_no_facts_and_gives_no_exchange() {
+        let lib = FakeLibrary::new();
+        let (out, _, exchange) = applied(&lib, options(false), None);
+        assert!(!out.contains("Enrich"), "{out}");
+        assert_eq!(lib.writes(), 0);
+        assert_eq!(exchange, None);
+    }
+
+    const EXPECTED_OUT_ENRICH: &str = concat!(
+        "Matched:     1 tracks\n",
+        "Ambiguous:   0 tracks (need manual resolution)\n",
+        "Unmatched:   1 tracks\n",
+        "0 variable tempos, 0 grid conflicts (no grid imported for those)\n",
+        "Enrich (1 fact(s) written):\n",
+        "  BPM          applied 0, unchanged 1, kept local 0 (conflict), kept MDMA edit 0, failed 0\n",
+        "  Key          applied 0, unchanged 1, kept local 0 (conflict), kept MDMA edit 0, failed 0\n",
+        "  Beat grid    applied 1, unchanged 0, kept local 0 (conflict), kept MDMA edit 0, failed 0\n",
+        "    grid: Someone - Sunrise: first beat 156 ms, 128.00 bpm, 4/bar \u{2192} first beat 0 ms, \
+         128.00 bpm, 4/bar (rekordbox is the source of truth)\n",
+        "  Memory cues  applied 0, unchanged 1, kept local 0 (conflict), kept MDMA edit 0, failed 0\n",
+        "Energy: applied 1, cleared 0, kept local 0 (conflict), unchanged 0, failed 0\n",
+    );
+    const EXPECTED_ERR_ENRICH: &str =
+        concat!("\n", "Unmatched tracks:\n", "  Nobody - Lost (lost.mp3)\n");
+    const EXPECTED_OUT_DRY: &str = concat!(
+        "Matched:     1 tracks\n",
+        "Ambiguous:   0 tracks (need manual resolution)\n",
+        "Unmatched:   1 tracks\n",
+        "0 variable tempos, 0 grid conflicts (no grid imported for those)\n",
+        "[dry-run] Would create playlist 'imported' with 1 tracks\n",
+        "[dry-run] Would create playlist 'Warm-up' (from 'Warm up') with 1 tracks\n",
+        "Playlists (dry run): would write 2, skipped 0\n",
+        "[dry-run] Would write BPM 128 for Someone - Sunrise\n",
+        "[dry-run] Would write Key 8A for Someone - Sunrise\n",
+        "[dry-run] Would write BeatGrid { first_beat_ms: 0, bpm: Bpm(12800), beats_per_bar: 4 } \
+         for Someone - Sunrise\n",
+        "[dry-run] Would write Cue Memory @1000ms for Someone - Sunrise\n",
+        "Enrich (dry run, nothing written; 4 fact(s) would be written):\n",
+        "  BPM          would apply 1, unchanged 0, kept local 0 (conflict), kept MDMA edit 0, failed 0\n",
+        "  Key          would apply 1, unchanged 0, kept local 0 (conflict), kept MDMA edit 0, failed 0\n",
+        "  Beat grid    would apply 1, unchanged 0, kept local 0 (conflict), kept MDMA edit 0, failed 0\n",
+        "    grid: Someone - Sunrise: no grid \u{2192} first beat 0 ms, 128.00 bpm, 4/bar \
+         (no grid in MDMA)\n",
+        "  Memory cues  would apply 1, unchanged 0, kept local 0 (conflict), kept MDMA edit 0, failed 0\n",
+        "[dry-run] Would apply energy 8 (4\u{2605}) for Someone - Sunrise\n",
+        "Energy: would apply 1, would clear 0, kept local 0 (conflict), unchanged 0, failed 0\n",
+    );
+    const EXPECTED_ERR_DRY: &str = concat!(
+        "\n",
+        "Unmatched tracks:\n",
+        "  Nobody - Lost (lost.mp3)\n",
+        "\n",
+        "Playlist entries dropped (track unmatched, ambiguous or not in the collection):\n",
+        "  Warm up: 1 of 2 entries (1 unmatched, 0 ambiguous, 0 not in collection)\n",
+    );
 }

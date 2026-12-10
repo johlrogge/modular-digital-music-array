@@ -7,6 +7,7 @@
 //! Pioneer data), and per machine and, within it, per node.
 
 use std::collections::{BTreeMap, HashMap};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use color_eyre::eyre::{eyre, Context};
@@ -65,6 +66,14 @@ pub(crate) fn node_key(node: &mdma_client::Node) -> Result<String> {
 }
 
 impl Exchange {
+    /// A fresh start for `node`: every base is 0 stars.
+    pub(crate) fn new(node: &str) -> Self {
+        Self {
+            node: node.to_string(),
+            state: NodeState::default(),
+        }
+    }
+
     /// The state of `node` in `path`. Nothing there, or nothing of this node, is a fresh
     /// start (every base is 0 stars); a file that cannot be read, or holds a value that
     /// is not 0 to 5 stars, is an error, so that a damaged file never passes for
@@ -72,8 +81,8 @@ impl Exchange {
     pub(crate) fn load(path: &Path, node: &str) -> Result<Self> {
         let mut file = read_file(path)?;
         Ok(Self {
-            node: node.to_string(),
             state: file.nodes.remove(node).unwrap_or_default(),
+            ..Self::new(node)
         })
     }
 
@@ -185,46 +194,49 @@ impl EnergyReport {
 }
 
 /// The merge of Rekordbox ratings into the energy of the library, track by track
-/// (ADR-034 §2): `load`, `track` for each matched track, then `finish`.
+/// (ADR-034 §2): `new` with the loaded [`Exchange`], `track` for each matched track, then
+/// `finish`.
 ///
-/// For each track the three stars are the base in the state file, the rating in Rekordbox
+/// For each track the three stars are the base in the exchange, the rating in Rekordbox
 /// now, and the energy the library shows. A change taken from Rekordbox is written as
 /// `rekordbox_source`, or retracted from every source that writes energy when it is a
 /// clear. Afterwards the base of every matched track is the rating, conflicts included
-/// so that each is reported once. A dry run writes neither facts nor base.
+/// so that each is reported once. A dry run writes neither facts nor base. Loading and
+/// saving the exchange is the caller's: this only merges.
 pub(crate) struct EnergySync {
-    path: PathBuf,
     exchange: Exchange,
     dry_run: bool,
     report: EnergyReport,
 }
 
 impl EnergySync {
-    /// Load the state of `node` from `path`. Done before anything is written, so that a
-    /// damaged file stops the import before it has changed anything.
-    pub(crate) fn load(path: &Path, node: &str, dry_run: bool) -> Result<Self> {
-        Ok(Self {
-            path: path.to_path_buf(),
-            exchange: Exchange::load(path, node)?,
+    pub(crate) fn new(exchange: Exchange, dry_run: bool) -> Self {
+        Self {
+            exchange,
             dry_run,
             report: EnergyReport::default(),
-        })
+        }
     }
 
     /// Merge the rating of one matched track. `shown` is the track as the library has
-    /// it, which the caller already fetched; the error when it could not be.
+    /// it, which the caller already fetched; the error when it could not be. Warnings go
+    /// to `err`.
     pub(crate) fn track(
         &mut self,
         library: &LibraryBackend,
         rb_track: &RekordboxTrack,
         hash: &ContentHash,
         shown: Result<&TrackInfo, &ClientError>,
+        err: &mut dyn Write,
     ) {
         let who = crate::rekordbox::who(rb_track);
         let shown = match shown {
             Ok(track) => track.energy,
             Err(e) => {
-                eprintln!("Failed to read {who} from the library: {e}; its energy was not merged");
+                let _ = writeln!(
+                    err,
+                    "Failed to read {who} from the library: {e}; its energy was not merged"
+                );
                 self.report.failed += 1;
                 return;
             }
@@ -282,19 +294,19 @@ impl EnergySync {
             Ok(()) if !dry_run => exchange.set_base(hash, theirs),
             Ok(()) => {}
             Err(e) => {
-                eprintln!("Failed to write the energy of {who}: {e}");
+                let _ = writeln!(err, "Failed to write the energy of {who}: {e}");
                 report.failed += 1;
             }
         }
     }
 
-    /// Save the bases unless this is a dry run, and give the report.
-    pub(crate) fn finish(mut self) -> Result<EnergyReport> {
-        if !self.dry_run {
-            self.exchange.state.last_import = Exchange::stamp();
-            self.exchange.save(&self.path)?;
+    /// The report, and the exchange to save: none for a dry run, which writes no base.
+    pub(crate) fn finish(mut self) -> (EnergyReport, Option<Exchange>) {
+        if self.dry_run {
+            return (self.report, None);
         }
-        Ok(self.report)
+        self.exchange.state.last_import = Exchange::stamp();
+        (self.report, Some(self.exchange))
     }
 }
 
@@ -435,7 +447,7 @@ mod tests {
         tracks: &[(char, u32)],
         dry_run: bool,
     ) -> EnergyReport {
-        let mut sync = EnergySync::load(path, "node.local", dry_run).unwrap();
+        let mut sync = EnergySync::new(Exchange::load(path, "node.local").unwrap(), dry_run);
         for (c, rating) in tracks {
             let shown = lib.backend.get_track(&hash(*c));
             sync.track(
@@ -443,9 +455,14 @@ mod tests {
                 &rb(&format!("Track {c}"), *rating),
                 &hash(*c),
                 shown.as_ref(),
+                &mut std::io::sink(),
             );
         }
-        sync.finish().unwrap()
+        let (report, exchange) = sync.finish();
+        if let Some(exchange) = exchange {
+            exchange.save(path).unwrap();
+        }
+        report
     }
 
     fn state_in(dir: &tempfile::TempDir) -> PathBuf {
