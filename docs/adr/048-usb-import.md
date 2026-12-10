@@ -7,6 +7,7 @@ Proposed, 2026-12-07.
 - **Builds on:** ADR-039 (mdma-usb, mounting, §12.2 ImportSource and §12.3 session bindings), ADR-019 (inbox layout), ADR-020 (client-owned fact sources, `IngestFile`), ADR-046 (`KnownFiles`, the upload plan).
 - **Amends (inline markers in ADR-039):** §3.1 (admin requests), §12.2 (inbox path) and the residual-risk paragraph of the 2026-12-01 amendment; see Consequences.
 - **Wanted by:** a beta tester who has music on an external drive and no way to put it on the node but the network.
+- **Amended 2026-12-10 (ADR-057).** The drive import has a second kind: `ImportRequest::Plan { device, kind }` with `kind` `music` (the default, everything above) or `rekordbox` (a rekordbox stick, ADR-057). The plan is paged (`ImportRequest::Query { plan_id, view, offset, limit }` → `ImportResponse::Page`), and `Start` takes an optional selection (`None` is everything; the music import ignores it). `ImportPhase` gains `Reading`, `Matching` and `Importing` (and reads an unknown phase as `Unknown`). A rekordbox import unmounts the drive after its last copy, so the drive can be ejected while ingest and facts finish; it still holds the job slot until it ends. Detection and the register refusal of a rekordbox stick are in ADR-057.
 
 ## Context
 

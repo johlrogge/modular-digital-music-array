@@ -106,4 +106,4 @@ b = base (none counts as 0★), t = theirs (rekordbox now), o = stars(ours).
 - The base is therefore always 0★ (§2.3): an empty energy is filled, agreement writes nothing, and disagreement is a conflict where local wins.
 - No base is saved, so a stick conflict is reported on every run. §2.2's "reported once" applies to XML imports only.
 - Stick stars map to `rating = stars × 51`, so `Stars::from_rating` stays the one conversion.
-- Stick energy is written with its own source, `rekordbox_usb_source` (origin `RekordboxUsb`). §4.3's `energy_sources()` gains it, so a clear retracts it too.
+- Stick energy is written as `rekordbox_source`, the same source as the XML import (ADR-057 amendment of 2026-12-10, which reversed the separate stick source).
