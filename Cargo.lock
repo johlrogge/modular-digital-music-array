@@ -5875,8 +5875,10 @@ dependencies = [
  "pretty_assertions",
  "proptest",
  "recordings-facts",
+ "serde",
  "serde_json",
  "stainless-facts",
+ "tempfile",
  "uuid",
 ]
 
