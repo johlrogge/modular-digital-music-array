@@ -309,6 +309,17 @@ mod tests {
     }
 
     #[test]
+    fn a_jump_only_reach_resolves_to_the_key_and_the_jump() {
+        // Steps off with the power jump: what the sheet writes as `+-0,+7`.
+        let r = resolve(
+            &rel(None, Some("+-0,+7")),
+            &Neighbours::One(n(0, None, Some("8A"))),
+        );
+        assert_eq!(r.key, Some("8A,+7".parse().unwrap()));
+        assert_eq!(r.key.unwrap().to_string(), "8A,+7");
+    }
+
+    #[test]
     fn one_neighbour_key_is_around_that_key() {
         let r = resolve(
             &rel(None, Some("+-2d")),

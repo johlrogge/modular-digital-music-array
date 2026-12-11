@@ -1419,6 +1419,42 @@ mod tests {
             .all(|k| k["included"].is_boolean()));
     }
 
+    async fn included_keys(uri: &str) -> Vec<String> {
+        let res = send_get(test_app(), uri, None).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let mut included: Vec<String> = body_json(res)
+            .await
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|k| k["included"] == json!(true))
+            .map(|k| k["camelot"].as_str().unwrap().to_owned())
+            .collect();
+        included.sort();
+        included
+    }
+
+    #[tokio::test]
+    async fn keys_with_an_all_query_mark_only_the_keys_that_mix_with_every_term() {
+        // 8A+-1 is 7A 8A 9A 8B, 9A+-1 is 8A 9A 10A 9B: both is 8A and 9A. This is what the
+        // sheet asks for with the resolved key of two neighbours.
+        assert_eq!(
+            included_keys("/api/keys?reach=8A%2B-1%269A%2B-1").await,
+            ["8A", "9A"]
+        );
+    }
+
+    #[tokio::test]
+    async fn keys_with_a_jump_only_reach_mark_the_centre_and_the_jump_alone() {
+        // `,+7` with no steps (what "+-0,+7" resolves to): 8A and the key seven steps up, 3A.
+        for uri in [
+            "/api/keys?reach=8A%2C%2B7",
+            "/api/keys?reach=8A%2B-0%2C%2B7",
+        ] {
+            assert_eq!(included_keys(uri).await, ["3A", "8A"], "{uri}");
+        }
+    }
+
     #[tokio::test]
     async fn keys_with_a_reach_are_not_cached_for_a_day() {
         let res = send_get(test_app(), "/api/keys?reach=8A%2B-2", None).await;

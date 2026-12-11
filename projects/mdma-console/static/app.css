@@ -365,6 +365,8 @@ details.more summary{cursor:pointer;min-height:44px;display:flex;align-items:cen
 .keys .chip{justify-content:center;padding:0;min-height:44px;font-family:var(--font-mono)}
 .keys .hint{grid-column:1/-1}
 .keys .chip[data-included="true"]:not([aria-pressed="true"]){background:var(--accent-soft);box-shadow:inset 0 0 0 1.5px var(--accent-strong);color:var(--text)}
+.keys .chip[data-centre="true"]{box-shadow:inset 0 0 0 2.5px var(--accent-strong);font-weight:700}
+.keys .chip:disabled{opacity:1;cursor:default}
 .seg button:disabled{opacity:.4}
 .sheet .foot{display:flex;gap:var(--s-2);justify-content:flex-end;padding:var(--s-3) var(--s-4);border-top:1px solid var(--line)}
 .hero-empty{margin-top:var(--s-7);text-align:center;padding:var(--s-7) var(--s-4);background:var(--surface);border-radius:var(--r-lg);box-shadow:var(--shadow-1)}

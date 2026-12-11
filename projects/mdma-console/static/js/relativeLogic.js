@@ -143,12 +143,45 @@ export function cursorSettings(f, dimension) {
     f.bt = toleranceOf(f);
   } else {
     f.kmode = FROM_CURSOR;
-    if (!f.steps) {
+    // Only a default: never once steps were chosen (Off included), and not over a power jump alone.
+    if (!f.steps && !f.stepsChosen && !f.jump) {
       f.steps = 1;
       f.stepsBumped = true;
     }
   }
   return f;
+}
+
+/**
+ * The user picked a steps value (Off included): it is theirs, so cursorSettings never overrides it.
+ * Returns the same object.
+ * @param {Filters} f
+ * @param {number} steps
+ */
+export function chooseSteps(f, steps) {
+  f.steps = steps;
+  f.stepsBumped = false;
+  f.stepsChosen = true;
+  return f;
+}
+
+/**
+ * What the key wheel of the sheet shows while the key takes its centre from the cursor: the key query
+ * to ask /api/keys?reach= for (the centres the server resolved, each with the sheet's current reach,
+ * joined by `&` so only keys mixing with every neighbour show: strings are joined, never worked out),
+ * those centres to mark, and, when the key was dropped, why. Nothing when the key is not from the cursor.
+ * @param {Filters} f
+ * @param {Resolved | null | undefined} resolved the last answer's `resolved`
+ * @param {Sides} sides
+ * @returns {{ query: string | null, centres: string[], note: string | null } | null}
+ */
+export function keyPreview(f, resolved, sides) {
+  if (!keyFromCursor(f)) return null;
+  if (!resolved || !resolved.key) {
+    return { query: null, centres: [], note: resolved ? droppedText("key", resolved.dropped, sides, sideOf(f)) : null };
+  }
+  const centres = keyOperands(resolved.key).map((o) => o.centre);
+  return { query: centres.map((c) => c + relativeKey(f)).join("&"), centres, note: null };
 }
 
 /**
@@ -179,7 +212,7 @@ export function clearRelative(f, dimension) {
   if (dimension === "bpm") {
     Object.assign(f, { bmode: "fixed", bc: "", braw: "", bt: BPM_DEFAULT_TOLERANCE, bu: "bpm" });
   } else {
-    Object.assign(f, { kmode: "fixed", key: "", steps: 0, shape: "straight", jump: false, stepsBumped: false });
+    Object.assign(f, { kmode: "fixed", key: "", steps: 0, shape: "straight", jump: false, stepsBumped: false, stepsChosen: false });
   }
   return f;
 }
