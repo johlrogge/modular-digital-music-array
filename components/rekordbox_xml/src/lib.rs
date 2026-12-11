@@ -412,6 +412,28 @@ pub mod xml {
         pub bitrate: Option<u32>,
         pub sample_rate: Option<u32>,
         pub location: String, // file://localhost/ URI
+        /// The album artist. The USB stick holds it; the XML leaves it `None`.
+        pub album_artist: Option<String>,
+        /// The composer. The USB stick holds it; the XML leaves it `None`.
+        pub composer: Option<String>,
+        /// The remixer. The USB stick holds it; the XML leaves it `None`.
+        pub remixer: Option<String>,
+        /// The original artist. The USB stick holds it; the XML leaves it `None`.
+        pub original_artist: Option<String>,
+        /// The mix name. The USB stick holds it; the XML leaves it `None`.
+        pub mix_name: Option<String>,
+        /// The ISRC. The USB stick holds it; the XML leaves it `None`.
+        pub isrc: Option<String>,
+        /// The colour label's name from the colour table (e.g. `Pink`). Stick only.
+        pub colour: Option<String>,
+        /// The lyricist. Stick only.
+        pub lyricist: Option<String>,
+        /// The release date as the stick holds it. Stick only.
+        pub release_date: Option<String>,
+        /// The track's message. Stick only.
+        pub message: Option<String>,
+        /// The play count, when above 0. Stick only.
+        pub play_count: Option<u32>,
         /// The `Rating` attribute: 0, 51, 102, 153, 204 or 255 (0 to 5 stars). 0 when absent.
         pub rating: u32,
         /// The `<TEMPO>` anchors. Empty writes no `<TEMPO>`.
@@ -739,6 +761,7 @@ pub mod xml {
                     tempo: TempoSet::default(),
                     rating: 0,
                     position_marks: vec![],
+                    ..Default::default()
                 }],
                 playlists: vec![RekordboxPlaylist {
                     name: "My Set".to_string(),
@@ -973,6 +996,7 @@ pub mod xml {
                     tempo: TempoSet::default(),
                     rating: 0,
                     position_marks: vec![],
+                    ..Default::default()
                 }],
                 playlists: vec![],
             };
@@ -1040,6 +1064,7 @@ pub mod xml {
                     tempo: TempoSet::default(),
                     rating: 0,
                     position_marks: vec![],
+                    ..Default::default()
                 }],
                 playlists: vec![],
             };
@@ -1093,6 +1118,7 @@ pub mod xml {
                     }),
                     rating: 0,
                     position_marks: vec![],
+                    ..Default::default()
                 }],
                 playlists: vec![],
             };
@@ -1135,6 +1161,7 @@ pub mod xml {
                         end_seconds: Some(12.0),
                         num: 0,
                     }],
+                    ..Default::default()
                 }],
                 playlists: vec![],
             };
@@ -1182,6 +1209,7 @@ pub mod xml {
                         end_seconds: None,
                         num: -1,
                     }],
+                    ..Default::default()
                 }],
                 playlists: vec![],
             };
@@ -1564,6 +1592,7 @@ pub mod parse {
             tempo: TempoSet::default(),
             rating,
             position_marks: vec![],
+            ..Default::default()
         });
         Ok(())
     }
@@ -1805,6 +1834,7 @@ pub mod parse {
                     tempo: TempoSet::default(),
                     rating: 0,
                     position_marks: vec![],
+                    ..Default::default()
                 }],
                 playlists: vec![RekordboxPlaylist {
                     name: "My Playlist".to_string(),
@@ -2029,6 +2059,7 @@ pub mod parse {
                             num: 1,
                         },
                     ],
+                    ..Default::default()
                 }],
                 playlists: vec![],
             };
@@ -2487,6 +2518,7 @@ pub mod merge {
                         tempo,
                         rating: r.rating,
                         position_marks: r.position_marks,
+                        ..Default::default()
                     }
                 } else if let Some(mut existing_track) = existing_tracks_by_location.remove(loc) {
                     existing_track.track_id = track_id;
@@ -2591,6 +2623,7 @@ pub mod merge {
                 tempo: TempoSet::default(),
                 rating: 0,
                 position_marks: vec![],
+                ..Default::default()
             }
         }
 

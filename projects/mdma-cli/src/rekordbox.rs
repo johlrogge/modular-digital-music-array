@@ -2353,6 +2353,7 @@ mod tests {
                 tempo: TempoSet::default(),
                 rating: 0,
                 position_marks: vec![],
+                ..Default::default()
             }],
             playlists: vec![],
         };

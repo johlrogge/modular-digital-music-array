@@ -99,6 +99,22 @@ fn read_track(
             bitrate: positive(track.bitrate()),
             sample_rate: positive(track.sample_rate()),
             location: String::new(),
+            album_artist: db
+                .album_of(track)
+                .and_then(|album| db.album_artist_of(album))
+                .and_then(|a| non_empty(a.name())),
+            composer: db.composer_of(track).and_then(|a| non_empty(a.name())),
+            remixer: db.remixer_of(track).and_then(|a| non_empty(a.name())),
+            original_artist: db
+                .original_artist_of(track)
+                .and_then(|a| non_empty(a.name())),
+            mix_name: non_empty(track.mix_name()),
+            isrc: track.isrc().and_then(non_empty),
+            colour: db.color_of(track).and_then(|c| non_empty(c.name())),
+            lyricist: non_empty(track.lyricist()),
+            release_date: track.release_date().map(str::to_owned),
+            message: non_empty(track.message()),
+            play_count: positive(u32::from(track.play_count())),
             rating,
             tempo,
             position_marks,
@@ -371,6 +387,55 @@ mod tests {
         // Without a grid the row's tempo is all there is.
         assert_eq!(t.track.average_bpm, Some(128.05));
         assert!(t.track.tempo.is_empty() && t.track.position_marks.is_empty());
+    }
+
+    /// Each of these is written on its own, then read back alone: no other field fills it.
+    #[rstest]
+    #[case::album_artist(NewTrack { album_artist: "AA".to_owned(), ..track("F") }, |t: RekordboxTrack| t.album_artist, "AA")]
+    #[case::composer(NewTrack { composer: "Comp".to_owned(), ..track("F") }, |t: RekordboxTrack| t.composer, "Comp")]
+    #[case::remixer(NewTrack { remixer: "Rem".to_owned(), ..track("F") }, |t: RekordboxTrack| t.remixer, "Rem")]
+    #[case::original_artist(NewTrack { original_artist: "Orig".to_owned(), ..track("F") }, |t: RekordboxTrack| t.original_artist, "Orig")]
+    #[case::mix_name(NewTrack { mix_name: "Dub Mix".to_owned(), ..track("F") }, |t: RekordboxTrack| t.mix_name, "Dub Mix")]
+    #[case::isrc(NewTrack { isrc: "USRC17607839".to_owned(), ..track("F") }, |t: RekordboxTrack| t.isrc, "USRC17607839")]
+    #[case::lyricist(NewTrack { lyricist: "Lyr".to_owned(), ..track("F") }, |t: RekordboxTrack| t.lyricist, "Lyr")]
+    #[case::release_date(NewTrack { release_date: "2020-05-06".to_owned(), ..track("F") }, |t: RekordboxTrack| t.release_date, "2020-05-06")]
+    #[case::colour(NewTrack { color: cdj_media::pdb::ColorId::new(1), ..track("F") }, |t: RekordboxTrack| t.colour, "Pink")]
+    fn a_text_field_the_stick_holds_is_read_back(
+        #[case] new: NewTrack,
+        #[case] field: fn(RekordboxTrack) -> Option<String>,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(field(read_one(new).track).as_deref(), Some(expected));
+    }
+
+    #[test]
+    fn the_play_count_is_read_back() {
+        let t = read_one(NewTrack {
+            play_count: 12,
+            ..track("Played")
+        });
+        assert_eq!(t.track.play_count, Some(12));
+    }
+
+    #[test]
+    fn fields_the_stick_leaves_empty_are_none() {
+        let t = read_one(track("Bare")).track;
+        assert_eq!(
+            (
+                t.album_artist,
+                t.composer,
+                t.remixer,
+                t.original_artist,
+                t.mix_name,
+                t.isrc,
+                t.colour,
+                t.message,
+                t.play_count,
+                t.lyricist,
+                t.release_date
+            ),
+            (None, None, None, None, None, None, None, None, None, None, None)
+        );
     }
 
     #[test]
