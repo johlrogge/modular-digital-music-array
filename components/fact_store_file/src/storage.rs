@@ -1,6 +1,9 @@
 //! File-backed FactStorage for the ACID service (production).
-use acid_protocol::{cursor_from_offset, is_entity_match, FactEntry, LogName, StreamChunk};
-use chrono::Utc;
+use acid_protocol::{
+    cursor_from_offset, is_entity_match, line_stamp, next_stamp, system_clock, Clock, FactEntry,
+    LogName, StreamChunk,
+};
+use chrono::{DateTime, Utc};
 use stainless_facts::index::EntityIndex;
 use stainless_facts::{
     Fact, FactStreamWriter, IndexError, Opened, Operation, ReadError, Saved, StreamPosition,
@@ -8,9 +11,7 @@ use stainless_facts::{
 };
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-#[cfg(any(test, feature = "test-support"))]
-use std::sync::Arc;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use thiserror::Error;
 
 /// Directory under the root that holds the non-owned logs.
@@ -39,6 +40,8 @@ pub enum StorageError {
 #[derive(Clone)]
 pub struct LogStore {
     root: PathBuf,
+    /// The fact clock of every log of the store.
+    clock: Clock,
     /// Keeps the directory of a `temporary` store alive, and removes it with the
     /// last clone.
     #[cfg(any(test, feature = "test-support"))]
@@ -51,6 +54,7 @@ impl LogStore {
         std::fs::create_dir_all(root)?;
         Ok(Self {
             root: root.to_path_buf(),
+            clock: system_clock(),
             #[cfg(any(test, feature = "test-support"))]
             _temporary: None,
         })
@@ -60,9 +64,17 @@ impl LogStore {
     /// when the last clone of the store is dropped.
     #[cfg(any(test, feature = "test-support"))]
     pub fn temporary() -> Result<Self, StorageError> {
+        Self::temporary_with_clock(system_clock())
+    }
+
+    /// `temporary`, with the fact clock of its logs injected, so a test decides
+    /// what time it is. A batch reads the clock once.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn temporary_with_clock(clock: Clock) -> Result<Self, StorageError> {
         let dir = Arc::new(tempfile::tempdir()?);
         Ok(Self {
             root: dir.path().to_path_buf(),
+            clock,
             _temporary: Some(dir),
         })
     }
@@ -117,7 +129,11 @@ impl LogStore {
     /// The owned log (`library`): the root itself, which every store has.
     pub fn open_owned(&self) -> Result<FactStorage, StorageError> {
         let epoch = load_or_create_epoch(&self.root)?;
-        Ok(FactStorage::new(self.root.clone(), epoch))
+        Ok(FactStorage::new(
+            self.root.clone(),
+            epoch,
+            Arc::clone(&self.clock),
+        )?)
     }
 
     /// Whether the log `name` exists: its directory does. The owned log always does.
@@ -133,7 +149,7 @@ impl LogStore {
             return Ok(None);
         }
         let epoch = load_or_create_epoch(&dir)?;
-        Ok(Some(FactStorage::new(dir, epoch)))
+        Ok(Some(FactStorage::new(dir, epoch, Arc::clone(&self.clock))?))
     }
 }
 
@@ -168,15 +184,27 @@ pub struct FactStorage {
     /// amendment 2026-12-11): ACID's private, disposable cache. Loaded or built
     /// on the first `read_entity`, brought up to date on every one.
     entities: Mutex<Option<EntityIndex<String>>>,
+    /// Where "now" comes from (ADR-001 amendment 2026-12-11 (b)).
+    clock: Clock,
+    /// The stamp of the log's last complete line (`None` for a log without one),
+    /// read when the log is opened and advanced by every batch. Locked across a
+    /// batch's write, so stamps reach the log in order.
+    ///
+    /// A future `replace_log` must reset this together with `entities`: both are
+    /// caches of the file's content.
+    floor: Mutex<Option<DateTime<Utc>>>,
 }
 
 impl FactStorage {
-    fn new(metadata_dir: PathBuf, epoch: String) -> Self {
-        Self {
+    fn new(metadata_dir: PathBuf, epoch: String, clock: Clock) -> io::Result<Self> {
+        let floor = last_line_stamp(&metadata_dir.join("facts.jsonl"))?;
+        Ok(Self {
             metadata_dir,
             epoch,
             entities: Mutex::new(None),
-        }
+            clock,
+            floor: Mutex::new(floor),
+        })
     }
 
     /// Identity of the log: read from its epoch file, created with it.
@@ -185,22 +213,49 @@ impl FactStorage {
     }
 
     pub fn write_facts(&self, entity: &str, facts: &[FactEntry]) -> Result<usize, StorageError> {
+        self.append(entity, facts, Operation::Assert)
+    }
+
+    /// Append one batch: the whole batch is checked before the clock is read or
+    /// anything is written, and it shares one stamp, `max(now, last + 1 ns)`, where
+    /// `last` is the stamp of the log's last complete line (ADR-001 amendment
+    /// 2026-12-11 (b)). That stamp is read when the log is opened and kept under
+    /// the lock, which is held across the write so batches reach the log in stamp
+    /// order.
+    fn append(
+        &self,
+        entity: &str,
+        facts: &[FactEntry],
+        operation: Operation,
+    ) -> Result<usize, StorageError> {
         let facts_path = self.metadata_dir.join("facts.jsonl");
-        let now = Utc::now();
-        let fact_structs: Vec<Fact<String, serde_json::Value, serde_json::Value>> = facts
+        let parsed: Vec<(serde_json::Value, serde_json::Value)> = facts
             .iter()
             .map(|entry| {
-                let value: serde_json::Value = serde_json::from_str(&entry.value_json)?;
-                let source: serde_json::Value = serde_json::from_str(&entry.source_json)?;
-                Ok(Fact::new(
-                    entity.to_string(),
-                    value,
-                    now,
-                    source,
-                    Operation::Assert,
+                Ok((
+                    serde_json::from_str(&entry.value_json)?,
+                    serde_json::from_str(&entry.source_json)?,
                 ))
             })
             .collect::<Result<_, serde_json::Error>>()?;
+        let mut floor = self.floor.lock().unwrap_or_else(PoisonError::into_inner);
+        let stamped = next_stamp(*floor, (self.clock)());
+        // Advanced before the write: a write that fails part way may have left
+        // lines with this stamp, and the next batch must come after them.
+        *floor = Some(stamped.at);
+        if let Some(behind) = stamped.behind {
+            tracing::warn!(
+                path = %facts_path.display(),
+                behind_seconds = behind.num_seconds(),
+                "the clock is behind the log (unset or stepped back?), stamping after the log's newest fact"
+            );
+        }
+        let fact_structs: Vec<Fact<String, serde_json::Value, serde_json::Value>> = parsed
+            .into_iter()
+            .map(|(value, source)| {
+                Fact::new(entity.to_string(), value, stamped.at, source, operation)
+            })
+            .collect();
         let count = fact_structs.len();
         let mut writer = FactStreamWriter::open(&facts_path)?;
         writer.write_batch(&fact_structs)?;
@@ -242,26 +297,7 @@ impl FactStorage {
 
     /// Append retraction facts for `entity`. Returns the count of retractions written.
     pub fn retract_facts(&self, entity: &str, facts: &[FactEntry]) -> Result<usize, StorageError> {
-        let facts_path = self.metadata_dir.join("facts.jsonl");
-        let now = Utc::now();
-        let fact_structs: Vec<Fact<String, serde_json::Value, serde_json::Value>> = facts
-            .iter()
-            .map(|entry| {
-                let value: serde_json::Value = serde_json::from_str(&entry.value_json)?;
-                let source: serde_json::Value = serde_json::from_str(&entry.source_json)?;
-                Ok(Fact::new(
-                    entity.to_string(),
-                    value,
-                    now,
-                    source,
-                    Operation::Retract,
-                ))
-            })
-            .collect::<Result<_, serde_json::Error>>()?;
-        let count = fact_structs.len();
-        let mut writer = FactStreamWriter::open(&facts_path)?;
-        writer.write_batch(&fact_structs)?;
-        Ok(count)
+        self.append(entity, facts, Operation::Retract)
     }
 
     /// Read all stored facts for a single entity. Returns matching JSONL lines,
@@ -356,6 +392,46 @@ impl FactStorage {
     /// Returns the name of this storage backend for logging purposes.
     pub fn backend_name(&self) -> &'static str {
         "file"
+    }
+}
+
+/// The stamp of the log's last complete, non-blank line: `None` for a missing log,
+/// an empty one, or a last line without a stamp. A torn tail (no newline yet) is
+/// not a line, as for the readers. The file is read backwards in growing chunks
+/// until the start of that line, so a line of any length is found, and only the
+/// end of the log is read, never the whole of it.
+fn last_line_stamp(path: &Path) -> io::Result<Option<DateTime<Utc>>> {
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let stamp_of = |line: &[u8]| std::str::from_utf8(line).ok().and_then(line_stamp);
+    let mut start = file.metadata()?.len();
+    let mut chunk = 8 * 1024;
+    // The bytes from `start` to the end of the file.
+    let mut tail: Vec<u8> = Vec::new();
+    loop {
+        let from = start.saturating_sub(chunk);
+        let mut head = vec![0u8; usize::try_from(start - from).map_err(io::Error::other)?];
+        file.seek(SeekFrom::Start(from))?;
+        file.read_exact(&mut head)?;
+        head.extend_from_slice(&tail);
+        tail = head;
+        start = from;
+        match tail.iter().rposition(|b| *b == b'\n') {
+            Some(end) => {
+                let complete = tail[..=end].trim_ascii_end();
+                match complete.iter().rposition(|b| *b == b'\n') {
+                    Some(before) => return Ok(stamp_of(&complete[before + 1..])),
+                    None if start == 0 => return Ok(stamp_of(complete)),
+                    None => {}
+                }
+            }
+            None if start == 0 => return Ok(None),
+            None => {}
+        }
+        chunk = chunk.saturating_mul(2);
     }
 }
 
@@ -462,7 +538,7 @@ mod tests {
         for i in 0..3 {
             writeln!(
                 f,
-                r#"["entity:{i}","2024-01-01T00:00:00Z","val","src","Assert"]"#
+                r#"["entity:{i}","val","2024-01-01T00:00:00Z","src","Assert"]"#
             )
             .unwrap();
         }
@@ -804,7 +880,7 @@ mod tests {
     const SIDECAR: &str = "facts.jsonl.entities";
 
     fn line(entity: &str, v: &str) -> String {
-        format!(r#"["{entity}","2024-01-01T00:00:00Z","{v}","s","Assert"]"#)
+        format!(r#"["{entity}","{v}","2024-01-01T00:00:00Z","s","Assert"]"#)
     }
 
     /// The scan `read_entity` used to be.
@@ -1116,6 +1192,128 @@ mod tests {
             after.len()
         );
         assert_eq!(after, scan(bench.path(), busiest));
+    }
+
+    // ---- the fact clock on an existing log ---------------------------------------
+
+    fn clock_at(secs: i64) -> Clock {
+        let at = DateTime::from_timestamp(secs, 0).unwrap();
+        Arc::new(move || at)
+    }
+
+    fn stamps_in(dir: &Path) -> Vec<DateTime<Utc>> {
+        std::fs::read_to_string(dir.join("facts.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|l| acid_protocol::line_stamp(l).unwrap())
+            .collect()
+    }
+
+    fn storage_with_clock(dir: &Path, clock: Clock) -> FactStorage {
+        FactStorage::new(
+            dir.to_path_buf(),
+            load_or_create_epoch(dir).unwrap(),
+            clock,
+        )
+        .unwrap()
+    }
+
+    const Y2026: &str = r#"["e:1","a","2026-03-06T10:00:00Z","s","Assert"]"#;
+    const Y1970: &str = r#"["e:1","b","1970-01-01T00:09:50Z","s","Assert"]"#;
+
+    /// The prod log: a 1970 line (written before the Pi's clock was set) after a
+    /// 2026 line. Reading is unaffected. The last line sets the floor, so a write
+    /// continues after the 1970 line (the legacy limitation: the 2026 stamp above
+    /// it is not looked for).
+    #[test]
+    fn a_log_with_a_backwards_line_still_reads_and_continues_after_its_last_line() {
+        let dir = temp_dir();
+        std::fs::write(dir.path().join("facts.jsonl"), format!("{Y2026}\n{Y1970}\n")).unwrap();
+
+        let storage = storage_with_clock(dir.path(), clock_at(0));
+        assert_eq!(storage.read_entity("e:1").unwrap().len(), 2);
+        storage.write_facts("e:2", &[fact("c")]).unwrap();
+
+        let stamps = stamps_in(dir.path());
+        assert_eq!(stamps.len(), 3);
+        assert_eq!(
+            stamps[2],
+            acid_protocol::line_stamp(Y1970).unwrap() + chrono::Duration::nanoseconds(1)
+        );
+    }
+
+    /// The floor is the last line however long it is: no window to fall outside of.
+    #[test]
+    fn a_last_line_over_64_kib_still_sets_the_floor() {
+        let dir = temp_dir();
+        let long = format!(
+            r#"["e:1","{}","2030-01-01T00:00:00Z","s","Assert"]"#,
+            "x".repeat(100 * 1024)
+        );
+        std::fs::write(
+            dir.path().join("facts.jsonl"),
+            format!("{Y1970}\n{Y1970}\n{long}\n"),
+        )
+        .unwrap();
+        let storage = storage_with_clock(dir.path(), clock_at(0));
+        storage.write_facts("e:2", &[fact("c")]).unwrap();
+        let last = *stamps_in(dir.path()).last().unwrap();
+        assert_eq!(
+            last,
+            acid_protocol::line_stamp(&long).unwrap() + chrono::Duration::nanoseconds(1)
+        );
+    }
+
+    #[test]
+    fn a_missing_log_a_blank_tail_or_a_torn_tail_has_no_floor_beyond_the_last_complete_line() {
+        let dir = temp_dir();
+        let path = dir.path().join("facts.jsonl");
+        assert_eq!(last_line_stamp(&path).unwrap(), None);
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(last_line_stamp(&path).unwrap(), None);
+        // A torn tail is not a line: the floor is the line before it.
+        std::fs::write(&path, format!("{Y2026}\n{}", &Y1970[..20])).unwrap();
+        assert_eq!(last_line_stamp(&path).unwrap(), line_stamp(Y2026));
+        // Blank lines after the last line do not hide it, CRLF included.
+        std::fs::write(&path, format!("{Y1970}\r\n\r\n  \n")).unwrap();
+        assert_eq!(last_line_stamp(&path).unwrap(), line_stamp(Y1970));
+        // A single line, with no line before it.
+        std::fs::write(&path, format!("{Y1970}\n")).unwrap();
+        assert_eq!(last_line_stamp(&path).unwrap(), line_stamp(Y1970));
+        // A last line without a stamp.
+        std::fs::write(&path, format!("{Y2026}\nnot a fact\n")).unwrap();
+        assert_eq!(last_line_stamp(&path).unwrap(), None);
+    }
+
+    /// What `write_facts` writes at `t + 1 ns` reads back as exactly that stamp
+    /// (the nanosecond survives serialization).
+    #[test]
+    fn a_stamp_one_nanosecond_after_another_survives_the_line() {
+        let t = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let at = t + chrono::Duration::nanoseconds(1);
+        let fact: Fact<String, serde_json::Value, serde_json::Value> = Fact::new(
+            "e:1".to_string(),
+            serde_json::json!("v"),
+            at,
+            serde_json::json!("s"),
+            Operation::Assert,
+        );
+        let line = serde_json::to_string(&fact).unwrap();
+        assert_eq!(line_stamp(&line), Some(at));
+        assert_ne!(line_stamp(&line), Some(t));
+    }
+
+    /// A restart over a log written "in the future" continues after it.
+    #[test]
+    fn a_restart_continues_after_the_last_line_of_the_log() {
+        let dir = temp_dir();
+        let first = storage_with_clock(dir.path(), clock_at(2_000_000_000));
+        first.write_facts("e:1", &[fact("a")]).unwrap();
+        let second = storage_with_clock(dir.path(), clock_at(1_000));
+        second.write_facts("e:1", &[fact("b")]).unwrap();
+        second.write_facts("e:1", &[fact("c")]).unwrap();
+        let stamps = stamps_in(dir.path());
+        assert!(stamps.windows(2).all(|w| w[0] < w[1]), "{stamps:?}");
     }
 
     #[test]

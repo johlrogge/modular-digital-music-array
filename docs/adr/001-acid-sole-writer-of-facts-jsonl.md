@@ -1,7 +1,7 @@
 # ADR-001: ACID is the sole writer and source of truth for facts.jsonl
 
 ## Status
-Accepted — v0.16.0. Amended 2026-12-09 (log identity behind fact-store) and 2026-12-11 (sidecars, cursors, line numbering, pinned follow).
+Accepted — v0.16.0. Amended 2026-12-09 (log identity behind fact-store) 2026-12-11 (sidecars, cursors, line numbering, pinned follow) and 2026-12-11 (b) (the fact clock is monotonic per log).
 
 ## Decision
 
@@ -211,6 +211,37 @@ file layout is still ACID's to own (decision 4), now through its fact store.
 - `replace_log` deletes the sidecars and writes a new epoch.
 - The library's owned-log catch-up resets its projection exactly once when the epoch changes.
 - Two followers, one sending `line:N` and one `line:N@P`, end with the same projection.
+
+## Amendment, 2026-12-11 (b): ACID's fact clock is monotonic per log
+
+### Context
+
+- **A Pi that writes before its clock is set stamps facts with 1970.**
+  - ACID stamped every batch with the wall clock (`Utc::now()`), and nothing checked the order.
+  - The prod log has one such line: `1970-01-01T00:09:50Z` after a 2026-03-06 line (GitHub issue #218).
+- **Stamps are meant to order the log.** Folds such as latest-wins read them, so a stamp that goes backwards can let an older fact win.
+
+### Decision
+
+1. **A batch is stamped after the log's last line.**
+   - `at = max(now, last + 1 ns)`, where `last` is the stamp of the log's last complete line.
+   - The stamps of successive batches are strictly increasing. They never tie, and never go back, whatever the wall clock does.
+   - One batch keeps one shared stamp.
+2. **The last line is the rule.**
+   - The fact store reads `last` when it opens the log (the last complete, non-blank line; a torn tail is not a line) and keeps it under the writer's lock. The file store reads the end of the file backwards until the start of that line, so a line of any length is found and the log is never scanned.
+   - A batch advances the kept stamp before it is written.
+   - A log without a last line, or whose last line has no stamp, has no floor: the wall clock is used.
+3. **A clock behind the log is logged.** When `now < last`, ACID logs a warning with the gap in seconds. It does not refuse the write.
+4. **One rule, one place.** `acid_protocol::next_stamp` holds the rule. Every `fact-store` implementation uses it, with a clock that can be injected (`LogStore::temporary_with_clock`), and `fact_store_contract` states it: a clock that steps backwards still gives strictly increasing batch stamps, a batch shares one stamp, a log opened again continues from its last line, and a log with a backwards line is continued after its last line.
+5. **Existing logs are not rewritten, and reading is unchanged.**
+   - **Legacy limitation.** The floor is the last line only. A stamp further up the log that is ahead of the last line is not seen.
+   - The prod log has one such line, the 1970 one. If it stays in the middle of the log, nothing changes for it. If it ever becomes the last line, the next batch is stamped `max(now, 1970 + 1 ns)`, which is the wall clock whenever it is set.
+6. **A `replace_log` resets the kept stamp** together with the sidecars (decision 1 of the amendment above): both are caches of the file's content.
+
+### Consequences
+
+- Stamps written from now on never go backwards in a log. The clock can still be wrong in the other direction (set far ahead); the stamps then stay ahead of real time until it catches up. The warning is the operator's signal for a clock that is behind.
+- Opening a log reads its last line once.
 
 ## Counter-examples (what this ADR does NOT propose)
 

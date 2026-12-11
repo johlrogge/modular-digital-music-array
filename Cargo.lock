@@ -109,6 +109,7 @@ dependencies = [
 name = "acid-protocol"
 version = "0.10.1"
 dependencies = [
+ "chrono",
  "pretty_assertions",
  "serde",
  "serde_json",
@@ -4201,12 +4202,12 @@ name = "fact-store"
 version = "0.10.1"
 dependencies = [
  "acid-protocol",
- "chrono",
  "fact-store-contract",
  "serde_json",
  "stainless-facts",
  "tempfile",
  "thiserror 1.0.69",
+ "tracing",
 ]
 
 [[package]]
@@ -4214,7 +4215,9 @@ name = "fact-store-contract"
 version = "0.10.1"
 dependencies = [
  "acid-protocol",
+ "chrono",
  "fact-store",
+ "tempfile",
 ]
 
 [[package]]

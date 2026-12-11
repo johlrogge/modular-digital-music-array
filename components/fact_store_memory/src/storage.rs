@@ -1,6 +1,8 @@
 //! In-memory FactStorage for ACID server.
-use acid_protocol::{cursor_from_offset, is_entity_match, FactEntry, LogName, StreamChunk};
-use chrono::Utc;
+use acid_protocol::{
+    cursor_from_offset, is_entity_match, line_stamp, next_stamp, system_clock, Clock, FactEntry,
+    LogName, StreamChunk,
+};
 use stainless_facts::{Fact, Operation};
 use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
@@ -32,6 +34,8 @@ pub enum StorageError {
 pub struct LogStore {
     owned: Arc<Inner>,
     named: Arc<Mutex<HashMap<LogName, Arc<Inner>>>>,
+    /// The fact clock of every log of the store.
+    clock: Clock,
 }
 
 impl LogStore {
@@ -41,6 +45,7 @@ impl LogStore {
         Ok(Self {
             owned: Inner::empty(),
             named: Arc::new(Mutex::new(HashMap::new())),
+            clock: system_clock(),
         })
     }
 
@@ -48,6 +53,15 @@ impl LogStore {
     #[cfg(any(test, feature = "test-support"))]
     pub fn temporary() -> Result<Self, StorageError> {
         Self::new(Path::new(""))
+    }
+
+    /// `temporary`, with the fact clock of its logs injected, so a test decides
+    /// what time it is. A batch reads the clock once.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn temporary_with_clock(clock: Clock) -> Result<Self, StorageError> {
+        let mut store = Self::new(Path::new(""))?;
+        store.clock = clock;
+        Ok(store)
     }
 
     /// Make the log `name` exist. Only a test (`test-support`) or the installer
@@ -93,6 +107,13 @@ impl LogStore {
         }
     }
 
+    fn storage(&self, inner: Arc<Inner>) -> FactStorage {
+        FactStorage {
+            inner,
+            clock: Arc::clone(&self.clock),
+        }
+    }
+
     /// Whether the log `name` exists. The owned log always does.
     pub fn log_exists(&self, name: &LogName) -> bool {
         self.find(name).is_some()
@@ -100,15 +121,13 @@ impl LogStore {
 
     /// The owned log (`library`), which every store has.
     pub fn open_owned(&self) -> Result<FactStorage, StorageError> {
-        Ok(FactStorage {
-            inner: Arc::clone(&self.owned),
-        })
+        Ok(self.storage(Arc::clone(&self.owned)))
     }
 
     /// The log `name`, or `None` when it does not exist. Every open of a log is the
     /// same log: the same facts and the same epoch.
     pub fn open_log(&self, name: &LogName) -> Result<Option<FactStorage>, StorageError> {
-        Ok(self.find(name).map(|inner| FactStorage { inner }))
+        Ok(self.find(name).map(|inner| self.storage(inner)))
     }
 }
 
@@ -138,6 +157,8 @@ impl Inner {
 /// a log is the same log.
 pub struct FactStorage {
     inner: Arc<Inner>,
+    /// Where "now" comes from (ADR-001 amendment 2026-12-11 (b)).
+    clock: Clock,
 }
 
 impl FactStorage {
@@ -165,19 +186,42 @@ impl FactStorage {
         facts: &[FactEntry],
         operation: Operation,
     ) -> Result<usize, StorageError> {
-        let now = Utc::now();
-        let new_lines = facts
+        // The whole batch is checked before the clock is read or anything stored.
+        let parsed: Vec<(serde_json::Value, serde_json::Value)> = facts
             .iter()
             .map(|fact| {
-                let value: serde_json::Value = serde_json::from_str(&fact.value_json)?;
-                let source: serde_json::Value = serde_json::from_str(&fact.source_json)?;
+                Ok((
+                    serde_json::from_str(&fact.value_json)?,
+                    serde_json::from_str(&fact.source_json)?,
+                ))
+            })
+            .collect::<Result<_, serde_json::Error>>()?;
+        // The lines stay locked while the batch is stamped and stored (the same
+        // rule as the file store: ADR-001 amendment 2026-12-11 (b)): a batch is
+        // stamped after the log's last (non-blank) line.
+        let mut lines = self.inner.lines.lock().unwrap();
+        let last = lines
+            .iter()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .and_then(|line| line_stamp(line));
+        let stamped = next_stamp(last, (self.clock)());
+        if let Some(behind) = stamped.behind {
+            tracing::warn!(
+                behind_seconds = behind.num_seconds(),
+                "the clock is behind the log, stamping after the log's newest fact"
+            );
+        }
+        let new_lines = parsed
+            .into_iter()
+            .map(|(value, source)| {
                 let fact_struct: Fact<String, serde_json::Value, serde_json::Value> =
-                    Fact::new(entity.to_string(), value, now, source, operation);
+                    Fact::new(entity.to_string(), value, stamped.at, source, operation);
                 serde_json::to_string(&fact_struct)
             })
             .collect::<Result<Vec<String>, serde_json::Error>>()?;
         let count = new_lines.len();
-        self.inner.lines.lock().unwrap().extend(new_lines);
+        lines.extend(new_lines);
         Ok(count)
     }
 
@@ -356,7 +400,7 @@ mod tests {
         for i in 0..100 {
             writeln!(
                 f,
-                r#"["entity:{}","2024-01-01T00:00:00Z","val","src","Assert"]"#,
+                r#"["entity:{}","val","2024-01-01T00:00:00Z","src","Assert"]"#,
                 i
             )
             .unwrap();

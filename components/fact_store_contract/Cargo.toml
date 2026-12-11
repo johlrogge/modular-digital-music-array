@@ -12,6 +12,11 @@ interface = "fact-store-contract"
 # Test-only: one macro that states the `fact-store` contract once. Each
 # implementation (`fact_store_memory`, `fact_store_file`) expands it in its own
 # tests, and so do this crate's, over whichever implementation the profile picks.
+# The macro also expects `acid_protocol` and `tempfile` in the expanding crate.
+[dependencies]
+chrono = "0.4"
+
 [dev-dependencies]
 acid-protocol = { workspace = true }
 fact-store = { workspace = true, features = ["test-support"] }
+tempfile = { workspace = true }
