@@ -1,7 +1,7 @@
 # ADR-001: ACID is the sole writer and source of truth for facts.jsonl
 
 ## Status
-Accepted — v0.16.0
+Accepted — v0.16.0. Amended 2026-12-09 (log identity behind fact-store) and 2026-12-11 (sidecars, cursors, line numbering, pinned follow).
 
 ## Decision
 
@@ -128,6 +128,89 @@ file's). That is an improvement: a replica detects the reset and re-reads
 builds one over the metadata dir) and makes no `std::fs` calls. This is an
 interface change, not a change of the rule: ACID is still the sole writer, and the
 file layout is still ACID's to own (decision 4), now through its fact store.
+
+## Amendment, 2026-12-11: sidecar indexes, positioned cursors, one line numbering, and the library follows its own log pinned
+
+### Context
+
+- **The file store pays for the whole log on every read.**
+  - `read_entity` scans the whole file on every call (`fact_store_file/src/storage.rs:255-270`).
+  - `read_stream` skips N lines on every page (`.lines().skip(after_line)`, `storage.rs:209-215`).
+  - So a per-entity read, and reading the tail of a long log, cost as much as the whole log.
+- **stainless-facts 0.7 offers the fixes:**
+  - `EntityIndex`, an entity-to-positions sidecar, `<stream>.entities` (stainless ADR-003);
+  - reads from a byte position (`StreamPosition`, `read_lines_at`).
+- **Decision 4 already allows ACID to add indexing.** This amendment says how, and what stays private.
+- **The two readers count lines differently.**
+  - The file store counts with `BufRead::lines()`: a blank line counts, and a trailing line without `\n` is returned as a line.
+  - stainless `read_lines_at` skips blank lines and leaves a torn tail unread.
+  - Pins (`LinePin { line, sha256 }`) and `line:N` cursors depend on the count.
+- **The library follows its two logs differently.**
+  - The owned log: `catch_up_with` (`components/library_service/src/service.rs:1958`) reads with `read_stream(cursor, PAGE_SIZE)`. The cursor is an unpinned `line:N` in memory, with no epoch check.
+  - The recordings log: `catch_up_recordings` (`service.rs:2654`) uses `acid_client::follow` with a `LogPosition` and a pin.
+
+### Decision
+
+1. **Sidecars are ACID's private cache.**
+   - `fact_store_file` may keep stainless sidecars next to each log it owns:
+     - `facts.jsonl.entities` (`EntityIndex`) for `ReadEntity`;
+     - later the attribute and value indexes, and a line-to-position index;
+     - the same under `layers/<name>/`.
+   - **Only the fact store opens them.** Decision 2 covers them as it covers the log. No other process reads or writes them, and the library never reads `facts.jsonl` or any sidecar.
+   - **They are derived and disposable.**
+     - They are rebuilt when stainless reports them stale: truncated, replaced, or a header or decode version that does not match.
+     - They are deleted by `LogStore::replace_log` on an epoch change (ADR-063 §7.6), and when a log is restored from backup.
+     - Deleting them is always safe.
+   - **One path.** Every `ReadEntity` goes through the index (`update`, then a read at its positions). A stale index is rebuilt on that path, and an I/O error fails the request loudly. There is no fallback branch that scans, consistent with this ADR's no-fallback rule.
+   - **The answer does not change.** `ReadEntity` still returns raw lines in log order, exactly what the scan returned.
+   - `fact_store_memory` needs no sidecars and answers the same contract.
+2. **Cursors may carry a position.**
+   - The cursor stays opaque. ACID may return `line:N@P`, where P is the `StreamPosition` (byte offset) of line N in the current epoch. A read with `@P` seeks to P instead of counting N lines.
+   - **The client contract does not change.**
+     - `line:N` stays valid. It is what `follow` sends, because `LogPosition` builds its cursor from its line count.
+     - Pins stay `LinePin { line, sha256 }`. The client keeps a line count, a pin and an epoch.
+   - **ACID checks P.** P must be a line start within the file. On a pinned read, the line that ends at P must be the pinned line. If either check fails, the read answers `Diverged`, so `follow` resets once. It never silently rescans or guesses.
+   - **P is valid only in the epoch it was issued in.** A new epoch already resets the follower.
+   - **Ordering.** `offset_from_cursor` must accept `line:N@P` (reading N) in ACID and every client one release before ACID emits `@P`. Today's parser returns None for it.
+   - **Later:** `LogPosition` may keep the last cursor ACID returned and send it back, pinned, to gain the seek. Until then ACID may remember the last (N, P) per log, so it can serve `line:N` without counting.
+3. **One line numbering: stainless's.**
+   - **What a line is.** A line is a complete, non-blank line. Blank lines are not lines, and a torn tail is not served until its newline is written. Line numbers, pins, cursors and sidecars all use this definition.
+   - **It closes a latent hazard.** If a read races an append, today's reader can serve a half-written line. The client counts it as unparseable and moves past it, so that fact is lost for that reader.
+   - **It renumbers the lines after the first blank line.** On the first start of the release that adopts it, if the log contains a blank line, the fact store writes a new epoch once. Every follower then resets cleanly instead of relying on pins. A log without blank lines keeps its epoch; that includes every log ADR-063's compaction wrote.
+   - **Measure first.** Count blank lines and torn tails in the stage2 and prod logs; ADR-063 S2's report does this.
+   - ACID's writer (`FactStreamWriter`) never writes blank lines.
+4. **The library follows its own log pinned, before any persistence.**
+   - **Today's unpinned cursor is safe only by accident.** The cursor starts at None at every library start, and every log rewrite so far happened with the library stopped (ADR-017 §6.9).
+   - **It breaks as soon as the library persists a cursor or an aggregate, or an epoch changes while the library runs** (a restore, or the renumbering in §3). An unpinned `line:N` then reads from the wrong line of a different log. That is silent partial state, the 0.15.5 bug class this ADR exists to prevent.
+   - **Decision:** the owned-log catch-up uses the same `follow` loop as the recordings log.
+     - A `LogPosition` replaces `cursor: Mutex<Option<String>>`.
+     - The `LogSink`'s `reset` clears the tracks, the index, `fact_index` and the counters (a full refold). Its `append` applies the lines through the existing `apply_stream_lines`, and `drop_non_live` still runs once after the follow.
+     - `Unversioned` and `Unstable` are loud errors, as for recordings.
+     - One loop for every log the library follows.
+   - **It lands before** aggregate persistence, before ACID emits `@P` (§2), before the renumbering (§3), and before ADR-063's R2.
+5. **A service that persists a fold keeps it with itself** (the follow-up in this ADR's Implementation Plan).
+   - It saves the fold in its own state directory, with the `LogPosition` it reached (epoch, lines, pin), and resumes through `follow`. A new epoch or a diverged pin resets the fold.
+   - It may serialize a stainless `LiveView` or `Folding` that it feeds from IPC pages.
+   - It never uses stainless's file-based `Checkpointed::open_or_build` on ACID's log. It never places files next to the log: `facts.jsonl.proj.*` would be a second writer in ACID's directory.
+   - Clients with a file replica (`fact_replica`, ADR-021) own that copy, and may use `Checkpointed` and sidecars on it.
+
+### Consequences
+
+- `ReadEntity` costs what the entity's lines cost, and reading the tail costs what the tail costs.
+- **The first start after the upgrade builds the sidecars.** Measure it on the Pi with stainless's `bench_bootstrap` against a copy of the prod log, with `--dir` on the NVMe. On the reference laptop, the entities sidecar was about 10% of the log (462 KiB against 4.4 MiB), built in 18 ms.
+- **Decision 4 holds.** The format gained files, but the IPC contract did not change: the cursor is still opaque, and `line:N` plus pins are still accepted.
+- **Decisions 1 and 2 hold.** ACID is still the only process that opens `facts.jsonl` or anything next to it while it runs. ADR-063's compaction is offline, with ACID stopped, and goes through the fact store's `replace_log`.
+
+### Tests (`fact_store_contract`, memory first, ADR-056)
+
+- For every entity of a fixture log, `ReadEntity` through the index equals the scan.
+- A cursor with and without `@P` returns the same lines.
+- An invalid P answers `Diverged`. A P from another epoch is ignored.
+- Blank lines are not counted.
+- A torn tail is not served, and is served once its newline is written.
+- `replace_log` deletes the sidecars and writes a new epoch.
+- The library's owned-log catch-up resets its projection exactly once when the epoch changes.
+- Two followers, one sending `line:N` and one `line:N@P`, end with the same projection.
 
 ## Counter-examples (what this ADR does NOT propose)
 

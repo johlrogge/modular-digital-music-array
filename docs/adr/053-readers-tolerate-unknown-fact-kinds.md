@@ -4,6 +4,8 @@
 
 Accepted, 2026-12-07 (Joakim). Amends ADR-004 (lockstep on `MusicValue` changes), ADR-035 (service facts), ADR-050 §6 and ADR-052 §2 / Release B.
 
+Amended by ADR-063 (2026-12-11): S2 retract matching by JSON value only after compaction.
+
 ## Context
 
 - Joakim (2026-12-07): instead of a generic `MusicValue::Service` bag, services write their own fact kinds, and every reader/aggregator skips kinds it doesn't understand, as stainless-facts allows.

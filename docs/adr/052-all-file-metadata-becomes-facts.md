@@ -5,6 +5,7 @@
 Proposed, 2026-12-07. Joakim decided: "All metadata should become facts." The `Service` variant (2) is pending his answer.
 
 - **Builds on:** ADR-004 (lockstep), ADR-013, ADR-018, ADR-035 (schemaless service facts), ADR-037 §4, ADR-050 (same lockstep release).
+- **Amended by ADR-063 (2026-12-11):** §5 the backfill writes File claims.
 
 ## Context
 

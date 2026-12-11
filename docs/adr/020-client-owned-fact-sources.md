@@ -6,6 +6,8 @@ Accepted, 2026-11-11
 
 Amends ADR-018 (the origin kind becomes opaque and client-owned; one source per ingest is replaced by a split). Related: ADR-004, ADR-013, ADR-017, ADR-019 (§7 USB import).
 
+Amended by ADR-063 (2026-12-11): §3 claimant by meaning, §5 `RetractClaims`, §6 `--by`.
+
 ## Context
 
 ADR-018 made a retract match on source identity: the tool plus the origin kind. The library still knows specific sources:
