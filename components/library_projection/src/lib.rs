@@ -577,6 +577,86 @@ pub fn distinct_retractions<V: PartialEq>(
     out
 }
 
+/// One live assertion of an entity, as replayed from a fact log.
+pub struct LiveFact<V = MusicValue> {
+    pub value: V,
+    pub source: music_facts::FactSource,
+    /// The timestamp of the assertion.
+    pub timestamp: chrono::DateTime<chrono::Utc>,
+}
+
+/// The assertions in `lines` that no later retraction has cancelled, in stream order,
+/// of every kind: a value this build knows, or an unknown one (ADR-053), a service kind
+/// or a newer library kind, kept as the `{t, v}` JSON it was read as. Malformed output
+/// and lines that are no fact are ignored. The one "what is live" replay (the node's
+/// retire and dedup paths, the stub's retract check).
+///
+/// A retraction cancels every earlier assertion with an equal value and the same source
+/// (`FactSource::same_source`), through the same [`remove_cancelled`] the in-memory
+/// projection uses. That holds for provenance-tracked values only: in memory the
+/// retracts of TrackStarted, TrackStopped and AddedAt are ignored, and a retract of
+/// FilePath matches by value only, whereas this replay cancels them all by value and
+/// source. An unknown value matches by its JSON value (`{"n":1}` is `{"n":1}` whatever
+/// the key order; `1` is not `1.0`: writers emit canonical JSON).
+pub fn live_open_facts<S: AsRef<str>>(
+    lines: impl IntoIterator<Item = S>,
+) -> Vec<LiveFact<music_facts::OpenMusicValue>> {
+    replay_live(lines, None)
+}
+
+/// [`live_open_facts`] of the lines of one `entity` among the lines of a whole log.
+pub fn live_open_facts_of<S: AsRef<str>>(
+    entity: &str,
+    lines: impl IntoIterator<Item = S>,
+) -> Vec<LiveFact<music_facts::OpenMusicValue>> {
+    replay_live(lines, Some(entity))
+}
+
+fn replay_live<S: AsRef<str>>(
+    lines: impl IntoIterator<Item = S>,
+    entity: Option<&str>,
+) -> Vec<LiveFact<music_facts::OpenMusicValue>> {
+    let mut live: Vec<LiveFact<music_facts::OpenMusicValue>> = Vec::new();
+    for line in lines {
+        let (key, value, source, timestamp, operation) = match try_parse_fact_line(line.as_ref()) {
+            FactLine::Known(f) => (
+                f.entity().as_str().to_owned(),
+                Attr::Known(f.value().clone()),
+                f.source().clone(),
+                *f.timestamp(),
+                f.operation(),
+            ),
+            FactLine::Unknown(f) => {
+                if matches!(FactTag::of_unknown(f.value()), UnknownKind::Malformed(_)) {
+                    continue;
+                }
+                (
+                    f.entity().as_str().to_owned(),
+                    Attr::Unknown(f.value().clone()),
+                    f.source().clone(),
+                    *f.timestamp(),
+                    f.operation(),
+                )
+            }
+            FactLine::Unparseable(_) => continue,
+        };
+        if entity.is_some_and(|wanted| wanted != key) {
+            continue;
+        }
+        match operation {
+            Operation::Assert => live.push(LiveFact {
+                value,
+                source,
+                timestamp,
+            }),
+            Operation::Retract => {
+                remove_cancelled(&mut live, &value, &source, |l| (&l.value, &l.source));
+            }
+        }
+    }
+    live
+}
+
 /// Whether `value` is a play event: a start or a stop of playback. Play events are
 /// history with identity, so a merge leaves the loser's in the log (ADR-017 §3.9).
 /// The one place to extend when the play tags change.
@@ -2177,6 +2257,53 @@ mod tests {
 
     fn encoded_from_of(track: &IndexedTrackInfo) -> Vec<&str> {
         track.encoded_from().map(ContentHash::as_str).collect()
+    }
+
+    // ---- The live replay ----------------------------------------------------------
+
+    fn lines_of(facts: &[MusicFact]) -> Vec<String> {
+        facts
+            .iter()
+            .map(|f| serde_json::to_string(f).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn the_live_replay_cancels_by_value_and_source_and_keeps_stream_order() {
+        let (a, b) = (src("a", "1"), src("b", "1"));
+        let lines = lines_of(&[
+            assert_fact("h", title("One"), 1, &a),
+            assert_fact("h", title("Two"), 2, &b),
+            assert_fact("h", title("One"), 3, &b),
+            retract_fact("h", title("One"), 4, &a),
+        ]);
+        let live = live_open_facts(&lines);
+        let values: Vec<_> = live
+            .iter()
+            .map(|l| match &l.value {
+                Attr::Known(MusicValue::Title(t)) => t.to_string(),
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(values, ["Two", "One"], "only a's One was cancelled");
+        assert_eq!(live[0].timestamp, ts(2));
+    }
+
+    #[test]
+    fn the_live_replay_of_an_entity_ignores_the_others_and_non_facts() {
+        let a = src("a", "1");
+        let mut lines = lines_of(&[
+            assert_fact("h", title("Mine"), 1, &a),
+            assert_fact("other", title("Theirs"), 2, &a),
+            retract_fact("other", title("Mine"), 3, &a),
+        ]);
+        lines.push("not a fact".to_string());
+        let live = live_open_facts_of("h", &lines);
+        assert_eq!(
+            live.len(),
+            1,
+            "the retract of another entity cancels nothing"
+        );
     }
 
     // ---- EncodedFrom (ADR-037) ---------------------------------------------------

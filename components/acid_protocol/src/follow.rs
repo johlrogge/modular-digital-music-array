@@ -103,6 +103,20 @@ pub enum FollowError<R, S> {
     Sink(S),
 }
 
+/// What a caller says of a follow that did not complete, whichever log it was.
+impl<R: std::fmt::Display, S: std::fmt::Display> std::fmt::Display for FollowError<R, S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unversioned => {
+                f.write_str("the fact store is older than this library: upgrade mdma-acid")
+            }
+            Self::Unstable => f.write_str("the log kept changing while it was read; try again"),
+            Self::Read(e) => e.fmt(f),
+            Self::Sink(e) => e.fmt(f),
+        }
+    }
+}
+
 /// Bring the copy in `sink`, at `position`, up to date: read pages of `page_lines` lines after
 /// the position, pinned to its last line, until the log's `total_lines` are held.
 ///
@@ -442,6 +456,15 @@ mod tests {
             0,
             "nothing counts as held that was not taken"
         );
+    }
+
+    #[test]
+    fn a_follow_error_says_what_went_wrong() {
+        type E = FollowError<String, String>;
+        assert_eq!(E::Read("timeout".into()).to_string(), "timeout");
+        assert_eq!(E::Sink("disk full".into()).to_string(), "disk full");
+        assert!(E::Unversioned.to_string().contains("upgrade mdma-acid"));
+        assert!(E::Unstable.to_string().contains("kept changing"));
     }
 
     #[test]

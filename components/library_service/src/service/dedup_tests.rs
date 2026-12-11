@@ -872,7 +872,7 @@ fn plays_follow_the_replaces_chain_through_retired_intermediates() {
     );
     retire(&service, &a).unwrap();
 
-    service.refresh_lineage();
+    service.refresh_lineage().unwrap();
 
     assert_eq!(played(&service, &c).0, Some(started.to_rfc3339()));
 }
@@ -895,7 +895,7 @@ fn play_events_under_short_hashes_resolve_to_the_full_hash() {
         );
     }
 
-    service.refresh_lineage();
+    service.refresh_lineage().unwrap();
 
     assert!(played(&service, &track).0.is_some());
 }
@@ -1154,7 +1154,7 @@ fn after_a_restart_the_loser_is_gone_and_the_winner_still_shows_its_plays() {
     };
 
     let restarted = super::tests::restart_service(&addrs);
-    restarted.refresh_lineage();
+    restarted.refresh_lineage().unwrap();
 
     assert!(gone(&restarted, &old));
     let listed: Vec<String> = restarted
@@ -1204,7 +1204,7 @@ fn a_reingested_loser_resolves_with_its_own_plays_and_a_second_merge_adds_no_sec
     // The same bytes arrive again: the loser's identity is back.
     seed(&service, "old", base(1, Some("p1"), 1));
     assert!(!gone(&service, &old));
-    service.refresh_lineage();
+    service.refresh_lineage().unwrap();
     assert!(played(&service, &old).0.is_some(), "its own plays");
     assert_eq!(live_plays(&service, &old), 3);
 
@@ -2444,7 +2444,7 @@ fn a_short_hash_shared_by_two_tracks_belongs_to_neither() {
         vec![src(MusicValue::TrackStarted(StartReason::OnRequest))],
     );
 
-    service.refresh_lineage();
+    service.refresh_lineage().unwrap();
 
     assert_eq!(played(&service, &a).0, None);
     assert_eq!(played(&service, &b).0, None);
@@ -3060,7 +3060,7 @@ fn no_library_path_writes_facts_for_a_merged_loser_not_even_after_a_restart() {
     assert_eq!(loser_log(&restarted, &loser), log, "startup backfill");
     run_backfill(&restarted, true);
     assert_eq!(loser_log(&restarted, &loser), log, "identity backfill");
-    restarted.refresh_lineage();
+    restarted.refresh_lineage().unwrap();
     assert!(gone(&restarted, &loser));
     assert_winner_shows_short_key_plays(&restarted, &loser, &winner);
 }
@@ -3188,7 +3188,7 @@ fn apply_finishes_an_unfinished_merge_like_a_merge() {
     assert!(dedup_report(&service, false).unfinished.is_empty());
 
     let restarted = super::tests::restart_service(&addrs);
-    restarted.refresh_lineage();
+    restarted.refresh_lineage().unwrap();
     assert!(gone(&restarted, &loser));
     assert_winner_shows_short_key_plays(&restarted, &loser, &winner);
 }

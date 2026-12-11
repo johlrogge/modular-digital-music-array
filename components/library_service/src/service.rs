@@ -16,12 +16,12 @@ use event_protocol::{acid_event_from_topic_message, AcidEvent, TOPIC_ACID};
 use library_projection::recordings::RecordingsProjection;
 use library_projection::{
     apply_fact, distinct_retractions, entity_facts, fact_values, hash_key, is_play_event,
-    is_provenance_tracked, parse_fact_line, parse_lines, project, remove_cancelled, resolve_prefix,
-    resolve_visible, retain_live, retract_matches, search, track_info, unresolved_error, visible,
-    AlbumCovers, IndexedTrackInfo, LineageLog, MusicFact, SkippedLines, Unresolved,
+    is_provenance_tracked, parse_lines, project, resolve_prefix, resolve_visible, retain_live,
+    retract_matches, search, track_info, unresolved_error, visible, AlbumCovers, IndexedTrackInfo,
+    LineageLog, MusicFact, SkippedLines, Unresolved,
 };
 #[cfg(test)]
-use library_projection::{apply_fact_to_track, blob_path_for, IndexedCue};
+use library_projection::{apply_fact_to_track, blob_path_for, parse_fact_line, IndexedCue};
 #[cfg(test)]
 use music_facts::MarkFilter;
 use music_facts::{MusicValue, ServiceValue, Subject};
@@ -87,18 +87,22 @@ pub struct LibraryService {
     /// The AIFF conversion worker's queue (ADR-037). Lock order: independent; take it
     /// alone and never together with another lock in this list.
     conversions: Arc<conversion::Conversions>,
-    /// Current position in the ACID fact stream (opaque cursor string).
+    /// Where the projection stands in the owned ACID log: its epoch, the lines held
+    /// and the last of them as a pin. A log that changed epoch, or no longer holds the
+    /// pinned line, was replaced or rewritten, and the projection is refolded from
+    /// line 0 (`acid_client::follow`, the loop the recordings layer follows its log with).
     ///
-    /// This mutex is also the *catch-up lock*: `catch_up_with` holds it across
-    /// `read_stream(cursor)` -> `apply_stream_lines` -> cursor advance, so every
-    /// stream line is projected exactly once no matter who triggers the catch-up
-    /// (the fact subscriber or a writer that just wrote to ACID).
+    /// This mutex is also the *catch-up lock*: `catch_up_via` holds it across the
+    /// pinned read -> `apply_stream_lines` -> position advance, so every stream line is
+    /// projected exactly once no matter who triggers the catch-up (the fact subscriber,
+    /// a writer that just wrote to ACID, or a lineage refresh). Each line is read and
+    /// parsed once: the same pass records the lineage events.
     ///
-    /// Lock order: `retire_gate` -> `cursor` -> `tracks` -> `fact_index`;
-    /// `event_cursor` -> `tracks` -> `lineage`
-    /// (`refresh_lineage`). The cover hash migration refreshes the lineage before it
-    /// takes `retire_gate`, per write, and never inside `event_cursor` or `tracks`, so
-    /// no path takes `retire_gate` inside either.
+    /// Lock order: `retire_gate` -> `position` -> `tracks` -> `fact_index`;
+    /// `tracks` -> `fact_index` -> `lineage` (`apply_stream_lines`, `replace_projection`;
+    /// `refresh_lineage` takes `tracks` -> `lineage`). The cover hash
+    /// migration refreshes the lineage before it takes `retire_gate`, per write, and
+    /// never inside `tracks`, so no path takes `retire_gate` inside it.
     ///
     /// Covers: `tracks` -> `album_cover_cache` (nothing taken while holding it;
     /// `drop_non_live` and `refresh_lineage` take it inside `tracks`, the latter after
@@ -107,19 +111,9 @@ pub struct LibraryService {
     /// `identity_backfill` is independent: take it alone and never
     /// together with another lock in this list.
     /// No projection lock may be held while calling `catch_up`.
-    cursor: Mutex<Option<String>>,
-    /// Cursor for incremental reads in refresh_lineage.
-    ///
-    /// Separate from `cursor` (used by spawn_fact_subscriber) so the two readers
-    /// don't fight over the same position.  Starts at None (full scan on first
-    /// call) and advances with each successful refresh.
-    ///
-    /// NOTE: retractions of TrackStarted/TrackStopped facts are not handled here.
-    /// The assumption is that such retractions never occur in production.  If they
-    /// become meaningful, a full scan from None would be required.
-    event_cursor: Mutex<Option<String>>,
+    position: Mutex<acid_client::LogPosition>,
     /// The play events and the cover art events recorded under every entity key
-    /// (normalised hash) seen by `refresh_lineage`, retired entities included: a
+    /// (normalised hash) seen by the catch-up, retired entities included: a
     /// track's play history is its own plus that of every hash it replaces, and a
     /// track without a cover of its own inherits one along the same lineage (ADR-013).
     ///
@@ -142,7 +136,7 @@ pub struct LibraryService {
     /// an owning handle.
     self_ref: std::sync::Weak<LibraryService>,
     /// State and progress of the explicit identity-hash backfill (see `backfill`
-    /// module). Lock order: outermost, or held alone; see `cursor`.
+    /// module). Lock order: outermost, or held alone; see `position`.
     identity_backfill: Mutex<crate::ipc::IdentityBackfillStatus>,
     /// Set by `CancelIdentityBackfill`; the worker checks it between tracks.
     identity_cancel: std::sync::atomic::AtomicBool,
@@ -162,7 +156,7 @@ pub struct LibraryService {
     /// backfill) must hold it from its liveness re-check until its write returns.
     /// The guard (`MutexGuard<RetireToken>`) is passed to the functions that need
     /// the gate, so the compiler proves their callers hold this mutex.
-    /// Lock order: before `cursor`; see there.
+    /// Lock order: before `position`; see there.
     retire_gate: Mutex<gate::RetireToken>,
     /// Serialises every playlist writer and every playlist read-modify-write
     /// (ADR-027 §7): the IPC handlers (New, Append, Replace, Edit, Revert, Delete,
@@ -178,9 +172,9 @@ pub struct LibraryService {
     ///
     /// Lock order: `playlists_lock` -> `tracks` (repair and Insert resolution take
     /// `tracks` inside it) -> `album_cover_cache` (writing a new line). Outermost
-    /// among the playlist-related locks: never take `retire_gate`, `cursor` or
+    /// among the playlist-related locks: never take `retire_gate`, `position` or
     /// `identity_backfill` while holding it, and never take it while holding
-    /// `tracks` or any lock listed under `cursor`.
+    /// `tracks` or any lock listed under `position`.
     playlists_lock: Mutex<PlaylistsToken>,
     /// The fold of the recordings layer and how far into its log it has read (ADR-038 §5,
     /// ADR-039 §6). Every recordings read catches up first (`read_recordings`), holding
@@ -691,6 +685,113 @@ struct LoadResult {
     fact_index: HashMap<FactType, HashSet<String>>,
     /// Content hashes of tracks that already have a Format fact
     has_format: HashSet<String>,
+    /// The play and cover events of the same facts (one parse, one read of the log)
+    lineage: LineageLog,
+}
+
+/// The facts of the owned log, collected for the bulk fold of the bootstrap: the sink of
+/// `acid_client::follow` before the service exists.
+#[derive(Default)]
+struct CollectSink {
+    facts: Vec<MusicFact>,
+    skipped: SkippedLines,
+    total: usize,
+}
+
+impl acid_client::LogSink for CollectSink {
+    type Error = std::convert::Infallible;
+
+    fn reset(&mut self) -> Result<(), Self::Error> {
+        tracing::warn!("The owned fact log changed while it was read; reading it again");
+        *self = Self::default();
+        Ok(())
+    }
+
+    fn append(&mut self, _epoch: &str, lines: &[String]) -> Result<(), Self::Error> {
+        let (facts, skipped) = parse_lines(lines.iter().map(String::as_str));
+        self.skipped += skipped;
+        self.total += facts.len();
+        self.facts.extend(facts);
+        Ok(())
+    }
+}
+
+/// The bulk fold of the collected facts of the owned log: what the bootstrap starts the
+/// service from and what a refold of a replaced log swaps in.
+fn load_result(collected: CollectSink) -> LoadResult {
+    let CollectSink {
+        facts,
+        skipped,
+        total,
+    } = collected;
+    warn_skipped(&skipped);
+    if total > 0 {
+        tracing::info!("Loaded {} facts from ACID stream", total);
+    }
+    let projection = project(facts);
+    LoadResult {
+        tracks: projection.tracks,
+        facts_count: total,
+        unparseable_lines: skipped.unparseable,
+        newer_kinds: skipped.newer_kinds,
+        fact_index: projection.fact_index,
+        has_format: projection.has_format,
+        lineage: projection.lineage,
+    }
+}
+
+/// The service's projection of the owned log as the sink of `acid_client::follow`: lines
+/// are applied (`apply_stream_lines`) as they come. A reset does not touch what the
+/// service shows: the log is read again into `staged`, and the caller swaps it in whole
+/// once the follow has completed (`LibraryService::replace_projection`), so a reader sees
+/// the old fold or the new one, never a prefix of it.
+struct ProjectionSink<'a> {
+    service: &'a LibraryService,
+    staged: Option<CollectSink>,
+}
+
+impl<'a> ProjectionSink<'a> {
+    fn new(service: &'a LibraryService) -> Self {
+        Self {
+            service,
+            staged: None,
+        }
+    }
+}
+
+impl acid_client::LogSink for ProjectionSink<'_> {
+    type Error = std::convert::Infallible;
+
+    fn reset(&mut self) -> Result<(), Self::Error> {
+        tracing::warn!("The owned fact log was replaced or rewritten; projecting it again");
+        self.staged = Some(CollectSink::default());
+        Ok(())
+    }
+
+    fn append(&mut self, epoch: &str, lines: &[String]) -> Result<(), Self::Error> {
+        match &mut self.staged {
+            Some(staged) => acid_client::LogSink::append(staged, epoch, lines),
+            None => {
+                self.service.apply_stream_lines(lines);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Lines a page of any log read asks for: the one page size of the library's follows.
+const LOG_PAGE_LINES: usize = 10_000;
+
+/// A [`follow`](acid_client::follow) of the owned log that did not complete, as the client
+/// error the callers of the catch-up already handle. A refusal to follow (an old store, a
+/// log that will not hold still) is a loud `Service` error.
+fn follow_client_error(
+    e: acid_client::FollowError<acid_client::ClientError, std::convert::Infallible>,
+) -> acid_client::ClientError {
+    match e {
+        acid_client::FollowError::Read(e) => e,
+        other => acid_client::ClientError::Service(other.to_string()),
+    }
 }
 
 /// Warn how many fact-log lines were skipped, if any. A caller that parses in pages
@@ -934,13 +1035,12 @@ impl LibraryService {
         // Connect to ACID service for writing and streaming
         let acid_client = AcidClient::connect(acid_socket)?;
 
-        // Always do a full bootstrap from the beginning (cursor=None).
-        // No on-disk cursor is read; the cursor lives in memory only. ACID may be
+        // Always do a full bootstrap from the beginning (line 0).
+        // No on-disk cursor is read; the log position lives in memory only. ACID may be
         // starting at the same time (the run script only checks that it runs), so
         // an unreachable ACID is asked again, within the policy's bound.
-        let (loaded, final_cursor) = retry_while_unreachable(backoff, clock, || {
-            Self::load_from_acid_stream(&acid_client, None)
-        })?;
+        let (loaded, position) =
+            retry_while_unreachable(backoff, clock, || Self::load_from_acid_stream(&acid_client))?;
 
         let tracks_count = loaded.tracks.len();
         let album_cover_cache = AlbumCovers::build(&loaded.tracks);
@@ -960,9 +1060,8 @@ impl LibraryService {
             album_cover_cache: Mutex::new(album_cover_cache),
             fact_index: Mutex::new(loaded.fact_index),
             conversions: Arc::new(conversion::Conversions::new(conversion)),
-            cursor: Mutex::new(final_cursor),
-            event_cursor: Mutex::new(None),
-            lineage: Mutex::new(LineageLog::default()),
+            position: Mutex::new(position),
+            lineage: Mutex::new(loaded.lineage),
             lineage_current: AtomicBool::new(false),
             acid_socket: acid_socket.to_string(),
             acid_events_socket: acid_events_socket.to_string(),
@@ -1042,184 +1141,37 @@ impl LibraryService {
         Ok(service)
     }
 
-    /// Load tracks from the ACID read_stream API starting at cursor=None (full bootstrap).
+    /// Load tracks from the owned ACID log from line 0 (full bootstrap).
     ///
-    /// Reads all paged fact lines from ACID, then uses `stainless_facts::aggregate_facts`
-    /// to fold them into `IndexedTrackInfo` aggregators (one per entity), then
-    /// post-processes the result to build `fact_index`, `has_format`.
+    /// Follows the log with the pinned loop the catch-up uses (`acid_client::follow`),
+    /// collecting the facts, then uses `stainless_facts::aggregate_facts` to fold them
+    /// into `IndexedTrackInfo` aggregators (one per entity), then post-processes the
+    /// result to build `fact_index`, `has_format` and the lineage events.
     ///
-    /// Returns `Ok((LoadResult, Option<cursor>))`:
-    /// - ACID reachable with 0 facts → `Ok((empty, Some(cursor)))` — correct on fresh system
-    /// - ACID reachable with facts → `Ok((populated, Some(cursor)))`
+    /// Returns `Ok((LoadResult, position))`, the position the catch-up goes on from:
+    /// - ACID reachable with 0 facts → `Ok((empty, position))` — correct on fresh system
+    /// - ACID reachable with facts → `Ok((populated, position))`
     /// - ACID IPC error → `Err(ServiceError::Acid(_))` — fails loud, no silent fallback
     fn load_from_acid_stream(
         acid_client: &AcidClient,
-        start_cursor: Option<String>,
-    ) -> Result<(LoadResult, Option<String>), ServiceError> {
-        const PAGE_SIZE: usize = 10_000;
-
-        // Phase 1: collect all raw fact lines from ACID (paged reads)
-        let mut all_facts: Vec<MusicFact> = Vec::new();
-        let mut total = 0usize;
-        let mut skipped_total = SkippedLines::default();
-        let mut current_cursor = start_cursor;
-        let final_cursor;
-
-        loop {
-            let chunk = match acid_client.read_stream(current_cursor.clone(), PAGE_SIZE) {
-                Ok(c) => c,
-                Err(e) => return Err(ServiceError::Acid(e)),
-            };
-
-            if chunk.lines.is_empty() {
-                final_cursor = Some(chunk.cursor);
-                break;
-            }
-
-            let lines_count = chunk.lines.len();
-            let (facts, skipped) = parse_lines(chunk.lines.iter().map(String::as_str));
-            skipped_total += skipped;
-            total += facts.len();
-            all_facts.extend(facts);
-            current_cursor = Some(chunk.cursor.clone());
-
-            if lines_count < PAGE_SIZE {
-                final_cursor = Some(chunk.cursor);
-                break;
-            }
-        }
-
-        warn_skipped(&skipped_total);
-        if total > 0 {
-            tracing::info!("Loaded {} facts from ACID stream", total);
-        }
-
-        // Phase 2: the pure bulk fold (library-projection)
-        let projection = project(all_facts);
-        let loaded = LoadResult {
-            tracks: projection.tracks,
-            facts_count: total,
-            unparseable_lines: skipped_total.unparseable,
-            newer_kinds: skipped_total.newer_kinds,
-            fact_index: projection.fact_index,
-            has_format: projection.has_format,
-        };
-        Ok((loaded, final_cursor))
+    ) -> Result<(LoadResult, acid_client::LogPosition), ServiceError> {
+        Self::load_via(|cursor, limit, pin| acid_client.read_stream_pinned(cursor, limit, pin))
     }
 
-    /// Load tracks from facts file into memory for search.
-    /// Used only in tests (for direct unit testing of fact parsing logic).
-    ///
-    /// Uses a manual loop to preserve the fact-level timestamp for
-    /// `TrackStarted`/`TrackStopped` (which is not surfaced by the
-    /// `FactAggregator` trait). All other fields are handled by
-    /// `apply_fact_to_track` which enforces value+source retraction semantics.
-    #[cfg(test)]
-    fn load_tracks_from_facts(facts_path: &PathBuf) -> LoadResult {
-        use music_facts::FactSource;
-        use stainless_facts::FactStreamReader;
-
-        let reader: FactStreamReader<ContentHash, MusicValue, FactSource> =
-            match FactStreamReader::open(facts_path) {
-                Ok(r) => r,
-                Err(e) => {
-                    tracing::warn!("Failed to open fact stream: {:?}", e);
-                    return LoadResult {
-                        tracks: vec![],
-                        facts_count: 0,
-                        unparseable_lines: 0,
-                        newer_kinds: 0,
-                        fact_index: HashMap::new(),
-                        has_format: HashSet::new(),
-                    };
-                }
-            };
-
-        let mut tracks_map: HashMap<String, IndexedTrackInfo> = HashMap::new();
-        let mut fact_index: HashMap<FactType, HashSet<String>> = HashMap::new();
-        let mut has_format: HashSet<String> = HashSet::new();
-        let mut errors = 0;
-        let mut total = 0;
-
-        for fact_result in reader {
-            total += 1;
-            let fact = match fact_result {
-                Ok(f) => f,
-                Err(e) => {
-                    errors += 1;
-                    if errors <= 3 {
-                        tracing::warn!("Failed to parse fact: {:?}", e);
-                    }
-                    continue;
-                }
-            };
-
-            let entity_key = fact.entity().as_str().to_owned();
-            tracks_map
-                .entry(entity_key.clone())
-                .or_insert_with(|| IndexedTrackInfo::new_empty(entity_key.clone()));
-
-            // Update fact_index based on surviving provenance (post-apply)
-            // for Assert, add immediately; for Retract, handled below.
-            let variant_name = fact.value().display_name();
-            let value_str = fact.value().to_string();
-            let fact_type = FactType::new(variant_name);
-
-            let entry = tracks_map
-                .get_mut(&entity_key)
-                .expect("entry was just inserted");
-            apply_fact_to_track(
-                entry,
-                fact.value(),
-                *fact.timestamp(),
-                fact.operation(),
-                fact.source(),
-            );
-
-            // Rebuild fact_index for this field from surviving provenance
-            match fact.operation() {
-                stainless_facts::Operation::Assert => {
-                    if is_provenance_tracked(fact.value()) {
-                        fact_index.entry(fact_type).or_default().insert(value_str);
-                    }
-                }
-                stainless_facts::Operation::Retract => {
-                    // After retract, check if any entity still asserts this value
-                    let still_asserted = tracks_map
-                        .values()
-                        .any(|t| t.provenance.iter().any(|(v, _)| v.to_string() == value_str));
-                    if !still_asserted {
-                        if let Some(set) = fact_index.get_mut(&fact_type) {
-                            set.remove(&value_str);
-                        }
-                    }
-                }
-            }
-        }
-
-        tracing::info!("Processed {} facts from file, {} errors", total, errors);
-
-        tracks_map.retain(|_, entry| entry.is_live());
-
-        // Derive the side-effect sets exactly as the bulk path does.
-        for (key, entry) in &tracks_map {
-            if entry
-                .provenance
-                .iter()
-                .any(|(v, _)| matches!(v, MusicValue::Format(_)))
-            {
-                has_format.insert(key.clone());
-            }
-        }
-
-        LoadResult {
-            tracks: tracks_map.into_values().collect(),
-            facts_count: total,
-            unparseable_lines: 0,
-            newer_kinds: 0,
-            fact_index,
-            has_format,
-        }
+    /// [`load_from_acid_stream`](Self::load_from_acid_stream) over any pinned read of the
+    /// owned log.
+    fn load_via(
+        read: impl FnMut(
+            Option<String>,
+            usize,
+            Option<acid_client::LinePin>,
+        ) -> Result<acid_client::PinnedRead, acid_client::ClientError>,
+    ) -> Result<(LoadResult, acid_client::LogPosition), ServiceError> {
+        let mut position = acid_client::LogPosition::empty();
+        let mut collected = CollectSink::default();
+        acid_client::follow(&mut position, LOG_PAGE_LINES, read, &mut collected)
+            .map_err(|e| ServiceError::Acid(follow_client_error(e)))?;
+        Ok((load_result(collected), position))
     }
 
     /// Backfill Format facts for tracks that have a file path but no Format fact
@@ -1637,8 +1589,10 @@ impl LibraryService {
     /// The facts are the library's derived ones; the original files stay (old replicas
     /// read them until S2c). Retired tracks are never written to.
     fn migrate_cover_hashes_with(&self, client: &AcidClient) -> CoverMigration {
-        // The inherited covers come from the lineage, which a start has not folded yet.
-        self.refresh_lineage_with(client);
+        // The inherited covers come from the lineage: recorded by the bootstrap, but not
+        // yet applied to the tracks, which the refresh does.
+        // A failed read is logged by the refresh; `lineage_current` says it.
+        let _ = self.refresh_lineage_with(client);
         let lineage_known = self.lineage_current.load(Ordering::Relaxed);
         if !lineage_known {
             tracing::warn!(
@@ -1890,6 +1844,8 @@ impl LibraryService {
 
         let mut tracks = self.tracks.lock().unwrap();
         let mut fact_index = self.fact_index.lock().unwrap();
+        // The lineage events come out of the same parse: each line is read once.
+        let mut lineage = self.lineage.lock().unwrap();
         let applied = facts.len();
 
         // Build a temporary O(1) index: content_hash -> position in tracks Vec.
@@ -1904,6 +1860,7 @@ impl LibraryService {
         // The per-fact fold is the projection component's; this method only owns
         // the locks.
         for fact in &facts {
+            lineage.record(fact);
             apply_fact(&mut tracks, &mut index, &mut fact_index, fact);
         }
 
@@ -1911,6 +1868,29 @@ impl LibraryService {
         // stream lines (subscriber replay and writer catch-up alike) ends here.
         self.tracks_indexed.store(tracks.len(), Ordering::Relaxed);
         self.facts_count.fetch_add(applied, Ordering::Relaxed);
+    }
+
+    /// Swap in the fold of a log that was replaced or rewritten, read again in full
+    /// (`ProjectionSink`): tracks, fact index and lineage change in one critical section
+    /// (lock order `tracks` -> `fact_index` -> `lineage`), so a reader sees the old fold
+    /// or the new one. The lineage is not known to be current until the next refresh.
+    fn replace_projection(&self, refolded: CollectSink) {
+        let loaded = load_result(refolded);
+        let mut tracks = self.tracks.lock().unwrap();
+        let mut fact_index = self.fact_index.lock().unwrap();
+        let mut lineage = self.lineage.lock().unwrap();
+        *tracks = loaded.tracks;
+        *fact_index = loaded.fact_index;
+        *lineage = loaded.lineage;
+        self.lineage_current.store(false, Ordering::Relaxed);
+        self.tracks_indexed.store(tracks.len(), Ordering::Relaxed);
+        self.facts_count
+            .store(loaded.facts_count, Ordering::Relaxed);
+        self.unparseable_lines
+            .store(loaded.unparseable_lines, Ordering::Relaxed);
+        self.newer_kinds
+            .store(loaded.newer_kinds, Ordering::Relaxed);
+        *self.album_cover_cache.lock().unwrap() = AlbumCovers::build(&tracks);
     }
 
     /// Drop every non-live entry (no tracked provenance): fully retracted entities
@@ -1946,38 +1926,48 @@ impl LibraryService {
     /// The fact subscriber passes its own client: nng REQ sockets must not be
     /// shared between concurrent requests.
     ///
-    /// The `cursor` mutex is held for the whole read -> apply -> advance sequence,
+    /// The `position` mutex is held for the whole read -> apply -> advance sequence,
     /// so concurrent callers are serialised and each line is applied exactly once.
     /// The mutex is held across the ACID read IPC, which is why it is a dedicated
     /// lock that no projection or request path ever takes.
+    ///
+    /// The reads are pinned to the last line held (`acid_client::follow`): a log that
+    /// was replaced or rewritten is projected again from line 0.
     ///
     /// Once all pages are applied, non-live entries are swept (`drop_non_live`).
     ///
     /// Returns the number of stream lines *read* (malformed lines included), not the
     /// number applied.
     fn catch_up_with(&self, client: &AcidClient) -> Result<usize, acid_client::ClientError> {
-        const PAGE_SIZE: usize = 10_000;
+        self.catch_up_via(|cursor, limit, pin| client.read_stream_pinned(cursor, limit, pin))
+    }
 
-        let mut cursor = self.cursor.lock().unwrap();
-        let mut total = 0usize;
-        let result = loop {
-            let chunk = match client.read_stream(cursor.clone(), PAGE_SIZE) {
-                Ok(c) => c,
-                Err(e) => break Err(e),
-            };
-            let count = chunk.lines.len();
-            if count > 0 {
-                self.apply_stream_lines(&chunk.lines);
-                total += count;
-            }
-            *cursor = Some(chunk.cursor);
-            if count < PAGE_SIZE {
-                break Ok(total);
-            }
-        };
+    /// [`catch_up_with`](Self::catch_up_with) over any pinned read of the owned log.
+    fn catch_up_via(
+        &self,
+        read: impl FnMut(
+            Option<String>,
+            usize,
+            Option<acid_client::LinePin>,
+        ) -> Result<acid_client::PinnedRead, acid_client::ClientError>,
+    ) -> Result<usize, acid_client::ClientError> {
+        let mut position = self.position.lock().unwrap();
+        let held = position.clone();
+        let mut sink = ProjectionSink::new(self);
+        let followed = acid_client::follow(&mut position, LOG_PAGE_LINES, read, &mut sink);
+        match (&followed, sink.staged.take()) {
+            // A replaced log, read again to its end: swapped in whole.
+            (Ok(_), Some(refolded)) => self.replace_projection(refolded),
+            // A refold that did not complete is dropped, and the next catch-up finds the
+            // log diverged from what is held again.
+            (Err(_), Some(_)) => *position = held,
+            (_, None) => {}
+        }
         // Sweep even after a failed page: earlier pages were applied.
         self.drop_non_live();
-        result
+        followed
+            .map(|report| report.added)
+            .map_err(follow_client_error)
     }
 
     /// Write facts to ACID and project them (read-your-writes). Request handlers
@@ -2244,7 +2234,7 @@ impl LibraryService {
             LibraryRequest::PlaylistEdit { name, version, ops } => {
                 // The outcome carries TrackInfo, so plays are refreshed like for
                 // every such read, before the playlists lock (ADR-030 §1.3).
-                self.refresh_lineage();
+                let _ = self.refresh_lineage();
                 self.with_playlist(&name, |path, content| {
                     let planned = {
                         let tracks = self.tracks.lock().unwrap();
@@ -2652,7 +2642,6 @@ impl LibraryService {
     /// replica follows a log with (`acid_client::follow`): a new epoch or a pinned line that is
     /// gone throws the fold away and reads the log again from the start, once.
     fn catch_up_recordings(&self, view: &mut RecordingsView) -> Result<(), ProtocolError> {
-        const PAGE_SIZE: usize = 10_000;
         let layer = LayerName::Recordings;
         let log = self.acid_client.log(&log_of(layer));
         let RecordingsView {
@@ -2661,21 +2650,16 @@ impl LibraryService {
         } = view;
         acid_client::follow(
             position,
-            PAGE_SIZE,
+            LOG_PAGE_LINES,
             |cursor, limit, pin| log.read_stream_pinned(cursor, limit, pin),
             &mut FoldSink(projection),
         )
         .map(drop)
         .map_err(|e| match e {
             acid_client::FollowError::Read(e) => layer_error(layer, e),
-            acid_client::FollowError::Unversioned => ProtocolError::Internal {
-                message: "the fact store is older than this library: upgrade mdma-acid".to_string(),
+            other => ProtocolError::Internal {
+                message: other.to_string(),
             },
-            acid_client::FollowError::Unstable => ProtocolError::Internal {
-                message: "the recordings log kept changing while it was read; try again"
-                    .to_string(),
-            },
-            acid_client::FollowError::Sink(never) => match never {},
         })
     }
 
@@ -3153,7 +3137,7 @@ impl LibraryService {
 
         // Neither of these takes the gate (it is not reentrant), and neither needs it.
         let playlists_rewritten = self.rewrite_playlists_replace_hash(loser, winner);
-        self.refresh_lineage_with(client);
+        let _ = self.refresh_lineage_with(client);
 
         Ok(MergeOutcome {
             playlists_rewritten,
@@ -3604,7 +3588,7 @@ impl LibraryService {
     /// Plays are refreshed first, for every such read (ADR-030 §1.3), so the answer
     /// matches a local fold of the same log.
     fn with_catalog<R>(&self, read: impl FnOnce(&[IndexedTrackInfo], &AlbumCovers) -> R) -> R {
-        self.refresh_lineage();
+        let _ = self.refresh_lineage();
         let tracks = self.tracks.lock().unwrap();
         let covers = self.album_cover_cache.lock().unwrap();
         read(&tracks, &covers)
@@ -3708,18 +3692,14 @@ impl LibraryService {
         }
     }
 
-    /// Read the new plays and cover art facts and `Replaces` assertions from the ACID
-    /// stream (since the last call) into `lineage`, and apply the lineage to the
-    /// in-memory index: `last_started` / `last_stopped`, the cover a track inherits,
-    /// and the album covers.
+    /// Catch the projection up with the ACID stream, which records the new plays and
+    /// cover art facts and `Replaces` assertions into `lineage` in the same pass
+    /// (`apply_stream_lines`), and apply the lineage to the in-memory index:
+    /// `last_started` / `last_stopped`, the cover a track inherits, and the album
+    /// covers.
     ///
-    /// Uses `event_cursor` (a separate cursor from the subscriber's `cursor`) so that
-    /// the background fact subscriber and this refresh path don't interfere with each
-    /// other's read position.
-    ///
-    /// On the first call after a service restart, `event_cursor` is None so the full
-    /// stream is scanned.  Subsequent calls only read new facts appended since the
-    /// previous refresh (incremental / delta reads).
+    /// The one position of the catch-up (`position`) is used, so each line of the log is
+    /// read once, whoever reads it; a refresh after a merge reads what the merge wrote.
     ///
     /// Only assertions are plays. Retracts of plays (the legacy merge retracts,
     /// ADR-017 §6.7) are not plays and cancel nothing. A user retracting a single
@@ -3735,61 +3715,43 @@ impl LibraryService {
     /// without one of its own inherits, and the album covers are rebuilt from it.
     ///
     /// When a page cannot be read, the pages read before it are still applied and the
-    /// cursor stays after the last of them, so the next refresh goes on from there.
+    /// position stays after the last of them, so the next refresh goes on from there.
     /// `lineage_current` records whether the last refresh read to the end of the
     /// stream, so that what must not act on a stale lineage (the cover hash migration's
     /// heirs) can tell; it must also have refreshed after the writes it depends on.
-    fn refresh_lineage(&self) {
-        self.refresh_lineage_with(&self.acid_client);
+    ///
+    /// Returns the catch-up's result: what it could not read is `Err`, and what was read
+    /// before it is applied all the same.
+    fn refresh_lineage(&self) -> Result<(), acid_client::ClientError> {
+        self.refresh_lineage_with(&self.acid_client)
     }
 
     /// [`refresh_lineage`](Self::refresh_lineage) reading through `client` (a thread
     /// other than the request thread must use its own).
-    fn refresh_lineage_with(&self, client: &AcidClient) {
-        const PAGE_SIZE: usize = 10_000;
+    fn refresh_lineage_with(&self, client: &AcidClient) -> Result<(), acid_client::ClientError> {
+        self.refresh_lineage_via(|cursor, limit, pin| client.read_stream_pinned(cursor, limit, pin))
+    }
 
-        // Held for the whole refresh, like `cursor` in `catch_up_with`: concurrent
-        // refreshes must not read (and merge) the same lines twice.
-        let mut event_cursor = self.event_cursor.lock().unwrap();
-        let mut current_cursor = event_cursor.clone();
-
-        // The lineage events since the last refresh, per normalised entity key.
-        let mut delta = LineageLog::default();
-        let mut caught_up = true;
-
-        loop {
-            let chunk = match client.read_stream(current_cursor.clone(), PAGE_SIZE) {
-                Ok(c) => c,
-                Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        "refresh_lineage: ACID read failed, applying the pages read so far"
-                    );
-                    caught_up = false;
-                    break;
-                }
-            };
-
-            for line in &chunk.lines {
-                if let Some(fact) = parse_fact_line(line) {
-                    delta.record(&fact);
-                }
-            }
-
-            let is_last_page = chunk.lines.len() < PAGE_SIZE;
-            current_cursor = Some(chunk.cursor);
-            if is_last_page {
-                break;
-            }
+    /// [`refresh_lineage_with`](Self::refresh_lineage_with) over any pinned read of the
+    /// owned log.
+    fn refresh_lineage_via(
+        &self,
+        read: impl FnMut(
+            Option<String>,
+            usize,
+            Option<acid_client::LinePin>,
+        ) -> Result<acid_client::PinnedRead, acid_client::ClientError>,
+    ) -> Result<(), acid_client::ClientError> {
+        let caught_up = self.catch_up_via(read).map(drop);
+        if let Err(e) = &caught_up {
+            tracing::warn!(
+                error = %e,
+                "refresh_lineage: ACID read failed, applying the pages read so far"
+            );
         }
 
-        // Advance the stored cursor (to the last page read) so the next call only
-        // reads new facts.
-        *event_cursor = current_cursor;
-
         let mut tracks = self.tracks.lock().unwrap();
-        let mut lineage = self.lineage.lock().unwrap();
-        lineage.merge(delta);
+        let lineage = self.lineage.lock().unwrap();
 
         // Apply each track's lineage (itself and what it replaces) to the index: plays
         // and the cover a track without one inherits.
@@ -3798,7 +3760,9 @@ impl LibraryService {
         // The album covers follow it, so they never name a cover another lineage
         // reading would not. `lineage` is let go first: nothing is taken inside it.
         *self.album_cover_cache.lock().unwrap() = AlbumCovers::build(&tracks);
-        self.lineage_current.store(caught_up, Ordering::Relaxed);
+        self.lineage_current
+            .store(caught_up.is_ok(), Ordering::Relaxed);
+        caught_up
     }
 
     /// Search tracks by structured query (uses library-search for evaluation; hidden tracks excluded)
@@ -3976,7 +3940,7 @@ impl LibraryService {
     /// (`library_projection::known_content`), so ingest and the upload diff agree.
     ///
     /// Copies the answer out and drops the guard at once: nothing after it may run while
-    /// holding it (lock order is cursor -> tracks -> fact_index, and
+    /// holding it (lock order is position -> tracks -> fact_index, and
     /// ACID writes are IPC). It is asked under `retire_gate` too, which comes first.
     fn known_entity(&self, hash: &ContentHash) -> Option<ContentHash> {
         let tracks = self.tracks.lock().unwrap();
@@ -4531,8 +4495,9 @@ pub fn run_ipc_server(service: Arc<LibraryService>, address: &str) -> Result<(),
 /// applies incremental updates to the library index.
 ///
 /// On receiving an `acid/facts/asserted` or `acid/facts/retracted` event, fetches new facts from the ACID stream
-/// starting at the in-memory cursor, applies them to the in-memory index, and
-/// updates the in-memory cursor. The cursor is never persisted to disk.
+/// after the in-memory log position (pinned to the last line held), applies them to
+/// the in-memory index, and advances the position. The position is never persisted
+/// to disk.
 ///
 /// The thread retries indefinitely on dial or recv failure with a 5-second backoff.
 pub fn spawn_fact_subscriber(service: Arc<LibraryService>) {
@@ -4621,9 +4586,9 @@ pub fn spawn_fact_subscriber(service: Arc<LibraryService>) {
                     }
                 };
 
-                // Atomically read from the in-memory cursor, apply, and advance it.
+                // Atomically read from the in-memory position, apply, and advance it.
                 // Writers call the same catch-up, so lines they already projected
-                // are skipped here (the cursor has moved past them).
+                // are skipped here (the position has moved past them).
                 match service.catch_up_with(&acid_client) {
                     Ok(0) => {}
                     Ok(count) => {
@@ -4719,7 +4684,7 @@ mod tests {
             ),
         ]);
 
-        let result = LibraryService::load_tracks_from_facts(&temp.path().to_path_buf());
+        let result = load_tracks_through_service(temp.path());
 
         assert_eq!(result.tracks.len(), 1);
         let track = &result.tracks[0];
@@ -4746,7 +4711,7 @@ mod tests {
             ),
         ]);
 
-        let result = LibraryService::load_tracks_from_facts(&temp.path().to_path_buf());
+        let result = load_tracks_through_service(temp.path());
 
         let track = &result.tracks[0];
         assert_eq!(
@@ -4782,7 +4747,7 @@ mod tests {
             ),
         ]);
 
-        let result = LibraryService::load_tracks_from_facts(&temp.path().to_path_buf());
+        let result = load_tracks_through_service(temp.path());
 
         let track = &result.tracks[0];
         assert_eq!(
@@ -4882,7 +4847,7 @@ mod tests {
             ),
         ]);
 
-        let result = LibraryService::load_tracks_from_facts(&temp.path().to_path_buf());
+        let result = load_tracks_through_service(temp.path());
 
         assert_eq!(result.tracks.len(), 1);
         let track = &result.tracks[0];
@@ -5076,7 +5041,7 @@ mod tests {
     fn an_acid_server_answers_a_client_dialled_right_after_it_started() {
         let (_acid, addrs) = spawn_acid_server();
         let client = AcidClient::connect(&addrs.facts).unwrap();
-        let (loaded, _cursor) = LibraryService::load_from_acid_stream(&client, None).unwrap();
+        let (loaded, _cursor) = LibraryService::load_from_acid_stream(&client).unwrap();
         assert!(loaded.tracks.is_empty());
     }
 
@@ -5458,35 +5423,8 @@ mod tests {
     // Hash resolution tests
     // =========================================================================
 
-    #[test]
-    fn resolve_hash_with_duplicate_same_hash_returns_first_match() {
-        // Two index entries that share the exact same content_hash (legacy short
-        // hashes can collide in the index). They represent the same content, so
-        // resolve_hash must return that hash rather than an Ambiguous error.
-        let (service, _metadata_dir, _acid) = make_empty_service();
-
-        // Inject two entries with the exact same content_hash directly.
-        let shared_hash = ContentHash::new("10e95ec1");
-        {
-            let mut tracks = service.tracks.lock().unwrap();
-            let mut entry_a = IndexedTrackInfo::new_empty(shared_hash.as_str().to_owned());
-            entry_a.title = Some("Track A".to_owned());
-            let mut entry_b = IndexedTrackInfo::new_empty(shared_hash.as_str().to_owned());
-            entry_b.title = Some("Track B".to_owned());
-            tracks.push(entry_a);
-            tracks.push(entry_b);
-        }
-
-        // resolve_hash should succeed because both matches have identical hashes.
-        let result = service.resolve_hash(&shared_hash);
-        assert_eq!(
-            result
-                .expect("resolve_hash should return Ok for duplicate entries with the same hash")
-                .as_str(),
-            shared_hash.as_str(),
-            "resolved hash should equal the shared hash"
-        );
-    }
+    // The duplicate-hash and legacy-short-hash cases are `resolve_prefix` tests in
+    // `library_projection` (pure: no service needed to state them).
 
     #[test]
     fn resolve_hash_with_prefix_collision_different_hashes_returns_ambiguous() {
@@ -5496,15 +5434,11 @@ mod tests {
 
         let hash_a = ContentHash::new("sha256:abcdef0011223344");
         let hash_b = ContentHash::new("sha256:abcdef0099887766");
-        {
-            let mut tracks = service.tracks.lock().unwrap();
-            let mut entry_a = IndexedTrackInfo::new_empty(hash_a.as_str().to_owned());
-            entry_a.title = Some("Track A".to_owned());
-            let mut entry_b = IndexedTrackInfo::new_empty(hash_b.as_str().to_owned());
-            entry_b.title = Some("Track B".to_owned());
-            tracks.push(entry_a);
-            tracks.push(entry_b);
-        }
+        seed_live_tracks(
+            &service,
+            &[(hash_a.clone(), "Track A"), (hash_b.clone(), "Track B")],
+            &[],
+        );
 
         // Use "sha256:abcdef00" as the partial prefix that matches both hashes.
         let partial = ContentHash::new("sha256:abcdef00");
@@ -5522,37 +5456,6 @@ mod tests {
                 other => panic!("expected AmbiguousHash, got: {other:?}"),
             }
         }
-    }
-
-    #[test]
-    fn resolve_hash_with_legacy_short_and_full_hash_returns_full_hash() {
-        // One entry has a legacy 8-char short hash ("9fb4105e") and another has
-        // the full sha256 hash ("sha256:9fb4105eXXX...") for the same file.
-        // resolve_hash must recognise them as the same content and return the
-        // full hash (the most complete one), not an Ambiguous error.
-        let (service, _metadata_dir, _acid) = make_empty_service();
-
-        let legacy_hash = ContentHash::new("9fb4105e");
-        let full_hash = ContentHash::new("sha256:9fb4105eaabbccdd11223344556677889900aabb");
-        {
-            let mut tracks = service.tracks.lock().unwrap();
-            let mut entry_legacy = IndexedTrackInfo::new_empty(legacy_hash.as_str().to_owned());
-            entry_legacy.title = Some("Unknown".to_owned());
-            let mut entry_full = IndexedTrackInfo::new_empty(full_hash.as_str().to_owned());
-            entry_full.title = Some("20 Minutes".to_owned());
-            tracks.push(entry_legacy);
-            tracks.push(entry_full);
-        }
-
-        // Searching by the legacy short hash should resolve to the full hash.
-        let result = service.resolve_hash(&legacy_hash);
-        assert_eq!(
-            result
-                .expect("resolve_hash should return Ok for legacy+full hash pair")
-                .as_str(),
-            full_hash.as_str(),
-            "resolved hash should be the full sha256 hash"
-        );
     }
 
     #[test]
@@ -5598,7 +5501,7 @@ mod tests {
             ),
         ]);
 
-        let result = LibraryService::load_tracks_from_facts(&temp.path().to_path_buf());
+        let result = load_tracks_through_service(temp.path());
 
         assert_eq!(result.tracks.len(), 1);
         let track = &result.tracks[0];
@@ -5689,7 +5592,7 @@ mod tests {
             )
             .unwrap();
 
-        let (loaded, _cursor) = LibraryService::load_from_acid_stream(&acid_client, None)
+        let (loaded, _cursor) = LibraryService::load_from_acid_stream(&acid_client)
             .expect("load_from_acid_stream must succeed with reachable ACID server");
 
         drop(acid_handle);
@@ -5738,7 +5641,7 @@ mod tests {
             )
             .unwrap();
 
-        let (loaded, _cursor) = LibraryService::load_from_acid_stream(&acid_client, None)
+        let (loaded, _cursor) = LibraryService::load_from_acid_stream(&acid_client)
             .expect("load_from_acid_stream must succeed with reachable ACID server");
         drop(acid_handle);
 
@@ -5887,14 +5790,29 @@ mod tests {
         (service, metadata_dir, facts_addr)
     }
 
-    /// Verify that refresh_lineage advances the event_cursor so that a
+    /// The tracks a service folds from the facts file, plays included: the real
+    /// bootstrap and lineage refresh, not a fold of its own.
+    struct LoadedTracks {
+        tracks: Vec<IndexedTrackInfo>,
+        fact_index: HashMap<FactType, HashSet<String>>,
+    }
+
+    fn load_tracks_through_service(facts_file: &std::path::Path) -> LoadedTracks {
+        let (service, _metadata_dir) = make_service_with_facts(facts_file);
+        service.refresh_lineage().unwrap();
+        let tracks = service.tracks.lock().unwrap().clone();
+        let fact_index = service.fact_index.lock().unwrap().clone();
+        LoadedTracks { tracks, fact_index }
+    }
+
+    /// Verify that refresh_lineage advances the catch-up position so that a
     /// second call does not double-process already-seen facts.
     ///
     /// Step 1: Write TrackStarted for hash_a, call search (triggers refresh).
     ///         hash_a should appear with last_started set.
     /// Step 2: Write TrackStarted for hash_b, call search again.
     ///         hash_b should now appear with last_started set.
-    ///         hash_a's last_started must remain unchanged (cursor didn't go back).
+    ///         hash_a's last_started must remain unchanged (the position didn't go back).
     #[test]
     fn refresh_lineage_incremental_cursor() {
         use library_search::{query::DateQuery, TrackQuery};
@@ -5957,7 +5875,7 @@ mod tests {
             "hash_a must have last_started set after play"
         );
 
-        // Step 2: play hash_b — cursor should have advanced, so hash_a is not re-processed
+        // Step 2: play hash_b — the position should have advanced, so hash_a is not re-processed
         external_client
             .write_music_facts(
                 &hash_b,
@@ -5971,7 +5889,7 @@ mod tests {
             "no unplayed tracks should remain after both are played"
         );
 
-        // hash_a's last_started must be unchanged (cursor did not go back to re-read it)
+        // hash_a's last_started must be unchanged (the position did not go back to re-read it)
         let tracks = service.tracks.lock().unwrap();
         let a_after = tracks
             .iter()
@@ -5981,6 +5899,397 @@ mod tests {
             a_after.last_started, a_started,
             "hash_a last_started must be identical after second refresh (cursor advanced)"
         );
+    }
+
+    /// An owned log held by the test, answering pinned reads the way ACID does.
+    struct FakeOwnedLog {
+        epoch: String,
+        lines: Vec<String>,
+        /// Lines per page at most, whatever the caller asked for.
+        page: usize,
+    }
+
+    impl FakeOwnedLog {
+        fn new(epoch: &str, facts: &[(&ContentHash, MusicValue, Operation)]) -> Self {
+            let at = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+            let source = FactSource::new("test", "1.0.0", "Unknown");
+            Self {
+                epoch: epoch.to_string(),
+                lines: facts
+                    .iter()
+                    .map(|(h, v, op)| fact_to_json_line(h, v, at, &source, *op))
+                    .collect(),
+                page: usize::MAX,
+            }
+        }
+
+        fn in_pages_of(mut self, page: usize) -> Self {
+            self.page = page;
+            self
+        }
+
+        fn read(
+            &self,
+            cursor: Option<String>,
+            limit: usize,
+            pin: Option<acid_client::LinePin>,
+        ) -> Result<acid_client::PinnedRead, acid_client::ClientError> {
+            let from = cursor
+                .map(|c| c.strip_prefix("line:").unwrap().parse::<usize>().unwrap())
+                .unwrap_or(0);
+            if let Some(pin) = pin {
+                let held = self
+                    .lines
+                    .get(pin.line)
+                    .map(|l| acid_client::line_digest(l));
+                if held.as_deref() != Some(pin.sha256.as_str()) {
+                    return Ok(acid_client::PinnedRead::Diverged {
+                        epoch: self.epoch.clone(),
+                        total_lines: self.lines.len(),
+                    });
+                }
+            }
+            let to = self.lines.len().min(from + limit.min(self.page));
+            Ok(acid_client::PinnedRead::Chunk {
+                lines: self.lines[from..to].to_vec(),
+                cursor: format!("line:{to}"),
+                epoch: self.epoch.clone(),
+                total_lines: self.lines.len(),
+            })
+        }
+    }
+
+    fn live_titles(service: &LibraryService) -> Vec<String> {
+        let mut titles: Vec<String> = service
+            .tracks
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t.title.as_ref().map(|t| t.to_string()))
+            .collect();
+        titles.sort();
+        titles
+    }
+
+    #[test]
+    fn a_replaced_owned_log_is_refolded_from_the_start() {
+        let old = ContentHash::new("sha256:replaced_old");
+        let new = ContentHash::new("sha256:replaced_new");
+        let empty = NamedTempFile::new().unwrap();
+        let (service, _metadata_dir) = make_service_with_facts(empty.path());
+
+        let first = old_log_with_everything_a_refold_replaces(&old);
+        let read = service.catch_up_via(|c, l, p| first.read(c, l, p));
+        assert_eq!(read.unwrap(), 6);
+        assert_eq!(live_titles(&service), ["Old"]);
+        assert!(has_value(&service, "MainGenre", "techno"));
+        assert!(!plays_of(&service, &old).is_empty());
+        assert!(service
+            .album_cover_cache
+            .lock()
+            .unwrap()
+            .get("Old Album")
+            .is_some());
+
+        // The log was replaced: another epoch, other content.
+        let second = FakeOwnedLog::new(
+            "epoch-2",
+            &[(
+                &new,
+                MusicValue::Title(Title::new("New")),
+                Operation::Assert,
+            )],
+        );
+        let read = service.catch_up_via(|c, l, p| second.read(c, l, p));
+        assert_eq!(read.unwrap(), 1);
+        assert_eq!(
+            live_titles(&service),
+            ["New"],
+            "the replaced log's fold is thrown away, not added to"
+        );
+        assert_eq!(service.facts_count(), 1, "counted again from the start");
+        assert!(
+            !has_value(&service, "MainGenre", "techno"),
+            "the old fact index is gone"
+        );
+        assert!(
+            plays_of(&service, &old).is_empty(),
+            "the old plays are gone from the lineage"
+        );
+        assert!(
+            service
+                .album_cover_cache
+                .lock()
+                .unwrap()
+                .get("Old Album")
+                .is_none(),
+            "the album covers are rebuilt from the new fold"
+        );
+        assert!(
+            !service.lineage_current.load(Ordering::Relaxed),
+            "the refolded lineage is not known to be current until a refresh"
+        );
+    }
+
+    /// Six lines about `hash`: a title, an album with a cover, a genre and a play.
+    fn old_log_with_everything_a_refold_replaces(hash: &ContentHash) -> FakeOwnedLog {
+        FakeOwnedLog::new(
+            "epoch-1",
+            &[
+                (
+                    hash,
+                    MusicValue::Title(Title::new("Old")),
+                    Operation::Assert,
+                ),
+                (
+                    hash,
+                    MusicValue::Album(music_facts::Album::new("Old Album")),
+                    Operation::Assert,
+                ),
+                (
+                    hash,
+                    MusicValue::CoverArtPath("covers/old.jpg".to_string()),
+                    Operation::Assert,
+                ),
+                (
+                    hash,
+                    MusicValue::MainGenre("techno".to_string()),
+                    Operation::Assert,
+                ),
+                (
+                    hash,
+                    MusicValue::TrackStarted(StartReason::OnRequest),
+                    Operation::Assert,
+                ),
+                (
+                    hash,
+                    MusicValue::TrackStopped(StopReason::OnSkip),
+                    Operation::Assert,
+                ),
+            ],
+        )
+    }
+
+    fn has_value(service: &LibraryService, fact_type: &str, value: &str) -> bool {
+        service
+            .fact_index
+            .lock()
+            .unwrap()
+            .get(&FactType::new(fact_type))
+            .is_some_and(|values| values.contains(value))
+    }
+
+    /// The plays the lineage holds for `hash`.
+    fn plays_of(service: &LibraryService, hash: &ContentHash) -> Vec<library_projection::Play> {
+        let track = IndexedTrackInfo::new_empty(hash.as_str().to_owned());
+        let lineage = service.lineage.lock().unwrap();
+        lineage
+            .histories(&[track])
+            .into_iter()
+            .flat_map(|history| history.plays)
+            .collect()
+    }
+
+    /// A reader during a refold sees the old fold or the new one, never a prefix of the new
+    /// one: every page read of the refold finds the old fold whole.
+    #[test]
+    fn a_refold_is_never_seen_half_done() {
+        let old = [
+            ContentHash::new("sha256:half_old_1"),
+            ContentHash::new("sha256:half_old_2"),
+        ];
+        let new: Vec<ContentHash> = (1..=5)
+            .map(|i| ContentHash::new(format!("sha256:half_new_{i}")))
+            .collect();
+        let empty = NamedTempFile::new().unwrap();
+        let (service, _metadata_dir) = make_service_with_facts(empty.path());
+
+        let first = FakeOwnedLog::new(
+            "epoch-1",
+            &[
+                (
+                    &old[0],
+                    MusicValue::Title(Title::new("O1")),
+                    Operation::Assert,
+                ),
+                (
+                    &old[1],
+                    MusicValue::Title(Title::new("O2")),
+                    Operation::Assert,
+                ),
+            ],
+        );
+        service.catch_up_via(|c, l, p| first.read(c, l, p)).unwrap();
+
+        let facts: Vec<_> = new
+            .iter()
+            .enumerate()
+            .map(|(i, h)| {
+                (
+                    h,
+                    MusicValue::Title(Title::new(format!("N{}", i + 1))),
+                    Operation::Assert,
+                )
+            })
+            .collect();
+        let second = FakeOwnedLog::new("epoch-2", &facts).in_pages_of(2);
+        let mut seen: Vec<Vec<String>> = Vec::new();
+        let read = service.catch_up_via(|c, l, p| {
+            seen.push(live_titles(&service));
+            second.read(c, l, p)
+        });
+        assert_eq!(read.unwrap(), 5);
+        assert!(
+            seen.len() >= 4,
+            "the refold was read in several pages: {seen:?}"
+        );
+        assert!(
+            seen.iter().all(|titles| titles == &["O1", "O2"]),
+            "every read of the refold finds the old fold whole: {seen:?}"
+        );
+        assert_eq!(live_titles(&service), ["N1", "N2", "N3", "N4", "N5"]);
+    }
+
+    /// A refold that fails midway leaves the old fold in place and does not count as read:
+    /// the next catch-up finds the log diverged again and refolds it.
+    #[test]
+    fn a_refold_that_fails_keeps_the_old_fold_and_is_tried_again() {
+        let old = ContentHash::new("sha256:failed_old");
+        let new: Vec<ContentHash> = (1..=4)
+            .map(|i| ContentHash::new(format!("sha256:failed_new_{i}")))
+            .collect();
+        let empty = NamedTempFile::new().unwrap();
+        let (service, _metadata_dir) = make_service_with_facts(empty.path());
+        let first = FakeOwnedLog::new(
+            "epoch-1",
+            &[(&old, MusicValue::Title(Title::new("O")), Operation::Assert)],
+        );
+        service.catch_up_via(|c, l, p| first.read(c, l, p)).unwrap();
+
+        let facts: Vec<_> = new
+            .iter()
+            .map(|h| (h, MusicValue::Title(Title::new("N")), Operation::Assert))
+            .collect();
+        let second = FakeOwnedLog::new("epoch-2", &facts).in_pages_of(1);
+        let mut reads = 0;
+        let failed = service.catch_up_via(|c, l, p| {
+            reads += 1;
+            if reads == 3 {
+                return Err(acid_client::ClientError::Service("gone".to_string()));
+            }
+            second.read(c, l, p)
+        });
+        assert!(failed.is_err());
+        assert_eq!(live_titles(&service), ["O"], "the old fold is untouched");
+
+        let read = service.catch_up_via(|c, l, p| second.read(c, l, p));
+        assert_eq!(read.unwrap(), 4, "the whole log is read again");
+        assert_eq!(live_titles(&service), ["N", "N", "N", "N"]);
+    }
+
+    #[test]
+    fn an_owned_log_that_is_not_versioned_is_a_loud_error() {
+        let empty = NamedTempFile::new().unwrap();
+        let (service, _metadata_dir) = make_service_with_facts(empty.path());
+        let unversioned = |_, _, _| Ok(acid_client::PinnedRead::Unversioned);
+
+        let caught_up = service.catch_up_via(unversioned);
+        let message = caught_up.unwrap_err().to_string();
+        assert!(message.contains("upgrade mdma-acid"), "{message}");
+
+        match LibraryService::load_via(unversioned) {
+            Err(ServiceError::Acid(e)) => assert!(e.to_string().contains("upgrade mdma-acid")),
+            Err(other) => panic!("expected an ACID error, got {other:?}"),
+            Ok(_) => panic!("an unversioned log must not load"),
+        }
+    }
+
+    #[test]
+    fn a_rewritten_owned_log_is_refolded_not_misprojected() {
+        let a = ContentHash::new("sha256:rewritten_a");
+        let b = ContentHash::new("sha256:rewritten_b");
+        let c = ContentHash::new("sha256:rewritten_c");
+        let empty = NamedTempFile::new().unwrap();
+        let (service, _metadata_dir) = make_service_with_facts(empty.path());
+
+        let mut log = FakeOwnedLog::new(
+            "epoch-1",
+            &[
+                (&a, MusicValue::Title(Title::new("A")), Operation::Assert),
+                (&b, MusicValue::Title(Title::new("B")), Operation::Assert),
+            ],
+        );
+        service.catch_up_via(|c, l, p| log.read(c, l, p)).unwrap();
+        assert_eq!(live_titles(&service), ["A", "B"]);
+
+        // Same epoch, but the last line held is another line now, and one line was added.
+        let rewritten = FakeOwnedLog::new(
+            "epoch-1",
+            &[
+                (&a, MusicValue::Title(Title::new("A")), Operation::Assert),
+                (&b, MusicValue::Title(Title::new("B2")), Operation::Assert),
+                (&c, MusicValue::Title(Title::new("C")), Operation::Assert),
+            ],
+        );
+        log.lines = rewritten.lines;
+        service.catch_up_via(|c, l, p| log.read(c, l, p)).unwrap();
+        assert_eq!(
+            live_titles(&service),
+            ["A", "B2", "C"],
+            "B's old title must not survive the rewrite"
+        );
+    }
+
+    /// The projection and the lineage come out of one read of the log: what a catch-up
+    /// leaves in `lineage` is what a fold of the same facts records.
+    #[test]
+    fn one_pass_records_the_lineage_the_projection_would() {
+        let a = ContentHash::new("sha256:onepass_a");
+        let b = ContentHash::new("sha256:onepass_b");
+        let empty = NamedTempFile::new().unwrap();
+        let (service, _metadata_dir) = make_service_with_facts(empty.path());
+
+        let log = FakeOwnedLog::new(
+            "epoch-1",
+            &[
+                (&a, MusicValue::Title(Title::new("A")), Operation::Assert),
+                (
+                    &a,
+                    MusicValue::TrackStarted(StartReason::OnRequest),
+                    Operation::Assert,
+                ),
+                (&b, MusicValue::Title(Title::new("B")), Operation::Assert),
+                (&b, MusicValue::Replaces(a.clone()), Operation::Assert),
+            ],
+        );
+        service.catch_up_via(|c, l, p| log.read(c, l, p)).unwrap();
+
+        let facts: Vec<MusicFact> = log
+            .lines
+            .iter()
+            .map(|l| library_projection::parse_fact_line(l).unwrap())
+            .collect();
+        let mut expected = library_projection::project(facts.clone());
+        expected.lineage.apply_to(&mut expected.tracks);
+
+        service
+            .refresh_lineage_via(|c, l, p| log.read(c, l, p))
+            .unwrap();
+        let mut tracks = service.tracks.lock().unwrap().clone();
+        tracks.sort_by(|x, y| x.content_hash.as_str().cmp(y.content_hash.as_str()));
+        expected
+            .tracks
+            .sort_by(|x, y| x.content_hash.as_str().cmp(y.content_hash.as_str()));
+        let lineage = service.lineage.lock().unwrap();
+        assert_eq!(
+            lineage.histories(&tracks).len(),
+            expected.lineage.histories(&expected.tracks).len()
+        );
+        for (got, want) in tracks.iter().zip(&expected.tracks) {
+            assert_eq!(got.last_started, want.last_started, "{}", got.content_hash);
+            assert_eq!(got.last_stopped, want.last_stopped);
+        }
+        assert!(service.lineage_current.load(Ordering::Relaxed));
     }
 
     // =========================================================================
@@ -8765,7 +9074,7 @@ mod tests {
             ),
         ]);
 
-        let result = LibraryService::load_tracks_from_facts(&temp.path().to_path_buf());
+        let result = load_tracks_through_service(temp.path());
 
         assert_eq!(result.tracks.len(), 1);
         let track = &result.tracks[0];
@@ -8962,7 +9271,7 @@ mod tests {
             ),
         ]);
 
-        let result = LibraryService::load_tracks_from_facts(&temp.path().to_path_buf());
+        let result = load_tracks_through_service(temp.path());
 
         let main_genre_type = FactType::new("MainGenre");
         let still_there = result
@@ -9012,7 +9321,7 @@ mod tests {
             ),
         ]);
 
-        let result = LibraryService::load_tracks_from_facts(&temp.path().to_path_buf());
+        let result = load_tracks_through_service(temp.path());
 
         let main_genre_type = FactType::new("MainGenre");
         let gone = result
@@ -9181,7 +9490,7 @@ mod tests {
             ),
         ]);
 
-        let result = LibraryService::load_tracks_from_facts(&temp.path().to_path_buf());
+        let result = load_tracks_through_service(temp.path());
         // The only live fact was retracted, so the entity is dropped entirely:
         // no entry can report the retracted item_id.
         assert!(
@@ -9224,7 +9533,7 @@ mod tests {
             ),
         ]);
 
-        let result = LibraryService::load_tracks_from_facts(&temp.path().to_path_buf());
+        let result = load_tracks_through_service(temp.path());
 
         assert_eq!(result.tracks.len(), 1);
         let track = &result.tracks[0];
@@ -10376,7 +10685,7 @@ mod tests {
             ),
         ]);
 
-        let result = LibraryService::load_tracks_from_facts(&temp.path().to_path_buf());
+        let result = load_tracks_through_service(temp.path());
 
         assert_eq!(result.tracks.len(), 1);
         let track = &result.tracks[0];
@@ -10415,7 +10724,7 @@ mod tests {
             ),
         ]);
 
-        let result = LibraryService::load_tracks_from_facts(&temp.path().to_path_buf());
+        let result = load_tracks_through_service(temp.path());
         assert_eq!(result.tracks.len(), 1);
         let track = &result.tracks[0];
         assert_eq!(
@@ -10450,7 +10759,7 @@ mod tests {
             ),
         ]);
 
-        let result = LibraryService::load_tracks_from_facts(&temp.path().to_path_buf());
+        let result = load_tracks_through_service(temp.path());
         assert_eq!(result.tracks.len(), 1);
         let track = &result.tracks[0];
         assert!(track.is_hidden(), "track with Deleted fact must be hidden");
@@ -10504,7 +10813,7 @@ mod tests {
             writer.write_batch(&facts).unwrap();
         }
 
-        let result = LibraryService::load_tracks_from_facts(&temp.path().to_path_buf());
+        let result = load_tracks_through_service(temp.path());
         assert_eq!(result.tracks.len(), 1);
         let track = &result.tracks[0];
         assert_eq!(
@@ -10545,7 +10854,7 @@ mod tests {
             writer.write_batch(&facts).unwrap();
         }
 
-        let result = LibraryService::load_tracks_from_facts(&temp.path().to_path_buf());
+        let result = load_tracks_through_service(temp.path());
         // The only live fact was retracted: bpm is gone and so is the entity.
         assert!(
             result.tracks.iter().all(|t| t.bpm.is_none()),
@@ -10596,7 +10905,7 @@ mod tests {
             writer.write_batch(&facts).unwrap();
         }
 
-        let result = LibraryService::load_tracks_from_facts(&temp.path().to_path_buf());
+        let result = load_tracks_through_service(temp.path());
         assert_eq!(result.tracks.len(), 1);
         let track = &result.tracks[0];
         assert_eq!(
@@ -10650,7 +10959,7 @@ mod tests {
             writer.write_batch(&facts).unwrap();
         }
 
-        let result = LibraryService::load_tracks_from_facts(&temp.path().to_path_buf());
+        let result = load_tracks_through_service(temp.path());
         // All sources retracted: the title is gone and so is the entity.
         assert!(
             result.tracks.iter().all(|t| t.title.is_none()),
@@ -10667,7 +10976,7 @@ mod tests {
     //
     // Each case is defined once as a sequence of (ContentHash, MusicValue,
     // timestamp, Operation, FactSource) tuples, then run through:
-    //   (a) load_tracks_from_facts  — test-only file path
+    //   (a) the file path, through a service's bootstrap and lineage refresh
     //   (b) aggregate_facts via make_service_with_facts — bulk production path
     //   (c) apply_stream_lines — incremental production path
     //
@@ -10719,7 +11028,7 @@ mod tests {
             .unwrap_or_else(|| IndexedTrackInfo::new_empty(hash.as_str().to_owned()))
     }
 
-    /// Run the given fact sequence through load_tracks_from_facts (file path).
+    /// Run the given fact sequence through `load_tracks_through_service` (file path).
     /// Returns the IndexedTrackInfo for `hash`.
     fn load_from_file_path(
         hash: &ContentHash,
@@ -10740,7 +11049,7 @@ mod tests {
                 .collect();
             writer.write_batch(&fact_structs).unwrap();
         }
-        let result = LibraryService::load_tracks_from_facts(&temp.path().to_path_buf());
+        let result = load_tracks_through_service(temp.path());
         result
             .tracks
             .into_iter()
@@ -11888,30 +12197,56 @@ mod tests {
         )
         .unwrap();
 
-        // Inject live tracks into in-memory index
-        {
-            let mut tracks = service.tracks.lock().unwrap();
-            for (hash, title) in live_tracks {
-                let mut entry = IndexedTrackInfo::new_empty(hash.as_str().to_owned());
-                entry.title = Some(title.to_string());
-                tracks.push(entry);
-            }
-
-            // Inject Replaces facts into provenance of the new hash entry
-            let source = FactSource::new("test", "1.0.0", "Unknown");
-            for (new_hash, old_hash) in replaces_pairs {
-                if let Some(entry) = tracks
-                    .iter_mut()
-                    .find(|t| t.content_hash.as_str() == new_hash.as_str())
-                {
-                    entry
-                        .provenance
-                        .push((MusicValue::Replaces(old_hash.clone()), source.clone()));
-                }
-            }
-        }
+        seed_live_tracks(&service, live_tracks, replaces_pairs);
 
         (service, metadata_dir, acid_handle)
+    }
+
+    /// Make tracks live the real way: a `Title` fact each, and a `Replaces(old)` fact
+    /// for each (new, old) pair, written to ACID and projected by the catch-up.
+    fn seed_live_tracks(
+        service: &LibraryService,
+        live_tracks: &[(ContentHash, &str)],
+        replaces_pairs: &[(ContentHash, ContentHash)],
+    ) {
+        let source = FactSource::new("test", "1.0.0", "Unknown");
+        for (hash, title) in live_tracks {
+            service
+                .acid_client
+                .write_music_facts(
+                    hash,
+                    &[(MusicValue::Title(Title::new(*title)), source.clone())],
+                )
+                .unwrap();
+        }
+        for (new_hash, old_hash) in replaces_pairs {
+            service
+                .acid_client
+                .write_music_facts(
+                    new_hash,
+                    &[(MusicValue::Replaces(old_hash.clone()), source.clone())],
+                )
+                .unwrap();
+        }
+        service.catch_up().unwrap();
+    }
+
+    /// Hide a track the real way: a `Deleted` fact, written to ACID and projected. It stays
+    /// in the index, hidden.
+    fn delete_track(service: &LibraryService, hash: &ContentHash) {
+        service
+            .acid_client
+            .write_music_facts(
+                hash,
+                &[(
+                    MusicValue::Deleted {
+                        timestamp: chrono::Utc::now(),
+                    },
+                    FactSource::new("test", "1.0.0", "Unknown"),
+                )],
+            )
+            .unwrap();
+        service.catch_up().unwrap();
     }
 
     // ---- PlaylistEntries -----------------------------------------------------
@@ -12385,13 +12720,13 @@ mod tests {
             .into_iter()
             .collect();
         let (service, metadata_dir, _acid) = make_service_with_replaces(&live_tracks, &replaces);
-        {
-            let mut tracks = service.tracks.lock().unwrap();
-            for hash in hidden {
-                let mut entry = IndexedTrackInfo::new_empty((*hash).to_owned());
-                entry.deleted_at = Some(chrono::Utc::now());
-                tracks.push(entry);
-            }
+        let hidden: Vec<(ContentHash, &str)> = hidden
+            .iter()
+            .map(|h| (ContentHash::new(*h), "Hidden"))
+            .collect();
+        seed_live_tracks(&service, &hidden, &[]);
+        for (hash, _) in &hidden {
+            delete_track(&service, hash);
         }
         let path = metadata_dir.path().join("playlists").join("set.plist");
         std::fs::write(&path, format!("{token}\n")).unwrap();
@@ -12670,18 +13005,8 @@ mod tests {
             ],
         );
 
-        // Mark B as dead (deleted_at) without removing from tracks
-        {
-            let mut tracks = service.tracks.lock().unwrap();
-            // Add B to tracks with deleted_at set and with Replaces(A) in provenance
-            let source = FactSource::new("test", "1.0.0", "Unknown");
-            let mut entry_b = IndexedTrackInfo::new_empty(hash_b.as_str().to_owned());
-            entry_b.deleted_at = Some(chrono::Utc::now());
-            entry_b
-                .provenance
-                .push((MusicValue::Replaces(hash_a.clone()), source));
-            tracks.push(entry_b);
-        }
+        // Mark B as dead with a Deleted fact: it stays in the index, hidden.
+        delete_track(&service, &hash_b);
 
         // Create a playlist pointing at A (the original dead hash)
         let plist_path = metadata_dir.path().join("playlists").join("two-hop.plist");
@@ -13299,7 +13624,7 @@ mod tests {
 
     /// Issue #44: a later subscriber catch-up must not duplicate Replaces entries
     /// in provenance. The writer already projected its own facts via `catch_up`,
-    /// so the subscriber (its own client, same cursor) finds nothing new.
+    /// so the subscriber (its own client, same position) finds nothing new.
     #[test]
     fn subscriber_catch_up_after_replaces_facts_does_not_duplicate_provenance() {
         let hash_a = ContentHash::new("sha256:replay_rep_a_0001");
@@ -14053,8 +14378,7 @@ mod tests {
         assert!(service.resolve_hash(&hash).is_err(), "incremental ghost");
         assert_eq!(service.tracks_count(), 0);
 
-        let (loaded, _) =
-            LibraryService::load_from_acid_stream(&service.acid_client, None).unwrap();
+        let (loaded, _) = LibraryService::load_from_acid_stream(&service.acid_client).unwrap();
         assert!(loaded.tracks.is_empty(), "bulk must agree");
     }
 
@@ -14108,8 +14432,7 @@ mod tests {
         fresh.drop_non_live();
         assert_eq!(added(&fresh.tracks.lock().unwrap()), expected);
 
-        let (loaded, _) =
-            LibraryService::load_from_acid_stream(&service.acid_client, None).unwrap();
+        let (loaded, _) = LibraryService::load_from_acid_stream(&service.acid_client).unwrap();
         assert_eq!(added(&loaded.tracks), expected);
     }
 
@@ -14184,8 +14507,7 @@ mod tests {
         assert_eq!(replaces_targets(&fresh, &hash_c).len(), 2);
 
         // Bulk bootstrap must agree.
-        let (loaded, _) =
-            LibraryService::load_from_acid_stream(&service.acid_client, None).unwrap();
+        let (loaded, _) = LibraryService::load_from_acid_stream(&service.acid_client).unwrap();
         assert_eq!(loaded.tracks.len(), 1);
         assert_eq!(loaded.tracks[0].content_hash, hash_c);
     }

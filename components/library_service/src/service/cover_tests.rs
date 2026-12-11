@@ -450,7 +450,7 @@ pub(super) fn merge_into_heir(
         .map(|f| (f.value().clone(), f.source().clone()))
         .collect();
     service.retract_and_project(old, &own).unwrap();
-    service.refresh_lineage();
+    service.refresh_lineage().unwrap();
     heir
 }
 
@@ -760,7 +760,7 @@ fn retired_tracks_are_skipped_by_the_migration() {
         None,
         vec![title(), MusicValue::Replaces(old.clone())],
     );
-    service.refresh_lineage();
+    service.refresh_lineage().unwrap();
     assert!(service
         .tracks
         .lock()
