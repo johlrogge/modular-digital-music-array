@@ -290,7 +290,7 @@ fn tree_node(nodes: &[Node], node: &Node, seen: &mut BTreeSet<u32>) -> Option<Pl
         .into_iter()
         .filter_map(|child| tree_node(nodes, child, seen))
         .collect();
-    Some(PlaylistNode::folder(children))
+    Some(PlaylistNode::named_folder(node.name.clone(), children))
 }
 
 fn sorted(mut nodes: Vec<&Node>) -> Vec<&Node> {
@@ -652,6 +652,30 @@ mod tests {
         assert_eq!(
             lists,
             [("Inner", vec![2, 1]), ("Empty", vec![]), ("Top", vec![1])]
+        );
+    }
+
+    #[test]
+    fn a_playlist_path_is_its_folders_from_the_top_then_its_own_name() {
+        let mut b = builder();
+        let sets = b.add_folder("Sets", None).unwrap();
+        let year = b.add_folder("2026", Some(sets)).unwrap();
+        b.add_playlist("Warm", Some(year)).unwrap();
+        b.add_playlist("Warm", Some(sets)).unwrap();
+        b.add_playlist("Warm", None).unwrap();
+        let stick = read(&b.build().unwrap());
+        let paths: Vec<Vec<&str>> = stick
+            .playlists
+            .iter()
+            .map(|p| p.path.iter().map(String::as_str).collect())
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                vec!["Sets", "2026", "Warm"],
+                vec!["Sets", "Warm"],
+                vec!["Warm"]
+            ]
         );
     }
 

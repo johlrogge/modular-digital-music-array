@@ -7,9 +7,9 @@
 
 use playlist_import::format_write_outcome;
 use rekordbox_import_report::{
-    Buckets, Change, ChangeAction, ChangeWhy, DroppedEntries, EnergyConflict, EnergyTally,
-    FactKind, FactTally, ImportReport, PlaylistTally, Problem, SkipKind, ValueKind, Warning,
-    WarningKind,
+    Buckets, Change, ChangeAction, ChangeWhy, EnergyConflict, EnergyTally, FactKind, FactTally,
+    ImportReport, MissingReason, PlaylistTally, Problem, SkipKind, UnresolvedEntries, ValueKind,
+    Warning, WarningKind,
 };
 use std::io::Write;
 
@@ -247,15 +247,43 @@ fn matches(report: &ImportReport, lines: &mut Lines) {
 
 // ── playlists ───────────────────────────────────────────────────────────────────────────
 
-/// `4 of 12 entries (2 unmatched, 1 ambiguous, 1 not in collection)`
-pub fn dropped_description(dropped: &DroppedEntries) -> String {
+/// Why a playlist entry does not resolve: the one wording, in a `# missing:` line and in the
+/// report. `absent` says why an entry has no track at all in the input (`Origin::absent_reason`).
+pub fn missing_reason(reason: MissingReason, absent: &str) -> String {
+    match reason {
+        MissingReason::NotInLibrary => "not in library".to_string(),
+        MissingReason::Ambiguous => "ambiguous".to_string(),
+        MissingReason::Absent => absent.to_string(),
+        MissingReason::Deleted => skip_description(SkipKind::Deleted).to_string(),
+        MissingReason::Purged => skip_description(SkipKind::Purged).to_string(),
+    }
+}
+
+/// `4 of 12 entries (2 not in library, 1 ambiguous, 1 not in collection)`: how many entries of
+/// a playlist are `# missing:` lines, by reason, in the order of [`MissingReason`].
+pub fn unresolved_description(unresolved: &UnresolvedEntries) -> String {
+    let by_reason: Vec<String> = [
+        MissingReason::NotInLibrary,
+        MissingReason::Ambiguous,
+        MissingReason::Absent,
+        MissingReason::Deleted,
+        MissingReason::Purged,
+    ]
+    .into_iter()
+    .filter_map(|reason| {
+        let count = unresolved
+            .missing
+            .iter()
+            .filter(|m| m.reason == reason)
+            .count();
+        (count > 0).then(|| format!("{count} {}", missing_reason(reason, "not in collection")))
+    })
+    .collect();
     format!(
-        "{} of {} entries ({} unmatched, {} ambiguous, {} not in collection)",
-        dropped.dropped(),
-        dropped.total,
-        dropped.unmatched,
-        dropped.ambiguous,
-        dropped.not_in_collection
+        "{} of {} entries ({})",
+        unresolved.missing.len(),
+        unresolved.total,
+        by_reason.join(", ")
     )
 }
 
@@ -276,17 +304,21 @@ pub fn playlist_summary(tally: &PlaylistTally, dry_run: bool) -> String {
 
 fn playlists(report: &ImportReport, lines: &mut Lines) {
     let p = &report.playlists;
-    if !p.dropped.is_empty() {
+    if !p.unresolved.is_empty() {
+        let tense = if report.dry_run {
+            "would be written"
+        } else {
+            "written"
+        };
         lines.err.push(String::new());
-        lines.err.push(
-            "Playlist entries dropped (track unmatched, ambiguous or not in the collection):"
-                .to_string(),
-        );
-        for dropped in &p.dropped {
+        lines.err.push(format!(
+            "Playlist entries not resolved ({tense} as '# missing:' lines):"
+        ));
+        for unresolved in &p.unresolved {
             lines.err.push(format!(
                 "  {}: {}",
-                dropped.playlist,
-                dropped_description(dropped)
+                unresolved.playlist,
+                unresolved_description(unresolved)
             ));
         }
     }
@@ -335,6 +367,12 @@ fn playlists(report: &ImportReport, lines: &mut Lines) {
                 format_write_outcome(&change.name, change.tracks, change.replaces != Some(true))
             }
         });
+        if change.missing > 0 {
+            lines.out.push(format!(
+                "  {} missing (written as '# missing:' lines in '{}')",
+                change.missing, change.name
+            ));
+        }
     }
     if let Some(tally) = &p.tally {
         lines.out.push(playlist_summary(tally, report.dry_run));
@@ -955,13 +993,20 @@ mod tests {
             ],
             ..ImportReport::default()
         };
-        report.playlists.dropped = vec![DroppedEntries {
+        report.playlists.unresolved = vec![rekordbox_import_report::UnresolvedEntries {
             playlist: "Set".into(),
-            total: 3,
-            written: 2,
-            unmatched: 1,
-            ambiguous: 0,
-            not_in_collection: 0,
+            total: 5,
+            resolved: 2,
+            missing: [
+                MissingReason::NotInLibrary,
+                MissingReason::Ambiguous,
+                MissingReason::Purged,
+            ]
+            .map(|reason| rekordbox_import_report::MissingEntry {
+                who: "A - B".into(),
+                reason,
+            })
+            .to_vec(),
         }];
         report.playlists.collisions = vec![rekordbox_import_report::NameCollision {
             name: "Set".into(),
@@ -977,14 +1022,14 @@ mod tests {
                 from: Some("Set".into()),
                 tracks: 2,
                 replaces: Some(true),
-                dropped: 1,
+                missing: 0,
             },
             PlaylistChange {
                 name: "New".into(),
                 from: None,
                 tracks: 1,
                 replaces: Some(false),
-                dropped: 0,
+                missing: 0,
             },
         ];
         report.playlists.tally = Some(PlaylistTally {
@@ -1038,7 +1083,8 @@ mod tests {
             "2 weak (duration differs) and 3 shared (several tracks, one library track) \
              matches are not listed; use --report to see them",
             "  G",
-            "  Set: 1 of 3 entries (1 unmatched, 0 ambiguous, 0 not in collection)",
+            "Playlist entries not resolved (written as '# missing:' lines):",
+            "  Set: 3 of 5 entries (1 not in library, 1 ambiguous, 1 purged on the node)",
             "Playlists 'Set', 'set' all become 'Set'; each replaces the one before",
             "Note: x",
             "Skipping playlist 'x': no matched tracks",
@@ -1228,11 +1274,100 @@ mod tests {
             from: Some("Warm up".into()),
             tracks: 2,
             replaces: None,
-            dropped: 0,
+            missing: 0,
         }];
         assert!(render(&report).out.contains(
             &"[dry-run] Would create playlist 'Warm-up' (from 'Warm up') with 2 tracks".to_string()
         ));
+    }
+
+    #[test]
+    fn a_playlist_with_missing_entries_says_how_many_in_a_dry_run_and_a_real_run() {
+        for dry_run in [true, false] {
+            let mut report = ImportReport {
+                dry_run,
+                ..ImportReport::default()
+            };
+            report.playlists.changes = vec![
+                PlaylistChange {
+                    name: "Warm-up".into(),
+                    from: Some("Warm up".into()),
+                    tracks: 2,
+                    replaces: Some(false),
+                    missing: 3,
+                },
+                PlaylistChange {
+                    name: "Clean".into(),
+                    from: Some("Clean".into()),
+                    tracks: 1,
+                    replaces: Some(false),
+                    missing: 0,
+                },
+            ];
+            let out = render(&report).out;
+            assert_eq!(
+                out.iter().filter(|l| l.contains("missing")).count(),
+                1,
+                "{out:?}"
+            );
+            assert!(
+                out.contains(
+                    &"  3 missing (written as '# missing:' lines in 'Warm-up')".to_string()
+                ),
+                "{out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unresolved_entries_are_listed_per_playlist_and_a_dry_run_says_would_be_written() {
+        for (dry_run, header) in [
+            (
+                true,
+                "Playlist entries not resolved (would be written as '# missing:' lines):",
+            ),
+            (
+                false,
+                "Playlist entries not resolved (written as '# missing:' lines):",
+            ),
+        ] {
+            let mut report = ImportReport {
+                dry_run,
+                ..ImportReport::default()
+            };
+            report.playlists.unresolved = vec![UnresolvedEntries {
+                playlist: "Set".into(),
+                total: 4,
+                resolved: 1,
+                missing: [
+                    MissingReason::Absent,
+                    MissingReason::Deleted,
+                    MissingReason::Absent,
+                ]
+                .map(|reason| rekordbox_import_report::MissingEntry {
+                    who: "X".into(),
+                    reason,
+                })
+                .to_vec(),
+            }];
+            let err = render(&report).err;
+            assert!(err.contains(&header.to_string()), "{err:?}");
+            assert!(
+                err.contains(
+                    &"  Set: 3 of 4 entries (2 not in collection, 1 deleted on the node)"
+                        .to_string()
+                ),
+                "{err:?}"
+            );
+        }
+        assert_eq!(
+            missing_reason(MissingReason::Absent, "file not on stick"),
+            "file not on stick"
+        );
+        assert_eq!(
+            missing_reason(MissingReason::Purged, "x"),
+            "purged on the node"
+        );
     }
 
     #[test]

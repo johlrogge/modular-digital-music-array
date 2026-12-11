@@ -22,6 +22,8 @@ pub fn hash(c: char) -> ContentHash {
 type Stored = Arc<Mutex<HashMap<String, Vec<(MusicValue, FactSource)>>>>;
 /// Hashes the library answers to as another track (a short or otherwise spelled hash).
 type Aliases = Arc<Mutex<HashMap<String, String>>>;
+/// The content of each playlist written, by name.
+type Playlists = Arc<Mutex<HashMap<String, String>>>;
 
 /// Projects what was written the way the library does: the last BPM, key, grid and energy,
 /// every distinct cue.
@@ -71,6 +73,7 @@ pub struct FakeLibrary {
     requests: Arc<Mutex<Vec<LibraryRequest>>>,
     stored: Stored,
     aliases: Aliases,
+    playlists: Playlists,
 }
 
 impl Default for FakeLibrary {
@@ -105,6 +108,8 @@ impl FakeLibrary {
         let facts = stored.clone();
         let aliases: Aliases = Arc::new(Mutex::new(HashMap::new()));
         let names = aliases.clone();
+        let playlists: Playlists = Arc::new(Mutex::new(HashMap::new()));
+        let lists = playlists.clone();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let log = requests.clone();
         let address = nng_transport::unique_inproc("rekordbox-library");
@@ -163,6 +168,24 @@ impl FakeLibrary {
                         None => LibraryResponse::NothingToRetract,
                     }
                 }
+                LibraryRequest::PlaylistNew { name, content } => {
+                    let mut lists = lists.lock().unwrap();
+                    if lists.contains_key(name.as_str()) {
+                        LibraryResponse::Error(ProtocolError::PlaylistAlreadyExists {
+                            name: name.to_string(),
+                        })
+                    } else {
+                        lists.insert(name.as_str().to_owned(), content.clone());
+                        LibraryResponse::PlaylistContent(content)
+                    }
+                }
+                LibraryRequest::PlaylistReplace { name, content } => {
+                    lists
+                        .lock()
+                        .unwrap()
+                        .insert(name.as_str().to_owned(), content.clone());
+                    LibraryResponse::PlaylistContent(content)
+                }
                 other => LibraryResponse::Error(ProtocolError::Internal {
                     message: format!("unexpected {other:?}"),
                 }),
@@ -174,7 +197,13 @@ impl FakeLibrary {
             requests,
             stored,
             aliases,
+            playlists,
         }
+    }
+
+    /// The content of the playlist `name`, as the last write left it.
+    pub fn playlist(&self, name: &str) -> Option<String> {
+        self.playlists.lock().unwrap().get(name).cloned()
     }
 
     /// The library answers to `spelling` as it does to `track`: the same library track by

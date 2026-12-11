@@ -22,6 +22,7 @@ rekordbox-roundtrip = { workspace = true }
 rekordbox-xml = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
+track-formatter = { workspace = true }
 track-matcher = { workspace = true }
 
 [features]

@@ -22,7 +22,7 @@ use playlist_import::{LibraryTrackLookup, SanitizedPlaylistName};
 use rekordbox_import::stick::{read_stick_root, resolve, StickRoot};
 use rekordbox_import::{
     apply_import, apply_resolved, match_tracks, with_metadata_matcher, Collection, EnergySync,
-    ImportInput, ImportOptions, Phase, Progress,
+    ImportInput, ImportOptions, Origin, Phase, Progress,
 };
 use rekordbox_roundtrip::Stars;
 use rekordbox_xml::parse_xml;
@@ -292,7 +292,7 @@ pub(crate) struct ImportPlaylist(pub Option<SanitizedPlaylistName>);
 #[arg(long = "all-playlists")]
 pub(crate) struct AllPlaylists(pub bool);
 
-/// Update BPM and Key facts from Rekordbox data for matched tracks
+/// Update BPM and Key facts from Rekordbox data for matched tracks (a stick always does)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Arg)]
 #[arg(long = "enrich")]
 pub(crate) struct Enrich(pub bool);
@@ -1017,10 +1017,19 @@ pub(crate) fn import(args: RekordboxImportArgs, ctx: &Ctx) -> Result<()> {
         all_playlists,
         report,
         dry_run,
+        // The default selection: every playlist, every orphaned track, every kind.
+        selection: Default::default(),
     };
     match source {
         ImportSource::Xml(path) => import_xml(&path, options, enrich, ctx),
-        ImportSource::Stick(root) => import_stick(&root, options, enrich, ctx),
+        ImportSource::Stick(root) => {
+            if enrich {
+                eprintln!(
+                    "note: a stick always applies BPM, key and beat grid; --enrich only decides for XML"
+                );
+            }
+            import_stick(&root, options, ctx)
+        }
     }
 }
 
@@ -1066,6 +1075,10 @@ fn import_xml(
             results: &results,
             // The XML input: its source, and the precision rekordbox writes it at.
             input: ImportInput::xml(env!("CARGO_PKG_VERSION")),
+            origin: Origin::Xml {
+                file: file_name_of(path),
+            },
+            skipped: &[],
         },
         options,
         &library,
@@ -1082,12 +1095,10 @@ fn import_xml(
 }
 
 /// `import` of a rekordbox USB stick (ADR-057): detect, read, identify, resolve, apply.
-fn import_stick(
-    root: &std::path::Path,
-    options: ImportOptions,
-    enrich: bool,
-    ctx: &Ctx,
-) -> Result<()> {
+///
+/// BPM, key and beat grid are always applied: rekordbox is the master for them on a stick, so
+/// `--enrich` (which decides for XML) has no say here.
+fn import_stick(root: &std::path::Path, options: ImportOptions, ctx: &Ctx) -> Result<()> {
     // The node comes first: it fails before any reading or hashing when it is not there.
     let library = ctx.node().library()?;
     let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
@@ -1118,14 +1129,24 @@ fn import_stick(
         &stick.playlists,
         &resolution,
         options,
-        enrich,
         env!("CARGO_PKG_VERSION"),
+        Origin::Stick {
+            label: file_name_of(root.path()),
+        },
         &library,
         &mut ProgressLine::new().reporter(),
         &mut out,
         &mut err,
     )?;
     Ok(())
+}
+
+/// The last component of `path`, to name an input in the `# missing:` lines of playlists.
+fn file_name_of(path: &std::path::Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
 }
 
 /// `result` as it is; when it is an error, what the reader of `stick` could not read is said

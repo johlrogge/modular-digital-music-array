@@ -68,6 +68,8 @@ pub(crate) struct Enricher<'a> {
     /// both chosen by the input stage.
     input: ImportInput,
     dry_run: bool,
+    /// Whether cues are applied (a [`Kinds`](rekordbox_import_report::Kinds) of the selection).
+    cues: bool,
     /// Dry run only: the facts (library track, what) already counted as written.
     planned: std::cell::RefCell<std::collections::HashSet<(ContentHash, String)>>,
 }
@@ -82,8 +84,15 @@ impl<'a> Enricher<'a> {
             library,
             input,
             dry_run,
+            cues: true,
             planned: Default::default(),
         }
+    }
+
+    /// Apply cues (the default) or leave them alone: BPM, key and grid are applied either way.
+    pub(crate) fn with_cues(mut self, cues: bool) -> Self {
+        self.cues = cues;
+        self
     }
 }
 
@@ -291,7 +300,11 @@ impl Enricher<'_> {
         // cue without a label matches whatever label the existing cue has (USB sticks
         // carry no cue names).
         let precision = self.input.precision;
-        let cues = rekordbox_roundtrip::cues_from_position_marks(&rb_track.position_marks);
+        let cues = if self.cues {
+            rekordbox_roundtrip::cues_from_position_marks(&rb_track.position_marks)
+        } else {
+            Vec::new()
+        };
         for cue in cues {
             let already_current = match (&cue, existing) {
                 (

@@ -127,14 +127,10 @@ fn locate_tracks(collection: &mut StickCollection, root: &Path) {
 // ---------------------------------------------------------------------------------------------
 // Identify
 
-/// Why a file the node knows is left out of the import.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Skip {
-    /// Deleted on the node (it is in the bin).
-    Deleted,
-    /// Purged on the node: the audio is gone (or this file stands behind a purged track).
-    Purged,
-}
+/// Why a file the node knows is left out of the import: deleted on the node (it is in the
+/// bin), or purged (the audio is gone, or this file stands behind a purged track). The one
+/// reason type of the report.
+pub type Skip = SkipKind;
 
 /// What the node says about one audio file of the stick.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -272,6 +268,11 @@ impl Resolution<'_> {
         self
     }
 
+    /// The tracks left out because the node deleted or purged their file.
+    pub fn skipped(&self) -> &[(&RekordboxTrack, Skip)] {
+        &self.skipped
+    }
+
     /// The warnings of the read of the stick, if any were handed over.
     pub fn warnings(&self) -> &[Warning] {
         &self.warnings
@@ -303,10 +304,7 @@ impl Resolution<'_> {
                 .iter()
                 .map(|(track, skip)| Skipped {
                     track: track_ref(track),
-                    why: match skip {
-                        Skip::Deleted => SkipKind::Deleted,
-                        Skip::Purged => SkipKind::Purged,
-                    },
+                    why: *skip,
                 })
                 .collect(),
             not_in_library: self.unmatched,
