@@ -52,6 +52,7 @@ Accepted, 2026-12-10 (Joakim).
   - **"Future: selectable grids" is restated per method.** The library can hold one latest grid per method: rekordbox stick, rekordbox XML, later the node's analysis and user edits (new `GridMethod` variants), and grids written before methods existed (unknown). The user later selects the active grid per track (or a node default). Until then the latest grid is active (`library_projection` folds Latest), and an import retracts the grid it supersedes whatever its method. When selection arrives, an import retracts only a grid of its own method. Grids are never mixed: a grid is always whole, from one method.
 
   - **Removed or replaced:** "Out of scope: the Pi path" is removed. In Consequences, "`energy_sources()` grows to three sources" and "the library can tell stick facts (`RekordboxUsb`) from XML facts" are replaced by "stick and XML grids are told apart by their method; every other rekordbox fact is one source". In the test plan, "Provenance: stick facts carry `rekordbox_usb_source`" becomes "both inputs write `rekordbox_source`; stick grids carry `method: rekordbox_stick`, XML grids `rekordbox_xml`; a grid without a method reads as unknown".
+- **Amended by ADR-063 (2026-12-11):** GridMethod User and Analysis become claimants; selectable grids are per claimant; rekordbox-wins is within the Rekordbox claimant and by tier.
 
 ## Context
 

@@ -8,6 +8,8 @@ Joakim explicitly accepted two points: a local clear gives way to a later rekord
 
 Builds on ADR-032 (three-way merge, local wins), ADR-020 (source-owned facts), ADR-016 (marks, scalar facts and the console energy write). Related: ADR-027 (the same CAS-minded, base-comparing approach for edits).
 
+Amended by ADR-063 (2026-12-11): §4.3 `energy_sources()` becomes the Energy claim attributes; outcomes unchanged.
+
 ## Context
 
 - Rekordbox XML has **no per-field modification time**. The TRACK attributes include only `DateAdded`.
