@@ -6957,6 +6957,51 @@ mod tests {
         );
     }
 
+    /// ADR-053 S2: a retract cancels its assertion by JSON value equality. With
+    /// `float_roundtrip` (unified in by stainless-facts 0.7) a long float parses the
+    /// same from any spelling, so the retract of a service value holding long floats
+    /// cancels what was written, through the real store and the replay.
+    #[test]
+    fn a_service_value_with_long_floats_is_retracted_by_its_assertion() {
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let hash = ContentHash::new("sha256:service_kind_floats");
+        seed_track(&service, &hash, "Floats");
+
+        // 0.1 + 0.2, 1e-7, a 15-digit float, and a non-shortest 34-digit spelling of 0.1.
+        let written = r#"{"t":"recordings.take","v":{"a":0.30000000000000004,"b":1e-7,"c":123456.789012345,"d":0.1000000000000000055511151231257827}}"#;
+        // The same values, spelled as the store would re-emit them.
+        let respelled = r#"{"t":"recordings.take","v":{"d":0.1,"c":123456.789012345,"b":1.0e-7,"a":0.30000000000000004}}"#;
+
+        let resp = write_open(&service, &hash, written);
+        assert!(matches!(resp, LibraryResponse::FactWritten), "{resp:?}");
+        assert_eq!(
+            live_service_facts_of(&service, &hash),
+            vec![open_fact(written)]
+        );
+        assert_eq!(open_fact(written), open_fact(respelled));
+
+        let resp = retract_open(&service, &hash, respelled);
+        assert!(matches!(resp, LibraryResponse::FactRetracted), "{resp:?}");
+        assert!(live_service_facts_of(&service, &hash).is_empty());
+        let again = retract_open(&service, &hash, written);
+        assert!(
+            matches!(again, LibraryResponse::NothingToRetract),
+            "{again:?}"
+        );
+    }
+
+    fn live_service_facts_of(
+        service: &LibraryService,
+        hash: &ContentHash,
+    ) -> Vec<music_facts::OpenMusicValue> {
+        let lines = service.acid_client.read_entity(hash.as_str()).unwrap();
+        dedup::live_open_facts(&lines)
+            .into_iter()
+            .map(|f| f.value)
+            .filter(|v| music_facts::FactTag::of(v) != music_facts::FactTag::Library)
+            .collect()
+    }
+
     /// A refused write or retract leaves the entity's log as it was.
     fn assert_refused_and_nothing_stored(
         service: &LibraryService,

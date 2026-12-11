@@ -37,7 +37,7 @@ retry = { workspace = true }
 storage_primitives = { workspace = true }
 
 # Fact stream
-stainless-facts = { version = "0.6.0", features = ["io"] }
+stainless-facts = { version = "0.7.0", features = ["io"] }
 
 # IPC
 nng = "1.0"

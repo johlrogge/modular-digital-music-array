@@ -22,7 +22,7 @@ date-expression = { path = "../../components/date_expression" }
 media-protocol = { path = "../../components/media_protocol" }
 playback-primitives = { path = "../../components/playback_primitives" }
 library-ipc-protocol = { path = "../../components/library_ipc_protocol" }
-stainless-facts = { version = "0.6.0", features = ["io"] }
+stainless-facts = { version = "0.7.0", features = ["io"] }
 music-facts = { path = "../../components/music_facts" }
 library-search = { path = "../../components/library_search" }
 chrono = "0.4"

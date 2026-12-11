@@ -782,9 +782,9 @@ where
 }
 
 /// A known value decodes from the `Value` as it always did, in one parse by reference.
-/// `Attr` itself re-reads its input as JSON text, and without serde_json's
-/// `float_roundtrip` a long float would then come back a ULP off: only a value this build
-/// cannot decode takes that path, and it is kept as the `{t, v}` JSON it is.
+/// `Attr` itself re-reads its input as JSON text: only a value this build cannot decode
+/// takes that path, and it is kept as the `{t, v}` JSON it is. (Floats are no reason
+/// for the split since stainless-facts 0.7 enabled serde_json's `float_roundtrip`.)
 fn open_from_value(value: serde_json::Value) -> Result<OpenMusicValue, serde_json::Error> {
     match MusicValue::deserialize(&value) {
         Ok(known) => Ok(OpenMusicValue::Known(known)),
@@ -4147,8 +4147,8 @@ mod tests {
     }
 
     /// A known value decodes as a plain `MusicValue` does, in one parse (no text round
-    /// trip through `Attr`, which would shift a long float: serde_json's `float_roundtrip`
-    /// is off). Wire literals, not built by this build's serializer: Bpm (hundredths) and
+    /// trip through `Attr`; floats are no reason for that since stainless-facts 0.7
+    /// enabled serde_json's `float_roundtrip`). Wire literals, not built by this build's serializer: Bpm (hundredths) and
     /// a struct variant (MemoryCue). No `MusicValue` variant carries a float today; the
     /// rule keeps it so when one does.
     #[test]

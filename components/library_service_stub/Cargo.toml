@@ -26,7 +26,7 @@ music-facts = { workspace = true }
 storage_primitives = { workspace = true }
 
 # Fact stream reading
-stainless-facts = { version = "0.6.0", features = ["io"] }
+stainless-facts = { version = "0.7.0", features = ["io"] }
 
 [dev-dependencies]
 tempfile = "3"

@@ -11,7 +11,7 @@ interface = "fact-store"
 
 [dependencies]
 acid-protocol = { workspace = true }
-stainless-facts = { version = "0.6.0", features = ["io"] }
+stainless-facts = { version = "0.7.0", features = ["io"] }
 serde_json = "1.0"
 thiserror = "1.0"
 chrono = "0.4"
