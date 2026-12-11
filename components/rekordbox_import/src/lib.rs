@@ -19,8 +19,10 @@ mod apply;
 mod energy;
 mod enrich;
 mod grid;
+mod origin;
 mod precision;
 mod report;
+mod selection;
 pub mod stick;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
@@ -31,7 +33,9 @@ pub use apply::{
     with_metadata_matcher, Collection, ImportOptions, ImportRun, Phase, Progress,
 };
 pub use energy::{Bases, EnergyReport, EnergySync};
+pub use origin::Origin;
 pub use precision::ImportInput;
+pub use selection::{resolve_playlist_names, NameError};
 
 use std::path::PathBuf;
 

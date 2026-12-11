@@ -22,6 +22,89 @@ pub struct TrackRef {
     pub location: String,
 }
 
+/// What an import takes in (ADR-057 amendment 2026-12-10, "Selection"): which playlists, which
+/// orphaned tracks, and which optional kinds of fact. Tracks are visited in selection order.
+/// The default is everything but audio, which a planner turns on only when the stick has
+/// tracks the library lacks.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Selection {
+    pub playlists: PlaylistSelection,
+    pub orphaned: Orphaned,
+    pub kinds: Kinds,
+}
+
+/// A playlist of a collection, by its position in the collection's playlists (the flattened
+/// list the reader gives, in its order).
+///
+/// Rekordbox playlist names are not unique across folders, so a selection never names
+/// playlists. The source-neutral model (`rekordbox_xml::RekordboxPlaylist`) carries no
+/// rekordbox playlist id or folder path yet, so the position is the one stable identity there
+/// is: it holds between a plan and the run that follows it as long as both read the same
+/// source. When the model gains an id or path, this is the one type that changes. A host that
+/// takes names resolves them first (`rekordbox_import::resolve_playlist_names`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PlaylistId(pub usize);
+
+/// Which playlists are imported, and in which order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaylistSelection {
+    /// Every playlist; the ones in `first` (the "fast lane") come first, in that order, then
+    /// the rest in collection order.
+    All {
+        #[serde(default)]
+        first: Vec<PlaylistId>,
+    },
+    /// Only these playlists, in that order.
+    Only(Vec<PlaylistId>),
+}
+
+impl Default for PlaylistSelection {
+    fn default() -> Self {
+        Self::All { first: Vec::new() }
+    }
+}
+
+/// Which orphaned tracks (tracks in no playlist) are imported.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Orphaned {
+    #[default]
+    All,
+    None,
+    /// Only the orphaned tracks with these rekordbox ids. An id that is not an orphan (it is in
+    /// a playlist, or is no track of the collection) is ignored.
+    Only(Vec<u32>),
+}
+
+/// The optional kinds of an import. BPM, key and beat grid are not optional on a stick:
+/// rekordbox is the master for them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Kinds {
+    pub playlists: bool,
+    pub cues: bool,
+    pub energy: bool,
+    /// Applied from slice S3; until then it is carried and nothing reads it.
+    pub metadata: bool,
+    /// Whether the audio the library lacks comes along.
+    pub audio: bool,
+}
+
+impl Default for Kinds {
+    fn default() -> Self {
+        Self {
+            playlists: true,
+            cues: true,
+            energy: true,
+            metadata: true,
+            audio: false,
+        }
+    }
+}
+
 /// Everything an import did (or, with `dry_run`, would do).
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImportReport {
@@ -142,8 +225,9 @@ pub struct PlaylistReport {
     pub changes: Vec<PlaylistChange>,
     /// The count line of the playlists; none when no playlist was asked for.
     pub tally: Option<PlaylistTally>,
-    /// Playlists that lose entries, with the causes.
-    pub dropped: Vec<DroppedEntries>,
+    /// Playlists with entries that do not resolve, which the playlist states as `# missing:`
+    /// lines.
+    pub unresolved: Vec<UnresolvedEntries>,
     /// Several rekordbox playlists that become one MDMA playlist.
     pub collisions: Vec<NameCollision>,
     /// Playlists not written, and why.
@@ -160,8 +244,10 @@ pub struct PlaylistChange {
     /// It replaces a playlist of the same name. Known after a real write only: none for a
     /// dry run.
     pub replaces: Option<bool>,
-    /// Entries of the rekordbox playlist that did not make it.
-    pub dropped: usize,
+    /// Entries written as `# missing:` comment lines, at their position. Reports from before
+    /// the comment lines called this `dropped` (entries that did not make it): the same entries.
+    #[serde(default, alias = "dropped")]
+    pub missing: usize,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,21 +258,48 @@ pub struct PlaylistTally {
     pub failed: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DroppedEntries {
-    pub playlist: String,
-    pub total: usize,
-    /// Entries that were written.
-    pub written: usize,
-    pub unmatched: usize,
-    pub ambiguous: usize,
-    pub not_in_collection: usize,
+/// Why a playlist entry does not resolve to a library track. The one reason enum: the line a
+/// playlist carries and the lines of the report both word it (`rekordbox_import::words`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissingReason {
+    /// The library has no such track.
+    NotInLibrary,
+    /// Several library tracks match.
+    Ambiguous,
+    /// The source has no track for the entry (XML: not in the collection; stick: no file).
+    Absent,
+    /// Deleted on the node.
+    Deleted,
+    /// Purged on the node.
+    Purged,
 }
 
-impl DroppedEntries {
-    pub fn dropped(&self) -> usize {
-        self.unmatched + self.ambiguous + self.not_in_collection
+impl From<SkipKind> for MissingReason {
+    fn from(skip: SkipKind) -> Self {
+        match skip {
+            SkipKind::Deleted => Self::Deleted,
+            SkipKind::Purged => Self::Purged,
+        }
     }
+}
+
+/// A playlist entry that does not resolve, as the report names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissingEntry {
+    /// `Artist - Title`, or `rekordbox track <id>` when the source has no row for the entry.
+    pub who: String,
+    pub reason: MissingReason,
+}
+
+/// The entries of one playlist that do not resolve. Every entry is a library track or one of
+/// `missing`: `resolved + missing.len() == total`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnresolvedEntries {
+    pub playlist: String,
+    pub total: usize,
+    pub resolved: usize,
+    pub missing: Vec<MissingEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -487,7 +600,7 @@ mod tests {
                     from: Some("Warm up".into()),
                     tracks: 3,
                     replaces: Some(true),
-                    dropped: 1,
+                    missing: 1,
                 }],
                 tally: Some(PlaylistTally {
                     written: 1,
@@ -495,13 +608,14 @@ mod tests {
                     skipped: 0,
                     failed: 0,
                 }),
-                dropped: vec![DroppedEntries {
+                unresolved: vec![UnresolvedEntries {
                     playlist: "Warm up".into(),
                     total: 4,
-                    written: 3,
-                    unmatched: 1,
-                    ambiguous: 0,
-                    not_in_collection: 0,
+                    resolved: 3,
+                    missing: vec![MissingEntry {
+                        who: "A - B".into(),
+                        reason: MissingReason::NotInLibrary,
+                    }],
                 }],
                 collisions: vec![NameCollision {
                     name: "Warm-up".into(),
@@ -569,6 +683,83 @@ mod tests {
         let json = serde_json::to_string(&report).expect("serializes");
         let back: ImportReport = serde_json::from_str(&json).expect("deserializes");
         assert_eq!(back, report);
+    }
+
+    #[test]
+    fn a_selection_survives_a_round_trip_through_json() {
+        for selection in [
+            Selection::default(),
+            Selection {
+                playlists: PlaylistSelection::All {
+                    first: vec![PlaylistId(2)],
+                },
+                orphaned: Orphaned::Only(vec![3, 9]),
+                kinds: Kinds {
+                    audio: true,
+                    cues: false,
+                    ..Kinds::default()
+                },
+            },
+            Selection {
+                playlists: PlaylistSelection::Only(vec![PlaylistId(1), PlaylistId(0)]),
+                orphaned: Orphaned::None,
+                kinds: Kinds::default(),
+            },
+        ] {
+            let json = serde_json::to_string(&selection).expect("serializes");
+            let back: Selection = serde_json::from_str(&json).expect("deserializes");
+            assert_eq!(back, selection, "{json}");
+        }
+    }
+
+    #[test]
+    fn the_default_selection_is_everything_but_audio() {
+        let selection = Selection::default();
+        assert_eq!(
+            selection.playlists,
+            PlaylistSelection::All { first: vec![] }
+        );
+        assert_eq!(selection.orphaned, Orphaned::All);
+        assert_eq!(
+            selection.kinds,
+            Kinds {
+                playlists: true,
+                cues: true,
+                energy: true,
+                metadata: true,
+                audio: false
+            }
+        );
+        // An empty object reads as the default.
+        assert_eq!(
+            serde_json::from_str::<Selection>("{}").expect("reads"),
+            selection
+        );
+    }
+
+    #[test]
+    fn a_playlist_change_without_missing_reads_as_none_missing() {
+        let json = r#"{"name":"A","from":null,"tracks":1,"replaces":null,"dropped":0}"#;
+        let change: PlaylistChange = serde_json::from_str(json).expect("reads");
+        assert_eq!(change.missing, 0);
+        // A report from before the comment lines called the same entries `dropped`.
+        let old = r#"{"name":"A","from":null,"tracks":1,"replaces":null,"dropped":2}"#;
+        assert_eq!(
+            serde_json::from_str::<PlaylistChange>(old).unwrap().missing,
+            2
+        );
+    }
+
+    #[test]
+    fn a_selection_names_playlists_by_a_transparent_id_and_all_needs_no_fast_lane() {
+        assert_eq!(
+            serde_json::to_string(&PlaylistSelection::Only(vec![PlaylistId(4)])).unwrap(),
+            r#"{"only":[4]}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<PlaylistSelection>(r#"{"all":{}}"#).unwrap(),
+            PlaylistSelection::default()
+        );
     }
 
     #[test]

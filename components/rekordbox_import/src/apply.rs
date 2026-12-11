@@ -2,42 +2,80 @@
 
 use crate::energy::{Bases, EnergySync};
 use crate::enrich::Enricher;
+use crate::origin::Origin;
 use crate::precision::ImportInput;
 use crate::report::{self, track_ref, Candidate, Problem};
+use crate::selection;
 use crate::stick;
 use crate::words;
 use crate::ImportError;
-use library_ipc_client::{ContentHash, TrackInfo};
+use library_ipc_client::{ClientError, ContentHash, TrackInfo};
 use library_search::TrackQuery;
-use playlist_import::{write_playlist, LibraryTrackLookup, LookupError, SanitizedPlaylistName};
+use playlist_import::{
+    write_playlist_lines, LibraryTrackLookup, LookupError, SanitizedPlaylistName,
+};
 use rekordbox_import_report as data;
 use rekordbox_xml::RekordboxTrack;
+use std::collections::HashMap;
 use std::io::Write;
+use track_formatter::PlaylistLine;
 use track_matcher::{CandidateTrack, MatchResult};
+
+/// The lines a playlist file states for `entries`: a library track is its line, and every
+/// entry that does not resolve is a `# missing:` comment at its position (ADR-057 amendment
+/// 2026-12-11). Nothing is dropped silently, and a later run that brings the track in replaces
+/// the playlist without the comment.
+fn playlist_lines(
+    library: &mdma_client::LibraryBackend,
+    entries: &[report::Entry],
+    origin: &Origin,
+) -> Result<Vec<PlaylistLine>, ClientError> {
+    entries
+        .iter()
+        .map(|entry| match entry {
+            report::Entry::Track(hash) => library
+                .get_track(hash)
+                .map(|track| PlaylistLine::Track(Box::new(track))),
+            report::Entry::Missing { who, reason } => Ok(PlaylistLine::Missing {
+                who: who.clone(),
+                reason: format!(
+                    "{}; {}",
+                    words::missing_reason(*reason, origin.absent_reason()),
+                    origin.label()
+                ),
+            }),
+        })
+        .collect()
+}
 
 /// Apply the stick like any collection, and say what the resolution decided. The stick has
 /// no exchange state: energy is merged against fresh bases (every base 0 stars) that are
 /// never loaded or saved (ADR-057 decision 6). The facts are written as the stick source
-/// of `writer_version`.
+/// of `writer_version`. `origin` (the stick's) names it in the `# missing:` lines of playlists.
+///
+/// BPM, key and beat grid are always applied: rekordbox is the master for them on a stick
+/// (ADR-057). Cues, energy and playlists follow `options.selection.kinds`.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_resolved(
     playlists: &[rekordbox_xml::RekordboxPlaylist],
     resolution: &stick::Resolution<'_>,
     options: ImportOptions,
-    enrich: bool,
     writer_version: &str,
+    origin: Origin,
     library: &mdma_client::LibraryBackend,
     progress: &mut dyn FnMut(Progress),
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> Result<(), ImportError> {
-    let energy = enrich.then(|| EnergySync::new(Bases::unrecorded(), options.dry_run));
+    let energy = Some(EnergySync::new(Bases::unrecorded(), options.dry_run));
     // The bases it gives back are dropped, not kept: nothing is remembered of a stick.
     let mut run = import_collection(
         Collection {
             playlists,
             results: &resolution.results,
             input: ImportInput::stick(writer_version),
+            origin,
+            skipped: resolution.skipped(),
         },
         Some(resolution.buckets()),
         options,
@@ -166,6 +204,9 @@ pub struct ImportOptions {
     pub all_playlists: bool,
     pub report: Option<std::path::PathBuf>,
     pub dry_run: bool,
+    /// Which playlists and orphaned tracks are imported, in which order, and which optional
+    /// kinds of fact are applied. The default is everything.
+    pub selection: data::Selection,
 }
 
 /// What an input stage hands the apply stage, whichever input it read: the playlists, the
@@ -177,6 +218,12 @@ pub struct Collection<'a> {
     /// The source the facts are written as, and the precision they are compared at
     /// (ADR-057 decisions 3 and 8).
     pub input: ImportInput,
+    /// Where the collection came from: the input stage builds it, and the playlists name it in
+    /// their `# missing:` lines.
+    pub origin: Origin,
+    /// Tracks the input left out of `results` and why (a stick's deleted and purged files).
+    /// Playlists name them in their `# missing:` lines.
+    pub skipped: &'a [(&'a RekordboxTrack, stick::Skip)],
 }
 
 /// What an import did, as data, and what stopped it, if anything. The report is filled as far
@@ -349,12 +396,15 @@ fn import_into(
         playlists,
         results,
         input,
+        origin,
+        skipped: left_out,
     } = collection;
     let ImportOptions {
         playlist,
         all_playlists,
         report: report_path,
         dry_run,
+        selection,
     } = options;
 
     let canonical = canonical_results(results, library);
@@ -392,19 +442,14 @@ fn import_into(
         .filter(|c| c.lookup_failed())
         .count();
     doc.problems = problems_of(&problems);
-    // What `--all-playlists` would do with the playlists: written below, and the
+    // What `--all-playlists` would do with the selected playlists: written below, and the
     // source of the name problems in the report.
-    let mut plan = report::plan_playlists(playlists, results, playlist.as_ref().map(|p| p.name()));
+    let chosen = selection::selected_playlists(&selection.playlists, playlists);
+    let mut plan = report::plan_playlists(playlists, &chosen, playlist.as_ref().map(|p| p.name()));
     let covers_playlists = all_playlists || report_path.is_some();
     let report_data = report::Report {
         problems,
-        // What each playlist loses; the report covers every playlist of the collection.
-        playlists: if covers_playlists {
-            report::tally_playlists(playlists, results)
-        } else {
-            vec![]
-        },
-        // The playlists an `--all-playlists` import would write.
+        // The name problems of the playlists an `--all-playlists` import would write.
         issues: if covers_playlists {
             std::mem::take(&mut plan.issues)
         } else {
@@ -426,20 +471,19 @@ fn import_into(
         });
     }
 
-    doc.playlists.dropped = report_data
-        .playlists
-        .iter()
-        .filter(|d| d.dropped() > 0)
-        .cloned()
-        .collect();
     if all_playlists {
         doc.playlists.collisions = report_data.issues.collisions.clone();
     }
 
     let mut playlists_done = data::PlaylistTally::default();
-    let wrote_playlists = playlist.is_some() || all_playlists;
+    let write_all_playlists = all_playlists && selection.kinds.playlists;
+    let wrote_playlists = playlist.is_some() || write_all_playlists;
+    // Every playlist entry is classified once here; the counts, the report and the lines that
+    // are written all come from these.
+    let entries = report::Entries::new(results, left_out);
 
-    // Create --playlist if requested
+    // Create --playlist if requested: one playlist of the whole collection, every track that
+    // does not resolve a `# missing:` line, written as every playlist is.
     if let Some(arg) = playlist {
         if let Some(note) = arg.change_note() {
             doc.warnings.push(data::Warning {
@@ -448,17 +492,20 @@ fn import_into(
             });
         }
         let name = arg.name();
-        let hashes: Vec<ContentHash> = matched.iter().map(|(_, h)| h.clone()).collect();
+        let collection = entries.collection();
+        let (tracks, missing) = report::counts(&collection);
         let mut change = data::PlaylistChange {
             name: name.as_str().to_string(),
             from: None,
-            tracks: hashes.len(),
+            tracks,
             replaces: None,
-            dropped: 0,
+            missing,
         };
 
         if !dry_run {
-            let created = write_playlist(library, name, &hashes).map_err(ImportError::Playlist)?;
+            let created = playlist_lines(library, &collection, &origin)
+                .and_then(|lines| write_playlist_lines(library, name, &lines))
+                .map_err(ImportError::Playlist)?;
             change.replaces = Some(!created);
             playlists_done.replaced += usize::from(!created);
         }
@@ -467,11 +514,12 @@ fn import_into(
     }
 
     // Create --all-playlists
-    if all_playlists {
-        for rb_playlist in &plan.nothing_matched {
+    if write_all_playlists {
+        // The plan covers the selected playlists only, in selection order.
+        for rb_playlist in &plan.empty {
             doc.playlists.skipped.push(data::SkippedPlaylist {
                 playlist: rb_playlist.name.clone(),
-                reason: "no matched tracks".to_string(),
+                reason: "no entries".to_string(),
             });
             playlists_done.skipped += 1;
         }
@@ -487,25 +535,26 @@ fn import_into(
             });
             let rb_playlist = planned.source;
             let target = &planned.target;
-            let resolved = &planned.hashes;
-            let dropped = playlists
-                .iter()
-                .position(|p| std::ptr::eq(p, rb_playlist))
-                .and_then(|at| report_data.playlists.get(at))
-                .map_or(0, |d| d.dropped());
+            let classified = entries.playlist(rb_playlist);
+            let (tracks, missing) = report::counts(&classified);
+            doc.playlists
+                .unresolved
+                .extend(report::unresolved(&rb_playlist.name, &classified));
             let mut change = data::PlaylistChange {
                 name: target.name().as_str().to_string(),
                 from: Some(rb_playlist.name.clone()),
-                tracks: resolved.len(),
+                tracks,
                 replaces: None,
-                dropped,
+                missing,
             };
 
             if dry_run {
                 playlists_done.written += 1;
                 doc.playlists.changes.push(change);
             } else {
-                match write_playlist(library, target.name(), resolved) {
+                let written = playlist_lines(library, &classified, &origin)
+                    .and_then(|lines| write_playlist_lines(library, target.name(), &lines));
+                match written {
                     Ok(created) => {
                         change.replaces = Some(!created);
                         playlists_done.written += 1;
@@ -533,31 +582,51 @@ fn import_into(
     // Enrich BPM/Key facts
     let mut bases = None;
     if let Some(mut energy) = enrich {
-        let enriched = Enricher::new(library, input, dry_run).matched(
-            &matched,
-            &grid_choices,
-            Some(&mut energy),
-            &mut |done, total| {
-                progress(Progress {
-                    phase: Phase::Facts,
-                    done,
-                    total,
-                })
-            },
-        );
+        // The tracks the selection picks, in the order it visits them.
+        let by_id: HashMap<u32, &(&RekordboxTrack, ContentHash)> =
+            matched.iter().map(|m| (m.0.track_id, m)).collect();
+        let visited: Vec<(&RekordboxTrack, ContentHash)> = selection::visit_order(
+            &selection,
+            playlists,
+            results.iter().map(|(track, _)| track.track_id),
+        )
+        .into_iter()
+        .filter_map(|id| by_id.get(&id).map(|m| (*m).clone()))
+        .collect();
+        // With the energy kind off, nothing of the energy runs: the merge is not fed, not
+        // finished, and no bases are handed back to be kept.
+        let with_energy = selection.kinds.energy;
+        let enriched = Enricher::new(library, input, dry_run)
+            .with_cues(selection.kinds.cues)
+            .matched(
+                &visited,
+                &grid_choices,
+                with_energy.then_some(&mut energy),
+                &mut |done, total| {
+                    progress(Progress {
+                        phase: Phase::Facts,
+                        done,
+                        total,
+                    })
+                },
+            );
         doc.changes.extend(enriched.changes.iter().cloned());
         doc.warnings.extend(enriched.warnings.iter().cloned());
 
-        // Rating and energy (ADR-034): the merge's own report.
-        let (merged, to_save) = energy.finish();
-        doc.facts = Some(data::FactTallies {
-            energy: merged.tally,
-            ..enriched.facts
-        });
-        doc.changes.extend(merged.changes);
-        doc.warnings.extend(merged.warnings);
-        doc.energy_conflicts = merged.conflicts;
-        bases = to_save;
+        if with_energy {
+            // Rating and energy (ADR-034): the merge's own report.
+            let (merged, to_save) = energy.finish();
+            doc.facts = Some(data::FactTallies {
+                energy: merged.tally,
+                ..enriched.facts
+            });
+            doc.changes.extend(merged.changes);
+            doc.warnings.extend(merged.warnings);
+            doc.energy_conflicts = merged.conflicts;
+            bases = to_save;
+        } else {
+            doc.facts = Some(enriched.facts);
+        }
     }
 
     Ok(bases)
@@ -1529,6 +1598,8 @@ mod enrich_tests {
                 playlists: &playlists,
                 results: &results,
                 input,
+                origin: xml_origin(),
+                skipped: &[],
             },
             options,
             &lib.backend,
@@ -1551,6 +1622,19 @@ mod enrich_tests {
             all_playlists: false,
             report: None,
             dry_run,
+            selection: data::Selection::default(),
+        }
+    }
+
+    fn xml_origin() -> Origin {
+        Origin::Xml {
+            file: "test.xml".to_string(),
+        }
+    }
+
+    fn stick_origin() -> Origin {
+        Origin::Stick {
+            label: "DJ".to_string(),
         }
     }
 
@@ -1684,8 +1768,8 @@ mod enrich_tests {
             &stick.playlists,
             &resolution,
             options(dry_run),
-            true,
             env!("CARGO_PKG_VERSION"),
+            stick_origin(),
             &lib.backend,
             &mut no_progress,
             &mut out,
@@ -1897,6 +1981,8 @@ mod enrich_tests {
                 playlists: &playlists,
                 results: &results,
                 input: ImportInput::xml(env!("CARGO_PKG_VERSION")),
+                origin: xml_origin(),
+                skipped: &[],
             },
             None,
             ImportOptions {
@@ -1932,6 +2018,8 @@ mod enrich_tests {
                 playlists: &playlists,
                 results: &results,
                 input: ImportInput::xml(env!("CARGO_PKG_VERSION")),
+                origin: xml_origin(),
+                skipped: &[],
             },
             options(true),
             &lib.backend,
@@ -1990,8 +2078,8 @@ mod enrich_tests {
             &stick.playlists,
             &resolution,
             options(true),
-            false,
             env!("CARGO_PKG_VERSION"),
+            stick_origin(),
             &lib.backend,
             &mut no_progress,
             &mut out,
@@ -2025,6 +2113,8 @@ mod enrich_tests {
                     playlists: &playlists,
                     results: &results,
                     input: ImportInput::xml(env!("CARGO_PKG_VERSION")),
+                    origin: xml_origin(),
+                    skipped: &[],
                 },
                 ImportOptions {
                     report,
@@ -2045,6 +2135,530 @@ mod enrich_tests {
             failed(Some(missing)),
             Err(ImportError::Report { .. })
         ));
+    }
+
+    // ── selection: which tracks, in which order, which kinds, and the missing lines ──────
+
+    fn lib_hash(c: char) -> ContentHash {
+        crate::test_support::hash(c)
+    }
+
+    fn found(c: char) -> MatchResult {
+        MatchResult::Definitive(lib_hash(c), MatchConfidence::ArtistTitleDuration)
+    }
+
+    fn not_found() -> MatchResult {
+        MatchResult::NoMatch(track_matcher::NoMatchReason::NoTrackWithArtistTitle)
+    }
+
+    fn numbered(id: u32, title: &str) -> RekordboxTrack {
+        RekordboxTrack {
+            track_id: id,
+            name: title.to_string(),
+            rating: 204,
+            ..rb("Art", 500)
+        }
+    }
+
+    fn list(name: &str, ids: &[u32]) -> rekordbox_xml::RekordboxPlaylist {
+        rekordbox_xml::RekordboxPlaylist {
+            name: name.to_string(),
+            track_ids: ids.to_vec(),
+        }
+    }
+
+    /// Import `tracks` (each with its match) and `playlists` as `input`, all playlists and
+    /// all facts on, with `selection`.
+    fn import_selected(
+        lib: &FakeLibrary,
+        tracks: &[RekordboxTrack],
+        outcomes: Vec<MatchResult>,
+        playlists: &[rekordbox_xml::RekordboxPlaylist],
+        selection: data::Selection,
+        input: ImportInput,
+    ) -> data::ImportReport {
+        let results: Vec<(&RekordboxTrack, MatchResult)> = tracks.iter().zip(outcomes).collect();
+        import_collection(
+            Collection {
+                playlists,
+                results: &results,
+                input,
+                origin: stick_origin(),
+                skipped: &[],
+            },
+            None,
+            ImportOptions {
+                all_playlists: true,
+                selection,
+                ..options(false)
+            },
+            &lib.backend,
+            Some(fresh_energy(false)),
+            &mut no_progress,
+        )
+        .report
+    }
+
+    /// Three matched tracks a, b, c (ids 1 to 3, one playlist each) and an orphaned d (id 4).
+    fn three_playlists_and_an_orphan() -> (
+        Vec<RekordboxTrack>,
+        Vec<MatchResult>,
+        Vec<rekordbox_xml::RekordboxPlaylist>,
+    ) {
+        (
+            vec![
+                numbered(1, "One"),
+                numbered(2, "Two"),
+                numbered(3, "Three"),
+                numbered(4, "Four"),
+            ],
+            vec![found('a'), found('b'), found('c'), found('d')],
+            vec![list("P1", &[1]), list("P2", &[2]), list("P3", &[3])],
+        )
+    }
+
+    fn stick_input() -> ImportInput {
+        ImportInput::stick(env!("CARGO_PKG_VERSION"))
+    }
+
+    /// The library tracks facts were written to, in the order the writes began.
+    fn written_order(lib: &FakeLibrary) -> Vec<char> {
+        let mut order = Vec::new();
+        for request in lib.writes() {
+            if let LibraryRequest::WriteFact { hash, .. } = request {
+                let c = hash.as_str().chars().nth("sha256:".len()).unwrap();
+                if !order.contains(&c) {
+                    order.push(c);
+                }
+            }
+        }
+        order
+    }
+
+    fn selection(playlists: data::PlaylistSelection, orphaned: data::Orphaned) -> data::Selection {
+        data::Selection {
+            playlists,
+            orphaned,
+            ..data::Selection::default()
+        }
+    }
+
+    #[test]
+    fn the_fast_lane_playlists_are_visited_first_then_the_rest_then_the_orphans() {
+        let (tracks, outcomes, playlists) = three_playlists_and_an_orphan();
+        let lib = FakeLibrary::new();
+        import_selected(
+            &lib,
+            &tracks,
+            outcomes,
+            &playlists,
+            selection(
+                data::PlaylistSelection::All {
+                    first: vec![data::PlaylistId(2), data::PlaylistId(1)],
+                },
+                data::Orphaned::All,
+            ),
+            stick_input(),
+        );
+        assert_eq!(written_order(&lib), ['c', 'b', 'a', 'd']);
+    }
+
+    #[test]
+    fn only_skips_the_playlists_and_tracks_it_does_not_choose() {
+        let (tracks, outcomes, playlists) = three_playlists_and_an_orphan();
+        let lib = FakeLibrary::new();
+        let report = import_selected(
+            &lib,
+            &tracks,
+            outcomes,
+            &playlists,
+            selection(
+                data::PlaylistSelection::Only(vec![data::PlaylistId(1)]),
+                data::Orphaned::None,
+            ),
+            stick_input(),
+        );
+        assert_eq!(written_order(&lib), ['b']);
+        assert!(lib.playlist("P2").is_some());
+        assert_eq!((lib.playlist("P1"), lib.playlist("P3")), (None, None));
+        let names: Vec<&str> = report
+            .playlists
+            .changes
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(names, ["P2"]);
+    }
+
+    #[test]
+    fn orphaned_tracks_are_all_none_or_some() {
+        let written_with = |orphaned: data::Orphaned| {
+            let (tracks, outcomes, playlists) = three_playlists_and_an_orphan();
+            let mut tracks = tracks;
+            tracks.push(numbered(5, "Five"));
+            let mut outcomes = outcomes;
+            outcomes.push(found('e'));
+            let lib = FakeLibrary::new();
+            import_selected(
+                &lib,
+                &tracks,
+                outcomes,
+                &playlists,
+                selection(
+                    data::PlaylistSelection::Only(vec![data::PlaylistId(0)]),
+                    orphaned,
+                ),
+                stick_input(),
+            );
+            written_order(&lib)
+        };
+        assert_eq!(written_with(data::Orphaned::All), ['a', 'd', 'e']);
+        assert_eq!(written_with(data::Orphaned::None), ['a']);
+        assert_eq!(written_with(data::Orphaned::Only(vec![5])), ['a', 'e']);
+    }
+
+    fn writes_of(lib: &FakeLibrary, wanted: impl Fn(&MusicValue) -> bool) -> usize {
+        lib.writes()
+            .iter()
+            .filter(|request| {
+                matches!(request, LibraryRequest::WriteFact {
+                    fact: library_ipc_client::OpenMusicValue::Known(value), ..
+                } if wanted(value))
+            })
+            .count()
+    }
+
+    #[test]
+    fn each_kind_switched_off_writes_none_of_its_facts_while_bpm_key_and_grid_apply() {
+        let is_cue = |v: &MusicValue| matches!(v, MusicValue::MemoryCue { .. });
+        let is_energy = |v: &MusicValue| matches!(v, MusicValue::Energy(_));
+        let run = |kinds: data::Kinds| {
+            let (tracks, outcomes, playlists) = three_playlists_and_an_orphan();
+            let lib = FakeLibrary::new();
+            import_selected(
+                &lib,
+                &tracks[..1],
+                outcomes[..1].to_vec(),
+                &playlists[..1],
+                data::Selection {
+                    kinds,
+                    ..data::Selection::default()
+                },
+                stick_input(),
+            );
+            lib
+        };
+        let all = run(data::Kinds::default());
+        assert_eq!(writes_of(&all, is_cue), 1);
+        assert_eq!(writes_of(&all, is_energy), 1);
+        assert!(all.playlist("P1").is_some());
+
+        let no_cues = run(data::Kinds {
+            cues: false,
+            ..data::Kinds::default()
+        });
+        assert_eq!(writes_of(&no_cues, is_cue), 0);
+        assert_eq!(writes_of(&no_cues, is_energy), 1);
+
+        let no_energy = run(data::Kinds {
+            energy: false,
+            ..data::Kinds::default()
+        });
+        assert_eq!(writes_of(&no_energy, is_energy), 0);
+        assert_eq!(writes_of(&no_energy, is_cue), 1);
+
+        let no_playlists = run(data::Kinds {
+            playlists: false,
+            ..data::Kinds::default()
+        });
+        assert_eq!(no_playlists.playlist("P1"), None);
+
+        // Whatever is off, BPM, key and grid are applied.
+        for lib in [&no_cues, &no_energy, &no_playlists] {
+            assert_eq!(writes_of(lib, |v| matches!(v, MusicValue::Bpm(_))), 1);
+            assert_eq!(writes_of(lib, |v| matches!(v, MusicValue::Key(_))), 1);
+            assert_eq!(writes_of(lib, |v| matches!(v, MusicValue::BeatGrid(_))), 1);
+        }
+        let everything_off = run(data::Kinds {
+            playlists: false,
+            cues: false,
+            energy: false,
+            metadata: false,
+            audio: false,
+        });
+        assert_eq!(
+            writes_of(&everything_off, |v| matches!(v, MusicValue::BeatGrid(_))),
+            1
+        );
+        assert_eq!(writes_of(&everything_off, is_cue), 0);
+    }
+
+    fn ambiguous() -> MatchResult {
+        MatchResult::Ambiguous(
+            vec![lib_hash('x'), lib_hash('y')],
+            track_matcher::AmbiguityReason::WithinTolerance,
+        )
+    }
+
+    /// Entries: a found track, one the library lacks, a found track, an ambiguous one, and an
+    /// id the collection does not have.
+    fn playlist_with_unresolved_entries(
+        arrived: bool,
+    ) -> (
+        Vec<RekordboxTrack>,
+        Vec<MatchResult>,
+        Vec<rekordbox_xml::RekordboxPlaylist>,
+    ) {
+        (
+            vec![
+                numbered(1, "One"),
+                numbered(2, "Lost"),
+                numbered(3, "Three"),
+                numbered(4, "Vague"),
+            ],
+            vec![
+                found('a'),
+                if arrived { found('d') } else { not_found() },
+                found('c'),
+                ambiguous(),
+            ],
+            vec![list("Set", &[1, 2, 3, 4, 99])],
+        )
+    }
+
+    #[test]
+    fn an_unresolved_entry_is_a_missing_line_at_its_position() {
+        let (tracks, outcomes, playlists) = playlist_with_unresolved_entries(false);
+        let lib = FakeLibrary::new();
+        let report = import_selected(
+            &lib,
+            &tracks,
+            outcomes,
+            &playlists,
+            data::Selection::default(),
+            stick_input(),
+        );
+        let content = lib.playlist("Set").expect("written");
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 5, "{content}");
+        assert!(lines[0].starts_with("aaaaaaaaaaaa"), "{content}");
+        assert_eq!(
+            lines[1],
+            "# missing: Art - Lost (not in library; rekordbox stick DJ)"
+        );
+        assert!(lines[2].starts_with("cccccccccccc"), "{content}");
+        assert_eq!(
+            lines[3],
+            "# missing: Art - Vague (ambiguous; rekordbox stick DJ)"
+        );
+        assert_eq!(
+            lines[4],
+            "# missing: rekordbox track 99 (file not on stick; rekordbox stick DJ)"
+        );
+        let change = &report.playlists.changes[0];
+        assert_eq!((change.tracks, change.missing), (2, 3));
+    }
+
+    #[test]
+    fn an_xml_import_names_its_file_and_says_not_in_library_for_an_unknown_entry() {
+        let (tracks, outcomes, playlists) = playlist_with_unresolved_entries(false);
+        let results: Vec<(&RekordboxTrack, MatchResult)> = tracks.iter().zip(outcomes).collect();
+        let lib = FakeLibrary::new();
+        import_collection(
+            Collection {
+                playlists: &playlists,
+                results: &results,
+                input: ImportInput::xml(env!("CARGO_PKG_VERSION")),
+                origin: Origin::Xml {
+                    file: "export.xml".to_string(),
+                },
+                skipped: &[],
+            },
+            None,
+            ImportOptions {
+                all_playlists: true,
+                ..options(false)
+            },
+            &lib.backend,
+            None,
+            &mut no_progress,
+        );
+        let content = lib.playlist("Set").expect("written");
+        assert!(
+            content.contains("# missing: Art - Lost (not in library; rekordbox xml export.xml)"),
+            "{content}"
+        );
+        assert!(
+            content.contains(
+                "# missing: rekordbox track 99 (not in collection; rekordbox xml export.xml)"
+            ),
+            "{content}"
+        );
+    }
+
+    #[test]
+    fn a_playlist_of_only_unresolved_entries_is_still_written() {
+        let tracks = [numbered(1, "Lost")];
+        let lib = FakeLibrary::new();
+        import_selected(
+            &lib,
+            &tracks,
+            vec![not_found()],
+            &[list("Later", &[1])],
+            data::Selection::default(),
+            stick_input(),
+        );
+        assert_eq!(
+            lib.playlist("Later").as_deref(),
+            Some("# missing: Art - Lost (not in library; rekordbox stick DJ)\n")
+        );
+    }
+
+    #[test]
+    fn running_again_after_the_track_arrived_leaves_the_real_entry_and_no_comment() {
+        let lib = FakeLibrary::new();
+        for arrived in [false, true] {
+            let (tracks, outcomes, playlists) = playlist_with_unresolved_entries(arrived);
+            import_selected(
+                &lib,
+                &tracks,
+                outcomes,
+                &playlists,
+                data::Selection::default(),
+                stick_input(),
+            );
+        }
+        let content = lib.playlist("Set").expect("written");
+        let lines: Vec<&str> = content.lines().collect();
+        assert!(lines[1].starts_with("dddddddddddd"), "{content}");
+        assert_eq!(
+            lines.iter().filter(|l| l.starts_with("# missing:")).count(),
+            2,
+            "only the ambiguous entry and the unknown id remain: {content}"
+        );
+        assert!(!content.contains("Lost"), "{content}");
+    }
+
+    #[test]
+    fn a_stick_always_applies_bpm_key_and_grid_whatever_else_is_off() {
+        let lib = FakeLibrary::new();
+        let (stick, states) = stick_and_states();
+        let resolution = resolve(&stick.tracks, &states, ladder);
+        apply_resolved(
+            &stick.playlists,
+            &resolution,
+            ImportOptions {
+                selection: data::Selection {
+                    kinds: data::Kinds {
+                        playlists: false,
+                        cues: false,
+                        energy: false,
+                        metadata: false,
+                        audio: false,
+                    },
+                    ..data::Selection::default()
+                },
+                ..options(false)
+            },
+            env!("CARGO_PKG_VERSION"),
+            stick_origin(),
+            &lib.backend,
+            &mut no_progress,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .expect("the import");
+        // Two matched tracks (the same file and the other file), one of each fact.
+        for wanted in [
+            (|v: &MusicValue| matches!(v, MusicValue::Bpm(_))) as fn(&MusicValue) -> bool,
+            |v| matches!(v, MusicValue::Key(_)),
+            |v| matches!(v, MusicValue::BeatGrid(_)),
+        ] {
+            assert_eq!(writes_of(&lib, wanted), 2);
+        }
+        assert_eq!(
+            writes_of(&lib, |v| matches!(v, MusicValue::MemoryCue { .. })),
+            0
+        );
+        assert_eq!(writes_of(&lib, |v| matches!(v, MusicValue::Energy(_))), 0);
+    }
+
+    #[test]
+    fn the_playlist_option_is_written_like_every_playlist_with_missing_lines() {
+        let (tracks, outcomes, _) = playlist_with_unresolved_entries(false);
+        let results: Vec<(&RekordboxTrack, MatchResult)> = tracks.iter().zip(outcomes).collect();
+        let lib = FakeLibrary::new();
+        let run = import_collection(
+            Collection {
+                playlists: &[],
+                results: &results,
+                input: stick_input(),
+                origin: stick_origin(),
+                skipped: &[],
+            },
+            None,
+            ImportOptions {
+                playlist: Some(SanitizedPlaylistName::new("everything").unwrap()),
+                ..options(false)
+            },
+            &lib.backend,
+            None,
+            &mut no_progress,
+        );
+        let content = lib.playlist("everything").expect("written");
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 4, "{content}");
+        assert!(lines[0].starts_with("aaaaaaaaaaaa"), "{content}");
+        assert_eq!(
+            lines[1],
+            "# missing: Art - Lost (not in library; rekordbox stick DJ)"
+        );
+        assert!(lines[2].starts_with("cccccccccccc"), "{content}");
+        assert_eq!(
+            lines[3],
+            "# missing: Art - Vague (ambiguous; rekordbox stick DJ)"
+        );
+        let change = &run.report.playlists.changes[0];
+        assert_eq!((change.tracks, change.missing), (2, 2));
+    }
+
+    #[test]
+    fn a_deleted_or_purged_stick_track_is_named_in_the_missing_line() {
+        let tracks = [numbered(1, "One"), numbered(2, "Gone"), numbered(3, "Bin")];
+        let results = [(&tracks[0], found('a'))];
+        let skipped = [
+            (&tracks[1], stick::Skip::Deleted),
+            (&tracks[2], stick::Skip::Purged),
+        ];
+        let lib = FakeLibrary::new();
+        import_collection(
+            Collection {
+                playlists: &[list("Set", &[1, 2, 3, 77])],
+                results: &results,
+                input: stick_input(),
+                origin: stick_origin(),
+                skipped: &skipped,
+            },
+            None,
+            ImportOptions {
+                all_playlists: true,
+                ..options(false)
+            },
+            &lib.backend,
+            None,
+            &mut no_progress,
+        );
+        let content = lib.playlist("Set").expect("written");
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(
+            lines[1..],
+            [
+                "# missing: Art - Gone (deleted on the node; rekordbox stick DJ)",
+                "# missing: Art - Bin (purged on the node; rekordbox stick DJ)",
+                "# missing: rekordbox track 77 (file not on stick; rekordbox stick DJ)",
+            ],
+            "{content}"
+        );
     }
 
     const EXPECTED_OUT_ENRICH: &str = concat!(
@@ -2069,7 +2683,9 @@ mod enrich_tests {
         "Unmatched:   1 tracks\n",
         "0 variable tempos, 0 grid conflicts (no grid imported for those)\n",
         "[dry-run] Would create playlist 'imported' with 1 tracks\n",
+        "  1 missing (written as '# missing:' lines in 'imported')\n",
         "[dry-run] Would create playlist 'Warm-up' (from 'Warm up') with 1 tracks\n",
+        "  1 missing (written as '# missing:' lines in 'Warm-up')\n",
         "Playlists (dry run): would write 2, skipped 0\n",
         "[dry-run] Would write BPM 128 for Someone - Sunrise\n",
         "[dry-run] Would write Key 8A for Someone - Sunrise\n",
@@ -2091,7 +2707,7 @@ mod enrich_tests {
         "Unmatched tracks:\n",
         "  Nobody - Lost (lost.mp3)\n",
         "\n",
-        "Playlist entries dropped (track unmatched, ambiguous or not in the collection):\n",
-        "  Warm up: 1 of 2 entries (1 unmatched, 0 ambiguous, 0 not in collection)\n",
+        "Playlist entries not resolved (would be written as '# missing:' lines):\n",
+        "  Warm up: 1 of 2 entries (1 not in library)\n",
     );
 }
