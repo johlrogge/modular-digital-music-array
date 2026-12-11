@@ -909,6 +909,7 @@ mod tests {
     fn playlist(name: &str, ids: &[u32]) -> RekordboxPlaylist {
         RekordboxPlaylist {
             name: name.to_string(),
+            path: vec![name.to_string()],
             track_ids: ids.to_vec(),
         }
     }

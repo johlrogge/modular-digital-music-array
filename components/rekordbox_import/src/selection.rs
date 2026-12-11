@@ -7,7 +7,8 @@ use std::collections::HashSet;
 
 /// The indices of the selected playlists, in selection order: the fast lane first, then the
 /// rest (`All`), or the chosen ones in the order given (`Only`). An id that is no playlist of
-/// `playlists` is ignored, and a playlist is selected once.
+/// `playlists` is ignored, and a playlist is selected once. (Two playlists with one path, which
+/// the same folder can hold, are both selected by that path.)
 pub(crate) fn selected_playlists(
     selection: &PlaylistSelection,
     playlists: &[RekordboxPlaylist],
@@ -20,9 +21,15 @@ pub(crate) fn selected_playlists(
     let mut seen = HashSet::new();
     first
         .iter()
-        .map(|id| id.0)
+        .flat_map(|id| {
+            playlists
+                .iter()
+                .enumerate()
+                .filter(move |(_, p)| p.path == id.0)
+                .map(|(at, _)| at)
+        })
         .chain(everything)
-        .filter(|&at| at < playlists.len() && seen.insert(at))
+        .filter(|&at| seen.insert(at))
         .collect()
 }
 
@@ -64,16 +71,16 @@ pub(crate) fn visit_order(
     order
 }
 
-/// A playlist name that more than one playlist of the collection has: the host must be told
-/// which one is meant.
+/// A playlist name that does not pick exactly one playlist: the host must be told which one is
+/// meant.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum NameError {
     #[error("no playlist is called '{0}'")]
     Unknown(String),
     #[error(
-        "'{name}' is the name of {} playlists (ids {}): pick one by id",
+        "'{name}' is the name of {} playlists ({}): give the full path",
         candidates.len(),
-        candidates.iter().map(|id| id.0.to_string()).collect::<Vec<_>>().join(", ")
+        candidates.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(", ")
     )]
     Ambiguous {
         name: String,
@@ -81,9 +88,10 @@ pub enum NameError {
     },
 }
 
-/// The ids of the playlists called `names`, in that order. Rekordbox playlist names are not
-/// unique across folders, so a name that two playlists share is refused with the candidates,
-/// never guessed; so is a name no playlist has.
+/// The ids of the playlists `names` pick, in that order. A name is a playlist's own name (the
+/// last segment of its path) or its full path, `Sets/2026/Warm`. Rekordbox names are not unique
+/// across folders, so a name that two playlists share is refused with their full paths, never
+/// guessed; so is a name no playlist has.
 pub fn resolve_playlist_names(
     playlists: &[RekordboxPlaylist],
     names: &[String],
@@ -91,15 +99,16 @@ pub fn resolve_playlist_names(
     names
         .iter()
         .map(|name| {
-            let candidates: Vec<PlaylistId> = playlists
-                .iter()
-                .enumerate()
-                .filter(|(_, p)| &p.name == name)
-                .map(|(at, _)| PlaylistId(at))
-                .collect();
-            match candidates.as_slice() {
-                [] => Err(NameError::Unknown(name.clone())),
-                [one] => Ok(*one),
+            let mut candidates: Vec<PlaylistId> = Vec::new();
+            for p in playlists {
+                let id = PlaylistId(p.path.clone());
+                if (&p.name == name || id.to_string() == *name) && !candidates.contains(&id) {
+                    candidates.push(id);
+                }
+            }
+            match candidates.len() {
+                0 => Err(NameError::Unknown(name.clone())),
+                1 => Ok(candidates.remove(0)),
                 _ => Err(NameError::Ambiguous {
                     name: name.clone(),
                     candidates,
@@ -116,8 +125,14 @@ mod tests {
     use rekordbox_import_report::Kinds;
 
     fn playlist(name: &str, ids: &[u32]) -> RekordboxPlaylist {
+        in_folders(&[name], ids)
+    }
+
+    /// A playlist at `path` (its own name last).
+    fn in_folders(path: &[&str], ids: &[u32]) -> RekordboxPlaylist {
         RekordboxPlaylist {
-            name: name.to_string(),
+            name: path.last().unwrap().to_string(),
+            path: path.iter().map(|s| s.to_string()).collect(),
             track_ids: ids.to_vec(),
         }
     }
@@ -138,15 +153,16 @@ mod tests {
         }
     }
 
-    fn ids(at: &[usize]) -> Vec<PlaylistId> {
-        at.iter().map(|at| PlaylistId(*at)).collect()
+    /// The top-level playlists called `names`.
+    fn ids(names: &[&str]) -> Vec<PlaylistId> {
+        names.iter().map(|name| PlaylistId::new([*name])).collect()
     }
 
     #[test]
     fn the_fast_lane_comes_first_then_the_rest_in_collection_order() {
         let lists = collection();
         let selection = PlaylistSelection::All {
-            first: ids(&[2, 1]),
+            first: ids(&["C", "B"]),
         };
         assert_eq!(selected_playlists(&selection, &lists), [2, 1, 0]);
         let order = visit_order(&with(selection, Orphaned::None), &lists, [1, 2, 3, 4]);
@@ -156,7 +172,7 @@ mod tests {
     #[test]
     fn only_skips_the_unchosen_playlists_and_ignores_ids_that_are_none() {
         let lists = collection();
-        let only = PlaylistSelection::Only(ids(&[1, 9, 1]));
+        let only = PlaylistSelection::Only(ids(&["B", "Nope", "B"]));
         assert_eq!(selected_playlists(&only, &lists), [1]);
         let selection = with(only, Orphaned::None);
         assert_eq!(visit_order(&selection, &lists, [1, 2, 3, 4]), [3, 2]);
@@ -168,7 +184,7 @@ mod tests {
         let all_ids = [1, 2, 3, 4, 7, 8];
         let only_a = |orphaned| {
             visit_order(
-                &with(PlaylistSelection::Only(ids(&[0])), orphaned),
+                &with(PlaylistSelection::Only(ids(&["A"])), orphaned),
                 &lists,
                 all_ids,
             )
@@ -183,31 +199,45 @@ mod tests {
     }
 
     #[test]
-    fn a_name_is_resolved_to_one_playlist_and_a_shared_name_is_refused_with_its_candidates() {
+    fn a_name_or_full_path_is_resolved_and_a_shared_name_is_refused_with_full_paths() {
         let lists = vec![
-            playlist("Warm", &[1]),
-            playlist("Peak", &[2]),
-            playlist("Warm", &[3]),
+            in_folders(&["Sets", "Warm"], &[1]),
+            in_folders(&["Peak"], &[2]),
+            in_folders(&["Sets", "2026", "Warm"], &[3]),
         ];
+        let resolve = |name: &str| resolve_playlist_names(&lists, &[name.to_string()]);
+        // The playlist's own name picks it when it is the only one with that name ...
+        assert_eq!(resolve("Peak"), Ok(vec![PlaylistId::new(["Peak"])]));
+        // ... and a full path always does.
         assert_eq!(
-            resolve_playlist_names(&lists, &["Peak".to_string()]),
-            Ok(ids(&[1]))
+            resolve("Sets/2026/Warm"),
+            Ok(vec![PlaylistId::new(["Sets", "2026", "Warm"])])
         );
-        let refused = resolve_playlist_names(&lists, &["Warm".to_string()]).unwrap_err();
+        let refused = resolve("Warm").unwrap_err();
         assert_eq!(
             refused,
             NameError::Ambiguous {
                 name: "Warm".into(),
-                candidates: ids(&[0, 2])
+                candidates: vec![
+                    PlaylistId::new(["Sets", "Warm"]),
+                    PlaylistId::new(["Sets", "2026", "Warm"])
+                ]
             }
         );
         assert_eq!(
             refused.to_string(),
-            "'Warm' is the name of 2 playlists (ids 0, 2): pick one by id"
+            "'Warm' is the name of 2 playlists (Sets/Warm, Sets/2026/Warm): give the full path"
         );
-        assert_eq!(
-            resolve_playlist_names(&lists, &["Nope".to_string()]),
-            Err(NameError::Unknown("Nope".into()))
-        );
+        assert_eq!(resolve("Nope"), Err(NameError::Unknown("Nope".into())));
+    }
+
+    #[test]
+    fn a_path_selects_the_playlist_in_that_folder_only() {
+        let lists = vec![
+            in_folders(&["Sets", "Warm"], &[1]),
+            in_folders(&["Warm"], &[2]),
+        ];
+        let only = PlaylistSelection::Only(vec![PlaylistId::new(["Warm"])]);
+        assert_eq!(selected_playlists(&only, &lists), [1]);
     }
 }

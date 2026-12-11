@@ -1554,6 +1554,7 @@ mod enrich_tests {
         };
         let playlist = rekordbox_xml::RekordboxPlaylist {
             name: "Warm up".to_string(),
+            path: vec!["Warm up".to_string()],
             track_ids: vec![1, 2],
         };
         (vec![matched, lost], vec![playlist])
@@ -2163,6 +2164,7 @@ mod enrich_tests {
     fn list(name: &str, ids: &[u32]) -> rekordbox_xml::RekordboxPlaylist {
         rekordbox_xml::RekordboxPlaylist {
             name: name.to_string(),
+            path: vec![name.to_string()],
             track_ids: ids.to_vec(),
         }
     }
@@ -2254,7 +2256,7 @@ mod enrich_tests {
             &playlists,
             selection(
                 data::PlaylistSelection::All {
-                    first: vec![data::PlaylistId(2), data::PlaylistId(1)],
+                    first: vec![data::PlaylistId::new(["P3"]), data::PlaylistId::new(["P2"])],
                 },
                 data::Orphaned::All,
             ),
@@ -2273,7 +2275,7 @@ mod enrich_tests {
             outcomes,
             &playlists,
             selection(
-                data::PlaylistSelection::Only(vec![data::PlaylistId(1)]),
+                data::PlaylistSelection::Only(vec![data::PlaylistId::new(["P2"])]),
                 data::Orphaned::None,
             ),
             stick_input(),
@@ -2305,7 +2307,7 @@ mod enrich_tests {
                 outcomes,
                 &playlists,
                 selection(
-                    data::PlaylistSelection::Only(vec![data::PlaylistId(0)]),
+                    data::PlaylistSelection::Only(vec![data::PlaylistId::new(["P1"])]),
                     orphaned,
                 ),
                 stick_input(),

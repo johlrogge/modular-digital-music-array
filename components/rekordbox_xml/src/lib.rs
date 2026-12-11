@@ -449,6 +449,10 @@ pub mod xml {
     #[derive(Clone, Debug, PartialEq)]
     pub struct RekordboxPlaylist {
         pub name: String,
+        /// The names of the folders from the top down to this playlist, the playlist's own
+        /// name last (never empty). Names are not unique across folders; the path is what
+        /// tells two playlists of one name apart. The XML's `ROOT` node is not part of it.
+        pub path: Vec<String>,
         pub track_ids: Vec<u32>,
     }
 
@@ -464,8 +468,12 @@ pub mod xml {
             track_ids: Vec<u32>,
             children: Vec<PlaylistNode>,
         },
-        /// A folder, or ROOT. Its name is not kept: folders are not playlists.
-        Folder { children: Vec<PlaylistNode> },
+        /// A folder, or the unnamed root. Folders are not playlists, but their names are the
+        /// path of the playlists inside them. An empty name is no part of a path.
+        Folder {
+            name: String,
+            children: Vec<PlaylistNode>,
+        },
     }
 
     impl PlaylistNode {
@@ -477,32 +485,48 @@ pub mod xml {
             }
         }
 
+        /// A folder with no name (the root): it adds nothing to a path.
         pub fn folder(children: Vec<PlaylistNode>) -> Self {
-            Self::Folder { children }
+            Self::named_folder(String::new(), children)
+        }
+
+        pub fn named_folder(name: String, children: Vec<PlaylistNode>) -> Self {
+            Self::Folder { name, children }
         }
 
         pub(super) fn children_mut(&mut self) -> &mut Vec<PlaylistNode> {
             match self {
-                Self::Playlist { children, .. } | Self::Folder { children } => children,
+                Self::Playlist { children, .. } | Self::Folder { children, .. } => children,
             }
         }
 
-        pub(super) fn into_children(self) -> Vec<PlaylistNode> {
+        /// This node as a folder of its own children: what an open node becomes when the file
+        /// ends before it closes (it is not a playlist, but what closed inside it is).
+        pub(super) fn into_folder(self) -> Self {
             match self {
-                Self::Playlist { children, .. } | Self::Folder { children } => children,
+                Self::Folder { .. } => self,
+                Self::Playlist { children, .. } => Self::folder(children),
             }
         }
     }
 
-    /// The playlists of a tree, flattened to their names: a folder is not a playlist, and a
-    /// playlist with no name is dropped. A node's children come before the node itself, which
-    /// for the leaves of a normal tree is document order.
+    /// The playlists of a tree, flattened: a folder is not a playlist, and a playlist with no
+    /// name is dropped. A node's children come before the node itself, which for the leaves of
+    /// a normal tree is document order. Each playlist's `path` is the names of the nodes
+    /// above it, the unnamed ones left out, then its own name.
     pub fn flatten_playlists(roots: Vec<PlaylistNode>) -> Vec<RekordboxPlaylist> {
-        fn walk(node: PlaylistNode, out: &mut Vec<RekordboxPlaylist>) {
+        fn walk(node: PlaylistNode, above: &mut Vec<String>, out: &mut Vec<RekordboxPlaylist>) {
             match node {
-                PlaylistNode::Folder { children } => {
+                PlaylistNode::Folder { name, children } => {
+                    let named = !name.is_empty();
+                    if named {
+                        above.push(name);
+                    }
                     for child in children {
-                        walk(child, out);
+                        walk(child, above, out);
+                    }
+                    if named {
+                        above.pop();
                     }
                 }
                 PlaylistNode::Playlist {
@@ -510,18 +534,27 @@ pub mod xml {
                     track_ids,
                     children,
                 } => {
-                    for child in children {
-                        walk(child, out);
+                    let named = !name.is_empty();
+                    if named {
+                        above.push(name.clone());
                     }
-                    if !name.is_empty() {
-                        out.push(RekordboxPlaylist { name, track_ids });
+                    for child in children {
+                        walk(child, above, out);
+                    }
+                    if named {
+                        out.push(RekordboxPlaylist {
+                            name,
+                            path: above.clone(),
+                            track_ids,
+                        });
+                        above.pop();
                     }
                 }
             }
         }
         let mut out = Vec::new();
         for root in roots {
-            walk(root, &mut out);
+            walk(root, &mut Vec::new(), &mut out);
         }
         out
     }
@@ -550,6 +583,37 @@ pub mod xml {
                     ("A".to_owned(), vec![1]),
                     ("B".to_owned(), vec![2, 3]),
                     ("C".to_owned(), vec![])
+                ]
+            );
+        }
+
+        #[test]
+        fn a_playlist_path_is_the_named_folders_above_it_then_its_own_name() {
+            let tree = vec![PlaylistNode::folder(vec![
+                PlaylistNode::named_folder(
+                    "Sets".into(),
+                    vec![
+                        PlaylistNode::named_folder(
+                            "2026".into(),
+                            vec![PlaylistNode::playlist("Warm".into(), vec![1])],
+                        ),
+                        PlaylistNode::playlist("Warm".into(), vec![2]),
+                    ],
+                ),
+                PlaylistNode::playlist("Warm".into(), vec![3]),
+            ])];
+            let paths: Vec<Vec<String>> = flatten_playlists(tree)
+                .into_iter()
+                .map(|p| p.path)
+                .collect();
+            let path =
+                |parts: &[&str]| -> Vec<String> { parts.iter().map(|s| s.to_string()).collect() };
+            assert_eq!(
+                paths,
+                [
+                    path(&["Sets", "2026", "Warm"]),
+                    path(&["Sets", "Warm"]),
+                    path(&["Warm"])
                 ]
             );
         }
@@ -765,6 +829,7 @@ pub mod xml {
                 }],
                 playlists: vec![RekordboxPlaylist {
                     name: "My Set".to_string(),
+                    path: vec!["My Set".to_string()],
                     track_ids: vec![1],
                 }],
             }
@@ -1384,10 +1449,11 @@ pub mod parse {
                             let attrs = e.attributes();
                             let node_type = attr_str(&attrs, b"Type").unwrap_or_default();
                             let node_name = attr_str(&attrs, b"Name").unwrap_or_default();
+                            let top_level = playlist_stack.is_empty();
                             attach(
                                 &mut playlist_stack,
                                 &mut roots,
-                                new_node(&node_type, node_name),
+                                new_node(&node_type, node_name, top_level),
                             );
                         }
                         // TEMPO and POSITION_MARK are self-closing children of a paired TRACK
@@ -1473,7 +1539,8 @@ pub mod parse {
                             let node_name = attr_str(&attrs, b"Name").unwrap_or_default();
                             node_depth += 1;
                             // Anything but a playlist is a folder or ROOT.
-                            playlist_stack.push(new_node(&node_type, node_name));
+                            let top_level = playlist_stack.is_empty();
+                            playlist_stack.push(new_node(&node_type, node_name, top_level));
                         }
                         _ => {}
                     }
@@ -1511,11 +1578,7 @@ pub mod parse {
         // Nodes still open at the end (a truncated file) are not playlists, but the playlists
         // closed inside them are.
         while let Some(open) = playlist_stack.pop() {
-            attach(
-                &mut playlist_stack,
-                &mut roots,
-                PlaylistNode::folder(open.into_children()),
-            );
+            attach(&mut playlist_stack, &mut roots, open.into_folder());
         }
 
         Ok(RekordboxLibrary {
@@ -1524,12 +1587,16 @@ pub mod parse {
         })
     }
 
-    /// A `<NODE>`: `Type="1"` is a playlist, anything else a folder.
-    fn new_node(node_type: &str, name: String) -> PlaylistNode {
+    /// A `<NODE>`: `Type="1"` is a playlist, anything else a folder. The folder at the top
+    /// (`top_level`: no node is open) is rekordbox's `ROOT`: it is unnamed, so it is no part of
+    /// a playlist's path.
+    fn new_node(node_type: &str, name: String, top_level: bool) -> PlaylistNode {
         if node_type == "1" {
             PlaylistNode::playlist(name, Vec::new())
-        } else {
+        } else if top_level {
             PlaylistNode::folder(Vec::new())
+        } else {
+            PlaylistNode::named_folder(name, Vec::new())
         }
     }
 
@@ -1711,6 +1778,37 @@ pub mod parse {
         }
 
         #[test]
+        fn parse_xml_gives_each_playlist_the_path_of_its_folders_without_root() {
+            let xml = r#"<DJ_PLAYLISTS><COLLECTION Entries="0"></COLLECTION><PLAYLISTS>
+                <NODE Type="0" Name="ROOT" Count="2">
+                  <NODE Type="0" Name="Sets" Count="2">
+                    <NODE Type="0" Name="2026" Count="1">
+                      <NODE Type="1" Name="Warm" KeyType="0" Entries="0"/>
+                    </NODE>
+                    <NODE Type="1" Name="Warm" KeyType="0" Entries="1"><TRACK Key="1"/></NODE>
+                  </NODE>
+                  <NODE Type="1" Name="Peak" KeyType="0" Entries="0"/>
+                </NODE>
+              </PLAYLISTS></DJ_PLAYLISTS>"#;
+            let paths: Vec<Vec<String>> = parse_xml(xml)
+                .unwrap()
+                .playlists
+                .into_iter()
+                .map(|p| p.path)
+                .collect();
+            let path =
+                |parts: &[&str]| -> Vec<String> { parts.iter().map(|s| s.to_string()).collect() };
+            assert_eq!(
+                paths,
+                [
+                    path(&["Sets", "2026", "Warm"]),
+                    path(&["Sets", "Warm"]),
+                    path(&["Peak"])
+                ]
+            );
+        }
+
+        #[test]
         fn parse_xml_flattens_folders_to_leaves_in_document_order() {
             let lists = playlists_of(
                 r#"<NODE Type="0" Name="ROOT" Count="2">
@@ -1838,6 +1936,7 @@ pub mod parse {
                 }],
                 playlists: vec![RekordboxPlaylist {
                     name: "My Playlist".to_string(),
+                    path: vec!["My Playlist".to_string()],
                     track_ids: vec![42],
                 }],
             };
@@ -2555,6 +2654,7 @@ pub mod merge {
                     .collect();
                 RekordboxPlaylist {
                     name: p.name,
+                    path: p.path,
                     track_ids: remapped_ids,
                 }
             })
@@ -2582,6 +2682,7 @@ pub mod merge {
                 .collect();
             rebuilt_playlists.push(RekordboxPlaylist {
                 name: update.name.clone(),
+                path: vec![update.name.clone()],
                 track_ids,
             });
         }
@@ -2731,6 +2832,7 @@ pub mod merge {
                 vec![make_track(1, LOC_A), make_track(2, LOC_B)],
                 vec![RekordboxPlaylist {
                     name: "My Set".to_string(),
+                    path: vec!["My Set".to_string()],
                     track_ids: vec![1, 2],
                 }],
             );
@@ -2755,10 +2857,12 @@ pub mod merge {
                 vec![
                     RekordboxPlaylist {
                         name: "Other".to_string(),
+                        path: vec!["Other".to_string()],
                         track_ids: vec![1, 2],
                     },
                     RekordboxPlaylist {
                         name: "My Set".to_string(),
+                        path: vec!["My Set".to_string()],
                         track_ids: vec![1],
                     },
                 ],
@@ -2988,14 +3092,17 @@ pub mod merge {
                 vec![
                     RekordboxPlaylist {
                         name: "A".to_string(),
+                        path: vec!["A".to_string()],
                         track_ids: vec![1],
                     },
                     RekordboxPlaylist {
                         name: "B".to_string(),
+                        path: vec!["B".to_string()],
                         track_ids: vec![2],
                     },
                     RekordboxPlaylist {
                         name: "C".to_string(),
+                        path: vec!["C".to_string()],
                         track_ids: vec![3],
                     },
                 ],

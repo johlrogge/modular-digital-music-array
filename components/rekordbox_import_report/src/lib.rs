@@ -34,18 +34,30 @@ pub struct Selection {
     pub kinds: Kinds,
 }
 
-/// A playlist of a collection, by its position in the collection's playlists (the flattened
-/// list the reader gives, in its order).
+/// A playlist of a collection, by its path: the folder names from the top down to the
+/// playlist, its own name last (`["Sets", "2026", "Warm"]`).
 ///
 /// Rekordbox playlist names are not unique across folders, so a selection never names
-/// playlists. The source-neutral model (`rekordbox_xml::RekordboxPlaylist`) carries no
-/// rekordbox playlist id or folder path yet, so the position is the one stable identity there
-/// is: it holds between a plan and the run that follows it as long as both read the same
-/// source. When the model gains an id or path, this is the one type that changes. A host that
+/// playlists by name alone. The path is the identity the source-neutral model carries
+/// (`rekordbox_xml::RekordboxPlaylist::path`), the same for a stick and for XML. A host that
 /// takes names resolves them first (`rekordbox_import::resolve_playlist_names`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct PlaylistId(pub usize);
+pub struct PlaylistId(pub Vec<String>);
+
+impl PlaylistId {
+    /// The playlist at the top level called `name`, or the path `parts`.
+    pub fn new<S: Into<String>>(parts: impl IntoIterator<Item = S>) -> Self {
+        Self(parts.into_iter().map(Into::into).collect())
+    }
+}
+
+impl std::fmt::Display for PlaylistId {
+    /// `Sets/2026/Warm`
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0.join("/"))
+    }
+}
 
 /// Which playlists are imported, and in which order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -691,7 +703,7 @@ mod tests {
             Selection::default(),
             Selection {
                 playlists: PlaylistSelection::All {
-                    first: vec![PlaylistId(2)],
+                    first: vec![PlaylistId::new(["Sets", "Warm"])],
                 },
                 orphaned: Orphaned::Only(vec![3, 9]),
                 kinds: Kinds {
@@ -701,7 +713,10 @@ mod tests {
                 },
             },
             Selection {
-                playlists: PlaylistSelection::Only(vec![PlaylistId(1), PlaylistId(0)]),
+                playlists: PlaylistSelection::Only(vec![
+                    PlaylistId::new(["B"]),
+                    PlaylistId::new(["Sets", "2026", "A"]),
+                ]),
                 orphaned: Orphaned::None,
                 kinds: Kinds::default(),
             },
@@ -753,9 +768,13 @@ mod tests {
     #[test]
     fn a_selection_names_playlists_by_a_transparent_id_and_all_needs_no_fast_lane() {
         assert_eq!(
-            serde_json::to_string(&PlaylistSelection::Only(vec![PlaylistId(4)])).unwrap(),
-            r#"{"only":[4]}"#
+            serde_json::to_string(&PlaylistSelection::Only(vec![PlaylistId::new([
+                "Sets", "Warm"
+            ])]))
+            .unwrap(),
+            r#"{"only":[["Sets","Warm"]]}"#
         );
+        assert_eq!(PlaylistId::new(["Sets", "Warm"]).to_string(), "Sets/Warm");
         assert_eq!(
             serde_json::from_str::<PlaylistSelection>(r#"{"all":{}}"#).unwrap(),
             PlaylistSelection::default()
