@@ -177,6 +177,79 @@ macro_rules! fact_store_contract_tests {
                 assert_eq!(log.line_count(), 0);
             }
 
+            /// What `read_entity` has always answered: every line of the log whose
+            /// entity is `entity`, raw, in log order.
+            fn scan(log: &FactStorage, entity: &str) -> Vec<String> {
+                log.read_stream(0, usize::MAX)
+                    .unwrap()
+                    .lines
+                    .into_iter()
+                    .filter(|line| acid_protocol::is_entity_match(line, entity))
+                    .collect()
+            }
+
+            fn fixture(log: &FactStorage) -> Vec<String> {
+                let entities: Vec<String> = (0..6).map(|i| format!("track:{i}")).collect();
+                for round in 0..4 {
+                    for (i, entity) in entities.iter().enumerate() {
+                        if (i + round) % 3 != 0 {
+                            write(log, entity, &format!("v{round}"));
+                        }
+                    }
+                }
+                log.retract_facts("track:1", &[fact("v1")]).unwrap();
+                log.retract_facts("track:4", &[fact("v2")]).unwrap();
+                entities
+            }
+
+            #[test]
+            fn read_entity_equals_the_scan_for_every_entity() {
+                let store = store();
+                store.create_log(&recordings()).unwrap();
+                for name in [LogName::library(), recordings()] {
+                    let log = open(&store, &name);
+                    let entities = fixture(&log);
+                    for entity in &entities {
+                        let lines = log.read_entity(entity).unwrap();
+                        assert!(!lines.is_empty(), "{entity} has facts");
+                        assert_eq!(lines, scan(&log, entity), "{entity} in {name}");
+                    }
+                    assert!(log.read_entity("track:none").unwrap().is_empty());
+                    // Asking again changes nothing.
+                    for entity in &entities {
+                        assert_eq!(log.read_entity(entity).unwrap(), scan(&log, entity));
+                    }
+                }
+            }
+
+            #[test]
+            fn facts_appended_after_a_read_show_up_in_the_next_read_entity() {
+                let store = store();
+                let log = open(&store, &LogName::library());
+                write(&log, "track:1", "a");
+                assert_eq!(log.read_entity("track:1").unwrap().len(), 1);
+                assert!(log.read_entity("track:2").unwrap().is_empty());
+
+                write(&log, "track:2", "b");
+                write(&log, "track:1", "c");
+                log.retract_facts("track:1", &[fact("a")]).unwrap();
+                for entity in ["track:1", "track:2"] {
+                    assert_eq!(log.read_entity(entity).unwrap(), scan(&log, entity));
+                }
+                assert_eq!(log.read_entity("track:1").unwrap().len(), 3);
+            }
+
+            #[test]
+            fn read_entity_does_not_match_a_prefix_or_a_value_mentioning_the_entity() {
+                let store = store();
+                let log = open(&store, &LogName::library());
+                write(&log, "track:1", "track:10");
+                write(&log, "track:10", "track:1");
+                assert_eq!(log.read_entity("track:1").unwrap().len(), 1);
+                assert_eq!(log.read_entity("track:10").unwrap().len(), 1);
+                assert_eq!(log.read_entity("track:1").unwrap(), scan(&log, "track:1"));
+            }
+
             fn not_json() -> FactEntry {
                 FactEntry {
                     value_json: "not json{{".to_string(),
