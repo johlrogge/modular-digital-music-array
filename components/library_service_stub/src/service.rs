@@ -12,10 +12,9 @@ use crate::ipc::{
 };
 use library_projection::recordings::RecordingsProjection;
 use library_projection::{
-    apply_fact, distinct_retractions, entity_facts, fact_values, marked, project, remove_cancelled,
-    resolve_prefix, resolve_visible, retain_live, retract_matches, search, track_info,
-    try_parse_fact_line, unresolved_error, visible, AlbumCovers, FactLine, IndexedTrackInfo,
-    LineageLog,
+    apply_fact, distinct_retractions, entity_facts, fact_values, live_open_facts_of, marked,
+    project, resolve_prefix, resolve_visible, retain_live, retract_matches, search, track_info,
+    unresolved_error, visible, AlbumCovers, IndexedTrackInfo, LineageLog,
 };
 use music_facts::{FactSource, MusicValue};
 use stainless_facts::{Fact, Operation};
@@ -242,42 +241,15 @@ impl LibraryService {
         fact: music_facts::OpenMusicValue,
         source: Option<FactSource>,
     ) -> LibraryResponse {
-        use music_facts::OpenMusicValue;
         if layer != LayerName::Recordings {
             return LibraryResponse::Error(unsupported_layer(layer));
         }
         let source = source.unwrap_or_else(|| self.user_source());
         let mut log = self.recordings_log.lock().unwrap();
-        let mut live: Vec<(OpenMusicValue, FactSource)> = Vec::new();
-        for line in log.iter() {
-            let (entity, value, source, operation) = match try_parse_fact_line(line) {
-                FactLine::Known(f) => (
-                    f.entity().clone(),
-                    OpenMusicValue::Known(f.value().clone()),
-                    f.source().clone(),
-                    f.operation(),
-                ),
-                FactLine::Unknown(f) => (
-                    f.entity().clone(),
-                    OpenMusicValue::Unknown(f.value().clone()),
-                    f.source().clone(),
-                    f.operation(),
-                ),
-                FactLine::Unparseable(_) => continue,
-            };
-            if entity.as_str() != hash.as_str() {
-                continue;
-            }
-            match operation {
-                Operation::Assert => live.push((value, source)),
-                Operation::Retract => {
-                    remove_cancelled(&mut live, &value, &source, |(v, s)| (v, s));
-                }
-            }
-        }
+        let live = live_open_facts_of(hash.as_str(), log.iter());
         if !live
             .iter()
-            .any(|(v, s)| retract_matches(v, s, &fact, &source))
+            .any(|l| retract_matches(&l.value, &l.source, &fact, &source))
         {
             return LibraryResponse::NothingToRetract;
         }

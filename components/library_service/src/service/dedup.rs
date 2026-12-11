@@ -16,11 +16,10 @@ use crate::ipc::{
     DedupScanReport, LeftoverFact, UnfinishedMerge,
 };
 use chrono::{DateTime, Utc};
-use library_projection::{try_parse_fact_line, FactLine};
 use music_facts::{FactSource, FactTag, OpenMusicValue, UnknownKind};
+use stainless_facts::Attr;
 #[cfg(test)]
 use stainless_facts::UnknownAttribute;
-use stainless_facts::{Attr, Operation};
 use std::mem::{discriminant, Discriminant};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -29,61 +28,8 @@ use std::path::Path;
 // Fact rules (pure)
 // =========================================================================
 
-/// One live assertion of an entity, as read back from ACID.
-pub(super) struct LiveFact<V = MusicValue> {
-    pub value: V,
-    pub source: FactSource,
-    /// The ACID timestamp of the assertion.
-    pub timestamp: DateTime<Utc>,
-}
-
-/// The assertions of an entity that no later retraction has cancelled, in stream
-/// order, of every kind: a value this build knows, or an unknown one (ADR-053), a
-/// service kind or a newer library kind, kept as the `{t, v}` JSON it was read as.
-/// Malformed output and lines that are no fact are ignored. A retraction cancels every
-/// earlier assertion with an equal value and the same source
-/// (`FactSource::same_source`), through the same `remove_cancelled` the in-memory
-/// projection uses. That holds for provenance-tracked values only: in memory the
-/// retracts of TrackStarted, TrackStopped and AddedAt are ignored, and a retract of
-/// FilePath matches by value only, whereas this replay cancels them all by value and
-/// source. An unknown value matches by its JSON value (`{"n":1}` is `{"n":1}` whatever
-/// the key order; `1` is not `1.0`: writers emit canonical JSON).
-pub(super) fn live_open_facts(lines: &[String]) -> Vec<LiveFact<OpenMusicValue>> {
-    let mut live: Vec<LiveFact<OpenMusicValue>> = Vec::new();
-    for line in lines {
-        let (value, source, timestamp, operation) = match try_parse_fact_line(line) {
-            FactLine::Known(f) => (
-                Attr::Known(f.value().clone()),
-                f.source().clone(),
-                *f.timestamp(),
-                f.operation(),
-            ),
-            FactLine::Unknown(f) => {
-                if matches!(FactTag::of_unknown(f.value()), UnknownKind::Malformed(_)) {
-                    continue;
-                }
-                (
-                    Attr::Unknown(f.value().clone()),
-                    f.source().clone(),
-                    *f.timestamp(),
-                    f.operation(),
-                )
-            }
-            FactLine::Unparseable(_) => continue,
-        };
-        match operation {
-            Operation::Assert => live.push(LiveFact {
-                value,
-                source,
-                timestamp,
-            }),
-            Operation::Retract => {
-                remove_cancelled(&mut live, &value, &source, |l| (&l.value, &l.source));
-            }
-        }
-    }
-    live
-}
+// The "what is live" replay is the projection's (shared with the stub).
+pub(super) use library_projection::{live_open_facts, LiveFact};
 
 /// The live assertions of the values this build knows: [`live_open_facts`] without the
 /// unknown kinds.

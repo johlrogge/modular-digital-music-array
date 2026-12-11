@@ -170,8 +170,7 @@ impl LibraryService {
     /// Gather what refers to the covers and assemble it. The gate proves the caller holds the
     /// retire gate across this and the sweep that uses the answer.
     fn cover_references(&self, _gate: &RetireGuard<'_>) -> Result<CoverReferences, String> {
-        let caught_up = self.catch_up().map(drop).map_err(|e| e.to_string());
-        self.refresh_lineage();
+        let caught_up = self.refresh_lineage().map_err(|e| e.to_string());
         #[cfg(test)]
         if let Some(hook) = self.cover_sweep_refreshed_hook.lock().unwrap().as_ref() {
             hook(self);
