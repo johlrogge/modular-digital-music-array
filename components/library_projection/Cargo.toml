@@ -27,4 +27,9 @@ stainless-facts = { version = "0.7.0" }
 [dev-dependencies]
 pretty_assertions = "1"
 proptest = { workspace = true }
+serde = { workspace = true }
+# The stainless-facts 0.7 bench (tests/stainless_bench.rs) reads the log through the
+# stream reader and keeps a Checkpointed LiveView next to a copy of it.
+stainless-facts = { version = "0.7.0", features = ["io", "index"] }
+tempfile = { workspace = true }
 uuid = { workspace = true }
