@@ -8,6 +8,7 @@
 // the narrowing cache before the views'), and the first route that matches wins.
 import { init as initCore, startRouter, loadCatalogue, loadPlaylists, loadMarksConfig, refreshPlayer, startSync } from "./core.js";
 import { init as initPlayer } from "./player.js";
+import { init as initLocalPlayer } from "./localPlayer.js";
 import { init as initNarrow } from "./narrow.js";
 import { init as initLists } from "./lists.js";
 import { init as initQueue } from "./queue.js";
@@ -25,6 +26,7 @@ import { init as initNav } from "./navUi.js";
 
 initCore();
 initPlayer();
+initLocalPlayer();
 initNarrow();
 initLists();
 initQueue();

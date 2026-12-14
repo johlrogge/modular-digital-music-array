@@ -9,6 +9,8 @@ import { followJob, lifetime } from "./poll.js";
 import { art } from "./art.js";
 import { topbar, emptyNote, failedNote } from "./lists.js";
 import { mountPanels } from "./extensionsUi.js";
+import { localHead, claimLocal, releaseLocal } from "./localPlayer.js";
+import { PLAY_LOCALLY } from "./localPlayerLogic.js";
 import {
   LIST_POLL_MS,
   hasAppeared,
@@ -124,12 +126,15 @@ function viewRecordings(root) {
   };
 
   let stopPlaying = null; // closes the player that is open; one recording plays at a time
-  let asked = 0; // the newest press of a Listen button: an older one still waiting for its answer gives way
+  let asked = 0; // the newest press of a Play locally button: an older one still waiting for its answer gives way
   life.onEnd(() => stopPlaying && stopPlaying());
 
   /**
-   * Play `rec` in `slot`: its parts one after the other, one seek bar over all of them. A second
-   * press on the same button closes the player.
+   * Play `rec` locally (in this browser, on this device) in `slot`: its parts one after the other, one
+   * seek bar over all of them, in the same "On this device" strip look as a track's Play locally
+   * (localPlayer.js). A second press on the same button closes the player. It keeps its own two
+   * elements rather than localPlayer's one: that one plays a single file, and a recording's parts
+   * must join without a gap. Starting one stops the other (claimLocal).
    *
    * Two audio elements take turns: while one plays a part, the other holds the next part, loaded
    * ahead. A timer starts it a few ms before the part ends (the `ended` event is the fallback for
@@ -166,16 +171,19 @@ function viewRecordings(root) {
       a.preload = "auto";
       return a;
     }
-    const seek = h("input", { type: "range", min: 0, max: 0, step: 1, value: 0, "aria-label": "Seek", style: "flex:1" });
-    const time = h("span", { class: "idle-note", role: "timer" });
-    const toggle = h("button", { class: "btn" });
+    const seek = h("input", { class: "slider", type: "range", min: 0, max: 0, step: 1, value: 0, "aria-label": "Seek on this device" });
+    const time = h("span", { role: "timer" });
+    const toggle = h("button", { class: "icon-btn ls-pp" });
     const position = () => globalPosition(lengths, index, audio.currentTime * 1000);
     const draw = () => {
       const now = position();
-      seek.max = lengths.reduce((a, b) => a + b, 0);
+      const total = lengths.reduce((a, b) => a + b, 0);
+      seek.max = total;
       seek.value = now;
+      seek.style.setProperty("--p", (total ? Math.round((now / total) * 1000) / 10 : 0) + "%");
       time.textContent = progressText(lengths, now);
-      fill(toggle, icon(audio.paused ? "play" : "pause", "sm"), audio.paused ? "Play" : "Pause");
+      fill(toggle, icon(audio.paused ? "play" : "pause", "fill sm"));
+      toggle.setAttribute("aria-label", audio.paused ? "Play" : "Pause");
     };
     const empty = (a) => {
       a.pause();
@@ -263,12 +271,22 @@ function viewRecordings(root) {
       empty(audio);
       empty(spare);
       slot.replaceChildren();
-      fill(button, icon("play", "sm"), "Listen");
+      fill(button, icon("headphones", "sm"), PLAY_LOCALLY);
       if (stopPlaying === stop) stopPlaying = null;
+      releaseLocal(stop);
     };
     stopPlaying = stop;
-    fill(button, icon("pause", "sm"), "Close");
-    slot.replaceChildren(h("div", { class: "btn-row", style: "align-items:center;gap:.75rem" }, [toggle, seek, time]));
+    claimLocal(stop); // a track playing locally stops; a track started later stops this
+    fill(button, icon("close", "sm"), "Close");
+    const close = h("button", { class: "icon-btn ls-close", "aria-label": "Stop playing on this device", title: "Stop playing on this device", onclick: stop }, [icon("close", "sm")]);
+    slot.replaceChildren(
+      h("div", { class: "local-strip inline", role: "region", "aria-label": "Playing on this device" }, [
+        localHead([h("div", { class: "t", text: titleOf(rec) })]),
+        toggle,
+        h("div", { class: "seek num ls-seek" }, [seek, time]),
+        close,
+      ]),
+    );
     load(0, 0);
     draw();
     audio.play().catch(() => {});
@@ -277,7 +295,7 @@ function viewRecordings(root) {
   function row(rec) {
     const panel = h("div", { class: "rec-panel" });
     const player = h("div", { class: "rec-player" });
-    const listenBtn = h("button", { class: "btn", onclick: () => listen(rec, player, listenBtn) }, [icon("play", "sm"), "Listen"]);
+    const listenBtn = h("button", { class: "btn", onclick: () => listen(rec, player, listenBtn) }, [icon("headphones", "sm"), PLAY_LOCALLY]);
     const el = h("div", { class: "bin-row rec-row" }, [
       ...rowHead(rec, subLine(rec)),
       h("div", { class: "btn-row" }, [
