@@ -89,6 +89,31 @@ fn every_variant_of_a_master_has_the_same_pcm_hash() {
 }
 
 #[test]
+fn the_one_pass_pcm_hash_of_every_wav_and_aiff_is_the_separate_one_and_flac_is_not_tried() {
+    let mut raw = 0;
+    for (group, files) in GROUPS {
+        for (name, bytes) in *files {
+            let got = crate::file_hashes_reader(Cursor::new(*bytes)).unwrap();
+            if name.ends_with(".flac") {
+                assert!(got.pcm.is_none(), "{group}/{name}");
+                continue;
+            }
+            raw += 1;
+            let one_pass = got
+                .pcm
+                .unwrap_or_else(|| panic!("{group}/{name}: not tried"))
+                .map(|h| h.as_str().to_owned());
+            assert_eq!(one_pass.unwrap(), ok(name, bytes), "{group}/{name}");
+            // the other two hashes are those of the two-hash pass
+            let (content, audio) = crate::hashes_reader(Cursor::new(*bytes)).unwrap();
+            assert_eq!(got.content, content, "{group}/{name}");
+            assert_eq!(got.audio.unwrap(), audio.unwrap(), "{group}/{name}");
+        }
+    }
+    assert!(raw >= 10, "{raw}");
+}
+
+#[test]
 fn different_masters_have_different_pcm_hashes() {
     let hashes: BTreeMap<&str, String> = GROUPS
         .iter()

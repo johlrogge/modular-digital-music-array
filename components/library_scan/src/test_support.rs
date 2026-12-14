@@ -2,7 +2,7 @@
 
 use crate::hash::Hashes;
 use crate::scan::ScanFile;
-use library_ipc_client::{AudioHash, CanonicalHash, ContentHash};
+use library_ipc_client::{AudioHash, CanonicalHash, ContentHash, PcmHash};
 use std::path::Path;
 
 /// `bytes` written to `path`, with the folders above it made.
@@ -24,5 +24,6 @@ pub fn hashes(n: u8) -> Hashes {
     Hashes {
         content: ContentHash::from(CanonicalHash::from_sha256([n; 32])),
         audio: Some(AudioHash::from_sha256_v1([n; 32])),
+        pcm: Some(PcmHash::from_sha256_v1([n; 32])),
     }
 }

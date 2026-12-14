@@ -1211,9 +1211,9 @@ mod tests {
         ] {
             write(&root.join(name), bytes);
         }
-        let known = |by, state| FileMatch::Known {
+        let known = |by: MatchTier, state| FileMatch::Known {
             entity: ContentHash::from(CanonicalHash::from_sha256([7; 32])),
-            by,
+            by: by.into(),
             state,
             others: 0,
         };
@@ -1354,7 +1354,7 @@ mod tests {
                     } else {
                         FileMatch::Known {
                             entity: ContentHash::from(CanonicalHash::from_sha256([7; 32])),
-                            by: MatchTier::Content,
+                            by: MatchTier::Content.into(),
                             state: TrackState::Live,
                             others: 0,
                         }
