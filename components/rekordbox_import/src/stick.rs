@@ -172,7 +172,11 @@ impl FileState {
                 entity: entity.clone(),
             }),
             Outcome::New { .. } => Some(Self::New),
-            Outcome::SameAsEarlier { .. } | Outcome::Unreadable(_) | Outcome::Cancelled => None,
+            // (a tier of a newer node has no state here yet: the file is left unidentified)
+            Outcome::SameAsEarlier { .. }
+            | Outcome::KnownByNewer { .. }
+            | Outcome::Unreadable(_)
+            | Outcome::Cancelled => None,
         }
     }
 }

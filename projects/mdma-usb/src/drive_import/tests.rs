@@ -56,7 +56,7 @@ fn tree(dir: &Path) -> Vec<String> {
 fn known(by: MatchTier, state: TrackState, of: &[u8]) -> FileMatch {
     FileMatch::Known {
         entity: content_of(of),
-        by,
+        by: by.into(),
         state,
         others: 0,
     }

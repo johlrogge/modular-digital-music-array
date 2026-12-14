@@ -3,8 +3,8 @@
 use crate::error::map_gw_to_lib_error;
 use crate::queue_resolve::{combine, queue_entries, resolve_queue_entry, Outcome};
 use library_ipc_client::{
-    content_to_hashes, energy_sources, interpret_archive_emptied, interpret_archive_listing,
-    interpret_cover_sweep, interpret_dedup_merged, interpret_dedup_scan,
+    content_to_hashes, dotted_service_value, energy_sources, interpret_archive_emptied,
+    interpret_archive_listing, interpret_cover_sweep, interpret_dedup_merged, interpret_dedup_scan,
     interpret_identity_backfill, interpret_identity_backfill_status, interpret_known_files,
     interpret_playlist_entries, interpret_recording, interpret_recordings, resolve_full_hash,
     resolve_full_hashes, ArchiveEmptyReport, ArchiveListing, CanonicalHash, ClientError,
@@ -12,8 +12,9 @@ use library_ipc_client::{
     FactType, FileIdentity, FileMatch, IdentityBackfillScope, IdentityBackfillStart,
     IdentityBackfillStatus, InboxPath, IngestAllItem, IngestResult, IngestSource, LayerName,
     LibraryClient, LibraryRequest, LibraryResponse, Mark, MarkFilter, MarkWrite, MusicValue,
-    OrphanInfo, PlaylistEntry, PlaylistName, ProtocolError, RecordingId, RecordingInfo,
-    ResolveError, ServiceFactList, ServiceStatus, TrackInfo, TrackQuery, Unmark,
+    OpaqueValue, OrphanInfo, PlaylistEntry, PlaylistName, ProtocolError, RecordingId,
+    RecordingInfo, ResolveError, ServiceFactList, ServiceKey, ServiceStatus, TrackInfo, TrackQuery,
+    Unmark,
 };
 use playlist_import::PlaylistWriteOps;
 
@@ -407,6 +408,24 @@ impl LibraryBackend {
         interpret_fact_written(self.request(&LibraryRequest::WriteFact {
             hash: hash.clone(),
             fact: fact.into(),
+            source: Some(source.clone()),
+            layer: LayerName::default(),
+        })?)
+    }
+
+    /// Write a service fact (ADR-035, ADR-053) about a track: the dotted tag `key` with
+    /// `value`, under the writer's own `source`. The owned log holds service kinds as dotted
+    /// tags (`{"t":"rekordbox.composer","v":"..."}`); the library never reads them.
+    pub fn write_service_fact_as(
+        &self,
+        hash: &ContentHash,
+        key: &ServiceKey,
+        value: OpaqueValue,
+        source: &FactSource,
+    ) -> Result<(), ClientError> {
+        interpret_fact_written(self.request(&LibraryRequest::WriteFact {
+            hash: hash.clone(),
+            fact: dotted_service_value(key, value),
             source: Some(source.clone()),
             layer: LayerName::default(),
         })?)

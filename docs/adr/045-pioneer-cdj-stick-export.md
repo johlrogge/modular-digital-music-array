@@ -46,7 +46,7 @@ Items 1, 4, 5, 6 and 7, and the grid and key rules, are **Decided**. The `Cdj` r
      - Clearing `PIONEER/` and `Contents/` goes beyond ADR-019 §4's manifest-only deletion. That is acceptable for a medium the user gave the `Cdj` role, and every replace is confirmed.
 2. **Components.** `waveform` (ADR-036, amended) and a new `pioneer_export`, the only user of cdj-media. `pioneer_export` holds the mapping to `NewTrack`, an `aiff_pcm` reader and the pipeline. *(Amended 2026-12-10: ADR-057 adds `pioneer_import`.)*
 3. **Mapping.**
-   - **Tags:** title, artist, album, genre, label, comment, year, track and disc number, date added. Passed raw: cdj-media sanitises names; MDMA must not.
+   - **Tags:** title, artist, album, album artist, genre, label, comment, ISRC, year, track and disc number, date added. Passed raw: cdj-media sanitises file and directory names; tags are stored as given, and MDMA must not sanitise them.
    - **Key (Decided, amended 2026-12-07, Joakim):** a flag, `--key-notation camelot|standard|open-key`, **default Camelot** (`8A`). This supersedes the earlier fixed standard notation with flats (`Am`, rekordbox's default), which stays available as `standard`; `open-key` is `1m`. The conversions are music_primitives' own. `mdma rekordbox export` (the XML) is unchanged and does not share this function. The summary names the notation used.
    - **Rating:** `Stars::from_energy` (ADR-034 §1.4), reused, not copied.
    - **Grid:**

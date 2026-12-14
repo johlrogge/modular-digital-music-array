@@ -16,7 +16,7 @@ use crate::upload_send::{send_all, HttpPutter, Reporter, ToSend};
 use color_eyre::eyre::{bail, eyre};
 use color_eyre::Result;
 use hicli::Success;
-use library_ipc_client::{CanonicalHash, ContentHash, FileIdentity};
+use library_ipc_client::{CanonicalHash, ContentHash, FileIdentity, MatchTier};
 use library_scan::{
     ask_known, hash_all, hash_file, plan, scan_folder, scan_single_file, summary_lines, HashCache,
     HashProgress, Hashed, KeyScheme, Label, Links, Outcome, Planned, Scan, ScanFile, Summary,
@@ -150,6 +150,14 @@ pub(crate) fn list_line(planned: &Planned) -> String {
             converted: true,
             entity,
         } => format!("there     {name}  (converted to {})", short_hash(entity)),
+        // (the same samples, maybe in another container: a FLAC of an AIFF is found so)
+        Outcome::Retagged {
+            by: MatchTier::Pcm,
+            entity,
+        } => format!(
+            "retagged  {name}  (same audio (pcm) as {})",
+            short_hash(entity)
+        ),
         Outcome::Retagged { entity, .. } => {
             format!("retagged  {name}  (same audio as {})", short_hash(entity))
         }
@@ -172,6 +180,10 @@ pub(crate) fn list_line(planned: &Planned) -> String {
                 short_hash(entity)
             )
         }
+        Outcome::KnownByNewer { entity } => format!(
+            "skipped   {name}  (known by a newer node as {}; update this client)",
+            short_hash(entity)
+        ),
         Outcome::SameAsEarlier { first } => {
             format!("twin      {name}  (the same file as {first})")
         }
@@ -566,7 +578,7 @@ mod tests {
     fn known(by: MatchTier, state: TrackState) -> FileMatch {
         FileMatch::Known {
             entity: entity(7),
-            by,
+            by: by.into(),
             state,
             others: 0,
         }
@@ -767,6 +779,80 @@ mod tests {
         );
         // the hashes are kept, for the next run
         assert!(cache_file.is_file());
+    }
+
+    #[test]
+    fn an_aiff_of_audio_the_library_holds_as_another_file_is_found_by_its_samples_and_not_sent() {
+        use audio_fixtures::testkit::{AiffBuilder, WavBuilder};
+        let samples: Vec<i32> = (0..1200).map(|i| (i * 37) % 20_000 - 10_000).collect();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Friday");
+        write(
+            &root.join("track.aiff"),
+            &AiffBuilder::new().pcm(samples.clone()).build(),
+        );
+        write(
+            &root.join("other.aiff"),
+            &AiffBuilder::new().frames(500).build(),
+        );
+        // what the library holds of the track: the PcmHash of the same samples (as a FLAC
+        // of them has it, `audio_hash` tests that), and no byte of the AIFF
+        let held = library_scan::hash_file(&library_scan::test_support::scan_file(
+            &dir.path().join("held"),
+            "track.wav",
+            &WavBuilder::new()
+                .frames(600)
+                .data_bytes(audio_fixtures::le_samples(&samples, 2))
+                .build(),
+        ))
+        .unwrap()
+        .pcm
+        .expect("a WAV has a PcmHash");
+
+        let node = FakeServices::start(Setup {
+            library: Some(Box::new(move |request| match request {
+                LibraryRequest::KnownFiles { files } => LibraryResponse::KnownFilesResult(
+                    files
+                        .iter()
+                        .map(|f| {
+                            if f.pcm.as_ref() == Some(&held) {
+                                known(MatchTier::Pcm, TrackState::Live)
+                            } else {
+                                FileMatch::New
+                            }
+                        })
+                        .collect(),
+                ),
+                other => panic!("unexpected {other:?}"),
+            })),
+            ..Setup::default()
+        });
+        let mut out = Vec::new();
+        dry_run_on(
+            &node.library,
+            &root,
+            UploadInput::Folder,
+            true,
+            None,
+            None,
+            &mut out,
+        )
+        .unwrap();
+        let short = short_hash(&entity(7)).to_string();
+        let lines = lines_of(out);
+        // (the files are listed in name order: other.aiff, track.aiff)
+        assert!(
+            lines[0].starts_with("new       Friday/other.aiff"),
+            "{lines:?}"
+        );
+        assert_eq!(
+            lines[1],
+            format!("retagged  Friday/track.aiff  (same audio (pcm) as {short})")
+        );
+        assert!(
+            lines.iter().any(|l| l.starts_with("1 new (")),
+            "only the other one is sent: {lines:?}"
+        );
     }
 
     #[test]

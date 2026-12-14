@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use library_ipc_client::{ClientError, ContentHash, FactSource, MusicValue, TrackInfo};
 use mdma_client::LibraryBackend;
 use rekordbox_import_report::{
-    Change, ChangeAction, EnergyConflict, EnergyTally, ValueKind, Warning, WarningKind,
+    Change, ChangeAction, EnergyConflict, EnergyTally, FactKind, Warning, WarningKind,
 };
 use rekordbox_roundtrip::{decide, Decision, Stars};
 use rekordbox_xml::RekordboxTrack;
@@ -178,10 +178,11 @@ impl EnergySync {
         let change = |action, new: Option<String>| Change::Value {
             track: who.clone(),
             entity: hash.as_str().to_string(),
-            kind: ValueKind::Energy,
+            kind: FactKind::Energy,
             action,
             old: shown.map(|energy| energy.to_string()),
             new,
+            why: None,
         };
         let outcome = match (decide(bases.base(hash), theirs, ours), shown) {
             (Decision::Keep | Decision::Converged, _) => {

@@ -5889,6 +5889,8 @@ dependencies = [
 name = "library-scan"
 version = "0.1.0"
 dependencies = [
+ "audio-fixtures",
+ "audio-format",
  "audio-hash",
  "inbox-utils",
  "libc",
@@ -8835,6 +8837,7 @@ dependencies = [
  "mdma-client",
  "music-facts",
  "nng-transport",
+ "pioneer-export",
  "pioneer-import",
  "playlist-import",
  "pretty_assertions",

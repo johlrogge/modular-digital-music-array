@@ -2,9 +2,9 @@
 
 use crate::cache::{CacheError, HashCache};
 use crate::scan::{mtime_ns, ScanFile};
-use library_ipc_client::{AudioHash, ContentHash};
+use library_ipc_client::{AudioHash, ContentHash, PcmHash};
 use std::fs::File;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read, Seek};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 
@@ -15,24 +15,34 @@ pub struct Hashes {
     /// `None` when the file has no audio payload the AudioHash can find (it is still
     /// matched by its content).
     pub audio: Option<AudioHash>,
+    /// The PcmHash of the samples of an AIFF or a WAV (the formats whose samples are read
+    /// without a decoder, so it matches the PcmHash of a FLAC made of the file). `None` for
+    /// every other format: a FLAC's is not computed here.
+    pub pcm: Option<PcmHash>,
 }
 
-type HashAnswer = (
-    library_ipc_client::CanonicalHash,
-    Result<AudioHash, audio_hash::AudioHashError>,
-);
-
-fn hashes_of(answer: HashAnswer) -> Hashes {
-    let (content, audio) = answer;
-    Hashes {
-        content: ContentHash::from(content),
-        audio: audio.ok(),
-    }
+/// The hashes of everything `reader` gives, from one read: the content and audio hashes and,
+/// for an AIFF or a WAV, the PcmHash. A FLAC, which would need a decoder, and every other
+/// format get none, and so does a file PcmHash does not cover (float, compressed, more than
+/// two channels, damaged). An error reading, a cancel included, is an error.
+fn hashes_of_reader<R: Read + Seek>(reader: R) -> std::io::Result<Hashes> {
+    use audio_hash::{AudioHashError, PcmHashError};
+    let found = audio_hash::file_hashes_reader(reader)?;
+    let pcm = match found.pcm {
+        Some(Ok(pcm)) => Some(pcm),
+        Some(Err(PcmHashError::Container(AudioHashError::Io(e)))) => return Err(e),
+        Some(Err(_)) | None => None,
+    };
+    Ok(Hashes {
+        content: ContentHash::from(found.content),
+        audio: found.audio.ok(),
+        pcm,
+    })
 }
 
 /// The hashes of `file`, from one read of it.
 pub fn hash_file(file: &ScanFile) -> std::io::Result<Hashes> {
-    audio_hash::hashes(&file.path).map(hashes_of)
+    hashes_of_reader(File::open(&file.path)?)
 }
 
 /// Open `file` for reading, for a file that may not be trusted. It is opened without
@@ -83,7 +93,7 @@ pub fn open_strict(file: &ScanFile) -> std::io::Result<File> {
 /// [`open_strict`]): a file that changed since the scan is an error, not a hash of
 /// something else.
 pub fn hash_file_strict(file: &ScanFile) -> std::io::Result<Hashes> {
-    audio_hash::hashes_reader(open_strict(file)?).map(hashes_of)
+    hashes_of_reader(open_strict(file)?)
 }
 
 /// A file that stops being read, with an error, once `cancel` is set: checked at each read, so a
@@ -116,7 +126,7 @@ pub fn hash_file_cancellable(file: &ScanFile, cancel: &AtomicBool) -> std::io::R
         file: open_strict(file)?,
         cancel,
     };
-    audio_hash::hashes_reader(reader).map(hashes_of)
+    hashes_of_reader(reader)
 }
 
 /// Why a file could not be hashed.
@@ -283,6 +293,83 @@ mod tests {
             ContentHash::from(audio_hash::content_hash(&file.path).unwrap())
         );
         assert_eq!(got.audio, audio_hash::audio_hash(&file.path).ok());
+    }
+
+    /// The same 600 stereo 16-bit frames, as an AIFF and as a WAV (the two raw containers a
+    /// FLAC of the same samples has its PcmHash equal to: see the `audio_hash` tests).
+    fn same_samples() -> (Vec<u8>, Vec<u8>) {
+        use audio_fixtures::testkit::{AiffBuilder, WavBuilder};
+        let samples: Vec<i32> = (0..1200).map(|i| (i * 37) % 20_000 - 10_000).collect();
+        let aiff = AiffBuilder::new().pcm(samples.clone()).build();
+        let wav = WavBuilder::new()
+            .frames(600)
+            .data_bytes(audio_fixtures::le_samples(&samples, 2))
+            .build();
+        (aiff, wav)
+    }
+
+    #[test]
+    fn an_aiff_and_a_wav_of_the_same_samples_have_the_same_pcm_hash_and_other_hashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (aiff, wav) = same_samples();
+        let a = hash_file(&scan_file(dir.path(), "a.aiff", &aiff)).unwrap();
+        let w = hash_file(&scan_file(dir.path(), "w.wav", &wav)).unwrap();
+        assert!(a.pcm.is_some());
+        // what the separate PcmHash of each file says
+        assert_eq!(a.pcm, audio_hash::pcm_hash(&dir.path().join("a.aiff")).ok());
+        assert_eq!(w.pcm, audio_hash::pcm_hash(&dir.path().join("w.wav")).ok());
+        assert_eq!(a.pcm, w.pcm);
+        assert_ne!(a.content, w.content);
+        assert_ne!(a.audio, w.audio);
+        // the same through the strict and the cancellable hashers
+        let file = scan_file(dir.path(), "again.aiff", &aiff);
+        assert_eq!(hash_file_strict(&file).unwrap().pcm, a.pcm);
+        let cancel = AtomicBool::new(false);
+        assert_eq!(hash_file_cancellable(&file, &cancel).unwrap().pcm, a.pcm);
+        // other samples, another hash
+        let other = audio_fixtures::testkit::AiffBuilder::new()
+            .frames(600)
+            .build();
+        let o = hash_file(&scan_file(dir.path(), "o.aiff", &other)).unwrap();
+        assert_ne!(o.pcm, a.pcm);
+    }
+
+    #[test]
+    fn a_file_the_pcm_hash_does_not_cover_has_none_and_is_still_hashed() {
+        use audio_fixtures::testkit::{AiffBuilder, Codec};
+        let dir = tempfile::tempdir().unwrap();
+        let float = AiffBuilder::new().aifc(Codec::Fl32).frames(100).build();
+        let got = hash_file(&scan_file(dir.path(), "float.aiff", &float)).unwrap();
+        assert_eq!(got.pcm, None);
+        assert!(got.audio.is_some());
+        let junk = hash_file(&scan_file(dir.path(), "junk.wav", b"not audio")).unwrap();
+        assert_eq!(junk.pcm, None);
+    }
+
+    #[test]
+    fn a_file_that_has_no_pcm_hash_is_hashed_once_and_not_again() {
+        use audio_fixtures::testkit::{AiffBuilder, Codec};
+        let dir = tempfile::tempdir().unwrap();
+        let float = AiffBuilder::new().aifc(Codec::Fl32).frames(100).build();
+        let files = vec![scan_file(dir.path(), "float.aiff", &float)];
+        let reads = AtomicUsize::new(0);
+        let hasher = |file: &ScanFile| {
+            reads.fetch_add(1, Ordering::SeqCst);
+            hash_file(file)
+        };
+        let mut cache = cache_in(dir.path());
+        let first = all(files.clone(), &mut cache, &hasher);
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        let FileHash::Hashed(h) = &first.results[0] else {
+            panic!("{:?}", first.results[0]);
+        };
+        assert_eq!(h.pcm, None);
+        all(files, &mut cache, &hasher);
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            1,
+            "the cache knows it has none"
+        );
     }
 
     #[test]
