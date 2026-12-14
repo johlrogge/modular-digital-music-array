@@ -1,0 +1,14 @@
+{
+  "op": "Page",
+  "plan_id": 7,
+  "section": "playlists",
+  "offset": 0,
+  "rows": {
+    "section": "playlists",
+    "total": 120,
+    "items": [
+      {"id": ["Sets", "2026", "Warm"], "mdma_name": "Warm", "replaces": true, "in_library": 2, "not_in_library": 1, "missing": 1},
+      {"id": ["Peak"], "mdma_name": "Peak", "replaces": false, "in_library": 2, "not_in_library": 0, "missing": 0}
+    ]
+  }
+}

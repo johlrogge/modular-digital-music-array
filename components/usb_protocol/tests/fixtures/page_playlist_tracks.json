@@ -1,0 +1,26 @@
+{
+  "op": "Page",
+  "plan_id": 7,
+  "section": {"playlist_tracks": ["Sets", "2026", "Warm"]},
+  "offset": 0,
+  "rows": {
+    "section": "playlist_tracks",
+    "total": 4,
+    "items": [
+      {
+        "track": {"who": "Artist - Title", "artist": "Artist", "title": "Title", "rekordbox_id": 11, "location": "/Contents/Artist/title.flac"},
+        "state": "in_library",
+        "how": "same_file"
+      },
+      {
+        "track": {"who": "Untitled", "artist": null, "title": "Untitled", "rekordbox_id": 12, "location": "/Contents/untitled.mp3"},
+        "state": "not_in_library"
+      },
+      {
+        "track": {"who": "Gone - Away", "artist": "Gone", "title": "Away", "rekordbox_id": 13, "location": "/Contents/Gone/away.mp3"},
+        "state": "missing",
+        "reason": "deleted"
+      }
+    ]
+  }
+}

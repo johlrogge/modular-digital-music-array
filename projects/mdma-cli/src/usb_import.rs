@@ -62,6 +62,7 @@ fn status_of(node: &dyn Node, request: ImportRequest) -> color_eyre::Result<UsbI
             "the node has no import to report (was its USB service restarted?)"
         )),
         ImportResponse::Refused { error } => Err(eyre!("{error}")),
+        ImportResponse::Page { .. } => Err(eyre!("the node answered a status with a page")),
     }
 }
 
@@ -268,6 +269,9 @@ mod tests {
                     ImportRequest::Cancel => "cancel",
                     ImportRequest::Status => "status",
                     ImportRequest::Dismiss { .. } => "dismiss",
+                    ImportRequest::PlanRekordbox { .. } => "plan rekordbox",
+                    ImportRequest::StartRekordbox { .. } => "start rekordbox",
+                    ImportRequest::PlanPage { .. } => "plan page",
                 })
                 .collect()
         }
@@ -318,6 +322,8 @@ mod tests {
             error: None,
             job: 1,
             acknowledged: false,
+            rekordbox: None,
+            kind: usb_protocol::PlanKind::Music,
         }
     }
 

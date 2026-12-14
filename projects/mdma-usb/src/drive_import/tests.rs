@@ -771,6 +771,46 @@ fn a_medium_swapped_in_the_same_device_is_refused_too() {
     assert!(message.contains("another drive"), "{message}");
 }
 
+fn unsupported_what(request: ImportRequest) -> String {
+    let rig = rig();
+    match refusal(rig.ask(request)) {
+        ImportRefusal::Unsupported { what } => {
+            assert_eq!(rig.log(), Vec::<String>::new(), "nothing was mounted");
+            what
+        }
+        other => panic!("expected Unsupported, got {other:?}"),
+    }
+}
+
+#[test]
+fn planning_a_rekordbox_stick_is_refused_as_unsupported_until_the_pipeline_exists() {
+    let what = unsupported_what(ImportRequest::PlanRekordbox {
+        device: reference("sda1"),
+    });
+    assert_eq!(what, "import a rekordbox stick");
+}
+
+#[test]
+fn starting_a_rekordbox_import_is_refused_as_unsupported_until_the_pipeline_exists() {
+    let what = unsupported_what(ImportRequest::StartRekordbox {
+        device: reference("sda1"),
+        plan_id: PlanId::new(1),
+        selection: Default::default(),
+    });
+    assert_eq!(what, "import a rekordbox stick");
+}
+
+#[test]
+fn paging_a_rekordbox_plan_is_refused_as_unsupported_until_the_pipeline_exists() {
+    let what = unsupported_what(ImportRequest::PlanPage {
+        plan_id: PlanId::new(1),
+        section: usb_protocol::PlanSection::Playlists,
+        offset: 0,
+        limit: 10,
+    });
+    assert_eq!(what, "page a rekordbox plan");
+}
+
 #[test]
 fn a_busy_slot_refuses_a_plan_and_a_start_and_the_plan_waits_for_a_free_one() {
     let rig = rig();

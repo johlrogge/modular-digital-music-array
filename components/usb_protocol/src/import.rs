@@ -5,7 +5,9 @@
 //! Tagged `op`, like [`DevicesRequest`](crate::DevicesRequest): the envelope the requests travel in
 //! is already tagged `type`.
 
+use crate::rekordbox::{PlanKind, PlanRows, PlanSection, RekordboxPlanSummary};
 use crate::{DeviceRef, DevicesError};
+use rekordbox_import_report::{PlaylistId, Selection};
 use removable_media::KernelName;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -46,6 +48,31 @@ pub enum ImportRequest {
     /// Carry out the plan `plan_id` made for `device`: copy what is new, check each copy against
     /// the hash of the plan and ingest it. Answered at once with the job's status (`Copying`).
     Start { device: DeviceRef, plan_id: PlanId },
+    /// Plan the import of a rekordbox stick (ADR-057): mount read-only, read the pdb, hash and
+    /// match, and make the plan; nothing is copied or written. Answered at once with the job's
+    /// status (`Mounting`, `kind` rekordbox); the plan's summary is in the status when the phase
+    /// is `Planned`, its rows are read with `PlanPage`. Nothing is planned on plug-in; this is
+    /// asked. A request of its own, so that a node from before it refuses it (as an unknown op)
+    /// instead of planning a music import.
+    PlanRekordbox { device: DeviceRef },
+    /// Carry out the rekordbox plan `plan_id` made for `device` for `selection`, which is
+    /// required: a client that has not asked what to import does not import. Answered at once
+    /// with the job's status. `Stale` or `NoPlan` as for `Start`; a selection that names a
+    /// playlist the plan lacks is `UnknownPlaylist`; a music plan is `NotRekordbox`.
+    StartRekordbox {
+        device: DeviceRef,
+        plan_id: PlanId,
+        selection: Selection,
+    },
+    /// One page of a part of the rekordbox plan `plan_id`, from row `offset`, at most `limit`
+    /// rows (clamped to [`MAX_PAGE`](crate::MAX_PAGE)); see [`Page`](crate::Page). Answered with `ImportResponse::Page`, or
+    /// `NoPlan`, `Stale`, `NotRekordbox` or `UnknownPlaylist`.
+    PlanPage {
+        plan_id: PlanId,
+        section: PlanSection,
+        offset: usize,
+        limit: usize,
+    },
     /// Stop what runs, or throw a plan away. Nothing half-copied stays. Answered with the status.
     Cancel,
     /// How it goes: the status of the running or the last job, if there is one.
@@ -216,6 +243,15 @@ pub struct UsbImportStatus {
     /// The person has seen how the job ended (`Dismiss`).
     #[serde(default)]
     pub acknowledged: bool,
+    /// The plan of a rekordbox stick, in numbers; set from `Planned` on for a rekordbox job
+    /// (the rows are read with `PlanPage`). None for a music import and from an older node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rekordbox: Option<RekordboxPlanSummary>,
+    /// What the job is of, from the first phase on (so that mounting and scanning are worded for
+    /// the right import). A status without it is a music import, and a music import is written
+    /// without it.
+    #[serde(default, skip_serializing_if = "PlanKind::is_music")]
+    pub kind: PlanKind,
 }
 
 /// Why a request was refused.
@@ -238,6 +274,19 @@ pub enum ImportRefusal {
     /// The plan is not for this drive any more, or is not the one named.
     #[error("{message}")]
     Stale { message: String },
+    /// The node cannot do this yet (a request of a newer protocol than its pipeline).
+    #[error("this node cannot {what} yet")]
+    Unsupported { what: String },
+    /// The plan named is a music plan: a rekordbox request needs a rekordbox plan.
+    #[error("that plan is not a rekordbox plan")]
+    NotRekordbox,
+    /// The plan has no playlist with this id.
+    #[error("the plan has no playlist {id}")]
+    UnknownPlaylist { id: PlaylistId },
+    /// A refusal of a newer node that this one does not know: the request was refused.
+    #[serde(other)]
+    #[error("the node refused the request")]
+    Unknown,
 }
 
 /// Answers to an [`ImportRequest`], tagged `op` like it.
@@ -254,6 +303,14 @@ pub enum ImportResponse {
         status: Option<UsbImportStatus>,
         #[serde(default)]
         lines: Vec<String>,
+    },
+    /// The answer to `PlanPage`: the rows of the section asked for, with the section and offset
+    /// echoed so that a client matches an answer to its question.
+    Page {
+        plan_id: PlanId,
+        section: PlanSection,
+        offset: usize,
+        rows: PlanRows,
     },
     Refused {
         error: ImportRefusal,
@@ -314,6 +371,8 @@ mod tests {
             error: None,
             job: 4,
             acknowledged: false,
+            rekordbox: None,
+            kind: PlanKind::Music,
         }
     }
 

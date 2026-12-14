@@ -290,6 +290,8 @@ mod tests {
             error: None,
             job: 1,
             acknowledged: false,
+            rekordbox: None,
+            kind: usb_protocol::PlanKind::Music,
         }
     }
 

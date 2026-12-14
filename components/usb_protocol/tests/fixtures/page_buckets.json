@@ -1,0 +1,13 @@
+{
+  "op": "Page",
+  "plan_id": 7,
+  "rows": {
+    "rows": "buckets",
+    "total": 3,
+    "items": [
+      {"bucket": "same_file", "label": "same file (content)", "count": 40},
+      {"bucket": "deleted", "label": "deleted", "count": 1},
+      {"bucket": "not_in_library", "label": "not in library", "count": 5}
+    ]
+  }
+}

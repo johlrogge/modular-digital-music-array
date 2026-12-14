@@ -1244,7 +1244,7 @@ impl SourceResponse {
             },
             SourceResponse::Import(response) => match response {
                 ImportResponse::Refused { error } => Some(Refusal::of(import_kind(error), error)),
-                ImportResponse::Status { .. } => None,
+                ImportResponse::Status { .. } | ImportResponse::Page { .. } => None,
             },
             SourceResponse::Capture(response) => match response {
                 CaptureResponse::Error { error } => Some(Refusal::of(capture_kind(error), error)),
@@ -1353,7 +1353,10 @@ fn import_kind(error: &usb_protocol::ImportRefusal) -> RefusalKind {
         E::Device { cause } => devices_kind(cause),
         E::Busy { .. } | E::NotReady => K::Busy,
         E::Unusable { .. } => K::Invalid,
-        E::NoPlan | E::Stale { .. } => K::Conflict,
+        E::NoPlan | E::Stale { .. } | E::NotRekordbox => K::Conflict,
+        E::Unsupported { .. } => K::Unavailable,
+        E::UnknownPlaylist { .. } => K::NotFound,
+        E::Unknown => K::Unknown,
     }
 }
 

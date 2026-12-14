@@ -1,0 +1,28 @@
+{
+  "op": "Status",
+  "status": {
+    "phase": "copying",
+    "device": "sda2",
+    "label": "MUSIC",
+    "note": null,
+    "plan_id": 5,
+    "progress": {
+      "files_done": 3,
+      "files_total": 9,
+      "bytes_done": 30,
+      "bytes_total": 90,
+      "bytes_per_sec": 10,
+      "current": "MUSIC/a.flac",
+      "converting": 0,
+      "cache_hits": 0
+    },
+    "plan": null,
+    "imported": 2,
+    "failed": 0,
+    "failures": [],
+    "error": null,
+    "job": 4,
+    "acknowledged": false
+  },
+  "lines": ["copying 3/9 files"]
+}

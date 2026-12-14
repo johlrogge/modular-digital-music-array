@@ -1,0 +1,10 @@
+{
+  "op": "StartRekordbox",
+  "device": "CDJ_RB_HW1",
+  "plan_id": 7,
+  "selection": {
+    "playlists": {"only": [["Sets", "2026", "Warm"], ["Peak"]]},
+    "orphaned": {"only": [3, 9]},
+    "kinds": {"playlists": true, "cues": false, "energy": true, "metadata": true, "audio": true}
+  }
+}

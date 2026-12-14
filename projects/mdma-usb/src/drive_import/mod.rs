@@ -50,8 +50,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 use usb_protocol::{
     DeviceEntry, DeviceRef, FileFailure, ImportPhase, ImportPlan, ImportProgress, ImportRefusal,
-    ImportRequest, ImportResponse, ImportSummary, PlanId, Skipped, Tally, UsbImportStatus,
-    MAX_LISTED,
+    ImportRequest, ImportResponse, ImportSummary, PlanId, PlanKind, Skipped, Tally,
+    UsbImportStatus, MAX_LISTED,
 };
 
 /// Readers hashing at once: the drive is the bottleneck, and a spinning disk dislikes many.
@@ -188,6 +188,12 @@ impl<H: Hardware> Clone for DriveImporter<H> {
 
 fn refused(error: ImportRefusal) -> ImportResponse {
     ImportResponse::Refused { error }
+}
+
+fn unsupported(what: &str) -> ImportResponse {
+    refused(ImportRefusal::Unsupported {
+        what: what.to_string(),
+    })
 }
 
 /// How a file that is copied ends, when it does not fail.
@@ -347,6 +353,10 @@ impl<H: Hardware + 'static> DriveImporter<H> {
         match request {
             ImportRequest::Plan { device } => self.core.plan(&device),
             ImportRequest::Start { device, plan_id } => self.core.start(&device, plan_id),
+            // The rekordbox pipeline (ADR-057 S5) answers these; until then they are refused.
+            ImportRequest::PlanRekordbox { .. } => unsupported("import a rekordbox stick"),
+            ImportRequest::StartRekordbox { .. } => unsupported("import a rekordbox stick"),
+            ImportRequest::PlanPage { .. } => unsupported("page a rekordbox plan"),
             ImportRequest::Cancel => self.core.cancel(),
             ImportRequest::Status => self.core.status_response(),
             ImportRequest::Dismiss { job } => self.core.dismiss(job),
@@ -442,6 +452,8 @@ impl<H: Hardware + 'static> Core<H> {
                 error: None,
                 job: state.last_plan,
                 acknowledged: false,
+                rekordbox: None,
+                kind: PlanKind::Music,
             });
             (Arc::clone(&state.cancel), id, state.held.take())
         };

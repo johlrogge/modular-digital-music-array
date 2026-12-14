@@ -16,6 +16,13 @@ use serde::{Deserialize, Serialize};
 pub struct TrackRef {
     /// `Artist - Title`, or the title alone when there is no artist.
     pub who: String,
+    /// The artist, when the track has one. A report from before this field has none (and
+    /// `who` says it).
+    #[serde(default)]
+    pub artist: Option<String>,
+    /// The title. A report from before this field has it empty (and `who` says it).
+    #[serde(default)]
+    pub title: String,
     /// The track's id in the collection or on the stick.
     pub rekordbox_id: u32,
     /// The decoded path of its audio file.
@@ -557,6 +564,8 @@ mod tests {
     fn t(who: &str) -> TrackRef {
         TrackRef {
             who: who.into(),
+            artist: None,
+            title: who.into(),
             rekordbox_id: 7,
             location: "/music/a.mp3".into(),
         }
