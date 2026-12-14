@@ -527,11 +527,17 @@ pub enum Entry {
     Track(ContentHash),
     /// An entry that does not resolve: written as a `# missing:` line at its position.
     Missing { who: String, reason: MissingReason },
+    /// An entry several library tracks match: written like `Missing`, and the line names the
+    /// candidates, so the library can resolve it once they are merged.
+    Ambiguous {
+        who: String,
+        candidates: Vec<ContentHash>,
+    },
 }
 
 impl Entry {
     pub fn is_missing(&self) -> bool {
-        matches!(self, Self::Missing { .. })
+        !matches!(self, Self::Track(_))
     }
 }
 
@@ -571,7 +577,12 @@ impl<'a> Entries<'a> {
             Some((_, MatchResult::Definitive(hash, _) | MatchResult::Weak { hash, .. })) => {
                 return Entry::Track(hash.clone());
             }
-            Some((track, MatchResult::Ambiguous(..))) => (who(track), MissingReason::Ambiguous),
+            Some((track, MatchResult::Ambiguous(hashes, _))) => {
+                return Entry::Ambiguous {
+                    who: who(track),
+                    candidates: hashes.clone(),
+                };
+            }
             Some((track, MatchResult::NoMatch(_))) => (who(track), MissingReason::NotInLibrary),
             None => match self.left_out.get(&id) {
                 Some((track, skip)) => (who(track), (*skip).into()),
@@ -609,7 +620,11 @@ pub fn unresolved(name: &str, entries: &[Entry]) -> Option<UnresolvedEntries> {
         .filter_map(|entry| match entry {
             Entry::Missing { who, reason } => Some(MissingEntry {
                 who: who.clone(),
-                reason: *reason,
+                reason: reason.clone(),
+            }),
+            Entry::Ambiguous { who, .. } => Some(MissingEntry {
+                who: who.clone(),
+                reason: MissingReason::Ambiguous,
             }),
             Entry::Track(_) => None,
         })
@@ -1206,7 +1221,10 @@ mod tests {
             classified,
             [
                 missing("a - a", MissingReason::NotInLibrary),
-                missing("b - b", MissingReason::Ambiguous),
+                Entry::Ambiguous {
+                    who: "b - b".into(),
+                    candidates: vec![hash("x"), hash("y")],
+                },
                 Entry::Track(hash("sha256:c")),
                 missing("a - a", MissingReason::NotInLibrary),
                 missing("rekordbox track 99", MissingReason::Absent),

@@ -249,36 +249,55 @@ fn matches(report: &ImportReport, lines: &mut Lines) {
 
 /// Why a playlist entry does not resolve: the one wording, in a `# missing:` line and in the
 /// report. `absent` says why an entry has no track at all in the input (`Origin::absent_reason`).
-pub fn missing_reason(reason: MissingReason, absent: &str) -> String {
+pub fn missing_reason(reason: &MissingReason, absent: &str) -> String {
     match reason {
         MissingReason::NotInLibrary => "not in library".to_string(),
         MissingReason::Ambiguous => "ambiguous".to_string(),
         MissingReason::Absent => absent.to_string(),
         MissingReason::Deleted => skip_description(SkipKind::Deleted).to_string(),
         MissingReason::Purged => skip_description(SkipKind::Purged).to_string(),
+        MissingReason::Empty => "empty".to_string(),
+        MissingReason::Unreadable => "unreadable".to_string(),
+        MissingReason::Refused(kind) => format!("refused: {kind}"),
+        MissingReason::ConversionFailed => "conversion failed".to_string(),
+        MissingReason::HashMismatch => "hash mismatch".to_string(),
+        MissingReason::Unknown => "unknown".to_string(),
+    }
+}
+
+/// Where a reason sorts in a summary: the order of [`MissingReason`].
+fn reason_rank(reason: &MissingReason) -> usize {
+    match reason {
+        MissingReason::NotInLibrary => 0,
+        MissingReason::Ambiguous => 1,
+        MissingReason::Absent => 2,
+        MissingReason::Deleted => 3,
+        MissingReason::Purged => 4,
+        MissingReason::Empty => 5,
+        MissingReason::Unreadable => 6,
+        MissingReason::Refused(_) => 7,
+        MissingReason::ConversionFailed => 8,
+        MissingReason::HashMismatch => 9,
+        MissingReason::Unknown => 10,
     }
 }
 
 /// `4 of 12 entries (2 not in library, 1 ambiguous, 1 not in collection)`: how many entries of
 /// a playlist are `# missing:` lines, by reason, in the order of [`MissingReason`].
 pub fn unresolved_description(unresolved: &UnresolvedEntries) -> String {
-    let by_reason: Vec<String> = [
-        MissingReason::NotInLibrary,
-        MissingReason::Ambiguous,
-        MissingReason::Absent,
-        MissingReason::Deleted,
-        MissingReason::Purged,
-    ]
-    .into_iter()
-    .filter_map(|reason| {
-        let count = unresolved
-            .missing
-            .iter()
-            .filter(|m| m.reason == reason)
-            .count();
-        (count > 0).then(|| format!("{count} {}", missing_reason(reason, "not in collection")))
-    })
-    .collect();
+    let mut counts: Vec<(usize, String, usize)> = Vec::new();
+    for entry in &unresolved.missing {
+        let wording = missing_reason(&entry.reason, "not in collection");
+        match counts.iter_mut().find(|(_, seen, _)| *seen == wording) {
+            Some((_, _, count)) => *count += 1,
+            None => counts.push((reason_rank(&entry.reason), wording, 1)),
+        }
+    }
+    counts.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    let by_reason: Vec<String> = counts
+        .into_iter()
+        .map(|(_, wording, count)| format!("{count} {wording}"))
+        .collect();
     format!(
         "{} of {} entries ({})",
         unresolved.missing.len(),
@@ -1426,12 +1445,54 @@ mod tests {
             );
         }
         assert_eq!(
-            missing_reason(MissingReason::Absent, "file not on stick"),
+            missing_reason(&MissingReason::Absent, "file not on stick"),
             "file not on stick"
         );
         assert_eq!(
-            missing_reason(MissingReason::Purged, "x"),
+            missing_reason(&MissingReason::Purged, "x"),
             "purged on the node"
+        );
+    }
+
+    #[test]
+    fn each_broken_reason_has_its_wording() {
+        for (reason, wording) in [
+            (MissingReason::Empty, "empty"),
+            (MissingReason::Unreadable, "unreadable"),
+            (
+                MissingReason::Refused("too-large".into()),
+                "refused: too-large",
+            ),
+            (MissingReason::ConversionFailed, "conversion failed"),
+            (MissingReason::HashMismatch, "hash mismatch"),
+            (MissingReason::Unknown, "unknown"),
+        ] {
+            assert_eq!(missing_reason(&reason, "file not on stick"), wording);
+        }
+    }
+
+    #[test]
+    fn broken_reasons_are_counted_by_wording_after_the_older_ones() {
+        let unresolved = UnresolvedEntries {
+            playlist: "Set".into(),
+            total: 5,
+            resolved: 0,
+            missing: [
+                MissingReason::Refused("a".into()),
+                MissingReason::Empty,
+                MissingReason::Refused("a".into()),
+                MissingReason::Refused("b".into()),
+                MissingReason::NotInLibrary,
+            ]
+            .map(|reason| rekordbox_import_report::MissingEntry {
+                who: "X".into(),
+                reason,
+            })
+            .to_vec(),
+        };
+        assert_eq!(
+            unresolved_description(&unresolved),
+            "5 of 5 entries (1 not in library, 1 empty, 2 refused: a, 1 refused: b)"
         );
     }
 
