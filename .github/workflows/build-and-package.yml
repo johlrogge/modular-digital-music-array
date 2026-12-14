@@ -80,6 +80,11 @@ jobs:
   build-linux-cli:
     # Portable x86_64 Linux CLI: cargo-zigbuild against an old glibc, so the
     # binary uses /lib64/ld-linux-x86-64.so.2 instead of the /nix/store loader.
+    # Built on v* tag runs only, like build-macos: the tarball is used only by
+    # the release, and the `test` job already compiles the workspace on every
+    # branch push. Portability breakage (a /nix loader, a too-new glibc) shows
+    # up first on the tag run.
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
     - name: Free disk space
@@ -115,8 +120,7 @@ jobs:
     - name: Run mdma --version on the plain runner
       run: target/x86_64-unknown-linux-gnu/release/mdma --version
 
-    - name: Check the version matches the tag (tag runs only)
-      if: startsWith(github.ref, 'refs/tags/v')
+    - name: Check the version matches the tag
       env:
         TAG: ${{ github.ref_name }}
       run: |
@@ -131,17 +135,13 @@ jobs:
         docker run --rm -v "$PWD/target/x86_64-unknown-linux-gnu/release:/w:ro" \
           debian:11-slim sh -c '/w/mdma --version && /w/mdma-tui --help >/dev/null'
 
-    # The portable build and its checks above run on every push; the release
-    # tarball is packaged and uploaded on v* tag runs only (see `release`).
     - name: Package release tarball (linux x86_64)
-      if: startsWith(github.ref, 'refs/tags/v')
       run: |
         mkdir -p dist
         tar -C target/x86_64-unknown-linux-gnu/release -czf dist/mdma-linux-x86_64.tar.gz mdma mdma-tui
         tar -tzf dist/mdma-linux-x86_64.tar.gz
 
     - uses: actions/upload-artifact@v4
-      if: startsWith(github.ref, 'refs/tags/v')
       with:
         name: release-linux-x86_64
         path: dist/mdma-linux-x86_64.tar.gz
@@ -151,16 +151,67 @@ jobs:
     # vX.Y.Z). The tag push is its own workflow run, independent of the
     # master push run, so the order in which git-flow's refs arrive does not
     # matter and nothing has to detect a tag from the master run.
+    # The tag run does not run `test`: the master push run tests the same
+    # commit. Instead the first step waits for that run's `test` job and
+    # publishes only if it succeeded.
     runs-on: ubuntu-latest
-    needs: [build-macos, build-linux-cli, test]
+    needs: [build-macos, build-linux-cli]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     permissions:
-      contents: write
+      contents: write  # create the release and upload its assets
+      actions: read    # read the master run's jobs for this commit
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
       TAG: ${{ github.ref_name }}
     steps:
+    - name: Wait for master's tests on this commit
+      # Polls the master push run of this workflow for the same commit
+      # (github.sha) until its `test` job concludes. Success: publish.
+      # Failure/cancelled: fail here. No master run within NO_RUN_MINUTES, or
+      # `test` still unfinished after WAIT_MINUTES: fail; once master is
+      # green, re-run this job (RELEASING.md §9).
+      timeout-minutes: 65
+      shell: bash
+      env:
+        SHA: ${{ github.sha }}
+        WAIT_MINUTES: 60
+        NO_RUN_MINUTES: 10
+        POLL_SECONDS: 30
+      run: |
+        runs_url="repos/$GH_REPO/actions/workflows/build-and-package.yml/runs?head_sha=$SHA&branch=master&event=push&per_page=1"
+        start=$(date +%s)
+        while :; do
+          elapsed=$(( $(date +%s) - start ))
+          # A failed API call (transient error) counts as "not known yet".
+          run_id="$(gh api "$runs_url" --jq '.workflow_runs[0].id // empty' || true)"
+          if [ -z "$run_id" ]; then
+            if [ "$elapsed" -ge $(( NO_RUN_MINUTES * 60 )) ]; then
+              echo "::error::No master push run for $SHA after ${NO_RUN_MINUTES} min. Push master (git push github master), wait until its test job is green, then re-run this release job."
+              exit 1
+            fi
+            echo "No master run for $SHA yet (${elapsed}s)"
+          else
+            status=unknown conclusion=none
+            read -r status conclusion < <(gh api "repos/$GH_REPO/actions/runs/$run_id/jobs?per_page=100" \
+              --jq '[.jobs[] | select(.name == "test")][0] | "\(.status // "missing") \(.conclusion // "none")"' || true) || true
+            echo "master run $run_id, test job: status=$status conclusion=$conclusion (${elapsed}s)"
+            if [ "$status" = "completed" ]; then
+              if [ "$conclusion" = "success" ]; then
+                echo "master's tests passed for $SHA; publishing $TAG."
+                exit 0
+              fi
+              echo "::error::master's test job for $SHA concluded '$conclusion' (run https://github.com/$GH_REPO/actions/runs/$run_id). Not publishing $TAG. Fix master, or re-run its test job, then re-run this release job."
+              exit 1
+            fi
+          fi
+          if [ "$elapsed" -ge $(( WAIT_MINUTES * 60 )) ]; then
+            echo "::error::master's test job for $SHA did not finish within ${WAIT_MINUTES} min. Re-run this release job once it is green."
+            exit 1
+          fi
+          sleep "$POLL_SECONDS"
+        done
+
     - uses: actions/download-artifact@v4
       with:
         pattern: release-*
@@ -192,6 +243,9 @@ jobs:
         fi
 
   test:
+    # Skipped on v* tag runs: the master push run tests the same commit, and
+    # `release` waits for that result instead of testing it a second time.
+    if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
 
     steps:
