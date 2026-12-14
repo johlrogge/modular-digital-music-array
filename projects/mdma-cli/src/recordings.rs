@@ -6,6 +6,7 @@
 //! to the source that has the `Recordings` capability (found by that, not by its name): it starts
 //! the import on the node, which goes on without the CLI, and follows it until it ends.
 
+use crate::args::OrStdin;
 use crate::ctx::Ctx;
 use crate::import_view::{
     follow, import_command, status_lines, stopping, with_stdout, Clock, Followed, ImportCommand,
@@ -14,6 +15,7 @@ use crate::import_view::{
 use crate::library::Yes;
 use crate::output::library_error;
 use crate::recording_bin::{self, DeleteRefArg, PurgeRefArg, RestoreRefArg};
+use crate::recording_card;
 use crate::recording_export::{self, ExportArgs};
 use crate::recording_set::{self, SetArgs};
 use crate::source::{expect, recordings_call, source_with};
@@ -116,13 +118,26 @@ pub(crate) struct StatusArg(pub bool);
 #[arg(long = "stop")]
 pub(crate) struct StopArg(pub bool);
 
-/// Import only the recording that has this take among its parts (default: the whole card)
+/// Import only the recording that has this take among its parts, a file name from the card like 260302_0090 (not a hash; --list shows them), or - for names on stdin (default: the whole card)
 ///
-/// The file name of any part of the recording, with or without `.wav`: `260302_0090` or
-/// `260302_0090.wav`.
+/// A take is the file name of any part of the recording, with or without `.wav`. `mdma usb show
+/// <card>` (for example `mdma usb show DR-40X`) lists the card's recordings and their takes, and
+/// so does `--list`. `-` reads take names from stdin, one a line.
 #[derive(Debug, Clone, PartialEq, Eq, Arg)]
 #[arg(long = "take", metavar = "NAME")]
-pub(crate) struct ImportTakeArg(pub Option<TakeName>);
+pub(crate) struct ImportTakeArg(pub Option<OrStdin<TakeName>>);
+
+/// List the card's recordings and whether the library holds them, and import nothing
+///
+/// One line a recording, the take first: what `--take` accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Arg)]
+#[arg(long = "list")]
+pub(crate) struct ListArg(pub bool);
+
+/// With --list, print the card's recordings as JSON, for scripts
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Arg)]
+#[arg(long = "json")]
+pub(crate) struct ListJsonArg(pub bool);
 
 #[derive(Debug, PartialEq, Arg)]
 pub(crate) struct ImportArgs {
@@ -130,6 +145,8 @@ pub(crate) struct ImportArgs {
     take: ImportTakeArg,
     status: StatusArg,
     stop: StopArg,
+    list: ListArg,
+    json: ListJsonArg,
 }
 
 /// What the command is asked to do.
@@ -140,20 +157,58 @@ enum ImportAction {
         device: Option<DeviceRef>,
         take: Option<TakeName>,
     },
+    /// Import the recordings of the takes named on stdin, one after the other.
+    StartFromStdin {
+        device: Option<DeviceRef>,
+    },
+    /// Show what the card holds, and start nothing.
+    List {
+        device: Option<DeviceRef>,
+        json: bool,
+    },
     Status,
     Stop,
 }
 
 impl ImportArgs {
     fn action(self) -> Result<ImportAction> {
-        match (self.status.0, self.stop.0, self.device.0, self.take.0) {
+        let Self {
+            device,
+            take,
+            status,
+            stop,
+            list,
+            json,
+        } = self;
+        if list.0 {
+            if take.0.is_some() || status.0 || stop.0 {
+                return Err(eyre!(
+                    "--list cannot be used with --take, --status or --stop: it only shows what the card holds"
+                ));
+            }
+            return Ok(ImportAction::List {
+                device: device.0,
+                json: json.0,
+            });
+        }
+        if json.0 {
+            return Err(eyre!("--json goes with --list"));
+        }
+        match (status.0, stop.0, device.0, take.0) {
             (true, true, _, _) => Err(eyre!("--status and --stop cannot be used together")),
             (true, false, None, None) => Ok(ImportAction::Status),
             (false, true, None, None) => Ok(ImportAction::Stop),
             (true, false, _, _) | (false, true, _, _) => Err(eyre!(
                 "--device names the card to import and --take the recording; --status and --stop are about the import that is running"
             )),
-            (false, false, device, take) => Ok(ImportAction::Start { device, take }),
+            (false, false, device, None) => Ok(ImportAction::Start { device, take: None }),
+            (false, false, device, Some(OrStdin::Value(take))) => Ok(ImportAction::Start {
+                device,
+                take: Some(take),
+            }),
+            (false, false, device, Some(OrStdin::Stdin)) => {
+                Ok(ImportAction::StartFromStdin { device })
+            }
         }
     }
 }
@@ -259,6 +314,7 @@ fn run_import(
     sleeper: &mut dyn Sleeper,
     out: &mut dyn FnMut(Output),
 ) -> Result<Followed> {
+    // The node is resolved here, before anything reads stdin: resolving may ask the person.
     let (name, source) = source_with(ctx, Capability::Recordings, Some(IMPORT_TIMEOUT))?;
     // The hints repeat the `--node` the user gave, so that running one reaches the same node.
     let hints = import_command(ctx.node().node_flag());
@@ -266,6 +322,28 @@ fn run_import(
         lines.into_iter().for_each(|line| out(Output::Line(line)));
     };
     match action {
+        ImportAction::List { device, json } => {
+            recording_card::list(ctx, device, json)?
+                .lines()
+                .for_each(|line| out(Output::Line(line.to_string())));
+            Ok(Followed::Finished)
+        }
+        // The recordings named on stdin are imported one after the other, up to the first that
+        // does not end.
+        ImportAction::StartFromStdin { device } => {
+            let mut followed = Followed::Finished;
+            for take in recording_card::takes_from_stdin()? {
+                let one = ImportAction::Start {
+                    device: device.clone(),
+                    take: Some(take),
+                };
+                followed = run_import(ctx, one, clock, sleeper, out)?;
+                if followed != Followed::Finished {
+                    break;
+                }
+            }
+            Ok(followed)
+        }
         ImportAction::Status => {
             let status = ask_import(&source, &name, RecordingsRequest::GetImportStatus)?;
             say(status_lines(&status, &of_status(hints, &status)), out);
@@ -313,9 +391,18 @@ fn run_import(
 /// stopped.
 /// With no --device the one registered recorder's card that is attached is imported.
 /// With --take only one recording is imported: the take is the file name of any of its parts,
-/// with or without .wav, and the whole recording follows (every file a long recording was split
-/// into). The rest of the card is left for a later import without --take. A node too old to
-/// know --take refuses it; it never imports the whole card instead.
+/// with or without .wav (not a hash), and the whole recording follows (every file a long
+/// recording was split into). The rest of the card is left for a later import without --take. A
+/// node too old to know --take refuses it; it never imports the whole card instead.
+/// To find take names, `mdma usb show <card>` (for example `mdma usb show DR-40X`) lists the
+/// card's recordings and their takes; any take name from that list works, with or without .wav.
+/// --list shows the same, one line a recording with the take first, and whether the library
+/// already holds it: new, partial (some of its files), imported, or binned (in the bin, which
+/// the import leaves alone). --json prints that list for scripts. Whether the library holds a
+/// recording is told by the file names it kept from earlier imports.
+/// With `--take -` the take names are read from stdin, one a line: the first word of each line
+/// counts, so the output of --list pipes straight in. Their recordings are imported one after
+/// the other.
 /// A recording that is in the bin (moved there or purged) is left alone, with every file of it,
 /// new continuations included: the import lists such chains and the command that brings the
 /// recording back (`mdma recordings restore`).
@@ -324,7 +411,10 @@ fn run_import(
 ///
 /// ```sh
 /// mdma recordings import
+/// mdma usb show DR-40X
 /// mdma recordings import --take 260302_0090
+/// mdma recordings import --list
+/// mdma recordings import --list | grep new | mdma recordings import --take -
 /// mdma recordings import --device sda1 --take 260302_0090.wav
 /// mdma recordings import --device sda1
 /// mdma recordings import --status
@@ -726,6 +816,8 @@ mod tests {
             take: ImportTakeArg(None),
             status: StatusArg(status),
             stop: StopArg(stop),
+            list: ListArg(false),
+            json: ListJsonArg(false),
         }
     }
 
@@ -936,6 +1028,10 @@ mod tests {
         );
         assert!(text.contains("a later import without --take"), "{text}");
         assert!(
+            text.contains("mdma usb show <card>") && text.contains("mdma usb show DR-40X"),
+            "{text}"
+        );
+        assert!(
             text.contains("never imports the whole card instead"),
             "{text}"
         );
@@ -988,6 +1084,110 @@ mod tests {
                 .action()
                 .unwrap(),
             one_recording(Some("sda1"), "260302_0090")
+        );
+    }
+
+    #[test]
+    fn take_dash_reads_the_takes_from_stdin_and_names_nothing_itself() {
+        assert_eq!(
+            run_arg::<ImportTakeArg>(&["--take", "-"]),
+            Ok(ImportTakeArg(Some(OrStdin::Stdin)))
+        );
+        let from_stdin = ImportArgs {
+            take: ImportTakeArg(Some(OrStdin::Stdin)),
+            ..args(Some("sda1"), false, false)
+        };
+        assert_eq!(
+            from_stdin.action().unwrap(),
+            ImportAction::StartFromStdin {
+                device: Some("sda1".parse().unwrap())
+            }
+        );
+        // A dash with status or stop is as much a mistake as a take.
+        let mixed = ImportArgs {
+            take: ImportTakeArg(Some(OrStdin::Stdin)),
+            ..args(None, true, false)
+        };
+        assert!(failure_text(mixed.action()).contains("--take the recording"));
+    }
+
+    #[test]
+    fn list_shows_the_card_and_conflicts_with_what_imports_or_asks_about_the_import() {
+        let list = |take: Option<&str>, status, stop, json| ImportArgs {
+            take: ImportTakeArg(take.map(|take| take.parse().unwrap())),
+            list: ListArg(true),
+            json: ListJsonArg(json),
+            ..args(Some("sda1"), status, stop)
+        };
+        assert_eq!(
+            list(None, false, false, false).action().unwrap(),
+            ImportAction::List {
+                device: Some("sda1".parse().unwrap()),
+                json: false
+            }
+        );
+        assert_eq!(
+            list(None, false, false, true).action().unwrap(),
+            ImportAction::List {
+                device: Some("sda1".parse().unwrap()),
+                json: true
+            }
+        );
+        for conflicting in [
+            list(Some("260302_0090"), false, false, false),
+            list(Some("-"), false, false, false),
+            list(None, true, false, false),
+            list(None, false, true, false),
+        ] {
+            assert_eq!(
+                failure_text(conflicting.action()),
+                "--list cannot be used with --take, --status or --stop: it only shows what the card holds"
+            );
+        }
+    }
+
+    #[test]
+    fn json_goes_with_list_only() {
+        let json = ImportArgs {
+            json: ListJsonArg(true),
+            ..args(None, false, false)
+        };
+        assert_eq!(failure_text(json.action()), "--json goes with --list");
+    }
+
+    #[test]
+    fn the_list_commands_parse() {
+        for extra in [
+            &["--list"][..],
+            &["--list", "--json"],
+            &["--list", "--device", "DR-40X"],
+            &["--take", "-"],
+        ] {
+            let mut command = vec!["recordings", "import"];
+            command.extend_from_slice(extra);
+            assert_eq!(parses(&command), ["recordings", "import"], "{extra:?}");
+        }
+        assert_eq!(run_arg::<ListArg>(&["--list"]), Ok(ListArg(true)));
+        assert_eq!(run_arg::<ListArg>(&[]), Ok(ListArg(false)));
+    }
+
+    #[test]
+    fn the_help_says_how_to_find_a_take_and_that_it_is_a_file_name_not_a_hash() {
+        let text = help(&["recordings", "import", "--help"]);
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(text.contains("a file name from the card"), "{text}");
+        assert!(text.contains("not a hash"), "{text}");
+        assert!(text.contains("--list"), "{text}");
+        assert!(text.contains("--take=NAME"), "{text}");
+        assert!(
+            text.contains(
+                "mdma recordings import --list | grep new | mdma recordings import --take -"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("mdma usb show DR-40X mdma recordings import --take 260302_0090"),
+            "{text}"
         );
     }
 
