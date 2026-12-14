@@ -193,10 +193,115 @@ pub(crate) fn hash<R: Read + Seek>(
     Ok(hasher.finish()?.hash)
 }
 
+/// Hashes the samples of a [`RawPcmLayout`] as their bytes go by, in pieces of any size: the
+/// bytes of the file's data range, in order. A sample that straddles two pieces is kept
+/// (under four bytes) until the rest of it comes.
+pub(crate) struct RawPcmFeeder {
+    layout: RawPcmLayout,
+    hasher: PcmHasher,
+    /// The bytes of a sample cut by the end of the last piece.
+    carry: Vec<u8>,
+    samples: Vec<i32>,
+    fed: u64,
+}
+
+impl RawPcmFeeder {
+    pub fn new(layout: RawPcmLayout) -> Self {
+        let hasher = PcmHasher::new(layout.channels, layout.rate, layout.container.stored_bits());
+        RawPcmFeeder {
+            layout,
+            hasher,
+            carry: Vec::new(),
+            samples: Vec::new(),
+            fed: 0,
+        }
+    }
+
+    /// The part of a read of `bytes` that starts at file position `start` and lies in the
+    /// data range, fed in.
+    pub fn feed_read(&mut self, start: u64, bytes: &[u8]) {
+        let data = self.layout.data();
+        let (from, to) = (
+            data.start.max(start),
+            data.end.min(start + bytes.len() as u64),
+        );
+        if from < to {
+            self.feed(&bytes[(from - start) as usize..(to - start) as usize]);
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        self.fed += bytes.len() as u64;
+        let width = self.layout.container.get();
+        let whole = if self.carry.is_empty() {
+            bytes
+        } else {
+            // complete the cut sample from the front of the new bytes
+            let missing = (width - self.carry.len()).min(bytes.len());
+            self.carry.extend_from_slice(&bytes[..missing]);
+            if self.carry.len() < width {
+                return;
+            }
+            self.samples.clear();
+            self.layout.decode_into(&self.carry, &mut self.samples);
+            self.hasher.write_interleaved(&self.samples);
+            self.carry.clear();
+            &bytes[missing..]
+        };
+        let usable = whole.len() - whole.len() % width;
+        self.samples.clear();
+        self.layout.decode_into(&whole[..usable], &mut self.samples);
+        self.hasher.write_interleaved(&self.samples);
+        self.carry.extend_from_slice(&whole[usable..]);
+    }
+
+    /// The hash, once all the data range has been fed. `None` when what was fed is not the
+    /// whole range (the file ends early: the caller hashes it by the separate path).
+    pub fn finish(self) -> Option<Result<PcmHash, PcmHashError>> {
+        if self.fed != self.layout.data.end - self.layout.data.start {
+            return None;
+        }
+        if self.layout.frames == 0 {
+            return Some(Err(PcmHashError::no_audio()));
+        }
+        Some(self.hasher.finish().map(|digest| digest.hash))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn a_feeder_gives_the_hash_of_the_whole_in_pieces_of_any_size() {
+        let layout = RawPcmLayout::new(
+            Endian::Little,
+            EightBit::Signed,
+            ContainerBytes::Three,
+            Channels::Stereo,
+            SampleRate::new(44100).unwrap(),
+            5..5 + 6 * 40,
+        )
+        .unwrap();
+        let file: Vec<u8> = (0..300u32).map(|i| (i * 7 % 256) as u8).collect();
+        let whole = hash(&mut std::io::Cursor::new(&file), &layout).unwrap();
+        for piece in [1usize, 2, 3, 4, 5, 7, 100, 1000] {
+            let mut feeder = RawPcmFeeder::new(layout.clone());
+            for (n, part) in file.chunks(piece).enumerate() {
+                feeder.feed_read((n * piece) as u64, part);
+            }
+            assert_eq!(
+                feeder.finish().unwrap().unwrap(),
+                whole,
+                "pieces of {piece}"
+            );
+        }
+        // a file that ends before its data does is not hashed this way
+        let mut feeder = RawPcmFeeder::new(layout);
+        feeder.feed_read(0, &file[..100]);
+        assert!(feeder.finish().is_none());
+    }
 
     #[test]
     fn layout_derives_frames_and_rejects_partial_frames() {

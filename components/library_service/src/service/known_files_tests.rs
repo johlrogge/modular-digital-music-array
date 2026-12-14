@@ -127,7 +127,7 @@ fn matches(service: &LibraryService, files: Vec<FileIdentity>) -> Vec<FileMatch>
 fn known(entity: &ContentHash, by: MatchTier, state: TrackState) -> FileMatch {
     FileMatch::Known {
         entity: entity.clone(),
-        by,
+        by: by.into(),
         state,
         others: 0,
     }

@@ -225,7 +225,7 @@ pub fn a_purged_track_is_known_as_purged(setup: Setup) {
         known(&handler, &one()),
         FileMatch::Known {
             entity: one(),
-            by: MatchTier::Content,
+            by: MatchTier::Content.into(),
             state: TrackState::Purged,
             others: 0,
         }

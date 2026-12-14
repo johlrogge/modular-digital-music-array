@@ -5889,6 +5889,8 @@ dependencies = [
 name = "library-scan"
 version = "0.1.0"
 dependencies = [
+ "audio-fixtures",
+ "audio-format",
  "audio-hash",
  "inbox-utils",
  "libc",

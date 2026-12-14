@@ -3,7 +3,7 @@
 
 use crate::hash::Hashes;
 use crate::scan::ScanFile;
-use library_ipc_client::{AudioHash, CanonicalHash, ContentHash};
+use library_ipc_client::{AudioHash, CanonicalHash, ContentHash, PcmHash};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
@@ -53,6 +53,18 @@ pub enum CacheError {
 enum Keys {
     Path,
     Drive { id: FsUuid, mount: PathBuf },
+}
+
+/// Whether an entry from before the PcmHash was kept lacks one that the file would have: the
+/// file is an AIFF or a WAV (by its extension), the formats whose PcmHash is computed with
+/// the others.
+fn legacy_entry_lacks_pcm(file: &ScanFile) -> bool {
+    use audio_format::AudioFormat;
+    file.path
+        .extension()
+        .and_then(|e| e.to_str())
+        .and_then(AudioFormat::from_extension)
+        .is_some_and(|format| matches!(format, AudioFormat::Aiff | AudioFormat::Wav))
 }
 
 /// What a file is called in the cache.
@@ -115,6 +127,22 @@ struct CacheEntry {
     mtime_ns: u64,
     content: String,
     audio: Option<String>,
+    /// Absent in an entry written before the PcmHash was kept.
+    #[serde(default)]
+    pcm: CachedPcm,
+}
+
+/// What was found out of the PcmHash of a file when its hashes were computed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CachedPcm {
+    /// The entry is from before the PcmHash was kept: what it would have is not known.
+    #[default]
+    NotComputed,
+    /// It was looked for, and the file has none (not an AIFF or WAV, or one PcmHash does not
+    /// cover): asking again would find none again.
+    None,
+    Hash(String),
 }
 
 /// The hashes computed for files before, in a file chosen by the caller.
@@ -172,7 +200,19 @@ impl HashCache {
             Some(text) => Some(text.parse::<AudioHash>().ok()?),
             None => None,
         };
-        Some(Hashes { content, audio })
+        let pcm = match &entry.pcm {
+            CachedPcm::Hash(text) => Some(text.parse::<PcmHash>().ok()?),
+            CachedPcm::None => None,
+            // An entry from before the PcmHash was kept is a miss for a file that has one
+            // (AIFF, WAV): it is hashed again, which upgrades the entry.
+            CachedPcm::NotComputed if legacy_entry_lacks_pcm(file) => return None,
+            CachedPcm::NotComputed => None,
+        };
+        Some(Hashes {
+            content,
+            audio,
+            pcm,
+        })
     }
 
     /// Remember the hashes of `file`, unless there is no telling when it changes.
@@ -187,6 +227,10 @@ impl HashCache {
                 mtime_ns,
                 content: hashes.content.as_str().to_owned(),
                 audio: hashes.audio.as_ref().map(|a| a.as_str().to_owned()),
+                pcm: match &hashes.pcm {
+                    Some(pcm) => CachedPcm::Hash(pcm.as_str().to_owned()),
+                    None => CachedPcm::None,
+                },
             },
         );
         self.changed = true;
@@ -337,6 +381,67 @@ mod tests {
         cache.put(&file, &bare);
         cache.save().unwrap();
         assert_eq!(cache_in(dir.path()).get(&file), Some(bare));
+    }
+
+    #[test]
+    fn a_computed_pcm_hash_or_the_lack_of_one_is_a_hit_whatever_the_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let without = Hashes {
+            pcm: None,
+            ..hashes(1)
+        };
+        let files: Vec<ScanFile> = ["a.aiff", "b.WAV", "c.flac", "d.mp3"]
+            .iter()
+            .map(|name| scan_file(dir.path(), name, b"abc"))
+            .collect();
+        let mut cache = cache_in(dir.path());
+        for file in &files {
+            cache.put(file, &without);
+        }
+        cache.save().unwrap();
+        let cache = cache_in(dir.path());
+        for file in &files {
+            assert_eq!(cache.get(file), Some(without.clone()), "{:?}", file.name);
+        }
+        // and a hash survives a save and a load
+        let mut cache = cache_in(dir.path());
+        cache.put(&files[0], &hashes(2));
+        cache.save().unwrap();
+        assert_eq!(cache_in(dir.path()).get(&files[0]), Some(hashes(2)));
+    }
+
+    #[test]
+    fn an_entry_from_before_the_pcm_hash_was_kept_is_a_miss_for_an_aiff_or_wav_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let files: Vec<ScanFile> = ["a.aiff", "b.WAV", "c.flac", "d.mp3"]
+            .iter()
+            .map(|name| scan_file(dir.path(), name, b"abc"))
+            .collect();
+        let mut cache = cache_in(dir.path());
+        for file in &files {
+            cache.put(file, &hashes(1));
+        }
+        cache.save().unwrap();
+        // the entries as they were written before: no `pcm` at all
+        let text = std::fs::read_to_string(cache_path(dir.path())).unwrap();
+        let pcm = hashes(1).pcm.unwrap();
+        let old = text.replace(&format!(",\"pcm\":{{\"hash\":\"{}\"}}", pcm.as_str()), "");
+        assert_ne!(old, text);
+        std::fs::write(cache_path(dir.path()), old).unwrap();
+
+        let mut cache = cache_in(dir.path());
+        let got: Vec<Option<Hashes>> = files.iter().map(|f| cache.get(f)).collect();
+        let old_hashes = Hashes {
+            pcm: None,
+            ..hashes(1)
+        };
+        assert_eq!(
+            got,
+            vec![None, None, Some(old_hashes.clone()), Some(old_hashes)]
+        );
+        // hashed again, the entry is upgraded
+        cache.put(&files[0], &hashes(1));
+        assert_eq!(cache.get(&files[0]), Some(hashes(1)));
     }
 
     #[test]

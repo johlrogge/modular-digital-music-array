@@ -9,7 +9,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::Path;
 
-use music_primitives::{AudioHash, CanonicalHash};
+use music_primitives::{AudioHash, CanonicalHash, PcmHash};
 use sha2::{Digest, Sha256};
 
 pub use pcm::{
@@ -144,8 +144,43 @@ pub fn hashes(path: &Path) -> std::io::Result<(CanonicalHash, Result<AudioHash, 
 /// An error of the audio hash (no known container, no audio) is the second answer: the
 /// ContentHash is still computed. An error reading the bytes is the first.
 pub fn hashes_reader<R: Read + Seek>(
-    mut r: R,
+    r: R,
 ) -> std::io::Result<(CanonicalHash, Result<AudioHash, AudioHashError>)> {
+    hash_pass(r, false).map(|h| (h.content, h.audio))
+}
+
+/// Every hash a file has in one read: see [`file_hashes_reader`].
+#[derive(Debug)]
+pub struct FileHashes {
+    pub content: CanonicalHash,
+    pub audio: Result<AudioHash, AudioHashError>,
+    /// The PcmHash of a WAV or an AIFF; `None` when it was not tried (any other container:
+    /// a FLAC would need a decoder, which this is not).
+    pub pcm: Option<Result<PcmHash, PcmHashError>>,
+}
+
+/// [`hashes_reader`] and, for a WAV or an AIFF, the PcmHash too, from the same single pass
+/// (the samples are raw bytes in the file, so no decoder is needed and the result is what
+/// [`pcm_hash_reader`] gives). The PcmHash layout is read from the headers first (seeks
+/// only); a file that ends before its sample data does takes the separate path.
+pub fn file_hashes_reader<R: Read + Seek>(r: R) -> std::io::Result<FileHashes> {
+    hash_pass(r, true)
+}
+
+fn hash_pass<R: Read + Seek>(mut r: R, with_pcm: bool) -> std::io::Result<FileHashes> {
+    let pcm_layout = if with_pcm {
+        let file_len = r.seek(SeekFrom::End(0))?;
+        match sniff::sniff(&mut r, file_len) {
+            Ok(container) => pcm::raw_layout(&mut r, container, file_len),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    let mut feeder = match &pcm_layout {
+        Some(Ok(layout)) => Some(pcm::RawPcmFeeder::new(layout.clone())),
+        _ => None,
+    };
     let layout = payload(&mut r);
     r.seek(SeekFrom::Start(0))?;
     let in_order = |ranges: &[Range<u64>], len: u64| {
@@ -190,9 +225,25 @@ pub fn hashes_reader<R: Read + Seek>(
                 hasher.bytes(&buf[(from - chunk.start) as usize..(to - chunk.start) as usize]);
             }
         }
+        if let Some(feeder) = feeder.as_mut() {
+            feeder.feed_read(position, &buf[..n]);
+        }
         position += n as u64;
     }
     let content = CanonicalHash::from_sha256(content.finalize().into());
+
+    let pcm = match (pcm_layout, feeder) {
+        (None, _) => None,
+        (Some(Err(e)), _) => Some(Err(e)),
+        (Some(Ok(layout)), feeder) => Some(match feeder.and_then(pcm::RawPcmFeeder::finish) {
+            Some(done) => done,
+            None => {
+                // the file ends before its sample data does: the separate path says how
+                r.seek(SeekFrom::Start(0))?;
+                pcm::raw_hash(&mut r, &layout)
+            }
+        }),
+    };
 
     let audio = match (layout, audio) {
         (Err(e), _) => Err(e),
@@ -211,7 +262,11 @@ pub fn hashes_reader<R: Read + Seek>(
             hash_ranges(&mut r, container, &ranges)
         }
     };
-    Ok((content, audio))
+    Ok(FileHashes {
+        content,
+        audio,
+        pcm,
+    })
 }
 
 fn hash_ranges<R: Read + Seek>(
@@ -397,6 +452,205 @@ mod tests {
         ] {
             assert_one_pass_equals_two(&bytes);
         }
+    }
+
+    #[test]
+    fn a_sample_and_a_frame_cut_by_the_buffer_boundary_are_hashed_whole() {
+        use audio_fixtures::testkit::{AiffBuilder, WavBuilder};
+        // 24-bit stereo: 3-byte samples in 6-byte frames, over 1 MiB, and the data starting
+        // at every alignment a few chunk sizes give, so the 1 MiB read ends inside a sample
+        // for some
+        let mut cut = 0;
+        for k in 0..4usize {
+            let junk = vec![0u8; 2 * k];
+            let wav = WavBuilder::new()
+                .bits(24)
+                .frames(200_000)
+                .leading_chunk(b"JUNK", junk.clone())
+                .build();
+            let aiff = AiffBuilder::new()
+                .bits(24)
+                .frames(200_000)
+                .chunk(b"JUNK", junk)
+                .build();
+            for bytes in [wav, aiff] {
+                assert!(bytes.len() > 1 << 20);
+                let got = file_hashes_reader(Cursor::new(&bytes)).unwrap();
+                let want = pcm_hash_reader(Cursor::new(&bytes)).unwrap();
+                assert_eq!(got.pcm.unwrap().unwrap(), want, "k={k}");
+                let layout_start = bytes.len() - 200_000 * 6;
+                cut += usize::from((1usize << 20).saturating_sub(layout_start) % 3 != 0);
+            }
+        }
+        assert!(cut > 0, "no case had the boundary inside a sample");
+    }
+
+    #[test]
+    fn a_truncated_wav_gives_the_pcm_error_of_the_separate_path() {
+        use audio_fixtures::testkit::WavBuilder;
+        let mut bytes = WavBuilder::new().frames(1000).build();
+        bytes.truncate(bytes.len() - 100);
+        let got = file_hashes_reader(Cursor::new(&bytes)).unwrap();
+        let want = pcm_hash_reader(Cursor::new(&bytes));
+        assert_eq!(
+            got.pcm.unwrap().is_ok(),
+            want.is_ok(),
+            "same verdict as the separate path"
+        );
+        assert!(want.is_err());
+    }
+
+    fn pcm_of(bytes: &[u8]) -> Option<Result<PcmHash, PcmHashError>> {
+        let got = file_hashes_reader(Cursor::new(bytes)).unwrap();
+        assert_eq!(got.content, content_hash_reader(bytes).unwrap());
+        got.pcm
+    }
+
+    #[test]
+    fn file_hashes_leave_the_pcm_untried_for_other_containers_and_non_audio() {
+        assert!(pcm_of(&flac(&[streaminfo()], &payload())).is_none());
+        assert!(pcm_of(&mp3_frames(3)).is_none());
+        assert!(pcm_of(b"not audio at all").is_none());
+        assert!(pcm_of(&[]).is_none());
+        // without the PcmHash asked for, it is never tried
+        let wav = riff(&[fmt_chunk(1), chunk(b"data", &payload())]);
+        assert!(hash_pass(Cursor::new(&wav), false).unwrap().pcm.is_none());
+    }
+
+    #[test]
+    fn file_hashes_give_the_pcm_error_of_the_separate_path_for_unusable_layouts() {
+        use audio_fixtures::testkit::{AiffBuilder, WavBuilder};
+        let same_error = |bytes: &[u8]| {
+            let got = pcm_of(bytes).unwrap().unwrap_err();
+            let want = pcm_hash_reader(Cursor::new(bytes)).unwrap_err();
+            assert_eq!(got.to_string(), want.to_string());
+            got
+        };
+        // outside the scope: three channels
+        assert!(matches!(
+            same_error(&WavBuilder::new().channels(3).frames(10).build()),
+            PcmHashError::Unsupported(Unsupported::MoreThanTwoChannels)
+        ));
+        // AIFF-C float
+        let float = AiffBuilder::new()
+            .aifc(audio_fixtures::testkit::Codec::Fl32)
+            .frames(10)
+            .build();
+        assert!(matches!(
+            same_error(&float),
+            PcmHashError::Unsupported(Unsupported::CompressedAiffC)
+        ));
+        // a layout that does not parse: no sample chunk
+        let mut no_ssnd = b"FORM\0\0\0\x04AIFF".to_vec();
+        no_ssnd.extend([0u8; 64]);
+        same_error(&no_ssnd);
+        // the AudioHash is still answered
+        let got = file_hashes_reader(Cursor::new(
+            WavBuilder::new().channels(3).frames(10).build(),
+        ))
+        .unwrap();
+        assert!(got.audio.is_ok());
+    }
+
+    #[test]
+    fn file_hashes_of_empty_sample_data_are_no_audio() {
+        use audio_fixtures::testkit::{AiffBuilder, WavBuilder};
+        for bytes in [
+            WavBuilder::new().frames(0).build(),
+            AiffBuilder::new().frames(0).build(),
+        ] {
+            assert!(matches!(
+                pcm_of(&bytes),
+                Some(Err(PcmHashError::Container(AudioHashError::NoAudio)))
+            ));
+            let got = file_hashes_reader(Cursor::new(&bytes)).unwrap();
+            assert!(matches!(got.audio, Err(AudioHashError::NoAudio)));
+        }
+    }
+
+    /// Says it is `bytes.len()` long when seeked, but reads end at `cut`.
+    struct EndsEarly {
+        inner: Cursor<Vec<u8>>,
+        cut: u64,
+    }
+
+    impl Read for EndsEarly {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let left = self.cut.saturating_sub(self.inner.position()) as usize;
+            let n = buf.len().min(left);
+            self.inner.read(&mut buf[..n])
+        }
+    }
+
+    impl Seek for EndsEarly {
+        fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(to)
+        }
+    }
+
+    #[test]
+    fn a_file_that_ends_before_its_data_does_takes_the_separate_path() {
+        use audio_fixtures::testkit::{AiffBuilder, WavBuilder};
+        for bytes in [
+            WavBuilder::new().frames(1000).build(),
+            AiffBuilder::new().frames(1000).build(),
+        ] {
+            let cut = bytes.len() as u64 - 100;
+            let got = file_hashes_reader(EndsEarly {
+                inner: Cursor::new(bytes),
+                cut,
+            })
+            .unwrap();
+            // the separate path reads to the end of the data and finds it missing
+            assert!(matches!(
+                got.pcm,
+                Some(Err(PcmHashError::Container(AudioHashError::Io(_))))
+            ));
+        }
+    }
+
+    #[test]
+    fn file_hashes_retry_an_interrupted_read_and_fail_on_a_broken_one() {
+        use audio_fixtures::testkit::WavBuilder;
+        struct Flaky {
+            inner: Cursor<Vec<u8>>,
+            interrupt: bool,
+            break_after: Option<u64>,
+        }
+        impl Read for Flaky {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.interrupt && self.inner.position() == 0 {
+                    self.interrupt = false;
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                if self
+                    .break_after
+                    .is_some_and(|at| self.inner.position() >= at)
+                {
+                    return Err(std::io::Error::other("gone"));
+                }
+                let n = buf.len().min(7);
+                self.inner.read(&mut buf[..n])
+            }
+        }
+        impl Seek for Flaky {
+            fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+                self.inner.seek(to)
+            }
+        }
+        let bytes = WavBuilder::new().frames(100).build();
+        let flaky = |interrupt, break_after| Flaky {
+            inner: Cursor::new(bytes.clone()),
+            interrupt,
+            break_after,
+        };
+        let got = file_hashes_reader(flaky(true, None)).unwrap();
+        assert_eq!(got.content, content_hash_reader(&bytes[..]).unwrap());
+        assert_eq!(
+            got.pcm.unwrap().unwrap(),
+            pcm_hash_reader(Cursor::new(&bytes)).unwrap()
+        );
+        assert!(file_hashes_reader(flaky(false, Some(50))).is_err());
     }
 
     #[test]
