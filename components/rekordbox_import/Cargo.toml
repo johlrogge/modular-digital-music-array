@@ -23,6 +23,8 @@ rekordbox-roundtrip = { workspace = true }
 rekordbox-xml = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# MDMA's read-only file access to a mounted stick, confined to its root.
+stick-files = { workspace = true }
 thiserror = { workspace = true }
 track-formatter = { workspace = true }
 track-matcher = { workspace = true }
@@ -45,4 +47,5 @@ nng-transport = { workspace = true, features = ["test-support"] }
 pretty_assertions = { workspace = true }
 rstest = { workspace = true }
 serde_json = { workspace = true }
-tempfile = { workspace = true }
+# `StickFiles::with_files` for the one test of reading a stick through its files.
+stick-files = { workspace = true, features = ["test-support"] }

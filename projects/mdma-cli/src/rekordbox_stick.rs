@@ -3,7 +3,7 @@
 //! lists, ask the node's `KnownFiles`). Reading and resolving the stick are
 //! `rekordbox_import::stick`'s.
 //!
-//! The stick is only ever opened read-only: files are opened with `File::open` and read, and
+//! The stick is only ever read through `stick-files` (read-only, confined to the stick), and
 //! the hash cache is the OS cache's, never a file on the stick.
 
 use std::collections::{HashMap, HashSet};
@@ -16,7 +16,8 @@ use hicli::Arg;
 use library_scan::{scan_single_file, Outcome, ScanFile};
 use mdma_client::LibraryBackend;
 use pioneer_import::StickTrack;
-use rekordbox_import::stick::{states_of, FileState, StickRoot, EXPORT_PDB};
+use rekordbox_import::stick::{states_of, stick_path, FileState, EXPORT_PDB};
+use stick_files::StickFiles;
 
 use crate::upload_plan::{plan_files, require_known_files};
 
@@ -80,7 +81,7 @@ impl FromStr for ImportPath {
 /// metadata ladder.
 pub(crate) fn identify(
     library: &LibraryBackend,
-    root: &StickRoot,
+    stick: &StickFiles,
     tracks: &[StickTrack],
     cache_file: Option<PathBuf>,
     err: &mut dyn Write,
@@ -95,7 +96,7 @@ pub(crate) fn identify(
         if !seen.insert(stick_path) {
             continue;
         }
-        match scanned(root, stick_path) {
+        match scanned(stick, stick_path) {
             Ok(mut file) => {
                 // Called by its stick path: unique, and what the plan is keyed by.
                 file.name = stick_path.clone();
@@ -120,11 +121,14 @@ pub(crate) fn identify(
     Ok(states_of(&planned))
 }
 
-/// The audio file at `stick_path` below `root`, as the walk of an upload would find it.
-fn scanned(root: &StickRoot, stick_path: &str) -> Result<ScanFile, String> {
-    let path = root
-        .file(stick_path)
-        .filter(|path| path.is_file())
+/// The audio file at `pdb_path` on `stick`, as the walk of an upload would find it.
+///
+/// The shared scan hashes by file-system path, so the file is named below the stick's root
+/// once `stick` has confirmed it is a file on the stick (links that lead out are refused).
+fn scanned(stick: &StickFiles, pdb_path: &str) -> Result<ScanFile, String> {
+    let path = stick_path(pdb_path)
+        .filter(|path| stick.exists(path))
+        .map(|path| stick.root().join(path.as_path()))
         .ok_or_else(|| "the file is not on the stick".to_string())?;
     let scan = scan_single_file(&path).map_err(|e| e.to_string())?;
     let left_out = scan
