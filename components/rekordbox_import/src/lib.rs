@@ -32,14 +32,14 @@ pub mod test_support;
 pub mod words;
 
 pub use apply::{
-    apply_import, apply_resolved, import_collection, match_tracks, no_progress, playlist_lines,
-    with_metadata_matcher, Collection, ImportOptions, ImportRun, Phase, Progress,
+    apply_import, import_collection, match_tracks, no_progress, plan_resolved, playlist_lines,
+    with_metadata_matcher, Collection, ImportOptions, ImportRun, Phase, PlanOptions, Progress,
 };
 pub use energy::{Bases, EnergyReport, EnergySync};
 pub use enrich::{apply_entity, EnrichReport};
 pub use origin::Origin;
 pub use precision::ImportInput;
-pub use report::Entry as PlaylistEntry;
+pub use report::{track_ref, Entry as PlaylistEntry};
 pub use selection::{resolve_playlist_names, NameError};
 
 use std::path::PathBuf;
