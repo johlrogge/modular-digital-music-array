@@ -1100,6 +1100,257 @@ mod tests {
         );
     }
 
+    fn round_trips<T>(value: &T)
+    where
+        T: Serialize + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug,
+    {
+        let json = serde_json::to_string(value).expect("serializes");
+        let back: T = serde_json::from_str(&json).expect("deserializes");
+        assert_eq!(&back, value, "{json}");
+    }
+
+    #[test]
+    fn every_section_has_a_snake_case_name_a_tally_and_a_selection_rule() {
+        let sections = [
+            (Section::Bpm, "bpm"),
+            (Section::Key, "key"),
+            (Section::BeatGrid, "beat_grid"),
+            (Section::Cue, "cue"),
+            (Section::Energy, "energy"),
+            (Section::Metadata, "metadata"),
+        ];
+        let mut tallies = FactTallies::default();
+        for (section, name) in sections {
+            assert_eq!(
+                serde_json::to_string(&section).unwrap(),
+                format!("\"{name}\"")
+            );
+            round_trips(&section);
+            match section {
+                Section::Energy => assert!(tallies.tally_mut(section).is_none()),
+                _ => tallies.tally_mut(section).expect("has a tally").applied += 1,
+            }
+        }
+        assert_eq!(tallies.applied(), 5);
+        assert_eq!(tallies.bpm.applied, 1);
+        assert_eq!(tallies.key.applied, 1);
+        assert_eq!(tallies.beat_grid.applied, 1);
+        assert_eq!(tallies.cues.applied, 1);
+        assert_eq!(tallies.metadata.applied, 1);
+    }
+
+    #[test]
+    fn every_kind_has_its_section_and_report_name() {
+        let kinds = [
+            (FactKind::Bpm, Section::Bpm, "BPM"),
+            (FactKind::Key, Section::Key, "Key"),
+            (FactKind::BeatGrid, Section::BeatGrid, "BeatGrid"),
+            (FactKind::Cue, Section::Cue, "MemoryCue"),
+            (FactKind::Energy, Section::Energy, "Energy"),
+            (
+                FactKind::Metadata(MetadataField::Isrc),
+                Section::Metadata,
+                "ISRC",
+            ),
+        ];
+        for (kind, section, name) in kinds {
+            assert_eq!(kind.section(), section);
+            assert_eq!(kind.name(), name);
+            assert_eq!(FactKind::from_wire(kind.wire()), kind);
+        }
+    }
+
+    #[test]
+    fn every_metadata_field_has_a_distinct_wire_and_report_name() {
+        let mut wires = std::collections::HashSet::new();
+        let mut names = std::collections::HashSet::new();
+        for field in MetadataField::ALL {
+            assert!(wires.insert(field.wire()), "{field:?}");
+            assert!(names.insert(field.name()), "{field:?}");
+            assert_eq!(FactKind::from_wire(field.wire()), FactKind::Metadata(field));
+        }
+        assert_eq!(MetadataField::Unknown.wire(), "unknown");
+        assert_eq!(MetadataField::Unknown.name(), "a newer field");
+        assert_eq!(
+            FactKind::from_wire("unknown"),
+            FactKind::Metadata(MetadataField::Unknown)
+        );
+        assert_eq!(MetadataField::AlbumArtist.wire(), "album_artist");
+        assert_eq!(MetadataField::AlbumArtist.name(), "Album artist");
+    }
+
+    #[test]
+    fn a_kind_that_is_not_a_string_does_not_deserialize() {
+        for json in ["1", "null", "true", "[]", "{}"] {
+            assert!(serde_json::from_str::<FactKind>(json).is_err(), "{json}");
+        }
+    }
+
+    #[test]
+    fn a_kind_with_an_escape_in_its_name_still_reads() {
+        // An owned (not borrowed) string: the escape forces a copy.
+        assert_eq!(
+            serde_json::from_str::<FactKind>(r#""bpm""#).unwrap(),
+            FactKind::Bpm
+        );
+    }
+
+    #[test]
+    fn a_value_change_writes_why_only_when_it_has_one() {
+        let mut change = Change::Value {
+            track: t("A"),
+            entity: "sha256:aa".into(),
+            kind: FactKind::Key,
+            action: ChangeAction::Write,
+            old: None,
+            new: Some("8A".into()),
+            why: None,
+        };
+        let json = serde_json::to_string(&change).unwrap();
+        assert!(!json.contains("why"), "{json}");
+        round_trips(&change);
+        if let Change::Value { why, .. } = &mut change {
+            *why = Some(ChangeWhy::CopiesDisagree { copies: 3 });
+        }
+        let json = serde_json::to_string(&change).unwrap();
+        assert!(json.contains(r#""why":{"kind":"copies_disagree","copies":3}"#));
+        round_trips(&change);
+    }
+
+    #[test]
+    fn a_change_names_its_track_action_and_kind() {
+        let grid = Change::Grid {
+            track: t("G"),
+            entity: "sha256:aa".into(),
+            action: ChangeAction::Retract,
+            old: None,
+            new: None,
+            via: None,
+            why: ChangeWhy::VariableTempo,
+        };
+        assert_eq!(grid.track().who, "G");
+        assert_eq!(grid.action(), ChangeAction::Retract);
+        assert_eq!(grid.kind(), FactKind::BeatGrid);
+        let value = Change::Value {
+            track: t("V"),
+            entity: "sha256:aa".into(),
+            kind: FactKind::Cue,
+            action: ChangeAction::KeptMdma,
+            old: None,
+            new: None,
+            why: None,
+        };
+        assert_eq!(value.track().who, "V");
+        assert_eq!(value.action(), ChangeAction::KeptMdma);
+        assert_eq!(value.kind(), FactKind::Cue);
+    }
+
+    #[test]
+    fn every_action_and_reason_round_trips() {
+        for action in [
+            ChangeAction::Write,
+            ChangeAction::Retract,
+            ChangeAction::RetractIfImported,
+            ChangeAction::KeptMdma,
+            ChangeAction::Conflict,
+        ] {
+            round_trips(&action);
+        }
+        for why in [
+            ChangeWhy::NoGrid,
+            ChangeWhy::EditedInRekordbox,
+            ChangeWhy::SourceOfTruth,
+            ChangeWhy::EditedInBoth,
+            ChangeWhy::EditedInMdma,
+            ChangeWhy::VariableTempo,
+            ChangeWhy::CopiesDisagree { copies: 2 },
+        ] {
+            round_trips(&why);
+        }
+        for reason in [
+            MissingReason::NotInLibrary,
+            MissingReason::Ambiguous,
+            MissingReason::Absent,
+            MissingReason::Deleted,
+            MissingReason::Purged,
+        ] {
+            round_trips(&reason);
+        }
+        assert_eq!(
+            MissingReason::from(SkipKind::Deleted),
+            MissingReason::Deleted
+        );
+        assert_eq!(MissingReason::from(SkipKind::Purged), MissingReason::Purged);
+        round_trips(&SkipKind::Deleted);
+        round_trips(&SkipKind::Purged);
+        for orphaned in [Orphaned::All, Orphaned::None, Orphaned::Only(vec![1])] {
+            round_trips(&orphaned);
+        }
+    }
+
+    #[test]
+    fn every_problem_and_warning_round_trips() {
+        let problems = [
+            Problem::Unmatched { track: t("A") },
+            Problem::Ambiguous {
+                track: t("A"),
+                candidates: vec!["sha256:aa".into()],
+            },
+            Problem::Weak {
+                track: t("A"),
+                reason: "r".into(),
+                library: "sha256:aa".into(),
+            },
+            Problem::Shared {
+                track: t("A"),
+                reason: "r".into(),
+                library: "sha256:aa".into(),
+            },
+            Problem::GridConflict { track: t("A") },
+            Problem::VariableTempo {
+                track: t("A"),
+                reason: "r".into(),
+            },
+        ];
+        for problem in &problems {
+            round_trips(problem);
+        }
+        let kinds = [
+            WarningKind::StickRead { text: "x".into() },
+            WarningKind::PlaylistNameChanged { note: "x".into() },
+            WarningKind::PlaylistWriteFailed {
+                playlist: "p".into(),
+                error: "e".into(),
+            },
+            WarningKind::FactWriteFailed {
+                fact: FactKind::Metadata(MetadataField::Title),
+                error: "e".into(),
+            },
+            WarningKind::FactRetractFailed {
+                fact: FactKind::Bpm,
+                error: "e".into(),
+                before_write: true,
+            },
+            WarningKind::BpmUnusable {
+                bpm: "0".into(),
+                error: "e".into(),
+            },
+            WarningKind::KeyNotUnderstood { key: "H#".into() },
+            WarningKind::EnergyReadFailed { error: "e".into() },
+            WarningKind::FactReadFailed {
+                section: Section::Metadata,
+                error: "e".into(),
+            },
+            WarningKind::EnergyWriteFailed { error: "e".into() },
+        ];
+        for kind in kinds {
+            round_trips(&Warning {
+                track: Some(t("A")),
+                kind,
+            });
+        }
+    }
+
     #[test]
     fn an_empty_report_round_trips_too() {
         let report = ImportReport::default();
