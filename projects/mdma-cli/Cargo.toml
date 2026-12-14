@@ -36,7 +36,7 @@ library-ipc-client = { path = "../../components/library_ipc_client" }
 library-scan = { workspace = true }
 library-search = { path = "../../components/library_search" }
 source-protocol = { path = "../../components/source_protocol" }
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 gateway-client = { workspace = true }
 rekordbox-import = { workspace = true }
 rekordbox-import-report = { workspace = true }
