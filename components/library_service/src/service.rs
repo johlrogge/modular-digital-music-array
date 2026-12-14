@@ -2131,6 +2131,15 @@ impl LibraryService {
                 Err(e) => LibraryResponse::Error(e),
             },
 
+            LibraryRequest::GetServiceFacts {
+                hash,
+                namespace,
+                layer,
+            } => match self.get_service_facts(&hash, &namespace, layer) {
+                Ok((hash, facts)) => LibraryResponse::ServiceFacts { hash, facts },
+                Err(e) => LibraryResponse::Error(e),
+            },
+
             LibraryRequest::Search { query } => {
                 let results = self.search_tracks(&query);
                 LibraryResponse::SearchResults(results)
@@ -3673,13 +3682,7 @@ impl LibraryService {
         hash: &ContentHash,
         layer: LayerName,
     ) -> Result<(ContentHash, Vec<(String, String)>), ProtocolError> {
-        let full_hash = self.key_in(layer, hash)?;
-
-        let lines = self
-            .acid_client
-            .log(&log_of(layer))
-            .read_entity(full_hash.as_str())
-            .map_err(|e| layer_error(layer, e))?;
+        let (full_hash, lines) = self.entity_lines(hash, layer)?;
 
         let facts = entity_facts(lines.iter().map(String::as_str), &full_hash);
 
@@ -3690,6 +3693,36 @@ impl LibraryService {
         } else {
             Ok((full_hash, facts))
         }
+    }
+
+    /// The live service facts of `namespace` about `hash` in `layer`: liveness only, the
+    /// values are never read (ADR-035). The key is resolved as `get_facts` does.
+    fn get_service_facts(
+        &self,
+        hash: &ContentHash,
+        namespace: &str,
+        layer: LayerName,
+    ) -> Result<(ContentHash, library_ipc_protocol::ServiceFactList), ProtocolError> {
+        let (full_hash, lines) = self.entity_lines(hash, layer)?;
+        let facts =
+            library_projection::current_service_facts(namespace, lines.iter().map(String::as_str));
+        Ok((full_hash, facts))
+    }
+
+    /// The key `hash` has in `layer` and that entity's raw fact lines in the layer's log:
+    /// what every read of an entity's facts starts from.
+    fn entity_lines(
+        &self,
+        hash: &ContentHash,
+        layer: LayerName,
+    ) -> Result<(ContentHash, Vec<String>), ProtocolError> {
+        let full_hash = self.key_in(layer, hash)?;
+        let lines = self
+            .acid_client
+            .log(&log_of(layer))
+            .read_entity(full_hash.as_str())
+            .map_err(|e| layer_error(layer, e))?;
+        Ok((full_hash, lines))
     }
 
     /// Catch the projection up with the ACID stream, which records the new plays and
@@ -7263,6 +7296,43 @@ mod tests {
         assert!(
             matches!(again, LibraryResponse::NothingToRetract),
             "{again:?}"
+        );
+    }
+
+    /// `GetServiceFacts` on the owned layer answers the dotted service kinds written
+    /// there: the latest value of each key, a retracted one gone.
+    #[test]
+    fn get_service_facts_answers_the_dotted_kinds_of_the_owned_layer() {
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let hash = ContentHash::new("sha256:service_kind_owned");
+        seed_track(&service, &hash, "Owned");
+        for json in [
+            r#"{"t":"rekordbox.composer","v":"A"}"#,
+            r#"{"t":"rekordbox.remixer","v":"R"}"#,
+            r#"{"t":"rekordbox.composer","v":"B"}"#,
+            r#"{"t":"other.thing","v":1}"#,
+        ] {
+            let resp = write_open(&service, &hash, json);
+            assert!(matches!(resp, LibraryResponse::FactWritten), "{resp:?}");
+        }
+        let resp = retract_open(&service, &hash, r#"{"t":"rekordbox.remixer","v":"R"}"#);
+        assert!(matches!(resp, LibraryResponse::FactRetracted), "{resp:?}");
+
+        let response = service.handle_request(LibraryRequest::GetServiceFacts {
+            hash: hash.clone(),
+            namespace: "rekordbox".to_string(),
+            layer: LayerName::Library,
+        });
+        let LibraryResponse::ServiceFacts { facts, .. } = response else {
+            panic!("expected ServiceFacts, got {response:?}");
+        };
+        let shown: Vec<(String, serde_json::Value)> = facts
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.into_json()))
+            .collect();
+        assert_eq!(
+            shown,
+            vec![("rekordbox.composer".to_string(), serde_json::json!("B"))]
         );
     }
 

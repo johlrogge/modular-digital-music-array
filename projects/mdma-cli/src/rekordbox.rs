@@ -388,48 +388,58 @@ impl ExportedAudio {
 /// in one place so the exports agree.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ExportTags {
-    /// `Year`, else `RecordingYear`, as the fact has it.
-    pub(crate) year: Option<String>,
+    /// `Year`, else `RecordingYear`; a year that is no `u16` is none.
+    pub(crate) year: Option<u16>,
     pub(crate) label: Option<String>,
     pub(crate) comment: Option<String>,
     /// `MainGenre`, else `FullGenre`, else what the node projects.
     pub(crate) genre: Option<String>,
 }
 
-impl ExportTags {
-    /// The year as a number: the first four characters of the fact (`2019-05-02` is 2019).
-    pub(crate) fn year_number(&self) -> Option<u16> {
-        self.year.as_deref()?.trim().get(..4)?.parse().ok()
+/// The tags of `track` for export, from what the node projects (the single fold, never raw
+/// fact history): `Year` else `RecordingYear`; `MainGenre` else `FullGenre`.
+pub(crate) fn export_tags(track: &TrackInfo) -> ExportTags {
+    ExportTags {
+        year: track
+            .year
+            .or(track.recording_year)
+            .and_then(|y| u16::try_from(y).ok()),
+        label: track.label.clone(),
+        comment: track.comment.clone(),
+        genre: track.genre.clone().or_else(|| track.full_genre.clone()),
     }
 }
 
-/// Whether `text` is a JSON object or array.
-fn is_json_structure(text: &str) -> bool {
-    matches!(
-        serde_json::from_str::<serde_json::Value>(text),
-        Ok(serde_json::Value::Object(_) | serde_json::Value::Array(_))
-    )
+/// The first release whose node projects the tag fields of `TrackInfo` (year, comment,
+/// ISRC, ...) that [`export_tags`] reads. A node older than this leaves them out, so an
+/// export from it would silently write no year or comment. Set to the release that ships
+/// the fields; bump it only if that release moves.
+pub(crate) const TAGS_PROJECTED_SINCE: &str = "0.61.0";
+
+/// The warning for a node of `node_version` that predates the projected tag fields; none
+/// when it has them or its version cannot be read.
+pub(crate) fn old_node_warning(node_version: &str) -> Option<String> {
+    let node: mdma_client::Version = node_version.parse().ok()?;
+    let since: mdma_client::Version = TAGS_PROJECTED_SINCE
+        .parse()
+        .expect("the constant is a release version");
+    (node < since).then(|| {
+        format!(
+            "warning: the node runs {node} and does not send year, comment or genre tags \
+             (from {since}); the export writes them empty. Update the node."
+        )
+    })
 }
 
-/// The tags of `track` for export, from its `facts` (display name and value pairs), falling
-/// back to what the node projects for genre and label.
-///
-/// A value that parses as a JSON object or array is not a tag: it is a fact of a newer
-/// build, listed as its compact JSON (ADR-053), and is passed over.
-pub(crate) fn export_tags(track: &TrackInfo, facts: &[(String, String)]) -> ExportTags {
-    let find_fact = |name: &str| -> Option<String> {
-        facts
-            .iter()
-            .find(|(k, v)| k == name && !is_json_structure(v))
-            .map(|(_, v)| v.clone())
-    };
-    ExportTags {
-        year: find_fact("Year").or_else(|| find_fact("RecordingYear")),
-        label: find_fact("Label").or_else(|| track.label.clone()),
-        comment: find_fact("Comment"),
-        genre: find_fact("MainGenre")
-            .or_else(|| find_fact("FullGenre"))
-            .or_else(|| track.genre.clone()),
+/// Say on stderr, once, when the node predates the projected tags (see
+/// [`old_node_warning`]). A node that cannot say its version is not warned about.
+pub(crate) fn warn_if_node_lacks_tags(library: &LibraryBackend) {
+    if let Some(warning) = library
+        .status()
+        .ok()
+        .and_then(|status| old_node_warning(&status.version))
+    {
+        eprintln!("{warning}");
     }
 }
 
@@ -446,7 +456,6 @@ fn build_rekordbox_track(
     dest_path: &std::path::Path,
     ext: &str,
     size: u64,
-    facts: &[(String, String)],
     audio: &ExportedAudio,
 ) -> rekordbox_xml::RefreshedTrack {
     let ExportedAudio {
@@ -458,7 +467,7 @@ fn build_rekordbox_track(
         label,
         comment,
         genre,
-    } = export_tags(track, facts);
+    } = export_tags(track);
     let genre = genre.unwrap_or_default();
 
     let date_added = track
@@ -509,7 +518,7 @@ fn build_rekordbox_track(
         tonality,
         track_number: track.track_number,
         disc_number: track.disc_number,
-        year,
+        year: year.map(|y| y.to_string()),
         label,
         comment,
         date_added,
@@ -654,6 +663,7 @@ pub(crate) fn export(args: RekordboxExportArgs, ctx: &Ctx) -> Result<()> {
         selection,
     } = args;
     let library = ctx.node().library()?;
+    warn_if_node_lacks_tags(&library);
     let output = output.unwrap_or_else(|| {
         dirs::audio_dir()
             .map(|p| p.join("mdma_rekordbox"))
@@ -876,10 +886,6 @@ pub(crate) fn export(args: RekordboxExportArgs, ctx: &Ctx) -> Result<()> {
         };
 
         if let Some((actual_dest, actual_ext, size)) = resolved {
-            let facts: Vec<(String, String)> = library
-                .get_facts(&track.content_hash)
-                .map(|(_hash, facts)| facts)
-                .unwrap_or_default();
             exported.push((track.content_hash.clone(), Stars::from_energy(track.energy)));
             let audio = ExportedAudio::of_export(&format_owned, &actual_dest, track);
             refreshed.push(build_rekordbox_track(
@@ -887,7 +893,6 @@ pub(crate) fn export(args: RekordboxExportArgs, ctx: &Ctx) -> Result<()> {
                 &actual_dest,
                 &actual_ext,
                 size,
-                &facts,
                 &audio,
             ));
         }
@@ -1262,85 +1267,61 @@ mod tests {
 
     // ── export tags (shared with `cdj stick`) ────────────────────────────────────
 
-    fn facts(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
-        pairs
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect()
-    }
-
     #[test]
-    fn export_tags_take_the_facts_in_the_rekordbox_order() {
-        let track = crate::test_support::track("abcd1234");
-        let tags = super::export_tags(
-            &track,
-            &facts(&[
-                ("RecordingYear", "2003"),
-                ("FullGenre", "Detroit Techno"),
-                ("Label", "L"),
-                ("Comment", "nice"),
-            ]),
-        );
-        assert_eq!(tags.year.as_deref(), Some("2003"));
+    fn export_tags_take_the_projected_fields_in_the_rekordbox_order() {
+        let mut track = crate::test_support::track("abcd1234");
+        track.recording_year = Some(2003);
+        track.full_genre = Some("Detroit Techno".into());
+        track.label = Some("L".into());
+        track.comment = Some("nice".into());
+        let tags = super::export_tags(&track);
+        assert_eq!(tags.year, Some(2003));
         assert_eq!(tags.genre.as_deref(), Some("Detroit Techno"));
         assert_eq!(tags.label.as_deref(), Some("L"));
         assert_eq!(tags.comment.as_deref(), Some("nice"));
         // MainGenre beats FullGenre, Year beats RecordingYear.
-        let tags = super::export_tags(
-            &track,
-            &facts(&[
-                ("FullGenre", "Detroit Techno"),
-                ("MainGenre", "Techno"),
-                ("RecordingYear", "2003"),
-                ("Year", "2021"),
-            ]),
-        );
+        track.genre = Some("Techno".into());
+        track.year = Some(2021);
+        let tags = super::export_tags(&track);
         assert_eq!(tags.genre.as_deref(), Some("Techno"));
-        assert_eq!(tags.year.as_deref(), Some("2021"));
+        assert_eq!(tags.year, Some(2021));
     }
 
     #[test]
-    fn export_tags_fall_back_to_what_the_node_projects_and_read_years() {
-        let mut track = crate::test_support::track("abcd1234");
-        track.genre = Some("House".into());
-        track.label = Some("Projected".into());
-        let tags = super::export_tags(&track, &[]);
-        assert_eq!(tags.genre.as_deref(), Some("House"));
-        assert_eq!(tags.label.as_deref(), Some("Projected"));
-        assert_eq!(tags.year_number(), None);
-        assert_eq!(tags.comment, None);
-        let year =
-            |value: &str| super::export_tags(&track, &facts(&[("Year", value)])).year_number();
-        assert_eq!(year("2025"), Some(2025));
-        assert_eq!(year("2019-05-02"), Some(2019));
-        assert_eq!(year("soon"), None);
-        assert_eq!(year(""), None);
+    fn a_node_older_than_the_projected_tags_is_warned_about_once() {
+        let warning = super::old_node_warning("0.60.0").expect("an old node is warned about");
+        assert!(warning.starts_with("warning: "), "{warning}");
+        assert_eq!(warning.lines().count(), 1, "{warning}");
+        assert_eq!(super::old_node_warning(super::TAGS_PROJECTED_SINCE), None);
+        assert_eq!(super::old_node_warning("0.99.1"), None);
+        // A version nobody can read is no reason to warn.
+        assert_eq!(super::old_node_warning("dev"), None);
     }
 
-    /// ADR-053: `get_facts` lists a fact of a kind the node's build knows but this one
-    /// does not as its tag and compact JSON. A JSON object or array is never a tag
-    /// value, so an export takes the projected field, or nothing, instead of it.
     #[test]
-    fn export_tags_ignore_the_json_of_facts_this_build_cannot_read() {
+    fn export_tags_of_a_bare_track_are_empty_and_read_years() {
         let mut track = crate::test_support::track("abcd1234");
-        track.genre = Some("House".into());
-        track.label = Some("Projected".into());
-        let tags = super::export_tags(
-            &track,
-            &facts(&[
-                ("MainGenre", r#"{"parts":["Techno"]}"#),
-                ("Label", r#"["L"]"#),
-                ("Year", r#"{"y":2003}"#),
-                ("Comment", r#"{"text":"nice"}"#),
-            ]),
-        );
-        assert_eq!(tags.genre.as_deref(), Some("House"));
-        assert_eq!(tags.label.as_deref(), Some("Projected"));
+        let tags = super::export_tags(&track);
+        assert_eq!(tags, super::ExportTags::default());
         assert_eq!(tags.year, None);
+        track.year = Some(2025);
+        assert_eq!(super::export_tags(&track).year, Some(2025));
+        track.year = Some(1_000_000);
+        assert_eq!(super::export_tags(&track).year, None);
+    }
+
+    /// The tags are the node's current fold (the projection's, see its tests for a
+    /// changed Year and a retracted Comment), never raw fact history: the export
+    /// writes exactly what the track says now, and no comment when it has none.
+    #[test]
+    fn export_tags_write_the_current_year_and_no_retracted_comment() {
+        let mut track = crate::test_support::track("abcd1234");
+        track.year = Some(2020);
+        track.recording_year = Some(2001);
+        track.comment = None;
+        let tags = super::export_tags(&track);
+        assert_eq!(tags.year, Some(2020));
         assert_eq!(tags.comment, None);
-        // A tag value that merely looks like JSON text stays a tag value.
-        let tags = super::export_tags(&track, &facts(&[("Comment", "{not json")]));
-        assert_eq!(tags.comment.as_deref(), Some("{not json"));
     }
 
     #[test]
@@ -2057,7 +2038,6 @@ mod tests {
                 std::path::Path::new("/x/a.aiff"),
                 "aiff",
                 1,
-                &[],
                 &super::ExportedAudio::of_source(&track),
             );
             assert_eq!(built.rating, rating, "energy {energy:?}");
@@ -2072,7 +2052,6 @@ mod tests {
             std::path::Path::new("/x/a.aiff"),
             "aiff",
             1,
-            &[],
             &super::ExportedAudio::of_source(track),
         );
         rekordbox_xml::merge_export(None, vec![built], &[]).to_xml()
@@ -2127,17 +2106,11 @@ mod tests {
             },
             ..crate::test_support::track(&hash)
         };
-        // The facts as `get_facts` renders them: display strings, not numbers.
-        let facts = [
-            ("Bitrate".to_string(), "1411 kbps".to_string()),
-            ("SampleRate".to_string(), "44100 Hz".to_string()),
-        ];
         let built = super::build_rekordbox_track(
             &track,
             std::path::Path::new("/x/a.aiff"),
             "aiff",
             1,
-            &facts,
             &super::ExportedAudio::of_source(&track),
         );
         let xml = rekordbox_xml::merge_export(None, vec![built], &[]).to_xml();
@@ -2164,7 +2137,6 @@ mod tests {
             std::path::Path::new("/x/a.aiff"),
             "aiff",
             1,
-            &[],
             &super::ExportedAudio::of_pcm(48000, 16, 2),
         );
         let xml = rekordbox_xml::merge_export(None, vec![built], &[]).to_xml();

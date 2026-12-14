@@ -1041,6 +1041,9 @@ pub fn energy_sources(version: &str) -> [FactSource; 2] {
 // Request Types
 // ============================================================================
 
+/// The live service facts of one namespace about a subject: the value of each key.
+pub type ServiceFactList = Vec<(ServiceKey, OpaqueValue)>;
+
 /// Requests that can be sent to the library service.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -1068,6 +1071,20 @@ pub enum LibraryRequest {
     /// other than the library is read from its own fact log, by the hash as given.
     GetFacts {
         hash: ContentHash,
+        #[serde(default, skip_serializing_if = "LayerName::is_library")]
+        layer: LayerName,
+    },
+
+    /// The current service facts of `namespace` about `hash` (ADR-035): the latest live
+    /// value of each key, a retracted one gone. The library applies liveness only and
+    /// never reads into a value. `layer` names the layer read; absent means the owned
+    /// library (which holds no service facts, so the answer is empty).
+    ///
+    /// Answered with `ServiceFacts`. A node that predates it refuses the request as
+    /// invalid (`InvalidRequest`), never answers it with another response.
+    GetServiceFacts {
+        hash: ContentHash,
+        namespace: String,
         #[serde(default, skip_serializing_if = "LayerName::is_library")]
         layer: LayerName,
     },
@@ -1519,6 +1536,12 @@ pub enum LibraryResponse {
     /// Fact retracted successfully.
     FactRetracted,
 
+    /// Answer to `GetServiceFacts`: the live value of each key, in write order.
+    ServiceFacts {
+        hash: ContentHash,
+        facts: ServiceFactList,
+    },
+
     /// Answer to `WriteSubjectFacts`: how many facts the batch wrote.
     FactsWritten { count: usize },
 
@@ -1664,6 +1687,12 @@ impl TrackInfo {
             genre: None,
             label: None,
             styles: Vec::new(),
+            year: None,
+            recording_year: None,
+            comment: None,
+            album_artist: None,
+            isrc: None,
+            full_genre: None,
             marks: Vec::new(),
         }
     }
@@ -1739,6 +1768,24 @@ pub struct TrackInfo {
     /// the wire from nodes that predate it (ADR-022 0a).
     #[serde(default)]
     pub styles: Vec<String>,
+    /// The `Year` fact. Absent on the wire from nodes that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year: Option<u32>,
+    /// The `RecordingYear` fact. Absent on the wire from nodes that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording_year: Option<u32>,
+    /// The `Comment` fact. Absent on the wire from nodes that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    /// The `AlbumArtist` fact. Absent on the wire from nodes that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album_artist: Option<String>,
+    /// The `Isrc` fact. Absent on the wire from nodes that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isrc: Option<String>,
+    /// The `FullGenre` fact. Absent on the wire from nodes that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_genre: Option<String>,
     /// The marks the track holds live: the default mark first, then named ones by name.
     /// Legacy free-text scopes are left out. Absent on the wire from nodes that
     /// predate it (ADR-016 amendment 2026-11-17), which reads as unmarked.
@@ -4797,6 +4844,33 @@ mod tests {
         assert_eq!(parsed.beat_grid, track.beat_grid);
         assert_eq!(parsed.marks, track.marks);
         assert_eq!(parsed.audio, track.audio);
+    }
+
+    /// A track from a node that predates the tag fields (year, recording year, comment,
+    /// album artist, ISRC, full genre) still decodes, with none of them.
+    #[test]
+    fn a_track_without_the_tag_fields_still_decodes() {
+        let mut json =
+            serde_json::to_value(TrackInfo::new(ContentHash::new("sha256:abc123"))).unwrap();
+        let object = json.as_object_mut().unwrap();
+        for field in [
+            "year",
+            "recording_year",
+            "comment",
+            "album_artist",
+            "isrc",
+            "full_genre",
+        ] {
+            assert!(!object.contains_key(field), "{field} is skipped when none");
+            object.remove(field);
+        }
+        let parsed: TrackInfo = serde_json::from_value(json).unwrap();
+        assert_eq!(parsed.year, None);
+        assert_eq!(parsed.recording_year, None);
+        assert_eq!(parsed.comment, None);
+        assert_eq!(parsed.album_artist, None);
+        assert_eq!(parsed.isrc, None);
+        assert_eq!(parsed.full_genre, None);
     }
 
     /// The audio properties are embedded flat: on the wire `duration_ms` is a

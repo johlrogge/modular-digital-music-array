@@ -155,6 +155,12 @@ pub fn track_info(t: &IndexedTrackInfo, covers: &AlbumCovers) -> TrackInfo {
         genre: t.genre.clone(),
         label: t.label.clone(),
         styles: t.styles.clone(),
+        year: t.year,
+        recording_year: t.recording_year,
+        comment: t.comment.clone(),
+        album_artist: t.album_artist.clone(),
+        isrc: t.isrc.clone(),
+        full_genre: t.full_genre.clone(),
         marks: t.marks(),
     }
 }
@@ -520,6 +526,35 @@ mod tests {
 
     fn info(t: &IndexedTrackInfo) -> TrackInfo {
         track_info(t, &AlbumCovers::default())
+    }
+
+    /// The tag scalars reach the wire `TrackInfo` as folded: the year the user changed to
+    /// (not the first one), and no comment once it is retracted.
+    #[test]
+    fn the_track_info_carries_the_current_tags() {
+        use chrono::{TimeZone, Utc};
+        let source = FactSource::new("mdma", "1", "User");
+        let fact = |value: MusicValue, n: u32, op: Operation| -> MusicFact {
+            Fact::new(
+                ContentHash::new("sha256:aa01"),
+                value,
+                Utc.with_ymd_and_hms(2026, 1, n, 0, 0, 0).unwrap(),
+                source.clone(),
+                op,
+            )
+        };
+        let year = |y| MusicValue::Year(music_facts::Year::new(y));
+        let comment = MusicValue::Comment("nice".into());
+        let projection = crate::project(vec![
+            fact(MusicValue::Title(Title::new("T")), 1, Operation::Assert),
+            fact(year(2001), 2, Operation::Assert),
+            fact(comment.clone(), 3, Operation::Assert),
+            fact(year(2020), 4, Operation::Assert),
+            fact(comment, 5, Operation::Retract),
+        ]);
+        let t = info(&projection.tracks[0]);
+        assert_eq!(t.year, Some(2020));
+        assert_eq!(t.comment, None);
     }
 
     mod bin {

@@ -22,7 +22,9 @@ use pioneer_export::{
 use crate::args::{DryRun, PlaylistArg};
 use crate::ctx::Ctx;
 use crate::local_complete::complete_playlists;
-use crate::rekordbox::{export_tags, resolve_playlist_hashes, union_hashes};
+use crate::rekordbox::{
+    export_tags, resolve_playlist_hashes, union_hashes, warn_if_node_lacks_tags,
+};
 use crate::stdin::resolve_tracks_or_abort;
 use crate::transfer::{build_http_client, download_to, export_url_from_node, ExportFormat};
 
@@ -193,6 +195,7 @@ pub(crate) fn stick(args: StickArgs, ctx: &Ctx) -> Result<()> {
         playlists: StickPlaylists(names),
     } = args;
     let library = ctx.node().library()?;
+    warn_if_node_lacks_tags(&library);
 
     // Each playlist's hashes in order, and the union of them, once each.
     let per_playlist = resolve_playlist_hashes(&library, &names)?;
@@ -212,12 +215,8 @@ pub(crate) fn stick(args: StickArgs, ctx: &Ctx) -> Result<()> {
     };
     let mut by_hash: HashMap<ContentHash, StickTrack> = HashMap::with_capacity(tracks.len());
     for info in tracks {
-        let facts: Vec<(String, String)> = library
-            .get_facts(&info.content_hash)
-            .map(|(_hash, facts)| facts)
-            .unwrap_or_default();
         // The tags the rekordbox export takes, from the same helper.
-        let tags = export_tags(&info, &facts);
+        let tags = export_tags(&info);
         // The cover, unless asked not to or nothing is downloaded. A cover that cannot be
         // fetched is a warning: the track goes on the stick without artwork.
         let cover = match (&download, no_artwork) {
@@ -235,7 +234,7 @@ pub(crate) fn stick(args: StickArgs, ctx: &Ctx) -> Result<()> {
         by_hash.insert(
             info.content_hash.clone(),
             StickTrack {
-                year: tags.year_number(),
+                year: tags.year,
                 comment: tags.comment.filter(|c| !c.is_empty()),
                 genre: tags.genre,
                 label: tags.label,
