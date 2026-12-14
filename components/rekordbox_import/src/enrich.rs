@@ -7,15 +7,18 @@
 //! library track, so a grid, a dry-run plan and an energy are each decided once per track.
 
 use crate::grid::{describe, last_import_grid, plan_grid_action, GridAction};
+use crate::metadata::{self, Fact};
 use crate::precision::ImportInput;
 use crate::report::track_ref;
-use library_ipc_client::{Bpm, ContentHash, Key, TrackInfo};
+use library_ipc_client::{Bpm, ContentHash, Key, LayerName, TrackInfo};
 use music_facts::{BeatGrid, MusicValue};
 use rekordbox_import_report::{
-    Change, ChangeAction, ChangeWhy, FactKind, FactTallies, FactTally, TrackRef, ValueKind,
-    Warning, WarningKind,
+    Change, ChangeAction, ChangeWhy, FactKind, FactTallies, Kinds, Section, TrackRef, Warning,
+    WarningKind,
 };
 use rekordbox_xml::RekordboxTrack;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 
 /// The key of a rekordbox `Tonality`. rekordbox writes Camelot (`8A`) as well as
 /// traditional notation (`Abm`, `C`, `F#m`, `Bb`); `Key`'s parser takes both.
@@ -68,10 +71,13 @@ pub(crate) struct Enricher<'a> {
     /// both chosen by the input stage.
     input: ImportInput,
     dry_run: bool,
-    /// Whether cues are applied (a [`Kinds`](rekordbox_import_report::Kinds) of the selection).
-    cues: bool,
-    /// Dry run only: the facts (library track, what) already counted as written.
-    planned: std::cell::RefCell<std::collections::HashSet<(ContentHash, String)>>,
+    /// The kinds of the selection: BPM, key and grid are applied whatever it says.
+    kinds: Kinds,
+    /// The library tracks whose metadata is decided: all rekordbox copies of a track decide
+    /// it together, once.
+    metadata_decided: RefCell<HashSet<ContentHash>>,
+    /// Dry run only: the facts (library track, kind, new value) already counted as written.
+    planned: RefCell<HashSet<(ContentHash, FactKind, Option<String>)>>,
 }
 
 impl<'a> Enricher<'a> {
@@ -79,20 +85,16 @@ impl<'a> Enricher<'a> {
         library: &'a mdma_client::LibraryBackend,
         input: ImportInput,
         dry_run: bool,
+        kinds: Kinds,
     ) -> Self {
         Self {
             library,
             input,
             dry_run,
-            cues: true,
+            kinds,
+            metadata_decided: Default::default(),
             planned: Default::default(),
         }
-    }
-
-    /// Apply cues (the default) or leave them alone: BPM, key and grid are applied either way.
-    pub(crate) fn with_cues(mut self, cues: bool) -> Self {
-        self.cues = cues;
-        self
     }
 }
 
@@ -100,7 +102,7 @@ impl<'a> Enricher<'a> {
 fn value(
     track: &TrackRef,
     entity: &ContentHash,
-    kind: ValueKind,
+    kind: FactKind,
     old: Option<String>,
     new: String,
 ) -> Change {
@@ -111,6 +113,7 @@ fn value(
         action: ChangeAction::Write,
         old,
         new: Some(new),
+        why: None,
     }
 }
 
@@ -132,23 +135,30 @@ impl Enricher<'_> {
         warnings: &mut Vec<Warning>,
         hash: &ContentHash,
         change: &Change,
-        fact: MusicValue,
+        fact: Fact,
     ) -> Written {
         if self.dry_run {
             // Nothing is written, so a second copy would still find the library as it was:
             // a fact already planned is what the real run's second copy sees as unchanged.
             // `hash` is the library's own (see `canonical_results`): one plan per track.
             let new = match change {
-                Change::Grid { new, .. } | Change::Value { new, .. } => new.as_deref(),
+                Change::Grid { new, .. } | Change::Value { new, .. } => new.clone(),
             };
-            let what = format!("{:?} {}", change.kind(), new.unwrap_or(""));
-            return if self.planned.borrow_mut().insert((hash.clone(), what)) {
+            let planned = (hash.clone(), change.kind(), new);
+            return if self.planned.borrow_mut().insert(planned) {
                 Written::Applied
             } else {
                 Written::Duplicate
             };
         }
-        match self.library.write_fact_as(hash, fact, &self.input.source) {
+        let written = match fact {
+            Fact::Typed(value) => self.library.write_fact_as(hash, value, &self.input.source),
+            Fact::Service(key, value) => {
+                self.library
+                    .write_service_fact_as(hash, &key, value, &self.input.source)
+            }
+        };
+        match written {
             Ok(()) => Written::Applied,
             Err(e) => {
                 warnings.push(write_failed(change, e.to_string()));
@@ -157,17 +167,19 @@ impl Enricher<'_> {
         }
     }
 
-    /// Write `fact` and count it in the tally `tally_of` picks; an applied one is listed.
+    /// Write `fact` and count it in the tally of its section; an applied one is listed.
+    /// Energy is never put: the energy sync counts it.
     fn put(
         &self,
         report: &mut EnrichReport,
-        tally_of: fn(&mut FactTallies) -> &mut FactTally,
         hash: &ContentHash,
         change: Change,
-        fact: MusicValue,
+        fact: impl Into<Fact>,
     ) {
-        let written = self.write(&mut report.warnings, hash, &change, fact);
-        let tally = tally_of(&mut report.facts);
+        let written = self.write(&mut report.warnings, hash, &change, fact.into());
+        let Some(tally) = report.facts.tally_mut(change.kind().section()) else {
+            return;
+        };
         match written {
             Written::Applied => {
                 tally.applied += 1;
@@ -188,8 +200,14 @@ impl Enricher<'_> {
         progress: &mut dyn FnMut(usize, usize),
     ) -> EnrichReport {
         let mut report = EnrichReport::default();
-        let mut grid_decided: std::collections::HashSet<ContentHash> =
-            std::collections::HashSet::new();
+        let mut grid_decided: HashSet<ContentHash> = HashSet::new();
+        // The rekordbox copies of each library track, for the metadata they decide together.
+        let mut copies: HashMap<&ContentHash, Vec<&RekordboxTrack>> = HashMap::new();
+        if self.kinds.includes(Section::Metadata) {
+            for (track, hash) in matched {
+                copies.entry(hash).or_default().push(*track);
+            }
+        }
         if let Some(energy) = energy.as_deref_mut() {
             energy.note_copies(matched.iter().map(|(track, hash)| (*track, hash)));
         }
@@ -211,6 +229,9 @@ impl Enricher<'_> {
                 self.input.precision,
             );
             self.track(rb_track, hash, existing, grid_action, &mut report);
+            if let Some(copies) = copies.get(hash) {
+                self.metadata(copies, hash, &fetched, &track_ref(rb_track), &mut report);
+            }
 
             if let Some(energy) = energy.as_deref_mut() {
                 energy.track(
@@ -261,8 +282,8 @@ impl Enricher<'_> {
                 }
                 Ok(bpm) => {
                     let old = existing.and_then(|t| t.bpm).map(|b| b.to_string());
-                    let change = value(&who, hash, ValueKind::Bpm, old, bpm_f32.to_string());
-                    self.put(report, |f| &mut f.bpm, hash, change, MusicValue::Bpm(bpm));
+                    let change = value(&who, hash, FactKind::Bpm, old, bpm_f32.to_string());
+                    self.put(report, hash, change, MusicValue::Bpm(bpm));
                 }
             }
         }
@@ -288,8 +309,8 @@ impl Enricher<'_> {
                 }
                 Some(key) => {
                     let old = existing.and_then(|t| t.key).map(|k| k.to_string());
-                    let change = value(&who, hash, ValueKind::Key, old, tonality.to_string());
-                    self.put(report, |f| &mut f.key, hash, change, MusicValue::Key(key));
+                    let change = value(&who, hash, FactKind::Key, old, tonality.to_string());
+                    self.put(report, hash, change, MusicValue::Key(key));
                 }
             }
         }
@@ -300,7 +321,7 @@ impl Enricher<'_> {
         // cue without a label matches whatever label the existing cue has (USB sticks
         // carry no cue names).
         let precision = self.input.precision;
-        let cues = if self.cues {
+        let cues = if self.kinds.includes(Section::Cue) {
             rekordbox_roundtrip::cues_from_position_marks(&rb_track.position_marks)
         } else {
             Vec::new()
@@ -326,9 +347,76 @@ impl Enricher<'_> {
             if already_current {
                 report.facts.cues.unchanged += 1;
             } else {
-                let change = value(&who, hash, ValueKind::Cue, None, cue.to_string());
-                self.put(report, |f| &mut f.cues, hash, change, cue);
+                let change = value(&who, hash, FactKind::Cue, None, cue.to_string());
+                self.put(report, hash, change, cue);
             }
+        }
+    }
+
+    /// The metadata the rekordbox `copies` of one library track state, once per track: each
+    /// field they agree on and that differs from the library's (in the stick's form, see
+    /// [`metadata`]) is written and listed `old -> new`; a field they disagree on is left
+    /// alone and listed as a conflict. `fetched` is the library track as it is now; when it,
+    /// or the track's `rekordbox.*` facts, cannot be read, what needs it is left alone with a
+    /// warning.
+    fn metadata(
+        &self,
+        copies: &[&RekordboxTrack],
+        hash: &ContentHash,
+        fetched: &Result<TrackInfo, library_ipc_client::ClientError>,
+        who: &TrackRef,
+        report: &mut EnrichReport,
+    ) {
+        if !self.metadata_decided.borrow_mut().insert(hash.clone()) {
+            return;
+        }
+        let read_failed = |error: String| Warning {
+            track: Some(who.clone()),
+            kind: WarningKind::FactReadFailed {
+                section: Section::Metadata,
+                error,
+            },
+        };
+        let existing = match fetched {
+            Ok(existing) => existing,
+            Err(e) => {
+                report.warnings.push(read_failed(e.to_string()));
+                return;
+            }
+        };
+        let service =
+            match self
+                .library
+                .get_service_facts(hash, metadata::NAMESPACE, LayerName::default())
+            {
+                Ok(service) => Some(service),
+                Err(e) => {
+                    report.warnings.push(read_failed(e.to_string()));
+                    None
+                }
+            };
+        let plan = metadata::plan(copies, existing, service.as_ref());
+        let tally = &mut report.facts.metadata;
+        tally.unchanged += plan.unchanged;
+        tally.failed += plan.failed;
+        tally.kept_local += plan.conflicts.len();
+        for conflict in plan.conflicts {
+            report.changes.push(Change::Value {
+                track: who.clone(),
+                entity: hash.as_str().to_string(),
+                kind: FactKind::Metadata(conflict.field),
+                action: ChangeAction::Conflict,
+                old: conflict.old,
+                new: None,
+                why: Some(ChangeWhy::CopiesDisagree {
+                    copies: conflict.copies,
+                }),
+            });
+        }
+        for field in plan.changes {
+            let kind = FactKind::Metadata(field.field);
+            let change = value(who, hash, kind, field.old, field.new);
+            self.put(report, hash, change, field.fact);
         }
     }
 
@@ -452,13 +540,7 @@ impl Enricher<'_> {
                     _ => Ok(()),
                 };
                 match retracted {
-                    Ok(()) => self.put(
-                        report,
-                        |f| &mut f.beat_grid,
-                        hash,
-                        change,
-                        MusicValue::BeatGrid(new_grid),
-                    ),
+                    Ok(()) => self.put(report, hash, change, MusicValue::BeatGrid(new_grid)),
                     Err(e) => {
                         report.warnings.push(Warning {
                             track: Some(who.clone()),

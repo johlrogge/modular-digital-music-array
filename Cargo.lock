@@ -8835,6 +8835,7 @@ dependencies = [
  "mdma-client",
  "music-facts",
  "nng-transport",
+ "pioneer-export",
  "pioneer-import",
  "playlist-import",
  "pretty_assertions",

@@ -384,31 +384,9 @@ impl ExportedAudio {
     }
 }
 
-/// The tags every export of a track (rekordbox XML, CDJ stick) takes from its facts, decided
-/// in one place so the exports agree.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct ExportTags {
-    /// `Year`, else `RecordingYear`; a year that is no `u16` is none.
-    pub(crate) year: Option<u16>,
-    pub(crate) label: Option<String>,
-    pub(crate) comment: Option<String>,
-    /// `MainGenre`, else `FullGenre`, else what the node projects.
-    pub(crate) genre: Option<String>,
-}
-
-/// The tags of `track` for export, from what the node projects (the single fold, never raw
-/// fact history): `Year` else `RecordingYear`; `MainGenre` else `FullGenre`.
-pub(crate) fn export_tags(track: &TrackInfo) -> ExportTags {
-    ExportTags {
-        year: track
-            .year
-            .or(track.recording_year)
-            .and_then(|y| u16::try_from(y).ok()),
-        label: track.label.clone(),
-        comment: track.comment.clone(),
-        genre: track.genre.clone().or_else(|| track.full_genre.clone()),
-    }
-}
+// The tags every export of a track takes from what the node projects live in
+// `pioneer_export`, where the CDJ stick and the stick import use them too.
+pub(crate) use pioneer_export::{export_tags, ExportTags};
 
 /// The first release whose node projects the tag fields of `TrackInfo` (year, comment,
 /// ISRC, ...) that [`export_tags`] reads. A node older than this leaves them out, so an
@@ -1265,27 +1243,7 @@ mod tests {
 
     use crate::test_support::{parses, run_arg, usage_error};
 
-    // ── export tags (shared with `cdj stick`) ────────────────────────────────────
-
-    #[test]
-    fn export_tags_take_the_projected_fields_in_the_rekordbox_order() {
-        let mut track = crate::test_support::track("abcd1234");
-        track.recording_year = Some(2003);
-        track.full_genre = Some("Detroit Techno".into());
-        track.label = Some("L".into());
-        track.comment = Some("nice".into());
-        let tags = super::export_tags(&track);
-        assert_eq!(tags.year, Some(2003));
-        assert_eq!(tags.genre.as_deref(), Some("Detroit Techno"));
-        assert_eq!(tags.label.as_deref(), Some("L"));
-        assert_eq!(tags.comment.as_deref(), Some("nice"));
-        // MainGenre beats FullGenre, Year beats RecordingYear.
-        track.genre = Some("Techno".into());
-        track.year = Some(2021);
-        let tags = super::export_tags(&track);
-        assert_eq!(tags.genre.as_deref(), Some("Techno"));
-        assert_eq!(tags.year, Some(2021));
-    }
+    // ── old-node warning (shared with `cdj stick`) ───────────────────────────────
 
     #[test]
     fn a_node_older_than_the_projected_tags_is_warned_about_once() {
@@ -1296,32 +1254,6 @@ mod tests {
         assert_eq!(super::old_node_warning("0.99.1"), None);
         // A version nobody can read is no reason to warn.
         assert_eq!(super::old_node_warning("dev"), None);
-    }
-
-    #[test]
-    fn export_tags_of_a_bare_track_are_empty_and_read_years() {
-        let mut track = crate::test_support::track("abcd1234");
-        let tags = super::export_tags(&track);
-        assert_eq!(tags, super::ExportTags::default());
-        assert_eq!(tags.year, None);
-        track.year = Some(2025);
-        assert_eq!(super::export_tags(&track).year, Some(2025));
-        track.year = Some(1_000_000);
-        assert_eq!(super::export_tags(&track).year, None);
-    }
-
-    /// The tags are the node's current fold (the projection's, see its tests for a
-    /// changed Year and a retracted Comment), never raw fact history: the export
-    /// writes exactly what the track says now, and no comment when it has none.
-    #[test]
-    fn export_tags_write_the_current_year_and_no_retracted_comment() {
-        let mut track = crate::test_support::track("abcd1234");
-        track.year = Some(2020);
-        track.recording_year = Some(2001);
-        track.comment = None;
-        let tags = super::export_tags(&track);
-        assert_eq!(tags.year, Some(2020));
-        assert_eq!(tags.comment, None);
     }
 
     #[test]

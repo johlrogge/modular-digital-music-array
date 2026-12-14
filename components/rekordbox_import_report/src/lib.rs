@@ -106,10 +106,23 @@ pub struct Kinds {
     pub playlists: bool,
     pub cues: bool,
     pub energy: bool,
-    /// Applied from slice S3; until then it is carried and nothing reads it.
+    /// The tags and `rekordbox.*` facts of a track (ADR-057, ADR-063): written when they differ
+    /// from the library's, in the stick's form. Never clears a value.
     pub metadata: bool,
     /// Whether the audio the library lacks comes along.
     pub audio: bool,
+}
+
+impl Kinds {
+    /// Whether a selection of these kinds imports `section`. BPM, key and beat grid always.
+    pub fn includes(&self, section: Section) -> bool {
+        match section {
+            Section::Bpm | Section::Key | Section::BeatGrid => true,
+            Section::Cue => self.cues,
+            Section::Energy => self.energy,
+            Section::Metadata => self.metadata,
+        }
+    }
 }
 
 impl Default for Kinds {
@@ -368,24 +381,236 @@ pub struct FactTallies {
     pub beat_grid: FactTally,
     pub cues: FactTally,
     pub energy: EnergyTally,
+    /// Every metadata field (tags and `rekordbox.*` service facts) together: one count per
+    /// field of a track. Reports from before the metadata kind have none.
+    #[serde(default)]
+    pub metadata: FactTally,
 }
 
 impl FactTallies {
-    /// The facts written to the library by BPM, key, grid and cues: what the user sees
-    /// change (energy has its own line).
+    /// The tally of `section`; none for energy, which counts in an [`EnergyTally`].
+    pub fn tally_mut(&mut self, section: Section) -> Option<&mut FactTally> {
+        match section {
+            Section::Bpm => Some(&mut self.bpm),
+            Section::Key => Some(&mut self.key),
+            Section::BeatGrid => Some(&mut self.beat_grid),
+            Section::Cue => Some(&mut self.cues),
+            Section::Metadata => Some(&mut self.metadata),
+            Section::Energy => None,
+        }
+    }
+
+    /// The facts written to the library by BPM, key, grid, cues and metadata: what the user
+    /// sees change (energy has its own line).
     pub fn applied(&self) -> usize {
-        self.bpm.applied + self.key.applied + self.beat_grid.applied + self.cues.applied
+        self.bpm.applied
+            + self.key.applied
+            + self.beat_grid.applied
+            + self.cues.applied
+            + self.metadata.applied
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// The part of an import a kind of fact belongs to: what a selection turns on ([`Kinds`]), what
+/// is counted together ([`FactTallies`]) and what is paged together. Every metadata field is
+/// one section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum Section {
+    Bpm,
+    Key,
+    BeatGrid,
+    Cue,
+    Energy,
+    Metadata,
+}
+
+/// A field of the metadata kind (ADR-057, ADR-063): the tags the library has a family for,
+/// then the ones kept as `rekordbox.<name>` service facts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MetadataField {
+    Title,
+    Artist,
+    Album,
+    AlbumArtist,
+    TrackNumber,
+    DiscNumber,
+    Year,
+    Genre,
+    Label,
+    Comment,
+    Isrc,
+    Composer,
+    Remixer,
+    OriginalArtist,
+    Lyricist,
+    MixName,
+    Colour,
+    Message,
+    ReleaseDate,
+    /// A field of a newer node this build does not know: what an unknown kind reads as, so a
+    /// report or a page of a newer node still reads. Written as `unknown`; never produced here.
+    Unknown,
+}
+
+impl MetadataField {
+    /// Every field an import compares, in report order.
+    pub const ALL: [MetadataField; 19] = [
+        Self::Title,
+        Self::Artist,
+        Self::Album,
+        Self::AlbumArtist,
+        Self::TrackNumber,
+        Self::DiscNumber,
+        Self::Year,
+        Self::Genre,
+        Self::Label,
+        Self::Comment,
+        Self::Isrc,
+        Self::Composer,
+        Self::Remixer,
+        Self::OriginalArtist,
+        Self::Lyricist,
+        Self::MixName,
+        Self::Colour,
+        Self::Message,
+        Self::ReleaseDate,
+    ];
+
+    /// The field's name on the wire (`album_artist`).
+    pub fn wire(self) -> &'static str {
+        match self {
+            Self::Title => "title",
+            Self::Artist => "artist",
+            Self::Album => "album",
+            Self::AlbumArtist => "album_artist",
+            Self::TrackNumber => "track_number",
+            Self::DiscNumber => "disc_number",
+            Self::Year => "year",
+            Self::Genre => "genre",
+            Self::Label => "label",
+            Self::Comment => "comment",
+            Self::Isrc => "isrc",
+            Self::Composer => "composer",
+            Self::Remixer => "remixer",
+            Self::OriginalArtist => "original_artist",
+            Self::Lyricist => "lyricist",
+            Self::MixName => "mix_name",
+            Self::Colour => "colour",
+            Self::Message => "message",
+            Self::ReleaseDate => "release_date",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// The name of the field in a line of the report (`Album artist`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Title => "Title",
+            Self::Artist => "Artist",
+            Self::Album => "Album",
+            Self::AlbumArtist => "Album artist",
+            Self::TrackNumber => "Track number",
+            Self::DiscNumber => "Disc number",
+            Self::Year => "Year",
+            Self::Genre => "Genre",
+            Self::Label => "Label",
+            Self::Comment => "Comment",
+            Self::Isrc => "ISRC",
+            Self::Composer => "Composer",
+            Self::Remixer => "Remixer",
+            Self::OriginalArtist => "Original artist",
+            Self::Lyricist => "Lyricist",
+            Self::MixName => "Mix name",
+            Self::Colour => "Colour",
+            Self::Message => "Message",
+            Self::ReleaseDate => "Release date",
+            Self::Unknown => "a newer field",
+        }
+    }
+}
+
+/// A kind of fact an import writes, retracts or keeps: the one kind type of the report.
+///
+/// On the wire it is one flat snake_case name (`"bpm"`, `"beat_grid"`, `"title"`), so a
+/// metadata field reads like any other kind. A name this build does not know reads as
+/// [`MetadataField::Unknown`]: a newer node's field never breaks an older reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FactKind {
     Bpm,
     Key,
     BeatGrid,
     Cue,
     Energy,
+    Metadata(MetadataField),
+}
+
+impl FactKind {
+    /// The section the kind is selected, counted and paged in.
+    pub fn section(self) -> Section {
+        match self {
+            Self::Bpm => Section::Bpm,
+            Self::Key => Section::Key,
+            Self::BeatGrid => Section::BeatGrid,
+            Self::Cue => Section::Cue,
+            Self::Energy => Section::Energy,
+            Self::Metadata(_) => Section::Metadata,
+        }
+    }
+
+    /// The kind's name on the wire.
+    pub fn wire(self) -> &'static str {
+        match self {
+            Self::Bpm => "bpm",
+            Self::Key => "key",
+            Self::BeatGrid => "beat_grid",
+            Self::Cue => "cue",
+            Self::Energy => "energy",
+            Self::Metadata(field) => field.wire(),
+        }
+    }
+
+    /// The kind named `wire`; an unknown name is a newer node's field.
+    pub fn from_wire(wire: &str) -> Self {
+        match wire {
+            "bpm" => Self::Bpm,
+            "key" => Self::Key,
+            "beat_grid" => Self::BeatGrid,
+            "cue" => Self::Cue,
+            "energy" => Self::Energy,
+            other => Self::Metadata(
+                MetadataField::ALL
+                    .into_iter()
+                    .find(|field| field.wire() == other)
+                    .unwrap_or(MetadataField::Unknown),
+            ),
+        }
+    }
+
+    /// The name of the kind in a line of the report.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Bpm => "BPM",
+            Self::Key => "Key",
+            Self::BeatGrid => "BeatGrid",
+            Self::Cue => "MemoryCue",
+            Self::Energy => "Energy",
+            Self::Metadata(field) => field.name(),
+        }
+    }
+}
+
+impl Serialize for FactKind {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.wire())
+    }
+}
+
+impl<'de> Deserialize<'de> for FactKind {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = std::borrow::Cow::<str>::deserialize(deserializer)?;
+        Ok(Self::from_wire(&wire))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -419,31 +644,11 @@ pub enum ChangeWhy {
     EditedInMdma,
     /// Variable tempo: the library's grid was only the first anchor.
     VariableTempo,
-    /// `copies` rekordbox tracks have different grids.
+    /// `copies` rekordbox tracks of one library track state different grids (or, for a
+    /// metadata field, different values of it).
     CopiesDisagree {
         copies: usize,
     },
-}
-
-/// The kinds of fact that are a plain value (a grid is a [`Change::Grid`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ValueKind {
-    Bpm,
-    Key,
-    Cue,
-    Energy,
-}
-
-impl From<ValueKind> for FactKind {
-    fn from(kind: ValueKind) -> Self {
-        match kind {
-            ValueKind::Bpm => Self::Bpm,
-            ValueKind::Key => Self::Key,
-            ValueKind::Cue => Self::Cue,
-            ValueKind::Energy => Self::Energy,
-        }
-    }
 }
 
 /// One fact the import writes, retracts or keeps.
@@ -464,13 +669,18 @@ pub enum Change {
         via: Option<String>,
         why: ChangeWhy,
     },
+    /// A plain value: any kind but a grid.
     Value {
         track: TrackRef,
         entity: String,
-        kind: ValueKind,
+        kind: FactKind,
         action: ChangeAction,
         old: Option<String>,
         new: Option<String>,
+        /// Why nothing is written, for a [`ChangeAction::Conflict`] of a metadata field
+        /// ([`ChangeWhy::CopiesDisagree`]); none otherwise.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        why: Option<ChangeWhy>,
     },
 }
 
@@ -490,7 +700,7 @@ impl Change {
     pub fn kind(&self) -> FactKind {
         match self {
             Self::Grid { .. } => FactKind::BeatGrid,
-            Self::Value { kind, .. } => (*kind).into(),
+            Self::Value { kind, .. } => *kind,
         }
     }
 }
@@ -549,6 +759,13 @@ pub enum WarningKind {
         key: String,
     },
     EnergyReadFailed {
+        error: String,
+    },
+    /// What the library has of a track now could not be read, so nothing of `section` that
+    /// needs it was compared or written (for metadata: the `rekordbox.*` fields, or with the
+    /// track itself unread, every field).
+    FactReadFailed {
+        section: Section,
         error: String,
     },
     EnergyWriteFailed {
@@ -671,10 +888,20 @@ mod tests {
                 Change::Value {
                     track: t("A - B"),
                     entity: "sha256:aa".into(),
-                    kind: ValueKind::Bpm,
+                    kind: FactKind::Bpm,
                     action: ChangeAction::Write,
                     old: None,
                     new: Some("128".into()),
+                    why: None,
+                },
+                Change::Value {
+                    track: t("A - B"),
+                    entity: "sha256:aa".into(),
+                    kind: FactKind::Metadata(MetadataField::Artist),
+                    action: ChangeAction::Conflict,
+                    old: Some("A".into()),
+                    new: None,
+                    why: Some(ChangeWhy::CopiesDisagree { copies: 2 }),
                 },
             ],
             energy_conflicts: vec![EnergyConflict {
@@ -704,6 +931,89 @@ mod tests {
         let json = serde_json::to_string(&report).expect("serializes");
         let back: ImportReport = serde_json::from_str(&json).expect("deserializes");
         assert_eq!(back, report);
+    }
+
+    /// Additive: tallies from before the metadata kind decode, with no metadata counted.
+    #[test]
+    fn tallies_from_before_the_metadata_kind_still_decode() {
+        let old = r#"{"bpm":{"applied":1,"unchanged":0,"kept_local":0,"kept_mdma_edit":0,"failed":0,"unknown_source":0},
+            "key":{"applied":0,"unchanged":0,"kept_local":0,"kept_mdma_edit":0,"failed":0,"unknown_source":0},
+            "beat_grid":{"applied":0,"unchanged":0,"kept_local":0,"kept_mdma_edit":0,"failed":0,"unknown_source":0},
+            "cues":{"applied":0,"unchanged":0,"kept_local":0,"kept_mdma_edit":0,"failed":0,"unknown_source":0},
+            "energy":{"applied":0,"cleared":0,"kept_local":0,"unchanged":0,"failed":0}}"#;
+        let tallies: FactTallies = serde_json::from_str(old).expect("decodes");
+        assert_eq!(tallies.metadata, FactTally::default());
+        assert_eq!(tallies.applied(), 1);
+    }
+
+    #[test]
+    fn every_kind_is_one_flat_snake_case_name_and_reads_back() {
+        let kinds = [
+            FactKind::Bpm,
+            FactKind::Key,
+            FactKind::BeatGrid,
+            FactKind::Cue,
+            FactKind::Energy,
+        ]
+        .into_iter()
+        .chain(MetadataField::ALL.map(FactKind::Metadata));
+        for kind in kinds {
+            let json = serde_json::to_string(&kind).unwrap();
+            assert_eq!(json, format!("\"{}\"", kind.wire()));
+            assert_eq!(serde_json::from_str::<FactKind>(&json).unwrap(), kind);
+        }
+        assert_eq!(
+            serde_json::to_string(&FactKind::BeatGrid).unwrap(),
+            "\"beat_grid\""
+        );
+        assert_eq!(
+            serde_json::to_string(&FactKind::Metadata(MetadataField::OriginalArtist)).unwrap(),
+            "\"original_artist\""
+        );
+    }
+
+    /// A newer node's field reads as an unknown metadata field, in a change too.
+    #[test]
+    fn a_kind_this_build_does_not_know_reads_as_an_unknown_field() {
+        assert_eq!(
+            serde_json::from_str::<FactKind>("\"bpm_range\"").unwrap(),
+            FactKind::Metadata(MetadataField::Unknown)
+        );
+        let change = r#"{"change":"value","track":{"who":"A","rekordbox_id":1,"location":"/a"},
+            "entity":"sha256:aa","kind":"lyrics","action":"write","old":null,"new":"la"}"#;
+        let change: Change = serde_json::from_str(change).expect("reads");
+        assert_eq!(change.kind().section(), Section::Metadata);
+    }
+
+    #[test]
+    fn every_metadata_field_is_in_the_metadata_section_and_the_rest_are_their_own() {
+        for field in MetadataField::ALL {
+            assert_eq!(FactKind::Metadata(field).section(), Section::Metadata);
+        }
+        assert_eq!(FactKind::BeatGrid.section(), Section::BeatGrid);
+        assert_eq!(FactKind::Cue.section(), Section::Cue);
+        assert_eq!(
+            serde_json::to_string(&Section::BeatGrid).unwrap(),
+            "\"beat_grid\""
+        );
+    }
+
+    #[test]
+    fn kinds_include_bpm_key_and_grid_always_and_the_rest_as_selected() {
+        let none = Kinds {
+            playlists: false,
+            cues: false,
+            energy: false,
+            metadata: false,
+            audio: false,
+        };
+        for section in [Section::Bpm, Section::Key, Section::BeatGrid] {
+            assert!(none.includes(section));
+        }
+        for section in [Section::Cue, Section::Energy, Section::Metadata] {
+            assert!(!none.includes(section));
+            assert!(Kinds::default().includes(section));
+        }
     }
 
     #[test]

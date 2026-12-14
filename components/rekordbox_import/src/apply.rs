@@ -54,7 +54,7 @@ fn playlist_lines(
 /// of `writer_version`. `origin` (the stick's) names it in the `# missing:` lines of playlists.
 ///
 /// BPM, key and beat grid are always applied: rekordbox is the master for them on a stick
-/// (ADR-057). Cues, energy and playlists follow `options.selection.kinds`.
+/// (ADR-057). Cues, energy, metadata and playlists follow `options.selection.kinds`.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_resolved(
     playlists: &[rekordbox_xml::RekordboxPlaylist],
@@ -596,20 +596,18 @@ fn import_into(
         // With the energy kind off, nothing of the energy runs: the merge is not fed, not
         // finished, and no bases are handed back to be kept.
         let with_energy = selection.kinds.energy;
-        let enriched = Enricher::new(library, input, dry_run)
-            .with_cues(selection.kinds.cues)
-            .matched(
-                &visited,
-                &grid_choices,
-                with_energy.then_some(&mut energy),
-                &mut |done, total| {
-                    progress(Progress {
-                        phase: Phase::Facts,
-                        done,
-                        total,
-                    })
-                },
-            );
+        let enriched = Enricher::new(library, input, dry_run, selection.kinds).matched(
+            &visited,
+            &grid_choices,
+            with_energy.then_some(&mut energy),
+            &mut |done, total| {
+                progress(Progress {
+                    phase: Phase::Facts,
+                    done,
+                    total,
+                })
+            },
+        );
         doc.changes.extend(enriched.changes.iter().cloned());
         doc.warnings.extend(enriched.warnings.iter().cloned());
 
@@ -731,7 +729,7 @@ mod enrich_tests {
             let results = canonical_results(&raw, &self.backend);
             let matched = report::matched(&results);
             let choices = report::grid_choices(&results);
-            Enricher::new(&self.backend, input, dry_run).matched(
+            Enricher::new(&self.backend, input, dry_run, kinds_without_metadata()).matched(
                 &matched,
                 &choices,
                 energy,
@@ -1627,6 +1625,29 @@ mod enrich_tests {
         }
     }
 
+    /// The default kinds but metadata: for the tests of the other kinds, which count their own
+    /// writes and lines (the metadata kind has its own tests, `metadata::tests`).
+    fn kinds_without_metadata() -> data::Kinds {
+        data::Kinds {
+            metadata: false,
+            ..data::Kinds::default()
+        }
+    }
+
+    /// `options` with the metadata kind off: for the goldens of the other kinds' lines.
+    fn without_metadata(options: ImportOptions) -> ImportOptions {
+        ImportOptions {
+            selection: data::Selection {
+                kinds: data::Kinds {
+                    metadata: false,
+                    ..options.selection.kinds
+                },
+                ..options.selection
+            },
+            ..options
+        }
+    }
+
     fn xml_origin() -> Origin {
         Origin::Xml {
             file: "test.xml".to_string(),
@@ -1650,7 +1671,11 @@ mod enrich_tests {
         lib.enrich(&[rb("Someone", 156)], false);
         let before = lib.write_count();
 
-        let (out, err, exchange) = applied(&lib, options(false), Some(fresh_energy(false)));
+        let (out, err, exchange) = applied(
+            &lib,
+            without_metadata(options(false)),
+            Some(fresh_energy(false)),
+        );
         assert_eq!(
             (out.as_str(), err.as_str()),
             (EXPECTED_OUT_ENRICH, EXPECTED_ERR_ENRICH)
@@ -1667,7 +1692,7 @@ mod enrich_tests {
         let options = ImportOptions {
             playlist: Some(SanitizedPlaylistName::new("imported").unwrap()),
             all_playlists: true,
-            ..options(true)
+            ..without_metadata(options(true))
         };
 
         let (out, err, exchange) = applied(&lib, options, Some(fresh_energy(true)));
@@ -1902,6 +1927,224 @@ mod enrich_tests {
         assert_eq!(lib.write_count(), written, "{out}");
         assert!(out.contains("Enrich (0 fact(s) written):"), "{out}");
         assert!(out.contains("Energy: applied 0, cleared 0, kept local 0 (conflict)"));
+    }
+
+    /// What the library holds of one track, for the round trip below: every family the stick
+    /// carries (album artist and ISRC too), and a service fact the stick does not.
+    fn seed_the_library_track(lib: &FakeLibrary) {
+        use music_facts::{Album, Artist, DiscNumber, Isrc, Title, TrackNumber, Year};
+        let user = library_ipc_client::user_fact_source("0");
+        let seed = |fact: MusicValue| lib.seed(&hash(), fact, user.clone());
+        seed(MusicValue::Title(Title::new("Roundtrip")));
+        seed(MusicValue::Artist(Artist::new("Artist")));
+        seed(MusicValue::Album(Album::new("Album")));
+        seed(MusicValue::AlbumArtist(Artist::new("Various")));
+        seed(MusicValue::TrackNumber(TrackNumber::new(3)));
+        seed(MusicValue::DiscNumber(DiscNumber::new(2)));
+        seed(MusicValue::Year(Year::new(2019)));
+        seed(MusicValue::MainGenre("Techno".into()));
+        seed(MusicValue::Label("Label".into()));
+        seed(MusicValue::Comment("Nice".into()));
+        seed(MusicValue::Isrc(Isrc::new("GBAAA1900001")));
+        seed(MusicValue::Bpm(Bpm::from_f32(128.0).unwrap()));
+        seed(MusicValue::Key("8A".parse().unwrap()));
+        seed(MusicValue::BeatGrid(BeatGrid {
+            first_beat_ms: 500,
+            bpm: Bpm::from_f32(128.0).unwrap(),
+            beats_per_bar: 4,
+            method: None,
+        }));
+        seed(MusicValue::Energy(
+            library_ipc_client::EnergyLevel::new(8).unwrap(),
+        ));
+        seed(MusicValue::MemoryCue {
+            position_ms: 1_234,
+            kind: CueKind::Hot,
+            label: Some("Drop".into()),
+            index: Some(0),
+        });
+        seed(MusicValue::MemoryCue {
+            position_ms: 777,
+            kind: CueKind::Memory,
+            label: None,
+            index: None,
+        });
+        lib.seed_service(&hash(), "rekordbox.composer", serde_json::json!("Comp"));
+    }
+
+    /// ROUND TRIP (ADR-057, ADR-063): the stick `pioneer_export` builds from a library track,
+    /// read back and imported with every kind on into a library that holds the same track,
+    /// changes nothing.
+    #[test]
+    fn a_stick_built_from_the_library_imports_back_as_nothing_to_write() {
+        use pioneer_export::{map_track, AiffAudio, Day, KeyNotation, StickTrack};
+
+        let lib = FakeLibrary::new();
+        seed_the_library_track(&lib);
+        let info = lib.backend.get_track(&hash()).expect("the track");
+        let audio = AiffAudio {
+            channels: 2,
+            frames: 44_100 * 240,
+            sample_rate: 44_100,
+            depth: 16,
+            file_size: 1_000,
+        };
+        let today = Day {
+            year: 2026,
+            month: 12,
+            day: 10,
+        };
+        let mapped = map_track(
+            &StickTrack::tagged(info),
+            &audio,
+            today,
+            KeyNotation::default(),
+        )
+        .expect("a track for the stick");
+        let stick = stick_of(vec![mapped.track]);
+        let states = HashMap::from([(
+            path_of("Roundtrip"),
+            FileState::Live {
+                tier: MatchTier::Content,
+                entity: hash(),
+            },
+        )]);
+        let resolution = resolve(&stick.tracks, &states, ladder);
+        assert_eq!(resolution.results.len(), 1, "the one track is matched");
+
+        let kinds = data::Kinds::default();
+        assert!(kinds.metadata && kinds.cues && kinds.energy && kinds.playlists);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        apply_resolved(
+            &stick.playlists,
+            &resolution,
+            options(false),
+            env!("CARGO_PKG_VERSION"),
+            stick_origin(),
+            &lib.backend,
+            &mut no_progress,
+            &mut out,
+            &mut err,
+        )
+        .expect("the import");
+        assert_eq!(
+            lib.write_count(),
+            0,
+            "{}\n{}",
+            String::from_utf8_lossy(&out),
+            String::from_utf8_lossy(&err)
+        );
+        assert!(
+            String::from_utf8_lossy(&out).contains("Metadata"),
+            "the metadata kind ran"
+        );
+    }
+
+    /// The same, one field stated differently on the stick: exactly that tag is written.
+    #[test]
+    fn a_tag_changed_on_the_stick_is_the_only_write_of_the_round_trip() {
+        use pioneer_export::{map_track, AiffAudio, Day, KeyNotation, StickTrack};
+
+        let lib = FakeLibrary::new();
+        seed_the_library_track(&lib);
+        let info = lib.backend.get_track(&hash()).expect("the track");
+        let mut mapped = map_track(
+            &StickTrack::tagged(info),
+            &AiffAudio {
+                channels: 2,
+                frames: 44_100 * 240,
+                sample_rate: 44_100,
+                depth: 16,
+                file_size: 1_000,
+            },
+            Day {
+                year: 2026,
+                month: 12,
+                day: 10,
+            },
+            KeyNotation::default(),
+        )
+        .expect("a track for the stick");
+        mapped.track.label = "Other Label".to_string();
+        let stick = stick_of(vec![mapped.track]);
+        let states = HashMap::from([(
+            path_of("Roundtrip"),
+            FileState::Live {
+                tier: MatchTier::Content,
+                entity: hash(),
+            },
+        )]);
+        let resolution = resolve(&stick.tracks, &states, ladder);
+        apply_resolved(
+            &stick.playlists,
+            &resolution,
+            options(false),
+            env!("CARGO_PKG_VERSION"),
+            stick_origin(),
+            &lib.backend,
+            &mut no_progress,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .expect("the import");
+        let writes = lib.writes();
+        assert_eq!(writes.len(), 1, "{writes:?}");
+        assert!(matches!(
+            &writes[0],
+            LibraryRequest::WriteFact {
+                fact: library_ipc_client::OpenMusicValue::Known(MusicValue::Label(label)),
+                ..
+            } if label == "Other Label"
+        ));
+    }
+
+    /// With the metadata kind off nothing of it is written, whatever the stick says.
+    #[test]
+    fn the_metadata_kind_off_writes_no_tag_and_no_service_fact() {
+        let tracks = [RekordboxTrack {
+            composer: Some("Comp".into()),
+            ..numbered(1, "One")
+        }];
+        let run = |metadata: bool| {
+            let lib = FakeLibrary::new();
+            let report = import_selected(
+                &lib,
+                &tracks,
+                vec![found('a')],
+                &[],
+                data::Selection {
+                    kinds: data::Kinds {
+                        metadata,
+                        ..data::Kinds::default()
+                    },
+                    ..data::Selection::default()
+                },
+                stick_input(),
+            );
+            (lib, report)
+        };
+        let (on, on_report) = run(true);
+        let (off, off_report) = run(false);
+        assert_eq!(
+            on.service_facts_of(&lib_hash('a'), "rekordbox.composer"),
+            vec!["\"Comp\""]
+        );
+        assert!(on_report.facts.unwrap().metadata.applied > 0);
+        assert_eq!(
+            off.service_facts_of(&lib_hash('a'), "rekordbox.composer"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            writes_of(&off, |v| matches!(
+                v,
+                MusicValue::Title(_) | MusicValue::Artist(_)
+            )),
+            0
+        );
+        assert_eq!(
+            off_report.facts.unwrap().metadata,
+            data::FactTally::default()
+        );
     }
 
     /// No base is kept for a stick: an energy that disagrees is reported again on every run.

@@ -8,7 +8,7 @@
 use playlist_import::format_write_outcome;
 use rekordbox_import_report::{
     Buckets, Change, ChangeAction, ChangeWhy, EnergyConflict, EnergyTally, FactKind, FactTally,
-    ImportReport, MissingReason, PlaylistTally, Problem, SkipKind, UnresolvedEntries, ValueKind,
+    ImportReport, MissingReason, PlaylistTally, Problem, Section, SkipKind, UnresolvedEntries,
     Warning, WarningKind,
 };
 use std::io::Write;
@@ -381,15 +381,54 @@ fn playlists(report: &ImportReport, lines: &mut Lines) {
 
 // ── the facts ───────────────────────────────────────────────────────────────────────────
 
-/// The name of a kind of fact in a failure line.
-fn kind_name(kind: FactKind) -> &'static str {
-    match kind {
-        FactKind::Bpm => "BPM",
-        FactKind::Key => "Key",
-        FactKind::BeatGrid => "BeatGrid",
-        FactKind::Cue => "MemoryCue",
-        FactKind::Energy => "Energy",
+/// The name of a section in a failure line.
+fn section_name(section: Section) -> &'static str {
+    match section {
+        Section::Bpm => "BPM",
+        Section::Key => "key",
+        Section::BeatGrid => "beat grid",
+        Section::Cue => "memory cues",
+        Section::Energy => "energy",
+        Section::Metadata => "metadata",
     }
+}
+
+/// The line of a metadata field the import changes, `Artist - Title: Artist: "old" -> "new"`,
+/// or leaves alone because the copies disagree. None for any other change.
+pub fn metadata_line(change: &Change) -> Option<String> {
+    let Change::Value {
+        track,
+        kind: FactKind::Metadata(field),
+        action,
+        old,
+        new,
+        why,
+        ..
+    } = change
+    else {
+        return None;
+    };
+    let quoted = |text: &Option<String>| {
+        text.as_deref()
+            .map_or_else(|| "(none)".to_string(), |text| format!("\"{text}\""))
+    };
+    let who = &track.who;
+    let name = field.name();
+    if *action == ChangeAction::Conflict {
+        let copies = match why {
+            Some(ChangeWhy::CopiesDisagree { copies }) => *copies,
+            _ => 0,
+        };
+        return Some(format!(
+            "{who}: {name}: {copies} rekordbox tracks disagree; MDMA keeps {}",
+            quoted(old)
+        ));
+    }
+    Some(format!(
+        "{who}: {name}: {} \u{2192} {}",
+        quoted(old),
+        quoted(new)
+    ))
 }
 
 fn describe_tally(label: &str, tally: &FactTally, dry_run: bool) -> String {
@@ -546,13 +585,22 @@ fn dry_run_line(change: &Change) -> String {
             let who = &track.who;
             let new = new.as_deref().unwrap_or_default();
             match (kind, action) {
-                (ValueKind::Energy, ChangeAction::Retract | ChangeAction::RetractIfImported) => {
+                (FactKind::Energy, ChangeAction::Retract | ChangeAction::RetractIfImported) => {
                     format!("[dry-run] Would clear energy for {who}")
                 }
-                (ValueKind::Energy, _) => format!("[dry-run] Would apply energy {new} for {who}"),
-                (ValueKind::Bpm, _) => format!("[dry-run] Would write BPM {new} for {who}"),
-                (ValueKind::Key, _) => format!("[dry-run] Would write Key {new} for {who}"),
-                (ValueKind::Cue, _) => format!("[dry-run] Would write {new} for {who}"),
+                (FactKind::Energy, _) => format!("[dry-run] Would apply energy {new} for {who}"),
+                (FactKind::Bpm, _) => format!("[dry-run] Would write BPM {new} for {who}"),
+                (FactKind::Key, _) => format!("[dry-run] Would write Key {new} for {who}"),
+                (FactKind::Cue | FactKind::BeatGrid, _) => {
+                    format!("[dry-run] Would write {new} for {who}")
+                }
+                (FactKind::Metadata(_), ChangeAction::Conflict) => format!(
+                    "[dry-run] Would write nothing: {}",
+                    metadata_line(change).unwrap_or_default()
+                ),
+                (FactKind::Metadata(field), _) => {
+                    format!("[dry-run] Would write {} \"{new}\" for {who}", field.name())
+                }
             }
         }
     }
@@ -564,19 +612,19 @@ fn warning_line(warning: &Warning) -> Option<String> {
         // Said first, before anything else: that is when the stick was read.
         WarningKind::StickRead { .. } => return None,
         WarningKind::FactWriteFailed { fact, error } => {
-            format!("Failed to write {} for {who}: {error}", kind_name(*fact))
+            format!("Failed to write {} for {who}: {error}", fact.name())
         }
         // The superseded value could not be retracted, so the write was not made.
         WarningKind::FactRetractFailed {
             fact,
             error,
             before_write: true,
-        } => format!("Failed to write {} for {who}: {error}", kind_name(*fact)),
+        } => format!("Failed to write {} for {who}: {error}", fact.name()),
         WarningKind::FactRetractFailed {
             fact,
             error,
             before_write: false,
-        } => format!("Failed to retract {} for {who}: {error}", kind_name(*fact)),
+        } => format!("Failed to retract {} for {who}: {error}", fact.name()),
         WarningKind::BpmUnusable { bpm, error } => {
             format!("warning: unusable AverageBpm {bpm} for {who} ({error}); no BPM written")
         }
@@ -587,6 +635,10 @@ fn warning_line(warning: &Warning) -> Option<String> {
         WarningKind::EnergyWriteFailed { error } => {
             format!("Failed to write the energy of {who}: {error}")
         }
+        WarningKind::FactReadFailed { section, error } => format!(
+            "Failed to read {who} from the library: {error}; its {} was left alone",
+            section_name(*section)
+        ),
         // Said with the playlists.
         WarningKind::PlaylistNameChanged { .. } | WarningKind::PlaylistWriteFailed { .. } => {
             return None
@@ -632,6 +684,19 @@ fn enrichment(
     lines
         .out
         .push(describe_tally("Memory cues", &facts.cues, dry_run));
+    // Only an import that applied the metadata kind says anything of it.
+    if facts.metadata != FactTally::default() {
+        lines
+            .out
+            .push(describe_tally("Metadata", &facts.metadata, dry_run));
+        lines.out.extend(
+            report
+                .changes
+                .iter()
+                .filter_map(metadata_line)
+                .map(|line| format!("    metadata: {line}")),
+        );
+    }
 
     // Rating and energy (ADR-034): stdout gets the summary, stderr the conflicts.
     if dry_run {
@@ -741,22 +806,23 @@ mod tests {
                 action: ChangeAction::Write,
                 old: None,
                 new: Some(new.into()),
+                why: None,
             })
         };
         assert_eq!(
-            write(ValueKind::Bpm, "128"),
+            write(FactKind::Bpm, "128"),
             "[dry-run] Would write BPM 128 for A - T"
         );
         assert_eq!(
-            write(ValueKind::Key, "8A"),
+            write(FactKind::Key, "8A"),
             "[dry-run] Would write Key 8A for A - T"
         );
         assert_eq!(
-            write(ValueKind::Cue, "Cue Memory @1000ms"),
+            write(FactKind::Cue, "Cue Memory @1000ms"),
             "[dry-run] Would write Cue Memory @1000ms for A - T"
         );
         assert_eq!(
-            write(ValueKind::Energy, "8 (4\u{2605})"),
+            write(FactKind::Energy, "8 (4\u{2605})"),
             "[dry-run] Would apply energy 8 (4\u{2605}) for A - T"
         );
     }
@@ -812,7 +878,7 @@ mod tests {
         }
     }
 
-    fn value(kind: ValueKind, action: ChangeAction, new: Option<&str>) -> Change {
+    fn value(kind: FactKind, action: ChangeAction, new: Option<&str>) -> Change {
         Change::Value {
             track: track("A - T"),
             entity: "sha256:aa".into(),
@@ -820,6 +886,7 @@ mod tests {
             action,
             old: None,
             new: new.map(str::to_string),
+            why: None,
         }
     }
 
@@ -860,7 +927,7 @@ mod tests {
             "[dry-run] Would write beat grid N for A - T"
         );
         assert_eq!(
-            dry_run_line(&value(ValueKind::Energy, ChangeAction::Retract, None)),
+            dry_run_line(&value(FactKind::Energy, ChangeAction::Retract, None)),
             "[dry-run] Would clear energy for A - T"
         );
     }
@@ -882,7 +949,7 @@ mod tests {
         );
         // A plain value has no grid line, and a conflict is not listed under `grid:`.
         assert_eq!(
-            grid_line(&value(ValueKind::Bpm, ChangeAction::Write, Some("1"))),
+            grid_line(&value(FactKind::Bpm, ChangeAction::Write, Some("1"))),
             None
         );
         assert_eq!(
@@ -1154,7 +1221,7 @@ mod tests {
                     None,
                     ChangeWhy::VariableTempo,
                 ),
-                value(ValueKind::Bpm, ChangeAction::Write, Some("128")),
+                value(FactKind::Bpm, ChangeAction::Write, Some("128")),
             ],
             energy_conflicts: vec![
                 EnergyConflict {
@@ -1208,12 +1275,8 @@ mod tests {
             dry_run: true,
             facts: Some(rekordbox_import_report::FactTallies::default()),
             changes: vec![
-                value(ValueKind::Bpm, ChangeAction::Write, Some("128")),
-                value(
-                    ValueKind::Energy,
-                    ChangeAction::Write,
-                    Some("8 (4\u{2605})"),
-                ),
+                value(FactKind::Bpm, ChangeAction::Write, Some("128")),
+                value(FactKind::Energy, ChangeAction::Write, Some("8 (4\u{2605})")),
             ],
             ..ImportReport::default()
         };
