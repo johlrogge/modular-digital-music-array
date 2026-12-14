@@ -19,6 +19,7 @@ mod apply;
 mod energy;
 mod enrich;
 mod grid;
+pub mod ladder;
 mod metadata;
 mod origin;
 mod precision;

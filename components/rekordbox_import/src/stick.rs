@@ -6,7 +6,8 @@
 //! `KnownFiles`) and resolve (a file the node has is a definitive match; one it deleted or
 //! purged is skipped; a new one goes through the metadata ladder). Identify, the only stage
 //! that hashes and asks the node, is the host's; it hands over what the node said of each
-//! file as upload-plan outcomes ([`states_of`]). Resolve is pure, with the ladder passed in.
+//! file as upload-plan outcomes, which [`states_of`] turns into buckets with the one classifier
+//! ([`crate::ladder::classify`]). Resolve is pure, with the ladder passed in.
 //!
 //! The stick is only ever read through `stick-files`: read-only, and confined to the stick.
 
@@ -15,6 +16,8 @@ use std::path::Path;
 
 use library_ipc_client::{ContentHash, MatchTier};
 use library_scan::{Outcome, Planned};
+
+use crate::ladder::{classify, Bucket, L0Facts};
 use pioneer_import::{read_stick, StickCollection, StickTrack};
 use rekordbox_import_report::{Buckets, SameFile, SkipKind, Skipped, Warning, WarningKind};
 use rekordbox_xml::RekordboxTrack;
@@ -98,66 +101,19 @@ fn locate_tracks(collection: &mut StickCollection, root: &Path) {
 /// reason type of the report.
 pub type Skip = SkipKind;
 
-/// What the node says about one audio file of the stick.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FileState {
-    /// The node has it (found by `tier`) as the track `entity`: a definitive match.
-    Live {
-        tier: MatchTier,
-        entity: ContentHash,
-    },
-    /// The node had it and it is gone: skipped and reported.
-    Skipped(Skip),
-    /// This very file's track is purged on the node: sending the file would bring it back
-    /// (the audio step's business). Skipped, and reported as purged, until that step exists.
-    Restore { entity: ContentHash },
-    /// The node has nothing like it: the metadata ladder decides.
-    New,
-}
-
-impl FileState {
-    /// What an upload plan's outcome for a file means for the import; none for a file that
-    /// was not read (and for a twin, which [`states_of`] settles).
-    fn of(outcome: &Outcome) -> Option<Self> {
-        match outcome {
-            Outcome::Have { converted, entity } => Some(Self::Live {
-                tier: if *converted {
-                    MatchTier::EncodedFrom
-                } else {
-                    MatchTier::Content
-                },
-                entity: entity.clone(),
-            }),
-            Outcome::Retagged { by, entity } => Some(Self::Live {
-                tier: *by,
-                entity: entity.clone(),
-            }),
-            Outcome::Deleted { .. } => Some(Self::Skipped(Skip::Deleted)),
-            Outcome::Purged { .. } => Some(Self::Skipped(Skip::Purged)),
-            Outcome::Restore { entity, .. } => Some(Self::Restore {
-                entity: entity.clone(),
-            }),
-            Outcome::New { .. } => Some(Self::New),
-            // (a tier of a newer node has no state here yet: the file is left unidentified)
-            Outcome::SameAsEarlier { .. }
-            | Outcome::KnownByNewer { .. }
-            | Outcome::Unreadable(_)
-            | Outcome::Cancelled => None,
-        }
-    }
-}
-
-/// The state of each planned file by its name (the file's stick path). A twin (the same bytes
-/// as an earlier file) has the state of that file.
-pub fn states_of(planned: &[Planned]) -> HashMap<String, FileState> {
+/// The bucket of each planned file by its name (the file's stick path), by the one classifier
+/// ([`classify`]); `l0` gives what is known of a file before it was read. A twin (the same
+/// bytes as an earlier file) has the bucket of that file; a file whose hashing was cancelled
+/// has none.
+pub fn states_of(planned: &[Planned], l0: impl Fn(&str) -> L0Facts) -> HashMap<String, Bucket> {
     let mut states = HashMap::new();
     for Planned { file, outcome } in planned {
-        let state = match outcome {
+        let bucket = match outcome {
             Outcome::SameAsEarlier { first } => states.get(first).cloned(),
-            other => FileState::of(other),
+            other => classify(&l0(&file.name), Some(other)),
         };
-        if let Some(state) = state {
-            states.insert(file.name.clone(), state);
+        if let Some(bucket) = bucket {
+            states.insert(file.name.clone(), bucket);
         }
     }
     states
@@ -189,7 +145,7 @@ pub struct Resolution<'a> {
 /// hashed) goes to the ladder too.
 pub fn resolve<'a>(
     tracks: &'a [StickTrack],
-    states: &HashMap<String, FileState>,
+    states: &HashMap<String, Bucket>,
     mut by_metadata: impl FnMut(&RekordboxTrack) -> MatchResult,
 ) -> Resolution<'a> {
     let mut resolution = Resolution {
@@ -203,20 +159,37 @@ pub fn resolve<'a>(
     for stick_track in tracks {
         let track = &stick_track.track;
         let state = states.get(&stick_track.audio_path);
+        let found = |tier: MatchTier, entity: &ContentHash, resolution: &mut Resolution<'a>| {
+            resolution.same_file.push(tier);
+            resolution.results.push((
+                track,
+                MatchResult::Definitive(entity.clone(), MatchConfidence::SameFile(tier)),
+            ));
+        };
         match state {
-            Some(FileState::Live { tier, entity }) => {
-                resolution.same_file.push(*tier);
-                resolution.results.push((
-                    track,
-                    MatchResult::Definitive(entity.clone(), MatchConfidence::SameFile(*tier)),
-                ));
+            Some(Bucket::SameFile { converted, entity }) => {
+                let tier = if *converted {
+                    MatchTier::EncodedFrom
+                } else {
+                    MatchTier::Content
+                };
+                found(tier, entity, &mut resolution);
             }
-            Some(FileState::Skipped(skip)) => resolution.skipped.push((track, *skip)),
-            // Reported as purged; the audio step will tell it apart (it can bring it back).
-            Some(FileState::Restore { .. }) => resolution.skipped.push((track, Skip::Purged)),
-            Some(FileState::New) | None => {
+            Some(Bucket::SameAudio { tier, entity }) => {
+                found(tier.match_tier(), entity, &mut resolution);
+            }
+            Some(Bucket::Skipped(skip)) => resolution.skipped.push((track, *skip)),
+            // Reported as purged; copying the audio is the copy set's business (it brings it
+            // back), not the matching's.
+            Some(Bucket::Restore { .. }) => resolution.skipped.push((track, Skip::Purged)),
+            Some(Bucket::New { .. } | Bucket::SameTrack { .. } | Bucket::Ambiguous { .. })
+            | Some(Bucket::Broken(_))
+            | None => {
                 let result = by_metadata(track);
-                if matches!(state, Some(FileState::New)) {
+                if matches!(
+                    state,
+                    Some(Bucket::New { .. } | Bucket::SameTrack { .. } | Bucket::Ambiguous { .. })
+                ) {
                     match &result {
                         MatchResult::Definitive(..) => resolution.different_file.push(track),
                         MatchResult::NoMatch(_) => resolution.unmatched += 1,
@@ -320,6 +293,7 @@ pub(crate) fn stick_of(tracks: Vec<cdj_media::export::NewTrack>) -> StickCollect
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ladder::Stat;
     use library_scan::test_support::hashes;
     use library_scan::HashFailure;
     use library_scan::ScanFile;
@@ -351,88 +325,44 @@ mod tests {
 
     // ---- the outcome of a file ----------------------------------------------------------
 
-    #[test]
-    fn a_file_the_node_has_is_live_by_the_tier_that_found_it() {
-        let live = |tier| {
-            Some(FileState::Live {
-                tier,
-                entity: entity('a'),
-            })
-        };
-        let have = |converted| Outcome::Have {
-            converted,
-            entity: entity('a'),
-        };
-        let retagged = |by| Outcome::Retagged {
-            by,
-            entity: entity('a'),
-        };
-        assert_eq!(FileState::of(&have(false)), live(MatchTier::Content));
-        assert_eq!(FileState::of(&have(true)), live(MatchTier::EncodedFrom));
-        assert_eq!(
-            FileState::of(&retagged(MatchTier::Audio)),
-            live(MatchTier::Audio)
-        );
-        assert_eq!(
-            FileState::of(&retagged(MatchTier::Pcm)),
-            live(MatchTier::Pcm)
-        );
+    fn l0() -> L0Facts {
+        L0Facts {
+            stat: Stat::Present { bytes: 1 },
+            meta: MatchResult::NoMatch(NoMatchReason::NoTrackWithArtistTitle),
+            size_candidates: vec![],
+        }
     }
 
     #[test]
-    fn deleted_and_purged_files_are_skipped_and_new_ones_are_new() {
-        let skipped = |skip| Some(FileState::Skipped(skip));
-        assert_eq!(
-            FileState::of(&Outcome::Deleted {
-                entity: entity('a')
-            }),
-            skipped(Skip::Deleted)
-        );
-        assert_eq!(
-            FileState::of(&Outcome::Purged {
-                entity: entity('a')
-            }),
-            skipped(Skip::Purged)
-        );
-        // the track's own file, purged: sending it would restore it; it stays a state of its
-        // own for the audio step, and is skipped like a purged one until then
-        assert_eq!(
-            FileState::of(&Outcome::Restore {
-                entity: entity('a'),
-                hashes: hashes(1)
-            }),
-            Some(FileState::Restore {
-                entity: entity('a')
-            })
-        );
-        assert_eq!(
-            FileState::of(&Outcome::New { hashes: hashes(1) }),
-            Some(FileState::New)
-        );
-    }
-
-    #[test]
-    fn a_file_that_was_not_read_has_no_state_and_a_twin_has_its_firsts() {
+    fn an_unread_file_is_broken_a_cancelled_one_has_no_bucket_and_a_twin_has_its_firsts() {
         let failure = HashFailure {
             kind: std::io::ErrorKind::NotFound,
             reason: "gone".to_string(),
         };
-        let states = states_of(&[
-            planned("/Contents/a.aiff", Outcome::New { hashes: hashes(1) }),
-            planned(
-                "/Contents/b.aiff",
-                Outcome::SameAsEarlier {
-                    first: "/Contents/a.aiff".to_string(),
-                },
-            ),
-            planned("/Contents/c.aiff", Outcome::Unreadable(failure)),
-            planned("/Contents/d.aiff", Outcome::Cancelled),
-        ]);
+        let states = states_of(
+            &[
+                planned("/Contents/a.aiff", Outcome::New { hashes: hashes(1) }),
+                planned(
+                    "/Contents/b.aiff",
+                    Outcome::SameAsEarlier {
+                        first: "/Contents/a.aiff".to_string(),
+                    },
+                ),
+                planned("/Contents/c.aiff", Outcome::Unreadable(failure)),
+                planned("/Contents/d.aiff", Outcome::Cancelled),
+            ],
+            |_| l0(),
+        );
+        let new = Bucket::New { hashes: hashes(1) };
         assert_eq!(
             states,
             HashMap::from([
-                ("/Contents/a.aiff".to_string(), FileState::New),
-                ("/Contents/b.aiff".to_string(), FileState::New),
+                ("/Contents/a.aiff".to_string(), new.clone()),
+                ("/Contents/b.aiff".to_string(), new),
+                (
+                    "/Contents/c.aiff".to_string(),
+                    Bucket::Broken(rekordbox_import_report::MissingReason::Unreadable)
+                ),
             ])
         );
     }
@@ -465,25 +395,27 @@ mod tests {
                 .to_vec(),
         );
         let state = |title: &str, state| (path_of(title), state);
+        let new = || Bucket::New { hashes: hashes(1) };
         let states = HashMap::from([
             state(
                 "Same",
-                FileState::Live {
-                    tier: MatchTier::Content,
+                Bucket::SameFile {
+                    converted: false,
                     entity: entity('a'),
                 },
             ),
-            state("Other", FileState::New),
-            state("Gone", FileState::Skipped(Skip::Deleted)),
-            state("Bin", FileState::Skipped(Skip::Purged)),
+            state("Other", new()),
+            state("Gone", Bucket::Skipped(Skip::Deleted)),
+            state("Bin", Bucket::Skipped(Skip::Purged)),
             state(
                 "Back",
-                FileState::Restore {
+                Bucket::Restore {
                     entity: entity('c'),
+                    hashes: hashes(2),
                 },
             ),
-            state("Fresh", FileState::New),
-            state("Lost", FileState::New),
+            state("Fresh", new()),
+            state("Lost", new()),
         ]);
         // The ladder is asked for new files only: a hi-res twin of "Other" is in the library.
         let mut asked = Vec::new();

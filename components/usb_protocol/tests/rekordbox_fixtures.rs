@@ -316,6 +316,7 @@ fn a_planned_rekordbox_status_carries_the_summary() {
             deleted: 1,
             purged: 0,
             not_in_library: 5,
+            ..BucketCounts::default()
         },
         changes: [
             (Section::Bpm, 12),
@@ -429,10 +430,50 @@ fn the_sections_roundtrip_by_name() {
             PlanSection::Bucket(BucketKind::Skipped(SkipKind::Deleted)),
             r#"{"bucket":{"skipped":"deleted"}}"#,
         ),
+        (
+            PlanSection::Bucket(BucketKind::SameAudio),
+            r#"{"bucket":"same_audio"}"#,
+        ),
+        (
+            PlanSection::Bucket(BucketKind::SameTrack),
+            r#"{"bucket":"same_track"}"#,
+        ),
+        (PlanSection::Bucket(BucketKind::New), r#"{"bucket":"new"}"#),
+        (
+            PlanSection::Bucket(BucketKind::Restore),
+            r#"{"bucket":"restore"}"#,
+        ),
+        (
+            PlanSection::Bucket(BucketKind::Ambiguous),
+            r#"{"bucket":"ambiguous"}"#,
+        ),
+        (
+            PlanSection::Bucket(BucketKind::Broken),
+            r#"{"bucket":"broken"}"#,
+        ),
     ] {
         assert_eq!(serde_json::to_string(&section).unwrap(), json);
         assert_eq!(serde_json::from_str::<PlanSection>(json).unwrap(), section);
     }
+}
+
+/// A request of an older client names the buckets as it did; one of a newer client reads as an
+/// unknown bucket (which the node refuses: see ADR-057).
+#[test]
+fn a_bucket_section_reads_the_old_names_and_a_newer_one_as_unknown() {
+    let read = |json: &str| serde_json::from_str::<PlanSection>(json).unwrap();
+    assert_eq!(
+        read(r#"{"bucket":"different_file"}"#),
+        PlanSection::Bucket(BucketKind::SameTrack)
+    );
+    assert_eq!(
+        read(r#"{"bucket":"not_in_library"}"#),
+        PlanSection::Bucket(BucketKind::New)
+    );
+    assert_eq!(
+        read(r#"{"bucket":{"teleported":[1]}}"#),
+        PlanSection::Bucket(BucketKind::Unknown)
+    );
 }
 
 #[test]

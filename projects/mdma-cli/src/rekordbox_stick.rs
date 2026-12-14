@@ -16,7 +16,8 @@ use hicli::Arg;
 use library_scan::{scan_single_file, Outcome, ScanFile};
 use mdma_client::LibraryBackend;
 use pioneer_import::StickTrack;
-use rekordbox_import::stick::{states_of, stick_path, FileState, EXPORT_PDB};
+use rekordbox_import::ladder::{Bucket, L0Facts, Stat};
+use rekordbox_import::stick::{states_of, stick_path, EXPORT_PDB};
 use stick_files::StickFiles;
 
 use crate::upload_plan::{plan_files, require_known_files};
@@ -85,7 +86,7 @@ pub(crate) fn identify(
     tracks: &[StickTrack],
     cache_file: Option<PathBuf>,
     err: &mut dyn Write,
-) -> Result<HashMap<String, FileState>> {
+) -> Result<HashMap<String, Bucket>> {
     // An old node fails now, not after the hashing.
     require_known_files(library)?;
 
@@ -118,7 +119,14 @@ pub(crate) fn identify(
             )?;
         }
     }
-    Ok(states_of(&planned))
+    // (the metadata ladder is asked after, by `resolve`: nothing is probed here)
+    let sizes: HashMap<&str, u64> = planned
+        .iter()
+        .map(|planned| (planned.file.name.as_str(), planned.file.size))
+        .collect();
+    Ok(states_of(&planned, |name| {
+        L0Facts::unprobed(Stat::of(sizes.get(name).copied()))
+    }))
 }
 
 /// The audio file at `pdb_path` on `stick`, as the walk of an upload would find it.

@@ -1724,11 +1724,19 @@ mod enrich_tests {
 
     // ── the stick input (ADR-057): a stick built in memory, the node's answers faked ─────
 
-    use crate::stick::{resolve, stick_of, FileState, Skip};
+    use crate::ladder::Bucket;
+    use crate::stick::{resolve, stick_of, Skip};
+
+    /// The node has this very file.
+    fn same_file() -> Bucket {
+        Bucket::SameFile {
+            converted: false,
+            entity: hash(),
+        }
+    }
     use cdj_media::anlz::{CueSpan, HotCueSlot};
     use cdj_media::encoding::{Bpm as StickBpm, Millis};
     use cdj_media::export::{Grid, NewTrack};
-    use library_ipc_client::MatchTier;
 
     fn hash_b() -> ContentHash {
         ContentHash::new(format!("sha256:{}", "b".repeat(64)))
@@ -1763,24 +1771,21 @@ mod enrich_tests {
     }
 
     /// Five tracks, one in each bucket the node can put a file in, and what it says of them.
-    fn stick_and_states() -> (pioneer_import::StickCollection, HashMap<String, FileState>) {
+    fn stick_and_states() -> (pioneer_import::StickCollection, HashMap<String, Bucket>) {
         let stick = stick_of(
             ["Same", "Other", "Gone", "Bin", "Lost"]
                 .map(stick_track)
                 .to_vec(),
         );
+        let new = || Bucket::New {
+            hashes: library_scan::test_support::hashes(1),
+        };
         let states = HashMap::from([
-            (
-                path_of("Same"),
-                FileState::Live {
-                    tier: MatchTier::Content,
-                    entity: hash(),
-                },
-            ),
-            (path_of("Other"), FileState::New),
-            (path_of("Gone"), FileState::Skipped(Skip::Deleted)),
-            (path_of("Bin"), FileState::Skipped(Skip::Purged)),
-            (path_of("Lost"), FileState::New),
+            (path_of("Same"), same_file()),
+            (path_of("Other"), new()),
+            (path_of("Gone"), Bucket::Skipped(Skip::Deleted)),
+            (path_of("Bin"), Bucket::Skipped(Skip::Purged)),
+            (path_of("Lost"), new()),
         ]);
         (stick, states)
     }
@@ -2011,13 +2016,7 @@ mod enrich_tests {
         )
         .expect("a track for the stick");
         let stick = stick_of(vec![mapped.track]);
-        let states = HashMap::from([(
-            path_of("Roundtrip"),
-            FileState::Live {
-                tier: MatchTier::Content,
-                entity: hash(),
-            },
-        )]);
+        let states = HashMap::from([(path_of("Roundtrip"), same_file())]);
         let resolution = resolve(&stick.tracks, &states, ladder);
         assert_eq!(resolution.results.len(), 1, "the one track is matched");
 
@@ -2076,13 +2075,7 @@ mod enrich_tests {
         .expect("a track for the stick");
         mapped.track.label = "Other Label".to_string();
         let stick = stick_of(vec![mapped.track]);
-        let states = HashMap::from([(
-            path_of("Roundtrip"),
-            FileState::Live {
-                tier: MatchTier::Content,
-                entity: hash(),
-            },
-        )]);
+        let states = HashMap::from([(path_of("Roundtrip"), same_file())]);
         let resolution = resolve(&stick.tracks, &states, ladder);
         apply_resolved(
             &stick.playlists,

@@ -33,7 +33,12 @@
         "different_file": 0,
         "deleted": 1,
         "purged": 0,
-        "not_in_library": 5
+        "not_in_library": 5,
+        "same_audio": 0,
+        "restore": 0,
+        "ambiguous": 0,
+        "broken": 0,
+        "unknown": 0
       },
       "changes": [
         {"kind": "bpm", "count": 12},
