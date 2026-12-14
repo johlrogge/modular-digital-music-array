@@ -138,6 +138,14 @@ impl<T> OrStdin<T> {
     }
 }
 
+impl<T: FromStr> FromStr for OrStdin<T> {
+    type Err = T::Err;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s, str::parse)
+    }
+}
+
 /// A content hash, or `-` to read hashes from stdin; the help row is `HashInput::HELP`.
 ///
 /// Follows the stdin rule: at least 8 lowercase hex characters, optional `sha256:`

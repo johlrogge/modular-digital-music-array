@@ -69,6 +69,7 @@ mod preview;
 #[hicli::group]
 mod queue;
 mod recording_bin;
+mod recording_card;
 mod recording_export;
 mod recording_set;
 /// Recordings the node holds, imported from recorders
