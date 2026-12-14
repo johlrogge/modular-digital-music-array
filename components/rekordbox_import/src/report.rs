@@ -53,6 +53,8 @@ pub fn who(track: &RekordboxTrack) -> String {
 pub fn track_ref(track: &RekordboxTrack) -> TrackRef {
     TrackRef {
         who: who(track),
+        artist: Some(track.artist.clone()).filter(|artist| !artist.trim().is_empty()),
+        title: track.name.clone(),
         rekordbox_id: track.track_id,
         location: location_path(track),
     }

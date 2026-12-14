@@ -1,0 +1,17 @@
+{
+  "op": "Page",
+  "plan_id": 7,
+  "section": {"bucket": {"skipped": "purged"}},
+  "offset": 0,
+  "rows": {
+    "section": "bucket",
+    "total": 1,
+    "items": [
+      {
+        "track": {"who": "Bin - Old", "artist": "Bin", "title": "Old", "rekordbox_id": 20, "location": "/Contents/Bin/old.mp3"},
+        "state": "missing",
+        "reason": "purged"
+      }
+    ]
+  }
+}

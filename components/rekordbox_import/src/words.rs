@@ -688,6 +688,8 @@ mod tests {
     fn track(who: &str) -> TrackRef {
         TrackRef {
             who: who.into(),
+            artist: None,
+            title: who.into(),
             rekordbox_id: 1,
             location: "/music/a.mp3".into(),
         }

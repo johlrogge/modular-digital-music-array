@@ -1,0 +1,17 @@
+{
+  "op": "Page",
+  "plan_id": 7,
+  "section": "orphaned",
+  "offset": 0,
+  "rows": {
+    "section": "orphaned",
+    "total": 1,
+    "items": [
+      {
+        "track": {"who": "Loner - In No Playlist", "artist": "Loner", "title": "In No Playlist", "rekordbox_id": 3, "location": "/Contents/Loner/x.flac"},
+        "state": "in_library",
+        "how": "different_file"
+      }
+    ]
+  }
+}

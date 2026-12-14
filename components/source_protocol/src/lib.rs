@@ -1244,7 +1244,7 @@ impl SourceResponse {
             },
             SourceResponse::Import(response) => match response {
                 ImportResponse::Refused { error } => Some(Refusal::of(import_kind(error), error)),
-                ImportResponse::Status { .. } => None,
+                ImportResponse::Status { .. } | ImportResponse::Page { .. } => None,
             },
             SourceResponse::Capture(response) => match response {
                 CaptureResponse::Error { error } => Some(Refusal::of(capture_kind(error), error)),
@@ -1353,7 +1353,10 @@ fn import_kind(error: &usb_protocol::ImportRefusal) -> RefusalKind {
         E::Device { cause } => devices_kind(cause),
         E::Busy { .. } | E::NotReady => K::Busy,
         E::Unusable { .. } => K::Invalid,
-        E::NoPlan | E::Stale { .. } => K::Conflict,
+        E::NoPlan | E::Stale { .. } | E::NotRekordbox => K::Conflict,
+        E::Unsupported { .. } => K::Unavailable,
+        E::UnknownPlaylist { .. } => K::NotFound,
+        E::Unknown => K::Unknown,
     }
 }
 
@@ -1796,6 +1799,53 @@ mod refusal_tests {
         assert_eq!(refusal.detail, error);
         assert_eq!(refusal.message, "no attached device is named sda1");
         assert_eq!(refusal.kind, RefusalKind::NotFound);
+    }
+
+    #[test]
+    fn rekordbox_import_refusals_have_their_kind_and_sentence() {
+        let cases = [
+            (
+                json!({"error": "unsupported", "what": "read a stick"}),
+                RefusalKind::Unavailable,
+                "this node cannot read a stick yet",
+            ),
+            (
+                json!({"error": "not_rekordbox"}),
+                RefusalKind::Conflict,
+                "that plan is not a rekordbox plan",
+            ),
+            (
+                json!({"error": "unknown_playlist", "id": ["Sets", "Warm"]}),
+                RefusalKind::NotFound,
+                "the plan has no playlist Sets/Warm",
+            ),
+            (
+                json!({"error": "from_a_newer_node"}),
+                RefusalKind::Unknown,
+                "the node refused the request",
+            ),
+        ];
+        for (error, kind, sentence) in cases {
+            let refusal = answer(import(error.clone()))
+                .refusal()
+                .unwrap_or_else(|| panic!("{error} is a refusal"));
+            assert_eq!(refusal.kind, kind, "{error}");
+            assert_eq!(refusal.message, sentence, "{error}");
+        }
+    }
+
+    #[test]
+    fn a_plan_page_is_not_a_refusal() {
+        let page = SourceResponse::Import(usb_protocol::ImportResponse::Page {
+            plan_id: usb_protocol::PlanId::new(1),
+            section: usb_protocol::PlanSection::Orphaned,
+            offset: 0,
+            rows: usb_protocol::PlanRows::Orphaned(usb_protocol::Page {
+                total: 0,
+                items: vec![],
+            }),
+        });
+        assert_eq!(page.refusal(), None);
     }
 
     #[test]

@@ -1,0 +1,22 @@
+{
+  "op": "Page",
+  "plan_id": 7,
+  "section": {"changes": "beat_grid"},
+  "offset": 0,
+  "rows": {
+    "section": "changes",
+    "total": 30,
+    "items": [
+      {
+        "change": "grid",
+        "track": {"who": "Artist - Title", "artist": "Artist", "title": "Title", "rekordbox_id": 11, "location": "/Contents/Artist/title.flac"},
+        "entity": "sha256:aa",
+        "action": "write",
+        "old": "first beat 156 ms, 128.00 bpm, 4/bar",
+        "new": "first beat 0 ms, 128.00 bpm, 4/bar",
+        "via": "rekordbox stick",
+        "why": {"kind": "source_of_truth"}
+      }
+    ]
+  }
+}

@@ -10942,6 +10942,7 @@ dependencies = [
  "pretty_assertions",
  "recorder-import",
  "recordings-facts",
+ "rekordbox-import-report",
  "removable-media",
  "serde",
  "serde_json",

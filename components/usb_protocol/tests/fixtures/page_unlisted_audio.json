@@ -1,0 +1,13 @@
+{
+  "op": "Page",
+  "plan_id": 7,
+  "section": "unlisted_audio",
+  "offset": 0,
+  "rows": {
+    "section": "unlisted_audio",
+    "total": 1,
+    "items": [
+      {"path": "Contents/Stray/loose.mp3", "bytes": 7340032}
+    ]
+  }
+}
