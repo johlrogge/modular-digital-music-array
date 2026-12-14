@@ -112,7 +112,7 @@ pub enum LibraryMatch {
 }
 
 /// What is true of a track of the stick in relation to the library, whatever is selected.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum TrackState {
     InLibrary {

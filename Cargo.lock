@@ -5957,6 +5957,7 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "tracing",
+ "track-formatter",
 ]
 
 [[package]]
@@ -10752,6 +10753,7 @@ dependencies = [
  "colored",
  "corsett",
  "library-ipc-protocol",
+ "proptest",
 ]
 
 [[package]]

@@ -696,7 +696,7 @@ fn a_binned_playlist_is_left_alone_by_the_sweep_and_repaired_when_restored() {
     let response = service.handle_request(LibraryRequest::PlaylistGet { name });
     assert!(
         matches!(&response, LibraryResponse::PlaylistContent(c)
-            if *c == format!("{}  Artist - Song\n", new.as_str())),
+            if *c == format!("{}  Artist - Song\n", track_formatter::short_hash(&new))),
         "{response:?}"
     );
 }

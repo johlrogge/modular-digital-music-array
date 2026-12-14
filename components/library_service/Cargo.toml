@@ -23,6 +23,7 @@ library-search = { workspace = true }
 library-projection = { workspace = true }
 playlist-edit = { workspace = true }
 private-file = { workspace = true }
+track-formatter = { workspace = true }
 library-ingestion = { workspace = true }
 music-facts = { workspace = true }
 music-primitives = { workspace = true }

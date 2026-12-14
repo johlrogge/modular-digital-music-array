@@ -40,9 +40,18 @@ fn playlist_lines(
                 who: who.clone(),
                 reason: format!(
                     "{}; {}",
-                    words::missing_reason(*reason, origin.absent_reason()),
+                    words::missing_reason(reason, origin.absent_reason()),
                     origin.label()
                 ),
+            }),
+            report::Entry::Ambiguous { who, candidates } => Ok(PlaylistLine::Ambiguous {
+                who: who.clone(),
+                reason: format!(
+                    "{}; {}",
+                    words::missing_reason(&data::MissingReason::Ambiguous, origin.absent_reason()),
+                    origin.label()
+                ),
+                candidates: candidates.clone(),
             }),
         })
         .collect()
@@ -2694,7 +2703,7 @@ mod enrich_tests {
         assert!(lines[2].starts_with("cccccccccccc"), "{content}");
         assert_eq!(
             lines[3],
-            "# missing: Art - Vague (ambiguous; rekordbox stick DJ)"
+            "# missing: Art - Vague (ambiguous; rekordbox stick DJ) {xxxxxxxxxxxx|yyyyyyyyyyyy}"
         );
         assert_eq!(
             lines[4],
@@ -2702,6 +2711,80 @@ mod enrich_tests {
         );
         let change = &report.playlists.changes[0];
         assert_eq!((change.tracks, change.missing), (2, 3));
+    }
+
+    /// A playlist of `count` entries that the library lacks, then the same playlist once
+    /// every entry is there.
+    fn big_playlist(count: u32, arrived: bool) -> (Vec<RekordboxTrack>, Vec<MatchResult>) {
+        (
+            (1..=count).map(|id| numbered(id, "T")).collect(),
+            (1..=count)
+                .map(|_| if arrived { found('a') } else { not_found() })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn a_playlist_keeps_twenty_missing_lines_and_counts_the_rest_while_the_report_lists_all() {
+        for (count, comments, closing) in [
+            (20, 20, None),
+            (21, 20, Some("# and 1 more missing (see the import report)")),
+            (
+                45,
+                20,
+                Some("# and 25 more missing (see the import report)"),
+            ),
+        ] {
+            let (tracks, outcomes) = big_playlist(count, false);
+            let ids: Vec<u32> = (1..=count).collect();
+            let lib = FakeLibrary::new();
+            let report = import_selected(
+                &lib,
+                &tracks,
+                outcomes,
+                &[list("Big", &ids)],
+                data::Selection::default(),
+                stick_input(),
+            );
+            let content = lib.playlist("Big").expect("written");
+            let lines: Vec<&str> = content.lines().collect();
+            let in_place = lines.iter().filter(|l| l.starts_with("# missing:")).count();
+            assert_eq!(in_place, comments, "{count}");
+            assert_eq!(
+                lines.last().copied().filter(|l| l.starts_with("# and")),
+                closing
+            );
+            assert_eq!(
+                lines.len(),
+                comments + usize::from(closing.is_some()),
+                "{count}"
+            );
+            let change = &report.playlists.changes[0];
+            assert_eq!(change.missing, count as usize, "the count is every entry");
+            assert_eq!(
+                report.playlists.unresolved[0].missing.len(),
+                count as usize,
+                "the report lists every entry"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rerun_where_everything_resolves_leaves_no_comments() {
+        let (tracks, outcomes) = big_playlist(45, true);
+        let ids: Vec<u32> = (1..=45).collect();
+        let lib = FakeLibrary::new();
+        import_selected(
+            &lib,
+            &tracks,
+            outcomes,
+            &[list("Big", &ids)],
+            data::Selection::default(),
+            stick_input(),
+        );
+        let content = lib.playlist("Big").expect("written");
+        assert_eq!(content.lines().count(), 45);
+        assert!(!content.contains('#'), "{content}");
     }
 
     #[test]
@@ -2861,7 +2944,7 @@ mod enrich_tests {
         assert!(lines[2].starts_with("cccccccccccc"), "{content}");
         assert_eq!(
             lines[3],
-            "# missing: Art - Vague (ambiguous; rekordbox stick DJ)"
+            "# missing: Art - Vague (ambiguous; rekordbox stick DJ) {xxxxxxxxxxxx|yyyyyyyyyyyy}"
         );
         let change = &run.report.playlists.changes[0];
         assert_eq!((change.tracks, change.missing), (2, 2));

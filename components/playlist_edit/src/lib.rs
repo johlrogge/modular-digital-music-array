@@ -246,6 +246,51 @@ pub fn replace_tokens(
     })
 }
 
+/// Replace every `# missing: ... {a|b}` ambiguous comment (see
+/// `track_formatter::ambiguous_candidates`) for which `merged_track` gives a track, in
+/// place: the candidates were merged into one track, and its line stands where the comment
+/// was. `merged_track` gets the candidates' short ids; it answers only when they all resolve
+/// to one live track, and the line is that track's canonical one (short id). `None` when no
+/// line changes. Other lines stay byte for byte.
+pub fn resolve_ambiguous_comments(
+    doc: &PlaylistDoc,
+    merged_track: impl Fn(&[&str]) -> Option<TrackInfo>,
+) -> Option<PlaylistDoc> {
+    let mut changed = false;
+    let lines = doc
+        .lines
+        .iter()
+        .map(|line| {
+            let replacement = match line {
+                Line::Other { raw } => track_formatter::ambiguous_candidates(raw)
+                    .and_then(|candidates| merged_track(&candidates))
+                    .map(|track| format_track_line(&track))
+                    // A CRLF file stays CRLF.
+                    .map(|text| {
+                        if raw.ends_with('\r') {
+                            text + "\r"
+                        } else {
+                            text
+                        }
+                    })
+                    .and_then(|text| StoredLine::new(text).ok()),
+                Line::Entry(_) => None,
+            };
+            match replacement {
+                Some(entry) => {
+                    changed = true;
+                    Line::Entry(entry)
+                }
+                None => line.clone(),
+            }
+        })
+        .collect();
+    changed.then_some(PlaylistDoc {
+        lines,
+        trailing_newline: doc.trailing_newline,
+    })
+}
+
 /// Why an edit was refused. Nothing is changed.
 #[derive(Debug, Clone, Error)]
 pub enum EditError {
@@ -490,6 +535,26 @@ mod tests {
             replaced.render(),
             "# c\r\n  AA\t Artist - T  [3:00]\r\n\r\nbb22\r\nno newline"
         );
+    }
+
+    #[test]
+    fn an_ambiguous_comment_becomes_the_entry_line_the_resolver_gives() {
+        let text = "aa11  A - One\n# missing: X - Y (ambiguous; rekordbox stick DJ) {bbbbbbbbbbbb|cccccccccccc}\r\n# missing: Z (not in library; rekordbox stick DJ)\n# and 3 more missing\n";
+        let doc = PlaylistDoc::parse(text);
+        let resolved = resolve_ambiguous_comments(&doc, |candidates| {
+            (candidates == ["bbbbbbbbbbbb", "cccccccccccc"]).then(|| TrackInfo {
+                title: Some("Y".to_string()),
+                artist: Some("X".to_string()),
+                ..TrackInfo::new(ContentHash::new(full("d")))
+            })
+        })
+        .expect("one line changes");
+        assert_eq!(
+            resolved.render(),
+            "aa11  A - One\ndddddddddddd  X - Y\r\n# missing: Z (not in library; rekordbox stick DJ)\n# and 3 more missing\n"
+        );
+        assert_eq!(resolved.entry_count(), 2);
+        assert_eq!(resolve_ambiguous_comments(&doc, |_| None), None);
     }
 
     #[test]

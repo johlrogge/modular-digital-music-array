@@ -4343,6 +4343,8 @@ impl LibraryService {
         hash: &ContentHash,
     ) -> Option<ContentHash> {
         const MAX_CHAIN_DEPTH: usize = 64;
+        /// Hex digits of a full sha256 hash.
+        const FULL_HASH_HEX_LEN: usize = 64;
 
         let normalize = |h: &str| h.strip_prefix("sha256:").unwrap_or(h).to_lowercase();
         let target_clean = normalize(hash.as_str());
@@ -4355,20 +4357,36 @@ impl LibraryService {
         for _ in 0..MAX_CHAIN_DEPTH {
             let current_clean = normalize(current.as_str());
 
-            // Scan all tracks' provenance for Replaces(current)
-            let successor = tracks
-                .iter()
-                .find(|t| {
-                    t.provenance.iter().any(|(v, _)| {
-                        if let MusicValue::Replaces(old) = v {
-                            let old_clean = normalize(old.as_str());
-                            old_clean == current_clean
+            // Scan all tracks' provenance for Replaces(current). A query shorter than a full
+            // hash (a playlist's short id) matches by prefix: the Replaces fact names the
+            // full hash.
+            let is_short = current_clean.len() < FULL_HASH_HEX_LEN;
+            let asserts_replaces = |t: &&IndexedTrackInfo| {
+                t.provenance.iter().any(|(v, _)| {
+                    if let MusicValue::Replaces(old) = v {
+                        let old_clean = normalize(old.as_str());
+                        if is_short {
+                            old_clean.starts_with(&current_clean)
                         } else {
-                            false
+                            old_clean == current_clean
                         }
-                    })
+                    } else {
+                        false
+                    }
                 })
-                .map(|t| t.content_hash.clone());
+            };
+            let successor = if is_short {
+                // Several different successors: the prefix names no single chain.
+                let mut found = tracks.iter().filter(asserts_replaces);
+                let first = found.next();
+                if found.any(|t| first.is_some_and(|f| f.content_hash != t.content_hash)) {
+                    return None;
+                }
+                first
+            } else {
+                tracks.iter().find(asserts_replaces)
+            }
+            .map(|t| t.content_hash.clone());
 
             match successor {
                 None => {
@@ -4409,6 +4427,41 @@ impl LibraryService {
             "Replaces chain exceeded max depth during playlist repair — giving up"
         );
         None
+    }
+
+    /// The live track a playlist token names: the track itself when it is live, its live
+    /// successor (the Replaces chain) when it is hidden or unknown. None when the token is
+    /// ambiguous or the chain is a dead end.
+    fn live_hash(tracks: &[IndexedTrackInfo], token: &str) -> Option<ContentHash> {
+        match resolve_prefix(tracks, token) {
+            Ok(track) if !track.is_hidden() => Some(track.content_hash.clone()),
+            Ok(track) => Self::resolve_through_replaces(tracks, &track.content_hash),
+            Err(Unresolved::NotFound) => {
+                Self::resolve_through_replaces(tracks, &ContentHash::new(token))
+            }
+            Err(Unresolved::Ambiguous(_)) => None,
+        }
+    }
+
+    /// The one live track that every candidate (a short id) is, or was merged into by
+    /// following the Replaces chain. None when a candidate resolves nowhere or the candidates
+    /// are still different tracks.
+    fn merged_candidates<'a>(
+        tracks: &'a [IndexedTrackInfo],
+        candidates: &[&str],
+    ) -> Option<&'a IndexedTrackInfo> {
+        let mut live: Option<ContentHash> = None;
+        for candidate in candidates {
+            let hash = Self::live_hash(tracks, candidate)?;
+            match &live {
+                Some(first) if *first != hash => return None,
+                _ => live = Some(hash),
+            }
+        }
+        let live = live?;
+        tracks
+            .iter()
+            .find(|t| t.content_hash == live && !t.is_hidden())
     }
 
     /// Read a playlist's content verbatim, after the lazy repair: follow the
@@ -4463,20 +4516,27 @@ impl LibraryService {
         // file that needs no repair is returned as it was read, byte for byte.
         let repaired = {
             let tracks = self.tracks.lock().unwrap();
-            playlist_edit::replace_tokens(&playlist_edit::PlaylistDoc::parse(content), |token| {
-                // Live: the token resolves to a visible track. Ambiguous: leave it.
-                // Unknown or hidden: try the Replaces chain; a dead end leaves the line.
-                let leave_alone = match resolve_prefix(&tracks, token) {
-                    Ok(track) => !track.is_hidden(),
-                    Err(Unresolved::Ambiguous(_)) => true,
-                    Err(Unresolved::NotFound) => false,
-                };
-                if leave_alone {
-                    return None;
-                }
-                Self::resolve_through_replaces(&tracks, &ContentHash::new(token))
-                    .map(|successor| successor.as_str().to_string())
-            })
+            let doc = playlist_edit::PlaylistDoc::parse(content);
+            let by_token = playlist_edit::replace_tokens(&doc, |token| {
+                // Live or ambiguous: leave it. Unknown or hidden: the live successor, by its
+                // short id (playlist ids stay short); a dead end leaves the line.
+                let live = Self::live_hash(&tracks, token)?;
+                let is_itself = matches!(
+                    resolve_prefix(&tracks, token),
+                    Ok(track) if track.content_hash == live
+                );
+                (!is_itself).then(|| track_formatter::short_hash(&live).to_string())
+            });
+            // An import's `# missing: ... (ambiguous: a|b; ...)` comment is an entry again
+            // once its candidates were merged into one live track.
+            let by_comment = playlist_edit::resolve_ambiguous_comments(
+                by_token.as_ref().unwrap_or(&doc),
+                |candidates| {
+                    let track = Self::merged_candidates(&tracks, candidates)?;
+                    Some(self.to_track_info(track))
+                },
+            );
+            by_comment.or(by_token)
         };
         let Some(repaired) = repaired else {
             return content.to_string();
@@ -12534,7 +12594,10 @@ mod tests {
             "restore itself rewrites nothing"
         );
         let got = service.handle_request(LibraryRequest::PlaylistGet { name });
-        let expected = format!("# c\n{new}  Artist - Title\n");
+        let expected = format!(
+            "# c\n{}  Artist - Title\n",
+            track_formatter::short_hash(&new)
+        );
         assert!(
             matches!(&got, LibraryResponse::PlaylistContent(c) if *c == expected),
             "{got:?}"
@@ -12553,7 +12616,10 @@ mod tests {
             format!("# c\r\n{old}  Artist - Title  [3:00]\r\nlast"),
         )
         .unwrap();
-        let expected = format!("# c\r\n{new}  Artist - Title  [3:00]\r\nlast");
+        let expected = format!(
+            "# c\r\n{}  Artist - Title  [3:00]\r\nlast",
+            track_formatter::short_hash(&new)
+        );
 
         let got = service.handle_request(LibraryRequest::PlaylistGet {
             name: PlaylistName::new("set").unwrap(),
@@ -12723,7 +12789,7 @@ mod tests {
         // On disk the line still names the replaced track; its repaired form is what
         // every version is taken from.
         std::fs::write(&path, format!("{old}\n")).unwrap();
-        let repaired = format!("{new}\n");
+        let repaired = format!("{}\n", track_formatter::short_hash(&new));
         let version = PlaylistVersion::of(repaired.as_bytes());
         let barrier = std::sync::Barrier::new(READERS + 1);
 
@@ -12814,7 +12880,7 @@ mod tests {
         let new = ContentHash::new(full_hash("bbbb", 'b'));
         let old = ContentHash::new(token.clone());
         let healed = repaired_line(&token, &[legacy], &[], Some((&new, &old)));
-        assert_eq!(healed, format!("{}\n", new.as_str()));
+        assert_eq!(healed, format!("{}\n", track_formatter::short_hash(&new)));
         // With no chain the line stays as it was.
         let unchanged = repaired_line(&token, &[legacy], &[], None);
         assert_eq!(unchanged, format!("{token}\n"));
@@ -12847,6 +12913,113 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&plist_path).unwrap(), content);
     }
 
+    /// What happened to the two candidates `a` and `b` of an ambiguous comment.
+    #[derive(Clone, Copy)]
+    enum Candidates {
+        /// Both are live tracks.
+        Distinct,
+        /// `b` replaces `a`, which is deleted (hidden, still in the index).
+        MergedHidden,
+        /// `b` replaces `a`, which the index does not hold at all.
+        MergedGone,
+        /// `a` is deleted and nothing replaces it; `b` is live.
+        DeletedWithoutSuccessor,
+    }
+
+    /// A playlist `set` holding one ambiguous `# missing:` comment naming `a` and `b`, in a
+    /// service where the candidates are as `state` says. The comment, the playlist as read,
+    /// and as it is on disk after the read.
+    fn read_ambiguous_comment(state: Candidates) -> (String, String, String) {
+        let a = ContentHash::new(full_hash("aaaa", 'a'));
+        let b = ContentHash::new(full_hash("bbbb", 'b'));
+        let (service, metadata_dir, _acid) = match state {
+            Candidates::Distinct | Candidates::DeletedWithoutSuccessor => {
+                make_service_with_replaces(&[(a.clone(), "One"), (b.clone(), "Two")], &[])
+            }
+            Candidates::MergedHidden => make_service_with_replaces(
+                &[(a.clone(), "One"), (b.clone(), "Two")],
+                &[(b.clone(), a.clone())],
+            ),
+            Candidates::MergedGone => {
+                make_service_with_replaces(&[(b.clone(), "Two")], &[(b.clone(), a.clone())])
+            }
+        };
+        if matches!(
+            state,
+            Candidates::MergedHidden | Candidates::DeletedWithoutSuccessor
+        ) {
+            delete_track(&service, &a);
+        }
+        let path = metadata_dir.path().join("playlists").join("set.plist");
+        let comment =
+            "# missing: X - Y (ambiguous; rekordbox stick DJ) {aaaaaaaaaaaa|bbbbbbbbbbbb}";
+        std::fs::write(&path, format!("{comment}\n")).unwrap();
+        let name = PlaylistName::new("set").unwrap();
+        let LibraryResponse::PlaylistContent(content) =
+            service.handle_request(LibraryRequest::PlaylistGet { name })
+        else {
+            panic!("expected PlaylistContent");
+        };
+        (
+            comment.to_string(),
+            content,
+            std::fs::read_to_string(&path).unwrap(),
+        )
+    }
+
+    #[test]
+    fn lazy_repair_replaces_an_ambiguous_comment_once_its_candidates_were_merged() {
+        let (_, content, on_disk) = read_ambiguous_comment(Candidates::MergedHidden);
+        // The surviving track, by its short id: never a full hash.
+        assert_eq!(content, "bbbbbbbbbbbb  Unknown - Two\n");
+        assert_eq!(on_disk, content);
+    }
+
+    #[test]
+    fn lazy_repair_follows_replaces_from_a_candidate_the_index_no_longer_holds() {
+        // The candidate is only a short id, and the Replaces fact names the full hash.
+        let (_, content, on_disk) = read_ambiguous_comment(Candidates::MergedGone);
+        assert_eq!(content, "bbbbbbbbbbbb  Unknown - Two\n");
+        assert_eq!(on_disk, content);
+    }
+
+    #[test]
+    fn lazy_repair_keeps_an_ambiguous_comment_while_its_candidates_are_distinct() {
+        for state in [Candidates::Distinct, Candidates::DeletedWithoutSuccessor] {
+            let (comment, content, on_disk) = read_ambiguous_comment(state);
+            assert_eq!(content, format!("{comment}\n"));
+            assert_eq!(on_disk, content);
+        }
+    }
+
+    #[test]
+    fn a_short_id_that_two_different_successors_replace_follows_neither() {
+        let a = ContentHash::new(full_hash("aaaa", 'a'));
+        let (b, c) = (
+            ContentHash::new(full_hash("bbbb", 'b')),
+            ContentHash::new(full_hash("cccc", 'c')),
+        );
+        let (service, _dir, _acid) = make_service_with_replaces(
+            &[(b.clone(), "B"), (c.clone(), "C")],
+            &[(b.clone(), a.clone()), (c.clone(), a.clone())],
+        );
+        let tracks = service.tracks.lock().unwrap();
+        assert_eq!(
+            LibraryService::resolve_through_replaces(&tracks, &ContentHash::new("aaaaaaaaaaaa")),
+            None
+        );
+        // The full hash is exact: the first successor, as before.
+        assert!(LibraryService::resolve_through_replaces(&tracks, &a).is_some());
+    }
+
+    #[test]
+    fn the_token_repair_writes_the_successors_short_id_not_its_full_hash() {
+        let old = ContentHash::new(full_hash("aaaa", 'a'));
+        let new = ContentHash::new(full_hash("bbbb", 'b'));
+        let healed = repaired_line(old.as_str(), &[], &[], Some((&new, &old)));
+        assert_eq!(healed, "bbbbbbbbbbbb\n");
+    }
+
     /// 1-hop repair: A (retracted/not-in-index) → B (live).
     /// A playlist line pointing at A resolves to B and the playlist is amended.
     #[test]
@@ -12876,7 +13049,7 @@ mod tests {
         match resp {
             LibraryResponse::PlaylistContent(content) => {
                 assert!(
-                    content.contains(hash_b.as_str()),
+                    content.contains(track_formatter::short_hash(&hash_b)),
                     "repaired playlist must contain new hash B, got: {:?}",
                     content
                 );
@@ -12892,7 +13065,7 @@ mod tests {
         // Persist: file on disk must also be updated
         let on_disk = std::fs::read_to_string(&plist_path).unwrap();
         assert!(
-            on_disk.contains(hash_b.as_str()),
+            on_disk.contains(track_formatter::short_hash(&hash_b)),
             "persisted playlist must contain new hash B, got: {:?}",
             on_disk
         );
@@ -13088,7 +13261,7 @@ mod tests {
         match resp {
             LibraryResponse::PlaylistContent(content) => {
                 assert!(
-                    content.contains(hash_c.as_str()),
+                    content.contains(track_formatter::short_hash(&hash_c)),
                     "2-hop repair must resolve A → B (hidden) → C (live), got: {:?}",
                     content
                 );
@@ -13604,7 +13777,7 @@ mod tests {
         match resp_a {
             LibraryResponse::PlaylistContent(content) => {
                 assert!(
-                    content.contains(hash_c.as_str()),
+                    content.contains(track_formatter::short_hash(&hash_c)),
                     "playlist pointing at A must repair to C (forward-inherited Replaces), got: {:?}",
                     content
                 );
@@ -13626,7 +13799,7 @@ mod tests {
         match resp_b {
             LibraryResponse::PlaylistContent(content) => {
                 assert!(
-                    content.contains(hash_c.as_str()),
+                    content.contains(track_formatter::short_hash(&hash_c)),
                     "playlist pointing at B must repair to C, got: {:?}",
                     content
                 );

@@ -292,8 +292,13 @@ pub struct PlaylistTally {
 
 /// Why a playlist entry does not resolve to a library track. The one reason enum: the line a
 /// playlist carries and the lines of the report both word it (`rekordbox_import::words`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+///
+/// The broken kinds (`Empty` and below) are the ones a file can be in: ADR-057 amendment
+/// 2026-12-14. A reason this version does not know, written by a newer one (a plain string
+/// or a kind that carries data), reads as `Unknown`, so an older reader still reads the
+/// report. Writing it is by name; `Unknown` is never written by this version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", from = "MissingReasonWire")]
 pub enum MissingReason {
     /// The library has no such track.
     NotInLibrary,
@@ -305,6 +310,62 @@ pub enum MissingReason {
     Deleted,
     /// Purged on the node.
     Purged,
+    /// The file is there but has no bytes.
+    Empty,
+    /// The file could not be read.
+    Unreadable,
+    /// The node refused the file; the kind is the node's own word for why.
+    Refused(String),
+    /// The file could not be converted.
+    ConversionFailed,
+    /// The file's bytes are not the hash it was sent as.
+    HashMismatch,
+    /// A reason a newer version wrote that this one does not know.
+    Unknown,
+}
+
+/// What [`MissingReason`] reads: the reasons this version knows, or anything else.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum MissingReasonWire {
+    Known(KnownReason),
+    Other(serde::de::IgnoredAny),
+}
+
+/// The reasons on the wire; the names are those of [`MissingReason`].
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum KnownReason {
+    NotInLibrary,
+    Ambiguous,
+    Absent,
+    Deleted,
+    Purged,
+    Empty,
+    Unreadable,
+    Refused(String),
+    ConversionFailed,
+    HashMismatch,
+}
+
+impl From<MissingReasonWire> for MissingReason {
+    fn from(wire: MissingReasonWire) -> Self {
+        match wire {
+            MissingReasonWire::Known(known) => match known {
+                KnownReason::NotInLibrary => Self::NotInLibrary,
+                KnownReason::Ambiguous => Self::Ambiguous,
+                KnownReason::Absent => Self::Absent,
+                KnownReason::Deleted => Self::Deleted,
+                KnownReason::Purged => Self::Purged,
+                KnownReason::Empty => Self::Empty,
+                KnownReason::Unreadable => Self::Unreadable,
+                KnownReason::Refused(kind) => Self::Refused(kind),
+                KnownReason::ConversionFailed => Self::ConversionFailed,
+                KnownReason::HashMismatch => Self::HashMismatch,
+            },
+            MissingReasonWire::Other(_) => Self::Unknown,
+        }
+    }
 }
 
 impl From<SkipKind> for MissingReason {
@@ -1273,9 +1334,31 @@ mod tests {
             MissingReason::Absent,
             MissingReason::Deleted,
             MissingReason::Purged,
+            MissingReason::Empty,
+            MissingReason::Unreadable,
+            MissingReason::Refused("too-large".into()),
+            MissingReason::ConversionFailed,
+            MissingReason::HashMismatch,
         ] {
             round_trips(&reason);
         }
+        // A reason a newer version adds reads as unknown, not as a failed report: a plain
+        // kind, and one that carries data.
+        for newer in [
+            "\"teleported\"",
+            r#"{"teleported":{"x":1}}"#,
+            r#"{"teleported":"far"}"#,
+        ] {
+            assert_eq!(
+                serde_json::from_str::<MissingReason>(newer).unwrap(),
+                MissingReason::Unknown,
+                "{newer}"
+            );
+        }
+        // And inside a report entry.
+        let entry: MissingEntry =
+            serde_json::from_str(r#"{"who":"A - T","reason":{"teleported":[1,2]}}"#).unwrap();
+        assert_eq!(entry.reason, MissingReason::Unknown);
         assert_eq!(
             MissingReason::from(SkipKind::Deleted),
             MissingReason::Deleted
