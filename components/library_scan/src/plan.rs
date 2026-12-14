@@ -85,28 +85,18 @@ impl Outcome {
                 converted: true,
                 entity: entity.clone(),
             },
-            FileMatch::Known {
-                entity,
-                by: KnownTier::Audio,
-                ..
-            } => Self::Retagged {
-                by: MatchTier::Audio,
-                entity: entity.clone(),
-            },
-            FileMatch::Known {
-                entity,
-                by: KnownTier::Pcm,
-                ..
-            } => Self::Retagged {
-                by: MatchTier::Pcm,
-                entity: entity.clone(),
-            },
-            FileMatch::Known {
-                entity,
-                by: KnownTier::Unknown,
-                ..
-            } => Self::KnownByNewer {
-                entity: entity.clone(),
+            // The same audio under another file: a retag, a re-encode or an export of ours
+            // (a tier of a newer node is the last arm).
+            FileMatch::Known { entity, by, .. } => match by.known() {
+                Some(tier @ (MatchTier::Audio | MatchTier::Pcm | MatchTier::Exported)) => {
+                    Self::Retagged {
+                        by: tier,
+                        entity: entity.clone(),
+                    }
+                }
+                _ => Self::KnownByNewer {
+                    entity: entity.clone(),
+                },
             },
         }
     }
@@ -394,7 +384,12 @@ mod tests {
             Outcome::Purged { .. }
         ));
         // the original of a converted track, and the same audio under other bytes
-        for by in [MatchTier::EncodedFrom, MatchTier::Audio, MatchTier::Pcm] {
+        for by in [
+            MatchTier::EncodedFrom,
+            MatchTier::Audio,
+            MatchTier::Pcm,
+            MatchTier::Exported,
+        ] {
             assert!(matches!(
                 Outcome::of(&purged(own.clone(), by), hashes(3)),
                 Outcome::Purged { .. }

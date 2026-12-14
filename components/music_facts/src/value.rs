@@ -439,6 +439,11 @@ music_value_enum! {
     /// again as a duplicate without decoding it.
     EncodedFrom(crate::primitives::ContentHash),
 
+    /// The node exported this track as a file whose decoded samples hash to this
+    /// (ADR-057, 2026-12-14). A plain set attribute, united on merge: it lets a file
+    /// handed back (rekordbox's copy of a lossy or resampled export) be recognised.
+    ExportedPcm(music_primitives::PcmHash),
+
     /// Track soft-deleted: hidden from default views, file/blob retained, recoverable.
     Deleted { timestamp: DateTime<Utc> },
 
@@ -538,6 +543,7 @@ impl MusicValue {
         "Bookmarked",
         "Replaces",
         "EncodedFrom",
+        "ExportedPcm",
         "Deleted",
         "Purged",
         "Role",
@@ -594,6 +600,7 @@ impl MusicValue {
             MusicValue::Bookmarked { .. } => "Bookmarked",
             MusicValue::Replaces(_) => "Replaces",
             MusicValue::EncodedFrom(_) => "EncodedFrom",
+            MusicValue::ExportedPcm(_) => "ExportedPcm",
             MusicValue::Deleted { .. } => "Deleted",
             MusicValue::Purged { .. } => "Purged",
             MusicValue::Role(_) => "Role",
@@ -705,6 +712,7 @@ impl fmt::Display for MusicValue {
             },
             MusicValue::Replaces(old_hash) => write!(f, "Replaces({})", old_hash.as_str()),
             MusicValue::EncodedFrom(source) => write!(f, "{}", source.as_str()),
+            MusicValue::ExportedPcm(h) => write!(f, "{}", h.as_str()),
             MusicValue::Deleted { timestamp } => write!(f, "Deleted at {}", timestamp),
             MusicValue::Purged { timestamp } => write!(f, "Purged at {}", timestamp),
             MusicValue::Role(r) => write!(f, "{}", r),
@@ -798,6 +806,7 @@ mod tests {
             | MusicValue::Bookmarked { .. }
             | MusicValue::Replaces(_)
             | MusicValue::EncodedFrom(_)
+            | MusicValue::ExportedPcm(_)
             | MusicValue::Deleted { .. }
             | MusicValue::Purged { .. } => {}
         }
@@ -869,6 +878,7 @@ mod tests {
             },
             MusicValue::Replaces(crate::primitives::ContentHash::new("sha256:a")),
             MusicValue::EncodedFrom(crate::primitives::ContentHash::new("sha256:b")),
+            MusicValue::ExportedPcm(music_primitives::PcmHash::from_sha256_v1([1; 32])),
             MusicValue::Deleted { timestamp: now },
             MusicValue::Purged { timestamp: now },
         ]
@@ -1408,6 +1418,19 @@ mod tests {
         let json = r#"{"t":"EncodedFrom","v":"sha256:abcdef"}"#;
         assert_eq!(serde_json::to_string(&val).unwrap(), json);
         assert_eq!(serde_json::from_str::<MusicValue>(json).unwrap(), val);
+        assert_fact_value_format!(val);
+    }
+
+    #[test]
+    fn exported_pcm_golden_wire_format_and_name() {
+        let val = MusicValue::ExportedPcm(sample_pcm_hash());
+        let json = format!(
+            r#"{{"t":"ExportedPcm","v":"pcm-sha256-v1:{}"}}"#,
+            "ab".repeat(32)
+        );
+        assert_eq!(serde_json::to_string(&val).unwrap(), json);
+        assert_eq!(serde_json::from_str::<MusicValue>(&json).unwrap(), val);
+        assert_eq!(val.display_name(), "ExportedPcm");
         assert_fact_value_format!(val);
     }
 

@@ -147,7 +147,9 @@ pub(super) fn carry_rule(v: &MusicValue) -> CarryRule {
         | V::MemoryCue { .. }
         | V::Bookmarked { .. }
         | V::ItemId(_)
-        | V::EncodedFrom(_) => CarryRule::Union,
+        | V::EncodedFrom(_)
+        // A file the node exported from any member stays recognisable (ADR-057).
+        | V::ExportedPcm(_) => CarryRule::Union,
         V::Title(_)
         | V::Artist(_)
         | V::Album(_)

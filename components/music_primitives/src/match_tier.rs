@@ -13,6 +13,9 @@ pub enum MatchTier {
     Audio,
     /// A track has the same decoded samples (same PcmHash).
     Pcm,
+    /// A track was exported by the node as a file with these decoded samples
+    /// (`ExportedPcm`, ADR-057): rekordbox's copy of a lossy or resampled export.
+    Exported,
 }
 
 #[cfg(test)]
@@ -26,6 +29,7 @@ mod tests {
             (MatchTier::EncodedFrom, "\"encoded_from\""),
             (MatchTier::Audio, "\"audio\""),
             (MatchTier::Pcm, "\"pcm\""),
+            (MatchTier::Exported, "\"exported\""),
         ] {
             assert_eq!(serde_json::to_string(&tier).unwrap(), name);
             assert_eq!(serde_json::from_str::<MatchTier>(name).unwrap(), tier);

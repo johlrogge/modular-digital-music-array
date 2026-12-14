@@ -2012,6 +2012,7 @@ pub enum KnownTier {
     EncodedFrom,
     Audio,
     Pcm,
+    Exported,
     #[serde(other)]
     Unknown,
 }
@@ -2023,6 +2024,7 @@ impl From<MatchTier> for KnownTier {
             MatchTier::EncodedFrom => Self::EncodedFrom,
             MatchTier::Audio => Self::Audio,
             MatchTier::Pcm => Self::Pcm,
+            MatchTier::Exported => Self::Exported,
         }
     }
 }
@@ -2035,6 +2037,7 @@ impl KnownTier {
             Self::EncodedFrom => Some(MatchTier::EncodedFrom),
             Self::Audio => Some(MatchTier::Audio),
             Self::Pcm => Some(MatchTier::Pcm),
+            Self::Exported => Some(MatchTier::Exported),
             Self::Unknown => None,
         }
     }
@@ -4534,6 +4537,7 @@ mod tests {
             (MatchTier::EncodedFrom, "encoded_from"),
             (MatchTier::Audio, "audio"),
             (MatchTier::Pcm, "pcm"),
+            (MatchTier::Exported, "exported"),
         ] {
             let wire = serde_json::json!({
                 "status": "known", "entity": "sha256:a", "by": word,
@@ -4547,7 +4551,7 @@ mod tests {
             assert_eq!(serde_json::to_value(by).unwrap(), word);
         }
         let newer = serde_json::json!({
-            "status": "known", "entity": "sha256:a", "by": "exported",
+            "status": "known", "entity": "sha256:a", "by": "hologram",
             "state": "live", "others": 0
         });
         let FileMatch::Known { by, .. } = serde_json::from_value(newer).unwrap() else {
