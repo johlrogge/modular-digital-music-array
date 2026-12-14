@@ -14,9 +14,13 @@
 // Uses only tools already in the CI devenv shell (deno, cargo, git, sh), plus
 // cargo-llvm-cov for coverage. The tests run once, instrumented (show-env flow),
 // so a single run yields both counts and coverage; doc tests run but are not
-// instrumented (that needs nightly). Without cargo-llvm-cov the script fails when
-// CI is set; locally it warns and checks test counts only (crates with a numeric
-// baseline coverage then fail with a clear message).
+// instrumented (that needs nightly). The run includes the cucumber (acceptance)
+// tests (mdma-bdd): they spawn the `mdma` binary next to their test binary, and cargo
+// builds mdma-cli's bin for its integration tests, so they drive the instrumented
+// `mdma` and their coverage counts. CI runs them nowhere else.
+//
+// Without cargo-llvm-cov the script fails when CI is set; locally it warns and checks
+// test counts only (crates with a numeric baseline coverage then fail with a clear message).
 
 import {
   type Baseline,
@@ -25,6 +29,7 @@ import {
   mergeBaseline,
   nextCoverageCommit,
 } from "./baseline-merge.ts";
+import { failureLines } from "./failure-lines.ts";
 import { sweepCurrentRoot } from "./socket-sweep.ts";
 import { type CheckFindings, fatalFindings, leakFindings } from "./tmp-leaks.ts";
 
@@ -297,16 +302,6 @@ async function measureTests(withCoverage: boolean) {
     console.error(`(full test output: ${RUN_LOG})`);
   }
   return { crates, pkgDirs, testsFailed: run.code !== 0, failedCrates, crashedCrates };
-}
-
-// What explains a failed test binary: its FAILED test lines, then the `failures:` part
-// (each `---- name stdout ----` block with its panic message, and the list of names).
-function failureLines(section: string[]): string[] {
-  const failed = section.filter((l) => /^test .* \.\.\. FAILED$/.test(l));
-  const from = section.findIndex((l) => l === "failures:");
-  const to = section.findIndex((l) => l.startsWith("test result:"));
-  const details = from >= 0 ? section.slice(from, to >= 0 ? to : undefined) : [];
-  return [...failed, ...details];
 }
 
 async function measureCoverage(

@@ -1012,8 +1012,13 @@ struct AdminRebootingTemplate {
 /// an ACID event as ACID serialised it (so a non-owned log's event names its `log`, and
 /// an owned one has none). `None` for a message that is neither.
 fn relay_json(bytes: &[u8]) -> Option<String> {
-    use event_protocol::{acid_event_from_topic_message, from_topic_message};
-    if let Ok((_topic, event)) = from_topic_message(bytes) {
+    use event_protocol::{acid_event_from_topic_message, from_topic_message, PlaybackEvent};
+    // An ACID event, or a playback event newer than this console, decodes as
+    // `PlaybackEvent::Unknown`: not one to relay as a playback event.
+    if let Some((_topic, event)) = from_topic_message(bytes)
+        .ok()
+        .filter(|(_, e)| *e != PlaybackEvent::Unknown)
+    {
         serde_json::to_string(&event).ok()
     } else if let Ok((_topic, acid_event)) = acid_event_from_topic_message(bytes) {
         serde_json::to_string(&acid_event).ok()
@@ -1998,6 +2003,11 @@ mod tests {
     #[test]
     fn relay_drops_what_is_no_event() {
         assert_eq!(relay_json(b"no separator"), None);
+        assert_eq!(
+            relay_json(b"playback/new\0{\"type\":\"SomethingNew\"}"),
+            None,
+            "a newer playback's event is not relayed"
+        );
     }
     use pretty_assertions::assert_eq;
     use source_protocol::{

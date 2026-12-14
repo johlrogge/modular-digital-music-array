@@ -4,6 +4,28 @@ All notable changes to MDMA are documented here.
 
 ---
 
+## [0.62.0] — 2026-12-14
+
+### Upgrade note
+
+**Upgrade the node and the CLI together.** Use "Update all" on every node and run `mdma self-update` for the CLI and TUI. There are new mute commands and events.
+
+### Added
+
+- **Mute the node:** the speaker icon in the player bar (next to the listen-along headphones) mutes the node's output. The node keeps playing on its selected speaker in silence, so position, play history and output health carry on; ideal with listen-along when the amp should stay quiet. Mute is remembered across restarts. On phones mute is in the full player.
+- `mdma playback mute` and `mdma playback unmute`; `mdma subscribe` shows mute changes.
+
+### Changed
+
+- When the audio output is down, the player bar says "No audio output · choose a speaker" and links to Settings → Speakers. The speaker icon no longer links there.
+- CI/release: CLI release binaries build only on version tags, and a release is published once master's tests for the same commit pass.
+
+### Fixed
+
+- Playback events from a newer node no longer break older readers' event handling going forward (unknown events are tolerated).
+
+---
+
 ## [0.61.0] — 2026-12-14
 
 ### Upgrade note

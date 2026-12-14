@@ -48,6 +48,11 @@ pub enum StreamCommand {
     SetOutput { device_name: String },
     /// Get the currently active audio output configuration. File playback sources only.
     GetOutput,
+    /// Mute or unmute the source's output (ADR-064): it keeps playing and its
+    /// clock keeps running, it renders silence. Node-wide, persisted by the
+    /// source. Answers `Ok`. File playback sources only; an older source
+    /// answers "invalid command".
+    SetMute { muted: bool },
     /// Connectivity check.
     Ping,
 }
@@ -63,10 +68,15 @@ pub enum StreamResponse {
     /// `output` reports whether the source's audio output is pulling samples,
     /// independent of `info.state` (ADR-028). `None` from an older source (or one with
     /// no notion of output).
+    ///
+    /// `muted` reports whether the output renders silence (ADR-064), independent of
+    /// both. `None` from an older source.
     Loaded {
         info: Option<StreamTrackInfo>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output: Option<OutputHealth>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        muted: Option<bool>,
     },
     /// Response to ListOutputs.
     Outputs { sinks: Vec<AudioSinkInfo> },
@@ -191,6 +201,28 @@ mod tests {
     }
 
     #[test]
+    fn stream_command_set_mute_round_trips() {
+        let cmd = StreamCommand::SetMute { muted: true };
+        let json = serde_json::to_string(&cmd).unwrap();
+        assert_eq!(json, r#"{"cmd":"set_mute","muted":true}"#);
+        assert_eq!(serde_json::from_str::<StreamCommand>(&json).unwrap(), cmd);
+    }
+
+    #[test]
+    fn a_loaded_answer_carries_the_mute_and_an_older_one_has_none() {
+        let json = serde_json::to_string(&StreamResponse::Loaded {
+            info: None,
+            output: None,
+            muted: Some(true),
+        })
+        .unwrap();
+        assert_eq!(json, r#"{"status":"loaded","info":null,"muted":true}"#);
+        let old: StreamResponse =
+            serde_json::from_str(r#"{"status":"loaded","info":null}"#).unwrap();
+        assert!(matches!(old, StreamResponse::Loaded { muted: None, .. }));
+    }
+
+    #[test]
     fn stream_command_set_output_deserialize() {
         let parsed: StreamCommand =
             serde_json::from_str(r#"{"cmd":"set_output","device_name":"alsa_output.usb-1"}"#)
@@ -311,6 +343,7 @@ mod tests {
         let resp = StreamResponse::Loaded {
             info: None,
             output: None,
+            muted: None,
         };
         let json = serde_json::to_string(&resp).unwrap();
         assert_eq!(json, r#"{"status":"loaded","info":null}"#);
@@ -324,7 +357,8 @@ mod tests {
             parsed,
             StreamResponse::Loaded {
                 info: None,
-                output: None
+                output: None,
+                muted: None
             }
         ));
     }
@@ -350,6 +384,7 @@ mod tests {
             let json = serde_json::to_string(&StreamResponse::Loaded {
                 info: None,
                 output: Some(health),
+                muted: None,
             })
             .unwrap();
             let StreamResponse::Loaded { output, .. } = serde_json::from_str(&json).unwrap() else {

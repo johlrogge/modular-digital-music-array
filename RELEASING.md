@@ -138,7 +138,35 @@ The `v*` tag push starts its own workflow run, which builds the CLI tarballs
 (macOS arm64, portable Linux x86_64), writes `SHA256SUMS`, and creates or updates the
 GitHub release for the tag (`gh release`, `GITHUB_TOKEN`). Check that the release has
 `mdma-macos-arm64.tar.gz`, `mdma-linux-x86_64.tar.gz` and `SHA256SUMS`. If the job
-fails, re-run it; assets are uploaded with `--clobber`. `scripts/install-mdma.sh`
+fails, re-run it; assets are uploaded with `--clobber`. Both CLI builds (macOS and the
+portable Linux build with its `/nix` and Debian 11 checks) run only on tag runs, so a
+macOS-only compile error or a portability break first shows up here.
+
+**The tag run does not run the tests; it publishes only after master's tests pass for the
+same commit.** The master push run tests that commit (git flow puts the tag on the master
+merge commit). The `release` job's first step, "Wait for master's tests on this commit",
+polls the GitHub API every 30 s for the master push run of `build-and-package.yml` with
+the tag's commit SHA and waits for its `test` job:
+
+- `test` succeeded: the release is published.
+- `test` failed or was cancelled: the release job fails and nothing is published.
+- no master run for the SHA within 10 min (master not pushed, or pushed in a separate push
+  that GitHub dropped), or `test` not finished within 60 min: the release job fails.
+
+In every failure case: get master's `test` job green for that commit (fix it, or re-run
+the failed job in the master run), then re-run the failed `release` job in the tag run
+(Actions → the tag's run → Re-run failed jobs). The tarball artifacts stay attached
+to the tag run, so a re-run only waits on master and publishes.
+
+Publishing by hand (reference only; only when master's `test` is green for the tagged
+commit and the tag run cannot be re-run): download the `release-macos-arm64` and
+`release-linux-x86_64` artifacts from the tag run, write `SHA256SUMS` next to the
+tarballs (`sha256sum mdma-macos-arm64.tar.gz mdma-linux-x86_64.tar.gz > SHA256SUMS`),
+then `gh release create vX.Y.Z --verify-tag --title vX.Y.Z --generate-notes` with the
+three files (add `--prerelease` for a tag containing `-`; for an existing release use
+`gh release upload vX.Y.Z --clobber` instead). Hosted macOS runners are
+scarce: if `build-macos` is cancelled with "not acquired by Runner of type hosted",
+re-run the failed jobs. `scripts/install-mdma.sh`
 installs from the latest release. A tag containing `-` (for example `v0.39.0-rc.1`)
 is published as a prerelease. On a tag run CI also checks that `mdma --version`
 equals `Version: <tag without v>`.
@@ -155,7 +183,8 @@ test with the master command. Keep the asset names
 If any of that changes, update the installer to handle both the old and new layout in
 the same commit. The matching header is in `scripts/install-mdma.sh`.
 
-GitHub Actions triggers on the `master` push:
+GitHub Actions triggers on the `master` push (this run's `test` job is the one the tag
+run waits for):
 
 1. Runs tests across all workspace members (and `verify-packages.sh --static` on the srcpkgs)
 2. Cross-compiles all service binaries for `aarch64-unknown-linux-gnu`

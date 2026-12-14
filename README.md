@@ -446,9 +446,9 @@ mdma ping
 
 ```bash
 mdma self-update            # the version of the connected node
-mdma self-update --check    # only say: mdma 0.60.0 → 0.61.0
+mdma self-update --check    # only say: mdma 0.61.0 → 0.62.0
 mdma self-update --latest   # the latest release
-mdma self-update 0.61.0     # a given release
+mdma self-update 0.62.0     # a given release
 ```
 
 Without a node that answers, the latest release is used, and it says so. Already at the target version, it says so and exits 0. If the install directory is not writable (for example `/usr/local/bin`), it tells you to run `sudo mdma self-update <version>`; it never runs sudo itself. In `mdma-tui`, `U` (or `:update`) does the same: it leaves the screen, runs `mdma self-update`, waits for Enter and starts the TUI again.
@@ -496,7 +496,7 @@ Quick install is at the [top](#install). Every `vX.Y.Z` release publishes `mdma-
 
 ```bash
 # Install a specific release
-curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s v0.61.0
+curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s v0.62.0
 
 # Install to a user-writable location (no sudo), and remember your node
 curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s -- --prefix "$HOME/.local/bin" --node mynode
@@ -516,6 +516,17 @@ cp target/release/mdma /usr/local/bin/
 ---
 
 See [ROADMAP.md](ROADMAP.md) for detailed status and planned work.
+
+---
+
+## What's new in 0.62
+
+**Upgrade the node and the CLI together.** There are new mute commands and events. Use "Update all" on every node and run `mdma self-update`.
+
+- **Mute the node:** the speaker icon in the player bar (next to the listen-along headphones) mutes the node's output. The node keeps playing on its selected speaker in silence, so position, play history and output health carry on. Ideal with listen-along when the amp should stay quiet. Mute is remembered across restarts. On phones it is in the full player. CLI: `mdma playback mute` and `mdma playback unmute`; `mdma subscribe` shows mute changes.
+- **Clearer "no output" state:** when the audio output is down, the player bar says "No audio output · choose a speaker" and links to Settings → Speakers. The speaker icon no longer links there.
+- **Tolerant events:** playback events from a newer node no longer break older readers' event handling going forward.
+- **CI/release:** CLI release binaries build only on version tags, and a release is published once master's tests for the same commit pass.
 
 ---
 

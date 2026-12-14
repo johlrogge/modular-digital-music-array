@@ -1,5 +1,5 @@
 // Run with `just console-js-test`. Kept out of static/, which is all served.
-import { barTarget, appendOps, editOutcome, insertedCount, addedAndSkipped, speakerRows, metaLine, bandcampSummary, bandcampLine, uploadRows, ingestSummary, inboxFiles, isConverting, fileNote, canActOn, ingestedOne, doneRows, packageRows, packageBadge, consoleChanged, pluginRows, updatesSummary, updateProgress, UPDATE_JOB, installJob, jobName, jobBusy, pendingFor, shown, ownedLogEvent } from "../static/js/logic.js";
+import { barTarget, appendOps, editOutcome, insertedCount, addedAndSkipped, speakerRows, muteButton, outputWarning, metaLine, bandcampSummary, bandcampLine, uploadRows, ingestSummary, inboxFiles, isConverting, fileNote, canActOn, ingestedOne, doneRows, packageRows, packageBadge, consoleChanged, pluginRows, updatesSummary, updateProgress, UPDATE_JOB, installJob, jobName, jobBusy, pendingFor, shown, ownedLogEvent } from "../static/js/logic.js";
 import { trackComparator, sortTracks, albumOrder, groupAlbums, groupArtists, visiblePlaylists, removeAt, moveToNext, reorder, filterGroups, isNarrowedBy, rangeOn, RANGES, bpmParam, bpmChip, BPM_PRESETS, migrateBpmRange,playlistRows, unavailableReason, albumCovers, outputDown, isIdle, trackTitle, markLabel, fnv, initials, placeholderTrack, coverOf, coverUrlOf, artKey } from "../static/js/logic.js";
 
 import { fill } from "../static/js/core.js";
@@ -129,6 +129,33 @@ Deno.test("speakers: no current device (auto) marks nothing", () => {
   const rows = speakerRows([{ name: "a" }], { device_name: null });
   eq(rows[0].current, false);
   eq(speakerRows([{ name: "a" }], null)[0].current, false);
+});
+
+Deno.test("mute button: named Mute, pressed while muted, the crossed speaker and its tooltip say what a press does", () => {
+  const on = muteButton({ state: "playing", now: "x", queue: [], output: "running", muted: false });
+  eq(JSON.stringify(on), JSON.stringify({ icon: "speaker", label: "Mute", title: "Mute speaker", pressed: false, disabled: false }));
+  const off = muteButton({ state: "playing", now: "x", queue: [], output: "running", muted: true });
+  eq(JSON.stringify(off), JSON.stringify({ icon: "speaker-off", label: "Mute", title: "Unmute speaker", pressed: true, disabled: false }));
+});
+
+Deno.test("output warning: a down output links to the speakers; offline, idle or a running output does not", () => {
+  const down = { state: "playing", now: "x", queue: [], output: "stalled" };
+  eq(JSON.stringify(outputWarning(down)), JSON.stringify({ text: "No audio output · choose a speaker", href: "#/settings/speakers" }));
+  eq(outputWarning({ ...down, offline: true }), null);
+  eq(outputWarning({ ...down, output: "running" }), null);
+  eq(outputWarning({ ...down, state: "idle", now: null }), null);
+  eq(outputWarning(null), null);
+});
+
+Deno.test("mute button: works while idle (the node is muted, not a track)", () => {
+  eq(muteButton({ state: "idle", now: null, queue: [], output: "running", muted: false }).disabled, false);
+});
+
+Deno.test("mute button: an old node (no mute) or an offline browser disables it", () => {
+  eq(muteButton({ state: "playing", now: "x", queue: [], output: "running", muted: null }).disabled, true);
+  eq(muteButton({ state: "playing", now: "x", queue: [], output: "running" }).disabled, true);
+  eq(muteButton(null).disabled, true);
+  eq(muteButton({ state: "playing", now: "x", queue: [], output: "running", muted: true, offline: true }).disabled, true);
 });
 
 Deno.test("bandcamp: a connected, signed in, running source", () => {

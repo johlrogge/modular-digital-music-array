@@ -39,7 +39,7 @@ export const store = {
   tracks: new Map(), // hash -> Track (see logic.js for the shape)
   order: [], // hashes, catalogue order
   playlists: [], // [{ name, hashes: [full hash, file order, duplicates kept], unavailable: count of lines without a track }]
-  player: { state: "idle", now: null, queue: [], offline: false, position: null, output: null, preview: null }, // state: idle|playing|paused; output: absent|starting|running|stalled|null (unknown); preview: null, or while `now` is a preview { back_to: hash|null, back_at_ms, back_transport } (all null when it goes back to nothing)
+  player: { state: "idle", now: null, queue: [], offline: false, position: null, output: null, muted: null, preview: null }, // muted: the node renders silence (ADR-064), null when it cannot say; // state: idle|playing|paused; output: absent|starting|running|stalled|null (unknown); preview: null, or while `now` is a preview { back_to: hash|null, back_at_ms, back_transport } (all null when it goes back to nothing)
   nb: {}, // per-view narrowing text, keyed by view key
   f: {}, // per-view filters keyed by view key (like nb); absent means none. Read with narrow.js filtersOf(key). Sticky for the session
   ni: {}, // per-view instance (album or artist name) the narrowing state in nb/f belongs to; see narrow.js claimNarrowing
@@ -485,12 +485,14 @@ const samePreview = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 export function applyPlayer(body) {
   const p = store.player;
   const out = body.output ?? null;
+  const muted = body.muted ?? null;
   const preview = body.preview ?? null;
-  const changed = p.state !== body.state || p.now !== body.now || p.output !== out || !samePreview(p.preview, preview);
+  const changed = p.state !== body.state || p.now !== body.now || p.output !== out || p.muted !== muted || !samePreview(p.preview, preview);
   if (p.now !== body.now) p.position = null;
   p.state = body.state;
   p.now = body.now;
   p.output = out;
+  p.muted = muted;
   p.preview = preview;
   if (changed) emit("player");
   if (body.position_ms != null) {
@@ -548,6 +550,12 @@ export function handleServerEvent(ev) {
   if (type === "PositionUpdate") {
     store.player.position = { hash: ev.hash, position_ms: ev.position_ms, duration_ms: ev.duration_ms };
     emit("position", store.player.position);
+  } else if (type === "MuteChanged") {
+    const muted = ev.muted ?? null;
+    if (store.player.muted !== muted) {
+      store.player.muted = muted;
+      emit("player");
+    }
   } else if (type === "OutputChanged") {
     const health = ev.health ?? null;
     if (store.player.output !== health) {
@@ -951,6 +959,8 @@ export const actions = {
   setEnergy,
   /** Pause what plays (the preview, while one runs). The caller says pause or resume from the state it showed. */
   pause: () => playerAction("/api/pause", {}, "pause"),
+  /** Mute or unmute the node (deckless): it plays on, unheard while muted. */
+  mute: (muted) => playerAction("/api/mute", { muted }, muted ? "mute" : "unmute"),
   /** Resume what is paused (the preview, while one runs). */
   resume: () => playerAction("/api/resume", {}, "resume"),
   /** Play the track `hash` (named `subject`) at once over what plays, holding that to go back to; previewing again replaces the preview and keeps the hold. Toast says "Previewing “X”" with a Back action. Not a play, not a queue change. */

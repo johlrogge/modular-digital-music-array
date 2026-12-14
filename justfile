@@ -26,7 +26,7 @@ watch:
 build:
     cargo polylith cargo --profile dev build
 
-# Run BDD tests
+# Run the cucumber (acceptance) tests; CI runs them instrumented in test-baseline-check
 [group('test')]
 bdd:
     cargo polylith cargo --profile dev build -q --bin mdma

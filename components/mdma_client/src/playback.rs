@@ -1,8 +1,8 @@
 //! Playback backend abstraction — works in both gateway and direct mode.
 
 use media_client::{
-    into_now_playing, into_transport, AudioOutputConfig, AudioSinkInfo, ClientError, Command,
-    ContentHash, Deck, MediaClient, PositionMs, Response, ResponseData, SourceName,
+    into_now_playing, into_transport, muted_of, AudioOutputConfig, AudioSinkInfo, ClientError,
+    Command, ContentHash, Deck, MediaClient, PositionMs, Response, ResponseData, SourceName,
     TransportStatus,
 };
 
@@ -237,6 +237,15 @@ impl PlaybackBackend {
                     }
                 })
             }
+        }
+    }
+
+    /// Mute or unmute the node (ADR-064): it plays on with its clock, health
+    /// and plays unchanged, and renders silence. Answers the mute it now has.
+    pub fn set_mute(&self, muted: bool) -> Result<bool, ClientError> {
+        match self {
+            PlaybackBackend::Direct(c) => c.set_mute(muted),
+            PlaybackBackend::Gateway(gw) => gw_extract(gw, Command::SetMute { muted }, muted_of),
         }
     }
 
