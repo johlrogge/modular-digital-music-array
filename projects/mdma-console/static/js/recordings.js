@@ -9,8 +9,7 @@ import { followJob, lifetime } from "./poll.js";
 import { art } from "./art.js";
 import { topbar, emptyNote, failedNote } from "./lists.js";
 import { mountPanels } from "./extensionsUi.js";
-import { localHead, claimLocal, releaseLocal } from "./localPlayer.js";
-import { PLAY_LOCALLY } from "./localPlayerLogic.js";
+import { claimLocal, releaseLocal } from "./localSound.js";
 import {
   LIST_POLL_MS,
   hasAppeared,
@@ -39,6 +38,8 @@ import {
   binSub,
   metadataPlan,
   clearedText,
+  PLAY_LOCALLY,
+  ON_THIS_DEVICE,
   purgeText,
 } from "./recordingsLogic.js";
 
@@ -131,10 +132,9 @@ function viewRecordings(root) {
 
   /**
    * Play `rec` locally (in this browser, on this device) in `slot`: its parts one after the other, one
-   * seek bar over all of them, in the same "On this device" strip look as a track's Play locally
-   * (localPlayer.js). A second press on the same button closes the player. It keeps its own two
-   * elements rather than localPlayer's one: that one plays a single file, and a recording's parts
-   * must join without a gap. Starting one stops the other (claimLocal).
+   * seek bar over all of them, in an "On this device" strip. A second press on the same button closes
+   * the player. One sound on this device at a time (localSound.js): starting it pauses listening
+   * along (listen.js), which carries on when it stops; turning listening along on stops it.
    *
    * Two audio elements take turns: while one plays a part, the other holds the next part, loaded
    * ahead. A timer starts it a few ms before the part ends (the `ended` event is the fallback for
@@ -145,18 +145,33 @@ function viewRecordings(root) {
    */
   async function listen(rec, slot, button) {
     const mine = ++asked;
-    const wasOpen = slot.childNodes.length > 0;
-    if (stopPlaying) stopPlaying();
-    if (wasOpen) return;
+    if (slot.childNodes.length > 0) {
+      // A second press closes it, and the device is free again (listening along carries on).
+      if (stopPlaying) stopPlaying();
+      return;
+    }
+    // Hold the device while the answer comes: claimed BEFORE the old recording stops, so listening along
+    // does not come back in between. Turning listening along on meanwhile drops this press.
+    let settled = false;
+    const waitStop = () => {
+      if (!settled && mine === asked) asked++;
+    };
+    claimLocal(waitStop);
+    if (stopPlaying) stopPlaying(); // the device is held: its release changes nothing
     let answer;
     try {
       answer = await api(at(rec.id, "listen"));
     } catch (e) {
       if (mine === asked) toast(failure("play the recording", e));
+      releaseLocal(waitStop);
       return;
     }
     // Another press came while we waited, the page went, or this row was drawn again.
-    if (mine !== asked || life.gone || !slot.isConnected) return;
+    if (mine !== asked || life.gone || !slot.isConnected) {
+      releaseLocal(waitStop);
+      return;
+    }
+    settled = true;
     if (stopPlaying) stopPlaying();
     const lengths = partLengths(answer.parts);
     const count = lengths.length;
@@ -276,7 +291,7 @@ function viewRecordings(root) {
       releaseLocal(stop);
     };
     stopPlaying = stop;
-    claimLocal(stop); // a track playing locally stops; a track started later stops this
+    claimLocal(stop); // takes over from waitStop; listening along stays paused until this stops
     fill(button, icon("close", "sm"), "Close");
     const close = h("button", { class: "icon-btn ls-close", "aria-label": "Stop playing on this device", title: "Stop playing on this device", onclick: stop }, [icon("close", "sm")]);
     slot.replaceChildren(
@@ -291,6 +306,10 @@ function viewRecordings(root) {
     draw();
     audio.play().catch(() => {});
   }
+
+  /** The head of the "On this device" strip: the headphones and the kicker, over `kids` (the title). */
+  const localHead = (kids) =>
+    h("div", { class: "ls-head" }, [icon("headphones", "ls-icon"), h("div", { class: "info" }, [h("div", { class: "k", text: ON_THIS_DEVICE }), ...kids])]);
 
   function row(rec) {
     const panel = h("div", { class: "rec-panel" });

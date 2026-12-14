@@ -4,7 +4,7 @@
 // store.tracks by hash. Nothing here starts or stops audio except an explicit click on a transport
 // button: play/pause toggles pause/resume, and Play while idle goes through actions.start() (the
 // server's idle guard). While previewing, Back (button or B) takes Next's place.
-import { isIdle, outputDown, trackTitle, metaLine, coverUrlOf, artKey, LIKED, markLabel } from "./logic.js";
+import { isIdle, outputDown, trackTitle, metaLine, coverUrlOf, artKey, LIKED, markLabel, clockRuns, nodeClock, clockMs, clockTick, clockSync, clockAt, clockForget } from "./logic.js";
 import { artBg, setArt, setCover } from "./art.js";
 import { fmt } from "./format.js";
 import { failure, isConflict, nodeSaid } from "./errors.js";
@@ -14,40 +14,14 @@ const DESKTOP = 1024; // px, matches the CSS breakpoint
 
 /* ------------------------------------------------------------ local clock */
 
-// Position between server ticks: `ms` at monotonic time `at`; advances only while `playing`.
-let base = { hash: null, ms: 0, at: 0, playing: false };
-
-// The most the clock runs ahead of the last server position. Bounds the drift on old nodes (no
-// output health) and in the ~1.2 s before a stalled output is noticed.
-const EXTRAPOLATE_CAP_MS = 1500;
-
-// Two equal positions this far apart (ms) mean the audio is not flowing (ticks come about every 1000).
-const STALL_MS = 900;
+// The node's clock between server ticks: the pure clock of logic.js (shared with listen along, which
+// keeps its own instance), with its extrapolation cap and equal-position stall detection.
+let clock = nodeClock();
 
 const nowMs = () => performance.now();
 
 function localPosition() {
-  return base.ms + (base.playing ? Math.min(nowMs() - base.at, EXTRAPOLATE_CAP_MS) : 0);
-}
-
-/** The local clock may run: playing, online, and the output (when the node reports it) is running. */
-function clockRuns(p) {
-  return p.state === "playing" && !p.offline && (p.output == null || p.output === "running");
-}
-
-// Whether the server's position is moving. An EQUAL position on the same track means audio is
-// not flowing even if the output claims to run. A backward jump is a restart or a seek, not a
-// stall, so it must not freeze the clock.
-let lastPos = null;
-let advancing = true;
-
-function resetAdvancing() {
-  lastPos = null;
-  advancing = true;
-}
-
-function rebase(hash, ms, playing) {
-  base = { hash, ms, at: nowMs(), playing };
+  return clockMs(clock, nowMs()) ?? 0;
 }
 
 function currentTrack() {
@@ -263,7 +237,7 @@ export async function transport(fn) {
  */
 export function seekAt(frac, free, hash = store.player.now, dur = durationMs()) {
   if (!dur) return Promise.resolve();
-  resetAdvancing(); // the next position legitimately jumps
+  clock = clockForget(clock); // the next position legitimately jumps
   return transport(() => actions.seek({ to_ms: Math.round(frac * dur), placement: free ? "free" : "snap", hash }));
 }
 
@@ -313,12 +287,7 @@ export function init() {
   on("notation", render);
   on("position", (pos) => {
     if (pos.hash !== store.player.now) return; // a late tick of the previous track
-    // Equal positions only mean a stall when a tick's worth of time passed between them: a refresh
-    // answers between ticks and may repeat the position it just saw.
-    const at = nowMs();
-    advancing = !(lastPos && lastPos.hash === pos.hash && pos.position_ms === lastPos.position_ms && at - lastPos.at >= STALL_MS);
-    lastPos = { ...pos, at };
-    rebase(pos.hash, pos.position_ms, clockRuns(store.player) && advancing);
+    clock = clockTick(clock, pos, nowMs(), clockRuns(store.player));
     renderProgress();
   });
 
@@ -326,9 +295,7 @@ export function init() {
   // resume, reset on a new track.
   on("player", () => {
     const p = store.player;
-    if (base.hash !== p.now) resetAdvancing();
-    const ms = base.hash === p.now ? localPosition() : 0;
-    rebase(p.now, ms, clockRuns(p) && advancing);
+    clock = clockSync(clock, p.now, nowMs(), clockRuns(p));
     render();
   });
 
@@ -428,7 +395,7 @@ export function init() {
     r.addEventListener("input", () => {
       const dur = durationMs();
       if (!dur || !store.player.now) return;
-      rebase(store.player.now, (Number(r.value) / 1000) * dur, clockRuns(store.player) && advancing);
+      clock = clockAt(clock, store.player.now, (Number(r.value) / 1000) * dur, nowMs(), clockRuns(store.player));
       renderProgress();
     });
     r.addEventListener("change", () => seekAt(Number(r.value) / 1000, free));

@@ -46,14 +46,13 @@ Deno.test("the track menu offers Play now first and primary in every player stat
   }
 });
 
-Deno.test("the track menu offers Play locally (headphones) after the queue items; opening it sends nothing", async () => {
+Deno.test("the track menu has no Play locally: listening along on this device follows the node instead (ADR-064)", async () => {
   for (const [state, preview] of STATES) {
     let items;
     const calls = await requests(state, preview, () => {
       items = trackMenuItems(null, track("sha256:a"), null);
     });
-    const at = items.findIndex((i) => i[1] === "Play locally");
-    same([at, items[at][0]], [4, "headphones"]);
+    same(items.some((i) => i[1] === "Play locally" || i[0] === "headphones"), false);
     same(calls, []);
   }
 });
