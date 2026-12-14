@@ -91,6 +91,9 @@ pub struct ApiPlayer {
     /// Audio output health (`absent|starting|running|stalled`), or null when the node cannot
     /// say (an old node). Reported next to the transport state, never folded into it (ADR-028).
     pub output: Option<OutputHealth>,
+    /// The node renders silence on its output (ADR-064), or null when it cannot say (an old
+    /// node). Independent of the transport and the health: a muted node plays on.
+    pub muted: Option<bool>,
     /// Where the audible track is, or null when idle or the source cannot say.
     pub position_ms: Option<u64>,
     /// How long the audible track is, or null when idle or the source cannot say.
@@ -104,6 +107,15 @@ struct Snapshot {
     transport: TransportStatus,
     queue: Vec<ContentHash>,
     output: Option<OutputHealth>,
+    muted: Option<bool>,
+}
+
+/// Whether the node is muted. Never fails, as [`output_of`]: an old node reads as unknown.
+fn muted_of(client: &GatewayClient) -> Option<bool> {
+    match send(client, &Command::GetMute) {
+        Ok(Some(ResponseData::Muted(muted))) => muted,
+        _ => None,
+    }
 }
 
 /// The audio output health. Never fails: an old node, an old gateway or an answer that is not
@@ -201,12 +213,14 @@ fn run_batch(client: &GatewayClient, commands: &[Command]) -> Reply {
 fn api_player(snapshot: Snapshot) -> ApiPlayer {
     let queue = strings(&snapshot.queue);
     let output = snapshot.output;
+    let muted = snapshot.muted;
     match snapshot.transport {
         TransportStatus::Idle => ApiPlayer {
             state: PlayerState::Idle,
             now: None,
             queue,
             output,
+            muted,
             position_ms: None,
             duration_ms: None,
             preview: None,
@@ -222,6 +236,7 @@ fn api_player(snapshot: Snapshot) -> ApiPlayer {
             now: Some(now.as_str().to_owned()),
             queue,
             output,
+            muted,
             position_ms: position_ms.map(|p| p.as_millis()),
             duration_ms: duration_ms.map(|p| p.as_millis()),
             preview: preview.map(ApiPreview::from),
@@ -234,11 +249,12 @@ fn snapshot(client: &GatewayClient) -> Result<Snapshot, PlaybackFailure> {
         transport: transport_of(client)?,
         queue: queue_of(client)?,
         output: output_of(client),
+        muted: muted_of(client),
     })
 }
 
-/// The reply of `GET /api/player`: `{state, now, queue, output, position_ms, duration_ms,
-/// preview}`, the one answer every transport route ends with.
+/// The reply of `GET /api/player`: `{state, now, queue, output, muted, position_ms,
+/// duration_ms, preview}`, the one answer every transport route ends with.
 fn player_reply(client: &GatewayClient) -> Reply {
     match snapshot(client) {
         Ok(snap) => (
@@ -288,6 +304,23 @@ pub async fn pause(State(state): State<Arc<AppState>>) -> Response {
 /// `GET /api/player`.
 pub async fn resume(State(state): State<Arc<AppState>>) -> Response {
     deck_a(&state, Command::Resume { deck: Deck::A }).await
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MuteRequest {
+    muted: bool,
+}
+
+/// `POST /api/mute` `{muted}`: mute or unmute the node (deckless, ADR-064), then answer like
+/// `GET /api/player`. The node plays on either way.
+pub async fn mute(State(state): State<Arc<AppState>>, Json(req): Json<MuteRequest>) -> Response {
+    let command = Command::SetMute { muted: req.muted };
+    respond(
+        gw(&state, move |client| {
+            then_player(client, &command, transport_failed)
+        })
+        .await,
+    )
 }
 
 #[derive(Debug, Deserialize)]
@@ -761,6 +794,7 @@ mod tests {
             now: Some("sha256:a".into()),
             queue: vec!["sha256:b".into()],
             output: Some(OutputHealth::Running),
+            muted: Some(true),
             position_ms: Some(1500),
             duration_ms: Some(200_000),
             preview: Some(ApiPreview {
@@ -774,6 +808,7 @@ mod tests {
             keys_of(&json),
             [
                 "duration_ms",
+                "muted",
                 "now",
                 "output",
                 "position_ms",
@@ -785,6 +820,7 @@ mod tests {
         assert_eq!(json["state"], "paused");
         assert_eq!(json["queue"][0], "sha256:b");
         assert_eq!(json["output"], "running");
+        assert_eq!(json["muted"], true);
         assert_eq!(json["position_ms"], 1500);
         assert_eq!(
             keys_of(&json["preview"]),
@@ -810,6 +846,7 @@ mod tests {
             now: None,
             queue: vec![],
             output: None,
+            muted: None,
             position_ms: None,
             duration_ms: None,
             preview: None,
@@ -936,6 +973,9 @@ mod tests {
             GatewayRequest::Playback {
                 request: Command::GetOutputStatus,
             } => playback_ok(Some(ResponseData::OutputStatus(output))),
+            GatewayRequest::Playback {
+                request: Command::SetMute { muted },
+            } => playback_ok(Some(ResponseData::Muted(Some(*muted)))),
             GatewayRequest::Playback { .. } => playback_ok(None),
             GatewayRequest::Library {
                 request: LibraryRequest::PlaylistEntries { name },
@@ -1077,7 +1117,7 @@ mod tests {
         assert_eq!(
             body_json(res).await,
             json!({
-                "state": "playing", "now": X, "queue": [A], "output": null,
+                "state": "playing", "now": X, "queue": [A], "output": null, "muted": null,
                 "position_ms": 1000, "duration_ms": 200_000, "preview": null
             })
         );
@@ -1499,7 +1539,7 @@ mod tests {
         assert_eq!(
             body_json(res).await,
             json!({
-                "state": "playing", "now": X, "queue": [A], "output": null,
+                "state": "playing", "now": X, "queue": [A], "output": null, "muted": null,
                 "position_ms": 1000, "duration_ms": 200_000, "preview": null
             })
         );
@@ -1509,7 +1549,7 @@ mod tests {
         assert_eq!(
             body_json(res).await,
             json!({
-                "state": "idle", "now": null, "queue": [], "output": null,
+                "state": "idle", "now": null, "queue": [], "output": null, "muted": null,
                 "position_ms": null, "duration_ms": null, "preview": null
             })
         );
@@ -1990,6 +2030,49 @@ mod tests {
         let body = body_json(res).await;
         assert!(body["output"].is_null());
         assert_eq!(body["now"], X);
+    }
+
+    #[tokio::test]
+    async fn mute_is_sent_deckless_and_the_reply_is_the_player() {
+        let gw = playback_script(Some(X), &[], never);
+        let res = send_post_json(
+            test_app_with(gw.addr()),
+            "/api/mute",
+            &json!({"muted": true}),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            body_json(res).await["state"],
+            "playing",
+            "the node plays on"
+        );
+        assert!(gw
+            .commands()
+            .iter()
+            .any(|c| matches!(c, Command::SetMute { muted: true })));
+    }
+
+    #[tokio::test]
+    async fn the_player_reports_the_mute_and_null_from_an_old_node() {
+        let muted = FakeGateway::start(|req| match req {
+            GatewayRequest::Playback {
+                request: Command::GetMute,
+            } => playback_ok(Some(ResponseData::Muted(Some(true)))),
+            GatewayRequest::Playback {
+                request: Command::GetTransport { .. },
+            } => playback_ok(Some(ResponseData::Transport(TransportStatus::Idle))),
+            GatewayRequest::Playback {
+                request: Command::QueueList,
+            } => playback_ok(Some(ResponseData::Queue(vec![]))),
+            _ => playback_ok(None),
+        });
+        let res = send_get(test_app_with(muted.addr()), "/api/player", None).await;
+        assert_eq!(body_json(res).await["muted"], true);
+
+        let old = playback_script(None, &[], |c| matches!(c, Command::GetMute));
+        let res = send_get(test_app_with(old.addr()), "/api/player", None).await;
+        assert!(body_json(res).await["muted"].is_null());
     }
 
     #[tokio::test]

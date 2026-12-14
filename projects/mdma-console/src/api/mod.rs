@@ -173,6 +173,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/api/player", get(player::player))
         .route("/api/pause", post(player::pause))
         .route("/api/resume", post(player::resume))
+        .route("/api/mute", post(player::mute))
         .route("/api/preview", post(player::preview))
         .route("/api/preview/back", post(player::preview_back))
         .route("/api/seek", post(player::seek))

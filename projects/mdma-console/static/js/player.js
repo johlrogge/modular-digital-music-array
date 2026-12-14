@@ -4,7 +4,7 @@
 // store.tracks by hash. Nothing here starts or stops audio except an explicit click on a transport
 // button: play/pause toggles pause/resume, and Play while idle goes through actions.start() (the
 // server's idle guard). While previewing, Back (button or B) takes Next's place.
-import { isIdle, outputDown, trackTitle, metaLine, coverUrlOf, artKey, LIKED, markLabel, clockRuns, nodeClock, clockMs, clockTick, clockSync, clockAt, clockForget } from "./logic.js";
+import { isIdle, outputDown, trackTitle, metaLine, coverUrlOf, artKey, LIKED, markLabel, clockRuns, nodeClock, clockMs, clockTick, clockSync, clockAt, clockForget, muteButton, outputWarning } from "./logic.js";
 import { artBg, setArt, setCover } from "./art.js";
 import { fmt } from "./format.js";
 import { failure, isConflict, nodeSaid } from "./errors.js";
@@ -99,7 +99,9 @@ function render() {
   }
   $("#bar-kick").hidden = !pv;
   $("#bar-title").textContent = title || "";
-  $("#bar-artist").textContent = sub || "";
+  const warning = idle ? null : outputWarning(p);
+  if (warning) $("#bar-artist").replaceChildren(h("a", { href: warning.href, text: warning.text }));
+  else $("#bar-artist").textContent = sub || "";
   paintArt($("#bar-art"), barTrack);
 
   if (!idle) {
@@ -134,6 +136,15 @@ function render() {
     if (!pv) return;
     btn.title = pv.back + " (B)";
     btn.setAttribute("aria-label", pv.back);
+  });
+  const mute = muteButton(p);
+  $$("[data-mute]").forEach((btn) => {
+    btn.disabled = mute.disabled;
+    btn.setAttribute("aria-pressed", String(mute.pressed));
+    btn.setAttribute("aria-label", mute.label);
+    btn.title = mute.title;
+    const use = btn.querySelector("use");
+    if (use) use.setAttribute("href", "#i-" + mute.icon);
   });
   const seekOn = !p.offline && !idle;
   $$("[data-seek]").forEach((r) => {
@@ -312,6 +323,9 @@ export function init() {
     } else if (t.hasAttribute("data-next")) {
       e.stopPropagation();
       skip();
+    } else if (t.hasAttribute("data-mute")) {
+      e.stopPropagation();
+      if (!muteButton(store.player).disabled) actions.mute(!store.player.muted);
     } else if (t.hasAttribute("data-back")) {
       e.stopPropagation();
       transport(() => actions.back());

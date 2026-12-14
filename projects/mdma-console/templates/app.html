@@ -63,7 +63,7 @@
     <div class="desk right ctl">
       <button class="icon-btn" data-like-now aria-label="Like" hidden><svg class="i"><use href="#i-heart"/></svg></button>
       <button class="icon-btn" data-open-queue aria-label="Up next"><svg class="i"><use href="#i-queue"/></svg></button>
-      <a class="icon-btn" href="#/settings/speakers" aria-label="Speakers"><svg class="i"><use href="#i-speaker"/></svg></a>
+      <button class="icon-btn mute" data-mute aria-pressed="false" aria-label="Mute" disabled><svg class="i"><use href="#i-speaker"/></svg></button>
       <button class="icon-btn listen-btn" data-listen aria-describedby="listen-note-bar" aria-pressed="false" aria-label="Listen on this device" title="Listen on this device"><svg class="i"><use href="#i-headphones"/></svg></button>
     </div>
     <div class="mini-progress"><i id="mini-prog"></i></div>
@@ -106,7 +106,7 @@
           <button class="icon-btn" data-next aria-label="Next song"><svg class="i fill"><use href="#i-next"/></svg></button><button class="icon-btn" data-back aria-label="Back" aria-keyshortcuts="B" hidden><svg class="i"><use href="#i-undo"/></svg></button>
         </div>
         <div class="sec">
-          <a class="icon-btn" href="#/settings/speakers" data-close-player aria-label="Speakers"><svg class="i"><use href="#i-speaker"/></svg></a>
+          <button class="icon-btn mute" data-mute aria-pressed="false" aria-label="Mute" disabled><svg class="i"><use href="#i-speaker"/></svg></button>
           <div class="listen">
             <button class="icon-btn listen-btn" data-listen aria-describedby="listen-note-player" aria-pressed="false" aria-label="Listen on this device" title="Listen on this device"><svg class="i"><use href="#i-headphones"/></svg></button>
             <input class="slider" type="range" min="0" max="100" value="100" data-listen-vol aria-label="Volume on this device" hidden>

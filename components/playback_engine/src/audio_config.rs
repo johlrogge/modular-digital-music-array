@@ -10,6 +10,10 @@ pub struct AudioOutputConfig {
     /// never persisted. Still read from old config files, never written.
     #[serde(default, skip_serializing)]
     pub sample_rate: Option<u32>,
+    /// The node renders silence on its output (ADR-064). A file written
+    /// before mute existed reads as unmuted.
+    #[serde(default)]
+    pub muted: bool,
 }
 
 /// Load audio output config from a JSON file. Returns default if file doesn't exist.
@@ -50,6 +54,7 @@ mod tests {
         let config = AudioOutputConfig::default();
         assert_eq!(config.device_name, None);
         assert_eq!(config.sample_rate, None);
+        assert!(!config.muted);
     }
 
     #[test]
@@ -74,6 +79,16 @@ mod tests {
     }
 
     #[test]
+    fn a_config_from_before_mute_reads_as_unmuted() {
+        let tmp_dir = tempfile::tempdir().expect("tempdir");
+        let path = tmp_dir.path().join("audio_config.json");
+        std::fs::write(&path, r#"{"device_name": "dac"}"#).expect("write");
+        let loaded = load_audio_config(&path).expect("load should succeed");
+        assert!(!loaded.muted);
+        assert_eq!(loaded.device_name.as_deref(), Some("dac"));
+    }
+
+    #[test]
     fn load_missing_file_returns_default() {
         let tmp_dir = tempfile::tempdir().expect("tempdir");
         let path = tmp_dir.path().join("nonexistent.json");
@@ -89,6 +104,7 @@ mod tests {
         let original = AudioOutputConfig {
             device_name: Some("iFi HD USB Audio".to_string()),
             sample_rate: None,
+            muted: true,
         };
 
         save_audio_config(&path, &original).expect("save should succeed");

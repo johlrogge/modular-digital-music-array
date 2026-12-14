@@ -205,7 +205,9 @@ impl NowPlaying {
             }
             PlaybackEvent::SessionStarted { .. }
             | PlaybackEvent::SessionEnded { .. }
-            | PlaybackEvent::OutputChanged { .. } => false,
+            | PlaybackEvent::OutputChanged { .. }
+            | PlaybackEvent::MuteChanged { .. }
+            | PlaybackEvent::Unknown => false,
             // The audible track changes without a TrackStarted: the caller
             // re-reads the transport (`apply_transport`), which says what is
             // audible and whether it plays, as these events do not.

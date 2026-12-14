@@ -19,3 +19,6 @@ nng = "1.0"
 serde_json = "1.0"
 thiserror = "1.0"
 tracing = "0.1"
+
+[dev-dependencies]
+nng-transport = { workspace = true, features = ["test-support"] }

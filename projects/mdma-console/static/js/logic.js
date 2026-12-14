@@ -100,6 +100,40 @@ export function speakerRows(outputs, config) {
 }
 
 /**
+ * The player bar's speaker button, which mutes and unmutes the node (ADR-064): the node keeps
+ * playing on its speaker, with its clock and plays unchanged, and renders silence.
+ * { icon, label, title, pressed, disabled }. The accessible name is always "Mute"; pressed says
+ * it is muted (so no "Unmute" pressed/unpressed double negative). The tooltip says what a press
+ * does. Disabled when the node cannot say (an old node: muted is null) or the browser is offline.
+ * @param {Player | null | undefined} player
+ */
+export function muteButton(player) {
+  const muted = player ? player.muted : null;
+  if (muted == null) return { icon: "speaker", label: "Mute", title: "This node cannot mute", pressed: false, disabled: true };
+  return {
+    icon: muted ? "speaker-off" : "speaker",
+    label: "Mute",
+    title: muted ? "Unmute speaker" : "Mute speaker",
+    pressed: muted,
+    disabled: !!(player && player.offline),
+  };
+}
+
+/** Where the speakers are chosen (Settings → Speakers). */
+export const SPEAKERS_HREF = "#/settings/speakers";
+
+/**
+ * The player bar's warning when the output is down (see outputDown): its text and a link to
+ * where a speaker is chosen. null when there is nothing to warn about, or the browser is offline
+ * (that warning wins).
+ * @param {Player | null | undefined} player
+ */
+export function outputWarning(player) {
+  if (!player || player.offline || !outputDown(player)) return null;
+  return { text: "No audio output · choose a speaker", href: SPEAKERS_HREF };
+}
+
+/**
  * The children worth rendering: everything but null, undefined and false (0 and "" stay).
  * @param {unknown[] | null | undefined} kids
  */

@@ -38,6 +38,7 @@ fn is_read_only(command: &Command) -> bool {
             | Command::ListAudioOutputs
             | Command::GetAudioOutput
             | Command::GetOutputStatus
+            | Command::GetMute
             | Command::GetTransport { .. }
     )
 }
@@ -80,6 +81,9 @@ pub struct Server {
     /// Latest output health reported by the audio source; written by the
     /// poll task, read by `GetOutputStatus`.
     output: Arc<Mutex<Option<OutputHealth>>>,
+    /// Whether the audio source's output is muted, as it last reported or
+    /// was told (ADR-064); read by `GetMute`.
+    muted: Arc<Mutex<Option<bool>>>,
     /// Bumped by every seek, watched by the poll task (see [`SeekEpoch`]).
     seek_epoch: SeekEpoch,
 }
@@ -308,6 +312,7 @@ impl Server {
             event_pub,
             acid_client,
             output: Arc::new(Mutex::new(None)),
+            muted: Arc::new(Mutex::new(None)),
             seek_epoch: SeekEpoch::default(),
         }
     }
@@ -322,6 +327,7 @@ impl Server {
             acid_client: self.acid_client.clone(),
             queue_file: self.queue_file.clone(),
             output_cache: self.output.clone(),
+            mute_cache: self.muted.clone(),
             seek_epoch: self.seek_epoch.clone(),
         }
     }
@@ -675,6 +681,34 @@ impl Server {
             Command::GetOutputStatus => Response::Ok {
                 data: Some(ResponseData::OutputStatus(*self.output.lock().await)),
             },
+            Command::SetMute { muted } => {
+                info!("{} the output", if muted { "Muting" } else { "Unmuting" });
+                // The source's lock is held until the cache is updated, as the
+                // poll does: a poll's answer from before this mute can then
+                // never be folded in after it (see `refresh_output`).
+                let audio = self.audio.lock().await;
+                match audio.set_mute(muted) {
+                    Ok(()) => {
+                        if let Some(muted) = fold_report(&mut *self.muted.lock().await, Some(muted))
+                        {
+                            publish_event_on_socket(
+                                &self.event_pub,
+                                &PlaybackEvent::MuteChanged { muted },
+                            );
+                        }
+                        drop(audio);
+                        Response::Ok {
+                            data: Some(ResponseData::Muted(Some(muted))),
+                        }
+                    }
+                    Err(e) => Response::Err {
+                        message: e.to_string(),
+                    },
+                }
+            }
+            Command::GetMute => Response::Ok {
+                data: Some(ResponseData::Muted(*self.muted.lock().await)),
+            },
             Command::GetAudioOutput => {
                 debug!("Getting current audio output");
                 match self.audio.lock().await.get_output() {
@@ -996,46 +1030,46 @@ fn preload_action(
     })
 }
 
-/// The event to publish when the source's reported output health moves from
-/// `prev` to `now`. Nothing when unchanged, and nothing when the source
-/// reports no health (an old source): absence is not a change. So the cache
-/// is never cleared once a source has reported; the last known health stays
-/// until a new one replaces it.
-fn output_change(prev: Option<OutputHealth>, now: Option<OutputHealth>) -> Option<PlaybackEvent> {
-    let health = now?;
-    (prev != now).then_some(PlaybackEvent::OutputChanged { health })
-}
-
-/// Fold a source's health `reported` into `last`: returns the event to
-/// publish, and updates `last` exactly when there is one.
-fn apply_output_report(
-    last: &mut Option<OutputHealth>,
-    reported: Option<OutputHealth>,
-) -> Option<PlaybackEvent> {
-    let event = output_change(*last, reported);
-    if event.is_some() {
+/// Fold a value a source `reported` (its output health, its mute) into the
+/// cache `last`: the new value when it moved, and `last` is updated exactly
+/// then. Nothing when unchanged, and nothing when the source reports none (an
+/// old source): absence is not a change, so a cache is never cleared once a
+/// source has reported; the last known value stays until a new one replaces
+/// it.
+fn fold_report<T: Copy + PartialEq>(last: &mut Option<T>, reported: Option<T>) -> Option<T> {
+    let now = reported?;
+    (*last != reported).then(|| {
         *last = reported;
-    }
-    event
+        now
+    })
 }
 
-/// Poll the source with `Loaded`, publish an `OutputChanged` event and refresh
-/// the `GetOutputStatus` cache when its health moved. Returns the poll result
-/// so the caller can reuse it.
+/// Poll the source with `Loaded`; publish an `OutputChanged` and refresh the
+/// `GetOutputStatus` cache when its health moved, and a `MuteChanged` and the
+/// `GetMute` cache when its mute did. Returns the poll result so the caller
+/// can reuse it.
+///
+/// The source's lock is held until both caches are updated. `SetMute` updates
+/// the mute cache under the same lock, so a poll answered before a mute can
+/// never overwrite it with the old value afterwards.
 async fn refresh_output(
     audio: &Mutex<StreamClient>,
     event_pub: &nng::Socket,
-    cache: &Mutex<Option<OutputHealth>>,
-    last_output: &mut Option<OutputHealth>,
+    health_cache: &Mutex<Option<OutputHealth>>,
+    mute_cache: &Mutex<Option<bool>>,
 ) -> Result<(Option<StreamTrackInfo>, Option<OutputHealth>), ServerError> {
-    let polled = audio.lock().await.loaded_with_output();
-    if let Ok((_, reported)) = &polled {
-        if let Some(event) = apply_output_report(last_output, *reported) {
-            publish_event_on_socket(event_pub, &event);
-            *cache.lock().await = *last_output;
+    let source = audio.lock().await;
+    let polled = source.loaded_with_output();
+    if let Ok((_, health, muted)) = &polled {
+        if let Some(health) = fold_report(&mut *health_cache.lock().await, *health) {
+            publish_event_on_socket(event_pub, &PlaybackEvent::OutputChanged { health });
+        }
+        if let Some(muted) = fold_report(&mut *mute_cache.lock().await, *muted) {
+            publish_event_on_socket(event_pub, &PlaybackEvent::MuteChanged { muted });
         }
     }
-    polled
+    drop(source);
+    polled.map(|(info, health, _)| (info, health))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1375,6 +1409,7 @@ struct PollTask {
     acid_client: Arc<AcidClient>,
     queue_file: PathBuf,
     output_cache: Arc<Mutex<Option<OutputHealth>>>,
+    mute_cache: Arc<Mutex<Option<bool>>>,
     seek_epoch: SeekEpoch,
 }
 
@@ -1415,8 +1450,6 @@ async fn auto_advance_task(task: PollTask) {
 #[derive(Default)]
 struct PollState {
     tick: u8,
-    /// Last output health reported by the source (None until it reports one).
-    last_output: Option<OutputHealth>,
     /// What we sent the source as a preload, and for which track.
     book: PreloadBook,
 }
@@ -1432,13 +1465,10 @@ async fn poll_once(task: &PollTask, poll: &mut PollState) {
         acid_client,
         queue_file,
         output_cache,
+        mute_cache,
         seek_epoch,
     } = task;
-    let PollState {
-        tick,
-        last_output,
-        book,
-    } = poll;
+    let PollState { tick, book } = poll;
     *tick = tick.wrapping_add(1);
 
     // Every 5th tick (~1 s) broadcast a position update while playing, a
@@ -1459,7 +1489,7 @@ async fn poll_once(task: &PollTask, poll: &mut PollState) {
         // The output keeps running while Idle, so its health stays
         // meaningful: keep watching it (~1 s).
         if tick.is_multiple_of(5) {
-            let _ = refresh_output(audio, event_pub, output_cache, last_output).await;
+            let _ = refresh_output(audio, event_pub, output_cache, mute_cache).await;
         }
         return;
     };
@@ -1468,7 +1498,7 @@ async fn poll_once(task: &PollTask, poll: &mut PollState) {
     // preload is gone, so re-send it.
     book.observe(&current_hash, seek_epoch.current());
 
-    let polled = refresh_output(audio, event_pub, output_cache, last_output).await;
+    let polled = refresh_output(audio, event_pub, output_cache, mute_cache).await;
     let (finished, heard, reported_next, position_ms, duration_ms) =
         match polled.map(|(info, _)| info) {
             Ok(Some(ref info)) => (
@@ -2357,65 +2387,29 @@ mod tests {
     }
 
     #[test]
-    fn output_change_same_health_publishes_nothing() {
-        let r = Some(OutputHealth::Running);
-        assert_eq!(output_change(r, r), None);
-    }
-
-    #[test]
-    fn output_change_publishes_on_transition() {
-        assert_eq!(
-            output_change(Some(OutputHealth::Running), Some(OutputHealth::Stalled)),
-            Some(PlaybackEvent::OutputChanged {
-                health: OutputHealth::Stalled
-            })
-        );
-    }
-
-    #[test]
-    fn output_change_first_report_publishes() {
-        assert_eq!(
-            output_change(None, Some(OutputHealth::Starting)),
-            Some(PlaybackEvent::OutputChanged {
-                health: OutputHealth::Starting
-            })
-        );
-    }
-
-    #[test]
-    fn output_change_old_source_publishes_nothing() {
-        assert_eq!(output_change(None, None), None);
-        assert_eq!(output_change(Some(OutputHealth::Running), None), None);
-    }
-
-    #[test]
-    fn apply_output_report_updates_last_only_on_a_change() {
+    fn a_report_is_news_only_when_it_moves() {
         let mut last = None;
         assert_eq!(
-            apply_output_report(&mut last, Some(OutputHealth::Stalled)),
-            Some(PlaybackEvent::OutputChanged {
-                health: OutputHealth::Stalled
-            })
+            fold_report(&mut last, Some(OutputHealth::Starting)),
+            Some(OutputHealth::Starting),
+            "the first report is news"
         );
-        assert_eq!(last, Some(OutputHealth::Stalled));
-
+        assert_eq!(fold_report(&mut last, Some(OutputHealth::Starting)), None);
         assert_eq!(
-            apply_output_report(&mut last, Some(OutputHealth::Stalled)),
-            None
+            fold_report(&mut last, Some(OutputHealth::Stalled)),
+            Some(OutputHealth::Stalled)
         );
         assert_eq!(last, Some(OutputHealth::Stalled));
+    }
 
-        // An old source reporting nothing never clears what was known.
-        assert_eq!(apply_output_report(&mut last, None), None);
-        assert_eq!(last, Some(OutputHealth::Stalled));
-
-        assert_eq!(
-            apply_output_report(&mut last, Some(OutputHealth::Running)),
-            Some(PlaybackEvent::OutputChanged {
-                health: OutputHealth::Running
-            })
-        );
-        assert_eq!(last, Some(OutputHealth::Running));
+    #[test]
+    fn an_old_source_reporting_nothing_never_clears_what_was_known() {
+        let mut none: Option<bool> = None;
+        assert_eq!(fold_report(&mut none, None), None);
+        assert_eq!(none, None);
+        let mut last = Some(true);
+        assert_eq!(fold_report(&mut last, None), None);
+        assert_eq!(last, Some(true));
     }
 
     #[test]
@@ -2662,6 +2656,7 @@ mod tests {
                 preloaded: None,
             }),
             output: None,
+            muted: None,
         }
     }
 
@@ -2810,6 +2805,134 @@ mod tests {
         Command::SetAudioOutput {
             device_name: device_name.to_string(),
         }
+    }
+
+    #[tokio::test]
+    async fn muting_tells_the_source_answers_the_mute_and_announces_it_once() {
+        let harness = make_harness(|command: &StreamCommand| match command {
+            StreamCommand::SetMute { .. } => StreamResponse::Ok,
+            other => source_playing_a(other),
+        });
+        start(&harness.server, "a").await;
+        let events = harness.subscribe();
+
+        let response = harness
+            .server
+            .handle_command(Command::SetMute { muted: true })
+            .await;
+
+        assert!(
+            matches!(
+                response,
+                Response::Ok {
+                    data: Some(ResponseData::Muted(Some(true)))
+                }
+            ),
+            "{response:?}"
+        );
+        let msg = events.recv().expect("an event");
+        let (_, event) = event_protocol::from_topic_message(msg.as_slice()).unwrap();
+        assert_eq!(event, PlaybackEvent::MuteChanged { muted: true });
+        let response = harness.server.handle_command(Command::GetMute).await;
+        assert!(
+            matches!(
+                response,
+                Response::Ok {
+                    data: Some(ResponseData::Muted(Some(true)))
+                }
+            ),
+            "{response:?}"
+        );
+        assert_eq!(
+            harness.server.seek_epoch.current(),
+            0,
+            "muting leaves the source's preload alone"
+        );
+    }
+
+    /// The race the source lock closes: a poll answered "unmuted" just before
+    /// a mute must not fold that answer in after the mute. The poll's answer
+    /// is held back while the mute is asked for; whichever order the two then
+    /// take, the node ends muted and says so last.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_poll_answered_before_a_mute_cannot_undo_it() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc;
+        let (release, held) = mpsc::channel::<()>();
+        let (asked, poll_asked) = mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
+        let asked = std::sync::Mutex::new(asked);
+        let muted_now = Arc::new(AtomicBool::new(false));
+        let source_muted = muted_now.clone();
+        let harness = make_harness(move |command: &StreamCommand| match command {
+            StreamCommand::Loaded => {
+                let answer = source_muted.load(Ordering::SeqCst);
+                let _ = asked.lock().unwrap().send(());
+                // Held until released; later polls pass (the sender is gone).
+                let _ = held.lock().unwrap().recv();
+                StreamResponse::Loaded {
+                    info: None,
+                    output: None,
+                    muted: Some(answer),
+                }
+            }
+            StreamCommand::SetMute { muted } => {
+                source_muted.store(*muted, Ordering::SeqCst);
+                StreamResponse::Ok
+            }
+            other => source_playing_a(other),
+        });
+        let (audio, event_pub) = (
+            harness.server.audio.clone(),
+            harness.server.event_pub.clone(),
+        );
+        let (health, mute) = (harness.server.output.clone(), harness.server.muted.clone());
+        let poll = tokio::spawn(async move {
+            let _ = refresh_output(&audio, &event_pub, &health, &mute).await;
+        });
+        tokio::task::spawn_blocking(move || poll_asked.recv())
+            .await
+            .unwrap()
+            .expect("the poll reached the source");
+
+        let mute = harness
+            .server
+            .handle_command(Command::SetMute { muted: true });
+        let answer_the_poll = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            release.send(()).unwrap();
+            drop(release);
+        };
+        let (response, ()) = tokio::join!(mute, answer_the_poll);
+        poll.await.unwrap();
+
+        assert!(matches!(response, Response::Ok { .. }), "{response:?}");
+        assert!(muted_now.load(Ordering::SeqCst));
+        assert_eq!(*harness.server.muted.lock().await, Some(true));
+    }
+
+    #[tokio::test]
+    async fn a_refused_mute_is_an_error_and_the_mute_stays_unknown() {
+        let harness = make_harness(|command: &StreamCommand| match command {
+            StreamCommand::SetMute { .. } => StreamResponse::Error {
+                message: "invalid command".to_string(),
+            },
+            other => source_playing_a(other),
+        });
+        start(&harness.server, "a").await;
+
+        let response = harness
+            .server
+            .handle_command(Command::SetMute { muted: true })
+            .await;
+
+        assert!(matches!(response, Response::Err { .. }), "{response:?}");
+        assert!(matches!(
+            harness.server.handle_command(Command::GetMute).await,
+            Response::Ok {
+                data: Some(ResponseData::Muted(None))
+            }
+        ));
     }
 
     /// A source that accepts everything but answers `SetOutput` with `reply`.
@@ -3074,6 +3197,7 @@ mod tests {
                 preloaded: None,
             }),
             output: None,
+            muted: None,
         })
         .await;
     }

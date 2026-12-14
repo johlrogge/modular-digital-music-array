@@ -1,21 +1,22 @@
-# ADR-064: Listen along on this device; a "None" speaker on the node
+# ADR-064: Listen along on this device; mute on the node
 
 ## Status
 
 Proposed, 2026-12-14. Points marked **Decided** are Joakim's (2026-12-14); the rest is the architect's proposal.
+Amended 2026-12-14 (Joakim): the "None" speaker (an engine silent output) became **mute**. The node keeps its selected speaker and renders silence (§4); the silent output and the null sink are rejected below as more than needed.
 Replaces the "Play locally" feature merged in 59cd7af1 (feat(console): play a track locally on this device).
 Builds on ADR-028 (output health), ADR-031 (preview hold and seek), ADR-040 (pure view logic), ADR-041 (stream rate), ADR-056 (tests in memory). Works with ADR-065 (recordings play on the node as a held listen).
 
 ## Context
 
 - "Play locally" (59cd7af1) gave the browser a second, separate player. It had its own transport and no queue, Up next, preview or play facts. That makes two experiences and two code paths.
-- **Decided:** "I want the same experience as the node. If 'play locally' is just 'also stream to the browser' it will be just fine. If you don't want sound from the node then turn down the volume on the amplifier, maybe set the speaker to 'none'."
+- **Decided:** "I want the same experience as the node. If 'play locally' is just 'also stream to the browser' it will be just fine. If you don't want sound from the node then turn down the volume on the amplifier, maybe set the speaker to 'none'." Simplified the same day: not a "none" device, a mute.
 - **Decided:** queue next/last/Replace work the same as playing on the node, through the same code path.
 - What the console already has:
   - It learns about the node from SSE `/player/events`. `PositionUpdate` arrives about once a second and also right after every seek. `Track*`, `Preview*` and `QueueChanged` re-fetch `/api/player`.
   - `store.player` holds `{state, now, queue, output, position, preview}`.
   - The file of any track is served Range-seekable at `GET /export/<hash>`.
-- The node's position is the number of samples its output has pulled (`consumed_total`). Playing with no sound still needs an output that pulls at real-time pace.
+- The node's position is the number of samples its output has pulled (`consumed_total`). Playing with no sound still needs an output that pulls at real-time pace. The selected speaker already does: only what it is fed has to be silence.
 
 ## Decision
 
@@ -57,25 +58,33 @@ The rules are pure, in `listenLogic.js` (ADR-040 §4); `listen.js` owns the `<au
   - A recording's parts come from its listen answer (ADR-065). `globalPosition` maps node ms to part and offset.
 - Preload hint: `store.player.queue[0]`, which is what the node preloads (`desired_preload` is the front of the queue). The spare element loads it when the current item has less than 20 s left. The chain switches locally at the end. The node's `TrackStarted` then confirms it through §2 (the same item, so only the drift check runs). A queue edit inside the window is corrected by the item rule.
 
-### 4. "None": an engine silent output, not a PipeWire null sink
+### 4. Mute: the node keeps its selected output and renders silence
 
-- New output target in `playback_primitives`:
-  - `OutputTarget { Default, Sink(name), Silent }`.
-  - It is persisted in the audio config. Old files read as `Sink` or `Default`.
-  - It goes on the wire as `StreamCommand::SetOutputTarget { target }`. `SetOutput { device_name }` stays as the `Sink` form.
-  - `AudioOutputConfig` gains `target`.
-  - mdma-playback publishes a deckless `OutputSelected { target }` on success, so every console redraws. Old decoders skip unknown variants (ADR-028 §3).
-- `SilentOutput` in `components/audio_output`, next to `PipewireOutput`:
-  - A thread paced by a monotonic deadline calls the **same render function** as the PipeWire callback (so the heartbeat, pause handling and `consumed_total` all behave the same) and throws the samples away.
-  - Its period is one quantum (1024 frames at the planned rate). The pacing is a pure `Pacer::due(now) -> frames`, tested with synthetic `Instant`s.
-  - Catch-up after a starved thread is capped at 200 ms.
-  - It keeps the same `new() -> Result<_, StartError { consumer }>` and `shutdown() -> Option<consumer>` contract.
-- The engine holds `enum Output { PipeWire(PipewireOutput), Silent(SilentOutput) }`. This is a runtime choice, so it is an enum, not a trait. `ensure_output`, `close_output` and `open_output_on` match on it.
-- ADR-028: the silent output's render calls bump the heartbeat, so its health is `Running`. It is never `Stalled` while the thread lives.
-- ADR-041: the silent target's rates are every rate in `STANDARD_RATES`. `plan_stream` picks the track's rate (`BitPerfect`), and gapless preloads always match.
-- In the console, Speakers shows a last row "None (no sound)", pressed when the target is `Silent`. The player bar shows a "No speaker" chip while it is selected, so nobody hunts for a broken DAC.
-- In the CLI: `mdma output none`.
-- The choice persists across restarts like any other speaker choice (see Decided 1 below).
+Clock, health and plays are unchanged.
+
+- The node stays on its selected speaker or DAC. That output's callbacks keep pulling at the device's real-time pace, so `consumed_total`, positions, gapless switches and play facts run as they do unmuted. ADR-028 health stays honest: it is the real device's heartbeat, and a pulled DAC is still `Stalled`.
+- The mute flag `muted` lives in the engine-owned `OutputShared`, next to `paused` and `gain`. The output callback's one `render` path heads for gain 0 while it is set:
+  - samples are still popped and counted;
+  - the next callback ramps down to 0 (no click), and every later one renders exact zeros;
+  - unmuting ramps back up, and unity gain is bit-perfect again from the callback after.
+  - Decode, resampling (ADR-041 planning) and the mixer are untouched, so muting changes no stream rate and re-creates no output.
+- Node-wide and deckless (ADR-017 §2.5, like output selection). It survives track changes, gapless switches, previews, seeks and output re-creation, because `OutputShared` survives them.
+- It is persisted in the audio config (`muted`, default `false`), so it survives a restart. Files written before mute read as unmuted.
+- Wire:
+  - `StreamCommand::SetMute { muted }`, answered `Ok`. `StreamResponse::Loaded` gains an optional `muted` next to `output`.
+  - `Command::SetMute { muted }` (answers `Muted`) and `Command::GetMute`, answering `ResponseData::Muted(Option<bool>)` from mdma-playback's cache. `None` means the source has not reported a mute (an old source).
+  - mdma-playback folds the source's reported mute into that cache on every `Loaded` poll, as it does health. It publishes a deckless `PlaybackEvent::MuteChanged { muted }` (topic `playback/mute`) when the mute moves, and on a successful `SetMute`.
+  - Decoders built before this slice do not know `MuteChanged`. They get a decode error and carry on with the next message: the console relay drops it, the TUI shows it as malformed, the CLI prints "Failed to parse event".
+  - From this slice on, `PlaybackEvent` has a `#[serde(other)] Unknown` variant, so a newer event decodes as `Unknown` and every consumer ignores it. The console relay treats `Unknown` as "not a playback event", so ACID events, which share the bus, are still relayed.
+  - mdma-playback folds the health and the mute with one rule (`fold_report`: news only when the value moves; a source that reports none clears nothing), each into a single cache. The poll and `SetMute` both hold the source's lock until their cache is updated, so a poll answered before a mute cannot undo it.
+  - Follow-up, once nodes older than this slice are gone: one deckless `GetNodeOutput` → `{ health, muted }` replaces the two reads (`GetOutputStatus`, `GetMute`) behind `GET /api/player`.
+- Console:
+  - `GET /api/player` gains `muted` (null from an old node), so a console knows on connect.
+  - `POST /api/mute {muted}` answers like `GET /api/player`.
+  - The speaker icon in the player bar and the full player toggles mute. Its accessible name is always "Mute" and `aria-pressed` says it is muted (no "Unmute" double negative); the tooltip says what a press does ("Mute speaker" / "Unmute speaker"). While muted it shows a crossed-out speaker. It is disabled for an old node and while offline. The headphones toggle (listen along, §1) sits right after it.
+  - **Decided:** on phones mute lives in the full player. The phone bar keeps only like, play/pause and next.
+  - The bar's speaker icon used to link to Settings → Speakers. That link now sits in the warning: when the output is down, the bar's subtitle "No audio output · choose a speaker" links to `#/settings/speakers`. Settings → Speakers is otherwise unchanged.
+- CLI: `mdma playback mute` and `mdma playback unmute`, next to `set-output` and `get-output`. `mdma subscribe` prints the change.
 
 ### 5. What happens to "Play locally"
 
@@ -88,7 +97,8 @@ The rules are pure, in `listenLogic.js` (ADR-040 §4); `listen.js` owns the `<au
 ## Alternatives considered
 
 - **Keep a separate local player** (59cd7af1). Rejected by Joakim: two experiences, two code paths.
-- **PipeWire null sink** (`support.null-audio-sink` shipped as a `pipewire.conf.d` drop-in). Rejected:
+- **A "None" speaker as an engine silent output** (`OutputTarget::Silent`; a `SilentOutput` thread paced by a monotonic deadline that runs the same render and discards; an `Output` enum in the engine; every standard rate as its rates). It was the first version of this ADR. Rejected as more than needed: a second clock to pace, test and keep honest, a new output kind through every layer, and a "No speaker" state that hides the real device's health. Mute gets the same result from the speaker that is already there.
+- **PipeWire null sink** (`support.null-audio-sink` shipped as a `pipewire.conf.d` drop-in). Rejected as more than needed, and:
   - WirePlumber makes it the default sink when the DAC is unplugged. The default output then reports `Running` into nothing, which defeats ADR-028's "no sound" signal.
   - Its rates come from the PipeWire graph config, not a device, so ADR-041 planning may resample or pin the graph.
   - It needs packaging plus a PipeWire restart, and it cannot be tested in memory (ADR-056).
@@ -99,7 +109,7 @@ The rules are pure, in `listenLogic.js` (ADR-040 §4); `listen.js` owns the `<au
 ## Consequences
 
 - One experience. Whatever plays on the node can be heard on any browser that turns the toggle on. Several browsers can listen at once.
-- With speaker "None" the node behaves like a headless server for headphone listening. Play facts, queue, Up next and preview all work unchanged.
+- Muted, the node behaves like a headless server for headphone listening. Play facts, queue, Up next and preview all work unchanged. It still needs a working speaker or DAC to keep its clock: with none, health says `Stalled` or `Absent`, as it should.
 - Two listeners in one room hear up to 250 ms of offset. That is accepted.
 - A browser that cannot decode a format (old Safari with some FLAC) says so once per item and stays silent until the next item. The node is unaffected.
 - `recordings.js` loses its private chain code to `gaplessChain.js` (less duplication).
@@ -107,19 +117,18 @@ The rules are pure, in `listenLogic.js` (ADR-040 §4); `listen.js` owns the `<au
 
 ## Slices
 
-**S1. "None" speaker (engine silent output). Effort M, about 1.5 days. Runs in parallel with S2.**
-- `playback_primitives`: add `OutputTarget`.
-- `audio_output`: add `SilentOutput` and a pure `Pacer`. Extract the PipeWire render body into a shared `render_into(buf, &shared, &mut consumer)` if it is still inside the closure.
-- `playback_engine`: add the `Output` enum and target-aware `set_output_target`. Silent rates are every rate in `STANDARD_RATES`. Persist `target` with backward-compatible config reading.
-- `stream_source_protocol`: add `SetOutputTarget`.
-- mdma-audio and mdma-playback: route the command and publish `OutputSelected`.
-- Console: Speakers "None (no sound)" row and the player-bar "No speaker" chip.
-- CLI: `mdma output none`.
+**S1. Mute on the node. Effort S, about 0.5–1 day. Runs in parallel with S2.**
+- `audio_output`: `OutputShared.muted`; `render` heads for gain 0 while it is set (ramped, then exact zeros).
+- `playback_engine`: `set_muted`/`is_muted`, `EngineStatus.muted`, `muted` persisted in the audio config (old files read unmuted). Headless test pulls go through the output's `render`.
+- `stream_source_protocol`: `SetMute`, and `muted` on `Loaded`. `media_protocol`: `SetMute`, `GetMute`, `ResponseData::Muted`. `event_protocol`: `MuteChanged`.
+- mdma-audio routes `SetMute` and reports `muted`. mdma-playback caches it from the poll, answers `GetMute` and publishes `MuteChanged`.
+- Console: `muted` on `/api/player`, `POST /api/mute`, and the speaker icon in the player bar and the full player as the mute toggle.
+- CLI: `mdma playback mute` and `mdma playback unmute`.
 - Tests:
-  - `Pacer` with synthetic instants.
-  - Engine with a silent output: health `Running`, the position advances, plan is `BitPerfect` at 44.1 and 96 kHz, gapless preload is accepted.
-  - Config round-trip, including old files.
-- Hardware check on stage2 only: a track plays, the console position advances, skip and gapless work, and switching to "None" and back to the DAC resumes where it was heard.
+  - render: ramp to 0, ending on `+0.0`, then exact zeros; consumed and heartbeat unchanged; ramp back up; an output created while muted is silent from its first callback; pause → mute → resume renders only zeros.
+  - engine (in memory): muted pulls are zeros while the position advances; the mute holds across a new track, a seek, a gapless switch and an output switch; it persists across a restart.
+  - Config: old files read unmuted. Protocol serde and old-source tolerance. Console JS logic for the icon.
+- Hardware check on stage2 only: mute while a track plays on the DAC. The DAC goes silent within a quantum with no click, the console position keeps advancing, health stays `running`, gapless and skip work, unmute brings the sound back where the node is, the mute survives restarting mdma-audio, pause → mute → resume makes no sound at all, and the mute holds across a rate change (a 44.1 kHz track followed by a 96 kHz one, which re-creates the output).
 
 **S2. Listen-along core, one element. Effort M, about 1.5 days.**
 - `listenLogic.js` (pure) holds the reconcile step of §2:
@@ -158,7 +167,7 @@ Order: S1 runs in parallel with S2. Then S3, S4 in the same release as S2, S5 af
 
 ## Decided (Joakim, 2026-12-14)
 
-1. **"None" survives a node restart.** Proposed default, accepted: yes, like any speaker choice. The "No speaker" chip in the player bar keeps it visible.
+1. **Mute survives a node restart.** (First decided for the "None" speaker; it carries over to mute.) Yes, persisted with the audio config. The crossed-out speaker in the player bar keeps it visible.
 2. **Lock-screen and headset buttons control the node while you listen (S6).** Proposed default, accepted: yes. Pause on your earbuds pauses the node, which is the same experience as the node.
 
 ## Decided in the S2 review (2026-12-14)

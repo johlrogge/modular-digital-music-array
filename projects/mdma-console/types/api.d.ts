@@ -38,6 +38,10 @@ export interface ApiPlayer {
   now: string | null;
   queue: string[];
   output: "absent" | "starting" | "running" | "stalled" | null;
+  /** The node renders silence (ADR-064); null from a node that cannot say. Absent from old consoles' fakes. */
+  muted?: boolean | null;
+  /** True while the browser has lost the node (set by the console, not the server). */
+  offline?: boolean;
 }
 
 /** An inbox file of GET /api/inbox (system.rs InboxFileView). */

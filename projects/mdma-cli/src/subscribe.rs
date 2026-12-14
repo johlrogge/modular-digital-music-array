@@ -93,6 +93,8 @@ fn listen(
             .map_err(|e| color_eyre::eyre::eyre!("Receive error: {}", e))?;
 
         match from_topic_message(msg.as_slice()) {
+            // A newer playback's event: nothing to show.
+            Ok((_topic, PlaybackEvent::Unknown)) => {}
             Ok((_topic, event)) => {
                 if is_tty {
                     print_event_human(&event, library);
@@ -194,6 +196,13 @@ fn human_line(event: &PlaybackEvent, library: Option<&LibraryBackend>) -> Option
         PlaybackEvent::OutputChanged { health } => {
             format!("{} {}", "◈ output".cyan().bold(), health)
         }
+        // A newer playback's event: nothing this CLI can say about it.
+        PlaybackEvent::Unknown => return None,
+        PlaybackEvent::MuteChanged { muted } => format!(
+            "{} {}",
+            "◈ output".cyan().bold(),
+            if *muted { "muted" } else { "unmuted" }
+        ),
         PlaybackEvent::PreviewStarted { hash, back_to, .. } => format!(
             "{} {} {}",
             "◐ preview".magenta().bold(),
@@ -261,6 +270,17 @@ mod tests {
             None
         )
         .is_some());
+    }
+
+    #[test]
+    fn human_output_says_when_the_node_is_muted() {
+        let line = human_line(&PlaybackEvent::MuteChanged { muted: true }, None).expect("a line");
+        assert!(
+            line.contains("muted") && !line.contains("unmuted"),
+            "{line}"
+        );
+        let line = human_line(&PlaybackEvent::MuteChanged { muted: false }, None).expect("a line");
+        assert!(line.contains("unmuted"), "{line}");
     }
 
     #[test]
