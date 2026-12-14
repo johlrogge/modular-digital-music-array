@@ -6,6 +6,8 @@ Proposed, 2026-11-16
 
 Amended by ADR-039 (proposed): §2.1, §2.3 and §3, plus a new play-fact rule (see "Amendment 2026-11-30").
 
+Amended by ADR-065 (2026-12-14): C1 `PlayRef` only for audible and held-listen items, never `QueueEntry`; C3 recordings write no plays, for now.
+
 Builds on ADR-017 (play facts; its Context and §6.4 are corrected by this ADR), ADR-004 (readers and writers deploy together), ADR-009 (gateway compatibility). Related: ADR-011 (read-your-writes), ADR-013 (duplicate merge).
 
 ## Context

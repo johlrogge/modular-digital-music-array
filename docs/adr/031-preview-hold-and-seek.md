@@ -4,6 +4,8 @@
 
 Accepted, 2026-11-17 (Joakim decided)
 
+Amended by ADR-065 (2026-12-14): A1 preview generalised to a held listen of a `PlayRef`, so a recording plays on the node inside the preview hold.
+
 Builds on ADR-017 (every playback command names a deck; the gateway parses and re-serialises `Command`), ADR-026 (playback holds only full hashes), ADR-016 (marks and the console), ADR-029 (the console's narrowing). Related: ADR-030 (the client replica; no play facts are involved here).
 
 ## Context

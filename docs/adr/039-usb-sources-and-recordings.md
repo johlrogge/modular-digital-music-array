@@ -8,6 +8,8 @@ Proposed, 2026-11-30 (architect draft, revised the same day to Joakim's reframin
 - **Amends:** ADR-038 §1.1, §2, §3.1, §3.2, §6.2, §6.5.2, §6.5.3, §6.5.7, §6.5.8; ADR-019 §1, §2, §4, §6, §8, §9, §11; ADR-026 §2 and §3 (each amendment is marked in its ADR).
 - **Depends on:** ADR-038 §1–3 (named logs, layer writes, per-layer fold), none of it implemented yet. §13 orders that work into the slices.
 
+- **Amended by ADR-065 (2026-12-14):** §10.1 recordings are not queued; §10.4 recordings write no plays, for now; §10.2 stands (gapless parts, implemented in mdma-audio).
+
 ## Context
 
 - Joakim records DJ sets on a Tascam DR-40X. He wants them in MDMA: imported automatically, listened to, joined, binned, given metadata and cover art, played on the Pi, normalized and exported.
