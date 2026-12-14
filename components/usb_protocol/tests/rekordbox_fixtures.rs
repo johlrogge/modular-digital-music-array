@@ -4,8 +4,8 @@
 
 use pretty_assertions::assert_eq;
 use rekordbox_import_report::{
-    Change, ChangeAction, ChangeWhy, FactKind, Kinds, MissingReason, Orphaned, PlaylistId,
-    PlaylistSelection, Selection, SkipKind, TrackRef,
+    Change, ChangeAction, ChangeWhy, FactKind, Kinds, MetadataField, MissingReason, Orphaned,
+    PlaylistId, PlaylistSelection, Section, Selection, SkipKind, TrackRef,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
@@ -189,7 +189,7 @@ fn every_section_answers_with_its_fixture() {
         "changes",
         include_str!("fixtures/page_changes.json"),
         page(
-            PlanSection::Changes(FactKind::BeatGrid),
+            PlanSection::Changes(Section::BeatGrid),
             0,
             PlanRows::Changes(Page {
                 total: 30,
@@ -202,6 +202,37 @@ fn every_section_answers_with_its_fixture() {
                     via: Some("rekordbox stick".into()),
                     why: ChangeWhy::SourceOfTruth,
                 }],
+            }),
+        ),
+    );
+    check(
+        "metadata changes",
+        include_str!("fixtures/page_changes_metadata.json"),
+        page(
+            PlanSection::Changes(Section::Metadata),
+            0,
+            PlanRows::Changes(Page {
+                total: 19,
+                items: vec![
+                    Change::Value {
+                        track: title(),
+                        entity: "sha256:aa".into(),
+                        kind: FactKind::Metadata(MetadataField::AlbumArtist),
+                        action: ChangeAction::Write,
+                        old: None,
+                        new: Some("Various".into()),
+                        why: None,
+                    },
+                    Change::Value {
+                        track: title(),
+                        entity: "sha256:aa".into(),
+                        kind: FactKind::Metadata(MetadataField::Comment),
+                        action: ChangeAction::Conflict,
+                        old: Some("Nice".into()),
+                        new: None,
+                        why: Some(ChangeWhy::CopiesDisagree { copies: 2 }),
+                    },
+                ],
             }),
         ),
     );
@@ -287,11 +318,12 @@ fn a_planned_rekordbox_status_carries_the_summary() {
             not_in_library: 5,
         },
         changes: [
-            (FactKind::Bpm, 12),
-            (FactKind::Key, 10),
-            (FactKind::BeatGrid, 30),
-            (FactKind::Cue, 25),
-            (FactKind::Energy, 8),
+            (Section::Bpm, 12),
+            (Section::Key, 10),
+            (Section::BeatGrid, 30),
+            (Section::Cue, 25),
+            (Section::Energy, 8),
+            (Section::Metadata, 19),
         ]
         .into_iter()
         .map(|(kind, count)| KindCount { kind, count })
@@ -384,7 +416,11 @@ fn the_sections_roundtrip_by_name() {
         (PlanSection::Playlists, r#""playlists""#),
         (PlanSection::Orphaned, r#""orphaned""#),
         (PlanSection::UnlistedAudio, r#""unlisted_audio""#),
-        (PlanSection::Changes(FactKind::Cue), r#"{"changes":"cue"}"#),
+        (PlanSection::Changes(Section::Cue), r#"{"changes":"cue"}"#),
+        (
+            PlanSection::Changes(Section::Metadata),
+            r#"{"changes":"metadata"}"#,
+        ),
         (
             PlanSection::Bucket(BucketKind::SameFile),
             r#"{"bucket":"same_file"}"#,

@@ -1,0 +1,31 @@
+{
+  "op": "Page",
+  "plan_id": 7,
+  "section": {"changes": "metadata"},
+  "offset": 0,
+  "rows": {
+    "section": "changes",
+    "total": 19,
+    "items": [
+      {
+        "change": "value",
+        "track": {"who": "Artist - Title", "artist": "Artist", "title": "Title", "rekordbox_id": 11, "location": "/Contents/Artist/title.flac"},
+        "entity": "sha256:aa",
+        "kind": "album_artist",
+        "action": "write",
+        "old": null,
+        "new": "Various"
+      },
+      {
+        "change": "value",
+        "track": {"who": "Artist - Title", "artist": "Artist", "title": "Title", "rekordbox_id": 11, "location": "/Contents/Artist/title.flac"},
+        "entity": "sha256:aa",
+        "kind": "comment",
+        "action": "conflict",
+        "old": "Nice",
+        "new": null,
+        "why": {"kind": "copies_disagree", "copies": 2}
+      }
+    ]
+  }
+}

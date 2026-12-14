@@ -4,10 +4,12 @@
 
 use library_ipc_client::{
     user_fact_source, ContentHash, CueInfo, EnergyLevel, FactSource, LibraryRequest,
-    LibraryResponse, MusicValue, OpenMusicValue, ProtocolError, TrackInfo,
+    LibraryResponse, MusicValue, OpaqueValue, OpenMusicValue, ProtocolError, ServiceFactList,
+    ServiceKey, TrackInfo,
 };
 use mdma_client::test_support::{serve, track};
 use mdma_client::LibraryBackend;
+use music_facts::{display_open, FactTag};
 use rekordbox_roundtrip::Stars;
 use rekordbox_xml::RekordboxTrack;
 use std::collections::{HashMap, HashSet};
@@ -19,18 +21,37 @@ pub fn hash(c: char) -> ContentHash {
 }
 
 /// The facts of each track, each with the source that asserted it.
-type Stored = Arc<Mutex<HashMap<String, Vec<(MusicValue, FactSource)>>>>;
+type Stored = Arc<Mutex<HashMap<String, Vec<(OpenMusicValue, FactSource)>>>>;
+/// Every fact ever asserted of each track, in log order: what `GetFacts` lists (a retract
+/// does not take an assertion out of the log).
+type History = Arc<Mutex<HashMap<String, Vec<OpenMusicValue>>>>;
 /// Hashes the library answers to as another track (a short or otherwise spelled hash).
 type Aliases = Arc<Mutex<HashMap<String, String>>>;
 /// The content of each playlist written, by name.
 type Playlists = Arc<Mutex<HashMap<String, String>>>;
 
-/// Projects what was written the way the library does: the last BPM, key, grid and energy,
-/// every distinct cue.
-fn project(key: &str, facts: &[MusicValue]) -> TrackInfo {
+/// Projects what was written the way the library does: the last BPM, key, grid, energy and
+/// tag, every distinct cue. A service fact (an unknown attribute) shows in no projection.
+fn project(key: &str, facts: &[OpenMusicValue]) -> TrackInfo {
     let mut t = track(key);
     for fact in facts {
+        let OpenMusicValue::Known(fact) = fact else {
+            continue;
+        };
         match fact.clone() {
+            MusicValue::Title(v) => t.title = Some(v.as_str().to_owned()),
+            MusicValue::Artist(v) => t.artist = Some(v.as_str().to_owned()),
+            MusicValue::Album(v) => t.album = Some(v.as_str().to_owned()),
+            MusicValue::TrackNumber(v) => t.track_number = Some(v.value()),
+            MusicValue::DiscNumber(v) => t.disc_number = Some(v.value()),
+            MusicValue::AlbumArtist(v) => t.album_artist = Some(v.as_str().to_owned()),
+            MusicValue::Year(v) => t.year = Some(v.value()),
+            MusicValue::RecordingYear(v) => t.recording_year = Some(v.value()),
+            MusicValue::MainGenre(v) => t.genre = Some(v),
+            MusicValue::FullGenre(v) => t.full_genre = Some(v),
+            MusicValue::Label(v) => t.label = Some(v),
+            MusicValue::Comment(v) => t.comment = Some(v),
+            MusicValue::Isrc(v) => t.isrc = Some(v.to_string()),
             MusicValue::Bpm(b) => t.bpm = Some(b),
             MusicValue::Key(k) => t.key = Some(k),
             MusicValue::BeatGrid(grid) => t.beat_grid = Some(grid),
@@ -57,21 +78,36 @@ fn project(key: &str, facts: &[MusicValue]) -> TrackInfo {
     t
 }
 
-/// The value of a fact the fake library was sent: rekordbox writes known values only.
-fn known(fact: OpenMusicValue) -> MusicValue {
-    match fact {
-        OpenMusicValue::Known(value) => value,
-        other => panic!("rekordbox wrote a fact this build does not know: {other:?}"),
+/// The current service facts of `namespace` among live `facts`: the last value of each key,
+/// as the library's `GetServiceFacts` gives them.
+fn current_service(namespace: &str, facts: &[OpenMusicValue]) -> ServiceFactList {
+    let mut current = ServiceFactList::new();
+    for fact in facts {
+        let (FactTag::Service(key), OpenMusicValue::Unknown(unknown)) = (FactTag::of(fact), fact)
+        else {
+            continue;
+        };
+        if key.namespace() != namespace {
+            continue;
+        }
+        let value = OpaqueValue::new(unknown.v.clone()).expect("a small value");
+        current.retain(|(k, _)| *k != key);
+        current.push((key, value));
     }
+    current
 }
 
 /// A library that keeps the facts it is sent per track and source, projects them back (the
 /// last of each kind shows), and remembers every request it was sent. A retract removes a
-/// fact equal to the value it names and asserted by the same source, as the real store does.
+/// fact equal to the value it names and asserted by the same source, as the real store does;
+/// `GetFacts` lists the history, retracted assertions included, as the real log does.
 pub struct FakeLibrary {
     pub backend: LibraryBackend,
     requests: Arc<Mutex<Vec<LibraryRequest>>>,
     stored: Stored,
+    history: History,
+    /// `GetServiceFacts` is refused (a node from before it).
+    refuse_service: Arc<Mutex<bool>>,
     aliases: Aliases,
     playlists: Playlists,
 }
@@ -106,6 +142,10 @@ impl FakeLibrary {
     fn serving(only: Option<HashSet<ContentHash>>) -> Self {
         let stored: Stored = Arc::new(Mutex::new(HashMap::new()));
         let facts = stored.clone();
+        let history: History = Arc::new(Mutex::new(HashMap::new()));
+        let log_of = history.clone();
+        let refuse_service = Arc::new(Mutex::new(false));
+        let refusing = refuse_service.clone();
         let aliases: Aliases = Arc::new(Mutex::new(HashMap::new()));
         let names = aliases.clone();
         let playlists: Playlists = Arc::new(Mutex::new(HashMap::new()));
@@ -137,24 +177,65 @@ impl FakeLibrary {
                 }
                 LibraryRequest::GetTrack { hash } => {
                     let key = key_of(&hash);
-                    let values: Vec<MusicValue> = facts
+                    let values: Vec<OpenMusicValue> = facts
                         .get(&key)
                         .map_or_else(Vec::new, |f| f.iter().map(|(v, _)| v.clone()).collect());
                     LibraryResponse::Track(Box::new(project(&key, &values)))
                 }
+                // The raw list of the facts, as the library gives it: the history, in log
+                // order, as display name and text.
+                LibraryRequest::GetFacts { hash, .. } if unknown(&hash) => {
+                    LibraryResponse::Error(ProtocolError::TrackNotFound {
+                        hash: hash.as_str().to_owned(),
+                    })
+                }
+                LibraryRequest::GetFacts { hash, .. } => {
+                    let key = key_of(&hash);
+                    LibraryResponse::Facts {
+                        hash: ContentHash::new(key.clone()),
+                        facts: log_of
+                            .lock()
+                            .unwrap()
+                            .get(&key)
+                            .map_or_else(Vec::new, |f| f.iter().map(display_open).collect()),
+                    }
+                }
+                LibraryRequest::GetServiceFacts { .. } if *refusing.lock().unwrap() => {
+                    LibraryResponse::Error(ProtocolError::InvalidRequest {
+                        message: "unknown variant `GetServiceFacts`".into(),
+                    })
+                }
+                LibraryRequest::GetServiceFacts {
+                    hash, namespace, ..
+                } => {
+                    let key = key_of(&hash);
+                    let live: Vec<OpenMusicValue> = facts
+                        .get(&key)
+                        .map_or_else(Vec::new, |f| f.iter().map(|(v, _)| v.clone()).collect());
+                    LibraryResponse::ServiceFacts {
+                        hash: ContentHash::new(key),
+                        facts: current_service(&namespace, &live),
+                    }
+                }
                 LibraryRequest::WriteFact {
                     hash, fact, source, ..
                 } => {
-                    facts
-                        .entry(key_of(&hash))
+                    let key = key_of(&hash);
+                    log_of
+                        .lock()
+                        .unwrap()
+                        .entry(key.clone())
                         .or_default()
-                        .push((known(fact), source.unwrap_or_else(|| user_fact_source("0"))));
+                        .push(fact.clone());
+                    facts
+                        .entry(key)
+                        .or_default()
+                        .push((fact, source.unwrap_or_else(|| user_fact_source("0"))));
                     LibraryResponse::FactWritten
                 }
                 LibraryRequest::RetractFact {
                     hash, fact, source, ..
                 } => {
-                    let fact = known(fact);
                     let by = source.unwrap_or_else(|| user_fact_source("0"));
                     let stored = facts.entry(key_of(&hash)).or_default();
                     match stored
@@ -196,6 +277,8 @@ impl FakeLibrary {
             backend: LibraryBackend::connect_direct(&address).expect("connect"),
             requests,
             stored,
+            history,
+            refuse_service,
             aliases,
             playlists,
         }
@@ -218,6 +301,16 @@ impl FakeLibrary {
     /// A fact the library already holds for `hash`, asserted by `source` (not by the import
     /// under test: an earlier import, the user).
     pub fn seed(&self, hash: &ContentHash, fact: MusicValue, source: FactSource) {
+        self.seed_open(hash, fact.into(), source);
+    }
+
+    fn seed_open(&self, hash: &ContentHash, fact: OpenMusicValue, source: FactSource) {
+        self.history
+            .lock()
+            .unwrap()
+            .entry(hash.as_str().to_owned())
+            .or_default()
+            .push(fact.clone());
         self.stored
             .lock()
             .unwrap()
@@ -226,15 +319,63 @@ impl FakeLibrary {
             .push((fact, source));
     }
 
-    /// The facts the library holds for `hash` now.
+    /// The service fact `key` with the JSON `value` (dotted tag, as the owned log holds it).
+    fn service_value(key: &str, value: serde_json::Value) -> OpenMusicValue {
+        music_facts::dotted_service_value(
+            &ServiceKey::new(key).expect("a service key"),
+            OpaqueValue::new(value).expect("a small value"),
+        )
+    }
+
+    /// A service fact (`key` and its JSON `value`) the library already holds for `hash`, as
+    /// the user's.
+    pub fn seed_service(&self, hash: &ContentHash, key: &str, value: serde_json::Value) {
+        self.seed_open(hash, Self::service_value(key, value), user_fact_source("0"));
+    }
+
+    /// The user retracts the service fact `key` with `value` that [`Self::seed_service`] seeded.
+    pub fn retract_service(&self, hash: &ContentHash, key: &str, value: serde_json::Value) {
+        let fact = Self::service_value(key, value);
+        let mut stored = self.stored.lock().unwrap();
+        let facts = stored.entry(hash.as_str().to_owned()).or_default();
+        let at = facts
+            .iter()
+            .position(|(f, _)| *f == fact)
+            .expect("the seeded fact");
+        facts.remove(at);
+    }
+
+    /// From now on `GetServiceFacts` is refused, as a node from before it refuses it.
+    pub fn refuse_service_facts(&self) {
+        *self.refuse_service.lock().unwrap() = true;
+    }
+
+    /// The typed facts the library holds for `hash` now.
     pub fn facts_of(&self, hash: &ContentHash) -> Vec<MusicValue> {
         self.stored
             .lock()
             .unwrap()
             .get(hash.as_str())
             .map_or_else(Vec::new, |facts| {
-                facts.iter().map(|(f, _)| f.clone()).collect()
+                facts
+                    .iter()
+                    .filter_map(|(f, _)| match f {
+                        OpenMusicValue::Known(value) => Some(value.clone()),
+                        OpenMusicValue::Unknown(_) => None,
+                    })
+                    .collect()
             })
+    }
+
+    /// The text of the service fact `key` of `hash`, as `GetFacts` lists it (compact JSON),
+    /// every value ever written, in the order written.
+    pub fn service_facts_of(&self, hash: &ContentHash, key: &str) -> Vec<String> {
+        let (_, facts) = self.backend.get_facts(hash).expect("facts");
+        facts
+            .into_iter()
+            .filter(|(k, _)| k == key)
+            .map(|(_, v)| v)
+            .collect()
     }
 
     /// Every write and retract the library was sent.

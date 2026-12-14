@@ -6,9 +6,9 @@
 
 // Re-export types used in the protocol so clients don't need to depend on music-facts
 pub use music_facts::{
-    Bitrate, Bpm, ContentHash, CueKind, DurationMs, DurationSeconds, FactKind, FactSource,
-    GridMethod, Key, Mark, MarkFilter, MarkName, MarkNameError, MusicValue, OpaqueValue,
-    OpenMusicValue, RecordingId, SampleRate, ServiceKey, ServiceValue, Subject,
+    dotted_service_value, Bitrate, Bpm, ContentHash, CueKind, DurationMs, DurationSeconds,
+    FactKind, FactSource, GridMethod, Key, Mark, MarkFilter, MarkName, MarkNameError, MusicValue,
+    OpaqueValue, OpenMusicValue, RecordingId, SampleRate, ServiceKey, ServiceValue, Subject,
 };
 pub use music_primitives::{
     AudioHash, BeatGrid, CanonicalHash, CoverHash, EnergyLevel, MatchTier, Mode, PcmHash, TrackRole,

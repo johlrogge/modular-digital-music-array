@@ -40,7 +40,8 @@
         {"kind": "key", "count": 10},
         {"kind": "beat_grid", "count": 30},
         {"kind": "cue", "count": 25},
-        {"kind": "energy", "count": 8}
+        {"kind": "energy", "count": 8},
+        {"kind": "metadata", "count": 19}
       ],
       "default_kinds": {"playlists": true, "cues": true, "energy": true, "metadata": true, "audio": true},
       "bytes_not_in_library": 52428800,

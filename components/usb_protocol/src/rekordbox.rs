@@ -25,7 +25,7 @@
 
 use chrono::NaiveDate;
 use rekordbox_import_report::{
-    Change, FactKind, Kinds, MissingReason, PlaylistId, SkipKind, TrackRef,
+    Change, Kinds, MissingReason, PlaylistId, Section, SkipKind, TrackRef,
 };
 use serde::{Deserialize, Serialize};
 
@@ -81,9 +81,10 @@ pub enum PlanSection {
     PlaylistTracks(PlaylistId),
     /// Tracks in no playlist.
     Orphaned,
-    /// The facts an import would write, retract or keep, of one kind of fact (the report's
-    /// [`FactKind`]: the set of kinds is the report's, and grows with it).
-    Changes(FactKind),
+    /// The facts an import would write, retract or keep, of one section of the report (the
+    /// report's [`Section`]: every metadata field is one section, `metadata`; a change names
+    /// its own field).
+    Changes(Section),
     /// The tracks of one bucket.
     Bucket(BucketKind),
     /// Audio on the stick that the pdb does not list.
@@ -179,11 +180,12 @@ pub struct BucketCounts {
     pub not_in_library: usize,
 }
 
-/// How many changes there are of one kind of fact. A list, so that a new kind of fact needs no
-/// change of the wire; a kind with no changes may be left out.
+/// How many changes there are of one section: what a page of [`PlanSection::Changes`] of it
+/// totals. A list, so that a new section needs no change of the wire; a section with no changes
+/// may be left out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KindCount {
-    pub kind: FactKind,
+    pub kind: Section,
     pub count: usize,
 }
 

@@ -14,8 +14,8 @@ pub use music_primitives::{
     RecordingId, TrackRole, TrackRoleError,
 };
 pub use open::{
-    display_known, display_open, display_unknown, FactTag, OpenMusicFact, OpenMusicValue,
-    UnknownKind,
+    display_known, display_open, display_unknown, dotted_service_value, FactTag, OpenMusicFact,
+    OpenMusicValue, UnknownKind,
 };
 pub use primitives::*;
 pub use service::{
