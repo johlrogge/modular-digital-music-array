@@ -8,8 +8,8 @@
 use playlist_import::format_write_outcome;
 use rekordbox_import_report::{
     Buckets, Change, ChangeAction, ChangeWhy, EnergyConflict, EnergyTally, FactKind, FactTally,
-    ImportReport, MissingReason, PlaylistTally, Problem, Section, SkipKind, UnresolvedEntries,
-    Warning, WarningKind,
+    ImportReport, MetadataField, MissingReason, PlaylistTally, Problem, Section, SkipKind,
+    UnresolvedEntries, Warning, WarningKind,
 };
 use std::io::Write;
 
@@ -427,9 +427,12 @@ pub fn metadata_line(change: &Change) -> Option<String> {
     else {
         return None;
     };
-    let quoted = |text: &Option<String>| {
-        text.as_deref()
-            .map_or_else(|| "(none)".to_string(), |text| format!("\"{text}\""))
+    let quoted = |text: &Option<String>| match text.as_deref() {
+        None => "(none)".to_string(),
+        Some(text) => (*field == MetadataField::MyTags)
+            .then(|| my_tags_words(text))
+            .flatten()
+            .unwrap_or_else(|| format!("\"{text}\"")),
     };
     let who = &track.who;
     let name = field.name();
@@ -448,6 +451,21 @@ pub fn metadata_line(change: &Change) -> Option<String> {
         quoted(old),
         quoted(new)
     ))
+}
+
+/// The My Tags of a `rekordbox.my_tags` text (a JSON list of `{"category", "name"}`) as
+/// `"Genre: Techno", "Mood: Dark"`; none when the text is not such a list.
+fn my_tags_words(text: &str) -> Option<String> {
+    let list: Vec<serde_json::Value> = serde_json::from_str(text).ok()?;
+    let tags = list
+        .iter()
+        .map(|tag| {
+            let category = tag.get("category")?.as_str()?;
+            let name = tag.get("name")?.as_str()?;
+            Some(format!("\"{category}: {name}\""))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(tags.join(", "))
 }
 
 fn describe_tally(label: &str, tally: &FactTally, dry_run: bool) -> String {

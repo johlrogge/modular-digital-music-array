@@ -1,9 +1,10 @@
-//! Reads a rekordbox USB stick (ADR-057): the bytes of `export.pdb` and of the analysis files
-//! it names, as the source-neutral rekordbox model (`rekordbox_xml`'s `RekordboxTrack` and
-//! `RekordboxPlaylist`) that the XML import already applies.
+//! Reads a rekordbox USB stick (ADR-057) as the source-neutral rekordbox model
+//! (`rekordbox_xml`'s `RekordboxTrack` and `RekordboxPlaylist`) that the XML import already
+//! applies.
 //!
-//! Pure: no filesystem access. The caller passes the `export.pdb` bytes and a function that
-//! fetches an analysis file by its stick path ([`read_stick`]).
+//! The stick is read through cdj-media's music-level reader (its ADR-024): this crate maps
+//! what it answers and words what it leaves out. It opens no file itself: the host hands
+//! [`read_stick`] a [`StickSource`], its own file access to the stick.
 //!
 //! Nothing is rounded below what the stick holds: a beat's millisecond goes into
 //! `inizio_seconds` (`f64`), hundredths of a BPM into `bpm` (`f32`) and a cue's millisecond
@@ -14,5 +15,11 @@ mod grid;
 mod model;
 mod reader;
 
+/// The path of a file on a stick, as [`StickSource::read`] is asked for it
+/// (`/PIONEER/rekordbox/export.pdb`).
+pub use cdj_media::layout::StickPath as SourcePath;
+/// Where the reader gets a stick's files (cdj-media's transport boundary): a host implements
+/// it over its own file access. Only `PIONEER/` files are read through it, never audio.
+pub use cdj_media::stick::StickSource;
 pub use model::{StickCollection, StickTrack, StickWarning};
 pub use reader::{read_stick, ReadError};

@@ -1,16 +1,27 @@
-//! `export.pdb` and ANLZ bytes to the rekordbox model.
+//! A stick, read through cdj-media's [`Stick`] (ADR-024), as the rekordbox model.
+//!
+//! cdj-media answers in music terms: the tracks with their text, My Tags and audio file, the
+//! playlist tree, each track's grid and cues, and what is wrong with the stick. This module
+//! only maps those answers to the source-neutral model and words what it leaves out.
 
 use std::collections::BTreeSet;
+use std::error::Error as _;
 use std::ffi::OsStr;
+use std::io;
 use std::path::Path;
 
-use cdj_media::anlz::{AnlzFile, CueList, CueSpan};
-use cdj_media::pdb::model::Track;
-use cdj_media::pdb::{Database, Pdb};
+use cdj_media::anlz::{CueSpan, HotCueSlot};
+use cdj_media::pdb::model::{Dangling, Reference};
+use cdj_media::pdb::TrackId;
+use cdj_media::stick::{
+    HotCue, Issue, MemoryCue, PlaylistKind, PlaylistNode as StickNode, Stick, StickSource,
+    TrackInfo,
+};
+use cdj_media::{DecodeError, ReadErrorKind};
 use rekordbox_xml::xml::{
     flatten_playlists, PlaylistNode, PositionMark, TempoSet, RATING_PER_STAR,
 };
-use rekordbox_xml::{ext_to_kind, RekordboxPlaylist, RekordboxTrack};
+use rekordbox_xml::{ext_to_kind, MyTag, RekordboxTrack};
 
 use crate::grid::tempo_set;
 use crate::model::{StickCollection, StickTrack, StickWarning};
@@ -18,32 +29,60 @@ use crate::model::{StickCollection, StickTrack, StickWarning};
 /// The hot cue slots the model has a `Num` for: A to H, `Num` 0 to 7.
 const HOT_CUE_SLOTS: std::ops::RangeInclusive<u32> = 1..=8;
 
-/// Why a stick can not be read at all.
+/// Why a stick can not be read at all: its `export.pdb` is missing, can not be read, or does
+/// not decode.
 #[derive(Debug, thiserror::Error)]
 pub enum ReadError {
+    /// The stick has no `export.pdb`.
+    #[error("export.pdb is missing")]
+    Missing,
+    /// The source failed to read `export.pdb`.
+    #[error("export.pdb: {0}")]
+    Io(#[source] io::Error),
     /// `export.pdb` does not decode.
     #[error("export.pdb: {0}")]
-    Pdb(#[from] cdj_media::DecodeError),
+    Pdb(#[source] DecodeError),
 }
 
-/// Reads a stick from the bytes of its `export.pdb` and `anlz`, which gives the bytes of the
-/// analysis file at a stick path (as the pdb names it, `/PIONEER/USBANLZ/.../ANLZ0000.DAT`),
-/// or `None` when there is none.
+impl From<cdj_media::ReadError> for ReadError {
+    fn from(error: cdj_media::ReadError) -> Self {
+        let cdj_media::ReadError { kind, .. } = error;
+        match kind {
+            ReadErrorKind::Missing => Self::Missing,
+            ReadErrorKind::Io(error) => Self::Io(error),
+            ReadErrorKind::Decode(error) => Self::Pdb(error),
+            // (opening reads no other path; a newer kind is still a failure to read it)
+            other => Self::Io(io::Error::other(other)),
+        }
+    }
+}
+
+/// Reads the stick `source` holds: `export.pdb`, `exportExt.pdb` (the My Tags) and the
+/// analysis files of its tracks.
 ///
-/// A missing or undecodable analysis file keeps the track, without grid and cues, and adds a
-/// warning to the result. Only an `export.pdb` that does not decode is an error.
-pub fn read_stick(
-    pdb: &[u8],
-    anlz: impl Fn(&str) -> Option<Vec<u8>>,
-) -> Result<StickCollection, ReadError> {
-    let db = Database::from_pdb(&Pdb::from_bytes(pdb)?)?;
+/// What is wrong with the stick, a missing or undecodable analysis file included, is a
+/// warning of the result and never an error; a track keeps its text without grid and cues.
+/// Only an `export.pdb` that is missing or does not decode is an error.
+pub fn read_stick(source: impl StickSource) -> Result<StickCollection, ReadError> {
+    let stick = Stick::open(source)?;
     let mut warnings = Vec::new();
-    let tracks = db
+    let tracks: Vec<StickTrack> = stick
         .tracks()
-        .map(|track| read_track(&db, track, &anlz, &mut warnings))
+        .map(|info| read_track(&stick, info, &mut warnings))
         .collect();
-    let nodes = playlist_nodes(&db, &mut warnings);
-    let playlists = build_playlists(&nodes, &mut warnings);
+    let on_stick: BTreeSet<u32> = tracks.iter().map(|t| t.track.track_id).collect();
+    let roots = stick
+        .playlists()
+        .into_iter()
+        .filter_map(|node| tree_node(node, &[], &on_stick, &mut warnings))
+        .collect();
+    let playlists = flatten_playlists(roots);
+    warnings.extend(
+        stick
+            .issues()
+            .iter()
+            .filter_map(|issue| issue_warning(&stick, issue)),
+    );
     Ok(StickCollection {
         tracks,
         playlists,
@@ -51,27 +90,30 @@ pub fn read_stick(
     })
 }
 
+/// The model of one track: every field the stick states, and its grid and cues.
 fn read_track(
-    db: &Database,
-    track: &Track,
-    anlz: &impl Fn(&str) -> Option<Vec<u8>>,
+    stick: &Stick<impl StickSource>,
+    info: TrackInfo,
     warnings: &mut Vec<StickWarning>,
 ) -> StickTrack {
-    let track_id = track.id().get();
-    let name = |name: Option<&str>| name.unwrap_or_default().to_owned();
-    let non_empty = |text: &str| Some(text.to_owned()).filter(|t| !t.is_empty());
-    let rating = if track.rating() > 5 {
+    let track_id = info.id.get();
+    let rating = if info.rating > 5 {
         warnings.push(StickWarning::Rating {
             track_id,
-            rating: track.rating(),
+            rating: info.rating,
         });
         0
     } else {
-        u32::from(track.rating()) * RATING_PER_STAR
+        u32::from(info.rating) * RATING_PER_STAR
     };
-    let centi = track.tempo().centi();
-    let (tempo, position_marks) = analysis(track, anlz, warnings);
-    let ext = Path::new(track.filename())
+    let (tempo, position_marks) = analysis(stick, info.id, warnings);
+    let audio_path = info
+        .audio
+        .path
+        .as_ref()
+        .map(|path| path.as_str().to_owned())
+        .unwrap_or_default();
+    let ext = Path::new(&audio_path)
         .extension()
         .and_then(OsStr::to_str)
         .unwrap_or_default()
@@ -81,229 +123,231 @@ fn read_track(
     StickTrack {
         track: RekordboxTrack {
             track_id,
-            name: track.title().to_owned(),
-            artist: name(db.artist_of(track).map(|a| a.name())),
-            album: name(db.album_of(track).map(|a| a.name())),
-            genre: name(db.genre_of(track).map(|g| g.name())),
+            name: info.title.unwrap_or_default(),
+            artist: info.artist.unwrap_or_default(),
+            album: info.album.unwrap_or_default(),
+            genre: info.genre.unwrap_or_default(),
             kind: ext_to_kind(&ext).to_owned(),
-            size: u64::from(track.file_size()),
-            total_time: u32::from(track.duration()),
-            average_bpm: (centi > 0).then(|| centi as f32 / 100.0),
-            tonality: db.key_of(track).and_then(|k| non_empty(k.name())),
-            track_number: positive(track.track_number()),
-            disc_number: positive(u32::from(track.disc_number())),
-            year: positive(u32::from(track.year())).map(|y| y.to_string()),
-            label: db.label_of(track).and_then(|l| non_empty(l.name())),
-            comment: non_empty(track.comment()),
-            date_added: track.date_added().map(str::to_owned),
-            bitrate: positive(track.bitrate()),
-            sample_rate: positive(track.sample_rate()),
+            size: u64::from(info.audio.file_size),
+            total_time: u32::from(info.duration_secs),
+            average_bpm: info.tempo.map(|bpm| bpm.centi() as f32 / 100.0),
+            tonality: info.key,
+            track_number: info.track_number,
+            disc_number: info.disc_number.map(u32::from),
+            year: info.year.map(|year| year.to_string()),
+            label: info.label,
+            comment: info.comment,
+            date_added: info.date_added.map(|date| date.to_string()),
+            bitrate: positive(info.audio.bitrate),
+            sample_rate: positive(info.audio.sample_rate),
             location: String::new(),
-            album_artist: db
-                .album_of(track)
-                .and_then(|album| db.album_artist_of(album))
-                .and_then(|a| non_empty(a.name())),
-            composer: db.composer_of(track).and_then(|a| non_empty(a.name())),
-            remixer: db.remixer_of(track).and_then(|a| non_empty(a.name())),
-            original_artist: db
-                .original_artist_of(track)
-                .and_then(|a| non_empty(a.name())),
-            mix_name: non_empty(track.mix_name()),
-            isrc: track.isrc().and_then(non_empty),
-            colour: db.color_of(track).and_then(|c| non_empty(c.name())),
-            lyricist: non_empty(track.lyricist()),
-            release_date: track.release_date().map(str::to_owned),
-            message: non_empty(track.message()),
-            play_count: positive(u32::from(track.play_count())),
+            album_artist: info.album_artist,
+            composer: info.composer,
+            remixer: info.remixer,
+            original_artist: info.original_artist,
+            mix_name: info.mix_name,
+            isrc: info.isrc,
+            colour: info.color.map(|c| c.name).filter(|name| !name.is_empty()),
+            lyricist: info.lyricist,
+            release_date: info.release_date,
+            message: info.message,
+            play_count: positive(u32::from(info.play_count)),
             rating,
             tempo,
             position_marks,
+            my_tags: info
+                .my_tags
+                .into_iter()
+                .map(|tag| MyTag {
+                    category: tag.category,
+                    name: tag.name,
+                })
+                .collect(),
         },
-        audio_path: track.file_path().to_owned(),
+        audio_path,
     }
 }
 
-/// The grid and cues of the track's `.DAT`; empty, with a warning, when there is none or it
-/// does not decode.
+/// The grid and cues of track `id`; empty, with a warning, when it has no analysis file or
+/// the file can not be read.
 fn analysis(
-    track: &Track,
-    anlz: &impl Fn(&str) -> Option<Vec<u8>>,
+    stick: &Stick<impl StickSource>,
+    id: TrackId,
     warnings: &mut Vec<StickWarning>,
 ) -> (TempoSet, Vec<PositionMark>) {
-    let track_id = track.id().get();
-    let path = track.analysis_path();
-    if path.is_empty() {
-        warnings.push(StickWarning::NoAnalysisPath { track_id });
-        return Default::default();
-    }
-    let Some(bytes) = anlz(path) else {
-        warnings.push(StickWarning::MissingAnalysis {
-            track_id,
-            path: path.to_owned(),
-        });
-        return Default::default();
-    };
-    let file = match AnlzFile::from_bytes(&bytes) {
-        Ok(file) => file,
-        Err(error) => {
-            warnings.push(StickWarning::UndecodableAnalysis {
-                track_id,
-                path: path.to_owned(),
-                error: error.to_string(),
+    let track_id = id.get();
+    let found = match stick.analysis(id) {
+        Ok(Some(found)) => found,
+        Ok(None) => {
+            warnings.push(StickWarning::NoAnalysisPath { track_id });
+            return Default::default();
+        }
+        Err(cdj_media::ReadError { path, kind, .. }) => {
+            warnings.push(match kind {
+                ReadErrorKind::Missing => StickWarning::MissingAnalysis { track_id, path },
+                kind => StickWarning::UnreadableAnalysis {
+                    track_id,
+                    path,
+                    error: error_text(&kind),
+                },
             });
             return Default::default();
         }
     };
-    let tempo = file.beat_grid().map_or_else(TempoSet::default, |grid| {
-        let (set, skipped) = tempo_set(grid.beats());
-        if skipped > 0 {
-            warnings.push(StickWarning::ZeroTempo {
-                track_id,
-                beats: skipped,
-            });
-        }
-        set
-    });
-    let mut marks = position_marks(file.hot_cues(), track_id, warnings);
-    marks.extend(position_marks(file.memory_cues(), track_id, warnings));
+    let (tempo, skipped) = tempo_set(&found.beat_grid);
+    if skipped > 0 {
+        warnings.push(StickWarning::ZeroTempo {
+            track_id,
+            beats: skipped,
+        });
+    }
+    let mut marks = hot_marks(&found.hot_cues, track_id, warnings);
+    marks.extend(memory_marks(&found.memory_cues, track_id, warnings));
     (tempo, marks)
 }
 
-/// A cue list as `<POSITION_MARK>`s: hot slot to `Num` 0 to 7, memory to -1, a loop to type 4
-/// with an end, no name. A cue in a slot past H, or that is neither a point nor a loop, is
+/// What went wrong, with its cause: `does not decode: <where and why>`.
+fn error_text(kind: &ReadErrorKind) -> String {
+    match kind.source() {
+        Some(cause) => format!("{kind}: {cause}"),
+        None => kind.to_string(),
+    }
+}
+
+/// Hot cues as `<POSITION_MARK>`s: slot A to H as `Num` 0 to 7. A cue in a slot past H is
 /// left out, with a warning.
-fn position_marks(
-    list: Option<&CueList>,
+fn hot_marks(
+    cues: &[HotCue],
     track_id: u32,
     warnings: &mut Vec<StickWarning>,
 ) -> Vec<PositionMark> {
-    let seconds = |ms: u32| f64::from(ms) / 1000.0;
-    let mut marks = Vec::new();
-    for cue in list.into_iter().flat_map(CueList::cues) {
-        let num = match cue.hot_cue().map(|slot| slot.to_u32()) {
-            None => -1,
-            Some(slot) if HOT_CUE_SLOTS.contains(&slot) => (slot - 1) as i32,
-            Some(slot) => {
-                warnings.push(StickWarning::CueSlot { track_id, slot });
-                continue;
-            }
-        };
-        let (mark_type, start, end) = match cue.span() {
-            CueSpan::Point(at) => (0, at.get(), None),
-            CueSpan::Loop { start, end } => (4, start.get(), Some(end.get())),
-            _ => {
-                warnings.push(StickWarning::UnknownCueSpan { track_id });
-                continue;
-            }
-        };
-        marks.push(PositionMark {
-            name: String::new(),
-            mark_type,
-            start_seconds: seconds(start),
-            end_seconds: end.map(seconds),
-            num,
-        });
-    }
-    marks
-}
-
-/// A playlist or folder of the pdb's tree, as the tree builder needs it.
-#[derive(Clone, Debug)]
-struct Node {
-    id: u32,
-    parent: Option<u32>,
-    sort_order: u32,
-    is_folder: bool,
-    name: String,
-    /// A playlist's tracks that are on the stick.
-    track_ids: Vec<u32>,
-}
-
-/// The playlists and folders of the pdb, in id order. A playlist entry whose track is not on
-/// the stick is left out, with a warning.
-fn playlist_nodes(db: &Database, warnings: &mut Vec<StickWarning>) -> Vec<Node> {
-    db.playlists()
-        .map(|p| {
-            let mut track_ids = Vec::new();
-            for track in db.playlist_tracks(p.id()) {
-                if db.track(track).is_some() {
-                    track_ids.push(track.get());
-                } else {
-                    warnings.push(StickWarning::PlaylistEntry {
-                        playlist: p.name().to_owned(),
-                        track_id: track.get(),
-                    });
-                }
-            }
-            Node {
-                id: p.id().get(),
-                parent: p.parent_id().map(|parent| parent.get()),
-                sort_order: p.sort_order(),
-                is_folder: p.is_folder(),
-                name: p.name().to_owned(),
-                track_ids,
-            }
+    cues.iter()
+        .filter_map(|cue| {
+            let num = hot_num(cue.slot, track_id, warnings)?;
+            mark(num, &cue.span, track_id, warnings)
         })
         .collect()
 }
 
-/// The playlists of the tree, flattened as the XML parser flattens its own
-/// ([`flatten_playlists`]): children in sort order, then id. A node whose parent the file does
-/// not have counts as at the root. A playlist or folder that is not reached from a root, in a
-/// cycle or inside a playlist (which holds tracks, not other playlists), is left out, with a
-/// warning.
-fn build_playlists(nodes: &[Node], warnings: &mut Vec<StickWarning>) -> Vec<RekordboxPlaylist> {
-    let ids: BTreeSet<u32> = nodes.iter().map(|n| n.id).collect();
-    let mut seen = BTreeSet::new();
-    let roots = sorted(
-        nodes
-            .iter()
-            .filter(|n| n.parent.is_none_or(|parent| !ids.contains(&parent)))
-            .collect(),
-    )
-    .into_iter()
-    .filter_map(|node| tree_node(nodes, node, &mut seen))
-    .collect();
-    for node in nodes.iter().filter(|n| !seen.contains(&n.id)) {
-        warnings.push(StickWarning::UnreachablePlaylist {
-            playlist_id: node.id,
-            name: node.name.clone(),
-        });
-    }
-    flatten_playlists(roots)
+/// Memory cues as `<POSITION_MARK>`s, `Num` -1.
+fn memory_marks(
+    cues: &[MemoryCue],
+    track_id: u32,
+    warnings: &mut Vec<StickWarning>,
+) -> Vec<PositionMark> {
+    cues.iter()
+        .filter_map(|cue| mark(-1, &cue.span, track_id, warnings))
+        .collect()
 }
 
-/// `node` with, for a folder, what is inside it. `None` when `node` was reached before, which
-/// the tree builder never does for a node it reaches from a root.
-fn tree_node(nodes: &[Node], node: &Node, seen: &mut BTreeSet<u32>) -> Option<PlaylistNode> {
-    if !seen.insert(node.id) {
-        return None;
+/// The `Num` of hot cue slot `slot`; none, with a warning, past H.
+fn hot_num(slot: HotCueSlot, track_id: u32, warnings: &mut Vec<StickWarning>) -> Option<i32> {
+    let slot = slot.to_u32();
+    if HOT_CUE_SLOTS.contains(&slot) {
+        Some((slot - 1) as i32)
+    } else {
+        warnings.push(StickWarning::CueSlot { track_id, slot });
+        None
     }
-    if !node.is_folder {
-        return Some(PlaylistNode::playlist(
-            node.name.clone(),
-            node.track_ids.clone(),
-        ));
-    }
-    let inside = sorted(nodes.iter().filter(|n| n.parent == Some(node.id)).collect());
-    let children = inside
-        .into_iter()
-        .filter_map(|child| tree_node(nodes, child, seen))
-        .collect();
-    Some(PlaylistNode::named_folder(node.name.clone(), children))
 }
 
-fn sorted(mut nodes: Vec<&Node>) -> Vec<&Node> {
-    nodes.sort_by_key(|n| (n.sort_order, n.id));
-    nodes
+/// A cue as a `<POSITION_MARK>`: a point as type 0, a loop as type 4 with an end, no name.
+/// A cue that is neither is left out, with a warning.
+fn mark(
+    num: i32,
+    span: &CueSpan,
+    track_id: u32,
+    warnings: &mut Vec<StickWarning>,
+) -> Option<PositionMark> {
+    let seconds = |ms: u32| f64::from(ms) / 1000.0;
+    let (mark_type, start, end) = match span {
+        CueSpan::Point(at) => (0, at.get(), None),
+        CueSpan::Loop { start, end } => (4, start.get(), Some(end.get())),
+        _ => {
+            warnings.push(StickWarning::UnknownCueSpan { track_id });
+            return None;
+        }
+    };
+    Some(PositionMark {
+        name: String::new(),
+        mark_type,
+        start_seconds: seconds(start),
+        end_seconds: end.map(seconds),
+        num,
+    })
+}
+
+/// A node of the stick's playlist tree as the model's, below the folders `above`. A playlist
+/// entry naming a track that is not on the stick is left out, with a warning.
+fn tree_node(
+    node: StickNode,
+    above: &[String],
+    on_stick: &BTreeSet<u32>,
+    warnings: &mut Vec<StickWarning>,
+) -> Option<PlaylistNode> {
+    let StickNode { name, kind, .. } = node;
+    match kind {
+        PlaylistKind::Folder(children) => {
+            let path: Vec<String> = above.iter().cloned().chain([name.clone()]).collect();
+            let children = children
+                .into_iter()
+                .filter_map(|child| tree_node(child, &path, on_stick, warnings))
+                .collect();
+            Some(PlaylistNode::named_folder(name, children))
+        }
+        PlaylistKind::Playlist(entries) => {
+            let mut track_ids = Vec::with_capacity(entries.len());
+            for track_id in entries.into_iter().map(|id| id.get()) {
+                if on_stick.contains(&track_id) {
+                    track_ids.push(track_id);
+                } else {
+                    let path: Vec<&str> = above
+                        .iter()
+                        .map(String::as_str)
+                        .chain([name.as_str()])
+                        .collect();
+                    warnings.push(StickWarning::PlaylistEntry {
+                        playlist: path.join("/"),
+                        track_id,
+                    });
+                }
+            }
+            Some(PlaylistNode::playlist(name, track_ids))
+        }
+        // (a kind of node a newer cdj-media knows holds no playlist of today's model)
+        _ => None,
+    }
+}
+
+/// What the stick reader found wrong, as a warning. A playlist entry naming a missing track
+/// is left out: the playlist walk words it with the playlist's path ([`tree_node`]).
+fn issue_warning(stick: &Stick<impl StickSource>, issue: &Issue) -> Option<StickWarning> {
+    match issue {
+        Issue::Dangling(Dangling {
+            field: Reference::PlaylistEntryTrack,
+            id: Some(_),
+            ..
+        }) => None,
+        Issue::UnreachablePlaylist { playlist, .. } => Some(StickWarning::UnreachablePlaylist {
+            playlist_id: playlist.get(),
+            name: stick
+                .database()
+                .playlist(*playlist)
+                .map(|p| p.name().to_owned())
+                .unwrap_or_default(),
+        }),
+        other => Some(StickWarning::Stick {
+            text: other.to_string(),
+        }),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cdj_media::anlz::{Beat, BeatGrid, ConstantGrid, HotCueSlot};
+    use cdj_media::anlz::{AnlzFile, Beat, BeatGrid, ConstantGrid};
     use cdj_media::encoding::{BeatInBar, Bpm, Millis};
-    use cdj_media::export::{Export, ExportBuilder, ExportDate, Grid, NewTrack};
+    use cdj_media::export::{Export, ExportBuilder, ExportDate, Grid, MyTagName, NewTrack};
     use cdj_media::layout::{export_pdb_path, StickPath};
     use music_facts::MusicValue;
     use pretty_assertions::assert_eq;
@@ -311,7 +355,6 @@ mod tests {
     use rekordbox_roundtrip::{cues_from_position_marks, grid_from_tempo, Stars};
     use rekordbox_xml::xml::TempoAnchor;
     use rstest::rstest;
-    use std::cell::RefCell;
     use std::collections::BTreeMap;
 
     fn builder() -> ExportBuilder {
@@ -333,16 +376,24 @@ mod tests {
         }
     }
 
-    fn lookup(export: &Export) -> impl Fn(&str) -> Option<Vec<u8>> + '_ {
-        |path| {
-            let path = StickPath::parse(path).ok()?;
-            export.file(&path).map(<[u8]>::to_vec)
-        }
+    fn read(export: &Export) -> StickCollection {
+        read_stick(export).expect("reads")
     }
 
-    fn read(export: &Export) -> StickCollection {
-        let pdb = export.file(&export_pdb_path()).expect("export.pdb");
-        read_stick(pdb, lookup(export)).expect("reads")
+    /// The files of `export`, by path: a stick built by hand from them.
+    fn files_of(export: &Export) -> BTreeMap<StickPath, Vec<u8>> {
+        export
+            .files()
+            .map(|(path, bytes)| (path.clone(), bytes.to_vec()))
+            .collect()
+    }
+
+    /// The path of the one analysis file (`.DAT`) of `files`.
+    fn dat_path(files: &BTreeMap<StickPath, Vec<u8>>) -> StickPath {
+        let mut dats = files.keys().filter(|p| p.as_str().ends_with(".DAT"));
+        let path = dats.next().expect("a .DAT").clone();
+        assert_eq!(dats.next(), None, "one .DAT");
+        path
     }
 
     fn read_one(new: NewTrack) -> StickTrack {
@@ -415,6 +466,45 @@ mod tests {
             ..track("Played")
         });
         assert_eq!(t.track.play_count, Some(12));
+    }
+
+    #[test]
+    fn the_message_and_the_date_added_are_read_back() {
+        let t = read_one(NewTrack {
+            message: "warm-up only".to_owned(),
+            date_added: ExportDate::new(2024, 3, 9),
+            ..track("Dated")
+        });
+        assert_eq!(t.track.message.as_deref(), Some("warm-up only"));
+        assert_eq!(t.track.date_added.as_deref(), Some("2024-03-09"));
+    }
+
+    #[test]
+    fn my_tags_are_read_back_in_rekordbox_order() {
+        let tag = |category: &str, name: &str| MyTagName {
+            category: category.to_owned(),
+            name: name.to_owned(),
+        };
+        let t = read_one(NewTrack {
+            my_tags: vec![
+                tag("Mood", "Dark"),
+                tag("Genre", "Techno"),
+                tag("Mood", "Deep"),
+            ],
+            ..track("Tagged")
+        });
+        let tags: Vec<(&str, &str)> = t
+            .track
+            .my_tags
+            .iter()
+            .map(|t| (t.category.as_str(), t.name.as_str()))
+            .collect();
+        // By category (in the order the export first names them), then by tag within it.
+        assert_eq!(
+            tags,
+            [("Mood", "Dark"), ("Mood", "Deep"), ("Genre", "Techno")]
+        );
+        assert!(read_one(track("Untagged")).track.my_tags.is_empty());
     }
 
     #[test]
@@ -609,9 +699,9 @@ mod tests {
         #[case] slot: HotCueSlot,
         #[case] num: Option<i32>,
     ) {
-        let list = CueList::hot([(slot, CueSpan::Point(Millis::new(5)))]);
+        let cues = [HotCue::new(slot, CueSpan::Point(Millis::new(5)))];
         let mut warnings = Vec::new();
-        let marks = position_marks(Some(&list), 7, &mut warnings);
+        let marks = hot_marks(&cues, 7, &mut warnings);
         match num {
             Some(num) => {
                 assert_eq!(marks.iter().map(|m| m.num).collect::<Vec<_>>(), [num]);
@@ -679,40 +769,34 @@ mod tests {
         );
     }
 
-    fn node(id: u32, parent: Option<u32>, is_folder: bool) -> Node {
-        Node {
-            id,
-            parent,
-            sort_order: id,
-            is_folder,
-            name: format!("n{id}"),
-            track_ids: vec![id],
-        }
-    }
-
     #[test]
-    fn playlists_the_tree_does_not_reach_are_warned_about() {
-        // 1 is a folder at the root; 2 a playlist in it; 3 is inside the playlist 2; 4 and 5
-        // are folders in a cycle; 6 is at the root, as its parent 99 is not in the file.
-        let nodes = [
-            node(1, None, true),
-            node(2, Some(1), false),
-            node(3, Some(2), false),
-            node(4, Some(5), true),
-            node(5, Some(4), true),
-            node(6, Some(99), false),
-        ];
+    fn a_playlist_entry_of_a_track_not_on_the_stick_is_left_out_with_a_warning() {
+        use cdj_media::pdb::PlaylistId;
+        let id = |n| PlaylistId::new(n).unwrap();
+        let track = |n| TrackId::new(n).unwrap();
+        let tree = StickNode::folder(
+            id(1),
+            "Sets",
+            vec![StickNode::playlist(
+                id(2),
+                "Warm",
+                vec![track(1), track(9), track(2)],
+            )],
+        );
         let mut warnings = Vec::new();
-        let lists: Vec<_> = build_playlists(&nodes, &mut warnings)
+        let node = tree_node(tree, &[], &BTreeSet::from([1, 2]), &mut warnings);
+        let lists: Vec<_> = flatten_playlists(node.into_iter().collect())
             .into_iter()
-            .map(|p| p.name)
+            .map(|p| (p.path.join("/"), p.track_ids))
             .collect();
-        assert_eq!(lists, ["n2", "n6"]);
-        let unreachable = |playlist_id: u32| StickWarning::UnreachablePlaylist {
-            playlist_id,
-            name: format!("n{playlist_id}"),
-        };
-        assert_eq!(warnings, [unreachable(3), unreachable(4), unreachable(5)]);
+        assert_eq!(lists, [("Sets/Warm".to_owned(), vec![1, 2])]);
+        assert_eq!(
+            warnings,
+            [StickWarning::PlaylistEntry {
+                playlist: "Sets/Warm".to_owned(),
+                track_id: 9
+            }]
+        );
     }
 
     #[test]
@@ -727,14 +811,10 @@ mod tests {
             ..track("Lost")
         })
         .unwrap();
-        let export = b.build().unwrap();
-        let pdb = export.file(&export_pdb_path()).unwrap();
-        let asked = RefCell::new(None);
-        let stick = read_stick(pdb, |path| {
-            *asked.borrow_mut() = Some(path.to_owned());
-            None
-        })
-        .unwrap();
+        let mut files = files_of(&b.build().unwrap());
+        let dat = dat_path(&files);
+        files.remove(&dat);
+        let stick = read_stick(&files).unwrap();
         assert_eq!(stick.tracks.len(), 1);
         let t = &stick.tracks[0].track;
         assert!(t.tempo.is_empty() && t.position_marks.is_empty());
@@ -743,7 +823,7 @@ mod tests {
             stick.warnings,
             [StickWarning::MissingAnalysis {
                 track_id: 1,
-                path: asked.into_inner().expect("the reader asked for the file")
+                path: dat.as_str().to_owned()
             }]
         );
     }
@@ -752,29 +832,51 @@ mod tests {
     fn an_undecodable_analysis_file_keeps_the_track_with_a_warning() {
         let mut b = builder();
         b.add_track(track("Broken")).unwrap();
-        let export = b.build().unwrap();
-        let pdb = export.file(&export_pdb_path()).unwrap();
-        let asked = RefCell::new(None);
-        let stick = read_stick(pdb, |path| {
-            *asked.borrow_mut() = Some(path.to_owned());
-            Some(vec![1, 2, 3])
-        })
-        .unwrap();
+        let mut files = files_of(&b.build().unwrap());
+        let dat = dat_path(&files);
+        files.insert(dat.clone(), vec![1, 2, 3]);
+        let stick = read_stick(&files).unwrap();
         assert_eq!(stick.tracks.len(), 1);
-        let error = AnlzFile::from_bytes(&[1, 2, 3]).unwrap_err().to_string();
+        let cause = AnlzFile::from_bytes(&[1, 2, 3]).unwrap_err();
         assert_eq!(
             stick.warnings,
-            [StickWarning::UndecodableAnalysis {
+            [StickWarning::UnreadableAnalysis {
                 track_id: 1,
-                path: asked.into_inner().expect("the reader asked for the file"),
-                error
+                path: dat.as_str().to_owned(),
+                error: format!("does not decode: {cause}")
             }]
         );
     }
 
     #[test]
     fn an_undecodable_pdb_is_an_error() {
-        assert!(read_stick(&[1, 2, 3], |_| None).is_err());
+        let files = BTreeMap::from([(export_pdb_path(), vec![1, 2, 3])]);
+        assert!(matches!(read_stick(&files), Err(ReadError::Pdb(_))));
+    }
+
+    #[test]
+    fn a_stick_without_a_pdb_is_an_error() {
+        let files = BTreeMap::<StickPath, Vec<u8>>::new();
+        assert!(matches!(read_stick(&files), Err(ReadError::Missing)));
+    }
+
+    /// A source that fails every read.
+    struct Failing;
+
+    impl StickSource for Failing {
+        fn read(&self, _: &StickPath) -> io::Result<Option<Vec<u8>>> {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        }
+    }
+
+    #[test]
+    fn a_pdb_the_source_fails_to_read_is_an_io_error() {
+        match read_stick(Failing) {
+            Err(ReadError::Io(error)) => {
+                assert_eq!(error.kind(), io::ErrorKind::PermissionDenied)
+            }
+            other => panic!("expected an I/O error, got {other:?}"),
+        }
     }
 
     #[test]
@@ -875,11 +977,7 @@ mod tests {
         let root = std::path::PathBuf::from(
             std::env::var("MDMA_RB_STICK").expect("MDMA_RB_STICK is the stick's root"),
         );
-        let pdb = std::fs::read(root.join("PIONEER/rekordbox/export.pdb")).expect("export.pdb");
-        let stick = read_stick(&pdb, |path| {
-            std::fs::read(root.join(path.trim_start_matches('/'))).ok()
-        })
-        .expect("reads");
+        let stick = read_stick(cdj_media::stick::DirectorySource::new(root)).expect("reads");
         println!(
             "{} tracks, {} playlists, {} warnings",
             stick.tracks.len(),

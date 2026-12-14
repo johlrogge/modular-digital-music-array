@@ -2,20 +2,22 @@
 //! as the same collection model the XML import applies.
 //!
 //! The stages are: detect (a folder holding `PIONEER/rekordbox/export.pdb`), read
-//! (`pioneer_import`, from bytes), identify (hash the audio the pdb lists, ask the node's
-//! `KnownFiles`) and resolve (a file the node has is a definitive match; one it deleted or
-//! purged is skipped; a new one goes through the metadata ladder). Identify, the only stage
-//! that hashes and asks the node, is the host's; it hands over what the node said of each
-//! file as upload-plan outcomes ([`states_of`]). Resolve is pure, with the ladder passed in.
+//! (`pioneer_import`, through a [`StickSource`]), identify (hash the audio the pdb lists, ask
+//! the node's `KnownFiles`) and resolve (a file the node has is a definitive match; one it
+//! deleted or purged is skipped; a new one goes through the metadata ladder). Identify, the
+//! only stage that hashes and asks the node, is the host's; it hands over what the node said of
+//! each file as upload-plan outcomes ([`states_of`]). Resolve is pure, with the ladder passed
+//! in.
 //!
 //! The stick is only ever read through `stick-files`: read-only, and confined to the stick.
 
 use std::collections::HashMap;
+use std::io;
 use std::path::Path;
 
 use library_ipc_client::{ContentHash, MatchTier};
 use library_scan::{Outcome, Planned};
-use pioneer_import::{read_stick, StickCollection, StickTrack};
+use pioneer_import::{read_stick, ReadError, SourcePath, StickCollection, StickSource, StickTrack};
 use rekordbox_import_report::{Buckets, SameFile, SkipKind, Skipped, Warning, WarningKind};
 use rekordbox_xml::RekordboxTrack;
 use stick_files::{StickFiles, StickPath};
@@ -36,31 +38,48 @@ pub fn stick_path(pdb_path: &str) -> Option<StickPath> {
     StickPath::new(pdb_path.trim_start_matches('/')).ok()
 }
 
-/// The stick `stick`, read: its `export.pdb` and the analysis files it names, through
-/// `stick-files` ([`read_collection`] over the stick's files).
+/// The stick `stick`, read through `stick-files` ([`read_collection`] over [`Files`]).
 pub fn read_stick_files(stick: &StickFiles) -> Result<StickCollection, ImportError> {
-    let pdb_path = stick_path(EXPORT_PDB).expect("EXPORT_PDB is a stick path");
-    let pdb = stick.read(&pdb_path).map_err(|error| ImportError::Read {
-        path: stick.root().join(EXPORT_PDB),
-        error,
-    })?;
-    read_collection(&pdb, stick.root(), |path| stick.read(path).ok())
+    read_collection(Files(stick), stick.root())
 }
 
-/// The stick at `root` whose `export.pdb` is `pdb`, read; `read` gives the bytes of another
-/// file on the stick (the analysis files), none when it cannot. What could not be read is in
-/// the collection's `warnings`, for the host to hand to the import ([`stick_warnings`]). Each
-/// track's `location` is its audio file on the stick, as the report names it.
-pub fn read_collection(
-    pdb: &[u8],
-    root: &Path,
-    read: impl Fn(&StickPath) -> Option<Vec<u8>>,
-) -> Result<StickCollection, ImportError> {
-    let mut collection =
-        read_stick(pdb, |path| read(&stick_path(path)?)).map_err(|error| ImportError::Stick {
-            path: root.join(EXPORT_PDB),
-            error,
+/// A stick's files as the reader asks for them: read through `stick-files`, so only ever
+/// read-only and confined to the stick. A file that is not there is none.
+struct Files<'a>(&'a StickFiles);
+
+impl StickSource for Files<'_> {
+    fn read(&self, path: &SourcePath) -> io::Result<Option<Vec<u8>>> {
+        let on_stick = stick_path(path.as_str()).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{}: not a path on the stick", path.as_str()),
+            )
         })?;
+        match self.0.read(&on_stick) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// The stick at `root` whose files `source` reads. What could not be read is in the
+/// collection's `warnings`, for the host to hand to the import ([`stick_warnings`]). Each
+/// track's `location` is its audio file on the stick, as the report names it. A missing or
+/// unreadable `export.pdb` is a read error naming it; one that does not decode, a stick error.
+pub fn read_collection(
+    source: impl StickSource,
+    root: &Path,
+) -> Result<StickCollection, ImportError> {
+    let path = root.join(EXPORT_PDB);
+    let mut collection = read_stick(source).map_err(|error| match error {
+        ReadError::Missing => ImportError::Read {
+            path,
+            error: io::ErrorKind::NotFound.into(),
+        },
+        ReadError::Io(error) => ImportError::Read { path, error },
+        error => ImportError::Stick { path, error },
+    })?;
     locate_tracks(&mut collection, root);
     Ok(collection)
 }
@@ -286,20 +305,6 @@ impl Resolution<'_> {
 // ---------------------------------------------------------------------------------------------
 // Tests
 
-/// The files of the stick `export`, by stick path.
-#[cfg(test)]
-fn files_of(export: &cdj_media::export::Export) -> std::collections::BTreeMap<StickPath, Vec<u8>> {
-    export
-        .files()
-        .map(|(path, bytes)| {
-            (
-                stick_path(path.as_str()).expect("a stick path"),
-                bytes.to_vec(),
-            )
-        })
-        .collect()
-}
-
 /// A stick of `tracks`, built in memory and read back as if mounted at `/mnt/stick`.
 #[cfg(test)]
 pub(crate) fn stick_of(tracks: Vec<cdj_media::export::NewTrack>) -> StickCollection {
@@ -309,12 +314,7 @@ pub(crate) fn stick_of(tracks: Vec<cdj_media::export::NewTrack>) -> StickCollect
     for track in tracks {
         builder.add_track(track).unwrap();
     }
-    let files = files_of(&builder.build().unwrap());
-    let pdb = &files[&stick_path(EXPORT_PDB).unwrap()];
-    read_collection(pdb, Path::new("/mnt/stick"), |path| {
-        files.get(path).cloned()
-    })
-    .expect("reads")
+    read_collection(builder.build().unwrap(), Path::new("/mnt/stick")).expect("reads")
 }
 
 #[cfg(test)]
@@ -577,14 +577,14 @@ mod tests {
     // ---- reading a stick -----------------------------------------------------------------
 
     #[test]
-    fn a_stick_read_by_stick_path_is_the_stick_read_from_its_bytes() {
+    fn a_stick_read_through_its_files_is_the_stick_read_in_memory() {
         use cdj_media::anlz::{CueSpan, HotCueSlot};
         use cdj_media::encoding::{Bpm, Millis};
-        use cdj_media::export::{ExportBuilder, ExportDate, Grid, NewTrack};
-        use cdj_media::layout::{export_pdb_path, StickPath as CdjPath};
+        use cdj_media::export::{ExportBuilder, ExportDate, Grid, MyTagName, NewTrack};
 
         let mut builder = ExportBuilder::new(ExportDate::new(2026, 12, 10).unwrap());
-        // The grid and the cues are in the analysis files (ANLZ), read beside the pdb.
+        // The grid and the cues are in the analysis files (ANLZ), the My Tags in
+        // exportExt.pdb: all read beside export.pdb.
         builder
             .add_track(NewTrack {
                 grid: Grid::Constant {
@@ -592,29 +592,47 @@ mod tests {
                     tempo: Bpm::from_centi(12_800),
                 },
                 hot_cues: vec![(HotCueSlot::A, CueSpan::Point(Millis::new(1_234)))],
+                my_tags: vec![MyTagName {
+                    category: "Mood".to_string(),
+                    name: "Dark".to_string(),
+                }],
                 ..new_track("One")
             })
             .unwrap();
         builder.add_track(new_track("Two")).unwrap();
         let export = builder.build().unwrap();
-        let root = Path::new("/stick");
-
-        let pdb = export.file(&export_pdb_path()).unwrap();
-        let mut expected = read_stick(pdb, |path| {
-            export.file(&CdjPath::parse(path).ok()?).map(<[u8]>::to_vec)
-        })
+        let files = StickFiles::with_files(
+            export
+                .files()
+                .map(|(path, bytes)| (stick_path(path.as_str()).unwrap(), bytes.to_vec())),
+        )
         .unwrap();
-        locate_tracks(&mut expected, root);
 
-        let files = files_of(&export);
-        let read = read_collection(pdb, root, |path| files.get(path).cloned()).unwrap();
+        let read = read_stick_files(&files).unwrap();
         assert_eq!(read.tracks.len(), 2);
         assert!(read.warnings.is_empty(), "{:?}", read.warnings);
         assert!(
             !read.tracks[0].track.tempo.anchors().is_empty(),
             "the grid is read"
         );
-        assert_eq!(read, expected);
+        assert_eq!(
+            read.tracks[0].track.my_tags.len(),
+            1,
+            "the My Tags are read"
+        );
+        assert_eq!(read, read_collection(&export, files.root()).unwrap());
+    }
+
+    #[test]
+    fn an_undecodable_pdb_is_a_stick_error_naming_the_pdb() {
+        let pdb = cdj_media::layout::export_pdb_path();
+        let files = std::collections::BTreeMap::from([(pdb, vec![1, 2, 3])]);
+        match read_collection(&files, Path::new("/stick")) {
+            Err(ImportError::Stick { path, .. }) => {
+                assert_eq!(path, Path::new("/stick").join(EXPORT_PDB));
+            }
+            other => panic!("expected a stick error, got {other:?}"),
+        }
     }
 
     #[test]

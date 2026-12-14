@@ -40,7 +40,7 @@ optional = true
 
 [dev-dependencies]
 # Builds the sticks of the stick import's tests in memory; the same pin as pioneer-export's.
-cdj-media = { git = "https://github.com/johlrogge/cdj-media", tag = "0.2.0" }
+cdj-media = { git = "https://github.com/johlrogge/cdj-media", tag = "0.4.0" }
 library-scan = { workspace = true, features = ["test-support"] }
 mdma-client = { workspace = true, features = ["test-support"] }
 nng-transport = { workspace = true, features = ["test-support"] }
