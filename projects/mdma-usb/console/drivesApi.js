@@ -3,6 +3,7 @@
 // requests, the reading of the answers, and what each action of the menu and the page does about a
 // refusal. The host is injected, so a test passes a fake one. What the answers mean is `drivesLogic.js`.
 import { drivesNavStatus, ejectWhileRunning, outcomeOf, pageModel, planDropsPlan } from "./drivesLogic.js";
+import { PAGE_SIZE, pageRows, rekordboxRefusal } from "./rekordboxLogic.js";
 
 /** @typedef {import("../../mdma-console/types/host.d.ts").Host} Host */
 /** @typedef {import("./drivesLogic.js").PageDrive} PageDrive */
@@ -17,6 +18,12 @@ export const startImport = (device, planId) => ({ type: "Import", op: "Start", d
 export const cancelImport = () => ({ type: "Import", op: "Cancel" });
 /** @param {number} job */
 export const dismissJob = (job) => ({ type: "Import", op: "Dismiss", job });
+/** @param {string} device */
+export const planRekordbox = (device) => ({ type: "Import", op: "PlanRekordbox", device });
+/** @param {string} device @param {number} planId @param {ReturnType<typeof import("./rekordboxLogic.js").buildSelection>} selection */
+export const startRekordbox = (device, planId, selection) => ({ type: "Import", op: "StartRekordbox", device, plan_id: planId, selection });
+/** @param {number} planId @param {import("./rekordboxLogic.js").Section} section @param {number} offset @param {number} limit */
+export const planPage = (planId, section, offset, limit) => ({ type: "Import", op: "PlanPage", plan_id: planId, section, offset, limit });
 /** @param {string} device */
 export const ejectDevice = (device) => ({ type: "Devices", op: "Eject", device });
 
@@ -45,8 +52,29 @@ export async function loadDrives(host) {
   return { devices, status: job.status ?? null, lines: Array.isArray(job.lines) ? job.lines : [] };
 }
 
+/**
+ * One page of a part of the rekordbox plan `planId`. A refusal is thrown as it came (the caller
+ * reads it with `rekordboxRefusal`); an answer that is not the page asked for is an error.
+ * @param {Host} host @param {number} planId @param {import("./rekordboxLogic.js").Section} section @param {number} offset @param {number} [limit]
+ * @returns {Promise<{ total: number, items: any[] }>}
+ */
+export async function loadPage(host, planId, section, offset, limit = PAGE_SIZE) {
+  const answer = await host.request(planPage(planId, section, offset, limit));
+  const rows = pageRows(dataOf(answer, "Import", "Page"), planId, section, offset);
+  if (!rows) throw new Error("The node's page was not the one asked for.");
+  return rows;
+}
+
 /** What each action is called in "Couldn't ...". */
-const WHAT = { plan: "plan the import", start: "start the import", cancel: "cancel the import", dismiss: "dismiss it", eject: "eject" };
+const WHAT = {
+  plan: "plan the import",
+  plan_rekordbox: "plan the rekordbox import",
+  start: "start the import",
+  start_rekordbox: "start the rekordbox import",
+  cancel: "cancel the import",
+  dismiss: "dismiss it",
+  eject: "eject",
+};
 
 /**
  * @typedef {object} Done what an action came to
@@ -55,6 +83,7 @@ const WHAT = { plan: "plan the import", start: "start the import", cancel: "canc
  * @property {number | null} retrySeconds wait this long before asking again (busy), or null
  * @property {boolean} gone the drive is no longer there
  * @property {unknown} error the refusal itself
+ * @property {boolean} replan the plan is gone or not this one: the page offers to plan again
  */
 
 /**
@@ -70,7 +99,7 @@ export const ejectedToast = (label, power) => {
 };
 
 /** @param {Partial<Done>} [over] @returns {Done} */
-const done = (over) => ({ ok: true, notice: null, retrySeconds: null, gone: false, error: null, ...over });
+const done = (over) => ({ ok: true, notice: null, retrySeconds: null, gone: false, error: null, replan: false, ...over });
 
 /**
  * Carry out one of the page's actions on `drive`, then ask the menu entry to look at once (it polls
@@ -79,23 +108,36 @@ const done = (over) => ({ ok: true, notice: null, retrySeconds: null, gone: fals
  * after a refusal (what the node says may have changed), but not when nothing was sent (the person
  * declined the question, or there was no plan to start).
  * @param {Host} host
- * @param {Pick<PageDrive, "key" | "label" | "running" | "planId" | "job"> & { dropsPlanOf?: string | null }} drive
- * @param {"plan" | "start" | "cancel" | "dismiss" | "eject"} id
+ * @param {Actor} drive
+ * @param {ActionId} id
+ * @param {{ selection?: any }} [with_] `start_rekordbox`: the selection (`buildSelection`)
  * @returns {Promise<Done>}
  */
-export async function perform(host, drive, id) {
-  const result = await attempt(host, drive, id);
+export async function perform(host, drive, id, with_ = {}) {
+  const result = await attempt(host, drive, id, with_);
   if (result.ok || result.error) host.refreshNav();
   return result;
 }
 
-/** @param {Host} host @param {Pick<PageDrive, "key" | "label" | "running" | "planId" | "job"> & { dropsPlanOf?: string | null }} drive @param {"plan" | "start" | "cancel" | "dismiss" | "eject"} id @returns {Promise<Done>} */
-async function attempt(host, drive, id) {
+/** @typedef {"plan" | "plan_rekordbox" | "start" | "start_rekordbox" | "cancel" | "dismiss" | "eject"} ActionId */
+/** @typedef {Pick<PageDrive, "key" | "label" | "running" | "planId" | "job"> & { dropsPlanOf?: string | null, allSent?: boolean }} Actor */
+
+/** @param {ActionId} id */
+const isRekordbox = (id) => id === "plan_rekordbox" || id === "start_rekordbox";
+
+/** @param {Host} host @param {Actor} drive @param {ActionId} id @param {{ selection?: any }} with_ @returns {Promise<Done>} */
+async function attempt(host, drive, id, with_) {
   try {
-    if (id === "eject" && drive.running && !(await host.confirm(ejectWhileRunning(drive.label)))) return done({ ok: false });
-    if (id === "plan" && drive.dropsPlanOf && !(await host.confirm(planDropsPlan(drive.dropsPlanOf)))) return done({ ok: false });
+    // once every file is sent the stick is unmounted: an eject lets the job go on, so nothing is asked
+    if (id === "eject" && drive.running && !drive.allSent && !(await host.confirm(ejectWhileRunning(drive.label)))) return done({ ok: false });
+    if ((id === "plan" || id === "plan_rekordbox") && drive.dropsPlanOf && !(await host.confirm(planDropsPlan(drive.dropsPlanOf)))) return done({ ok: false });
     if (id === "plan") await host.request(planImport(drive.key));
-    else if (id === "start") {
+    else if (id === "plan_rekordbox") await host.request(planRekordbox(drive.key));
+    else if (id === "start_rekordbox") {
+      if (drive.planId === null) return done({ ok: false, replan: true, notice: "There is no plan to start. Plan the import again." });
+      if (!with_.selection) return done({ ok: false, notice: "Choose what to import first." });
+      await host.request(startRekordbox(drive.key, drive.planId, with_.selection));
+    } else if (id === "start") {
       if (drive.planId === null) return done({ ok: false, notice: "There is no plan to start. Plan the import again." });
       await host.request(startImport(drive.key, drive.planId));
     } else if (id === "cancel") await host.request(cancelImport());
@@ -107,6 +149,11 @@ async function attempt(host, drive, id) {
     }
     return done();
   } catch (e) {
+    if (isRekordbox(id)) {
+      const typed = rekordboxRefusal(e);
+      if (typed.kind === "replan") return done({ ok: false, error: e, notice: typed.text, replan: true });
+      if (typed.kind === "message") return done({ ok: false, error: e, notice: typed.text });
+    }
     const out = outcomeOf(e);
     const failed = host.failure(WHAT[id], e);
     if (out.kind === "gone") return done({ ok: false, gone: true, error: e, notice: `${drive.label} is no longer connected.` });

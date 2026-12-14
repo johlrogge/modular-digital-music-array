@@ -1,0 +1,7 @@
+[
+  {"action": "write", "words": "write"},
+  {"action": "retract", "words": "retract"},
+  {"action": "retract_if_imported", "words": "retract if rekordbox wrote it"},
+  {"action": "kept_mdma", "words": "MDMA's kept"},
+  {"action": "conflict", "words": "conflict: nothing written"}
+]

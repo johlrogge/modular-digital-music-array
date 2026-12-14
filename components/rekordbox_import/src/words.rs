@@ -265,6 +265,18 @@ pub fn missing_reason(reason: &MissingReason, absent: &str) -> String {
     }
 }
 
+/// What a change's action is called where a change is listed in short (a page of the plan):
+/// `write`, `retract`, ... The dry run's own lines say more.
+pub fn change_action(action: ChangeAction) -> &'static str {
+    match action {
+        ChangeAction::Write => "write",
+        ChangeAction::Retract => "retract",
+        ChangeAction::RetractIfImported => "retract if rekordbox wrote it",
+        ChangeAction::KeptMdma => "MDMA's kept",
+        ChangeAction::Conflict => "conflict: nothing written",
+    }
+}
+
 /// Where a reason sorts in a summary: the order of [`MissingReason`].
 fn reason_rank(reason: &MissingReason) -> usize {
     match reason {

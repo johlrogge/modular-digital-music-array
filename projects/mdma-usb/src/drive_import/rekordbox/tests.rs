@@ -452,6 +452,7 @@ fn a_folder_without_a_rekordbox_database_fails_the_plan() {
         status.error.as_deref(),
         Some("not a rekordbox stick: STICK has no PIONEER/rekordbox/export.pdb")
     );
+    assert_eq!(status.failure, Some(JobFailure::NotRekordboxStick));
     assert_eq!(rig.log(), ["mount-for-import sda1", "unmount sda1"]);
 }
 
@@ -530,6 +531,37 @@ fn a_start_copies_what_the_library_lacks_into_the_inbox_unmounts_and_applies_as_
         "{:?}",
         rig.lines()
     );
+}
+
+#[test]
+fn the_status_says_all_audio_is_sent_from_the_event_until_the_job_is_dismissed() {
+    let rig = rig(TestStick::of(&["One"]));
+    rig.node.converts(&rig.stick, "One", entity('a'));
+    let planned = rig.plan();
+    assert!(!planned.all_sent, "a plan has sent nothing");
+    let started = match rig.start(planned.plan_id.unwrap(), everything()) {
+        ImportResponse::Status {
+            status: Some(status),
+            ..
+        } => status,
+        other => panic!("the start was refused: {other:?}"),
+    };
+    assert!(!started.all_sent);
+
+    let done = rig.wait();
+
+    assert_eq!(done.phase, ImportPhase::Done, "{done:?}");
+    assert!(done.all_sent, "kept after the job is over: {done:?}");
+    match rig
+        .importer
+        .handle(ImportRequest::Dismiss { job: done.job })
+    {
+        ImportResponse::Status {
+            status: Some(status),
+            ..
+        } => assert!(status.acknowledged && !status.all_sent, "{status:?}"),
+        other => panic!("the dismiss was refused: {other:?}"),
+    }
 }
 
 #[test]

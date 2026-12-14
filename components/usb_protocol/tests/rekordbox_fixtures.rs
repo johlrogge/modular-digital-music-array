@@ -76,6 +76,25 @@ fn the_requests_read_and_write_as_their_fixtures() {
         },
     );
     check(
+        "start all, some first",
+        include_str!("fixtures/start_request_rekordbox_all.json"),
+        ImportRequest::StartRekordbox {
+            device: "CDJ_RB_HW1".parse().unwrap(),
+            plan_id: plan_id(),
+            selection: Selection {
+                playlists: PlaylistSelection::All {
+                    first: vec![PlaylistId::new(["Peak"]), warm()],
+                },
+                orphaned: Orphaned::All,
+                kinds: Kinds {
+                    energy: false,
+                    audio: false,
+                    ..Kinds::default()
+                },
+            },
+        },
+    );
+    check(
         "plan page",
         include_str!("fixtures/plan_page_request.json"),
         ImportRequest::PlanPage {
@@ -300,6 +319,8 @@ fn status(rekordbox: Option<RekordboxPlanSummary>, kind: PlanKind) -> UsbImportS
         acknowledged: false,
         rekordbox,
         kind,
+        all_sent: false,
+        failure: None,
     }
 }
 
@@ -344,6 +365,76 @@ fn a_planned_rekordbox_status_carries_the_summary() {
             lines: vec!["plan 7: 46 tracks, 5 not in the library".into()],
         },
     );
+}
+
+#[test]
+fn a_rekordbox_status_says_when_all_audio_is_sent() {
+    let sent = UsbImportStatus {
+        phase: ImportPhase::Copying,
+        progress: ImportProgress {
+            files_done: 40,
+            files_total: 46,
+            bytes_done: 52_428_800,
+            bytes_total: 52_428_800,
+            converting: 3,
+            ..ImportProgress::default()
+        },
+        imported: 39,
+        failed: 1,
+        failures: vec![usb_protocol::FileFailure {
+            name: "Gone - Away".into(),
+            reason: "unreadable".into(),
+        }],
+        all_sent: true,
+        ..status(None, PlanKind::Rekordbox)
+    };
+    check(
+        "all sent",
+        include_str!("fixtures/status_rekordbox_sent.json"),
+        ImportResponse::Status {
+            status: Some(sent),
+            lines: vec![
+                "40/46 tracks: 3 converting, 39 applied, 1 broken; audio 50.0 MiB of 50.0 MiB"
+                    .into(),
+                "All audio is sent: the stick may be removed; conversions and facts go on".into(),
+                "Playlist Warm written".into(),
+            ],
+        },
+    );
+    // false is left out, and a status without it (a music import, an older node) reads as false
+    let planned: ImportResponse =
+        serde_json::from_str(include_str!("fixtures/status_rekordbox.json")).unwrap();
+    assert!(!include_str!("fixtures/status_rekordbox.json").contains("all_sent"));
+    match planned {
+        ImportResponse::Status {
+            status: Some(status),
+            ..
+        } => assert!(!status.all_sent),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_plan_of_a_drive_that_is_no_rekordbox_stick_fails_with_a_typed_failure() {
+    let message = "not a rekordbox stick: CDJ_RB_HW1 has no PIONEER/rekordbox/export.pdb";
+    check(
+        "not a stick",
+        include_str!("fixtures/status_not_a_stick.json"),
+        ImportResponse::Status {
+            status: Some(UsbImportStatus {
+                phase: ImportPhase::Failed,
+                plan_id: None,
+                error: Some(message.into()),
+                failure: Some(JobFailure::NotRekordboxStick),
+                ..status(None, PlanKind::Rekordbox)
+            }),
+            lines: vec![format!("failed: {message}")],
+        },
+    );
+    // a failure a newer node makes up reads as unknown; none is left out
+    let read: JobFailure = serde_json::from_str("\"melted\"").unwrap();
+    assert_eq!(read, JobFailure::Unknown);
+    assert!(!include_str!("fixtures/status_rekordbox.json").contains("\"failure\""));
 }
 
 #[test]

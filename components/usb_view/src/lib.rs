@@ -292,6 +292,8 @@ mod tests {
             acknowledged: false,
             rekordbox: None,
             kind: usb_protocol::PlanKind::Music,
+            all_sent: false,
+            failure: None,
         }
     }
 

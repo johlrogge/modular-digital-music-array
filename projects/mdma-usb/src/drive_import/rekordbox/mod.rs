@@ -40,8 +40,8 @@ use removable_media::{DiskSeq, KernelName};
 use stick_files::StickFiles;
 use storage_primitives::ByteSize;
 use usb_protocol::{
-    DeviceRef, FileFailure, ImportPhase, ImportProgress, ImportRefusal, ImportResponse, PlanId,
-    PlanKind, PlanSection, UnlistedAudioRow, MAX_LISTED,
+    DeviceRef, FileFailure, ImportPhase, ImportProgress, ImportRefusal, ImportResponse, JobFailure,
+    PlanId, PlanKind, PlanSection, UnlistedAudioRow, MAX_LISTED,
 };
 
 use super::copy::{copy_into_inbox, CopyError, CHUNK};
@@ -55,6 +55,21 @@ use plan::{everything, StickPlan};
 /// Connects to the library over its local IPC socket: each rekordbox job has a connection of its
 /// own, on its own thread.
 pub type ConnectLibrary = Arc<dyn Fn() -> Result<LibraryBackend, String> + Send + Sync>;
+
+/// Why a plan of a stick failed: the words, and the kind when a client acts on it.
+struct PlanFailure {
+    message: String,
+    kind: Option<JobFailure>,
+}
+
+impl From<String> for PlanFailure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            kind: None,
+        }
+    }
+}
 
 /// How many lines of what the job did the status keeps (the latest).
 const RECENT_LINES: usize = 20;
@@ -210,7 +225,7 @@ impl<H: Hardware + 'static> Core<H> {
                 }
             }
             Ok(None) => super::gave_up(&mut self.state()),
-            Err(message) => self.fail(message),
+            Err(PlanFailure { message, kind }) => self.fail_as(message, kind),
         }
     }
 
@@ -223,7 +238,7 @@ impl<H: Hardware + 'static> Core<H> {
         id: PlanId,
         cancel: &AtomicBool,
         connect: &ConnectLibrary,
-    ) -> Result<Option<RekordboxHeld<H>>, String> {
+    ) -> Result<Option<RekordboxHeld<H>>, PlanFailure> {
         let entry = &chosen.entry;
         let (lease, root, fs) = self.mount_for_import(entry, diskseq)?;
         self.rekordbox_phase(ImportPhase::Scanning, label);
@@ -231,12 +246,15 @@ impl<H: Hardware + 'static> Core<H> {
             .map_err(|e| format!("cannot read the mount of {}: {e}", entry.device))?;
         let collection = read_stick_files(&files).map_err(|e| match e {
             ImportError::Read { error, .. } if error.kind() == std::io::ErrorKind::NotFound => {
-                format!(
-                    "not a rekordbox stick: {label} has no {}",
-                    rekordbox_import::stick::EXPORT_PDB
-                )
+                PlanFailure {
+                    message: format!(
+                        "not a rekordbox stick: {label} has no {}",
+                        rekordbox_import::stick::EXPORT_PDB
+                    ),
+                    kind: Some(JobFailure::NotRekordboxStick),
+                }
             }
-            other => other.to_string(),
+            other => PlanFailure::from(other.to_string()),
         })?;
         if cancel.load(Ordering::SeqCst) {
             return Ok(None);
@@ -365,6 +383,8 @@ impl<H: Hardware + 'static> Core<H> {
                 status.failed = 0;
                 status.failures.clear();
                 status.error = None;
+                status.failure = None;
+                status.all_sent = false;
             }
             Arc::clone(&state.cancel)
         };
@@ -536,7 +556,13 @@ impl<H: Hardware + 'static> Core<H> {
             // eject lets the job go on.
             self.state().drive = DriveHold::Releasing;
             drop(lease.take());
-            self.state().drive = DriveHold::Released;
+            {
+                let mut state = self.state();
+                state.drive = DriveHold::Released;
+                if let Some(status) = state.status.as_mut() {
+                    status.all_sent = true;
+                }
+            }
             tracing::info!("rekordbox import: all audio sent, the stick is unmounted");
         }
         let mut state = self.state();

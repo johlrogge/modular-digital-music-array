@@ -52,7 +52,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 use usb_protocol::{
     DeviceEntry, DeviceRef, FileFailure, ImportPhase, ImportPlan, ImportProgress, ImportRefusal,
-    ImportRequest, ImportResponse, ImportSummary, PlanId, PlanKind, Skipped, Tally,
+    ImportRequest, ImportResponse, ImportSummary, JobFailure, PlanId, PlanKind, Skipped, Tally,
     UsbImportStatus, MAX_LISTED,
 };
 
@@ -486,6 +486,8 @@ impl<H: Hardware + 'static> Core<H> {
             match state.status.as_mut() {
                 Some(status) if status.job == job && status.phase.is_over() => {
                     status.acknowledged = true;
+                    // seen: the stick's "may be removed" is over with the job
+                    status.all_sent = false;
                     None
                 }
                 Some(status) if status.job == job => Some(format!("job {job} is not over yet")),
@@ -581,6 +583,8 @@ impl<H: Hardware + 'static> Core<H> {
                 acknowledged: false,
                 rekordbox: None,
                 kind,
+                all_sent: false,
+                failure: None,
             });
             (
                 Arc::clone(&state.cancel),
@@ -806,12 +810,18 @@ impl<H: Hardware + 'static> Core<H> {
 
     /// The job failed: say why, and keep no plan.
     fn fail(&self, message: String) {
+        self.fail_as(message, None);
+    }
+
+    /// The job failed, of a kind a client acts on (`failure`): say why, and keep no plan.
+    fn fail_as(&self, message: String, failure: Option<JobFailure>) {
         tracing::error!(error = %message, "the import of a drive failed");
         let held = {
             let mut state = self.state();
             if let Some(status) = state.status.as_mut() {
                 status.phase = ImportPhase::Failed;
                 status.error = Some(message);
+                status.failure = failure;
                 status.progress.current = None;
             }
             (state.held.take(), state.rekordbox.take())
