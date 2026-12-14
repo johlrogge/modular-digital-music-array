@@ -17,9 +17,9 @@ use crate::ctx::Ctx;
 use crate::import_view::{
     poll, with_stdout, Clock, LiveKey, Output, Polled, Sleeper, POLL_INTERVAL,
 };
+use crate::interrupt::{Pace, INTERRUPTED_EXIT_CODE};
 use crate::output::library_error;
 use crate::recording_set::{self, RecordingRefArg};
-use crate::recordings::Pace;
 use crate::source::{expect, recordings_call, source_with};
 use crate::transfer::{build_http_client, download_to, DownloadError};
 use audio_transcoder::{
@@ -780,9 +780,6 @@ pub(crate) fn export_recording(
     (exporter.release_interrupt)();
     exporter.fetch(&wanted, done, &dest, hints, sleeper, out)
 }
-
-/// The exit code of a command that Ctrl-C ended: 128 and SIGINT.
-const INTERRUPTED_EXIT_CODE: u8 = 130;
 
 /// Do what `request` says: find the recording, render it on the node, download the file. Says
 /// where it was saved, on stdout. Ctrl-C ends it with exit code 130.

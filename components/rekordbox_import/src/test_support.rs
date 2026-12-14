@@ -29,6 +29,8 @@ type History = Arc<Mutex<HashMap<String, Vec<OpenMusicValue>>>>;
 type Aliases = Arc<Mutex<HashMap<String, String>>>;
 /// The content of each playlist written, by name.
 type Playlists = Arc<Mutex<HashMap<String, String>>>;
+/// What a test answers for the requests this library does not keep (see [`FakeLibrary::answer`]).
+type Answer = Box<dyn FnMut(&LibraryRequest) -> Option<LibraryResponse> + Send>;
 
 /// Projects what was written the way the library does: the last BPM, key, grid, energy and
 /// tag, every distinct cue. A service fact (an unknown attribute) shows in no projection.
@@ -110,6 +112,7 @@ pub struct FakeLibrary {
     refuse_service: Arc<Mutex<bool>>,
     aliases: Aliases,
     playlists: Playlists,
+    answer: Arc<Mutex<Option<Answer>>>,
 }
 
 impl Default for FakeLibrary {
@@ -152,10 +155,20 @@ impl FakeLibrary {
         let lists = playlists.clone();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let log = requests.clone();
+        let answer: Arc<Mutex<Option<Answer>>> = Arc::new(Mutex::new(None));
+        let answering = answer.clone();
         let address = nng_transport::unique_inproc("rekordbox-library");
         serve(&address, move |request| {
             let request: LibraryRequest = serde_json::from_slice(request).expect("a request");
             log.lock().unwrap().push(request.clone());
+            if let Some(response) = answering
+                .lock()
+                .unwrap()
+                .as_mut()
+                .and_then(|answer| answer(&request))
+            {
+                return serde_json::to_vec(&response).expect("a response");
+            }
             let mut facts = facts.lock().unwrap();
             let key_of = |hash: &ContentHash| {
                 names
@@ -281,7 +294,23 @@ impl FakeLibrary {
             refuse_service,
             aliases,
             playlists,
+            answer,
         }
+    }
+
+    /// Answer the requests `answer` answers (`Some`) with what it says, before this library
+    /// looks at them: what a test needs of a library this one does not keep (`KnownFiles`,
+    /// `IngestFile`, `GetStatus`). Every request is still remembered.
+    pub fn answer(
+        &self,
+        answer: impl FnMut(&LibraryRequest) -> Option<LibraryResponse> + Send + 'static,
+    ) {
+        *self.answer.lock().unwrap() = Some(Box::new(answer));
+    }
+
+    /// Every request the library was sent, in order.
+    pub fn requests(&self) -> Vec<LibraryRequest> {
+        self.requests.lock().unwrap().clone()
     }
 
     /// The content of the playlist `name`, as the last write left it.
@@ -422,4 +451,123 @@ pub fn stars(n: u8) -> Stars {
 /// Energy level `n` (1 to 10).
 pub fn level(n: u8) -> EnergyLevel {
     EnergyLevel::new(n).unwrap()
+}
+
+/// What [`run_stick`] did: the job's summary, and the lines the CLI prints of it.
+pub struct StickRun {
+    pub summary: crate::job::Summary,
+    pub out: String,
+    pub err: String,
+}
+
+/// A real run of a stick (`stick::read_collection`'s collection, labelled `DJ`) against `lib`,
+/// in memory: the per-track job (`job::run`) with ports over `lib`, the way a host wires them.
+/// Identify is `states` (each file's bucket, by its pdb path), with `ladder` deciding a file new
+/// by every hash, as the hosts' L3 does; a track with no state is unreadable. Nothing is sent:
+/// a file the selection would bring in is refused (the tests here leave the audio kind off).
+/// Facts are applied by `apply_entity` with one energy merge for the run, playlists written by
+/// the playlist writer.
+pub fn run_stick(
+    lib: &FakeLibrary,
+    stick: &pioneer_import::StickCollection,
+    states: &HashMap<String, crate::ladder::Bucket>,
+    ladder: impl Fn(&RekordboxTrack) -> track_matcher::MatchResult,
+    selection: rekordbox_import_report::Selection,
+) -> StickRun {
+    use crate::job::{self, Conversion, Failure, Identified, Job, Ports, SendError};
+    use crate::ladder::{classify, Bucket, L0Facts, Stat};
+    use rekordbox_import_report::{MissingReason, TrackRef};
+
+    let by_id: HashMap<u32, &pioneer_import::StickTrack> =
+        stick.tracks.iter().map(|t| (t.track.track_id, t)).collect();
+    let rekordbox = |copies: &[&TrackRef]| -> Vec<&RekordboxTrack> {
+        copies
+            .iter()
+            .filter_map(|t| by_id.get(&t.rekordbox_id).map(|s| &s.track))
+            .collect()
+    };
+    let origin = crate::Origin::Stick {
+        label: "DJ".to_string(),
+    };
+    let input = crate::ImportInput::stick(env!("CARGO_PKG_VERSION"));
+    let kinds = selection.kinds;
+    let mut energy = crate::EnergySync::new(crate::Bases::unrecorded(), false);
+
+    let mut identify = |track: &TrackRef| {
+        let stick_track = by_id[&track.rekordbox_id];
+        let bucket = match states.get(&stick_track.audio_path) {
+            Some(Bucket::New { hashes }) => {
+                let l0 = L0Facts {
+                    meta: ladder(&stick_track.track),
+                    ..L0Facts::unprobed(Stat::Present { bytes: 1 })
+                };
+                let new = library_scan::Outcome::New {
+                    hashes: hashes.clone(),
+                };
+                classify(&l0, Some(&new)).expect("a bucket")
+            }
+            Some(bucket) => bucket.clone(),
+            None => Bucket::Broken(MissingReason::Unreadable),
+        };
+        Ok(Identified::Judged { bucket, bytes: 1 })
+    };
+    let mut send = |_: &TrackRef, _: &library_scan::Hashes| {
+        Err(SendError::Failed(Failure::Broken(MissingReason::Refused(
+            "nothing is sent in memory".into(),
+        ))))
+    };
+    let mut status = |_: &job::Ticket| Ok(Conversion::Converting);
+    let mut apply = |entity: &ContentHash, settled: &[&TrackRef], fresh: &[&TrackRef]| {
+        Ok(crate::apply_entity(
+            &lib.backend,
+            input.clone(),
+            false,
+            kinds,
+            kinds.energy.then_some(&mut energy),
+            entity,
+            &rekordbox(settled),
+            &rekordbox(fresh),
+        ))
+    };
+    let mut write = |write: &job::PlaylistWrite<'_>| {
+        crate::playlist_lines(&lib.backend, &write.entries, &origin)
+            .and_then(|lines| {
+                playlist_import::write_playlist_lines(&lib.backend, write.target.name(), &lines)
+            })
+            .map_err(|e| Failure::Broken(e.to_string()))
+    };
+    let tracks: Vec<TrackRef> = stick
+        .tracks
+        .iter()
+        .map(|t| crate::track_ref(&t.track))
+        .collect();
+    let summary = job::run(
+        &Job {
+            selection: &selection,
+            playlists: &stick.playlists,
+            tracks: &tracks,
+        },
+        Ports {
+            identify: &mut identify,
+            send: &mut send,
+            status: &mut status,
+            apply: &mut apply,
+            write_playlist: &mut write,
+            cancelled: &|| false,
+            sleep: &mut |_| {},
+            progress: &mut |_| {},
+        },
+    );
+    let energy = kinds.energy.then(|| energy.finish().0);
+    let collection: Vec<&RekordboxTrack> = stick.tracks.iter().map(|t| &t.track).collect();
+    let report = summary.import_report(&collection, energy);
+    let mut lines = crate::words::render(&report);
+    let job_lines = crate::words::job_summary(&summary, &origin);
+    lines.out.extend(job_lines.out);
+    lines.err.extend(job_lines.err);
+    StickRun {
+        summary,
+        out: lines.out.join("\n"),
+        err: lines.err.join("\n"),
+    }
 }

@@ -10,8 +10,8 @@
 use crate::args::DryRun;
 use crate::ctx::Ctx;
 use crate::import_view::with_stdout;
+use crate::interrupt::Pace;
 use crate::library::Yes;
-use crate::recordings::Pace;
 use crate::source::{source_call, source_with};
 use crate::stdin::confirm;
 use crate::usb_import::{run_with, SourceNode};

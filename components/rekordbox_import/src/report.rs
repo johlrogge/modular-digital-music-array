@@ -172,7 +172,7 @@ fn track_grid(track: &RekordboxTrack) -> TrackGrid<'_> {
     }
 }
 
-fn variable_deviation(track: &RekordboxTrack) -> Option<Deviation> {
+pub(crate) fn variable_deviation(track: &RekordboxTrack) -> Option<Deviation> {
     match track.tempo.classify(track.average_bpm) {
         TempoKind::Variable(deviation) => Some(deviation),
         _ => None,
