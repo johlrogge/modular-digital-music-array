@@ -1802,6 +1802,53 @@ mod refusal_tests {
     }
 
     #[test]
+    fn rekordbox_import_refusals_have_their_kind_and_sentence() {
+        let cases = [
+            (
+                json!({"error": "unsupported", "what": "read a stick"}),
+                RefusalKind::Unavailable,
+                "this node cannot read a stick yet",
+            ),
+            (
+                json!({"error": "not_rekordbox"}),
+                RefusalKind::Conflict,
+                "that plan is not a rekordbox plan",
+            ),
+            (
+                json!({"error": "unknown_playlist", "id": ["Sets", "Warm"]}),
+                RefusalKind::NotFound,
+                "the plan has no playlist Sets/Warm",
+            ),
+            (
+                json!({"error": "from_a_newer_node"}),
+                RefusalKind::Unknown,
+                "the node refused the request",
+            ),
+        ];
+        for (error, kind, sentence) in cases {
+            let refusal = answer(import(error.clone()))
+                .refusal()
+                .unwrap_or_else(|| panic!("{error} is a refusal"));
+            assert_eq!(refusal.kind, kind, "{error}");
+            assert_eq!(refusal.message, sentence, "{error}");
+        }
+    }
+
+    #[test]
+    fn a_plan_page_is_not_a_refusal() {
+        let page = SourceResponse::Import(usb_protocol::ImportResponse::Page {
+            plan_id: usb_protocol::PlanId::new(1),
+            section: usb_protocol::PlanSection::Orphaned,
+            offset: 0,
+            rows: usb_protocol::PlanRows::Orphaned(usb_protocol::Page {
+                total: 0,
+                items: vec![],
+            }),
+        });
+        assert_eq!(page.refusal(), None);
+    }
+
+    #[test]
     fn a_rate_limit_carries_its_retry_after() {
         let refusal = SourceResponse::Error(SourceError::RateLimited {
             retry_after_secs: 60,
