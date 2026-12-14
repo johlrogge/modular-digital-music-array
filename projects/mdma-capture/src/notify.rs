@@ -12,6 +12,7 @@ use capture_protocol::SessionId;
 use nng_transport::{ConnectionError, SharedSocket};
 use recordings_protocol::{AdoptError, RecordingsRequest, RecordingsResponse};
 use source_protocol::{SourceRequest, SourceResponse};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 /// How long the request may wait for a connection, and then for the answer. The answer is
@@ -40,15 +41,18 @@ impl Notifier {
         })
     }
 
-    /// Ask for the adoption of `session`. Returns at once.
-    pub fn adopt(&self, session: SessionId) {
+    /// Ask for the adoption of `session`. Returns at once, with the thread that asks (none if
+    /// it could not be started, which is logged). Dropping it lets the request run on unwatched;
+    /// joining it waits until the answer, or the failure, has been logged.
+    pub fn adopt(&self, session: SessionId) -> Option<JoinHandle<()>> {
         let socket = self.socket.clone();
         let spawned = std::thread::Builder::new()
             .name("capture-adopt-notify".into())
             .spawn(move || ask(&socket, session));
-        if let Err(error) = spawned {
+        if let Err(error) = &spawned {
             tracing::warn!(%error, "cannot ask for the adoption; the source will find the session");
         }
+        spawned.ok()
     }
 }
 
@@ -101,7 +105,7 @@ mod tests {
         let notifier = Notifier::connect(&address).unwrap();
         let session: SessionId = "20261205T101500Z".parse().unwrap();
 
-        notifier.adopt(session.clone());
+        let asking = notifier.adopt(session.clone()).unwrap();
 
         let message = source.recv().unwrap();
         let request: SourceRequest = serde_json::from_slice(&message).unwrap();
@@ -118,6 +122,9 @@ mod tests {
         ))
         .unwrap();
         source.send(nng::Message::from(&reply[..])).unwrap();
+        // Wait for the answer to be read: the test ends with the request handled, not racing
+        // the end of the test binary (#220).
+        asking.join().unwrap();
     }
 
     #[test]
@@ -126,7 +133,11 @@ mod tests {
         let address = format!("ipc://{}/nobody.sock", dir.path().display());
         // A dial that waits for nobody, and a request that returns before it is answered.
         let notifier = Notifier::connect_within(&address, Duration::from_millis(50)).unwrap();
-        notifier.adopt("20261205T101500Z".parse().unwrap());
-        notifier.adopt("20261205T101600Z".parse().unwrap());
+        let first = notifier.adopt("20261205T101500Z".parse().unwrap()).unwrap();
+        let second = notifier.adopt("20261205T101600Z".parse().unwrap()).unwrap();
+        // Both returned before anyone answered; each request then fails on its own thread, and
+        // the test waits for those failures to be logged (#220).
+        first.join().unwrap();
+        second.join().unwrap();
     }
 }
