@@ -22,7 +22,7 @@ Builds on ADR-028 (output health), ADR-031 (preview hold and seek), ADR-040 (pur
 ### 1. The node always plays; the browser can follow it
 
 - Every play action goes to the node (play now, queue next or last, Replace, preview, Back, seek, pause, skip). The browser never runs its own transport.
-- "Listen on this device" is a toggle in the player bar and the full player. It is stored per browser in `localStorage` (`mdma.listen = on|off`). While it is on, the browser plays the node's **audible item**: `store.player.now` at `store.player.position`, playing or paused as `store.player.state` says. This includes a preview, and the held track after Back (ADR-031).
+- "Listen on this device" is a toggle (headphones) in the player bar, right next to the speaker icon, and in the full player. It is stored per browser in `localStorage` (`mdma.listen = on|off`). While it is on, the browser plays the node's **audible item**: `store.player.now` at `store.player.position`, playing or paused as `store.player.state` says. This includes a preview, and the held track after Back (ADR-031).
 - Volume stays in the browser: element volume, stored in `localStorage`. On phones it is the hardware keys. It never reaches the node.
 - Listening is not cueing. There is no beat-accurate sync. The target is "the same moment, give or take a quarter of a second".
 
@@ -30,21 +30,24 @@ Builds on ADR-028 (output health), ADR-031 (preview hold and seek), ADR-040 (pur
 
 The rules are pure, in `listenLogic.js` (ADR-040 §4); `listen.js` owns the `<audio>` elements. Every observation goes through one reconcile step:
 
-- **Desired** = `{ item: now, parts: listenSource(now), state, nodeMs }`.
-  - `nodeMs = position_ms + (performance.now() − receivedAt)`. This is the node position projected to now, capped at 1500 ms past the last update (the `EXTRAPOLATE_CAP_MS` player.js uses).
-- **Not following:** when the node is idle, the browser is offline, or the node's output is not running (`clockRuns(store.player)` is false, as in player.js), the browser pauses. It does not try to guess where the node is.
-- **Item:** when the element is not playing `now`, load `now` at `nodeMs + lead`. The same rule covers a track change, a preview, Back, Replace and "a different track than I preloaded".
-- **State:** paused on the node means `pause()`. Playing on the node means `play()`, and the next position update resyncs.
-- **Drift** = local media position − `nodeMs`, measured at each position update.
+- **The node's clock** is one pure clock in `logic.js`, used by both the progress bar (player.js) and listen-along (each keeps its own instance). It holds the last position of the playing item, runs only while `clockRuns(store.player)` is true and the position advances (two equal positions a tick apart are a stall, as in player.js), extrapolates at most 1500 ms past the last update (`EXTRAPOLATE_CAP_MS`), and is rebased when it starts or stops (a resume counts from the resume, since `applyPlayer` emits `player` before `position`).
+- **Desired** = `{ item: now, parts: listenSource(now), state, nodeMs }`, with `nodeMs` read from that clock.
+- **Not following:** when the node is idle, or its clock does not run (paused, the output not running, or the position not advancing), the browser pauses. It does not try to guess where the node is. Offline is not "not following": see the offline rule below.
+- **Item:** when the element is not playing `now`, load `now` at `nodeMs + lead`. The same rule covers a track change, a preview, Back, Replace and "a different track than I preloaded". A late position tick of the previous track is no position at all.
+- **State:** paused on the node means `pause()`. Playing on the node while the element is paused means "play from `nodeMs + lead`": one start rule for a resume, a seek while paused, a pause that overshot, and the press after "Tap to start listening here".
+- **The element ended** on the item the node still plays: do nothing, the node's next item arrives as an item change (unless the node jumped back, which plays from there).
+- **Node jumps** are told apart from local drift. At each position update of the same item, the clock says where the node should be (`last position + elapsed while running`, not capped). Off by more than **250 ms** (and not a repeat of the same position, which is a stall) means the node jumped: a seek, or Back on the same track. Resync at once, replacing any request in flight, past any back-off, and not counted as a resync of the element. ±100 ms of update jitter is no jump.
+- **Element drift** = local media position − `nodeMs`, measured at each position update while no request is pending and the element has data.
   - Resync when the **median of the last 3** drifts is above **250 ms**, at most once every **3 s**.
-  - Resync at once when a single drift is above **1500 ms**. That is a seek or a jump on the node, so a seek needs no special case.
+  - Resync at once when a single drift is above **1500 ms**.
   - Never change `playbackRate`. Pitch-preserving rate changes are audible, and two quartz clocks drift by about 100 ppm, which is about 250 ms in 40 minutes. Normal track changes reload long before that.
-- **Lead** (how far ahead a resync lands) covers the time from setting `currentTime` to playback running again.
-  - Measure each resync as the time from the request to `playing`.
+- **Lead** (how far ahead a load, start or resync lands) covers the time from the request to playback running.
+  - Measure it as the time from the request to `playing`, or to `seeked` while playing with enough data (`readyState >= 3`): a seek inside the buffer plays on without a `playing`.
   - Keep a moving average (EWMA) starting at 150 ms, clamped to 0–1000 ms.
-- **Stalls:** during `waiting` or `stalled` the browser does not chase. After `playing` returns, the drift rule decides.
-  - Three resyncs within 10 s mean the network cannot keep up. Show "Can't keep up" on the toggle, back off to one try every 10 s, and keep playing.
+- **Stalls:** while the element should play but has too little data (`!paused && readyState < 3`, read at each observation) the browser does not chase. Once it plays again, the drift rule decides.
+  - Three element resyncs within 10 s mean the network cannot keep up. Show "Can't keep up" on the toggle, back off to one try every 10 s, and keep playing. Node jumps are not counted and not backed off.
 - **Offline (SSE lost):** play out what is already loaded (current and preloaded), with no corrections. On `Connected`, `refreshPlayer()` brings a new observation and the rules resync.
+- **Failures:** one path, the element's `error`. The node is then asked about the file (a `HEAD`, unless the connection was lost). The item is refused (not tried again until the node plays another) only when the file is gone (404) or this browser cannot decode it. A passing failure (a 503, a lost connection, no answer) is tried again at the next position update.
 
 ### 3. Gapless, with the node's queue as the hint
 
@@ -76,9 +79,10 @@ The rules are pure, in `listenLogic.js` (ADR-040 §4); `listen.js` owns the `<au
 
 ### 5. What happens to "Play locally"
 
-- Remove the track menu item "Play locally", the "On this device" strip, `localPlayer.js` and its tests. `formatOf`, `mimeOf`, `refused` and their tests move to `listenLogic.js`. `claimLocal`/`releaseLocal` move to `gaplessChain.js`: one sound on this device at a time.
+- Remove the track menu item "Play locally", the "On this device" strip, `localPlayer.js` and its tests. `formatOf`, `mimeOf`, `refused` and their tests move to `listenLogic.js`.
+- `claimLocal`/`releaseLocal`/`onLocalFree` live in `localSound.js` ("one sound on this device at a time"). It stays separate from `gaplessChain.js` (§3): one is who may sound, the other is how parts join. A new recording claims the device before the old one stops, so listen-along does not come back in between.
 - The recordings "Play locally" button stays until ADR-065 lands. It then becomes the node's Play (held listen), and the listen toggle covers listening on the device.
-- Until then, a recording played locally claims the device, which pauses listen-along. The toggle shows "Paused: a recording is playing here".
+- Until then, a recording played locally claims the device, which pauses listen-along. The toggle shows "Paused: a recording is playing here". When the recording stops, listen-along carries on. Turning listen-along on stops the recording.
 - `/export/<hash>` stays for downloads.
 
 ## Alternatives considered
@@ -131,7 +135,7 @@ The rules are pure, in `listenLogic.js` (ADR-040 §4); `listen.js` owns the `<au
   - a late tick of the previous track (ignored, as in player.js).
 
 **S3. Gapless chain shared with recordings. Effort S–M, about 1 day.**
-- Extract `gaplessChain.js` from `recordings.js` `listen()`: two elements, the swap timer with the `ended` fallback, `partLengths` and `globalPosition`, plus `claimLocal`/`releaseLocal`.
+- Extract `gaplessChain.js` from `recordings.js` `listen()`: two elements, the swap timer with the `ended` fallback, `partLengths` and `globalPosition`. `claimLocal`/`releaseLocal` stay in `localSound.js` (§5).
 - `recordings.js` and `listen.js` both use it.
 - Listen-along preloads `queue[0]` when less than 20 s are left.
 - The existing recordings tests must stay green, with new chain tests.
@@ -139,7 +143,7 @@ The rules are pure, in `listenLogic.js` (ADR-040 §4); `listen.js` owns the `<au
 **S4. Remove Play locally. Effort S, about 0.5 day. Lands in the same release as S2.**
 - Delete the menu item (`lists.js:96`), `localPlayer.js`, the strip CSS (`app.css` around line 208) and the "Play locally" cases in `playnow.test.js` and `localPlayerLogic.test.js`.
 - Move `formatOf`, `mimeOf` and `refused` (with their tests) to `listenLogic.js`.
-- The recordings button keeps working through `gaplessChain` and pauses listen-along while it plays.
+- The recordings button keeps working through `localSound.js` and pauses listen-along while it plays.
 
 **S5. Recordings follow (after ADR-065's node playback slice). Effort S, about 0.5 day.**
 - `listenSource(now)` resolves a recording item to its parts through the ADR-065 listen answer.
@@ -156,3 +160,11 @@ Order: S1 runs in parallel with S2. Then S3, S4 in the same release as S2, S5 af
 
 1. **"None" survives a node restart.** Proposed default, accepted: yes, like any speaker choice. The "No speaker" chip in the player bar keeps it visible.
 2. **Lock-screen and headset buttons control the node while you listen (S6).** Proposed default, accepted: yes. Pause on your earbuds pauses the node, which is the same experience as the node.
+
+## Decided in the S2 review (2026-12-14)
+
+1. **Offline plays out.** With the event stream lost, the browser keeps playing what it has and corrects nothing; it does not pause (§2).
+2. **Node jumps are not element drift.** A seek or Back on the node resyncs at once, is not counted toward "Can't keep up" and is not backed off; only the element's own drift goes through median-of-3, 1500 ms and the back-off (§2).
+3. **`seeked` counts as started** for the lead, but only while playing with enough data (`readyState >= 3`) (§2).
+4. **"Tap to start listening here".** A browser that refuses to play without a gesture (after a reload with listening on) shows this note, in the player bar too (it takes the subtitle's place while shown, so touch screens see it, not only a tooltip), and the next press on the toggle starts playback instead of turning it off.
+5. **The toggle while a recording holds the device** turns listening off. The toggle's accessible name is always "Listen on this device"; pressed says it is on, and the note is its description.
