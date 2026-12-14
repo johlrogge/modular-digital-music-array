@@ -340,7 +340,7 @@ pub fn known_files(tracks: &[IndexedTrackInfo], files: &[FileIdentity]) -> Vec<F
 
     let known = |track: &IndexedTrackInfo, by: MatchTier, others: usize| FileMatch::Known {
         entity: track.content_hash.clone(),
-        by,
+        by: by.into(),
         state: track_state(track),
         others: u32::try_from(others).unwrap_or(u32::MAX),
     };
@@ -633,7 +633,7 @@ mod tests {
         fn known(entity: &str, by: MatchTier, state: TrackState, others: u32) -> FileMatch {
             FileMatch::Known {
                 entity: h(entity),
-                by,
+                by: by.into(),
                 state,
                 others,
             }

@@ -3,7 +3,7 @@
 use crate::hash::{FileHash, HashFailure, Hashed, Hashes};
 use crate::known::PlanError;
 use crate::scan::{Scan, ScanFile};
-use library_ipc_client::{ContentHash, FileIdentity, FileMatch, MatchTier, TrackState};
+use library_ipc_client::{ContentHash, FileIdentity, FileMatch, KnownTier, MatchTier, TrackState};
 use std::collections::HashMap;
 
 /// What an import would do with a file.
@@ -27,6 +27,9 @@ pub enum Outcome {
     /// The node purged a track this file only stands behind (the original of a converted
     /// track, or the same audio under other bytes): skipped, a re-add does not restore it yet.
     Purged { entity: ContentHash },
+    /// The node knows it in a way this build has no word for (a tier of a newer node): never
+    /// uploaded, as it is surely there.
+    KnownByNewer { entity: ContentHash },
     /// The same bytes as an earlier file of this scan, which stands for both.
     SameAsEarlier { first: String },
     /// The file could not be read.
@@ -52,7 +55,7 @@ impl Outcome {
             // restore that one from this file, so none is promised.
             FileMatch::Known {
                 entity,
-                by: MatchTier::Content,
+                by: KnownTier::Content,
                 state: TrackState::Purged,
                 ..
             } if *entity == hashes.content => Self::Restore {
@@ -68,7 +71,7 @@ impl Outcome {
             },
             FileMatch::Known {
                 entity,
-                by: MatchTier::Content,
+                by: KnownTier::Content,
                 ..
             } => Self::Have {
                 converted: false,
@@ -76,7 +79,7 @@ impl Outcome {
             },
             FileMatch::Known {
                 entity,
-                by: MatchTier::EncodedFrom,
+                by: KnownTier::EncodedFrom,
                 ..
             } => Self::Have {
                 converted: true,
@@ -84,10 +87,25 @@ impl Outcome {
             },
             FileMatch::Known {
                 entity,
-                by: by @ (MatchTier::Audio | MatchTier::Pcm),
+                by: KnownTier::Audio,
                 ..
             } => Self::Retagged {
-                by: *by,
+                by: MatchTier::Audio,
+                entity: entity.clone(),
+            },
+            FileMatch::Known {
+                entity,
+                by: KnownTier::Pcm,
+                ..
+            } => Self::Retagged {
+                by: MatchTier::Pcm,
+                entity: entity.clone(),
+            },
+            FileMatch::Known {
+                entity,
+                by: KnownTier::Unknown,
+                ..
+            } => Self::KnownByNewer {
                 entity: entity.clone(),
             },
         }
@@ -126,7 +144,7 @@ impl Hashed {
             .map(|h| FileIdentity {
                 content: h.content.clone(),
                 audio: h.audio.clone(),
-                pcm: None,
+                pcm: h.pcm.clone(),
             })
             .collect()
     }
@@ -245,6 +263,9 @@ impl Summary {
                     summary.new.add(file);
                     summary.restored += 1;
                 }
+                // (counted with what this build cannot take in: the wire summary has no
+                // place of its own for it)
+                Outcome::KnownByNewer { .. } => summary.unsupported += 1,
                 Outcome::SameAsEarlier { .. } => summary.twins += 1,
                 Outcome::Unreadable(_) => summary.unreadable += 1,
                 Outcome::Cancelled => summary.cancelled += 1,
@@ -281,9 +302,43 @@ mod tests {
     fn known(by: MatchTier, state: TrackState) -> FileMatch {
         FileMatch::Known {
             entity: entity(7),
-            by,
+            by: by.into(),
             state,
             others: 0,
+        }
+    }
+
+    #[test]
+    fn a_tier_of_a_newer_node_is_skipped_never_uploaded_and_counted_apart() {
+        let newer = FileMatch::Known {
+            entity: entity(7),
+            by: KnownTier::Unknown,
+            state: TrackState::Live,
+            others: 0,
+        };
+        assert_eq!(
+            Outcome::of(&newer, hashes(1)),
+            Outcome::KnownByNewer { entity: entity(7) }
+        );
+        let planned = planned_from(vec![newer, FileMatch::New], &[Some(5), Some(6)]);
+        let summary = Summary::of(&planned, &Scan::default());
+        assert_eq!(
+            (summary.unsupported, summary.new.files, summary.new.bytes),
+            (1, 1, 6)
+        );
+        // (a deleted or purged track stays so, whatever the tier is called)
+        for (state, want) in [
+            (TrackState::Deleted, "deleted"),
+            (TrackState::Purged, "purged"),
+        ] {
+            let m = FileMatch::Known {
+                entity: entity(7),
+                by: KnownTier::Unknown,
+                state,
+                others: 0,
+            };
+            let got = format!("{:?}", Outcome::of(&m, hashes(1))).to_lowercase();
+            assert!(got.starts_with(want), "{got}");
         }
     }
 
@@ -321,9 +376,9 @@ mod tests {
 
     #[test]
     fn a_purged_tracks_own_file_is_sent_to_restore_it_and_other_matches_are_skipped() {
-        let purged = |entity: ContentHash, by| FileMatch::Known {
+        let purged = |entity: ContentHash, by: MatchTier| FileMatch::Known {
             entity,
-            by,
+            by: by.into(),
             state: TrackState::Purged,
             others: 0,
         };
@@ -471,7 +526,39 @@ mod tests {
         assert_eq!(asked[0].content, hashes(1).content);
         assert_eq!(asked[0].audio, hashes(1).audio);
         assert_eq!(asked[1].content, hashes(2).content);
-        assert!(asked.iter().all(|a| a.pcm.is_none()));
+        assert_eq!(asked[0].pcm, hashes(1).pcm);
+        assert_eq!(asked[1].pcm, hashes(2).pcm);
+    }
+
+    #[test]
+    fn the_pcm_hash_is_sent_for_aiff_and_wav_and_not_for_mp3_or_flac() {
+        use audio_fixtures::testkit::{AiffBuilder, WavBuilder};
+        let dir = tempfile::tempdir().unwrap();
+        let mp3 = std::iter::repeat_n([0xFF, 0xFB, 0x90, 0x04], 8)
+            .flat_map(|h| h.into_iter().chain([7u8; 96]))
+            .collect::<Vec<u8>>();
+        let files: Vec<ScanFile> = [
+            ("a.aiff", AiffBuilder::new().frames(500).build()),
+            ("b.wav", WavBuilder::new().frames(500).build()),
+            ("c.mp3", mp3),
+            ("d.flac", b"fLaC not decoded here".to_vec()),
+        ]
+        .into_iter()
+        .map(|(name, bytes)| crate::test_support::scan_file(dir.path(), name, &bytes))
+        .collect();
+        let mut cache = crate::cache::HashCache::load(None, crate::cache::KeyScheme::path());
+        let hashed = crate::hash::hash_all(
+            files,
+            &mut cache,
+            2,
+            &std::sync::atomic::AtomicBool::new(false),
+            &crate::hash::hash_file,
+            |_| {},
+        )
+        .unwrap();
+        let asked = hashed.identities();
+        let sent: Vec<bool> = asked.iter().map(|a| a.pcm.is_some()).collect();
+        assert_eq!(sent, vec![true, true, false, false]);
     }
 
     #[test]

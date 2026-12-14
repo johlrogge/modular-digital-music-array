@@ -1955,6 +1955,44 @@ impl BinTotals {
     }
 }
 
+/// How the library recognised a file, as it is on the wire: the domain [`MatchTier`] and
+/// `Unknown` for a tier a newer node has and this build does not (such an answer is read,
+/// never turned into an upload). The domain type stays closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KnownTier {
+    Content,
+    EncodedFrom,
+    Audio,
+    Pcm,
+    #[serde(other)]
+    Unknown,
+}
+
+impl From<MatchTier> for KnownTier {
+    fn from(tier: MatchTier) -> Self {
+        match tier {
+            MatchTier::Content => Self::Content,
+            MatchTier::EncodedFrom => Self::EncodedFrom,
+            MatchTier::Audio => Self::Audio,
+            MatchTier::Pcm => Self::Pcm,
+        }
+    }
+}
+
+impl KnownTier {
+    /// The domain tier, unless it is one this build does not know.
+    pub fn known(self) -> Option<MatchTier> {
+        match self {
+            Self::Content => Some(MatchTier::Content),
+            Self::EncodedFrom => Some(MatchTier::EncodedFrom),
+            Self::Audio => Some(MatchTier::Audio),
+            Self::Pcm => Some(MatchTier::Pcm),
+            Self::Unknown => None,
+        }
+    }
+}
+
 /// What the library holds of one file asked about in `KnownFiles`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -1966,7 +2004,7 @@ pub enum FileMatch {
         /// that is live now. Only a lineage that cannot be followed (the one `dedup
         /// unfinished` reports) leaves the retired track itself.
         entity: ContentHash,
-        by: MatchTier,
+        by: KnownTier,
         state: TrackState,
         /// How many more tracks the Audio or Pcm tier hit (an ADR-013 group);
         /// `entity` is the newest live copy, a deleted one only when the whole group is
@@ -2320,7 +2358,7 @@ mod tests {
         );
         let known = FileMatch::Known {
             entity: ContentHash::new("sha256:b"),
-            by: MatchTier::EncodedFrom,
+            by: MatchTier::EncodedFrom.into(),
             state: TrackState::Deleted,
             others: 2,
         };
@@ -4435,11 +4473,41 @@ mod tests {
     fn a_purged_known_file_is_state_purged() {
         let m = FileMatch::Known {
             entity: ContentHash::new("sha256:a"),
-            by: MatchTier::Content,
+            by: MatchTier::Content.into(),
             state: TrackState::Purged,
             others: 0,
         };
         assert_eq!(serde_json::to_value(&m).unwrap()["state"], "purged");
+    }
+
+    #[test]
+    fn a_tier_of_a_newer_node_reads_as_unknown_and_the_known_ones_keep_their_words() {
+        for (tier, word) in [
+            (MatchTier::Content, "content"),
+            (MatchTier::EncodedFrom, "encoded_from"),
+            (MatchTier::Audio, "audio"),
+            (MatchTier::Pcm, "pcm"),
+        ] {
+            let wire = serde_json::json!({
+                "status": "known", "entity": "sha256:a", "by": word,
+                "state": "live", "others": 0
+            });
+            let FileMatch::Known { by, .. } = serde_json::from_value(wire.clone()).unwrap() else {
+                panic!("{wire}");
+            };
+            assert_eq!(by, KnownTier::from(tier));
+            assert_eq!(by.known(), Some(tier));
+            assert_eq!(serde_json::to_value(by).unwrap(), word);
+        }
+        let newer = serde_json::json!({
+            "status": "known", "entity": "sha256:a", "by": "exported",
+            "state": "live", "others": 0
+        });
+        let FileMatch::Known { by, .. } = serde_json::from_value(newer).unwrap() else {
+            panic!("not known");
+        };
+        assert_eq!(by, KnownTier::Unknown);
+        assert_eq!(by.known(), None);
     }
 
     #[test]
