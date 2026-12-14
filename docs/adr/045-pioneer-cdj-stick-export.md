@@ -66,7 +66,7 @@ Items 1, 4, 5, 6 and 7, and the grid and key rules, are **Decided**. The `Cdj` r
      - `file_size` from the file, which must be under 4 GiB.
    - **`aiff_pcm`** reads COMM and SSND of the plain AIFF that MDMA wrote. It feeds the analyser interleaved f32 (`x / 2^(bits−1)`) with no decoder, so the frame count is exactly COMM's.
 4. **Audio (Decided for the format and depth).**
-   - **Format:** FLAC and MP3 become plain big-endian AIFF (FORM/AIFF, not AIFC) through `ExportFormat::Aiff(PcmQuality::CDJ)` with `Cover::FromSource`. AIFF and WAV sources go through the same path. FLAC to AIFF at 44.1/48 kHz is bit-exact PCM.
+   - **Format:** FLAC and MP3 become plain big-endian AIFF (FORM/AIFF, not AIFC) through `ExportFormat::Aiff(PcmQuality::CDJ)` with `Cover::FromSource`. AIFF and WAV sources go through the same path. FLAC to AIFF at 44.1/48 kHz is bit-exact PCM. *(Amended 2026-12-14: lossy stays lossy; MP3 and M4A are to be copied as they are once cdj-media writes them; see the amendment below.)*
    - **Rate:** 44.1 and 48 kHz are kept. Above 48 kHz goes to 48 kHz (88.2 kHz also goes to 48 kHz). The transcoder never upsamples, so any other written rate (for example 32 kHz) skips the track, and the skip is reported (Proposed).
    - **Format choice (amended 2026-12-14):** `mdma rekordbox export` uses the same per-category choice as `mdma export` (`--format`, or `--lossless-format` / `--lossy-format`; lossy stays lossy unless `--format` says otherwise, with a warning per lossy file converted). `mdma cdj stick` still writes every track as AIFF; it takes no format flag yet.
    - **Depth:** the source's 16 or 24 bits; deeper sources become 24. A lossy source (MP3, AAC) has no depth and becomes **16-bit**, dithered (**Decided** 2026-12-07; `audio_transcoder::output_shape`, one rule for this export and `mdma rekordbox export`).
@@ -172,6 +172,21 @@ The pipeline:
 
 - Item 2 says `pioneer_export` is "the only user of cdj-media". That is no longer true: ADR-057 adds `pioneer_import`, a pure reader of `export.pdb` and ANLZ for the rekordbox stick import.
 - The pin stays one tag for both components; a bump is checked against the export and the import.
+
+## Amendment 2026-12-14: lossy stays lossy on the stick (Decided; waits for cdj-media)
+
+- **Decided** (Joakim, 2026-12-14): on a stick written by `mdma cdj stick`, a lossy track stays lossy. This replaces item 4's "FLAC and MP3 become AIFF" for lossy sources, once cdj-media can write them:
+  - lossless sources (FLAC, WAV, AIFF) become AIFF as in item 4;
+  - MP3 and AAC (M4A), which the players play, are copied to the stick byte for byte;
+  - lossy formats the players cannot play (OGG Vorbis, Opus, WMA) become 16-bit AIFF as today, with the same lossy-to-PCM warning `mdma rekordbox export` prints (one wording, `lossy_to_pcm_warning` in the CLI), worded for the stick.
+- **Where the rule lives.** It is the stick's own constraint (what the CDJ-2000/NXS plays), so it is `pioneer_export`'s "stick format of a track", not the exports' `--lossless-format` / `--lossy-format` resolution.
+- **Blocked on cdj-media.** cdj-media 0.4.0 cannot write an MP3 or M4A track: `export::AudioFormat` is `Aiff` or `Wav` only, and `track_dat` always writes a zero `PVBR` (the MP3 seek index), which its own ADR-015 calls wrong for MP3 ("MP3 export needs a caller-supplied PVBR"). rekordbox writes a non-zero PVBR for every MP3 on the reference stick. MDMA does not work around it: a `.mp3` behind an AIFF row or a zero PVBR is a stick that only looks right, and MDMA never writes pdb or ANLZ bytes itself (cdj-media owns the format). Until cdj-media ships it, item 4 stays in force and every lossy track is written as AIFF. The request is cdj-media#9 ("Export MP3 and M4A tracks").
+- **What MDMA does once cdj-media takes MP3/M4A:**
+  1. `pioneer_export` picks the stick format of each track from its source extension (`audio_transcoder::FormatCategory` and the list above), and the staging path carries the matching extension; `cdj stick` downloads `ExportFormat::Original` for a kept track and AIFF otherwise.
+  2. The audio fields come from the written file, as item 3 says, through a container-neutral reader: the AIFF reader for AIFF, and for MP3/M4A `audio_decoder`'s Symphonia source (the decoder MDMA already has; no new one): rate, channels, frames, and the bitrate from the stream.
+  3. The waveform analysis keeps taking PCM: a kept MP3 is decoded with the same Symphonia source into `EnvelopeBuilder`; `analysis` does not see the container. The copied file is never changed; the test is that the stick's bytes equal the source's.
+  4. `map_track` takes those container-neutral audio fields, writes the file type cdj-media offers and the `.mp3` / `.m4a` file name.
+- **Timeline (open, hardware check).** `audio_decoder` decodes gaplessly: it trims the LAME encoder delay and padding, so its frame count is that of the trimmed audio. It is not known whether the CDJ's MP3 decoder trims. The grid and cues are the track's (rekordbox is the master of grids and analysed the MP3 itself), so they are on the timeline rekordbox and the players use. The frame count and envelope written for a kept MP3 must be on that same timeline: decode untrimmed if the players do not trim. To check on hardware: a click-track MP3 with a LAME tag, a hot cue on a click, compared on the CDJ. The same question applies to today's MP3-to-AIFF path: ffmpeg trims by the LAME tag, so a rekordbox grid may be one encoder delay (about 1105 samples, 25 ms at 44.1 kHz) early on the AIFF.
 
 ## Open questions
 
