@@ -30,7 +30,7 @@ use adopt::worker::AdoptSupervisor;
 use adopt::Adopter;
 use bin::RecordingBin;
 use device_registry::RegistryStore;
-use drive_import::{DriveImporter, IpcImportLibrary};
+use drive_import::{rekordbox_library, DriveImporter, IpcImportLibrary};
 use exclusion::JobSlot;
 use handlers::RecordingsHandlers;
 use hardware::{Mounts, RealHardware};
@@ -200,7 +200,9 @@ fn main() -> Result<()> {
         Arc::clone(&slot),
         args.inbox,
         Some(args.hash_cache),
-    );
+    )
+    // a rekordbox stick (ADR-057): its own connection to the library per job, local IPC
+    .with_rekordbox(rekordbox_library(args.library_socket.clone()));
     let poller = Poller::new(Arc::clone(&mounts), table.clone(), POLL_INTERVAL)
         .with_control(Arc::clone(&control))
         .with_drive_import(drive_imports.clone());

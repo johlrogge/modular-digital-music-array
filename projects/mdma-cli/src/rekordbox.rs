@@ -4,7 +4,7 @@ use crate::import_view::{LiveKey, LiveLine, Sleeper};
 use crate::interrupt::{Pace, INTERRUPTED_EXIT_CODE};
 use crate::output::library_error;
 use crate::rekordbox_exchange;
-use crate::rekordbox_stick::{self, ImportPath, ImportSource, RunWith, StickHost};
+use crate::rekordbox_stick::{self, ImportPath, ImportSource};
 use crate::stdin::{require_stdin_hashes_or_usage, resolve_tracks_or_abort};
 use crate::transfer::{
     build_http_client, download_tracks, existing_location_set, export_dest_path_checked,
@@ -20,19 +20,20 @@ use color_eyre::Result;
 use hicli::{Arg, Choice, Failure, Success};
 use library_ipc_client::{track_hashes, unresolved_entries};
 use library_ipc_client::{CanonicalHash, ContentHash, InboxPath, PlaylistEntry, TrackInfo};
-use library_scan::ScanFile;
+use library_scan::{HashCache, KeyScheme, ScanFile};
 use library_search::TrackQuery;
 use mdma_client::LibraryBackend;
 use music_facts::MusicValue;
 use playlist_import::{LibraryTrackLookup, SanitizedPlaylistName};
+use rekordbox_import::host::{self, RunWith, StickHost, Transport};
 use rekordbox_import::job::{Event, Job, Summary};
 use rekordbox_import::stick::{read_stick_files, resolve};
 use rekordbox_import::{
-    apply_import, match_tracks, plan_resolved, resolve_playlist_names, track_ref,
-    with_metadata_matcher, words, Collection, EnergySync, ImportError, ImportInput, ImportOptions,
-    NameError, Origin, Phase, PlanOptions, Progress,
+    apply_import, match_tracks, plan_resolved, resolve_playlist_names, with_metadata_matcher,
+    words, Collection, EnergySync, ImportError, ImportInput, ImportOptions, NameError, Origin,
+    Phase, PlanOptions, Progress,
 };
-use rekordbox_import_report::{Kinds, Orphaned, PlaylistSelection, Selection, TrackRef};
+use rekordbox_import_report::{Kinds, Orphaned, PlaylistSelection, Selection};
 use rekordbox_roundtrip::Stars;
 use rekordbox_xml::parse_xml;
 use rekordbox_xml::xml::TempoSet;
@@ -1336,7 +1337,7 @@ fn import_stick(
     // A name that is no playlist of the stick, or that two share, stops the import here.
     let selection = warnings_before_error(selection.selection(&stick.playlists), &stick, &mut err)
         .map_err(|e| Failure::usage(e.to_string()))?;
-    let label = rekordbox_stick::stick_label(files.root());
+    let label = host::stick_label_of(files.root());
     if dry_run {
         plan_stick(&library, &files, &stick, selection, report, &label, ctx)?;
         return Ok(Success::OK);
@@ -1406,20 +1407,28 @@ fn run_stick(
         putter.put(file, sha256, inbox, Arc::new(|_| {}))
     };
     let lookup = node_lookup(ctx);
-    let by_metadata = |track: &RekordboxTrack| {
-        with_metadata_matcher(&lookup, |by_metadata| by_metadata(track)).map_err(|e| e.to_string())
+    let by_metadata = host::by_lookup(&lookup);
+    // what the host goes on without is said on stderr, as the CLI says its warnings
+    let warn = |line: &str| eprintln!("{line}");
+    let deliver = |file: &ScanFile, content: &ContentHash, wanted: &InboxPath| {
+        rekordbox_stick::deliver_by_put(&put, file, content, wanted)
     };
-    let host = StickHost::new(
+    let ingest = rekordbox_stick::ingest_by_upload(library);
+    let stick_host = StickHost::new(
         library,
         files,
         stick,
         label,
         &by_metadata,
-        &put,
+        Transport {
+            deliver: &deliver,
+            ingest: &ingest,
+        },
+        &warn,
         crate::interrupt::flag(),
-        crate::upload_plan::default_cache_file(),
+        HashCache::load(crate::upload_plan::default_cache_file(), KeyScheme::path()),
     );
-    let tracks: Vec<TrackRef> = stick.tracks.iter().map(|t| track_ref(&t.track)).collect();
+    let tracks = host::track_refs(stick);
     let job = Job {
         selection: &selection,
         playlists: &stick.playlists,
@@ -1431,8 +1440,8 @@ fn run_stick(
     // Ctrl-C sets the flag the job looks at between files, and ends a wait at once.
     let mut pace = Pace::new();
     let mut view = JobView::stderr(origin.clone());
-    let (summary, energy) = rekordbox_stick::run(
-        &host,
+    let (summary, energy) = host::run(
+        &stick_host,
         &job,
         RunWith {
             kinds: selection.kinds,

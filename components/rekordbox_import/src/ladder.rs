@@ -31,9 +31,14 @@ pub const SIZE_TOLERANCE: u64 = 1024;
 /// What a stat of the audio file on the stick says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stat {
-    Present { bytes: u64 },
+    Present {
+        bytes: u64,
+    },
     Absent,
     Empty,
+    /// The file is there, but it could not be read, not even its size (a permission, a file
+    /// the scan leaves out): what its outcome says decides it.
+    Unknown,
 }
 
 impl Stat {
@@ -217,7 +222,7 @@ pub fn classify(l0: &L0Facts, outcome: Option<&Outcome>) -> Option<Bucket> {
     match l0.stat {
         Stat::Absent => return Some(Bucket::Broken(MissingReason::Absent)),
         Stat::Empty => return Some(Bucket::Broken(MissingReason::Empty)),
-        Stat::Present { .. } => {}
+        Stat::Present { .. } | Stat::Unknown => {}
     }
     Some(match outcome? {
         Outcome::New { hashes } => match by_metadata(&l0.meta) {
@@ -305,6 +310,21 @@ pub struct Probe {
     pub cached: Option<Outcome>,
 }
 
+/// The bucket one track is estimated to be in, from L0 and the cache only, and why it does not
+/// resolve to a library track now (none when it does; see [`Bucket::missing_reason`]). A track
+/// with nothing read or cached is judged by its metadata alone: a definitive match is the same
+/// track, several are ambiguous, anything else is new.
+pub fn estimate_of(probe: &Probe) -> (BucketKind, Option<MissingReason>) {
+    match classify(&probe.l0, probe.cached.as_ref()) {
+        Some(bucket) => (bucket.kind(), bucket.missing_reason()),
+        None => match by_metadata(&probe.l0.meta) {
+            ByMetadata::Track(_) => (BucketKind::SameTrack, None),
+            ByMetadata::Ambiguous(_) => (BucketKind::Ambiguous, Some(MissingReason::Ambiguous)),
+            ByMetadata::New => (BucketKind::New, Some(MissingReason::NotInLibrary)),
+        },
+    }
+}
+
 /// The estimate for the tracks `selection` chooses, from L0 and the cache only (no file is
 /// read, the node is not asked). Tracks that name one file count once (by location).
 /// `probes` are in collection order.
@@ -325,16 +345,7 @@ pub fn plan_estimate(
         if !seen.insert(&probe.track.location) {
             continue;
         }
-        let kind = match classify(&probe.l0, probe.cached.as_ref()) {
-            Some(bucket) => bucket.kind(),
-            // nothing read or cached: the metadata alone
-            None => match by_metadata(&probe.l0.meta) {
-                ByMetadata::Track(_) => BucketKind::SameTrack,
-                ByMetadata::Ambiguous(_) => BucketKind::Ambiguous,
-                ByMetadata::New => BucketKind::New,
-            },
-        };
-        match kind {
+        match estimate_of(probe).0 {
             BucketKind::SameFile | BucketKind::SameAudio | BucketKind::SameTrack => {
                 estimate.likely_in_library += 1;
             }
@@ -537,6 +548,18 @@ mod tests {
                 );
             }
         }
+        // a file that is there and cannot be read is decided by its outcome: unreadable, broken
+        let unknown = L0Facts::unprobed(Stat::Unknown);
+        assert_eq!(
+            classify(
+                &unknown,
+                Some(&Outcome::Unreadable(library_scan::HashFailure {
+                    kind: std::io::ErrorKind::PermissionDenied,
+                    reason: "permission denied".into(),
+                }))
+            ),
+            Some(Bucket::Broken(MissingReason::Unreadable))
+        );
         assert_eq!(Stat::of(None), Stat::Absent);
         assert_eq!(Stat::of(Some(0)), Stat::Empty);
         assert_eq!(Stat::of(Some(5)), Stat::Present { bytes: 5 });

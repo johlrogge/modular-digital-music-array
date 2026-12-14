@@ -43,6 +43,16 @@ pub const UPLOAD_SHA256_HEADER: &str = "x-content-sha256";
 /// The most bytes one uploaded file may have.
 pub const UPLOAD_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
+/// What must stay free on the music volume after a file is written into the inbox (ADR-046):
+/// every writer of the inbox keeps it (the console's upload, the node's import of a stick).
+pub const FREE_RESERVE_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Whether a file of `length` bytes may be written with `free` bytes free and still leave
+/// [`FREE_RESERVE_BYTES`].
+pub fn leaves_reserve(length: u64, free: u64) -> bool {
+    free.saturating_sub(length) >= FREE_RESERVE_BYTES
+}
+
 /// What an uploaded or downloaded file holds, by its content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Upload {
@@ -247,6 +257,16 @@ pub fn extract_zip_within(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_file_may_be_written_only_when_the_reserve_stays_free() {
+        let reserve = super::FREE_RESERVE_BYTES;
+        assert!(super::leaves_reserve(10, reserve + 10));
+        assert!(!super::leaves_reserve(11, reserve + 10));
+        assert!(!super::leaves_reserve(0, reserve - 1));
+        assert!(!super::leaves_reserve(u64::MAX, 0));
+    }
+
     use super::*;
     use pretty_assertions::assert_eq;
     use rstest::rstest;
