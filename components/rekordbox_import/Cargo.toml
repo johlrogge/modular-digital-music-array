@@ -10,6 +10,7 @@ license = "MIT"
 interface = "rekordbox-import"
 
 [dependencies]
+audio-format = { workspace = true }
 library-ipc-client = { workspace = true }
 library-scan = { workspace = true }
 library-search = { workspace = true }

@@ -174,6 +174,25 @@ pub struct Buckets {
     pub not_in_library: usize,
 }
 
+/// What a plan can say of the audio of a selection before any file is read: from the stick's
+/// listing, the hash cache and the library's metadata only (ADR-057, the identity ladder's L0).
+/// An estimate: the reads that follow settle it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlanEstimate {
+    /// Tracks the library very likely has already.
+    pub likely_in_library: usize,
+    /// Tracks whose audio would come along, and their bytes on the stick.
+    pub to_bring_in: usize,
+    pub bytes: u64,
+    /// Tracks several library tracks match: not copied.
+    pub ambiguous: usize,
+    /// Tracks with no file on the stick, or an empty one.
+    pub broken: usize,
+    /// Tracks the node deleted or purged: left out.
+    pub skipped: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SameFile {
     /// How the file was found, as the matcher names it (`same file (content)`).
@@ -193,6 +212,78 @@ pub enum SkipKind {
     Deleted,
     /// Purged, or the file of a purged track (it would bring it back).
     Purged,
+}
+
+/// Where a track of a stick stands against the library: the one bucket list of the identity
+/// ladder (ADR-057), as the plan pages and counts name it.
+///
+/// A name this version does not know, written by a newer one (a plain string or a kind that
+/// carries data), reads as `Unknown`, so an older reader still reads the plan; this version
+/// never writes it for a bucket it has. The old wire names `different_file` (now `same_track`)
+/// and `not_in_library` (now `new`) still read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", from = "BucketKindWire")]
+pub enum BucketKind {
+    /// The node has the file (or the original it was converted from).
+    SameFile,
+    /// The node has the same audio under other bytes.
+    SameAudio,
+    /// New by every hash, but matched by metadata to a library track: applied, not copied.
+    SameTrack,
+    /// The library has nothing like it: its audio is new.
+    New,
+    /// Purged on the node, and the stick has the purged track's own file: copying restores it.
+    Restore,
+    /// Deleted or purged on the node: neither matched nor copied.
+    Skipped(SkipKind),
+    /// New by every hash, and several library tracks match by metadata: not copied.
+    Ambiguous,
+    /// No file on the stick, an empty or unreadable one, or one that is not its hash.
+    Broken,
+    /// A bucket of a newer version that this one does not know.
+    Unknown,
+}
+
+/// What [`BucketKind`] reads: the buckets this version knows, or anything else.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum BucketKindWire {
+    Known(KnownBucket),
+    Other(serde::de::IgnoredAny),
+}
+
+/// The buckets on the wire; the names are those of [`BucketKind`], with the old ones as aliases.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum KnownBucket {
+    SameFile,
+    SameAudio,
+    #[serde(alias = "different_file")]
+    SameTrack,
+    #[serde(alias = "not_in_library")]
+    New,
+    Restore,
+    Skipped(SkipKind),
+    Ambiguous,
+    Broken,
+}
+
+impl From<BucketKindWire> for BucketKind {
+    fn from(wire: BucketKindWire) -> Self {
+        match wire {
+            BucketKindWire::Known(known) => match known {
+                KnownBucket::SameFile => Self::SameFile,
+                KnownBucket::SameAudio => Self::SameAudio,
+                KnownBucket::SameTrack => Self::SameTrack,
+                KnownBucket::New => Self::New,
+                KnownBucket::Restore => Self::Restore,
+                KnownBucket::Skipped(skip) => Self::Skipped(skip),
+                KnownBucket::Ambiguous => Self::Ambiguous,
+                KnownBucket::Broken => Self::Broken,
+            },
+            BucketKindWire::Other(_) => Self::Unknown,
+        }
+    }
 }
 
 /// How many collection tracks are in each class of the match.
@@ -1436,6 +1527,55 @@ mod tests {
                 track: Some(t("A")),
                 kind,
             });
+        }
+    }
+
+    #[test]
+    fn an_estimate_round_trips_and_reads_missing_fields_as_zero() {
+        let estimate = PlanEstimate {
+            likely_in_library: 3,
+            to_bring_in: 2,
+            bytes: 9,
+            ambiguous: 1,
+            broken: 1,
+            skipped: 2,
+        };
+        round_trips(&estimate);
+        assert_eq!(
+            serde_json::from_str::<PlanEstimate>("{}").unwrap(),
+            PlanEstimate::default()
+        );
+    }
+
+    #[test]
+    fn every_bucket_kind_round_trips_and_old_and_newer_names_read() {
+        for kind in [
+            BucketKind::SameFile,
+            BucketKind::SameAudio,
+            BucketKind::SameTrack,
+            BucketKind::New,
+            BucketKind::Restore,
+            BucketKind::Skipped(SkipKind::Deleted),
+            BucketKind::Skipped(SkipKind::Purged),
+            BucketKind::Ambiguous,
+            BucketKind::Broken,
+            BucketKind::Unknown,
+        ] {
+            round_trips(&kind);
+        }
+        let read = |json: &str| serde_json::from_str::<BucketKind>(json).unwrap();
+        assert_eq!(read("\"different_file\""), BucketKind::SameTrack);
+        assert_eq!(read("\"not_in_library\""), BucketKind::New);
+        assert_eq!(
+            serde_json::to_string(&BucketKind::SameTrack).unwrap(),
+            "\"same_track\""
+        );
+        for newer in [
+            "\"teleported\"",
+            r#"{"teleported":{"x":1}}"#,
+            r#"{"skipped":"teleported"}"#,
+        ] {
+            assert_eq!(read(newer), BucketKind::Unknown, "{newer}");
         }
     }
 

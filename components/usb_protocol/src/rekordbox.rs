@@ -24,6 +24,7 @@
 //! readers of other languages (the console) test against the same files.
 
 use chrono::NaiveDate;
+pub use rekordbox_import_report::BucketKind;
 use rekordbox_import_report::{
     Change, Kinds, MissingReason, PlaylistId, Section, SkipKind, TrackRef,
 };
@@ -51,20 +52,6 @@ impl PlanKind {
 
 /// The most rows an answer to `PlanPage` holds: a `limit` above it is clamped to it.
 pub const MAX_PAGE: usize = 500;
-
-/// How the tracks of a stick relate to the node's library, for [`PlanSection::Bucket`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BucketKind {
-    /// The node has the file.
-    SameFile,
-    /// Not the node's file, but matched by metadata to another file of the library.
-    DifferentFile,
-    /// New by hash, and nothing matched by metadata.
-    NotInLibrary,
-    /// Deleted or purged on the node: neither matched nor uploaded.
-    Skipped(SkipKind),
-}
 
 /// The part of a rekordbox plan a page is of, and the order of its rows.
 ///
@@ -170,14 +157,51 @@ pub enum PlanRows {
 }
 
 /// The tracks of the stick by how they relate to the library.
+///
+/// Built from the buckets themselves ([`BucketCounts::of`]), one tally per [`BucketKind`]. The
+/// counts a version did not have read as zero.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BucketCounts {
     pub total: usize,
     pub same_file: usize,
+    /// Matched by metadata only ([`BucketKind::SameTrack`]).
     pub different_file: usize,
     pub deleted: usize,
     pub purged: usize,
+    /// New: their audio comes along ([`BucketKind::New`]).
     pub not_in_library: usize,
+    pub same_audio: usize,
+    /// Purged tracks whose own file is on the stick.
+    pub restore: usize,
+    pub ambiguous: usize,
+    pub broken: usize,
+    /// Buckets of a newer node.
+    pub unknown: usize,
+}
+
+impl BucketCounts {
+    /// The tally of `kinds`, one per track.
+    pub fn of(kinds: impl IntoIterator<Item = BucketKind>) -> Self {
+        let mut counts = Self::default();
+        for kind in kinds {
+            counts.total += 1;
+            let slot = match kind {
+                BucketKind::SameFile => &mut counts.same_file,
+                BucketKind::SameAudio => &mut counts.same_audio,
+                BucketKind::SameTrack => &mut counts.different_file,
+                BucketKind::New => &mut counts.not_in_library,
+                BucketKind::Restore => &mut counts.restore,
+                BucketKind::Skipped(SkipKind::Deleted) => &mut counts.deleted,
+                BucketKind::Skipped(SkipKind::Purged) => &mut counts.purged,
+                BucketKind::Ambiguous => &mut counts.ambiguous,
+                BucketKind::Broken => &mut counts.broken,
+                BucketKind::Unknown => &mut counts.unknown,
+            };
+            *slot += 1;
+        }
+        counts
+    }
 }
 
 /// How many changes there are of one section: what a page of [`PlanSection::Changes`] of it
@@ -206,4 +230,42 @@ pub struct RekordboxPlanSummary {
     pub bytes_not_in_library: u64,
     /// Audio on the stick that the pdb does not list.
     pub unlisted_audio: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_tally_every_kind_once() {
+        let kinds = [
+            BucketKind::SameFile,
+            BucketKind::SameFile,
+            BucketKind::SameAudio,
+            BucketKind::SameTrack,
+            BucketKind::New,
+            BucketKind::Restore,
+            BucketKind::Skipped(SkipKind::Deleted),
+            BucketKind::Skipped(SkipKind::Purged),
+            BucketKind::Ambiguous,
+            BucketKind::Broken,
+            BucketKind::Unknown,
+        ];
+        assert_eq!(
+            BucketCounts::of(kinds),
+            BucketCounts {
+                total: 11,
+                same_file: 2,
+                different_file: 1,
+                deleted: 1,
+                purged: 1,
+                not_in_library: 1,
+                same_audio: 1,
+                restore: 1,
+                ambiguous: 1,
+                broken: 1,
+                unknown: 1,
+            }
+        );
+    }
 }
