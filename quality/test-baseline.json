@@ -364,6 +364,10 @@
       "tests": 74,
       "line_coverage_pct": 97.92
     },
+    "stick-files": {
+      "tests": 16,
+      "line_coverage_pct": 99.56
+    },
     "storage_primitives": {
       "tests": 29,
       "line_coverage_pct": 93.45
