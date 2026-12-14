@@ -177,6 +177,10 @@ mdma rekordbox import --only-playlist my-set /Volumes/MYSTICK
 mdma rekordbox export --playlist my-set
 mdma search --artist CBL | mdma rekordbox export -
 
+# Convert lossless sources to AIFF; MP3 and other lossy files stay as they are
+# (--lossy-format converts those too; --format converts everything, with a warning per lossy file)
+mdma rekordbox export --playlist my-set --lossless-format aiff
+
 # Hand the tracks without a beat grid to rekordbox for key and grid analysis, 20 GB at a time
 # (no playlists are written; the batch is oldest added first; the rest is reported)
 mdma rekordbox export --unanalysed --max-size 20G
