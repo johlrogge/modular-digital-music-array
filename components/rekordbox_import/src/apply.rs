@@ -57,18 +57,29 @@ pub fn playlist_lines(
         .collect()
 }
 
-/// Apply the stick like any collection, and say what the resolution decided. The stick has
-/// no exchange state: energy is merged against fresh bases (every base 0 stars) that are
-/// never loaded or saved (ADR-057 decision 6). The facts are written as the stick source
-/// of `writer_version`. `origin` (the stick's) names it in the `# missing:` lines of playlists.
+/// What the plan of a stick ([`plan_resolved`]) covers: the selection, and the `--report` file
+/// to write. A plan writes nothing, so there is no dry-run switch: a real stick run is the
+/// per-track job ([`crate::job`]), the one real-run path of a stick.
+#[derive(Debug, Clone, Default)]
+pub struct PlanOptions {
+    pub report: Option<std::path::PathBuf>,
+    pub selection: data::Selection,
+}
+
+/// The plan of a stick (its dry run): the stick applied like any collection with nothing
+/// written, saying what the resolution decided. The playlists the selection chooses are
+/// planned unless the playlists kind is off.
 ///
-/// BPM, key and beat grid are always applied: rekordbox is the master for them on a stick
-/// (ADR-057). Cues, energy, metadata and playlists follow `options.selection.kinds`.
+/// The stick has no exchange state: energy is merged against fresh bases (every base 0 stars)
+/// (ADR-057 decision 6). The facts are planned as the stick source of `writer_version`.
+/// `origin` (the stick's) names it in the `# missing:` lines of playlists. BPM, key and beat
+/// grid are always applied: rekordbox is the master for them on a stick (ADR-057). Cues,
+/// energy, metadata and playlists follow `options.selection.kinds`.
 #[allow(clippy::too_many_arguments)]
-pub fn apply_resolved(
+pub fn plan_resolved(
     playlists: &[rekordbox_xml::RekordboxPlaylist],
     resolution: &stick::Resolution<'_>,
-    options: ImportOptions,
+    options: PlanOptions,
     writer_version: &str,
     origin: Origin,
     library: &mdma_client::LibraryBackend,
@@ -76,7 +87,15 @@ pub fn apply_resolved(
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> Result<(), ImportError> {
-    let energy = Some(EnergySync::new(Bases::unrecorded(), options.dry_run));
+    let PlanOptions { report, selection } = options;
+    let options = ImportOptions {
+        playlist: None,
+        all_playlists: selection.kinds.playlists,
+        report,
+        dry_run: true,
+        selection,
+    };
+    let energy = Some(EnergySync::new(Bases::unrecorded(), true));
     // The bases it gives back are dropped, not kept: nothing is remembered of a stick.
     let mut run = import_collection(
         Collection {
@@ -1799,15 +1818,15 @@ mod enrich_tests {
         }
     }
 
-    /// Import the stick of `stick_and_states()` with `--enrich`; what went to stdout and stderr.
-    fn import_stick_into(lib: &FakeLibrary, dry_run: bool) -> (String, String) {
+    /// The plan of the stick of `stick_and_states()`: what went to stdout and stderr.
+    fn plan_stick_of(lib: &FakeLibrary) -> (String, String) {
         let (stick, states) = stick_and_states();
         let resolution = resolve(&stick.tracks, &states, ladder);
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        apply_resolved(
+        plan_resolved(
             &stick.playlists,
             &resolution,
-            options(dry_run),
+            PlanOptions::default(),
             env!("CARGO_PKG_VERSION"),
             stick_origin(),
             &lib.backend,
@@ -1815,11 +1834,17 @@ mod enrich_tests {
             &mut out,
             &mut err,
         )
-        .expect("the import");
+        .expect("the plan");
         (
             String::from_utf8(out).expect("utf-8"),
             String::from_utf8(err).expect("utf-8"),
         )
+    }
+
+    /// A real run of the stick of `stick_and_states()`: the job, in memory.
+    fn run_stick_of(lib: &FakeLibrary) -> crate::test_support::StickRun {
+        let (stick, states) = stick_and_states();
+        crate::test_support::run_stick(lib, &stick, &states, ladder, data::Selection::default())
     }
 
     /// The library tracks a fact was written to, by hash.
@@ -1834,9 +1859,9 @@ mod enrich_tests {
     }
 
     #[test]
-    fn a_stick_import_writes_to_the_matched_tracks_only_as_the_rekordbox_source() {
+    fn a_stick_run_writes_to_the_tracks_the_library_has_only_as_the_rekordbox_source() {
         let lib = FakeLibrary::new();
-        let (out, err) = import_stick_into(&lib, false);
+        let run = run_stick_of(&lib);
 
         // The same file and the other file get facts; the skipped and the unmatched get none.
         assert_eq!(
@@ -1844,9 +1869,20 @@ mod enrich_tests {
             [hash(), hash_b()]
                 .iter()
                 .map(|h| h.as_str().to_owned())
-                .collect()
+                .collect(),
+            "{}\n{}",
+            run.out,
+            run.err
         );
         assert!(all_from(&lib, &rekordbox_source("any")));
+        assert_eq!(run.summary.counts.applied, 2);
+    }
+
+    #[test]
+    fn the_plan_of_a_stick_says_its_buckets() {
+        let lib = FakeLibrary::new();
+        let (out, err) = plan_stick_of(&lib);
+        assert_eq!(lib.write_count(), 0, "a plan writes nothing");
 
         // The buckets are said, each with the tier or the reason.
         for line in [
@@ -1872,9 +1908,9 @@ mod enrich_tests {
     }
 
     #[test]
-    fn a_stick_import_carries_every_fact_of_the_stick() {
+    fn a_stick_run_carries_every_fact_of_the_stick() {
         let lib = FakeLibrary::new();
-        import_stick_into(&lib, false);
+        run_stick_of(&lib);
         let facts: Vec<MusicValue> = lib
             .writes()
             .iter()
@@ -1909,14 +1945,14 @@ mod enrich_tests {
     }
 
     #[test]
-    fn a_stick_dry_run_writes_nothing() {
+    fn the_plan_of_a_stick_writes_nothing_and_says_what_the_run_writes() {
         let lib = FakeLibrary::new();
-        let (out, _) = import_stick_into(&lib, true);
+        let (out, _) = plan_stick_of(&lib);
         assert_eq!(lib.write_count(), 0);
         assert!(out.contains("Enrich (dry run"), "{out}");
         // what it would do is what the real run does
         let real = FakeLibrary::new();
-        import_stick_into(&real, false);
+        run_stick_of(&real);
         // (energy has its own line, not the Enrich count: count the other writes)
         let not_energy = real
             .writes()
@@ -1933,11 +1969,11 @@ mod enrich_tests {
     }
 
     #[test]
-    fn a_second_stick_import_writes_nothing() {
+    fn a_second_stick_run_writes_nothing() {
         let lib = FakeLibrary::new();
-        import_stick_into(&lib, false);
+        run_stick_of(&lib);
         let written = lib.write_count();
-        let (out, _) = import_stick_into(&lib, false);
+        let out = run_stick_of(&lib).out;
         assert_eq!(lib.write_count(), written, "{out}");
         assert!(out.contains("Enrich (0 fact(s) written):"), "{out}");
         assert!(out.contains("Energy: applied 0, cleared 0, kept local 0 (conflict)"));
@@ -2017,35 +2053,19 @@ mod enrich_tests {
         .expect("a track for the stick");
         let stick = stick_of(vec![mapped.track]);
         let states = HashMap::from([(path_of("Roundtrip"), same_file())]);
-        let resolution = resolve(&stick.tracks, &states, ladder);
-        assert_eq!(resolution.results.len(), 1, "the one track is matched");
 
         let kinds = data::Kinds::default();
         assert!(kinds.metadata && kinds.cues && kinds.energy && kinds.playlists);
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        apply_resolved(
-            &stick.playlists,
-            &resolution,
-            options(false),
-            env!("CARGO_PKG_VERSION"),
-            stick_origin(),
-            &lib.backend,
-            &mut no_progress,
-            &mut out,
-            &mut err,
-        )
-        .expect("the import");
-        assert_eq!(
-            lib.write_count(),
-            0,
-            "{}\n{}",
-            String::from_utf8_lossy(&out),
-            String::from_utf8_lossy(&err)
+        let run = crate::test_support::run_stick(
+            &lib,
+            &stick,
+            &states,
+            ladder,
+            data::Selection::default(),
         );
-        assert!(
-            String::from_utf8_lossy(&out).contains("Metadata"),
-            "the metadata kind ran"
-        );
+        assert_eq!(run.summary.counts.applied, 1);
+        assert_eq!(lib.write_count(), 0, "{}\n{}", run.out, run.err);
+        assert!(run.out.contains("Metadata"), "the metadata kind ran");
     }
 
     /// The same, one field stated differently on the stick: exactly that tag is written.
@@ -2076,19 +2096,7 @@ mod enrich_tests {
         mapped.track.label = "Other Label".to_string();
         let stick = stick_of(vec![mapped.track]);
         let states = HashMap::from([(path_of("Roundtrip"), same_file())]);
-        let resolution = resolve(&stick.tracks, &states, ladder);
-        apply_resolved(
-            &stick.playlists,
-            &resolution,
-            options(false),
-            env!("CARGO_PKG_VERSION"),
-            stick_origin(),
-            &lib.backend,
-            &mut no_progress,
-            &mut Vec::new(),
-            &mut Vec::new(),
-        )
-        .expect("the import");
+        crate::test_support::run_stick(&lib, &stick, &states, ladder, data::Selection::default());
         let writes = lib.writes();
         assert_eq!(writes.len(), 1, "{writes:?}");
         assert!(matches!(
@@ -2161,7 +2169,7 @@ mod enrich_tests {
             )
             .unwrap();
         for _ in 0..2 {
-            let (out, err) = import_stick_into(&lib, false);
+            let crate::test_support::StickRun { out, err, .. } = run_stick_of(&lib);
             assert!(out.contains("kept local 1 (conflict)"), "{out}");
             assert!(err.contains("Energy conflicts (kept MDMA):"), "{err}");
         }
@@ -2320,10 +2328,10 @@ mod enrich_tests {
         let resolution = resolve(&stick.tracks, &states, ladder).with_warnings_of(&stick);
         assert_eq!(resolution.warnings().len(), 1);
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        apply_resolved(
+        plan_resolved(
             &stick.playlists,
             &resolution,
-            options(true),
+            PlanOptions::default(),
             env!("CARGO_PKG_VERSION"),
             stick_origin(),
             &lib.backend,
@@ -2864,31 +2872,22 @@ mod enrich_tests {
     fn a_stick_always_applies_bpm_key_and_grid_whatever_else_is_off() {
         let lib = FakeLibrary::new();
         let (stick, states) = stick_and_states();
-        let resolution = resolve(&stick.tracks, &states, ladder);
-        apply_resolved(
-            &stick.playlists,
-            &resolution,
-            ImportOptions {
-                selection: data::Selection {
-                    kinds: data::Kinds {
-                        playlists: false,
-                        cues: false,
-                        energy: false,
-                        metadata: false,
-                        audio: false,
-                    },
-                    ..data::Selection::default()
+        crate::test_support::run_stick(
+            &lib,
+            &stick,
+            &states,
+            ladder,
+            data::Selection {
+                kinds: data::Kinds {
+                    playlists: false,
+                    cues: false,
+                    energy: false,
+                    metadata: false,
+                    audio: false,
                 },
-                ..options(false)
+                ..data::Selection::default()
             },
-            env!("CARGO_PKG_VERSION"),
-            stick_origin(),
-            &lib.backend,
-            &mut no_progress,
-            &mut Vec::new(),
-            &mut Vec::new(),
-        )
-        .expect("the import");
+        );
         // Two matched tracks (the same file and the other file), one of each fact.
         for wanted in [
             (|v: &MusicValue| matches!(v, MusicValue::Bpm(_))) as fn(&MusicValue) -> bool,

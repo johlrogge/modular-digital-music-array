@@ -12,6 +12,7 @@ use crate::import_view::{
     follow, import_command, status_lines, stopping, with_stdout, Clock, Followed, ImportCommand,
     Output, Sleeper,
 };
+use crate::interrupt::Pace;
 use crate::library::Yes;
 use crate::output::library_error;
 use crate::recording_bin::{self, DeleteRefArg, PurgeRefArg, RestoreRefArg};
@@ -27,8 +28,7 @@ use mdma_client::{LibraryBackend, SourceClient, SourceName};
 use recordings_protocol::{DeviceRef, ImportStatus, RecordingsRequest, TakeName};
 use recordings_view::{short_id, RecordingRow};
 use source_protocol::Capability;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Record a live input on the node
 ///
@@ -220,76 +220,6 @@ pub(crate) fn ask_import(
     request: RecordingsRequest,
 ) -> Result<ImportStatus> {
     expect::import_status(recordings_call(source, name, request)?)
-}
-
-/// Set by SIGINT: the user lets go of the import.
-static INTERRUPTED: AtomicBool = AtomicBool::new(false);
-
-extern "C" fn on_interrupt(_: libc::c_int) {
-    INTERRUPTED.store(true, Ordering::SeqCst);
-}
-
-/// The machine's clock and sleep, and Ctrl-C: waiting is done in short naps so that the
-/// interrupt is noticed at once, and the import (on the node) goes on without us. An export
-/// takes the interrupt as its cue to stop its render.
-#[derive(Clone, Copy)]
-pub(crate) struct Pace {
-    started: Instant,
-}
-
-impl Pace {
-    /// Starts the clock, and makes Ctrl-C let go of the command instead of ending it without a
-    /// word.
-    pub(crate) fn new() -> Self {
-        Self::arm_interrupt();
-        Self {
-            started: Instant::now(),
-        }
-    }
-
-    /// Make Ctrl-C set the flag [`Sleeper::sleep`] looks at, instead of ending the command.
-    pub(crate) fn arm_interrupt() {
-        // SAFETY: the handler only stores to an atomic, which is async-signal-safe.
-        unsafe {
-            libc::signal(
-                libc::SIGINT,
-                on_interrupt as *const () as libc::sighandler_t,
-            );
-        }
-    }
-
-    /// Give Ctrl-C its default effect again, which ends the command at once. For work that never
-    /// looks at the flag, such as a download, whose partial file is the state to resume from.
-    pub(crate) fn release_interrupt() {
-        // SAFETY: restoring the default disposition of a signal has no preconditions.
-        unsafe {
-            libc::signal(libc::SIGINT, libc::SIG_DFL);
-        }
-    }
-}
-
-impl Clock for Pace {
-    fn now(&self) -> Duration {
-        self.started.elapsed()
-    }
-}
-
-impl Sleeper for Pace {
-    fn sleep(&mut self, interval: Duration) -> bool {
-        const NAP: Duration = Duration::from_millis(100);
-        let until = Instant::now() + interval;
-        while Instant::now() < until {
-            if INTERRUPTED.load(Ordering::SeqCst) {
-                return false;
-            }
-            std::thread::sleep(NAP);
-        }
-        !INTERRUPTED.load(Ordering::SeqCst)
-    }
-
-    fn acknowledge(&mut self) {
-        INTERRUPTED.store(false, Ordering::SeqCst);
-    }
 }
 
 /// The hints for an import the node reports on: to run it again is to import what it is of (the

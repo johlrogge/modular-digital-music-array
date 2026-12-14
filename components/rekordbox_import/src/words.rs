@@ -791,8 +791,141 @@ pub fn retrying(subject: &str, attempt: u32, cause: &crate::job::RetryCause) -> 
             format!("hash mismatch, read {read} of {of}")
         }
         RetryCause::Conversion(error) => format!("converting: {error}"),
+        RetryCause::NoSpace => "the node is out of space".to_string(),
     };
     format!("{subject}: retrying (attempt {attempt}: {cause})")
+}
+
+// ── the job ─────────────────────────────────────────────────────────────────────────────
+
+/// The subject of a job's status line: a track by its name, a playlist as such.
+fn subject_name(subject: &crate::job::Subject) -> String {
+    match subject {
+        crate::job::Subject::Track(track) => track.who.clone(),
+        crate::job::Subject::Playlist(name) => format!("playlist {name}"),
+    }
+}
+
+/// How far the job is, one line: `12/40 tracks: 2 identifying, 1 sending, 3 converting,
+/// 10 applied, 1 broken, 2 left out; audio 12 MB of 45 MB`. A stage with nothing in it is
+/// not named; the audio only once some is to be sent.
+pub fn job_counts(counts: &crate::job::Counts) -> String {
+    let left_out = counts.left_out;
+    let left_out = left_out.deleted + left_out.purged + left_out.ambiguous + left_out.audio_off;
+    let settled = counts.applied + counts.broken + left_out;
+    let stages: Vec<String> = [
+        (counts.identifying, "identifying"),
+        (counts.sending, "sending"),
+        (counts.converting, "converting"),
+        (counts.applied, "applied"),
+        (counts.broken, "broken"),
+        (left_out, "left out"),
+    ]
+    .into_iter()
+    .filter(|(n, _)| *n > 0)
+    .map(|(n, stage)| format!("{n} {stage}"))
+    .collect();
+    let mut line = format!("{settled}/{} tracks", counts.total);
+    if !stages.is_empty() {
+        line.push_str(": ");
+        line.push_str(&stages.join(", "));
+    }
+    if counts.bytes_total > 0 {
+        line.push_str(&format!(
+            "; audio {} of {}",
+            storage_primitives::ByteSize::new(counts.bytes_sent),
+            storage_primitives::ByteSize::new(counts.bytes_total)
+        ));
+    }
+    line
+}
+
+/// The line that stays for an event of the job; none for [`crate::job::Event::Counts`], which
+/// a host shows as its live line ([`job_counts`]). `origin` words a file it has no track for.
+pub fn job_event(event: &crate::job::Event, origin: &crate::Origin) -> Option<String> {
+    use crate::job::Event;
+    Some(match event {
+        Event::Counts(_) => return None,
+        Event::Retrying {
+            subject,
+            attempt,
+            cause,
+        } => retrying(&subject_name(subject), *attempt, cause),
+        Event::Broken { track, reason } => format!(
+            "{}: broken ({})",
+            track.who,
+            missing_reason(reason, origin.absent_reason())
+        ),
+        Event::AllSent => {
+            "All audio is sent: the stick may be removed; conversions and facts go on".to_string()
+        }
+        Event::PlaylistWritten { name, missing: 0 } => format!("Playlist {name} written"),
+        Event::PlaylistWritten { name, missing } => {
+            format!("Playlist {name} written ({missing} missing)")
+        }
+        Event::PlaylistFailed { name, error } => format!("Playlist {name} not written: {error}"),
+    })
+}
+
+/// The job's own lines after its report: how the tracks settled and the audio that was sent
+/// (`out`), the tracks that broke with their reason and, for a cancelled run, what running it
+/// again does (`err`). `origin` words a file it has no track for.
+pub fn job_summary(summary: &crate::job::Summary, origin: &crate::Origin) -> Lines {
+    let counts = &summary.counts;
+    let left_out = counts.left_out;
+    let mut settled = vec![
+        format!("{} applied", counts.applied),
+        format!("{} broken", counts.broken),
+    ];
+    for (n, what) in [
+        (left_out.ambiguous, "ambiguous"),
+        (left_out.deleted, "deleted on the node"),
+        (left_out.purged, "purged on the node"),
+        (left_out.audio_off, "not brought in (audio off)"),
+    ] {
+        if n > 0 {
+            settled.push(format!("{n} {what}"));
+        }
+    }
+    let mut lines = Lines::default();
+    lines.out.push(format!(
+        "Tracks: {} of {} ({})",
+        counts.applied,
+        counts.total,
+        settled.join(", ")
+    ));
+    if counts.bytes_total > 0 {
+        lines.out.push(format!(
+            "Audio: {} of {} sent",
+            storage_primitives::ByteSize::new(counts.bytes_sent),
+            storage_primitives::ByteSize::new(counts.bytes_total)
+        ));
+    }
+    if !summary.broken.is_empty() {
+        lines.err.push(String::new());
+        lines
+            .err
+            .push("Broken tracks (not imported this run):".to_string());
+        for (track, reason) in &summary.broken {
+            lines.err.push(format!(
+                "  {} ({})",
+                track.who,
+                missing_reason(reason, origin.absent_reason())
+            ));
+        }
+    }
+    if summary.cancelled {
+        let mut line = "Cancelled".to_string();
+        if counts.converting > 0 {
+            line.push_str(&format!(
+                ": {} tracks wait for a conversion the node goes on with",
+                counts.converting
+            ));
+        }
+        line.push_str("; run the import again to finish it");
+        lines.err.push(line);
+    }
+    lines
 }
 
 #[cfg(test)]
@@ -809,6 +942,161 @@ mod tests {
             rekordbox_id: 1,
             location: "/music/a.mp3".into(),
         }
+    }
+
+    // ── the job ──────────────────────────────────────────────────────────────────────
+
+    use crate::job::{Counts, Event, LeftOut, RetryCause, Subject, Summary};
+
+    #[test]
+    fn the_counts_of_a_job_name_the_stages_with_tracks_in_them() {
+        let counts = Counts {
+            total: 40,
+            identifying: 2,
+            sending: 1,
+            converting: 3,
+            applied: 10,
+            broken: 1,
+            left_out: LeftOut {
+                deleted: 1,
+                ambiguous: 1,
+                ..LeftOut::default()
+            },
+            bytes_total: 45_600_000,
+            bytes_sent: 12_300_000,
+        };
+        assert_eq!(
+            job_counts(&counts),
+            "13/40 tracks: 2 identifying, 1 sending, 3 converting, 10 applied, 1 broken, \
+             2 left out; audio 12 MB of 45 MB"
+        );
+        assert_eq!(
+            job_counts(&Counts {
+                total: 3,
+                identifying: 3,
+                ..Counts::default()
+            }),
+            "0/3 tracks: 3 identifying"
+        );
+    }
+
+    #[test]
+    fn each_event_of_a_job_but_its_counts_is_a_line() {
+        let stick = crate::Origin::Stick { label: "DJ".into() };
+        assert_eq!(job_event(&Event::Counts(Counts::default()), &stick), None);
+        let said = |event| job_event(&event, &stick).unwrap();
+        assert_eq!(
+            said(Event::Retrying {
+                subject: Subject::Track(track("A - B")),
+                attempt: 2,
+                cause: RetryCause::Io("connection reset".into()),
+            }),
+            "A - B: retrying (attempt 2: connection reset)"
+        );
+        assert_eq!(
+            said(Event::Retrying {
+                subject: Subject::Playlist("Friday".into()),
+                attempt: 1,
+                cause: RetryCause::Io("unreachable".into()),
+            }),
+            "playlist Friday: retrying (attempt 1: unreachable)"
+        );
+        assert_eq!(
+            said(Event::Broken {
+                track: track("A - B"),
+                reason: MissingReason::Absent,
+            }),
+            "A - B: broken (file not on stick)"
+        );
+        assert_eq!(
+            said(Event::PlaylistWritten {
+                name: "Friday".into(),
+                missing: 0
+            }),
+            "Playlist Friday written"
+        );
+        assert_eq!(
+            said(Event::PlaylistWritten {
+                name: "Friday".into(),
+                missing: 2
+            }),
+            "Playlist Friday written (2 missing)"
+        );
+        assert_eq!(
+            said(Event::PlaylistFailed {
+                name: "Friday".into(),
+                error: "refused".into()
+            }),
+            "Playlist Friday not written: refused"
+        );
+        assert!(said(Event::AllSent).contains("the stick may be removed"));
+        assert_eq!(
+            said(Event::Retrying {
+                subject: Subject::Track(track("A - B")),
+                attempt: 3,
+                cause: RetryCause::NoSpace,
+            }),
+            "A - B: retrying (attempt 3: the node is out of space)"
+        );
+    }
+
+    fn summary(counts: Counts) -> Summary {
+        Summary {
+            counts,
+            cancelled: false,
+            broken: vec![],
+            entries: Default::default(),
+            report: Default::default(),
+            playlists: Default::default(),
+        }
+    }
+
+    #[test]
+    fn the_summary_of_a_job_says_how_its_tracks_settled_and_which_broke() {
+        let mut done = summary(Counts {
+            total: 5,
+            applied: 3,
+            broken: 1,
+            left_out: LeftOut {
+                audio_off: 1,
+                ..LeftOut::default()
+            },
+            bytes_total: 2_000_000,
+            bytes_sent: 2_000_000,
+            ..Counts::default()
+        });
+        done.broken = vec![(track("A - B"), MissingReason::Unreadable)];
+        let stick = crate::Origin::Stick { label: "DJ".into() };
+        let lines = job_summary(&done, &stick);
+        assert_eq!(
+            lines.out,
+            [
+                "Tracks: 3 of 5 (3 applied, 1 broken, 1 not brought in (audio off))",
+                "Audio: 2 MB of 2 MB sent"
+            ]
+        );
+        assert_eq!(
+            lines.err,
+            [
+                "",
+                "Broken tracks (not imported this run):",
+                "  A - B (unreadable)"
+            ]
+        );
+
+        let mut cancelled = summary(Counts {
+            total: 2,
+            converting: 2,
+            ..Counts::default()
+        });
+        cancelled.cancelled = true;
+        assert_eq!(
+            job_summary(&cancelled, &stick).err,
+            [
+                "Cancelled: 2 tracks wait for a conversion the node goes on with; \
+              run the import again to finish it"
+            ]
+        );
     }
 
     #[test]

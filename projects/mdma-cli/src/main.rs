@@ -48,6 +48,7 @@ mod import_view;
 /// Inbox management commands
 #[hicli::group]
 mod inbox;
+mod interrupt;
 /// Library maintenance commands
 #[hicli::group]
 mod library;

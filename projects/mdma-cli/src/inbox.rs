@@ -83,8 +83,16 @@ enum Progress<'a> {
     Unknown,
 }
 
+/// The conversion the worker holds for the inbox file `path`, if it holds one.
+pub(crate) fn conversion_at<'a>(
+    conversions: &'a [InboxConversion],
+    path: &InboxPath,
+) -> Option<&'a InboxConversion> {
+    conversions.iter().find(|c| c.path == *path)
+}
+
 fn progress<'a>(conversions: &'a [InboxConversion], file: &InboxPath) -> Progress<'a> {
-    match conversions.iter().find(|c| c.path == *file) {
+    match conversion_at(conversions, file) {
         Some(InboxConversion {
             state: state @ (ConversionState::Done { .. } | ConversionState::Failed { .. }),
             ..

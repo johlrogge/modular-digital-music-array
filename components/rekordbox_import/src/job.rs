@@ -4,8 +4,7 @@
 //! settled.
 //!
 //! **Dry run and real run.** A dry run is the plan of `import_collection` (nothing is written,
-//! nothing sent). Every real stick run goes through this job; once the hosts use it
-//! (S10 node, S11 CLI) `apply_resolved` is the dry run only.
+//! nothing sent): [`crate::plan_resolved`]. Every real stick run goes through this job.
 //!
 //! The job is host-independent. The node (`mdma-usb`) and the CLI each hand it [`Ports`]:
 //! closures that identify a file, send it, poll its conversion, apply a library track's facts
@@ -46,11 +45,12 @@ use library_ipc_client::ContentHash;
 use library_scan::Hashes;
 use playlist_import::SanitizedPlaylistName;
 use rekordbox_import_report::{
-    MissingReason, PlaylistChange, PlaylistReport, PlaylistTally, Selection, SkippedPlaylist,
-    TrackRef, Warning, WarningKind,
+    Change, ChangeAction, ImportReport, MatchCounts, MissingReason, PlaylistChange, PlaylistReport,
+    PlaylistTally, Problem, Selection, SkippedPlaylist, TrackRef, Warning, WarningKind,
 };
-use rekordbox_xml::RekordboxPlaylist;
+use rekordbox_xml::{RekordboxPlaylist, RekordboxTrack};
 
+use crate::energy::EnergyReport;
 use crate::enrich::EnrichReport;
 use crate::ladder::{copy_set, Bucket, Judged};
 use crate::report::{self, plan_playlists, Entries, Entry, PlannedPlaylist};
@@ -111,6 +111,9 @@ pub enum SendError {
     Failed(Failure),
     /// The bytes read from the stick do not hash to the plan's hash (a bad read, perhaps).
     Mismatch,
+    /// The node has no room for it. No fault of the file's: tried again with the backoff, never
+    /// broken, until there is room or the user cancels (ADR-057; `mdma upload` stops instead).
+    NoSpace,
 }
 
 /// The host's name for a file it handed to the library (the node: its inbox path).
@@ -250,6 +253,8 @@ pub enum RetryCause {
     HashMismatch { read: u32, of: u32 },
     /// The library retries the conversion: its own words.
     Conversion(String),
+    /// The node is out of space.
+    NoSpace,
 }
 
 /// What the job tells its host as it goes; the host words it (`words::retrying` for retries).
@@ -292,6 +297,96 @@ pub struct Summary {
     pub report: EnrichReport,
     /// The playlists written, their tally, what did not resolve, and what was not written.
     pub playlists: PlaylistReport,
+}
+
+impl Summary {
+    /// What the run did as the report every import prints (`words::render`), with the
+    /// energy merge's own report (`EnergySync::finish`, none when the energy kind was off).
+    /// `collection` is the stick's tracks: the ones the summary names are looked up in it.
+    ///
+    /// A track that was applied is matched; one several library tracks match is ambiguous; one
+    /// whose new audio did not come along (the audio kind off) is unmatched. The tracks that
+    /// broke are the job's own lines ([`crate::words::job_summary`]).
+    pub fn import_report(
+        &self,
+        collection: &[&RekordboxTrack],
+        energy: Option<EnergyReport>,
+    ) -> ImportReport {
+        let by_id: HashMap<u32, &RekordboxTrack> =
+            collection.iter().map(|t| (t.track_id, *t)).collect();
+        let broken: HashSet<u32> = self.broken.iter().map(|(t, _)| t.rekordbox_id).collect();
+        // In collection order, so the lists read as the stick does.
+        let mut problems = Vec::new();
+        let mut variable_tempos = 0;
+        for track in collection {
+            let id = track.track_id;
+            match self.entries.get(&id) {
+                Some(Entry::Track(_)) => {
+                    variable_tempos += usize::from(report::variable_deviation(track).is_some());
+                }
+                Some(Entry::Ambiguous { candidates, .. }) => problems.push(Problem::Ambiguous {
+                    track: report::track_ref(track),
+                    candidates: candidates.iter().map(|c| c.as_str().to_string()).collect(),
+                }),
+                Some(Entry::Missing {
+                    reason: MissingReason::NotInLibrary,
+                    ..
+                }) if !broken.contains(&id) => problems.push(Problem::Unmatched {
+                    track: report::track_ref(track),
+                }),
+                Some(Entry::Missing { .. }) | None => {}
+            }
+        }
+        // A late grid conflict is listed once per library track.
+        let mut conflicted: HashSet<&str> = HashSet::new();
+        for change in &self.report.changes {
+            if let Change::Grid {
+                track,
+                entity,
+                action: ChangeAction::Conflict,
+                ..
+            } = change
+            {
+                if conflicted.insert(entity) {
+                    let track = by_id
+                        .get(&track.rekordbox_id)
+                        .map_or_else(|| track.clone(), |t| report::track_ref(t));
+                    problems.push(Problem::GridConflict { track });
+                }
+            }
+        }
+        let counts = &self.counts;
+        let matches = MatchCounts {
+            matched: counts.applied,
+            ambiguous: counts.left_out.ambiguous,
+            unmatched: counts.left_out.audio_off,
+            weak: 0,
+            shared: 0,
+            variable_tempos,
+            grid_conflicts: conflicted.len(),
+        };
+        let mut doc = ImportReport {
+            dry_run: false,
+            buckets: None,
+            matches,
+            problems,
+            tsv: None,
+            playlists: self.playlists.clone(),
+            facts: Some(self.report.facts),
+            changes: self.report.changes.clone(),
+            energy_conflicts: Vec::new(),
+            warnings: self.report.warnings.clone(),
+        };
+        if let Some(energy) = energy {
+            if let Some(facts) = &mut doc.facts {
+                facts.energy = energy.tally;
+            }
+            doc.changes.extend(energy.changes);
+            doc.warnings.extend(energy.warnings);
+            doc.energy_conflicts = energy.conflicts;
+        }
+        doc
+    }
 }
 
 /// What a job imports.
@@ -679,6 +774,7 @@ impl<'a, 'j> Runner<'a, 'j> {
                 Err(SendError::Failed(Failure::Transient(cause))) => {
                     (RetryCause::Io(cause), Some(backoff.wait()))
                 }
+                Err(SendError::NoSpace) => (RetryCause::NoSpace, Some(backoff.wait())),
                 Err(SendError::Mismatch) => {
                     mismatches += 1;
                     if mismatches >= MISMATCH_READS {
@@ -937,7 +1033,6 @@ mod tests {
     use pretty_assertions::assert_eq;
     use rekordbox_import_report::{ChangeAction, Kinds, Orphaned, PlaylistSelection};
     use rekordbox_xml::xml::TempoSet;
-    use rekordbox_xml::RekordboxTrack;
     use std::cell::RefCell;
     use std::collections::VecDeque;
 
@@ -1191,6 +1286,109 @@ mod tests {
     }
 
     #[test]
+    fn the_report_of_a_run_counts_applied_ambiguous_and_unmatched_and_lists_a_late_conflict() {
+        let rb = |id: u32| RekordboxTrack {
+            track_id: id,
+            name: format!("T{id}"),
+            ..RekordboxTrack::default()
+        };
+        let collection = [rb(1), rb(2), rb(3), rb(4)];
+        let collection: Vec<&RekordboxTrack> = collection.iter().collect();
+        let refs: Vec<TrackRef> = collection.iter().map(|t| report::track_ref(t)).collect();
+        let conflict = |id: u32| Change::Grid {
+            track: refs[id as usize - 1].clone(),
+            entity: entity('a').as_str().to_string(),
+            action: ChangeAction::Conflict,
+            old: None,
+            new: None,
+            via: None,
+            why: rekordbox_import_report::ChangeWhy::CopiesDisagree { copies: 2 },
+        };
+        let summary = Summary {
+            counts: Counts {
+                total: 4,
+                applied: 1,
+                broken: 1,
+                left_out: LeftOut {
+                    ambiguous: 1,
+                    audio_off: 1,
+                    ..LeftOut::default()
+                },
+                ..Counts::default()
+            },
+            cancelled: false,
+            broken: vec![(refs[3].clone(), MissingReason::NotInLibrary)],
+            entries: HashMap::from([
+                (1, Entry::Track(entity('a'))),
+                (
+                    2,
+                    Entry::Ambiguous {
+                        who: "T2".into(),
+                        candidates: vec![entity('b'), entity('c')],
+                    },
+                ),
+                (
+                    3,
+                    Entry::Missing {
+                        who: "T3".into(),
+                        reason: MissingReason::NotInLibrary,
+                    },
+                ),
+                // broken, though worded "not in library": not an unmatched track
+                (
+                    4,
+                    Entry::Missing {
+                        who: "T4".into(),
+                        reason: MissingReason::NotInLibrary,
+                    },
+                ),
+            ]),
+            report: EnrichReport {
+                changes: vec![conflict(1), conflict(1)],
+                ..EnrichReport::default()
+            },
+            playlists: PlaylistReport::default(),
+        };
+        let energy = EnergyReport {
+            tally: rekordbox_import_report::EnergyTally {
+                applied: 1,
+                ..Default::default()
+            },
+            ..EnergyReport::default()
+        };
+
+        let report = summary.import_report(&collection, Some(energy));
+
+        assert_eq!(
+            report.matches,
+            MatchCounts {
+                matched: 1,
+                ambiguous: 1,
+                unmatched: 1,
+                grid_conflicts: 1,
+                ..MatchCounts::default()
+            }
+        );
+        assert_eq!(
+            report.problems,
+            [
+                Problem::Ambiguous {
+                    track: refs[1].clone(),
+                    candidates: vec![entity('b').as_str().into(), entity('c').as_str().into()],
+                },
+                Problem::Unmatched {
+                    track: refs[2].clone()
+                },
+                Problem::GridConflict {
+                    track: refs[0].clone()
+                },
+            ]
+        );
+        assert_eq!(report.facts.unwrap().energy.applied, 1);
+        assert!(!report.dry_run);
+    }
+
+    #[test]
     fn the_backoff_doubles_from_two_seconds_to_sixty_and_stays() {
         let mut backoff = Backoff::new();
         let waits: Vec<Duration> = (0..8).map(|_| backoff.wait()).collect();
@@ -1234,6 +1432,23 @@ mod tests {
                 (2, RetryCause::Io("timeout".into()))
             ]
         );
+    }
+
+    #[test]
+    fn a_node_out_of_space_is_waited_for_never_broken() {
+        let (world, tracks, selection) = one_file();
+        world.send_script.borrow_mut().insert(
+            track(1).location,
+            VecDeque::from([SendError::NoSpace, SendError::NoSpace]),
+        );
+        let summary = world.run(&job!(selection, [], tracks), &never);
+        assert_eq!(*world.sleeps.borrow(), secs(&[2, 4]));
+        assert_eq!(world.log(), ["send 1", "apply b [1]"]);
+        assert_eq!(
+            world.retries(),
+            [(1, RetryCause::NoSpace), (2, RetryCause::NoSpace)]
+        );
+        assert_eq!(summary.counts.broken, 0);
     }
 
     #[test]
