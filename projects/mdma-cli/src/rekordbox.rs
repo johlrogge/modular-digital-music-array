@@ -19,16 +19,17 @@ use library_search::TrackQuery;
 use mdma_client::LibraryBackend;
 use music_facts::MusicValue;
 use playlist_import::{LibraryTrackLookup, SanitizedPlaylistName};
-use rekordbox_import::stick::{read_stick_root, resolve, StickRoot};
+use rekordbox_import::stick::{read_stick_files, resolve};
 use rekordbox_import::{
     apply_import, apply_resolved, match_tracks, with_metadata_matcher, Collection, EnergySync,
-    ImportInput, ImportOptions, Origin, Phase, Progress,
+    ImportError, ImportInput, ImportOptions, Origin, Phase, Progress,
 };
 use rekordbox_roundtrip::Stars;
 use rekordbox_xml::parse_xml;
 use rekordbox_xml::xml::TempoSet;
 use std::collections::HashSet;
 use std::io::Write;
+use stick_files::StickFiles;
 use storage_primitives::ByteSize;
 
 /// MDMA playlist to export; repeat for several (or give `-` instead to read hashes from stdin)
@@ -1086,19 +1087,22 @@ fn import_stick(root: &std::path::Path, options: ImportOptions, ctx: &Ctx) -> Re
     let library = ctx.node().library()?;
     let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
 
-    // The root is made canonical once: every file read below it must stay below it.
-    let root = StickRoot::open(root)?;
-    let stick = read_stick_root(&root)?;
+    // Every file is read through the stick's files: read-only, and confined to the stick.
+    let files = StickFiles::open(root).map_err(|error| ImportError::Read {
+        path: root.to_path_buf(),
+        error,
+    })?;
+    let stick = read_stick_files(&files)?;
     if stick.tracks.is_empty() {
         for line in rekordbox_import::words::stick_warning_lines(&stick) {
             writeln!(err, "{line}")?;
         }
-        writeln!(err, "No tracks found on {}", root.path().display())?;
+        writeln!(err, "No tracks found on {}", files.root().display())?;
         return Ok(());
     }
     let identified = rekordbox_stick::identify(
         &library,
-        &root,
+        &files,
         &stick.tracks,
         crate::upload_plan::default_cache_file(),
         &mut err,
@@ -1114,7 +1118,7 @@ fn import_stick(root: &std::path::Path, options: ImportOptions, ctx: &Ctx) -> Re
         options,
         env!("CARGO_PKG_VERSION"),
         Origin::Stick {
-            label: file_name_of(root.path()),
+            label: file_name_of(files.root()),
         },
         &library,
         &mut ProgressLine::new().reporter(),

@@ -1,0 +1,24 @@
+[package]
+name = "stick-files"
+version.workspace = true
+edition = "2021"
+authors = ["MDMA Development Team"]
+repository = "https://github.com/johlrogge/modular-digital-music-array"
+license = "MIT"
+
+# MDMA's file access to a mounted stick: read-only and confined to its root. One
+# implementation, selected by every profile (ADR-056 §2: the CLI ships from dev).
+[package.metadata.polylith]
+interface = "stick-files"
+
+[dependencies]
+thiserror = { workspace = true }
+tempfile = { workspace = true, optional = true }
+
+[features]
+# `StickFiles::with_files`: a stick in a folder that removes itself, for tests.
+test-support = ["dep:tempfile"]
+
+[dev-dependencies]
+pretty_assertions = { workspace = true }
+tempfile = { workspace = true }

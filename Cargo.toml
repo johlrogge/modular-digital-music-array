@@ -75,6 +75,7 @@ members = [
     "components/rpi_eeprom",
     "components/sequence_merge",
     "components/source_protocol",
+    "components/stick_files",
     "components/storage_primitives",
     "components/stream_source_protocol",
     "components/tag_vocabulary",
@@ -192,6 +193,7 @@ rpi-eeprom = { path = "components/rpi_eeprom" }
 sequence-merge = { path = "components/sequence_merge" }
 service = { path = "bases/service" }
 source-protocol = { path = "components/source_protocol" }
+stick-files = { path = "components/stick_files" }
 storage_primitives = { path = "components/storage_primitives" }
 stream-source-protocol = { path = "components/stream_source_protocol" }
 tag-vocabulary = { path = "components/tag_vocabulary" }
