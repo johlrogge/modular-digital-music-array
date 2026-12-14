@@ -454,6 +454,25 @@ mod tests {
     }
 
     #[test]
+    fn mute_changes_roundtrip_both_ways_and_name_no_deck() {
+        for muted in [true, false] {
+            let event = PlaybackEvent::MuteChanged { muted };
+            assert_eq!(event.deck(), None);
+            assert_eq!(event.topic(), TOPIC_MUTE);
+            let (_, decoded) = from_topic_message(&to_topic_message(&event)).unwrap();
+            assert_eq!(decoded, event);
+        }
+    }
+
+    #[test]
+    fn unknown_is_on_the_group_topic_and_names_no_deck() {
+        assert_eq!(PlaybackEvent::Unknown.topic(), TOPIC_PLAYBACK);
+        assert_eq!(PlaybackEvent::Unknown.deck(), None);
+        let bytes = to_topic_message(&PlaybackEvent::Unknown);
+        assert!(bytes.starts_with(TOPIC_PLAYBACK.as_bytes()));
+    }
+
+    #[test]
     fn an_event_of_a_newer_playback_decodes_as_unknown() {
         let event: PlaybackEvent =
             serde_json::from_str(r#"{"type":"SomethingNew","whatever":1}"#).unwrap();

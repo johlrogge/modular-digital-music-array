@@ -294,3 +294,77 @@ pub fn muted_of(data: ResponseData) -> Option<bool> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread::JoinHandle;
+
+    /// A node on an in-process address that answers one request with `response`;
+    /// the handle yields the request it got, as JSON.
+    fn node_answering(response: Response) -> (MediaClient, JoinHandle<String>) {
+        let address = nng_transport::unique_inproc("media-client");
+        let server = nng::Socket::new(nng::Protocol::Rep0).expect("server socket");
+        server.listen(&address).expect("listen");
+        let client = MediaClient::connect(&address).expect("connect");
+        let handle = std::thread::spawn(move || {
+            let request = server.recv().expect("request");
+            let request = String::from_utf8(request.to_vec()).expect("utf8 request");
+            let reply = serde_json::to_vec(&response).expect("serialize response");
+            server
+                .send(nng::Message::from(&reply[..]))
+                .map_err(|(_, e)| e)
+                .expect("reply");
+            request
+        });
+        (client, handle)
+    }
+
+    #[test]
+    fn set_mute_sends_the_mute_and_answers_the_nodes_mute() {
+        let (client, request) = node_answering(Response::Ok {
+            data: Some(ResponseData::Muted(Some(true))),
+        });
+        assert!(client.set_mute(true).unwrap());
+        assert_eq!(request.join().unwrap(), r#"{"set_mute":{"muted":true}}"#);
+    }
+
+    #[test]
+    fn set_mute_off_answers_false() {
+        let (client, request) = node_answering(Response::Ok {
+            data: Some(ResponseData::Muted(Some(false))),
+        });
+        assert!(!client.set_mute(false).unwrap());
+        assert_eq!(request.join().unwrap(), r#"{"set_mute":{"muted":false}}"#);
+    }
+
+    #[test]
+    fn set_mute_without_a_reported_mute_is_an_unexpected_answer() {
+        let (client, _request) = node_answering(Response::Ok {
+            data: Some(ResponseData::Muted(None)),
+        });
+        assert!(matches!(
+            client.set_mute(true),
+            Err(ClientError::Service(message)) if message == "Unexpected response data type"
+        ));
+    }
+
+    #[test]
+    fn set_mute_refused_is_an_error_with_the_nodes_message() {
+        let (client, _request) = node_answering(Response::Err {
+            message: "no output".to_string(),
+        });
+        assert!(matches!(
+            client.set_mute(true),
+            Err(ClientError::Refused(message)) if message == "no output"
+        ));
+    }
+
+    #[test]
+    fn muted_of_reads_only_a_muted_answer() {
+        assert_eq!(muted_of(ResponseData::Muted(Some(true))), Some(true));
+        assert_eq!(muted_of(ResponseData::Muted(Some(false))), Some(false));
+        assert_eq!(muted_of(ResponseData::Muted(None)), None);
+        assert_eq!(muted_of(ResponseData::Length(3)), None);
+    }
+}
