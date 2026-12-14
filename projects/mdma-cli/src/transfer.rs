@@ -747,7 +747,10 @@ fn parse_content_range(value: &str) -> Option<(u64, Option<u64>)> {
 /// 1. `--format` — applies to all tracks unconditionally.
 /// 2. `--lossless-format` / `--lossy-format` — applied per source category.
 /// 3. No flags — defaults to `ExportFormat::Original` (pass-through).
-fn resolve_export_format(blob_path: Option<&str>, formats: &ExportFormats) -> ExportFormat {
+pub(crate) fn resolve_export_format(
+    blob_path: Option<&str>,
+    formats: &ExportFormats,
+) -> ExportFormat {
     // If --format is given, use it for everything.
     let (lossless_format, lossy_format) = match formats {
         ExportFormats::All(fmt) => return *fmt,
@@ -774,6 +777,45 @@ fn resolve_export_format(blob_path: Option<&str>, formats: &ExportFormats) -> Ex
         }
         None => ExportFormat::Original,
     }
+}
+
+/// The warning for exporting `track` as `format` when that converts a lossy file to a
+/// PCM container (AIFF/WAV): bigger, not better.
+pub(crate) fn lossy_to_pcm_warning(track: &TrackInfo, format: ExportFormat) -> Option<String> {
+    format.static_extension()?;
+    let ext = track
+        .blob_path
+        .as_deref()
+        .and_then(|p| std::path::Path::new(p).extension())
+        .and_then(|e| e.to_str())?;
+    let lossy = matches!(
+        audio_transcoder::FormatCategory::from_extension(ext),
+        Some(audio_transcoder::FormatCategory::Lossy)
+    );
+    lossy.then(|| {
+        let name = track
+            .title
+            .clone()
+            .unwrap_or_else(|| track.content_hash.as_str().to_string());
+        format!(
+            "converting lossy {name} ({}) to {}: it gets bigger, not better — use \
+             --lossless-format to keep lossy files as they are",
+            ext.to_uppercase(),
+            format.format_param().to_uppercase(),
+        )
+    })
+}
+
+/// The warnings for the tracks about to be downloaded that `resolve_format` converts from
+/// lossy to a PCM container, one per track.
+pub(crate) fn lossy_to_pcm_warnings(
+    tracks: &[TrackInfo],
+    resolve_format: impl Fn(&TrackInfo) -> ExportFormat,
+) -> Vec<String> {
+    tracks
+        .iter()
+        .filter_map(|track| lossy_to_pcm_warning(track, resolve_format(track)))
+        .collect()
 }
 
 /// Export tracks from the library to local files
@@ -809,13 +851,14 @@ pub(crate) fn export(args: ExportArgs, _stdin: StdinDash, ctx: &Ctx) -> Result<S
 
     let http = build_http_client(&node, node_ip)?;
 
-    let results = download_tracks(
-        &node,
-        &tracks,
-        &http,
-        |track| resolve_export_format(track.blob_path.as_deref(), &formats),
-        |track, ext| export_dest_path(&output, track, ext),
-    );
+    let format_of = |track: &TrackInfo| resolve_export_format(track.blob_path.as_deref(), &formats);
+    for warning in lossy_to_pcm_warnings(&tracks, format_of) {
+        eprintln!("warning: {warning}");
+    }
+
+    let results = download_tracks(&node, &tracks, &http, format_of, |track, ext| {
+        export_dest_path(&output, track, ext)
+    });
 
     // Summary
     let success_count = results
@@ -1989,6 +2032,35 @@ mod download_tests {
         assert_eq!(parse_content_range("bytes 5-9/12"), None);
         assert_eq!(parse_content_range("bytes */10"), None);
         assert_eq!(parse_content_range("items 5-9/10"), None);
+    }
+
+    #[test]
+    fn export_warns_once_per_lossy_track_converted_to_pcm() {
+        let with_blob = |hash: &str, blob: &str| TrackInfo {
+            blob_path: Some(blob.into()),
+            ..track(hash)
+        };
+        let tracks = [
+            with_blob("aaaa1111", "ab/a.mp3"),
+            with_blob("bbbb2222", "ab/b.flac"),
+            with_blob("cccc3333", "ab/c.m4a"),
+        ];
+        let all = ExportFormats::All(ExportFormat::Aiff);
+        let warnings = lossy_to_pcm_warnings(&tracks, |t| {
+            resolve_export_format(t.blob_path.as_deref(), &all)
+        });
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("(MP3) to AIFF"), "{warnings:?}");
+        assert!(warnings[1].contains("(M4A) to AIFF"), "{warnings:?}");
+
+        let lossless_only = ExportFormats::PerCategory {
+            lossless: Some(ExportFormat::Aiff),
+            lossy: None,
+        };
+        let none = lossy_to_pcm_warnings(&tracks, |t| {
+            resolve_export_format(t.blob_path.as_deref(), &lossless_only)
+        });
+        assert!(none.is_empty(), "{none:?}");
     }
 
     #[test]
