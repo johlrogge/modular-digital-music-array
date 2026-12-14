@@ -346,6 +346,15 @@ impl IndexedTrackInfo {
         })
     }
 
+    /// Every PcmHash of a file the node exported from this track (`ExportedPcm`,
+    /// ADR-057), as the hash string. A set: a merge unions them (ADR-013).
+    pub fn exported_pcms(&self) -> impl Iterator<Item = &str> {
+        self.provenance.iter().filter_map(|(v, _)| match v {
+            MusicValue::ExportedPcm(h) => Some(h.as_str()),
+            _ => None,
+        })
+    }
+
     /// Returns true if this track is hidden from default views.
     pub fn is_hidden(&self) -> bool {
         self.deleted_at.is_some() || self.purged_at.is_some()

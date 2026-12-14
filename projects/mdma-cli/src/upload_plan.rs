@@ -158,6 +158,13 @@ pub(crate) fn list_line(planned: &Planned) -> String {
             "retagged  {name}  (same audio (pcm) as {})",
             short_hash(entity)
         ),
+        Outcome::Retagged {
+            by: MatchTier::Exported,
+            entity,
+        } => format!(
+            "retagged  {name}  (MDMA's export of {})",
+            short_hash(entity)
+        ),
         Outcome::Retagged { entity, .. } => {
             format!("retagged  {name}  (same audio as {})", short_hash(entity))
         }

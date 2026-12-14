@@ -292,6 +292,7 @@ impl Resolution<'_> {
                 MatchTier::EncodedFrom,
                 MatchTier::Audio,
                 MatchTier::Pcm,
+                MatchTier::Exported,
             ]
             .into_iter()
             .filter_map(|tier| {
