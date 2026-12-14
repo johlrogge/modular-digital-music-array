@@ -169,7 +169,9 @@ mdma rekordbox import --enrich rekordbox.xml
 mdma rekordbox import --enrich --report import-report.tsv rekordbox.xml
 
 # Import from a rekordbox-exported USB stick (read-only) — new in 0.60.0
+# Since 0.61.0 it also copies the audio a chosen playlist needs (--no-audio to skip)
 mdma rekordbox import /Volumes/MYSTICK
+mdma rekordbox import --only-playlist my-set /Volumes/MYSTICK
 
 # Export to Rekordbox (cues, and the stored MDMA beat grid as TEMPO): a playlist, or tracks on stdin
 mdma rekordbox export --playlist my-set
@@ -444,9 +446,9 @@ mdma ping
 
 ```bash
 mdma self-update            # the version of the connected node
-mdma self-update --check    # only say: mdma 0.59.2 → 0.60.0
+mdma self-update --check    # only say: mdma 0.60.0 → 0.61.0
 mdma self-update --latest   # the latest release
-mdma self-update 0.60.0     # a given release
+mdma self-update 0.61.0     # a given release
 ```
 
 Without a node that answers, the latest release is used, and it says so. Already at the target version, it says so and exits 0. If the install directory is not writable (for example `/usr/local/bin`), it tells you to run `sudo mdma self-update <version>`; it never runs sudo itself. In `mdma-tui`, `U` (or `:update`) does the same: it leaves the screen, runs `mdma self-update`, waits for Enter and starts the TUI again.
@@ -494,7 +496,7 @@ Quick install is at the [top](#install). Every `vX.Y.Z` release publishes `mdma-
 
 ```bash
 # Install a specific release
-curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s v0.60.0
+curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s v0.61.0
 
 # Install to a user-writable location (no sudo), and remember your node
 curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s -- --prefix "$HOME/.local/bin" --node mynode
@@ -514,6 +516,21 @@ cp target/release/mdma /usr/local/bin/
 ---
 
 See [ROADMAP.md](ROADMAP.md) for detailed status and planned work.
+
+---
+
+## What's new in 0.61
+
+**Upgrade the node and the CLI together.** Several messages between them changed (a new match tier, the stick import protocol, new TrackInfo fields). Use "Update all" on every node and run `mdma self-update`. An older node gets a warning from the new CLI's exports.
+
+- **Listen along on this device:** the headphones toggle next to Speakers makes the browser play what the node plays. It follows track, pause, seek and preview. The old "Play locally" track player is gone; recordings keep theirs (ADR-064).
+- **Rekordbox stick import copies audio:** `mdma rekordbox import <stick>` copies the tracks a chosen playlist needs. It never copies tracks the library already has, including AIFFs of your FLACs and MDMA's own exports. Per library track it applies BPM, key, grid, cues, energy, metadata and My Tags, and it writes playlists (missing entries as `# missing:` lines, capped at 20). Flags: `--only-playlist`, `--first-playlist`, `--orphaned`, `--skip`, `--no-audio`. Ctrl-C exits 130; exit 1 means a track broke.
+- **Exports use current values:** the rekordbox XML export and `mdma cdj stick` take tags from the current library values (fixes stale year and comment). Album artist and ISRC now reach the stick.
+- **`mdma upload` recognises known audio:** an AIFF or WAV of a track you already have is matched by its PCM hash and not sent again.
+- **Recordings import:** `mdma recordings import --list [--json]` lists what is on a card, `--take -` reads from stdin, and `--take` help explains take names.
+- **Playlists:** repair writes short ids, and ambiguous import entries heal themselves after dedup.
+- **ACID:** entity reads go through an index (much faster) and the fact clock never goes backwards.
+- **Internal:** per-source claims (ADR-063), stainless-facts 0.7, cdj-media 0.4.0.
 
 ---
 

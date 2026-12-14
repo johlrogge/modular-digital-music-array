@@ -4,6 +4,35 @@ All notable changes to MDMA are documented here.
 
 ---
 
+## [0.61.0] — 2026-12-14
+
+### Upgrade note
+
+**Upgrade the node and the CLI together.** Use "Update all" on every node and run `mdma self-update` for the CLI and TUI. Several messages between them changed: a new match tier, the stick import protocol and new TrackInfo fields. An older node gets a warning from the new CLI's exports.
+
+### Added
+
+- **Listen along on this device (ADR-064):** the headphones toggle next to Speakers makes the browser play what the node plays, following track, pause, seek and preview.
+- **Rekordbox stick import copies audio:** `mdma rekordbox import <stick>` copies the tracks a chosen playlist needs, never ones the library already has (including AIFFs of your FLACs and MDMA's own exports). It applies BPM, key, grid, cues, energy, metadata and My Tags per library track and writes playlists (missing entries as `# missing:` lines, capped at 20).
+- Import flags `--only-playlist`, `--first-playlist`, `--orphaned`, `--skip` and `--no-audio`. Ctrl-C exits 130; exit 1 means a track broke.
+- **`mdma upload`** recognises an AIFF or WAV of a track you already have (PCM hash) and does not send it again.
+- **`mdma recordings import --list [--json]`** and `--take -` (from stdin). `--take` help explains take names.
+- Album artist and ISRC now reach the CDJ stick.
+
+### Changed
+
+- **The old "Play locally" track player is removed** from the console. Recordings keep theirs.
+- **Exports take tags from the current library values:** the rekordbox XML export and `mdma cdj stick` no longer carry stale year and comment.
+- Playlist repair writes short ids. Ambiguous import entries heal themselves after dedup.
+- **ACID:** entity reads go through an index (much faster).
+- Internal: per-source claims decision (ADR-063), ADR-065, stainless-facts 0.7, cdj-media 0.4.0.
+
+### Fixed
+
+- The ACID fact clock never goes backwards.
+
+---
+
 ## [0.60.0] — 2026-12-10
 
 ### Upgrade note
