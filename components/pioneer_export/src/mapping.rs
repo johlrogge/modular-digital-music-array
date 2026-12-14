@@ -55,6 +55,10 @@ pub fn map_track(
         title: title.clone(),
         artist: info.artist.clone().unwrap_or_default(),
         album: info.album.clone().unwrap_or_default(),
+        // Straight from the node's projection: unlike genre/label/year/comment, no export
+        // has a fallback rule for these, so `StickTrack` carries no decided copy of them.
+        album_artist: info.album_artist.clone().unwrap_or_default(),
+        isrc: info.isrc.clone().unwrap_or_default(),
         genre: source.genre.clone().unwrap_or_default(),
         label: source.label.clone().unwrap_or_default(),
         key: info
@@ -299,6 +303,17 @@ mod tests {
         };
         assert_eq!(mapped.track, want);
         assert_eq!(mapped.notes, MappingNotes::default());
+    }
+
+    #[test]
+    fn album_artist_and_isrc_reach_the_row() {
+        let mut info = info();
+        info.album_artist = Some("Various".into());
+        info.isrc = Some("USRC17607839".into());
+        let mapped =
+            map_track(&stick_track(info), &audio(), TODAY, KeyNotation::default()).unwrap();
+        assert_eq!(mapped.track.album_artist, "Various");
+        assert_eq!(mapped.track.isrc, "USRC17607839");
     }
 
     #[test]
