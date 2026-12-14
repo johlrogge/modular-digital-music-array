@@ -10,8 +10,6 @@ import { binWithUndo, restoreRefused } from "./destructive.js";
 import { binMany, restoreMany, movedText, movingText, restoredText, TRACK_REFUSALS, TRACK_OWN } from "./binLogic.js";
 import { art } from "./art.js";
 import { bpmText, fmt, songCounts } from "./format.js";
-import { playLocally } from "./localPlayer.js";
-import { PLAY_LOCALLY } from "./localPlayerLogic.js";
 import { isIdle, groupAlbums, trackTitle, placeholderTrack, albumCovers, coverOf, coverUrlOf, LIKED, markLabel, appendOps, editOutcome, addedAndSkipped } from "./logic.js";
 import { COLUMNS, columnsFor, techLine } from "./trackListLogic.js";
 
@@ -92,8 +90,6 @@ export function trackMenuItems(anchor, track, extra) {
   items.push(["next-up", "Queue next", () => actions.queueNext(set, label)]);
   items.push(["plus", "Queue last", () => actions.queueLast(set, label)]);
   items.push(["queue", "Replace queue", () => actions.replaceQueue(set, label)]);
-  // In this browser, on this device (headphones): never the node's playback, queue or Up next.
-  items.push(["headphones", PLAY_LOCALLY, () => playLocally(track)]);
   if (extra) items.push(...extra);
   // Each item does what its label says: mark or unmark is chosen from the same `marks` the labels came from.
   const marks = marksOf(track.hash);

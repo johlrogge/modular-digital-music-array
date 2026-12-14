@@ -78,14 +78,19 @@ const ASSETS: &[Asset] = &[
         body: include_str!("../static/js/player.js"),
     },
     Asset {
-        path: "js/localPlayerLogic.js",
+        path: "js/localSound.js",
         content_type: JS,
-        body: include_str!("../static/js/localPlayerLogic.js"),
+        body: include_str!("../static/js/localSound.js"),
     },
     Asset {
-        path: "js/localPlayer.js",
+        path: "js/listenLogic.js",
         content_type: JS,
-        body: include_str!("../static/js/localPlayer.js"),
+        body: include_str!("../static/js/listenLogic.js"),
+    },
+    Asset {
+        path: "js/listen.js",
+        content_type: JS,
+        body: include_str!("../static/js/listen.js"),
     },
     Asset {
         path: "js/queue.js",
