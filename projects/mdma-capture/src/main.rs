@@ -83,7 +83,8 @@ fn main() -> Result<()> {
     // that cannot be dialled leaves the session to its own look at the spool.
     match Notifier::connect(&args.recordings_socket) {
         Ok(notifier) => {
-            config.on_finished = Arc::new(move |summary| notifier.adopt(summary.session.clone()))
+            // Not waited for: the request runs on by itself.
+            config.on_finished = Arc::new(move |ended| drop(notifier.adopt(ended.session.clone())))
         }
         Err(error) => tracing::warn!(
             %error, socket = %args.recordings_socket,
