@@ -2196,6 +2196,40 @@ fn a_confirmed_merge_unites_the_encoded_from_of_its_members() {
     }
 }
 
+#[test]
+fn a_confirmed_merge_unites_the_exported_pcms_of_its_members() {
+    let (service, _d, _acid) = make_empty_service();
+    let exported = |n: u8| {
+        src(MusicValue::ExportedPcm(
+            music_primitives::PcmHash::from_sha256_v1([n; 32]),
+        ))
+    };
+    let l = seed(
+        &service,
+        "l",
+        [base(1, Some("p1"), 1), vec![exported(1)]].concat(),
+    );
+    let w = seed(
+        &service,
+        "w",
+        [base(1, Some("p1"), 2), vec![exported(2)]].concat(),
+    );
+
+    let resp = service.handle_request(LibraryRequest::DedupMerge {
+        winner: w.clone(),
+        losers: vec![l],
+    });
+
+    assert!(matches!(resp, LibraryResponse::DedupMerged(_)), "{resp:?}");
+    let tracks = service.tracks.lock().unwrap();
+    let winner = tracks.iter().find(|t| t.content_hash == w).unwrap();
+    let mut held: Vec<&str> = winner.exported_pcms().collect();
+    held.sort();
+    let expect = |n: u8| music_primitives::PcmHash::from_sha256_v1([n; 32]);
+    let (a, b) = (expect(1), expect(2));
+    assert_eq!(held, vec![a.as_str(), b.as_str()]);
+}
+
 /// Two purchases of one file, merged by confirmation: the winner (p1) now also holds
 /// p2, and the carried p2 is the newest ItemId fact, so the display scalar shows p2.
 fn merged_across_item_ids(service: &LibraryService) -> ContentHash {

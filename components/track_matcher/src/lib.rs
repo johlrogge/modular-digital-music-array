@@ -32,6 +32,7 @@ fn tier_word(tier: MatchTier) -> &'static str {
         MatchTier::EncodedFrom => "converted",
         MatchTier::Audio => "audio",
         MatchTier::Pcm => "pcm",
+        MatchTier::Exported => "MDMA export",
     }
 }
 
@@ -1185,6 +1186,7 @@ mod tests {
             (MatchTier::EncodedFrom, "same file (converted)"),
             (MatchTier::Audio, "same file (audio)"),
             (MatchTier::Pcm, "same file (pcm)"),
+            (MatchTier::Exported, "same file (MDMA export)"),
         ] {
             assert_eq!(MatchConfidence::SameFile(tier).to_string(), text);
         }

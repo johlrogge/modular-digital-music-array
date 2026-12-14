@@ -13,7 +13,9 @@ use clap::Parser;
 use color_eyre::Result;
 use futures::stream::Stream;
 use gateway_client::{Command, GatewayClient, SourceName};
-use library_ipc_client::{ContentHash, LibraryClient};
+use library_ipc_client::{
+    ContentHash, FactSource, FileIdentity, FileMatch, LibraryClient, MusicValue, PcmHash,
+};
 use media_protocol::{AudioSinkInfo, ResponseData};
 use nng::options::Options;
 use std::convert::Infallible;
@@ -1451,12 +1453,22 @@ async fn export_track(
             &source_audio,
             &audio_transcoder::Cover::FromSource,
         )?;
-        Ok::<_, audio_transcoder::TranscoderError>(tmp)
+        // What the export's samples hash to, so a copy handed back later is recognised
+        // (ADR-057 amendment 2026-12-14). Failing to hash never fails the download.
+        let produced = export_identity(tmp.path());
+        Ok::<_, audio_transcoder::TranscoderError>((tmp, produced))
     })
     .await;
 
     let tmp = match transcode_result {
-        Ok(Ok(tmp)) => tmp,
+        Ok(Ok((tmp, produced))) => {
+            if let Some(produced) = produced {
+                // Recorded in the background: the download never waits on the library.
+                let (state, track) = (Arc::clone(&state), track.content_hash.clone());
+                tokio::task::spawn_blocking(move || record_export_alias(&state, &track, produced));
+            }
+            tmp
+        }
         Ok(Err(e)) => {
             tracing::error!(error = %e, "Transcode failed");
             return transcoder_error_response(&e);
@@ -1477,6 +1489,69 @@ async fn export_track(
             tracing::error!(error = %e, "Failed to open the transcoded file");
             (StatusCode::INTERNAL_SERVER_ERROR, "Transcode failed").into_response()
         }
+    }
+}
+
+/// What the library knows of the exported file, in one read of it: its hashes. `None`
+/// (with a warning) when it cannot be read or has no PcmHash: it is then not recognised
+/// when handed back, and the download goes on.
+fn export_identity(path: &std::path::Path) -> Option<FileIdentity> {
+    let hashes = match std::fs::File::open(path).and_then(audio_hash::file_hashes_reader) {
+        Ok(h) => h,
+        Err(e) => {
+            tracing::warn!(error = %e, "Could not hash the export; it will not be recognised when handed back");
+            return None;
+        }
+    };
+    let pcm = match hashes.pcm {
+        Some(Ok(pcm)) => pcm,
+        _ => {
+            tracing::warn!("The export has no PcmHash; it will not be recognised when handed back");
+            return None;
+        }
+    };
+    Some(FileIdentity {
+        content: hashes.content.into(),
+        audio: hashes.audio.ok(),
+        pcm: Some(pcm),
+    })
+}
+
+/// The fact that records an export of `track`: the produced PcmHash as an `ExportedPcm`,
+/// unless the library already knows the produced file as this track, by any tier
+/// (`answer` is its `KnownFiles` answer): its own samples, or an earlier recorded export.
+fn export_alias(track: &ContentHash, answer: &FileMatch, produced: PcmHash) -> Option<MusicValue> {
+    match answer {
+        FileMatch::Known { entity, .. } if entity == track => None,
+        _ => Some(MusicValue::ExportedPcm(produced)),
+    }
+}
+
+/// Record that the node exported `track` as the file `produced`, so rekordbox's copy is
+/// recognised when it comes back (`ExportedPcm`). Best effort: a failure is logged.
+fn record_export_alias(state: &AppState, track: &ContentHash, produced: FileIdentity) {
+    let Some(pcm) = produced.pcm.clone() else {
+        return;
+    };
+    let Some(lib_client) = state.library_client() else {
+        tracing::warn!("Library not available to record the export");
+        return;
+    };
+    let recorded = lib_client
+        .known_files(&[produced])
+        .and_then(|answers| match answers.first() {
+            Some(answer) => match export_alias(track, answer, pcm) {
+                Some(alias) => {
+                    let source =
+                        FactSource::new("mdma-console", env!("CARGO_PKG_VERSION"), "Export");
+                    lib_client.write_fact_as(track, alias, &source)
+                }
+                None => Ok(()),
+            },
+            None => Ok(()),
+        });
+    if let Err(e) = recorded {
+        tracing::warn!(hash = %track.as_str(), error = %e, "Could not record the export's PcmHash");
     }
 }
 
@@ -1862,6 +1937,35 @@ mod cover_by_hash_tests {
 mod tests {
     use super::*;
     use gateway_client::SourceEntry;
+
+    fn pcm(n: u8) -> PcmHash {
+        PcmHash::from_sha256_v1([n; 32])
+    }
+
+    #[test]
+    fn an_export_is_recorded_unless_the_library_knows_it_as_this_track() {
+        use library_ipc_client::{KnownTier, TrackState};
+        let track = ContentHash::new("sha256:track");
+        let known = |entity: &str, by: KnownTier| FileMatch::Known {
+            entity: ContentHash::new(entity),
+            by,
+            state: TrackState::Live,
+            others: 0,
+        };
+        let alias = Some(MusicValue::ExportedPcm(pcm(2)));
+        for (answer, expected) in [
+            (known("sha256:track", KnownTier::Pcm), None),
+            (known("sha256:track", KnownTier::Exported), None),
+            (known("sha256:other", KnownTier::Pcm), alias.clone()),
+            (FileMatch::New, alias),
+        ] {
+            assert_eq!(
+                export_alias(&track, &answer, pcm(2)),
+                expected,
+                "{answer:?}"
+            );
+        }
+    }
 
     /// An ACID event message as it is on the bus: topic, a NUL, the JSON.
     fn acid_message(json: &str) -> Vec<u8> {
