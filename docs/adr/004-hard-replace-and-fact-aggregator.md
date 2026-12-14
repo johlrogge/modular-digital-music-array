@@ -12,6 +12,8 @@ Amended by ADR-011 (2026-11-03): the deferred #44 alternative and the sub-second
 
 Amended by ADR-018 (2026-11-11): "source" in retract matching means source identity (tool plus origin kind), not the whole `FactSource`; version and origin details no longer count.
 
+Amended by ADR-063 (2026-12-11): (value, source) provenance and retract matching replaced by claim attributes under stainless liveness.
+
 ## Context
 
 ADR-003 modeled replace as a pure-assert `SupersededBy { replacement }` fact on the

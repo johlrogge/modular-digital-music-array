@@ -2,7 +2,7 @@
 // query it sends with the cursor's neighbours, and the chips and hint read from the server's `resolved`.
 // Two golden fixtures: the centreless strings, shared with library_search's Rust test (ADR-040 section 3),
 // and the resolved answers.
-import { relativeBpm, relativeKey, nearHashes, nearKey, shouldRequery, sidesOf, relativeParams, relativeChips, emptyHint, cursorSettings, fixedSettings, clearRelative, toleranceOf } from "../static/js/relativeLogic.js";
+import { relativeBpm, relativeKey, nearHashes, nearKey, shouldRequery, sidesOf, relativeParams, relativeChips, emptyHint, cursorSettings, fixedSettings, clearRelative, toleranceOf, chooseSteps, keyPreview } from "../static/js/relativeLogic.js";
 import { bpmParam, bpmChip, filterGroups, isNarrowedBy, keyReach, reachSuffix, reachLabel, anyFromCursor } from "../static/js/logic.js";
 import centreless from "../../../components/library_search/tests/fixtures/centreless.json" with { type: "json" };
 import resolvedCases from "./fixtures/resolved_responses.json" with { type: "json" };
@@ -208,6 +208,44 @@ Deno.test("cursorSettings: switching to From cursor keeps a usable reach", () =>
   eq(cursorSettings(filters({ bt: "3" }), "bpm").bt, "3");
   eq(cursorSettings(filters(), "bpm").bmode, "cursor");
   eq(cursorSettings(filters(), "key").kmode, "cursor");
+});
+
+Deno.test("cursor mode takes steps Off with the power jump, as fixed does", () => {
+  const f = cursorSettings(filters(), "key");
+  eq(f.steps, 1); // the default, until the user chooses
+  chooseSteps(f, 0);
+  f.jump = true;
+  eq(relativeKey(f), "+-0,+7");
+  eq(relativeParams(f, ["sha256:a"]), [["key", "+-0,+7"], ["near", "sha256:a"]]);
+  // Going back and forth never forces steps over the choice.
+  fixedSettings(f, "key");
+  cursorSettings(f, "key");
+  eq([f.steps, f.jump], [0, true]);
+});
+
+Deno.test("cursorSettings leaves a chosen Off and a jump-only reach alone", () => {
+  eq(cursorSettings(chooseSteps(filters(), 0), "key").steps, 0);
+  eq(cursorSettings(filters({ jump: true }), "key").steps, 0);
+  eq(cursorSettings(filters({ steps: 0 }), "key").steps, 1);
+});
+
+Deno.test("keyPreview: the wheel asks for the resolved centres with the sheet's reach", () => {
+  const sides = { before: "sha256:a", after: "sha256:b" };
+  const f = filters({ kmode: "cursor", steps: 1 });
+  eq(keyPreview(filters(), { key: "8A+-1", dropped: [] }, sides), null);
+  eq(keyPreview(f, { key: "8A+-1&9A+-1", dropped: [] }, sides), { query: "8A+-1&9A+-1", centres: ["8A", "9A"], note: null });
+  eq(keyPreview({ ...f, steps: 2, shape: "any" }, { key: "8A+-1", dropped: [] }, sides).query, "8A+-2d");
+  // Draft reach changes show before the answer follows: steps Off with the jump.
+  eq(keyPreview({ ...f, steps: 0, jump: true }, { key: "8A+-1", dropped: [] }, sides).query, "8A+-0,+7");
+  eq(keyPreview(f, { key: "8A,+7", dropped: [] }, sides).centres, ["8A"]);
+});
+
+Deno.test("keyPreview: a dropped key shows an empty wheel and why", () => {
+  const sides = { before: "sha256:a", after: "sha256:b" };
+  const f = filters({ kmode: "cursor", steps: 1 });
+  const dropped = { key: null, dropped: [{ dimension: "key", reason: "no_key", track: "sha256:a" }] };
+  eq(keyPreview(f, dropped, sides), { query: null, centres: [], note: "Key dropped: no key on the track before" });
+  eq(keyPreview(f, null, sides), { query: null, centres: [], note: null });
 });
 
 Deno.test("emptyHint: search text or another filter means the key reach is not the only thing to widen", () => {

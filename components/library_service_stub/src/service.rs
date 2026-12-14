@@ -12,10 +12,9 @@ use crate::ipc::{
 };
 use library_projection::recordings::RecordingsProjection;
 use library_projection::{
-    apply_fact, distinct_retractions, entity_facts, fact_values, marked, project, remove_cancelled,
-    resolve_prefix, resolve_visible, retain_live, retract_matches, search, track_info,
-    try_parse_fact_line, unresolved_error, visible, AlbumCovers, FactLine, IndexedTrackInfo,
-    LineageLog,
+    apply_fact, distinct_retractions, entity_facts, fact_values, live_open_facts_of, marked,
+    project, resolve_prefix, resolve_visible, retain_live, retract_matches, search, track_info,
+    unresolved_error, visible, AlbumCovers, IndexedTrackInfo, LineageLog,
 };
 use music_facts::{FactSource, MusicValue};
 use stainless_facts::{Fact, Operation};
@@ -84,21 +83,6 @@ fn admitted(
     }
 }
 
-/// The typed value of a fact written to the owned log. The stub has no owned log of raw
-/// lines, only the typed index: a service kind there is refused with an error of its own
-/// (the layer logs, which keep raw lines, store them like the real service).
-fn typed_owned(fact: music_facts::OpenMusicValue) -> Result<MusicValue, ProtocolError> {
-    match fact {
-        music_facts::OpenMusicValue::Known(value) => Ok(value),
-        music_facts::OpenMusicValue::Unknown(unknown) => Err(ProtocolError::Internal {
-            message: format!(
-                "the stub library keeps typed facts only in the owned log, not '{}'",
-                unknown.t
-            ),
-        }),
-    }
-}
-
 /// One raw fact line of a layer log, as the fact store writes it.
 fn fact_line<V: serde::Serialize>(
     entity: &str,
@@ -114,6 +98,39 @@ fn fact_line<V: serde::Serialize>(
         operation,
     );
     serde_json::to_string(&fact).expect("a fact has a JSON form")
+}
+
+/// Append an assertion of `fact` about `entity` to the raw `log`.
+fn assert_in(
+    log: &Mutex<Vec<String>>,
+    entity: &str,
+    fact: music_facts::OpenMusicValue,
+    source: FactSource,
+) -> LibraryResponse {
+    log.lock()
+        .unwrap()
+        .push(fact_line(entity, fact, source, Operation::Assert));
+    LibraryResponse::FactWritten
+}
+
+/// Append a retraction of `fact` about `entity` to the raw `log`: `NothingToRetract`
+/// unless the log holds a live assertion of an equal value from the same source.
+fn retract_in(
+    log: &Mutex<Vec<String>>,
+    entity: &str,
+    fact: music_facts::OpenMusicValue,
+    source: FactSource,
+) -> LibraryResponse {
+    let mut log = log.lock().unwrap();
+    let live = live_open_facts_of(entity, log.iter());
+    if !live
+        .iter()
+        .any(|l| retract_matches(&l.value, &l.source, &fact, &source))
+    {
+        return LibraryResponse::NothingToRetract;
+    }
+    log.push(fact_line(entity, fact, source, Operation::Retract));
+    LibraryResponse::FactRetracted
 }
 
 /// What `playlists_lock` guards.
@@ -151,6 +168,9 @@ pub struct LibraryService {
     /// (`WriteFact`, `RetractFact`, `WriteSubjectFacts`): what the real layer's log holds,
     /// and what a fold of that layer reads. Kept apart from the owned index.
     recordings_log: Mutex<Vec<String>>,
+    /// The service kinds (dotted tags) written to the owned log, as raw fact lines in
+    /// order. The typed index holds known values only, as in the real service.
+    owned_service_log: Mutex<Vec<String>>,
     /// The tracks whose stored file (the stub has no disk: the size its `FileSizeBytes` fact
     /// gives) a purge has deleted. Lock order: after `tracks`.
     freed_files: Mutex<HashSet<String>>,
@@ -224,13 +244,7 @@ impl LibraryService {
             return LibraryResponse::Error(unsupported_layer(layer));
         }
         let source = source.unwrap_or_else(|| self.user_source());
-        self.recordings_log.lock().unwrap().push(fact_line(
-            hash.as_str(),
-            fact,
-            source,
-            Operation::Assert,
-        ));
-        LibraryResponse::FactWritten
+        assert_in(&self.recordings_log, hash.as_str(), fact, source)
     }
 
     /// A `RetractFact` in a non-owned layer: `NothingToRetract` unless the layer's log
@@ -242,47 +256,11 @@ impl LibraryService {
         fact: music_facts::OpenMusicValue,
         source: Option<FactSource>,
     ) -> LibraryResponse {
-        use music_facts::OpenMusicValue;
         if layer != LayerName::Recordings {
             return LibraryResponse::Error(unsupported_layer(layer));
         }
         let source = source.unwrap_or_else(|| self.user_source());
-        let mut log = self.recordings_log.lock().unwrap();
-        let mut live: Vec<(OpenMusicValue, FactSource)> = Vec::new();
-        for line in log.iter() {
-            let (entity, value, source, operation) = match try_parse_fact_line(line) {
-                FactLine::Known(f) => (
-                    f.entity().clone(),
-                    OpenMusicValue::Known(f.value().clone()),
-                    f.source().clone(),
-                    f.operation(),
-                ),
-                FactLine::Unknown(f) => (
-                    f.entity().clone(),
-                    OpenMusicValue::Unknown(f.value().clone()),
-                    f.source().clone(),
-                    f.operation(),
-                ),
-                FactLine::Unparseable(_) => continue,
-            };
-            if entity.as_str() != hash.as_str() {
-                continue;
-            }
-            match operation {
-                Operation::Assert => live.push((value, source)),
-                Operation::Retract => {
-                    remove_cancelled(&mut live, &value, &source, |(v, s)| (v, s));
-                }
-            }
-        }
-        if !live
-            .iter()
-            .any(|(v, s)| retract_matches(v, s, &fact, &source))
-        {
-            return LibraryResponse::NothingToRetract;
-        }
-        log.push(fact_line(hash.as_str(), fact, source, Operation::Retract));
-        LibraryResponse::FactRetracted
+        retract_in(&self.recordings_log, hash.as_str(), fact, source)
     }
 
     /// A `GetFacts` of a non-owned layer: read from the layer's log by the key as given,
@@ -303,6 +281,32 @@ impl LibraryService {
                 facts,
             }
         }
+    }
+
+    /// A `GetServiceFacts`: the live service facts of `namespace` from the raw log of the
+    /// layer (the owned one's service kinds, or the recordings layer's), through the
+    /// projection's own `current_service_facts`. One path for every layer; only the log
+    /// and the key differ, as in the real service.
+    fn get_service_facts(
+        &self,
+        layer: LayerName,
+        hash: &ContentHash,
+        namespace: &str,
+    ) -> LibraryResponse {
+        let (key, log) = if layer.is_library() {
+            match self.resolve_hash(hash) {
+                Ok(full) => (full, &self.owned_service_log),
+                Err(e) => return LibraryResponse::Error(e),
+            }
+        } else if layer == LayerName::Recordings {
+            (hash.clone(), &self.recordings_log)
+        } else {
+            return LibraryResponse::Error(unsupported_layer(layer));
+        };
+        let log = log.lock().unwrap();
+        let facts =
+            library_projection::current_service_facts_of(key.as_str(), namespace, log.iter());
+        LibraryResponse::ServiceFacts { hash: key, facts }
     }
 
     /// The service facts written about `subject` in the recordings layer, in order,
@@ -431,6 +435,7 @@ impl LibraryService {
             playlists: Mutex::new(Playlists::default()),
             written: Mutex::new(Vec::new()),
             recordings_log: Mutex::new(Vec::new()),
+            owned_service_log: Mutex::new(Vec::new()),
             freed_files: Mutex::new(HashSet::new()),
             facts_count,
             version,
@@ -481,6 +486,12 @@ impl LibraryService {
                 },
                 Err(e) => LibraryResponse::Error(e),
             },
+
+            LibraryRequest::GetServiceFacts {
+                hash,
+                namespace,
+                layer,
+            } => self.get_service_facts(layer, &hash, &namespace),
 
             LibraryRequest::Search { query } => {
                 let results = self.search_tracks(&query);
@@ -784,7 +795,7 @@ impl LibraryService {
             LibraryRequest::WriteFact {
                 hash, fact, source, ..
             } => {
-                let fact = match admitted(LayerName::Library, fact).and_then(typed_owned) {
+                let fact = match admitted(LayerName::Library, fact) {
                     Ok(fact) => fact,
                     Err(e) => return LibraryResponse::Error(e),
                 };
@@ -792,6 +803,19 @@ impl LibraryService {
                 let entity = match self.resolve_hash(&hash) {
                     Ok(h) => h,
                     Err(e) => return LibraryResponse::Error(e),
+                };
+                let fact = match fact {
+                    music_facts::OpenMusicValue::Known(value) => value,
+                    // A service kind is kept as the raw line it is, not projected.
+                    service => {
+                        let source = source.unwrap_or_else(|| self.user_source());
+                        return assert_in(
+                            &self.owned_service_log,
+                            entity.as_str(),
+                            service,
+                            source,
+                        );
+                    }
                 };
                 self.written
                     .lock()
@@ -806,7 +830,7 @@ impl LibraryService {
             LibraryRequest::RetractFact {
                 hash, fact, source, ..
             } => {
-                let fact = match admitted(LayerName::Library, fact).and_then(typed_owned) {
+                let fact = match admitted(LayerName::Library, fact) {
                     Ok(fact) => fact,
                     Err(e) => return LibraryResponse::Error(e),
                 };
@@ -815,6 +839,17 @@ impl LibraryService {
                     Err(e) => return LibraryResponse::Error(e),
                 };
                 let source = source.unwrap_or_else(|| self.user_source());
+                let fact = match fact {
+                    music_facts::OpenMusicValue::Known(value) => value,
+                    service => {
+                        return retract_in(
+                            &self.owned_service_log,
+                            full_hash.as_str(),
+                            service,
+                            source,
+                        );
+                    }
+                };
                 let live = self
                     .tracks
                     .lock()
@@ -1712,14 +1747,92 @@ mod tests {
             matches!(again, LibraryResponse::NothingToRetract),
             "{again:?}"
         );
-        // The owned log keeps typed facts only: its own error, not an unknown-kind one.
+        // The owned log keeps a dotted service kind too, as a raw line, and no track is made.
         let owned = svc.handle_request(fact_request(MARK_TRACK, fact, LayerName::Library, false));
-        assert!(
-            matches!(
-                owned,
-                LibraryResponse::Error(ProtocolError::Internal { .. })
-            ),
-            "{owned:?}"
+        assert!(matches!(owned, LibraryResponse::FactWritten), "{owned:?}");
+        assert_eq!(listed(&svc), strs(&[MARK_TRACK]));
+    }
+
+    /// `GetServiceFacts` on the owned layer: a dotted service kind written to a library
+    /// track comes back as its latest value, and a retracted one is dropped.
+    #[test]
+    fn get_service_facts_answers_the_dotted_kinds_of_the_owned_layer() {
+        let svc = service_with_mark_track(&[]);
+        let write = |json: &str, retract: bool| {
+            svc.handle_request(fact_request(MARK_TRACK, json, LayerName::Library, retract))
+        };
+        for json in [
+            r#"{"t":"rekordbox.composer","v":"A"}"#,
+            r#"{"t":"rekordbox.remixer","v":"R"}"#,
+            r#"{"t":"rekordbox.composer","v":"B"}"#,
+        ] {
+            let wrote = write(json, false);
+            assert!(matches!(wrote, LibraryResponse::FactWritten), "{wrote:?}");
+        }
+        let gone = write(r#"{"t":"rekordbox.remixer","v":"R"}"#, true);
+        assert!(matches!(gone, LibraryResponse::FactRetracted), "{gone:?}");
+
+        let facts = match svc.handle_request(LibraryRequest::GetServiceFacts {
+            hash: ContentHash::new(MARK_TRACK),
+            namespace: "rekordbox".to_string(),
+            layer: LayerName::Library,
+        }) {
+            LibraryResponse::ServiceFacts { facts, .. } => facts,
+            other => panic!("expected ServiceFacts, got {other:?}"),
+        };
+        let shown: Vec<(String, serde_json::Value)> = facts
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.into_json()))
+            .collect();
+        assert_eq!(
+            shown,
+            vec![("rekordbox.composer".to_string(), serde_json::json!("B"))]
+        );
+    }
+
+    /// `GetServiceFacts` answers the live value of each key of the namespace: the latest
+    /// one, none for a retracted one, and none from another namespace.
+    #[test]
+    fn get_service_facts_gives_the_latest_live_value_of_each_key() {
+        let svc = service_with_mark_track(&[]);
+        let take = ContentHash::new("sha256:a_take_with_service_facts");
+        for json in [
+            r#"{"t":"rbx.rating","v":3}"#,
+            r#"{"t":"rbx.color","v":"red"}"#,
+            r#"{"t":"rbx.rating","v":5}"#,
+            r#"{"t":"other.thing","v":1}"#,
+        ] {
+            let wrote = svc.handle_request(fact_request(
+                take.as_str(),
+                json,
+                LayerName::Recordings,
+                false,
+            ));
+            assert!(matches!(wrote, LibraryResponse::FactWritten), "{wrote:?}");
+        }
+        let gone = svc.handle_request(fact_request(
+            take.as_str(),
+            r#"{"t":"rbx.color","v":"red"}"#,
+            LayerName::Recordings,
+            true,
+        ));
+        assert!(matches!(gone, LibraryResponse::FactRetracted), "{gone:?}");
+
+        let facts = match svc.handle_request(LibraryRequest::GetServiceFacts {
+            hash: take.clone(),
+            namespace: "rbx".to_string(),
+            layer: LayerName::Recordings,
+        }) {
+            LibraryResponse::ServiceFacts { facts, .. } => facts,
+            other => panic!("expected ServiceFacts, got {other:?}"),
+        };
+        let shown: Vec<(String, serde_json::Value)> = facts
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.into_json()))
+            .collect();
+        assert_eq!(
+            shown,
+            vec![("rbx.rating".to_string(), serde_json::json!(5))]
         );
     }
 

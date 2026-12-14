@@ -257,6 +257,30 @@ pub fn pcm_hash_reader<R: Read + Seek>(mut r: R) -> Result<PcmHash, PcmHashError
     }
 }
 
+/// The sample layout of a WAV or AIFF, from its headers (seeks only; no sample is read), for
+/// the one-pass hashing; `None` for every other container.
+pub(crate) fn raw_layout<R: Read + Seek>(
+    r: &mut R,
+    container: Container,
+    file_len: u64,
+) -> Option<Result<raw::RawPcmLayout, PcmHashError>> {
+    match container {
+        Container::Wav => Some(wav::layout(r, file_len)),
+        Container::Aiff => Some(aiff::layout(r, file_len)),
+        _ => None,
+    }
+}
+
+pub(crate) use raw::RawPcmFeeder;
+
+/// Hash the samples of a raw layout by the separate path (a seek to the data, one read).
+pub(crate) fn raw_hash<R: Read + Seek>(
+    r: &mut R,
+    layout: &raw::RawPcmLayout,
+) -> Result<PcmHash, PcmHashError> {
+    raw::hash(r, layout)
+}
+
 /// Mono or stereo; ADR-012 scope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Channels {

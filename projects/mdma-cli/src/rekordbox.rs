@@ -1,34 +1,46 @@
 use crate::args::{DryRun, OutputDir, PlaylistArg, StdinDash};
 use crate::ctx::Ctx;
+use crate::import_view::{LiveKey, LiveLine, Sleeper};
+use crate::interrupt::{Pace, INTERRUPTED_EXIT_CODE};
 use crate::output::library_error;
 use crate::rekordbox_exchange;
-use crate::rekordbox_stick::{self, ImportPath, ImportSource};
+use crate::rekordbox_stick::{self, ImportPath, ImportSource, RunWith, StickHost};
 use crate::stdin::{require_stdin_hashes_or_usage, resolve_tracks_or_abort};
 use crate::transfer::{
     build_http_client, download_tracks, existing_location_set, export_dest_path_checked,
     export_extension, path_cost, DownloadOutcome, ExportFormat, MAX_LOCATION_URI_BYTES,
 };
+use crate::upload_plan::require_known_files;
+use crate::upload_send::HttpPutter;
 use bpaf::{construct, Parser};
 use client_facts::{Facts, FactsError};
 use color_eyre::eyre::{bail, eyre};
 use color_eyre::Result;
-use hicli::Arg;
+use hicli::{Arg, Choice, Failure, Success};
 use library_ipc_client::{track_hashes, unresolved_entries};
-use library_ipc_client::{ContentHash, PlaylistEntry, TrackInfo};
+use library_ipc_client::{CanonicalHash, ContentHash, InboxPath, PlaylistEntry, TrackInfo};
+use library_scan::ScanFile;
 use library_search::TrackQuery;
 use mdma_client::LibraryBackend;
 use music_facts::MusicValue;
 use playlist_import::{LibraryTrackLookup, SanitizedPlaylistName};
-use rekordbox_import::stick::{read_stick_root, resolve, StickRoot};
+use rekordbox_import::job::{Event, Job, Summary};
+use rekordbox_import::stick::{read_stick_files, resolve};
 use rekordbox_import::{
-    apply_import, apply_resolved, match_tracks, with_metadata_matcher, Collection, EnergySync,
-    ImportInput, ImportOptions, Phase, Progress,
+    apply_import, match_tracks, plan_resolved, resolve_playlist_names, track_ref,
+    with_metadata_matcher, words, Collection, EnergySync, ImportError, ImportInput, ImportOptions,
+    NameError, Origin, Phase, PlanOptions, Progress,
 };
+use rekordbox_import_report::{Kinds, Orphaned, PlaylistSelection, Selection, TrackRef};
 use rekordbox_roundtrip::Stars;
 use rekordbox_xml::parse_xml;
 use rekordbox_xml::xml::TempoSet;
+use rekordbox_xml::RekordboxTrack;
 use std::collections::HashSet;
 use std::io::Write;
+use std::str::FromStr;
+use std::sync::Arc;
+use stick_files::StickFiles;
 use storage_primitives::ByteSize;
 
 /// MDMA playlist to export; repeat for several (or give `-` instead to read hashes from stdin)
@@ -292,7 +304,7 @@ pub(crate) struct ImportPlaylist(pub Option<SanitizedPlaylistName>);
 #[arg(long = "all-playlists")]
 pub(crate) struct AllPlaylists(pub bool);
 
-/// Update BPM and Key facts from Rekordbox data for matched tracks
+/// Update BPM and Key facts from Rekordbox data for matched tracks (a stick always does)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Arg)]
 #[arg(long = "enrich")]
 pub(crate) struct Enrich(pub bool);
@@ -304,6 +316,175 @@ pub(crate) struct Enrich(pub bool);
 #[arg(long = "report", metavar = "FILE", complete = files)]
 pub(crate) struct ReportFile(pub Option<std::path::PathBuf>);
 
+/// Import only this rekordbox playlist of a stick: its name, or its full path
+/// (Folder/Name) when the name is not unique; repeat for several. Orphaned tracks are left
+/// out unless --orphaned all
+#[derive(Debug, Clone, PartialEq, Eq, Arg)]
+#[arg(long = "only-playlist", metavar = "PLAYLIST")]
+pub(crate) struct OnlyPlaylists(pub Vec<String>);
+
+/// Import this rekordbox playlist of a stick first, then everything else: its name, or its
+/// full path (Folder/Name) when the name is not unique; repeat for several
+#[derive(Debug, Clone, PartialEq, Eq, Arg)]
+#[arg(long = "first-playlist", metavar = "PLAYLIST")]
+pub(crate) struct FirstPlaylists(pub Vec<String>);
+
+/// Which tracks of a stick that are in no playlist are imported (default: all, or none with
+/// --only-playlist)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Choice, Arg)]
+#[arg(long = "orphaned", metavar = "WHICH")]
+pub(crate) enum OrphanedArg {
+    /// Every track in no playlist
+    All,
+    /// No track in no playlist
+    None,
+}
+
+/// A kind of a stick import that can be left out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Choice)]
+pub(crate) enum SkipKind {
+    /// Writing the stick's playlists
+    Playlists,
+    /// Adding the stick's cues
+    Cues,
+    /// Merging ratings into energy
+    Energy,
+    /// Tags and rekordbox metadata
+    Metadata,
+}
+
+/// Kinds of a stick import to leave out: playlists, cues, energy, metadata (comma-separated,
+/// or repeat). BPM, key and beat grid are always imported
+#[derive(Debug, Clone, PartialEq, Eq, Arg)]
+#[arg(long = "skip", metavar = "KINDS")]
+pub(crate) struct SkipKinds(pub Vec<SkipList>);
+
+/// `playlists,cues`: kinds, separated by commas.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SkipList(pub Vec<SkipKind>);
+
+impl FromStr for SkipList {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        s.split(',')
+            .map(|kind| {
+                let kind = kind.trim();
+                // the word that is wrong, among the others
+                kind.parse::<SkipKind>()
+                    .map_err(|e| format!("`{kind}`: {e}"))
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Self)
+    }
+}
+
+/// Bring no audio from a stick: tracks the library lacks are left out (written to playlists
+/// as missing)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Arg)]
+#[arg(long = "no-audio")]
+pub(crate) struct NoAudio(pub bool);
+
+/// What of a stick `rekordbox import` imports: which playlists (by name, resolved against the
+/// stick when it is read), which orphaned tracks and which kinds. Empty for an XML import.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct StickSelectionArgs {
+    pub(crate) playlists: PlaylistChoice,
+    pub(crate) orphaned: Option<OrphanedArg>,
+    pub(crate) skip: HashSet<SkipKind>,
+    pub(crate) no_audio: bool,
+}
+
+/// The playlists of a stick the user named, by name or path.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum PlaylistChoice {
+    /// Every playlist, these first.
+    #[default]
+    Everything,
+    First(Vec<String>),
+    Only(Vec<String>),
+}
+
+impl StickSelectionArgs {
+    /// Whether any of it was given: an XML import takes none.
+    fn given(&self) -> bool {
+        *self != Self::default()
+    }
+
+    /// The selection of `stick`'s playlists: names resolved to the playlists they name (a name
+    /// two playlists share is refused, with their full paths).
+    pub(crate) fn selection(
+        &self,
+        playlists: &[rekordbox_xml::RekordboxPlaylist],
+    ) -> Result<Selection, NameError> {
+        let (playlists, orphaned) = match &self.playlists {
+            PlaylistChoice::Everything => (PlaylistSelection::default(), Orphaned::All),
+            PlaylistChoice::First(names) => (
+                PlaylistSelection::All {
+                    first: resolve_playlist_names(playlists, names)?,
+                },
+                Orphaned::All,
+            ),
+            PlaylistChoice::Only(names) => (
+                PlaylistSelection::Only(resolve_playlist_names(playlists, names)?),
+                Orphaned::None,
+            ),
+        };
+        let orphaned = match self.orphaned {
+            Some(OrphanedArg::All) => Orphaned::All,
+            Some(OrphanedArg::None) => Orphaned::None,
+            None => orphaned,
+        };
+        let on = |kind| !self.skip.contains(&kind);
+        Ok(Selection {
+            playlists,
+            orphaned,
+            kinds: Kinds {
+                playlists: on(SkipKind::Playlists),
+                cues: on(SkipKind::Cues),
+                energy: on(SkipKind::Energy),
+                metadata: on(SkipKind::Metadata),
+                audio: !self.no_audio,
+            },
+        })
+    }
+}
+
+impl Arg for StickSelectionArgs {
+    /// `--only-playlist` and `--first-playlist` do not combine.
+    fn parser() -> impl Parser<Self> {
+        let only = <OnlyPlaylists as Arg>::parser();
+        let first = <FirstPlaylists as Arg>::parser();
+        let orphaned = <OrphanedArg as Arg>::parser().optional();
+        let skip = <SkipKinds as Arg>::parser();
+        let no_audio = <NoAudio as Arg>::parser();
+        construct!(only, first, orphaned, skip, no_audio).parse(
+            |(
+                OnlyPlaylists(only),
+                FirstPlaylists(first),
+                orphaned,
+                SkipKinds(skip),
+                NoAudio(no_audio),
+            )| {
+                let playlists = match (only.is_empty(), first.is_empty()) {
+                    (true, true) => PlaylistChoice::Everything,
+                    (false, true) => PlaylistChoice::Only(only),
+                    (true, false) => PlaylistChoice::First(first),
+                    (false, false) => {
+                        return Err("give --only-playlist or --first-playlist, not both")
+                    }
+                };
+                Ok(Self {
+                    playlists,
+                    orphaned,
+                    skip: skip.into_iter().flat_map(|SkipList(kinds)| kinds).collect(),
+                    no_audio,
+                })
+            },
+        )
+    }
+}
+
 // Values of `rekordbox import`; the path must be an XML file or a stick's root folder and
 // the playlist name is sanitised, both at parse time. The path is a positional, so it comes
 // last.
@@ -313,6 +494,7 @@ pub(crate) struct RekordboxImportArgs {
     pub(crate) all_playlists: AllPlaylists,
     pub(crate) enrich: Enrich,
     pub(crate) report: ReportFile,
+    pub(crate) selection: StickSelectionArgs,
     pub(crate) dry_run: DryRun,
     pub(crate) path: ImportPath,
 }
@@ -384,52 +566,40 @@ impl ExportedAudio {
     }
 }
 
-/// The tags every export of a track (rekordbox XML, CDJ stick) takes from its facts, decided
-/// in one place so the exports agree.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct ExportTags {
-    /// `Year`, else `RecordingYear`, as the fact has it.
-    pub(crate) year: Option<String>,
-    pub(crate) label: Option<String>,
-    pub(crate) comment: Option<String>,
-    /// `MainGenre`, else `FullGenre`, else what the node projects.
-    pub(crate) genre: Option<String>,
+// The tags every export of a track takes from what the node projects live in
+// `pioneer_export`, where the CDJ stick and the stick import use them too.
+pub(crate) use pioneer_export::{export_tags, ExportTags};
+
+/// The first release whose node projects the tag fields of `TrackInfo` (year, comment,
+/// ISRC, ...) that [`export_tags`] reads. A node older than this leaves them out, so an
+/// export from it would silently write no year or comment. Set to the release that ships
+/// the fields; bump it only if that release moves.
+pub(crate) const TAGS_PROJECTED_SINCE: &str = "0.61.0";
+
+/// The warning for a node of `node_version` that predates the projected tag fields; none
+/// when it has them or its version cannot be read.
+pub(crate) fn old_node_warning(node_version: &str) -> Option<String> {
+    let node: mdma_client::Version = node_version.parse().ok()?;
+    let since: mdma_client::Version = TAGS_PROJECTED_SINCE
+        .parse()
+        .expect("the constant is a release version");
+    (node < since).then(|| {
+        format!(
+            "warning: the node runs {node} and does not send year, comment or genre tags \
+             (from {since}); the export writes them empty. Update the node."
+        )
+    })
 }
 
-impl ExportTags {
-    /// The year as a number: the first four characters of the fact (`2019-05-02` is 2019).
-    pub(crate) fn year_number(&self) -> Option<u16> {
-        self.year.as_deref()?.trim().get(..4)?.parse().ok()
-    }
-}
-
-/// Whether `text` is a JSON object or array.
-fn is_json_structure(text: &str) -> bool {
-    matches!(
-        serde_json::from_str::<serde_json::Value>(text),
-        Ok(serde_json::Value::Object(_) | serde_json::Value::Array(_))
-    )
-}
-
-/// The tags of `track` for export, from its `facts` (display name and value pairs), falling
-/// back to what the node projects for genre and label.
-///
-/// A value that parses as a JSON object or array is not a tag: it is a fact of a newer
-/// build, listed as its compact JSON (ADR-053), and is passed over.
-pub(crate) fn export_tags(track: &TrackInfo, facts: &[(String, String)]) -> ExportTags {
-    let find_fact = |name: &str| -> Option<String> {
-        facts
-            .iter()
-            .find(|(k, v)| k == name && !is_json_structure(v))
-            .map(|(_, v)| v.clone())
-    };
-    ExportTags {
-        year: find_fact("Year").or_else(|| find_fact("RecordingYear")),
-        label: find_fact("Label").or_else(|| track.label.clone()),
-        comment: find_fact("Comment"),
-        genre: find_fact("MainGenre")
-            .or_else(|| find_fact("FullGenre"))
-            .or_else(|| track.genre.clone()),
+/// Say on stderr, once, when the node predates the projected tags (see
+/// [`old_node_warning`]). A node that cannot say its version is not warned about.
+pub(crate) fn warn_if_node_lacks_tags(library: &LibraryBackend) {
+    if let Some(warning) = library
+        .status()
+        .ok()
+        .and_then(|status| old_node_warning(&status.version))
+    {
+        eprintln!("{warning}");
     }
 }
 
@@ -446,7 +616,6 @@ fn build_rekordbox_track(
     dest_path: &std::path::Path,
     ext: &str,
     size: u64,
-    facts: &[(String, String)],
     audio: &ExportedAudio,
 ) -> rekordbox_xml::RefreshedTrack {
     let ExportedAudio {
@@ -458,7 +627,7 @@ fn build_rekordbox_track(
         label,
         comment,
         genre,
-    } = export_tags(track, facts);
+    } = export_tags(track);
     let genre = genre.unwrap_or_default();
 
     let date_added = track
@@ -509,7 +678,7 @@ fn build_rekordbox_track(
         tonality,
         track_number: track.track_number,
         disc_number: track.disc_number,
-        year,
+        year: year.map(|y| y.to_string()),
         label,
         comment,
         date_added,
@@ -654,6 +823,7 @@ pub(crate) fn export(args: RekordboxExportArgs, ctx: &Ctx) -> Result<()> {
         selection,
     } = args;
     let library = ctx.node().library()?;
+    warn_if_node_lacks_tags(&library);
     let output = output.unwrap_or_else(|| {
         dirs::audio_dir()
             .map(|p| p.join("mdma_rekordbox"))
@@ -876,10 +1046,6 @@ pub(crate) fn export(args: RekordboxExportArgs, ctx: &Ctx) -> Result<()> {
         };
 
         if let Some((actual_dest, actual_ext, size)) = resolved {
-            let facts: Vec<(String, String)> = library
-                .get_facts(&track.content_hash)
-                .map(|(_hash, facts)| facts)
-                .unwrap_or_default();
             exported.push((track.content_hash.clone(), Stars::from_energy(track.energy)));
             let audio = ExportedAudio::of_export(&format_owned, &actual_dest, track);
             refreshed.push(build_rekordbox_track(
@@ -887,7 +1053,6 @@ pub(crate) fn export(args: RekordboxExportArgs, ctx: &Ctx) -> Result<()> {
                 &actual_dest,
                 &actual_ext,
                 size,
-                &facts,
                 &audio,
             ));
         }
@@ -991,8 +1156,14 @@ pub(crate) fn export(args: RekordboxExportArgs, ctx: &Ctx) -> Result<()> {
 /// optionally enriches BPM, key, beat grid, cues and energy. An XML file is matched by
 /// metadata. A stick (the folder that holds PIONEER/) is read only, never written to: its
 /// audio files are matched by hash first (what the node already has is the same file),
-/// then by metadata. What the node deleted or purged is skipped and reported; what it does
-/// not have at all is listed (its audio is not imported yet).
+/// then by metadata. A stick import goes track by track: the audio the node lacks is
+/// uploaded (unless --no-audio), each track's BPM, key, beat grid, cues, energy and
+/// metadata are applied once its audio is in the library, and each playlist is written once
+/// its tracks have settled, with a `# missing:` line for each that did not. What the node
+/// deleted or purged is left out and reported. Ctrl-C stops between files; running the
+/// import again resumes (files the node is still converting are not sent twice).
+///
+/// Exits 1 when a track broke or a playlist could not be written, 130 when cancelled.
 ///
 /// # Examples
 ///
@@ -1000,28 +1171,70 @@ pub(crate) fn export(args: RekordboxExportArgs, ctx: &Ctx) -> Result<()> {
 /// mdma rekordbox import rekordbox.xml
 /// mdma rekordbox import rekordbox.xml --playlist imported-set
 /// mdma rekordbox import rekordbox.xml --enrich --dry-run
-/// mdma rekordbox import /run/media/me/STICK --all-playlists --enrich --dry-run
+/// mdma rekordbox import /run/media/me/STICK --dry-run
+/// mdma rekordbox import /run/media/me/STICK --only-playlist Friday --skip energy,cues
+/// mdma rekordbox import /run/media/me/STICK --first-playlist Sets/2026/Warm --no-audio
 /// ```
 #[hicli::command]
-pub(crate) fn import(args: RekordboxImportArgs, ctx: &Ctx) -> Result<()> {
+pub(crate) fn import(args: RekordboxImportArgs, ctx: &Ctx) -> hicli::Outcome<Success> {
     let RekordboxImportArgs {
         playlist: ImportPlaylist(playlist),
         all_playlists: AllPlaylists(all_playlists),
         enrich: Enrich(enrich),
         report: ReportFile(report),
+        selection,
         dry_run: DryRun(dry_run),
         path: ImportPath(source),
     } = args;
-    let options = ImportOptions {
-        playlist,
-        all_playlists,
-        report,
-        dry_run,
-    };
     match source {
-        ImportSource::Xml(path) => import_xml(&path, options, enrich, ctx),
-        ImportSource::Stick(root) => import_stick(&root, options, enrich, ctx),
+        ImportSource::Xml(path) => {
+            if selection.given() {
+                return Err(Failure::usage(
+                    "--only-playlist, --first-playlist, --orphaned, --skip and --no-audio are for a stick",
+                ));
+            }
+            let options = ImportOptions {
+                playlist,
+                all_playlists,
+                report,
+                dry_run,
+                // The default selection: every playlist, every orphaned track, every kind.
+                selection: Default::default(),
+            };
+            import_xml(&path, options, enrich, ctx)?;
+            Ok(Success::OK)
+        }
+        ImportSource::Stick(root) => {
+            stick_flags(playlist.is_some(), report.is_some(), dry_run)?;
+            if enrich {
+                eprintln!(
+                    "note: a stick always applies BPM, key and beat grid; --enrich only decides for XML"
+                );
+            }
+            if all_playlists {
+                eprintln!(
+                    "note: a stick writes its playlists unless --skip playlists; --all-playlists only decides for XML"
+                );
+            }
+            import_stick(&root, &selection, report, dry_run, ctx)
+        }
     }
+}
+
+/// The flags of an XML import that a stick refuses: a stick writes its own playlists (one
+/// playlist of everything is XML's), and its `--report` is a report of the plan.
+fn stick_flags(playlist: bool, report: bool, dry_run: bool) -> hicli::Outcome {
+    if playlist {
+        return Err(Failure::usage(
+            "--playlist is for XML: a stick writes its own playlists (choose them with --only-playlist)",
+        ));
+    }
+    if report && !dry_run {
+        return Err(Failure::usage(
+            "a stick's --report is the report of its plan: give --dry-run with it",
+        ));
+    }
+    Ok(())
 }
 
 /// `import` of a rekordbox XML file.
@@ -1066,6 +1279,10 @@ fn import_xml(
             results: &results,
             // The XML input: its source, and the precision rekordbox writes it at.
             input: ImportInput::xml(env!("CARGO_PKG_VERSION")),
+            origin: Origin::Xml {
+                file: file_name_of(path),
+            },
+            skipped: &[],
         },
         options,
         &library,
@@ -1081,51 +1298,243 @@ fn import_xml(
     Ok(())
 }
 
-/// `import` of a rekordbox USB stick (ADR-057): detect, read, identify, resolve, apply.
+/// `import` of a rekordbox USB stick (ADR-057): read it, choose what `selection` says, then
+/// plan it (`--dry-run`) or run the per-track job.
+///
+/// BPM, key and beat grid are always applied: rekordbox is the master for them on a stick, so
+/// `--enrich` (which decides for XML) has no say here.
 fn import_stick(
     root: &std::path::Path,
-    options: ImportOptions,
-    enrich: bool,
+    selection: &StickSelectionArgs,
+    report: Option<std::path::PathBuf>,
+    dry_run: bool,
     ctx: &Ctx,
-) -> Result<()> {
+) -> hicli::Outcome<Success> {
     // The node comes first: it fails before any reading or hashing when it is not there.
     let library = ctx.node().library()?;
-    let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
+    let mut err = std::io::stderr();
 
-    // The root is made canonical once: every file read below it must stay below it.
-    let root = StickRoot::open(root)?;
-    let stick = read_stick_root(&root)?;
+    // Every file is read through the stick's files: read-only, and confined to the stick.
+    let files = StickFiles::open(root).map_err(|error| ImportError::Read {
+        path: root.to_path_buf(),
+        error,
+    })?;
+    let stick = read_stick_files(&files)?;
     if stick.tracks.is_empty() {
         for line in rekordbox_import::words::stick_warning_lines(&stick) {
             writeln!(err, "{line}")?;
         }
-        writeln!(err, "No tracks found on {}", root.path().display())?;
-        return Ok(());
+        writeln!(err, "No tracks found on {}", files.root().display())?;
+        return Ok(Success::OK);
     }
+    // A name that is no playlist of the stick, or that two share, stops the import here.
+    let selection = warnings_before_error(selection.selection(&stick.playlists), &stick, &mut err)
+        .map_err(|e| Failure::usage(e.to_string()))?;
+    let label = rekordbox_stick::stick_label(files.root());
+    if dry_run {
+        plan_stick(&library, &files, &stick, selection, report, &label, ctx)?;
+        return Ok(Success::OK);
+    }
+    run_stick(&library, &files, &stick, selection, &label, ctx)
+}
+
+/// The plan of a stick (`--dry-run`): every file identified at once, resolved, and the stick
+/// applied with nothing written.
+fn plan_stick(
+    library: &LibraryBackend,
+    files: &StickFiles,
+    stick: &pioneer_import::StickCollection,
+    selection: Selection,
+    report: Option<std::path::PathBuf>,
+    label: &str,
+    ctx: &Ctx,
+) -> Result<()> {
+    let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
     let identified = rekordbox_stick::identify(
-        &library,
-        &root,
+        library,
+        files,
         &stick.tracks,
         crate::upload_plan::default_cache_file(),
         &mut err,
     );
-    let states = warnings_before_error(identified, &stick, &mut err)?;
+    let states = warnings_before_error(identified, stick, &mut err)?;
     let resolved = with_metadata_matcher(&node_lookup(ctx), |by_metadata| {
         resolve(&stick.tracks, &states, by_metadata)
     });
-    let resolution = warnings_before_error(resolved, &stick, &mut err)?.with_warnings_of(&stick);
-    apply_resolved(
+    let resolution = warnings_before_error(resolved, stick, &mut err)?.with_warnings_of(stick);
+    plan_resolved(
         &stick.playlists,
         &resolution,
-        options,
-        enrich,
+        PlanOptions { report, selection },
         env!("CARGO_PKG_VERSION"),
-        &library,
+        Origin::Stick {
+            label: label.to_string(),
+        },
+        library,
         &mut ProgressLine::new().reporter(),
         &mut out,
         &mut err,
     )?;
     Ok(())
+}
+
+/// A real run of a stick: the per-track job (`rekordbox_import::job`) with the CLI's ports
+/// (`rekordbox_stick::StickHost`): files hashed here through the OS hash cache, sent with
+/// `mdma upload`'s transport, followed through the library's conversions; Ctrl-C cancels
+/// between files. Exits 1 when a track broke or a playlist was not written, 130 when cancelled.
+fn run_stick(
+    library: &LibraryBackend,
+    files: &StickFiles,
+    stick: &pioneer_import::StickCollection,
+    selection: Selection,
+    label: &str,
+    ctx: &Ctx,
+) -> hicli::Outcome<Success> {
+    // An old node fails now, not after the first hashing.
+    require_known_files(library)?;
+    let (node, ip) = ctx.node().require_node()?;
+    // (no default timeout: each PUT is given one by the size of its file)
+    let client = crate::transfer::build_http_client_with(&node, ip, None)?;
+    let putter = HttpPutter::new(client, &format!("http://{node}/"))?;
+    let put = |file: &ScanFile, sha256: &CanonicalHash, inbox: &InboxPath| {
+        putter.put(file, sha256, inbox, Arc::new(|_| {}))
+    };
+    let lookup = node_lookup(ctx);
+    let by_metadata = |track: &RekordboxTrack| {
+        with_metadata_matcher(&lookup, |by_metadata| by_metadata(track)).map_err(|e| e.to_string())
+    };
+    let host = StickHost::new(
+        library,
+        files,
+        stick,
+        label,
+        &by_metadata,
+        &put,
+        crate::interrupt::flag(),
+        crate::upload_plan::default_cache_file(),
+    );
+    let tracks: Vec<TrackRef> = stick.tracks.iter().map(|t| track_ref(&t.track)).collect();
+    let job = Job {
+        selection: &selection,
+        playlists: &stick.playlists,
+        tracks: &tracks,
+    };
+    let origin = Origin::Stick {
+        label: label.to_string(),
+    };
+    // Ctrl-C sets the flag the job looks at between files, and ends a wait at once.
+    let mut pace = Pace::new();
+    let mut view = JobView::stderr(origin.clone());
+    let (summary, energy) = rekordbox_stick::run(
+        &host,
+        &job,
+        RunWith {
+            kinds: selection.kinds,
+            origin: origin.clone(),
+            writer_version: env!("CARGO_PKG_VERSION"),
+            cancelled: &crate::interrupt::interrupted,
+            sleep: &mut |wait| {
+                pace.sleep(wait);
+            },
+            progress: &mut |event| view.event(&event),
+        },
+    );
+    view.finish();
+    Pace::release_interrupt();
+    report_run(
+        stick,
+        &summary,
+        energy,
+        &origin,
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    )?;
+    Ok(exit_of(&summary))
+}
+
+/// Print what the run did: the report every import prints, then the job's own lines.
+pub(crate) fn report_run(
+    stick: &pioneer_import::StickCollection,
+    summary: &Summary,
+    energy: Option<rekordbox_import::EnergyReport>,
+    origin: &Origin,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> std::io::Result<()> {
+    let collection: Vec<&RekordboxTrack> = stick.tracks.iter().map(|t| &t.track).collect();
+    let mut report = summary.import_report(&collection, energy);
+    // What the reader could not read leads the report.
+    report
+        .warnings
+        .splice(0..0, rekordbox_import::stick::stick_warnings(stick));
+    words::render(&report).print(out, err)?;
+    words::job_summary(summary, origin).print(out, err)
+}
+
+/// How a run ends: cancelled (130, as every command Ctrl-C ends), a track broken or a playlist
+/// not written (1, as `mdma upload` when a file did not make it), or done (0). A track left
+/// out for a reason (deleted or purged on the node, ambiguous, its audio not wanted) is no
+/// failure.
+pub(crate) fn exit_of(summary: &Summary) -> Success {
+    if summary.cancelled {
+        Success::code(INTERRUPTED_EXIT_CODE)
+    } else {
+        let failed = summary.counts.broken > 0
+            || summary
+                .playlists
+                .tally
+                .is_some_and(|tally| tally.failed > 0);
+        crate::output::success_unless(failed)
+    }
+}
+
+/// The job's progress on stderr: its counts as the live line, every other event as a line
+/// that stays, worded by `rekordbox_import::words`.
+pub(crate) struct JobView {
+    live: LiveLine,
+    /// The stick, for what is said of a file it does not have.
+    origin: Origin,
+}
+
+impl JobView {
+    fn stderr(origin: Origin) -> Self {
+        use std::io::IsTerminal;
+        Self::new(
+            Box::new(std::io::stderr()),
+            std::io::stderr().is_terminal(),
+            origin,
+        )
+    }
+
+    pub(crate) fn new(sink: Box<dyn Write + Send>, tty: bool, origin: Origin) -> Self {
+        Self {
+            live: LiveLine::new(sink, tty, false, LiveKey::new(0, "importing")),
+            origin,
+        }
+    }
+
+    pub(crate) fn event(&mut self, event: &Event) {
+        match event {
+            Event::Counts(counts) => self.live.show(false, |_| words::job_counts(counts)),
+            other => {
+                if let Some(line) = words::job_event(other, &self.origin) {
+                    self.live.line(&line);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn finish(&mut self) {
+        self.live.finish();
+    }
+}
+
+/// The last component of `path`, to name an input in the `# missing:` lines of playlists.
+fn file_name_of(path: &std::path::Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
 }
 
 /// `result` as it is; when it is an error, what the reader of `stick` could not read is said
@@ -1239,87 +1648,17 @@ mod tests {
 
     use crate::test_support::{parses, run_arg, usage_error};
 
-    // ── export tags (shared with `cdj stick`) ────────────────────────────────────
-
-    fn facts(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
-        pairs
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect()
-    }
+    // ── old-node warning (shared with `cdj stick`) ───────────────────────────────
 
     #[test]
-    fn export_tags_take_the_facts_in_the_rekordbox_order() {
-        let track = crate::test_support::track("abcd1234");
-        let tags = super::export_tags(
-            &track,
-            &facts(&[
-                ("RecordingYear", "2003"),
-                ("FullGenre", "Detroit Techno"),
-                ("Label", "L"),
-                ("Comment", "nice"),
-            ]),
-        );
-        assert_eq!(tags.year.as_deref(), Some("2003"));
-        assert_eq!(tags.genre.as_deref(), Some("Detroit Techno"));
-        assert_eq!(tags.label.as_deref(), Some("L"));
-        assert_eq!(tags.comment.as_deref(), Some("nice"));
-        // MainGenre beats FullGenre, Year beats RecordingYear.
-        let tags = super::export_tags(
-            &track,
-            &facts(&[
-                ("FullGenre", "Detroit Techno"),
-                ("MainGenre", "Techno"),
-                ("RecordingYear", "2003"),
-                ("Year", "2021"),
-            ]),
-        );
-        assert_eq!(tags.genre.as_deref(), Some("Techno"));
-        assert_eq!(tags.year.as_deref(), Some("2021"));
-    }
-
-    #[test]
-    fn export_tags_fall_back_to_what_the_node_projects_and_read_years() {
-        let mut track = crate::test_support::track("abcd1234");
-        track.genre = Some("House".into());
-        track.label = Some("Projected".into());
-        let tags = super::export_tags(&track, &[]);
-        assert_eq!(tags.genre.as_deref(), Some("House"));
-        assert_eq!(tags.label.as_deref(), Some("Projected"));
-        assert_eq!(tags.year_number(), None);
-        assert_eq!(tags.comment, None);
-        let year =
-            |value: &str| super::export_tags(&track, &facts(&[("Year", value)])).year_number();
-        assert_eq!(year("2025"), Some(2025));
-        assert_eq!(year("2019-05-02"), Some(2019));
-        assert_eq!(year("soon"), None);
-        assert_eq!(year(""), None);
-    }
-
-    /// ADR-053: `get_facts` lists a fact of a kind the node's build knows but this one
-    /// does not as its tag and compact JSON. A JSON object or array is never a tag
-    /// value, so an export takes the projected field, or nothing, instead of it.
-    #[test]
-    fn export_tags_ignore_the_json_of_facts_this_build_cannot_read() {
-        let mut track = crate::test_support::track("abcd1234");
-        track.genre = Some("House".into());
-        track.label = Some("Projected".into());
-        let tags = super::export_tags(
-            &track,
-            &facts(&[
-                ("MainGenre", r#"{"parts":["Techno"]}"#),
-                ("Label", r#"["L"]"#),
-                ("Year", r#"{"y":2003}"#),
-                ("Comment", r#"{"text":"nice"}"#),
-            ]),
-        );
-        assert_eq!(tags.genre.as_deref(), Some("House"));
-        assert_eq!(tags.label.as_deref(), Some("Projected"));
-        assert_eq!(tags.year, None);
-        assert_eq!(tags.comment, None);
-        // A tag value that merely looks like JSON text stays a tag value.
-        let tags = super::export_tags(&track, &facts(&[("Comment", "{not json")]));
-        assert_eq!(tags.comment.as_deref(), Some("{not json"));
+    fn a_node_older_than_the_projected_tags_is_warned_about_once() {
+        let warning = super::old_node_warning("0.60.0").expect("an old node is warned about");
+        assert!(warning.starts_with("warning: "), "{warning}");
+        assert_eq!(warning.lines().count(), 1, "{warning}");
+        assert_eq!(super::old_node_warning(super::TAGS_PROJECTED_SINCE), None);
+        assert_eq!(super::old_node_warning("0.99.1"), None);
+        // A version nobody can read is no reason to warn.
+        assert_eq!(super::old_node_warning("dev"), None);
     }
 
     #[test]
@@ -2003,6 +2342,212 @@ mod tests {
         }
     }
 
+    // ── the selection of a stick ──────────────────────────────────────────────────
+
+    use super::{OrphanedArg, PlaylistChoice, SkipKind, StickSelectionArgs};
+    use rekordbox_import_report::{Kinds, Orphaned, PlaylistId, PlaylistSelection};
+
+    fn selection_args(argv: &[&str]) -> Result<StickSelectionArgs, String> {
+        run_arg::<StickSelectionArgs>(argv)
+    }
+
+    fn rb_playlist(path: &[&str]) -> rekordbox_xml::RekordboxPlaylist {
+        rekordbox_xml::RekordboxPlaylist {
+            name: path.last().unwrap().to_string(),
+            path: path.iter().map(|p| p.to_string()).collect(),
+            track_ids: vec![],
+        }
+    }
+
+    #[test]
+    fn stick_flags_parse_into_the_selection_args() {
+        assert_eq!(selection_args(&[]).unwrap(), StickSelectionArgs::default());
+        let args = selection_args(&[
+            "--only-playlist",
+            "Friday",
+            "--only-playlist",
+            "Sets/Warm",
+            "--orphaned",
+            "all",
+            "--skip",
+            "playlists,cues",
+            "--skip",
+            "energy",
+            "--no-audio",
+        ])
+        .unwrap();
+        assert_eq!(
+            args,
+            StickSelectionArgs {
+                playlists: PlaylistChoice::Only(vec!["Friday".into(), "Sets/Warm".into()]),
+                orphaned: Some(OrphanedArg::All),
+                skip: [SkipKind::Playlists, SkipKind::Cues, SkipKind::Energy].into(),
+                no_audio: true,
+            }
+        );
+        assert_eq!(
+            selection_args(&["--first-playlist", "Warm", "--orphaned", "none"]).unwrap(),
+            StickSelectionArgs {
+                playlists: PlaylistChoice::First(vec!["Warm".into()]),
+                orphaned: Some(OrphanedArg::None),
+                ..StickSelectionArgs::default()
+            }
+        );
+    }
+
+    #[test]
+    fn only_and_first_playlist_do_not_combine() {
+        let both = selection_args(&["--only-playlist", "A", "--first-playlist", "B"]).unwrap_err();
+        assert!(
+            both.contains("give --only-playlist or --first-playlist, not both"),
+            "{both}"
+        );
+    }
+
+    #[test]
+    fn stick_flags_refuse_words_they_do_not_know() {
+        let skip = selection_args(&["--skip", "cues,bpm"]).unwrap_err();
+        assert!(skip.contains("`bpm`"), "{skip}");
+        assert!(skip.contains("`metadata`"), "the words it knows: {skip}");
+        let orphaned = selection_args(&["--orphaned", "some"]).unwrap_err();
+        assert!(orphaned.contains("`all`"), "{orphaned}");
+    }
+
+    #[test]
+    fn the_stick_flags_parse_on_the_command_line() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("PIONEER/rekordbox")).unwrap();
+        std::fs::write(dir.path().join(rekordbox_import::stick::EXPORT_PDB), b"pdb").unwrap();
+        let root = dir.path().to_str().unwrap();
+        assert_eq!(
+            parses(&[
+                "rekordbox",
+                "import",
+                root,
+                "--only-playlist",
+                "Friday",
+                "--no-audio"
+            ]),
+            ["rekordbox", "import"]
+        );
+        let both = usage_error(&[
+            "rekordbox",
+            "import",
+            "--only-playlist",
+            "A",
+            "--first-playlist",
+            "B",
+            root,
+        ]);
+        assert!(both.contains("not both"), "{both}");
+    }
+
+    #[test]
+    fn names_resolve_to_playlists_and_map_onto_the_selection() {
+        let playlists = [
+            rb_playlist(&["Friday"]),
+            rb_playlist(&["Sets", "Warm"]),
+            rb_playlist(&["Old", "Warm"]),
+        ];
+        let selection =
+            selection_args(&["--only-playlist", "Friday", "--only-playlist", "Sets/Warm"])
+                .unwrap()
+                .selection(&playlists)
+                .unwrap();
+        assert_eq!(
+            selection.playlists,
+            PlaylistSelection::Only(vec![
+                PlaylistId::new(["Friday"]),
+                PlaylistId::new(["Sets", "Warm"])
+            ])
+        );
+        // only chosen playlists: no orphans unless asked for
+        assert_eq!(selection.orphaned, Orphaned::None);
+        assert_eq!(
+            selection.kinds,
+            Kinds {
+                audio: true,
+                ..Kinds::default()
+            }
+        );
+
+        let first = selection_args(&[
+            "--first-playlist",
+            "Friday",
+            "--skip",
+            "metadata",
+            "--no-audio",
+        ])
+        .unwrap()
+        .selection(&playlists)
+        .unwrap();
+        assert_eq!(
+            first.playlists,
+            PlaylistSelection::All {
+                first: vec![PlaylistId::new(["Friday"])]
+            }
+        );
+        assert_eq!(first.orphaned, Orphaned::All);
+        assert_eq!(
+            first.kinds,
+            Kinds {
+                metadata: false,
+                audio: false,
+                ..Kinds::default()
+            }
+        );
+
+        let orphans = selection_args(&["--only-playlist", "Friday", "--orphaned", "all"])
+            .unwrap()
+            .selection(&playlists)
+            .unwrap();
+        assert_eq!(orphans.orphaned, Orphaned::All);
+    }
+
+    #[test]
+    fn a_name_two_playlists_share_is_refused_with_their_full_paths() {
+        let playlists = [
+            rb_playlist(&["Sets", "Warm"]),
+            rb_playlist(&["Old", "Warm"]),
+        ];
+        let refused = selection_args(&["--only-playlist", "Warm"])
+            .unwrap()
+            .selection(&playlists)
+            .unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "'Warm' is the name of 2 playlists (Sets/Warm, Old/Warm): give the full path"
+        );
+        let unknown = selection_args(&["--first-playlist", "Nope"])
+            .unwrap()
+            .selection(&playlists)
+            .unwrap_err();
+        assert_eq!(unknown.to_string(), "no playlist is called 'Nope'");
+    }
+
+    #[test]
+    fn an_xml_import_refuses_the_flags_of_a_stick() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_str().unwrap();
+        let args = run_arg::<super::RekordboxImportArgs>(&["--no-audio", path]).unwrap();
+        let refused = super::import(args, &crate::test_support::local_ctx()).unwrap_err();
+        assert_eq!(refused.code(), 2, "{refused:?}");
+    }
+
+    #[test]
+    fn a_stick_refuses_playlist_and_a_report_without_dry_run() {
+        assert_eq!(super::stick_flags(true, false, true).unwrap_err().code(), 2);
+        assert_eq!(
+            super::stick_flags(false, true, false).unwrap_err().code(),
+            2
+        );
+        assert!(
+            super::stick_flags(false, true, true).is_ok(),
+            "the plan writes the report"
+        );
+        assert!(super::stick_flags(false, false, false).is_ok());
+    }
+
     #[test]
     fn import_accepts_existing_file_and_sanitizes_playlist() {
         let file = tempfile::NamedTempFile::new().unwrap();
@@ -2036,7 +2581,6 @@ mod tests {
                 std::path::Path::new("/x/a.aiff"),
                 "aiff",
                 1,
-                &[],
                 &super::ExportedAudio::of_source(&track),
             );
             assert_eq!(built.rating, rating, "energy {energy:?}");
@@ -2051,7 +2595,6 @@ mod tests {
             std::path::Path::new("/x/a.aiff"),
             "aiff",
             1,
-            &[],
             &super::ExportedAudio::of_source(track),
         );
         rekordbox_xml::merge_export(None, vec![built], &[]).to_xml()
@@ -2106,17 +2649,11 @@ mod tests {
             },
             ..crate::test_support::track(&hash)
         };
-        // The facts as `get_facts` renders them: display strings, not numbers.
-        let facts = [
-            ("Bitrate".to_string(), "1411 kbps".to_string()),
-            ("SampleRate".to_string(), "44100 Hz".to_string()),
-        ];
         let built = super::build_rekordbox_track(
             &track,
             std::path::Path::new("/x/a.aiff"),
             "aiff",
             1,
-            &facts,
             &super::ExportedAudio::of_source(&track),
         );
         let xml = rekordbox_xml::merge_export(None, vec![built], &[]).to_xml();
@@ -2143,7 +2680,6 @@ mod tests {
             std::path::Path::new("/x/a.aiff"),
             "aiff",
             1,
-            &[],
             &super::ExportedAudio::of_pcm(48000, 16, 2),
         );
         let xml = rekordbox_xml::merge_export(None, vec![built], &[]).to_xml();
@@ -2332,6 +2868,7 @@ mod tests {
                 tempo: TempoSet::default(),
                 rating: 0,
                 position_marks: vec![],
+                ..Default::default()
             }],
             playlists: vec![],
         };

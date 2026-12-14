@@ -46,6 +46,17 @@ Deno.test("the track menu offers Play now first and primary in every player stat
   }
 });
 
+Deno.test("the track menu has no Play locally: listening along on this device follows the node instead (ADR-064)", async () => {
+  for (const [state, preview] of STATES) {
+    let items;
+    const calls = await requests(state, preview, () => {
+      items = trackMenuItems(null, track("sha256:a"), null);
+    });
+    same(items.some((i) => i[1] === "Play locally" || i[0] === "headphones"), false);
+    same(calls, []);
+  }
+});
+
 /** Run `fn` with `t` in the catalogue (a track the console knows), then take it out again. */
 async function inCatalogue(t, fn) {
   store.tracks.set(t.hash, t);

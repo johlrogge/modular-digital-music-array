@@ -10,6 +10,7 @@ use rekordbox_roundtrip::Stars;
 use crate::aiff_pcm::AiffAudio;
 use crate::key::{key_text, KeyNotation};
 use crate::model::{Day, SkipReason, StickTrack};
+use crate::tags::stick_tags;
 
 /// What the mapping had to leave out or change, for the report.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -33,9 +34,10 @@ pub struct Mapped {
 
 /// The `NewTrack` of `source` as written to `audio`.
 ///
-/// Tags are passed raw (cdj-media sanitises names). The audio fields come from the written
-/// file, never from the source. `map_track` gives `Flat`; the pipeline
-/// replaces it with the analysed envelope (B2), and sets the artwork from the cover (B3).
+/// Tags are passed raw: cdj-media sanitises file and directory names; tags are stored as
+/// given. The audio fields come from the written file, never from the source. `map_track`
+/// gives `Flat`; the pipeline replaces it with the analysed envelope (B2), and sets the
+/// artwork from the cover (B3).
 pub fn map_track(
     source: &StickTrack,
     audio: &AiffAudio,
@@ -49,28 +51,32 @@ pub fn map_track(
         .map_err(|_| SkipReason::Refused("the track is too long".into()))?;
     let (grid, grid_dropped) = map_grid(info.beat_grid.as_ref());
     let cues = map_cues(&info.memory_cues, duration_ms);
-    let title = info.title.clone().unwrap_or_default();
-    let name = if title.is_empty() { "Unknown" } else { &title };
+    let tags = stick_tags(source);
+    let name = if tags.title.is_empty() {
+        "Unknown"
+    } else {
+        &tags.title
+    };
+    let file_name = format!("{name}.aiff");
     let track = NewTrack {
-        title: title.clone(),
-        artist: info.artist.clone().unwrap_or_default(),
-        album: info.album.clone().unwrap_or_default(),
-        genre: source.genre.clone().unwrap_or_default(),
-        label: source.label.clone().unwrap_or_default(),
+        title: tags.title,
+        artist: tags.artist,
+        album: tags.album,
+        album_artist: tags.album_artist,
+        isrc: tags.isrc,
+        genre: tags.genre,
+        label: tags.label,
         key: info
             .key
             .as_ref()
             .map(|key| key_text(key, notation))
             .unwrap_or_default(),
-        comment: source.comment.clone().unwrap_or_default(),
-        year: source.year.unwrap_or(0),
-        track_number: info.track_number.unwrap_or(0),
-        disc_number: info
-            .disc_number
-            .and_then(|n| u16::try_from(n).ok())
-            .unwrap_or(0),
+        comment: tags.comment,
+        year: tags.year,
+        track_number: tags.track_number,
+        disc_number: tags.disc_number,
         rating: Stars::from_energy(info.energy).value(),
-        file_name: format!("{name}.aiff"),
+        file_name,
         format: AudioFormat::Aiff,
         file_size,
         frames: audio.frames,
@@ -87,6 +93,9 @@ pub fn map_track(
         artwork: None,
         date_added: Some(date_added(info.added.as_deref(), today)),
         analysis_date: None,
+        // MDMA keeps no message or My Tags of its own to write yet.
+        message: String::new(),
+        my_tags: Vec::new(),
         ..NewTrack::default()
     };
     let tempo_only = track.grid == Grid::None && track.tempo.is_some();
@@ -299,6 +308,17 @@ mod tests {
         };
         assert_eq!(mapped.track, want);
         assert_eq!(mapped.notes, MappingNotes::default());
+    }
+
+    #[test]
+    fn album_artist_and_isrc_reach_the_row() {
+        let mut info = info();
+        info.album_artist = Some("Various".into());
+        info.isrc = Some("USRC17607839".into());
+        let mapped =
+            map_track(&stick_track(info), &audio(), TODAY, KeyNotation::default()).unwrap();
+        assert_eq!(mapped.track.album_artist, "Various");
+        assert_eq!(mapped.track.isrc, "USRC17607839");
     }
 
     #[test]

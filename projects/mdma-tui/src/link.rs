@@ -267,10 +267,12 @@ impl Link {
             Ok(facts) => facts.source_note(UnixSecs::now()),
             Err(_) => None,
         };
+        let newer = self.node.newer_node_line("TUI", env!("CARGO_PKG_VERSION"));
         let parts: Vec<&str> = note
             .iter()
             .flat_map(|note| note.lines())
             .chain(self.state.get().text())
+            .chain(newer.as_deref())
             .collect();
         (!parts.is_empty()).then(|| parts.join("  ·  "))
     }
@@ -300,6 +302,53 @@ mod tests {
 
         assert_eq!(tracks.len(), 3);
         assert!(text_of(reached).contains("needs the node"));
+    }
+
+    /// A link to a remote node that says it is `version` and is asked once.
+    fn link_to_node_saying(version: &'static str) -> Link {
+        use mdma_client::node::{Answer, NodeEffects};
+        use mdma_client::{NodeIdentity, NodeOptions, RemoteTarget, Source, Target};
+        let effects = NodeEffects {
+            now: Box::new(std::time::Instant::now),
+            resolve: Box::new(|_, _, _, _, _| unreachable!("the node is resolved")),
+            probe: Box::new(move |_| {
+                Ok(Answer::Identity(NodeIdentity {
+                    id: None,
+                    name: None,
+                    version: version.to_string(),
+                    proto: 1,
+                }))
+            }),
+        };
+        let target = Target::Remote(RemoteTarget {
+            host: "mdma-909.local".to_string(),
+            ip: Some(std::net::Ipv4Addr::new(192, 168, 0, 9)),
+            port: 5555,
+            source: Source::Cache,
+        });
+        let node = Node::with_target(NodeOptions::default(), target).with_effects(effects);
+        node.gateway().expect("the node answers");
+        Link::new(Rc::new(node), FactsChoice::Node)
+    }
+
+    #[test]
+    fn a_newer_node_is_said_in_the_status_line() {
+        let text = link_to_node_saying("999.0.0").status_text().unwrap();
+        assert!(
+            text.ends_with(&format!(
+                "node mdma-909.local is 999.0.0, this TUI is {} — run `mdma self-update`",
+                env!("CARGO_PKG_VERSION")
+            )),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn an_older_node_is_not_said_in_the_status_line() {
+        let text = link_to_node_saying("0.0.1")
+            .status_text()
+            .unwrap_or_default();
+        assert!(!text.contains("self-update"), "{text}");
     }
 
     #[test]

@@ -9,6 +9,7 @@ import { followJob, lifetime } from "./poll.js";
 import { art } from "./art.js";
 import { topbar, emptyNote, failedNote } from "./lists.js";
 import { mountPanels } from "./extensionsUi.js";
+import { claimLocal, releaseLocal } from "./localSound.js";
 import {
   LIST_POLL_MS,
   hasAppeared,
@@ -37,6 +38,8 @@ import {
   binSub,
   metadataPlan,
   clearedText,
+  PLAY_LOCALLY,
+  ON_THIS_DEVICE,
   purgeText,
 } from "./recordingsLogic.js";
 
@@ -124,12 +127,14 @@ function viewRecordings(root) {
   };
 
   let stopPlaying = null; // closes the player that is open; one recording plays at a time
-  let asked = 0; // the newest press of a Listen button: an older one still waiting for its answer gives way
+  let asked = 0; // the newest press of a Play locally button: an older one still waiting for its answer gives way
   life.onEnd(() => stopPlaying && stopPlaying());
 
   /**
-   * Play `rec` in `slot`: its parts one after the other, one seek bar over all of them. A second
-   * press on the same button closes the player.
+   * Play `rec` locally (in this browser, on this device) in `slot`: its parts one after the other, one
+   * seek bar over all of them, in an "On this device" strip. A second press on the same button closes
+   * the player. One sound on this device at a time (localSound.js): starting it pauses listening
+   * along (listen.js), which carries on when it stops; turning listening along on stops it.
    *
    * Two audio elements take turns: while one plays a part, the other holds the next part, loaded
    * ahead. A timer starts it a few ms before the part ends (the `ended` event is the fallback for
@@ -140,18 +145,33 @@ function viewRecordings(root) {
    */
   async function listen(rec, slot, button) {
     const mine = ++asked;
-    const wasOpen = slot.childNodes.length > 0;
-    if (stopPlaying) stopPlaying();
-    if (wasOpen) return;
+    if (slot.childNodes.length > 0) {
+      // A second press closes it, and the device is free again (listening along carries on).
+      if (stopPlaying) stopPlaying();
+      return;
+    }
+    // Hold the device while the answer comes: claimed BEFORE the old recording stops, so listening along
+    // does not come back in between. Turning listening along on meanwhile drops this press.
+    let settled = false;
+    const waitStop = () => {
+      if (!settled && mine === asked) asked++;
+    };
+    claimLocal(waitStop);
+    if (stopPlaying) stopPlaying(); // the device is held: its release changes nothing
     let answer;
     try {
       answer = await api(at(rec.id, "listen"));
     } catch (e) {
       if (mine === asked) toast(failure("play the recording", e));
+      releaseLocal(waitStop);
       return;
     }
     // Another press came while we waited, the page went, or this row was drawn again.
-    if (mine !== asked || life.gone || !slot.isConnected) return;
+    if (mine !== asked || life.gone || !slot.isConnected) {
+      releaseLocal(waitStop);
+      return;
+    }
+    settled = true;
     if (stopPlaying) stopPlaying();
     const lengths = partLengths(answer.parts);
     const count = lengths.length;
@@ -166,16 +186,19 @@ function viewRecordings(root) {
       a.preload = "auto";
       return a;
     }
-    const seek = h("input", { type: "range", min: 0, max: 0, step: 1, value: 0, "aria-label": "Seek", style: "flex:1" });
-    const time = h("span", { class: "idle-note", role: "timer" });
-    const toggle = h("button", { class: "btn" });
+    const seek = h("input", { class: "slider", type: "range", min: 0, max: 0, step: 1, value: 0, "aria-label": "Seek on this device" });
+    const time = h("span", { role: "timer" });
+    const toggle = h("button", { class: "icon-btn ls-pp" });
     const position = () => globalPosition(lengths, index, audio.currentTime * 1000);
     const draw = () => {
       const now = position();
-      seek.max = lengths.reduce((a, b) => a + b, 0);
+      const total = lengths.reduce((a, b) => a + b, 0);
+      seek.max = total;
       seek.value = now;
+      seek.style.setProperty("--p", (total ? Math.round((now / total) * 1000) / 10 : 0) + "%");
       time.textContent = progressText(lengths, now);
-      fill(toggle, icon(audio.paused ? "play" : "pause", "sm"), audio.paused ? "Play" : "Pause");
+      fill(toggle, icon(audio.paused ? "play" : "pause", "fill sm"));
+      toggle.setAttribute("aria-label", audio.paused ? "Play" : "Pause");
     };
     const empty = (a) => {
       a.pause();
@@ -263,21 +286,35 @@ function viewRecordings(root) {
       empty(audio);
       empty(spare);
       slot.replaceChildren();
-      fill(button, icon("play", "sm"), "Listen");
+      fill(button, icon("headphones", "sm"), PLAY_LOCALLY);
       if (stopPlaying === stop) stopPlaying = null;
+      releaseLocal(stop);
     };
     stopPlaying = stop;
-    fill(button, icon("pause", "sm"), "Close");
-    slot.replaceChildren(h("div", { class: "btn-row", style: "align-items:center;gap:.75rem" }, [toggle, seek, time]));
+    claimLocal(stop); // takes over from waitStop; listening along stays paused until this stops
+    fill(button, icon("close", "sm"), "Close");
+    const close = h("button", { class: "icon-btn ls-close", "aria-label": "Stop playing on this device", title: "Stop playing on this device", onclick: stop }, [icon("close", "sm")]);
+    slot.replaceChildren(
+      h("div", { class: "local-strip inline", role: "region", "aria-label": "Playing on this device" }, [
+        localHead([h("div", { class: "t", text: titleOf(rec) })]),
+        toggle,
+        h("div", { class: "seek num ls-seek" }, [seek, time]),
+        close,
+      ]),
+    );
     load(0, 0);
     draw();
     audio.play().catch(() => {});
   }
 
+  /** The head of the "On this device" strip: the headphones and the kicker, over `kids` (the title). */
+  const localHead = (kids) =>
+    h("div", { class: "ls-head" }, [icon("headphones", "ls-icon"), h("div", { class: "info" }, [h("div", { class: "k", text: ON_THIS_DEVICE }), ...kids])]);
+
   function row(rec) {
     const panel = h("div", { class: "rec-panel" });
     const player = h("div", { class: "rec-player" });
-    const listenBtn = h("button", { class: "btn", onclick: () => listen(rec, player, listenBtn) }, [icon("play", "sm"), "Listen"]);
+    const listenBtn = h("button", { class: "btn", onclick: () => listen(rec, player, listenBtn) }, [icon("headphones", "sm"), PLAY_LOCALLY]);
     const el = h("div", { class: "bin-row rec-row" }, [
       ...rowHead(rec, subLine(rec)),
       h("div", { class: "btn-row" }, [

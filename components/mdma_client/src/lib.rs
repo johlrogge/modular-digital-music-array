@@ -13,11 +13,14 @@ pub mod seek;
 pub mod source;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
+mod version;
 
 pub use client_config::ClientConfig;
 pub use env::{ClientEnv, Locations};
-pub use error::{map_gw_to_lib_error, source_label, upgrade_node_text};
-pub use gateway_client::SourceRequestError;
+pub use error::{
+    map_gw_to_lib_error, newer_node_text, source_label, unreadable_answer_text, upgrade_node_text,
+};
+pub use gateway_client::{NodeIdentity, SourceRequestError};
 pub use library::LibraryBackend;
 pub use node::{Answer, NeededBy, Node, NodeError, NodeOptions};
 pub use node_discovery::{NodeSpec, RemoteTarget, Source, Target};
@@ -25,6 +28,7 @@ pub use playback::PlaybackBackend;
 pub use queue_resolve::resolve_in_queue;
 pub use seek::{seek_to, skip_beats, Placement, SeekError};
 pub use source::{list_available_sources, SourceClient};
+pub use version::{NodeAge, Version};
 
 // Re-export key types so clients don't need to depend on individual protocol crates.
 pub use library_ipc_client::{

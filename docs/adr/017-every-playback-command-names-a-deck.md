@@ -8,6 +8,8 @@ Amends ADR-014 §9 (play events are asserts-only and unpaired; a merge keeps the
 
 Amended by ADR-021 (2026-11-14): §6.9 also writes a new log epoch.
 
+Amended by ADR-063 (2026-12-11): §6.10, compaction is the sanctioned rewrite path.
+
 ## Context
 
 **Commands (media_protocol::Command, components/media_protocol/src/protocol.rs:14-83).**

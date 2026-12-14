@@ -6,9 +6,9 @@
 
 // Re-export types used in the protocol so clients don't need to depend on music-facts
 pub use music_facts::{
-    Bitrate, Bpm, ContentHash, CueKind, DurationMs, DurationSeconds, FactKind, FactSource,
-    GridMethod, Key, Mark, MarkFilter, MarkName, MarkNameError, MusicValue, OpaqueValue,
-    OpenMusicValue, RecordingId, SampleRate, ServiceKey, ServiceValue, Subject,
+    dotted_service_value, Bitrate, Bpm, ContentHash, CueKind, DurationMs, DurationSeconds,
+    FactKind, FactSource, GridMethod, Key, Mark, MarkFilter, MarkName, MarkNameError, MusicValue,
+    OpaqueValue, OpenMusicValue, RecordingId, SampleRate, ServiceKey, ServiceValue, Subject,
 };
 pub use music_primitives::{
     AudioHash, BeatGrid, CanonicalHash, CoverHash, EnergyLevel, MatchTier, Mode, PcmHash, TrackRole,
@@ -782,9 +782,9 @@ where
 }
 
 /// A known value decodes from the `Value` as it always did, in one parse by reference.
-/// `Attr` itself re-reads its input as JSON text, and without serde_json's
-/// `float_roundtrip` a long float would then come back a ULP off: only a value this build
-/// cannot decode takes that path, and it is kept as the `{t, v}` JSON it is.
+/// `Attr` itself re-reads its input as JSON text: only a value this build cannot decode
+/// takes that path, and it is kept as the `{t, v}` JSON it is. (Floats are no reason
+/// for the split since stainless-facts 0.7 enabled serde_json's `float_roundtrip`.)
 fn open_from_value(value: serde_json::Value) -> Result<OpenMusicValue, serde_json::Error> {
     match MusicValue::deserialize(&value) {
         Ok(known) => Ok(OpenMusicValue::Known(known)),
@@ -1041,6 +1041,9 @@ pub fn energy_sources(version: &str) -> [FactSource; 2] {
 // Request Types
 // ============================================================================
 
+/// The live service facts of one namespace about a subject: the value of each key.
+pub type ServiceFactList = Vec<(ServiceKey, OpaqueValue)>;
+
 /// Requests that can be sent to the library service.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -1068,6 +1071,20 @@ pub enum LibraryRequest {
     /// other than the library is read from its own fact log, by the hash as given.
     GetFacts {
         hash: ContentHash,
+        #[serde(default, skip_serializing_if = "LayerName::is_library")]
+        layer: LayerName,
+    },
+
+    /// The current service facts of `namespace` about `hash` (ADR-035): the latest live
+    /// value of each key, a retracted one gone. The library applies liveness only and
+    /// never reads into a value. `layer` names the layer read; absent means the owned
+    /// library (which holds no service facts, so the answer is empty).
+    ///
+    /// Answered with `ServiceFacts`. A node that predates it refuses the request as
+    /// invalid (`InvalidRequest`), never answers it with another response.
+    GetServiceFacts {
+        hash: ContentHash,
+        namespace: String,
         #[serde(default, skip_serializing_if = "LayerName::is_library")]
         layer: LayerName,
     },
@@ -1519,6 +1536,12 @@ pub enum LibraryResponse {
     /// Fact retracted successfully.
     FactRetracted,
 
+    /// Answer to `GetServiceFacts`: the live value of each key, in write order.
+    ServiceFacts {
+        hash: ContentHash,
+        facts: ServiceFactList,
+    },
+
     /// Answer to `WriteSubjectFacts`: how many facts the batch wrote.
     FactsWritten { count: usize },
 
@@ -1664,6 +1687,12 @@ impl TrackInfo {
             genre: None,
             label: None,
             styles: Vec::new(),
+            year: None,
+            recording_year: None,
+            comment: None,
+            album_artist: None,
+            isrc: None,
+            full_genre: None,
             marks: Vec::new(),
         }
     }
@@ -1739,6 +1768,24 @@ pub struct TrackInfo {
     /// the wire from nodes that predate it (ADR-022 0a).
     #[serde(default)]
     pub styles: Vec<String>,
+    /// The `Year` fact. Absent on the wire from nodes that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year: Option<u32>,
+    /// The `RecordingYear` fact. Absent on the wire from nodes that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording_year: Option<u32>,
+    /// The `Comment` fact. Absent on the wire from nodes that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    /// The `AlbumArtist` fact. Absent on the wire from nodes that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album_artist: Option<String>,
+    /// The `Isrc` fact. Absent on the wire from nodes that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isrc: Option<String>,
+    /// The `FullGenre` fact. Absent on the wire from nodes that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_genre: Option<String>,
     /// The marks the track holds live: the default mark first, then named ones by name.
     /// Legacy free-text scopes are left out. Absent on the wire from nodes that
     /// predate it (ADR-016 amendment 2026-11-17), which reads as unmarked.
@@ -1955,6 +2002,47 @@ impl BinTotals {
     }
 }
 
+/// How the library recognised a file, as it is on the wire: the domain [`MatchTier`] and
+/// `Unknown` for a tier a newer node has and this build does not (such an answer is read,
+/// never turned into an upload). The domain type stays closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KnownTier {
+    Content,
+    EncodedFrom,
+    Audio,
+    Pcm,
+    Exported,
+    #[serde(other)]
+    Unknown,
+}
+
+impl From<MatchTier> for KnownTier {
+    fn from(tier: MatchTier) -> Self {
+        match tier {
+            MatchTier::Content => Self::Content,
+            MatchTier::EncodedFrom => Self::EncodedFrom,
+            MatchTier::Audio => Self::Audio,
+            MatchTier::Pcm => Self::Pcm,
+            MatchTier::Exported => Self::Exported,
+        }
+    }
+}
+
+impl KnownTier {
+    /// The domain tier, unless it is one this build does not know.
+    pub fn known(self) -> Option<MatchTier> {
+        match self {
+            Self::Content => Some(MatchTier::Content),
+            Self::EncodedFrom => Some(MatchTier::EncodedFrom),
+            Self::Audio => Some(MatchTier::Audio),
+            Self::Pcm => Some(MatchTier::Pcm),
+            Self::Exported => Some(MatchTier::Exported),
+            Self::Unknown => None,
+        }
+    }
+}
+
 /// What the library holds of one file asked about in `KnownFiles`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -1966,7 +2054,7 @@ pub enum FileMatch {
         /// that is live now. Only a lineage that cannot be followed (the one `dedup
         /// unfinished` reports) leaves the retired track itself.
         entity: ContentHash,
-        by: MatchTier,
+        by: KnownTier,
         state: TrackState,
         /// How many more tracks the Audio or Pcm tier hit (an ADR-013 group);
         /// `entity` is the newest live copy, a deleted one only when the whole group is
@@ -2320,7 +2408,7 @@ mod tests {
         );
         let known = FileMatch::Known {
             entity: ContentHash::new("sha256:b"),
-            by: MatchTier::EncodedFrom,
+            by: MatchTier::EncodedFrom.into(),
             state: TrackState::Deleted,
             others: 2,
         };
@@ -4147,8 +4235,8 @@ mod tests {
     }
 
     /// A known value decodes as a plain `MusicValue` does, in one parse (no text round
-    /// trip through `Attr`, which would shift a long float: serde_json's `float_roundtrip`
-    /// is off). Wire literals, not built by this build's serializer: Bpm (hundredths) and
+    /// trip through `Attr`; floats are no reason for that since stainless-facts 0.7
+    /// enabled serde_json's `float_roundtrip`). Wire literals, not built by this build's serializer: Bpm (hundredths) and
     /// a struct variant (MemoryCue). No `MusicValue` variant carries a float today; the
     /// rule keeps it so when one does.
     #[test]
@@ -4435,11 +4523,42 @@ mod tests {
     fn a_purged_known_file_is_state_purged() {
         let m = FileMatch::Known {
             entity: ContentHash::new("sha256:a"),
-            by: MatchTier::Content,
+            by: MatchTier::Content.into(),
             state: TrackState::Purged,
             others: 0,
         };
         assert_eq!(serde_json::to_value(&m).unwrap()["state"], "purged");
+    }
+
+    #[test]
+    fn a_tier_of_a_newer_node_reads_as_unknown_and_the_known_ones_keep_their_words() {
+        for (tier, word) in [
+            (MatchTier::Content, "content"),
+            (MatchTier::EncodedFrom, "encoded_from"),
+            (MatchTier::Audio, "audio"),
+            (MatchTier::Pcm, "pcm"),
+            (MatchTier::Exported, "exported"),
+        ] {
+            let wire = serde_json::json!({
+                "status": "known", "entity": "sha256:a", "by": word,
+                "state": "live", "others": 0
+            });
+            let FileMatch::Known { by, .. } = serde_json::from_value(wire.clone()).unwrap() else {
+                panic!("{wire}");
+            };
+            assert_eq!(by, KnownTier::from(tier));
+            assert_eq!(by.known(), Some(tier));
+            assert_eq!(serde_json::to_value(by).unwrap(), word);
+        }
+        let newer = serde_json::json!({
+            "status": "known", "entity": "sha256:a", "by": "hologram",
+            "state": "live", "others": 0
+        });
+        let FileMatch::Known { by, .. } = serde_json::from_value(newer).unwrap() else {
+            panic!("not known");
+        };
+        assert_eq!(by, KnownTier::Unknown);
+        assert_eq!(by.known(), None);
     }
 
     #[test]
@@ -4797,6 +4916,33 @@ mod tests {
         assert_eq!(parsed.beat_grid, track.beat_grid);
         assert_eq!(parsed.marks, track.marks);
         assert_eq!(parsed.audio, track.audio);
+    }
+
+    /// A track from a node that predates the tag fields (year, recording year, comment,
+    /// album artist, ISRC, full genre) still decodes, with none of them.
+    #[test]
+    fn a_track_without_the_tag_fields_still_decodes() {
+        let mut json =
+            serde_json::to_value(TrackInfo::new(ContentHash::new("sha256:abc123"))).unwrap();
+        let object = json.as_object_mut().unwrap();
+        for field in [
+            "year",
+            "recording_year",
+            "comment",
+            "album_artist",
+            "isrc",
+            "full_genre",
+        ] {
+            assert!(!object.contains_key(field), "{field} is skipped when none");
+            object.remove(field);
+        }
+        let parsed: TrackInfo = serde_json::from_value(json).unwrap();
+        assert_eq!(parsed.year, None);
+        assert_eq!(parsed.recording_year, None);
+        assert_eq!(parsed.comment, None);
+        assert_eq!(parsed.album_artist, None);
+        assert_eq!(parsed.isrc, None);
+        assert_eq!(parsed.full_genre, None);
     }
 
     /// The audio properties are embedded flat: on the wire `duration_ms` is a

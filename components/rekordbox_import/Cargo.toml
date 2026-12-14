@@ -10,40 +10,44 @@ license = "MIT"
 interface = "rekordbox-import"
 
 [dependencies]
+audio-format = { workspace = true }
 library-ipc-client = { workspace = true }
 library-scan = { workspace = true }
 library-search = { workspace = true }
 mdma-client = { workspace = true }
 music-facts = { workspace = true }
+pioneer-export = { workspace = true }
 pioneer-import = { workspace = true }
 playlist-import = { workspace = true }
 rekordbox-import-report = { workspace = true }
 rekordbox-roundtrip = { workspace = true }
 rekordbox-xml = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
+# MDMA's read-only file access to a mounted stick, confined to its root.
+stick-files = { workspace = true }
+storage_primitives = { workspace = true }
 thiserror = { workspace = true }
+track-formatter = { workspace = true }
 track-matcher = { workspace = true }
 
 [features]
 # Helpers for the tests of the crates that use this one (`test_support`).
-test-support = ["dep:nng-transport", "dep:serde_json", "mdma-client/test-support"]
+test-support = ["dep:nng-transport", "mdma-client/test-support"]
 
 [dependencies.nng-transport]
 workspace = true
 features = ["test-support"]
 optional = true
 
-[dependencies.serde_json]
-workspace = true
-optional = true
-
 [dev-dependencies]
 # Builds the sticks of the stick import's tests in memory; the same pin as pioneer-export's.
-cdj-media = { git = "https://github.com/johlrogge/cdj-media", tag = "0.2.0" }
+cdj-media = { git = "https://github.com/johlrogge/cdj-media", tag = "0.4.0" }
 library-scan = { workspace = true, features = ["test-support"] }
 mdma-client = { workspace = true, features = ["test-support"] }
 nng-transport = { workspace = true, features = ["test-support"] }
 pretty_assertions = { workspace = true }
 rstest = { workspace = true }
 serde_json = { workspace = true }
-tempfile = { workspace = true }
+# `StickFiles::with_files` for the one test of reading a stick through its files.
+stick-files = { workspace = true, features = ["test-support"] }

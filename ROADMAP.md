@@ -121,7 +121,7 @@ This should happen before inviting other users onto the system.
 
 ### 20. MDMA Is the Master: the Rekordbox Exit (current focus, 2026-12-10)
 
-**Why:** Joakim's flow is import into MDMA → export to rekordbox → analyse (key and beat grids) and edit there → rekordbox writes the USB → CDJ. With the rekordbox stick import (ADR-057) and the Pioneer stick export (ADR-045), MDMA becomes the master: everything on a rekordbox stick is collected into MDMA, edits happen in MDMA, and MDMA writes the final stick. Rekordbox shrinks to key analysis, then goes away. The end goal is no USB at all: the node serves chosen playlists to the CDJs (Priority 13, M9).
+**Why:** Joakim's flow is import into MDMA → export to rekordbox → analyse (key and beat grids) and edit there → rekordbox writes the USB → CDJ. With the rekordbox stick import (ADR-057) and the Pioneer stick export (ADR-045), MDMA becomes the master: everything on a rekordbox stick is collected into MDMA, edits happen in MDMA, and MDMA writes the final stick. Rekordbox shrinks to key analysis, then goes away. The end goal is no USB at all: the node serves chosen playlists to the CDJs (Priority 13, M8).
 
 **Rules:**
 - **Collect everything:** anything found on a stick, in the tracks and in the database, is eligible for import. Fields with no MDMA type become service-owned facts (ADR-035).
@@ -139,7 +139,7 @@ This should happen before inviting other users onto the system.
 | 5. Put the USB into MDMA | Laptop CLI: grids, BPM, key, cues, energy, playlists for tracks the library has | Node Drives card collecting everything (metadata, My Tags, every key notation); audio only for tracks not in the library |
 | 6. Make adjustments | Energy, marks, playlists; metadata, grids and cues not editable | Metadata edits (single and bulk), full-width waveform editor for grids and beat-anchored cues |
 | 7. Make the final USB from MDMA | Laptop CLI (`mdma cdj stick`) | Node "Make CDJ stick" (ADR-045 B1-Pi); players' history kept; a rekordbox stick can be converted |
-| 8. No USB | — | Virtual CDJ (Priority 13), once the roundtrip is solid |
+| 8. No USB | — | Virtual CDJ (Priority 13, M8), once the roundtrip is solid |
 
 **M1 — Put the rekordbox USB into MDMA, collect everything, metadata first (steps 2 and 5):**
 - One rekordbox source and `GridMethod` on the beat grid (ADR-057 amendment)
@@ -183,15 +183,15 @@ This should happen before inviting other users onto the system.
 - Key stays rekordbox's (through the stick import) until key detection is decided
 - Done when: a new track's beat grid goes import → analysis → review in the editor → final USB without rekordbox
 
-**M8 — Track structure and set roles (ADR-061):**
-- Declare the track's structure in the editor: sections (intro, verse, drop[n], outro, …) anchored on beats
-- Set roles per track (opener, banger, cooldown, ramp-up, keep pace, …; vocabulary provisional, Joakim confirms); rekordbox My Tags collected in M1 are a source
-- Per-DJ rules place hot cues from the structure (for example 16 beats before each drop); manual cues always win; generated cues are a projection, not stored facts
-
-**M9 — Virtual CDJ: no USB (Priority 13):**
+**M8 — Virtual CDJ: no USB (Priority 13):**
 - Gate, not a date: on stage2, stick import → edits in MDMA → node stick export → import of that stick writes 0 facts (grids, cues, metadata, My Tags, energy), and the CDJ plays the stick
 - Hardware spike on the CDJ-2000/NXS: a player browses and loads from the node (announce on Pro DJ Link; serve the M6 export build over NFS and/or dbserver; reuse `prodj`)
 - ADR-060 after the spike; slices planned from it
+
+**M9 — Track structure and set roles (ADR-061):**
+- Declare the track's structure in the editor: sections (intro, verse, drop[n], outro, …) anchored on beats
+- Set roles per track (opener, banger, cooldown, ramp-up, keep pace, …; vocabulary provisional, Joakim confirms); rekordbox My Tags collected in M1 are a source
+- Per-DJ rules place hot cues from the structure (for example 16 beats before each drop); manual cues always win; generated cues are a projection, not stored facts
 
 **Not in this priority:** the tempo-map grid fact (the variable-tempo half of #205, decided from the stick import's count of variable-tempo tracks), key detection, playlist folders on the stick, `mdma cdj stick --append`, OneLibrary, writing edited metadata back into audio files.
 
@@ -235,7 +235,7 @@ components when implementing.
 
 ### 13. Virtual CDJ (Network Media Server for Physical CDJs)
 
-> **Status 2026-12-10: the end goal, scheduled as Priority 20 M9.** "When I can serve select playlists from MDMA as a virtual CDJ I can skip USBs entirely." Today a CDJ plays MDMA's library from a USB stick written without rekordbox (ADR-045, `components/pioneer_export`, `mdma cdj stick`; waveforms and artwork included). The node-side export build (Priority 20 M6) is what a virtual CDJ would serve. M9 starts when the data roundtrip is solid (stick import → edit → export → import writes 0 facts), not on a date, with a spike on the CDJ-2000/NXS and then an ADR (ADR-060) choosing NFS, dbserver or both. Nothing below is proven on hardware.
+> **Status 2026-12-10: the end goal, scheduled as Priority 20 M8.** "When I can serve select playlists from MDMA as a virtual CDJ I can skip USBs entirely." Today a CDJ plays MDMA's library from a USB stick written without rekordbox (ADR-045, `components/pioneer_export`, `mdma cdj stick`; waveforms and artwork included). The node-side export build (Priority 20 M6) is what a virtual CDJ would serve. M8 starts when the data roundtrip is solid (stick import → edit → export → import writes 0 facts), not on a date, with a spike on the CDJ-2000/NXS and then an ADR (ADR-060) choosing NFS, dbserver or both. Nothing below is proven on hardware.
 
 **Why:** Eliminate USB sticks entirely. MDMA serves its library directly to physical CDJs
 on the local network. The CDJ browses and plays tracks as if a USB stick were inserted.
@@ -378,7 +378,7 @@ User-authored metadata written as facts through ACID:
 - `CuePoint`, `LoopRegion` for DJ performance data
 - Written via CLI and web UI
 - Prerequisite for Rekordbox round-trip sync (Priority 12 Phase B)
-- *2026-12-10:* Metadata editing (single and bulk) is Priority 20 M3 (ADR-058). Cue points become beat-anchored (M2, ADR-059) and are edited in the waveform editor (M4); track structure and set roles are M8 (ADR-061).
+- *2026-12-10:* Metadata editing (single and bulk) is Priority 20 M3 (ADR-058). Cue points become beat-anchored (M2, ADR-059) and are edited in the waveform editor (M4); track structure and set roles are M9 (ADR-061).
 
 ---
 
@@ -486,13 +486,13 @@ The web library should display cover art for tracks. This is a good case for fac
 - MDMA-101 hardware — long-term; design data model to accommodate it
 - Gapless playback — desirable, becomes prerequisite for post-beta Party Modes. Not blocking current work.
 - Multi-deck UI — after single queue works
-- CDJ/Pro DJ Link integration — Priority 13 (Virtual CDJ) is Priority 20 M9, gated on a solid data roundtrip; it starts with a hardware spike
+- CDJ/Pro DJ Link integration — Priority 13 (Virtual CDJ) is Priority 20 M8, gated on a solid data roundtrip; it starts with a hardware spike
 - Auto-updates — manual deploys fine during development
 - TUI client — after polybar + web UI prove the interaction model
 - mdmamp — after pub/sub, polybar, and web UI are solid
 - MCP tools for smoke testing — custom MCP server wrapping mdma CLI for structured, approval-free agent testing; Bash allowlisting suffices for now
 - Audio fingerprinting / near-duplicate detection — useful but not blocking any current milestone; Phase C of Priority 15
-- User enrichment facts — energy is built; metadata editing, beat-anchored cues, track structure and roles are scheduled in Priority 20 (M2, M3, M4, M8)
+- User enrichment facts — energy is built; metadata editing, beat-anchored cues, track structure and roles are scheduled in Priority 20 (M2, M3, M4, M9)
 - New features for the rekordbox XML import — maintenance only; the stick import replaces it (Priority 20)
 - CLI audio upload for the rekordbox stick import — the node path comes first; most imports are metadata-only
 - Tempo-map grid fact (the variable-tempo half of #205) — decide from the count of variable-tempo tracks the stick import reports; the precision half is Priority 20 M2
@@ -823,7 +823,8 @@ Unix pipes.
 
 ## Update History
 
-- **2026-12-10:** Re-prioritised around Joakim's flow (import → rekordbox analysis → USB → CDJ): MDMA becomes the master and the Virtual CDJ the end goal. New Priority 20: M1 stick into MDMA collecting everything (every pdb field, My Tags, every key notation, metadata first, audio only for tracks the library lacks, `--unanalysed` export); M2 musical time (micro-BPM fixed point, beat-anchored cues, ADR-059); M3 metadata editing, single and bulk, CLI items from args or stdin (ADR-058); M4 overview waveform with skip points and a full-width zoomable beatgrid editor; M5 stick audio for new nodes; M6 final USB from the node with history kept and rekordbox-stick conversion; M7 beat grids without rekordbox (aubio, measured first); M8 track structure and set roles generating hot cues (ADR-061); M9 Virtual CDJ, gated on a solid roundtrip (ADR-060). MDMA user edits now win over rekordbox imports. The XML import goes to maintenance; the CLI audio upload, key detection and the tempo-map half of #205 are deferred.
+- **2026-12-10:** Re-prioritised around Joakim's flow (import → rekordbox analysis → USB → CDJ): MDMA becomes the master and the Virtual CDJ the end goal. New Priority 20: M1 stick into MDMA collecting everything (every pdb field, My Tags, every key notation, metadata first, audio only for tracks the library lacks, `--unanalysed` export); M2 musical time (micro-BPM fixed point, beat-anchored cues, ADR-059); M3 metadata editing, single and bulk, CLI items from args or stdin (ADR-058); M4 overview waveform with skip points and a full-width zoomable beatgrid editor; M5 stick audio for new nodes; M6 final USB from the node with history kept and rekordbox-stick conversion; M7 beat grids without rekordbox (aubio, measured first); M8 Virtual CDJ, gated on a solid roundtrip (ADR-060); M9 track structure and set roles generating hot cues (ADR-061). MDMA user edits now win over rekordbox imports. The XML import goes to maintenance; the CLI audio upload, key detection and the tempo-map half of #205 are deferred.
+- **2026-12-10 (later):** Virtual CDJ moved ahead of track structure (M8 ↔ M9).
 
 - **2026-04-27 (v0.16.0):** ACID is now sole reader and writer for all facts (#71). All six direct `facts.jsonl` read sites and two write sites in the library removed. New ACID protocol operations: `RetractFacts`, `ReadEntity`, `RetractOk`, `EntityFacts`. `IndexedTrackInfo` gets `item_id`. `event_cursor` for incremental `TrackStarted`/`TrackStopped` reads. ADR-001 accepted. INSTALL scripts for all 8 services now create `/var/log/<svc>` at install time. `dirs` and `socket2` added to `Polylith.toml` (profile drift fix). Folded hotfixes: v0.15.5 — library bootstraps from ACID fully, no file fallback, fail-loud on ACID errors, ACID logs its backend; v0.15.4 — `replay_from_file` for in-memory backend, CI production profile wired.
 

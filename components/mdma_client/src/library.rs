@@ -3,8 +3,8 @@
 use crate::error::map_gw_to_lib_error;
 use crate::queue_resolve::{combine, queue_entries, resolve_queue_entry, Outcome};
 use library_ipc_client::{
-    content_to_hashes, energy_sources, interpret_archive_emptied, interpret_archive_listing,
-    interpret_cover_sweep, interpret_dedup_merged, interpret_dedup_scan,
+    content_to_hashes, dotted_service_value, energy_sources, interpret_archive_emptied,
+    interpret_archive_listing, interpret_cover_sweep, interpret_dedup_merged, interpret_dedup_scan,
     interpret_identity_backfill, interpret_identity_backfill_status, interpret_known_files,
     interpret_playlist_entries, interpret_recording, interpret_recordings, resolve_full_hash,
     resolve_full_hashes, ArchiveEmptyReport, ArchiveListing, CanonicalHash, ClientError,
@@ -12,8 +12,9 @@ use library_ipc_client::{
     FactType, FileIdentity, FileMatch, IdentityBackfillScope, IdentityBackfillStart,
     IdentityBackfillStatus, InboxPath, IngestAllItem, IngestResult, IngestSource, LayerName,
     LibraryClient, LibraryRequest, LibraryResponse, Mark, MarkFilter, MarkWrite, MusicValue,
-    OrphanInfo, PlaylistEntry, PlaylistName, ProtocolError, RecordingId, RecordingInfo,
-    ResolveError, ServiceStatus, TrackInfo, TrackQuery, Unmark,
+    OpaqueValue, OrphanInfo, PlaylistEntry, PlaylistName, ProtocolError, RecordingId,
+    RecordingInfo, ResolveError, ServiceFactList, ServiceKey, ServiceStatus, TrackInfo, TrackQuery,
+    Unmark,
 };
 use playlist_import::PlaylistWriteOps;
 
@@ -137,6 +138,22 @@ impl LibraryBackend {
         interpret_facts(self.request(&LibraryRequest::GetFacts {
             hash: hash.clone(),
             layer: LayerName::default(),
+        })?)
+    }
+
+    /// The current service facts of `namespace` about `hash` in `layer`: the latest live
+    /// value of each key. A node that predates the request refuses it (a protocol error),
+    /// so a refusal is never read as "no facts".
+    pub fn get_service_facts(
+        &self,
+        hash: &ContentHash,
+        namespace: &str,
+        layer: LayerName,
+    ) -> Result<ServiceFactList, ClientError> {
+        interpret_service_facts(self.request(&LibraryRequest::GetServiceFacts {
+            hash: hash.clone(),
+            namespace: namespace.to_owned(),
+            layer,
         })?)
     }
 
@@ -391,6 +408,24 @@ impl LibraryBackend {
         interpret_fact_written(self.request(&LibraryRequest::WriteFact {
             hash: hash.clone(),
             fact: fact.into(),
+            source: Some(source.clone()),
+            layer: LayerName::default(),
+        })?)
+    }
+
+    /// Write a service fact (ADR-035, ADR-053) about a track: the dotted tag `key` with
+    /// `value`, under the writer's own `source`. The owned log holds service kinds as dotted
+    /// tags (`{"t":"rekordbox.composer","v":"..."}`); the library never reads them.
+    pub fn write_service_fact_as(
+        &self,
+        hash: &ContentHash,
+        key: &ServiceKey,
+        value: OpaqueValue,
+        source: &FactSource,
+    ) -> Result<(), ClientError> {
+        interpret_fact_written(self.request(&LibraryRequest::WriteFact {
+            hash: hash.clone(),
+            fact: dotted_service_value(key, value),
             source: Some(source.clone()),
             layer: LayerName::default(),
         })?)
@@ -682,6 +717,14 @@ fn interpret_facts(
     }
 }
 
+fn interpret_service_facts(response: LibraryResponse) -> Result<ServiceFactList, ClientError> {
+    match response {
+        LibraryResponse::ServiceFacts { facts, .. } => Ok(facts),
+        LibraryResponse::Error(e) => Err(ClientError::Protocol(e)),
+        _ => Err(unexpected("GetServiceFacts")),
+    }
+}
+
 fn interpret_search_results(response: LibraryResponse) -> Result<Vec<TrackInfo>, ClientError> {
     match response {
         LibraryResponse::SearchResults(tracks) => Ok(tracks),
@@ -874,6 +917,37 @@ mod tests {
     #[test]
     fn interpret_ping_unexpected_variant_is_err() {
         assert!(interpret_ping(LibraryResponse::Tracks(vec![])).is_err());
+    }
+
+    #[test]
+    fn interpret_service_facts_gives_the_facts() {
+        let key = library_ipc_client::ServiceKey::new("rekordbox.composer").unwrap();
+        let value = library_ipc_client::OpaqueValue::new(serde_json::json!("B")).unwrap();
+        let got = interpret_service_facts(LibraryResponse::ServiceFacts {
+            hash: ContentHash::new("sha256:aa"),
+            facts: vec![(key.clone(), value.clone())],
+        })
+        .unwrap();
+        assert_eq!(got, vec![(key, value)]);
+    }
+
+    /// A node that predates the request refuses it as invalid: a protocol error, never
+    /// read as "no facts".
+    #[test]
+    fn interpret_service_facts_of_an_old_node_is_its_refusal() {
+        let refusal = LibraryResponse::Error(ProtocolError::InvalidRequest {
+            message: "unknown variant `GetServiceFacts`".to_string(),
+        });
+        assert!(matches!(
+            interpret_service_facts(refusal),
+            Err(ClientError::Protocol(ProtocolError::InvalidRequest { .. }))
+        ));
+    }
+
+    #[test]
+    fn interpret_service_facts_unexpected_variant_names_the_operation() {
+        let err = interpret_service_facts(LibraryResponse::Pong).unwrap_err();
+        assert!(err.to_string().contains("GetServiceFacts"), "{err}");
     }
 
     #[test]

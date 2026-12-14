@@ -7,6 +7,8 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+mod fact_clock;
+pub use fact_clock::{line_stamp, next_stamp, system_clock, Clock, Stamped};
 mod follow;
 pub use follow::{follow, FollowError, FollowReport, LogPosition, LogSink};
 

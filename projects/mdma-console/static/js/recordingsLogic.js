@@ -17,6 +17,11 @@ import { formatDuration, plural } from "./format.js";
  * @typedef {import("./errors.js").Failure} Failure
  */
 
+/** The label of a recording's Play locally button (it becomes node Play with ADR-065). */
+export const PLAY_LOCALLY = "Play locally";
+/** The kicker of the strip: says where the sound comes out, so it is never mistaken for the node. */
+export const ON_THIS_DEVICE = "On this device";
+
 /** The preset the page starts on. */
 export const DEFAULT_PRESET = "share";
 

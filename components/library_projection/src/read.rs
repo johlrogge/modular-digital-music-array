@@ -155,6 +155,12 @@ pub fn track_info(t: &IndexedTrackInfo, covers: &AlbumCovers) -> TrackInfo {
         genre: t.genre.clone(),
         label: t.label.clone(),
         styles: t.styles.clone(),
+        year: t.year,
+        recording_year: t.recording_year,
+        comment: t.comment.clone(),
+        album_artist: t.album_artist.clone(),
+        isrc: t.isrc.clone(),
+        full_genre: t.full_genre.clone(),
         marks: t.marks(),
     }
 }
@@ -313,7 +319,8 @@ pub fn known_content<'a>(
 ///
 /// The tiers are tried in order and the first hit wins: the file's own ContentHash and the
 /// `EncodedFrom` alias of an original that was converted (both [`known_content`]), then
-/// the AudioHash, then the PcmHash. A hit on a track a `Replaces` retired is followed to
+/// the AudioHash, then the PcmHash, then the `ExportedPcm` of a file the node exported
+/// (ADR-057). A hit on a track a `Replaces` retired is followed to
 /// the copy that is live now, so `entity` is a live or a deleted track; only a broken
 /// lineage (see [`known_content`]) leaves a retired track as the answer, as `dedup
 /// unfinished` reports. A track with no facts left is not in `tracks`, so it is `New`.
@@ -329,7 +336,11 @@ pub fn known_files(tracks: &[IndexedTrackInfo], files: &[FileIdentity]) -> Vec<F
     let content = ContentKeys::new(tracks);
     let mut by_audio: HashMap<&str, Vec<usize>> = HashMap::new();
     let mut by_pcm: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut by_exported: HashMap<&str, Vec<usize>> = HashMap::new();
     for (i, t) in tracks.iter().enumerate().filter(|(_, t)| t.is_live()) {
+        for exported in t.exported_pcms() {
+            by_exported.entry(exported).or_default().push(i);
+        }
         for audio in t.audio_hashes() {
             by_audio.entry(audio).or_default().push(i);
         }
@@ -340,7 +351,7 @@ pub fn known_files(tracks: &[IndexedTrackInfo], files: &[FileIdentity]) -> Vec<F
 
     let known = |track: &IndexedTrackInfo, by: MatchTier, others: usize| FileMatch::Known {
         entity: track.content_hash.clone(),
-        by,
+        by: by.into(),
         state: track_state(track),
         others: u32::try_from(others).unwrap_or(u32::MAX),
     };
@@ -377,6 +388,11 @@ pub fn known_files(tracks: &[IndexedTrackInfo], files: &[FileIdentity]) -> Vec<F
                     file.pcm
                         .as_ref()
                         .and_then(|p| group(by_pcm.get(p.as_str()), MatchTier::Pcm))
+                })
+                .or_else(|| {
+                    file.pcm
+                        .as_ref()
+                        .and_then(|p| group(by_exported.get(p.as_str()), MatchTier::Exported))
                 })
                 .unwrap_or(FileMatch::New)
         })
@@ -522,6 +538,35 @@ mod tests {
         track_info(t, &AlbumCovers::default())
     }
 
+    /// The tag scalars reach the wire `TrackInfo` as folded: the year the user changed to
+    /// (not the first one), and no comment once it is retracted.
+    #[test]
+    fn the_track_info_carries_the_current_tags() {
+        use chrono::{TimeZone, Utc};
+        let source = FactSource::new("mdma", "1", "User");
+        let fact = |value: MusicValue, n: u32, op: Operation| -> MusicFact {
+            Fact::new(
+                ContentHash::new("sha256:aa01"),
+                value,
+                Utc.with_ymd_and_hms(2026, 1, n, 0, 0, 0).unwrap(),
+                source.clone(),
+                op,
+            )
+        };
+        let year = |y| MusicValue::Year(music_facts::Year::new(y));
+        let comment = MusicValue::Comment("nice".into());
+        let projection = crate::project(vec![
+            fact(MusicValue::Title(Title::new("T")), 1, Operation::Assert),
+            fact(year(2001), 2, Operation::Assert),
+            fact(comment.clone(), 3, Operation::Assert),
+            fact(year(2020), 4, Operation::Assert),
+            fact(comment, 5, Operation::Retract),
+        ]);
+        let t = info(&projection.tracks[0]);
+        assert_eq!(t.year, Some(2020));
+        assert_eq!(t.comment, None);
+    }
+
     mod bin {
         use super::*;
         use chrono::{TimeZone, Utc};
@@ -633,7 +678,7 @@ mod tests {
         fn known(entity: &str, by: MatchTier, state: TrackState, others: u32) -> FileMatch {
             FileMatch::Known {
                 entity: h(entity),
-                by,
+                by: by.into(),
                 state,
                 others,
             }
@@ -672,6 +717,48 @@ mod tests {
                     FileMatch::New,
                     FileMatch::New,
                 ]
+            );
+        }
+
+        #[test]
+        fn an_exported_pcm_answers_last_and_a_pcm_hit_wins_over_it() {
+            let tracks = vec![
+                track("a", 1, vec![MusicValue::ExportedPcm(pcm(5))]),
+                track("b", 1, vec![MusicValue::PcmHash(pcm(6))]),
+                track("c", 1, vec![MusicValue::ExportedPcm(pcm(6))]),
+            ];
+            let live = TrackState::Live;
+            assert_eq!(
+                ask(
+                    &tracks,
+                    vec![
+                        file("x", None, Some(5)),
+                        file("x", None, Some(6)),
+                        file("x", None, Some(9)),
+                    ]
+                ),
+                vec![
+                    known("a", MatchTier::Exported, live, 0),
+                    known("b", MatchTier::Pcm, live, 0),
+                    FileMatch::New,
+                ]
+            );
+        }
+
+        #[test]
+        fn the_exported_pcms_of_a_track_are_a_set_of_its_facts() {
+            let t = track(
+                "a",
+                1,
+                vec![
+                    MusicValue::ExportedPcm(pcm(1)),
+                    MusicValue::PcmHash(pcm(2)),
+                    MusicValue::ExportedPcm(pcm(3)),
+                ],
+            );
+            assert_eq!(
+                t.exported_pcms().collect::<Vec<_>>(),
+                vec![pcm(1).as_str(), pcm(3).as_str()]
             );
         }
 

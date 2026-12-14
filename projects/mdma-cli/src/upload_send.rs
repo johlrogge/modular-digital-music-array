@@ -54,8 +54,12 @@ pub(crate) enum PutError {
     Refused { status: u16, message: String },
     /// The request did not get through, or its answer did not come back.
     Network(String),
-    /// The file could not be read here.
-    Local(String),
+    /// The file could not be read here: how (a caller may try again after a hiccup of the
+    /// disk, never after a refusal of the file system), and what was said.
+    Local {
+        kind: std::io::ErrorKind,
+        message: String,
+    },
 }
 
 impl std::fmt::Display for PutError {
@@ -65,7 +69,7 @@ impl std::fmt::Display for PutError {
                 write!(f, "refused by the node ({status}): {message}")
             }
             Self::Network(message) => write!(f, "{message}"),
-            Self::Local(message) => write!(f, "{message}"),
+            Self::Local { message, .. } => write!(f, "{message}"),
         }
     }
 }
@@ -79,7 +83,7 @@ impl PutError {
         match self {
             Self::Network(_) => true,
             Self::Refused { status, .. } => matches!(status, 408 | 409 | 422 | 429 | 500..=504),
-            Self::Local(_) => false,
+            Self::Local { .. } => false,
         }
     }
 
@@ -151,14 +155,18 @@ impl HttpPutter {
         inbox: &InboxPath,
         advanced: Arc<dyn Fn(u64) + Send + Sync>,
     ) -> std::result::Result<Put, PutError> {
-        let local = |e: std::io::Error| PutError::Local(format!("{}: {e}", file.path.display()));
+        let local = |e: std::io::Error| PutError::Local {
+            kind: e.kind(),
+            message: format!("{}: {e}", file.path.display()),
+        };
         let handle = std::fs::File::open(&file.path).map_err(local)?;
         let meta = handle.metadata().map_err(local)?;
         if !file.is_as_scanned(&meta) {
-            return Err(PutError::Local(format!(
-                "{}: changed since it was scanned",
-                file.path.display()
-            )));
+            // its hash is no longer the one the node checks it by
+            return Err(PutError::Local {
+                kind: std::io::ErrorKind::InvalidData,
+                message: format!("{}: changed since it was scanned", file.path.display()),
+            });
         }
         let length = meta.len();
         let body = reqwest::blocking::Body::sized(
@@ -411,6 +419,20 @@ impl Sent {
     }
 }
 
+/// Ingest the uploaded file at `path` as an upload: the CLI states its own source (ADR-020:
+/// `mdma`/`Upload` and `Source("upload")`), so the console stays a file sink. The one ingest of
+/// `mdma upload` and of the stick import.
+pub(crate) fn ingest_upload(
+    library: &LibraryBackend,
+    path: &InboxPath,
+) -> std::result::Result<mdma_client::IngestResult, library_ipc_client::ClientError> {
+    library.ingest_file_as(
+        path,
+        &upload_source(),
+        vec![MusicValue::Source("upload".to_string())],
+    )
+}
+
 /// PUT `file` as `inbox`, again from its first byte after a failure that a second try may mend:
 /// [`RETRIES`] times, `pause(n)` before the nth.
 fn put_with_retries(
@@ -499,15 +521,7 @@ pub(crate) fn send_all(
         };
         let ingested = InboxPath::new(&put.path)
             .map_err(|e| e.to_string())
-            .and_then(|path| {
-                library
-                    .ingest_file_as(
-                        &path,
-                        &upload_source(),
-                        vec![MusicValue::Source("upload".to_string())],
-                    )
-                    .map_err(|e| e.to_string())
-            });
+            .and_then(|path| ingest_upload(library, &path).map_err(|e| e.to_string()));
         match ingested {
             Ok(mdma_client::IngestResult::Success { hash, .. }) => {
                 let hash = hash
@@ -1189,7 +1203,11 @@ mod tests {
             assert!(!refused(status).retryable(), "{status}");
         }
         assert!(PutError::Network("reset".into()).retryable());
-        assert!(!PutError::Local("gone".into()).retryable());
+        assert!(!PutError::Local {
+            kind: std::io::ErrorKind::NotFound,
+            message: "gone".into()
+        }
+        .retryable());
     }
 
     // ---- the whole command ----------------------------------------------------------------
@@ -1211,9 +1229,9 @@ mod tests {
         ] {
             write(&root.join(name), bytes);
         }
-        let known = |by, state| FileMatch::Known {
+        let known = |by: MatchTier, state| FileMatch::Known {
             entity: ContentHash::from(CanonicalHash::from_sha256([7; 32])),
-            by,
+            by: by.into(),
             state,
             others: 0,
         };
@@ -1354,7 +1372,7 @@ mod tests {
                     } else {
                         FileMatch::Known {
                             entity: ContentHash::from(CanonicalHash::from_sha256([7; 32])),
-                            by: MatchTier::Content,
+                            by: MatchTier::Content.into(),
                             state: TrackState::Live,
                             others: 0,
                         }

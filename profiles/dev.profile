@@ -76,6 +76,7 @@ usb-view = "components/usb_view"
 wav-parts = "components/wav_parts"
 waveform = "components/waveform"
 wifi-config = "components/wifi_config"
+stick-files = "components/stick_files"
 
 [profile.release]
 strip = true

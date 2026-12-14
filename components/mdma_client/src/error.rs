@@ -3,6 +3,8 @@
 use library_ipc_client::{ClientError, ProtocolError};
 use nng_transport::ConnectionError;
 
+use crate::version::{NodeAge, Version};
+
 /// The text shown when a node rejects a request it does not understand; `client`
 /// names the program that sent it (e.g. "CLI").
 pub fn upgrade_node_text(client: &str) -> String {
@@ -10,6 +12,30 @@ pub fn upgrade_node_text(client: &str) -> String {
         "The node did not understand this request; it may be older than this {client} \
          — upgrade the node."
     )
+}
+
+/// The one line that says a node is newer than the client; `client` names the program
+/// (e.g. "CLI"), `own` is its version.
+pub fn newer_node_text(client: &str, host: &str, node: Version, own: &str) -> String {
+    format!("node {host} is {node}, this {client} is {own} — run `mdma self-update`")
+}
+
+/// The text for an answer from the node that the client could not decode, when the
+/// node may be newer than the client: it is known to be, or its version is unknown.
+/// `None` when `err` is not a decode failure, or the node is known not to be newer
+/// (then the failure is something else and its own text is the truth). Wording as in
+/// [`upgrade_node_text`], the opposite case.
+pub fn unreadable_answer_text(err: &ClientError, client: &str, age: NodeAge) -> Option<String> {
+    let undecodable = matches!(
+        err,
+        ClientError::Transport(nng_transport::NngClientError::Serialization(_))
+    );
+    (undecodable && age != NodeAge::NotNewer).then(|| {
+        format!(
+            "The node's answer could not be understood; it may be newer than this {client} \
+             — run `mdma self-update`."
+        )
+    })
 }
 
 /// Why connecting to `what` failed, as one layer: `Failed to connect to
@@ -67,6 +93,50 @@ mod tests {
             address: address.to_string(),
             cause: nng::Error::ConnectionRefused,
         }
+    }
+
+    fn undecodable() -> ClientError {
+        serde_json::from_str::<u32>("{").unwrap_err().into()
+    }
+
+    #[test]
+    fn the_newer_node_line_names_both_versions_and_the_remedy() {
+        let node = "0.60.0".parse().unwrap();
+        assert_eq!(
+            newer_node_text("CLI", "mdma-909.local", node, "0.59.2"),
+            "node mdma-909.local is 0.60.0, this CLI is 0.59.2 — run `mdma self-update`"
+        );
+    }
+
+    #[test]
+    fn an_undecodable_answer_from_a_newer_or_unknown_node_says_to_update() {
+        let newer = NodeAge::Newer("0.60.0".parse().unwrap());
+        for age in [newer, NodeAge::Unknown] {
+            assert_eq!(
+                unreadable_answer_text(&undecodable(), "CLI", age).as_deref(),
+                Some(
+                    "The node's answer could not be understood; it may be newer than this CLI \
+                     — run `mdma self-update`."
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn an_undecodable_answer_from_a_node_that_is_not_newer_keeps_its_own_text() {
+        assert_eq!(
+            unreadable_answer_text(&undecodable(), "CLI", NodeAge::NotNewer),
+            None
+        );
+    }
+
+    #[test]
+    fn other_failures_are_not_unreadable_answers() {
+        let timeout = ClientError::from(nng::Error::TimedOut);
+        assert_eq!(
+            unreadable_answer_text(&timeout, "CLI", NodeAge::Unknown),
+            None
+        );
     }
 
     #[test]

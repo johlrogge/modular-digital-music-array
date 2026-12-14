@@ -2,26 +2,28 @@
 //! as the same collection model the XML import applies.
 //!
 //! The stages are: detect (a folder holding `PIONEER/rekordbox/export.pdb`), read
-//! (`pioneer_import`, from bytes), identify (hash the audio the pdb lists, ask the node's
-//! `KnownFiles`) and resolve (a file the node has is a definitive match; one it deleted or
-//! purged is skipped; a new one goes through the metadata ladder). Identify, the only stage
-//! that hashes and asks the node, is the host's; it hands over what the node said of each
-//! file as upload-plan outcomes ([`states_of`]). Resolve is pure, with the ladder passed in.
+//! (`pioneer_import`, through a [`StickSource`]), identify (hash the audio the pdb lists, ask
+//! the node's `KnownFiles`) and resolve (a file the node has is a definitive match; one it
+//! deleted or purged is skipped; a new one goes through the metadata ladder). Identify, the
+//! only stage that hashes and asks the node, is the host's; it hands over what the node said of
+//! each file as upload-plan outcomes, which [`states_of`] turns into buckets with the one
+//! classifier ([`crate::ladder::classify`]). Resolve is pure, with the ladder passed in.
 //!
-//! The stick is only ever opened read-only: files are opened with `File::open` and read.
+//! The stick is only ever read through `stick-files`: read-only, and confined to the stick.
 
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::Read;
-use std::path::{Component, Path, PathBuf};
+use std::io;
+use std::path::Path;
 
 use library_ipc_client::{ContentHash, MatchTier};
 use library_scan::{Outcome, Planned};
-use pioneer_import::{read_stick, StickCollection, StickTrack};
+use pioneer_import::{read_stick, ReadError, SourcePath, StickCollection, StickSource, StickTrack};
 use rekordbox_import_report::{Buckets, SameFile, SkipKind, Skipped, Warning, WarningKind};
 use rekordbox_xml::RekordboxTrack;
+use stick_files::{StickFiles, StickPath};
 use track_matcher::{MatchConfidence, MatchResult};
 
+use crate::ladder::{classify, Bucket, L0Facts};
 use crate::report::track_ref;
 use crate::ImportError;
 
@@ -31,72 +33,55 @@ pub const EXPORT_PDB: &str = "PIONEER/rekordbox/export.pdb";
 // ---------------------------------------------------------------------------------------------
 // Read
 
-/// `stick_path` (as the pdb names it, `/Contents/A/b.aiff`) as a path relative to the stick's
-/// root; none for a path that is empty or leaves the stick (`..`).
-fn relative(stick_path: &str) -> Option<&Path> {
-    let relative = Path::new(stick_path.trim_start_matches('/'));
-    let inside = relative.components().next().is_some()
-        && relative
-            .components()
-            .all(|part| matches!(part, Component::Normal(_)));
-    inside.then_some(relative)
+/// `pdb_path` (as the pdb names it, rooted at the stick: `/Contents/A/b.aiff`) as a path on
+/// the stick; none for a path that is empty or leaves the stick (`..`).
+pub fn stick_path(pdb_path: &str) -> Option<StickPath> {
+    StickPath::new(pdb_path.trim_start_matches('/')).ok()
 }
 
-/// Whether `resolved` (a canonical path) is on the stick whose canonical root is `root`.
-fn confined(root: &Path, resolved: &Path) -> bool {
-    resolved.starts_with(root)
+/// The stick `stick`, read through `stick-files` ([`read_collection`] over [`Files`]).
+pub fn read_stick_files(stick: &StickFiles) -> Result<StickCollection, ImportError> {
+    read_collection(Files(stick), stick.root())
 }
 
-/// A stick's root, canonical: every file read from the stick is found through it and must
-/// still be below it once links are followed, so a link on the stick cannot lead the import
-/// to read a file elsewhere.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StickRoot(PathBuf);
+/// A stick's files as the reader asks for them: read through `stick-files`, so only ever
+/// read-only and confined to the stick. A file that is not there is none.
+struct Files<'a>(&'a StickFiles);
 
-impl StickRoot {
-    pub fn open(path: &Path) -> Result<Self, ImportError> {
-        let root = path.canonicalize().map_err(|error| ImportError::Read {
-            path: path.to_path_buf(),
-            error,
+impl StickSource for Files<'_> {
+    fn read(&self, path: &SourcePath) -> io::Result<Option<Vec<u8>>> {
+        let on_stick = stick_path(path.as_str()).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{}: not a path on the stick", path.as_str()),
+            )
         })?;
-        Ok(Self(root))
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.0
-    }
-
-    /// The file at `stick_path`, canonical; none when it is not there or is outside the stick.
-    pub fn file(&self, stick_path: &str) -> Option<PathBuf> {
-        let real = self.0.join(relative(stick_path)?).canonicalize().ok()?;
-        confined(&self.0, &real).then_some(real)
-    }
-
-    /// The bytes of the file at `stick_path`, opened read-only.
-    fn read(&self, stick_path: &str) -> std::io::Result<Vec<u8>> {
-        let path = self
-            .file(stick_path)
-            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
-        let mut bytes = Vec::new();
-        File::open(path)?.read_to_end(&mut bytes)?;
-        Ok(bytes)
+        match self.0.read(&on_stick) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 }
 
-/// The stick at `root`, read. What could not be read is in the collection's `warnings`, for
-/// the host to hand to the import ([`stick_warnings`]). Each track's `location` is its audio
-/// file on the stick, as the report names it.
-pub fn read_stick_root(root: &StickRoot) -> Result<StickCollection, ImportError> {
-    let pdb = root.read(EXPORT_PDB).map_err(|error| ImportError::Read {
-        path: root.path().join(EXPORT_PDB),
-        error,
+/// The stick at `root` whose files `source` reads. What could not be read is in the
+/// collection's `warnings`, for the host to hand to the import ([`stick_warnings`]). Each
+/// track's `location` is its audio file on the stick, as the report names it. A missing or
+/// unreadable `export.pdb` is a read error naming it; one that does not decode, a stick error.
+pub fn read_collection(
+    source: impl StickSource,
+    root: &Path,
+) -> Result<StickCollection, ImportError> {
+    let path = root.join(EXPORT_PDB);
+    let mut collection = read_stick(source).map_err(|error| match error {
+        ReadError::Missing => ImportError::Read {
+            path,
+            error: io::ErrorKind::NotFound.into(),
+        },
+        ReadError::Io(error) => ImportError::Read { path, error },
+        error => ImportError::Stick { path, error },
     })?;
-    let mut collection =
-        read_stick(&pdb, |path| root.read(path).ok()).map_err(|error| ImportError::Stick {
-            path: root.path().join(EXPORT_PDB),
-            error,
-        })?;
-    locate_tracks(&mut collection, root.path());
+    locate_tracks(&mut collection, root);
     Ok(collection)
 }
 
@@ -118,8 +103,9 @@ pub fn stick_warnings(collection: &StickCollection) -> Vec<Warning> {
 /// form the XML import's `Location` has).
 fn locate_tracks(collection: &mut StickCollection, root: &Path) {
     for stick_track in &mut collection.tracks {
-        if let Some(relative) = relative(&stick_track.audio_path) {
-            stick_track.track.location = rekordbox_xml::path_to_file_uri(&root.join(relative));
+        if let Some(path) = stick_path(&stick_track.audio_path) {
+            stick_track.track.location =
+                rekordbox_xml::path_to_file_uri(&root.join(path.as_path()));
         }
     }
 }
@@ -127,71 +113,24 @@ fn locate_tracks(collection: &mut StickCollection, root: &Path) {
 // ---------------------------------------------------------------------------------------------
 // Identify
 
-/// Why a file the node knows is left out of the import.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Skip {
-    /// Deleted on the node (it is in the bin).
-    Deleted,
-    /// Purged on the node: the audio is gone (or this file stands behind a purged track).
-    Purged,
-}
+/// Why a file the node knows is left out of the import: deleted on the node (it is in the
+/// bin), or purged (the audio is gone, or this file stands behind a purged track). The one
+/// reason type of the report.
+pub type Skip = SkipKind;
 
-/// What the node says about one audio file of the stick.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FileState {
-    /// The node has it (found by `tier`) as the track `entity`: a definitive match.
-    Live {
-        tier: MatchTier,
-        entity: ContentHash,
-    },
-    /// The node had it and it is gone: skipped and reported.
-    Skipped(Skip),
-    /// This very file's track is purged on the node: sending the file would bring it back
-    /// (the audio step's business). Skipped, and reported as purged, until that step exists.
-    Restore { entity: ContentHash },
-    /// The node has nothing like it: the metadata ladder decides.
-    New,
-}
-
-impl FileState {
-    /// What an upload plan's outcome for a file means for the import; none for a file that
-    /// was not read (and for a twin, which [`states_of`] settles).
-    fn of(outcome: &Outcome) -> Option<Self> {
-        match outcome {
-            Outcome::Have { converted, entity } => Some(Self::Live {
-                tier: if *converted {
-                    MatchTier::EncodedFrom
-                } else {
-                    MatchTier::Content
-                },
-                entity: entity.clone(),
-            }),
-            Outcome::Retagged { by, entity } => Some(Self::Live {
-                tier: *by,
-                entity: entity.clone(),
-            }),
-            Outcome::Deleted { .. } => Some(Self::Skipped(Skip::Deleted)),
-            Outcome::Purged { .. } => Some(Self::Skipped(Skip::Purged)),
-            Outcome::Restore { entity, .. } => Some(Self::Restore {
-                entity: entity.clone(),
-            }),
-            Outcome::New { .. } => Some(Self::New),
-            Outcome::SameAsEarlier { .. } | Outcome::Unreadable(_) | Outcome::Cancelled => None,
-        }
-    }
-}
-
-/// The state of each planned file by its name (the file's stick path). A twin (the same bytes
-/// as an earlier file) has the state of that file.
-pub fn states_of(planned: &[Planned]) -> HashMap<String, FileState> {
+/// The bucket of each planned file by its name (the file's stick path), by the one classifier
+/// ([`classify`]); `l0` gives what is known of a file before it was read. A twin (the same
+/// bytes as an earlier file) has the bucket of that file; a file whose hashing was cancelled
+/// has none.
+pub fn states_of(planned: &[Planned], l0: impl Fn(&str) -> L0Facts) -> HashMap<String, Bucket> {
     let mut states = HashMap::new();
     for Planned { file, outcome } in planned {
-        let state = match outcome {
+        let bucket = match outcome {
             Outcome::SameAsEarlier { first } => states.get(first).cloned(),
-            other => FileState::of(other),
+            other => classify(&l0(&file.name), Some(other)),
         };
-        if let Some(state) = state {
-            states.insert(file.name.clone(), state);
+        if let Some(bucket) = bucket {
+            states.insert(file.name.clone(), bucket);
         }
     }
     states
@@ -223,7 +162,7 @@ pub struct Resolution<'a> {
 /// hashed) goes to the ladder too.
 pub fn resolve<'a>(
     tracks: &'a [StickTrack],
-    states: &HashMap<String, FileState>,
+    states: &HashMap<String, Bucket>,
     mut by_metadata: impl FnMut(&RekordboxTrack) -> MatchResult,
 ) -> Resolution<'a> {
     let mut resolution = Resolution {
@@ -237,20 +176,37 @@ pub fn resolve<'a>(
     for stick_track in tracks {
         let track = &stick_track.track;
         let state = states.get(&stick_track.audio_path);
+        let found = |tier: MatchTier, entity: &ContentHash, resolution: &mut Resolution<'a>| {
+            resolution.same_file.push(tier);
+            resolution.results.push((
+                track,
+                MatchResult::Definitive(entity.clone(), MatchConfidence::SameFile(tier)),
+            ));
+        };
         match state {
-            Some(FileState::Live { tier, entity }) => {
-                resolution.same_file.push(*tier);
-                resolution.results.push((
-                    track,
-                    MatchResult::Definitive(entity.clone(), MatchConfidence::SameFile(*tier)),
-                ));
+            Some(Bucket::SameFile { converted, entity }) => {
+                let tier = if *converted {
+                    MatchTier::EncodedFrom
+                } else {
+                    MatchTier::Content
+                };
+                found(tier, entity, &mut resolution);
             }
-            Some(FileState::Skipped(skip)) => resolution.skipped.push((track, *skip)),
-            // Reported as purged; the audio step will tell it apart (it can bring it back).
-            Some(FileState::Restore { .. }) => resolution.skipped.push((track, Skip::Purged)),
-            Some(FileState::New) | None => {
+            Some(Bucket::SameAudio { tier, entity }) => {
+                found(tier.match_tier(), entity, &mut resolution);
+            }
+            Some(Bucket::Skipped(skip)) => resolution.skipped.push((track, *skip)),
+            // Reported as purged; copying the audio is the copy set's business (it brings it
+            // back), not the matching's.
+            Some(Bucket::Restore { .. }) => resolution.skipped.push((track, Skip::Purged)),
+            Some(Bucket::New { .. } | Bucket::SameTrack { .. } | Bucket::Ambiguous { .. })
+            | Some(Bucket::Broken(_))
+            | None => {
                 let result = by_metadata(track);
-                if matches!(state, Some(FileState::New)) {
+                if matches!(
+                    state,
+                    Some(Bucket::New { .. } | Bucket::SameTrack { .. } | Bucket::Ambiguous { .. })
+                ) {
                     match &result {
                         MatchResult::Definitive(..) => resolution.different_file.push(track),
                         MatchResult::NoMatch(_) => resolution.unmatched += 1,
@@ -272,6 +228,11 @@ impl Resolution<'_> {
         self
     }
 
+    /// The tracks left out because the node deleted or purged their file.
+    pub fn skipped(&self) -> &[(&RekordboxTrack, Skip)] {
+        &self.skipped
+    }
+
     /// The warnings of the read of the stick, if any were handed over.
     pub fn warnings(&self) -> &[Warning] {
         &self.warnings
@@ -287,6 +248,7 @@ impl Resolution<'_> {
                 MatchTier::EncodedFrom,
                 MatchTier::Audio,
                 MatchTier::Pcm,
+                MatchTier::Exported,
             ]
             .into_iter()
             .filter_map(|tier| {
@@ -303,10 +265,7 @@ impl Resolution<'_> {
                 .iter()
                 .map(|(track, skip)| Skipped {
                     track: track_ref(track),
-                    why: match skip {
-                        Skip::Deleted => SkipKind::Deleted,
-                        Skip::Purged => SkipKind::Purged,
-                    },
+                    why: *skip,
                 })
                 .collect(),
             not_in_library: self.unmatched,
@@ -321,30 +280,23 @@ impl Resolution<'_> {
 #[cfg(test)]
 pub(crate) fn stick_of(tracks: Vec<cdj_media::export::NewTrack>) -> StickCollection {
     use cdj_media::export::{ExportBuilder, ExportDate};
-    use cdj_media::layout::{export_pdb_path, StickPath};
 
     let mut builder = ExportBuilder::new(ExportDate::new(2026, 12, 10).unwrap());
     for track in tracks {
         builder.add_track(track).unwrap();
     }
-    let export = builder.build().unwrap();
-    let pdb = export.file(&export_pdb_path()).expect("export.pdb");
-    let mut collection = read_stick(pdb, |path| {
-        let path = StickPath::parse(path).ok()?;
-        export.file(&path).map(<[u8]>::to_vec)
-    })
-    .expect("reads");
-    locate_tracks(&mut collection, Path::new("/mnt/stick"));
-    collection
+    read_collection(builder.build().unwrap(), Path::new("/mnt/stick")).expect("reads")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ladder::Stat;
     use library_scan::test_support::hashes;
     use library_scan::HashFailure;
     use library_scan::ScanFile;
     use pretty_assertions::assert_eq;
+    use std::path::PathBuf;
     use track_matcher::NoMatchReason;
 
     fn entity(c: char) -> ContentHash {
@@ -371,88 +323,44 @@ mod tests {
 
     // ---- the outcome of a file ----------------------------------------------------------
 
-    #[test]
-    fn a_file_the_node_has_is_live_by_the_tier_that_found_it() {
-        let live = |tier| {
-            Some(FileState::Live {
-                tier,
-                entity: entity('a'),
-            })
-        };
-        let have = |converted| Outcome::Have {
-            converted,
-            entity: entity('a'),
-        };
-        let retagged = |by| Outcome::Retagged {
-            by,
-            entity: entity('a'),
-        };
-        assert_eq!(FileState::of(&have(false)), live(MatchTier::Content));
-        assert_eq!(FileState::of(&have(true)), live(MatchTier::EncodedFrom));
-        assert_eq!(
-            FileState::of(&retagged(MatchTier::Audio)),
-            live(MatchTier::Audio)
-        );
-        assert_eq!(
-            FileState::of(&retagged(MatchTier::Pcm)),
-            live(MatchTier::Pcm)
-        );
+    fn l0() -> L0Facts {
+        L0Facts {
+            stat: Stat::Present { bytes: 1 },
+            meta: MatchResult::NoMatch(NoMatchReason::NoTrackWithArtistTitle),
+            size_candidates: vec![],
+        }
     }
 
     #[test]
-    fn deleted_and_purged_files_are_skipped_and_new_ones_are_new() {
-        let skipped = |skip| Some(FileState::Skipped(skip));
-        assert_eq!(
-            FileState::of(&Outcome::Deleted {
-                entity: entity('a')
-            }),
-            skipped(Skip::Deleted)
-        );
-        assert_eq!(
-            FileState::of(&Outcome::Purged {
-                entity: entity('a')
-            }),
-            skipped(Skip::Purged)
-        );
-        // the track's own file, purged: sending it would restore it; it stays a state of its
-        // own for the audio step, and is skipped like a purged one until then
-        assert_eq!(
-            FileState::of(&Outcome::Restore {
-                entity: entity('a'),
-                hashes: hashes(1)
-            }),
-            Some(FileState::Restore {
-                entity: entity('a')
-            })
-        );
-        assert_eq!(
-            FileState::of(&Outcome::New { hashes: hashes(1) }),
-            Some(FileState::New)
-        );
-    }
-
-    #[test]
-    fn a_file_that_was_not_read_has_no_state_and_a_twin_has_its_firsts() {
+    fn an_unread_file_is_broken_a_cancelled_one_has_no_bucket_and_a_twin_has_its_firsts() {
         let failure = HashFailure {
             kind: std::io::ErrorKind::NotFound,
             reason: "gone".to_string(),
         };
-        let states = states_of(&[
-            planned("/Contents/a.aiff", Outcome::New { hashes: hashes(1) }),
-            planned(
-                "/Contents/b.aiff",
-                Outcome::SameAsEarlier {
-                    first: "/Contents/a.aiff".to_string(),
-                },
-            ),
-            planned("/Contents/c.aiff", Outcome::Unreadable(failure)),
-            planned("/Contents/d.aiff", Outcome::Cancelled),
-        ]);
+        let states = states_of(
+            &[
+                planned("/Contents/a.aiff", Outcome::New { hashes: hashes(1) }),
+                planned(
+                    "/Contents/b.aiff",
+                    Outcome::SameAsEarlier {
+                        first: "/Contents/a.aiff".to_string(),
+                    },
+                ),
+                planned("/Contents/c.aiff", Outcome::Unreadable(failure)),
+                planned("/Contents/d.aiff", Outcome::Cancelled),
+            ],
+            |_| l0(),
+        );
+        let new = Bucket::New { hashes: hashes(1) };
         assert_eq!(
             states,
             HashMap::from([
-                ("/Contents/a.aiff".to_string(), FileState::New),
-                ("/Contents/b.aiff".to_string(), FileState::New),
+                ("/Contents/a.aiff".to_string(), new.clone()),
+                ("/Contents/b.aiff".to_string(), new),
+                (
+                    "/Contents/c.aiff".to_string(),
+                    Bucket::Broken(rekordbox_import_report::MissingReason::Unreadable)
+                ),
             ])
         );
     }
@@ -485,25 +393,27 @@ mod tests {
                 .to_vec(),
         );
         let state = |title: &str, state| (path_of(title), state);
+        let new = || Bucket::New { hashes: hashes(1) };
         let states = HashMap::from([
             state(
                 "Same",
-                FileState::Live {
-                    tier: MatchTier::Content,
+                Bucket::SameFile {
+                    converted: false,
                     entity: entity('a'),
                 },
             ),
-            state("Other", FileState::New),
-            state("Gone", FileState::Skipped(Skip::Deleted)),
-            state("Bin", FileState::Skipped(Skip::Purged)),
+            state("Other", new()),
+            state("Gone", Bucket::Skipped(Skip::Deleted)),
+            state("Bin", Bucket::Skipped(Skip::Purged)),
             state(
                 "Back",
-                FileState::Restore {
+                Bucket::Restore {
                     entity: entity('c'),
+                    hashes: hashes(2),
                 },
             ),
-            state("Fresh", FileState::New),
-            state("Lost", FileState::New),
+            state("Fresh", new()),
+            state("Lost", new()),
         ]);
         // The ladder is asked for new files only: a hi-res twin of "Other" is in the library.
         let mut asked = Vec::new();
@@ -586,44 +496,85 @@ mod tests {
     #[test]
     fn a_stick_path_never_leaves_the_stick() {
         assert_eq!(
-            relative("/Contents/a.aiff"),
-            Some(Path::new("Contents/a.aiff"))
+            stick_path("/Contents/a.aiff"),
+            Some(StickPath::new("Contents/a.aiff").unwrap())
         );
-        assert_eq!(relative("/Contents/../../etc/passwd"), None);
-        assert_eq!(relative(""), None);
-        assert_eq!(relative("/"), None);
-        assert!(confined(
-            Path::new("/mnt/stick"),
-            Path::new("/mnt/stick/a.aiff")
-        ));
-        assert!(!confined(
-            Path::new("/mnt/stick"),
-            Path::new("/mnt/stick2/a.aiff")
-        ));
-        assert!(!confined(Path::new("/mnt/stick"), Path::new("/etc/passwd")));
+        assert_eq!(stick_path("/Contents/../../etc/passwd"), None);
+        assert_eq!(stick_path(""), None);
+        assert_eq!(stick_path("/"), None);
     }
 
-    /// A link on the stick that leads out of it is not followed: not for the audio, and not
-    /// for the analysis files.
+    // ---- reading a stick -----------------------------------------------------------------
+
     #[test]
-    fn a_link_that_leads_out_of_the_stick_is_not_read() {
-        let outside = tempfile::tempdir().unwrap();
-        std::fs::write(outside.path().join("secret.aiff"), b"secret").unwrap();
-        let stick = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(stick.path().join("Contents")).unwrap();
-        std::fs::write(stick.path().join("Contents/real.aiff"), b"audio").unwrap();
-        std::os::unix::fs::symlink(
-            outside.path().join("secret.aiff"),
-            stick.path().join("Contents/link.aiff"),
+    fn a_stick_read_through_its_files_is_the_stick_read_in_memory() {
+        use cdj_media::anlz::{CueSpan, HotCueSlot};
+        use cdj_media::encoding::{Bpm, Millis};
+        use cdj_media::export::{ExportBuilder, ExportDate, Grid, MyTagName, NewTrack};
+
+        let mut builder = ExportBuilder::new(ExportDate::new(2026, 12, 10).unwrap());
+        // The grid and the cues are in the analysis files (ANLZ), the My Tags in
+        // exportExt.pdb: all read beside export.pdb.
+        builder
+            .add_track(NewTrack {
+                grid: Grid::Constant {
+                    first_beat: Millis::new(500),
+                    tempo: Bpm::from_centi(12_800),
+                },
+                hot_cues: vec![(HotCueSlot::A, CueSpan::Point(Millis::new(1_234)))],
+                my_tags: vec![MyTagName {
+                    category: "Mood".to_string(),
+                    name: "Dark".to_string(),
+                }],
+                ..new_track("One")
+            })
+            .unwrap();
+        builder.add_track(new_track("Two")).unwrap();
+        let export = builder.build().unwrap();
+        let files = StickFiles::with_files(
+            export
+                .files()
+                .map(|(path, bytes)| (stick_path(path.as_str()).unwrap(), bytes.to_vec())),
         )
         .unwrap();
-        std::os::unix::fs::symlink(outside.path(), stick.path().join("Contents/dir")).unwrap();
 
-        let root = StickRoot::open(stick.path()).unwrap();
-        assert_eq!(root.read("/Contents/real.aiff").unwrap(), b"audio");
-        assert!(root.file("/Contents/link.aiff").is_none());
-        assert!(root.read("/Contents/link.aiff").is_err());
-        assert!(root.read("/Contents/dir/secret.aiff").is_err());
-        assert!(root.file("/Contents/missing.aiff").is_none());
+        let read = read_stick_files(&files).unwrap();
+        assert_eq!(read.tracks.len(), 2);
+        assert!(read.warnings.is_empty(), "{:?}", read.warnings);
+        assert!(
+            !read.tracks[0].track.tempo.anchors().is_empty(),
+            "the grid is read"
+        );
+        assert_eq!(
+            read.tracks[0].track.my_tags.len(),
+            1,
+            "the My Tags are read"
+        );
+        assert_eq!(read, read_collection(&export, files.root()).unwrap());
+    }
+
+    #[test]
+    fn an_undecodable_pdb_is_a_stick_error_naming_the_pdb() {
+        let pdb = cdj_media::layout::export_pdb_path();
+        let files = std::collections::BTreeMap::from([(pdb, vec![1, 2, 3])]);
+        match read_collection(&files, Path::new("/stick")) {
+            Err(ImportError::Stick { path, .. }) => {
+                assert_eq!(path, Path::new("/stick").join(EXPORT_PDB));
+            }
+            other => panic!("expected a stick error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_stick_without_a_pdb_is_a_read_error_naming_the_pdb() {
+        let files = StickFiles::with_files([(StickPath::new("Contents/a.aiff").unwrap(), vec![1])])
+            .unwrap();
+        match read_stick_files(&files) {
+            Err(ImportError::Read { path, error }) => {
+                assert_eq!(path, files.root().join(EXPORT_PDB));
+                assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+            }
+            other => panic!("expected a read error, got {other:?}"),
+        }
     }
 }

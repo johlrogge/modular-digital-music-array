@@ -12,10 +12,11 @@
 
 use crate::ctx::Ctx;
 use crate::import_view::{follow, import_command, with_stdout, Clock, Followed, Output, Sleeper};
+use crate::interrupt::Pace;
 use crate::library::Yes;
 use crate::output::library_error;
 use crate::recording_set::{resolve, RecordingIdPrefix};
-use crate::recordings::{ask_import, list_lines, JsonArg, Pace};
+use crate::recordings::{ask_import, list_lines, JsonArg};
 use crate::source::{expect, recordings_call, source_with};
 use color_eyre::eyre::eyre;
 use color_eyre::Result;

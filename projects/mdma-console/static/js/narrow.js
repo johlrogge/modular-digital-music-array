@@ -11,7 +11,7 @@
 // "sort"; typing only calls the bar's onChange.
 import { $, $$, h, icon, store, api, emit, on, openMenu, toast, keyText, renderRoute } from "./core.js";
 import { filterGroups, isNarrowedBy, LIKED, markLabel, RANGES, rangeOn, bpmParam, bpmChip, BPM_PRESETS, BPM_DEFAULT_TOLERANCE, migrateBpmRange, FROM_CURSOR, bpmFromCursor, keyFromCursor, anyFromCursor, keyReach, reachLabel } from "./logic.js";
-import { relativeParams, relativeChips, sideOf,cursorSettings, fixedSettings, clearRelative } from "./relativeLogic.js";
+import { relativeParams, relativeChips, sideOf, cursorSettings, fixedSettings, clearRelative, chooseSteps, keyPreview } from "./relativeLogic.js";
 import { failure, reason } from "./errors.js";
 import { lifetime } from "./poll.js";
 
@@ -121,6 +121,9 @@ const keyFor = (note, mode) => KEYS.find((k) => k.note === note && k.mode === mo
 // Which keys a reach includes, as the server says (GET /api/keys?reach=): key query -> Set of
 // camelot names, null while asked. Nothing about the wheel is worked out here.
 const reachMarks = new Map();
+// What the relative filters last resolved to (and the neighbours it was about): the sheet's wheel previews it.
+let lastResolved = null;
+let lastSides = { before: null, after: null };
 
 function loadReach(query) {
   if (reachMarks.has(query)) return;
@@ -377,7 +380,6 @@ function paintFilters() {
   });
   $("#f-bc-field").hidden = $("#f-bc-pm").hidden = bpmCursor;
   $("#f-bpm-presets").hidden = bpmCursor;
-  $("#f-keys").hidden = keyCursor;
   const kept = $("#f-braw");
   kept.hidden = !draft.braw || bpmCursor;
   $("#f-braw-text").textContent = draft.braw ? "Saved range " + draft.braw + " BPM is still applied. " : "";
@@ -391,14 +393,16 @@ function paintFilters() {
   $("#f-jump").checked = draft.jump;
   $$("#f-steps button").forEach((b) => {
     b.setAttribute("aria-pressed", String(Number(b.dataset.steps) === draft.steps));
-    b.onclick = () => ((draft.steps = Number(b.dataset.steps)), (draft.stepsBumped = false), paintFilters());
+    b.onclick = () => (chooseSteps(draft, Number(b.dataset.steps)), paintFilters());
   });
   $$("#f-shape button").forEach((b) => {
     b.disabled = draft.steps < 2; // the shapes are the same keys at one step
     b.setAttribute("aria-pressed", String(b.dataset.shape === draft.shape));
     b.onclick = () => ((draft.shape = b.dataset.shape), paintFilters());
   });
-  const reach = draft.key && !keyCursor && (draft.steps || draft.jump) ? reachOf(draft) : null;
+  // From cursor previews the keys the reach covers around the neighbours' keys (the resolved centres); fixed, around the picked key.
+  const preview = keyCursor ? keyPreview(draft, lastResolved, lastSides) : null;
+  const reach = preview ? preview.query : draft.key && !keyCursor && (draft.steps || draft.jump) ? reachOf(draft) : null;
   if (reach) loadReach(reach);
   const included = reach && reachMarks.get(reach);
 
@@ -428,6 +432,7 @@ function paintFilters() {
   const keys = $("#f-keys");
   keys.innerHTML = "";
   if (keysState === "failed") keys.appendChild(h("span", { class: "hint", text: "Keys unavailable" }));
+  if (preview && preview.note) keys.appendChild(h("span", { class: "hint", text: preview.note }));
   for (const k of KEYS) { // the server's order: the minor row, then the major row, a relative pair per column
     const val = keyFilter(k.note, k.mode); // what the filter stores and matchQuery turns into the key query, whatever is shown
     const on = draft.key === val;
@@ -439,6 +444,9 @@ function paintFilters() {
           "aria-pressed": String(on),
           "aria-label": keyText(k),
           "data-included": !!included && included.has(k.camelot),
+          "data-centre": !!preview && preview.centres.includes(k.camelot),
+          // From cursor the wheel only shows; the neighbours' keys are the centres.
+          disabled: keyCursor,
           onclick: () => {
             draft.key = on ? "" : val;
             paintFilters();
@@ -635,6 +643,9 @@ function narrowBar(o) {
   if (o.hint) bar.appendChild(h("div", { class: "hint", text: o.hint }));
   /** Say what the relative filters resolved to (the `resolved` of an answer; null for none). */
   bar.showResolved = (resolved) => {
+    lastResolved = resolved;
+    lastSides = sides();
+    if (draft && $("#fsheet").classList.contains("open")) paintFilters(); // the wheel previews the cursor's keys live
     for (const c of relativeChips(f, resolved, sides())) if (relative[c.dimension]) relative[c.dimension](c.text, c.dropped);
   };
   bar.focusInput = () => input.focus();

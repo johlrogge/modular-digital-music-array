@@ -13,6 +13,11 @@
 //! The macro's lines count for this crate's coverage, so this crate's own tests
 //! expand it too, over whichever implementation the profile selects.
 
+// The macro's scenarios name chrono through `$crate`, so an expanding crate needs no
+// chrono of its own.
+#[doc(hidden)]
+pub use chrono;
+
 /// Generates one `#[test]` per contract scenario in a module `contract`.
 #[macro_export]
 macro_rules! fact_store_contract_tests {
@@ -177,6 +182,79 @@ macro_rules! fact_store_contract_tests {
                 assert_eq!(log.line_count(), 0);
             }
 
+            /// What `read_entity` has always answered: every line of the log whose
+            /// entity is `entity`, raw, in log order.
+            fn scan(log: &FactStorage, entity: &str) -> Vec<String> {
+                log.read_stream(0, usize::MAX)
+                    .unwrap()
+                    .lines
+                    .into_iter()
+                    .filter(|line| acid_protocol::is_entity_match(line, entity))
+                    .collect()
+            }
+
+            fn fixture(log: &FactStorage) -> Vec<String> {
+                let entities: Vec<String> = (0..6).map(|i| format!("track:{i}")).collect();
+                for round in 0..4 {
+                    for (i, entity) in entities.iter().enumerate() {
+                        if (i + round) % 3 != 0 {
+                            write(log, entity, &format!("v{round}"));
+                        }
+                    }
+                }
+                log.retract_facts("track:1", &[fact("v1")]).unwrap();
+                log.retract_facts("track:4", &[fact("v2")]).unwrap();
+                entities
+            }
+
+            #[test]
+            fn read_entity_equals_the_scan_for_every_entity() {
+                let store = store();
+                store.create_log(&recordings()).unwrap();
+                for name in [LogName::library(), recordings()] {
+                    let log = open(&store, &name);
+                    let entities = fixture(&log);
+                    for entity in &entities {
+                        let lines = log.read_entity(entity).unwrap();
+                        assert!(!lines.is_empty(), "{entity} has facts");
+                        assert_eq!(lines, scan(&log, entity), "{entity} in {name}");
+                    }
+                    assert!(log.read_entity("track:none").unwrap().is_empty());
+                    // Asking again changes nothing.
+                    for entity in &entities {
+                        assert_eq!(log.read_entity(entity).unwrap(), scan(&log, entity));
+                    }
+                }
+            }
+
+            #[test]
+            fn facts_appended_after_a_read_show_up_in_the_next_read_entity() {
+                let store = store();
+                let log = open(&store, &LogName::library());
+                write(&log, "track:1", "a");
+                assert_eq!(log.read_entity("track:1").unwrap().len(), 1);
+                assert!(log.read_entity("track:2").unwrap().is_empty());
+
+                write(&log, "track:2", "b");
+                write(&log, "track:1", "c");
+                log.retract_facts("track:1", &[fact("a")]).unwrap();
+                for entity in ["track:1", "track:2"] {
+                    assert_eq!(log.read_entity(entity).unwrap(), scan(&log, entity));
+                }
+                assert_eq!(log.read_entity("track:1").unwrap().len(), 3);
+            }
+
+            #[test]
+            fn read_entity_does_not_match_a_prefix_or_a_value_mentioning_the_entity() {
+                let store = store();
+                let log = open(&store, &LogName::library());
+                write(&log, "track:1", "track:10");
+                write(&log, "track:10", "track:1");
+                assert_eq!(log.read_entity("track:1").unwrap().len(), 1);
+                assert_eq!(log.read_entity("track:10").unwrap().len(), 1);
+                assert_eq!(log.read_entity("track:1").unwrap(), scan(&log, "track:1"));
+            }
+
             fn not_json() -> FactEntry {
                 FactEntry {
                     value_json: "not json{{".to_string(),
@@ -193,6 +271,131 @@ macro_rules! fact_store_contract_tests {
                     .is_err());
                 assert_eq!(log.line_count(), 0);
                 assert!(log.read_stream(0, 10).unwrap().lines.is_empty());
+            }
+
+            // ---- the fact clock (ADR-001 amendment 2026-12-11 (b)) ----------------
+            // A batch reads the clock once; stamps never go backwards.
+
+            type Stamp = $crate::chrono::DateTime<$crate::chrono::Utc>;
+
+            fn at(secs: i64) -> Stamp {
+                $crate::chrono::DateTime::from_timestamp(secs, 0).unwrap()
+            }
+
+            /// A clock that answers `secs` in turn (and the last one forever after).
+            fn scripted(secs: &[i64]) -> acid_protocol::Clock {
+                let times: Vec<Stamp> = secs.iter().map(|s| at(*s)).collect();
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                std::sync::Arc::new(move || {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    times[i.min(times.len() - 1)]
+                })
+            }
+
+            fn stamps(log: &FactStorage) -> Vec<Stamp> {
+                log.read_stream(0, usize::MAX)
+                    .unwrap()
+                    .lines
+                    .iter()
+                    .map(|line| acid_protocol::line_stamp(line).unwrap())
+                    .collect()
+            }
+
+            #[test]
+            fn a_clock_that_steps_backwards_still_gives_increasing_batch_stamps() {
+                // 1970 after 2026 and back: the Pi's clock was set after the first write.
+                let store = LogStore::temporary_with_clock(scripted(&[1_000, 600, 600, 5_000, 10]))
+                    .unwrap();
+                let log = open(&store, &LogName::library());
+                write(&log, "e:1", "a");
+                write(&log, "e:2", "b");
+                log.retract_facts("e:1", &[fact("a")]).unwrap();
+                write(&log, "e:3", "c");
+                write(&log, "e:4", "d");
+
+                let stamps = stamps(&log);
+                assert_eq!(stamps[0], at(1_000));
+                assert_eq!(stamps[3], at(5_000));
+                for pair in stamps.windows(2) {
+                    assert!(pair[0] < pair[1], "{pair:?} must be strictly increasing");
+                }
+            }
+
+            #[test]
+            fn a_batch_shares_one_stamp_and_the_next_batch_has_a_later_one() {
+                let store = LogStore::temporary_with_clock(scripted(&[50])).unwrap();
+                let log = open(&store, &LogName::library());
+                log.write_facts("e:1", &[fact("a"), fact("b"), fact("c")])
+                    .unwrap();
+                log.retract_facts("e:1", &[fact("a"), fact("b")]).unwrap();
+
+                let stamps = stamps(&log);
+                assert_eq!(stamps.len(), 5);
+                assert_eq!(stamps[0], at(50));
+                assert!(stamps[..3].iter().all(|s| *s == stamps[0]));
+                assert!(stamps[3] > stamps[2]);
+                assert_eq!(stamps[3], stamps[4]);
+            }
+
+            #[test]
+            fn a_log_opened_again_continues_from_its_last_stamp() {
+                let store = LogStore::temporary_with_clock(scripted(&[900, 100])).unwrap();
+                write(&open(&store, &LogName::library()), "e:1", "a");
+                // The log is opened again; the clock now says 100, behind the log.
+                let again = open(&store, &LogName::library());
+                write(&again, "e:2", "b");
+
+                let stamps = stamps(&again);
+                assert_eq!(stamps[0], at(900));
+                assert!(stamps[1] > stamps[0]);
+                assert!(stamps[1] < at(901));
+            }
+
+            /// A log that already has a backwards line (the prod log has one: 1970
+            /// after 2026): a batch is stamped after the log's LAST line, so after
+            /// the 1970 one. A stamp further up that is ahead of it is not looked for.
+            #[test]
+            fn a_batch_is_stamped_after_the_last_line_of_a_log_with_a_backwards_line() {
+                let dir = tempfile::tempdir().unwrap();
+                let seed = dir.path().join("seed.jsonl");
+                let line = |stamp: &str| format!("[\"e:1\",\"v\",\"{stamp}\",\"s\",\"Assert\"]\n");
+                std::fs::write(
+                    &seed,
+                    line("2026-03-06T10:00:00Z") + &line("1970-01-01T00:09:50Z"),
+                )
+                .unwrap();
+                let store = LogStore::temporary_with_clock(scripted(&[0])).unwrap();
+                store.seed_log(&LogName::library(), &seed).unwrap();
+
+                let log = open(&store, &LogName::library());
+                write(&log, "e:2", "c");
+                let stamps = stamps(&log);
+                assert_eq!(stamps.len(), 3);
+                assert_eq!(
+                    stamps[2],
+                    stamps[1] + $crate::chrono::Duration::nanoseconds(1)
+                );
+                assert!(stamps[1] < stamps[0], "the log's own line is untouched");
+            }
+
+            #[test]
+            fn each_log_keeps_its_own_clock_state() {
+                let store = LogStore::temporary_with_clock(scripted(&[900, 100])).unwrap();
+                store.create_log(&recordings()).unwrap();
+                write(&open(&store, &LogName::library()), "e:1", "a");
+                let named = open(&store, &recordings());
+                write(&named, "r:1", "b");
+                // Another log's stamps do not hold this one back.
+                assert_eq!(stamps(&named), vec![at(100)]);
+            }
+
+            #[test]
+            fn a_refused_batch_does_not_move_the_clock() {
+                let store = LogStore::temporary_with_clock(scripted(&[10, 20])).unwrap();
+                let log = open(&store, &LogName::library());
+                assert!(log.write_facts("e:1", &[fact("a"), not_json()]).is_err());
+                write(&log, "e:1", "b");
+                assert_eq!(stamps(&log), vec![at(10)]);
             }
 
             #[test]

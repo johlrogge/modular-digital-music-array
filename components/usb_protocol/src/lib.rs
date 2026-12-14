@@ -5,6 +5,12 @@
 //! `MakeDistinct` come later.
 
 mod import;
+mod rekordbox;
+
+pub use rekordbox::{
+    BucketCounts, BucketKind, KindCount, LibraryMatch, Page, PlanKind, PlanRows, PlanSection,
+    PlaylistRow, RekordboxPlanSummary, TrackRow, TrackState, UnlistedAudioRow, MAX_PAGE,
+};
 
 pub use import::{
     FileFailure, ImportPhase, ImportPlan, ImportProgress, ImportRefusal, ImportRequest,

@@ -6,6 +6,7 @@ Accepted, 2026-12-08 (proposed 2026-12-07). Points marked **Decided** are Joakim
 
 - **Builds on:** ADR-010 (AudioHash), ADR-012 (PcmHash), ADR-013 (dedup, `Replaces`), ADR-020 (client-owned sources, `mdma`/`Upload`), ADR-037 (AIFF→FLAC, `EncodedFrom`, pending ingest), ADR-030 (local reads, one fold).
 - **Related:** ADR-016 (client-collected facts), ADR-035 (service-owned facts), #139 (console upload: 500 MiB batch limit, silent hang), #188/#190 (later auth work).
+- **Amended by ADR-063 (2026-12-11):** S3b writes Retag claims; no User guard.
 
 ## Context
 

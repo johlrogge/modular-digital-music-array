@@ -1,6 +1,6 @@
 [package]
 name = "fact-store"
-version = "0.10.1"
+version = "0.10.2"
 edition = "2021"
 authors = ["MDMA Development Team"]
 repository = "https://github.com/your-org/mdma"
@@ -11,10 +11,10 @@ interface = "fact-store"
 
 [dependencies]
 acid-protocol = { workspace = true }
-stainless-facts = { version = "0.6.0" }
+stainless-facts = { version = "0.7.0" }
 serde_json = "1.0"
 thiserror = "1.0"
-chrono = "0.4"
+tracing = "0.1"
 
 [features]
 # `LogStore::temporary()`: a store for tests. Diskless here.

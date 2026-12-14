@@ -13,6 +13,7 @@ interface = "usb-protocol"
 chrono = { workspace = true, features = ["serde"] }
 recorder-import = { workspace = true }
 recordings-facts = { workspace = true }
+rekordbox-import-report = { workspace = true }
 removable-media = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }

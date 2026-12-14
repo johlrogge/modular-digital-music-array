@@ -17,6 +17,7 @@
   --shadow-1:0 0 0 1px var(--line); --shadow-2:0 16px 48px rgba(0,0,0,.6),0 0 0 1px var(--line);
   --art-s:22%; --art-l:26%; --art-l2:14%; --art-line:rgba(233,236,239,.09); --art-ink:rgba(233,236,239,.94);
   --glass:rgba(10,11,13,.88);
+  --local:#5CC8FF;
 }
 :root[data-theme="light"]{ color-scheme: light;
   --bg:#F3F4F5; --surface:#FFFFFF; --surface-2:#E8EAED; --line:#D5D9DE;
@@ -26,6 +27,7 @@
   --shadow-1:0 0 0 1px var(--line); --shadow-2:0 12px 32px rgba(13,15,18,.12),0 0 0 1px var(--line);
   --art-s:16%; --art-l:78%; --art-l2:64%; --art-line:rgba(13,15,18,.10); --art-ink:rgba(13,15,18,.88);
   --glass:rgba(243,244,245,.9);
+  --local:#00649C;
 }
 :root[data-theme="dark"]{ color-scheme: dark;
   --bg:#0A0B0D; --surface:#121418; --surface-2:#1A1D22; --line:#272B31;
@@ -35,6 +37,7 @@
   --shadow-1:0 0 0 1px var(--line); --shadow-2:0 16px 48px rgba(0,0,0,.6),0 0 0 1px var(--line);
   --art-s:22%; --art-l:26%; --art-l2:14%; --art-line:rgba(233,236,239,.09); --art-ink:rgba(233,236,239,.94);
   --glass:rgba(10,11,13,.88);
+  --local:#5CC8FF;
 }
 @media (min-width:1024px){ :root{ --gutter:32px; --bar-h:80px; } }
 
@@ -201,6 +204,37 @@ main{padding:0 var(--gutter) calc(var(--tabbar-h) + var(--bar-h) + 40px + env(sa
   .npbar .right{justify-content:flex-end;align-items:center;gap:var(--s-1)}
 }
 @media (max-width:1023px){ .npbar .now{display:flex;align-items:center;gap:var(--s-3);flex:1;min-width:0} }
+
+/* A recording's Play locally: the "On this device" strip in its row (recordings.js).
+   Cyan and outlined, never the node's lime glass bar: it is this browser's sound, not the node's. */
+.local-strip{--progress:var(--local);display:flex;flex-wrap:wrap;align-items:center;gap:0 var(--s-2);background:var(--surface);border:1px solid var(--local);border-left-width:4px;border-radius:var(--r-md);padding:4px 4px 4px 10px;min-width:0}
+.local-strip[hidden]{display:none}
+.local-strip .ls-head{display:flex;align-items:center;gap:var(--s-2);flex:1;min-width:0}
+.local-strip .ls-icon{width:22px;height:22px;flex:none;color:var(--local)}
+.local-strip .info{min-width:0}
+.local-strip .k{font:600 var(--fs-xs)/16px var(--font-mono);letter-spacing:.06em;text-transform:uppercase;color:var(--local)}
+.local-strip .t{font-weight:600;font-size:var(--fs-sm);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.local-strip .m{font-size:var(--fs-xs);color:var(--text-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.local-strip .ls-pp{color:var(--local)}
+.local-strip .ls-seek{order:5;flex-basis:100%;padding:0 4px 2px 0}
+@media (min-width:1024px){
+  .local-strip{flex-wrap:nowrap;gap:var(--s-3)}
+  .local-strip .ls-head{flex:0 1 300px}
+  .local-strip .ls-seek{order:0;flex:1 1 320px;padding:0}
+  .local-strip.inline .ls-head{flex:0 0 auto}
+}
+/* Listen along on this device (listen.js): the headphones toggle in the bar and the full player. Cyan when
+   on, like everything that sounds in this browser rather than on the node. Usable offline too (to stop it). */
+.listen-btn[aria-pressed="true"]{color:var(--local)}
+.listen-btn.warn{box-shadow:inset 0 -2px 0 var(--warn)}
+.app.offline .npbar .ctl .listen-btn{pointer-events:auto}
+.player .listen{display:flex;align-items:center;gap:var(--s-2);min-width:0;flex:1}
+.player .listen .slider{flex:0 1 140px;min-width:80px}
+.player .listen .slider[hidden],.player .listen-note[hidden]{display:none}
+.npbar .info:has(.listen-note:not([hidden])) #bar-artist{display:none}
+.npbar .listen-note{color:var(--local)}
+.npbar .listen-note[hidden]{display:none}
+.player .listen-note{font-size:var(--fs-xs);color:var(--text-2);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .transport{display:flex;align-items:center;gap:var(--s-2)}
 .pp-big{width:44px;height:44px;border-radius:var(--r-sm);background:var(--accent);color:var(--accent-ink);display:grid;place-items:center}
 .pp-big:hover{transform:scale(1.05)}
@@ -365,6 +399,8 @@ details.more summary{cursor:pointer;min-height:44px;display:flex;align-items:cen
 .keys .chip{justify-content:center;padding:0;min-height:44px;font-family:var(--font-mono)}
 .keys .hint{grid-column:1/-1}
 .keys .chip[data-included="true"]:not([aria-pressed="true"]){background:var(--accent-soft);box-shadow:inset 0 0 0 1.5px var(--accent-strong);color:var(--text)}
+.keys .chip[data-centre="true"]{box-shadow:inset 0 0 0 2.5px var(--accent-strong);font-weight:700}
+.keys .chip:disabled{opacity:1;cursor:default}
 .seg button:disabled{opacity:.4}
 .sheet .foot{display:flex;gap:var(--s-2);justify-content:flex-end;padding:var(--s-3) var(--s-4);border-top:1px solid var(--line)}
 .hero-empty{margin-top:var(--s-7);text-align:center;padding:var(--s-7) var(--s-4);background:var(--surface);border-radius:var(--r-lg);box-shadow:var(--shadow-1)}

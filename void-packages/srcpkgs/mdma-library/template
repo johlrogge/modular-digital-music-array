@@ -1,10 +1,12 @@
 # Package metadata for mdma-library (not an xbps-src build template; see
 # void-packages/srcpkgs/beacon/template for the contract).
 pkgname=mdma-library
-version=0.60.0
+version=0.61.0
 revision=1
 archs="aarch64"
-depends="flac>=1.5 mdma-gateway>=${version}"
+# mdma-acid>=0.38.0: the first release whose fact log has an epoch and answers pinned
+# reads (CHANGELOG 0.38.0, ADR-021 phase 3); the library follows its own log with them.
+depends="flac>=1.5 mdma-gateway>=${version} mdma-acid>=0.38.0"
 short_desc="MDMA music library service"
 # /music/{inbox,blobs} and /metadata are created and chowned by INSTALL.
 maintainer="Joakim Ohlrogge <joakim.ohlrogge@agical.se>"

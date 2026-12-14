@@ -14,6 +14,7 @@ mod key;
 mod mapping;
 mod model;
 mod pipeline;
+mod tags;
 
 pub use aiff_pcm::{AiffAudio, AiffError};
 pub use artwork::{artwork_jpeg, ArtworkError, ARTWORK_SIDE};
@@ -25,3 +26,4 @@ pub use pipeline::{
     StageFailure, StickError, StickOptions, StickReport, WaveformFailure, WaveformSummary,
     INCOMPLETE_MARKER, STAGING_DIR,
 };
+pub use tags::{export_tags, stick_tags, ExportTags, StickTags};

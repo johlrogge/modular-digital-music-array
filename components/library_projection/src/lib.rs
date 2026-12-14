@@ -96,6 +96,16 @@ pub struct IndexedTrackInfo {
     pub bpm: Option<f32>,
     pub key: Option<music_facts::Key>,
     pub year: Option<u32>,
+    /// The `RecordingYear` fact (latest wins).
+    pub recording_year: Option<u32>,
+    /// The `Comment` fact (latest wins).
+    pub comment: Option<String>,
+    /// The `AlbumArtist` fact (latest wins).
+    pub album_artist: Option<String>,
+    /// The `Isrc` fact (latest wins).
+    pub isrc: Option<String>,
+    /// The `FullGenre` fact (latest wins).
+    pub full_genre: Option<String>,
     pub source: Option<String>,
     pub blob_path: PathBuf,
     pub cover_art_path: Option<PathBuf>,
@@ -243,6 +253,11 @@ impl IndexedTrackInfo {
             bpm: None,
             key: None,
             year: None,
+            recording_year: None,
+            comment: None,
+            album_artist: None,
+            isrc: None,
+            full_genre: None,
             source: None,
             blob_path: PathBuf::new(),
             cover_art_path: None,
@@ -327,6 +342,15 @@ impl IndexedTrackInfo {
     pub fn pcm_hashes(&self) -> impl Iterator<Item = &str> {
         self.provenance.iter().filter_map(|(v, _)| match v {
             MusicValue::PcmHash(h) => Some(h.as_str()),
+            _ => None,
+        })
+    }
+
+    /// Every PcmHash of a file the node exported from this track (`ExportedPcm`,
+    /// ADR-057), as the hash string. A set: a merge unions them (ADR-013).
+    pub fn exported_pcms(&self) -> impl Iterator<Item = &str> {
+        self.provenance.iter().filter_map(|(v, _)| match v {
+            MusicValue::ExportedPcm(h) => Some(h.as_str()),
             _ => None,
         })
     }
@@ -577,6 +601,137 @@ pub fn distinct_retractions<V: PartialEq>(
     out
 }
 
+/// One live assertion of an entity, as replayed from a fact log.
+pub struct LiveFact<V = MusicValue> {
+    pub value: V,
+    pub source: music_facts::FactSource,
+    /// The timestamp of the assertion.
+    pub timestamp: chrono::DateTime<chrono::Utc>,
+}
+
+/// The assertions in `lines` that no later retraction has cancelled, in stream order,
+/// of every kind: a value this build knows, or an unknown one (ADR-053), a service kind
+/// or a newer library kind, kept as the `{t, v}` JSON it was read as. Malformed output
+/// and lines that are no fact are ignored. The one "what is live" replay (the node's
+/// retire and dedup paths, the stub's retract check).
+///
+/// A retraction cancels every earlier assertion with an equal value and the same source
+/// (`FactSource::same_source`), through the same [`remove_cancelled`] the in-memory
+/// projection uses. That holds for provenance-tracked values only: in memory the
+/// retracts of TrackStarted, TrackStopped and AddedAt are ignored, and a retract of
+/// FilePath matches by value only, whereas this replay cancels them all by value and
+/// source. An unknown value matches by its JSON value (`{"n":1}` is `{"n":1}` whatever
+/// the key order; `1` is not `1.0`: writers emit canonical JSON).
+pub fn live_open_facts<S: AsRef<str>>(
+    lines: impl IntoIterator<Item = S>,
+) -> Vec<LiveFact<music_facts::OpenMusicValue>> {
+    replay_live(lines, None)
+}
+
+/// [`live_open_facts`] of the lines of one `entity` among the lines of a whole log.
+pub fn live_open_facts_of<S: AsRef<str>>(
+    entity: &str,
+    lines: impl IntoIterator<Item = S>,
+) -> Vec<LiveFact<music_facts::OpenMusicValue>> {
+    replay_live(lines, Some(entity))
+}
+
+/// The service facts of `namespace` that are live in `lines` (the lines of one entity):
+/// the latest live value of each key, in the order the values were written. Liveness
+/// only, as [`live_open_facts`] has it; the library never reads into a value (ADR-035).
+/// Both forms of a service kind count: the `Service` wrapper (the layer logs' shape) and
+/// a dotted tag (the owned log's). They are different values, so a retract of one never
+/// cancels the other; only the recordings layer holds the wrapper form.
+pub fn current_service_facts<S: AsRef<str>>(
+    namespace: &str,
+    lines: impl IntoIterator<Item = S>,
+) -> library_ipc_protocol::ServiceFactList {
+    current_service_facts_in(namespace, replay_live(lines, None))
+}
+
+/// [`current_service_facts`] of the lines of one `entity` among the lines of a whole log.
+pub fn current_service_facts_of<S: AsRef<str>>(
+    entity: &str,
+    namespace: &str,
+    lines: impl IntoIterator<Item = S>,
+) -> library_ipc_protocol::ServiceFactList {
+    current_service_facts_in(namespace, replay_live(lines, Some(entity)))
+}
+
+fn current_service_facts_in(
+    namespace: &str,
+    live_facts: Vec<LiveFact<music_facts::OpenMusicValue>>,
+) -> library_ipc_protocol::ServiceFactList {
+    let mut current = library_ipc_protocol::ServiceFactList::new();
+    for live in live_facts {
+        let Attr::Unknown(unknown) = live.value else {
+            continue;
+        };
+        let UnknownKind::Service(key) = FactTag::of_unknown(&unknown) else {
+            continue;
+        };
+        if key.namespace() != namespace {
+            continue;
+        }
+        let payload = if FactTag::is_service_wrapper(&unknown) {
+            unknown.v.get("v").cloned().unwrap_or_default()
+        } else {
+            unknown.v.clone()
+        };
+        let Ok(value) = music_facts::OpaqueValue::new(payload) else {
+            continue;
+        };
+        current.retain(|(k, _)| *k != key);
+        current.push((key, value));
+    }
+    current
+}
+
+fn replay_live<S: AsRef<str>>(
+    lines: impl IntoIterator<Item = S>,
+    entity: Option<&str>,
+) -> Vec<LiveFact<music_facts::OpenMusicValue>> {
+    let mut live: Vec<LiveFact<music_facts::OpenMusicValue>> = Vec::new();
+    for line in lines {
+        let (key, value, source, timestamp, operation) = match try_parse_fact_line(line.as_ref()) {
+            FactLine::Known(f) => (
+                f.entity().as_str().to_owned(),
+                Attr::Known(f.value().clone()),
+                f.source().clone(),
+                *f.timestamp(),
+                f.operation(),
+            ),
+            FactLine::Unknown(f) => {
+                if matches!(FactTag::of_unknown(f.value()), UnknownKind::Malformed(_)) {
+                    continue;
+                }
+                (
+                    f.entity().as_str().to_owned(),
+                    Attr::Unknown(f.value().clone()),
+                    f.source().clone(),
+                    *f.timestamp(),
+                    f.operation(),
+                )
+            }
+            FactLine::Unparseable(_) => continue,
+        };
+        if entity.is_some_and(|wanted| wanted != key) {
+            continue;
+        }
+        match operation {
+            Operation::Assert => live.push(LiveFact {
+                value,
+                source,
+                timestamp,
+            }),
+            Operation::Retract => {
+                remove_cancelled(&mut live, &value, &source, |l| (&l.value, &l.source));
+            }
+        }
+    }
+    live
+}
+
 /// Whether `value` is a play event: a start or a stop of playback. Play events are
 /// history with identity, so a merge leaves the loser's in the log (ADR-017 §3.9).
 /// The one place to extend when the play tags change.
@@ -659,6 +814,11 @@ fn apply_assert_scalar(
         MusicValue::Bpm(v) => entry.bpm = Some(v.as_f32()),
         MusicValue::Key(v) => entry.key = Some(*v),
         MusicValue::Year(v) => entry.year = Some(v.value()),
+        MusicValue::RecordingYear(v) => entry.recording_year = Some(v.value()),
+        MusicValue::Comment(v) => entry.comment = Some(v.clone()),
+        MusicValue::AlbumArtist(v) => entry.album_artist = Some(v.as_str().to_string()),
+        MusicValue::Isrc(v) => entry.isrc = Some(v.to_string()),
+        MusicValue::FullGenre(v) => entry.full_genre = Some(v.clone()),
         MusicValue::TrackNumber(v) => entry.track_number = Some(v.value()),
         MusicValue::DiscNumber(v) => entry.disc_number = Some(v.value()),
         MusicValue::Source(v) => entry.source = Some(v.clone()),
@@ -823,6 +983,36 @@ fn apply_retract_scalar(entry: &mut IndexedTrackInfo, retracted: &MusicValue) {
         MusicValue::Year(_) => {
             entry.year = last_surviving_map(&entry.provenance, |v| match v {
                 MusicValue::Year(y) => Some(y.value()),
+                _ => None,
+            });
+        }
+        MusicValue::RecordingYear(_) => {
+            entry.recording_year = last_surviving_map(&entry.provenance, |v| match v {
+                MusicValue::RecordingYear(y) => Some(y.value()),
+                _ => None,
+            });
+        }
+        MusicValue::Comment(_) => {
+            entry.comment = last_surviving_map(&entry.provenance, |v| match v {
+                MusicValue::Comment(c) => Some(c.clone()),
+                _ => None,
+            });
+        }
+        MusicValue::AlbumArtist(_) => {
+            entry.album_artist = last_surviving_map(&entry.provenance, |v| match v {
+                MusicValue::AlbumArtist(a) => Some(a.as_str().to_string()),
+                _ => None,
+            });
+        }
+        MusicValue::Isrc(_) => {
+            entry.isrc = last_surviving_map(&entry.provenance, |v| match v {
+                MusicValue::Isrc(i) => Some(i.to_string()),
+                _ => None,
+            });
+        }
+        MusicValue::FullGenre(_) => {
+            entry.full_genre = last_surviving_map(&entry.provenance, |v| match v {
+                MusicValue::FullGenre(g) => Some(g.clone()),
                 _ => None,
             });
         }
@@ -2179,6 +2369,53 @@ mod tests {
         track.encoded_from().map(ContentHash::as_str).collect()
     }
 
+    // ---- The live replay ----------------------------------------------------------
+
+    fn lines_of(facts: &[MusicFact]) -> Vec<String> {
+        facts
+            .iter()
+            .map(|f| serde_json::to_string(f).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn the_live_replay_cancels_by_value_and_source_and_keeps_stream_order() {
+        let (a, b) = (src("a", "1"), src("b", "1"));
+        let lines = lines_of(&[
+            assert_fact("h", title("One"), 1, &a),
+            assert_fact("h", title("Two"), 2, &b),
+            assert_fact("h", title("One"), 3, &b),
+            retract_fact("h", title("One"), 4, &a),
+        ]);
+        let live = live_open_facts(&lines);
+        let values: Vec<_> = live
+            .iter()
+            .map(|l| match &l.value {
+                Attr::Known(MusicValue::Title(t)) => t.to_string(),
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(values, ["Two", "One"], "only a's One was cancelled");
+        assert_eq!(live[0].timestamp, ts(2));
+    }
+
+    #[test]
+    fn the_live_replay_of_an_entity_ignores_the_others_and_non_facts() {
+        let a = src("a", "1");
+        let mut lines = lines_of(&[
+            assert_fact("h", title("Mine"), 1, &a),
+            assert_fact("other", title("Theirs"), 2, &a),
+            retract_fact("other", title("Mine"), 3, &a),
+        ]);
+        lines.push("not a fact".to_string());
+        let live = live_open_facts_of("h", &lines);
+        assert_eq!(
+            live.len(),
+            1,
+            "the retract of another entity cancels nothing"
+        );
+    }
+
     // ---- EncodedFrom (ADR-037) ---------------------------------------------------
 
     #[test]
@@ -3030,6 +3267,145 @@ mod tests {
             retract_fact("sha256:a1", cover_hash("bb"), 4, &s),
         ];
         assert_eq!(project(facts).tracks[0].cover, Some(hash_of("aa")));
+    }
+
+    /// Year, recording year, comment, album artist, ISRC and full genre are folded like
+    /// the other scalars: the latest assertion shows, a retract of it restores the earlier
+    /// one, and retracting the last leaves none.
+    #[test]
+    fn the_tag_scalars_show_the_latest_value_and_a_retract_clears_it() {
+        use music_facts::{Artist, Isrc, Year};
+        let s = ingest();
+        let h = "sha256:a1";
+        fn fold(
+            facts: &[MusicFact],
+            pick: impl Fn(&IndexedTrackInfo) -> Option<String>,
+        ) -> Option<String> {
+            let mut all = vec![assert_fact("sha256:a1", title("T"), 1, &ingest())];
+            all.extend(facts.iter().cloned());
+            pick(&project(all).tracks[0])
+        }
+        type Pick = fn(&IndexedTrackInfo) -> Option<String>;
+        let cases: Vec<(MusicValue, MusicValue, Pick)> = vec![
+            (
+                MusicValue::Year(Year::new(2001)),
+                MusicValue::Year(Year::new(2002)),
+                |t| t.year.map(|y| y.to_string()),
+            ),
+            (
+                MusicValue::RecordingYear(Year::new(1999)),
+                MusicValue::RecordingYear(Year::new(2000)),
+                |t| t.recording_year.map(|y| y.to_string()),
+            ),
+            (
+                MusicValue::Comment("old".into()),
+                MusicValue::Comment("new".into()),
+                |t| t.comment.clone(),
+            ),
+            (
+                MusicValue::AlbumArtist(Artist::new("Old")),
+                MusicValue::AlbumArtist(Artist::new("New")),
+                |t| t.album_artist.clone(),
+            ),
+            (
+                MusicValue::Isrc(Isrc::new("AAA")),
+                MusicValue::Isrc(Isrc::new("BBB")),
+                |t| t.isrc.clone(),
+            ),
+            (
+                MusicValue::FullGenre("Old Genre".into()),
+                MusicValue::FullGenre("New Genre".into()),
+                |t| t.full_genre.clone(),
+            ),
+        ];
+        for (old, new, pick) in cases {
+            let both = vec![
+                assert_fact(h, old.clone(), 2, &s),
+                assert_fact(h, new.clone(), 3, &s),
+            ];
+            assert_eq!(fold(&both, pick), Some(new.to_string()), "{old}");
+            let mut retracted = both.clone();
+            retracted.push(retract_fact(h, new.clone(), 4, &s));
+            assert_eq!(fold(&retracted, pick), Some(old.to_string()), "{new}");
+            retracted.push(retract_fact(h, old.clone(), 5, &s));
+            assert_eq!(fold(&retracted, pick), None, "{old}");
+        }
+    }
+
+    /// The current service facts of a namespace: the latest value of each key, a retracted
+    /// one gone, other namespaces and typed facts left out.
+    #[test]
+    fn current_service_facts_are_the_latest_live_value_of_each_key() {
+        use music_facts::{OpaqueValue, ServiceKey, ServiceValue};
+        let s = src("rekordbox-import", "1.0.0");
+        let line = |key: &str, value: serde_json::Value, at: u32, op: Operation| {
+            let v = ServiceValue::new(
+                ServiceKey::new(key).unwrap(),
+                OpaqueValue::new(value).unwrap(),
+            );
+            serde_json::to_string(&Fact::new(
+                ContentHash::new("sha256:a1"),
+                v,
+                ts(at),
+                s.clone(),
+                op,
+            ))
+            .unwrap()
+        };
+        let typed = serde_json::to_string(&assert_fact("sha256:a1", title("T"), 1, &s)).unwrap();
+        let lines = vec![
+            typed,
+            line("rbx.rating", serde_json::json!(3), 2, Operation::Assert),
+            line("rbx.color", serde_json::json!("red"), 3, Operation::Assert),
+            line("rbx.rating", serde_json::json!(5), 4, Operation::Assert),
+            line("other.thing", serde_json::json!(1), 5, Operation::Assert),
+            line("rbx.color", serde_json::json!("red"), 6, Operation::Retract),
+        ];
+        let current = current_service_facts("rbx", &lines);
+        let shown: Vec<(String, serde_json::Value)> = current
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.into_json()))
+            .collect();
+        assert_eq!(
+            shown,
+            vec![("rbx.rating".to_string(), serde_json::json!(5))]
+        );
+    }
+
+    /// A retract of the latest value shows the earlier live one again, and another
+    /// entity's lines in the same log are left out by `current_service_facts_of`.
+    #[test]
+    fn a_retracted_latest_service_value_shows_the_earlier_one() {
+        use music_facts::{OpaqueValue, ServiceKey, ServiceValue};
+        let s = src("rekordbox-import", "1.0.0");
+        let line = |entity: &str, value: i64, at: u32, op: Operation| {
+            let v = ServiceValue::new(
+                ServiceKey::new("rbx.rating").unwrap(),
+                OpaqueValue::new(serde_json::json!(value)).unwrap(),
+            );
+            serde_json::to_string(&Fact::new(
+                ContentHash::new(entity),
+                v,
+                ts(at),
+                s.clone(),
+                op,
+            ))
+            .unwrap()
+        };
+        let lines = vec![
+            line("sha256:a1", 3, 1, Operation::Assert),
+            line("sha256:a1", 5, 2, Operation::Assert),
+            line("sha256:b2", 9, 3, Operation::Assert),
+            line("sha256:a1", 5, 4, Operation::Retract),
+        ];
+        let shown = |entity: &str| -> Vec<serde_json::Value> {
+            current_service_facts_of(entity, "rbx", &lines)
+                .into_iter()
+                .map(|(_, v)| v.into_json())
+                .collect()
+        };
+        assert_eq!(shown("sha256:a1"), vec![serde_json::json!(3)]);
+        assert_eq!(shown("sha256:b2"), vec![serde_json::json!(9)]);
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! unknown attribute kept as `{t, v}` JSON. The tag then says whose it is
 //! ([`FactTag`]).
 
-use crate::{ContentHash, FactSource, MusicValue, ServiceKey};
+use crate::{ContentHash, FactSource, MusicValue, OpaqueValue, ServiceKey};
 use stainless_facts::{Attr, OpenFact, UnknownAttribute};
 
 /// A [`MusicValue`], or an attribute this build cannot decode.
@@ -15,6 +15,15 @@ impl From<MusicValue> for OpenMusicValue {
     fn from(value: MusicValue) -> Self {
         Attr::Known(value)
     }
+}
+
+/// A service fact in the owned log's shape (ADR-035, ADR-053): the dotted tag `key` with
+/// `value`, `{"t":"rekordbox.composer","v":"..."}`. The library never reads into it.
+pub fn dotted_service_value(key: &ServiceKey, value: OpaqueValue) -> OpenMusicValue {
+    Attr::Unknown(UnknownAttribute {
+        t: key.to_string(),
+        v: value.into_json(),
+    })
 }
 
 /// A fact whose attribute this build may not know.
@@ -162,6 +171,18 @@ mod tests {
             FactTag::of(&attr),
             FactTag::Service(ServiceKey::new("recordings.take").unwrap())
         );
+    }
+
+    #[test]
+    fn a_dotted_service_value_is_the_service_kind_of_its_key_with_the_value_as_given() {
+        let key = ServiceKey::new("rekordbox.composer").unwrap();
+        let open = dotted_service_value(&key, OpaqueValue::new(json!("Comp")).unwrap());
+        assert_eq!(FactTag::of(&open), FactTag::Service(key));
+        assert_eq!(
+            serde_json::to_string(&open).unwrap(),
+            r#"{"t":"rekordbox.composer","v":"Comp"}"#
+        );
+        assert_eq!(decode(r#"{"t":"rekordbox.composer","v":"Comp"}"#), open);
     }
 
     #[test]

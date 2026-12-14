@@ -6,7 +6,7 @@
 //! The point of the report is completeness: nothing rekordbox has may silently fail
 //! to reach MDMA. Every collection track is exactly one of matched, weak, shared,
 //! ambiguous or unmatched ([`Summary`]); every playlist entry is either written or
-//! dropped for a stated cause ([`DroppedEntries`]).
+//! a `# missing:` line for a stated cause ([`Entries`]).
 //!
 //! Format: TSV, one header row, one schema ([`Row`]).
 //! - `unmatched`, `ambiguous`, `weak` and `shared` rows are per rekordbox track. A
@@ -21,7 +21,6 @@
 //!   beats, or a Battito that breaks the bar position); no grid is imported.
 //! - `grid-conflict` rows: rekordbox tracks matching one library track have different
 //!   grids; none is imported. One row per library track, listing every candidate.
-//! - `dropped-from-playlist` rows are per playlist, with the counts in `reason`.
 //! - `skipped-playlist` rows: a playlist that is not imported at all (bad name).
 //! - `playlist-name-collision` rows: several rekordbox playlists become one MDMA
 //!   playlist, each replacing the last. The track columns are empty on playlist rows.
@@ -32,7 +31,10 @@
 use library_ipc_client::{Bpm, ContentHash, PlaylistName, TrackInfo};
 use music_facts::BeatGrid;
 use playlist_import::SanitizedPlaylistName;
-use rekordbox_import_report::{DroppedEntries, NameCollision, SkippedPlaylist, TrackRef};
+use rekordbox_import_report::{
+    MissingEntry, MissingReason, NameCollision, SkipKind, SkippedPlaylist, TrackRef,
+    UnresolvedEntries,
+};
 use rekordbox_xml::xml::{Deviation, DeviationCause, TempoKind};
 use rekordbox_xml::{RekordboxPlaylist, RekordboxTrack};
 use std::collections::HashMap;
@@ -51,6 +53,8 @@ pub fn who(track: &RekordboxTrack) -> String {
 pub fn track_ref(track: &RekordboxTrack) -> TrackRef {
     TrackRef {
         who: who(track),
+        artist: Some(track.artist.clone()).filter(|artist| !artist.trim().is_empty()),
+        title: track.name.clone(),
         rekordbox_id: track.track_id,
         location: location_path(track),
     }
@@ -168,7 +172,7 @@ fn track_grid(track: &RekordboxTrack) -> TrackGrid<'_> {
     }
 }
 
-fn variable_deviation(track: &RekordboxTrack) -> Option<Deviation> {
+pub(crate) fn variable_deviation(track: &RekordboxTrack) -> Option<Deviation> {
     match track.tempo.classify(track.average_bpm) {
         TempoKind::Variable(deviation) => Some(deviation),
         _ => None,
@@ -514,55 +518,123 @@ pub fn problems<'a>(
     out
 }
 
-/// What became of a collection track, as far as playlists care.
-#[derive(Clone, Copy)]
-enum Fate {
-    Written,
-    Unmatched,
-    Ambiguous,
+/// One entry of a playlist, classified once: everything about the entries of a playlist (the
+/// counts, the dry run's plan, the report's tally and the lines that are written) is derived
+/// from this list, so they cannot disagree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Entry {
+    /// A library track (a definitive or weak match).
+    Track(ContentHash),
+    /// An entry that does not resolve: written as a `# missing:` line at its position.
+    Missing { who: String, reason: MissingReason },
+    /// An entry several library tracks match: written like `Missing`, and the line names the
+    /// candidates, so the library can resolve it once they are merged.
+    Ambiguous {
+        who: String,
+        candidates: Vec<ContentHash>,
+    },
 }
 
-/// Every playlist's entries, each counted once as written or dropped by cause. A
-/// track listed twice counts twice. Callers show the ones with `dropped() > 0`.
-/// `written + dropped() == total`; `not_in_collection` entries have a `TrackID` with no
-/// `<TRACK>` in the COLLECTION.
-pub fn tally_playlists(
-    playlists: &[RekordboxPlaylist],
-    results: &Results<'_>,
-) -> Vec<DroppedEntries> {
-    let fates: HashMap<u32, Fate> = results
+impl Entry {
+    pub fn is_missing(&self) -> bool {
+        !matches!(self, Self::Track(_))
+    }
+}
+
+/// Classifies the entries of the playlists (and of the whole collection) of one import.
+pub struct Entries<'a> {
+    by_id: HashMap<u32, (&'a RekordboxTrack, &'a MatchResult)>,
+    left_out: HashMap<u32, (&'a RekordboxTrack, SkipKind)>,
+    /// Every track the input has, in collection order: the results, then the left-out ones.
+    order: Vec<u32>,
+}
+
+impl<'a> Entries<'a> {
+    /// `results` are the matched tracks; `left_out` the tracks the input resolved to nothing
+    /// (a stick's deleted and purged files), which playlists still name.
+    pub fn new(results: &'a Results<'a>, left_out: &'a [(&'a RekordboxTrack, SkipKind)]) -> Self {
+        let order = results
+            .iter()
+            .map(|(track, _)| track.track_id)
+            .chain(left_out.iter().map(|(track, _)| track.track_id))
+            .collect();
+        Self {
+            by_id: results
+                .iter()
+                .map(|(track, result)| (track.track_id, (*track, result)))
+                .collect(),
+            left_out: left_out
+                .iter()
+                .map(|(track, skip)| (track.track_id, (*track, *skip)))
+                .collect(),
+            order,
+        }
+    }
+
+    /// The entry for the rekordbox track `id`.
+    pub fn entry(&self, id: u32) -> Entry {
+        let (who, reason) = match self.by_id.get(&id) {
+            Some((_, MatchResult::Definitive(hash, _) | MatchResult::Weak { hash, .. })) => {
+                return Entry::Track(hash.clone());
+            }
+            Some((track, MatchResult::Ambiguous(hashes, _))) => {
+                return Entry::Ambiguous {
+                    who: who(track),
+                    candidates: hashes.clone(),
+                };
+            }
+            Some((track, MatchResult::NoMatch(_))) => (who(track), MissingReason::NotInLibrary),
+            None => match self.left_out.get(&id) {
+                Some((track, skip)) => (who(track), (*skip).into()),
+                None => (format!("rekordbox track {id}"), MissingReason::Absent),
+            },
+        };
+        Entry::Missing { who, reason }
+    }
+
+    /// The entries of `playlist`, in playlist order; a track listed twice is two entries.
+    pub fn playlist(&self, playlist: &RekordboxPlaylist) -> Vec<Entry> {
+        playlist
+            .track_ids
+            .iter()
+            .map(|id| self.entry(*id))
+            .collect()
+    }
+
+    /// One entry for each track of the collection, in collection order.
+    pub fn collection(&self) -> Vec<Entry> {
+        self.order.iter().map(|id| self.entry(*id)).collect()
+    }
+}
+
+/// How many of `entries` are library tracks, and how many are `# missing:` lines.
+pub fn counts(entries: &[Entry]) -> (usize, usize) {
+    let missing = entries.iter().filter(|e| e.is_missing()).count();
+    (entries.len() - missing, missing)
+}
+
+/// What the report says of the playlist `name` with `entries`; none when every entry resolves.
+pub fn unresolved(name: &str, entries: &[Entry]) -> Option<UnresolvedEntries> {
+    let missing: Vec<MissingEntry> = entries
         .iter()
-        .map(|(track, result)| {
-            let fate = match result {
-                MatchResult::Definitive(..) | MatchResult::Weak { .. } => Fate::Written,
-                MatchResult::Ambiguous(..) => Fate::Ambiguous,
-                MatchResult::NoMatch(_) => Fate::Unmatched,
-            };
-            (track.track_id, fate)
+        .filter_map(|entry| match entry {
+            Entry::Missing { who, reason } => Some(MissingEntry {
+                who: who.clone(),
+                reason: reason.clone(),
+            }),
+            Entry::Ambiguous { who, .. } => Some(MissingEntry {
+                who: who.clone(),
+                reason: MissingReason::Ambiguous,
+            }),
+            Entry::Track(_) => None,
         })
         .collect();
-    playlists
-        .iter()
-        .map(|playlist| {
-            let mut tally = DroppedEntries {
-                playlist: playlist.name.clone(),
-                total: playlist.track_ids.len(),
-                written: 0,
-                unmatched: 0,
-                ambiguous: 0,
-                not_in_collection: 0,
-            };
-            for id in &playlist.track_ids {
-                match fates.get(id) {
-                    Some(Fate::Written) => tally.written += 1,
-                    Some(Fate::Unmatched) => tally.unmatched += 1,
-                    Some(Fate::Ambiguous) => tally.ambiguous += 1,
-                    None => tally.not_in_collection += 1,
-                }
-            }
-            tally
-        })
-        .collect()
+    (!missing.is_empty()).then(|| UnresolvedEntries {
+        playlist: name.to_string(),
+        total: entries.len(),
+        resolved: entries.len() - missing.len(),
+        missing,
+    })
 }
 
 /// What goes wrong with the names of the playlists: one that is not imported at all
@@ -579,34 +651,30 @@ pub struct NameIssues {
 pub struct PlannedPlaylist<'a> {
     pub source: &'a RekordboxPlaylist,
     pub target: SanitizedPlaylistName,
-    /// The matched entries, in playlist order.
-    pub hashes: Vec<ContentHash>,
 }
 
 /// What an `--all-playlists` import does with the rekordbox playlists: the one
 /// decision, used both to write them and to report what goes wrong.
 pub struct PlaylistPlan<'a> {
     pub writes: Vec<PlannedPlaylist<'a>>,
-    /// Playlists with no matched entry: nothing to write (their entries are in the
-    /// [`DroppedEntries`] tallies).
-    pub nothing_matched: Vec<&'a RekordboxPlaylist>,
+    /// Playlists with no entry at all: nothing to write. A playlist whose entries are all
+    /// unresolved is written, as `# missing:` lines.
+    pub empty: Vec<&'a RekordboxPlaylist>,
     pub issues: NameIssues,
 }
 
-/// Plan the playlists. `import_target` is the `--playlist NAME` the import writes as
-/// well: a rekordbox playlist that becomes the same name collides with it.
+/// Plan the playlists at the `selected` indices of `playlists`, in that order: only they are
+/// written, and only they can have a name problem. `import_target` is the `--playlist NAME`
+/// the import writes as well: a rekordbox playlist that becomes the same name collides with
+/// it.
 pub fn plan_playlists<'a>(
     playlists: &'a [RekordboxPlaylist],
-    results: &Results<'_>,
+    selected: &[usize],
     import_target: Option<&PlaylistName>,
 ) -> PlaylistPlan<'a> {
-    let hash_of: HashMap<u32, ContentHash> = matched(results)
-        .into_iter()
-        .map(|(track, hash)| (track.track_id, hash))
-        .collect();
     let mut plan = PlaylistPlan {
         writes: Vec::new(),
-        nothing_matched: Vec::new(),
+        empty: Vec::new(),
         issues: NameIssues::default(),
     };
     let mut by_name: Vec<(String, Vec<String>)> = Vec::new();
@@ -616,14 +684,11 @@ pub fn plan_playlists<'a>(
             vec![format!("--playlist {}", name.as_str())],
         ));
     }
-    for source in playlists {
-        let hashes: Vec<ContentHash> = source
-            .track_ids
-            .iter()
-            .filter_map(|id| hash_of.get(id).cloned())
-            .collect();
-        if hashes.is_empty() {
-            plan.nothing_matched.push(source);
+    for source in selected.iter().filter_map(|at| playlists.get(*at)) {
+        // An entry that does not resolve is written as a `# missing:` line, so only a playlist
+        // with no entry at all has nothing to write.
+        if source.track_ids.is_empty() {
+            plan.empty.push(source);
             continue;
         }
         match SanitizedPlaylistName::new(&source.name) {
@@ -637,11 +702,7 @@ pub fn plan_playlists<'a>(
                     Some(entry) => entry.1.push(source.name.clone()),
                     None => by_name.push((name.to_string(), vec![source.name.clone()])),
                 }
-                plan.writes.push(PlannedPlaylist {
-                    source,
-                    target,
-                    hashes,
-                });
+                plan.writes.push(PlannedPlaylist { source, target });
             }
         }
     }
@@ -656,7 +717,6 @@ pub fn plan_playlists<'a>(
 /// Everything the report lists.
 pub struct Report<'a> {
     pub problems: Vec<Problem<'a>>,
-    pub playlists: Vec<DroppedEntries>,
     pub issues: NameIssues,
 }
 
@@ -790,13 +850,6 @@ pub fn render_tsv(report: &Report) -> String {
             candidates => rows.extend(candidates.iter().map(|c| base().with_candidate(c))),
         }
     }
-    for d in report.playlists.iter().filter(|d| d.dropped() > 0) {
-        rows.push(Row::of_playlist(
-            "dropped-from-playlist",
-            crate::words::dropped_description(d),
-            &d.playlist,
-        ));
-    }
     for s in &report.issues.skipped {
         rows.push(Row::of_playlist(
             "skipped-playlist",
@@ -873,6 +926,7 @@ mod tests {
     fn playlist(name: &str, ids: &[u32]) -> RekordboxPlaylist {
         RekordboxPlaylist {
             name: name.to_string(),
+            path: vec![name.to_string()],
             track_ids: ids.to_vec(),
         }
     }
@@ -900,7 +954,6 @@ mod tests {
     fn report<'a>(problems: Vec<Problem<'a>>) -> Report<'a> {
         Report {
             problems,
-            playlists: vec![],
             issues: NameIssues::default(),
         }
     }
@@ -1128,9 +1181,22 @@ mod tests {
 
     // ── playlists ───────────────────────────────────────────────────────────────
 
+    fn missing(who: &str, reason: MissingReason) -> Entry {
+        Entry::Missing {
+            who: who.into(),
+            reason,
+        }
+    }
+
     #[test]
-    fn playlist_entries_are_counted_by_cause() {
-        let (a, b, c) = (rb(1, "a", "a"), rb(2, "b", "b"), rb(3, "c", "c"));
+    fn every_playlist_entry_is_classified_once_by_cause() {
+        let (a, b, c, d, e) = (
+            rb(1, "a", "a"),
+            rb(2, "b", "b"),
+            rb(3, "c", "c"),
+            rb(4, "d", "d"),
+            rb(5, "e", "e"),
+        );
         let results = [
             (&a, unmatched()),
             (
@@ -1138,102 +1204,98 @@ mod tests {
                 MatchResult::Ambiguous(vec![hash("x"), hash("y")], AmbiguityReason::Isrc),
             ),
             (&c, definitive("sha256:c")),
+            (
+                &e,
+                MatchResult::Weak {
+                    hash: hash("sha256:e"),
+                    library_secs: 3,
+                },
+            ),
         ];
-        // 99 has no <TRACK> in the collection. Track 1 is listed twice: counts twice.
-        let playlists = [
-            playlist("set", &[1, 2, 3, 1, 99]),
-            playlist("clean", &[3]),
-            playlist("empty", &[]),
-        ];
-        let tallies = tally_playlists(&playlists, &results);
+        let left_out = [(&d, SkipKind::Purged)];
+        let entries = Entries::new(&results, &left_out);
+        // 99 is no track of the source at all. Track 1 is listed twice: two entries.
+        let set = playlist("set", &[1, 2, 3, 1, 99, 4, 5]);
+        let classified = entries.playlist(&set);
         assert_eq!(
-            tallies[0],
-            DroppedEntries {
-                playlist: "set".into(),
-                total: 5,
-                written: 1,
-                unmatched: 2,
-                ambiguous: 1,
-                not_in_collection: 1
-            }
+            classified,
+            [
+                missing("a - a", MissingReason::NotInLibrary),
+                Entry::Ambiguous {
+                    who: "b - b".into(),
+                    candidates: vec![hash("x"), hash("y")],
+                },
+                Entry::Track(hash("sha256:c")),
+                missing("a - a", MissingReason::NotInLibrary),
+                missing("rekordbox track 99", MissingReason::Absent),
+                missing("d - d", MissingReason::Purged),
+                Entry::Track(hash("sha256:e")),
+            ]
         );
-        assert_eq!(tallies[1].dropped(), 0);
-        assert_eq!(tallies[2].total, 0);
+        assert_eq!(counts(&classified), (2, 5));
+        let tally = unresolved("set", &classified).expect("entries are missing");
         assert_eq!(
-            crate::words::dropped_description(&tallies[0]),
-            "4 of 5 entries (2 unmatched, 1 ambiguous, 1 not in collection)"
+            (tally.total, tally.resolved, tally.missing.len()),
+            (7, 2, 5),
+            "resolved + missing is every entry"
         );
+        assert_eq!(
+            unresolved("clean", &entries.playlist(&playlist("clean", &[3]))),
+            None
+        );
+        assert_eq!(entries.playlist(&playlist("empty", &[])), []);
     }
 
     #[test]
-    fn dropped_rows_use_the_same_columns_with_the_playlist_name() {
-        let rep = Report {
-            problems: vec![],
-            playlists: vec![
-                DroppedEntries {
-                    playlist: "My\tSet".into(),
-                    total: 12,
-                    written: 9,
-                    unmatched: 2,
-                    ambiguous: 1,
-                    not_in_collection: 0,
-                },
-                DroppedEntries {
-                    playlist: "clean".into(),
-                    total: 3,
-                    written: 3,
-                    unmatched: 0,
-                    ambiguous: 0,
-                    not_in_collection: 0,
-                },
-            ],
-            issues: NameIssues::default(),
-        };
-        let tsv = render_tsv(&rep);
-        let r = rows(&tsv);
-        assert_eq!(r.len(), 2, "playlists that lose nothing have no row");
-        assert!(r.iter().all(|row| row.len() == 14));
-        assert_eq!(r[1][0], "dropped-from-playlist");
+    fn the_collection_walks_the_results_then_the_left_out_tracks() {
+        let (a, b, c) = (rb(1, "a", "a"), rb(2, "b", "b"), rb(3, "c", "c"));
+        let results = [(&a, definitive("sha256:a")), (&b, unmatched())];
+        let left_out = [(&c, SkipKind::Deleted)];
         assert_eq!(
-            r[1][1],
-            "3 of 12 entries (2 unmatched, 1 ambiguous, 0 not in collection)"
+            Entries::new(&results, &left_out).collection(),
+            [
+                Entry::Track(hash("sha256:a")),
+                missing("b - b", MissingReason::NotInLibrary),
+                missing("c - c", MissingReason::Deleted),
+            ]
         );
-        assert_eq!(r[1][2], "My Set");
-        assert!(r[1][3..].iter().all(|c| c.is_empty()));
     }
 
     #[test]
     fn invalid_names_are_skipped_and_same_names_collide() {
-        let a = rb(1, "a", "a");
-        let results = [(&a, definitive("sha256:a"))];
         let playlists = [
             playlist("///", &[1]),              // sanitizes to nothing: skipped
             playlist("My Set", &[1]),           // two folders' playlists ...
             playlist("My-Set", &[1]),           // ... and a differently spelled one
             playlist("Other", &[1]),            // fine
-            playlist("Unmatched only", &[404]), // nothing to write: not a name issue
-            playlist("???", &[404]),            // same, and its name is invalid too
+            playlist("Unmatched only", &[404]), // written, as a missing line
+            playlist("???", &[404]),            // its name is invalid too: skipped
+            playlist("Empty", &[]),             // no entry: nothing to write
+            playlist("???!", &[]),              // same, and its name is invalid too
         ];
-        let plan = plan_playlists(&playlists, &results, None);
+        let everything: Vec<usize> = (0..playlists.len()).collect();
+        let plan = plan_playlists(&playlists, &everything, None);
         let issues = plan.issues;
         let written: Vec<_> = plan
             .writes
             .iter()
             .map(|w| w.target.name().as_str())
             .collect();
-        assert_eq!(written, ["My-Set", "My-Set", "Other"]);
-        let empty: Vec<_> = plan
-            .nothing_matched
-            .iter()
-            .map(|p| p.name.as_str())
-            .collect();
-        assert_eq!(empty, ["Unmatched only", "???"]);
+        assert_eq!(written, ["My-Set", "My-Set", "Other", "Unmatched-only"]);
+        let empty: Vec<_> = plan.empty.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(empty, ["Empty", "???!"]);
         assert_eq!(
             issues.skipped,
-            [SkippedPlaylist {
-                playlist: "///".into(),
-                reason: "name sanitizes to empty".into()
-            }]
+            [
+                SkippedPlaylist {
+                    playlist: "///".into(),
+                    reason: "name sanitizes to empty".into()
+                },
+                SkippedPlaylist {
+                    playlist: "???".into(),
+                    reason: "name sanitizes to empty".into()
+                }
+            ]
         );
         assert_eq!(
             issues.collisions,
@@ -1245,28 +1307,26 @@ mod tests {
 
         let rep = Report {
             problems: vec![],
-            playlists: vec![],
             issues,
         };
         let tsv = render_tsv(&rep);
         let r = rows(&tsv);
-        assert_eq!(r.len(), 3);
+        assert_eq!(r.len(), 4);
         assert_eq!(r[1][0], "skipped-playlist");
         assert_eq!(r[1][1], "not imported: name sanitizes to empty");
         assert_eq!(r[1][2], "///");
-        assert_eq!(r[2][0], "playlist-name-collision");
-        assert_eq!(r[2][2], "My-Set");
-        assert!(r[2][1].starts_with("2 rekordbox playlists become this MDMA playlist"));
-        assert!(r[2][1].ends_with("My Set, My-Set"));
+        assert_eq!(r[2][2], "???");
+        assert_eq!(r[3][0], "playlist-name-collision");
+        assert_eq!(r[3][2], "My-Set");
+        assert!(r[3][1].starts_with("2 rekordbox playlists become this MDMA playlist"));
+        assert!(r[3][1].ends_with("My Set, My-Set"));
     }
 
     #[test]
     fn the_playlist_option_target_collides_with_a_rekordbox_playlist() {
-        let a = rb(1, "a", "a");
-        let results = [(&a, definitive("sha256:a"))];
         let playlists = [playlist("My Set", &[1]), playlist("Other", &[1])];
         let target = PlaylistName::new("My-Set").unwrap();
-        let plan = plan_playlists(&playlists, &results, Some(&target));
+        let plan = plan_playlists(&playlists, &[0, 1], Some(&target));
         assert_eq!(
             plan.issues.collisions,
             [NameCollision {
@@ -1276,26 +1336,34 @@ mod tests {
         );
         // Without it, nothing collides.
         assert!(plan.writes.len() == 2);
-        assert!(plan_playlists(&playlists, &results, None)
+        assert!(plan_playlists(&playlists, &[0, 1], None)
             .issues
             .collisions
             .is_empty());
     }
 
     #[test]
-    fn the_plan_keeps_matched_entries_in_playlist_order() {
-        let (a, b, c) = (rb(1, "a", "a"), rb(2, "b", "b"), rb(3, "c", "c"));
-        let results = [
-            (&a, definitive("sha256:a")),
-            (&b, unmatched()),
-            (&c, definitive("sha256:c")),
+    fn the_plan_covers_only_the_selected_playlists_in_selection_order() {
+        let playlists = [
+            playlist("///", &[1]),
+            playlist("Same", &[1]),
+            playlist("Same", &[1]),
+            playlist("Last", &[1]),
+            playlist("Empty", &[]),
         ];
-        let playlists = [playlist("set", &[3, 2, 1, 99, 3])];
-        let plan = plan_playlists(&playlists, &results, None);
-        assert_eq!(
-            plan.writes[0].hashes,
-            [hash("sha256:c"), hash("sha256:a"), hash("sha256:c")]
-        );
+        // The invalid name, the second "Same" (a collision) and "Empty" are not selected.
+        let plan = plan_playlists(&playlists, &[3, 1], None);
+        let written: Vec<_> = plan
+            .writes
+            .iter()
+            .map(|w| w.target.name().as_str())
+            .collect();
+        assert_eq!(written, ["Last", "Same"]);
+        assert!(plan.issues.skipped.is_empty());
+        assert!(plan.issues.collisions.is_empty());
+        assert!(plan.empty.is_empty());
+        // An index that is no playlist is ignored.
+        assert_eq!(plan_playlists(&playlists, &[9], None).writes.len(), 0);
     }
 
     #[test]
@@ -1542,15 +1610,18 @@ mod tests {
             playlist("b", &[5, 5, 404, 1]),
             playlist("c", &[]),
         ];
-        let tallies = tally_playlists(&playlists, &results);
-        for (p, t) in playlists.iter().zip(&tallies) {
-            assert_eq!(t.written + t.dropped(), p.track_ids.len(), "{}", p.name);
-            assert_eq!(t.total, p.track_ids.len());
+        let all = Entries::new(&results, &[]);
+        let mut entries = 0;
+        let mut accounted = 0;
+        for p in &playlists {
+            let classified = all.playlist(p);
+            let (tracks, missing) = counts(&classified);
+            assert_eq!(tracks + missing, p.track_ids.len(), "{}", p.name);
+            entries += p.track_ids.len();
+            accounted += tracks + missing;
         }
-        let entries: usize = playlists.iter().map(|p| p.track_ids.len()).sum();
-        let written: usize = tallies.iter().map(|t| t.written).sum();
-        let dropped: usize = tallies.iter().map(DroppedEntries::dropped).sum();
-        assert_eq!(written + dropped, entries);
-        assert_eq!(tallies[1].not_in_collection, 1);
+        assert_eq!(accounted, entries);
+        let b = all.playlist(&playlists[1]);
+        assert!(b.contains(&missing("rekordbox track 404", MissingReason::Absent)));
     }
 }

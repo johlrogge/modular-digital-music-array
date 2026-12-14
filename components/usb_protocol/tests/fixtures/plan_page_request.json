@@ -1,0 +1,7 @@
+{
+  "op": "PlanPage",
+  "plan_id": 7,
+  "section": {"playlist_tracks": ["Sets", "2026", "Warm"]},
+  "offset": 100,
+  "limit": 50
+}

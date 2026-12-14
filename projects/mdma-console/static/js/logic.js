@@ -310,6 +310,111 @@ export function outputDown(player) {
   );
 }
 
+/* ------------------------------------------------------------ the node's clock */
+
+// Where the node is between its position updates (about one a second). One pure clock, kept by the
+// progress bar (player.js) and by listen along (listenLogic.js), each its own instance.
+//
+// The clock holds the last known position `ms` of `hash` at monotonic time `at`, and runs (`running`)
+// only while the node plays, is online, its output runs (clockRuns) and the position advances. An
+// EQUAL position on the same track a tick's worth of time later means the audio is not flowing even if
+// the output claims to run (`advancing` false). A backward jump is a restart or a seek, not a stall.
+
+/**
+ * The most the clock runs ahead of the last server position, in ms. Bounds the drift on old nodes (no
+ * output health) and in the ~1.2 s before a stalled output is noticed.
+ */
+export const EXTRAPOLATE_CAP_MS = 1500;
+
+/** Two equal positions this far apart (ms) mean the audio is not flowing (ticks come about every 1000). */
+export const STALL_MS = 900;
+
+/**
+ * The node's clock may run: playing, online, and the output (when the node reports it) is running.
+ * @param {{ state: string, offline?: boolean, output?: string | null }} player
+ */
+export function clockRuns(player) {
+  return player.state === "playing" && !player.offline && (player.output == null || player.output === "running");
+}
+
+/**
+ * @typedef {{
+ *   hash: string | null,
+ *   ms: number | null,
+ *   at: number,
+ *   running: boolean,
+ *   last: { hash: string, ms: number, at: number } | null,
+ *   advancing: boolean,
+ * }} NodeClock
+ */
+
+/** No position known. @returns {NodeClock} */
+export const nodeClock = () => ({ hash: null, ms: null, at: 0, running: false, last: null, advancing: true });
+
+/**
+ * The node's position at `now` (ms), at most EXTRAPOLATE_CAP_MS past the last base; null when unknown.
+ * @param {NodeClock} c
+ * @param {number} now
+ */
+export const clockMs = (c, now) => (c.ms === null ? null : c.ms + (c.running ? Math.max(0, Math.min(now - c.at, EXTRAPOLATE_CAP_MS)) : 0));
+
+/**
+ * Where the node should be at `now` if nothing jumped: like clockMs, but not capped.
+ * @param {NodeClock} c
+ * @param {number} now
+ */
+export const clockExpected = (c, now) => (c.ms === null ? null : c.ms + (c.running ? Math.max(0, now - c.at) : 0));
+
+/**
+ * A position update `pos` of the playing track arrived at `at`; `runs` is clockRuns(player) then.
+ * @param {NodeClock} c
+ * @param {{ hash: string, position_ms: number }} pos
+ * @param {number} at
+ * @param {boolean} runs
+ * @returns {NodeClock}
+ */
+export function clockTick(c, pos, at, runs) {
+  // Equal positions only mean a stall when a tick's worth of time passed between them: a refresh
+  // answers between ticks and may repeat the position it just saw.
+  const advancing = !(c.last && c.last.hash === pos.hash && pos.position_ms === c.last.ms && at - c.last.at >= STALL_MS);
+  return { hash: pos.hash, ms: pos.position_ms, at, running: runs && advancing, last: { hash: pos.hash, ms: pos.position_ms, at }, advancing };
+}
+
+/**
+ * The player changed (state, track, output, offline) at `at`. A new track: nothing known until its position
+ * comes. The same track: when the clock starts or stops, it is rebased where it is, so a resume counts
+ * from now and a pause freezes it. Otherwise nothing changes.
+ * @param {NodeClock} c
+ * @param {string | null} hash what the node plays now
+ * @param {number} at
+ * @param {boolean} runs clockRuns(player)
+ * @returns {NodeClock}
+ */
+export function clockSync(c, hash, at, runs) {
+  if (c.hash !== hash) return { ...nodeClock(), hash };
+  const running = runs && c.advancing;
+  if (running === c.running) return c;
+  return { ...c, ms: clockMs(c, at), at, running };
+}
+
+/**
+ * Put the clock at `ms` of `hash` (the listener drags the seek bar).
+ * @param {NodeClock} c
+ * @param {string | null} hash
+ * @param {number} ms
+ * @param {number} at
+ * @param {boolean} runs
+ * @returns {NodeClock}
+ */
+export const clockAt = (c, hash, ms, at, runs) => ({ ...c, hash, ms, at, running: runs && c.advancing });
+
+/**
+ * A seek was asked: the next position legitimately jumps, it is no stall.
+ * @param {NodeClock} c
+ * @returns {NodeClock}
+ */
+export const clockForget = (c) => ({ ...c, last: null, advancing: true });
+
 // Each key function yields a string (collated), a number (subtracted) or null/undefined (missing).
 /** @type {Record<string, (t: Track) => string | number | null>} */
 const KEYERS = {

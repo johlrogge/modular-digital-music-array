@@ -7,9 +7,9 @@
 
 use playlist_import::format_write_outcome;
 use rekordbox_import_report::{
-    Buckets, Change, ChangeAction, ChangeWhy, DroppedEntries, EnergyConflict, EnergyTally,
-    FactKind, FactTally, ImportReport, PlaylistTally, Problem, SkipKind, ValueKind, Warning,
-    WarningKind,
+    Buckets, Change, ChangeAction, ChangeWhy, EnergyConflict, EnergyTally, FactKind, FactTally,
+    ImportReport, MetadataField, MissingReason, PlaylistTally, Problem, Section, SkipKind,
+    UnresolvedEntries, Warning, WarningKind,
 };
 use std::io::Write;
 
@@ -247,15 +247,62 @@ fn matches(report: &ImportReport, lines: &mut Lines) {
 
 // ── playlists ───────────────────────────────────────────────────────────────────────────
 
-/// `4 of 12 entries (2 unmatched, 1 ambiguous, 1 not in collection)`
-pub fn dropped_description(dropped: &DroppedEntries) -> String {
+/// Why a playlist entry does not resolve: the one wording, in a `# missing:` line and in the
+/// report. `absent` says why an entry has no track at all in the input (`Origin::absent_reason`).
+pub fn missing_reason(reason: &MissingReason, absent: &str) -> String {
+    match reason {
+        MissingReason::NotInLibrary => "not in library".to_string(),
+        MissingReason::Ambiguous => "ambiguous".to_string(),
+        MissingReason::Absent => absent.to_string(),
+        MissingReason::Deleted => skip_description(SkipKind::Deleted).to_string(),
+        MissingReason::Purged => skip_description(SkipKind::Purged).to_string(),
+        MissingReason::Empty => "empty".to_string(),
+        MissingReason::Unreadable => "unreadable".to_string(),
+        MissingReason::Refused(kind) => format!("refused: {kind}"),
+        MissingReason::ConversionFailed => "conversion failed".to_string(),
+        MissingReason::HashMismatch => "hash mismatch".to_string(),
+        MissingReason::Unknown => "unknown".to_string(),
+    }
+}
+
+/// Where a reason sorts in a summary: the order of [`MissingReason`].
+fn reason_rank(reason: &MissingReason) -> usize {
+    match reason {
+        MissingReason::NotInLibrary => 0,
+        MissingReason::Ambiguous => 1,
+        MissingReason::Absent => 2,
+        MissingReason::Deleted => 3,
+        MissingReason::Purged => 4,
+        MissingReason::Empty => 5,
+        MissingReason::Unreadable => 6,
+        MissingReason::Refused(_) => 7,
+        MissingReason::ConversionFailed => 8,
+        MissingReason::HashMismatch => 9,
+        MissingReason::Unknown => 10,
+    }
+}
+
+/// `4 of 12 entries (2 not in library, 1 ambiguous, 1 not in collection)`: how many entries of
+/// a playlist are `# missing:` lines, by reason, in the order of [`MissingReason`].
+pub fn unresolved_description(unresolved: &UnresolvedEntries) -> String {
+    let mut counts: Vec<(usize, String, usize)> = Vec::new();
+    for entry in &unresolved.missing {
+        let wording = missing_reason(&entry.reason, "not in collection");
+        match counts.iter_mut().find(|(_, seen, _)| *seen == wording) {
+            Some((_, _, count)) => *count += 1,
+            None => counts.push((reason_rank(&entry.reason), wording, 1)),
+        }
+    }
+    counts.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    let by_reason: Vec<String> = counts
+        .into_iter()
+        .map(|(_, wording, count)| format!("{count} {wording}"))
+        .collect();
     format!(
-        "{} of {} entries ({} unmatched, {} ambiguous, {} not in collection)",
-        dropped.dropped(),
-        dropped.total,
-        dropped.unmatched,
-        dropped.ambiguous,
-        dropped.not_in_collection
+        "{} of {} entries ({})",
+        unresolved.missing.len(),
+        unresolved.total,
+        by_reason.join(", ")
     )
 }
 
@@ -276,17 +323,21 @@ pub fn playlist_summary(tally: &PlaylistTally, dry_run: bool) -> String {
 
 fn playlists(report: &ImportReport, lines: &mut Lines) {
     let p = &report.playlists;
-    if !p.dropped.is_empty() {
+    if !p.unresolved.is_empty() {
+        let tense = if report.dry_run {
+            "would be written"
+        } else {
+            "written"
+        };
         lines.err.push(String::new());
-        lines.err.push(
-            "Playlist entries dropped (track unmatched, ambiguous or not in the collection):"
-                .to_string(),
-        );
-        for dropped in &p.dropped {
+        lines.err.push(format!(
+            "Playlist entries not resolved ({tense} as '# missing:' lines):"
+        ));
+        for unresolved in &p.unresolved {
             lines.err.push(format!(
                 "  {}: {}",
-                dropped.playlist,
-                dropped_description(dropped)
+                unresolved.playlist,
+                unresolved_description(unresolved)
             ));
         }
     }
@@ -335,6 +386,12 @@ fn playlists(report: &ImportReport, lines: &mut Lines) {
                 format_write_outcome(&change.name, change.tracks, change.replaces != Some(true))
             }
         });
+        if change.missing > 0 {
+            lines.out.push(format!(
+                "  {} missing (written as '# missing:' lines in '{}')",
+                change.missing, change.name
+            ));
+        }
     }
     if let Some(tally) = &p.tally {
         lines.out.push(playlist_summary(tally, report.dry_run));
@@ -343,15 +400,72 @@ fn playlists(report: &ImportReport, lines: &mut Lines) {
 
 // ── the facts ───────────────────────────────────────────────────────────────────────────
 
-/// The name of a kind of fact in a failure line.
-fn kind_name(kind: FactKind) -> &'static str {
-    match kind {
-        FactKind::Bpm => "BPM",
-        FactKind::Key => "Key",
-        FactKind::BeatGrid => "BeatGrid",
-        FactKind::Cue => "MemoryCue",
-        FactKind::Energy => "Energy",
+/// The name of a section in a failure line.
+fn section_name(section: Section) -> &'static str {
+    match section {
+        Section::Bpm => "BPM",
+        Section::Key => "key",
+        Section::BeatGrid => "beat grid",
+        Section::Cue => "memory cues",
+        Section::Energy => "energy",
+        Section::Metadata => "metadata",
     }
+}
+
+/// The line of a metadata field the import changes, `Artist - Title: Artist: "old" -> "new"`,
+/// or leaves alone because the copies disagree. None for any other change.
+pub fn metadata_line(change: &Change) -> Option<String> {
+    let Change::Value {
+        track,
+        kind: FactKind::Metadata(field),
+        action,
+        old,
+        new,
+        why,
+        ..
+    } = change
+    else {
+        return None;
+    };
+    let quoted = |text: &Option<String>| match text.as_deref() {
+        None => "(none)".to_string(),
+        Some(text) => (*field == MetadataField::MyTags)
+            .then(|| my_tags_words(text))
+            .flatten()
+            .unwrap_or_else(|| format!("\"{text}\"")),
+    };
+    let who = &track.who;
+    let name = field.name();
+    if *action == ChangeAction::Conflict {
+        let copies = match why {
+            Some(ChangeWhy::CopiesDisagree { copies }) => *copies,
+            _ => 0,
+        };
+        return Some(format!(
+            "{who}: {name}: {copies} rekordbox tracks disagree; MDMA keeps {}",
+            quoted(old)
+        ));
+    }
+    Some(format!(
+        "{who}: {name}: {} \u{2192} {}",
+        quoted(old),
+        quoted(new)
+    ))
+}
+
+/// The My Tags of a `rekordbox.my_tags` text (a JSON list of `{"category", "name"}`) as
+/// `"Genre: Techno", "Mood: Dark"`; none when the text is not such a list.
+fn my_tags_words(text: &str) -> Option<String> {
+    let list: Vec<serde_json::Value> = serde_json::from_str(text).ok()?;
+    let tags = list
+        .iter()
+        .map(|tag| {
+            let category = tag.get("category")?.as_str()?;
+            let name = tag.get("name")?.as_str()?;
+            Some(format!("\"{category}: {name}\""))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(tags.join(", "))
 }
 
 fn describe_tally(label: &str, tally: &FactTally, dry_run: bool) -> String {
@@ -508,13 +622,22 @@ fn dry_run_line(change: &Change) -> String {
             let who = &track.who;
             let new = new.as_deref().unwrap_or_default();
             match (kind, action) {
-                (ValueKind::Energy, ChangeAction::Retract | ChangeAction::RetractIfImported) => {
+                (FactKind::Energy, ChangeAction::Retract | ChangeAction::RetractIfImported) => {
                     format!("[dry-run] Would clear energy for {who}")
                 }
-                (ValueKind::Energy, _) => format!("[dry-run] Would apply energy {new} for {who}"),
-                (ValueKind::Bpm, _) => format!("[dry-run] Would write BPM {new} for {who}"),
-                (ValueKind::Key, _) => format!("[dry-run] Would write Key {new} for {who}"),
-                (ValueKind::Cue, _) => format!("[dry-run] Would write {new} for {who}"),
+                (FactKind::Energy, _) => format!("[dry-run] Would apply energy {new} for {who}"),
+                (FactKind::Bpm, _) => format!("[dry-run] Would write BPM {new} for {who}"),
+                (FactKind::Key, _) => format!("[dry-run] Would write Key {new} for {who}"),
+                (FactKind::Cue | FactKind::BeatGrid, _) => {
+                    format!("[dry-run] Would write {new} for {who}")
+                }
+                (FactKind::Metadata(_), ChangeAction::Conflict) => format!(
+                    "[dry-run] Would write nothing: {}",
+                    metadata_line(change).unwrap_or_default()
+                ),
+                (FactKind::Metadata(field), _) => {
+                    format!("[dry-run] Would write {} \"{new}\" for {who}", field.name())
+                }
             }
         }
     }
@@ -526,19 +649,19 @@ fn warning_line(warning: &Warning) -> Option<String> {
         // Said first, before anything else: that is when the stick was read.
         WarningKind::StickRead { .. } => return None,
         WarningKind::FactWriteFailed { fact, error } => {
-            format!("Failed to write {} for {who}: {error}", kind_name(*fact))
+            format!("Failed to write {} for {who}: {error}", fact.name())
         }
         // The superseded value could not be retracted, so the write was not made.
         WarningKind::FactRetractFailed {
             fact,
             error,
             before_write: true,
-        } => format!("Failed to write {} for {who}: {error}", kind_name(*fact)),
+        } => format!("Failed to write {} for {who}: {error}", fact.name()),
         WarningKind::FactRetractFailed {
             fact,
             error,
             before_write: false,
-        } => format!("Failed to retract {} for {who}: {error}", kind_name(*fact)),
+        } => format!("Failed to retract {} for {who}: {error}", fact.name()),
         WarningKind::BpmUnusable { bpm, error } => {
             format!("warning: unusable AverageBpm {bpm} for {who} ({error}); no BPM written")
         }
@@ -549,6 +672,10 @@ fn warning_line(warning: &Warning) -> Option<String> {
         WarningKind::EnergyWriteFailed { error } => {
             format!("Failed to write the energy of {who}: {error}")
         }
+        WarningKind::FactReadFailed { section, error } => format!(
+            "Failed to read {who} from the library: {error}; its {} was left alone",
+            section_name(*section)
+        ),
         // Said with the playlists.
         WarningKind::PlaylistNameChanged { .. } | WarningKind::PlaylistWriteFailed { .. } => {
             return None
@@ -594,6 +721,19 @@ fn enrichment(
     lines
         .out
         .push(describe_tally("Memory cues", &facts.cues, dry_run));
+    // Only an import that applied the metadata kind says anything of it.
+    if facts.metadata != FactTally::default() {
+        lines
+            .out
+            .push(describe_tally("Metadata", &facts.metadata, dry_run));
+        lines.out.extend(
+            report
+                .changes
+                .iter()
+                .filter_map(metadata_line)
+                .map(|line| format!("    metadata: {line}")),
+        );
+    }
 
     // Rating and energy (ADR-034): stdout gets the summary, stderr the conflicts.
     if dry_run {
@@ -641,6 +781,153 @@ fn enrichment(
     }
 }
 
+/// The status line of a retry of the stick import's job: `T1: retrying (attempt 2: connection
+/// reset)`. `subject` is the track's name or the playlist's.
+pub fn retrying(subject: &str, attempt: u32, cause: &crate::job::RetryCause) -> String {
+    use crate::job::RetryCause;
+    let cause = match cause {
+        RetryCause::Io(error) => error.clone(),
+        RetryCause::HashMismatch { read, of } => {
+            format!("hash mismatch, read {read} of {of}")
+        }
+        RetryCause::Conversion(error) => format!("converting: {error}"),
+        RetryCause::NoSpace => "the node is out of space".to_string(),
+    };
+    format!("{subject}: retrying (attempt {attempt}: {cause})")
+}
+
+// ── the job ─────────────────────────────────────────────────────────────────────────────
+
+/// The subject of a job's status line: a track by its name, a playlist as such.
+fn subject_name(subject: &crate::job::Subject) -> String {
+    match subject {
+        crate::job::Subject::Track(track) => track.who.clone(),
+        crate::job::Subject::Playlist(name) => format!("playlist {name}"),
+    }
+}
+
+/// How far the job is, one line: `12/40 tracks: 2 identifying, 1 sending, 3 converting,
+/// 10 applied, 1 broken, 2 left out; audio 12 MB of 45 MB`. A stage with nothing in it is
+/// not named; the audio only once some is to be sent.
+pub fn job_counts(counts: &crate::job::Counts) -> String {
+    let left_out = counts.left_out;
+    let left_out = left_out.deleted + left_out.purged + left_out.ambiguous + left_out.audio_off;
+    let settled = counts.applied + counts.broken + left_out;
+    let stages: Vec<String> = [
+        (counts.identifying, "identifying"),
+        (counts.sending, "sending"),
+        (counts.converting, "converting"),
+        (counts.applied, "applied"),
+        (counts.broken, "broken"),
+        (left_out, "left out"),
+    ]
+    .into_iter()
+    .filter(|(n, _)| *n > 0)
+    .map(|(n, stage)| format!("{n} {stage}"))
+    .collect();
+    let mut line = format!("{settled}/{} tracks", counts.total);
+    if !stages.is_empty() {
+        line.push_str(": ");
+        line.push_str(&stages.join(", "));
+    }
+    if counts.bytes_total > 0 {
+        line.push_str(&format!(
+            "; audio {} of {}",
+            storage_primitives::ByteSize::new(counts.bytes_sent),
+            storage_primitives::ByteSize::new(counts.bytes_total)
+        ));
+    }
+    line
+}
+
+/// The line that stays for an event of the job; none for [`crate::job::Event::Counts`], which
+/// a host shows as its live line ([`job_counts`]). `origin` words a file it has no track for.
+pub fn job_event(event: &crate::job::Event, origin: &crate::Origin) -> Option<String> {
+    use crate::job::Event;
+    Some(match event {
+        Event::Counts(_) => return None,
+        Event::Retrying {
+            subject,
+            attempt,
+            cause,
+        } => retrying(&subject_name(subject), *attempt, cause),
+        Event::Broken { track, reason } => format!(
+            "{}: broken ({})",
+            track.who,
+            missing_reason(reason, origin.absent_reason())
+        ),
+        Event::AllSent => {
+            "All audio is sent: the stick may be removed; conversions and facts go on".to_string()
+        }
+        Event::PlaylistWritten { name, missing: 0 } => format!("Playlist {name} written"),
+        Event::PlaylistWritten { name, missing } => {
+            format!("Playlist {name} written ({missing} missing)")
+        }
+        Event::PlaylistFailed { name, error } => format!("Playlist {name} not written: {error}"),
+    })
+}
+
+/// The job's own lines after its report: how the tracks settled and the audio that was sent
+/// (`out`), the tracks that broke with their reason and, for a cancelled run, what running it
+/// again does (`err`). `origin` words a file it has no track for.
+pub fn job_summary(summary: &crate::job::Summary, origin: &crate::Origin) -> Lines {
+    let counts = &summary.counts;
+    let left_out = counts.left_out;
+    let mut settled = vec![
+        format!("{} applied", counts.applied),
+        format!("{} broken", counts.broken),
+    ];
+    for (n, what) in [
+        (left_out.ambiguous, "ambiguous"),
+        (left_out.deleted, "deleted on the node"),
+        (left_out.purged, "purged on the node"),
+        (left_out.audio_off, "not brought in (audio off)"),
+    ] {
+        if n > 0 {
+            settled.push(format!("{n} {what}"));
+        }
+    }
+    let mut lines = Lines::default();
+    lines.out.push(format!(
+        "Tracks: {} of {} ({})",
+        counts.applied,
+        counts.total,
+        settled.join(", ")
+    ));
+    if counts.bytes_total > 0 {
+        lines.out.push(format!(
+            "Audio: {} of {} sent",
+            storage_primitives::ByteSize::new(counts.bytes_sent),
+            storage_primitives::ByteSize::new(counts.bytes_total)
+        ));
+    }
+    if !summary.broken.is_empty() {
+        lines.err.push(String::new());
+        lines
+            .err
+            .push("Broken tracks (not imported this run):".to_string());
+        for (track, reason) in &summary.broken {
+            lines.err.push(format!(
+                "  {} ({})",
+                track.who,
+                missing_reason(reason, origin.absent_reason())
+            ));
+        }
+    }
+    if summary.cancelled {
+        let mut line = "Cancelled".to_string();
+        if counts.converting > 0 {
+            line.push_str(&format!(
+                ": {} tracks wait for a conversion the node goes on with",
+                counts.converting
+            ));
+        }
+        line.push_str("; run the import again to finish it");
+        lines.err.push(line);
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -650,9 +937,166 @@ mod tests {
     fn track(who: &str) -> TrackRef {
         TrackRef {
             who: who.into(),
+            artist: None,
+            title: who.into(),
             rekordbox_id: 1,
             location: "/music/a.mp3".into(),
         }
+    }
+
+    // ── the job ──────────────────────────────────────────────────────────────────────
+
+    use crate::job::{Counts, Event, LeftOut, RetryCause, Subject, Summary};
+
+    #[test]
+    fn the_counts_of_a_job_name_the_stages_with_tracks_in_them() {
+        let counts = Counts {
+            total: 40,
+            identifying: 2,
+            sending: 1,
+            converting: 3,
+            applied: 10,
+            broken: 1,
+            left_out: LeftOut {
+                deleted: 1,
+                ambiguous: 1,
+                ..LeftOut::default()
+            },
+            bytes_total: 45_600_000,
+            bytes_sent: 12_300_000,
+        };
+        assert_eq!(
+            job_counts(&counts),
+            "13/40 tracks: 2 identifying, 1 sending, 3 converting, 10 applied, 1 broken, \
+             2 left out; audio 12 MB of 45 MB"
+        );
+        assert_eq!(
+            job_counts(&Counts {
+                total: 3,
+                identifying: 3,
+                ..Counts::default()
+            }),
+            "0/3 tracks: 3 identifying"
+        );
+    }
+
+    #[test]
+    fn each_event_of_a_job_but_its_counts_is_a_line() {
+        let stick = crate::Origin::Stick { label: "DJ".into() };
+        assert_eq!(job_event(&Event::Counts(Counts::default()), &stick), None);
+        let said = |event| job_event(&event, &stick).unwrap();
+        assert_eq!(
+            said(Event::Retrying {
+                subject: Subject::Track(track("A - B")),
+                attempt: 2,
+                cause: RetryCause::Io("connection reset".into()),
+            }),
+            "A - B: retrying (attempt 2: connection reset)"
+        );
+        assert_eq!(
+            said(Event::Retrying {
+                subject: Subject::Playlist("Friday".into()),
+                attempt: 1,
+                cause: RetryCause::Io("unreachable".into()),
+            }),
+            "playlist Friday: retrying (attempt 1: unreachable)"
+        );
+        assert_eq!(
+            said(Event::Broken {
+                track: track("A - B"),
+                reason: MissingReason::Absent,
+            }),
+            "A - B: broken (file not on stick)"
+        );
+        assert_eq!(
+            said(Event::PlaylistWritten {
+                name: "Friday".into(),
+                missing: 0
+            }),
+            "Playlist Friday written"
+        );
+        assert_eq!(
+            said(Event::PlaylistWritten {
+                name: "Friday".into(),
+                missing: 2
+            }),
+            "Playlist Friday written (2 missing)"
+        );
+        assert_eq!(
+            said(Event::PlaylistFailed {
+                name: "Friday".into(),
+                error: "refused".into()
+            }),
+            "Playlist Friday not written: refused"
+        );
+        assert!(said(Event::AllSent).contains("the stick may be removed"));
+        assert_eq!(
+            said(Event::Retrying {
+                subject: Subject::Track(track("A - B")),
+                attempt: 3,
+                cause: RetryCause::NoSpace,
+            }),
+            "A - B: retrying (attempt 3: the node is out of space)"
+        );
+    }
+
+    fn summary(counts: Counts) -> Summary {
+        Summary {
+            counts,
+            cancelled: false,
+            broken: vec![],
+            entries: Default::default(),
+            report: Default::default(),
+            playlists: Default::default(),
+        }
+    }
+
+    #[test]
+    fn the_summary_of_a_job_says_how_its_tracks_settled_and_which_broke() {
+        let mut done = summary(Counts {
+            total: 5,
+            applied: 3,
+            broken: 1,
+            left_out: LeftOut {
+                audio_off: 1,
+                ..LeftOut::default()
+            },
+            bytes_total: 2_000_000,
+            bytes_sent: 2_000_000,
+            ..Counts::default()
+        });
+        done.broken = vec![(track("A - B"), MissingReason::Unreadable)];
+        let stick = crate::Origin::Stick { label: "DJ".into() };
+        let lines = job_summary(&done, &stick);
+        assert_eq!(
+            lines.out,
+            [
+                "Tracks: 3 of 5 (3 applied, 1 broken, 1 not brought in (audio off))",
+                "Audio: 2 MB of 2 MB sent"
+            ]
+        );
+        assert_eq!(
+            lines.err,
+            [
+                "",
+                "Broken tracks (not imported this run):",
+                "  A - B (unreadable)"
+            ]
+        );
+
+        let mut cancelled = summary(Counts {
+            total: 2,
+            converting: 2,
+            ..Counts::default()
+        });
+        cancelled.cancelled = true;
+        assert_eq!(
+            job_summary(&cancelled, &stick).err,
+            [
+                "Cancelled: 2 tracks wait for a conversion the node goes on with; \
+              run the import again to finish it"
+            ]
+        );
     }
 
     #[test]
@@ -701,22 +1145,23 @@ mod tests {
                 action: ChangeAction::Write,
                 old: None,
                 new: Some(new.into()),
+                why: None,
             })
         };
         assert_eq!(
-            write(ValueKind::Bpm, "128"),
+            write(FactKind::Bpm, "128"),
             "[dry-run] Would write BPM 128 for A - T"
         );
         assert_eq!(
-            write(ValueKind::Key, "8A"),
+            write(FactKind::Key, "8A"),
             "[dry-run] Would write Key 8A for A - T"
         );
         assert_eq!(
-            write(ValueKind::Cue, "Cue Memory @1000ms"),
+            write(FactKind::Cue, "Cue Memory @1000ms"),
             "[dry-run] Would write Cue Memory @1000ms for A - T"
         );
         assert_eq!(
-            write(ValueKind::Energy, "8 (4\u{2605})"),
+            write(FactKind::Energy, "8 (4\u{2605})"),
             "[dry-run] Would apply energy 8 (4\u{2605}) for A - T"
         );
     }
@@ -772,7 +1217,7 @@ mod tests {
         }
     }
 
-    fn value(kind: ValueKind, action: ChangeAction, new: Option<&str>) -> Change {
+    fn value(kind: FactKind, action: ChangeAction, new: Option<&str>) -> Change {
         Change::Value {
             track: track("A - T"),
             entity: "sha256:aa".into(),
@@ -780,6 +1225,7 @@ mod tests {
             action,
             old: None,
             new: new.map(str::to_string),
+            why: None,
         }
     }
 
@@ -820,7 +1266,7 @@ mod tests {
             "[dry-run] Would write beat grid N for A - T"
         );
         assert_eq!(
-            dry_run_line(&value(ValueKind::Energy, ChangeAction::Retract, None)),
+            dry_run_line(&value(FactKind::Energy, ChangeAction::Retract, None)),
             "[dry-run] Would clear energy for A - T"
         );
     }
@@ -842,7 +1288,7 @@ mod tests {
         );
         // A plain value has no grid line, and a conflict is not listed under `grid:`.
         assert_eq!(
-            grid_line(&value(ValueKind::Bpm, ChangeAction::Write, Some("1"))),
+            grid_line(&value(FactKind::Bpm, ChangeAction::Write, Some("1"))),
             None
         );
         assert_eq!(
@@ -955,13 +1401,20 @@ mod tests {
             ],
             ..ImportReport::default()
         };
-        report.playlists.dropped = vec![DroppedEntries {
+        report.playlists.unresolved = vec![rekordbox_import_report::UnresolvedEntries {
             playlist: "Set".into(),
-            total: 3,
-            written: 2,
-            unmatched: 1,
-            ambiguous: 0,
-            not_in_collection: 0,
+            total: 5,
+            resolved: 2,
+            missing: [
+                MissingReason::NotInLibrary,
+                MissingReason::Ambiguous,
+                MissingReason::Purged,
+            ]
+            .map(|reason| rekordbox_import_report::MissingEntry {
+                who: "A - B".into(),
+                reason,
+            })
+            .to_vec(),
         }];
         report.playlists.collisions = vec![rekordbox_import_report::NameCollision {
             name: "Set".into(),
@@ -977,14 +1430,14 @@ mod tests {
                 from: Some("Set".into()),
                 tracks: 2,
                 replaces: Some(true),
-                dropped: 1,
+                missing: 0,
             },
             PlaylistChange {
                 name: "New".into(),
                 from: None,
                 tracks: 1,
                 replaces: Some(false),
-                dropped: 0,
+                missing: 0,
             },
         ];
         report.playlists.tally = Some(PlaylistTally {
@@ -1038,7 +1491,8 @@ mod tests {
             "2 weak (duration differs) and 3 shared (several tracks, one library track) \
              matches are not listed; use --report to see them",
             "  G",
-            "  Set: 1 of 3 entries (1 unmatched, 0 ambiguous, 0 not in collection)",
+            "Playlist entries not resolved (written as '# missing:' lines):",
+            "  Set: 3 of 5 entries (1 not in library, 1 ambiguous, 1 purged on the node)",
             "Playlists 'Set', 'set' all become 'Set'; each replaces the one before",
             "Note: x",
             "Skipping playlist 'x': no matched tracks",
@@ -1106,7 +1560,7 @@ mod tests {
                     None,
                     ChangeWhy::VariableTempo,
                 ),
-                value(ValueKind::Bpm, ChangeAction::Write, Some("128")),
+                value(FactKind::Bpm, ChangeAction::Write, Some("128")),
             ],
             energy_conflicts: vec![
                 EnergyConflict {
@@ -1160,12 +1614,8 @@ mod tests {
             dry_run: true,
             facts: Some(rekordbox_import_report::FactTallies::default()),
             changes: vec![
-                value(ValueKind::Bpm, ChangeAction::Write, Some("128")),
-                value(
-                    ValueKind::Energy,
-                    ChangeAction::Write,
-                    Some("8 (4\u{2605})"),
-                ),
+                value(FactKind::Bpm, ChangeAction::Write, Some("128")),
+                value(FactKind::Energy, ChangeAction::Write, Some("8 (4\u{2605})")),
             ],
             ..ImportReport::default()
         };
@@ -1228,11 +1678,142 @@ mod tests {
             from: Some("Warm up".into()),
             tracks: 2,
             replaces: None,
-            dropped: 0,
+            missing: 0,
         }];
         assert!(render(&report).out.contains(
             &"[dry-run] Would create playlist 'Warm-up' (from 'Warm up') with 2 tracks".to_string()
         ));
+    }
+
+    #[test]
+    fn a_playlist_with_missing_entries_says_how_many_in_a_dry_run_and_a_real_run() {
+        for dry_run in [true, false] {
+            let mut report = ImportReport {
+                dry_run,
+                ..ImportReport::default()
+            };
+            report.playlists.changes = vec![
+                PlaylistChange {
+                    name: "Warm-up".into(),
+                    from: Some("Warm up".into()),
+                    tracks: 2,
+                    replaces: Some(false),
+                    missing: 3,
+                },
+                PlaylistChange {
+                    name: "Clean".into(),
+                    from: Some("Clean".into()),
+                    tracks: 1,
+                    replaces: Some(false),
+                    missing: 0,
+                },
+            ];
+            let out = render(&report).out;
+            assert_eq!(
+                out.iter().filter(|l| l.contains("missing")).count(),
+                1,
+                "{out:?}"
+            );
+            assert!(
+                out.contains(
+                    &"  3 missing (written as '# missing:' lines in 'Warm-up')".to_string()
+                ),
+                "{out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unresolved_entries_are_listed_per_playlist_and_a_dry_run_says_would_be_written() {
+        for (dry_run, header) in [
+            (
+                true,
+                "Playlist entries not resolved (would be written as '# missing:' lines):",
+            ),
+            (
+                false,
+                "Playlist entries not resolved (written as '# missing:' lines):",
+            ),
+        ] {
+            let mut report = ImportReport {
+                dry_run,
+                ..ImportReport::default()
+            };
+            report.playlists.unresolved = vec![UnresolvedEntries {
+                playlist: "Set".into(),
+                total: 4,
+                resolved: 1,
+                missing: [
+                    MissingReason::Absent,
+                    MissingReason::Deleted,
+                    MissingReason::Absent,
+                ]
+                .map(|reason| rekordbox_import_report::MissingEntry {
+                    who: "X".into(),
+                    reason,
+                })
+                .to_vec(),
+            }];
+            let err = render(&report).err;
+            assert!(err.contains(&header.to_string()), "{err:?}");
+            assert!(
+                err.contains(
+                    &"  Set: 3 of 4 entries (2 not in collection, 1 deleted on the node)"
+                        .to_string()
+                ),
+                "{err:?}"
+            );
+        }
+        assert_eq!(
+            missing_reason(&MissingReason::Absent, "file not on stick"),
+            "file not on stick"
+        );
+        assert_eq!(
+            missing_reason(&MissingReason::Purged, "x"),
+            "purged on the node"
+        );
+    }
+
+    #[test]
+    fn each_broken_reason_has_its_wording() {
+        for (reason, wording) in [
+            (MissingReason::Empty, "empty"),
+            (MissingReason::Unreadable, "unreadable"),
+            (
+                MissingReason::Refused("too-large".into()),
+                "refused: too-large",
+            ),
+            (MissingReason::ConversionFailed, "conversion failed"),
+            (MissingReason::HashMismatch, "hash mismatch"),
+            (MissingReason::Unknown, "unknown"),
+        ] {
+            assert_eq!(missing_reason(&reason, "file not on stick"), wording);
+        }
+    }
+
+    #[test]
+    fn broken_reasons_are_counted_by_wording_after_the_older_ones() {
+        let unresolved = UnresolvedEntries {
+            playlist: "Set".into(),
+            total: 5,
+            resolved: 0,
+            missing: [
+                MissingReason::Refused("a".into()),
+                MissingReason::Empty,
+                MissingReason::Refused("a".into()),
+                MissingReason::Refused("b".into()),
+                MissingReason::NotInLibrary,
+            ]
+            .map(|reason| rekordbox_import_report::MissingEntry {
+                who: "X".into(),
+                reason,
+            })
+            .to_vec(),
+        };
+        assert_eq!(
+            unresolved_description(&unresolved),
+            "5 of 5 entries (1 not in library, 1 empty, 2 refused: a, 1 refused: b)"
+        );
     }
 
     #[test]

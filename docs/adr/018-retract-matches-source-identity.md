@@ -6,6 +6,8 @@ Accepted, 2026-11-11. Amended by ADR-020 (2026-11-11).
 
 Amends ADR-004 (retract matching: value + full `FactSource` becomes value + source identity). Builds on stainless_facts ADR-001 (johlrogge/stainless_facts#15). Related: ADR-013, ADR-017.
 
+Superseded by ADR-063 for writes from R2; its rule reads legacy lines until a log is compacted, removed in R3.
+
 ## Context
 
 ADR-004 chose value + source matching on purpose, to fix #2: an identical assertion from another source must survive a retract. That guarantee stays.

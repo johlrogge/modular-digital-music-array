@@ -18,6 +18,7 @@ Accepted, 2026-12-09 (Joakim). Builds on ADR-001. Links #209 (tests leaked temp 
 2. **The order of ways to avoid I/O:**
    1. extract the pure part (a plan, a parse, a decision) and test that;
    2. a same-interface memory component swapped at build time (polylith), never a trait on top;
+      *Amended 2026-12-14:* a per-profile swap is allowed only when every project linking the interface is built with the profile that selects the real implementation. Today dev builds the CLI and most node services, so their interfaces must select the real implementation in dev.
    3. a value or a function as the seam;
    4. `std::io` `Read`/`Write` (a `Cursor`).
 

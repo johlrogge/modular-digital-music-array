@@ -11,6 +11,7 @@ Accepted 2026-11-19. Not yet implemented.
 - **Related:**
   - ADR-016, outbox and replicas;
   - ADR-034, the CLI-local rekordbox base, which this ADR does not affect.
+- **Amended by ADR-063 (2026-12-11):** §2.3–2.4, the namespace is the owner; latest per (subject, key); retract by JSON value.
 
 ## Context
 

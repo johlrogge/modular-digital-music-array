@@ -372,22 +372,95 @@ pub enum PlaylistLine {
     /// A broken track, rendered as `# missing: {who} ({reason})`. Comment
     /// lines are not entries, so readers skip it and edits keep it in place.
     Missing { who: String, reason: String },
+    /// A missing track that several library tracks could be: rendered like `Missing`, then
+    /// the candidates in a closing `{short1|short2}` token that only this variant writes, so
+    /// the library can resolve the line once they are merged ([`ambiguous_candidates`]).
+    Ambiguous {
+        who: String,
+        reason: String,
+        candidates: Vec<ContentHash>,
+    },
+}
+
+impl PlaylistLine {
+    fn is_missing(&self) -> bool {
+        !matches!(self, Self::Track(_))
+    }
 }
 
 /// Format one playlist line. The only place that decides the missing format.
 fn format_playlist_line(line: &PlaylistLine) -> String {
+    let one_line = |text: &str| text.replace(['\n', '\r'], " ");
     match line {
         PlaylistLine::Track(track) => format_track_line(track),
         PlaylistLine::Missing { who, reason } => {
-            let one_line = |text: &str| text.replace(['\n', '\r'], " ");
-            format!("# missing: {} ({})", one_line(who), one_line(reason))
+            format!("{MISSING_PREFIX}{} ({})", one_line(who), one_line(reason))
+        }
+        PlaylistLine::Ambiguous {
+            who,
+            reason,
+            candidates,
+        } => {
+            let shorts: Vec<&str> = candidates.iter().map(short_hash).collect();
+            format!(
+                "{MISSING_PREFIX}{} ({}) {{{}}}",
+                one_line(who),
+                one_line(reason),
+                shorts.join("|")
+            )
         }
     }
 }
 
+/// How many `# missing:` lines a written playlist keeps in place; the rest are counted in one
+/// closing line ([`format_playlist_lines`]). The report still lists every entry.
+pub const MISSING_LINE_CAP: usize = 20;
+
+const MISSING_PREFIX: &str = "# missing: ";
+/// The closing line of a capped playlist, `{n}` being how many missing lines were left out.
+const MORE_MISSING_SUFFIX: &str = "more missing (see the import report)";
+/// Length of a short id: the hex digits a playlist entry names a track by.
+const SHORT_ID_LEN: usize = 12;
+
 /// Build playlist file content from tracks and missing-track comments, in order.
+///
+/// The first [`MISSING_LINE_CAP`] missing entries are comments in place; the others are left
+/// out and counted in one `# and <n> more missing` line at the end. The only place that
+/// decides the cap, so every playlist an import writes follows one rule.
 pub fn format_playlist_lines(lines: &[PlaylistLine]) -> String {
-    join_lines(lines.iter().map(format_playlist_line))
+    let mut missing_seen = 0;
+    let mut rendered: Vec<String> = Vec::with_capacity(lines.len());
+    for line in lines {
+        if line.is_missing() {
+            missing_seen += 1;
+            if missing_seen > MISSING_LINE_CAP {
+                continue;
+            }
+        }
+        rendered.push(format_playlist_line(line));
+    }
+    if missing_seen > MISSING_LINE_CAP {
+        rendered.push(format!(
+            "# and {} {MORE_MISSING_SUFFIX}",
+            missing_seen - MISSING_LINE_CAP
+        ));
+    }
+    join_lines(rendered.into_iter())
+}
+
+/// The candidates' short ids of a line written for [`PlaylistLine::Ambiguous`]: a `# missing:`
+/// comment that ends in `{id|id}`, each id exactly 12 lowercase hex digits. None for any other
+/// line: no other line the formatter writes ends in `}` (the reason of the others is closed by
+/// `)`), so a title or reason cannot pass for candidates.
+pub fn ambiguous_candidates(line: &str) -> Option<Vec<&str>> {
+    let body = line.trim_end().strip_prefix(MISSING_PREFIX)?;
+    let list = body.strip_suffix('}')?;
+    let list = &list[list.rfind(" {")? + 2..];
+    let ids: Vec<&str> = list.split('|').collect();
+    let is_short_id = |id: &&str| {
+        id.len() == SHORT_ID_LEN && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    ids.iter().all(is_short_id).then_some(ids)
 }
 
 /// Join lines, each newline-terminated.
@@ -424,6 +497,123 @@ mod tests {
             content,
             "8d4e7b2cabc1  A - T\n# missing: X - Y (file gone; rekordbox stick DJ)\n8d4e7b2cabc1  A - T\n"
         );
+    }
+
+    fn missing_lines(n: usize) -> Vec<PlaylistLine> {
+        (1..=n).map(|i| missing(&format!("T{i}"), "x")).collect()
+    }
+
+    fn comment_lines(content: &str) -> Vec<&str> {
+        content.lines().collect()
+    }
+
+    #[test]
+    fn twenty_missing_entries_are_all_in_place() {
+        let content = format_playlist_lines(&missing_lines(20));
+        let lines = comment_lines(&content);
+        assert_eq!(lines.len(), 20);
+        assert!(lines.iter().all(|l| l.starts_with("# missing: ")));
+    }
+
+    #[test]
+    fn the_twenty_first_missing_entry_is_counted_not_listed() {
+        let content = format_playlist_lines(&missing_lines(21));
+        let lines = comment_lines(&content);
+        assert_eq!(lines.len(), 21);
+        assert_eq!(lines[19], "# missing: T20 (x)");
+        assert_eq!(lines[20], "# and 1 more missing (see the import report)");
+    }
+
+    #[test]
+    fn the_cap_counts_missing_entries_only_and_the_count_line_ends_the_playlist() {
+        let track = make_track("sha256:8d4e7b2cabc12345", Some("A"), Some("T"), None);
+        let mut lines = Vec::new();
+        for i in 1..=45 {
+            lines.push(missing(&format!("T{i}"), "x"));
+            lines.push(PlaylistLine::Track(Box::new(track.clone())));
+        }
+        let content = format_playlist_lines(&lines);
+        let out = comment_lines(&content);
+        // 45 tracks, 20 missing lines in place, one count line.
+        assert_eq!(out.len(), 45 + 20 + 1);
+        assert_eq!(
+            out.iter().filter(|l| l.starts_with("# missing:")).count(),
+            20
+        );
+        assert_eq!(
+            out.last(),
+            Some(&"# and 25 more missing (see the import report)")
+        );
+        assert_eq!(out[38], "# missing: T20 (x)");
+        assert_eq!(out[39], "8d4e7b2cabc1  A - T");
+        assert_eq!(
+            out[40], "8d4e7b2cabc1  A - T",
+            "no missing line after the cap"
+        );
+    }
+
+    #[test]
+    fn an_ambiguous_line_ends_in_its_candidates_and_reads_back() {
+        let content = format_playlist_lines(&[PlaylistLine::Ambiguous {
+            who: "A - T".to_string(),
+            reason: "ambiguous; rekordbox stick DJ".to_string(),
+            candidates: vec![
+                ContentHash::new("sha256:8d4e7b2cabc12345"),
+                ContentHash::new("sha256:a3f91e0dabc12345"),
+            ],
+        }]);
+        assert_eq!(
+            content,
+            "# missing: A - T (ambiguous; rekordbox stick DJ) {8d4e7b2cabc1|a3f91e0dabc1}\n"
+        );
+        assert_eq!(
+            ambiguous_candidates(content.trim_end()),
+            Some(vec!["8d4e7b2cabc1", "a3f91e0dabc1"])
+        );
+        // A CRLF file reads the same.
+        assert!(ambiguous_candidates(&format!("{}\r", content.trim_end())).is_some());
+    }
+
+    #[test]
+    fn only_a_formatter_written_token_with_twelve_lowercase_hex_ids_is_a_candidate_list() {
+        for line in [
+            "# missing: A - T (not in library; rekordbox stick DJ)",
+            "# missing: A - T (ambiguous: 8d4e7b2cabc1|a3f91e0dabc1; rekordbox stick DJ)",
+            "# note (x) {8d4e7b2cabc1}",
+            "8d4e7b2cabc1  A - T",
+            "# and 3 more missing (see the import report)",
+            // Not 12 hex digits, uppercase, or empty.
+            "# missing: A (x) {8d4e7b2cabc}",
+            "# missing: A (x) {8D4E7B2CABC1}",
+            "# missing: A (x) {8d4e7b2cabc1|}",
+            "# missing: A (x) {}",
+            // Text after the token.
+            "# missing: A (x) {8d4e7b2cabc1} more",
+        ] {
+            assert_eq!(ambiguous_candidates(line), None, "{line}");
+        }
+    }
+
+    proptest::proptest! {
+        /// Whatever the title and reason say, a non-ambiguous missing line has no candidates.
+        #[test]
+        fn a_title_or_reason_never_passes_for_candidates(
+            who in "(?s).{0,40}",
+            reason in "(?s).{0,40}",
+        ) {
+            let content = format_playlist_lines(&[missing(&who, &reason)]);
+            proptest::prop_assert_eq!(ambiguous_candidates(content.trim_end()), None);
+        }
+
+        /// Even one that imitates the token: only the formatter's own trailing token counts.
+        #[test]
+        fn a_title_that_imitates_the_token_does_not_pass(
+            reason in "[a-z ;{}|0-9]{0,30}",
+        ) {
+            let who = "X (y) {8d4e7b2cabc1}";
+            let content = format_playlist_lines(&[missing(who, &reason)]);
+            proptest::prop_assert_eq!(ambiguous_candidates(content.trim_end()), None);
+        }
     }
 
     #[test]

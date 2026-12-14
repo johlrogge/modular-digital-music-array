@@ -46,7 +46,7 @@ Items 1, 4, 5, 6 and 7, and the grid and key rules, are **Decided**. The `Cdj` r
      - Clearing `PIONEER/` and `Contents/` goes beyond ADR-019 §4's manifest-only deletion. That is acceptable for a medium the user gave the `Cdj` role, and every replace is confirmed.
 2. **Components.** `waveform` (ADR-036, amended) and a new `pioneer_export`, the only user of cdj-media. `pioneer_export` holds the mapping to `NewTrack`, an `aiff_pcm` reader and the pipeline. *(Amended 2026-12-10: ADR-057 adds `pioneer_import`.)*
 3. **Mapping.**
-   - **Tags:** title, artist, album, genre, label, comment, year, track and disc number, date added. Passed raw: cdj-media sanitises names; MDMA must not.
+   - **Tags:** title, artist, album, album artist, genre, label, comment, ISRC, year, track and disc number, date added. Passed raw: cdj-media sanitises file and directory names; tags are stored as given, and MDMA must not sanitise them.
    - **Key (Decided, amended 2026-12-07, Joakim):** a flag, `--key-notation camelot|standard|open-key`, **default Camelot** (`8A`). This supersedes the earlier fixed standard notation with flats (`Am`, rekordbox's default), which stays available as `standard`; `open-key` is `1m`. The conversions are music_primitives' own. `mdma rekordbox export` (the XML) is unchanged and does not share this function. The summary names the notation used.
    - **Rating:** `Stars::from_energy` (ADR-034 §1.4), reused, not copied.
    - **Grid:**
@@ -158,7 +158,7 @@ The pipeline:
 - **File system.** `storage_primitives::fs::fs_kind` (`statfs`: `f_type` on Linux, `f_fstypename` on macOS). Not vfat is refused on the Pi and warned about on the laptop; a root that is not a mount point is warned about.
 - **Space.** Sources of unknown depth are refused only when they cannot fit at 16 bits, and warned about between the 16- and 24-bit sizes.
 - **Durability.** Files and their directories are fsynced; the report says to eject the stick before unplugging.
-- **Tags.** One helper (`export_tags`) gives the genre, label, year and comment of both the rekordbox export and the stick.
+- **Tags.** One helper (`export_tags`) gives the genre, label, year and comment of both the rekordbox export and the stick. *(Amended 2026-12-14: it reads only the node's projected `TrackInfo`, the single fold of ADR-063 §4.1, never raw fact history; the album artist and ISRC come from it too.)*
 - **Key spelling.** `KeyNotation` (`key.rs`): Camelot (default), Open Key, or standard, which is `Key::to_short_flat` (`Abm`, `Bb`). The `rekordbox-hw1` fixture holds `Abm` and `C` in standard notation and no sharp key, so sharps are still unconfirmed on hardware.
 
 ## Amendment 2026-12-08: cdj-media 0.2.0, mono-sum envelopes

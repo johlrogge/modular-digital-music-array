@@ -1,0 +1,58 @@
+{
+  "op": "Status",
+  "status": {
+    "phase": "planned",
+    "device": "sda1",
+    "label": "CDJ_RB_HW1",
+    "note": null,
+    "plan_id": 7,
+    "progress": {
+      "files_done": 0,
+      "files_total": 0,
+      "bytes_done": 0,
+      "bytes_total": 0,
+      "bytes_per_sec": 0,
+      "current": null,
+      "converting": 0,
+      "cache_hits": 0
+    },
+    "plan": null,
+    "imported": 0,
+    "failed": 0,
+    "failures": [],
+    "error": null,
+    "job": 3,
+    "acknowledged": false,
+    "rekordbox": {
+      "exported": "2026-12-01",
+      "playlists": 120,
+      "orphaned": 1,
+      "buckets": {
+        "total": 46,
+        "same_file": 40,
+        "different_file": 0,
+        "deleted": 1,
+        "purged": 0,
+        "not_in_library": 5,
+        "same_audio": 0,
+        "restore": 0,
+        "ambiguous": 0,
+        "broken": 0,
+        "unknown": 0
+      },
+      "changes": [
+        {"kind": "bpm", "count": 12},
+        {"kind": "key", "count": 10},
+        {"kind": "beat_grid", "count": 30},
+        {"kind": "cue", "count": 25},
+        {"kind": "energy", "count": 8},
+        {"kind": "metadata", "count": 19}
+      ],
+      "default_kinds": {"playlists": true, "cues": true, "energy": true, "metadata": true, "audio": true},
+      "bytes_not_in_library": 52428800,
+      "unlisted_audio": 1
+    },
+    "kind": "rekordbox"
+  },
+  "lines": ["plan 7: 46 tracks, 5 not in the library"]
+}

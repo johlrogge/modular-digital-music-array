@@ -10,8 +10,8 @@
 use crate::args::DryRun;
 use crate::ctx::Ctx;
 use crate::import_view::with_stdout;
+use crate::interrupt::Pace;
 use crate::library::Yes;
-use crate::recordings::Pace;
 use crate::source::{source_call, source_with};
 use crate::stdin::confirm;
 use crate::usb_import::{run_with, SourceNode};
@@ -91,7 +91,7 @@ pub(crate) struct ImportArgs {
 
 /// Ask the source that has the `Devices` capability `request` and read its answer: an error
 /// answer is the failure.
-fn ask(ctx: &Ctx, request: DevicesRequest) -> Result<DevicesResponse> {
+pub(crate) fn ask(ctx: &Ctx, request: DevicesRequest) -> Result<DevicesResponse> {
     ask_within(ctx, request, USB_TIMEOUT)
 }
 
@@ -117,13 +117,13 @@ fn ask_within(ctx: &Ctx, request: DevicesRequest, timeout: StdDuration) -> Resul
     }
 }
 
-fn plural(count: usize, noun: &str) -> String {
+pub(crate) fn plural(count: usize, noun: &str) -> String {
     let s = if count == 1 { "" } else { "s" };
     format!("{count} {noun}{s}")
 }
 
 /// `1h02m10s`, `8m19s`, `42s`: whole seconds.
-fn duration_text(duration: Duration) -> String {
+pub(crate) fn duration_text(duration: Duration) -> String {
     crate::duration::duration_text(
         duration.num_seconds().max(0) as u64,
         crate::duration::Precision::Seconds,
@@ -149,11 +149,7 @@ pub(crate) fn device_line(entry: &DeviceEntry) -> String {
 /// the recorder's own wall clock, as it reads on the recorder.
 fn chain_line(chain: &Chain) -> String {
     let first = chain.first();
-    // An edited first file has no start time: its name still has the day.
-    let when = match first.started() {
-        Some(started) => started.naive().format("%Y-%m-%d %H:%M").to_string(),
-        None => format!("{} --:--", first.name.date),
-    };
+    let when = chain_when(chain);
     let files = match chain.parts() {
         [only] => only.name.file_name(),
         parts => format!(
@@ -163,6 +159,26 @@ fn chain_line(chain: &Chain) -> String {
             plural(parts.len(), "part")
         ),
     };
+    format!(
+        "  {when}  {:>9}  {files}{}",
+        duration_text(chain.duration()),
+        chain_notes(chain)
+    )
+}
+
+/// When a recording started, on the recorder's own clock. An edited first file has no start
+/// time: its name still has the day.
+pub(crate) fn chain_when(chain: &Chain) -> String {
+    let first = chain.first();
+    match first.started() {
+        Some(started) => started.naive().format("%Y-%m-%d %H:%M").to_string(),
+        None => format!("{} --:--", first.name.date),
+    }
+}
+
+/// What is odd about a recording, as the end of its line: `  [continuation missing, edited]`, or
+/// nothing.
+pub(crate) fn chain_notes(chain: &Chain) -> String {
     let mut notes = Vec::new();
     if chain.continuation_missing() {
         notes.push("continuation missing");
@@ -170,15 +186,11 @@ fn chain_line(chain: &Chain) -> String {
     if chain.parts().iter().any(|part| part.edited) {
         notes.push("edited");
     }
-    let notes = if notes.is_empty() {
+    if notes.is_empty() {
         String::new()
     } else {
         format!("  [{}]", notes.join(", "))
-    };
-    format!(
-        "  {when}  {:>9}  {files}{notes}",
-        duration_text(chain.duration())
-    )
+    }
 }
 
 /// The lines of `show`: the medium, then what it holds.

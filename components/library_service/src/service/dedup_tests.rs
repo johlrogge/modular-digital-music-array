@@ -696,7 +696,7 @@ fn a_binned_playlist_is_left_alone_by_the_sweep_and_repaired_when_restored() {
     let response = service.handle_request(LibraryRequest::PlaylistGet { name });
     assert!(
         matches!(&response, LibraryResponse::PlaylistContent(c)
-            if *c == format!("{}  Artist - Song\n", new.as_str())),
+            if *c == format!("{}  Artist - Song\n", track_formatter::short_hash(&new))),
         "{response:?}"
     );
 }
@@ -872,7 +872,7 @@ fn plays_follow_the_replaces_chain_through_retired_intermediates() {
     );
     retire(&service, &a).unwrap();
 
-    service.refresh_lineage();
+    service.refresh_lineage().unwrap();
 
     assert_eq!(played(&service, &c).0, Some(started.to_rfc3339()));
 }
@@ -895,7 +895,7 @@ fn play_events_under_short_hashes_resolve_to_the_full_hash() {
         );
     }
 
-    service.refresh_lineage();
+    service.refresh_lineage().unwrap();
 
     assert!(played(&service, &track).0.is_some());
 }
@@ -1154,7 +1154,7 @@ fn after_a_restart_the_loser_is_gone_and_the_winner_still_shows_its_plays() {
     };
 
     let restarted = super::tests::restart_service(&addrs);
-    restarted.refresh_lineage();
+    restarted.refresh_lineage().unwrap();
 
     assert!(gone(&restarted, &old));
     let listed: Vec<String> = restarted
@@ -1204,7 +1204,7 @@ fn a_reingested_loser_resolves_with_its_own_plays_and_a_second_merge_adds_no_sec
     // The same bytes arrive again: the loser's identity is back.
     seed(&service, "old", base(1, Some("p1"), 1));
     assert!(!gone(&service, &old));
-    service.refresh_lineage();
+    service.refresh_lineage().unwrap();
     assert!(played(&service, &old).0.is_some(), "its own plays");
     assert_eq!(live_plays(&service, &old), 3);
 
@@ -2196,6 +2196,40 @@ fn a_confirmed_merge_unites_the_encoded_from_of_its_members() {
     }
 }
 
+#[test]
+fn a_confirmed_merge_unites_the_exported_pcms_of_its_members() {
+    let (service, _d, _acid) = make_empty_service();
+    let exported = |n: u8| {
+        src(MusicValue::ExportedPcm(
+            music_primitives::PcmHash::from_sha256_v1([n; 32]),
+        ))
+    };
+    let l = seed(
+        &service,
+        "l",
+        [base(1, Some("p1"), 1), vec![exported(1)]].concat(),
+    );
+    let w = seed(
+        &service,
+        "w",
+        [base(1, Some("p1"), 2), vec![exported(2)]].concat(),
+    );
+
+    let resp = service.handle_request(LibraryRequest::DedupMerge {
+        winner: w.clone(),
+        losers: vec![l],
+    });
+
+    assert!(matches!(resp, LibraryResponse::DedupMerged(_)), "{resp:?}");
+    let tracks = service.tracks.lock().unwrap();
+    let winner = tracks.iter().find(|t| t.content_hash == w).unwrap();
+    let mut held: Vec<&str> = winner.exported_pcms().collect();
+    held.sort();
+    let expect = |n: u8| music_primitives::PcmHash::from_sha256_v1([n; 32]);
+    let (a, b) = (expect(1), expect(2));
+    assert_eq!(held, vec![a.as_str(), b.as_str()]);
+}
+
 /// Two purchases of one file, merged by confirmation: the winner (p1) now also holds
 /// p2, and the carried p2 is the newest ItemId fact, so the display scalar shows p2.
 fn merged_across_item_ids(service: &LibraryService) -> ContentHash {
@@ -2444,7 +2478,7 @@ fn a_short_hash_shared_by_two_tracks_belongs_to_neither() {
         vec![src(MusicValue::TrackStarted(StartReason::OnRequest))],
     );
 
-    service.refresh_lineage();
+    service.refresh_lineage().unwrap();
 
     assert_eq!(played(&service, &a).0, None);
     assert_eq!(played(&service, &b).0, None);
@@ -3060,7 +3094,7 @@ fn no_library_path_writes_facts_for_a_merged_loser_not_even_after_a_restart() {
     assert_eq!(loser_log(&restarted, &loser), log, "startup backfill");
     run_backfill(&restarted, true);
     assert_eq!(loser_log(&restarted, &loser), log, "identity backfill");
-    restarted.refresh_lineage();
+    restarted.refresh_lineage().unwrap();
     assert!(gone(&restarted, &loser));
     assert_winner_shows_short_key_plays(&restarted, &loser, &winner);
 }
@@ -3188,7 +3222,7 @@ fn apply_finishes_an_unfinished_merge_like_a_merge() {
     assert!(dedup_report(&service, false).unfinished.is_empty());
 
     let restarted = super::tests::restart_service(&addrs);
-    restarted.refresh_lineage();
+    restarted.refresh_lineage().unwrap();
     assert!(gone(&restarted, &loser));
     assert_winner_shows_short_key_plays(&restarted, &loser, &winner);
 }

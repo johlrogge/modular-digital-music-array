@@ -16,10 +16,125 @@ use serde::{Deserialize, Serialize};
 pub struct TrackRef {
     /// `Artist - Title`, or the title alone when there is no artist.
     pub who: String,
+    /// The artist, when the track has one. A report from before this field has none (and
+    /// `who` says it).
+    #[serde(default)]
+    pub artist: Option<String>,
+    /// The title. A report from before this field has it empty (and `who` says it).
+    #[serde(default)]
+    pub title: String,
     /// The track's id in the collection or on the stick.
     pub rekordbox_id: u32,
     /// The decoded path of its audio file.
     pub location: String,
+}
+
+/// What an import takes in (ADR-057 amendment 2026-12-10, "Selection"): which playlists, which
+/// orphaned tracks, and which optional kinds of fact. Tracks are visited in selection order.
+/// The default is everything but audio, which a planner turns on only when the stick has
+/// tracks the library lacks.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Selection {
+    pub playlists: PlaylistSelection,
+    pub orphaned: Orphaned,
+    pub kinds: Kinds,
+}
+
+/// A playlist of a collection, by its path: the folder names from the top down to the
+/// playlist, its own name last (`["Sets", "2026", "Warm"]`).
+///
+/// Rekordbox playlist names are not unique across folders, so a selection never names
+/// playlists by name alone. The path is the identity the source-neutral model carries
+/// (`rekordbox_xml::RekordboxPlaylist::path`), the same for a stick and for XML. A host that
+/// takes names resolves them first (`rekordbox_import::resolve_playlist_names`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PlaylistId(pub Vec<String>);
+
+impl PlaylistId {
+    /// The playlist at the top level called `name`, or the path `parts`.
+    pub fn new<S: Into<String>>(parts: impl IntoIterator<Item = S>) -> Self {
+        Self(parts.into_iter().map(Into::into).collect())
+    }
+}
+
+impl std::fmt::Display for PlaylistId {
+    /// `Sets/2026/Warm`
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0.join("/"))
+    }
+}
+
+/// Which playlists are imported, and in which order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaylistSelection {
+    /// Every playlist; the ones in `first` (the "fast lane") come first, in that order, then
+    /// the rest in collection order.
+    All {
+        #[serde(default)]
+        first: Vec<PlaylistId>,
+    },
+    /// Only these playlists, in that order.
+    Only(Vec<PlaylistId>),
+}
+
+impl Default for PlaylistSelection {
+    fn default() -> Self {
+        Self::All { first: Vec::new() }
+    }
+}
+
+/// Which orphaned tracks (tracks in no playlist) are imported.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Orphaned {
+    #[default]
+    All,
+    None,
+    /// Only the orphaned tracks with these rekordbox ids. An id that is not an orphan (it is in
+    /// a playlist, or is no track of the collection) is ignored.
+    Only(Vec<u32>),
+}
+
+/// The optional kinds of an import. BPM, key and beat grid are not optional on a stick:
+/// rekordbox is the master for them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Kinds {
+    pub playlists: bool,
+    pub cues: bool,
+    pub energy: bool,
+    /// The tags and `rekordbox.*` facts of a track (ADR-057, ADR-063): written when they differ
+    /// from the library's, in the stick's form. Never clears a value.
+    pub metadata: bool,
+    /// Whether the audio the library lacks comes along.
+    pub audio: bool,
+}
+
+impl Kinds {
+    /// Whether a selection of these kinds imports `section`. BPM, key and beat grid always.
+    pub fn includes(&self, section: Section) -> bool {
+        match section {
+            Section::Bpm | Section::Key | Section::BeatGrid => true,
+            Section::Cue => self.cues,
+            Section::Energy => self.energy,
+            Section::Metadata => self.metadata,
+        }
+    }
+}
+
+impl Default for Kinds {
+    fn default() -> Self {
+        Self {
+            playlists: true,
+            cues: true,
+            energy: true,
+            metadata: true,
+            audio: false,
+        }
+    }
 }
 
 /// Everything an import did (or, with `dry_run`, would do).
@@ -59,6 +174,25 @@ pub struct Buckets {
     pub not_in_library: usize,
 }
 
+/// What a plan can say of the audio of a selection before any file is read: from the stick's
+/// listing, the hash cache and the library's metadata only (ADR-057, the identity ladder's L0).
+/// An estimate: the reads that follow settle it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlanEstimate {
+    /// Tracks the library very likely has already.
+    pub likely_in_library: usize,
+    /// Tracks whose audio would come along, and their bytes on the stick.
+    pub to_bring_in: usize,
+    pub bytes: u64,
+    /// Tracks several library tracks match: not copied.
+    pub ambiguous: usize,
+    /// Tracks with no file on the stick, or an empty one.
+    pub broken: usize,
+    /// Tracks the node deleted or purged: left out.
+    pub skipped: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SameFile {
     /// How the file was found, as the matcher names it (`same file (content)`).
@@ -78,6 +212,78 @@ pub enum SkipKind {
     Deleted,
     /// Purged, or the file of a purged track (it would bring it back).
     Purged,
+}
+
+/// Where a track of a stick stands against the library: the one bucket list of the identity
+/// ladder (ADR-057), as the plan pages and counts name it.
+///
+/// A name this version does not know, written by a newer one (a plain string or a kind that
+/// carries data), reads as `Unknown`, so an older reader still reads the plan; this version
+/// never writes it for a bucket it has. The old wire names `different_file` (now `same_track`)
+/// and `not_in_library` (now `new`) still read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", from = "BucketKindWire")]
+pub enum BucketKind {
+    /// The node has the file (or the original it was converted from).
+    SameFile,
+    /// The node has the same audio under other bytes.
+    SameAudio,
+    /// New by every hash, but matched by metadata to a library track: applied, not copied.
+    SameTrack,
+    /// The library has nothing like it: its audio is new.
+    New,
+    /// Purged on the node, and the stick has the purged track's own file: copying restores it.
+    Restore,
+    /// Deleted or purged on the node: neither matched nor copied.
+    Skipped(SkipKind),
+    /// New by every hash, and several library tracks match by metadata: not copied.
+    Ambiguous,
+    /// No file on the stick, an empty or unreadable one, or one that is not its hash.
+    Broken,
+    /// A bucket of a newer version that this one does not know.
+    Unknown,
+}
+
+/// What [`BucketKind`] reads: the buckets this version knows, or anything else.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum BucketKindWire {
+    Known(KnownBucket),
+    Other(serde::de::IgnoredAny),
+}
+
+/// The buckets on the wire; the names are those of [`BucketKind`], with the old ones as aliases.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum KnownBucket {
+    SameFile,
+    SameAudio,
+    #[serde(alias = "different_file")]
+    SameTrack,
+    #[serde(alias = "not_in_library")]
+    New,
+    Restore,
+    Skipped(SkipKind),
+    Ambiguous,
+    Broken,
+}
+
+impl From<BucketKindWire> for BucketKind {
+    fn from(wire: BucketKindWire) -> Self {
+        match wire {
+            BucketKindWire::Known(known) => match known {
+                KnownBucket::SameFile => Self::SameFile,
+                KnownBucket::SameAudio => Self::SameAudio,
+                KnownBucket::SameTrack => Self::SameTrack,
+                KnownBucket::New => Self::New,
+                KnownBucket::Restore => Self::Restore,
+                KnownBucket::Skipped(skip) => Self::Skipped(skip),
+                KnownBucket::Ambiguous => Self::Ambiguous,
+                KnownBucket::Broken => Self::Broken,
+            },
+            BucketKindWire::Other(_) => Self::Unknown,
+        }
+    }
 }
 
 /// How many collection tracks are in each class of the match.
@@ -142,8 +348,9 @@ pub struct PlaylistReport {
     pub changes: Vec<PlaylistChange>,
     /// The count line of the playlists; none when no playlist was asked for.
     pub tally: Option<PlaylistTally>,
-    /// Playlists that lose entries, with the causes.
-    pub dropped: Vec<DroppedEntries>,
+    /// Playlists with entries that do not resolve, which the playlist states as `# missing:`
+    /// lines.
+    pub unresolved: Vec<UnresolvedEntries>,
     /// Several rekordbox playlists that become one MDMA playlist.
     pub collisions: Vec<NameCollision>,
     /// Playlists not written, and why.
@@ -160,8 +367,10 @@ pub struct PlaylistChange {
     /// It replaces a playlist of the same name. Known after a real write only: none for a
     /// dry run.
     pub replaces: Option<bool>,
-    /// Entries of the rekordbox playlist that did not make it.
-    pub dropped: usize,
+    /// Entries written as `# missing:` comment lines, at their position. Reports from before
+    /// the comment lines called this `dropped` (entries that did not make it): the same entries.
+    #[serde(default, alias = "dropped")]
+    pub missing: usize,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,21 +381,109 @@ pub struct PlaylistTally {
     pub failed: usize,
 }
 
+/// Why a playlist entry does not resolve to a library track. The one reason enum: the line a
+/// playlist carries and the lines of the report both word it (`rekordbox_import::words`).
+///
+/// The broken kinds (`Empty` and below) are the ones a file can be in: ADR-057 amendment
+/// 2026-12-14. A reason this version does not know, written by a newer one (a plain string
+/// or a kind that carries data), reads as `Unknown`, so an older reader still reads the
+/// report. Writing it is by name; `Unknown` is never written by this version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DroppedEntries {
-    pub playlist: String,
-    pub total: usize,
-    /// Entries that were written.
-    pub written: usize,
-    pub unmatched: usize,
-    pub ambiguous: usize,
-    pub not_in_collection: usize,
+#[serde(rename_all = "snake_case", from = "MissingReasonWire")]
+pub enum MissingReason {
+    /// The library has no such track.
+    NotInLibrary,
+    /// Several library tracks match.
+    Ambiguous,
+    /// The source has no track for the entry (XML: not in the collection; stick: no file).
+    Absent,
+    /// Deleted on the node.
+    Deleted,
+    /// Purged on the node.
+    Purged,
+    /// The file is there but has no bytes.
+    Empty,
+    /// The file could not be read.
+    Unreadable,
+    /// The node refused the file; the kind is the node's own word for why.
+    Refused(String),
+    /// The file could not be converted.
+    ConversionFailed,
+    /// The file's bytes are not the hash it was sent as.
+    HashMismatch,
+    /// A reason a newer version wrote that this one does not know.
+    Unknown,
 }
 
-impl DroppedEntries {
-    pub fn dropped(&self) -> usize {
-        self.unmatched + self.ambiguous + self.not_in_collection
+/// What [`MissingReason`] reads: the reasons this version knows, or anything else.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum MissingReasonWire {
+    Known(KnownReason),
+    Other(serde::de::IgnoredAny),
+}
+
+/// The reasons on the wire; the names are those of [`MissingReason`].
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum KnownReason {
+    NotInLibrary,
+    Ambiguous,
+    Absent,
+    Deleted,
+    Purged,
+    Empty,
+    Unreadable,
+    Refused(String),
+    ConversionFailed,
+    HashMismatch,
+}
+
+impl From<MissingReasonWire> for MissingReason {
+    fn from(wire: MissingReasonWire) -> Self {
+        match wire {
+            MissingReasonWire::Known(known) => match known {
+                KnownReason::NotInLibrary => Self::NotInLibrary,
+                KnownReason::Ambiguous => Self::Ambiguous,
+                KnownReason::Absent => Self::Absent,
+                KnownReason::Deleted => Self::Deleted,
+                KnownReason::Purged => Self::Purged,
+                KnownReason::Empty => Self::Empty,
+                KnownReason::Unreadable => Self::Unreadable,
+                KnownReason::Refused(kind) => Self::Refused(kind),
+                KnownReason::ConversionFailed => Self::ConversionFailed,
+                KnownReason::HashMismatch => Self::HashMismatch,
+            },
+            MissingReasonWire::Other(_) => Self::Unknown,
+        }
     }
+}
+
+impl From<SkipKind> for MissingReason {
+    fn from(skip: SkipKind) -> Self {
+        match skip {
+            SkipKind::Deleted => Self::Deleted,
+            SkipKind::Purged => Self::Purged,
+        }
+    }
+}
+
+/// A playlist entry that does not resolve, as the report names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissingEntry {
+    /// `Artist - Title`, or `rekordbox track <id>` when the source has no row for the entry.
+    pub who: String,
+    pub reason: MissingReason,
+}
+
+/// The entries of one playlist that do not resolve. Every entry is a library track or one of
+/// `missing`: `resolved + missing.len() == total`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnresolvedEntries {
+    pub playlist: String,
+    pub total: usize,
+    pub resolved: usize,
+    pub missing: Vec<MissingEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -236,24 +533,241 @@ pub struct FactTallies {
     pub beat_grid: FactTally,
     pub cues: FactTally,
     pub energy: EnergyTally,
+    /// Every metadata field (tags and `rekordbox.*` service facts) together: one count per
+    /// field of a track. Reports from before the metadata kind have none.
+    #[serde(default)]
+    pub metadata: FactTally,
 }
 
 impl FactTallies {
-    /// The facts written to the library by BPM, key, grid and cues: what the user sees
-    /// change (energy has its own line).
+    /// The tally of `section`; none for energy, which counts in an [`EnergyTally`].
+    pub fn tally_mut(&mut self, section: Section) -> Option<&mut FactTally> {
+        match section {
+            Section::Bpm => Some(&mut self.bpm),
+            Section::Key => Some(&mut self.key),
+            Section::BeatGrid => Some(&mut self.beat_grid),
+            Section::Cue => Some(&mut self.cues),
+            Section::Metadata => Some(&mut self.metadata),
+            Section::Energy => None,
+        }
+    }
+
+    /// The facts written to the library by BPM, key, grid, cues and metadata: what the user
+    /// sees change (energy has its own line).
     pub fn applied(&self) -> usize {
-        self.bpm.applied + self.key.applied + self.beat_grid.applied + self.cues.applied
+        self.bpm.applied
+            + self.key.applied
+            + self.beat_grid.applied
+            + self.cues.applied
+            + self.metadata.applied
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// The part of an import a kind of fact belongs to: what a selection turns on ([`Kinds`]), what
+/// is counted together ([`FactTallies`]) and what is paged together. Every metadata field is
+/// one section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum Section {
+    Bpm,
+    Key,
+    BeatGrid,
+    Cue,
+    Energy,
+    Metadata,
+}
+
+/// A field of the metadata kind (ADR-057, ADR-063): the tags the library has a family for,
+/// then the ones kept as `rekordbox.<name>` service facts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MetadataField {
+    Title,
+    Artist,
+    Album,
+    AlbumArtist,
+    TrackNumber,
+    DiscNumber,
+    Year,
+    Genre,
+    Label,
+    Comment,
+    Isrc,
+    Composer,
+    Remixer,
+    OriginalArtist,
+    Lyricist,
+    MixName,
+    Colour,
+    Message,
+    ReleaseDate,
+    /// The rekordbox My Tags, as one sorted list (stick only).
+    MyTags,
+    /// A field of a newer node this build does not know: what an unknown kind reads as, so a
+    /// report or a page of a newer node still reads. Written as `unknown`; never produced here.
+    Unknown,
+}
+
+impl MetadataField {
+    /// Every field an import compares, in report order.
+    pub const ALL: [MetadataField; 20] = [
+        Self::Title,
+        Self::Artist,
+        Self::Album,
+        Self::AlbumArtist,
+        Self::TrackNumber,
+        Self::DiscNumber,
+        Self::Year,
+        Self::Genre,
+        Self::Label,
+        Self::Comment,
+        Self::Isrc,
+        Self::Composer,
+        Self::Remixer,
+        Self::OriginalArtist,
+        Self::Lyricist,
+        Self::MixName,
+        Self::Colour,
+        Self::Message,
+        Self::ReleaseDate,
+        Self::MyTags,
+    ];
+
+    /// The field's name on the wire (`album_artist`).
+    pub fn wire(self) -> &'static str {
+        match self {
+            Self::Title => "title",
+            Self::Artist => "artist",
+            Self::Album => "album",
+            Self::AlbumArtist => "album_artist",
+            Self::TrackNumber => "track_number",
+            Self::DiscNumber => "disc_number",
+            Self::Year => "year",
+            Self::Genre => "genre",
+            Self::Label => "label",
+            Self::Comment => "comment",
+            Self::Isrc => "isrc",
+            Self::Composer => "composer",
+            Self::Remixer => "remixer",
+            Self::OriginalArtist => "original_artist",
+            Self::Lyricist => "lyricist",
+            Self::MixName => "mix_name",
+            Self::Colour => "colour",
+            Self::Message => "message",
+            Self::ReleaseDate => "release_date",
+            Self::MyTags => "my_tags",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// The name of the field in a line of the report (`Album artist`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Title => "Title",
+            Self::Artist => "Artist",
+            Self::Album => "Album",
+            Self::AlbumArtist => "Album artist",
+            Self::TrackNumber => "Track number",
+            Self::DiscNumber => "Disc number",
+            Self::Year => "Year",
+            Self::Genre => "Genre",
+            Self::Label => "Label",
+            Self::Comment => "Comment",
+            Self::Isrc => "ISRC",
+            Self::Composer => "Composer",
+            Self::Remixer => "Remixer",
+            Self::OriginalArtist => "Original artist",
+            Self::Lyricist => "Lyricist",
+            Self::MixName => "Mix name",
+            Self::Colour => "Colour",
+            Self::Message => "Message",
+            Self::ReleaseDate => "Release date",
+            Self::MyTags => "My Tags",
+            Self::Unknown => "a newer field",
+        }
+    }
+}
+
+/// A kind of fact an import writes, retracts or keeps: the one kind type of the report.
+///
+/// On the wire it is one flat snake_case name (`"bpm"`, `"beat_grid"`, `"title"`), so a
+/// metadata field reads like any other kind. A name this build does not know reads as
+/// [`MetadataField::Unknown`]: a newer node's field never breaks an older reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FactKind {
     Bpm,
     Key,
     BeatGrid,
     Cue,
     Energy,
+    Metadata(MetadataField),
+}
+
+impl FactKind {
+    /// The section the kind is selected, counted and paged in.
+    pub fn section(self) -> Section {
+        match self {
+            Self::Bpm => Section::Bpm,
+            Self::Key => Section::Key,
+            Self::BeatGrid => Section::BeatGrid,
+            Self::Cue => Section::Cue,
+            Self::Energy => Section::Energy,
+            Self::Metadata(_) => Section::Metadata,
+        }
+    }
+
+    /// The kind's name on the wire.
+    pub fn wire(self) -> &'static str {
+        match self {
+            Self::Bpm => "bpm",
+            Self::Key => "key",
+            Self::BeatGrid => "beat_grid",
+            Self::Cue => "cue",
+            Self::Energy => "energy",
+            Self::Metadata(field) => field.wire(),
+        }
+    }
+
+    /// The kind named `wire`; an unknown name is a newer node's field.
+    pub fn from_wire(wire: &str) -> Self {
+        match wire {
+            "bpm" => Self::Bpm,
+            "key" => Self::Key,
+            "beat_grid" => Self::BeatGrid,
+            "cue" => Self::Cue,
+            "energy" => Self::Energy,
+            other => Self::Metadata(
+                MetadataField::ALL
+                    .into_iter()
+                    .find(|field| field.wire() == other)
+                    .unwrap_or(MetadataField::Unknown),
+            ),
+        }
+    }
+
+    /// The name of the kind in a line of the report.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Bpm => "BPM",
+            Self::Key => "Key",
+            Self::BeatGrid => "BeatGrid",
+            Self::Cue => "MemoryCue",
+            Self::Energy => "Energy",
+            Self::Metadata(field) => field.name(),
+        }
+    }
+}
+
+impl Serialize for FactKind {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.wire())
+    }
+}
+
+impl<'de> Deserialize<'de> for FactKind {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = std::borrow::Cow::<str>::deserialize(deserializer)?;
+        Ok(Self::from_wire(&wire))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -287,31 +801,11 @@ pub enum ChangeWhy {
     EditedInMdma,
     /// Variable tempo: the library's grid was only the first anchor.
     VariableTempo,
-    /// `copies` rekordbox tracks have different grids.
+    /// `copies` rekordbox tracks of one library track state different grids (or, for a
+    /// metadata field, different values of it).
     CopiesDisagree {
         copies: usize,
     },
-}
-
-/// The kinds of fact that are a plain value (a grid is a [`Change::Grid`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ValueKind {
-    Bpm,
-    Key,
-    Cue,
-    Energy,
-}
-
-impl From<ValueKind> for FactKind {
-    fn from(kind: ValueKind) -> Self {
-        match kind {
-            ValueKind::Bpm => Self::Bpm,
-            ValueKind::Key => Self::Key,
-            ValueKind::Cue => Self::Cue,
-            ValueKind::Energy => Self::Energy,
-        }
-    }
 }
 
 /// One fact the import writes, retracts or keeps.
@@ -332,13 +826,18 @@ pub enum Change {
         via: Option<String>,
         why: ChangeWhy,
     },
+    /// A plain value: any kind but a grid.
     Value {
         track: TrackRef,
         entity: String,
-        kind: ValueKind,
+        kind: FactKind,
         action: ChangeAction,
         old: Option<String>,
         new: Option<String>,
+        /// Why nothing is written, for a [`ChangeAction::Conflict`] of a metadata field
+        /// ([`ChangeWhy::CopiesDisagree`]); none otherwise.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        why: Option<ChangeWhy>,
     },
 }
 
@@ -358,7 +857,7 @@ impl Change {
     pub fn kind(&self) -> FactKind {
         match self {
             Self::Grid { .. } => FactKind::BeatGrid,
-            Self::Value { kind, .. } => (*kind).into(),
+            Self::Value { kind, .. } => *kind,
         }
     }
 }
@@ -419,6 +918,13 @@ pub enum WarningKind {
     EnergyReadFailed {
         error: String,
     },
+    /// What the library has of a track now could not be read, so nothing of `section` that
+    /// needs it was compared or written (for metadata: the `rekordbox.*` fields, or with the
+    /// track itself unread, every field).
+    FactReadFailed {
+        section: Section,
+        error: String,
+    },
     EnergyWriteFailed {
         error: String,
     },
@@ -432,6 +938,8 @@ mod tests {
     fn t(who: &str) -> TrackRef {
         TrackRef {
             who: who.into(),
+            artist: None,
+            title: who.into(),
             rekordbox_id: 7,
             location: "/music/a.mp3".into(),
         }
@@ -487,7 +995,7 @@ mod tests {
                     from: Some("Warm up".into()),
                     tracks: 3,
                     replaces: Some(true),
-                    dropped: 1,
+                    missing: 1,
                 }],
                 tally: Some(PlaylistTally {
                     written: 1,
@@ -495,13 +1003,14 @@ mod tests {
                     skipped: 0,
                     failed: 0,
                 }),
-                dropped: vec![DroppedEntries {
+                unresolved: vec![UnresolvedEntries {
                     playlist: "Warm up".into(),
                     total: 4,
-                    written: 3,
-                    unmatched: 1,
-                    ambiguous: 0,
-                    not_in_collection: 0,
+                    resolved: 3,
+                    missing: vec![MissingEntry {
+                        who: "A - B".into(),
+                        reason: MissingReason::NotInLibrary,
+                    }],
                 }],
                 collisions: vec![NameCollision {
                     name: "Warm-up".into(),
@@ -536,10 +1045,20 @@ mod tests {
                 Change::Value {
                     track: t("A - B"),
                     entity: "sha256:aa".into(),
-                    kind: ValueKind::Bpm,
+                    kind: FactKind::Bpm,
                     action: ChangeAction::Write,
                     old: None,
                     new: Some("128".into()),
+                    why: None,
+                },
+                Change::Value {
+                    track: t("A - B"),
+                    entity: "sha256:aa".into(),
+                    kind: FactKind::Metadata(MetadataField::Artist),
+                    action: ChangeAction::Conflict,
+                    old: Some("A".into()),
+                    new: None,
+                    why: Some(ChangeWhy::CopiesDisagree { copies: 2 }),
                 },
             ],
             energy_conflicts: vec![EnergyConflict {
@@ -569,6 +1088,495 @@ mod tests {
         let json = serde_json::to_string(&report).expect("serializes");
         let back: ImportReport = serde_json::from_str(&json).expect("deserializes");
         assert_eq!(back, report);
+    }
+
+    /// Additive: tallies from before the metadata kind decode, with no metadata counted.
+    #[test]
+    fn tallies_from_before_the_metadata_kind_still_decode() {
+        let old = r#"{"bpm":{"applied":1,"unchanged":0,"kept_local":0,"kept_mdma_edit":0,"failed":0,"unknown_source":0},
+            "key":{"applied":0,"unchanged":0,"kept_local":0,"kept_mdma_edit":0,"failed":0,"unknown_source":0},
+            "beat_grid":{"applied":0,"unchanged":0,"kept_local":0,"kept_mdma_edit":0,"failed":0,"unknown_source":0},
+            "cues":{"applied":0,"unchanged":0,"kept_local":0,"kept_mdma_edit":0,"failed":0,"unknown_source":0},
+            "energy":{"applied":0,"cleared":0,"kept_local":0,"unchanged":0,"failed":0}}"#;
+        let tallies: FactTallies = serde_json::from_str(old).expect("decodes");
+        assert_eq!(tallies.metadata, FactTally::default());
+        assert_eq!(tallies.applied(), 1);
+    }
+
+    #[test]
+    fn every_kind_is_one_flat_snake_case_name_and_reads_back() {
+        let kinds = [
+            FactKind::Bpm,
+            FactKind::Key,
+            FactKind::BeatGrid,
+            FactKind::Cue,
+            FactKind::Energy,
+        ]
+        .into_iter()
+        .chain(MetadataField::ALL.map(FactKind::Metadata));
+        for kind in kinds {
+            let json = serde_json::to_string(&kind).unwrap();
+            assert_eq!(json, format!("\"{}\"", kind.wire()));
+            assert_eq!(serde_json::from_str::<FactKind>(&json).unwrap(), kind);
+        }
+        assert_eq!(
+            serde_json::to_string(&FactKind::BeatGrid).unwrap(),
+            "\"beat_grid\""
+        );
+        assert_eq!(
+            serde_json::to_string(&FactKind::Metadata(MetadataField::OriginalArtist)).unwrap(),
+            "\"original_artist\""
+        );
+    }
+
+    /// A newer node's field reads as an unknown metadata field, in a change too.
+    #[test]
+    fn a_kind_this_build_does_not_know_reads_as_an_unknown_field() {
+        assert_eq!(
+            serde_json::from_str::<FactKind>("\"bpm_range\"").unwrap(),
+            FactKind::Metadata(MetadataField::Unknown)
+        );
+        let change = r#"{"change":"value","track":{"who":"A","rekordbox_id":1,"location":"/a"},
+            "entity":"sha256:aa","kind":"lyrics","action":"write","old":null,"new":"la"}"#;
+        let change: Change = serde_json::from_str(change).expect("reads");
+        assert_eq!(change.kind().section(), Section::Metadata);
+    }
+
+    #[test]
+    fn every_metadata_field_is_in_the_metadata_section_and_the_rest_are_their_own() {
+        for field in MetadataField::ALL {
+            assert_eq!(FactKind::Metadata(field).section(), Section::Metadata);
+        }
+        assert_eq!(FactKind::BeatGrid.section(), Section::BeatGrid);
+        assert_eq!(FactKind::Cue.section(), Section::Cue);
+        assert_eq!(
+            serde_json::to_string(&Section::BeatGrid).unwrap(),
+            "\"beat_grid\""
+        );
+    }
+
+    #[test]
+    fn kinds_include_bpm_key_and_grid_always_and_the_rest_as_selected() {
+        let none = Kinds {
+            playlists: false,
+            cues: false,
+            energy: false,
+            metadata: false,
+            audio: false,
+        };
+        for section in [Section::Bpm, Section::Key, Section::BeatGrid] {
+            assert!(none.includes(section));
+        }
+        for section in [Section::Cue, Section::Energy, Section::Metadata] {
+            assert!(!none.includes(section));
+            assert!(Kinds::default().includes(section));
+        }
+    }
+
+    #[test]
+    fn a_selection_survives_a_round_trip_through_json() {
+        for selection in [
+            Selection::default(),
+            Selection {
+                playlists: PlaylistSelection::All {
+                    first: vec![PlaylistId::new(["Sets", "Warm"])],
+                },
+                orphaned: Orphaned::Only(vec![3, 9]),
+                kinds: Kinds {
+                    audio: true,
+                    cues: false,
+                    ..Kinds::default()
+                },
+            },
+            Selection {
+                playlists: PlaylistSelection::Only(vec![
+                    PlaylistId::new(["B"]),
+                    PlaylistId::new(["Sets", "2026", "A"]),
+                ]),
+                orphaned: Orphaned::None,
+                kinds: Kinds::default(),
+            },
+        ] {
+            let json = serde_json::to_string(&selection).expect("serializes");
+            let back: Selection = serde_json::from_str(&json).expect("deserializes");
+            assert_eq!(back, selection, "{json}");
+        }
+    }
+
+    #[test]
+    fn the_default_selection_is_everything_but_audio() {
+        let selection = Selection::default();
+        assert_eq!(
+            selection.playlists,
+            PlaylistSelection::All { first: vec![] }
+        );
+        assert_eq!(selection.orphaned, Orphaned::All);
+        assert_eq!(
+            selection.kinds,
+            Kinds {
+                playlists: true,
+                cues: true,
+                energy: true,
+                metadata: true,
+                audio: false
+            }
+        );
+        // An empty object reads as the default.
+        assert_eq!(
+            serde_json::from_str::<Selection>("{}").expect("reads"),
+            selection
+        );
+    }
+
+    #[test]
+    fn a_playlist_change_without_missing_reads_as_none_missing() {
+        let json = r#"{"name":"A","from":null,"tracks":1,"replaces":null,"dropped":0}"#;
+        let change: PlaylistChange = serde_json::from_str(json).expect("reads");
+        assert_eq!(change.missing, 0);
+        // A report from before the comment lines called the same entries `dropped`.
+        let old = r#"{"name":"A","from":null,"tracks":1,"replaces":null,"dropped":2}"#;
+        assert_eq!(
+            serde_json::from_str::<PlaylistChange>(old).unwrap().missing,
+            2
+        );
+    }
+
+    #[test]
+    fn a_selection_names_playlists_by_a_transparent_id_and_all_needs_no_fast_lane() {
+        assert_eq!(
+            serde_json::to_string(&PlaylistSelection::Only(vec![PlaylistId::new([
+                "Sets", "Warm"
+            ])]))
+            .unwrap(),
+            r#"{"only":[["Sets","Warm"]]}"#
+        );
+        assert_eq!(PlaylistId::new(["Sets", "Warm"]).to_string(), "Sets/Warm");
+        assert_eq!(
+            serde_json::from_str::<PlaylistSelection>(r#"{"all":{}}"#).unwrap(),
+            PlaylistSelection::default()
+        );
+    }
+
+    fn round_trips<T>(value: &T)
+    where
+        T: Serialize + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug,
+    {
+        let json = serde_json::to_string(value).expect("serializes");
+        let back: T = serde_json::from_str(&json).expect("deserializes");
+        assert_eq!(&back, value, "{json}");
+    }
+
+    #[test]
+    fn every_section_has_a_snake_case_name_a_tally_and_a_selection_rule() {
+        let sections = [
+            (Section::Bpm, "bpm"),
+            (Section::Key, "key"),
+            (Section::BeatGrid, "beat_grid"),
+            (Section::Cue, "cue"),
+            (Section::Energy, "energy"),
+            (Section::Metadata, "metadata"),
+        ];
+        let mut tallies = FactTallies::default();
+        for (section, name) in sections {
+            assert_eq!(
+                serde_json::to_string(&section).unwrap(),
+                format!("\"{name}\"")
+            );
+            round_trips(&section);
+            match section {
+                Section::Energy => assert!(tallies.tally_mut(section).is_none()),
+                _ => tallies.tally_mut(section).expect("has a tally").applied += 1,
+            }
+        }
+        assert_eq!(tallies.applied(), 5);
+        assert_eq!(tallies.bpm.applied, 1);
+        assert_eq!(tallies.key.applied, 1);
+        assert_eq!(tallies.beat_grid.applied, 1);
+        assert_eq!(tallies.cues.applied, 1);
+        assert_eq!(tallies.metadata.applied, 1);
+    }
+
+    #[test]
+    fn every_kind_has_its_section_and_report_name() {
+        let kinds = [
+            (FactKind::Bpm, Section::Bpm, "BPM"),
+            (FactKind::Key, Section::Key, "Key"),
+            (FactKind::BeatGrid, Section::BeatGrid, "BeatGrid"),
+            (FactKind::Cue, Section::Cue, "MemoryCue"),
+            (FactKind::Energy, Section::Energy, "Energy"),
+            (
+                FactKind::Metadata(MetadataField::Isrc),
+                Section::Metadata,
+                "ISRC",
+            ),
+        ];
+        for (kind, section, name) in kinds {
+            assert_eq!(kind.section(), section);
+            assert_eq!(kind.name(), name);
+            assert_eq!(FactKind::from_wire(kind.wire()), kind);
+        }
+    }
+
+    #[test]
+    fn every_metadata_field_has_a_distinct_wire_and_report_name() {
+        let mut wires = std::collections::HashSet::new();
+        let mut names = std::collections::HashSet::new();
+        for field in MetadataField::ALL {
+            assert!(wires.insert(field.wire()), "{field:?}");
+            assert!(names.insert(field.name()), "{field:?}");
+            assert_eq!(FactKind::from_wire(field.wire()), FactKind::Metadata(field));
+        }
+        assert_eq!(MetadataField::Unknown.wire(), "unknown");
+        assert_eq!(MetadataField::Unknown.name(), "a newer field");
+        assert_eq!(
+            FactKind::from_wire("unknown"),
+            FactKind::Metadata(MetadataField::Unknown)
+        );
+        assert_eq!(MetadataField::AlbumArtist.wire(), "album_artist");
+        assert_eq!(MetadataField::AlbumArtist.name(), "Album artist");
+    }
+
+    #[test]
+    fn a_kind_that_is_not_a_string_does_not_deserialize() {
+        for json in ["1", "null", "true", "[]", "{}"] {
+            assert!(serde_json::from_str::<FactKind>(json).is_err(), "{json}");
+        }
+    }
+
+    #[test]
+    fn a_kind_with_an_escape_in_its_name_still_reads() {
+        // An owned (not borrowed) string: the escape forces a copy.
+        assert_eq!(
+            serde_json::from_str::<FactKind>(r#""bpm""#).unwrap(),
+            FactKind::Bpm
+        );
+    }
+
+    #[test]
+    fn a_value_change_writes_why_only_when_it_has_one() {
+        let mut change = Change::Value {
+            track: t("A"),
+            entity: "sha256:aa".into(),
+            kind: FactKind::Key,
+            action: ChangeAction::Write,
+            old: None,
+            new: Some("8A".into()),
+            why: None,
+        };
+        let json = serde_json::to_string(&change).unwrap();
+        assert!(!json.contains("why"), "{json}");
+        round_trips(&change);
+        if let Change::Value { why, .. } = &mut change {
+            *why = Some(ChangeWhy::CopiesDisagree { copies: 3 });
+        }
+        let json = serde_json::to_string(&change).unwrap();
+        assert!(json.contains(r#""why":{"kind":"copies_disagree","copies":3}"#));
+        round_trips(&change);
+    }
+
+    #[test]
+    fn a_change_names_its_track_action_and_kind() {
+        let grid = Change::Grid {
+            track: t("G"),
+            entity: "sha256:aa".into(),
+            action: ChangeAction::Retract,
+            old: None,
+            new: None,
+            via: None,
+            why: ChangeWhy::VariableTempo,
+        };
+        assert_eq!(grid.track().who, "G");
+        assert_eq!(grid.action(), ChangeAction::Retract);
+        assert_eq!(grid.kind(), FactKind::BeatGrid);
+        let value = Change::Value {
+            track: t("V"),
+            entity: "sha256:aa".into(),
+            kind: FactKind::Cue,
+            action: ChangeAction::KeptMdma,
+            old: None,
+            new: None,
+            why: None,
+        };
+        assert_eq!(value.track().who, "V");
+        assert_eq!(value.action(), ChangeAction::KeptMdma);
+        assert_eq!(value.kind(), FactKind::Cue);
+    }
+
+    #[test]
+    fn every_action_and_reason_round_trips() {
+        for action in [
+            ChangeAction::Write,
+            ChangeAction::Retract,
+            ChangeAction::RetractIfImported,
+            ChangeAction::KeptMdma,
+            ChangeAction::Conflict,
+        ] {
+            round_trips(&action);
+        }
+        for why in [
+            ChangeWhy::NoGrid,
+            ChangeWhy::EditedInRekordbox,
+            ChangeWhy::SourceOfTruth,
+            ChangeWhy::EditedInBoth,
+            ChangeWhy::EditedInMdma,
+            ChangeWhy::VariableTempo,
+            ChangeWhy::CopiesDisagree { copies: 2 },
+        ] {
+            round_trips(&why);
+        }
+        for reason in [
+            MissingReason::NotInLibrary,
+            MissingReason::Ambiguous,
+            MissingReason::Absent,
+            MissingReason::Deleted,
+            MissingReason::Purged,
+            MissingReason::Empty,
+            MissingReason::Unreadable,
+            MissingReason::Refused("too-large".into()),
+            MissingReason::ConversionFailed,
+            MissingReason::HashMismatch,
+        ] {
+            round_trips(&reason);
+        }
+        // A reason a newer version adds reads as unknown, not as a failed report: a plain
+        // kind, and one that carries data.
+        for newer in [
+            "\"teleported\"",
+            r#"{"teleported":{"x":1}}"#,
+            r#"{"teleported":"far"}"#,
+        ] {
+            assert_eq!(
+                serde_json::from_str::<MissingReason>(newer).unwrap(),
+                MissingReason::Unknown,
+                "{newer}"
+            );
+        }
+        // And inside a report entry.
+        let entry: MissingEntry =
+            serde_json::from_str(r#"{"who":"A - T","reason":{"teleported":[1,2]}}"#).unwrap();
+        assert_eq!(entry.reason, MissingReason::Unknown);
+        assert_eq!(
+            MissingReason::from(SkipKind::Deleted),
+            MissingReason::Deleted
+        );
+        assert_eq!(MissingReason::from(SkipKind::Purged), MissingReason::Purged);
+        round_trips(&SkipKind::Deleted);
+        round_trips(&SkipKind::Purged);
+        for orphaned in [Orphaned::All, Orphaned::None, Orphaned::Only(vec![1])] {
+            round_trips(&orphaned);
+        }
+    }
+
+    #[test]
+    fn every_problem_and_warning_round_trips() {
+        let problems = [
+            Problem::Unmatched { track: t("A") },
+            Problem::Ambiguous {
+                track: t("A"),
+                candidates: vec!["sha256:aa".into()],
+            },
+            Problem::Weak {
+                track: t("A"),
+                reason: "r".into(),
+                library: "sha256:aa".into(),
+            },
+            Problem::Shared {
+                track: t("A"),
+                reason: "r".into(),
+                library: "sha256:aa".into(),
+            },
+            Problem::GridConflict { track: t("A") },
+            Problem::VariableTempo {
+                track: t("A"),
+                reason: "r".into(),
+            },
+        ];
+        for problem in &problems {
+            round_trips(problem);
+        }
+        let kinds = [
+            WarningKind::StickRead { text: "x".into() },
+            WarningKind::PlaylistNameChanged { note: "x".into() },
+            WarningKind::PlaylistWriteFailed {
+                playlist: "p".into(),
+                error: "e".into(),
+            },
+            WarningKind::FactWriteFailed {
+                fact: FactKind::Metadata(MetadataField::Title),
+                error: "e".into(),
+            },
+            WarningKind::FactRetractFailed {
+                fact: FactKind::Bpm,
+                error: "e".into(),
+                before_write: true,
+            },
+            WarningKind::BpmUnusable {
+                bpm: "0".into(),
+                error: "e".into(),
+            },
+            WarningKind::KeyNotUnderstood { key: "H#".into() },
+            WarningKind::EnergyReadFailed { error: "e".into() },
+            WarningKind::FactReadFailed {
+                section: Section::Metadata,
+                error: "e".into(),
+            },
+            WarningKind::EnergyWriteFailed { error: "e".into() },
+        ];
+        for kind in kinds {
+            round_trips(&Warning {
+                track: Some(t("A")),
+                kind,
+            });
+        }
+    }
+
+    #[test]
+    fn an_estimate_round_trips_and_reads_missing_fields_as_zero() {
+        let estimate = PlanEstimate {
+            likely_in_library: 3,
+            to_bring_in: 2,
+            bytes: 9,
+            ambiguous: 1,
+            broken: 1,
+            skipped: 2,
+        };
+        round_trips(&estimate);
+        assert_eq!(
+            serde_json::from_str::<PlanEstimate>("{}").unwrap(),
+            PlanEstimate::default()
+        );
+    }
+
+    #[test]
+    fn every_bucket_kind_round_trips_and_old_and_newer_names_read() {
+        for kind in [
+            BucketKind::SameFile,
+            BucketKind::SameAudio,
+            BucketKind::SameTrack,
+            BucketKind::New,
+            BucketKind::Restore,
+            BucketKind::Skipped(SkipKind::Deleted),
+            BucketKind::Skipped(SkipKind::Purged),
+            BucketKind::Ambiguous,
+            BucketKind::Broken,
+            BucketKind::Unknown,
+        ] {
+            round_trips(&kind);
+        }
+        let read = |json: &str| serde_json::from_str::<BucketKind>(json).unwrap();
+        assert_eq!(read("\"different_file\""), BucketKind::SameTrack);
+        assert_eq!(read("\"not_in_library\""), BucketKind::New);
+        assert_eq!(
+            serde_json::to_string(&BucketKind::SameTrack).unwrap(),
+            "\"same_track\""
+        );
+        for newer in [
+            "\"teleported\"",
+            r#"{"teleported":{"x":1}}"#,
+            r#"{"skipped":"teleported"}"#,
+        ] {
+            assert_eq!(read(newer), BucketKind::Unknown, "{newer}");
+        }
     }
 
     #[test]

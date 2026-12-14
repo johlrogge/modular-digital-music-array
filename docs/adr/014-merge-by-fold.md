@@ -6,6 +6,8 @@ Proposed, 2026-11-04
 
 Amends ADR-013 (mechanism, fact rules, play history, crash safety) and ADR-004 (hard replace as retract-all plus forward-inherited `Replaces`, eager playlist rewrite). Keeps ADR-011's single projection path and extends it.
 
+Revived by ADR-063 (2026-12-11) on stainless Folding; §7 to be revised (retract per origin).
+
 ## Context
 
 ADR-013 phase 2 merges by **carrying**:

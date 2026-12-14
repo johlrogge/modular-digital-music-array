@@ -1,6 +1,6 @@
 [package]
 name = "library-scan"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 authors = ["MDMA Development Team"]
 repository = "https://github.com/your-org/mdma"
@@ -16,6 +16,7 @@ interface = "library-scan"
 test-support = []
 
 [dependencies]
+audio-format = { workspace = true }
 audio-hash = { workspace = true }
 inbox-utils = { workspace = true }
 libc = { workspace = true }
@@ -26,5 +27,6 @@ storage_primitives = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+audio-fixtures = { workspace = true }
 pretty_assertions = { workspace = true }
 tempfile = { workspace = true }
