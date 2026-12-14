@@ -25,10 +25,12 @@
 mod copy;
 pub(crate) mod library;
 pub(crate) mod partition;
+pub(crate) mod rekordbox;
 #[cfg(test)]
 mod tests;
 
-pub use library::{ImportLibrary, IpcImportLibrary};
+pub use library::{rekordbox_library, ImportLibrary, IpcImportLibrary};
+pub use rekordbox::ConnectLibrary;
 
 use crate::exclusion::{spawn_job, Job, JobSlot};
 use crate::hardware::{Hardware, MountLease, Mounts};
@@ -44,7 +46,7 @@ use partition::{choose, Chosen};
 use removable_media::{DiskSeq, FsUuid, KernelName};
 use std::collections::BTreeSet;
 use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
@@ -151,12 +153,34 @@ struct Held<H: Hardware> {
     lease: MountLease<H>,
 }
 
+/// Whether the job that runs holds its drive. A music import does until it ends; a rekordbox
+/// import gives the stick back once every file is sent (ADR-057), and goes on without it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DriveHold {
+    Held,
+    /// The stick is being unmounted: an eject waits for it, and never cancels the job.
+    Releasing,
+    /// Given back: an eject lets the job go on.
+    Released,
+}
+
 struct State<H: Hardware> {
     status: Option<UsbImportStatus>,
     held: Option<Held<H>>,
+    /// A rekordbox plan that waits to be started (ADR-057), with its mount.
+    rekordbox: Option<rekordbox::RekordboxHeld<H>>,
+    /// The latest rekordbox plan, which `PlanPage` reads: gone with a cancel, an eject or a newer
+    /// plan.
+    pages: Option<rekordbox::Pages>,
     /// Set to stop the job that runs.
     cancel: Arc<AtomicBool>,
     last_plan: u64,
+    /// What the plan `last_plan` is a plan of.
+    last_kind: PlanKind,
+    /// Whether the job that runs still holds its drive (see [`DriveHold`]).
+    drive: DriveHold,
+    /// What is said of a rekordbox job (`usb_view` words the music import).
+    lines: Vec<String>,
 }
 
 struct Core<H: Hardware> {
@@ -169,6 +193,12 @@ struct Core<H: Hardware> {
     /// `/metadata/usb/hash-cache.json`, if hashes are kept between imports.
     cache_file: Option<PathBuf>,
     lower_priority: fn(),
+    /// The library over local IPC for the rekordbox import; none: it is refused as unsupported.
+    rekordbox: Option<ConnectLibrary>,
+    /// How the rekordbox job waits between attempts (a cancel ends the wait).
+    sleep: fn(std::time::Duration, &AtomicBool),
+    /// How much room the inbox's volume has (`statvfs`; a test says).
+    free_space: storage_primitives::fs::FreeSpace,
     state: Mutex<State<H>>,
 }
 
@@ -291,6 +321,15 @@ fn wire_plan(summary: &Summary, scan: &Scan, planned: &[Planned]) -> ImportPlan 
     }
 }
 
+/// A plan was given up before it was started (a cancel, an eject): the job is cancelled, and
+/// nothing was imported.
+fn gave_up<H: Hardware>(state: &mut State<H>) {
+    if let Some(status) = state.status.as_mut() {
+        status.phase = ImportPhase::Cancelled;
+    }
+    state.lines = vec!["cancelled: the plan was given up, nothing was imported".to_string()];
+}
+
 fn rate(bytes: u64, since: Instant) -> u64 {
     let seconds = since.elapsed().as_secs_f64();
     if seconds >= 0.5 {
@@ -318,14 +357,49 @@ impl<H: Hardware + 'static> DriveImporter<H> {
                 inbox,
                 cache_file,
                 lower_priority: background_priority::lower_this_thread,
+                rekordbox: None,
+                sleep: rekordbox::sleep_unless_cancelled,
+                free_space: Arc::new(storage_primitives::fs::available_bytes),
                 state: Mutex::new(State {
                     status: None,
                     held: None,
+                    rekordbox: None,
+                    pages: None,
                     cancel: Arc::new(AtomicBool::new(false)),
                     last_plan: 0,
+                    last_kind: PlanKind::Music,
+                    drive: DriveHold::Held,
+                    lines: Vec::new(),
                 }),
             }),
         }
+    }
+
+    /// The importer, able to import a rekordbox stick (ADR-057) with the library `connect` gives.
+    /// Called on a new importer, before it is cloned.
+    pub fn with_rekordbox(mut self, connect: ConnectLibrary) -> Self {
+        Arc::get_mut(&mut self.core)
+            .expect("set up before the importer is shared")
+            .rekordbox = Some(connect);
+        self
+    }
+
+    /// The importer, with the inbox's volume as roomy as `free_space` says.
+    #[cfg(test)]
+    pub(crate) fn with_free_space(mut self, free_space: storage_primitives::fs::FreeSpace) -> Self {
+        Arc::get_mut(&mut self.core)
+            .expect("set up before the importer is shared")
+            .free_space = free_space;
+        self
+    }
+
+    /// The importer, with the rekordbox job waiting with `sleep`.
+    #[cfg(test)]
+    pub(crate) fn with_sleep(mut self, sleep: fn(std::time::Duration, &AtomicBool)) -> Self {
+        Arc::get_mut(&mut self.core)
+            .expect("set up before the importer is shared")
+            .sleep = sleep;
+        self
     }
 
     /// Let go of `device` for an eject: a plan that waits on it is given up, a job that runs on it
@@ -353,10 +427,18 @@ impl<H: Hardware + 'static> DriveImporter<H> {
         match request {
             ImportRequest::Plan { device } => self.core.plan(&device),
             ImportRequest::Start { device, plan_id } => self.core.start(&device, plan_id),
-            // The rekordbox pipeline (ADR-057 S5) answers these; until then they are refused.
-            ImportRequest::PlanRekordbox { .. } => unsupported("import a rekordbox stick"),
-            ImportRequest::StartRekordbox { .. } => unsupported("import a rekordbox stick"),
-            ImportRequest::PlanPage { .. } => unsupported("page a rekordbox plan"),
+            ImportRequest::PlanRekordbox { device } => self.core.plan_rekordbox(&device),
+            ImportRequest::StartRekordbox {
+                device,
+                plan_id,
+                selection,
+            } => self.core.start_rekordbox(&device, plan_id, selection),
+            ImportRequest::PlanPage {
+                plan_id,
+                section,
+                offset,
+                limit,
+            } => self.core.page(plan_id, section, offset, limit),
             ImportRequest::Cancel => self.core.cancel(),
             ImportRequest::Status => self.core.status_response(),
             ImportRequest::Dismiss { job } => self.core.dismiss(job),
@@ -379,11 +461,20 @@ impl<H: Hardware + 'static> Core<H> {
     /// (a poll of this must not touch the drive), so it is always as current as the status, and
     /// is not part of the state.
     fn status_response(&self) -> ImportResponse {
-        let status = self.state().status.clone();
-        let lines = status
-            .as_ref()
-            .map(usb_view::status_lines)
-            .unwrap_or_default();
+        let (status, said) = {
+            let state = self.state();
+            (state.status.clone(), state.lines.clone())
+        };
+        let lines = match &status {
+            Some(status) if status.kind == PlanKind::Rekordbox => match &status.error {
+                Some(error) if status.phase == ImportPhase::Failed => {
+                    vec![format!("failed: {error}")]
+                }
+                _ => said,
+            },
+            Some(status) => usb_view::status_lines(status),
+            None => Vec::new(),
+        };
         ImportResponse::Status { status, lines }
     }
 
@@ -433,32 +524,7 @@ impl<H: Hardware + 'static> Core<H> {
             label = %label.as_str(),
             "drive import: planning"
         );
-        let (cancel, id, earlier) = {
-            let mut state = self.state();
-            state.last_plan += 1;
-            let id = PlanId::new(state.last_plan);
-            state.cancel = Arc::new(AtomicBool::new(false));
-            state.status = Some(UsbImportStatus {
-                phase: ImportPhase::Mounting,
-                device: chosen.entry.device.clone(),
-                label: label.as_str().to_string(),
-                note: chosen.note.clone(),
-                plan_id: None,
-                progress: ImportProgress::default(),
-                plan: None,
-                imported: 0,
-                failed: 0,
-                failures: Vec::new(),
-                error: None,
-                job: state.last_plan,
-                acknowledged: false,
-                rekordbox: None,
-                kind: PlanKind::Music,
-            });
-            (Arc::clone(&state.cancel), id, state.held.take())
-        };
-        // A plan that was waiting is given up, and its drive unmounted, outside the lock.
-        drop(earlier);
+        let (cancel, id) = self.begin_plan(&chosen, label.as_str(), PlanKind::Music);
 
         let (work, settle) = (Arc::clone(self), Arc::clone(self));
         let spawned = spawn_job(
@@ -479,6 +545,93 @@ impl<H: Hardware + 'static> Core<H> {
             return refused(ImportRefusal::Unusable { message });
         }
         self.status_response()
+    }
+
+    /// A new plan of `kind` for `chosen`, called `label`: its status (`Mounting`), its number,
+    /// and the flag that cancels it. A plan that was waiting (either kind) is given up, and its
+    /// drive unmounted, outside the lock; the pages of an earlier rekordbox plan are gone.
+    fn begin_plan(
+        &self,
+        chosen: &Chosen,
+        label: &str,
+        kind: PlanKind,
+    ) -> (Arc<AtomicBool>, PlanId) {
+        let (cancel, id, earlier) = {
+            let mut state = self.state();
+            state.last_plan += 1;
+            state.last_kind = kind;
+            state.drive = DriveHold::Held;
+            state.lines = Vec::new();
+            state.pages = None;
+            let id = PlanId::new(state.last_plan);
+            state.cancel = Arc::new(AtomicBool::new(false));
+            state.status = Some(UsbImportStatus {
+                phase: ImportPhase::Mounting,
+                device: chosen.entry.device.clone(),
+                label: label.to_string(),
+                note: chosen.note.clone(),
+                plan_id: None,
+                progress: ImportProgress::default(),
+                plan: None,
+                imported: 0,
+                failed: 0,
+                failures: Vec::new(),
+                error: None,
+                job: state.last_plan,
+                acknowledged: false,
+                rekordbox: None,
+                kind,
+            });
+            (
+                Arc::clone(&state.cancel),
+                id,
+                (state.held.take(), state.rekordbox.take()),
+            )
+        };
+        drop(earlier);
+        (cancel, id)
+    }
+
+    /// Mount `entry` for import (read-only, `nosymfollow`): the lease, the canonical path of the
+    /// mount (what a walk and the hash cache name files by) and the file system it is.
+    fn mount_for_import(
+        &self,
+        entry: &DeviceEntry,
+        diskseq: Option<DiskSeq>,
+    ) -> Result<(MountLease<H>, PathBuf, FsIdentity), String> {
+        let device = &entry.device;
+        let lease = self
+            .mounts
+            .lease_for_import(device, diskseq)
+            .map_err(|e| e.to_string())?;
+        let root = lease
+            .path()
+            .canonicalize()
+            .map_err(|e| format!("cannot read the mount of {device}: {e}"))?;
+        let dev = std::fs::metadata(&root)
+            .map_err(|e| format!("cannot read the mount of {device}: {e}"))?
+            .dev();
+        let fs = FsIdentity {
+            diskseq,
+            uuid: entry.fingerprint.fs_uuid.clone(),
+            dev,
+        };
+        Ok((lease, root, fs))
+    }
+
+    /// Where the hashes of the file system `fs` mounted at `root` are kept, and under which keys:
+    /// by the drive's own id, so the same drive is not read in full twice; not kept when it has
+    /// none.
+    fn cache_for(&self, fs: &FsIdentity, root: &Path) -> (Option<PathBuf>, KeyScheme) {
+        let keys = fs
+            .uuid
+            .as_ref()
+            .and_then(|uuid| CacheUuid::new(uuid.as_str()).ok())
+            .and_then(|uuid| KeyScheme::drive(uuid, root).ok());
+        match keys {
+            Some(keys) => (self.cache_file.clone(), keys),
+            None => (None, KeyScheme::path()),
+        }
     }
 
     /// The job's thread: plan, and say how it ended. The drive is unmounted before the status is
@@ -579,24 +732,8 @@ impl<H: Hardware + 'static> Core<H> {
         cancel: &AtomicBool,
         filter: Option<&BTreeSet<PathBuf>>,
     ) -> Result<Option<Survey<H>>, String> {
-        let device = &entry.device;
-        let lease = self
-            .mounts
-            .lease_for_import(device, diskseq)
-            .map_err(|e| e.to_string())?;
         // The walk is of the canonical path, which is also what the hash cache is keyed under.
-        let root = lease
-            .path()
-            .canonicalize()
-            .map_err(|e| format!("cannot read the mount of {device}: {e}"))?;
-        let dev = std::fs::metadata(&root)
-            .map_err(|e| format!("cannot read the mount of {device}: {e}"))?
-            .dev();
-        let fs = FsIdentity {
-            diskseq,
-            uuid: entry.fingerprint.fs_uuid.clone(),
-            dev,
-        };
+        let (lease, root, fs) = self.mount_for_import(entry, diskseq)?;
 
         self.update(|s| s.phase = ImportPhase::Scanning);
         let mut scan = scan_folder(&root, label, Links::Never);
@@ -619,16 +756,7 @@ impl<H: Hardware + 'static> Core<H> {
                 ..ImportProgress::default()
             };
         });
-        // Hashes are kept by the drive's own id, so the same drive is not read in full twice.
-        let keys = fs
-            .uuid
-            .as_ref()
-            .and_then(|uuid| CacheUuid::new(uuid.as_str()).ok())
-            .and_then(|uuid| KeyScheme::drive(uuid, &root).ok());
-        let (cache_file, keys) = match keys {
-            Some(keys) => (self.cache_file.clone(), keys),
-            None => (None, KeyScheme::path()),
-        };
+        let (cache_file, keys) = self.cache_for(&fs, &root);
         // What a copy that does not match its hash evicts from the cache again (see `run_copy`).
         let evict = cache_file.clone().map(|file| (file, keys.clone()));
         let mut cache = HashCache::load(cache_file, keys);
@@ -686,7 +814,7 @@ impl<H: Hardware + 'static> Core<H> {
                 status.error = Some(message);
                 status.progress.current = None;
             }
-            state.held.take()
+            (state.held.take(), state.rekordbox.take())
         };
         drop(held);
     }
@@ -782,6 +910,13 @@ impl<H: Hardware + 'static> Core<H> {
     fn check_plan(&self, plan_id: PlanId, device: &KernelName) -> Result<(), ImportRefusal> {
         let state = self.state();
         match &state.held {
+            None if state.rekordbox.as_ref().is_some_and(|r| r.id == plan_id) => {
+                Err(ImportRefusal::Stale {
+                    message: format!(
+                        "plan {plan_id} is a rekordbox plan: start it with what to import"
+                    ),
+                })
+            }
             None if state.status.as_ref().is_some_and(|s| s.phase.is_running()) => {
                 Err(ImportRefusal::NotReady)
             }
@@ -804,20 +939,27 @@ impl<H: Hardware + 'static> Core<H> {
 
     /// That the mount still holds the file system the plan was made of.
     fn verify(&self, held: &Held<H>) -> Result<(), String> {
+        self.verify_mount(&held.fs, &held.device, held.lease.path())
+    }
+
+    /// That `device`, mounted at `mount`, still holds the file system `fs`.
+    fn verify_mount(
+        &self,
+        fs: &FsIdentity,
+        device: &KernelName,
+        mount: &Path,
+    ) -> Result<(), String> {
         let devices = self
             .mounts
             .hardware()
             .list_removable()
             .map_err(|e| format!("cannot look at the drive again: {e}"))?;
-        let now = devices
-            .iter()
-            .find(|d| d.device == held.device)
-            .map(|d| Seen {
-                diskseq: d.diskseq,
-                uuid: d.uuid.clone(),
-            });
-        let dev = std::fs::metadata(held.lease.path()).ok().map(|m| m.dev());
-        check_same_fs(&held.fs, &held.device, now, dev)
+        let now = devices.iter().find(|d| d.device == *device).map(|d| Seen {
+            diskseq: d.diskseq,
+            uuid: d.uuid.clone(),
+        });
+        let dev = std::fs::metadata(mount).ok().map(|m| m.dev());
+        check_same_fs(fs, device, now, dev)
     }
 
     fn run_copy(&self, held: Held<H>, cancel: &AtomicBool) {
@@ -940,12 +1082,26 @@ impl<H: Hardware + 'static> Core<H> {
                 return true;
             };
             let running = status.phase.is_running();
-            state.cancel.store(true, Ordering::SeqCst);
-            let waiting = state.held.take();
-            if waiting.is_some() {
-                if let Some(status) = state.status.as_mut() {
-                    status.phase = ImportPhase::Cancelled;
+            // a rekordbox import that sent every file holds the drive no longer: it goes on (its
+            // plan is gone with the drive); while the stick is being given back, the eject waits
+            // for that, not for the job
+            match state.drive {
+                DriveHold::Released if running => {
+                    state.pages = None;
+                    return true;
                 }
+                DriveHold::Releasing if running => {
+                    state.pages = None;
+                    drop(state);
+                    return self.wait_until(timeout, |state| state.drive != DriveHold::Releasing);
+                }
+                _ => {}
+            }
+            state.cancel.store(true, Ordering::SeqCst);
+            state.pages = None;
+            let waiting = (state.held.take(), state.rekordbox.take());
+            if waiting.0.is_some() || waiting.1.is_some() {
+                gave_up(&mut state);
             }
             (waiting, running)
         };
@@ -953,14 +1109,16 @@ impl<H: Hardware + 'static> Core<H> {
         if !running {
             return true;
         }
+        self.wait_until(timeout, |state| {
+            !state.status.as_ref().is_some_and(|s| s.phase.is_running())
+        })
+    }
+
+    /// Wait up to `timeout` for `done` to hold of the state; whether it did.
+    fn wait_until(&self, timeout: std::time::Duration, done: impl Fn(&State<H>) -> bool) -> bool {
         let deadline = Instant::now() + timeout;
         loop {
-            let still = self
-                .state()
-                .status
-                .as_ref()
-                .is_some_and(|s| s.phase.is_running());
-            if !still {
+            if done(&self.state()) {
                 return true;
             }
             if Instant::now() >= deadline {
@@ -977,16 +1135,16 @@ impl<H: Hardware + 'static> Core<H> {
         let waiting = {
             let mut state = self.state();
             state.cancel.store(true, Ordering::SeqCst);
-            let waiting = state.held.take();
+            state.pages = None;
+            let waiting = (state.held.take(), state.rekordbox.take());
+            let waiting_plan = waiting.0.is_some() || waiting.1.is_some();
             tracing::info!(
-                waiting_plan = waiting.is_some(),
+                waiting_plan,
                 running = state.status.as_ref().is_some_and(|s| s.phase.is_running()),
                 "drive import: cancel asked"
             );
-            if waiting.is_some() {
-                if let Some(status) = state.status.as_mut() {
-                    status.phase = ImportPhase::Cancelled;
-                }
+            if waiting_plan {
+                gave_up(&mut state);
             }
             waiting
         };

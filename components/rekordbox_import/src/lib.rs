@@ -10,6 +10,9 @@
 //!
 //! - [`stick`]: reading a stick below its canonical root, and resolving its tracks by
 //!   file first, then by the metadata ladder.
+//! - [`host`]: what the CLI and the node do the same around the per-track [`job`]: identify a
+//!   stick file, follow it through the library's conversions, name it in the inbox, apply and
+//!   write playlists; the transport (an HTTP put, a local copy) is the host's.
 //! - `report`: the missing-tracks report (`--report`) and the shared views of the match
 //!   results.
 //! - `energy`: the merge of ratings into energy against the last exchanged [`Bases`];
@@ -19,6 +22,7 @@ mod apply;
 mod energy;
 mod enrich;
 mod grid;
+pub mod host;
 pub mod job;
 pub mod ladder;
 mod metadata;
@@ -32,8 +36,9 @@ pub mod test_support;
 pub mod words;
 
 pub use apply::{
-    apply_import, import_collection, match_tracks, no_progress, plan_resolved, playlist_lines,
-    with_metadata_matcher, Collection, ImportOptions, ImportRun, Phase, PlanOptions, Progress,
+    apply_import, import_collection, match_tracks, no_progress, plan_report, plan_resolved,
+    playlist_lines, with_metadata_matcher, Collection, ImportOptions, ImportRun, Phase,
+    PlanOptions, Progress,
 };
 pub use energy::{Bases, EnergyReport, EnergySync};
 pub use enrich::{apply_entity, EnrichReport};

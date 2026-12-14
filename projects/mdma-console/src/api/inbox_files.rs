@@ -8,7 +8,7 @@
 //!
 //! - `<rel>` is an `InboxPath` (400), with the name of an audio file (415);
 //! - `Content-Length` is required (411) and `X-Content-Sha256` is 64 lowercase hex digits (400);
-//! - a file over [`UPLOAD_MAX_BYTES`] is 413, one that would leave under [`FREE_RESERVE_BYTES`]
+//! - a file over [`UPLOAD_MAX_BYTES`] is 413, one that would leave under [`inbox_utils::FREE_RESERVE_BYTES`]
 //!   free on the music volume is 507; both before a byte is read;
 //! - a second PUT of a path while one is in flight is 409;
 //! - a body that gives no byte for [`UPLOAD_IDLE`] is 408, and gives back its claim and `.part`;
@@ -45,9 +45,6 @@ use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 
 pub use inbox_utils::{UPLOAD_ROUTE, UPLOAD_SHA256_HEADER as SHA256_HEADER};
-
-/// What must stay free on the music volume after the file is written.
-pub const FREE_RESERVE_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// How long a body may give no byte before the upload is given up (408): the claim is freed
 /// and the `.part` removed, so a client that vanished (wifi gone, laptop shut) holds nothing.
@@ -152,12 +149,12 @@ impl IntoResponse for PutRefusal {
 }
 
 /// Whether a file of `length` bytes may be written with `free` bytes free: it is at most `max`
-/// ([`UPLOAD_MAX_BYTES`]) and leaves at least [`FREE_RESERVE_BYTES`] free.
+/// ([`UPLOAD_MAX_BYTES`]) and leaves at least [`inbox_utils::FREE_RESERVE_BYTES`] free.
 pub fn check_limits(length: u64, free: u64, max: u64) -> Result<(), PutRefusal> {
     if length > max {
         return Err(PutRefusal::TooLarge { length, max });
     }
-    if free.saturating_sub(length) < FREE_RESERVE_BYTES {
+    if !inbox_utils::leaves_reserve(length, free) {
         return Err(PutRefusal::NoSpace { length, free });
     }
     Ok(())

@@ -71,6 +71,7 @@ Accepted, 2026-12-10 (Joakim).
   - **L0 is free** (stat of the file, the hash cache, the metadata ladder, pdb size within 1 KiB of a library blob). A FLAC's PcmHash is decoded only when L0 found a candidate (`wants_flac_pcm`). The plan's estimate (likely in library, to bring in with bytes) comes from L0 and the cache alone, counting tracks that name one file once.
   - **`copy_set`** needs `judged` in collection order (orphans are visited in the order given); a track the library has is never in it.
   - **Playlists:** a copied track resolves after the ingest and the playlist is written then; the plan words it as missing "not in library" (or "purged" for a restore) until then.
+- **Amended 2026-12-14 (S10): the node's copy keeps the inbox reserve.** The node's deliver applies ADR-046's free-space reserve (`inbox_utils::FREE_RESERVE_BYTES`, the rule the console's upload keeps) before each copy: a copy that would leave less is not started and is "out of space" (the job waits for room).
 - **Amended by ADR-063 (2026-12-11):** GridMethod User and Analysis become claimants; selectable grids are per claimant; rekordbox-wins is within the Rekordbox claimant and by tier.
 
 ## Context

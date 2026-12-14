@@ -21,7 +21,7 @@ use pioneer_import::{read_stick, ReadError, SourcePath, StickCollection, StickSo
 use rekordbox_import_report::{Buckets, SameFile, SkipKind, Skipped, Warning, WarningKind};
 use rekordbox_xml::RekordboxTrack;
 use stick_files::{StickFiles, StickPath};
-use track_matcher::{MatchConfidence, MatchResult};
+use track_matcher::{MatchConfidence, MatchResult, NoMatchReason};
 
 use crate::ladder::{classify, Bucket, L0Facts};
 use crate::report::track_ref;
@@ -199,8 +199,13 @@ pub fn resolve<'a>(
             // Reported as purged; copying the audio is the copy set's business (it brings it
             // back), not the matching's.
             Some(Bucket::Restore { .. }) => resolution.skipped.push((track, Skip::Purged)),
+            // A file that is broken (not on the stick, empty, unreadable) brings no facts: the
+            // job settles its track as broken, and the plan says the same. Nothing of the
+            // library is asked for it.
+            Some(Bucket::Broken(_)) => resolution
+                .results
+                .push((track, MatchResult::NoMatch(NoMatchReason::NoArtistOrTitle))),
             Some(Bucket::New { .. } | Bucket::SameTrack { .. } | Bucket::Ambiguous { .. })
-            | Some(Bucket::Broken(_))
             | None => {
                 let result = by_metadata(track);
                 if matches!(

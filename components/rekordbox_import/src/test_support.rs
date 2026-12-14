@@ -15,6 +15,8 @@ use rekordbox_xml::RekordboxTrack;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
+pub mod stick_rig;
+
 /// The content hash of the track named `c` (`sha256:` and 64 times `c`).
 pub fn hash(c: char) -> ContentHash {
     ContentHash::new(format!("sha256:{}", c.to_string().repeat(64)))
@@ -105,6 +107,8 @@ fn current_service(namespace: &str, facts: &[OpenMusicValue]) -> ServiceFactList
 /// `GetFacts` lists the history, retracted assertions included, as the real log does.
 pub struct FakeLibrary {
     pub backend: LibraryBackend,
+    /// Where the library answers: another connection to it is [`FakeLibrary::connect`].
+    address: String,
     requests: Arc<Mutex<Vec<LibraryRequest>>>,
     stored: Stored,
     history: History,
@@ -273,6 +277,16 @@ impl FakeLibrary {
                         LibraryResponse::PlaylistContent(content)
                     }
                 }
+                LibraryRequest::PlaylistList => {
+                    let mut names: Vec<String> = lists.lock().unwrap().keys().cloned().collect();
+                    names.sort();
+                    LibraryResponse::PlaylistNames(
+                        names
+                            .iter()
+                            .filter_map(|name| library_ipc_client::PlaylistName::new(name).ok())
+                            .collect(),
+                    )
+                }
                 LibraryRequest::PlaylistReplace { name, content } => {
                     lists
                         .lock()
@@ -288,6 +302,7 @@ impl FakeLibrary {
         });
         Self {
             backend: LibraryBackend::connect_direct(&address).expect("connect"),
+            address,
             requests,
             stored,
             history,
@@ -306,6 +321,11 @@ impl FakeLibrary {
         answer: impl FnMut(&LibraryRequest) -> Option<LibraryResponse> + Send + 'static,
     ) {
         *self.answer.lock().unwrap() = Some(Box::new(answer));
+    }
+
+    /// Where the library answers: a host that connects on a thread of its own dials it.
+    pub fn address(&self) -> &str {
+        &self.address
     }
 
     /// Every request the library was sent, in order.

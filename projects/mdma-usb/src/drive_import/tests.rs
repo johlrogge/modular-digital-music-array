@@ -783,7 +783,7 @@ fn unsupported_what(request: ImportRequest) -> String {
 }
 
 #[test]
-fn planning_a_rekordbox_stick_is_refused_as_unsupported_until_the_pipeline_exists() {
+fn planning_a_rekordbox_stick_is_refused_as_unsupported_without_a_library_for_it() {
     let what = unsupported_what(ImportRequest::PlanRekordbox {
         device: reference("sda1"),
     });
@@ -791,7 +791,7 @@ fn planning_a_rekordbox_stick_is_refused_as_unsupported_until_the_pipeline_exist
 }
 
 #[test]
-fn starting_a_rekordbox_import_is_refused_as_unsupported_until_the_pipeline_exists() {
+fn starting_a_rekordbox_import_is_refused_as_unsupported_without_a_library_for_it() {
     let what = unsupported_what(ImportRequest::StartRekordbox {
         device: reference("sda1"),
         plan_id: PlanId::new(1),
@@ -801,14 +801,18 @@ fn starting_a_rekordbox_import_is_refused_as_unsupported_until_the_pipeline_exis
 }
 
 #[test]
-fn paging_a_rekordbox_plan_is_refused_as_unsupported_until_the_pipeline_exists() {
-    let what = unsupported_what(ImportRequest::PlanPage {
-        plan_id: PlanId::new(1),
-        section: usb_protocol::PlanSection::Playlists,
-        offset: 0,
-        limit: 10,
-    });
-    assert_eq!(what, "page a rekordbox plan");
+fn paging_with_no_plan_made_is_refused_as_no_plan() {
+    let rig = rig();
+    assert_eq!(
+        refusal(rig.ask(ImportRequest::PlanPage {
+            plan_id: PlanId::new(1),
+            section: usb_protocol::PlanSection::Playlists,
+            offset: 0,
+            limit: 10,
+        })),
+        ImportRefusal::NoPlan
+    );
+    assert_eq!(rig.log(), Vec::<String>::new(), "nothing was mounted");
 }
 
 #[test]
