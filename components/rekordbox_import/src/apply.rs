@@ -25,7 +25,7 @@ use track_matcher::{CandidateTrack, MatchResult};
 /// entry that does not resolve is a `# missing:` comment at its position (ADR-057 amendment
 /// 2026-12-11). Nothing is dropped silently, and a later run that brings the track in replaces
 /// the playlist without the comment.
-fn playlist_lines(
+pub fn playlist_lines(
     library: &mdma_client::LibraryBackend,
     entries: &[report::Entry],
     origin: &Origin,

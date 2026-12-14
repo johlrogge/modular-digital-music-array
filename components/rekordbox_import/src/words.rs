@@ -781,6 +781,20 @@ fn enrichment(
     }
 }
 
+/// The status line of a retry of the stick import's job: `T1: retrying (attempt 2: connection
+/// reset)`. `subject` is the track's name or the playlist's.
+pub fn retrying(subject: &str, attempt: u32, cause: &crate::job::RetryCause) -> String {
+    use crate::job::RetryCause;
+    let cause = match cause {
+        RetryCause::Io(error) => error.clone(),
+        RetryCause::HashMismatch { read, of } => {
+            format!("hash mismatch, read {read} of {of}")
+        }
+        RetryCause::Conversion(error) => format!("converting: {error}"),
+    };
+    format!("{subject}: retrying (attempt {attempt}: {cause})")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
