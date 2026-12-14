@@ -16,6 +16,13 @@ concurrency:
 
 jobs:
   build-macos:
+    # Release binaries are built on v* tag runs only: that run publishes the
+    # release, and a master/develop build was never used. Hosted macOS arm64
+    # runners are scarce: jobs sat unassigned and GitHub cancelled them after
+    # ~15 min ("not acquired by Runner of type hosted"), failing develop runs
+    # and the v0.61.0 tag run. Trade-off: macOS-only compile breakage shows up
+    # first on the tag run (re-run the job after the fix, or tag a patch).
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: macos-latest
     steps:
     - uses: actions/checkout@v4
@@ -49,8 +56,6 @@ jobs:
         done
 
     - name: Package release tarball (macOS arm64)
-      # Built on every run so branch builds exercise it; only attached to a
-      # release on tag pushes (see the `release` job).
       run: |
         # install_name_tool only fixes libiconv; any other /nix dylib would
         # make the binary fail on a plain Mac, so refuse to ship it.
@@ -126,13 +131,17 @@ jobs:
         docker run --rm -v "$PWD/target/x86_64-unknown-linux-gnu/release:/w:ro" \
           debian:11-slim sh -c '/w/mdma --version && /w/mdma-tui --help >/dev/null'
 
+    # The portable build and its checks above run on every push; the release
+    # tarball is packaged and uploaded on v* tag runs only (see `release`).
     - name: Package release tarball (linux x86_64)
+      if: startsWith(github.ref, 'refs/tags/v')
       run: |
         mkdir -p dist
         tar -C target/x86_64-unknown-linux-gnu/release -czf dist/mdma-linux-x86_64.tar.gz mdma mdma-tui
         tar -tzf dist/mdma-linux-x86_64.tar.gz
 
     - uses: actions/upload-artifact@v4
+      if: startsWith(github.ref, 'refs/tags/v')
       with:
         name: release-linux-x86_64
         path: dist/mdma-linux-x86_64.tar.gz
@@ -233,9 +242,6 @@ jobs:
         key: cargo-aarch64-${{ hashFiles('**/Cargo.lock') }}
         restore-keys: cargo-aarch64-
 
-    - name: Build mdma binary for BDD tests
-      run: devenv shell -- cargo polylith cargo --profile dev build --bin mdma
-
     - name: Test baseline
       # Replaces the former "Unit tests" and "Console JS tests" steps: the check
       # runs the whole Rust suite (a failing test fails it), re-measures coverage
@@ -243,6 +249,10 @@ jobs:
       # from quality/test-baseline.json. The script excludes the laptop-only GUI
       # crates (dj-workspace, bevy-app; EXCLUDED_CRATES), whose Vulkan/Wayland/libudev
       # deps are absent from the CI shell (see devenv.nix isCI gate).
+      # The Rust suite includes the cucumber (acceptance) tests (mdma-bdd), run
+      # against the instrumented `mdma`; a failed scenario is printed with its
+      # failed step. No separate debug build or second cucumber run is needed.
+      timeout-minutes: 60
       run: devenv shell -- just test-baseline-check
 
     - name: File-backed fact store tests
@@ -264,10 +274,6 @@ jobs:
         name: test-baseline-measured
         path: target/test-baseline-measured.json
         if-no-files-found: warn
-
-    - name: BDD integration tests
-      timeout-minutes: 30
-      run: devenv shell -- just bdd
 
   build-and-publish:
     runs-on: ubuntu-latest

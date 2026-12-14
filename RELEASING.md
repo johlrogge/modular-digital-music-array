@@ -138,7 +138,10 @@ The `v*` tag push starts its own workflow run, which builds the CLI tarballs
 (macOS arm64, portable Linux x86_64), writes `SHA256SUMS`, and creates or updates the
 GitHub release for the tag (`gh release`, `GITHUB_TOKEN`). Check that the release has
 `mdma-macos-arm64.tar.gz`, `mdma-linux-x86_64.tar.gz` and `SHA256SUMS`. If the job
-fails, re-run it; assets are uploaded with `--clobber`. `scripts/install-mdma.sh`
+fails, re-run it; assets are uploaded with `--clobber`. The macOS build runs only on
+tag runs, so a macOS-only compile error first shows up here. Hosted macOS runners are
+scarce: if `build-macos` is cancelled with "not acquired by Runner of type hosted",
+re-run the failed jobs. `scripts/install-mdma.sh`
 installs from the latest release. A tag containing `-` (for example `v0.39.0-rc.1`)
 is published as a prerelease. On a tag run CI also checks that `mdma --version`
 equals `Version: <tag without v>`.
