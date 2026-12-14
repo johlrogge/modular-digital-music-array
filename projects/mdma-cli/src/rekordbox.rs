@@ -8,7 +8,8 @@ use crate::rekordbox_stick::{self, ImportPath, ImportSource, RunWith, StickHost}
 use crate::stdin::{require_stdin_hashes_or_usage, resolve_tracks_or_abort};
 use crate::transfer::{
     build_http_client, download_tracks, existing_location_set, export_dest_path_checked,
-    export_extension, path_cost, DownloadOutcome, ExportFormat, MAX_LOCATION_URI_BYTES,
+    export_extension, lossy_to_pcm_warnings, path_cost, resolve_export_format, DownloadOutcome,
+    ExportFormat, ExportFormats, MAX_LOCATION_URI_BYTES,
 };
 use crate::upload_plan::require_known_files;
 use crate::upload_send::HttpPutter;
@@ -59,8 +60,8 @@ pub(crate) struct ExportUnanalysed(pub bool);
 /// Export at most SIZE of audio (e.g. 500M, 20G; decimal units), counted as the size of
 /// the files in the library, in the order of the playlists or stdin (alone: oldest added
 /// first). The first track that would pass SIZE ends the selection; what is left is
-/// reported, for a later run. Tracks already on disk count too. With --format aiff or
-/// wav the files come out larger than the sizes counted. Playlists are not written when
+/// reported, for a later run. Tracks already on disk count too. With a conversion to
+/// aiff or wav the files come out larger than the sizes counted. Playlists are not written when
 /// the selection was cut.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Arg)]
 #[arg(long = "max-size", metavar = "SIZE")]
@@ -287,7 +288,7 @@ pub(crate) struct ReplaceXml(pub bool);
 pub(crate) struct RekordboxExportArgs {
     /// Directory to write to (created if it doesn't exist; default: ~/Music/mdma_rekordbox)
     pub(crate) output: OutputDir,
-    pub(crate) format: Option<ExportFormat>,
+    pub(crate) formats: ExportFormats,
     pub(crate) replace: ReplaceXml,
     pub(crate) max_size: MaxSize,
     pub(crate) selection: ExportSelection,
@@ -809,6 +810,7 @@ fn cap_report(cap: Option<ByteSize>, taken: &Size, left: &Size) -> Option<String
 ///
 /// ```sh
 /// mdma rekordbox export --playlist my-set
+/// mdma rekordbox export --playlist my-set --lossless-format aiff
 /// mdma rekordbox export --unanalysed --max-size 20G
 /// mdma rekordbox export --unanalysed --playlist my-set
 /// mdma search --artist CBL | mdma rekordbox export -
@@ -817,7 +819,7 @@ fn cap_report(cap: Option<ByteSize>, taken: &Size, left: &Size) -> Option<String
 pub(crate) fn export(args: RekordboxExportArgs, ctx: &Ctx) -> Result<()> {
     let RekordboxExportArgs {
         output: OutputDir(output),
-        format,
+        formats,
         replace: ReplaceXml(replace),
         max_size: MaxSize(max_size),
         selection,
@@ -864,8 +866,8 @@ pub(crate) fn export(args: RekordboxExportArgs, ctx: &Ctx) -> Result<()> {
         .canonicalize()
         .unwrap_or_else(|_| output.to_path_buf());
 
-    // Resolve format: only --format (no lossless/lossy split for rekordbox export)
-    let format_owned = format.unwrap_or(ExportFormat::Original);
+    // The format of each track: --format for all, or per source category.
+    let format_of = |track: &TrackInfo| resolve_export_format(track.blob_path.as_deref(), &formats);
 
     // Load existing XML for incremental sync (skip when --replace). Loaded
     // before planning destinations: its entries keep their paths even when
@@ -898,7 +900,7 @@ pub(crate) fn export(args: RekordboxExportArgs, ctx: &Ctx) -> Result<()> {
     let desired: Vec<(TrackInfo, std::path::PathBuf, String)> = tracks
         .into_iter()
         .map(|track| {
-            let ext = export_extension(&format_owned, &track);
+            let ext = export_extension(&format_of(&track), &track);
             let (raw_dest, fits) =
                 export_dest_path_checked(&output_canon, &track, &ext, &existing_locations);
             too_long_count += usize::from(!fits);
@@ -983,6 +985,10 @@ pub(crate) fn export(args: RekordboxExportArgs, ctx: &Ctx) -> Result<()> {
         .map(|(track, _, _)| track.clone())
         .collect();
 
+    for warning in lossy_to_pcm_warnings(&download_tracks_only, format_of) {
+        eprintln!("warning: {warning}");
+    }
+
     let new_count = plan.to_download.len();
     let unchanged_count = plan.to_skip.len();
 
@@ -996,7 +1002,7 @@ pub(crate) fn export(args: RekordboxExportArgs, ctx: &Ctx) -> Result<()> {
         &node,
         &download_tracks_only,
         &http,
-        |_track| format_owned,
+        format_of,
         |track, _ext| planned_dest[track.content_hash.as_str()].clone(),
     );
 
@@ -1047,7 +1053,7 @@ pub(crate) fn export(args: RekordboxExportArgs, ctx: &Ctx) -> Result<()> {
 
         if let Some((actual_dest, actual_ext, size)) = resolved {
             exported.push((track.content_hash.clone(), Stars::from_energy(track.energy)));
-            let audio = ExportedAudio::of_export(&format_owned, &actual_dest, track);
+            let audio = ExportedAudio::of_export(&format_of(track), &actual_dest, track);
             refreshed.push(build_rekordbox_track(
                 track,
                 &actual_dest,
@@ -1701,15 +1707,101 @@ mod tests {
         let names: Vec<&str> = playlists.iter().map(|p| p.0.as_str()).collect();
         assert_eq!(names, ["set-1", "set_2"]);
         assert_eq!(args.output.0, Some(std::path::PathBuf::from("/tmp/out")));
-        assert_eq!(args.format, Some(super::ExportFormat::Wav));
+        assert_eq!(
+            args.formats,
+            super::ExportFormats::All(super::ExportFormat::Wav)
+        );
         assert!(args.replace.0);
 
         let none = run_arg::<super::RekordboxExportArgs>(&["-"]).unwrap();
         assert_eq!(none.selection, stdin(super::AnalysisFilter::All));
         assert_eq!(none.max_size.0, None);
         assert_eq!(none.output.0, None);
-        assert_eq!(none.format, None);
+        assert_eq!(
+            none.formats,
+            super::ExportFormats::PerCategory {
+                lossless: None,
+                lossy: None
+            }
+        );
         assert!(!none.replace.0);
+    }
+
+    #[test]
+    fn export_args_parser_takes_per_category_formats_and_refuses_mixing() {
+        use super::{ExportFormat, ExportFormats};
+        let args =
+            run_arg::<super::RekordboxExportArgs>(&["--lossless-format", "aiff", "-"]).unwrap();
+        assert_eq!(
+            args.formats,
+            ExportFormats::PerCategory {
+                lossless: Some(ExportFormat::Aiff),
+                lossy: None
+            }
+        );
+        let args = run_arg::<super::RekordboxExportArgs>(&[
+            "--lossless-format",
+            "wav",
+            "--lossy-format",
+            "aiff",
+            "-",
+        ])
+        .unwrap();
+        assert_eq!(
+            args.formats,
+            ExportFormats::PerCategory {
+                lossless: Some(ExportFormat::Wav),
+                lossy: Some(ExportFormat::Aiff)
+            }
+        );
+        let err = run_arg::<super::RekordboxExportArgs>(&[
+            "--format",
+            "aiff",
+            "--lossy-format",
+            "wav",
+            "-",
+        ])
+        .unwrap_err();
+        assert!(err.contains("cannot be combined"), "{err}");
+    }
+
+    fn track_of(blob: &str) -> super::TrackInfo {
+        super::TrackInfo {
+            title: Some("Song".into()),
+            blob_path: Some(blob.into()),
+            ..crate::test_support::track("aaaa1111")
+        }
+    }
+
+    #[test]
+    fn lossless_format_converts_flac_and_leaves_mp3_alone() {
+        use super::{resolve_export_format, ExportFormat, ExportFormats};
+        let formats = ExportFormats::PerCategory {
+            lossless: Some(ExportFormat::Aiff),
+            lossy: None,
+        };
+        let flac = track_of("ab/x.flac");
+        let mp3 = track_of("ab/y.mp3");
+        let f = resolve_export_format(flac.blob_path.as_deref(), &formats);
+        let m = resolve_export_format(mp3.blob_path.as_deref(), &formats);
+        assert_eq!(f, ExportFormat::Aiff);
+        assert_eq!(m, ExportFormat::Original);
+        assert_eq!(crate::transfer::lossy_to_pcm_warning(&flac, f), None);
+        assert_eq!(crate::transfer::lossy_to_pcm_warning(&mp3, m), None);
+    }
+
+    #[test]
+    fn format_for_all_converts_mp3_and_warns() {
+        use super::{resolve_export_format, ExportFormat, ExportFormats};
+        let formats = ExportFormats::All(ExportFormat::Aiff);
+        let mp3 = track_of("ab/y.mp3");
+        let format = resolve_export_format(mp3.blob_path.as_deref(), &formats);
+        assert_eq!(format, ExportFormat::Aiff);
+        let warning = crate::transfer::lossy_to_pcm_warning(&mp3, format).unwrap();
+        assert!(warning.contains("lossy Song (MP3) to AIFF"), "{warning}");
+        assert!(warning.contains("--lossless-format"), "{warning}");
+        let flac = track_of("ab/x.flac");
+        assert_eq!(crate::transfer::lossy_to_pcm_warning(&flac, format), None);
     }
 
     #[test]
