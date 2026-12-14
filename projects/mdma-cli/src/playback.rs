@@ -192,6 +192,34 @@ pub(crate) fn set_output(name: OutputNameArg, ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
+/// Mute the node: it plays on, its clock and plays unchanged, with no sound
+#[hicli::command]
+pub(crate) fn mute(ctx: &Ctx) -> Result<()> {
+    set_mute(true, ctx)
+}
+
+/// Unmute the node
+#[hicli::command]
+pub(crate) fn unmute(ctx: &Ctx) -> Result<()> {
+    set_mute(false, ctx)
+}
+
+fn set_mute(muted: bool, ctx: &Ctx) -> Result<()> {
+    let playback = ctx.node().playback()?;
+    let now = playback.set_mute(muted).map_err(display_error)?;
+    println!("{}", mute_line(now));
+    Ok(())
+}
+
+/// What `mute` and `unmute` say the node now is.
+fn mute_line(muted: bool) -> &'static str {
+    if muted {
+        "Muted: the node plays on with no sound"
+    } else {
+        "Unmuted"
+    }
+}
+
 /// Show the currently selected audio output
 #[hicli::command]
 pub(crate) fn get_output(ctx: &Ctx) -> Result<()> {
@@ -220,7 +248,7 @@ fn describe_stream(cfg: &AudioOutputConfig) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{describe_stream, OutputNameArg};
+    use super::{describe_stream, mute_line, OutputNameArg};
     use crate::test_support::run_arg;
     use mdma_client::{AudioOutputConfig, RateConversion};
 
@@ -231,6 +259,12 @@ mod tests {
             channels: None,
             conversion,
         }
+    }
+
+    #[test]
+    fn mute_says_the_node_plays_on() {
+        assert_eq!(mute_line(true), "Muted: the node plays on with no sound");
+        assert_eq!(mute_line(false), "Unmuted");
     }
 
     #[test]

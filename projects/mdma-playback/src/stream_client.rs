@@ -8,6 +8,10 @@ use stream_source_protocol::{
 
 use crate::error::ServerError;
 
+/// A `Loaded` answer: what is audible, the output's health and whether it is
+/// muted.
+pub type LoadedReport = (Option<StreamTrackInfo>, Option<OutputHealth>, Option<bool>);
+
 /// How long a command may wait to be sent: to find a connection to the source.
 /// Short, so a dead socket is replaced and the command retried once quickly.
 const SEND_TIMEOUT: Duration = Duration::from_secs(1);
@@ -101,15 +105,27 @@ impl StreamClient {
     }
 
     pub fn loaded(&self) -> Result<Option<StreamTrackInfo>, ServerError> {
-        self.loaded_with_output().map(|(info, _)| info)
+        self.loaded_with_output().map(|(info, _, _)| info)
     }
 
-    /// `Loaded` with the source's output health (`None` from an old source).
-    pub fn loaded_with_output(
-        &self,
-    ) -> Result<(Option<StreamTrackInfo>, Option<OutputHealth>), ServerError> {
+    /// `Loaded` with the source's output health and mute (each `None` from a
+    /// source too old to report it).
+    pub fn loaded_with_output(&self) -> Result<LoadedReport, ServerError> {
         match self.send(&StreamCommand::Loaded)? {
-            StreamResponse::Loaded { info, output } => Ok((info, output)),
+            StreamResponse::Loaded {
+                info,
+                output,
+                muted,
+            } => Ok((info, output, muted)),
+            StreamResponse::Error { message } => Err(ServerError::stream(message)),
+            other => Err(ServerError::stream(format!("unexpected: {other:?}"))),
+        }
+    }
+
+    /// Mute or unmute the source's output (ADR-064).
+    pub fn set_mute(&self, muted: bool) -> Result<(), ServerError> {
+        match self.send(&StreamCommand::SetMute { muted })? {
+            StreamResponse::Ok => Ok(()),
             StreamResponse::Error { message } => Err(ServerError::stream(message)),
             other => Err(ServerError::stream(format!("unexpected: {other:?}"))),
         }
@@ -171,6 +187,7 @@ mod tests {
                 let reply = StreamResponse::Loaded {
                     info: None,
                     output: None,
+                    muted: None,
                 };
                 let reply = serde_json::to_vec(&reply).unwrap();
                 while served.recv().is_ok() {

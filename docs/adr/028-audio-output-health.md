@@ -35,7 +35,7 @@ Related: ADR-017 (§2.5 audio-output commands are exempt from naming a deck; §4
 - `OutputHealth { Absent, Starting, Running, Stalled }` (snake_case on the wire) lives in `playback_primitives`.
 - It travels on `StreamResponse::Loaded { info, output }` (`output` is optional; `None` means an older source), on `PlaybackEvent::OutputChanged { health }` (topic `playback/output`, published by `mdma-playback` only on change), and on `Command::GetOutputStatus` -> `ResponseData::OutputStatus(Option<OutputHealth>)`, answered from `mdma-playback`'s cache.
 - Playback stays `Playing`. There is no automatic pause: when the DAC returns, callbacks resume and play continues from the frozen position.
-- Old decoders skip unknown event variants.
+- Old decoders skip unknown event variants. (Half true until ADR-064 S1: a decoder failed on an unknown variant and the subscribers carried on past the error. Since then `PlaybackEvent` has a `#[serde(other)] Unknown` variant that consumers ignore.)
 - `mdma-playback` polls the source at 1 s while Idle as well as while Playing or Paused, because the output keeps running when nothing plays. Without this the cache would keep the last session's `Running` after the DAC is pulled.
 - The cache is never cleared by a source that stops reporting health; the last known value stays until replaced.
 

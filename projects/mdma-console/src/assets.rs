@@ -388,8 +388,9 @@ mod tests {
     const CSS_BUDGET_GZ: usize = 15 * 1024;
     // Raised deliberately (89 to 92 KiB) for Step 1b of the console test-debt plan (ADR-040): errors.js and
     // poll.js each pay their own gzip and import cost. Raised again, 92 to 184 KiB, on Joakim's decision
-    // (2026-12-01, "double the JS budget") to make room for the recordings and devices views.
-    const JS_BUDGET_GZ: usize = 184 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
+    // (2026-12-01, "double the JS budget") to make room for the recordings and devices views. Raised
+    // 184 to 185 KiB (measured 188642 B) for mute on the node (ADR-064 S1) on top of listen-along.
+    const JS_BUDGET_GZ: usize = 185 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
 
     fn header_of(res: &Response, name: header::HeaderName) -> &str {
         res.headers()

@@ -232,6 +232,11 @@ impl MediaClient {
         })
     }
 
+    /// Mute or unmute the node (ADR-064); answers the mute the node now has.
+    pub fn set_mute(&self, muted: bool) -> Result<bool, ClientError> {
+        self.send_command_with_response(Command::SetMute { muted }, muted_of)
+    }
+
     pub fn get_audio_output(&self) -> Result<AudioOutputConfig, ClientError> {
         self.send_command_with_response(Command::GetAudioOutput, |data| {
             if let ResponseData::AudioOutput(cfg) = data {
@@ -278,5 +283,14 @@ pub fn answer<T>(
         Response::Ok { data: None } => {
             Err(ClientError::Service("Missing response data".to_string()))
         }
+    }
+}
+
+/// The mute a `Muted` answer reports; anything else (or a node that has not
+/// reported one) is no answer.
+pub fn muted_of(data: ResponseData) -> Option<bool> {
+    match data {
+        ResponseData::Muted(muted) => muted,
+        _ => None,
     }
 }

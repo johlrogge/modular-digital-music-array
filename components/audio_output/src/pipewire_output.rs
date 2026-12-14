@@ -322,6 +322,12 @@ pub struct OutputShared {
     pub consumed_total: Arc<AtomicU64>,
     /// Linear gain as `f32::to_bits`. Applied in the callback with a ramp.
     pub gain: Arc<AtomicU32>,
+    /// While set the callback renders silence in place of what it pops: the
+    /// gain goes to 0 (ramped over one callback, then exact zeros). Samples
+    /// are still consumed, so the position, heartbeat and drain tracking run
+    /// on unchanged. Node-wide: it survives track changes and output
+    /// re-creation.
+    pub muted: Arc<AtomicBool>,
     /// Heartbeat: how many times the RT callback has run (paused or not,
     /// starved or not). The engine's liveness signal for the output; see
     /// [`render`].
@@ -329,28 +335,36 @@ pub struct OutputShared {
 }
 
 impl OutputShared {
-    /// Fresh shared state around `paused`: zero consumed, unity gain.
+    /// Fresh shared state around `paused`: zero consumed, unity gain, not
+    /// muted.
     pub fn new(paused: Arc<AtomicBool>) -> Self {
         Self {
             paused,
             consumed_total: Arc::new(AtomicU64::new(0)),
             gain: Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            muted: Arc::new(AtomicBool::new(false)),
             callbacks: Arc::new(AtomicU64::new(0)),
         }
     }
 }
 
 /// Multiply interleaved `samples` by a gain ramping linearly per frame from
-/// `from` to `to` (last frame lands exactly on `to`). Both 1.0 => untouched.
+/// `from` to `to` (last frame lands exactly on `to`). Both 1.0 => untouched;
+/// both 0.0 => exact zeros (never `-0.0`).
 fn apply_gain(samples: &mut [f32], from: f32, to: f32) {
     if from == 1.0 && to == 1.0 {
+        return;
+    }
+    if from == 0.0 && to == 0.0 {
+        samples.fill(0.0);
         return;
     }
     let ch = DEFAULT_CHANNELS as usize;
     let frames = samples.len().div_ceil(ch);
     if from == to {
         for s in samples.iter_mut() {
-            *s *= to;
+            // `+ 0.0` turns a `-0.0` into `+0.0` and leaves every other value as it is.
+            *s = *s * to + 0.0;
         }
         return;
     }
@@ -362,8 +376,25 @@ fn apply_gain(samples: &mut [f32], from: f32, to: f32) {
             from + step * (i + 1) as f32
         };
         for s in frame {
-            *s *= g;
+            // A ramp to 0 ends on exact zeros (`+0.0`, never `-0.0`).
+            *s = *s * g + 0.0;
         }
+    }
+}
+
+/// The gain the ramp of a new output's first callback starts from: where it
+/// heads already, so an output created while muted is silent from its first
+/// callback and one created unmuted starts at the volume.
+pub fn initial_gain(shared: &OutputShared) -> f32 {
+    effective_gain(shared)
+}
+
+/// The gain the callback heads for: 0 while muted, the volume otherwise.
+pub fn effective_gain(shared: &OutputShared) -> f32 {
+    if shared.muted.load(Ordering::Acquire) {
+        0.0
+    } else {
+        f32::from_bits(shared.gain.load(Ordering::Acquire))
     }
 }
 
@@ -406,7 +437,8 @@ pub enum Rendered {
 /// samples the mixer already produced, so they must count as consumed. Paused
 /// renders add nothing.
 ///
-/// `shared.gain` (linear, f32 bits) is applied to the popped samples. The gain
+/// `shared.gain` (linear, f32 bits), or 0 while `shared.muted` is set, is
+/// applied to the popped samples. The gain
 /// ramps linearly per frame from `*prev_gain` (the gain used by the previous
 /// callback) to the current value, ending exactly on it, and `*prev_gain` is
 /// updated. A gain of exactly 1.0 (both ends) is a bit-exact passthrough.
@@ -427,6 +459,10 @@ pub fn render(
     }
     if shared.paused.load(Ordering::Acquire) {
         out.fill(0.0);
+        // Paused renders nothing, so nothing is left to ramp: a mute or a
+        // volume change made while paused holds from the first sample after
+        // the resume.
+        *prev_gain = effective_gain(shared);
         return Rendered::Paused;
     }
     let samples = consumer.pop_slice(out);
@@ -435,7 +471,7 @@ pub fn render(
             .consumed_total
             .fetch_add(samples as u64, Ordering::Release);
     }
-    let target = f32::from_bits(shared.gain.load(Ordering::Acquire));
+    let target = effective_gain(shared);
     apply_gain(&mut out[..samples], *prev_gain, target);
     *prev_gain = target;
     let underrun_warn = monitor.record(samples, out.len());
@@ -547,7 +583,7 @@ impl PipewireOutput {
             let user_data = UserData {
                 home,
                 monitor: monitor_for_cb,
-                prev_gain: f32::from_bits(shared.gain.load(Ordering::Acquire)),
+                prev_gain: initial_gain(&shared),
                 shared,
                 scratch: vec![0.0f32; scratch_frames(sample_rate) * DEFAULT_CHANNELS as usize],
                 rt_events: rt_events_for_cb,
@@ -1142,6 +1178,128 @@ mod tests {
     }
 
     #[test]
+    fn muting_ramps_down_over_one_callback_then_renders_exact_zeros() {
+        let m = PlayoutMonitor::new();
+        let (mut p, mut c) = HeapRb::<f32>::new(64).split();
+        for _ in 0..24 {
+            p.push(-0.5).unwrap();
+        }
+        let s = shared();
+        let mut prev = 1.0;
+        let mut out = [9.0f32; 8];
+        super::render(&mut c, &mut out, &m, &s, &mut prev);
+        assert_eq!(out, [-0.5; 8], "unmuted: untouched");
+
+        s.muted.store(true, Ordering::Release);
+        super::render(&mut c, &mut out, &m, &s, &mut prev);
+        assert!(out[0] < -0.3, "ramping down: {out:?}");
+        assert_eq!(
+            out[6..].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            [0, 0],
+            "the ramp ends on +0.0: {out:?}"
+        );
+        super::render(&mut c, &mut out, &m, &s, &mut prev);
+        assert!(
+            out.iter().all(|v| v.to_bits() == 0),
+            "exact zeros, not -0.0: {out:?}"
+        );
+        assert_eq!(
+            s.consumed_total.load(Ordering::Acquire),
+            24,
+            "still consumed"
+        );
+        assert_eq!(s.callbacks.load(Ordering::Acquire), 3, "still beating");
+        assert_eq!(
+            f32::from_bits(s.gain.load(Ordering::Acquire)),
+            1.0,
+            "the volume is kept"
+        );
+    }
+
+    #[test]
+    fn unmuting_ramps_back_up_to_the_volume() {
+        let m = PlayoutMonitor::new();
+        let (mut p, mut c) = HeapRb::<f32>::new(64).split();
+        for _ in 0..16 {
+            p.push(1.0).unwrap();
+        }
+        let s = shared();
+        s.muted.store(true, Ordering::Release);
+        let mut prev = 0.0;
+        let mut out = [0.0f32; 8];
+        s.muted.store(false, Ordering::Release);
+        super::render(&mut c, &mut out, &m, &s, &mut prev);
+        assert!(out[0] < 0.3 && out[7] == 1.0, "ramped up: {out:?}");
+        super::render(&mut c, &mut out, &m, &s, &mut prev);
+        assert_eq!(out, [1.0; 8], "bit-exact again");
+    }
+
+    #[test]
+    fn an_output_created_while_muted_is_silent_from_its_first_callback() {
+        let m = PlayoutMonitor::new();
+        let (mut p, mut c) = HeapRb::<f32>::new(64).split();
+        for _ in 0..8 {
+            p.push(-0.5).unwrap();
+        }
+        let s = shared();
+        s.muted.store(true, Ordering::Release);
+        let mut prev = initial_gain(&s);
+        assert_eq!(prev, 0.0);
+        let mut out = [9.0f32; 8];
+        super::render(&mut c, &mut out, &m, &s, &mut prev);
+        assert!(out.iter().all(|v| v.to_bits() == 0), "{out:?}");
+    }
+
+    #[test]
+    fn an_output_created_unmuted_starts_at_the_volume() {
+        let s = shared();
+        s.gain.store(0.5f32.to_bits(), Ordering::Release);
+        assert_eq!(initial_gain(&s), 0.5);
+    }
+
+    #[test]
+    fn pause_then_mute_then_resume_renders_only_zeros() {
+        let m = PlayoutMonitor::new();
+        let (mut p, mut c) = HeapRb::<f32>::new(64).split();
+        for _ in 0..16 {
+            p.push(-0.5).unwrap();
+        }
+        let s = shared();
+        let mut prev = 1.0;
+        let mut out = [9.0f32; 8];
+        s.paused.store(true, Ordering::Release);
+        super::render(&mut c, &mut out, &m, &s, &mut prev);
+        s.muted.store(true, Ordering::Release);
+        super::render(&mut c, &mut out, &m, &s, &mut prev);
+        s.paused.store(false, Ordering::Release);
+        for _ in 0..2 {
+            out = [9.0; 8];
+            super::render(&mut c, &mut out, &m, &s, &mut prev);
+            assert!(out.iter().all(|v| v.to_bits() == 0), "{out:?}");
+        }
+        assert_eq!(s.consumed_total.load(Ordering::Acquire), 16);
+    }
+
+    #[test]
+    fn a_ramp_between_volumes_keeps_samples_as_they_are_but_signed_zeros() {
+        let mut samples = [-0.0f32, 0.25, -0.25, 0.0];
+        apply_gain(&mut samples, 0.5, 0.5);
+        assert_eq!(
+            samples.map(f32::to_bits),
+            [0, 0.125f32.to_bits(), (-0.125f32).to_bits(), 0]
+        );
+    }
+
+    #[test]
+    fn effective_gain_is_zero_while_muted_and_the_volume_otherwise() {
+        let s = shared();
+        s.gain.store(0.5f32.to_bits(), Ordering::Release);
+        assert_eq!(effective_gain(&s), 0.5);
+        s.muted.store(true, Ordering::Release);
+        assert_eq!(effective_gain(&s), 0.0);
+    }
+
+    #[test]
     fn frames_to_fill_uses_requested_when_nonzero_and_clamps() {
         assert_eq!(frames_to_fill(256, 1024), 256);
         assert_eq!(frames_to_fill(4096, 1024), 1024);
@@ -1584,6 +1742,7 @@ mod tests {
         assert_eq!(s.consumed_total.load(Ordering::Acquire), 0);
         assert_eq!(f32::from_bits(s.gain.load(Ordering::Acquire)), 1.0);
         assert_eq!(s.callbacks.load(Ordering::Acquire), 0);
+        assert!(!s.muted.load(Ordering::Acquire));
     }
 
     #[test]

@@ -209,6 +209,7 @@ impl Server {
             StreamCommand::ListOutputs => self.handle_list_outputs(),
             StreamCommand::SetOutput { device_name } => self.handle_set_output(device_name),
             StreamCommand::GetOutput => self.handle_get_output(),
+            StreamCommand::SetMute { muted } => self.handle_set_mute(muted),
             StreamCommand::Ping => StreamResponse::Pong,
         }
     }
@@ -415,6 +416,17 @@ impl Server {
                 status.duration_ms,
             ),
             output: Some(status.output),
+            muted: Some(status.muted),
+        }
+    }
+
+    /// Mute or unmute: the engine renders silence and plays on (ADR-064).
+    fn handle_set_mute(&mut self, muted: bool) -> StreamResponse {
+        match self.engine.set_muted(muted) {
+            Ok(_) => StreamResponse::Ok,
+            Err(e) => StreamResponse::Error {
+                message: e.to_string(),
+            },
         }
     }
 
@@ -770,6 +782,27 @@ mod tests {
             StreamResponse::Output { config } => config,
             other => panic!("expected Output, got {other:?}"),
         }
+    }
+
+    /// Mute goes to the engine, and `Loaded` reports it next to the health.
+    #[tokio::test]
+    async fn set_mute_mutes_the_engine_and_loaded_reports_it() {
+        let mut server = make_server();
+        let StreamResponse::Loaded { muted, .. } = server.handle_loaded() else {
+            panic!("a Loaded answer");
+        };
+        assert_eq!(muted, Some(false));
+
+        let response = server
+            .handle_command(StreamCommand::SetMute { muted: true })
+            .await;
+
+        assert!(matches!(response, StreamResponse::Ok), "{response:?}");
+        assert!(server.engine.is_muted());
+        let StreamResponse::Loaded { muted, .. } = server.handle_loaded() else {
+            panic!("a Loaded answer");
+        };
+        assert_eq!(muted, Some(true));
     }
 
     /// The stream rate in the output config is the rate the stream runs at

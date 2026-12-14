@@ -269,6 +269,9 @@ pub struct EngineStatus {
     /// The rate the output stream was opened at, `None` while there is no
     /// output.
     pub output_rate: Option<u32>,
+    /// The output renders silence (ADR-064); independent of transport and
+    /// health: the track plays on and the position advances.
+    pub muted: bool,
     /// How the audible track's source reaches the stream; `None` if nothing
     /// is loaded.
     pub conversion: Option<Conversion>,
@@ -495,7 +498,11 @@ impl PlaybackEngine {
             lookup,
             command_sender,
             mix,
-            shared: OutputShared::new(Arc::new(AtomicBool::new(true))),
+            shared: {
+                let shared = OutputShared::new(Arc::new(AtomicBool::new(true)));
+                shared.muted.store(audio_config.muted, Ordering::Release);
+                shared
+            },
             mix_thread_running,
             config_path,
             audio_config,
@@ -579,16 +586,15 @@ impl PlaybackEngine {
     /// Stand in for the output callback of a headless engine: unless paused,
     /// pop up to `max_samples` from the mixer ring and count them as consumed
     /// (which is what moves the playhead). Returns how many were consumed.
+    /// The samples go through the output's own render (gain, mute): see
+    /// [`pull_samples_for_test`](Self::pull_samples_for_test).
     ///
     /// On an engine driven by hand the decoders and the mixer are settled
     /// before and after, so what the output would have found is in the ring,
     /// and what it frees is refilled.
     #[cfg(any(test, feature = "test-support"))]
     pub fn pull_for_test(&mut self, max_samples: usize) -> usize {
-        self.settle_for_test();
-        let pulled = self.pull_ring(max_samples);
-        self.settle_for_test();
-        pulled
+        self.pull_samples_for_test(max_samples).len()
     }
 
     /// Pull [`PULL_BLOCK_SAMPLES`] at a time, as the output would, until `done`
@@ -606,22 +612,41 @@ impl PlaybackEngine {
         panic!("never reached {what}; status: {:?}", self.status());
     }
 
+    /// [`pull_for_test`](Self::pull_for_test) that returns what the output
+    /// would have played: up to `max_samples`, rendered as the output
+    /// callback renders them (volume, mute). Empty while paused.
     #[cfg(any(test, feature = "test-support"))]
-    fn pull_ring(&mut self, max_samples: usize) -> usize {
-        if self.shared.paused.load(Ordering::Acquire) {
-            return 0;
-        }
+    pub fn pull_samples_for_test(&mut self, max_samples: usize) -> Vec<f32> {
+        self.settle_for_test();
+        let samples = self.pull_ring(max_samples);
+        self.settle_for_test();
+        samples
+    }
+
+    /// One output callback's worth of up to `max_samples`, through the
+    /// output's render. The gain starts where it is heading (no ramp across
+    /// pulls), so a mute shows at once.
+    #[cfg(any(test, feature = "test-support"))]
+    fn pull_ring(&mut self, max_samples: usize) -> Vec<f32> {
+        use audio_output::pipewire_output::{initial_gain, render, PlayoutMonitor, Rendered};
         let Some(consumer) = self.mixer_consumer.as_mut() else {
-            return 0;
+            return Vec::new();
         };
-        let mut pulled = 0;
-        while pulled < max_samples && consumer.pop().is_some() {
-            pulled += 1;
+        let mut out = vec![0.0f32; max_samples];
+        let mut prev_gain = initial_gain(&self.shared);
+        match render(
+            consumer,
+            &mut out,
+            &PlayoutMonitor::new(),
+            &self.shared,
+            &mut prev_gain,
+        ) {
+            Rendered::Paused => Vec::new(),
+            Rendered::Played { samples, .. } => {
+                out.truncate(samples);
+                out
+            }
         }
-        self.shared
-            .consumed_total
-            .fetch_add(pulled as u64, Ordering::Release);
-        pulled
     }
 
     /// Signal the mix thread to stop and wait for it to join.
@@ -670,6 +695,7 @@ impl PlaybackEngine {
         let new_config = AudioOutputConfig {
             device_name: Some(device_name.clone()),
             sample_rate: None,
+            muted: self.audio_config.muted,
         };
         if let Some(path) = &self.config_path {
             save_audio_config(path, &new_config)?;
@@ -677,6 +703,31 @@ impl PlaybackEngine {
 
         self.apply_output(device_name, rates)?;
         Ok(self.audio_config.clone())
+    }
+
+    /// Mute or unmute the node (ADR-064): the output keeps running and
+    /// consuming, so the position, health and plays are unchanged, and it
+    /// renders silence instead of the music. Takes effect on the next output
+    /// callback (ramped over it, so no click) and holds across track changes,
+    /// gapless switches, previews and output re-creation. Persisted with the
+    /// audio config, so it survives a restart.
+    pub fn set_muted(&mut self, muted: bool) -> Result<AudioOutputConfig, PlaybackError> {
+        let new_config = AudioOutputConfig {
+            muted,
+            ..self.audio_config.clone()
+        };
+        if let Some(path) = &self.config_path {
+            save_audio_config(path, &new_config)?;
+        }
+        self.audio_config = new_config;
+        self.shared.muted.store(muted, Ordering::Release);
+        info!("Output {}", if muted { "muted" } else { "unmuted" });
+        Ok(self.audio_config.clone())
+    }
+
+    /// Whether the output renders silence; see [`set_muted`](Self::set_muted).
+    pub fn is_muted(&self) -> bool {
+        self.shared.muted.load(Ordering::Acquire)
     }
 
     /// [`apply_output`](Self::apply_output) for tests, which have no
@@ -1350,6 +1401,7 @@ impl PlaybackEngine {
                 .as_ref()
                 .map_or(OutputHealth::Absent, OutputWatch::verdict),
             output_rate: self.current_output.as_ref().map(|o| o.rate.get()),
+            muted: self.is_muted(),
             conversion: entry.map(|e| e.plan.conversion),
         }
     }
@@ -1841,6 +1893,7 @@ mod tests {
         let saved = AudioOutputConfig {
             device_name: Some("test-device".to_string()),
             sample_rate: None,
+            muted: false,
         };
         save_audio_config(&config_path, &saved).expect("save");
 
@@ -1857,6 +1910,7 @@ mod tests {
         let config = AudioOutputConfig {
             device_name: Some("test-device".to_string()),
             sample_rate: None,
+            muted: false,
         };
         let engine = PlaybackEngine::new_headless_with_config(config.clone());
         assert_eq!(engine.get_output(), &config);
@@ -2951,5 +3005,147 @@ mod tests {
             "after ClearTrack, the mixer must produce 0 new samples (had {} before drain)",
             before_len
         );
+    }
+
+    /// Mute (ADR-064): the output keeps consuming at its pace and renders
+    /// zeros. Pulls go through the output's render, as on a speaker.
+    mod mute {
+        use super::*;
+
+        fn heard(engine: &mut PlaybackEngine) -> Vec<f32> {
+            engine.pull_samples_for_test(PULL_BLOCK_SAMPLES)
+        }
+
+        fn silent(samples: &[f32]) -> bool {
+            !samples.is_empty() && samples.iter().all(|s| s.to_bits() == 0)
+        }
+
+        fn audible(samples: &[f32]) -> bool {
+            samples.iter().any(|s| *s != 0.0)
+        }
+
+        /// Pull until the fixture's tone is under way (it may start quiet).
+        fn until_audible(engine: &mut PlaybackEngine) {
+            for _ in 0..PULL_LIMIT {
+                if audible(&heard(engine)) {
+                    return;
+                }
+            }
+            panic!("never heard anything");
+        }
+
+        #[test]
+        fn a_muted_engine_renders_zeros_while_the_position_advances() {
+            let mut engine = headless_engine_playing_medium();
+            until_audible(&mut engine);
+            engine.set_muted(true).expect("mute");
+            let before = engine.status().position_ms.expect("a position");
+
+            for _ in 0..50 {
+                assert!(silent(&heard(&mut engine)), "muted output is zeros");
+            }
+
+            let after = engine.status().position_ms.expect("a position");
+            assert!(after > before + 500, "{before} ms then {after} ms");
+            assert!(engine.status().muted);
+            assert!(!engine.status().paused, "muting is not pausing");
+        }
+
+        #[test]
+        fn unmuting_brings_the_music_back() {
+            let mut engine = headless_engine_playing_medium();
+            engine.set_muted(true).expect("mute");
+            assert!(silent(&heard(&mut engine)));
+            engine.set_muted(false).expect("unmute");
+            until_audible(&mut engine);
+            assert!(!engine.status().muted);
+        }
+
+        #[test]
+        fn mute_holds_across_a_new_track_and_a_seek() {
+            let mut engine = headless_engine_playing_medium();
+            engine.set_muted(true).expect("mute");
+            block_on(engine.load_track(&fixture("short.flac"))).expect("load");
+            engine.play().expect("play");
+            assert!(silent(&heard(&mut engine)));
+            engine.seek_ms(PositionMs::new(2_000)).expect("seek");
+            engine.play().expect("play");
+            assert!(silent(&heard(&mut engine)));
+            assert!(engine.is_muted());
+        }
+
+        #[test]
+        fn mute_holds_across_a_gapless_switch() {
+            let mut engine = headless_engine();
+            block_on(engine.load_track(&fixture("short.flac"))).expect("load");
+            engine.play().expect("play");
+            let next = engine
+                .preload_track(&fixture("medium.flac"))
+                .expect("preload");
+            engine.set_muted(true).expect("mute");
+
+            for _ in 0..PULL_LIMIT {
+                assert!(
+                    heard(&mut engine).iter().all(|s| s.to_bits() == 0),
+                    "nothing is heard while muted"
+                );
+                if engine.status().audible == Some(next) {
+                    break;
+                }
+            }
+            assert_eq!(engine.status().audible, Some(next), "switched gaplessly");
+            assert!(silent(&heard(&mut engine)));
+        }
+
+        #[test]
+        fn switching_output_keeps_the_mute() {
+            let mut engine = headless_engine_playing_medium();
+            engine.set_muted(true).expect("mute");
+            engine
+                .apply_output_for_test("dac".to_string(), SinkRates::discrete(&[96_000]))
+                .expect("switch output");
+            assert!(silent(&heard(&mut engine)));
+            assert!(engine.get_output().muted);
+        }
+
+        #[test]
+        fn set_output_saves_the_mute_with_the_device() {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let path = tmp.path().join("audio_config.json");
+            let pw = FakePipewire::up_with(Some(sink("dac", SinkRates::discrete(&[48_000]))));
+            let mut engine = PlaybackEngine::new_headless(path.clone()).expect("engine");
+            engine.lookup = pw.lookup();
+            engine.set_muted(true).expect("mute");
+
+            engine.set_output("dac".to_string()).expect("set output");
+
+            let saved = load_audio_config(&path).expect("load");
+            assert!(saved.muted);
+            assert_eq!(saved.device_name.as_deref(), Some("dac"));
+        }
+
+        #[test]
+        fn a_muted_node_is_still_muted_after_a_restart() {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let path = tmp.path().join("audio_config.json");
+            let mut engine = PlaybackEngine::new_headless(path.clone()).expect("engine");
+            engine.set_muted(true).expect("mute");
+            drop(engine);
+
+            let mut restarted = PlaybackEngine::new_headless(path).expect("engine");
+            assert!(restarted.is_muted());
+            block_on(restarted.load_track(&fixture("medium.flac"))).expect("load");
+            restarted.play().expect("play");
+            assert!(
+                silent(&heard(&mut restarted)),
+                "the flag reached the output"
+            );
+        }
+
+        #[test]
+        fn a_fresh_engine_is_not_muted() {
+            assert!(!headless_engine().is_muted());
+            assert!(!headless_engine().status().muted);
+        }
     }
 }

@@ -393,6 +393,8 @@ mod tests {
                 vec!["playback", "get-output"],
                 vec!["playback", "get-output"],
             ),
+            (vec!["playback", "mute"], vec!["playback", "mute"]),
+            (vec!["playback", "unmute"], vec!["playback", "unmute"]),
             (vec!["queue", "next", "-"], vec!["queue", "next"]),
             (vec!["queue", "append", "abcd1234"], vec!["queue", "append"]),
             (vec!["queue", "list"], vec!["queue", "list"]),

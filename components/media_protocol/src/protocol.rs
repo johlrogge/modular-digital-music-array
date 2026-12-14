@@ -118,6 +118,14 @@ pub enum Command {
     /// Ask whether the audio output is pulling samples. Deckless: output
     /// commands are exempt from naming a deck (ADR-017 section 2.5).
     GetOutputStatus,
+    /// Mute or unmute the node (ADR-064): it keeps playing on its output, with
+    /// its clock, health and plays unchanged, and renders silence. Deckless,
+    /// like every output command (ADR-017 section 2.5). Answers `Muted`.
+    SetMute {
+        muted: bool,
+    },
+    /// Ask whether the node is muted. Answers `Muted`.
+    GetMute,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -172,6 +180,8 @@ pub enum ResponseData {
     AudioOutput(AudioOutputConfig),
     /// `None` until the source has reported its output health (see ADR-028).
     OutputStatus(Option<OutputHealth>),
+    /// `None` until the source has reported whether it is muted (ADR-064).
+    Muted(Option<bool>),
     Transport(TransportStatus),
 }
 
@@ -560,6 +570,28 @@ mod tests {
         assert_eq!(json, r#""list_audio_outputs""#);
         let decoded: Command = serde_json::from_str(&json).unwrap();
         assert!(matches!(decoded, Command::ListAudioOutputs));
+    }
+
+    #[test]
+    fn mute_commands_and_answer_round_trip() {
+        let json = serde_json::to_string(&Command::SetMute { muted: true }).unwrap();
+        assert_eq!(json, r#"{"set_mute":{"muted":true}}"#);
+        assert!(matches!(
+            serde_json::from_str::<Command>(&json).unwrap(),
+            Command::SetMute { muted: true }
+        ));
+        let json = serde_json::to_string(&Command::GetMute).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<Command>(&json).unwrap(),
+            Command::GetMute
+        ));
+        assert!(Command::SetMute { muted: false }.hashes_held().is_empty());
+        let json = serde_json::to_string(&ResponseData::Muted(Some(true))).unwrap();
+        assert_eq!(json, r#"{"type":"muted","value":true}"#);
+        assert!(matches!(
+            serde_json::from_str::<ResponseData>(&json).unwrap(),
+            ResponseData::Muted(Some(true))
+        ));
     }
 
     #[test]

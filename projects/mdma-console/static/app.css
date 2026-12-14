@@ -187,6 +187,7 @@ main{padding:0 var(--gutter) calc(var(--tabbar-h) + var(--bar-h) + 40px + env(sa
 .npbar .info{flex:1;min-width:0}
 .npbar .t{font-weight:600;font-size:var(--fs-sm);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .npbar .m{font-size:var(--fs-xs);color:var(--text-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.icon-btn.mute[aria-pressed="true"]{color:var(--accent-strong)}
 .npbar .mini-progress{position:absolute;left:0;right:0;bottom:0;height:2px;background:var(--line);border-radius:2px;overflow:hidden}
 .npbar .mini-progress i{display:block;height:100%;background:var(--progress);width:0}
 .npbar .desk{display:none}

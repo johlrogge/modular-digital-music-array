@@ -45,6 +45,9 @@ pub const TOPIC_SESSION_ENDED: &str = "playback/session_ended";
 /// Topic for audio output health changes (see ADR-028).
 pub const TOPIC_OUTPUT: &str = "playback/output";
 
+/// Topic for mute changes of the node's output (ADR-064).
+pub const TOPIC_MUTE: &str = "playback/mute";
+
 /// Topic for preview started events (ADR-031).
 pub const TOPIC_PREVIEW_STARTED: &str = "playback/preview_started";
 
@@ -104,6 +107,12 @@ pub enum PlaybackEvent {
     OutputChanged {
         health: OutputHealth,
     },
+    /// The node's output was muted or unmuted (deckless, like
+    /// `OutputChanged`; ADR-064). A consumer that predates it fails to decode
+    /// it and carries on with the next message.
+    MuteChanged {
+        muted: bool,
+    },
     /// `hash` is now previewed, over `back_to` (the track held to return to,
     /// `None` when nothing was playing). A preview is not a play: no
     /// `TrackStarted` follows, and `PositionUpdate` names `hash` while it plays.
@@ -121,6 +130,11 @@ pub enum PlaybackEvent {
         #[serde(default = "Deck::legacy")]
         deck: Deck,
     },
+    /// An event of a newer playback than this decoder knows (any other
+    /// `type`). Consumers ignore it; playback never publishes it. A decoder
+    /// that predates this variant fails on such an event instead (ADR-028).
+    #[serde(other)]
+    Unknown,
 }
 
 impl PlaybackEvent {
@@ -137,6 +151,8 @@ impl PlaybackEvent {
             | PlaybackEvent::PreviewEnded { deck, .. } => Some(*deck),
             PlaybackEvent::QueueChanged { .. }
             | PlaybackEvent::OutputChanged { .. }
+            | PlaybackEvent::MuteChanged { .. }
+            | PlaybackEvent::Unknown
             | PlaybackEvent::SessionStarted { .. }
             | PlaybackEvent::SessionEnded { .. } => None,
         }
@@ -155,6 +171,9 @@ impl PlaybackEvent {
             PlaybackEvent::SessionStarted { .. } => TOPIC_SESSION_STARTED,
             PlaybackEvent::SessionEnded { .. } => TOPIC_SESSION_ENDED,
             PlaybackEvent::OutputChanged { .. } => TOPIC_OUTPUT,
+            PlaybackEvent::MuteChanged { .. } => TOPIC_MUTE,
+            // Never published; the group topic if it ever is.
+            PlaybackEvent::Unknown => TOPIC_PLAYBACK,
             PlaybackEvent::PreviewStarted { .. } => TOPIC_PREVIEW_STARTED,
             PlaybackEvent::PreviewEnded { .. } => TOPIC_PREVIEW_ENDED,
         }
@@ -360,6 +379,7 @@ mod tests {
             PlaybackEvent::OutputChanged {
                 health: OutputHealth::Running,
             },
+            PlaybackEvent::MuteChanged { muted: true },
             PlaybackEvent::SessionStarted {
                 id: SessionId::new("s"),
             },
@@ -373,7 +393,10 @@ mod tests {
     fn deck_scoped_events_name_their_deck_and_node_events_none() {
         let decks: Vec<Option<Deck>> = every_event().iter().map(PlaybackEvent::deck).collect();
         let b = Some(Deck::B);
-        assert_eq!(decks, vec![b, b, b, b, b, b, b, b, None, None, None, None]);
+        assert_eq!(
+            decks,
+            vec![b, b, b, b, b, b, b, b, None, None, None, None, None]
+        );
     }
 
     #[test]
@@ -419,6 +442,35 @@ mod tests {
             serde_json::from_str::<PlaybackEvent>(json).unwrap(),
             expected
         );
+    }
+
+    #[test]
+    fn a_mute_change_is_on_its_own_topic() {
+        let bytes = to_topic_message(&PlaybackEvent::MuteChanged { muted: true });
+        assert_eq!(
+            std::str::from_utf8(&bytes).unwrap(),
+            "playback/mute\0{\"type\":\"MuteChanged\",\"muted\":true}"
+        );
+    }
+
+    #[test]
+    fn an_event_of_a_newer_playback_decodes_as_unknown() {
+        let event: PlaybackEvent =
+            serde_json::from_str(r#"{"type":"SomethingNew","whatever":1}"#).unwrap();
+        assert_eq!(event, PlaybackEvent::Unknown);
+        assert_eq!(event.deck(), None);
+        let (_, decoded) =
+            from_topic_message(b"playback/new\0{\"type\":\"SomethingNew\"}").unwrap();
+        assert_eq!(decoded, PlaybackEvent::Unknown);
+    }
+
+    /// An old consumer cannot misread a mute change as anything it knows: it
+    /// gets a decode error, which every subscriber (console relay, TUI, CLI)
+    /// drops or reports before reading the next message.
+    #[test]
+    fn an_old_consumer_fails_to_decode_a_mute_change_instead_of_misreading_it() {
+        let json = serde_json::to_string(&PlaybackEvent::MuteChanged { muted: true }).unwrap();
+        assert!(serde_json::from_str::<OldPlaybackEvent>(&json).is_err());
     }
 
     /// What an old consumer's enum looked like: no deck anywhere.
