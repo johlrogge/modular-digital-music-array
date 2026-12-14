@@ -600,6 +600,8 @@ pub enum MetadataField {
     Colour,
     Message,
     ReleaseDate,
+    /// The rekordbox My Tags, as one sorted list (stick only).
+    MyTags,
     /// A field of a newer node this build does not know: what an unknown kind reads as, so a
     /// report or a page of a newer node still reads. Written as `unknown`; never produced here.
     Unknown,
@@ -607,7 +609,7 @@ pub enum MetadataField {
 
 impl MetadataField {
     /// Every field an import compares, in report order.
-    pub const ALL: [MetadataField; 19] = [
+    pub const ALL: [MetadataField; 20] = [
         Self::Title,
         Self::Artist,
         Self::Album,
@@ -627,6 +629,7 @@ impl MetadataField {
         Self::Colour,
         Self::Message,
         Self::ReleaseDate,
+        Self::MyTags,
     ];
 
     /// The field's name on the wire (`album_artist`).
@@ -651,6 +654,7 @@ impl MetadataField {
             Self::Colour => "colour",
             Self::Message => "message",
             Self::ReleaseDate => "release_date",
+            Self::MyTags => "my_tags",
             Self::Unknown => "unknown",
         }
     }
@@ -677,6 +681,7 @@ impl MetadataField {
             Self::Colour => "Colour",
             Self::Message => "Message",
             Self::ReleaseDate => "Release date",
+            Self::MyTags => "My Tags",
             Self::Unknown => "a newer field",
         }
     }

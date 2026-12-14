@@ -93,6 +93,9 @@ pub fn map_track(
         artwork: None,
         date_added: Some(date_added(info.added.as_deref(), today)),
         analysis_date: None,
+        // MDMA keeps no message or My Tags of its own to write yet.
+        message: String::new(),
+        my_tags: Vec::new(),
         ..NewTrack::default()
     };
     let tempo_only = track.grid == Grid::None && track.tempo.is_some();

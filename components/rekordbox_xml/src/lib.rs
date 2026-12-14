@@ -440,6 +440,17 @@ pub mod xml {
         pub tempo: TempoSet,
         /// Cue points and loops. Empty vec produces no `<POSITION_MARK>` output.
         pub position_marks: Vec<PositionMark>,
+        /// The My Tags, in rekordbox's order. Stick only (`exportExt.pdb`); the XML has none.
+        pub my_tags: Vec<MyTag>,
+    }
+
+    /// A rekordbox My Tag: a tag `name` in a `category`, such as "Genre" / "Techno".
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct MyTag {
+        /// The category's name.
+        pub category: String,
+        /// The tag's name, within its category.
+        pub name: String,
     }
 
     /// A playlist entry referencing tracks by ID.
@@ -3286,4 +3297,4 @@ pub use merge::{
 pub use parse::{parse_location, parse_xml, ParseError};
 pub use path_uri::path_to_file_uri;
 pub use tonality::key_to_tonality;
-pub use xml::{RekordboxLibrary, RekordboxPlaylist, RekordboxTrack};
+pub use xml::{MyTag, RekordboxLibrary, RekordboxPlaylist, RekordboxTrack};

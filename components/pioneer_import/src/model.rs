@@ -19,12 +19,13 @@ pub struct StickCollection {
 /// ([`RekordboxTrack::track_id`](rekordbox_xml::xml::RekordboxTrack::track_id)).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StickWarning {
-    /// The track names no analysis file.
+    /// The track names no analysis file, and no analysis file names it.
     NoAnalysisPath { track_id: u32 },
     /// The analysis file is not on the stick.
     MissingAnalysis { track_id: u32, path: String },
-    /// The analysis file does not decode.
-    UndecodableAnalysis {
+    /// The analysis file could not be read: it does not decode, it belongs to another track,
+    /// its path is no stick path, or the stick failed to read it.
+    UnreadableAnalysis {
         track_id: u32,
         path: String,
         error: String,
@@ -37,11 +38,15 @@ pub enum StickWarning {
     UnknownCueSpan { track_id: u32 },
     /// Beats with a tempo of 0 are left out of the grid.
     ZeroTempo { track_id: u32, beats: usize },
-    /// A playlist entry names a track that is not on the stick.
+    /// A playlist entry names a track that is not on the stick. `playlist` is the playlist's
+    /// path, its folders and its own name joined by `/`.
     PlaylistEntry { playlist: String, track_id: u32 },
     /// A playlist or folder the tree does not reach from its root: in a cycle, or inside a
     /// playlist.
     UnreachablePlaylist { playlist_id: u32, name: String },
+    /// Anything else the stick reader found wrong with the stick (cdj-media's `Issue`), in its
+    /// own words.
+    Stick { text: String },
 }
 
 impl std::fmt::Display for StickWarning {
@@ -53,7 +58,7 @@ impl std::fmt::Display for StickWarning {
             Self::MissingAnalysis { track_id, path } => {
                 write!(f, "track {track_id}: analysis file {path} is missing")
             }
-            Self::UndecodableAnalysis {
+            Self::UnreadableAnalysis {
                 track_id,
                 path,
                 error,
@@ -86,6 +91,7 @@ impl std::fmt::Display for StickWarning {
                 f,
                 "playlist {playlist_id} ({name}) is not reachable from the root and is left out"
             ),
+            Self::Stick { text } => f.write_str(text),
         }
     }
 }
@@ -98,6 +104,7 @@ pub struct StickTrack {
     /// beat grid as `tempo` anchors and the cues as `position_marks`. `track_id` is the
     /// stick's id; `location` is empty, the file is at [`audio_path`](Self::audio_path).
     pub track: RekordboxTrack,
-    /// The audio file's path on the stick, e.g. `/Contents/Artist/Album/Track.aiff`.
+    /// The audio file's path on the stick, e.g. `/Contents/Artist/Album/Track.aiff`; empty
+    /// when the stick's path is empty or no stick path (a [`StickWarning::Stick`] says so).
     pub audio_path: String,
 }

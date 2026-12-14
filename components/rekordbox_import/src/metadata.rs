@@ -12,10 +12,12 @@
 //!   stick MDMA wrote reads back as unchanged. The `rekordbox.*` facts are compared with the
 //!   library's current ones (`GetServiceFacts`). Neither is re-folded from raw facts here.
 //! - An empty rekordbox field never clears anything, and is not counted.
+//! - The My Tags are one field, `rekordbox.my_tags`: the tags as a sorted JSON list
+//!   ([`my_tags_text`]), so the same tags in any order are the same fact.
 //! - Copies of one library track decide each field together: when every copy that states it
 //!   agrees it is compared and written; when they disagree nothing is written for it.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use library_ipc_client::{ServiceFactList, TrackInfo};
 use music_facts::{
@@ -23,7 +25,8 @@ use music_facts::{
 };
 use pioneer_export::{stick_tags, StickTags, StickTrack};
 use rekordbox_import_report::MetadataField;
-use rekordbox_xml::RekordboxTrack;
+use rekordbox_xml::{MyTag, RekordboxTrack};
+use serde_json::Value;
 
 /// The namespace of the service facts of the fields with no family.
 pub(crate) const NAMESPACE: &str = "rekordbox";
@@ -40,7 +43,8 @@ pub(crate) fn service_key(field: MetadataField) -> Option<ServiceKey> {
         | F::MixName
         | F::Colour
         | F::Message
-        | F::ReleaseDate => Some(
+        | F::ReleaseDate
+        | F::MyTags => Some(
             ServiceKey::new(format!("{NAMESPACE}.{}", field.wire())).expect("a valid service key"),
         ),
         F::Title
@@ -72,11 +76,43 @@ impl From<MusicValue> for Fact {
     }
 }
 
+/// The My Tags as the text of the `rekordbox.my_tags` fact: each tag once, sorted by
+/// category then name, as a JSON list of `{"category", "name"}`; empty for no tags.
+fn my_tags_text(tags: &[MyTag]) -> String {
+    let sorted: BTreeSet<&MyTag> = tags.iter().collect();
+    if sorted.is_empty() {
+        return String::new();
+    }
+    let list = sorted
+        .into_iter()
+        .map(|tag| serde_json::json!({ "category": tag.category, "name": tag.name }))
+        .collect();
+    Value::Array(list).to_string()
+}
+
+/// The JSON of the service fact of `field` that says `text`: a JSON list for the My Tags
+/// (their text is one, [`my_tags_text`]), else the text as a string.
+fn service_json(field: MetadataField, text: &str) -> Option<Value> {
+    match field {
+        MetadataField::MyTags => serde_json::from_str(text).ok(),
+        _ => Some(Value::String(text.to_owned())),
+    }
+}
+
+/// The text of the service fact `json` of `field`, as [`service_json`] makes it; none for a
+/// value of another shape.
+fn service_text(field: MetadataField, json: &Value) -> Option<String> {
+    match field {
+        MetadataField::MyTags => json.is_array().then(|| json.to_string()),
+        _ => json.as_str().map(str::to_owned),
+    }
+}
+
 /// The fact that says `text` of `field`; none when the text is no value of it.
 fn fact(field: MetadataField, text: &str) -> Option<Fact> {
     use MetadataField as F;
     if let Some(key) = service_key(field) {
-        let value = OpaqueValue::new(serde_json::Value::String(text.to_owned())).ok()?;
+        let value = OpaqueValue::new(service_json(field, text)?).ok()?;
         return Some(Fact::Service(key, value));
     }
     let value = match field {
@@ -119,6 +155,7 @@ impl Stated {
         ]
         .into_iter()
         .filter_map(|(field, text)| Some((field, text.clone()?)))
+        .chain(Some((F::MyTags, my_tags_text(&track.my_tags))).filter(|(_, t)| !t.is_empty()))
         .collect();
         Self {
             tags: incoming_tags(track),
@@ -134,7 +171,7 @@ impl Stated {
             .filter_map(|field| {
                 let key = service_key(field)?;
                 let (_, value) = service.iter().find(|(k, _)| *k == key)?;
-                Some((field, value.as_json().as_str()?.to_owned()))
+                Some((field, service_text(field, value.as_json())?))
             })
             .collect();
         Self {
@@ -336,8 +373,24 @@ mod tests {
             lyricist: Some("Lyr".into()),
             release_date: Some("2019-05-02".into()),
             message: Some("Hi".into()),
+            my_tags: vec![tag("Mood", "Dark"), tag("Genre", "Techno")],
             ..RekordboxTrack::default()
         }
+    }
+
+    fn tag(category: &str, name: &str) -> MyTag {
+        MyTag {
+            category: category.into(),
+            name: name.into(),
+        }
+    }
+
+    /// The `rekordbox.my_tags` fact of `full()`'s tags: sorted, as the import writes it.
+    fn full_my_tags() -> serde_json::Value {
+        json!([
+            { "category": "Genre", "name": "Techno" },
+            { "category": "Mood", "name": "Dark" },
+        ])
     }
 
     /// The service keys of the fields with no family, from the one table.
@@ -376,6 +429,7 @@ mod tests {
         ]) {
             lib.seed_service(&hash(), key, json!(value));
         }
+        lib.seed_service(&hash(), "rekordbox.my_tags", full_my_tags());
     }
 
     fn tally(applied: usize, unchanged: usize) -> FactTally {
@@ -390,9 +444,9 @@ mod tests {
     fn every_field_is_written_when_the_library_has_none() {
         let lib = FakeLibrary::new();
         let report = import(&lib, &[full()], false);
-        assert_eq!(report.facts.metadata, tally(19, 0));
-        assert_eq!(lib.write_count(), 19);
-        assert_eq!(report.changes.len(), 19);
+        assert_eq!(report.facts.metadata, tally(20, 0));
+        assert_eq!(lib.write_count(), 20);
+        assert_eq!(report.changes.len(), 20);
         let facts = lib.facts_of(&hash());
         for expected in [
             MusicValue::Title(Title::new("Sunrise")),
@@ -425,7 +479,7 @@ mod tests {
         let lib = FakeLibrary::new();
         seeded(&lib);
         let report = import(&lib, &[full()], false);
-        assert_eq!(report.facts.metadata, tally(0, 19));
+        assert_eq!(report.facts.metadata, tally(0, 20));
         assert_eq!(lib.write_count(), 0);
         assert_eq!(report.changes, vec![]);
     }
@@ -448,7 +502,7 @@ mod tests {
             ..full()
         };
         let report = import(&lib, &[changed], false);
-        assert_eq!(report.facts.metadata, tally(1, 18));
+        assert_eq!(report.facts.metadata, tally(1, 19));
         let writes = lib.writes();
         assert_eq!(writes.len(), 1, "{writes:?}");
         assert!(matches!(
@@ -469,7 +523,7 @@ mod tests {
             }],
             false,
         );
-        assert_eq!(again.facts.metadata, tally(0, 19));
+        assert_eq!(again.facts.metadata, tally(0, 20));
         assert_eq!(lib.write_count(), 1);
     }
 
@@ -556,11 +610,94 @@ mod tests {
         assert_eq!(lib.write_count(), 2);
     }
 
+    /// The My Tags are one `rekordbox.my_tags` fact: sorted and each tag once, so the same
+    /// tags in another order are the same fact; another set is a new one; none clears nothing.
+    #[test]
+    fn my_tags_are_one_sorted_service_fact_written_only_when_they_differ() {
+        let lib = FakeLibrary::new();
+        let with = |tags: Vec<MyTag>| RekordboxTrack {
+            my_tags: tags,
+            ..RekordboxTrack::default()
+        };
+        let first = import(
+            &lib,
+            &[with(vec![tag("Mood", "Dark"), tag("Genre", "Techno")])],
+            false,
+        );
+        assert_eq!(first.facts.metadata, tally(1, 0));
+        let sorted = r#"[{"category":"Genre","name":"Techno"},{"category":"Mood","name":"Dark"}]"#;
+        assert_eq!(
+            lib.service_facts_of(&hash(), "rekordbox.my_tags"),
+            vec![sorted]
+        );
+        assert_eq!(
+            crate::words::metadata_line(&first.changes[0]),
+            Some(": My Tags: (none) \u{2192} \"Genre: Techno\", \"Mood: Dark\"".to_owned())
+        );
+
+        // The same tags in another order, one of them twice: unchanged.
+        let reordered = with(vec![
+            tag("Genre", "Techno"),
+            tag("Mood", "Dark"),
+            tag("Genre", "Techno"),
+        ]);
+        assert_eq!(
+            import(&lib, &[reordered], false).facts.metadata,
+            tally(0, 1)
+        );
+        assert_eq!(lib.write_count(), 1);
+
+        // Another set: written.
+        let other = import(&lib, &[with(vec![tag("Mood", "Deep")])], false);
+        assert_eq!(other.facts.metadata, tally(1, 0));
+        assert_eq!(
+            lib.service_facts_of(&hash(), "rekordbox.my_tags")
+                .last()
+                .map(String::as_str),
+            Some(r#"[{"category":"Mood","name":"Deep"}]"#)
+        );
+
+        // No tags: nothing is cleared and nothing is counted.
+        assert_eq!(
+            import(&lib, &[with(Vec::new())], false).facts.metadata,
+            FactTally::default()
+        );
+        assert_eq!(lib.write_count(), 2);
+    }
+
+    /// From a stick's `exportExt.pdb` to the `rekordbox.my_tags` fact.
+    #[test]
+    fn the_my_tags_of_a_stick_are_imported() {
+        use cdj_media::export::{MyTagName, NewTrack};
+
+        let name = |category: &str, name: &str| MyTagName {
+            category: category.into(),
+            name: name.into(),
+        };
+        let stick = crate::stick::stick_of(vec![NewTrack {
+            title: "Tagged".into(),
+            artist: "Artist".into(),
+            file_name: "Tagged.aiff".into(),
+            sample_rate: 44_100,
+            frames: 44_100 * 240,
+            sample_depth: 16,
+            file_size: 1_000,
+            my_tags: vec![name("Mood", "Dark"), name("Genre", "Techno")],
+            ..NewTrack::default()
+        }]);
+        let lib = FakeLibrary::new();
+        import(&lib, &[stick.tracks[0].track.clone()], false);
+        assert_eq!(
+            lib.service_facts_of(&hash(), "rekordbox.my_tags"),
+            vec![full_my_tags().to_string()]
+        );
+    }
+
     #[test]
     fn a_dry_run_says_what_it_would_write_and_writes_nothing() {
         let lib = FakeLibrary::new();
         let report = import(&lib, &[full()], true);
-        assert_eq!(report.facts.metadata, tally(19, 0));
+        assert_eq!(report.facts.metadata, tally(20, 0));
         assert_eq!(lib.write_count(), 0);
     }
 
@@ -579,12 +716,12 @@ mod tests {
         assert_eq!(
             report.facts.metadata,
             FactTally {
-                applied: 18,
+                applied: 19,
                 kept_local: 1,
                 ..FactTally::default()
             }
         );
-        assert_eq!(lib.write_count(), 18);
+        assert_eq!(lib.write_count(), 19);
         assert!(!lib
             .facts_of(&hash())
             .iter()
@@ -619,8 +756,8 @@ mod tests {
     fn copies_that_agree_are_written_once() {
         let lib = FakeLibrary::new();
         let report = import(&lib, &[full(), full()], false);
-        assert_eq!(report.facts.metadata, tally(19, 0));
-        assert_eq!(lib.write_count(), 19);
+        assert_eq!(report.facts.metadata, tally(20, 0));
+        assert_eq!(lib.write_count(), 20);
     }
 
     /// The current value is what the node projects now, never raw history: a Comment the user
@@ -758,7 +895,7 @@ mod tests {
             .iter()
             .filter_map(crate::words::metadata_line)
             .collect();
-        assert_eq!(lines.len(), 19);
+        assert_eq!(lines.len(), 20);
         assert!(lines.contains(&"Someone - Sunrise: Title: (none) \u{2192} \"Sunrise\"".to_owned()));
         assert!(matches!(report.changes[0], Change::Value { .. }));
     }
@@ -767,7 +904,7 @@ mod tests {
         plan.changes.iter().map(|f| f.field).collect()
     }
 
-    /// The one table: the eight fields with no family are `rekordbox.<wire name>`, the rest
+    /// The one table: the nine fields with no family are `rekordbox.<wire name>`, the rest
     /// (and a newer node's unknown field) have none.
     #[test]
     fn every_field_without_a_family_has_a_valid_rekordbox_service_key() {
@@ -786,7 +923,8 @@ mod tests {
                 F::MixName,
                 F::Colour,
                 F::Message,
-                F::ReleaseDate
+                F::ReleaseDate,
+                F::MyTags
             ]
         );
         for field in with_key {
