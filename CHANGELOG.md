@@ -4,6 +4,33 @@ All notable changes to MDMA are documented here.
 
 ---
 
+## [0.63.0] — 2026-12-15
+
+### Upgrade note
+
+**Upgrade the node and the CLI together.** Use "Update all" on the node so the console and the optional mdma-usb plugin are on the same version. The console forwards the new Drives operations and status fields, and an older console refuses them. Update the CLI with `mdma self-update`. The Drives page needs the optional mdma-usb plugin (Updates page → Optional plugins).
+
+### Added
+
+- **Import a rekordbox USB stick plugged into the node, from the Drives page.** Use "Import from rekordbox stick" (or "Import as rekordbox stick" for drives MDMA does not recognise). You get:
+  - a plan summary: what is already in the library, what is new, what is broken, and how much audio has to come in;
+  - a paged review: all playlists or chosen ones (with a fast-lane "first"), tracks in no playlist (all or none), the kinds to apply (playlists, cues, energy, metadata, audio), and the changes per section;
+  - progress while it runs, and "You can remove the stick now" once all audio is copied. Conversions and facts carry on without the stick.
+- Nothing starts when a stick is plugged in. Eject or cancel stops planning or importing. The node keeps a free-space reserve while copying.
+- `mdma rekordbox export --lossless-format <fmt>` converts only lossless tracks. MP3 and AAC stay as they are.
+
+### Changed
+
+- `mdma export` and `mdma rekordbox export` warn when `--format` turns lossy tracks into AIFF or WAV.
+- The CLI's and the node's stick import share one implementation. A reachable library that refuses is reported instead of retried forever. Files the plan can't read count as broken in both.
+- CDJ sticks still get lossy tracks as AIFF. Keeping MP3 as MP3 waits for cdj-media support (ADR-045).
+
+### Fixed
+
+- `mdma-cli` built alone no longer fails (missing reqwest `json` feature).
+
+---
+
 ## [0.62.0] — 2026-12-14
 
 ### Upgrade note
