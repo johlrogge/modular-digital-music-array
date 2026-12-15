@@ -575,9 +575,7 @@ mod tests {
             std::thread::spawn(move || {
                 let run = control.begin(&name("sda")).unwrap();
                 running.send(()).unwrap();
-                while control.cancelled().is_none() {
-                    std::thread::yield_now();
-                }
+                control.wait_cancelled();
                 drop(run);
             })
         };

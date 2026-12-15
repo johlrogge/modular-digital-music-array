@@ -422,6 +422,26 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_write_of_the_inbox_says_whether_a_second_try_may_mend_it() {
+        let at = Path::new("/music/inbox/usb/a.flac");
+        let error = |kind| failed("cannot write", at, &std::io::Error::from(kind));
+        assert!(matches!(
+            error(ErrorKind::StorageFull),
+            CopyError::NoSpace(_)
+        ));
+        for kind in [ErrorKind::PermissionDenied, ErrorKind::ReadOnlyFilesystem] {
+            assert!(matches!(error(kind), CopyError::Permanent(_)), "{kind:?}");
+        }
+        match error(ErrorKind::TimedOut) {
+            CopyError::Io(message) => assert!(
+                message.starts_with("cannot write /music/inbox/usb/a.flac: "),
+                "{message}"
+            ),
+            other => panic!("expected an error a second try may mend, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn a_file_is_copied_hashed_and_put_in_place_with_no_part_left() {
         let inbox = tempfile::tempdir().unwrap();
         let mut told = 0;

@@ -649,6 +649,8 @@ fn an_eject_after_every_file_is_sent_lets_the_job_finish() {
     let (said, importer) = (Arc::clone(&released), Arc::clone(&rig.importer));
     let waited: Arc<Mutex<Option<std::thread::JoinHandle<bool>>>> = Arc::default();
     let eject = Arc::clone(&waited);
+    let unmounted = Arc::new(AtomicBool::new(false));
+    let given_back = Arc::clone(&unmounted);
     rig.mounts.hardware().on_unmount(move |device| {
         // while the stick is being given back an eject waits for that, and cancels nothing
         *said.lock().unwrap() = Some(importer.release_device(device, Duration::ZERO));
@@ -656,6 +658,17 @@ fn an_eject_after_every_file_is_sent_lets_the_job_finish() {
         *eject.lock().unwrap() = Some(std::thread::spawn(move || {
             importer.release_device(&device, Duration::from_secs(10))
         }));
+        given_back.store(true, Ordering::SeqCst);
+    });
+    // the job waits for the conversion with the stick given back: an eject then lets it go on
+    let after: Arc<Mutex<Option<bool>>> = Arc::default();
+    let (said_after, importer) = (Arc::clone(&after), Arc::clone(&rig.importer));
+    rig.node.on_status(move || {
+        let mut said = said_after.lock().unwrap();
+        if unmounted.load(Ordering::SeqCst) && said.is_none() {
+            *said =
+                Some(importer.release_device(&KernelName::new("sda1").unwrap(), Duration::ZERO));
+        }
     });
 
     rig.start(id, everything());
@@ -668,6 +681,11 @@ fn an_eject_after_every_file_is_sent_lets_the_job_finish() {
     );
     let eject = waited.lock().unwrap().take().expect("an eject was asked");
     assert!(eject.join().unwrap(), "given back once unmounted");
+    assert_eq!(
+        *after.lock().unwrap(),
+        Some(true),
+        "given back: the eject does not wait for the job"
+    );
     assert_eq!(status.phase, ImportPhase::Done, "not cancelled: {status:?}");
     assert_eq!(
         refusal(rig.page(id, PlanSection::Playlists, 0, 10)),
@@ -1030,4 +1048,97 @@ fn a_second_job_after_a_completed_one_reads_nothing_of_an_mp3_a_flac_or_an_aiff(
     assert_eq!(*reads.lock().unwrap(), 0, "no file fetched or sent");
     assert_eq!(second.progress.bytes_total, 0, "no audio to send");
     assert_eq!(rig.node.ingested().len(), 3, "nothing ingested again");
+}
+
+// ---- refusals of a start ----------------------------------------------------------------------
+
+#[test]
+fn a_start_without_a_plan_is_refused_and_one_while_the_plan_is_made_is_not_ready() {
+    let rig = rig(TestStick::of(&["One"]));
+    assert_eq!(
+        refusal(rig.start(PlanId::new(1), everything())),
+        ImportRefusal::NoPlan
+    );
+    // asked while the plan is made: it is not there yet, nor refused for good
+    let said: Arc<Mutex<Option<ImportRefusal>>> = Arc::default();
+    let (asked, importer) = (Arc::clone(&said), Arc::clone(&rig.importer));
+    rig.node.on_search(move || {
+        let mut asked = asked.lock().unwrap();
+        if asked.is_none() {
+            *asked = Some(refusal(importer.handle(ImportRequest::StartRekordbox {
+                device: reference("sda1"),
+                plan_id: PlanId::new(1),
+                selection: everything(),
+            })));
+        }
+    });
+
+    let id = rig.plan().plan_id.unwrap();
+
+    assert_eq!(*said.lock().unwrap(), Some(ImportRefusal::NotReady));
+    assert_eq!(
+        rig.status().phase,
+        ImportPhase::Planned,
+        "the plan was made"
+    );
+    assert!(matches!(
+        rig.start(id, everything()),
+        ImportResponse::Status { .. }
+    ));
+    assert_eq!(rig.wait().phase, ImportPhase::Done);
+}
+
+#[test]
+fn a_plan_or_a_start_while_another_job_runs_is_refused_as_busy_and_the_plan_still_waits() {
+    let rig = rig(TestStick::of(&["One"]));
+    rig.node.converts(&rig.stick, "One", entity('a'));
+    let id = rig.plan().plan_id.unwrap();
+    let render = rig.slot.claim(crate::exclusion::Job::Render).unwrap();
+    let busy = ImportRefusal::Busy {
+        running: "a render".to_string(),
+    };
+
+    assert_eq!(refusal(rig.start(id, everything())), busy);
+    assert_eq!(
+        refusal(rig.ask(ImportRequest::PlanRekordbox {
+            device: reference("sda1"),
+        })),
+        busy
+    );
+    assert_eq!(rig.status().phase, ImportPhase::Planned, "the plan waits");
+
+    drop(render);
+    assert!(matches!(
+        rig.start(id, everything()),
+        ImportResponse::Status { .. }
+    ));
+    let status = rig.wait();
+    assert_eq!(status.phase, ImportPhase::Done, "{status:?}");
+    assert_eq!(rig.node.written_to(), HashSet::from([entity('a')]));
+}
+
+#[test]
+fn a_start_after_another_stick_went_into_the_slot_fails_the_plan_and_gives_the_mount_back() {
+    let rig = rig(TestStick::of(&["One"]));
+    let id = rig.plan().plan_id.unwrap();
+    let other = TestStick::of(&["Two"]);
+    rig.mounts.hardware().swap_card("sda", other.root(), 2);
+
+    let message = "another drive is in sda1 now; plan again".to_string();
+    assert_eq!(
+        refusal(rig.start(id, everything())),
+        ImportRefusal::Stale {
+            message: message.clone()
+        }
+    );
+    let status = rig.status();
+    assert_eq!(status.phase, ImportPhase::Failed);
+    assert_eq!(status.error, Some(message));
+    assert_eq!(
+        refusal(rig.page(id, PlanSection::Playlists, 0, 10)),
+        ImportRefusal::NoPlan,
+        "no page of a stick that is gone"
+    );
+    assert_eq!(rig.log(), ["mount-for-import sda1", "unmount sda1"]);
+    assert!(rig.node.ingested().is_empty(), "nothing was sent");
 }

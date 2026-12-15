@@ -71,10 +71,8 @@ impl Latch {
     }
 
     fn wait(&self) {
-        let mut open = self.0 .0.lock().unwrap();
-        while !*open {
-            open = self.0 .1.wait(open).unwrap();
-        }
+        let open = self.0 .0.lock().unwrap();
+        drop(self.0 .1.wait_while(open, |open| !*open).unwrap());
     }
 }
 
@@ -1826,16 +1824,17 @@ fn staging_holds_at_most_two_takes_and_one_unfinished_copy_at_every_finishing_st
         if COPY_STEPS.contains(&step) {
             return;
         }
-        let mut takes = std::collections::BTreeSet::new();
-        let mut partials = 0;
-        for entry in std::fs::read_dir(&staging).unwrap() {
-            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
-            if name.ends_with(".partial") {
-                partials += 1;
-            } else {
-                takes.insert(name.split('.').next().unwrap().to_string());
-            }
-        }
+        // Whether a copy is unfinished at a step depends on how far the copying thread got:
+        // counted without a branch of its own, so every run goes through the same lines.
+        let (partials, complete): (Vec<String>, Vec<String>) = std::fs::read_dir(&staging)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .partition(|name| name.ends_with(".partial"));
+        let partials = partials.len();
+        let takes: std::collections::BTreeSet<String> = complete
+            .iter()
+            .map(|name| name.split('.').next().unwrap().to_string())
+            .collect();
         observed.lock().unwrap().push((takes.len(), partials));
     });
     let (status, _) = run_with(&rig, probe);

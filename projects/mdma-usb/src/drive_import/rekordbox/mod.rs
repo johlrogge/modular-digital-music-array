@@ -139,7 +139,7 @@ impl JobPace {
             return None;
         }
         let since = *self.reading_since.get_or_insert(now);
-        Some(super::rate(counts.bytes_read, since))
+        Some(super::rate(counts.bytes_read, now.duration_since(since)))
     }
 
     /// Whether a progress line is due at `now` in `phase`: at a change of phase, and at most
@@ -1081,6 +1081,11 @@ mod pace_tests {
         assert_eq!(pace.rate(&Counts::default(), now), None);
         // (0 until half a second has passed since the reading began)
         assert_eq!(pace.rate(&reading(0, 0), now), Some(0));
+        assert_eq!(
+            pace.rate(&reading(0, 3_000_000), now + Duration::from_secs(2)),
+            Some(1_500_000),
+            "measured from when the reading began"
+        );
         let mut done = reading(10, 100_000_000);
         done.identifying = 0;
         assert_eq!(pace.rate(&done, now), None, "nothing is read any more");

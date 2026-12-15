@@ -193,6 +193,10 @@ type SearchHook = Arc<Mutex<Option<Box<dyn FnMut() + Send>>>>;
 /// The library tracks a search or `GetTrack` finds, by their hash.
 type Tracks = Arc<Mutex<HashMap<ContentHash, TrackInfo>>>;
 
+/// What a test does when the library is asked its status (on the library's thread, before it
+/// answers): the job asks while it waits for its conversions.
+type StatusHook = SearchHook;
+
 /// Content hashes the library knows, as the track each is.
 type Known = Arc<Mutex<HashMap<ContentHash, ContentHash>>>;
 /// By inbox path: the file's content, and the track its conversion becomes.
@@ -210,6 +214,7 @@ pub struct TestNode {
     /// What `GetTrack` answers for a track (its audio properties above all).
     pub tracks: Tracks,
     searched: SearchHook,
+    statused: StatusHook,
 }
 
 impl TestNode {
@@ -223,6 +228,8 @@ impl TestNode {
         let by_hash = tracks.clone();
         let searched: SearchHook = Arc::default();
         let hook = searched.clone();
+        let statused: StatusHook = Arc::default();
+        let status_hook = statused.clone();
         library.answer(move |request| match request {
             LibraryRequest::GetTrack { hash } => by_hash
                 .lock()
@@ -262,6 +269,9 @@ impl TestNode {
                 }))
             }
             LibraryRequest::GetStatus => {
+                if let Some(hook) = status_hook.lock().unwrap().as_mut() {
+                    hook();
+                }
                 let mut list = list.lock().unwrap();
                 let said = list.clone();
                 // what is queued now is done the next time, and known since
@@ -302,6 +312,7 @@ impl TestNode {
             converts,
             tracks,
             searched,
+            statused,
         }
     }
 
@@ -327,6 +338,11 @@ impl TestNode {
     /// Call `hook` whenever the library is searched, before it answers.
     pub fn on_search(&self, hook: impl FnMut() + Send + 'static) {
         *self.searched.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    /// Call `hook` whenever the library is asked its status, before it answers.
+    pub fn on_status(&self, hook: impl FnMut() + Send + 'static) {
+        *self.statused.lock().unwrap() = Some(Box::new(hook));
     }
 
     /// Once converted, the file of `title` is the track `entity`.
