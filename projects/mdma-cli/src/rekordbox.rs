@@ -387,6 +387,13 @@ impl FromStr for SkipList {
 #[arg(long = "no-audio")]
 pub(crate) struct NoAudio(pub bool);
 
+/// Read and compare the tracks that are probably in the library too: a track whose metadata names
+/// one library track and whose file is the size of that track's audio is otherwise skipped
+/// without reading it
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Arg)]
+#[arg(long = "verify")]
+pub(crate) struct Verify(pub bool);
+
 /// What of a stick `rekordbox import` imports: which playlists (by name, resolved against the
 /// stick when it is read), which orphaned tracks and which kinds. Empty for an XML import.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -395,6 +402,8 @@ pub(crate) struct StickSelectionArgs {
     pub(crate) orphaned: Option<OrphanedArg>,
     pub(crate) skip: HashSet<SkipKind>,
     pub(crate) no_audio: bool,
+    /// `--verify`: the probable tracks are read too.
+    pub(crate) verify: bool,
 }
 
 /// The playlists of a stick the user named, by name or path.
@@ -450,6 +459,7 @@ impl StickSelectionArgs {
             },
             // the CLI does not take exclusions yet (E3)
             exclude: Vec::new(),
+            verify_probable: self.verify,
         })
     }
 }
@@ -462,13 +472,15 @@ impl Arg for StickSelectionArgs {
         let orphaned = <OrphanedArg as Arg>::parser().optional();
         let skip = <SkipKinds as Arg>::parser();
         let no_audio = <NoAudio as Arg>::parser();
-        construct!(only, first, orphaned, skip, no_audio).parse(
+        let verify = <Verify as Arg>::parser();
+        construct!(only, first, orphaned, skip, no_audio, verify).parse(
             |(
                 OnlyPlaylists(only),
                 FirstPlaylists(first),
                 orphaned,
                 SkipKinds(skip),
                 NoAudio(no_audio),
+                Verify(verify),
             )| {
                 let playlists = match (only.is_empty(), first.is_empty()) {
                     (true, true) => PlaylistChoice::Everything,
@@ -483,6 +495,7 @@ impl Arg for StickSelectionArgs {
                     orphaned,
                     skip: skip.into_iter().flat_map(|SkipList(kinds)| kinds).collect(),
                     no_audio,
+                    verify,
                 })
             },
         )
@@ -1412,9 +1425,15 @@ fn run_stick(
     let by_metadata = host::by_lookup(&lookup);
     // what the host goes on without is said on stderr, as the CLI says its warnings
     let warn = |line: &str| eprintln!("{line}");
-    let deliver = |file: &ScanFile, content: &ContentHash, wanted: &InboxPath| {
-        rekordbox_stick::deliver_by_put(&put, file, content, wanted)
+    // hashed here, uploaded only when the library lacks it (see `rekordbox_stick`)
+    let fetch = |file: &ScanFile, _: rekordbox_import::job::Keep| {
+        host::hash_in_place(file, crate::interrupt::flag())
     };
+    let deliver =
+        |file: &ScanFile, content: &ContentHash, wanted: &InboxPath, _: Option<&host::Staged>| {
+            rekordbox_stick::deliver_by_put(&put, file, content, wanted)
+        };
+    let discard = |_: &host::Staged| {};
     let ingest = rekordbox_stick::ingest_by_upload(library);
     let stick_host = StickHost::new(
         library,
@@ -1423,11 +1442,12 @@ fn run_stick(
         label,
         &by_metadata,
         Transport {
+            fetch: &fetch,
             deliver: &deliver,
+            discard: &discard,
             ingest: &ingest,
         },
         &warn,
-        crate::interrupt::flag(),
         HashCache::load(crate::upload_plan::default_cache_file(), KeyScheme::path()),
     );
     let tracks = host::track_refs(stick);
@@ -1532,7 +1552,7 @@ impl JobView {
 
     pub(crate) fn event(&mut self, event: &Event) {
         match event {
-            Event::Counts(counts) => self.live.show(false, |_| words::job_counts(counts)),
+            Event::Counts(counts) => self.live.show(false, |_| words::job_counts(counts, None)),
             other => {
                 if let Some(line) = words::job_event(other, &self.origin) {
                     self.live.line(&line);
@@ -2477,6 +2497,7 @@ mod tests {
             "--skip",
             "energy",
             "--no-audio",
+            "--verify",
         ])
         .unwrap();
         assert_eq!(
@@ -2486,6 +2507,7 @@ mod tests {
                 orphaned: Some(OrphanedArg::All),
                 skip: [SkipKind::Playlists, SkipKind::Cues, SkipKind::Energy].into(),
                 no_audio: true,
+                verify: true,
             }
         );
         assert_eq!(
@@ -2543,6 +2565,18 @@ mod tests {
             root,
         ]);
         assert!(both.contains("not both"), "{both}");
+    }
+
+    #[test]
+    fn verify_checks_the_probable_tracks_too_and_is_off_unless_given() {
+        let playlists = [rb_playlist(&["Friday"])];
+        let off = selection_args(&[]).unwrap().selection(&playlists).unwrap();
+        assert!(!off.verify_probable);
+        let on = selection_args(&["--verify"])
+            .unwrap()
+            .selection(&playlists)
+            .unwrap();
+        assert!(on.verify_probable);
     }
 
     #[test]

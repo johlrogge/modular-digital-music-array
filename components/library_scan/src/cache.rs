@@ -145,35 +145,133 @@ enum CachedPcm {
     Hash(String),
 }
 
+/// Why a cache file that is there could not be loaded, and what became of it. The cache is empty
+/// for the run either way; whether it is saved depends on the cause.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CacheProblem {
+    /// Not a cache this version can read, nor one a newer version wrote (bytes that are not its
+    /// JSON, an older version): moved aside to `aside` (an older one there is replaced), and a new
+    /// cache is saved in its place.
+    Damaged { file: PathBuf, aside: PathBuf },
+    /// Written by a newer version of MDMA: never saved over, so that version finds it again.
+    NewerVersion { file: PathBuf, version: u32 },
+    /// It could not be read (or a damaged one could not be moved aside): not saved over in this
+    /// run, which may have failed to read a good cache.
+    Unreadable {
+        file: PathBuf,
+        kind: std::io::ErrorKind,
+    },
+}
+
+impl CacheProblem {
+    /// Whether the file is left as it is: nothing of this run is saved over it.
+    pub fn refuses_saving(&self) -> bool {
+        !matches!(self, Self::Damaged { .. })
+    }
+}
+
+impl std::fmt::Display for CacheProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Damaged { file, aside } => write!(
+                f,
+                "the hash cache {} was damaged: it is kept as {}, and a new cache is started \
+                 (every file is read again once)",
+                file.display(),
+                aside.display()
+            ),
+            Self::NewerVersion { file, version } => write!(
+                f,
+                "the hash cache {} is of version {version}, newer than this one reads \
+                 ({CACHE_VERSION}): every file is read again, and the cache is left for the \
+                 newer version",
+                file.display()
+            ),
+            Self::Unreadable { file, kind } => write!(
+                f,
+                "the hash cache {} could not be read ({kind}): every file is read again, and \
+                 nothing is saved over it in this run",
+                file.display()
+            ),
+        }
+    }
+}
+
+/// What the cache file at `file` holds; none when it is not there; or why it could not be
+/// loaded (a damaged one moved aside).
+fn read_cache(file: &Path) -> Result<Option<BTreeMap<String, CacheEntry>>, CacheProblem> {
+    let bytes = match std::fs::read(file) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(CacheProblem::Unreadable {
+                file: file.to_path_buf(),
+                kind: e.kind(),
+            })
+        }
+    };
+    match serde_json::from_slice::<CacheFile>(&bytes) {
+        Ok(cache) if cache.version == CACHE_VERSION => Ok(Some(cache.entries)),
+        Ok(cache) if cache.version > CACHE_VERSION => Err(CacheProblem::NewerVersion {
+            file: file.to_path_buf(),
+            version: cache.version,
+        }),
+        // not JSON, not a cache, or an older version: aside, and anew
+        _ => {
+            let mut aside = file.as_os_str().to_owned();
+            aside.push(".damaged");
+            let aside = PathBuf::from(aside);
+            match std::fs::rename(file, &aside) {
+                Ok(()) => Err(CacheProblem::Damaged {
+                    file: file.to_path_buf(),
+                    aside,
+                }),
+                Err(e) => Err(CacheProblem::Unreadable {
+                    file: file.to_path_buf(),
+                    kind: e.kind(),
+                }),
+            }
+        }
+    }
+}
+
 /// The hashes computed for files before, in a file chosen by the caller.
 ///
 /// An entry holds for a file only while its key (see [`KeyScheme`]), size and modification
-/// time are the same. A cache that cannot be read is empty, and is written anew.
+/// time are the same. A cache file that is there and cannot be loaded loads as empty and says
+/// why ([`HashCache::problem`]); whether this run saves over it depends on why
+/// ([`CacheProblem`]): a cache that only looked empty is never replaced by what one run hashed.
 pub struct HashCache {
     entries: BTreeMap<String, CacheEntry>,
     keys: KeyScheme,
     /// Where to save; `None` for a cache that is not kept.
     file: Option<PathBuf>,
     changed: bool,
+    problem: Option<CacheProblem>,
 }
 
 impl HashCache {
-    /// The cache saved in `file`: empty when there is none, or it cannot be read, or it
-    /// was written by another version. `None` is a cache that is never saved.
+    /// The cache saved in `file`: empty when there is none, or it cannot be loaded (then
+    /// [`HashCache::problem`] says why). `None` is a cache that is never saved.
     pub fn load(file: Option<PathBuf>, keys: KeyScheme) -> Self {
-        let entries = file
-            .as_deref()
-            .and_then(|f| std::fs::read(f).ok())
-            .and_then(|bytes| serde_json::from_slice::<CacheFile>(&bytes).ok())
-            .filter(|cache| cache.version == CACHE_VERSION)
-            .map(|cache| cache.entries)
-            .unwrap_or_default();
+        let (entries, problem) = match file.as_deref().map(read_cache) {
+            Some(Ok(Some(entries))) => (entries, None),
+            Some(Ok(None)) | None => (BTreeMap::new(), None),
+            Some(Err(why)) => (BTreeMap::new(), Some(why)),
+        };
         Self {
             entries,
             keys,
             file,
             changed: false,
+            problem,
         }
+    }
+
+    /// Why the cache file could not be loaded, when it is there and could not: for the caller
+    /// to say once (a log, a warning).
+    pub fn problem(&self) -> Option<&CacheProblem> {
+        self.problem.as_ref()
     }
 
     /// That every file can be keyed (lies under the mount point of a drive-keyed cache).
@@ -266,6 +364,9 @@ impl HashCache {
         if !self.changed {
             return Ok(());
         }
+        if let Some(problem) = self.problem.as_ref().filter(|p| p.refuses_saving()) {
+            return Err(std::io::Error::other(format!("not saved: {problem}")));
+        }
         if let Some(dir) = file.parent() {
             std::fs::create_dir_all(dir)?;
         }
@@ -278,18 +379,27 @@ impl HashCache {
         partial.push(format!(".{}.tmp", std::process::id()));
         let partial = PathBuf::from(partial);
         let _ = std::fs::remove_file(&partial);
+        // on the disk before it takes the cache's name, and the name on the disk after
         std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(&partial)?
-            .write_all(&text)
+            .open(&partial)
+            .and_then(|mut out| {
+                out.write_all(&text)?;
+                out.sync_all()
+            })
             .inspect_err(|_| {
                 let _ = std::fs::remove_file(&partial);
             })?;
         std::fs::rename(&partial, file).inspect_err(|_| {
             let _ = std::fs::remove_file(&partial);
         })?;
+        if let Some(dir) = file.parent() {
+            if let Ok(handle) = std::fs::File::open(dir) {
+                let _ = handle.sync_all();
+            }
+        }
         self.changed = false;
         Ok(())
     }
@@ -661,22 +771,63 @@ mod tests {
     }
 
     #[test]
-    fn a_damaged_cache_is_empty_and_is_written_anew() {
+    fn a_damaged_cache_is_kept_aside_said_once_and_a_new_one_is_saved() {
         let dir = tempfile::tempdir().unwrap();
         let file = scan_file(dir.path(), "a.flac", b"abc");
+        let aside = cache_path(dir.path()).with_extension("json.damaged");
         for damage in [
             &b"not json at all"[..],
             b"{\"version\":1}",
+            b"{\"version\":0,\"entries\":{}}",
             b"",
             b"\xff\xfe",
         ] {
             write(&cache_path(dir.path()), damage);
             let mut cache = cache_in(dir.path());
             assert_eq!(cache.get(&file), None);
+            assert_eq!(
+                cache.problem(),
+                Some(&CacheProblem::Damaged {
+                    file: cache_path(dir.path()),
+                    aside: aside.clone(),
+                })
+            );
+            assert!(cache.problem().unwrap().to_string().contains(".damaged"));
+            // the damaged file is kept (an older one replaced), and a new cache saved
+            assert_eq!(std::fs::read(&aside).unwrap(), damage);
             cache.put(&file, &hashes(1));
             cache.save().unwrap();
-            assert_eq!(cache_in(dir.path()).get(&file), Some(hashes(1)));
+            let again = cache_in(dir.path());
+            assert_eq!(again.problem(), None);
+            assert_eq!(again.get(&file), Some(hashes(1)));
         }
+    }
+
+    #[test]
+    fn a_cache_that_is_not_there_yet_is_no_problem_and_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = scan_file(dir.path(), "a.flac", b"abc");
+        let mut cache = cache_in(dir.path());
+        assert_eq!(cache.problem(), None);
+        cache.put(&file, &hashes(1));
+        cache.save().unwrap();
+        assert_eq!(cache_in(dir.path()).get(&file), Some(hashes(1)));
+    }
+
+    #[test]
+    fn a_cache_file_that_cannot_be_read_is_not_saved_over() {
+        let dir = tempfile::tempdir().unwrap();
+        // a folder where the file is: reading it fails, as an I/O error would
+        std::fs::create_dir_all(cache_path(dir.path())).unwrap();
+        let file = scan_file(dir.path(), "a.flac", b"abc");
+        let mut cache = cache_in(dir.path());
+        assert!(matches!(
+            cache.problem(),
+            Some(CacheProblem::Unreadable { .. })
+        ));
+        cache.put(&file, &hashes(1));
+        assert!(cache.save().is_err());
+        assert!(cache_path(dir.path()).is_dir(), "left as it was");
     }
 
     #[test]
@@ -692,7 +843,21 @@ mod tests {
             text.replace("\"version\":1", "\"version\":2"),
         )
         .unwrap();
-        assert_eq!(cache_in(dir.path()).get(&file), None);
+        let mut other = cache_in(dir.path());
+        assert_eq!(other.get(&file), None);
+        assert_eq!(
+            other.problem(),
+            Some(&CacheProblem::NewerVersion {
+                file: cache_path(dir.path()),
+                version: 2
+            })
+        );
+        // a newer version's cache is not destroyed by this one
+        other.put(&file, &hashes(2));
+        assert!(other.save().is_err());
+        assert!(std::fs::read_to_string(cache_path(dir.path()))
+            .unwrap()
+            .contains("\"version\":2"));
     }
 
     #[test]

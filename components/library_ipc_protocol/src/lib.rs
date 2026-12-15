@@ -10,6 +10,7 @@ pub use music_facts::{
     FactKind, FactSource, GridMethod, Key, Mark, MarkFilter, MarkName, MarkNameError, MusicValue,
     OpaqueValue, OpenMusicValue, RecordingId, SampleRate, ServiceKey, ServiceValue, Subject,
 };
+pub use music_facts::{BitDepth, Channels};
 pub use music_primitives::{
     AudioHash, BeatGrid, CanonicalHash, CoverHash, EnergyLevel, MatchTier, Mode, PcmHash, TrackRole,
 };
@@ -1658,6 +1659,13 @@ pub struct AudioProperties {
     pub sample_rate: Option<SampleRate>,
     /// The `FileSize` fact: the size of the file in the library.
     pub file_size: Option<storage_primitives::ByteSize>,
+    /// The `BitDepth` fact (bits per sample, of PCM-based formats). Left out when unknown,
+    /// so a track without it reads as it did before it was folded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bit_depth: Option<BitDepth>,
+    /// The `Channels` fact. Left out when unknown, as `bit_depth`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channels: Option<Channels>,
 }
 
 impl TrackInfo {
@@ -4901,6 +4909,8 @@ mod tests {
                 bitrate: Some(Bitrate::new(320)),
                 sample_rate: Some(SampleRate::new(48000)),
                 file_size: Some(storage_primitives::ByteSize::new(9_000_000)),
+                bit_depth: Some(BitDepth::new(16)),
+                channels: Some(Channels::new(2)),
             },
             bpm: Some(Bpm::from_u32(128).unwrap()),
             blob_path: Some("ab/abc123.flac".to_string()),
@@ -4955,10 +4965,14 @@ mod tests {
                 bitrate: Some(Bitrate::new(1411)),
                 sample_rate: Some(SampleRate::new(44100)),
                 file_size: Some(storage_primitives::ByteSize::new(52_000_000)),
+                bit_depth: Some(BitDepth::new(24)),
+                channels: Some(Channels::new(2)),
             },
             ..TrackInfo::new(ContentHash::new("sha256:abc123"))
         };
         let json = serde_json::to_value(&track).unwrap();
+        assert_eq!(json["bit_depth"], serde_json::json!(24));
+        assert_eq!(json["channels"], serde_json::json!(2));
         assert_eq!(json["file_size"], serde_json::json!(52_000_000));
         assert_eq!(json["duration_ms"], serde_json::json!(367_123));
         assert_eq!(json["bitrate"], serde_json::json!(1411));
@@ -4968,6 +4982,15 @@ mod tests {
             serde_json::to_value(TrackInfo::new(ContentHash::new("sha256:abc123"))).unwrap()
                 ["duration_ms"],
             serde_json::Value::Null
+        );
+        // unknown bit depth and channels are left out, as a node from before them sends them
+        let unknown =
+            serde_json::to_value(TrackInfo::new(ContentHash::new("sha256:abc123"))).unwrap();
+        assert!(unknown.get("bit_depth").is_none() && unknown.get("channels").is_none());
+        let parsed: TrackInfo = serde_json::from_value(unknown).unwrap();
+        assert_eq!(
+            (parsed.audio.bit_depth, parsed.audio.channels),
+            (None, None)
         );
     }
 

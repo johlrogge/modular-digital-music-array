@@ -1109,6 +1109,38 @@ mod tests {
         assert_eq!(info(&t).audio.sample_rate, None);
     }
 
+    /// What a size check of a PCM file needs (the stick import's probable tier): the bit depth
+    /// and the channels the ingest measured, folded like the other audio properties.
+    #[test]
+    fn track_info_carries_the_bit_depth_and_channels_and_drops_them_on_retract() {
+        use music_facts::{BitDepth, Channels};
+        let source = FactSource::new("test", "1.0.0", "Unknown");
+        let at = chrono::Utc::now();
+        let mut t = indexed("h1");
+        let (depth, channels) = (BitDepth::new(24), Channels::new(2));
+        for v in [MusicValue::BitDepth(depth), MusicValue::Channels(channels)] {
+            crate::apply_fact_to_track(&mut t, &v, at, Operation::Assert, &source);
+        }
+        let got = info(&t);
+        assert_eq!(got.audio.bit_depth, Some(depth));
+        assert_eq!(got.audio.channels, Some(channels));
+
+        crate::apply_fact_to_track(
+            &mut t,
+            &MusicValue::BitDepth(depth),
+            at,
+            Operation::Retract,
+            &source,
+        );
+        let got = info(&t);
+        assert_eq!(got.audio.bit_depth, None);
+        assert_eq!(
+            got.audio.channels,
+            Some(channels),
+            "the other property stays"
+        );
+    }
+
     // ---- referenced covers ---------------------------------------------------------
 
     fn cover(byte: &str) -> CoverHash {

@@ -45,6 +45,12 @@ pub struct Selection {
     /// there are some, so a selection without them is what it was.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub exclude: Vec<u32>,
+    /// Check the tracks that are probably in the library too (ADR-057 amendment 2026-12-15): a
+    /// track whose metadata matches one library track and whose file weighs what that track's
+    /// audio would is skipped unread unless this is set; with it, its file is read and compared
+    /// like any other. Written only when set, so a selection without it is what it was.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub verify_probable: bool,
 }
 
 impl Selection {
@@ -1205,6 +1211,7 @@ mod tests {
                     ..Kinds::default()
                 },
                 exclude: vec![],
+                verify_probable: false,
             },
             Selection {
                 playlists: PlaylistSelection::Only(vec![
@@ -1214,6 +1221,7 @@ mod tests {
                 orphaned: Orphaned::None,
                 kinds: Kinds::default(),
                 exclude: vec![12, 4],
+                verify_probable: true,
             },
         ] {
             let json = serde_json::to_string(&selection).expect("serializes");
@@ -1239,6 +1247,24 @@ mod tests {
             .unwrap()
             .exclude
             .is_empty());
+    }
+
+    #[test]
+    fn verify_probable_is_written_only_when_set_and_absent_reads_as_off() {
+        let off = serde_json::to_value(Selection::default()).unwrap();
+        assert!(off.get("verify_probable").is_none(), "{off}");
+        let on = serde_json::to_value(Selection {
+            verify_probable: true,
+            ..Selection::default()
+        })
+        .unwrap();
+        assert_eq!(on["verify_probable"], serde_json::json!(true));
+        let old = r#"{"playlists":{"all":{}},"orphaned":"all"}"#;
+        assert!(
+            !serde_json::from_str::<Selection>(old)
+                .unwrap()
+                .verify_probable
+        );
     }
 
     #[test]

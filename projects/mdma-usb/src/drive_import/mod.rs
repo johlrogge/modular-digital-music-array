@@ -764,6 +764,9 @@ impl<H: Hardware + 'static> Core<H> {
         // What a copy that does not match its hash evicts from the cache again (see `run_copy`).
         let evict = cache_file.clone().map(|file| (file, keys.clone()));
         let mut cache = HashCache::load(cache_file, keys);
+        if let Some(problem) = cache.problem() {
+            tracing::warn!("drive import: {problem}");
+        }
         let started = Instant::now();
         let hashed = hash_all(
             scan.files.clone(),

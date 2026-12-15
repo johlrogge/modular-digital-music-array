@@ -766,6 +766,8 @@ fn is_audio_property(v: &MusicValue) -> bool {
             | MusicValue::Bitrate(_)
             | MusicValue::SampleRate(_)
             | MusicValue::FileSizeBytes(_)
+            | MusicValue::BitDepth(_)
+            | MusicValue::Channels(_)
     )
 }
 
@@ -777,6 +779,8 @@ fn take_audio_property(audio: &mut library_ipc_protocol::AudioProperties, v: &Mu
         MusicValue::Bitrate(b) => audio.bitrate = Some(*b),
         MusicValue::SampleRate(s) => audio.sample_rate = Some(*s),
         MusicValue::FileSizeBytes(s) => audio.file_size = Some(*s),
+        MusicValue::BitDepth(b) => audio.bit_depth = Some(*b),
+        MusicValue::Channels(c) => audio.channels = Some(*c),
         _ => return false,
     }
     true

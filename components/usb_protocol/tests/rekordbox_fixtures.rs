@@ -108,6 +108,24 @@ fn the_requests_read_and_write_as_their_fixtures() {
     // a selection without exclusions is written as it always was
     assert!(!include_str!("fixtures/start_request_rekordbox.json").contains("exclude"));
     check(
+        "start, the probable tracks checked too",
+        include_str!("fixtures/start_request_rekordbox_verify.json"),
+        ImportRequest::StartRekordbox {
+            device: "CDJ_RB_HW1".parse().unwrap(),
+            plan_id: plan_id(),
+            selection: Selection {
+                kinds: Kinds {
+                    audio: true,
+                    ..Kinds::default()
+                },
+                verify_probable: true,
+                ..Selection::default()
+            },
+        },
+    );
+    // and without the check, as it always was
+    assert!(!include_str!("fixtures/start_request_rekordbox.json").contains("verify_probable"));
+    check(
         "plan page",
         include_str!("fixtures/plan_page_request.json"),
         ImportRequest::PlanPage {
@@ -382,6 +400,7 @@ fn a_planned_rekordbox_status_carries_the_summary() {
         bytes_not_in_library: 52_428_800,
         unlisted_audio: 1,
         takes_exclude: true,
+        takes_verify: true,
     };
     check(
         "status",
@@ -406,6 +425,21 @@ fn a_planned_rekordbox_status_carries_the_summary() {
         panic!("a status");
     };
     assert!(!status.rekordbox.unwrap().takes_exclude);
+    // nor does one from before the probable tier say it checks them
+    let mut older: Value =
+        serde_json::from_str(include_str!("fixtures/status_rekordbox.json")).unwrap();
+    older["status"]["rekordbox"]
+        .as_object_mut()
+        .unwrap()
+        .remove("takes_verify");
+    let ImportResponse::Status {
+        status: Some(status),
+        ..
+    } = serde_json::from_value(older).unwrap()
+    else {
+        panic!("a status");
+    };
+    assert!(!status.rekordbox.unwrap().takes_verify);
 }
 
 #[test]

@@ -1,0 +1,11 @@
+{
+  "op": "StartRekordbox",
+  "device": "CDJ_RB_HW1",
+  "plan_id": 7,
+  "selection": {
+    "playlists": {"all": {"first": []}},
+    "orphaned": "all",
+    "kinds": {"playlists": true, "cues": true, "energy": true, "metadata": true, "audio": true},
+    "verify_probable": true
+  }
+}

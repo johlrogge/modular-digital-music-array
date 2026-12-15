@@ -122,11 +122,14 @@ impl std::io::Seek for CancelReader<'_> {
 /// [`hash_file_strict`] that gives up with the error "cancelled" as soon as `cancel` is set,
 /// in the middle of the file too.
 pub fn hash_file_cancellable(file: &ScanFile, cancel: &AtomicBool) -> std::io::Result<Hashes> {
-    let reader = CancelReader {
-        file: open_strict(file)?,
-        cancel,
-    };
-    hashes_of_reader(reader)
+    hash_handle_cancellable(open_strict(file)?, cancel)
+}
+
+/// The hashes of everything an opened `file` holds, from one read, giving up with the error
+/// "cancelled" as soon as `cancel` is set: for a file of the caller's own (a copy it made), which
+/// needs no check that it is what a scan saw. The format is told by the bytes, not the name.
+pub fn hash_handle_cancellable(file: File, cancel: &AtomicBool) -> std::io::Result<Hashes> {
+    hashes_of_reader(CancelReader { file, cancel })
 }
 
 /// Why a file could not be hashed.
