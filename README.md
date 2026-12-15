@@ -454,7 +454,7 @@ mdma ping
 
 ```bash
 mdma self-update            # the version of the connected node
-mdma self-update --check    # only say: mdma 0.63.1 → 0.65.0
+mdma self-update --check    # only say: mdma 0.63.1 → 0.65.1
 mdma self-update --latest   # the latest release
 mdma self-update 0.63.0     # a given release
 ```
@@ -504,7 +504,7 @@ Quick install is at the [top](#install). Every `vX.Y.Z` release publishes `mdma-
 
 ```bash
 # Install a specific release
-curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s v0.65.0
+curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s v0.65.1
 
 # Install to a user-writable location (no sudo), and remember your node
 curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s -- --prefix "$HOME/.local/bin" --node mynode
@@ -524,6 +524,14 @@ cp target/release/mdma /usr/local/bin/
 ---
 
 See [ROADMAP.md](ROADMAP.md) for detailed status and planned work.
+
+---
+
+## What's new in 0.65.1
+
+**Use "Update all" on the node** and run `mdma self-update` for the CLI.
+
+- **Faster stick import on a converted stick:** AIFF and WAV files on the stick are matched to library tracks by their header (same channels, length within 20 ms) instead of by file size. rekordbox converts FLACs to AIFF, often 24-bit and with artwork, so most known tracks used to be read in full.
 
 ---
 

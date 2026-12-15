@@ -4,6 +4,19 @@ All notable changes to MDMA are documented here.
 
 ---
 
+## [0.65.1] — 2026-12-15
+
+### Upgrade note
+
+Use "Update all" on the node so the mdma-usb plugin is on 0.65.1. Update the CLI with `mdma self-update`.
+
+### Changed
+
+- **Faster stick import on a converted stick.** AIFF and WAV files on the stick are now recognised as "probably in the library" by their header (same channels, length within 20 ms of the library track) instead of by file size. rekordbox converts library FLACs to AIFF, often 24-bit and with artwork, so the size never matched and most known tracks were read in full (on prod, 110 of 254 known AIFFs). The metadata must still match exactly one library track first. Each track that is not taken as probable is logged at debug with the reason (ADR-066 amended).
+- CI: the coverage baseline keeps each crate's best value. A dip of up to 0.3 points passes with a warning; more than 0.3 below fails.
+
+---
+
 ## [0.65.0] — 2026-12-15
 
 ### Upgrade note
