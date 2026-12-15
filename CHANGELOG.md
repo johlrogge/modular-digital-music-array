@@ -4,6 +4,26 @@ All notable changes to MDMA are documented here.
 
 ---
 
+## [0.64.0] — 2026-12-15
+
+### Upgrade note
+
+Use "Update all" on the node. The library, gateway and console must be on 0.64.0 together for merge refusals to show their meaning (an older gateway strips them, so they show as a plain error). Update the CLI with `mdma self-update`. Merging archives files: the merged copy's file goes to the archive.
+
+### Added
+
+- **Find duplicates in the console, under Library > Manage.** Groups that need your decision come first, with the reason: different purchases, no copy has a purchase id, or a copy is deleted. Safe groups follow. Each copy shows album, added, purchase id, format, bitrate, sample rate, size, plays, marks and playlists.
+  - Choose which copy to keep and press Merge. A confirm says what follows: the other files go to the archive; plays, marks and playlist entries follow the kept copy; differing details (tags, BPM, key, grid) keep the most recently set value; every copy's cue points are kept.
+  - "Merge all" merges the safe groups. It is disabled while you have chosen another copy in a safe group.
+- **Leave single tracks out of a rekordbox stick import on the node.** Every track row in the review has an Import tick and shows its path on the stick. An excluded track gets no audio and no facts. In a chosen playlist its place reads "# missing: … (excluded; rekordbox stick X)". The job summary says how many were excluded. Exclusions are not remembered between imports.
+
+### Changed
+
+- `mdma library dedup` words reasons the same way as the console ("different purchases", "no copy has a purchase id", "a copy is deleted"). `mdma library dedup merge` explains refusals and what to do next.
+- A stick import's grid decision only considers the tracks you import.
+
+---
+
 ## [0.63.1] — 2026-12-15
 
 ### Upgrade note
