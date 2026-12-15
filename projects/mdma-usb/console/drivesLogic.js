@@ -10,8 +10,12 @@
 /** @typedef {import("../../mdma-console/types/host.d.ts").NavLine} NavLine */
 /** @typedef {import("../../mdma-console/types/host.d.ts").NavStatus} NavStatus */
 /** @typedef {import("../../mdma-console/types/host.d.ts").Activity} Activity */
+import { failuresOf, readSummary, runningView, summaryLines } from "./rekordboxLogic.js";
+import { isObject } from "./wire.js";
+
 /** @typedef {{ id: string, label: string, primary?: boolean }} Button */
 /** @typedef {{ formatBytes?: (n: number) => string, lines?: unknown }} Options */
+/** @typedef {import("./rekordboxLogic.js").Summary} Summary */
 /**
  * One connected drive (a partition) as the menu and the page show it.
  * @typedef {object} Drive
@@ -32,6 +36,13 @@
  * @property {number} newFiles files the waiting plan would copy
  * @property {string[]} lines the node's words for the plan, the progress or the result (none once seen)
  * @property {string | null} error why the job failed (none once seen)
+ * @property {boolean} stick the drive is a rekordbox stick (a hint from plug-in; the plan decides)
+ * @property {"music" | "rekordbox"} kind what the job of this drive imports ("music" when there is none)
+ * @property {Summary | null} summary the rekordbox plan that waits, in numbers
+ * @property {string[]} summaryLines the card's words for it
+ * @property {boolean} allSent a rekordbox job has sent every file (the status's `all_sent`): the stick may be removed
+ * @property {string[]} failures the tracks that broke, with why (a running or ended rekordbox job)
+ * @property {boolean} notStick the node planned it as a rekordbox stick and found it is none
  */
 /** @typedef {Drive & { buttons: Button[], note: string | null, dropsPlanOf: string | null }} PageDrive */
 
@@ -40,12 +51,6 @@ const RUNNING = ["mounting", "scanning", "hashing", "copying"];
 
 /** The text of the drive that has no label. */
 export const NO_NAME = "NO NAME";
-
-/**
- * @param {unknown} v
- * @returns {v is Record<string, any>}
- */
-const isObject = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 
 /** @param {number} n */
 const files = (n) => n + (n === 1 ? " file" : " files");
@@ -60,16 +65,60 @@ const ratio = (done, total) => (total > 0 && Number.isFinite(done) ? Math.max(0,
 const shown = (entry) => isObject(entry) && typeof entry.device === "string" && !(isObject(entry.state) && entry.state.state === "unreadable" && entry.state.cause === "no_medium");
 
 /**
+ * What a job that is over says: a failure until it is seen, then the drive is ready again; what was
+ * imported, asking for attention while some of it broke and that is not seen.
+ * @param {Record<string, any>} job a `UsbImportStatus`
+ * @param {{ failed: string, imported: (n: number) => string, broken: string }} words
+ * @returns {{ detail: string, activity: Activity } | null} null when the job is not over this way
+ */
+function overView(job, words) {
+  const seen = job.acknowledged === true;
+  if (job.phase === "failed") return seen ? { detail: "Ready", activity: "ok" } : { detail: words.failed, activity: "attention" };
+  if (job.phase !== "done") return null;
+  if ((job.failed ?? 0) > 0 && !seen) return { detail: `Imported ${job.imported ?? 0}, ${job.failed} ${words.broken}`, activity: "attention" };
+  return { detail: words.imported(job.imported ?? 0), activity: "ok" };
+}
+
+/** @type {{ failed: string, imported: (n: number) => string, broken: string }} */
+const MUSIC_WORDS = { failed: "Import failed", imported: (n) => "Imported " + files(n), broken: "failed" };
+/** @param {Record<string, any>} job @returns {{ failed: string, imported: (n: number) => string, broken: string }} */
+const rekordboxWords = (job) => ({
+  failed: job.failure === "not_rekordbox_stick" ? "Not a rekordbox stick" : "Import failed",
+  imported: (n) => `Imported ${n} from rekordbox`,
+  broken: "broken",
+});
+
+/**
  * What the job says of the drive it is about.
  * @param {Record<string, any>} job a `UsbImportStatus`
  * @returns {{ detail: string, activity: Activity, progress?: number }}
  */
 function jobView(job) {
+  const rekordbox = job.kind === "rekordbox";
+  const over = overView(job, rekordbox ? rekordboxWords(job) : MUSIC_WORDS);
+  if (over) return over;
   const p = isObject(job.progress) ? job.progress : {};
   const done = p.files_done ?? 0;
   const total = p.files_total ?? 0;
+  if (rekordbox) {
+    switch (job.phase) {
+      case "mounting":
+      case "scanning":
+      case "hashing":
+        return { detail: total > 0 ? `Reading the rekordbox stick, ${done} of ${total}` : "Reading the rekordbox stick", activity: "busy", progress: ratio(done, total) };
+      case "copying": {
+        const r = runningView(job);
+        return { detail: r.detail, activity: "busy", progress: r.progress };
+      }
+      case "planned":
+        return { detail: "Rekordbox plan ready, waiting for OK", activity: "waiting" };
+      case "cancelled":
+        return { detail: "Import cancelled", activity: "ok" };
+      default:
+        return { detail: "Ready", activity: "ok" };
+    }
+  }
   const progress = ratio(p.bytes_done ?? 0, p.bytes_total ?? 0) ?? ratio(done, total);
-  const seen = job.acknowledged === true;
   switch (job.phase) {
     case "mounting":
     case "scanning":
@@ -81,13 +130,6 @@ function jobView(job) {
     case "planned":
       // normal flow that waits for the person: an "i" in the menu, not a "!"
       return { detail: "Plan ready, waiting for OK", activity: "waiting" };
-    case "failed":
-      return seen ? { detail: "Ready", activity: "ok" } : { detail: "Import failed", activity: "attention" };
-    case "done": {
-      const imported = "Imported " + files(job.imported ?? 0);
-      if ((job.failed ?? 0) > 0 && !seen) return { detail: `Imported ${job.imported ?? 0}, ${job.failed} failed`, activity: "attention" };
-      return { detail: imported, activity: "ok" };
-    }
     default:
       return { detail: "Ready", activity: "ok" };
   }
@@ -133,6 +175,8 @@ export function driveStates(devices, status, { formatBytes = String, lines = [] 
     const mine = job && job.device === entry.device && !ejected ? job : null;
     const bare = bareView(entry);
     const seen = mine ? jobView(mine) : null;
+    const kind = mine && mine.kind === "rekordbox" ? "rekordbox" : "music";
+    const summary = mine && kind === "rekordbox" && mine.phase === "planned" ? readSummary(mine.rekordbox) : null;
     const acknowledged = !!mine && mine.acknowledged === true;
     const waiting = mine && mine.phase === "planned" && isObject(mine.plan) && isObject(mine.plan.summary) && isObject(mine.plan.summary.new) ? mine.plan.summary.new.files ?? 0 : 0;
     return {
@@ -154,6 +198,15 @@ export function driveStates(devices, status, { formatBytes = String, lines = [] 
       // an outcome the person has seen is not said again
       lines: mine && !acknowledged ? said : [],
       error: mine && !acknowledged && typeof mine.error === "string" ? mine.error : null,
+      stick: entry.content === "rekordbox_stick",
+      kind,
+      summary,
+      summaryLines: summary ? summaryLines(summary, formatBytes) : [],
+      // while it runs: once it is over, an eject asks nothing anyway
+      allSent: kind === "rekordbox" && mine?.phase === "copying" && mine.all_sent === true,
+      failures: mine && kind === "rekordbox" && !acknowledged ? failuresOf(mine) : [],
+      // the node planned it as a stick and found none: no rekordbox import is offered for it again
+      notStick: !!mine && kind === "rekordbox" && mine.failure === "not_rekordbox_stick",
     };
   });
 }
@@ -217,13 +270,27 @@ function offer(d, running, waiting) {
   let dropsPlanOf = null;
   if (d.ejected) return { buttons, note, dropsPlanOf };
   if (d.running) buttons.push({ id: "cancel", label: "Cancel import" });
-  else if (d.phase === "planned") {
+  else if (d.phase === "planned" && d.kind === "rekordbox") {
+    if (d.summary) buttons.push({ id: "review", label: "Review and import", primary: true }, { id: "cancel", label: "Not now" });
+    else buttons.push({ id: "plan_rekordbox", label: "Plan again", primary: true }, { id: "cancel", label: "Not now" });
+  } else if (d.phase === "planned") {
     if (d.newFiles > 0) buttons.push({ id: "start", label: "Start import", primary: true }, { id: "cancel", label: "Not now" });
     else buttons.push({ id: "cancel", label: "Close" });
   } else if (d.importable) {
     if (running) note = `${running.label} is being imported. This drive can be imported after it.`;
     else {
-      buttons.push({ id: "plan", label: d.phase ? "Import again" : "Import into inbox", primary: true });
+      if (d.stick) {
+        // a rekordbox stick: its import is the rekordbox one; the music import stays for audio the
+        // pdb does not list (ADR-057)
+        buttons.push({ id: "plan_rekordbox", label: "Import from rekordbox stick", primary: true });
+        buttons.push({ id: "plan", label: "Import files into inbox" });
+      } else {
+        // "again" only after a music import: a rekordbox plan ran no music import
+        buttons.push({ id: "plan", label: d.phase && d.kind === "music" ? "Import again" : "Import into inbox", primary: true });
+        // the plug-in hint does not see every stick (HFS+ is only mounted by a plan): the person may
+        // ask, until the node's plan said it is none
+        if (!d.notStick) buttons.push({ id: "plan_rekordbox", label: "Import as rekordbox stick" });
+      }
       if (waiting) {
         dropsPlanOf = waiting.label;
         note = `A plan for ${waiting.label} is waiting; planning this drive drops it.`;

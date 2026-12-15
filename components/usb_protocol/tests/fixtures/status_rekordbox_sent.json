@@ -1,0 +1,34 @@
+{
+  "op": "Status",
+  "status": {
+    "phase": "copying",
+    "device": "sda1",
+    "label": "CDJ_RB_HW1",
+    "note": null,
+    "plan_id": 7,
+    "progress": {
+      "files_done": 40,
+      "files_total": 46,
+      "bytes_done": 52428800,
+      "bytes_total": 52428800,
+      "bytes_per_sec": 0,
+      "current": null,
+      "converting": 3,
+      "cache_hits": 0
+    },
+    "plan": null,
+    "imported": 39,
+    "failed": 1,
+    "failures": [{"name": "Gone - Away", "reason": "unreadable"}],
+    "error": null,
+    "job": 3,
+    "acknowledged": false,
+    "kind": "rekordbox",
+    "all_sent": true
+  },
+  "lines": [
+    "40/46 tracks: 3 converting, 39 applied, 1 broken; audio 50.0 MiB of 50.0 MiB",
+    "All audio is sent: the stick may be removed; conversions and facts go on",
+    "Playlist Warm written"
+  ]
+}

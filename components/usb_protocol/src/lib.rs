@@ -14,7 +14,7 @@ pub use rekordbox::{
 
 pub use import::{
     FileFailure, ImportPhase, ImportPlan, ImportProgress, ImportRefusal, ImportRequest,
-    ImportResponse, ImportSummary, PlanId, Skipped, Tally, UsbImportStatus, MAX_LISTED,
+    ImportResponse, ImportSummary, JobFailure, PlanId, Skipped, Tally, UsbImportStatus, MAX_LISTED,
 };
 
 use chrono::{DateTime, Utc};

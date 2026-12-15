@@ -4,6 +4,8 @@
 // requests `drivesApi.js`. Text goes in as text, through the host's `h`.
 import { focusTarget, sayParts } from "./drivesLogic.js";
 import { perform } from "./drivesApi.js";
+import { REMOVE_NOW } from "./rekordboxLogic.js";
+import { createReview } from "./rekordboxReview.js";
 
 /** @typedef {import("../../mdma-console/types/host.d.ts").Host} Host */
 /** @typedef {import("./drivesLogic.js").PageDrive} PageDrive */
@@ -42,6 +44,12 @@ export function drivesPage(host, drives, root, clock = browserClock) {
   let pollMs = 0;
   /** @type {unknown} */
   let wake = null;
+  /** The drive whose plan went stale or is gone, and the plan it was: it is offered "Plan again" until it has another plan. @type {{ key: string, planId: number | null } | null} */
+  let replanFor = null;
+  /** The drive whose group gets the focus at the next draw (the review closed). @type {string | null} */
+  let focusDrive = null;
+  /** The review of a rekordbox plan, while it is open, and the drive it is of. @type {{ key: string, review: ReturnType<typeof createReview> } | null} */
+  let open = null;
 
   /** Whether the drive's buttons wait: an action is under way, or the node said to wait. @param {string} key */
   const blocked = (key) => working.has(key) || retryUntil > clock.now();
@@ -69,13 +77,27 @@ export function drivesPage(host, drives, root, clock = browserClock) {
     const percent = d.progress === undefined ? 0 : Math.round(d.progress * 100);
     const meter = d.progress !== undefined && d.running ? h("div", { class: "meter", role: "progressbar", "aria-label": d.label + " progress", "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": String(percent) }, [h("i", { style: `width:${percent}%` })]) : null;
     // One block under the drive header (not a flex row of the list): the headline, then the details.
-    const { head: headline, details } = sayParts(d.lines);
-    const said = headline || d.note || d.error ? h("div", { class: "said" }, [headline ? h("p", { class: "said-head", text: headline }) : null, ...details.map((l) => h("p", { class: "said-line", text: l })), d.error ? h("p", { class: "said-line", text: d.error }) : null, d.note ? h("p", { class: "said-line", text: d.note }) : null]) : null;
+    // A rekordbox plan that waits is said from its summary; everything else in the node's words.
+    const { head: headline, details } = sayParts(d.summaryLines.length ? d.summaryLines : d.lines);
+    const said =
+      headline || d.note || d.error || d.allSent
+        ? h("div", { class: "said" }, [
+            // once every file is sent, what the person needs most: the stick can go
+            d.allSent ? h("p", { class: "said-head", role: "status", text: REMOVE_NOW }) : null,
+            headline ? h("p", { class: "said-head", text: headline }) : null,
+            ...details.map((l) => h("p", { class: "said-line", text: l })),
+            ...d.failures.slice(0, 5).map((l) => h("p", { class: "said-line", text: "Broken: " + l })),
+            d.failures.length > 5 ? h("p", { class: "said-line", text: `and ${d.failures.length - 5} more broken` }) : null,
+            d.error ? h("p", { class: "said-line", text: d.error }) : null,
+            d.note ? h("p", { class: "said-line", text: d.note }) : null,
+          ])
+        : null;
+    const offered = replanFor?.key === d.key && !d.running && !d.buttons.some((b) => b.id === "plan_rekordbox") ? [{ id: "plan_rekordbox", label: "Plan again", primary: true }, ...d.buttons] : d.buttons;
     return h("div", { class: "list", role: "group", "aria-label": d.label, tabindex: "-1", "data-g": d.key }, [
       h("div", {}, [host.icon("usb"), head, state]),
       meter,
       said,
-      h("div", { class: "btn-row" }, d.buttons.map((b) => button(d, b))),
+      h("div", { class: "btn-row" }, offered.map((b) => button(d, b))),
     ]);
   };
 
@@ -84,12 +106,17 @@ export function drivesPage(host, drives, root, clock = browserClock) {
 
   function render() {
     if (life.gone) return;
-    const signature = JSON.stringify([model, notice, [...working], retryUntil > clock.now()]);
+    const signature = JSON.stringify([model, notice, [...working], retryUntil > clock.now(), replanFor, open ? open.review.signature() : null]);
     if (signature === shown) return;
     shown = signature;
     // The focus survives a redraw: it goes back to the same button, or else to the same drive.
     const active = root.ownerDocument ? root.ownerDocument.activeElement : null;
     const focused = active && root.contains(active) ? active.getAttribute("data-k") : null;
+    if (open) {
+      host.fill(root, notice ? h("div", { class: "empty", role: "status", text: notice }) : null, open.review.view());
+      refocus(focused);
+      return;
+    }
     host.fill(
       root,
       h("div", { class: "settings-wrap" }, [
@@ -99,6 +126,18 @@ export function drivesPage(host, drives, root, clock = browserClock) {
         ...(model ? model.drives.map(row) : []),
       ]),
     );
+    if (focusDrive) {
+      const key = focusDrive;
+      focusDrive = null;
+      const group = marked("data-g").find((g) => g.getAttribute("data-g") === key);
+      // (no DOM where there is no group: a test's fake page)
+      if (group) return void (/** @type {HTMLElement} */ (group)).focus();
+    }
+    refocus(focused);
+  }
+
+  /** The focus goes back to the same button, or else to the same drive. @param {string | null} focused */
+  function refocus(focused) {
     if (!focused) return;
     const buttons = marked("data-k");
     const target = focusTarget(focused, buttons.map((b) => String(b.getAttribute("data-k"))));
@@ -131,6 +170,18 @@ export function drivesPage(host, drives, root, clock = browserClock) {
       notice = null;
     }
     model = drives.model(loaded);
+    // the review is of one plan: when the plan is no longer the one that waits, it closes
+    if (open) {
+      const key = open.key;
+      const d = model.drives.find((x) => x.key === key);
+      if (!d || d.phase !== "planned" || d.planId !== open.review.planId) open = null;
+    }
+    // "Plan again" is over once the drive has another plan (here, or from another console)
+    if (replanFor) {
+      const { key, planId } = replanFor;
+      const d = model.drives.find((x) => x.key === key);
+      if (!d || (d.planId !== null && d.planId !== planId)) replanFor = null;
+    }
     pollEvery(model.busy ? BUSY_MS : IDLE_MS);
     render();
   }
@@ -147,15 +198,68 @@ export function drivesPage(host, drives, root, clock = browserClock) {
     if (poller) poller.poke();
   }
 
-  /** @param {PageDrive} d @param {string} id */
-  async function act(d, id) {
-    if (id !== "plan" && id !== "start" && id !== "cancel" && id !== "dismiss" && id !== "eject") return;
+  /** Open the review of the rekordbox plan that waits on `d`. @param {PageDrive} d */
+  function review(d) {
+    if (!d.summary || d.planId === null) return;
+    const planned = d;
+    const close = () => {
+      open = null;
+      focusDrive = planned.key;
+      render();
+    };
+    const reviewing = createReview(host, {
+      label: d.label,
+      planId: d.planId,
+      summary: d.summary,
+      summaryLines: d.summaryLines,
+      changed: render,
+      blocked: () => blocked(planned.key),
+      close,
+      replan: (text) => {
+        open = null;
+        notice = text;
+        focusDrive = planned.key;
+        replanFor = { key: planned.key, planId: planned.planId };
+        render();
+        look();
+      },
+      start: async (selection) => {
+        const result = await act(planned, "start_rekordbox", { selection });
+        if (result && result.ok) close();
+      },
+      notNow: async () => {
+        const result = await act(planned, "cancel");
+        if (result && result.ok) close();
+      },
+    });
+    open = { key: d.key, review: reviewing };
+    notice = null;
+    render();
+    reviewing.begin();
+  }
+
+  /**
+   * @param {PageDrive} d @param {string} id @param {{ selection?: any }} [with_]
+   * @returns {Promise<import("./drivesApi.js").Done | null>}
+   */
+  async function act(d, id, with_ = {}) {
+    if (id === "review") {
+      review(d);
+      return null;
+    }
+    if (id !== "plan" && id !== "plan_rekordbox" && id !== "start" && id !== "start_rekordbox" && id !== "cancel" && id !== "dismiss" && id !== "eject") return null;
     working.add(d.key);
     notice = null;
     render();
-    const result = id === "eject" ? await drives.eject(d.key) : await perform(host, d, id);
+    const result = id === "eject" ? await drives.eject(d.key) : await perform(host, d, id, with_);
     working.delete(d.key);
     notice = result.notice;
+    if (result.replan) {
+      replanFor = { key: d.key, planId: d.planId };
+      // the review is of a plan that is gone
+      if (open) focusDrive = d.key;
+      open = null;
+    } else if (result.ok && (id === "plan_rekordbox" || id === "plan")) replanFor = null;
     if (result.retrySeconds) {
       // Busy: do not ask again before the node said it may be free, and do not hammer it. The
       // buttons wait too; when the time is up they are free and the page looks again.
@@ -171,6 +275,7 @@ export function drivesPage(host, drives, root, clock = browserClock) {
     }
     render();
     look();
+    return result;
   }
 
   life.onEnd(drives.onLoaded(accept));

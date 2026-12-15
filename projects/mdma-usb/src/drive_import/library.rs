@@ -17,8 +17,14 @@ pub trait ImportLibrary: Send + Sync {
 }
 
 /// The facts the import states about each file it ingests: where it came from.
-fn provenance() -> Vec<MusicValue> {
+pub(crate) fn provenance() -> Vec<MusicValue> {
     vec![MusicValue::Source("usb".to_string())]
+}
+
+/// Who ingests the files an import of a drive copies: the music import and the rekordbox import
+/// alike.
+pub(crate) fn import_writer() -> FactSource {
+    FactSource::new("mdma-usb", env!("CARGO_PKG_VERSION"), "Import")
 }
 
 /// The library over its IPC socket.
@@ -38,7 +44,7 @@ impl IpcImportLibrary {
             .map_err(|e| LibraryError(format!("cannot reach the library: {e}")))?;
         Ok(Self {
             client,
-            writer: FactSource::new("mdma-usb", env!("CARGO_PKG_VERSION"), "Import"),
+            writer: import_writer(),
         })
     }
 }
@@ -55,6 +61,17 @@ impl ImportLibrary for IpcImportLibrary {
             .ingest_file_as(path, &self.writer, provenance())
             .map_err(|e| LibraryError(e.to_string()))
     }
+}
+
+/// The library over its IPC socket at `address`, as the rekordbox import connects to it: a
+/// connection per job, made on the job's thread (`mdma_client`'s backend, which the shared host
+/// of the stick import takes).
+pub fn rekordbox_library(address: String) -> super::ConnectLibrary {
+    std::sync::Arc::new(move || {
+        LibraryClient::connect_with_timeout(&address, REQUEST_TIMEOUT)
+            .map(mdma_client::LibraryBackend::Direct)
+            .map_err(|e| format!("cannot reach the library: {e}"))
+    })
 }
 
 #[cfg(test)]

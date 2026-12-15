@@ -6,26 +6,7 @@ import { init } from "../main.js";
 import { fakeHost, refusal } from "../../../mdma-console/tests-js/fixtures/fakeHost.js";
 import { navStatusOf } from "../../../mdma-console/static/js/navLogic.js";
 import { copying, devicesAnswer, devicesAnswerJson, ejected, entry, job, planned, statusAnswer, statusAnswerJson } from "./fixtures.js";
-
-function same(actual, expected) {
-  const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
-  if (a !== e) throw new Error("expected " + e + ", got " + a);
-}
-
-/** A node: answers the two polls from `devices` and `status`, and anything else with `others` (or the status). */
-function node({ devices = [entry("sda1")], status = null, lines = [], others = {} } = {}) {
-  return (request) => {
-    const key = request.type + ":" + request.op;
-    if (key in others) return others[key];
-    if (key === "Devices:ListDevices") return devicesAnswer(devices);
-    if (key === "Devices:Eject") return { type: "Devices", data: { op: "Ejected", device: request.device, name: "MUSIC" } };
-    if (key.startsWith("Import:")) return statusAnswer(status, lines);
-    throw new Error("unexpected " + key);
-  };
-}
-
-const asked = (host) => host.calls.map((c) => c.request);
-const tick = () => new Promise((r) => setTimeout(r, 0));
+import { asked, buttonsOf, clock, labels, mount, node, press, same, textsOf, tick, walk } from "./pageKit.js";
 
 // ---- the requests and the envelopes -----------------------------------------------------------------
 
@@ -284,62 +265,11 @@ Deno.test("an eject from the menu asks the menu to look at once too", async () =
 
 // ---- the page ---------------------------------------------------------------------------------------
 
-/** The timers a poller and the page ask for, to be fired by hand; the clock is theirs too. */
-function clock() {
-  const c = {
-    at: 0,
-    timers: [],
-    setTimer(fn, ms) {
-      const t = { fn, ms, cleared: false, fired: false };
-      c.timers.push(t);
-      return t;
-    },
-    clearTimer(t) {
-      t.cleared = true;
-    },
-    now: () => c.at,
-    hidden: () => false,
-    onVisibility: () => () => {},
-    /** The timers still waiting. */
-    live: () => c.timers.filter((t) => !t.cleared && !t.fired),
-    /** Fire the timer waiting with `ms`. */
-    fire(ms) {
-      const t = c.live().find((x) => x.ms === ms);
-      if (!t) throw new Error("no timer waits " + ms + " ms: " + JSON.stringify(c.live().map((x) => x.ms)));
-      t.fired = true;
-      t.fn();
-    },
-  };
-  return c;
-}
-
-/** Every node of a fake host's tree, depth first. */
-function* walk(node) {
-  if (Array.isArray(node)) for (const n of node) yield* walk(n);
-  else if (node && typeof node === "object") {
-    yield node;
-    yield* walk(node.kids);
-  }
-}
-const buttonsOf = (root) => [...walk(root.kids)].filter((n) => n.tag === "button");
-const textsOf = (root) => [...walk(root.kids)].map((n) => n.attrs?.text).filter(Boolean);
-const labels = (root) => buttonsOf(root).map((b) => b.attrs.text);
-const press = (root, label) => buttonsOf(root).find((b) => b.attrs.text === label).attrs.onclick();
-
-async function mount(script, { confirms, clk = clock() } = {}) {
-  const host = fakeHost({ script, confirms, env: clk });
-  const drives = createDrives(host);
-  const root = { kids: [] };
-  const cleanup = drivesPage(host, drives, root, clk);
-  await tick();
-  return { host, drives, root, cleanup, clk };
-}
-
 Deno.test("page: shows the drive and offers the import; the click plans it", async () => {
   const { host, root, cleanup } = await mount(node());
-  same(labels(root), ["Import into inbox", "Eject"]);
+  same(labels(root), ["Import into inbox", "Import as rekordbox stick", "Eject"]);
   same(textsOf(root).includes("Ready"), true);
-  same(buttonsOf(root).map((b) => b.attrs["data-k"]), ["sda1:plan", "sda1:eject"]);
+  same(buttonsOf(root).map((b) => b.attrs["data-k"]), ["sda1:plan", "sda1:plan_rekordbox", "sda1:eject"]);
   press(root, "Import into inbox");
   await tick();
   same(asked(host).filter((r) => r.op === "Plan"), [planImport("sda1")]);
@@ -391,11 +321,11 @@ Deno.test("page: a failed import offers Dismiss, which tells the node; once seen
     return node({ status })(request);
   });
   same(textsOf(root).includes("failed to mount sda1: no driver"), true);
-  same(labels(root), ["Import again", "Dismiss", "Eject"]);
+  same(labels(root), ["Import again", "Import as rekordbox stick", "Dismiss", "Eject"]);
   press(root, "Dismiss");
   await tick();
   same(asked(host).filter((r) => r.op === "Dismiss"), [dismissJob(4)]);
-  same(labels(root), ["Import again", "Eject"]);
+  same(labels(root), ["Import again", "Import as rekordbox stick", "Eject"]);
   same(textsOf(root).includes("failed to mount sda1: no driver"), false);
   cleanup();
 });
@@ -430,7 +360,7 @@ Deno.test("page: a busy refusal is said in the node's words, the buttons wait, t
   press(root, "Import into inbox");
   await tick();
   same(textsOf(root).includes("Couldn't plan the import: busy: a render is running; try again when it is done"), true);
-  same(buttonsOf(root).map((b) => b.attrs["aria-disabled"]), ["true", "true"]);
+  same(buttonsOf(root).map((b) => b.attrs["aria-disabled"]), ["true", "true", "true"]);
   // a click while it waits is ignored
   const before = host.calls.length;
   press(root, "Import into inbox");
@@ -440,7 +370,7 @@ Deno.test("page: a busy refusal is said in the node's words, the buttons wait, t
   clk.at = 30_000;
   clk.fire(30_000);
   await tick();
-  same(buttonsOf(root).map((b) => b.attrs["aria-disabled"]), [null, null]);
+  same(buttonsOf(root).map((b) => b.attrs["aria-disabled"]), [null, null, null]);
   same(host.calls.length > before, true);
   cleanup();
   same(clk.live().length, 0);
@@ -469,7 +399,7 @@ Deno.test("page: no drives says what to do; a node that does not answer says so,
   clk.fire(IDLE_MS);
   await tick();
   same(textsOf(root).some((t) => t.startsWith("Couldn't ask")), false);
-  same(labels(root), ["Import into inbox", "Eject"]);
+  same(labels(root), ["Import into inbox", "Import as rekordbox stick", "Eject"]);
   cleanup();
 });
 
@@ -496,7 +426,7 @@ Deno.test("page: it asks every 10 s while idle and every 2 s while a job works, 
 Deno.test("page: an answer someone else asked for (the menu's poll) redraws it", async () => {
   let status = null;
   const { root, drives, cleanup } = await mount((request) => node({ status })(request));
-  same(labels(root), ["Import into inbox", "Eject"]);
+  same(labels(root), ["Import into inbox", "Import as rekordbox stick", "Eject"]);
   status = copying();
   await drives.load({ fresh: true });
   same(labels(root), ["Cancel import", "Eject"]);

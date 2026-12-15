@@ -33,14 +33,25 @@ track-matcher = { workspace = true }
 
 [features]
 # Helpers for the tests of the crates that use this one (`test_support`).
-test-support = ["dep:nng-transport", "mdma-client/test-support"]
+test-support = ["dep:nng-transport", "dep:tempfile", "dep:audio-fixtures", "mdma-client/test-support", "stick-files/test-support"]
 
 [dependencies.nng-transport]
 workspace = true
 features = ["test-support"]
 optional = true
 
+# The stick rig of `test_support`: a stick built in a folder of its own, with real audio.
+[dependencies.tempfile]
+workspace = true
+optional = true
+
+[dependencies.audio-fixtures]
+workspace = true
+optional = true
+
 [dev-dependencies]
+audio-fixtures = { workspace = true }
+tempfile = { workspace = true }
 # Builds the sticks of the stick import's tests in memory; the same pin as pioneer-export's.
 cdj-media = { git = "https://github.com/johlrogge/cdj-media", tag = "0.4.0" }
 library-scan = { workspace = true, features = ["test-support"] }

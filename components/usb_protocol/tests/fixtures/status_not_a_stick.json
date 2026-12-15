@@ -1,0 +1,30 @@
+{
+  "op": "Status",
+  "status": {
+    "phase": "failed",
+    "device": "sda1",
+    "label": "CDJ_RB_HW1",
+    "note": null,
+    "plan_id": null,
+    "progress": {
+      "files_done": 0,
+      "files_total": 0,
+      "bytes_done": 0,
+      "bytes_total": 0,
+      "bytes_per_sec": 0,
+      "current": null,
+      "converting": 0,
+      "cache_hits": 0
+    },
+    "plan": null,
+    "imported": 0,
+    "failed": 0,
+    "failures": [],
+    "error": "not a rekordbox stick: CDJ_RB_HW1 has no PIONEER/rekordbox/export.pdb",
+    "job": 3,
+    "acknowledged": false,
+    "kind": "rekordbox",
+    "failure": "not_rekordbox_stick"
+  },
+  "lines": ["failed: not a rekordbox stick: CDJ_RB_HW1 has no PIONEER/rekordbox/export.pdb"]
+}

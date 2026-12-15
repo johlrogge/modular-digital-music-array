@@ -1,0 +1,16 @@
+{
+  "absent": "file not on stick",
+  "reasons": [
+    {"reason": "not_in_library", "words": "not in library"},
+    {"reason": "ambiguous", "words": "ambiguous"},
+    {"reason": "absent", "words": "file not on stick"},
+    {"reason": "deleted", "words": "deleted on the node"},
+    {"reason": "purged", "words": "purged on the node"},
+    {"reason": "empty", "words": "empty"},
+    {"reason": "unreadable", "words": "unreadable"},
+    {"reason": {"refused": "undecodable"}, "words": "refused: undecodable"},
+    {"reason": "conversion_failed", "words": "conversion failed"},
+    {"reason": "hash_mismatch", "words": "hash mismatch"}
+  ],
+  "unknown": "unknown"
+}

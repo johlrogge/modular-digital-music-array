@@ -27,12 +27,34 @@ pub enum CopyError {
     /// What was copied is not what the plan hashed.
     #[error("changed since it was hashed: the copy's hash is not the plan's; plan again")]
     Mismatch,
+    /// The drive could not be read (the kind says whether a second read may mend it).
+    #[error("cannot read: {message}")]
+    Read { kind: ErrorKind, message: String },
+    /// The inbox's file system is full.
     #[error("{0}")]
-    Failed(String),
+    NoSpace(String),
+    /// The inbox cannot take the file, and will not on a second try: every name for it is
+    /// taken, the name is not one it can hold, or it may not be written (permissions, a
+    /// read-only file system).
+    #[error("{0}")]
+    Permanent(String),
+    /// Writing the inbox failed in a way a second try may mend.
+    #[error("{0}")]
+    Io(String),
 }
 
 fn failed(what: &str, path: &Path, e: &std::io::Error) -> CopyError {
-    CopyError::Failed(format!("{what} {}: {e}", path.display()))
+    let message = format!("{what} {}: {e}", path.display());
+    if e.kind() == ErrorKind::StorageFull {
+        CopyError::NoSpace(message)
+    } else if matches!(
+        e.kind(),
+        ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+    ) {
+        CopyError::Permanent(message)
+    } else {
+        CopyError::Io(message)
+    }
 }
 
 /// Where a file was put.
@@ -123,7 +145,12 @@ fn write_part(
         let n = match source.read(&mut buffer) {
             Ok(n) => n,
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => return Err(CopyError::Failed(format!("cannot read: {e}"))),
+            Err(e) => {
+                return Err(CopyError::Read {
+                    kind: e.kind(),
+                    message: e.to_string(),
+                })
+            }
         };
         if n == 0 {
             break;
@@ -163,7 +190,7 @@ pub fn copy_into_inbox(
 ) -> Result<Placed, CopyError> {
     let placed = |name: &str, reused: bool| -> Result<Placed, CopyError> {
         Ok(Placed {
-            inbox: InboxPath::new(name).map_err(|e| CopyError::Failed(e.to_string()))?,
+            inbox: InboxPath::new(name).map_err(|e| CopyError::Permanent(e.to_string()))?,
             path: inbox_root.join(name),
             reused,
         })
@@ -177,7 +204,7 @@ pub fn copy_into_inbox(
             Slot::Free => break n,
             Slot::Taken if n < MAX_SUFFIX => n += 1,
             Slot::Taken => {
-                return Err(CopyError::Failed(format!(
+                return Err(CopyError::Permanent(format!(
                     "{} and {MAX_SUFFIX} other names for it are taken in the inbox",
                     wanted.as_str()
                 )))
@@ -227,7 +254,7 @@ pub fn copy_into_inbox(
         }
     }
     let _ = std::fs::remove_file(&part);
-    Err(CopyError::Failed(format!(
+    Err(CopyError::Permanent(format!(
         "{} and {MAX_SUFFIX} other names for it are taken in the inbox",
         wanted.as_str()
     )))

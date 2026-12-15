@@ -252,6 +252,27 @@ pub struct UsbImportStatus {
     /// without it.
     #[serde(default, skip_serializing_if = "PlanKind::is_music")]
     pub kind: PlanKind,
+    /// A rekordbox job has sent every file it copies from the stick: the stick is unmounted and
+    /// may be taken out while conversions, facts and playlists finish. Set from then on until the
+    /// job is dismissed. Left out while false, so a music import and an older node read as false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all_sent: bool,
+    /// What kind of failure a `Failed` job is, when a client acts on it (`error` stays the
+    /// words). None for every other failure and from an older node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<JobFailure>,
+}
+
+/// A failure of a job a client acts on, beyond showing its words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobFailure {
+    /// The drive planned as a rekordbox stick has no `PIONEER/rekordbox/export.pdb`: it is no
+    /// rekordbox stick (a music import may still be).
+    NotRekordboxStick,
+    /// A failure of a newer node this one does not know.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Why a request was refused.
@@ -373,6 +394,8 @@ mod tests {
             acknowledged: false,
             rekordbox: None,
             kind: PlanKind::Music,
+            all_sent: false,
+            failure: None,
         }
     }
 

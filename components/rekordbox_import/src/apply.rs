@@ -87,6 +87,30 @@ pub fn plan_resolved(
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> Result<(), ImportError> {
+    plan_report(
+        playlists,
+        resolution,
+        options,
+        writer_version,
+        origin,
+        library,
+        progress,
+    )
+    .finish(out, err)
+    .map(|_| ())
+}
+
+/// [`plan_resolved`] without the printing: the plan of a stick as data (a host that pages it,
+/// the node, reads `report`; a stopped plan has its [`ImportRun::error`]).
+pub fn plan_report(
+    playlists: &[rekordbox_xml::RekordboxPlaylist],
+    resolution: &stick::Resolution<'_>,
+    options: PlanOptions,
+    writer_version: &str,
+    origin: Origin,
+    library: &mdma_client::LibraryBackend,
+    progress: &mut dyn FnMut(Progress),
+) -> ImportRun {
     let PlanOptions { report, selection } = options;
     let options = ImportOptions {
         playlist: None,
@@ -116,7 +140,7 @@ pub fn plan_resolved(
     run.report
         .warnings
         .splice(0..0, resolution.warnings().iter().cloned());
-    run.finish(out, err).map(|_| ())
+    run
 }
 
 /// Where an import is, for a host that shows progress: `done` of `total` in a phase.
@@ -264,6 +288,11 @@ pub struct ImportRun {
 }
 
 impl ImportRun {
+    /// What stopped the import, if anything.
+    pub fn error(&self) -> Option<&ImportError> {
+        self.error.as_ref()
+    }
+
     /// The lines of the report ([`words::render`]).
     pub fn lines(&self) -> words::Lines {
         words::render(&self.report)

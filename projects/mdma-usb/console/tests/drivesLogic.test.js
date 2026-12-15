@@ -3,11 +3,8 @@
 import { NO_NAME, driveStates, drivesNavStatus, ejectWhileRunning, focusTarget, outcomeOf, pageModel, planDropsPlan, sayParts } from "../drivesLogic.js";
 import { describeStatus, navStatusOf } from "../../../mdma-console/static/js/navLogic.js";
 import { copying, ejected, entry, job, noMedium, planned } from "./fixtures.js";
+import { same } from "./pageKit.js";
 
-function same(actual, expected) {
-  const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
-  if (a !== e) throw new Error("expected " + e + ", got " + a);
-}
 
 Deno.test("sayParts: the first line is the headline, the rest are details; no lines, no headline", () => {
   same(sayParts(["6 new tracks to copy", "1 duplicate on the drive, copied once"]), { head: "6 new tracks to copy", details: ["1 duplicate on the drive, copied once"] });
@@ -105,7 +102,7 @@ Deno.test("page: an ejected drive offers nothing, not even the import or eject",
   same(m.drives[0].buttons, []);
   same(m.drives[0].detail, "Ejected, safe to remove");
   same(m.drives[0].note, null);
-  same(buttons(m, "sdb1"), ["plan", "eject"]);
+  same(buttons(m, "sdb1"), ["plan", "plan_rekordbox", "eject"]);
   // a plan waiting on an ejected drive is no plan to drop
   same(pageModel([ejected("sda1"), entry("sdb1", "B")], planned()).drives[1].dropsPlanOf, null);
 });
@@ -170,7 +167,7 @@ const words = ["a line"];
 
 Deno.test("page: a drive that is ready offers the import and eject; no drives says what to do", () => {
   const m = pageModel([entry("sda1")], null);
-  same(buttons(m), ["plan", "eject"]);
+  same(buttons(m), ["plan", "plan_rekordbox", "eject"]);
   same(m.drives[0].buttons[0], { id: "plan", label: "Import into inbox", primary: true });
   same(m.busy, false);
   same(pageModel([], null), { drives: [], empty: "No drives connected. Plug a USB drive or a card into the node.", busy: false });
@@ -200,15 +197,15 @@ Deno.test("page: while it runs: progress, the node's line, cancel and eject", ()
 Deno.test("page: a failed import says why, offers it again and a dismiss; once seen it says nothing of it", () => {
   const failed = job("failed", { error: "failed to mount sda1: no driver", job: 7 });
   const d = pageModel([entry("sda1")], failed, { lines: words }).drives[0];
-  same(d.buttons.map((b) => [b.id, b.label]), [["plan", "Import again"], ["dismiss", "Dismiss"], ["eject", "Eject"]]);
+  same(d.buttons.map((b) => [b.id, b.label]), [["plan", "Import again"], ["plan_rekordbox", "Import as rekordbox stick"], ["dismiss", "Dismiss"], ["eject", "Eject"]]);
   same([d.error, d.lines, d.job], ["failed to mount sda1: no driver", words, 7]);
   const seen = pageModel([entry("sda1")], { ...failed, acknowledged: true }, { lines: words }).drives[0];
-  same(seen.buttons.map((b) => b.id), ["plan", "eject"]);
+  same(seen.buttons.map((b) => b.id), ["plan", "plan_rekordbox", "eject"]);
   same([seen.error, seen.lines, seen.acknowledged], [null, [], true]);
 });
 
 Deno.test("page: a done import offers it again; while another drive runs this one waits", () => {
-  same(buttons(pageModel([entry("sda1")], job("done", { imported: 2 }))), ["plan", "eject"]);
+  same(buttons(pageModel([entry("sda1")], job("done", { imported: 2 }))), ["plan", "plan_rekordbox", "eject"]);
   const two = pageModel([entry("sda1"), entry("sdb1", null)], copying());
   same(buttons(two, "sda1"), ["cancel", "eject"]);
   same(buttons(two, "sdb1"), ["eject"]);
@@ -218,7 +215,7 @@ Deno.test("page: a done import offers it again; while another drive runs this on
 Deno.test("page: planning a drive while a plan waits on another says it drops that plan", () => {
   const two = pageModel([entry("sda1"), entry("sdb1", "STICK")], planned());
   const other = two.drives[1];
-  same(buttons(two, "sdb1"), ["plan", "eject"]);
+  same(buttons(two, "sdb1"), ["plan", "plan_rekordbox", "eject"]);
   same([other.dropsPlanOf, other.note], ["MUSIC", "A plan for MUSIC is waiting; planning this drive drops it."]);
   same(two.drives[0].dropsPlanOf, null);
   same(planDropsPlan("MUSIC").body.includes("MUSIC"), true);

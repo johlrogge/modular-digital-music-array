@@ -170,12 +170,20 @@ mdma rekordbox import --enrich --report import-report.tsv rekordbox.xml
 
 # Import from a rekordbox-exported USB stick (read-only) — new in 0.60.0
 # Since 0.61.0 it also copies the audio a chosen playlist needs (--no-audio to skip)
+# Since 0.63.0 the same import runs on the node from the console Drives page (see below);
+# try --dry-run first
+mdma rekordbox import --dry-run /Volumes/MYSTICK
 mdma rekordbox import /Volumes/MYSTICK
 mdma rekordbox import --only-playlist my-set /Volumes/MYSTICK
 
 # Export to Rekordbox (cues, and the stored MDMA beat grid as TEMPO): a playlist, or tracks on stdin
 mdma rekordbox export --playlist my-set
 mdma search --artist CBL | mdma rekordbox export -
+
+# Convert lossless sources to AIFF; MP3 and other lossy files stay as they are
+# (--lossy-format converts those too; --format converts everything, with a warning per lossy file;
+# since 0.63.0 --format warns when lossy tracks become AIFF/WAV, here and in `mdma export`)
+mdma rekordbox export --playlist my-set --lossless-format aiff
 
 # Hand the tracks without a beat grid to rekordbox for key and grid analysis, 20 GB at a time
 # (no playlists are written; the batch is oldest added first; the rest is reported)
@@ -446,9 +454,9 @@ mdma ping
 
 ```bash
 mdma self-update            # the version of the connected node
-mdma self-update --check    # only say: mdma 0.61.0 → 0.62.0
+mdma self-update --check    # only say: mdma 0.62.0 → 0.63.0
 mdma self-update --latest   # the latest release
-mdma self-update 0.62.0     # a given release
+mdma self-update 0.63.0     # a given release
 ```
 
 Without a node that answers, the latest release is used, and it says so. Already at the target version, it says so and exits 0. If the install directory is not writable (for example `/usr/local/bin`), it tells you to run `sudo mdma self-update <version>`; it never runs sudo itself. In `mdma-tui`, `U` (or `:update`) does the same: it leaves the screen, runs `mdma self-update`, waits for Enter and starts the TUI again.
@@ -496,7 +504,7 @@ Quick install is at the [top](#install). Every `vX.Y.Z` release publishes `mdma-
 
 ```bash
 # Install a specific release
-curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s v0.62.0
+curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s v0.63.0
 
 # Install to a user-writable location (no sudo), and remember your node
 curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s -- --prefix "$HOME/.local/bin" --node mynode
@@ -516,6 +524,17 @@ cp target/release/mdma /usr/local/bin/
 ---
 
 See [ROADMAP.md](ROADMAP.md) for detailed status and planned work.
+
+---
+
+## What's new in 0.63
+
+**Upgrade the node and the CLI together.** Use "Update all" on every node (including mdma-usb) and run `mdma self-update`.
+
+- **Rekordbox stick import on the node:** plug a rekordbox USB stick into the node and open the console Drives page (mdma-usb). It offers "Import from rekordbox stick" and shows a plan summary. A paged review follows: playlists (all or chosen, with a fast lane "first"), tracks in no playlist (all or none), kinds (playlists, cues, energy, metadata, audio), changes per section and buckets. Nothing starts on plug-in; Start begins the import, progress is shown, and "You can remove the stick now" appears once all audio is sent. A drive the plug-in does not recognise gets "Import as rekordbox stick".
+- **CLI shares the logic:** `mdma rekordbox import <stick>` runs the same host logic as the console. Use `--dry-run` first.
+- **Lossless-only export conversion:** `mdma rekordbox export --lossless-format <fmt>` converts only lossless tracks; lossy stays lossy. `--format` warns when lossy tracks become AIFF/WAV (shared with `mdma export`).
+- **CDJ stick:** lossy tracks still go to the stick as AIFF. Keeping MP3 as MP3 waits for cdj-media (ADR-045).
 
 ---
 
