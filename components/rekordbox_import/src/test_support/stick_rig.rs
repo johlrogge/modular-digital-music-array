@@ -316,22 +316,24 @@ impl TestNode {
         }
     }
 
-    /// The library has the track `entity`, whose file weighs what the file of `title` on the
-    /// stick does were it the same audio: what makes a stick file probably it.
+    /// The library has the track `entity`, as long as the file of `title` on the stick plays
+    /// (and as many channels): what makes a stick file probably it.
     pub fn weighs_as(&self, stick: &TestStick, title: &str, entity: ContentHash) {
         let file = scanned(&stick.files, &stick.track(title).audio_path).unwrap();
-        self.track_of_size(entity, file.size);
+        let mut opened = std::fs::File::open(&file.path).unwrap();
+        let header = crate::pcm_header::aiff_header(file.size, &mut opened)
+            .expect("the stick file is an AIFF with a header");
+        self.track_of_length(entity, header.length_ms());
     }
 
-    /// The library has the track `entity` as an AIFF of `bytes` would hold it: 44.1 kHz 16-bit
-    /// stereo, as long as those bytes play.
-    pub fn track_of_size(&self, entity: ContentHash, bytes: u64) {
+    /// The library has the track `entity`, `length_ms` long: 44.1 kHz 16-bit stereo.
+    pub fn track_of_length(&self, entity: ContentHash, length_ms: u64) {
         use library_ipc_client::{BitDepth, Channels, DurationMs, SampleRate};
         let mut info = TrackInfo::new(entity.clone());
         info.audio.sample_rate = Some(SampleRate::new(44_100));
         info.audio.bit_depth = Some(BitDepth::new(16));
         info.audio.channels = Some(Channels::new(2));
-        info.audio.duration_ms = Some(DurationMs::new(bytes * 1000 / (44_100 * 4)));
+        info.audio.duration_ms = Some(DurationMs::new(length_ms));
         self.tracks.lock().unwrap().insert(entity, info);
     }
 

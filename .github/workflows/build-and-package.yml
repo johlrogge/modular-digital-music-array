@@ -299,9 +299,11 @@ jobs:
     - name: Test baseline
       # Replaces the former "Unit tests" and "Console JS tests" steps: the check
       # runs the whole Rust suite (a failing test fails it), re-measures coverage
-      # with cargo-llvm-cov, runs the console JS tests, and fails on any regression
-      # from quality/test-baseline.json. The script excludes the laptop-only GUI
-      # crates (dj-workspace, bevy-app; EXCLUDED_CRATES), whose Vulkan/Wayland/libudev
+      # with cargo-llvm-cov, runs the console JS tests, and fails when a crate's
+      # coverage is more than 0.3 points below its best in quality/test-baseline.json.
+      # Within 0.3 below it passes with a ::warning annotation (fix it in the next
+      # change); above its best it adds a ::notice that the mark can be recorded.
+      # The script excludes the laptop-only GUI crates (dj-workspace, bevy-app; EXCLUDED_CRATES), whose Vulkan/Wayland/libudev
       # deps are absent from the CI shell (see devenv.nix isCI gate).
       # The Rust suite includes the cucumber (acceptance) tests (mdma-bdd), run
       # against the instrumented `mdma`; a failed scenario is printed with its

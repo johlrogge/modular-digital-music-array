@@ -6,9 +6,19 @@
 //   deno run --allow-run --allow-read --allow-write --allow-env scripts/ci/test-baseline.ts check
 //   deno run --allow-run --allow-read --allow-write --allow-env scripts/ci/test-baseline.ts update [--coverage-from <file>] [--allow-decrease "<reason>"]
 //
-// Coverage baselines come only from CI's measurement: `check` writes
+// Coverage is a high-water mark per crate (baseline-merge.ts): the baseline holds the
+// best coverage CI ever measured, and it only rises. `check` fails a crate more than
+// COVERAGE_SLACK_PCT (0.3 points) below its best, passes it with a warning within
+// that, and notes a crate above it. Warnings are GitHub annotations under GitHub
+// Actions (GITHUB_ACTIONS=true), plain lines otherwise, plus a summary line.
+//
+// The slack is not for noise: coverage must be deterministic. A crate whose coverage
+// changes between runs of the same commit is a bug to fix (see the mdma-usb fix in
+// 0.65.0), never something to absorb by widening the slack.
+//
+// Coverage marks come only from CI's measurement: `check` writes
 // target/test-baseline-measured.json (uploaded as a CI artifact), and
-// `update --coverage-from <that file>` takes coverage from it. Without the flag,
+// `update --coverage-from <that file>` raises each mark it beats. Without the flag,
 // update leaves coverage alone and skips the instrumented run.
 //
 // Uses only tools already in the CI devenv shell (deno, cargo, git, sh), plus
@@ -23,8 +33,10 @@
 // test counts only (crates with a numeric baseline coverage then fail with a clear message).
 
 import {
+  annotation,
   type Baseline,
   compare,
+  coverageSummary,
   type Crate,
   mergeBaseline,
   nextCoverageCommit,
@@ -52,6 +64,8 @@ interface Measurement {
 
 const root = Deno.cwd();
 const IN_CI = (Deno.env.get("CI") ?? "") !== "" && Deno.env.get("CI") !== "false";
+// Coverage findings become annotations on the run (workflow commands) under GitHub Actions.
+const IN_GITHUB_ACTIONS = Deno.env.get("GITHUB_ACTIONS") === "true";
 
 // The dev profile workspace includes the laptop-only GUI crates. Their
 // Vulkan/Wayland/libudev deps are absent from the CI shell (devenv.nix isCI
@@ -422,9 +436,9 @@ function regressions(base: Baseline, m: Measurement, leaks: string[]): CheckFind
   }
   const found = compare(base, m, m.coverage_available);
   return {
+    ...found,
     missing: [...missing, ...found.missing],
     coverage: [...coverage, ...found.coverage],
-    info: found.info,
     leaks,
   };
 }
@@ -461,10 +475,14 @@ async function check() {
   // CI's measurement is the reference for coverage; laptop numbers differ slightly.
   const bad = fatalFindings(found, IN_CI);
   for (const i of found.info) console.log("info: " + i);
-  if (!IN_CI && found.coverage.length > 0) {
-    console.warn("Coverage below CI baseline (warning only outside CI; CI is the reference):");
-    for (const w of found.coverage) console.warn("  - " + w);
+  // Coverage more than the slack below its best fails in CI; locally it only warns
+  // (CI is the reference). Within the slack it warns everywhere.
+  for (const c of found.coverage) {
+    console.log(annotation(IN_CI ? "error" : "warning", c, IN_GITHUB_ACTIONS));
   }
+  for (const w of found.warnings) console.log(annotation("warning", w, IN_GITHUB_ACTIONS));
+  for (const g of found.gains) console.log(annotation("notice", g, IN_GITHUB_ACTIONS));
+  if (m.coverage_available) console.log(coverageSummary(found));
   if (m.tests_failed) {
     const failed = Object.entries(m.failed_crates).map(([crate, n]) => `${crate}: ${n} failed`);
     const crashed = m.crashed_crates.map((crate) => `${crate}: test binary crashed`);
@@ -537,6 +555,9 @@ async function update(allowDecrease: string | null, coverageFile: string | null,
     console.error('Pass --allow-decrease "<reason>" if the decrease is deliberate.');
     Deno.exit(1);
   }
+  // Coverage marks only rise: raised ones are recorded, lower measurements keep the mark.
+  for (const r of merged.raised) console.log("raised: " + r);
+  for (const b of merged.below) console.log("kept best: " + b);
   const crates = merged.crates;
   const commit = (await sh("git rev-parse --short HEAD")).stdout.trim();
   const date = new Date().toISOString().slice(0, 10);

@@ -52,18 +52,21 @@ use playlist_import::{write_playlist_lines, LibraryTrackLookup, SanitizedPlaylis
 use rekordbox_import_report::{Kinds, MissingReason, TrackRef};
 use rekordbox_xml::RekordboxTrack;
 use stick_files::StickFiles;
+use tracing::debug;
 use track_formatter::short_hash;
-use track_matcher::{MatchConfidence, MatchResult};
+use track_matcher::MatchResult;
 
 use crate::energy::{Bases, EnergyReport, EnergySync};
 use crate::job::{
     self, Conversion, Event, Failure, Identified, Job, Keep, PlaylistWrite, Ports, SendError,
     Summary, Ticket, TicketId,
 };
-use crate::ladder::{classify, probably_the_same, Bucket, L0Facts, Stat, StickSize};
+use crate::ladder::{
+    classify, definitive_entity, probably_the_same, Bucket, L0Facts, Measured, Miss, Stat,
+};
 use crate::stick::{states_of, stick_path};
-use crate::tag_size;
 use crate::{apply_entity, playlist_lines, with_metadata_matcher, ImportInput, Origin};
+use crate::{pcm_header, tag_size};
 
 // ---------------------------------------------------------------------------------------------
 // Naming
@@ -148,6 +151,27 @@ pub fn identity_of(hashes: &Hashes) -> FileIdentity {
 
 // ---------------------------------------------------------------------------------------------
 // Reading the stick's audio for a plan
+
+/// What the probable tier compares of `file` in `format`, from what its format lets be told
+/// without reading the audio: a FLAC's size (not opened), a lossy file's audio without its tags,
+/// a PCM file's header. A container that cannot be made out is told by its measure being left
+/// out, and the tier will not call the file probable; a file that cannot be opened is a miss.
+fn measure(format: AudioFormat, file: &ScanFile) -> Result<Measured, Miss> {
+    let opened = || open_strict(file).map_err(|e| Miss::Unopenable(e.kind()));
+    Ok(match format {
+        AudioFormat::Flac => Measured::Whole(file.size),
+        AudioFormat::Mp3 => Measured::Lossy {
+            format,
+            audio: tag_size::mp3_audio(file.size, &mut opened()?),
+        },
+        AudioFormat::M4a => Measured::Lossy {
+            format,
+            audio: tag_size::mp4_audio(file.size, &mut opened()?),
+        },
+        AudioFormat::Aiff => Measured::Pcm(pcm_header::aiff_header(file.size, &mut opened()?)),
+        AudioFormat::Wav => Measured::Pcm(pcm_header::wav_header(file.size, &mut opened()?)),
+    })
+}
 
 /// The audio file at `pdb_path` on `stick`, as the walk of an upload would find it; or why not,
 /// with the kind of the error (whether a second read may mend it).
@@ -457,6 +481,9 @@ pub struct StickHost<'a> {
     conversions: RefCell<Option<Vec<InboxConversion>>>,
     /// What the metadata ladder said of each track, by its rekordbox id: asked once a run.
     meta: RefCell<HashMap<u32, MatchResult>>,
+    /// What the probable tier said of each stick file, by its pdb path: the library track it
+    /// probably is, or none (and why was logged then). Not kept in `found`, which a fetch trusts.
+    probed: RefCell<HashMap<String, Option<ContentHash>>>,
     /// The copies fetches left that are kept for a send, by their content (tracks that are one
     /// file share one).
     staged: RefCell<HashMap<ContentHash, Staged>>,
@@ -536,6 +563,7 @@ impl<'a> StickHost<'a> {
             found: RefCell::default(),
             conversions: RefCell::default(),
             meta: RefCell::default(),
+            probed: RefCell::default(),
             staged: RefCell::default(),
             unjudged: RefCell::default(),
             saved_at: Cell::new(None),
@@ -697,19 +725,46 @@ impl<'a> StickHost<'a> {
     }
 
     /// The library track the file probably is, without reading its audio: the metadata names
-    /// exactly one, by more than artist and title alone (a duration, an ISRC), and the file
-    /// weighs what that track's audio would in the file's format (a lossy file without its
-    /// tags, which a few bytes of its container tell). None when any of it is not so, or cannot
-    /// be told: the file is read then.
+    /// exactly one, by more than artist and title alone (a duration, an ISRC), and the file is
+    /// what that track's audio would be in the file's format (a PCM file's length and channels,
+    /// a lossy file's audio without its tags: a few bytes of its container tell). None when any
+    /// of it is not so, or cannot be told: the file is read then, and why is logged at debug.
+    ///
+    /// Said once of a file, however many tracks name it (and however often asked).
     fn probable(
         &self,
         stick_track: &StickTrack,
         file: &ScanFile,
     ) -> Result<Option<ContentHash>, Failure> {
-        let entity = match self.meta_of(stick_track)? {
-            MatchResult::Definitive(_, MatchConfidence::ArtistTitleOnly) => return Ok(None),
-            MatchResult::Definitive(entity, _) => entity,
-            _ => return Ok(None),
+        let pdb = &stick_track.audio_path;
+        if let Some(said) = self.probed.borrow().get(pdb) {
+            return Ok(said.clone());
+        }
+        let probable = match self.probable_or_why(stick_track, file)? {
+            Ok(entity) => Some(entity),
+            Err(miss) => {
+                debug!(
+                    pdb = %pdb,
+                    rekordbox_id = stick_track.track.track_id,
+                    "not probably in the library, the file is read: {miss}"
+                );
+                None
+            }
+        };
+        self.probed
+            .borrow_mut()
+            .insert(pdb.clone(), probable.clone());
+        Ok(probable)
+    }
+
+    fn probable_or_why(
+        &self,
+        stick_track: &StickTrack,
+        file: &ScanFile,
+    ) -> Result<Result<ContentHash, Miss>, Failure> {
+        let entity = match definitive_entity(&self.meta_of(stick_track)?) {
+            Ok(entity) => entity,
+            Err(miss) => return Ok(Err(miss)),
         };
         let Some(format) = file
             .path
@@ -717,24 +772,17 @@ impl<'a> StickHost<'a> {
             .and_then(|ext| ext.to_str())
             .and_then(AudioFormat::from_extension)
         else {
-            return Ok(None);
+            return Ok(Err(Miss::UnknownFormat));
         };
         let info = match self.library.get_track(&entity) {
             Ok(info) => info,
             Err(e) if e.is_unreachable() => return Err(Failure::Transient(e.to_string())),
             // (the track is gone, or the library will not say: the file is read)
-            Err(_) => return Ok(None),
+            Err(e) => return Ok(Err(Miss::LibraryUnavailable(e.to_string()))),
         };
-        // (a container that cannot be made out is told by its tags not being taken off)
-        let audio = open_strict(file)
-            .and_then(|mut opened| tag_size::audio_bytes(format, file.size, &mut opened))
-            .ok()
-            .flatten();
-        let size = StickSize {
-            file: file.size,
-            audio,
-        };
-        Ok(probably_the_same(size, format, &info).then_some(entity))
+        Ok(measure(format, file)
+            .and_then(|measured| probably_the_same(measured, &info))
+            .map(|()| entity))
     }
 
     /// What the library holds of the file with these `hashes`: the file converting from an
@@ -1060,7 +1108,9 @@ pub fn run(
 mod tests {
     use super::*;
     use crate::job::Summary;
+    use crate::ladder::{Found, LibraryFact};
     use crate::test_support::stick_rig::{TestInbox, TestNode, TestStick, LABEL};
+    use library_ipc_client::LibraryRequest;
     use library_scan::{hash_file, KeyScheme};
     use pretty_assertions::assert_eq;
     use rekordbox_import_report::{Orphaned, PlaylistSelection, Selection};
@@ -1737,11 +1787,195 @@ mod tests {
     }
 
     #[test]
-    fn a_file_of_another_size_than_the_library_tracks_audio_is_read_and_its_copy_let_go() {
+    fn a_24_bit_copy_with_artwork_of_a_16_bit_track_is_not_read_and_its_facts_go_to_the_track() {
+        let mut stick = TestStick::of(&["One"]);
+        // rekordbox's conversion: deeper samples, and 3 MB of artwork around them
+        let converted = audio_fixtures::testkit::AiffBuilder::new()
+            .frames(4_410)
+            .bits(24)
+            .id3(vec![0; 3_000_000])
+            .build();
+        stick.replace_audio("One", "aiff", &converted);
+        let node = TestNode::new(entity('b'));
+        node.track_of_length(entity('d'), 100);
+        let inbox = TestInbox::staging();
+
+        let ran = run_on(
+            &stick,
+            &node,
+            &inbox,
+            &everything(),
+            &definitive('d'),
+            &never,
+        );
+
+        assert!(inbox.fetches.borrow().is_empty(), "nothing is read");
+        assert_eq!(node.written_to(), HashSet::from([entity('d')]));
+        assert_eq!(
+            (ran.summary.counts.probable, ran.summary.counts.applied),
+            (1, 1)
+        );
+    }
+
+    /// What the probable tier says of the file of "One": the track it probably is, or its miss.
+    /// `file` may change the file as a stat found it.
+    fn probable_or_why(
+        stick: &TestStick,
+        node: &TestNode,
+        by_metadata: &ByMetadata<'_>,
+        file: impl FnOnce(ScanFile) -> ScanFile,
+    ) -> Result<ContentHash, Miss> {
+        let inbox = TestInbox::default();
+        let (fetch, deliver, discard) = inbox_ports(&inbox);
+        let ingest = ingest_on(node);
+        let host = host_on(
+            stick,
+            node,
+            by_metadata,
+            Transport {
+                fetch: &fetch,
+                deliver: &deliver,
+                discard: &discard,
+                ingest: &ingest,
+            },
+        );
+        let track = stick.track("One");
+        let file = file(scanned(&stick.files, &track.audio_path).unwrap());
+        host.probable_or_why(track, &file).unwrap()
+    }
+
+    fn found_by_metadata(
+        found: MatchResult,
+    ) -> impl Fn(&RekordboxTrack) -> Result<MatchResult, String> {
+        move |_: &RekordboxTrack| Ok(found.clone())
+    }
+
+    #[test]
+    fn a_file_is_probable_when_the_metadata_names_a_track_and_the_audio_fits() {
         let stick = TestStick::of(&["One"]);
         let node = TestNode::new(entity('b'));
-        // the library's track is six minutes of audio: the stick's file is far too small
-        node.track_of_size(entity('d'), 63_504_054);
+        node.weighs_as(&stick, "One", entity('d'));
+        let said = probable_or_why(&stick, &node, &definitive('d'), |file| file);
+        assert_eq!(said, Ok(entity('d')));
+    }
+
+    #[test]
+    fn every_way_a_file_is_not_probable_is_said_as_its_own_miss() {
+        let stick = TestStick::of(&["One"]);
+        let node = TestNode::new(entity('b'));
+        node.weighs_as(&stick, "One", entity('d'));
+        let why =
+            |by_metadata: &ByMetadata<'_>| probable_or_why(&stick, &node, by_metadata, |file| file);
+        let not_definitive = |found| Err(Miss::NotDefinitive(found));
+        assert_eq!(why(&no_match), not_definitive(Found::Nothing));
+        let weak = MatchResult::Weak {
+            hash: entity('d'),
+            library_secs: 90,
+        };
+        assert_eq!(why(&found_by_metadata(weak)), not_definitive(Found::Weak));
+        let ambiguous = MatchResult::Ambiguous(
+            vec![entity('d'), entity('e')],
+            AmbiguityReason::WithinTolerance,
+        );
+        assert_eq!(
+            why(&found_by_metadata(ambiguous)),
+            not_definitive(Found::Ambiguous)
+        );
+        let title_only = MatchResult::Definitive(entity('d'), MatchConfidence::ArtistTitleOnly);
+        assert_eq!(
+            why(&found_by_metadata(title_only)),
+            Err(Miss::ArtistTitleOnly)
+        );
+    }
+
+    #[test]
+    fn a_track_without_facts_an_odd_format_an_unopenable_file_and_no_track_are_misses() {
+        let stick = TestStick::of(&["One"]);
+        let node = TestNode::new(entity('b'));
+        // the library knows the track and none of its audio
+        assert_eq!(
+            probable_or_why(&stick, &node, &definitive('d'), |file| file),
+            Err(Miss::LibraryCannotSay(LibraryFact::Channels))
+        );
+        node.weighs_as(&stick, "One", entity('d'));
+        let odd_name = |file: ScanFile| ScanFile {
+            path: file.path.with_extension("xyz"),
+            ..file
+        };
+        assert_eq!(
+            probable_or_why(&stick, &node, &definitive('d'), odd_name),
+            Err(Miss::UnknownFormat)
+        );
+        let gone = |file: ScanFile| ScanFile {
+            path: file.path.with_file_name("gone.aiff"),
+            ..file
+        };
+        assert_eq!(
+            probable_or_why(&stick, &node, &definitive('d'), gone),
+            Err(Miss::Unopenable(ErrorKind::NotFound))
+        );
+        // the library will not give the track
+        node.library.answer(|request| match request {
+            LibraryRequest::GetTrack { .. } => Some(library_ipc_client::LibraryResponse::Error(
+                library_ipc_client::ProtocolError::Internal {
+                    message: "no".into(),
+                },
+            )),
+            _ => None,
+        });
+        let said = probable_or_why(&stick, &node, &definitive('d'), |file| file);
+        assert!(matches!(said, Err(Miss::LibraryUnavailable(_))), "{said:?}");
+    }
+
+    #[test]
+    fn an_aiff_whose_header_cannot_be_read_is_a_miss() {
+        let mut stick = TestStick::of(&["One"]);
+        stick.replace_audio("One", "aiff", &[7; 200]);
+        let node = TestNode::new(entity('b'));
+        node.track_of_length(entity('d'), 100);
+        assert_eq!(
+            probable_or_why(&stick, &node, &definitive('d'), |file| file),
+            Err(Miss::HeaderUnreadable)
+        );
+    }
+
+    #[test]
+    fn asking_twice_about_one_file_asks_the_library_once() {
+        let stick = TestStick::of(&["One"]);
+        let node = TestNode::new(entity('b'));
+        node.weighs_as(&stick, "One", entity('d'));
+        let inbox = TestInbox::default();
+        let (fetch, deliver, discard) = inbox_ports(&inbox);
+        let ingest = ingest_on(&node);
+        let by_metadata = definitive('d');
+        let host = host_on(
+            &stick,
+            &node,
+            &by_metadata,
+            Transport {
+                fetch: &fetch,
+                deliver: &deliver,
+                discard: &discard,
+                ingest: &ingest,
+            },
+        );
+        let track = stick.track_ref("One");
+        let first = host.identify(&track).unwrap();
+        assert_eq!(host.identify(&track).unwrap(), first);
+        let requests = node.library.requests();
+        let asked = requests
+            .iter()
+            .filter(|request| matches!(request, LibraryRequest::GetTrack { .. }))
+            .count();
+        assert_eq!(asked, 1);
+    }
+
+    #[test]
+    fn an_aiff_of_another_length_than_the_library_track_is_read_and_its_copy_let_go() {
+        let stick = TestStick::of(&["One"]);
+        let node = TestNode::new(entity('b'));
+        // the library's track is six minutes long: the stick's file is a tenth of a second
+        node.track_of_length(entity('d'), 360_000);
         let inbox = TestInbox::staging();
 
         let ran = run_on(
