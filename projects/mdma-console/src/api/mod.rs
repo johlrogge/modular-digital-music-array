@@ -17,6 +17,7 @@ use serde::Serialize;
 use std::sync::Arc;
 
 pub mod bin;
+pub mod duplicates;
 pub mod energy;
 pub mod inbox;
 pub mod inbox_files;
@@ -47,6 +48,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/api/tracks/:hash", delete(track_bin::bin))
         .route("/api/tracks/:hash/timeline", get(timeline::timeline))
         .route("/api/library/match", get(library::library_match))
+        .route("/api/library/duplicates", get(duplicates::list))
         .route("/api/marks", post(marks::marks))
         .route("/api/marks/config", get(marks::config))
         .route("/api/energy", post(energy::energy))

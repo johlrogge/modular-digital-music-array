@@ -348,6 +348,8 @@ input[type=range].slider:disabled{cursor:default;opacity:.5}
 .list .btn-row .btn{min-height:36px;padding:0 12px}
 .list > button[aria-pressed="true"] .ttl{font-weight:700;color:var(--text)}
 @media (max-width:599px){.list .ttl small{display:none}}
+/* A row whose details matter on a phone too (bin, recordings, duplicates) keeps its small lines: more specific than the phone rule above. */
+.list .ttl.keep-small small{display:block}
 /* A block of words in a list card: a headline, then details, one under the other (not a flex row). */
 .list > .said{display:block}
 .said p{margin:0;overflow-wrap:anywhere;white-space:pre-wrap}
@@ -608,8 +610,6 @@ button.bc-badge{cursor:pointer}
 .btn[aria-disabled="true"]{opacity:.35;cursor:default}
 .bin-row{flex-wrap:wrap}
 .bin-row .ttl{flex:1 1 200px;min-width:0;font-weight:500}
-/* Repeats the .list .ttl rules on purpose: coming later, they win by source order over the phone rule that hides small, so the time and count stay. */
-.bin-row .ttl small{display:block;font-weight:400;font-size:var(--fs-sm);color:var(--text-2)}
 .bin-ask{flex:1 1 100%}
 .bin-ask:empty{display:none}
 /* Recordings: a bin row with a cover in front, and a panel (edit, export, restore progress) under it. */
@@ -683,3 +683,15 @@ button.bc-badge{cursor:pointer}
 .tl-ctl{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s-2);margin-top:var(--s-2)}
 .tl-ctl .btn{min-height:38px;padding:0 12px}
 .tl-time{margin-left:auto;font-size:var(--fs-xs);color:var(--text-3)}
+/* Library > Manage: find duplicates (manage.js) */
+@media (max-width:479px){.topbar .btn.ghost .tl{display:none}.topbar .btn.ghost{padding:0 12px}}
+.dup-note{color:var(--text-2);font-size:var(--fs-sm);margin:var(--s-2) 0}
+.dup-summary{font-weight:600;margin:var(--s-4) 0 var(--s-2)}
+.dup-kind{font-size:var(--fs-md);margin:var(--s-5) 0 0}
+.dup-group{margin:var(--s-3) 0 var(--s-4)}
+.dup-head{display:flex;flex-direction:column;gap:2px;margin-bottom:var(--s-2);min-width:0}
+.dup-head b,.dup-row .ttl{overflow-wrap:anywhere}
+.dup-head small{color:var(--text-2);font-size:var(--fs-sm)}
+.list > .dup-row{align-items:flex-start}
+.dup-row .pill{flex:none;margin-top:2px;min-width:52px;text-align:center}
+.dup-row .pill.keep{background:var(--accent);color:var(--accent-ink)}

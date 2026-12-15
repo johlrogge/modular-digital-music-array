@@ -70,7 +70,7 @@ impl LibraryService {
     }
 
     /// The playlists' texts (not the bin's), read under `playlists_lock`.
-    fn playlist_texts(&self) -> Vec<String> {
+    pub(super) fn playlist_texts(&self) -> Vec<String> {
         let _lock = self.playlists_lock.lock().unwrap();
         self.playlist_names()
             .iter()

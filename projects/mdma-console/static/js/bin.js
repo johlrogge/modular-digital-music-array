@@ -112,7 +112,7 @@ export function playlistBinRow(e, draw) {
     });
   const restoreBtn = h("button", { class: "btn", "aria-label": "Restore “" + e.name + "”", onclick: restore }, [icon("undo", "sm"), "Restore"]);
   return h("div", { class: "bin-row" }, [
-    h("div", { class: "ttl" }, [e.name, h("small", { text: ago(e.binned_at_ms) + " · " + plural(e.entry_count, "song") })]),
+    h("div", { class: "ttl keep-small" }, [e.name, h("small", { text: ago(e.binned_at_ms) + " · " + plural(e.entry_count, "song") })]),
     h("div", { class: "btn-row" }, [restoreBtn, h("button", { class: "btn danger", "aria-label": "Purge “" + e.name + "”", onclick: purge }, [icon("trash", "sm"), "Purge"])]),
     ask,
   ]);

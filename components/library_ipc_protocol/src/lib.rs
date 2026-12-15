@@ -2188,6 +2188,62 @@ pub struct DedupMember {
     pub item_id: Option<String>,
     /// Soft-deleted (ADR-003).
     pub deleted: bool,
+    /// Absent from nodes that predate it.
+    #[serde(default)]
+    pub artist: Option<String>,
+    /// The file's format (the `Format` fact). Absent from nodes that predate it; open, so
+    /// a format a newer node knows is read as its name (ADR-053).
+    #[serde(default)]
+    pub format: Option<FileFormat>,
+    /// The properties measured from the file (bitrate, sample rate, size). Absent from
+    /// nodes that predate it, which reads as unknown. Nested on purpose, unlike
+    /// `TrackInfo` which carries it flat: it is the one group of measured properties, so
+    /// a property added to it reaches this answer without a change here.
+    #[serde(default)]
+    pub audio: AudioProperties,
+    /// What the copy is used for, so a person can tell what a merge carries over.
+    /// `None` when the answer does not say: a node that predates it, or a scan made
+    /// only to decide a merge (the self-heal, `DedupMerge`).
+    #[serde(default)]
+    pub usage: Option<DedupUsage>,
+}
+
+/// What one copy of a duplicate group is used for, from the library projection (the
+/// one fold of plays, marks and playlist membership).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DedupUsage {
+    /// Plays over the copy's lineage (its own and those of every hash it replaces),
+    /// as the projection counts them.
+    pub plays: usize,
+    /// The marks the copy carries live, default mark first.
+    pub marks: Vec<Mark>,
+    /// How many playlists name the copy in at least one line.
+    pub playlists: usize,
+}
+
+/// A file format as an answer carries it: one this build knows, or the name a newer node
+/// sent (ADR-053). A known format is on the wire exactly as [`music_facts::MusicFormat`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum FileFormat {
+    Known(music_facts::MusicFormat),
+    Other(String),
+}
+
+impl From<music_facts::MusicFormat> for FileFormat {
+    fn from(f: music_facts::MusicFormat) -> Self {
+        FileFormat::Known(f)
+    }
+}
+
+impl fmt::Display for FileFormat {
+    /// As people write it: "FLAC", "MP3"; another format by the name it came with.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FileFormat::Known(known) => write!(f, "{known}"),
+            FileFormat::Other(name) => f.write_str(name),
+        }
+    }
 }
 
 /// Why a duplicate group is not merged automatically.
@@ -2203,6 +2259,48 @@ pub enum ConfirmationReason {
     SoftDeleted,
 }
 
+impl ConfirmationReason {
+    /// The reason in plain words: the one wording of the CLI and the console.
+    pub fn describe(self) -> &'static str {
+        match self {
+            ConfirmationReason::DifferentItemIds => "different purchases",
+            ConfirmationReason::NoItemId => "no copy has a purchase id",
+            ConfirmationReason::SoftDeleted => "a copy is deleted",
+        }
+    }
+}
+
+/// A [`ConfirmationReason`] as an answer carries it: one this build knows, or the name of
+/// a reason a newer node gives (ADR-053). A known reason is on the wire exactly as before.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum OpenConfirmationReason {
+    Known(ConfirmationReason),
+    Other(String),
+}
+
+impl OpenConfirmationReason {
+    /// In plain words; a reason this build does not know is said by its name, `_` as spaces.
+    pub fn describe(&self) -> std::borrow::Cow<'static, str> {
+        match self {
+            OpenConfirmationReason::Known(r) => r.describe().into(),
+            OpenConfirmationReason::Other(name) => name.replace('_', " ").into(),
+        }
+    }
+}
+
+impl From<ConfirmationReason> for OpenConfirmationReason {
+    fn from(r: ConfirmationReason) -> Self {
+        OpenConfirmationReason::Known(r)
+    }
+}
+
+impl PartialEq<ConfirmationReason> for OpenConfirmationReason {
+    fn eq(&self, other: &ConfirmationReason) -> bool {
+        matches!(self, OpenConfirmationReason::Known(r) if r == other)
+    }
+}
+
 /// Whether a duplicate group is merged by `DedupScan { apply: true }`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "disposition", rename_all = "snake_case")]
@@ -2211,7 +2309,9 @@ pub enum DedupDisposition {
     /// soft-deleted.
     Automatic,
     /// Only a user-confirmed `DedupMerge` merges the group.
-    NeedsConfirmation { reasons: Vec<ConfirmationReason> },
+    NeedsConfirmation {
+        reasons: Vec<OpenConfirmationReason>,
+    },
 }
 
 /// A set of live tracks that are duplicates of each other (ADR-013).
@@ -3184,6 +3284,10 @@ mod tests {
             added: Some("2026-09-01T00:00:00+00:00".into()),
             item_id: Some("p387309426".into()),
             deleted: false,
+            artist: None,
+            format: None,
+            audio: Default::default(),
+            usage: None,
         };
         DedupGroup {
             members: vec![member("sha256:a"), member("sha256:b")],
@@ -3192,13 +3296,84 @@ mod tests {
         }
     }
 
+    /// The scan answer the console's duplicates page is built from: the console's view model
+    /// test (projects/mdma-console/src/api/duplicates.rs) reads the same file, so the protocol
+    /// shape and the page cannot drift apart unseen.
+    const DEDUP_SCAN_FIXTURE: &str = include_str!("../tests/fixtures/dedup_scan.json");
+
+    #[test]
+    fn the_dedup_scan_fixture_round_trips_exactly() {
+        let report: DedupScanReport = serde_json::from_str(DEDUP_SCAN_FIXTURE).unwrap();
+        let written = serde_json::to_value(&report).unwrap();
+        let fixture: serde_json::Value = serde_json::from_str(DEDUP_SCAN_FIXTURE).unwrap();
+        assert_eq!(written, fixture);
+        // It carries what the page shows: usage, the file's format and measured properties.
+        let member = &report.groups[0].members[1];
+        assert_eq!(
+            member.usage,
+            Some(DedupUsage {
+                plays: 7,
+                marks: vec![Mark::Default, "banger".parse().unwrap()],
+                playlists: 2,
+            })
+        );
+        assert_eq!(
+            member.format,
+            Some(FileFormat::Known(music_facts::MusicFormat::Flac))
+        );
+        assert_eq!(member.audio.bitrate, Some(Bitrate::new(905)));
+    }
+
+    /// A format or a confirmation reason a newer node knows is read by its name, never a
+    /// failed answer (ADR-053); the known ones are on the wire as they always were.
+    #[test]
+    fn formats_and_reasons_from_a_newer_node_are_read_by_name() {
+        let format: FileFormat = serde_json::from_value(serde_json::json!("Opus")).unwrap();
+        assert_eq!(format, FileFormat::Other("Opus".into()));
+        assert_eq!(format.to_string(), "Opus");
+        let flac: FileFormat = serde_json::from_value(serde_json::json!("Flac")).unwrap();
+        assert_eq!(flac, FileFormat::Known(music_facts::MusicFormat::Flac));
+        assert_eq!(flac.to_string(), "FLAC");
+        assert_eq!(
+            serde_json::to_value(&flac).unwrap(),
+            serde_json::json!("Flac")
+        );
+
+        let reason: OpenConfirmationReason =
+            serde_json::from_value(serde_json::json!("different_masters")).unwrap();
+        assert_eq!(reason.describe(), "different masters");
+        let known: OpenConfirmationReason =
+            serde_json::from_value(serde_json::json!("soft_deleted")).unwrap();
+        assert_eq!(known, ConfirmationReason::SoftDeleted);
+        assert_eq!(known.describe(), "a copy is deleted");
+        assert_eq!(
+            serde_json::to_value(&known).unwrap(),
+            serde_json::json!("soft_deleted")
+        );
+    }
+
+    /// A node that predates the usage and file fields answers without them: they read as
+    /// unknown, never as zero plays.
+    #[test]
+    fn a_dedup_member_from_an_older_node_reads_as_unknown_usage() {
+        let old = serde_json::json!({
+            "hash": "sha256:a", "title": "T", "album": null, "added": null,
+            "item_id": null, "deleted": false
+        });
+        let member: DedupMember = serde_json::from_value(old).unwrap();
+        assert_eq!(member.usage, None);
+        assert_eq!(member.artist, None);
+        assert_eq!(member.format, None);
+        assert_eq!(member.audio, AudioProperties::default());
+    }
+
     #[test]
     fn dedup_responses_roundtrip() {
         let report = DedupScanReport {
             groups: vec![
                 dedup_group(DedupDisposition::Automatic),
                 dedup_group(DedupDisposition::NeedsConfirmation {
-                    reasons: vec![ConfirmationReason::DifferentItemIds],
+                    reasons: vec![ConfirmationReason::DifferentItemIds.into()],
                 }),
             ],
             applied: Some(DedupApplyReport {
@@ -3384,7 +3559,7 @@ mod tests {
         let losers: Vec<_> = g.losers().map(|m| m.hash.as_str()).collect();
         assert_eq!(losers, vec!["sha256:b"]);
         assert!(!dedup_group(DedupDisposition::NeedsConfirmation {
-            reasons: vec![ConfirmationReason::SoftDeleted]
+            reasons: vec![ConfirmationReason::SoftDeleted.into()]
         })
         .is_automatic());
     }

@@ -232,7 +232,7 @@ ADR-037 Phase 9 hit the same case on stage2 and left open whether the default wi
 - A new lossless track has its PcmHash minutes after ingest; a purchase and an upload of it merge on their own, whichever arrives first.
 - An existing library needs one `dedup --deep`. At about 36 s/GB for PcmHash on a Pi 5, 30 GB is about 18 min of hashing: about 36 min of wall time when idle, about 72 min while playing.
 - ADR-010 l.45 is relaxed only for copies with no ItemId joining a purchase they are identical to; ADR-012's "never at startup" is narrowed to the ingest markers.
-- No `library_ipc_protocol` change. Only the meaning of `NoItemId` and the choice of suggested winner change. The CLI wording changes to "no copy has an item id".
+- No `library_ipc_protocol` change. Only the meaning of `NoItemId` and the choice of suggested winner change. The CLI wording changes to "no copy has a purchase id" (amended 2026-12-15: the shared wording of `ConfirmationReason::describe()`).
 - A confirmed merge now keeps the winner's `Source`.
 
 ## Amendment 2026-12-07 (Joakim decided): curated values outrank file and source values
@@ -254,3 +254,11 @@ Joakim's rule: an upload's file tags win only over fields the user has not chang
 **Supersedes** this ADR's "Origin has no precedence" and its rejected alternative "user origin always outranks source origin"; the objection (newer tags can never correct a user value) is answered by the fallback on retract.
 
 **Ships with Release B** (ADR-050): no wire change, but replica and node must fold the same way, and B forces the CLI update anyway.
+
+## Amendment 2026-12-15: what a scan says about each copy, open reasons, Find duplicates in the console
+
+- **Members say more.** A `DedupScan` member carries `artist`, `format` and `audio` (the measured bitrate, sample rate and size, nested as `AudioProperties`), all `serde(default)`. `format` is open (`FileFormat`: a known `MusicFormat`, or the name a newer node sent, ADR-053).
+- **Usage.** A member carries `usage` (plays over its `Replaces` lineage, live marks, and how many playlists name it), read from the library projection (single fold: `LineageLog`, `IndexedTrackInfo::marks`, the playlist-entry rule of `playlist_refs`). Only `DedupScan { apply: false }` fills it. With `apply`, and for the self-heal and `DedupMerge`, it is absent: deciding a merge needs none of it. Absent means unknown, never zero.
+- **Open reasons, one wording.** `NeedsConfirmation.reasons` are `OpenConfirmationReason` (a known `ConfirmationReason`, or the name of a reason a newer node gives). Known reasons are on the wire as before. `ConfirmationReason::describe()` is the one wording, shared by the CLI and the console: "different purchases", "no copy has a purchase id", "a copy is deleted". An unknown reason is said by its name.
+- **Console.** Library → Manage → Find duplicates lists the groups read only (`GET /api/library/duplicates`, `DedupScan { apply: false }`): the groups that need a decision first, then the safe ones; per copy, keep or merge, origin, file and usage. Merging from the console is the next slice.
+- No change to the merge rules above.
