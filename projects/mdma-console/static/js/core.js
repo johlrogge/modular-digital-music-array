@@ -173,10 +173,12 @@ let toastTimer;
 /**
  * Show a message; with `act` a button runs it and dismisses the toast. The button says `label`
  * ("Undo" unless told otherwise). `act` may also be a list of [label, fn] for several buttons.
+ * `opts.warn`: shown as a warning (something was left undone).
  */
-export function toast(msg, act, label = "Undo") {
+export function toast(msg, act, label = "Undo", opts = {}) {
   const acts = Array.isArray(act) ? act : act ? [[label, act]] : [];
   const t = $("#toast");
+  t.classList.toggle("warn", !!opts.warn);
   $("#toast-msg").textContent = msg;
   t.querySelectorAll(".extra").forEach((b) => b.remove());
   const buttons = [$("#toast-act"), ...acts.slice(1).map(() => t.appendChild(h("button", { class: "extra" })))];

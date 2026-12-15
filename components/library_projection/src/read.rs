@@ -452,16 +452,61 @@ pub fn playlist_refs<'a>(
     playlists: impl IntoIterator<Item = &'a str>,
     hash: &ContentHash,
 ) -> usize {
+    let key = hash_key(hash.as_str());
     playlists
         .into_iter()
         .flat_map(library_ipc_protocol::playlist_hashes)
-        .filter(|token| {
-            matches!(
-                crate::resolve_prefix(tracks, token),
-                Ok(found) if found.content_hash == *hash
-            )
-        })
+        .filter(|token| token_names(tracks, token, hash, &key))
         .count()
+}
+
+/// For each of `hashes`, how many of the `playlists` (their texts) name it in at least one
+/// line, a line naming a track as [`playlist_refs`] counts it ([`token_names`]'s rule).
+///
+/// Each token's key is computed once per playlist, and a token is resolved (a scan over every
+/// track) at most once per call, only when it is a prefix of one of `hashes`: equal keys
+/// resolve alike, since the resolution compares the same normalised form.
+pub fn playlists_naming<'a>(
+    tracks: &[IndexedTrackInfo],
+    playlists: impl IntoIterator<Item = &'a str>,
+    hashes: &[&ContentHash],
+) -> Vec<usize> {
+    let keys: Vec<String> = hashes.iter().map(|h| hash_key(h.as_str())).collect();
+    let mut resolved: HashMap<String, Option<&ContentHash>> = HashMap::new();
+    let mut counts = vec![0; hashes.len()];
+    for text in playlists {
+        let mut named = vec![false; hashes.len()];
+        for token in library_ipc_protocol::playlist_hashes(text) {
+            let token_key = hash_key(token);
+            for (i, key) in keys.iter().enumerate() {
+                if named[i] || !key.starts_with(&token_key) {
+                    continue;
+                }
+                let found = *resolved.entry(token_key.clone()).or_insert_with(|| {
+                    crate::resolve_prefix(tracks, token)
+                        .ok()
+                        .map(|t| &t.content_hash)
+                });
+                named[i] = found == Some(hashes[i]);
+            }
+        }
+        for (count, named) in counts.iter_mut().zip(named) {
+            *count += usize::from(named);
+        }
+    }
+    counts
+}
+
+/// Whether a playlist line's `token` names the track `hash` (whose [`hash_key`] is `key`): it
+/// resolves to that track, as a playlist read resolves it, so a short token that is ambiguous
+/// with another track names neither. A token that is not a prefix of the hash cannot resolve
+/// to it, so the scan over every track is made only for the tokens that can.
+fn token_names(tracks: &[IndexedTrackInfo], token: &str, hash: &ContentHash, key: &str) -> bool {
+    key.starts_with(&hash_key(token))
+        && matches!(
+            crate::resolve_prefix(tracks, token),
+            Ok(found) if found.content_hash == *hash
+        )
 }
 
 /// Format a MusicValue for display (returns type name and string value).
@@ -621,6 +666,25 @@ mod tests {
             assert_eq!(playlist_refs(&tracks, lists, &h), 2);
             let other = tracks[1].content_hash.clone();
             assert_eq!(playlist_refs(&tracks, lists, &other), 1);
+        }
+
+        #[test]
+        fn playlists_naming_counts_each_playlist_once_by_the_same_rule() {
+            let tracks = vec![
+                track("sha256:aa0011", None, None),
+                track("sha256:aa0022", None, None),
+                track("sha256:bb0033", None, None),
+            ];
+            // twice in the first list, once in the second; `aa00` is ambiguous and names neither
+            let lists = [
+                "# x\nsha256:aa0011  one\naa0011\n",
+                "aa0022\naa00\nAA0011\n",
+                "",
+            ];
+            let hashes: Vec<&ContentHash> = tracks.iter().map(|t| &t.content_hash).collect();
+            assert_eq!(playlists_naming(&tracks, lists, &hashes), vec![2, 1, 0]);
+            // the same lines, counted as lines
+            assert_eq!(playlist_refs(&tracks, lists, &tracks[0].content_hash), 3);
         }
     }
 

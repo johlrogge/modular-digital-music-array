@@ -1,0 +1,250 @@
+{
+  "groups": [
+    {
+      "members": [
+        {
+          "hash": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          "title": "Espansione",
+          "album": "Espansione - Part 3 & 4",
+          "added": "2026-09-14T08:30:00+00:00",
+          "item_id": "p387309426",
+          "deleted": false,
+          "artist": "Tagliabue",
+          "format": "Flac",
+          "audio": {
+            "duration_ms": 412000,
+            "bitrate": 912,
+            "sample_rate": 44100,
+            "file_size": 48213411
+          },
+          "usage": {
+            "plays": 0,
+            "marks": [],
+            "playlists": 0
+          }
+        },
+        {
+          "hash": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+          "title": "Espansione",
+          "album": "Espansione - Part III & IV",
+          "added": "2026-06-02T19:05:00+00:00",
+          "item_id": "p387309426",
+          "deleted": false,
+          "artist": "Tagliabue",
+          "format": "Flac",
+          "audio": {
+            "duration_ms": 412000,
+            "bitrate": 905,
+            "sample_rate": 44100,
+            "file_size": 47998012
+          },
+          "usage": {
+            "plays": 7,
+            "marks": [
+              "Default",
+              {
+                "Named": "banger"
+              }
+            ],
+            "playlists": 2
+          }
+        }
+      ],
+      "winner": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "disposition": {
+        "disposition": "automatic"
+      }
+    },
+    {
+      "members": [
+        {
+          "hash": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+          "title": "Night Drive",
+          "album": "Night Drive EP",
+          "added": "2026-10-01T12:00:00+00:00",
+          "item_id": "a1001",
+          "deleted": false,
+          "artist": "Kessler",
+          "format": "Flac",
+          "audio": {
+            "duration_ms": 385000,
+            "bitrate": 1011,
+            "sample_rate": 48000,
+            "file_size": 61000000
+          },
+          "usage": {
+            "plays": 2,
+            "marks": [],
+            "playlists": 1
+          }
+        },
+        {
+          "hash": "sha256:4444444444444444444444444444444444444444444444444444444444444444",
+          "title": "Night Drive",
+          "album": "Warehouse Compilation Vol. 2",
+          "added": "2026-11-20T21:15:00+00:00",
+          "item_id": "a2002",
+          "deleted": false,
+          "artist": "Kessler",
+          "format": "Mp3",
+          "audio": {
+            "duration_ms": 385000,
+            "bitrate": 320,
+            "sample_rate": 44100,
+            "file_size": 15400000
+          },
+          "usage": {
+            "plays": 0,
+            "marks": [
+              "Default"
+            ],
+            "playlists": 0
+          }
+        }
+      ],
+      "winner": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+      "disposition": {
+        "disposition": "needs_confirmation",
+        "reasons": [
+          "different_item_ids"
+        ]
+      }
+    },
+    {
+      "members": [
+        {
+          "hash": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
+          "title": "Untitled 4",
+          "album": null,
+          "added": "2026-12-01T10:00:00+00:00",
+          "item_id": null,
+          "deleted": false,
+          "artist": null,
+          "format": "Wav",
+          "audio": {
+            "duration_ms": 295000,
+            "bitrate": 1411,
+            "sample_rate": 44100,
+            "file_size": 52000000
+          },
+          "usage": {
+            "plays": 1,
+            "marks": [],
+            "playlists": 0
+          }
+        },
+        {
+          "hash": "sha256:6666666666666666666666666666666666666666666666666666666666666666",
+          "title": "Untitled 4 (edit)",
+          "album": "Promo",
+          "added": null,
+          "item_id": null,
+          "deleted": false,
+          "artist": null,
+          "format": null,
+          "audio": {
+            "duration_ms": null,
+            "bitrate": null,
+            "sample_rate": null,
+            "file_size": null
+          },
+          "usage": null
+        }
+      ],
+      "winner": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
+      "disposition": {
+        "disposition": "needs_confirmation",
+        "reasons": [
+          "no_item_id"
+        ]
+      }
+    },
+    {
+      "members": [
+        {
+          "hash": "sha256:7777777777777777777777777777777777777777777777777777777777777777",
+          "title": "Tunnel Vision",
+          "album": "Tunnels",
+          "added": "2026-08-10T07:45:00+00:00",
+          "item_id": "b3003",
+          "deleted": false,
+          "artist": "Ida Ek",
+          "format": "Aiff",
+          "audio": {
+            "duration_ms": 398000,
+            "bitrate": 1411,
+            "sample_rate": 44100,
+            "file_size": 70100000
+          },
+          "usage": {
+            "plays": 12,
+            "marks": [
+              {
+                "Named": "warmup"
+              }
+            ],
+            "playlists": 4
+          }
+        },
+        {
+          "hash": "sha256:8888888888888888888888888888888888888888888888888888888888888888",
+          "title": "Tunnel Vision",
+          "album": "Tunnels (Deluxe)",
+          "added": "2026-08-11T07:45:00+00:00",
+          "item_id": "b4004",
+          "deleted": true,
+          "artist": "Ida Ek",
+          "format": "Flac",
+          "audio": {
+            "duration_ms": 398000,
+            "bitrate": 880,
+            "sample_rate": 44100,
+            "file_size": 43000000
+          },
+          "usage": {
+            "plays": 0,
+            "marks": [],
+            "playlists": 0
+          }
+        },
+        {
+          "hash": "sha256:9999999999999999999999999999999999999999999999999999999999999999",
+          "title": null,
+          "album": null,
+          "added": "2026-07-01T00:00:00+00:00",
+          "item_id": null,
+          "deleted": false,
+          "artist": null,
+          "format": null,
+          "audio": {
+            "duration_ms": null,
+            "bitrate": null,
+            "sample_rate": null,
+            "file_size": null
+          },
+          "usage": {
+            "plays": 0,
+            "marks": [],
+            "playlists": 1
+          }
+        }
+      ],
+      "winner": "sha256:7777777777777777777777777777777777777777777777777777777777777777",
+      "disposition": {
+        "disposition": "needs_confirmation",
+        "reasons": [
+          "different_item_ids",
+          "soft_deleted"
+        ]
+      }
+    }
+  ],
+  "applied": null,
+  "unfinished": [
+    {
+      "loser": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "winner": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "leftovers": []
+    }
+  ]
+}

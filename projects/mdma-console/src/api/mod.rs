@@ -17,6 +17,7 @@ use serde::Serialize;
 use std::sync::Arc;
 
 pub mod bin;
+pub mod duplicates;
 pub mod energy;
 pub mod inbox;
 pub mod inbox_files;
@@ -47,6 +48,12 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/api/tracks/:hash", delete(track_bin::bin))
         .route("/api/tracks/:hash/timeline", get(timeline::timeline))
         .route("/api/library/match", get(library::library_match))
+        .route("/api/library/duplicates", get(duplicates::list))
+        .route("/api/library/duplicates/merge", post(duplicates::merge))
+        .route(
+            "/api/library/duplicates/merge-automatic",
+            post(duplicates::merge_automatic),
+        )
         .route("/api/marks", post(marks::marks))
         .route("/api/marks/config", get(marks::config))
         .route("/api/energy", post(energy::energy))
@@ -205,11 +212,21 @@ pub fn error_reply(status: StatusCode, message: impl Into<String>) -> Reply {
 /// answered with its sentence alone. The tag overrides any variant field named `reason`; that
 /// field's text is still in the sentence.
 pub fn refusal_reply(status: StatusCode, refusal: &(impl Serialize + std::fmt::Display)) -> Reply {
+    refusal_reply_tagged(status, refusal, "error")
+}
+
+/// [`refusal_reply`] for a refusal whose serde tag is `tag` (the library's `MergeRefusal` is
+/// tagged `kind`): the tag moves to `reason` the same way.
+pub fn refusal_reply_tagged(
+    status: StatusCode,
+    refusal: &(impl Serialize + std::fmt::Display),
+    tag: &str,
+) -> Reply {
     let mut body = match serde_json::to_value(refusal) {
         Ok(serde_json::Value::Object(fields)) => fields,
         _ => serde_json::Map::new(),
     };
-    if let Some(reason) = body.remove("error") {
+    if let Some(reason) = body.remove(tag) {
         body.insert("reason".to_string(), reason);
     }
     body.insert(
@@ -346,9 +363,16 @@ pub fn playback_failed(failure: &PlaybackFailure) -> Reply {
     error_reply(playback_failure_status(failure), failure.to_string())
 }
 
-/// The reply for a library call that failed ([`library_failure_status`]).
+/// The reply for a library call that failed ([`library_failure_status`]). A typed merge refusal
+/// also says its `reason` (the refusal's `kind`) and its fields ([`refusal_reply_tagged`]).
 pub fn library_failed(error: &ClientError) -> Reply {
-    error_reply(library_failure_status(error), error.to_string())
+    let status = library_failure_status(error);
+    match error {
+        ClientError::Protocol(ProtocolError::MergeRefused(refusal)) => {
+            refusal_reply_tagged(status, refusal, "kind")
+        }
+        _ => error_reply(status, error.to_string()),
+    }
 }
 
 /// A failed call as a response, for the handlers that answer with a `Response`.
@@ -468,7 +492,9 @@ pub fn library_backend(state: &AppState) -> Result<LibraryBackend, Reply> {
 ///   cannot retire, or a fact of a kind from a newer mdma that the library cannot take (the
 ///   node is older than the data, or the state of the node conflicts with the request): 409;
 /// - input the library refused (an unknown or ambiguous hash, a malformed or oversize fact
-///   (ADR-053), ...): 422;
+///   (ADR-053), a merge with nothing to merge or of a copy into itself, ...): 422;
+/// - a merge whose copies are not (or no longer) one duplicate group: 409, as for a purged
+///   track;
 /// - anything else (`InvalidRequest` from an old node, `Internal`): 502.
 ///
 /// A gateway's "library service unreachable" still arrives as `Internal`, so it is a 502 rather
@@ -504,6 +530,10 @@ pub fn library_failure_status(error: &ClientError) -> StatusCode {
         ClientError::Protocol(ProtocolError::TrackPurgeFailed { .. }) => {
             StatusCode::INTERNAL_SERVER_ERROR
         }
+        ClientError::Protocol(ProtocolError::MergeRefused(refusal)) if refusal.is_bad_request() => {
+            StatusCode::UNPROCESSABLE_ENTITY
+        }
+        ClientError::Protocol(ProtocolError::MergeRefused(_)) => StatusCode::CONFLICT,
         ClientError::Protocol(
             ProtocolError::IngestionFailed { .. }
             | ProtocolError::Internal { .. }
@@ -605,6 +635,21 @@ pub async fn forward(
     interpret: Interpret,
 ) -> Response {
     respond(gw(state, move |client| written(client, &request, interpret)).await)
+}
+
+/// [`forward`] for a request that is slow by nature: the answer may take `timeout` ([`gw_with`]).
+pub async fn forward_with(
+    state: &Arc<AppState>,
+    timeout: std::time::Duration,
+    request: LibraryRequest,
+    interpret: Interpret,
+) -> Response {
+    respond(
+        gw_with(state, timeout, move |client| {
+            written(client, &request, interpret)
+        })
+        .await,
+    )
 }
 
 /// The library answered with something other than the answer to the request.

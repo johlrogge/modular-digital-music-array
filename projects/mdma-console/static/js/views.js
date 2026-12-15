@@ -88,10 +88,13 @@ const KEY = LIBRARY_KEY;
 
 function viewLibrary(root, params, query) {
   const tab = TABS.some((t) => t[0] === params.tab) ? params.tab : "tracks";
-  // Recordings has no tab on a phone: it is reached from here, like Marked.
+  // Recordings has no tab on a phone: it is reached from here, like Marked and Manage. On a
+  // narrow phone the links are icons with their name as the label (.tl hides the text).
+  const link = (href, ico, text) => h("a", { class: "btn ghost", href, "aria-label": text, style: "text-decoration:none" }, [icon(ico, "sm"), h("span", { class: "tl", text })]);
   const links = h("div", { style: "display:flex;gap:4px" }, [
-    h("a", { class: "btn ghost", href: "#/recordings", style: "text-decoration:none" }, [icon("disc", "sm"), "Recordings"]),
-    h("a", { class: "btn ghost", href: "#/marked", style: "text-decoration:none" }, [icon("heart", "sm"), "Marked"]),
+    link("#/recordings", "disc", "Recordings"),
+    link("#/marked", "heart", "Marked"),
+    link("#/manage", "wrench", "Manage"),
   ]);
   root.appendChild(topbar("Library", "", links));
   const segWrap = h("div", { class: "seg-scroll" });
