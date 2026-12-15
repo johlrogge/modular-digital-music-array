@@ -494,6 +494,51 @@ const SHUTDOWN_POLL: Duration = Duration::from_millis(20);
 /// acknowledge its own buffer flush.
 const PW_FLUSH_TIMEOUT: Duration = Duration::from_millis(100);
 
+/// How a ring flush request ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FlushOutcome {
+    /// The callback discarded the ring and acknowledged.
+    Acked,
+    /// No acknowledgement in [`FLUSH_TIMEOUT`]; the request was abandoned.
+    TimedOut,
+    /// The thread that runs the callback has ended; the request was abandoned.
+    ThreadGone,
+}
+
+/// Ask the callback to discard everything in its ring and wait (sleep-polling
+/// on the caller's thread, up to [`FLUSH_TIMEOUT`]) until it acknowledges.
+/// `thread_alive` tells whether the callback can still run at all. A request
+/// that is not answered is abandoned (leaving it pending would discard audio
+/// produced after the caller stopped waiting). Shared by every output.
+pub(crate) fn flush_ring(
+    monitor: &PlayoutMonitor,
+    thread_alive: impl Fn() -> bool,
+) -> FlushOutcome {
+    let generation = monitor.request_flush();
+    let deadline = Instant::now() + FLUSH_TIMEOUT;
+    while !monitor.flush_acked(generation) {
+        if !thread_alive() {
+            monitor.abandon_flush(generation);
+            tracing::warn!("Flush: the output thread has exited; mixer ring not drained");
+            return FlushOutcome::ThreadGone;
+        }
+        if Instant::now() >= deadline {
+            monitor.abandon_flush(generation);
+            tracing::warn!(
+                "Flush: no callback acknowledged within {:?}; mixer ring not drained",
+                FLUSH_TIMEOUT
+            );
+            return FlushOutcome::TimedOut;
+        }
+        thread::sleep(FLUSH_POLL);
+    }
+    tracing::info!(
+        "Flush: drained {} samples from mixer ring",
+        monitor.last_flush_drained()
+    );
+    FlushOutcome::Acked
+}
+
 pub struct PipewireOutput {
     // Thread handle to keep the PipeWire thread alive
     pw_thread: Option<thread::JoinHandle<Result<(), pw::Error>>>,
@@ -906,32 +951,9 @@ impl PipewireOutput {
     /// (leaving it pending would discard audio produced *after* this flush).
     pub fn flush(&self) {
         self.report_rt_events();
-        let generation = self.monitor.request_flush();
-
-        let deadline = Instant::now() + FLUSH_TIMEOUT;
-        let mut acked = true;
-        while !self.monitor.flush_acked(generation) {
-            if self.pw_thread.as_ref().is_none_or(|t| t.is_finished()) {
-                self.monitor.abandon_flush(generation);
-                tracing::warn!("Flush: PipeWire thread has exited; mixer ring not drained");
-                return;
-            }
-            if Instant::now() >= deadline {
-                self.monitor.abandon_flush(generation);
-                tracing::warn!(
-                    "Flush: no callback acknowledged within {:?}; mixer ring not drained",
-                    FLUSH_TIMEOUT
-                );
-                acked = false;
-                break;
-            }
-            thread::sleep(FLUSH_POLL);
-        }
-        if acked {
-            tracing::info!(
-                "Flush: drained {} samples from mixer ring",
-                self.monitor.last_flush_drained()
-            );
+        let alive = || self.pw_thread.as_ref().is_some_and(|t| !t.is_finished());
+        if flush_ring(&self.monitor, alive) == FlushOutcome::ThreadGone {
+            return;
         }
 
         let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);

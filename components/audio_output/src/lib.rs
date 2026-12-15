@@ -14,11 +14,54 @@ impl From<pipewire_dump::DumpError> for AudioOutputError {
 
 pub mod pipewire_devices;
 pub mod pipewire_output;
+pub mod silent_output;
 pub mod sink_rates;
+
+use ringbuf::HeapConsumer;
 
 pub use pipewire_devices::AudioSink;
 pub use pipewire_output::{PipewireOutput, StartError};
+pub use silent_output::SilentOutput;
 pub use sink_rates::SinkRates;
+
+/// A running output: the PipeWire stream, or the silent output that stands in
+/// when there is no usable speaker (ADR-064 §6). Both pull the mixer ring
+/// through the same render.
+pub enum Output {
+    Device(PipewireOutput),
+    Silent(SilentOutput),
+}
+
+impl Output {
+    /// Discard what the output holds in its ring (and in flight).
+    pub fn flush(&self) {
+        match self {
+            Self::Device(output) => output.flush(),
+            Self::Silent(output) => output.flush(),
+        }
+    }
+
+    /// Everything it was given has been played out.
+    pub fn is_drained(&self) -> bool {
+        match self {
+            Self::Device(output) => output.is_drained(),
+            Self::Silent(output) => output.is_drained(),
+        }
+    }
+
+    /// Stop and take the ring consumer back, if it can be recovered.
+    pub fn shutdown(self) -> Option<HeapConsumer<f32>> {
+        match self {
+            Self::Device(output) => output.shutdown(),
+            Self::Silent(output) => output.shutdown(),
+        }
+    }
+
+    /// Whether this is the silent output.
+    pub fn is_silent(&self) -> bool {
+        matches!(self, Self::Silent(_))
+    }
+}
 
 /// Helpers for tests, behind the `test-support` feature.
 #[cfg(any(test, feature = "test-support"))]
