@@ -11,11 +11,10 @@ use std::io;
 use std::path::Path;
 
 use cdj_media::anlz::{CueSpan, HotCueSlot};
-use cdj_media::pdb::model::{Dangling, Reference};
 use cdj_media::pdb::TrackId;
 use cdj_media::stick::{
-    HotCue, Issue, MemoryCue, PlaylistKind, PlaylistNode as StickNode, Stick, StickSource,
-    TrackInfo,
+    HotCue, Issue, MemoryCue, PlaylistKind, PlaylistNode as StickNode, Stick, StickDate,
+    StickSource, TrackInfo,
 };
 use cdj_media::{DecodeError, ReadErrorKind};
 use rekordbox_xml::xml::{
@@ -74,15 +73,10 @@ pub fn read_stick(source: impl StickSource) -> Result<StickCollection, ReadError
     let roots = stick
         .playlists()
         .into_iter()
-        .filter_map(|node| tree_node(node, &[], &on_stick, &mut warnings))
+        .filter_map(|node| tree_node(node, &on_stick))
         .collect();
     let playlists = flatten_playlists(roots);
-    warnings.extend(
-        stick
-            .issues()
-            .iter()
-            .filter_map(|issue| issue_warning(&stick, issue)),
-    );
+    warnings.extend(stick.issues().iter().map(issue_warning));
     Ok(StickCollection {
         tracks,
         playlists,
@@ -137,7 +131,7 @@ fn read_track(
             year: info.year.map(|year| year.to_string()),
             label: info.label,
             comment: info.comment,
-            date_added: info.date_added.map(|date| date.to_string()),
+            date_added: date_added(info.date_added, track_id, warnings),
             bitrate: positive(info.audio.bitrate),
             sample_rate: positive(info.audio.sample_rate),
             location: String::new(),
@@ -277,41 +271,24 @@ fn mark(
     })
 }
 
-/// A node of the stick's playlist tree as the model's, below the folders `above`. A playlist
-/// entry naming a track that is not on the stick is left out, with a warning.
-fn tree_node(
-    node: StickNode,
-    above: &[String],
-    on_stick: &BTreeSet<u32>,
-    warnings: &mut Vec<StickWarning>,
-) -> Option<PlaylistNode> {
+/// A node of the stick's playlist tree as the model's. A playlist entry naming a track that is
+/// not on the stick is left out; cdj-media words it as an [`Issue`].
+fn tree_node(node: StickNode, on_stick: &BTreeSet<u32>) -> Option<PlaylistNode> {
     let StickNode { name, kind, .. } = node;
     match kind {
         PlaylistKind::Folder(children) => {
-            let path: Vec<String> = above.iter().cloned().chain([name.clone()]).collect();
             let children = children
                 .into_iter()
-                .filter_map(|child| tree_node(child, &path, on_stick, warnings))
+                .filter_map(|child| tree_node(child, on_stick))
                 .collect();
             Some(PlaylistNode::named_folder(name, children))
         }
         PlaylistKind::Playlist(entries) => {
-            let mut track_ids = Vec::with_capacity(entries.len());
-            for track_id in entries.into_iter().map(|id| id.get()) {
-                if on_stick.contains(&track_id) {
-                    track_ids.push(track_id);
-                } else {
-                    let path: Vec<&str> = above
-                        .iter()
-                        .map(String::as_str)
-                        .chain([name.as_str()])
-                        .collect();
-                    warnings.push(StickWarning::PlaylistEntry {
-                        playlist: path.join("/"),
-                        track_id,
-                    });
-                }
-            }
+            let track_ids = entries
+                .into_iter()
+                .map(|id| id.get())
+                .filter(|id| on_stick.contains(id))
+                .collect();
             Some(PlaylistNode::playlist(name, track_ids))
         }
         // (a kind of node a newer cdj-media knows holds no playlist of today's model)
@@ -319,26 +296,36 @@ fn tree_node(
     }
 }
 
-/// What the stick reader found wrong, as a warning. A playlist entry naming a missing track
-/// is left out: the playlist walk words it with the playlist's path ([`tree_node`]).
-fn issue_warning(stick: &Stick<impl StickSource>, issue: &Issue) -> Option<StickWarning> {
-    match issue {
-        Issue::Dangling(Dangling {
-            field: Reference::PlaylistEntryTrack,
-            id: Some(_),
-            ..
-        }) => None,
-        Issue::UnreachablePlaylist { playlist, .. } => Some(StickWarning::UnreachablePlaylist {
-            playlist_id: playlist.get(),
-            name: stick
-                .database()
-                .playlist(*playlist)
-                .map(|p| p.name().to_owned())
-                .unwrap_or_default(),
-        }),
-        other => Some(StickWarning::Stick {
-            text: other.to_string(),
-        }),
+/// What the stick reader found wrong, as a warning in cdj-media's own words: a playlist entry
+/// of a missing track ([`Issue::MissingPlaylistTrack`]) and a playlist shown at the top level
+/// ([`Issue::PlaylistMoved`]) included.
+fn issue_warning(issue: &Issue) -> StickWarning {
+    StickWarning::Stick {
+        text: issue.to_string(),
+    }
+}
+
+/// The `date_added` of a track as the model's `YYYY-MM-DD` text; none, with a warning, when the
+/// stick holds text that is no date.
+fn date_added(
+    date: Option<StickDate>,
+    track_id: u32,
+    warnings: &mut Vec<StickWarning>,
+) -> Option<String> {
+    match date? {
+        StickDate::Date(date) => Some(date.to_string()),
+        StickDate::Text(text) => {
+            warnings.push(StickWarning::DateAdded { track_id, text });
+            None
+        }
+        // (a form of date a newer cdj-media knows is none of today's: said as it is shown)
+        other => {
+            warnings.push(StickWarning::DateAdded {
+                track_id,
+                text: other.to_string(),
+            });
+            None
+        }
     }
 }
 
@@ -691,8 +678,12 @@ mod tests {
     #[rstest]
     #[case::a(HotCueSlot::A, Some(0))]
     #[case::c(HotCueSlot::C, Some(2))]
-    #[case::d(HotCueSlot::Other(4), Some(3))]
-    #[case::h(HotCueSlot::Other(8), Some(7))]
+    #[case::b(HotCueSlot::B, Some(1))]
+    #[case::d(HotCueSlot::D, Some(3))]
+    #[case::e(HotCueSlot::E, Some(4))]
+    #[case::f(HotCueSlot::F, Some(5))]
+    #[case::g(HotCueSlot::G, Some(6))]
+    #[case::h(HotCueSlot::H, Some(7))]
     #[case::past_h(HotCueSlot::Other(9), None)]
     #[case::far_past_h(HotCueSlot::Other(1_000), None)]
     fn hot_cue_slots_past_h_are_left_out_with_a_warning(
@@ -770,7 +761,28 @@ mod tests {
     }
 
     #[test]
-    fn a_playlist_entry_of_a_track_not_on_the_stick_is_left_out_with_a_warning() {
+    fn a_date_added_that_is_text_is_left_out_with_a_warning() {
+        let mut warnings = Vec::new();
+        let text = |s: &str| Some(StickDate::Text(s.to_owned()));
+        let date = Some(StickDate::Date(ExportDate::new(2024, 3, 9).unwrap()));
+        assert_eq!(
+            date_added(date, 4, &mut warnings).as_deref(),
+            Some("2024-03-09")
+        );
+        assert_eq!(date_added(None, 4, &mut warnings), None);
+        assert_eq!(warnings, []);
+        assert_eq!(date_added(text("last spring"), 4, &mut warnings), None);
+        assert_eq!(
+            warnings,
+            [StickWarning::DateAdded {
+                track_id: 4,
+                text: "last spring".to_owned()
+            }]
+        );
+    }
+
+    #[test]
+    fn a_playlist_entry_of_a_track_not_on_the_stick_is_left_out() {
         use cdj_media::pdb::PlaylistId;
         let id = |n| PlaylistId::new(n).unwrap();
         let track = |n| TrackId::new(n).unwrap();
@@ -783,20 +795,12 @@ mod tests {
                 vec![track(1), track(9), track(2)],
             )],
         );
-        let mut warnings = Vec::new();
-        let node = tree_node(tree, &[], &BTreeSet::from([1, 2]), &mut warnings);
+        let node = tree_node(tree, &BTreeSet::from([1, 2]));
         let lists: Vec<_> = flatten_playlists(node.into_iter().collect())
             .into_iter()
             .map(|p| (p.path.join("/"), p.track_ids))
             .collect();
         assert_eq!(lists, [("Sets/Warm".to_owned(), vec![1, 2])]);
-        assert_eq!(
-            warnings,
-            [StickWarning::PlaylistEntry {
-                playlist: "Sets/Warm".to_owned(),
-                track_id: 9
-            }]
-        );
     }
 
     #[test]
