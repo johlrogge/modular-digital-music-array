@@ -37,6 +37,9 @@
 //! - **Playlists** are written when every track they list has settled (applied, broken, or left
 //!   out for a reason), with a `# missing:` entry in the place of each that is not a library
 //!   track. A cancelled run writes only the playlists that had settled.
+//! - **Excluded tracks** (`Selection::exclude`) are never visited: nothing is identified, sent or
+//!   applied for them. They are settled from the start, so they hold no playlist back, and a
+//!   playlist that lists one has a `# missing: … (excluded; …)` entry in its place.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -231,6 +234,9 @@ pub struct Counts {
     pub broken: usize,
     /// Settled without a library track or a failure.
     pub left_out: LeftOut,
+    /// Tracks of the stick the person left out (`Selection::exclude`): never visited, so not in
+    /// `total`.
+    pub excluded: usize,
     /// Bytes of audio to send (known as tracks are identified) and sent so far.
     pub bytes_total: u64,
     pub bytes_sent: u64,
@@ -471,18 +477,27 @@ struct Runner<'a, 'j> {
 impl<'a, 'j> Runner<'a, 'j> {
     fn new(job: &'j Job<'j>, ports: Ports<'a>, writes: &'j [PlannedPlaylist<'j>]) -> Self {
         let known: HashSet<u32> = job.tracks.iter().map(|t| t.rekordbox_id).collect();
+        // A track the person left out is settled from the start: never visited, and a playlist
+        // that lists it has its `# missing: … (excluded; …)` entry without waiting for it.
+        let entries: HashMap<u32, Entry> = job
+            .tracks
+            .iter()
+            .filter(|t| job.selection.excludes(t.rekordbox_id))
+            .map(|t| (t.rekordbox_id, Entry::excluded(t.who.clone())))
+            .collect();
         let mut listed_in: HashMap<u32, Vec<usize>> = HashMap::new();
         let waiting_on: Vec<HashSet<u32>> = writes
             .iter()
             .enumerate()
             .map(|(at, planned)| {
-                // a track the stick does not have settles nothing: it is `Absent` from the start
+                // a track the stick does not have settles nothing: it is `Absent` from the start;
+                // an excluded one is settled already
                 let ids: HashSet<u32> = planned
                     .source
                     .track_ids
                     .iter()
                     .copied()
-                    .filter(|id| known.contains(id))
+                    .filter(|id| known.contains(id) && !entries.contains_key(id))
                     .collect();
                 for id in &ids {
                     listed_in.entry(*id).or_default().push(at);
@@ -493,8 +508,11 @@ impl<'a, 'j> Runner<'a, 'j> {
         Self {
             job,
             ports,
-            counts: Counts::default(),
-            entries: HashMap::new(),
+            counts: Counts {
+                excluded: entries.len(),
+                ..Counts::default()
+            },
+            entries,
             flights: Vec::new(),
             resolved: HashMap::new(),
             broken: Vec::new(),
@@ -967,7 +985,7 @@ impl<'a, 'j> Runner<'a, 'j> {
     fn write_playlist(&mut self, at: usize) -> Result<(), Cancelled> {
         let writes = self.writes;
         let (source, target) = (writes[at].source, &writes[at].target);
-        let nobody = Entries::new(&[], &[]);
+        let nobody = Entries::new(&[], &[], &[]);
         let entries: Vec<Entry> = source
             .track_ids
             .iter()
@@ -1067,6 +1085,7 @@ mod tests {
                 playlists,
                 ..Kinds::default()
             },
+            ..Selection::default()
         }
     }
 
@@ -1757,6 +1776,57 @@ mod tests {
         assert_eq!(change.replaces, Some(false));
         assert_eq!(summary.playlists.unresolved.len(), 1);
         assert_eq!(summary.playlists.unresolved[0].playlist, "Warm");
+    }
+
+    #[test]
+    fn an_excluded_track_is_never_visited_and_its_playlist_says_excluded() {
+        let world = World::default();
+        // only 1 and 3 are known to the world: identifying 2 or 4 would panic
+        world.new_file(1, 1);
+        world.new_file(3, 3);
+        let tracks: Vec<_> = (1..=4).map(track).collect();
+        // 2 is in playlists, 4 is an orphan; "Gone" lists only an excluded track
+        let lists = [playlist("Warm", &[1, 2]), playlist("Gone", &[2])];
+        let selection = Selection {
+            exclude: vec![2, 4],
+            ..selection(true, true)
+        };
+        let summary = world.run(&job!(selection, lists, tracks), &never);
+        let log = world.log();
+        // nothing copied, nothing applied for 2 and 4
+        assert_eq!(
+            *world.sends.borrow(),
+            [track(1).location, track(3).location]
+        );
+        assert!(log.iter().any(|l| l == "apply b [1]"), "{log:?}");
+        assert!(log.iter().any(|l| l == "apply d [3]"), "{log:?}");
+        assert!(
+            !log.iter().any(|l| l.contains("[2]") || l.contains("[4]")),
+            "{log:?}"
+        );
+        // visited: 1 and 3 only; the excluded ones hold nothing back
+        assert_eq!(summary.counts.total, 2);
+        assert_eq!(summary.counts.excluded, 2);
+        assert_eq!(summary.counts.applied, 2);
+        assert!(summary.broken.is_empty());
+        let excluded = Entry::Missing {
+            who: "T2".into(),
+            reason: MissingReason::Excluded,
+        };
+        let written = world.playlists.borrow();
+        let of = |name: &str| written.iter().find(|(n, _)| n == name).unwrap().1.clone();
+        assert_eq!(of("Warm"), [Entry::Track(entity('b')), excluded.clone()]);
+        assert_eq!(of("Gone"), [excluded]);
+        // "Gone" waits for nothing: it is written before any track is identified
+        assert_eq!(log.first().map(String::as_str), Some("write Gone"));
+        assert_eq!(summary.playlists.tally.unwrap().written, 2);
+        let warm = summary
+            .playlists
+            .unresolved
+            .iter()
+            .find(|u| u.playlist == "Warm")
+            .unwrap();
+        assert_eq!(warm.missing[0].reason, MissingReason::Excluded);
     }
 
     #[test]

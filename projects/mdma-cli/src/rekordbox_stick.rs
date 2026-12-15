@@ -308,6 +308,7 @@ mod job_tests {
                 audio: true,
                 ..Kinds::default()
             },
+            ..Selection::default()
         };
         let tracks = stick.refs();
         let origin = Origin::Stick {

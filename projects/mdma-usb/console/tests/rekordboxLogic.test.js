@@ -12,6 +12,7 @@ import {
   draftLine,
   initialDraft,
   isChosen,
+  isExcluded,
   missingReason,
   pageRows,
   pager,
@@ -25,6 +26,7 @@ import {
   setOrphaned,
   summaryLines,
   toggleChosen,
+  toggleExcluded,
   toggleFirst,
   trackView,
 } from "../rekordboxLogic.js";
@@ -52,6 +54,7 @@ import {
   rekordboxSent,
   startRequestRekordbox,
   startRequestRekordboxAll,
+  startRequestRekordboxExclude,
   statusNotAStickJson,
   statusRekordboxJson,
   wordsChangeAction,
@@ -68,6 +71,10 @@ const fmt = (n) => n + " B";
 Deno.test("summary: the plan in numbers, read from the status the node writes", () => {
   const s = summary();
   same(s.exported, "2026-12-01");
+  // this node leaves tracks out; one that does not say so does not
+  same(s.takesExclude, true);
+  const { takes_exclude: _, ...older } = statusRekordboxJson.status.rekordbox;
+  same(readSummary(older).takesExclude, false);
   same([s.playlists, s.orphaned, s.tracks], [120, 1, 46]);
   same(s.buckets, [
     { key: "same_file", label: "same file", count: 40 },
@@ -231,6 +238,13 @@ Deno.test("rows: tracks in the node's words for how they stand", () => {
     ["Untitled", "new: audio to bring in"],
     ["Gone - Away", "missing: deleted on the node"],
   ]);
+  same(pagePlaylistTracks.rows.items.map(trackView).map((t) => [t.id, t.location]), [
+    [11, "/Contents/Artist/title.flac"],
+    [12, "/Contents/untitled.mp3"],
+    [13, "/Contents/Gone/away.mp3"],
+  ]);
+  // a row without an id cannot be left out
+  same([trackView({ track: { who: "X" } }).id, trackView({ track: { who: "X" } }).location], [null, ""]);
   same(trackView(pageOrphaned.rows.items[0]).state, "in library (same track, other file)");
   same(trackView(pageBucket.rows.items[0]).state, "missing: purged on the node");
   same([missingReason("absent"), missingReason({ refused: "undecodable" }), missingReason({ newer: 1 }), missingReason("hash_mismatch")], ["file not on stick", "refused: undecodable", "unknown", "hash mismatch"]);
@@ -293,6 +307,23 @@ Deno.test("selection: start needs something to import, and the draft is said in 
   same(cannotStart(toggleChosen(d, peak), s), null);
   same(draftLine(toggleFirst(initialDraft(7, s), warm), s), "All 120 playlists, Sets / 2026 / Warm first; 1 track in no playlist. BPM, key and grid, playlists, cues, energy, metadata, audio.");
   same(draftLine(setKind(d, "audio", false), s), "0 chosen playlists; not the tracks in no playlist. BPM, key and grid, playlists, cues, energy, metadata.");
+});
+
+Deno.test("selection: tracks left out are kept across pages, sent as exclude, and said in the line", () => {
+  const s = summary();
+  let d = initialDraft(7, s);
+  same([d.exclude, "exclude" in buildSelection(d)], [[], false]); // none: written as before
+  // unticked on one page (a playlist's tracks), then on another (the orphans): the draft keeps both
+  d = toggleExcluded(d, 42);
+  d = toggleExcluded(d, 7);
+  same([isExcluded(d, 42), isExcluded(d, 7), isExcluded(d, 11)], [true, true, false]);
+  same(buildSelection(d), startRequestRekordboxExclude.selection);
+  same(draftLine(d, s), "All 120 playlists; 1 track in no playlist; 2 excluded. BPM, key and grid, playlists, cues, energy, metadata, audio.");
+  // ticked again, it is imported again
+  d = toggleExcluded(d, 42);
+  same([buildSelection(d).exclude, draftLine(d, s).includes("; 1 excluded.")], [[7], true]);
+  // a new plan starts a new draft: nothing remembered
+  same(initialDraft(8, s).exclude, []);
 });
 
 // ---- refusals -----------------------------------------------------------------------------------------

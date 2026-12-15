@@ -2,7 +2,7 @@
 // wire shape), the card on the Drives page, the review with its pages, Start with the selection, the
 // refusals, and "you can remove the stick now" (ADR-057).
 import { createDrives, loadPage, perform, planPage, planRekordbox, startRekordbox } from "../drivesApi.js";
-import { REMOVE_NOW } from "../rekordboxLogic.js";
+import { REMOVE_NOW, UPDATE_TO_EXCLUDE } from "../rekordboxLogic.js";
 import { fakeHost, refusal } from "../../../mdma-console/tests-js/fixtures/fakeHost.js";
 import {
   pageAnswer,
@@ -177,6 +177,49 @@ Deno.test("page: Start sends the selection made in the review, and closes it", a
   await tick();
   same(asked(host).filter((r) => r.op === "StartRekordbox"), [startRekordbox("sda1", 7, { playlists: { only: [["Sets", "2026", "Warm"], ["Peak"]] }, orphaned: "none", kinds: { playlists: true, cues: false, energy: true, metadata: true, audio: true } })]);
   same(labels(root), ["Cancel import", "Eject"]);
+  cleanup();
+});
+
+Deno.test("page: a track row shows its file and an Import checkbox; unticked, it stays out across lists and Start sends exclude", async () => {
+  let status = rekordboxPlanned();
+  const { host, root, cleanup } = await reviewing((r) => {
+    if (r.op === "StartRekordbox") status = rekordboxRunning();
+    return stickNode({ status })(r);
+  });
+  click(root, "Tracks of Sets / 2026 / Warm");
+  await tick();
+  same(textsOf(root).includes("/Contents/untitled.mp3"), true);
+  const untitled = () => byLabel(root, "Import Untitled");
+  same([untitled().attrs.role, untitled().attrs["aria-checked"]], ["checkbox", "true"]);
+  click(root, "Import Untitled");
+  same(untitled().attrs["aria-checked"], "false");
+  same(textsOf(root).some((t) => t.includes("; 1 excluded.")), true);
+  // another list showing the same track (the fake node answers it with the same rows): still unticked
+  click(root, "Close");
+  click(root, "Show Same file");
+  await tick();
+  same(untitled().attrs["aria-checked"], "false");
+  same(byLabel(root, "Import Artist - Title").attrs["aria-checked"], "true");
+  press(root, "Start import");
+  await tick();
+  await tick();
+  same(asked(host).filter((r) => r.op === "StartRekordbox").map((r) => r.selection.exclude), [[12]]);
+  same(textsOf(root).includes(UPDATE_TO_EXCLUDE), false);
+  same(labels(root), ["Cancel import", "Eject"]);
+  cleanup();
+});
+
+Deno.test("page: a node that does not say it leaves tracks out offers no Import ticks and says to update it", async () => {
+  const { takes_exclude: _, ...older } = rekordboxPlanned().rekordbox;
+  const { host, root, cleanup } = await reviewing(stickNode({ status: rekordboxPlanned({ rekordbox: older }) }));
+  click(root, "Tracks of Sets / 2026 / Warm");
+  await tick();
+  same(textsOf(root).includes("/Contents/untitled.mp3"), true);
+  same(byLabel(root, "Import Untitled"), undefined);
+  same(textsOf(root).includes(UPDATE_TO_EXCLUDE), true);
+  press(root, "Start import");
+  await tick();
+  same(asked(host).filter((r) => r.op === "StartRekordbox").map((r) => "exclude" in r.selection), [false]);
   cleanup();
 });
 

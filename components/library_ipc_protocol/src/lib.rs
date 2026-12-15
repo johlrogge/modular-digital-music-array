@@ -626,7 +626,13 @@ impl EntryError {
 // ============================================================================
 
 /// Typed errors returned by the library service.
+///
+/// The wire form is the derived one, with one exception: [`ProtocolError::MergeRefused`] travels
+/// as `Internal { message, merge_refusal }` (ADR-013, amendment 2026-12-15), so a client that
+/// predates it still reads the refusal's sentence as an internal error instead of failing to
+/// decode the answer.
 #[derive(Debug, Clone, Error, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub enum ProtocolError {
     #[error("track not found: {hash}")]
     TrackNotFound { hash: String },
@@ -739,6 +745,136 @@ pub enum ProtocolError {
     /// a service kind there is no reason for this error. Nothing was written (nor ingested).
     #[error("invalid fact: {reason}")]
     InvalidFact { reason: String },
+
+    /// A `DedupMerge` the library refuses: why, typed. Nothing was merged. On the wire it is
+    /// `Internal` with a `merge_refusal` beside the message (see the enum's docs).
+    #[serde(skip)]
+    #[error("{0}")]
+    MergeRefused(MergeRefusal),
+}
+
+/// Why a `DedupMerge` was refused (ADR-013). Nothing was merged.
+///
+/// Its `Display` is the one statement of the refusal: the CLI adds its hint to it, the console
+/// sends it as the error's sentence. On the wire it sits inside `ProtocolError::Internal` as
+/// `merge_refusal`, tagged `kind` (see [`MergeRefusal::kind`]); that is its only serialized form,
+/// for every variant. A kind this build does not know (from a newer node) reads as
+/// [`MergeRefusal::Other`], so one new reason never fails the answer.
+#[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
+#[serde(remote = "Self", tag = "kind", rename_all = "snake_case")]
+pub enum MergeRefusal {
+    /// The request named no copy to merge (none, or only the winner's own hash repeated away).
+    #[error("nothing to merge: no copy besides the one to keep was given")]
+    NoLosers,
+    /// A copy was named both as the one to keep and as one to merge.
+    #[error("{hash} cannot be merged into itself")]
+    IntoItself { hash: String },
+    /// The copy to keep is in no duplicate group (any more: merged meanwhile, or never one).
+    #[error("{hash} has no duplicates")]
+    NoDuplicates { hash: String },
+    /// A copy to merge is not in the duplicate group of the copy to keep (any more).
+    #[error("{loser} is not a duplicate of {winner}")]
+    NotADuplicate { loser: String, winner: String },
+    /// A refusal of a newer node: its `kind` and the sentence it sent (the `Internal` message,
+    /// which `ProtocolError`'s decoding fills in). Serialized by hand as `{"kind": kind}`; the
+    /// derived (remote) half skips it.
+    #[serde(skip)]
+    #[error("{message}")]
+    Other { kind: String, message: String },
+}
+
+impl MergeRefusal {
+    /// The request itself is wrong whatever the library holds (nothing to merge, a copy into
+    /// itself); otherwise the library's duplicate groups do not (or no longer) match it.
+    pub fn is_bad_request(&self) -> bool {
+        matches!(
+            self,
+            MergeRefusal::NoLosers | MergeRefusal::IntoItself { .. }
+        )
+    }
+
+    /// The wire tag of the refusal, as `merge_refusal.kind` carries it (a test pins it to the
+    /// serialized form).
+    pub fn kind(&self) -> &str {
+        match self {
+            MergeRefusal::NoLosers => "no_losers",
+            MergeRefusal::IntoItself { .. } => "into_itself",
+            MergeRefusal::NoDuplicates { .. } => "no_duplicates",
+            MergeRefusal::NotADuplicate { .. } => "not_a_duplicate",
+            MergeRefusal::Other { kind, .. } => kind,
+        }
+    }
+}
+
+impl Serialize for MergeRefusal {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            MergeRefusal::Other { kind, .. } => {
+                serde_json::json!({ "kind": kind }).serialize(serializer)
+            }
+            known => MergeRefusal::serialize(known, serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for MergeRefusal {
+    /// Tolerant: a kind this build does not know, or one it cannot read, is
+    /// [`MergeRefusal::Other`] with an empty message (the enclosing error supplies it).
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Ok(
+            MergeRefusal::deserialize(&value).unwrap_or_else(|_| MergeRefusal::Other {
+                kind: value
+                    .get("kind")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_owned(),
+                message: String::new(),
+            }),
+        )
+    }
+}
+
+impl From<MergeRefusal> for ProtocolError {
+    fn from(refusal: MergeRefusal) -> Self {
+        ProtocolError::MergeRefused(refusal)
+    }
+}
+
+impl Serialize for ProtocolError {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            ProtocolError::MergeRefused(refusal) => serde_json::json!({
+                "Internal": { "message": refusal.to_string(), "merge_refusal": refusal }
+            })
+            .serialize(serializer),
+            other => ProtocolError::serialize(other, serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ProtocolError {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let refusal = value.get("Internal").and_then(|internal| {
+            let refusal =
+                <MergeRefusal as Deserialize>::deserialize(internal.get("merge_refusal")?);
+            let message = internal.get("message").and_then(serde_json::Value::as_str);
+            Some(match refusal {
+                Ok(MergeRefusal::Other { kind, .. }) => MergeRefusal::Other {
+                    kind,
+                    message: message.unwrap_or_default().to_owned(),
+                },
+                Ok(known) => known,
+                Err(_) => return None,
+            })
+        });
+        match refusal {
+            Some(refusal) => Ok(ProtocolError::MergeRefused(refusal)),
+            None => ProtocolError::deserialize(&value).map_err(D::Error::custom),
+        }
+    }
 }
 
 impl ProtocolError {
@@ -2188,6 +2324,62 @@ pub struct DedupMember {
     pub item_id: Option<String>,
     /// Soft-deleted (ADR-003).
     pub deleted: bool,
+    /// Absent from nodes that predate it.
+    #[serde(default)]
+    pub artist: Option<String>,
+    /// The file's format (the `Format` fact). Absent from nodes that predate it; open, so
+    /// a format a newer node knows is read as its name (ADR-053).
+    #[serde(default)]
+    pub format: Option<FileFormat>,
+    /// The properties measured from the file (bitrate, sample rate, size). Absent from
+    /// nodes that predate it, which reads as unknown. Nested on purpose, unlike
+    /// `TrackInfo` which carries it flat: it is the one group of measured properties, so
+    /// a property added to it reaches this answer without a change here.
+    #[serde(default)]
+    pub audio: AudioProperties,
+    /// What the copy is used for, so a person can tell what a merge carries over.
+    /// `None` when the answer does not say: a node that predates it, or a scan made
+    /// only to decide a merge (the self-heal, `DedupMerge`).
+    #[serde(default)]
+    pub usage: Option<DedupUsage>,
+}
+
+/// What one copy of a duplicate group is used for, from the library projection (the
+/// one fold of plays, marks and playlist membership).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DedupUsage {
+    /// Plays over the copy's lineage (its own and those of every hash it replaces),
+    /// as the projection counts them.
+    pub plays: usize,
+    /// The marks the copy carries live, default mark first.
+    pub marks: Vec<Mark>,
+    /// How many playlists name the copy in at least one line.
+    pub playlists: usize,
+}
+
+/// A file format as an answer carries it: one this build knows, or the name a newer node
+/// sent (ADR-053). A known format is on the wire exactly as [`music_facts::MusicFormat`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum FileFormat {
+    Known(music_facts::MusicFormat),
+    Other(String),
+}
+
+impl From<music_facts::MusicFormat> for FileFormat {
+    fn from(f: music_facts::MusicFormat) -> Self {
+        FileFormat::Known(f)
+    }
+}
+
+impl fmt::Display for FileFormat {
+    /// As people write it: "FLAC", "MP3"; another format by the name it came with.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FileFormat::Known(known) => write!(f, "{known}"),
+            FileFormat::Other(name) => f.write_str(name),
+        }
+    }
 }
 
 /// Why a duplicate group is not merged automatically.
@@ -2203,6 +2395,48 @@ pub enum ConfirmationReason {
     SoftDeleted,
 }
 
+impl ConfirmationReason {
+    /// The reason in plain words: the one wording of the CLI and the console.
+    pub fn describe(self) -> &'static str {
+        match self {
+            ConfirmationReason::DifferentItemIds => "different purchases",
+            ConfirmationReason::NoItemId => "no copy has a purchase id",
+            ConfirmationReason::SoftDeleted => "a copy is deleted",
+        }
+    }
+}
+
+/// A [`ConfirmationReason`] as an answer carries it: one this build knows, or the name of
+/// a reason a newer node gives (ADR-053). A known reason is on the wire exactly as before.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum OpenConfirmationReason {
+    Known(ConfirmationReason),
+    Other(String),
+}
+
+impl OpenConfirmationReason {
+    /// In plain words; a reason this build does not know is said by its name, `_` as spaces.
+    pub fn describe(&self) -> std::borrow::Cow<'static, str> {
+        match self {
+            OpenConfirmationReason::Known(r) => r.describe().into(),
+            OpenConfirmationReason::Other(name) => name.replace('_', " ").into(),
+        }
+    }
+}
+
+impl From<ConfirmationReason> for OpenConfirmationReason {
+    fn from(r: ConfirmationReason) -> Self {
+        OpenConfirmationReason::Known(r)
+    }
+}
+
+impl PartialEq<ConfirmationReason> for OpenConfirmationReason {
+    fn eq(&self, other: &ConfirmationReason) -> bool {
+        matches!(self, OpenConfirmationReason::Known(r) if r == other)
+    }
+}
+
 /// Whether a duplicate group is merged by `DedupScan { apply: true }`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "disposition", rename_all = "snake_case")]
@@ -2211,7 +2445,9 @@ pub enum DedupDisposition {
     /// soft-deleted.
     Automatic,
     /// Only a user-confirmed `DedupMerge` merges the group.
-    NeedsConfirmation { reasons: Vec<ConfirmationReason> },
+    NeedsConfirmation {
+        reasons: Vec<OpenConfirmationReason>,
+    },
 }
 
 /// A set of live tracks that are duplicates of each other (ADR-013).
@@ -3184,6 +3420,10 @@ mod tests {
             added: Some("2026-09-01T00:00:00+00:00".into()),
             item_id: Some("p387309426".into()),
             deleted: false,
+            artist: None,
+            format: None,
+            audio: Default::default(),
+            usage: None,
         };
         DedupGroup {
             members: vec![member("sha256:a"), member("sha256:b")],
@@ -3192,13 +3432,207 @@ mod tests {
         }
     }
 
+    /// The scan answer the console's duplicates page is built from: the console's view model
+    /// test (projects/mdma-console/src/api/duplicates.rs) reads the same file, so the protocol
+    /// shape and the page cannot drift apart unseen.
+    /// The merge request, its answers and its refusals, shared with the console's route tests
+    /// (projects/mdma-console/src/api/duplicates.rs) and, through its view, the page's.
+    const DEDUP_MERGE_FIXTURE: &str = include_str!("../tests/fixtures/dedup_merge.json");
+
+    fn merge_fixture() -> serde_json::Value {
+        serde_json::from_str(DEDUP_MERGE_FIXTURE).unwrap()
+    }
+
+    #[test]
+    fn the_dedup_merge_fixture_round_trips_exactly() {
+        let fixture = merge_fixture();
+        let request: LibraryRequest = serde_json::from_value(fixture["request"].clone()).unwrap();
+        assert!(matches!(&request, LibraryRequest::DedupMerge { losers, .. } if losers.len() == 1));
+        assert_eq!(serde_json::to_value(&request).unwrap(), fixture["request"]);
+        for key in ["merged", "failed", "applied"] {
+            let response: LibraryResponse = serde_json::from_value(fixture[key].clone()).unwrap();
+            assert_eq!(
+                serde_json::to_value(&response).unwrap(),
+                fixture[key],
+                "{key}"
+            );
+        }
+        let refusals: Vec<MergeRefusal> = fixture["refused"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| match serde_json::from_value(v.clone()).unwrap() {
+                LibraryResponse::Error(ProtocolError::MergeRefused(r)) => r,
+                other => panic!("expected a merge refusal, got {other:?}"),
+            })
+            .collect();
+        let h = |c: &str| format!("sha256:{}", c.repeat(64));
+        assert_eq!(
+            refusals,
+            vec![
+                MergeRefusal::NoLosers,
+                MergeRefusal::IntoItself { hash: h("1") },
+                MergeRefusal::NoDuplicates { hash: h("1") },
+                MergeRefusal::NotADuplicate {
+                    loser: h("3"),
+                    winner: h("1")
+                },
+                MergeRefusal::Other {
+                    kind: "different_masters".into(),
+                    message: "the copies come from different masters".into()
+                },
+            ]
+        );
+        for (refusal, wire) in refusals.iter().zip(fixture["refused"].as_array().unwrap()) {
+            let written = LibraryResponse::Error(refusal.clone().into());
+            assert_eq!(&serde_json::to_value(&written).unwrap(), wire);
+        }
+    }
+
+    /// A client that predates typed merge refusals reads one as the `Internal` error it always
+    /// got, with the same kind of sentence: the answer never fails to decode (ADR-053 ordering).
+    #[test]
+    fn an_older_client_reads_a_merge_refusal_as_an_internal_error_with_its_sentence() {
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        enum OldProtocolError {
+            TrackNotFound { hash: String },
+            Internal { message: String },
+        }
+        #[derive(Deserialize)]
+        #[serde(tag = "type", content = "data")]
+        enum OldResponse {
+            Error(OldProtocolError),
+        }
+        let refusal = MergeRefusal::NotADuplicate {
+            loser: "sha256:b".into(),
+            winner: "sha256:a".into(),
+        };
+        let json = serde_json::to_string(&LibraryResponse::Error(refusal.into())).unwrap();
+        let OldResponse::Error(OldProtocolError::Internal { message }) =
+            serde_json::from_str(&json).unwrap()
+        else {
+            panic!("an old client reads an Internal error");
+        };
+        assert_eq!(message, "sha256:b is not a duplicate of sha256:a");
+    }
+
+    #[test]
+    fn a_plain_internal_error_is_still_internal_and_other_errors_are_unchanged() {
+        let internal: ProtocolError =
+            serde_json::from_value(serde_json::json!({"Internal": {"message": "acid down"}}))
+                .unwrap();
+        assert!(matches!(internal, ProtocolError::Internal { message } if message == "acid down"));
+        let purged = ProtocolError::TrackPurged { hash: "a".into() };
+        assert_eq!(
+            serde_json::to_value(&purged).unwrap(),
+            serde_json::json!({"TrackPurged": {"hash": "a"}})
+        );
+        assert!(serde_json::from_value::<ProtocolError>(serde_json::json!({"Nope": {}})).is_err());
+    }
+
+    #[test]
+    fn a_merge_refusal_tells_bad_requests_from_conflicts() {
+        assert!(MergeRefusal::NoLosers.is_bad_request());
+        assert!(MergeRefusal::IntoItself { hash: "a".into() }.is_bad_request());
+        assert!(!MergeRefusal::NoDuplicates { hash: "a".into() }.is_bad_request());
+        let other = MergeRefusal::Other {
+            kind: "x".into(),
+            message: "m".into(),
+        };
+        assert!(!other.is_bad_request());
+        assert_eq!(other.kind(), "x");
+        // `kind()` is the serialized tag, for every variant.
+        let h = || "a".to_owned();
+        for r in [
+            MergeRefusal::NoLosers,
+            MergeRefusal::IntoItself { hash: h() },
+            MergeRefusal::NoDuplicates { hash: h() },
+            MergeRefusal::NotADuplicate {
+                loser: h(),
+                winner: h(),
+            },
+            other.clone(),
+        ] {
+            assert_eq!(serde_json::to_value(&r).unwrap()["kind"], r.kind(), "{r:?}");
+        }
+    }
+
+    const DEDUP_SCAN_FIXTURE: &str = include_str!("../tests/fixtures/dedup_scan.json");
+
+    #[test]
+    fn the_dedup_scan_fixture_round_trips_exactly() {
+        let report: DedupScanReport = serde_json::from_str(DEDUP_SCAN_FIXTURE).unwrap();
+        let written = serde_json::to_value(&report).unwrap();
+        let fixture: serde_json::Value = serde_json::from_str(DEDUP_SCAN_FIXTURE).unwrap();
+        assert_eq!(written, fixture);
+        // It carries what the page shows: usage, the file's format and measured properties.
+        let member = &report.groups[0].members[1];
+        assert_eq!(
+            member.usage,
+            Some(DedupUsage {
+                plays: 7,
+                marks: vec![Mark::Default, "banger".parse().unwrap()],
+                playlists: 2,
+            })
+        );
+        assert_eq!(
+            member.format,
+            Some(FileFormat::Known(music_facts::MusicFormat::Flac))
+        );
+        assert_eq!(member.audio.bitrate, Some(Bitrate::new(905)));
+    }
+
+    /// A format or a confirmation reason a newer node knows is read by its name, never a
+    /// failed answer (ADR-053); the known ones are on the wire as they always were.
+    #[test]
+    fn formats_and_reasons_from_a_newer_node_are_read_by_name() {
+        let format: FileFormat = serde_json::from_value(serde_json::json!("Opus")).unwrap();
+        assert_eq!(format, FileFormat::Other("Opus".into()));
+        assert_eq!(format.to_string(), "Opus");
+        let flac: FileFormat = serde_json::from_value(serde_json::json!("Flac")).unwrap();
+        assert_eq!(flac, FileFormat::Known(music_facts::MusicFormat::Flac));
+        assert_eq!(flac.to_string(), "FLAC");
+        assert_eq!(
+            serde_json::to_value(&flac).unwrap(),
+            serde_json::json!("Flac")
+        );
+
+        let reason: OpenConfirmationReason =
+            serde_json::from_value(serde_json::json!("different_masters")).unwrap();
+        assert_eq!(reason.describe(), "different masters");
+        let known: OpenConfirmationReason =
+            serde_json::from_value(serde_json::json!("soft_deleted")).unwrap();
+        assert_eq!(known, ConfirmationReason::SoftDeleted);
+        assert_eq!(known.describe(), "a copy is deleted");
+        assert_eq!(
+            serde_json::to_value(&known).unwrap(),
+            serde_json::json!("soft_deleted")
+        );
+    }
+
+    /// A node that predates the usage and file fields answers without them: they read as
+    /// unknown, never as zero plays.
+    #[test]
+    fn a_dedup_member_from_an_older_node_reads_as_unknown_usage() {
+        let old = serde_json::json!({
+            "hash": "sha256:a", "title": "T", "album": null, "added": null,
+            "item_id": null, "deleted": false
+        });
+        let member: DedupMember = serde_json::from_value(old).unwrap();
+        assert_eq!(member.usage, None);
+        assert_eq!(member.artist, None);
+        assert_eq!(member.format, None);
+        assert_eq!(member.audio, AudioProperties::default());
+    }
+
     #[test]
     fn dedup_responses_roundtrip() {
         let report = DedupScanReport {
             groups: vec![
                 dedup_group(DedupDisposition::Automatic),
                 dedup_group(DedupDisposition::NeedsConfirmation {
-                    reasons: vec![ConfirmationReason::DifferentItemIds],
+                    reasons: vec![ConfirmationReason::DifferentItemIds.into()],
                 }),
             ],
             applied: Some(DedupApplyReport {
@@ -3384,7 +3818,7 @@ mod tests {
         let losers: Vec<_> = g.losers().map(|m| m.hash.as_str()).collect();
         assert_eq!(losers, vec!["sha256:b"]);
         assert!(!dedup_group(DedupDisposition::NeedsConfirmation {
-            reasons: vec![ConfirmationReason::SoftDeleted]
+            reasons: vec![ConfirmationReason::SoftDeleted.into()]
         })
         .is_automatic());
     }

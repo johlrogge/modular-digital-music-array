@@ -454,7 +454,7 @@ mdma ping
 
 ```bash
 mdma self-update            # the version of the connected node
-mdma self-update --check    # only say: mdma 0.62.0 → 0.63.1
+mdma self-update --check    # only say: mdma 0.63.1 → 0.64.0
 mdma self-update --latest   # the latest release
 mdma self-update 0.63.0     # a given release
 ```
@@ -504,7 +504,7 @@ Quick install is at the [top](#install). Every `vX.Y.Z` release publishes `mdma-
 
 ```bash
 # Install a specific release
-curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s v0.63.1
+curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s v0.64.0
 
 # Install to a user-writable location (no sudo), and remember your node
 curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s -- --prefix "$HOME/.local/bin" --node mynode
@@ -524,6 +524,15 @@ cp target/release/mdma /usr/local/bin/
 ---
 
 See [ROADMAP.md](ROADMAP.md) for detailed status and planned work.
+
+---
+
+## What's new in 0.64
+
+**Use "Update all" on the node** so the library, gateway and console are on 0.64.0 together, and run `mdma self-update` for the CLI.
+
+- **Find duplicates in the console:** Library > Manage > Find duplicates lists groups that need your decision first, then safe groups, with details per copy. Choose the copy to keep and Merge; "Merge all" handles the safe groups. The other files go to the archive.
+- **Exclude single tracks in the stick import:** every track in the review has an Import tick. An excluded track gets no audio and no facts.
 
 ---
 

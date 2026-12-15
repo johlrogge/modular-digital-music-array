@@ -35,6 +35,7 @@ fn the_missing_reasons_the_console_words_are_the_nodes() {
         MissingReason::Refused("undecodable".into()),
         MissingReason::ConversionFailed,
         MissingReason::HashMismatch,
+        MissingReason::Excluded,
     ];
     let built = json!({
         "absent": absent,

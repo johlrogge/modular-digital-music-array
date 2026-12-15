@@ -37,7 +37,7 @@ use rekordbox_import_report::{
 };
 use rekordbox_xml::xml::{Deviation, DeviationCause, TempoKind};
 use rekordbox_xml::{RekordboxPlaylist, RekordboxTrack};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use track_matcher::{AmbiguityReason, MatchResult, NoMatchReason};
 
 /// `Artist - Title`, or the title alone when rekordbox has no artist.
@@ -536,6 +536,15 @@ pub enum Entry {
 }
 
 impl Entry {
+    /// The entry of a track the person left out (`Selection::exclude`): a `# missing: … (excluded;
+    /// …)` line in its place.
+    pub fn excluded(who: String) -> Self {
+        Self::Missing {
+            who,
+            reason: MissingReason::Excluded,
+        }
+    }
+
     pub fn is_missing(&self) -> bool {
         !matches!(self, Self::Track(_))
     }
@@ -547,12 +556,19 @@ pub struct Entries<'a> {
     left_out: HashMap<u32, (&'a RekordboxTrack, SkipKind)>,
     /// Every track the input has, in collection order: the results, then the left-out ones.
     order: Vec<u32>,
+    /// Tracks the person left out (`Selection::exclude`).
+    excluded: HashSet<u32>,
 }
 
 impl<'a> Entries<'a> {
     /// `results` are the matched tracks; `left_out` the tracks the input resolved to nothing
-    /// (a stick's deleted and purged files), which playlists still name.
-    pub fn new(results: &'a Results<'a>, left_out: &'a [(&'a RekordboxTrack, SkipKind)]) -> Self {
+    /// (a stick's deleted and purged files), which playlists still name; `exclude` the tracks the
+    /// person left out (`Selection::exclude`), each an excluded entry whatever it resolves to.
+    pub fn new(
+        results: &'a Results<'a>,
+        left_out: &'a [(&'a RekordboxTrack, SkipKind)],
+        exclude: &[u32],
+    ) -> Self {
         let order = results
             .iter()
             .map(|(track, _)| track.track_id)
@@ -568,11 +584,21 @@ impl<'a> Entries<'a> {
                 .map(|(track, skip)| (track.track_id, (*track, *skip)))
                 .collect(),
             order,
+            excluded: exclude.iter().copied().collect(),
         }
     }
 
-    /// The entry for the rekordbox track `id`.
+    /// The entry for the rekordbox track `id`. An excluded track is excluded first, whatever it
+    /// resolves to; an id the input has no track for is absent, excluded or not.
     pub fn entry(&self, id: u32) -> Entry {
+        let known = self
+            .by_id
+            .get(&id)
+            .map(|(track, _)| *track)
+            .or_else(|| self.left_out.get(&id).map(|(track, _)| *track));
+        if let Some(track) = known.filter(|_| self.excluded.contains(&id)) {
+            return Entry::excluded(who(track));
+        }
         let (who, reason) = match self.by_id.get(&id) {
             Some((_, MatchResult::Definitive(hash, _) | MatchResult::Weak { hash, .. })) => {
                 return Entry::Track(hash.clone());
@@ -1213,7 +1239,7 @@ mod tests {
             ),
         ];
         let left_out = [(&d, SkipKind::Purged)];
-        let entries = Entries::new(&results, &left_out);
+        let entries = Entries::new(&results, &left_out, &[]);
         // 99 is no track of the source at all. Track 1 is listed twice: two entries.
         let set = playlist("set", &[1, 2, 3, 1, 99, 4, 5]);
         let classified = entries.playlist(&set);
@@ -1252,7 +1278,7 @@ mod tests {
         let results = [(&a, definitive("sha256:a")), (&b, unmatched())];
         let left_out = [(&c, SkipKind::Deleted)];
         assert_eq!(
-            Entries::new(&results, &left_out).collection(),
+            Entries::new(&results, &left_out, &[]).collection(),
             [
                 Entry::Track(hash("sha256:a")),
                 missing("b - b", MissingReason::NotInLibrary),
@@ -1610,7 +1636,7 @@ mod tests {
             playlist("b", &[5, 5, 404, 1]),
             playlist("c", &[]),
         ];
-        let all = Entries::new(&results, &[]);
+        let all = Entries::new(&results, &[], &[]);
         let mut entries = 0;
         let mut accounted = 0;
         for p in &playlists {

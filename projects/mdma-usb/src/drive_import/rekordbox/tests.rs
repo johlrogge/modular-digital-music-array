@@ -103,6 +103,7 @@ fn everything() -> Selection {
             audio: true,
             ..Kinds::default()
         },
+        ..Selection::default()
     }
 }
 
@@ -530,6 +531,49 @@ fn a_start_copies_what_the_library_lacks_into_the_inbox_unmounts_and_applies_as_
         rig.lines().iter().any(|l| l.contains("2 applied")),
         "{:?}",
         rig.lines()
+    );
+}
+
+#[test]
+fn an_excluded_track_is_not_copied_and_its_playlist_line_says_excluded() {
+    let rig = rig(TestStick::of(&["One", "Two"]));
+    rig.node.converts(&rig.stick, "One", entity('a'));
+    rig.node.converts(&rig.stick, "Two", entity('b'));
+    let two = rig
+        .stick
+        .collection
+        .tracks
+        .iter()
+        .find(|t| t.track.name == "Two")
+        .unwrap()
+        .track
+        .track_id;
+    let planned = rig.plan();
+    // the plan says this node leaves tracks out, so a client may offer it
+    assert!(planned.rekordbox.as_ref().unwrap().takes_exclude);
+    let selection = Selection {
+        exclude: vec![two],
+        ..everything()
+    };
+
+    match rig.start(planned.plan_id.unwrap(), selection) {
+        ImportResponse::Status {
+            status: Some(_), ..
+        } => {}
+        other => panic!("the start was refused: {other:?}"),
+    }
+    let status = rig.wait();
+
+    assert_eq!(status.phase, ImportPhase::Done, "{status:?}");
+    assert_eq!((status.imported, status.failed), (1, 0));
+    assert_eq!(rig.node.ingested(), [rig.stick.inbox("One")]);
+    assert_eq!(rig.node.written_to(), HashSet::from([entity('a')]));
+    let set = rig.node.library.playlist("Set").expect("written");
+    assert!(
+        set.contains(&format!(
+            "# missing: Artist - Two (excluded; rekordbox stick {LABEL})"
+        )),
+        "{set}"
     );
 }
 

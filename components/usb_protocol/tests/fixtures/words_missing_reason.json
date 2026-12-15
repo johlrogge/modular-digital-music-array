@@ -10,7 +10,8 @@
     {"reason": "unreadable", "words": "unreadable"},
     {"reason": {"refused": "undecodable"}, "words": "refused: undecodable"},
     {"reason": "conversion_failed", "words": "conversion failed"},
-    {"reason": "hash_mismatch", "words": "hash mismatch"}
+    {"reason": "hash_mismatch", "words": "hash mismatch"},
+    {"reason": "excluded", "words": "excluded"}
   ],
   "unknown": "unknown"
 }

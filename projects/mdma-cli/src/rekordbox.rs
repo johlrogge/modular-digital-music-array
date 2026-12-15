@@ -448,6 +448,8 @@ impl StickSelectionArgs {
                 metadata: on(SkipKind::Metadata),
                 audio: !self.no_audio,
             },
+            // the CLI does not take exclusions yet (E3)
+            exclude: Vec::new(),
         })
     }
 }

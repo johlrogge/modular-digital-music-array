@@ -230,6 +230,11 @@ pub struct RekordboxPlanSummary {
     pub bytes_not_in_library: u64,
     /// Audio on the stick that the pdb does not list.
     pub unlisted_audio: usize,
+    /// The node leaves single tracks out when a selection names them (`Selection::exclude`). An
+    /// older node drops the field unread, so a client offers exclusions only when this is set.
+    /// Written only when true; a summary without it reads as false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub takes_exclude: bool,
 }
 
 #[cfg(test)]

@@ -30,15 +30,28 @@ pub struct TrackRef {
 }
 
 /// What an import takes in (ADR-057 amendment 2026-12-10, "Selection"): which playlists, which
-/// orphaned tracks, and which optional kinds of fact. Tracks are visited in selection order.
-/// The default is everything but audio, which a planner turns on only when the stick has
-/// tracks the library lacks.
+/// orphaned tracks, which single tracks are left out, and which optional kinds of fact. Tracks
+/// are visited in selection order. The default is everything but audio, which a planner turns on
+/// only when the stick has tracks the library lacks.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Selection {
     pub playlists: PlaylistSelection,
     pub orphaned: Orphaned,
     pub kinds: Kinds,
+    /// Tracks left out by their rekordbox ids (ADR-057 amendment 2026-12-15): never visited, so
+    /// no audio is copied and no fact written, whether orphan or in a playlist. A chosen playlist
+    /// that lists one keeps its place as a `# missing: … (excluded; …)` line. Written only when
+    /// there are some, so a selection without them is what it was.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<u32>,
+}
+
+impl Selection {
+    /// Whether the track with this rekordbox id is left out.
+    pub fn excludes(&self, rekordbox_id: u32) -> bool {
+        self.exclude.contains(&rekordbox_id)
+    }
 }
 
 /// A playlist of a collection, by its path: the folder names from the top down to the
@@ -411,6 +424,8 @@ pub enum MissingReason {
     ConversionFailed,
     /// The file's bytes are not the hash it was sent as.
     HashMismatch,
+    /// The person left the track out of the import (`Selection::exclude`).
+    Excluded,
     /// A reason a newer version wrote that this one does not know.
     Unknown,
 }
@@ -437,6 +452,7 @@ enum KnownReason {
     Refused(String),
     ConversionFailed,
     HashMismatch,
+    Excluded,
 }
 
 impl From<MissingReasonWire> for MissingReason {
@@ -453,6 +469,7 @@ impl From<MissingReasonWire> for MissingReason {
                 KnownReason::Refused(kind) => Self::Refused(kind),
                 KnownReason::ConversionFailed => Self::ConversionFailed,
                 KnownReason::HashMismatch => Self::HashMismatch,
+                KnownReason::Excluded => Self::Excluded,
             },
             MissingReasonWire::Other(_) => Self::Unknown,
         }
@@ -1187,6 +1204,7 @@ mod tests {
                     cues: false,
                     ..Kinds::default()
                 },
+                exclude: vec![],
             },
             Selection {
                 playlists: PlaylistSelection::Only(vec![
@@ -1195,12 +1213,32 @@ mod tests {
                 ]),
                 orphaned: Orphaned::None,
                 kinds: Kinds::default(),
+                exclude: vec![12, 4],
             },
         ] {
             let json = serde_json::to_string(&selection).expect("serializes");
             let back: Selection = serde_json::from_str(&json).expect("deserializes");
             assert_eq!(back, selection, "{json}");
         }
+    }
+
+    #[test]
+    fn exclude_is_written_only_when_some_tracks_are_left_out() {
+        let none = serde_json::to_value(Selection::default()).unwrap();
+        assert!(none.get("exclude").is_none(), "{none}");
+        let some = Selection {
+            exclude: vec![7, 3],
+            ..Selection::default()
+        };
+        let json = serde_json::to_value(&some).unwrap();
+        assert_eq!(json["exclude"], serde_json::json!([7, 3]));
+        assert!(some.excludes(3) && some.excludes(7) && !some.excludes(4));
+        // a selection from before exclusions reads as none left out
+        let old = r#"{"playlists":{"all":{}},"orphaned":"all"}"#;
+        assert!(serde_json::from_str::<Selection>(old)
+            .unwrap()
+            .exclude
+            .is_empty());
     }
 
     #[test]
@@ -1435,6 +1473,7 @@ mod tests {
             MissingReason::Refused("too-large".into()),
             MissingReason::ConversionFailed,
             MissingReason::HashMismatch,
+            MissingReason::Excluded,
         ] {
             round_trips(&reason);
         }

@@ -1,11 +1,13 @@
 // @ts-check
 // The review of a rekordbox plan (ADR-057): what is on the stick, read in pages, and the choices the
-// person makes before Start (playlists, a fast lane, the tracks in no playlist, the optional kinds).
+// person makes before Start (playlists, a fast lane, the tracks in no playlist, single tracks left
+// out, the optional kinds).
 // A thin view over `rekordboxLogic.js`; the pages come from the node through `loadPage`. The drives
 // page hosts it and draws it in place of the list while it is open. Nothing runs at import time.
 import { loadPage } from "./drivesApi.js";
 import {
   KINDS,
+  UPDATE_TO_EXCLUDE,
   buildSelection,
   cannotStart,
   changeView,
@@ -13,6 +15,7 @@ import {
   holds,
   initialDraft,
   isChosen,
+  isExcluded,
   pager,
   playlistName,
   playlistView,
@@ -22,6 +25,7 @@ import {
   setMode,
   setOrphaned,
   toggleChosen,
+  toggleExcluded,
   toggleFirst,
   trackView,
 } from "./rekordboxLogic.js";
@@ -164,11 +168,27 @@ export function createReview(host, o) {
   /** A row of a list: a title, a line under it, and what goes on the right. @param {string} title @param {string} line @param {any[]} [right] */
   const row = (title, line, right = []) => h("div", {}, [h("div", { class: "ttl" }, [title, line ? h("small", { text: line }) : null]), ...right]);
 
+  /**
+   * A track of the stick: who, how it stands, its file on the stick (a download or a sample file is
+   * recognised by it), and whether it is imported. Unticked, it is left out wherever it is listed.
+   * Only a node that says it leaves tracks out (`takes_exclude`) gets the tick: an older one would
+   * import them anyway.
+   * @param {ReturnType<typeof trackView>} t
+   */
+  function trackRow(t) {
+    const id = o.summary.takesExclude ? t.id : null;
+    return h("div", {}, [
+      h("div", { class: "ttl" }, [t.who, h("small", { text: t.state }), t.location ? h("small", { text: t.location }) : null]),
+      id === null ? null : button("exclude:" + id, "Import", edit((d) => toggleExcluded(d, id)), { chip: true, role: "checkbox", pressed: !isExcluded(draft, id), label: "Import " + t.who }),
+    ]);
+  }
+
   /** The open list, when it belongs to `area`. @param {Area} area */
   function detailOf(area) {
     if (!detail || detail.area !== area) return null;
     const d = detail;
     const go = (/** @type {number} */ offset) => void open(d.area, d.title, d.section, offset);
+    const tracks = d.section !== "unlisted_audio" && !(typeof d.section === "object" && "changes" in d.section);
     /** @param {any} item */
     const line = (item) => {
       if (d.section === "unlisted_audio") return row(String(item?.path ?? "?"), host.formatBytes(Number(item?.bytes) || 0));
@@ -177,10 +197,11 @@ export function createReview(host, o) {
         return row(c.who, c.detail);
       }
       const t = trackView(item);
-      return row(t.who, t.state);
+      return trackRow(t);
     };
     return h("div", { class: "section", role: "region", "aria-label": d.title }, [
       h("div", { class: "section-head" }, [h("h2", { text: d.title }), button("detail:close", "Close", () => ((detail = null), o.changed()))]),
+      tracks && !o.summary.takesExclude ? sub(UPDATE_TO_EXCLUDE) : null,
       d.error ? h("div", { class: "empty", role: "status", text: d.error }) : null,
       !d.error && !d.items ? h("div", { class: "empty", text: "Loading…" }) : null,
       d.items && d.items.length === 0 ? h("div", { class: "empty", text: d.offset > 0 ? "No more rows." : "None." }) : null,

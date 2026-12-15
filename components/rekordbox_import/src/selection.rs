@@ -36,12 +36,16 @@ pub(crate) fn selected_playlists(
 /// The rekordbox ids of the tracks to visit, in order, each once: the tracks of the selected
 /// playlists in playlist order, then the chosen orphaned tracks (in no playlist at all) in
 /// `collection` order. `collection` is every track id the import has, in collection order.
+///
+/// An excluded track (`Selection::exclude`) is never visited, orphan or in a playlist: no audio
+/// is copied for it and no fact written.
 pub(crate) fn visit_order(
     selection: &Selection,
     playlists: &[RekordboxPlaylist],
     collection: impl IntoIterator<Item = u32>,
 ) -> Vec<u32> {
-    let mut seen: HashSet<u32> = HashSet::new();
+    // an excluded track counts as seen already: it is never visited
+    let mut seen: HashSet<u32> = selection.exclude.iter().copied().collect();
     let mut order = Vec::new();
     for at in selected_playlists(&selection.playlists, playlists) {
         for &id in &playlists[at].track_ids {
@@ -122,7 +126,6 @@ pub fn resolve_playlist_names(
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
-    use rekordbox_import_report::Kinds;
 
     fn playlist(name: &str, ids: &[u32]) -> RekordboxPlaylist {
         in_folders(&[name], ids)
@@ -149,7 +152,7 @@ mod tests {
         Selection {
             playlists,
             orphaned,
-            kinds: Kinds::default(),
+            ..Selection::default()
         }
     }
 
@@ -195,6 +198,20 @@ mod tests {
             only_a(Orphaned::Only(vec![8, 3, 99])),
             [1, 2, 8],
             "3 is in a playlist and 99 is no track: both are ignored"
+        );
+    }
+
+    #[test]
+    fn an_excluded_track_is_not_visited_in_a_playlist_or_as_an_orphan() {
+        let lists = collection();
+        let selection = Selection {
+            exclude: vec![2, 8],
+            ..with(PlaylistSelection::default(), Orphaned::All)
+        };
+        assert_eq!(
+            visit_order(&selection, &lists, [1, 2, 3, 4, 7, 8]),
+            [1, 3, 4, 7],
+            "2 is in playlists A and B, 8 is an orphan: neither is visited"
         );
     }
 
