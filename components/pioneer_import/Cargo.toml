@@ -11,7 +11,7 @@ interface = "pioneer-import"
 
 [dependencies]
 # Pinned like pioneer-export's (ADR-045); Polylith.toml's [libraries] holds the same line.
-cdj-media = { git = "https://github.com/johlrogge/cdj-media", tag = "0.4.0" }
+cdj-media = { git = "https://github.com/johlrogge/cdj-media", tag = "0.5.0" }
 rekordbox-xml = { workspace = true }
 thiserror = { workspace = true }
 
