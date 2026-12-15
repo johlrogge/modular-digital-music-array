@@ -66,6 +66,7 @@ import refusalNotRekordbox from "../../../../components/usb_protocol/tests/fixtu
 import refusalUnknownPlaylist from "../../../../components/usb_protocol/tests/fixtures/refusal_unknown_playlist.json" with { type: "json" };
 import refusalUnsupported from "../../../../components/usb_protocol/tests/fixtures/refusal_unsupported.json" with { type: "json" };
 import startRequestRekordboxExclude from "../../../../components/usb_protocol/tests/fixtures/start_request_rekordbox_exclude.json" with { type: "json" };
+import startRequestRekordboxVerify from "../../../../components/usb_protocol/tests/fixtures/start_request_rekordbox_verify.json" with { type: "json" };
 import startRequestRekordboxAll from "../../../../components/usb_protocol/tests/fixtures/start_request_rekordbox_all.json" with { type: "json" };
 import statusNotAStickJson from "../../../../components/usb_protocol/tests/fixtures/status_not_a_stick.json" with { type: "json" };
 import wordsMissingReason from "../../../../components/usb_protocol/tests/fixtures/words_missing_reason.json" with { type: "json" };
@@ -89,6 +90,7 @@ export {
   startRequestRekordbox,
   startRequestRekordboxAll,
   startRequestRekordboxExclude,
+  startRequestRekordboxVerify,
   statusNotAStickJson,
   wordsMissingReason,
   wordsChangeAction,

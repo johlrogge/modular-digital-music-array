@@ -518,6 +518,11 @@ fn a_start_copies_what_the_library_lacks_into_the_inbox_unmounts_and_applies_as_
         assert!(rig.inbox.path().join(path).is_file(), "{path}");
     }
     assert_eq!(rig.node.ingested(), inboxed);
+    let mut placed = files_in(rig.inbox.path());
+    placed.sort();
+    let mut expected = inboxed.to_vec();
+    expected.sort();
+    assert_eq!(placed, expected, "nothing is left staged");
     assert_eq!(
         rig.node.written_to(),
         HashSet::from([entity('a'), entity('b')])
@@ -644,6 +649,8 @@ fn an_eject_after_every_file_is_sent_lets_the_job_finish() {
     let (said, importer) = (Arc::clone(&released), Arc::clone(&rig.importer));
     let waited: Arc<Mutex<Option<std::thread::JoinHandle<bool>>>> = Arc::default();
     let eject = Arc::clone(&waited);
+    let unmounted = Arc::new(AtomicBool::new(false));
+    let given_back = Arc::clone(&unmounted);
     rig.mounts.hardware().on_unmount(move |device| {
         // while the stick is being given back an eject waits for that, and cancels nothing
         *said.lock().unwrap() = Some(importer.release_device(device, Duration::ZERO));
@@ -651,6 +658,17 @@ fn an_eject_after_every_file_is_sent_lets_the_job_finish() {
         *eject.lock().unwrap() = Some(std::thread::spawn(move || {
             importer.release_device(&device, Duration::from_secs(10))
         }));
+        given_back.store(true, Ordering::SeqCst);
+    });
+    // the job waits for the conversion with the stick given back: an eject then lets it go on
+    let after: Arc<Mutex<Option<bool>>> = Arc::default();
+    let (said_after, importer) = (Arc::clone(&after), Arc::clone(&rig.importer));
+    rig.node.on_status(move || {
+        let mut said = said_after.lock().unwrap();
+        if unmounted.load(Ordering::SeqCst) && said.is_none() {
+            *said =
+                Some(importer.release_device(&KernelName::new("sda1").unwrap(), Duration::ZERO));
+        }
     });
 
     rig.start(id, everything());
@@ -663,6 +681,11 @@ fn an_eject_after_every_file_is_sent_lets_the_job_finish() {
     );
     let eject = waited.lock().unwrap().take().expect("an eject was asked");
     assert!(eject.join().unwrap(), "given back once unmounted");
+    assert_eq!(
+        *after.lock().unwrap(),
+        Some(true),
+        "given back: the eject does not wait for the job"
+    );
     assert_eq!(status.phase, ImportPhase::Done, "not cancelled: {status:?}");
     assert_eq!(
         refusal(rig.page(id, PlanSection::Playlists, 0, 10)),
@@ -803,8 +826,16 @@ fn an_eject_while_a_file_is_copied_ends_the_job_as_cancelled() {
 }
 
 #[test]
-fn a_file_that_never_reads_as_its_hash_is_read_three_times_then_broken() {
+fn a_file_that_never_reads_as_its_cached_hash_is_read_three_times_then_broken() {
     let rig = rig(TestStick::of(&["One"]));
+    // a first run without audio reads the file once: its hashes are in the cache since
+    let id = rig.plan().plan_id.unwrap();
+    let mut no_audio = everything();
+    no_audio.kinds.audio = false;
+    rig.start(id, no_audio);
+    assert_eq!(rig.wait().phase, ImportPhase::Done);
+    assert!(files_in(rig.inbox.path()).is_empty(), "its copy was let go");
+
     let id = rig.plan().plan_id.unwrap();
     // just before each copy the file on the stick is other bytes of the same length
     let file = rig
@@ -843,6 +874,75 @@ fn a_file_that_never_reads_as_its_hash_is_read_three_times_then_broken() {
 }
 
 #[test]
+fn a_copy_whose_file_the_library_has_is_deleted_and_never_ingested() {
+    let rig = rig(TestStick::of(&["One"]));
+    rig.node.has(rig.stick.content("One"), entity('a'));
+    let id = rig.plan().plan_id.unwrap();
+
+    rig.start(id, everything());
+    let status = rig.wait();
+
+    assert_eq!(status.phase, ImportPhase::Done, "{status:?}");
+    assert_eq!((status.imported, status.failed), (1, 0));
+    assert!(
+        files_in(rig.inbox.path()).is_empty(),
+        "the copy is let go, and its staging folder: {:?}",
+        files_in(rig.inbox.path())
+    );
+    assert!(rig.node.ingested().is_empty());
+    assert_eq!(rig.node.written_to(), HashSet::from([entity('a')]));
+}
+
+#[test]
+fn a_cancel_after_a_copy_was_kept_lets_go_of_it_and_leaves_nothing_staged() {
+    let rig = rig(TestStick::of(&["One", "Two"]));
+    let id = rig.plan().plan_id.unwrap();
+    let importer = Arc::clone(&rig.importer);
+    let asks = Arc::new(Mutex::new(0u8));
+    let counted = Arc::clone(&asks);
+    *rig.space.lock().unwrap() = Box::new(move || {
+        let mut n = counted.lock().unwrap();
+        *n += 1;
+        if *n == 2 {
+            // One is copied and kept for its send; Two is being copied
+            importer.handle(ImportRequest::Cancel);
+        }
+        roomy()
+    });
+
+    rig.start(id, everything());
+    let status = rig.wait();
+
+    assert_eq!(status.phase, ImportPhase::Cancelled, "{status:?}");
+    assert!(
+        files_in(rig.inbox.path()).is_empty(),
+        "no part, no staged copy: {:?}",
+        files_in(rig.inbox.path())
+    );
+    assert!(rig.node.ingested().is_empty());
+}
+
+#[test]
+fn a_staged_copy_a_run_that_died_left_is_cleared_by_the_next_job() {
+    let rig = rig(TestStick::of(&["One"]));
+    rig.node.converts(&rig.stick, "One", entity('a'));
+    let left = rig
+        .inbox
+        .path()
+        .join(".rekordbox-staging")
+        .join(LABEL)
+        .join("Contents/old.aiff");
+    std::fs::create_dir_all(left.parent().unwrap()).unwrap();
+    std::fs::write(&left, b"half").unwrap();
+    let id = rig.plan().plan_id.unwrap();
+
+    rig.start(id, everything());
+    assert_eq!(rig.wait().phase, ImportPhase::Done);
+
+    assert_eq!(files_in(rig.inbox.path()), [rig.stick.inbox("One")]);
+}
+
+#[test]
 fn a_node_out_of_space_writes_nothing_and_waits_for_room() {
     let rig = rig(TestStick::of(&["One"]));
     let id = rig.plan().plan_id.unwrap();
@@ -866,4 +966,179 @@ fn a_node_out_of_space_writes_nothing_and_waits_for_room() {
     assert_eq!(status.phase, ImportPhase::Cancelled, "{status:?}");
     assert_eq!(status.failed, 0);
     assert!(files_in(rig.inbox.path()).is_empty());
+}
+
+#[test]
+fn without_room_to_stage_a_file_is_hashed_on_the_stick_and_copied_at_its_send() {
+    let rig = rig(TestStick::of(&["One"]));
+    rig.node.converts(&rig.stick, "One", entity('a'));
+    let id = rig.plan().plan_id.unwrap();
+    let asks = Arc::new(Mutex::new(0u8));
+    let counted = Arc::clone(&asks);
+    *rig.space.lock().unwrap() = Box::new(move || {
+        let mut n = counted.lock().unwrap();
+        *n += 1;
+        // no room when it is identified; room when it is sent
+        if *n == 1 {
+            Ok(ByteSize::new(0))
+        } else {
+            roomy()
+        }
+    });
+
+    rig.start(id, everything());
+    let status = rig.wait();
+
+    assert_eq!(status.phase, ImportPhase::Done, "{status:?}");
+    assert_eq!((status.imported, status.failed), (1, 0));
+    assert_eq!(*asks.lock().unwrap(), 2, "one check to stage, one to send");
+    assert_eq!(files_in(rig.inbox.path()), [rig.stick.inbox("One")]);
+    assert_eq!(rig.node.ingested(), [rig.stick.inbox("One")]);
+}
+
+/// MPEG-1 layer III frames, 128 kbit/s at 44.1 kHz: what a hash takes for an MP3.
+fn mp3_frames(n: usize) -> Vec<u8> {
+    let mut frame = vec![0xFF, 0xFB, 0x90, 0x00];
+    frame.resize(417, 0);
+    frame.repeat(n)
+}
+
+#[test]
+fn a_second_job_after_a_completed_one_reads_nothing_of_an_mp3_a_flac_or_an_aiff() {
+    let mut stick = TestStick::of(&["One", "Two", "Three"]);
+    stick.replace_audio("One", "mp3", &mp3_frames(40));
+    stick.replace_audio(
+        "Two",
+        "flac",
+        include_bytes!("../../../../../components/audio_hash/testdata/pcm/fixtures/s16_l8.flac"),
+    );
+    let rig = rig(stick);
+    for title in ["One", "Two", "Three"] {
+        rig.node.converts(&rig.stick, title, entity('a'));
+    }
+    // every fetch and send with the audio kind on asks for room first: what this counts
+    let reads = Arc::new(Mutex::new(0usize));
+    let counted = Arc::clone(&reads);
+    *rig.space.lock().unwrap() = Box::new(move || {
+        *counted.lock().unwrap() += 1;
+        roomy()
+    });
+
+    let id = rig.plan().plan_id.unwrap();
+    rig.start(id, everything());
+    let first = rig.wait();
+    assert_eq!(first.phase, ImportPhase::Done, "{first:?}");
+    assert_eq!((first.imported, first.failed), (3, 0), "{first:?}");
+    assert_eq!(*reads.lock().unwrap(), 3);
+
+    *reads.lock().unwrap() = 0;
+    let id = rig.plan().plan_id.unwrap();
+    rig.start(id, everything());
+    let second = rig.wait();
+
+    assert_eq!(second.phase, ImportPhase::Done, "{second:?}");
+    assert_eq!((second.imported, second.failed), (3, 0), "{second:?}");
+    assert_eq!(
+        second.progress.cache_hits, 3,
+        "every file from the hash cache"
+    );
+    assert_eq!(second.progress.files_total, 3);
+    // with the audio kind on and room to spare, every fetch and every send asks for room first:
+    // none did, so no file was fetched (to_read is 0) and none sent
+    assert_eq!(*reads.lock().unwrap(), 0, "no file fetched or sent");
+    assert_eq!(second.progress.bytes_total, 0, "no audio to send");
+    assert_eq!(rig.node.ingested().len(), 3, "nothing ingested again");
+}
+
+// ---- refusals of a start ----------------------------------------------------------------------
+
+#[test]
+fn a_start_without_a_plan_is_refused_and_one_while_the_plan_is_made_is_not_ready() {
+    let rig = rig(TestStick::of(&["One"]));
+    assert_eq!(
+        refusal(rig.start(PlanId::new(1), everything())),
+        ImportRefusal::NoPlan
+    );
+    // asked while the plan is made: it is not there yet, nor refused for good
+    let said: Arc<Mutex<Option<ImportRefusal>>> = Arc::default();
+    let (asked, importer) = (Arc::clone(&said), Arc::clone(&rig.importer));
+    rig.node.on_search(move || {
+        let mut asked = asked.lock().unwrap();
+        if asked.is_none() {
+            *asked = Some(refusal(importer.handle(ImportRequest::StartRekordbox {
+                device: reference("sda1"),
+                plan_id: PlanId::new(1),
+                selection: everything(),
+            })));
+        }
+    });
+
+    let id = rig.plan().plan_id.unwrap();
+
+    assert_eq!(*said.lock().unwrap(), Some(ImportRefusal::NotReady));
+    assert_eq!(
+        rig.status().phase,
+        ImportPhase::Planned,
+        "the plan was made"
+    );
+    assert!(matches!(
+        rig.start(id, everything()),
+        ImportResponse::Status { .. }
+    ));
+    assert_eq!(rig.wait().phase, ImportPhase::Done);
+}
+
+#[test]
+fn a_plan_or_a_start_while_another_job_runs_is_refused_as_busy_and_the_plan_still_waits() {
+    let rig = rig(TestStick::of(&["One"]));
+    rig.node.converts(&rig.stick, "One", entity('a'));
+    let id = rig.plan().plan_id.unwrap();
+    let render = rig.slot.claim(crate::exclusion::Job::Render).unwrap();
+    let busy = ImportRefusal::Busy {
+        running: "a render".to_string(),
+    };
+
+    assert_eq!(refusal(rig.start(id, everything())), busy);
+    assert_eq!(
+        refusal(rig.ask(ImportRequest::PlanRekordbox {
+            device: reference("sda1"),
+        })),
+        busy
+    );
+    assert_eq!(rig.status().phase, ImportPhase::Planned, "the plan waits");
+
+    drop(render);
+    assert!(matches!(
+        rig.start(id, everything()),
+        ImportResponse::Status { .. }
+    ));
+    let status = rig.wait();
+    assert_eq!(status.phase, ImportPhase::Done, "{status:?}");
+    assert_eq!(rig.node.written_to(), HashSet::from([entity('a')]));
+}
+
+#[test]
+fn a_start_after_another_stick_went_into_the_slot_fails_the_plan_and_gives_the_mount_back() {
+    let rig = rig(TestStick::of(&["One"]));
+    let id = rig.plan().plan_id.unwrap();
+    let other = TestStick::of(&["Two"]);
+    rig.mounts.hardware().swap_card("sda", other.root(), 2);
+
+    let message = "another drive is in sda1 now; plan again".to_string();
+    assert_eq!(
+        refusal(rig.start(id, everything())),
+        ImportRefusal::Stale {
+            message: message.clone()
+        }
+    );
+    let status = rig.status();
+    assert_eq!(status.phase, ImportPhase::Failed);
+    assert_eq!(status.error, Some(message));
+    assert_eq!(
+        refusal(rig.page(id, PlanSection::Playlists, 0, 10)),
+        ImportRefusal::NoPlan,
+        "no page of a stick that is gone"
+    );
+    assert_eq!(rig.log(), ["mount-for-import sda1", "unmount sda1"]);
+    assert!(rig.node.ingested().is_empty(), "nothing was sent");
 }

@@ -823,7 +823,7 @@ fn subject_name(subject: &crate::job::Subject) -> String {
 /// How far the job is, one line: `12/40 tracks: 2 identifying, 1 sending, 3 converting,
 /// 10 applied, 1 broken, 2 left out; audio 12 MB of 45 MB`. A stage with nothing in it is
 /// not named; the audio only once some is to be sent.
-pub fn job_counts(counts: &crate::job::Counts) -> String {
+pub fn job_counts(counts: &crate::job::Counts, bytes_per_sec: Option<u64>) -> String {
     let left_out = counts.left_out;
     let left_out = left_out.deleted + left_out.purged + left_out.ambiguous + left_out.audio_off;
     let settled = counts.applied + counts.broken + left_out;
@@ -851,7 +851,47 @@ pub fn job_counts(counts: &crate::job::Counts) -> String {
             storage_primitives::ByteSize::new(counts.bytes_total)
         ));
     }
-    line
+    let unread: Vec<String> = [
+        (counts.probable, "probably in the library, not read"),
+        (counts.from_cache, "known from the hash cache"),
+    ]
+    .into_iter()
+    .filter(|(n, _)| *n > 0)
+    .map(|(n, what)| format!("{n} {what}"))
+    .collect();
+    if !unread.is_empty() {
+        line.push_str("; ");
+        line.push_str(&unread.join(", "));
+    }
+    match job_reading(counts, bytes_per_sec) {
+        Some(reading) => format!("{reading}; {line}"),
+        None => line,
+    }
+}
+
+/// How far the reading of the files only a read can tell is, once there are any: "Checking 12
+/// of 75 · 6.1 MB/s · 3 kept, 8 already in the library" while it reads (the speed when the host
+/// measures it), "Checked 75 of 75 · …" after.
+fn job_reading(counts: &crate::job::Counts, bytes_per_sec: Option<u64>) -> Option<String> {
+    if counts.to_read == 0 {
+        return None;
+    }
+    let reading = counts.read < counts.to_read;
+    let mut line = if reading {
+        format!("Checking {} of {}", counts.read + 1, counts.to_read)
+    } else {
+        format!("Checked {} of {}", counts.read, counts.to_read)
+    };
+    if let Some(rate) = bytes_per_sec.filter(|rate| reading && *rate > 0) {
+        line.push_str(&format!(" · {:.1} MB/s", rate as f64 / 1e6));
+    }
+    if counts.kept + counts.discarded > 0 {
+        line.push_str(&format!(
+            " · {} kept, {} already in the library",
+            counts.kept, counts.discarded
+        ));
+    }
+    Some(line)
 }
 
 /// The line that stays for an event of the job; none for [`crate::job::Event::Counts`], which
@@ -986,17 +1026,54 @@ mod tests {
             ..Counts::default()
         };
         assert_eq!(
-            job_counts(&counts),
+            job_counts(&counts, None),
             "13/40 tracks: 2 identifying, 1 sending, 3 converting, 10 applied, 1 broken, \
              2 left out; audio 12 MB of 45 MB"
         );
         assert_eq!(
-            job_counts(&Counts {
-                total: 3,
-                identifying: 3,
-                ..Counts::default()
-            }),
+            job_counts(
+                &Counts {
+                    total: 3,
+                    identifying: 3,
+                    ..Counts::default()
+                },
+                None
+            ),
             "0/3 tracks: 3 identifying"
+        );
+    }
+
+    #[test]
+    fn the_counts_lead_with_the_reading_and_say_what_was_known_without_one() {
+        let reading = Counts {
+            total: 296,
+            identifying: 63,
+            applied: 233,
+            probable: 75,
+            from_cache: 10,
+            to_read: 75,
+            read: 12,
+            kept: 3,
+            discarded: 8,
+            ..Counts::default()
+        };
+        assert_eq!(
+            job_counts(&reading, Some(6_100_000)),
+            "Checking 13 of 75 · 6.1 MB/s · 3 kept, 8 already in the library; \
+             233/296 tracks: 63 identifying, 233 applied; \
+             75 probably in the library, not read, 10 known from the hash cache"
+        );
+        let read = Counts {
+            identifying: 0,
+            read: 75,
+            kept: 3,
+            discarded: 72,
+            ..reading
+        };
+        assert!(
+            job_counts(&read, Some(6_100_000))
+                .starts_with("Checked 75 of 75 · 3 kept, 72 already in the library; "),
+            "no speed once nothing is read"
         );
     }
 

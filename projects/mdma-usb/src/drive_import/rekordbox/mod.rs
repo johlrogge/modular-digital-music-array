@@ -10,11 +10,16 @@
 //!   and makes the dry run over everything. The plan is kept in memory under its `PlanId` as an
 //!   immutable snapshot ([`plan::StickPlan`]) that `PlanPage` pages; the mount is kept with it.
 //! - **Start** runs the per-track job of `rekordbox_import::job` with the shared host
-//!   (`rekordbox_import::host`) and the node's transport: copy the stick file from the
-//!   read-only mount into the inbox under its shared inbox path, hashing while it copies (a copy
-//!   that is not the plan's content is read again), then `IngestFile`. Once every file is sent
-//!   ([`Event::AllSent`]) the stick is unmounted: it may be taken out while conversions,
-//!   facts and playlists finish.
+//!   (`rekordbox_import::host`) and the node's transport. A file the hash cache knows, or that
+//!   is probably a library track, is not read (ADR-057 amendment 2026-12-15). Every other file
+//!   is copied once from the read-only mount into a hidden staging folder of the inbox
+//!   (`.rekordbox-staging/<label>/`, which the library does not look at), hashed while it
+//!   copies, and its audio hashed from the copy on the node's own disk; the library is asked,
+//!   and the copy is put in place under its shared inbox path for `IngestFile` when the library
+//!   lacks it, else deleted. (A file the cache knows the library lacks is copied from the stick
+//!   at the send, checked against the cached content hash: a copy that is not it is read
+//!   again.) Once every file is sent ([`Event::AllSent`]) the stick is unmounted: it may be
+//!   taken out while conversions, facts and playlists finish.
 
 pub(crate) mod plan;
 #[cfg(test)]
@@ -24,14 +29,16 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use library_ipc_client::{ContentHash, InboxPath};
-use library_scan::{open_strict, scan_folder, HashCache, KeyScheme, Label, Links, ScanFile};
+use library_scan::{
+    hash_handle_cancellable, open_strict, scan_folder, HashCache, KeyScheme, Label, Links, ScanFile,
+};
 use mdma_client::LibraryBackend;
 use pioneer_import::StickCollection;
-use rekordbox_import::host::{self, RunWith, StickHost, Transport};
-use rekordbox_import::job::{Event, Failure, Job, SendError};
+use rekordbox_import::host::{self, Fetched, RunWith, Staged, StickHost, Transport};
+use rekordbox_import::job::{Counts, Event, Failure, Job, Keep, SendError};
 use rekordbox_import::ladder::{L0Facts, Probe};
 use rekordbox_import::stick::{read_stick_files, resolve};
 use rekordbox_import::{plan_report, track_ref, words, ImportError, Origin, PlanOptions};
@@ -44,7 +51,7 @@ use usb_protocol::{
     PlanId, PlanKind, PlanSection, UnlistedAudioRow, MAX_LISTED,
 };
 
-use super::copy::{copy_into_inbox, CopyError, CHUNK};
+use super::copy::{copy_into_inbox, place_staged, stage_copy, CopyError, CHUNK};
 use super::library::{import_writer, provenance};
 use super::partition::{choose, Chosen};
 use super::{refused, Core, DriveHold, FsIdentity};
@@ -73,6 +80,81 @@ impl From<String> for PlanFailure {
 
 /// How many lines of what the job did the status keeps (the latest).
 const RECENT_LINES: usize = 20;
+
+/// The hidden folder of the inbox a rekordbox job stages its copies in, one folder per stick
+/// label: the library's walk of the inbox skips hidden names, so nothing here is ingested.
+const STAGING: &str = ".rekordbox-staging";
+
+/// How often at most the job's progress is logged, besides at each change of phase.
+const LOG_EVERY: Duration = Duration::from_secs(10);
+
+/// What a rekordbox job is doing, as its counts say: what a progress line in the log is of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// Looking each track up without reading it (the hash cache, the probable tier).
+    Identifying,
+    /// Reading (copying and hashing) the files only a read can tell.
+    Reading,
+    /// Sending the files the library lacks.
+    Sending,
+    /// Waiting for conversions, facts and playlists.
+    Settling,
+}
+
+impl Phase {
+    fn of(counts: &Counts) -> Self {
+        if counts.read < counts.to_read {
+            Self::Reading
+        } else if counts.identifying > 0 {
+            Self::Identifying
+        } else if counts.sending > 0 || counts.bytes_sent < counts.bytes_total {
+            Self::Sending
+        } else {
+            Self::Settling
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Identifying => "identifying",
+            Self::Reading => "reading",
+            Self::Sending => "sending",
+            Self::Settling => "settling",
+        }
+    }
+}
+
+/// How fast a rekordbox job reads, and when it last said how far it is in the log.
+#[derive(Debug, Default)]
+struct JobPace {
+    /// When the first file was read, and the bytes read before it (none).
+    reading_since: Option<Instant>,
+    logged: Option<(Instant, Phase)>,
+}
+
+impl JobPace {
+    /// The bytes per second the files are read at while the job reads them; none otherwise.
+    fn rate(&mut self, counts: &Counts, now: Instant) -> Option<u64> {
+        if Phase::of(counts) != Phase::Reading {
+            return None;
+        }
+        let since = *self.reading_since.get_or_insert(now);
+        Some(super::rate(counts.bytes_read, now.duration_since(since)))
+    }
+
+    /// Whether a progress line is due at `now` in `phase`: at a change of phase, and at most
+    /// every [`LOG_EVERY`] otherwise.
+    fn log_due(&mut self, phase: Phase, now: Instant) -> bool {
+        let due = match self.logged {
+            None => true,
+            Some((at, was)) => was != phase || now.duration_since(at) >= LOG_EVERY,
+        };
+        if due {
+            self.logged = Some((now, phase));
+        }
+        due
+    }
+}
 
 /// A rekordbox plan that waits to be started: it keeps the mount it was made on.
 pub(super) struct RekordboxHeld<H: Hardware> {
@@ -264,6 +346,9 @@ impl<H: Hardware + 'static> Core<H> {
         let library = connect()?;
         let cache = self.cache_for(&fs, &root);
         let hashes = HashCache::load(cache.0.clone(), cache.1.clone());
+        if let Some(problem) = hashes.problem() {
+            tracing::warn!("rekordbox import: {problem}");
+        }
         let Some(plan) = plan_stick(&library, &files, &collection, &hashes, label, &root, cancel)?
         else {
             return Ok(None);
@@ -485,9 +570,23 @@ impl<H: Hardware + 'static> Core<H> {
         let lookup = host::library_lookup(&library);
         let by_metadata = host::by_lookup(&lookup);
         let warn = |line: &str| tracing::warn!("rekordbox import: {line}");
-        let deliver = |file: &ScanFile, content: &ContentHash, wanted: &InboxPath| {
-            self.deliver(file, content, wanted, cancel)
+        // What a run that died left staged is ours to remove, of every stick: the job slot is
+        // the node's one, so no other job stages now.
+        let staging_root = self.inbox.join(STAGING);
+        if let Err(e) = std::fs::remove_dir_all(&staging_root) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(error = %e, folder = %staging_root.display(), "rekordbox import: cannot clear the staging folder");
+            }
+        }
+        let staging = staging_root.join(&label);
+        let fetch = |file: &ScanFile, keep: Keep| self.fetch(file, keep, &staging, cancel);
+        let deliver = |file: &ScanFile,
+                       content: &ContentHash,
+                       wanted: &InboxPath,
+                       staged: Option<&Staged>| {
+            self.deliver(file, content, wanted, staged, cancel)
         };
+        let discard = |staged: &Staged| discard(staged);
         let writer = import_writer();
         let ingest = |path: &InboxPath| library.ingest_file_as(path, &writer, provenance());
         let stick_host = StickHost::new(
@@ -497,11 +596,12 @@ impl<H: Hardware + 'static> Core<H> {
             &label,
             &by_metadata,
             Transport {
+                fetch: &fetch,
                 deliver: &deliver,
+                discard: &discard,
                 ingest: &ingest,
             },
             &warn,
-            cancel,
             HashCache::load(cache.0, cache.1),
         );
         let tracks = host::track_refs(&collection);
@@ -511,6 +611,7 @@ impl<H: Hardware + 'static> Core<H> {
             tracks: &tracks,
         };
         let mut lease = Some(lease);
+        let mut pace = JobPace::default();
         let sleep = self.sleep;
         let (summary, _energy) = host::run(
             &stick_host,
@@ -521,11 +622,13 @@ impl<H: Hardware + 'static> Core<H> {
                 writer_version: env!("CARGO_PKG_VERSION"),
                 cancelled: &|| cancel.load(Ordering::SeqCst),
                 sleep: &mut |wait| sleep(wait, cancel),
-                progress: &mut |event| self.job_event(&event, &origin, &mut lease),
+                progress: &mut |event| self.job_event(&event, &origin, &mut lease, &mut pace),
             },
         );
         // (the stick is given back before the status says the job is over)
         drop(lease);
+        // every copy is in place or let go by now (`host::run`): what is left is the folders
+        let _ = std::fs::remove_dir_all(&staging_root);
         let lines = words::job_summary(&summary, &origin);
         tracing::info!(
             %device,
@@ -549,7 +652,13 @@ impl<H: Hardware + 'static> Core<H> {
 
     /// What the job says, in the status: its counts as progress, its other events as lines; the
     /// stick unmounted once every file is sent.
-    fn job_event(&self, event: &Event, origin: &Origin, lease: &mut Option<MountLease<H>>) {
+    fn job_event(
+        &self,
+        event: &Event,
+        origin: &Origin,
+        lease: &mut Option<MountLease<H>>,
+        pace: &mut JobPace,
+    ) {
         if let Event::AllSent = event {
             // Nothing more is read from the stick: it is given back, and may be taken out. While
             // it is unmounted an eject waits for it (never cancelling the job); once it is, an
@@ -575,7 +684,13 @@ impl<H: Hardware + 'static> Core<H> {
                     + left_out.purged
                     + left_out.ambiguous
                     + left_out.audio_off;
-                let line = words::job_counts(counts);
+                let now = Instant::now();
+                let rate = pace.rate(counts, now);
+                let line = words::job_counts(counts, rate);
+                let phase = Phase::of(counts);
+                if pace.log_due(phase, now) {
+                    tracing::info!(phase = phase.name(), "rekordbox import: {line}");
+                }
                 match state.lines.first_mut() {
                     Some(first) => *first = line,
                     None => state.lines.push(line),
@@ -583,8 +698,16 @@ impl<H: Hardware + 'static> Core<H> {
                 if let Some(status) = state.status.as_mut() {
                     status.progress.files_total = counts.total;
                     status.progress.files_done = settled;
-                    status.progress.bytes_total = counts.bytes_total;
-                    status.progress.bytes_done = counts.bytes_sent;
+                    // the bytes of the phase that moves them: the reads, then the sends
+                    let (done, total) = if phase == Phase::Reading {
+                        (counts.bytes_read, counts.bytes_to_read)
+                    } else {
+                        (counts.bytes_sent, counts.bytes_total)
+                    };
+                    status.progress.bytes_total = total;
+                    status.progress.bytes_done = done;
+                    status.progress.bytes_per_sec = rate.unwrap_or(0);
+                    status.progress.cache_hits = counts.from_cache;
                     status.progress.converting = counts.converting;
                     status.imported = counts.applied;
                     status.failed = counts.broken;
@@ -614,15 +737,75 @@ impl<H: Hardware + 'static> Core<H> {
         }
     }
 
-    /// The node's deliver port: copy the stick file from the read-only mount into the inbox as
-    /// `wanted`, hashing while it copies; a copy that is not `content` is a mismatch (read again).
+    /// The node's fetch port: copy the stick file from the read-only mount into the staging
+    /// folder `staging` (the reserve of ADR-046 kept free, as for every copy), hashing while it
+    /// copies, then hash its audio from the copy on the node's own disk. A copy that does not
+    /// hash as what was read is a mismatch (read again); nothing of a failed fetch stays.
+    ///
+    /// A file whose copy would not be sent (`Keep::Hashes`: the selection brings no audio) is
+    /// hashed where it is, on the stick, with no copy; so is one there is no room to copy:
+    /// identifying never waits for room. A file the library lacks is then copied at its send,
+    /// which waits for room as every copy does.
+    fn fetch(
+        &self,
+        file: &ScanFile,
+        keep: Keep,
+        staging: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<Fetched, SendError> {
+        self.update(|s| s.progress.current = Some(file.name.clone()));
+        let copy = keep == Keep::Copy
+            && match room_for(file.size, (self.free_space)(&self.inbox)) {
+                Ok(()) => true,
+                Err(SendError::NoSpace) => false,
+                Err(e) => return Err(e),
+            };
+        if !copy {
+            return host::hash_in_place(file, cancel);
+        }
+        let source = open_strict(file)
+            .map_err(|e| SendError::Failed(host::read_failure(e.kind(), &e.to_string())))?;
+        let at = staging.join(file.name.trim_start_matches('/'));
+        let read = stage_copy(source, &at, cancel, CHUNK, |_| {}).map_err(send_error)?;
+        let hashed =
+            std::fs::File::open(&at).and_then(|copy| hash_handle_cancellable(copy, cancel));
+        let hashes = match hashed {
+            Ok(hashes) if hashes.content == read => hashes,
+            Ok(_) => {
+                let _ = std::fs::remove_file(&at);
+                return Err(SendError::Mismatch);
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&at);
+                // a cancel included: the job sees the cancel before it tries again
+                return Err(SendError::Failed(Failure::Transient(format!(
+                    "cannot hash the copy of {}: {e}",
+                    file.name
+                ))));
+            }
+        };
+        Ok(Fetched {
+            hashes,
+            staged: Some(Staged(at)),
+        })
+    }
+
+    /// The node's deliver port: put the copy a fetch staged in the inbox as `wanted`, or copy the
+    /// stick file from the read-only mount there, hashing while it copies; a copy that is not
+    /// `content` is a mismatch (read again).
     fn deliver(
         &self,
         file: &ScanFile,
         content: &ContentHash,
         wanted: &InboxPath,
+        staged: Option<&Staged>,
         cancel: &AtomicBool,
     ) -> Result<InboxPath, SendError> {
+        if let Some(Staged(at)) = staged {
+            return place_staged(at, &self.inbox, wanted, content)
+                .map(|placed| placed.inbox)
+                .map_err(send_error);
+        }
         self.update(|s| s.progress.current = Some(file.name.clone()));
         // the reserve of ADR-046 stays free: nothing is written that would take it
         room_for(file.size, (self.free_space)(&self.inbox))?;
@@ -631,6 +814,16 @@ impl<H: Hardware + 'static> Core<H> {
         let placed = copy_into_inbox(source, &self.inbox, wanted, content, cancel, CHUNK, |_| {})
             .map_err(send_error)?;
         Ok(placed.inbox)
+    }
+}
+
+/// The node's discard port: delete a staged copy that is not kept. A copy that cannot be deleted
+/// is logged (the next job of the stick clears its staging folder).
+fn discard(Staged(at): &Staged) {
+    if let Err(e) = std::fs::remove_file(at) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(error = %e, file = %at.display(), "rekordbox import: cannot delete a staged copy");
+        }
     }
 }
 
@@ -830,5 +1023,71 @@ mod rules {
             send_error(CopyError::Cancelled),
             SendError::Failed(Failure::Transient(_))
         ));
+    }
+}
+
+#[cfg(test)]
+mod pace_tests {
+    use super::*;
+
+    fn reading(read: usize, bytes_read: u64) -> Counts {
+        Counts {
+            total: 10,
+            identifying: 10 - read,
+            to_read: 10,
+            read,
+            bytes_to_read: 100_000_000,
+            bytes_read,
+            ..Counts::default()
+        }
+    }
+
+    #[test]
+    fn the_phase_is_read_from_the_counts() {
+        let identifying = Counts {
+            total: 3,
+            identifying: 3,
+            ..Counts::default()
+        };
+        assert_eq!(Phase::of(&identifying), Phase::Identifying);
+        assert_eq!(Phase::of(&reading(2, 0)), Phase::Reading);
+        let sending = Counts {
+            bytes_total: 10,
+            bytes_sent: 5,
+            ..Counts::default()
+        };
+        assert_eq!(Phase::of(&sending), Phase::Sending);
+        assert_eq!(Phase::of(&Counts::default()), Phase::Settling);
+    }
+
+    #[test]
+    fn progress_is_logged_at_each_change_of_phase_and_at_most_every_ten_seconds() {
+        let mut pace = JobPace::default();
+        let t0 = Instant::now();
+        assert!(pace.log_due(Phase::Identifying, t0), "the first is logged");
+        assert!(!pace.log_due(Phase::Identifying, t0 + Duration::from_secs(9)));
+        assert!(
+            pace.log_due(Phase::Reading, t0 + Duration::from_secs(9)),
+            "a new phase"
+        );
+        assert!(!pace.log_due(Phase::Reading, t0 + Duration::from_secs(18)));
+        assert!(pace.log_due(Phase::Reading, t0 + Duration::from_secs(19)));
+    }
+
+    #[test]
+    fn the_speed_is_measured_only_while_files_are_read() {
+        let mut pace = JobPace::default();
+        let now = Instant::now();
+        assert_eq!(pace.rate(&Counts::default(), now), None);
+        // (0 until half a second has passed since the reading began)
+        assert_eq!(pace.rate(&reading(0, 0), now), Some(0));
+        assert_eq!(
+            pace.rate(&reading(0, 3_000_000), now + Duration::from_secs(2)),
+            Some(1_500_000),
+            "measured from when the reading began"
+        );
+        let mut done = reading(10, 100_000_000);
+        done.identifying = 0;
+        assert_eq!(pace.rate(&done, now), None, "nothing is read any more");
     }
 }

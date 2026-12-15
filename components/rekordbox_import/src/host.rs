@@ -7,29 +7,42 @@
 //!
 //! What differs between the hosts is passed in:
 //!
-//! - the **transport** ([`Transport`]): how a stick file gets into the node's inbox (the CLI: an
-//!   HTTP PUT; the node: a local copy from the read-only mount) and how it is ingested (each host
-//!   ingests as its own writer);
+//! - the **transport** ([`Transport`]): how a stick file is read once to be identified (the node:
+//!   copied into a hidden staging place of its inbox and hashed there, on its own fast disk; the
+//!   CLI: hashed where it is, since its expensive step is the upload), how it gets into the
+//!   node's inbox (the node: the staged copy put in place, or a copy from the read-only mount;
+//!   the CLI: an HTTP PUT), how a staged copy that is not kept is let go, and how a file is
+//!   ingested (each host ingests as its own writer);
 //! - the **library connection** (a [`LibraryBackend`]: the gateway or the local IPC socket);
 //! - the **hash cache** (the CLI: the OS cache, keyed by path; the node: its own, keyed by the
 //!   drive's file system);
 //! - the **metadata ladder** ([`ByMetadata`]: a search of the node's library).
 //!
 //! The stick is only ever read through `stick-files` (read-only, confined to the stick).
+//!
+//! **Three tiers** (ADR-057 amendment 2026-12-15). Identify reads no file: a file the hash cache
+//! knows (by drive, path, size and modification time) is judged from its cached hashes; a file
+//! whose metadata names exactly one library track and whose size is what that track's audio
+//! would weigh ([`crate::ladder::probably_the_same`]) is [`Bucket::Probable`]; any other is
+//! [`Identified::Unread`], and the job fetches it: one read through the transport, its hashes
+//! kept in the cache (saved as the run goes, so a run cut short keeps what it read), then the
+//! library is asked and the file judged. A fetched copy the library lacks is kept for the send;
+//! any other is let go at once, and what is left at the end of a run (a cancel) is let go then.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use audio_format::AudioFormat;
 use library_ipc_client::{
     ClientError, ContentHash, ConversionState, FileIdentity, FileMatch, InboxConversion, InboxPath,
     IngestResult, TrackInfo,
 };
 use library_scan::{
-    ask_known, hash_all, hash_file_cancellable, plan, scan_single_file, FileHash, HashCache,
+    ask_known, hash_file_cancellable, open_strict, plan, scan_single_file, FileHash, HashCache,
     HashFailure, Hashed, Hashes, Outcome, Planned, ScanFile,
 };
 use library_search::TrackQuery;
@@ -40,15 +53,16 @@ use rekordbox_import_report::{Kinds, MissingReason, TrackRef};
 use rekordbox_xml::RekordboxTrack;
 use stick_files::StickFiles;
 use track_formatter::short_hash;
-use track_matcher::MatchResult;
+use track_matcher::{MatchConfidence, MatchResult};
 
 use crate::energy::{Bases, EnergyReport, EnergySync};
 use crate::job::{
-    self, Conversion, Event, Failure, Identified, Job, PlaylistWrite, Ports, SendError, Summary,
-    Ticket, TicketId,
+    self, Conversion, Event, Failure, Identified, Job, Keep, PlaylistWrite, Ports, SendError,
+    Summary, Ticket, TicketId,
 };
-use crate::ladder::{classify, Bucket, L0Facts, Stat};
+use crate::ladder::{classify, probably_the_same, Bucket, L0Facts, Stat, StickSize};
 use crate::stick::{states_of, stick_path};
+use crate::tag_size;
 use crate::{apply_entity, playlist_lines, with_metadata_matcher, ImportInput, Origin};
 
 // ---------------------------------------------------------------------------------------------
@@ -347,21 +361,68 @@ pub type Warn<'a> = dyn Fn(&str) + 'a;
 /// that is about six minutes: longer than the library takes to list an ingest.
 pub const LOST_POLLS: u32 = 10;
 
+/// A stick file read into the node for its identification: where its copy waits, hidden from
+/// the library, until it is put in place for an ingest or let go. What the path is, is the
+/// node's business: the shared host only hands it back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Staged(pub std::path::PathBuf);
+
+/// What one read of a stick file gave: its hashes, and the copy that read left on the node
+/// (none for a host that reads the file where it is).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fetched {
+    pub hashes: Hashes,
+    pub staged: Option<Staged>,
+}
+
+/// Reads a stick file once for its hashes (see [`Transport`]), leaving a copy only when [`Keep`]
+/// says one could be sent. `Mismatch` when what was read is not what was kept (a bad read or
+/// write).
+pub type Fetch<'a> = dyn Fn(&ScanFile, Keep) -> Result<Fetched, SendError> + 'a;
+
 /// Puts a stick file into the node's inbox, as close to the path asked for as it can (a name
 /// taken by another file gives way), checked against the file's content hash: where it is now.
-/// `Mismatch` when the bytes read are not that content.
-pub type Deliver<'a> =
-    dyn Fn(&ScanFile, &ContentHash, &InboxPath) -> Result<InboxPath, SendError> + 'a;
+/// The copy a fetch left of the same content is handed along when there is one: it is put in
+/// place instead of reading the stick again. `Mismatch` when the bytes read are not that content.
+pub type Deliver<'a> = dyn Fn(&ScanFile, &ContentHash, &InboxPath, Option<&Staged>) -> Result<InboxPath, SendError>
+    + 'a;
+
+/// Lets go of a copy a fetch left, that is not kept (never an error: what cannot be removed is
+/// the host's to say).
+pub type Discard<'a> = dyn Fn(&Staged) + 'a;
 
 /// Has the library ingest a file of its inbox, as the host's own writer.
 pub type Ingest<'a> = dyn Fn(&InboxPath) -> Result<IngestResult, ClientError> + 'a;
 
-/// How a host hands a stick file to the library.
+/// How a host reads a stick file and hands it to the library.
 #[derive(Clone, Copy)]
 pub struct Transport<'a> {
+    pub fetch: &'a Fetch<'a>,
     pub deliver: &'a Deliver<'a>,
+    pub discard: &'a Discard<'a>,
     pub ingest: &'a Ingest<'a>,
 }
+
+/// The fetch of a host that reads a stick file where it is (the CLI, whose expensive step is the
+/// upload after): hashed in one read, nothing left behind. A cancel in the middle of the file is
+/// a transient failure the job sees the cancel of.
+pub fn hash_in_place(file: &ScanFile, cancel: &AtomicBool) -> Result<Fetched, SendError> {
+    match hash_file_cancellable(file, cancel) {
+        Ok(hashes) => Ok(Fetched {
+            hashes,
+            staged: None,
+        }),
+        Err(e) if cancel.load(std::sync::atomic::Ordering::SeqCst) => Err(SendError::Failed(
+            Failure::Transient(format!("cancelled: {e}")),
+        )),
+        Err(e) => Err(SendError::Failed(read_failure(e.kind(), &e.to_string()))),
+    }
+}
+
+/// How often at most the hash cache is saved while a run reads files: a run that is cut short
+/// (a cancel, an unplugged stick, a restart of the service) keeps what it read but the last
+/// few seconds.
+pub const CACHE_SAVE_EVERY: Duration = Duration::from_secs(10);
 
 /// A file handed to the library, as the status port follows it: what `KnownFiles` is asked for
 /// the track it became. The library's list of conversions only says how far it is: the track is
@@ -384,19 +445,50 @@ pub struct StickHost<'a> {
     by_metadata: &'a ByMetadata<'a>,
     transport: Transport<'a>,
     warn: &'a Warn<'a>,
-    /// A hashing in progress stops at it.
-    cancel: &'a AtomicBool,
     cache: RefCell<HashCache>,
     /// Whether the hashes were kept since the last was added.
     cache_saved: Cell<bool>,
+    /// Whether a failure to keep them was said already (it is said once a run).
+    save_failure_said: Cell<bool>,
     /// What identify found of each stick file, by its pdb path: a file several tracks name is
     /// identified once and they share its bucket (a twin, as `stick::states_of` gives it).
     found: RefCell<HashMap<String, Identified>>,
     /// The library's conversions as identify saw them: asked once, before anything is sent.
     conversions: RefCell<Option<Vec<InboxConversion>>>,
+    /// What the metadata ladder said of each track, by its rekordbox id: asked once a run.
+    meta: RefCell<HashMap<u32, MatchResult>>,
+    /// The copies fetches left that are kept for a send, by their content (tracks that are one
+    /// file share one).
+    staged: RefCell<HashMap<ContentHash, Staged>>,
+    /// A fetch whose file was read but not yet judged (the library could not be asked): its
+    /// read is not repeated, by pdb path.
+    unjudged: RefCell<HashMap<String, Fetched>>,
+    /// When the hash cache was last saved while reading.
+    saved_at: Cell<Option<Instant>>,
     handed: RefCell<HashMap<TicketId, Handed>>,
     /// How many looks in a row found a handed-over file nowhere (see [`LOST_POLLS`]).
     unseen: RefCell<HashMap<TicketId, u32>>,
+}
+
+/// The bucket of a file by the one classifier, from its stat, the outcome of its hashes and the
+/// metadata ladder: what identify answers.
+fn judged(
+    stat: Stat,
+    outcome: Option<&Outcome>,
+    meta: Option<MatchResult>,
+) -> Result<Identified, Failure> {
+    let mut l0 = L0Facts::unprobed(stat);
+    if let Some(meta) = meta {
+        l0.meta = meta;
+    }
+    let bytes = match stat {
+        Stat::Present { bytes } => bytes,
+        Stat::Absent | Stat::Empty | Stat::Unknown => 0,
+    };
+    // (no bucket only for a twin or a cancelled hashing, neither of which is asked here)
+    classify(&l0, outcome)
+        .map(|bucket| Identified::Judged { bucket, bytes })
+        .ok_or(Failure::Broken(MissingReason::Unreadable))
 }
 
 /// Where a file is in the library's list of conversions.
@@ -409,7 +501,8 @@ fn conversion_at<'c>(
 
 impl<'a> StickHost<'a> {
     /// The host of a run on `stick` (read as `collection`) labelled `label` ([`stick_label`]),
-    /// keeping hashes in `cache`; what it goes on without is said to `warn`.
+    /// keeping hashes in `cache`; what it goes on without is said to `warn`. (A cancel stops a
+    /// read in the middle in the transport's own fetch and deliver.)
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         library: &'a LibraryBackend,
@@ -419,9 +512,12 @@ impl<'a> StickHost<'a> {
         by_metadata: &'a ByMetadata<'a>,
         transport: Transport<'a>,
         warn: &'a Warn<'a>,
-        cancel: &'a AtomicBool,
         cache: HashCache,
     ) -> Self {
+        // a cache that only looks empty is said, never kept over (see `HashCache::load`)
+        if let Some(problem) = cache.problem() {
+            warn(&problem.to_string());
+        }
         Self {
             library,
             stick,
@@ -434,19 +530,24 @@ impl<'a> StickHost<'a> {
             by_metadata,
             transport,
             warn,
-            cancel,
             cache: RefCell::new(cache),
             cache_saved: Cell::new(true),
+            save_failure_said: Cell::new(false),
             found: RefCell::default(),
             conversions: RefCell::default(),
+            meta: RefCell::default(),
+            staged: RefCell::default(),
+            unjudged: RefCell::default(),
+            saved_at: Cell::new(None),
             handed: RefCell::default(),
             unseen: RefCell::default(),
         }
     }
 
     /// Keep the hashes for the next run, once for what was hashed since the last time (a
-    /// failure to is logged, never an error). The job identifies every track before it sends
-    /// any, so the first send keeps them: a run cut short while sending does not hash again.
+    /// failure to is logged, never an error). Fetches keep them as they go (at most every
+    /// [`CACHE_SAVE_EVERY`]), the first send and the end of a run keep the rest: a run cut
+    /// short reads again only what it read in its last seconds.
     pub fn save_cache(&self) -> std::io::Result<()> {
         if self.cache_saved.replace(true) {
             return Ok(());
@@ -457,8 +558,21 @@ impl<'a> StickHost<'a> {
     /// [`Self::save_cache`], and a failure said to the host's `warn` and gone on from: the
     /// hashes are a saving, not a need.
     fn keep_hashes(&self) {
+        // a cache left as it was for what was said when it was loaded: no second word of it
+        if self
+            .cache
+            .borrow()
+            .problem()
+            .is_some_and(|problem| problem.refuses_saving())
+        {
+            return;
+        }
         if let Err(e) = self.save_cache() {
-            (self.warn)(&format!("Could not keep the hashes for next time: {e}"));
+            // tried again at the next save; said once a run
+            self.cache_saved.set(false);
+            if !self.save_failure_said.replace(true) {
+                (self.warn)(&format!("Could not keep the hashes for next time: {e}"));
+            }
         }
     }
 
@@ -469,91 +583,224 @@ impl<'a> StickHost<'a> {
             .ok_or(MissingReason::Absent)
     }
 
-    /// The identify port: what the library holds of the track's file, as its bucket, or the
-    /// file still converting from an earlier run.
+    /// The identify port: what is known of the track's file without reading it. From the hash
+    /// cache, what the library holds of it (or the file still converting from an earlier run);
+    /// else probably a library track ([`Bucket::Probable`]); else [`Identified::Unread`].
     pub fn identify(&self, track: &TrackRef) -> Result<Identified, Failure> {
         let stick_track = self.stick_track(track).map_err(Failure::Broken)?;
         let pdb = &stick_track.audio_path;
         if let Some(found) = self.found.borrow().get(pdb) {
             return Ok(found.clone());
         }
-        let found = self.identify_file(stick_track)?;
-        self.found.borrow_mut().insert(pdb.clone(), found.clone());
-        Ok(found)
+        let file = match self.stick_file(pdb)? {
+            Ok(file) => file,
+            Err(judged) => return self.remember(pdb, judged),
+        };
+        let cached = self.cache.borrow().get(&file);
+        if let Some(hashes) = cached {
+            let judged = self.judge(stick_track, &file, hashes)?;
+            return self.remember(pdb, judged);
+        }
+        if let Some(entity) = self.probable(stick_track, &file)? {
+            return Ok(Identified::Judged {
+                bucket: Bucket::Probable { entity },
+                bytes: file.size,
+            });
+        }
+        Ok(Identified::Unread { bytes: file.size })
     }
 
-    fn identify_file(&self, stick_track: &StickTrack) -> Result<Identified, Failure> {
+    /// The fetch port: read the track's file once with the host's transport, keep its hashes,
+    /// ask the library and judge it. A copy it left is kept for the send when the library lacks
+    /// the file, else let go at once.
+    pub fn fetch(&self, track: &TrackRef, keep: Keep) -> Result<Identified, SendError> {
+        let stick_track = self
+            .stick_track(track)
+            .map_err(|reason| SendError::Failed(Failure::Broken(reason)))?;
         let pdb = &stick_track.audio_path;
-        let judged = |stat: Stat, outcome: Option<&Outcome>, meta: Option<MatchResult>| {
-            let mut l0 = L0Facts::unprobed(stat);
-            if let Some(meta) = meta {
-                l0.meta = meta;
-            }
-            let bytes = match stat {
-                Stat::Present { bytes } => bytes,
-                Stat::Absent | Stat::Empty | Stat::Unknown => 0,
-            };
-            // (no bucket only for a twin or a cancelled hashing, neither of which is asked here)
-            classify(&l0, outcome)
-                .map(|bucket| Identified::Judged { bucket, bytes })
-                .ok_or(Failure::Broken(MissingReason::Unreadable))
+        if let Some(found) = self.found.borrow().get(pdb) {
+            return Ok(found.clone());
+        }
+        let file = match self.stick_file(pdb).map_err(SendError::Failed)? {
+            Ok(file) => file,
+            Err(judged) => return self.remember(pdb, judged).map_err(SendError::Failed),
         };
+        let pending = self.unjudged.borrow_mut().remove(pdb);
+        let fetched = match pending {
+            Some(fetched) => fetched,
+            None => {
+                let fetched = (self.transport.fetch)(&file, keep)?;
+                self.cache.borrow_mut().put(&file, &fetched.hashes);
+                self.cache_saved.set(false);
+                self.keep_hashes_now_and_then();
+                fetched
+            }
+        };
+        let judged = match self.judge(stick_track, &file, fetched.hashes.clone()) {
+            Ok(judged) => judged,
+            Err(failure) => {
+                // judged again when tried again, without a second read
+                self.unjudged.borrow_mut().insert(pdb.clone(), fetched);
+                return Err(SendError::Failed(failure));
+            }
+        };
+        if let Some(staged) = fetched.staged {
+            let copies = match &judged {
+                Identified::Judged { bucket, .. } => bucket.copies(),
+                _ => false,
+            };
+            let keep = keep == Keep::Copy && copies;
+            let content = fetched.hashes.content;
+            let mut kept = self.staged.borrow_mut();
+            if keep && !kept.contains_key(&content) {
+                kept.insert(content, staged);
+            } else {
+                // the library has it, or another track's copy carries the same bytes
+                (self.transport.discard)(&staged);
+            }
+        }
+        self.remember(pdb, judged).map_err(SendError::Failed)
+    }
+
+    /// What two tracks naming the same file share: it is judged once.
+    fn remember(&self, pdb: &str, judged: Identified) -> Result<Identified, Failure> {
+        self.found
+            .borrow_mut()
+            .insert(pdb.to_string(), judged.clone());
+        Ok(judged)
+    }
+
+    /// The file at `pdb` as a stat finds it; or, when there is nothing to read (absent, empty),
+    /// what it is judged.
+    fn stick_file(&self, pdb: &str) -> Result<Result<ScanFile, Identified>, Failure> {
         if !stick_path(pdb).is_some_and(|path| self.stick.exists(&path)) {
-            return judged(Stat::Absent, None, None);
+            return Ok(Err(judged(Stat::Absent, None, None)?));
         }
         let file = scanned(self.stick, pdb).map_err(|(kind, said)| read_failure(kind, &said))?;
         let stat = Stat::of(Some(file.size));
         if stat == Stat::Empty {
-            return judged(stat, None, None);
+            return Ok(Err(judged(stat, None, None)?));
         }
-        let hashed = hash_all(
-            vec![file.clone()],
-            &mut self.cache.borrow_mut(),
-            1,
-            self.cancel,
-            // opened as the scan saw it, never through a link
-            &|file: &ScanFile| hash_file_cancellable(file, self.cancel),
-            |_| {},
-        )
-        .map_err(|_| Failure::Broken(MissingReason::Unreadable))?;
-        let hashes = match &hashed.results[0] {
-            FileHash::Hashed(hashes) => {
-                self.cache_saved.set(false);
-                Some(hashes.clone())
-            }
-            // a hiccup of the stick is tried again; a file that cannot be read is broken (the
-            // plan says so: `Outcome::Unreadable`)
-            FileHash::Failed(failure) if !unreadable_for_good(failure.kind) => {
-                return Err(Failure::Transient(failure.reason.clone()));
-            }
-            FileHash::Failed(_) => None,
-            // cancelled: the job sees the cancel before it tries again
-            FileHash::Cancelled => return Err(Failure::Transient("cancelled".to_string())),
+        Ok(Ok(file))
+    }
+
+    /// What the metadata ladder says of the track, asked once a run (a failed search is tried
+    /// again, never taken as no match).
+    fn meta_of(&self, stick_track: &StickTrack) -> Result<MatchResult, Failure> {
+        let id = stick_track.track.track_id;
+        if let Some(meta) = self.meta.borrow().get(&id) {
+            return Ok(meta.clone());
+        }
+        let meta = (self.by_metadata)(&stick_track.track).map_err(Failure::Transient)?;
+        self.meta.borrow_mut().insert(id, meta.clone());
+        Ok(meta)
+    }
+
+    /// The library track the file probably is, without reading its audio: the metadata names
+    /// exactly one, by more than artist and title alone (a duration, an ISRC), and the file
+    /// weighs what that track's audio would in the file's format (a lossy file without its
+    /// tags, which a few bytes of its container tell). None when any of it is not so, or cannot
+    /// be told: the file is read then.
+    fn probable(
+        &self,
+        stick_track: &StickTrack,
+        file: &ScanFile,
+    ) -> Result<Option<ContentHash>, Failure> {
+        let entity = match self.meta_of(stick_track)? {
+            MatchResult::Definitive(_, MatchConfidence::ArtistTitleOnly) => return Ok(None),
+            MatchResult::Definitive(entity, _) => entity,
+            _ => return Ok(None),
         };
-        if let Some(hashes) = &hashes {
-            if let Some(in_flight) = self.in_flight(pdb, &file, hashes)? {
-                return Ok(in_flight);
-            }
+        let Some(format) = file
+            .path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .and_then(AudioFormat::from_extension)
+        else {
+            return Ok(None);
+        };
+        let info = match self.library.get_track(&entity) {
+            Ok(info) => info,
+            Err(e) if e.is_unreachable() => return Err(Failure::Transient(e.to_string())),
+            // (the track is gone, or the library will not say: the file is read)
+            Err(_) => return Ok(None),
+        };
+        // (a container that cannot be made out is told by its tags not being taken off)
+        let audio = open_strict(file)
+            .and_then(|mut opened| tag_size::audio_bytes(format, file.size, &mut opened))
+            .ok()
+            .flatten();
+        let size = StickSize {
+            file: file.size,
+            audio,
+        };
+        Ok(probably_the_same(size, format, &info).then_some(entity))
+    }
+
+    /// What the library holds of the file with these `hashes`: the file converting from an
+    /// earlier run, or its bucket by the one classifier (the metadata ladder deciding a file new
+    /// by every hash).
+    fn judge(
+        &self,
+        stick_track: &StickTrack,
+        file: &ScanFile,
+        hashes: Hashes,
+    ) -> Result<Identified, Failure> {
+        let pdb = &stick_track.audio_path;
+        if let Some(in_flight) = self.in_flight(pdb, file, &hashes)? {
+            return Ok(in_flight);
         }
         let refused = || MissingReason::Refused("known files".to_string());
-        let identities = hashed.identities();
-        let matches = if identities.is_empty() {
-            Vec::new()
-        } else {
-            self.library
-                .known_files(&identities)
-                .map_err(|e| library_failure(&e, refused()))?
+        let hashed = Hashed {
+            files: vec![file.clone()],
+            results: vec![FileHash::Hashed(hashes)],
         };
+        let matches = self
+            .library
+            .known_files(&hashed.identities())
+            .map_err(|e| library_failure(&e, refused()))?;
         let planned = plan(hashed, matches).map_err(|_| Failure::Broken(refused()))?;
         let outcome = &planned[0].outcome;
         // L3: the metadata ladder decides a file new by every hash
         let meta = match outcome {
-            Outcome::New { .. } => {
-                Some((self.by_metadata)(&stick_track.track).map_err(Failure::Transient)?)
-            }
+            Outcome::New { .. } => Some(self.meta_of(stick_track)?),
             _ => None,
         };
-        judged(stat, Some(outcome), meta)
+        judged(Stat::of(Some(file.size)), Some(outcome), meta)
+    }
+
+    /// Keep the hashes when the last save is [`CACHE_SAVE_EVERY`] ago (or none was made).
+    fn keep_hashes_now_and_then(&self) {
+        let now = Instant::now();
+        if self
+            .saved_at
+            .get()
+            .is_some_and(|at| now.duration_since(at) < CACHE_SAVE_EVERY)
+        {
+            return;
+        }
+        self.saved_at.set(Some(now));
+        self.keep_hashes();
+    }
+
+    /// Let go of every copy a fetch left that was not sent (a run that was cancelled, a track
+    /// that broke, audio that the selection does not bring along).
+    pub fn discard_unsent(&self) {
+        let staged: Vec<Staged> = self
+            .staged
+            .borrow_mut()
+            .drain()
+            .map(|(_, staged)| staged)
+            .chain(
+                self.unjudged
+                    .borrow_mut()
+                    .drain()
+                    .filter_map(|(_, fetched)| fetched.staged),
+            )
+            .collect();
+        for staged in &staged {
+            (self.transport.discard)(staged);
+        }
     }
 
     /// The file, when the library is converting it from an earlier run (it is at its inbox
@@ -605,7 +852,7 @@ impl<'a> StickHost<'a> {
     }
 
     /// The send port: deliver the file into the inbox with the host's transport (checked against
-    /// the plan's content hash) and ingest it.
+    /// the plan's content hash; the copy a fetch kept of it put in place) and ingest it.
     pub fn send(&self, track: &TrackRef, hashes: &Hashes) -> Result<Ticket, SendError> {
         // what was hashed is kept before anything is sent
         self.keep_hashes();
@@ -615,7 +862,23 @@ impl<'a> StickHost<'a> {
         let file = scanned(self.stick, pdb)
             .map_err(|(kind, said)| SendError::Failed(read_failure(kind, &said)))?;
         let wanted = inbox_path(&self.label, &hashes.content, pdb).map_err(broken)?;
-        let at = (self.transport.deliver)(&file, &hashes.content, &wanted)?;
+        // the copy a fetch kept is used once: in place, or let go when putting it there failed
+        // (a retry copies from the stick, as for a file the cache knew)
+        let staged = self.staged.borrow_mut().remove(&hashes.content);
+        let at = match (self.transport.deliver)(&file, &hashes.content, &wanted, staged.as_ref()) {
+            Ok(at) => at,
+            Err(e) => {
+                if let Some(staged) = &staged {
+                    (self.transport.discard)(staged);
+                } else if e == SendError::Mismatch {
+                    // the cache said these hashes, and the file does not read as them: the
+                    // next run reads it again
+                    self.cache.borrow_mut().forget(&file);
+                    self.cache_saved.set(false);
+                }
+                return Err(e);
+            }
+        };
         let ingested = (self.transport.ingest)(&at).map_err(|e| {
             SendError::Failed(library_failure(
                 &e,
@@ -755,6 +1018,7 @@ pub fn run(
     } = with;
     let mut energy = EnergySync::new(Bases::unrecorded(), false);
     let mut identify = |track: &TrackRef| host.identify(track);
+    let mut fetch = |track: &TrackRef, keep: Keep| host.fetch(track, keep);
     let mut send = |track: &TrackRef, hashes: &Hashes| host.send(track, hashes);
     let mut status = |ticket: &Ticket| host.status(ticket);
     let mut write = |write: &PlaylistWrite<'_>| host.write_playlist(write, &origin);
@@ -774,6 +1038,7 @@ pub fn run(
         job,
         Ports {
             identify: &mut identify,
+            fetch: &mut fetch,
             send: &mut send,
             status: &mut status,
             apply: &mut apply,
@@ -783,6 +1048,7 @@ pub fn run(
             progress,
         },
     );
+    host.discard_unsent();
     host.keep_hashes();
     let energy = kinds.energy.then(|| energy.finish().0);
     (summary, energy)
@@ -800,7 +1066,7 @@ mod tests {
     use rekordbox_import_report::{Orphaned, PlaylistSelection, Selection};
     use std::cell::Cell;
     use std::collections::VecDeque;
-    use track_matcher::{MatchConfidence, NoMatchReason};
+    use track_matcher::{AmbiguityReason, MatchConfidence, NoMatchReason};
 
     fn entity(c: char) -> ContentHash {
         ContentHash::new(format!("sha256:{}", c.to_string().repeat(64)))
@@ -835,6 +1101,28 @@ mod tests {
         |path: &InboxPath| node.library.backend.ingest_file(path)
     }
 
+    /// The fetch, deliver and discard ports of a transport over `inbox`.
+    #[allow(clippy::type_complexity)]
+    fn inbox_ports(
+        inbox: &TestInbox,
+    ) -> (
+        impl Fn(&ScanFile, Keep) -> Result<Fetched, SendError> + '_,
+        impl Fn(&ScanFile, &ContentHash, &InboxPath, Option<&Staged>) -> Result<InboxPath, SendError>
+            + '_,
+        impl Fn(&Staged) + '_,
+    ) {
+        (
+            move |file: &ScanFile, keep: Keep| inbox.fetch(file, keep),
+            move |file: &ScanFile,
+                  content: &ContentHash,
+                  path: &InboxPath,
+                  staged: Option<&Staged>| {
+                inbox.deliver(file, content, path, staged)
+            },
+            move |staged: &Staged| inbox.discard(staged),
+        )
+    }
+
     fn quiet(_: &str) {}
 
     fn host_on<'a>(
@@ -842,7 +1130,6 @@ mod tests {
         node: &'a TestNode,
         by_metadata: &'a ByMetadata<'a>,
         transport: Transport<'a>,
-        cancel: &'a AtomicBool,
     ) -> StickHost<'a> {
         StickHost::new(
             &node.library.backend,
@@ -852,7 +1139,6 @@ mod tests {
             by_metadata,
             transport,
             &quiet,
-            cancel,
             HashCache::load(None, KeyScheme::path()),
         )
     }
@@ -865,20 +1151,43 @@ mod tests {
         by_metadata: &ByMetadata<'_>,
         cancelled: &dyn Fn() -> bool,
     ) -> Ran {
-        let deliver = |file: &ScanFile, content: &ContentHash, path: &InboxPath| {
-            inbox.deliver(file, content, path)
-        };
-        let ingest = ingest_on(node);
-        let cancel = AtomicBool::new(false);
-        let host = host_on(
+        run_cached(
             stick,
             node,
+            inbox,
+            selection,
+            by_metadata,
+            cancelled,
+            HashCache::load(None, KeyScheme::path()),
+        )
+    }
+
+    /// [`run_on`] with the hash cache `cache`.
+    fn run_cached(
+        stick: &TestStick,
+        node: &TestNode,
+        inbox: &TestInbox,
+        selection: &Selection,
+        by_metadata: &ByMetadata<'_>,
+        cancelled: &dyn Fn() -> bool,
+        cache: HashCache,
+    ) -> Ran {
+        let (fetch, deliver, discard) = inbox_ports(inbox);
+        let ingest = ingest_on(node);
+        let host = StickHost::new(
+            &node.library.backend,
+            &stick.files,
+            &stick.collection,
+            LABEL,
             by_metadata,
             Transport {
+                fetch: &fetch,
                 deliver: &deliver,
+                discard: &discard,
                 ingest: &ingest,
             },
-            &cancel,
+            &quiet,
+            cache,
         );
         let tracks = stick.refs();
         let job = Job {
@@ -1068,23 +1377,21 @@ mod tests {
         let stick = TestStick::of(&["One"]);
         let node = TestNode::new(entity('b'));
         let inbox = TestInbox::default();
-        let deliver = |file: &ScanFile, content: &ContentHash, path: &InboxPath| {
-            inbox.deliver(file, content, path)
-        };
+        let (fetch, deliver, discard) = inbox_ports(&inbox);
         let ingest = ingest_on(&node);
-        let cancel = AtomicBool::new(false);
         let host = host_on(
             &stick,
             &node,
             &no_match,
             Transport {
+                fetch: &fetch,
                 deliver: &deliver,
+                discard: &discard,
                 ingest: &ingest,
             },
-            &cancel,
         );
         let one = stick.track_ref("One");
-        let Identified::Judged { bucket, .. } = host.identify(&one).unwrap() else {
+        let Identified::Judged { bucket, .. } = host.fetch(&one, Keep::Copy).unwrap() else {
             panic!("a file the library lacks");
         };
         let ticket = host.send(&one, bucket.hashes().unwrap()).unwrap();
@@ -1160,27 +1467,25 @@ mod tests {
         let stick = TestStick::of(&["One"]);
         let node = TestNode::new(entity('b'));
         let inbox = TestInbox::default();
-        let deliver = |file: &ScanFile, content: &ContentHash, path: &InboxPath| {
-            inbox.deliver(file, content, path)
-        };
+        let (fetch, deliver, discard) = inbox_ports(&inbox);
         let refuse = |_: &InboxPath| {
             Ok(IngestResult::Failure {
                 message: "undecodable".into(),
             })
         };
-        let cancel = AtomicBool::new(false);
         let host = host_on(
             &stick,
             &node,
             &no_match,
             Transport {
+                fetch: &fetch,
                 deliver: &deliver,
+                discard: &discard,
                 ingest: &refuse,
             },
-            &cancel,
         );
         let one = stick.track_ref("One");
-        let Identified::Judged { bucket, .. } = host.identify(&one).unwrap() else {
+        let Identified::Judged { bucket, .. } = host.fetch(&one, Keep::Copy).unwrap() else {
             panic!("a file the library lacks");
         };
         assert_eq!(
@@ -1236,10 +1541,10 @@ mod tests {
         ));
     }
 
-    /// Identify and send the track `title`: its ticket.
+    /// Read and send the track `title`: its ticket.
     fn handed(host: &StickHost<'_>, stick: &TestStick, title: &str) -> Ticket {
         let track = stick.track_ref(title);
-        let Identified::Judged { bucket, .. } = host.identify(&track).unwrap() else {
+        let Identified::Judged { bucket, .. } = host.fetch(&track, Keep::Copy).unwrap() else {
             panic!("a file the library lacks");
         };
         host.send(&track, bucket.hashes().unwrap()).unwrap()
@@ -1250,20 +1555,18 @@ mod tests {
         let stick = TestStick::of(&["One"]);
         let node = TestNode::new(entity('b'));
         let inbox = TestInbox::default();
-        let deliver = |file: &ScanFile, content: &ContentHash, path: &InboxPath| {
-            inbox.deliver(file, content, path)
-        };
+        let (fetch, deliver, discard) = inbox_ports(&inbox);
         let ingest = ingest_on(&node);
-        let cancel = AtomicBool::new(false);
         let host = host_on(
             &stick,
             &node,
             &no_match,
             Transport {
+                fetch: &fetch,
                 deliver: &deliver,
+                discard: &discard,
                 ingest: &ingest,
             },
-            &cancel,
         );
         let ticket = handed(&host, &stick, "One");
         node.conversions.lock().unwrap().clear();
@@ -1281,20 +1584,18 @@ mod tests {
         let stick = TestStick::of(&["One"]);
         let node = TestNode::new(entity('b'));
         let inbox = TestInbox::default();
-        let deliver = |file: &ScanFile, content: &ContentHash, path: &InboxPath| {
-            inbox.deliver(file, content, path)
-        };
+        let (fetch, deliver, discard) = inbox_ports(&inbox);
         let ingest = ingest_on(&node);
-        let cancel = AtomicBool::new(false);
         let host = host_on(
             &stick,
             &node,
             &no_match,
             Transport {
+                fetch: &fetch,
                 deliver: &deliver,
+                discard: &discard,
                 ingest: &ingest,
             },
-            &cancel,
         );
         let ticket = handed(&host, &stick, "One");
         // the library is there, and refuses
@@ -1336,11 +1637,8 @@ mod tests {
         let stick = TestStick::of(&["One"]);
         let node = TestNode::new(entity('b'));
         let inbox = TestInbox::default();
-        let deliver = |file: &ScanFile, content: &ContentHash, path: &InboxPath| {
-            inbox.deliver(file, content, path)
-        };
+        let (fetch, deliver, discard) = inbox_ports(&inbox);
         let ingest = ingest_on(&node);
-        let cancel = AtomicBool::new(false);
         let said = RefCell::new(Vec::new());
         let warn = |line: &str| said.borrow_mut().push(line.to_string());
         // a cache file where no file can be: a folder that is not there
@@ -1357,15 +1655,403 @@ mod tests {
             LABEL,
             &no_match,
             Transport {
+                fetch: &fetch,
                 deliver: &deliver,
+                discard: &discard,
                 ingest: &ingest,
             },
             &warn,
-            &cancel,
             cache,
         );
         handed(&host, &stick, "One");
         assert_eq!(said.borrow().len(), 1, "{:?}", said.borrow());
         assert!(said.borrow()[0].starts_with("Could not keep the hashes"));
+    }
+
+    // ---- the three tiers (amendment 2026-12-15) ------------------------------------------
+
+    fn definitive(c: char) -> impl Fn(&RekordboxTrack) -> Result<MatchResult, String> {
+        move |_: &RekordboxTrack| {
+            Ok(MatchResult::Definitive(
+                entity(c),
+                MatchConfidence::ArtistTitleDuration,
+            ))
+        }
+    }
+
+    fn pdb(stick: &TestStick, title: &str) -> String {
+        stick.track(title).audio_path.clone()
+    }
+
+    #[test]
+    fn a_file_the_hash_cache_knows_is_never_read() {
+        let stick = TestStick::of(&["One"]);
+        let node = TestNode::new(entity('b'));
+        node.has(stick.content("One"), entity('a'));
+        let inbox = TestInbox::staging();
+        let mut cache = HashCache::load(None, KeyScheme::path());
+        let file = scanned(&stick.files, &pdb(&stick, "One")).unwrap();
+        cache.put(&file, &hash_file(&file).unwrap());
+
+        let ran = run_cached(
+            &stick,
+            &node,
+            &inbox,
+            &everything(),
+            &no_match,
+            &never,
+            cache,
+        );
+
+        assert!(inbox.fetches.borrow().is_empty());
+        assert_eq!(node.written_to(), HashSet::from([entity('a')]));
+        assert_eq!(
+            (ran.summary.counts.from_cache, ran.summary.counts.to_read),
+            (1, 0)
+        );
+    }
+
+    #[test]
+    fn a_probable_file_is_not_read_and_its_facts_go_to_the_library_track() {
+        let stick = TestStick::of(&["One"]);
+        let node = TestNode::new(entity('b'));
+        node.weighs_as(&stick, "One", entity('d'));
+        let inbox = TestInbox::staging();
+
+        let ran = run_on(
+            &stick,
+            &node,
+            &inbox,
+            &everything(),
+            &definitive('d'),
+            &never,
+        );
+
+        assert!(inbox.fetches.borrow().is_empty(), "nothing is read");
+        assert!(inbox.deliveries.borrow().is_empty(), "nothing is copied");
+        assert_eq!(node.written_to(), HashSet::from([entity('d')]));
+        assert_eq!(
+            (ran.summary.counts.probable, ran.summary.counts.applied),
+            (1, 1)
+        );
+    }
+
+    #[test]
+    fn a_file_of_another_size_than_the_library_tracks_audio_is_read_and_its_copy_let_go() {
+        let stick = TestStick::of(&["One"]);
+        let node = TestNode::new(entity('b'));
+        // the library's track is six minutes of audio: the stick's file is far too small
+        node.track_of_size(entity('d'), 63_504_054);
+        let inbox = TestInbox::staging();
+
+        let ran = run_on(
+            &stick,
+            &node,
+            &inbox,
+            &everything(),
+            &definitive('d'),
+            &never,
+        );
+
+        assert_eq!(*inbox.fetches.borrow(), [pdb(&stick, "One")]);
+        // new by every hash, the metadata decides: the same track, so its copy is let go
+        assert_eq!(*inbox.discarded.borrow(), [pdb(&stick, "One")]);
+        assert!(inbox.deliveries.borrow().is_empty());
+        assert!(node.ingested().is_empty());
+        assert_eq!(node.written_to(), HashSet::from([entity('d')]));
+        let c = ran.summary.counts;
+        assert_eq!((c.probable, c.to_read, c.kept, c.discarded), (0, 1, 0, 1));
+    }
+
+    #[test]
+    fn an_ambiguous_metadata_match_is_read_not_skipped() {
+        let stick = TestStick::of(&["One"]);
+        let node = TestNode::new(entity('b'));
+        node.weighs_as(&stick, "One", entity('d'));
+        let inbox = TestInbox::staging();
+        let ambiguous = |_: &RekordboxTrack| {
+            Ok(MatchResult::Ambiguous(
+                vec![entity('d'), entity('e')],
+                AmbiguityReason::WithinTolerance,
+            ))
+        };
+
+        let ran = run_on(&stick, &node, &inbox, &everything(), &ambiguous, &never);
+
+        assert_eq!(*inbox.fetches.borrow(), [pdb(&stick, "One")]);
+        assert_eq!(*inbox.discarded.borrow(), [pdb(&stick, "One")]);
+        assert_eq!(ran.summary.counts.left_out.ambiguous, 1);
+    }
+
+    #[test]
+    fn a_copy_whose_audio_the_library_has_is_let_go_and_never_ingested() {
+        let stick = TestStick::of(&["One"]);
+        let node = TestNode::new(entity('b'));
+        node.has(stick.content("One"), entity('a'));
+        let inbox = TestInbox::staging();
+
+        let ran = run_on(&stick, &node, &inbox, &everything(), &no_match, &never);
+
+        assert_eq!(*inbox.fetches.borrow(), [pdb(&stick, "One")]);
+        assert_eq!(*inbox.discarded.borrow(), [pdb(&stick, "One")]);
+        assert!(inbox.deliveries.borrow().is_empty());
+        assert!(node.ingested().is_empty());
+        assert_eq!(node.written_to(), HashSet::from([entity('a')]));
+        assert_eq!(ran.summary.counts.discarded, 1);
+    }
+
+    #[test]
+    fn a_copy_the_library_lacks_is_kept_put_in_place_and_ingested_without_a_second_read() {
+        let stick = TestStick::of(&["One"]);
+        let node = TestNode::new(entity('b'));
+        node.converts(&stick, "One", entity('b'));
+        let inbox = TestInbox::staging();
+
+        let ran = run_on(&stick, &node, &inbox, &everything(), &no_match, &never);
+
+        assert_eq!(*inbox.fetches.borrow(), [pdb(&stick, "One")]);
+        assert_eq!(*inbox.placed.borrow(), [pdb(&stick, "One")]);
+        assert!(inbox.discarded.borrow().is_empty());
+        assert_eq!(node.ingested(), [stick.inbox("One")]);
+        assert_eq!(node.written_to(), HashSet::from([entity('b')]));
+        assert_eq!(ran.summary.counts.kept, 1);
+    }
+
+    #[test]
+    fn checking_the_probable_tracks_too_reads_them() {
+        let stick = TestStick::of(&["One"]);
+        let node = TestNode::new(entity('b'));
+        node.weighs_as(&stick, "One", entity('d'));
+        node.has(stick.content("One"), entity('d'));
+        let inbox = TestInbox::staging();
+        let selection = Selection {
+            verify_probable: true,
+            ..everything()
+        };
+
+        let ran = run_on(&stick, &node, &inbox, &selection, &definitive('d'), &never);
+
+        assert_eq!(*inbox.fetches.borrow(), [pdb(&stick, "One")]);
+        assert_eq!(*inbox.discarded.borrow(), [pdb(&stick, "One")]);
+        assert_eq!(node.written_to(), HashSet::from([entity('d')]));
+        assert_eq!(ran.summary.counts.probable, 0);
+    }
+
+    #[test]
+    fn what_a_run_read_is_kept_and_the_next_run_reads_nothing_again_even_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("hashes.json");
+        let stick = TestStick::of(&["One", "Two"]);
+        let node = TestNode::new(entity('b'));
+        node.has(stick.content("One"), entity('a'));
+        node.has(stick.content("Two"), entity('c'));
+        let first = TestInbox::staging();
+        // cancelled after the first read
+        let after_one = || !first.fetches.borrow().is_empty();
+        let ran = run_cached(
+            &stick,
+            &node,
+            &first,
+            &everything(),
+            &no_match,
+            &after_one,
+            HashCache::load(Some(file.clone()), KeyScheme::path()),
+        );
+        assert!(ran.summary.cancelled);
+        assert_eq!(first.fetches.borrow().len(), 1);
+
+        let second = TestInbox::staging();
+        let ran = run_cached(
+            &stick,
+            &node,
+            &second,
+            &everything(),
+            &no_match,
+            &never,
+            HashCache::load(Some(file), KeyScheme::path()),
+        );
+        assert_eq!(
+            second.fetches.borrow().len(),
+            1,
+            "only the file the first run did not read: {:?}",
+            second.fetches.borrow()
+        );
+        assert_eq!(ran.summary.counts.from_cache, 1);
+    }
+
+    #[test]
+    fn a_cancelled_run_lets_go_of_every_copy_it_kept_and_did_not_send() {
+        let stick = TestStick::of(&["One", "Two"]);
+        let node = TestNode::new(entity('b'));
+        let inbox = TestInbox::staging();
+        let after_one = || !inbox.fetches.borrow().is_empty();
+
+        let ran = run_on(&stick, &node, &inbox, &everything(), &no_match, &after_one);
+
+        assert!(ran.summary.cancelled);
+        assert_eq!(*inbox.fetches.borrow(), [pdb(&stick, "One")]);
+        assert!(inbox.deliveries.borrow().is_empty());
+        assert_eq!(*inbox.discarded.borrow(), [pdb(&stick, "One")]);
+    }
+
+    #[test]
+    fn a_file_read_that_is_not_its_own_hash_is_read_again_and_broken_after_three() {
+        let stick = TestStick::of(&["One"]);
+        let node = TestNode::new(entity('b'));
+        let inbox = TestInbox::staging();
+        inbox.refuse_fetch.borrow_mut().insert(
+            pdb(&stick, "One"),
+            (0..3).map(|_| SendError::Mismatch).collect(),
+        );
+
+        let ran = run_on(&stick, &node, &inbox, &everything(), &no_match, &never);
+
+        assert_eq!(inbox.fetches.borrow().len(), 3);
+        assert_eq!(
+            ran.summary.broken,
+            [(stick.track_ref("One"), MissingReason::HashMismatch)]
+        );
+    }
+
+    #[test]
+    fn a_copy_that_could_not_be_put_in_place_is_let_go_and_the_retry_reads_the_stick() {
+        let stick = TestStick::of(&["One"]);
+        let node = TestNode::new(entity('b'));
+        node.converts(&stick, "One", entity('b'));
+        let inbox = TestInbox::staging();
+        inbox.refuse.borrow_mut().insert(
+            stick.inbox("One"),
+            VecDeque::from([SendError::Failed(Failure::Transient("EIO".into()))]),
+        );
+
+        let ran = run_on(&stick, &node, &inbox, &everything(), &no_match, &never);
+
+        assert_eq!(*inbox.with_copy.borrow(), [true, false]);
+        assert_eq!(*inbox.discarded.borrow(), [pdb(&stick, "One")]);
+        assert_eq!(node.ingested(), [stick.inbox("One")]);
+        assert_eq!(ran.summary.counts.applied, 1);
+    }
+
+    #[test]
+    fn an_artist_and_title_match_alone_is_never_probable() {
+        let stick = TestStick::of(&["One"]);
+        let node = TestNode::new(entity('b'));
+        node.weighs_as(&stick, "One", entity('d'));
+        let inbox = TestInbox::staging();
+        let title_only = |_: &RekordboxTrack| {
+            Ok(MatchResult::Definitive(
+                entity('d'),
+                MatchConfidence::ArtistTitleOnly,
+            ))
+        };
+
+        let ran = run_on(&stick, &node, &inbox, &everything(), &title_only, &never);
+
+        assert_eq!(*inbox.fetches.borrow(), [pdb(&stick, "One")]);
+        assert_eq!(ran.summary.counts.probable, 0);
+    }
+
+    #[test]
+    fn without_the_audio_kind_a_file_is_read_for_its_hashes_and_no_copy_is_made() {
+        let stick = TestStick::of(&["One"]);
+        let node = TestNode::new(entity('b'));
+        let inbox = TestInbox::staging();
+        let mut selection = everything();
+        selection.kinds.audio = false;
+
+        let ran = run_on(&stick, &node, &inbox, &selection, &no_match, &never);
+
+        // read for its hashes, and no copy made: nothing would send it
+        assert_eq!(*inbox.fetches.borrow(), [pdb(&stick, "One")]);
+        assert!(inbox.discarded.borrow().is_empty());
+        assert!(inbox.deliveries.borrow().is_empty());
+        assert_eq!(ran.summary.counts.left_out.audio_off, 1);
+    }
+
+    /// A host over `stick` and `node` whose hash cache is `file`, and what it said.
+    fn host_with_cache<'a>(
+        stick: &'a TestStick,
+        node: &'a TestNode,
+        transport: Transport<'a>,
+        warn: &'a Warn<'a>,
+        file: &std::path::Path,
+    ) -> StickHost<'a> {
+        StickHost::new(
+            &node.library.backend,
+            &stick.files,
+            &stick.collection,
+            LABEL,
+            &no_match,
+            transport,
+            warn,
+            HashCache::load(Some(file.to_path_buf()), KeyScheme::path()),
+        )
+    }
+
+    #[test]
+    fn a_damaged_hash_cache_is_said_once_kept_aside_and_a_new_one_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("hashes.json");
+        std::fs::write(&file, b"not json").unwrap();
+        let stick = TestStick::of(&["One"]);
+        let node = TestNode::new(entity('b'));
+        node.has(stick.content("One"), entity('a'));
+        let inbox = TestInbox::staging();
+        let (fetch, deliver, discard) = inbox_ports(&inbox);
+        let ingest = ingest_on(&node);
+        let said = RefCell::new(Vec::new());
+        let warn = |line: &str| said.borrow_mut().push(line.to_string());
+        let transport = Transport {
+            fetch: &fetch,
+            deliver: &deliver,
+            discard: &discard,
+            ingest: &ingest,
+        };
+        let host = host_with_cache(&stick, &node, transport, &warn, &file);
+        host.fetch(&stick.track_ref("One"), Keep::Copy).unwrap();
+        host.keep_hashes();
+
+        let said = said.borrow();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("hashes.json.damaged"), "{said:?}");
+        assert_eq!(
+            std::fs::read(dir.path().join("hashes.json.damaged")).unwrap(),
+            b"not json"
+        );
+        let kept = HashCache::load(Some(file), KeyScheme::path());
+        assert_eq!(kept.problem(), None);
+        let one = scanned(&stick.files, &pdb(&stick, "One")).unwrap();
+        assert!(kept.get(&one).is_some(), "the new cache was kept");
+    }
+
+    #[test]
+    fn a_newer_versions_hash_cache_is_said_once_and_never_saved_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("hashes.json");
+        let newer = br#"{"version":99,"entries":{}}"#;
+        std::fs::write(&file, newer).unwrap();
+        let stick = TestStick::of(&["One"]);
+        let node = TestNode::new(entity('b'));
+        node.has(stick.content("One"), entity('a'));
+        let inbox = TestInbox::staging();
+        let (fetch, deliver, discard) = inbox_ports(&inbox);
+        let ingest = ingest_on(&node);
+        let said = RefCell::new(Vec::new());
+        let warn = |line: &str| said.borrow_mut().push(line.to_string());
+        let transport = Transport {
+            fetch: &fetch,
+            deliver: &deliver,
+            discard: &discard,
+            ingest: &ingest,
+        };
+        let host = host_with_cache(&stick, &node, transport, &warn, &file);
+        host.fetch(&stick.track_ref("One"), Keep::Copy).unwrap();
+        host.keep_hashes();
+        host.keep_hashes();
+
+        let said = said.borrow();
+        assert_eq!(said.len(), 1, "one word for one cause: {said:?}");
+        assert!(said[0].contains("version 99"), "{said:?}");
+        assert_eq!(std::fs::read(&file).unwrap(), newer);
     }
 }

@@ -4,6 +4,32 @@ All notable changes to MDMA are documented here.
 
 ---
 
+## [0.65.0] — 2026-12-15
+
+### Upgrade note
+
+0.64.0 was tagged but never published (its CI check failed), so 0.65.0 also brings everything listed under 0.64.0 below. Use "Update all" on the node so the library, gateway, console and the mdma-usb plugin are on 0.65.0 together. Update the CLI with `mdma self-update`.
+
+### Added
+
+- **"Check these too"** in the stick import review and `mdma rekordbox import --verify` read the probable tracks anyway.
+
+### Changed
+
+- **Faster rekordbox stick import.** A stick file is read at most once.
+  - Files the node has hashed before (same stick, path, size and date) aren't read again.
+  - A track whose metadata names exactly one library track, and whose size matches that track's audio in the same format, is treated as "probably the same": its facts are applied and the file isn't read (ADR-066).
+  - Everything else is copied once into a hidden staging folder in the inbox, checked there, then kept or deleted.
+  - The import card and the node's log show progress per phase with MB/s ("Checking 13 of 75 · 6.1 MB/s · 3 kept, 8 already in the library").
+
+### Fixed
+
+- A damaged hash cache is moved aside (`…/hash-cache.json.damaged`) and started anew instead of being lost silently. Cache saves are flushed to disk.
+- A full disk while checking no longer stalls an import; the file is checked on the stick instead.
+- CI measured mdma-usb's test coverage differently from run to run, which stopped 0.64.0. It is now the same every run.
+
+---
+
 ## [0.64.0] — 2026-12-15
 
 ### Upgrade note

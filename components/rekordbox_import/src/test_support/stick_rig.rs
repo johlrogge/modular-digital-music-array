@@ -20,7 +20,7 @@ use rekordbox_import_report::TrackRef;
 use stick_files::StickFiles;
 
 use super::FakeLibrary;
-use crate::host::{inbox_path, scanned};
+use crate::host::{inbox_path, scanned, Fetched, Staged};
 use crate::job::SendError;
 use crate::stick::read_stick_files;
 
@@ -110,6 +110,47 @@ impl TestStick {
         }
     }
 
+    /// The audio of the track `title` becomes `bytes`, a file with the extension `ext` (`mp3`,
+    /// `flac`): the file is written under a name of the same length (`One.aiff` becomes
+    /// `One.flac`, or `One_.mp3`), and the name in the stick's database is changed in place, so
+    /// the stick reads as rekordbox would have written it with that file. The database keeps the
+    /// AIFF's size: an import takes a file's size from the file, never from the database.
+    pub fn replace_audio(&mut self, title: &str, ext: &str, bytes: &[u8]) {
+        let old = self.track(title).audio_path.clone();
+        let suffix = if ext.len() == 4 {
+            format!(".{ext}")
+        } else {
+            format!("_.{ext}")
+        };
+        let new = format!("{}{suffix}", old.strip_suffix(".aiff").expect("an AIFF"));
+        assert_eq!(new.len(), old.len());
+        let root = self.root().to_path_buf();
+        std::fs::remove_file(root.join(old.trim_start_matches('/'))).unwrap();
+        std::fs::write(root.join(new.trim_start_matches('/')), bytes).unwrap();
+        let pdb = root.join(crate::stick::EXPORT_PDB);
+        let mut db = std::fs::read(&pdb).unwrap();
+        let utf16 =
+            |text: &str| -> Vec<u8> { text.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+        let mut patched = 0;
+        for (from, to) in [
+            (old.as_bytes().to_vec(), new.as_bytes().to_vec()),
+            (utf16(&old), utf16(&new)),
+        ] {
+            let mut at = 0;
+            while let Some(found) = db[at..].windows(from.len()).position(|w| w == from) {
+                let start = at + found;
+                db[start..start + from.len()].copy_from_slice(&to);
+                at = start + from.len();
+                patched += 1;
+            }
+        }
+        assert!(patched > 0, "{old} is not in the database");
+        std::fs::write(&pdb, db).unwrap();
+        self.files = StickFiles::open(&root).unwrap();
+        self.collection = read_stick_files(&self.files).unwrap();
+        assert_eq!(self.track(title).audio_path, new);
+    }
+
     /// Where the stick is (what a node mounts).
     pub fn root(&self) -> &Path {
         self.files.root()
@@ -149,6 +190,13 @@ impl TestStick {
 /// What a test does when the library is searched (on the library's thread, before it answers).
 type SearchHook = Arc<Mutex<Option<Box<dyn FnMut() + Send>>>>;
 
+/// The library tracks a search or `GetTrack` finds, by their hash.
+type Tracks = Arc<Mutex<HashMap<ContentHash, TrackInfo>>>;
+
+/// What a test does when the library is asked its status (on the library's thread, before it
+/// answers): the job asks while it waits for its conversions.
+type StatusHook = SearchHook;
+
 /// Content hashes the library knows, as the track each is.
 type Known = Arc<Mutex<HashMap<ContentHash, ContentHash>>>;
 /// By inbox path: the file's content, and the track its conversion becomes.
@@ -163,7 +211,10 @@ pub struct TestNode {
     pub known: Known,
     pub conversions: Arc<Mutex<Vec<InboxConversion>>>,
     pub converts: Converts,
+    /// What `GetTrack` answers for a track (its audio properties above all).
+    pub tracks: Tracks,
     searched: SearchHook,
+    statused: StatusHook,
 }
 
 impl TestNode {
@@ -172,10 +223,19 @@ impl TestNode {
         let known: Known = Arc::default();
         let conversions: Arc<Mutex<Vec<InboxConversion>>> = Arc::default();
         let converts: Converts = Arc::default();
+        let tracks: Tracks = Arc::default();
         let (known_by, list, becomes) = (known.clone(), conversions.clone(), converts.clone());
+        let by_hash = tracks.clone();
         let searched: SearchHook = Arc::default();
         let hook = searched.clone();
+        let statused: StatusHook = Arc::default();
+        let status_hook = statused.clone();
         library.answer(move |request| match request {
+            LibraryRequest::GetTrack { hash } => by_hash
+                .lock()
+                .unwrap()
+                .get(hash)
+                .map(|info| LibraryResponse::Track(Box::new(info.clone()))),
             LibraryRequest::KnownFiles { files } => {
                 let known = known_by.lock().unwrap();
                 Some(LibraryResponse::KnownFilesResult(
@@ -209,6 +269,9 @@ impl TestNode {
                 }))
             }
             LibraryRequest::GetStatus => {
+                if let Some(hook) = status_hook.lock().unwrap().as_mut() {
+                    hook();
+                }
                 let mut list = list.lock().unwrap();
                 let said = list.clone();
                 // what is queued now is done the next time, and known since
@@ -247,13 +310,39 @@ impl TestNode {
             known,
             conversions,
             converts,
+            tracks,
             searched,
+            statused,
         }
+    }
+
+    /// The library has the track `entity`, whose file weighs what the file of `title` on the
+    /// stick does were it the same audio: what makes a stick file probably it.
+    pub fn weighs_as(&self, stick: &TestStick, title: &str, entity: ContentHash) {
+        let file = scanned(&stick.files, &stick.track(title).audio_path).unwrap();
+        self.track_of_size(entity, file.size);
+    }
+
+    /// The library has the track `entity` as an AIFF of `bytes` would hold it: 44.1 kHz 16-bit
+    /// stereo, as long as those bytes play.
+    pub fn track_of_size(&self, entity: ContentHash, bytes: u64) {
+        use library_ipc_client::{BitDepth, Channels, DurationMs, SampleRate};
+        let mut info = TrackInfo::new(entity.clone());
+        info.audio.sample_rate = Some(SampleRate::new(44_100));
+        info.audio.bit_depth = Some(BitDepth::new(16));
+        info.audio.channels = Some(Channels::new(2));
+        info.audio.duration_ms = Some(DurationMs::new(bytes * 1000 / (44_100 * 4)));
+        self.tracks.lock().unwrap().insert(entity, info);
     }
 
     /// Call `hook` whenever the library is searched, before it answers.
     pub fn on_search(&self, hook: impl FnMut() + Send + 'static) {
         *self.searched.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    /// Call `hook` whenever the library is asked its status, before it answers.
+    pub fn on_status(&self, hook: impl FnMut() + Send + 'static) {
+        *self.statused.lock().unwrap() = Some(Box::new(hook));
     }
 
     /// Once converted, the file of `title` is the track `entity`.
@@ -295,23 +384,65 @@ impl TestNode {
 }
 
 /// An inbox: every delivery is kept by its inbox path; `refuse` answers the deliveries of a
-/// path with those errors first.
+/// path with those errors first. Every fetch hashes the stick file where it is (as the CLI
+/// does); one that `stages` leaves a copy too, as the node does, named by the file's pdb path,
+/// and the copies put in place and let go are kept.
 #[derive(Default)]
 pub struct TestInbox {
     pub deliveries: RefCell<Vec<String>>,
     pub refuse: RefCell<HashMap<String, VecDeque<SendError>>>,
+    /// The files fetched (read), by pdb path, in order; and what a fetch of one answers first.
+    pub fetches: RefCell<Vec<String>>,
+    pub refuse_fetch: RefCell<HashMap<String, VecDeque<SendError>>>,
+    pub stages: bool,
+    /// Staged copies put in place by a delivery, and let go, by pdb path.
+    pub placed: RefCell<Vec<String>>,
+    /// Whether each delivery was handed a staged copy, in order.
+    pub with_copy: RefCell<Vec<bool>>,
+    pub discarded: RefCell<Vec<String>>,
 }
 
 impl TestInbox {
+    /// An inbox whose fetches leave a copy, as the node's do.
+    pub fn staging() -> Self {
+        Self {
+            stages: true,
+            ..Self::default()
+        }
+    }
+
+    /// The fetch port of a transport over this inbox: a copy is left only when one is kept and
+    /// the inbox stages.
+    pub fn fetch(&self, file: &ScanFile, keep: crate::job::Keep) -> Result<Fetched, SendError> {
+        self.fetches.borrow_mut().push(file.name.clone());
+        if let Some(error) = self
+            .refuse_fetch
+            .borrow_mut()
+            .get_mut(&file.name)
+            .and_then(VecDeque::pop_front)
+        {
+            return Err(error);
+        }
+        let hashes = hash_file(file)
+            .map_err(|e| SendError::Failed(crate::host::read_failure(e.kind(), &e.to_string())))?;
+        Ok(Fetched {
+            hashes,
+            staged: (self.stages && keep == crate::job::Keep::Copy)
+                .then(|| Staged(file.name.clone().into())),
+        })
+    }
+
     /// The deliver port of a transport over this inbox.
     pub fn deliver(
         &self,
         _: &ScanFile,
         _: &ContentHash,
         inbox: &InboxPath,
+        staged: Option<&Staged>,
     ) -> Result<InboxPath, SendError> {
         let path = inbox.as_str().to_string();
         self.deliveries.borrow_mut().push(path);
+        self.with_copy.borrow_mut().push(staged.is_some());
         if let Some(error) = self
             .refuse
             .borrow_mut()
@@ -320,6 +451,18 @@ impl TestInbox {
         {
             return Err(error);
         }
+        if let Some(staged) = staged {
+            self.placed
+                .borrow_mut()
+                .push(staged.0.to_string_lossy().into_owned());
+        }
         Ok(inbox.clone())
+    }
+
+    /// The discard port of a transport over this inbox.
+    pub fn discard(&self, staged: &Staged) {
+        self.discarded
+            .borrow_mut()
+            .push(staged.0.to_string_lossy().into_owned());
     }
 }

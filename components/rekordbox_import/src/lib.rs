@@ -31,6 +31,7 @@ mod precision;
 mod report;
 mod selection;
 pub mod stick;
+pub mod tag_size;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 pub mod words;

@@ -140,7 +140,8 @@ Deno.test("page: review reads the first page of playlists, with replaces and cou
   same(texts.includes("replaces"), true);
   same(texts.includes("1–2 of 120"), true);
   const kinds = buttonsOf(root).filter((b) => b.attrs.role === "checkbox").map((b) => [b.attrs.text, b.attrs["aria-checked"]]);
-  same(kinds, [["Playlists", "true"], ["Cues", "true"], ["Energy", "true"], ["Metadata", "true"], ["Audio", "true"]]);
+  // and the probable tracks are skipped unread unless the person ticks Check these too
+  same(kinds, [["Playlists", "true"], ["Cues", "true"], ["Energy", "true"], ["Metadata", "true"], ["Audio", "true"], ["Check these too", "false"]]);
   cleanup();
 });
 
@@ -207,6 +208,25 @@ Deno.test("page: a track row shows its file and an Import checkbox; unticked, it
   same(textsOf(root).includes(UPDATE_TO_EXCLUDE), false);
   same(labels(root), ["Cancel import", "Eject"]);
   cleanup();
+});
+
+Deno.test("page: Check these too is off, ticked it is sent as verify_probable; an older node is not offered it", async () => {
+  const { host, root, cleanup } = await reviewing();
+  same(byLabel(root, "Check these too").attrs["aria-checked"], "false");
+  click(root, "Check these too");
+  same(byLabel(root, "Check these too").attrs["aria-checked"], "true");
+  press(root, "Start import");
+  await tick();
+  same(asked(host).filter((r) => r.op === "StartRekordbox").map((r) => r.selection.verify_probable), [true]);
+  cleanup();
+
+  const { takes_verify: _, ...older } = rekordboxPlanned().rekordbox;
+  const before = await reviewing(stickNode({ status: rekordboxPlanned({ rekordbox: older }) }));
+  same(byLabel(before.root, "Check these too"), undefined);
+  press(before.root, "Start import");
+  await tick();
+  same(asked(before.host).filter((r) => r.op === "StartRekordbox").map((r) => "verify_probable" in r.selection), [false]);
+  before.cleanup();
 });
 
 Deno.test("page: a node that does not say it leaves tracks out offers no Import ticks and says to update it", async () => {
@@ -364,7 +384,7 @@ Deno.test("page: the choices are radio groups and checkboxes, each kind describe
   same(buttonsOf(root).filter((b) => b.attrs.role === "radio").map((b) => [b.attrs.text, b.attrs["aria-checked"]]), [["All playlists", "true"], ["Only the ones I choose", "false"], ["All", "true"], ["None", "false"]]);
   const ids = new Set(nodes.map((n) => n.attrs?.id).filter(Boolean));
   const described = buttonsOf(root).filter((b) => b.attrs["aria-describedby"]);
-  same(described.length, 5);
+  same(described.length, 6); // the five kinds and Check these too
   same(described.every((b) => ids.has(b.attrs["aria-describedby"])), true);
   // a section's JSON (with its colons) is encoded, so focusTarget's split at the last ":" holds
   const bucket = byLabel(root, "Show Same file").attrs["data-k"];

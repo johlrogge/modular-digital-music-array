@@ -1,6 +1,6 @@
 [package]
 name = "library-projection"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 authors = ["MDMA Development Team"]
 repository = "https://github.com/your-org/mdma"

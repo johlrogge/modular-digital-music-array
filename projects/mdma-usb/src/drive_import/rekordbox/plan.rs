@@ -203,6 +203,8 @@ impl StickPlan {
             unlisted_audio: unlisted.len(),
             // the job leaves out what `Selection::exclude` names
             takes_exclude: true,
+            // the job skips probable tracks unread and checks them when asked
+            takes_verify: true,
         };
         Self {
             tracks,

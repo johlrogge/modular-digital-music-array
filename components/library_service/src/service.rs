@@ -9678,6 +9678,36 @@ mod tests {
     // Inbox scanner tests
     // =========================================================================
 
+    /// A stick import stages its copies in the hidden `.rekordbox-staging/` folder of the
+    /// inbox until it knows whether the library lacks them (ADR-057 amendment 2026-12-15):
+    /// nothing under a hidden folder is in the queue, so a staged copy is never ingested.
+    #[test]
+    fn inbox_scanner_ignores_a_stick_imports_staging_folder() {
+        let music_dir = tempfile::tempdir().unwrap();
+        let inbox_dir = music_dir.path().join("inbox");
+        let staged = inbox_dir.join(".rekordbox-staging/STICK/Contents/Artist/a.aiff");
+        std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
+        std::fs::write(&staged, b"staged copy").unwrap();
+        std::fs::write(inbox_dir.join("track.mp3"), b"fake mp3").unwrap();
+
+        let metadata_dir = tempfile::tempdir().unwrap();
+        let (acid_handle, addrs) = spawn_acid_server();
+        let service = LibraryService::new_with_events(
+            music_dir.path().to_path_buf(),
+            metadata_dir.path().to_path_buf(),
+            &addrs.facts,
+            &addrs.events,
+            test_version(),
+        )
+        .unwrap();
+        let _acid = acid_handle;
+
+        assert_eq!(
+            service.get_inbox_queue_internal(),
+            vec![inbox_dir.join("track.mp3")]
+        );
+    }
+
     /// AppleDouble sidecar files (._<name>) created by macOS Finder/SMB must be
     /// excluded from the inbox queue so the ingest pipeline never tries to parse
     /// them as audio.

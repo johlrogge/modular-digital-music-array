@@ -48,7 +48,7 @@ use std::collections::BTreeSet;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Instant;
 use usb_protocol::{
     DeviceEntry, DeviceRef, FileFailure, ImportPhase, ImportPlan, ImportProgress, ImportRefusal,
@@ -200,6 +200,34 @@ struct Core<H: Hardware> {
     /// How much room the inbox's volume has (`statvfs`; a test says).
     free_space: storage_primitives::fs::FreeSpace,
     state: Mutex<State<H>>,
+    /// Told each time the state was let go of: what [`Core::wait_until`] waits on.
+    changed: Condvar,
+}
+
+/// The state, locked; letting go of it tells whoever waits for it to change.
+struct StateGuard<'a, H: Hardware> {
+    state: MutexGuard<'a, State<H>>,
+    changed: &'a Condvar,
+}
+
+impl<H: Hardware> std::ops::Deref for StateGuard<'_, H> {
+    type Target = State<H>;
+
+    fn deref(&self) -> &State<H> {
+        &self.state
+    }
+}
+
+impl<H: Hardware> std::ops::DerefMut for StateGuard<'_, H> {
+    fn deref_mut(&mut self) -> &mut State<H> {
+        &mut self.state
+    }
+}
+
+impl<H: Hardware> Drop for StateGuard<'_, H> {
+    fn drop(&mut self) {
+        self.changed.notify_all();
+    }
 }
 
 /// Answers `ImportRequest`s: plans and imports the music of a drive. A clone is the same importer
@@ -330,8 +358,9 @@ fn gave_up<H: Hardware>(state: &mut State<H>) {
     state.lines = vec!["cancelled: the plan was given up, nothing was imported".to_string()];
 }
 
-fn rate(bytes: u64, since: Instant) -> u64 {
-    let seconds = since.elapsed().as_secs_f64();
+/// Bytes per second, `bytes` in `elapsed`; 0 until half a second has passed (too little to say).
+fn rate(bytes: u64, elapsed: std::time::Duration) -> u64 {
+    let seconds = elapsed.as_secs_f64();
     if seconds >= 0.5 {
         (bytes as f64 / seconds) as u64
     } else {
@@ -371,6 +400,7 @@ impl<H: Hardware + 'static> DriveImporter<H> {
                     drive: DriveHold::Held,
                     lines: Vec::new(),
                 }),
+                changed: Condvar::new(),
             }),
         }
     }
@@ -447,8 +477,11 @@ impl<H: Hardware + 'static> DriveImporter<H> {
 }
 
 impl<H: Hardware + 'static> Core<H> {
-    fn state(&self) -> MutexGuard<'_, State<H>> {
-        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    fn state(&self) -> StateGuard<'_, H> {
+        StateGuard {
+            state: self.state.lock().unwrap_or_else(|p| p.into_inner()),
+            changed: &self.changed,
+        }
     }
 
     fn update(&self, change: impl FnOnce(&mut UsbImportStatus)) {
@@ -764,6 +797,9 @@ impl<H: Hardware + 'static> Core<H> {
         // What a copy that does not match its hash evicts from the cache again (see `run_copy`).
         let evict = cache_file.clone().map(|file| (file, keys.clone()));
         let mut cache = HashCache::load(cache_file, keys);
+        if let Some(problem) = cache.problem() {
+            tracing::warn!("drive import: {problem}");
+        }
         let started = Instant::now();
         let hashed = hash_all(
             scan.files.clone(),
@@ -803,7 +839,7 @@ impl<H: Hardware + 'static> Core<H> {
             s.progress.files_total = progress.files_total;
             s.progress.bytes_done = progress.bytes_done;
             s.progress.bytes_total = progress.bytes_total;
-            s.progress.bytes_per_sec = rate(progress.bytes_read, started);
+            s.progress.bytes_per_sec = rate(progress.bytes_read, started.elapsed());
             s.progress.cache_hits = progress.cache_hits;
         });
     }
@@ -1066,7 +1102,7 @@ impl<H: Hardware + 'static> Core<H> {
             |bytes| {
                 self.update(|s| {
                     s.progress.bytes_done += bytes;
-                    s.progress.bytes_per_sec = rate(s.progress.bytes_done, started);
+                    s.progress.bytes_per_sec = rate(s.progress.bytes_done, started.elapsed());
                 })
             },
         )
@@ -1126,16 +1162,12 @@ impl<H: Hardware + 'static> Core<H> {
 
     /// Wait up to `timeout` for `done` to hold of the state; whether it did.
     fn wait_until(&self, timeout: std::time::Duration, done: impl Fn(&State<H>) -> bool) -> bool {
-        let deadline = Instant::now() + timeout;
-        loop {
-            if done(&self.state()) {
-                return true;
-            }
-            if Instant::now() >= deadline {
-                return false;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, timeout, |state| !done(state))
+            .unwrap_or_else(|p| p.into_inner());
+        done(&state)
     }
 
     // ---- cancel -------------------------------------------------------------------------------

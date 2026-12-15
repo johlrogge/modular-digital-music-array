@@ -23,6 +23,8 @@ import { count, isObject } from "./wire.js";
  * @property {Kinds} kinds
  * @property {number[]} exclude tracks left out, by rekordbox id, in the order they were unticked (kept
  *   across pages; a new plan starts a new draft, so nothing is remembered from one plan to the next)
+ * @property {boolean} verifyProbable read the tracks that are probably in the library too, instead of
+ *   skipping them unread (off unless the person asks)
  */
 
 /** @param {number} n @param {string} one @param {string} [many] */
@@ -30,6 +32,11 @@ export const plural = (n, one, many = one + "s") => `${n} ${n === 1 ? one : many
 
 /** What a track row says where the node cannot leave tracks out. */
 export const UPDATE_TO_EXCLUDE = "Update the node to leave tracks out.";
+
+/** What the "check these too" choice is called, and what it does. */
+export const CHECK_PROBABLE = "Check these too";
+export const CHECK_PROBABLE_WHAT =
+  "A track whose name matches one library track and whose file is the size that track's audio would be is skipped without reading it. Tick to copy and compare those too: slower, and sure.";
 
 /** The rows a page asks for. */
 export const PAGE_SIZE = 50;
@@ -91,6 +98,7 @@ export const changeLabel = (kind) => CHANGE_LABELS[kind] ?? kind.replace(/_/g, "
  * @property {number} bytes their bytes
  * @property {number} unlistedAudio audio files the pdb does not list
  * @property {boolean} takesExclude the node leaves single tracks out (an older node does not say so)
+ * @property {boolean} takesVerify the node skips probable tracks unread and checks them when asked (an older node does not say so)
  */
 
 /** @param {unknown} raw a `RekordboxPlanSummary` @returns {Summary | null} */
@@ -117,6 +125,7 @@ export function readSummary(raw) {
     bytes: count(raw.bytes_not_in_library),
     unlistedAudio: count(raw.unlisted_audio),
     takesExclude: raw.takes_exclude === true,
+    takesVerify: raw.takes_verify === true,
   };
 }
 
@@ -276,7 +285,10 @@ const without = (list, id) => list.filter((x) => !sameId(x, id));
  * (audio on only when the stick has tracks the library lacks).
  * @param {number} planId @param {Summary} s @returns {Draft}
  */
-export const initialDraft = (planId, s) => ({ planId, mode: "all", first: [], chosen: [], orphaned: "all", kinds: { ...s.defaultKinds }, exclude: [] });
+export const initialDraft = (planId, s) => ({ planId, mode: "all", first: [], chosen: [], orphaned: "all", kinds: { ...s.defaultKinds }, exclude: [], verifyProbable: false });
+
+/** Check the probable tracks too, or skip them unread. @param {Draft} d @param {boolean} on @returns {Draft} */
+export const setVerifyProbable = (d, on) => ({ ...d, verifyProbable: on });
 
 /** Whether the track is left out under the draft. @param {Draft} d @param {number} id a rekordbox id */
 export const isExcluded = (d, id) => d.exclude.includes(id);
@@ -313,10 +325,11 @@ export const isChosen = (d, id) => d.mode === "all" || holds(d.chosen, id);
 
 /**
  * The `Selection` of `StartRekordbox`: `{ all: { first } }` or `{ only: ids }` (first ones first,
- * then the rest in the order they were chosen), the orphaned tracks, the kinds, and the tracks left
- * out (`exclude`, sent only when there are some, as the node writes it).
+ * then the rest in the order they were chosen), the orphaned tracks, the kinds, the tracks left
+ * out (`exclude`, sent only when there are some, as the node writes it), and whether the probable
+ * tracks are checked too (`verify_probable`, sent only when they are).
  * @param {Draft} d
- * @returns {{ playlists: any, orphaned: "all" | "none", kinds: Kinds, exclude?: number[] }}
+ * @returns {{ playlists: any, orphaned: "all" | "none", kinds: Kinds, exclude?: number[], verify_probable?: true }}
  */
 export function buildSelection(d) {
   const only = [...d.first.filter((id) => holds(d.chosen, id)), ...d.chosen.filter((id) => !holds(d.first, id))];
@@ -325,6 +338,7 @@ export function buildSelection(d) {
     orphaned: d.orphaned,
     kinds: { ...d.kinds },
     ...(d.exclude.length ? { exclude: [...d.exclude] } : {}),
+    ...(d.verifyProbable ? { verify_probable: /** @type {true} */ (true) } : {}),
   };
 }
 
@@ -341,7 +355,8 @@ export function draftLine(d, s) {
   const orphans = s.orphaned ? (d.orphaned === "all" ? `; ${plural(s.orphaned, "track")} in no playlist` : "; not the tracks in no playlist") : "";
   const kinds = KINDS.filter(([k]) => d.kinds[k]).map(([, label]) => label.toLowerCase());
   const excluded = d.exclude.length ? `; ${d.exclude.length} excluded` : "";
-  return `${lists}${first}${orphans}${excluded}. BPM, key and grid` + (kinds.length ? `, ${kinds.join(", ")}` : "") + ".";
+  const checked = d.verifyProbable ? "; tracks probably in the library checked too" : "";
+  return `${lists}${first}${orphans}${excluded}${checked}. BPM, key and grid` + (kinds.length ? `, ${kinds.join(", ")}` : "") + ".";
 }
 
 // ---- refusals ---------------------------------------------------------------------------------------

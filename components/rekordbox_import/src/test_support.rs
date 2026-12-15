@@ -531,6 +531,10 @@ pub fn run_stick(
         };
         Ok(Identified::Judged { bucket, bytes: 1 })
     };
+    // (identify judges every file: nothing is left to read)
+    let mut fetch = |_: &TrackRef, _: job::Keep| -> Result<Identified, SendError> {
+        unreachable!("identify judges every file in memory")
+    };
     let mut send = |_: &TrackRef, _: &library_scan::Hashes| {
         Err(SendError::Failed(Failure::Broken(MissingReason::Refused(
             "nothing is sent in memory".into(),
@@ -569,6 +573,7 @@ pub fn run_stick(
         },
         Ports {
             identify: &mut identify,
+            fetch: &mut fetch,
             send: &mut send,
             status: &mut status,
             apply: &mut apply,

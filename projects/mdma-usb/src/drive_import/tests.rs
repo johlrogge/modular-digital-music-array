@@ -1009,7 +1009,10 @@ fn once_a_cancelled_plan_says_so_nothing_of_it_holds_the_drive_any_more() {
     // A watcher: the moment `Cancelled` can be seen, the drive must be free to eject.
     let watcher = {
         let (importer, mounts) = (Arc::clone(&rig.importer), Arc::clone(&rig.mounts));
+        // yields before it looks, so every run goes through the same lines however soon the
+        // cancel shows
         std::thread::spawn(move || loop {
+            std::thread::yield_now();
             let seen = matches!(
                 importer.handle(ImportRequest::Status),
                 ImportResponse::Status { status: Some(s), .. } if s.phase == ImportPhase::Cancelled
@@ -1017,7 +1020,6 @@ fn once_a_cancelled_plan_says_so_nothing_of_it_holds_the_drive_any_more() {
             if seen {
                 return mounts.eject(&sda1(), None).map(|_| ());
             }
-            std::thread::yield_now();
         })
     };
     rig.plan();
