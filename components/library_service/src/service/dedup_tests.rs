@@ -9,7 +9,7 @@ use super::tests::{
 use super::*;
 use crate::ipc::{
     ArchiveEmptyReport, ArchiveListing, ConfirmationReason, DedupApplyReport, DedupDisposition,
-    DedupGroup, IdentityBackfillStatus,
+    DedupGroup, IdentityBackfillStatus, MergeRefusal,
 };
 use chrono::{DateTime, TimeZone, Utc};
 use library_projection::dedup::{build_group, ScanTrack};
@@ -2065,6 +2065,205 @@ fn a_confirmed_merge_needs_at_least_one_distinct_loser() {
         });
         assert!(matches!(resp, LibraryResponse::Error(_)), "{resp:?}");
     }
+}
+
+fn merge_request(
+    service: &LibraryService,
+    winner: &ContentHash,
+    losers: &[ContentHash],
+) -> LibraryResponse {
+    service.handle_request(LibraryRequest::DedupMerge {
+        winner: winner.clone(),
+        losers: losers.to_vec(),
+    })
+}
+
+fn refusal(resp: LibraryResponse) -> MergeRefusal {
+    match resp {
+        LibraryResponse::Error(ProtocolError::MergeRefused(r)) => r,
+        other => panic!("expected a typed merge refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_confirmed_merge_without_losers_is_refused_as_no_losers() {
+    let (service, _d, _acid) = make_empty_service();
+    let a = seed(&service, "aaaa1", base(1, Some("p1"), 1));
+    seed(&service, "bbbb1", base(1, Some("p1"), 2));
+    assert_eq!(
+        refusal(merge_request(&service, &a, &[])),
+        MergeRefusal::NoLosers
+    );
+}
+
+#[test]
+fn a_confirmed_merge_of_a_copy_into_itself_is_refused_as_into_itself() {
+    let (service, _d, _acid) = make_empty_service();
+    let a = seed(&service, "aaaa1", base(1, Some("p1"), 1));
+    let b = seed(&service, "bbbb1", base(1, Some("p1"), 2));
+    assert_eq!(
+        refusal(merge_request(&service, &a, &[b.clone(), a.clone()])),
+        MergeRefusal::IntoItself {
+            hash: a.as_str().to_owned()
+        }
+    );
+    assert!(service.get_track(&b).is_ok(), "nothing was merged");
+}
+
+#[test]
+fn a_confirmed_merge_into_a_track_without_duplicates_is_refused_as_no_duplicates() {
+    let (service, _d, _acid) = make_empty_service();
+    let a = seed(&service, "aaaa1", base(1, Some("p1"), 1));
+    let b = seed(&service, "bbbb1", base(2, Some("p1"), 2));
+    assert_eq!(
+        refusal(merge_request(&service, &b, std::slice::from_ref(&a))),
+        MergeRefusal::NoDuplicates {
+            hash: b.as_str().to_owned()
+        }
+    );
+    assert!(service.get_track(&a).is_ok());
+}
+
+#[test]
+fn a_confirmed_merge_of_a_track_from_another_group_is_refused_as_not_a_duplicate() {
+    let (service, _d, _acid) = make_empty_service();
+    let a = seed_with_blob(&service, "aaaa1", base(1, Some("p1"), 1));
+    let b = seed(&service, "bbbb1", base(1, Some("p1"), 2));
+    let c = seed(&service, "cccc1", base(2, Some("p2"), 1));
+    seed(&service, "dddd1", base(2, Some("p2"), 2));
+    assert_eq!(
+        refusal(merge_request(&service, &b, &[a.clone(), c.clone()])),
+        MergeRefusal::NotADuplicate {
+            loser: c.as_str().to_owned(),
+            winner: b.as_str().to_owned()
+        }
+    );
+    // Checked before anything is written: not even the loser that fits was merged.
+    assert!(service.get_track(&a).is_ok());
+    assert!(blob_file(&service, &a).exists());
+}
+
+#[test]
+fn a_confirmed_merge_into_a_purged_copy_is_refused_as_track_purged() {
+    let (service, _d, _acid) = make_empty_service();
+    let a = seed(&service, "aaaa1", base(1, Some("p1"), 1));
+    let b = seed(&service, "bbbb1", base(1, Some("p1"), 2));
+    let purged = MusicValue::Purged {
+        timestamp: Utc::now(),
+    };
+    service
+        .write_and_project(&b, &[(purged, service_source())])
+        .unwrap();
+    let resp = merge_request(&service, &b, std::slice::from_ref(&a));
+    assert!(
+        matches!(
+            resp,
+            LibraryResponse::Error(ProtocolError::TrackPurged { .. })
+        ),
+        "{resp:?}"
+    );
+    assert!(service.get_track(&a).is_ok());
+}
+
+/// The newer-kind check covers every loser before anything is written: a refusal over the
+/// second loser leaves the first untouched.
+#[test]
+fn a_newer_library_kind_on_the_second_loser_leaves_the_first_untouched() {
+    let (service, _d, _acid) = make_empty_service();
+    let first = seed_with_blob(&service, "aaaa1", base(1, Some("p1"), 1));
+    let second = seed_with_blob(&service, "bbbb1", base(1, Some("p1"), 2));
+    let keep = seed(&service, "cccc1", base(1, Some("p1"), 3));
+    write_unknown(&service, &second, "FileTag", serde_json::json!({"k": 1}));
+    let before = service.acid_client.read_entity(first.as_str()).unwrap();
+
+    let resp = merge_request(&service, &keep, &[first.clone(), second.clone()]);
+
+    assert!(
+        matches!(
+            &resp,
+            LibraryResponse::Error(ProtocolError::FactKindTooNew { hash, .. })
+                if *hash == second.to_string()
+        ),
+        "{resp:?}"
+    );
+    assert_eq!(
+        service.acid_client.read_entity(first.as_str()).unwrap(),
+        before
+    );
+    assert!(service.get_track(&first).is_ok());
+    assert!(blob_file(&service, &first).exists());
+}
+
+/// What the console's confirm says: the other copy's file goes to the archive; its plays, marks
+/// and playlist entries follow the copy kept.
+#[test]
+fn a_confirmed_merge_carries_plays_marks_and_playlist_entries_and_archives_the_file() {
+    let (service, metadata, _acid) = make_service_with_playlists_dir();
+    // The loser is the scan's winner (newer): the person keeps the older copy.
+    let keep = seed_with_blob(
+        &service,
+        "keep1",
+        [base(1, Some("p1"), 1), vec![src(album("Old Album"))]].concat(),
+    );
+    // Written later: its album is the most recently set value.
+    let loser = seed_with_blob(
+        &service,
+        "lose1",
+        [
+            base(1, Some("p2"), 2),
+            vec![liked(3), src(album("New Album"))],
+        ]
+        .concat(),
+    );
+    let play = || {
+        vec![
+            src(MusicValue::TrackStarted(StartReason::OnRequest)),
+            src(MusicValue::TrackStopped(StopReason::OnSkip)),
+        ]
+    };
+    // One write per play, as a player records them.
+    write(&service, &loser, play());
+    write(&service, &loser, play());
+    write(&service, &keep, play());
+    let plist = metadata.path().join("playlists").join("set.plist");
+    std::fs::write(&plist, format!("{}  Artist - Song\n", loser.as_str())).unwrap();
+    let blob = blob_file(&service, &loser);
+
+    let LibraryResponse::DedupMerged(report) =
+        merge_request(&service, &keep, std::slice::from_ref(&loser))
+    else {
+        panic!("expected DedupMerged");
+    };
+
+    assert_eq!((report.merged, report.blobs_archived), (1, 1), "{report:?}");
+    assert!(gone(&service, &loser));
+    // plays: the kept copy's history includes the loser's, through `Replaces`
+    let plays = {
+        let tracks = service.tracks.lock().unwrap();
+        let lineage = service.lineage.lock().unwrap();
+        let track = tracks.iter().find(|t| t.content_hash == keep).unwrap();
+        lineage.resolved(&tracks).history(track).count()
+    };
+    assert_eq!(plays, 3, "1 play of the kept copy + 2 of the merged one");
+    // marks: united
+    assert_eq!(
+        marked_hashes(&service, Mark::Default),
+        vec![keep.to_string()]
+    );
+    // details: the most recently set value wins, whichever copy held it
+    assert_eq!(
+        service.get_track(&keep).unwrap().album.as_deref(),
+        Some("New Album")
+    );
+    // playlist entries: repointed
+    assert_eq!(
+        std::fs::read_to_string(&plist).unwrap(),
+        format!("{}  Artist - Song\n", keep.as_str())
+    );
+    // the file: in the archive, not deleted
+    assert!(!blob.exists());
+    assert!(archived(&service, &blob).exists());
+    assert_eq!(archive_listing(&service).entries.len(), 1);
 }
 
 // ---------------------------------------------------------------------------

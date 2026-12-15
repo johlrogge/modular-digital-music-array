@@ -1,0 +1,103 @@
+{
+  "request": {
+    "type": "DedupMerge",
+    "winner": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "losers": [
+      "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+    ]
+  },
+  "merged": {
+    "type": "DedupMerged",
+    "data": {
+      "merged": 1,
+      "blobs_archived": 1,
+      "errors": [],
+      "finished": 0
+    }
+  },
+  "failed": {
+    "type": "DedupMerged",
+    "data": {
+      "merged": 0,
+      "blobs_archived": 0,
+      "errors": [
+        "sha256:2222222222222222222222222222222222222222222222222222222222222222 into sha256:1111111111111111111111111111111111111111111111111111111111111111: Failed to read sha256:2222222222222222222222222222222222222222222222222222222222222222 from ACID: connection refused"
+      ],
+      "finished": 0
+    }
+  },
+  "applied": {
+    "type": "DedupScan",
+    "data": {
+      "groups": [],
+      "applied": {
+        "merged": 2,
+        "blobs_archived": 2,
+        "errors": [],
+        "finished": 1
+      },
+      "unfinished": []
+    }
+  },
+  "refused": [
+    {
+      "type": "Error",
+      "data": {
+        "Internal": {
+          "message": "nothing to merge: no copy besides the one to keep was given",
+          "merge_refusal": {
+            "kind": "no_losers"
+          }
+        }
+      }
+    },
+    {
+      "type": "Error",
+      "data": {
+        "Internal": {
+          "message": "sha256:1111111111111111111111111111111111111111111111111111111111111111 cannot be merged into itself",
+          "merge_refusal": {
+            "kind": "into_itself",
+            "hash": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          }
+        }
+      }
+    },
+    {
+      "type": "Error",
+      "data": {
+        "Internal": {
+          "message": "sha256:1111111111111111111111111111111111111111111111111111111111111111 has no duplicates",
+          "merge_refusal": {
+            "kind": "no_duplicates",
+            "hash": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          }
+        }
+      }
+    },
+    {
+      "type": "Error",
+      "data": {
+        "Internal": {
+          "message": "sha256:3333333333333333333333333333333333333333333333333333333333333333 is not a duplicate of sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          "merge_refusal": {
+            "kind": "not_a_duplicate",
+            "loser": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+            "winner": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          }
+        }
+      }
+    },
+    {
+      "type": "Error",
+      "data": {
+        "Internal": {
+          "message": "the copies come from different masters",
+          "merge_refusal": {
+            "kind": "different_masters"
+          }
+        }
+      }
+    }
+  ]
+}

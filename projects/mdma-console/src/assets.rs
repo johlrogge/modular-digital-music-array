@@ -401,8 +401,10 @@ mod tests {
     // (2026-12-01, "double the JS budget") to make room for the recordings and devices views. Raised
     // 184 to 185 KiB (measured 188642 B) for mute on the node (ADR-064 S1) on top of listen-along.
     // Raised 185 to 189 KiB (measured 192597 B) for Library > Manage > Find duplicates (ADR-013:
-    // duplicatesLogic.js + manage.js).
-    const JS_BUDGET_GZ: usize = 189 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
+    // duplicatesLogic.js + manage.js). Raised 189 to 192 KiB (measured 196014 B) for merging
+    // duplicates from that page (ADR-013 amendment 2026-12-15: choosing the copy to keep, the
+    // confirm, the result and refusal wording, "Merge all" waiting on another chosen copy).
+    const JS_BUDGET_GZ: usize = 192 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
 
     fn header_of(res: &Response, name: header::HeaderName) -> &str {
         res.headers()

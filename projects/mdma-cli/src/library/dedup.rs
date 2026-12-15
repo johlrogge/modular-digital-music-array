@@ -141,6 +141,24 @@ fn format_dedup_applied(r: &DedupApplyReport) -> String {
     out
 }
 
+/// A refused merge in words: the library's statement of a typed refusal with what to do next
+/// (`dedup` is the command that lists the groups); any other failure as the library states it.
+fn merge_error(err: library_ipc_client::ClientError, dedup: &str) -> color_eyre::Report {
+    use library_ipc_client::{ClientError, MergeRefusal, ProtocolError};
+    let ClientError::Protocol(ProtocolError::MergeRefused(refusal)) = &err else {
+        return crate::output::library_error(err);
+    };
+    let hint = match refusal {
+        MergeRefusal::NoLosers | MergeRefusal::IntoItself { .. } => {
+            "name the copy to keep once, then the copies to merge into it".to_owned()
+        }
+        MergeRefusal::NoDuplicates { .. }
+        | MergeRefusal::NotADuplicate { .. }
+        | MergeRefusal::Other { .. } => format!("see '{dedup}' for the groups as they are now"),
+    };
+    display_error(format!("{refusal}; {hint}"))
+}
+
 /// The group that has a member starting with `partial` (a git-style hash prefix):
 /// `Ok(None)` when no group does, an error when more than one group does.
 fn find_dedup_group<'a>(
@@ -356,9 +374,10 @@ pub(crate) fn merge(args: MergeArgs, ctx: &Ctx) -> hicli::Outcome<Success> {
         }
     }
 
+    let dedup = ctx.command("library dedup");
     let report = library
         .dedup_merge(&winner, &losers)
-        .map_err(display_error)?;
+        .map_err(|e| merge_error(e, &dedup))?;
     println!("{}", format_dedup_applied(&report));
     Ok(success_unless(!report.errors.is_empty()))
 }
@@ -377,6 +396,37 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use crate::test_support::run_arg;
+
+    #[test]
+    fn a_refused_merge_is_the_library_s_statement_with_what_to_do() {
+        use library_ipc_client::{ClientError, MergeRefusal, ProtocolError};
+        let said = |r: MergeRefusal| {
+            merge_error(ClientError::Protocol(r.into()), "mdma library dedup").to_string()
+        };
+        let refusal = MergeRefusal::NotADuplicate {
+            loser: "sha256:b".into(),
+            winner: "sha256:a".into(),
+        };
+        assert_eq!(
+            said(refusal.clone()),
+            format!("{refusal}; see 'mdma library dedup' for the groups as they are now")
+        );
+        assert_eq!(
+            said(MergeRefusal::NoLosers),
+            format!(
+                "{}; name the copy to keep once, then the copies to merge into it",
+                MergeRefusal::NoLosers
+            )
+        );
+        assert!(said(MergeRefusal::Other {
+            kind: "x".into(),
+            message: "different masters".into()
+        })
+        .starts_with("different masters; see"));
+        // Not a merge refusal: as the library states it.
+        let purged = ClientError::Protocol(ProtocolError::TrackPurged { hash: "x".into() });
+        assert!(merge_error(purged, "d").to_string().contains("purged"));
+    }
 
     #[test]
     fn dedup_words_its_own_apply_help() {

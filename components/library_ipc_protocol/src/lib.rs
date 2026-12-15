@@ -626,7 +626,13 @@ impl EntryError {
 // ============================================================================
 
 /// Typed errors returned by the library service.
+///
+/// The wire form is the derived one, with one exception: [`ProtocolError::MergeRefused`] travels
+/// as `Internal { message, merge_refusal }` (ADR-013, amendment 2026-12-15), so a client that
+/// predates it still reads the refusal's sentence as an internal error instead of failing to
+/// decode the answer.
 #[derive(Debug, Clone, Error, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub enum ProtocolError {
     #[error("track not found: {hash}")]
     TrackNotFound { hash: String },
@@ -739,6 +745,136 @@ pub enum ProtocolError {
     /// a service kind there is no reason for this error. Nothing was written (nor ingested).
     #[error("invalid fact: {reason}")]
     InvalidFact { reason: String },
+
+    /// A `DedupMerge` the library refuses: why, typed. Nothing was merged. On the wire it is
+    /// `Internal` with a `merge_refusal` beside the message (see the enum's docs).
+    #[serde(skip)]
+    #[error("{0}")]
+    MergeRefused(MergeRefusal),
+}
+
+/// Why a `DedupMerge` was refused (ADR-013). Nothing was merged.
+///
+/// Its `Display` is the one statement of the refusal: the CLI adds its hint to it, the console
+/// sends it as the error's sentence. On the wire it sits inside `ProtocolError::Internal` as
+/// `merge_refusal`, tagged `kind` (see [`MergeRefusal::kind`]); that is its only serialized form,
+/// for every variant. A kind this build does not know (from a newer node) reads as
+/// [`MergeRefusal::Other`], so one new reason never fails the answer.
+#[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
+#[serde(remote = "Self", tag = "kind", rename_all = "snake_case")]
+pub enum MergeRefusal {
+    /// The request named no copy to merge (none, or only the winner's own hash repeated away).
+    #[error("nothing to merge: no copy besides the one to keep was given")]
+    NoLosers,
+    /// A copy was named both as the one to keep and as one to merge.
+    #[error("{hash} cannot be merged into itself")]
+    IntoItself { hash: String },
+    /// The copy to keep is in no duplicate group (any more: merged meanwhile, or never one).
+    #[error("{hash} has no duplicates")]
+    NoDuplicates { hash: String },
+    /// A copy to merge is not in the duplicate group of the copy to keep (any more).
+    #[error("{loser} is not a duplicate of {winner}")]
+    NotADuplicate { loser: String, winner: String },
+    /// A refusal of a newer node: its `kind` and the sentence it sent (the `Internal` message,
+    /// which `ProtocolError`'s decoding fills in). Serialized by hand as `{"kind": kind}`; the
+    /// derived (remote) half skips it.
+    #[serde(skip)]
+    #[error("{message}")]
+    Other { kind: String, message: String },
+}
+
+impl MergeRefusal {
+    /// The request itself is wrong whatever the library holds (nothing to merge, a copy into
+    /// itself); otherwise the library's duplicate groups do not (or no longer) match it.
+    pub fn is_bad_request(&self) -> bool {
+        matches!(
+            self,
+            MergeRefusal::NoLosers | MergeRefusal::IntoItself { .. }
+        )
+    }
+
+    /// The wire tag of the refusal, as `merge_refusal.kind` carries it (a test pins it to the
+    /// serialized form).
+    pub fn kind(&self) -> &str {
+        match self {
+            MergeRefusal::NoLosers => "no_losers",
+            MergeRefusal::IntoItself { .. } => "into_itself",
+            MergeRefusal::NoDuplicates { .. } => "no_duplicates",
+            MergeRefusal::NotADuplicate { .. } => "not_a_duplicate",
+            MergeRefusal::Other { kind, .. } => kind,
+        }
+    }
+}
+
+impl Serialize for MergeRefusal {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            MergeRefusal::Other { kind, .. } => {
+                serde_json::json!({ "kind": kind }).serialize(serializer)
+            }
+            known => MergeRefusal::serialize(known, serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for MergeRefusal {
+    /// Tolerant: a kind this build does not know, or one it cannot read, is
+    /// [`MergeRefusal::Other`] with an empty message (the enclosing error supplies it).
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Ok(
+            MergeRefusal::deserialize(&value).unwrap_or_else(|_| MergeRefusal::Other {
+                kind: value
+                    .get("kind")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_owned(),
+                message: String::new(),
+            }),
+        )
+    }
+}
+
+impl From<MergeRefusal> for ProtocolError {
+    fn from(refusal: MergeRefusal) -> Self {
+        ProtocolError::MergeRefused(refusal)
+    }
+}
+
+impl Serialize for ProtocolError {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            ProtocolError::MergeRefused(refusal) => serde_json::json!({
+                "Internal": { "message": refusal.to_string(), "merge_refusal": refusal }
+            })
+            .serialize(serializer),
+            other => ProtocolError::serialize(other, serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ProtocolError {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let refusal = value.get("Internal").and_then(|internal| {
+            let refusal =
+                <MergeRefusal as Deserialize>::deserialize(internal.get("merge_refusal")?);
+            let message = internal.get("message").and_then(serde_json::Value::as_str);
+            Some(match refusal {
+                Ok(MergeRefusal::Other { kind, .. }) => MergeRefusal::Other {
+                    kind,
+                    message: message.unwrap_or_default().to_owned(),
+                },
+                Ok(known) => known,
+                Err(_) => return None,
+            })
+        });
+        match refusal {
+            Some(refusal) => Ok(ProtocolError::MergeRefused(refusal)),
+            None => ProtocolError::deserialize(&value).map_err(D::Error::custom),
+        }
+    }
 }
 
 impl ProtocolError {
@@ -3299,6 +3435,129 @@ mod tests {
     /// The scan answer the console's duplicates page is built from: the console's view model
     /// test (projects/mdma-console/src/api/duplicates.rs) reads the same file, so the protocol
     /// shape and the page cannot drift apart unseen.
+    /// The merge request, its answers and its refusals, shared with the console's route tests
+    /// (projects/mdma-console/src/api/duplicates.rs) and, through its view, the page's.
+    const DEDUP_MERGE_FIXTURE: &str = include_str!("../tests/fixtures/dedup_merge.json");
+
+    fn merge_fixture() -> serde_json::Value {
+        serde_json::from_str(DEDUP_MERGE_FIXTURE).unwrap()
+    }
+
+    #[test]
+    fn the_dedup_merge_fixture_round_trips_exactly() {
+        let fixture = merge_fixture();
+        let request: LibraryRequest = serde_json::from_value(fixture["request"].clone()).unwrap();
+        assert!(matches!(&request, LibraryRequest::DedupMerge { losers, .. } if losers.len() == 1));
+        assert_eq!(serde_json::to_value(&request).unwrap(), fixture["request"]);
+        for key in ["merged", "failed", "applied"] {
+            let response: LibraryResponse = serde_json::from_value(fixture[key].clone()).unwrap();
+            assert_eq!(
+                serde_json::to_value(&response).unwrap(),
+                fixture[key],
+                "{key}"
+            );
+        }
+        let refusals: Vec<MergeRefusal> = fixture["refused"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| match serde_json::from_value(v.clone()).unwrap() {
+                LibraryResponse::Error(ProtocolError::MergeRefused(r)) => r,
+                other => panic!("expected a merge refusal, got {other:?}"),
+            })
+            .collect();
+        let h = |c: &str| format!("sha256:{}", c.repeat(64));
+        assert_eq!(
+            refusals,
+            vec![
+                MergeRefusal::NoLosers,
+                MergeRefusal::IntoItself { hash: h("1") },
+                MergeRefusal::NoDuplicates { hash: h("1") },
+                MergeRefusal::NotADuplicate {
+                    loser: h("3"),
+                    winner: h("1")
+                },
+                MergeRefusal::Other {
+                    kind: "different_masters".into(),
+                    message: "the copies come from different masters".into()
+                },
+            ]
+        );
+        for (refusal, wire) in refusals.iter().zip(fixture["refused"].as_array().unwrap()) {
+            let written = LibraryResponse::Error(refusal.clone().into());
+            assert_eq!(&serde_json::to_value(&written).unwrap(), wire);
+        }
+    }
+
+    /// A client that predates typed merge refusals reads one as the `Internal` error it always
+    /// got, with the same kind of sentence: the answer never fails to decode (ADR-053 ordering).
+    #[test]
+    fn an_older_client_reads_a_merge_refusal_as_an_internal_error_with_its_sentence() {
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        enum OldProtocolError {
+            TrackNotFound { hash: String },
+            Internal { message: String },
+        }
+        #[derive(Deserialize)]
+        #[serde(tag = "type", content = "data")]
+        enum OldResponse {
+            Error(OldProtocolError),
+        }
+        let refusal = MergeRefusal::NotADuplicate {
+            loser: "sha256:b".into(),
+            winner: "sha256:a".into(),
+        };
+        let json = serde_json::to_string(&LibraryResponse::Error(refusal.into())).unwrap();
+        let OldResponse::Error(OldProtocolError::Internal { message }) =
+            serde_json::from_str(&json).unwrap()
+        else {
+            panic!("an old client reads an Internal error");
+        };
+        assert_eq!(message, "sha256:b is not a duplicate of sha256:a");
+    }
+
+    #[test]
+    fn a_plain_internal_error_is_still_internal_and_other_errors_are_unchanged() {
+        let internal: ProtocolError =
+            serde_json::from_value(serde_json::json!({"Internal": {"message": "acid down"}}))
+                .unwrap();
+        assert!(matches!(internal, ProtocolError::Internal { message } if message == "acid down"));
+        let purged = ProtocolError::TrackPurged { hash: "a".into() };
+        assert_eq!(
+            serde_json::to_value(&purged).unwrap(),
+            serde_json::json!({"TrackPurged": {"hash": "a"}})
+        );
+        assert!(serde_json::from_value::<ProtocolError>(serde_json::json!({"Nope": {}})).is_err());
+    }
+
+    #[test]
+    fn a_merge_refusal_tells_bad_requests_from_conflicts() {
+        assert!(MergeRefusal::NoLosers.is_bad_request());
+        assert!(MergeRefusal::IntoItself { hash: "a".into() }.is_bad_request());
+        assert!(!MergeRefusal::NoDuplicates { hash: "a".into() }.is_bad_request());
+        let other = MergeRefusal::Other {
+            kind: "x".into(),
+            message: "m".into(),
+        };
+        assert!(!other.is_bad_request());
+        assert_eq!(other.kind(), "x");
+        // `kind()` is the serialized tag, for every variant.
+        let h = || "a".to_owned();
+        for r in [
+            MergeRefusal::NoLosers,
+            MergeRefusal::IntoItself { hash: h() },
+            MergeRefusal::NoDuplicates { hash: h() },
+            MergeRefusal::NotADuplicate {
+                loser: h(),
+                winner: h(),
+            },
+            other.clone(),
+        ] {
+            assert_eq!(serde_json::to_value(&r).unwrap()["kind"], r.kind(), "{r:?}");
+        }
+    }
+
     const DEDUP_SCAN_FIXTURE: &str = include_str!("../tests/fixtures/dedup_scan.json");
 
     #[test]

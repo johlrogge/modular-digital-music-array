@@ -13,7 +13,7 @@
 use super::*;
 use crate::ipc::{
     ArchiveEmptyReport, ArchiveEntry, ArchiveListing, DedupApplyReport, DedupGroup,
-    DedupScanReport, LeftoverFact, UnfinishedMerge,
+    DedupScanReport, LeftoverFact, MergeRefusal, UnfinishedMerge,
 };
 use chrono::{DateTime, Utc};
 use music_facts::{FactSource, FactTag, OpenMusicValue, UnknownKind};
@@ -667,13 +667,14 @@ impl LibraryService {
 
     /// Handle `DedupMerge`: a user-confirmed merge. The tracks must form (part of)
     /// one duplicate group as the scan finds it, so a mistyped hash cannot make the
-    /// service archive the blob of an unrelated track.
+    /// service archive the blob of an unrelated track. A request that does not fit is
+    /// refused with a typed [`MergeRefusal`], before anything is written.
     pub(super) fn dedup_merge_request(
         &self,
         winner: &ContentHash,
         losers: &[ContentHash],
     ) -> LibraryResponse {
-        let refuse = |message: String| LibraryResponse::Error(ProtocolError::Internal { message });
+        let refuse = |refusal: MergeRefusal| LibraryResponse::Error(refusal.into());
 
         let winner = match self.resolve_hash(winner) {
             Ok(h) => h,
@@ -700,10 +701,12 @@ impl LibraryService {
             }
         }
         if resolved.is_empty() {
-            return refuse("nothing to merge: no losers given".into());
+            return refuse(MergeRefusal::NoLosers);
         }
         if resolved.contains(&winner) {
-            return refuse(format!("{winner} cannot be merged into itself"));
+            return refuse(MergeRefusal::IntoItself {
+                hash: winner.as_str().to_owned(),
+            });
         }
 
         let groups = self.scan_duplicate_groups();
@@ -711,13 +714,18 @@ impl LibraryService {
             .iter()
             .find(|g| g.members.iter().any(|m| m.hash == winner))
         else {
-            return refuse(format!("{winner} has no duplicates"));
+            return refuse(MergeRefusal::NoDuplicates {
+                hash: winner.as_str().to_owned(),
+            });
         };
         if let Some(stray) = resolved
             .iter()
             .find(|l| !group.members.iter().any(|m| m.hash == **l))
         {
-            return refuse(format!("{stray} is not a duplicate of {winner}"));
+            return refuse(MergeRefusal::NotADuplicate {
+                loser: stray.as_str().to_owned(),
+                winner: winner.as_str().to_owned(),
+            });
         }
 
         for loser in &resolved {
