@@ -85,7 +85,7 @@ installer-test:
     bash -n scripts/install-mdma.sh
     deno test --no-check --allow-run --allow-read --allow-write --allow-env scripts/install-mdma.test.ts
 
-# Fail if any crate's line coverage dropped below quality/test-baseline.json (test counts are info only)
+# Fail if a crate's coverage is >0.3 below its best in quality/test-baseline.json, warn within 0.3 (test counts are info only)
 [group('test')]
 test-baseline-check:
     deno run --allow-run --allow-read --allow-write --allow-env scripts/ci/test-baseline.ts check
@@ -95,8 +95,8 @@ test-baseline-check:
 test-baseline-script-test:
     deno test --allow-read --allow-write --allow-run scripts/ci/
 
-# Update quality/test-baseline.json: test counts as measured; coverage only via --coverage-from <CI file>;
-# a coverage decrease needs --allow-decrease "<reason>"
+# Update quality/test-baseline.json: test counts as measured; --coverage-from <CI file> raises coverage marks
+# it beats (never lowers them); a removed crate needs --allow-decrease "<reason>"
 [group('test')]
 [positional-arguments]
 test-baseline-update *args:
