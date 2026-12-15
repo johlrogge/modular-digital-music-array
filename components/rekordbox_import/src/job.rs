@@ -40,6 +40,14 @@
 //! - **Excluded tracks** (`Selection::exclude`) are never visited: nothing is identified, sent or
 //!   applied for them. They are settled from the start, so they hold no playlist back, and a
 //!   playlist that lists one has a `# missing: … (excluded; …)` entry in its place.
+//! - **Three tiers, cheapest first** (amendment 2026-12-15). Identify reads no file: a file the
+//!   host's hash cache knows is judged from it, one that is [`Bucket::Probable`] (the metadata
+//!   names one library track and the file weighs what its audio would) is applied unread, and
+//!   any other is [`Identified::Unread`]. Only then are the unread files read, one by one, with
+//!   the fetch port (the node copies each into its inbox and hashes the copy; the CLI hashes it
+//!   where it is): a fetch is a send for its retries (no room waits, a read that is not its own
+//!   hash is read again, three times in all). `Selection::verify_probable` sends the probable
+//!   tracks through the fetch too. [`Counts`] says how far each tier is.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -146,6 +154,11 @@ pub enum Identified {
         ticket: Ticket,
         content: ContentHash,
     },
+    /// Nothing known of the file without reading it (identify only): the job fetches it.
+    Unread {
+        /// The size of the file, what a fetch reads.
+        bytes: u64,
+    },
 }
 
 /// Where the conversion of a sent file is.
@@ -181,9 +194,14 @@ pub type ApplyPort<'a> =
 /// Everything the job needs of its host. Each port is a closure; a port that fails says
 /// whether it might pass ([`Failure`]).
 pub struct Ports<'a> {
-    /// Stat the stick file, hash it (the host's cache), ask the library (`KnownFiles` and its
-    /// conversion status), and classify.
+    /// What is known of the stick file without reading it: its stat, the host's hash cache (and
+    /// with it the library's `KnownFiles` and conversion status), the metadata ladder and the
+    /// probable tier; [`Identified::Unread`] when only a read can tell.
     pub identify: &'a mut dyn FnMut(&TrackRef) -> Result<Identified, Failure>,
+    /// Read an [`Identified::Unread`] (or a probable) file once, hash it, ask the library and
+    /// classify: never `Unread`. A read that is not its own hash is a `Mismatch`, a node without
+    /// room `NoSpace`, as for a send. [`Keep`] says whether a copy the read leaves could be sent.
+    pub fetch: &'a mut dyn FnMut(&TrackRef, Keep) -> Result<Identified, SendError>,
     /// Copy the file to the library and hand it over, checking that its bytes hash to the plan's
     /// hashes.
     pub send: &'a mut dyn FnMut(&TrackRef, &Hashes) -> Result<Ticket, SendError>,
@@ -202,6 +220,27 @@ pub struct Ports<'a> {
     pub sleep: &'a mut dyn FnMut(Duration),
     /// Where [`Event`]s go.
     pub progress: &'a mut dyn FnMut(Event),
+}
+
+/// What a fetch keeps of a file it reads, by whether the job would send it: a copy only when the
+/// selection brings the audio the library lacks along; else its hashes alone (a copy it made is
+/// let go at once). Every track that is read is visited, so the audio kind decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Keep {
+    /// The copy, when the library lacks the file: it is sent.
+    Copy,
+    /// The hashes only: nothing of this run is sent.
+    Hashes,
+}
+
+impl Keep {
+    pub fn of(selection: &Selection) -> Self {
+        if selection.kinds.audio {
+            Self::Copy
+        } else {
+            Self::Hashes
+        }
+    }
 }
 
 /// Tracks the job left out, by why.
@@ -240,6 +279,20 @@ pub struct Counts {
     /// Bytes of audio to send (known as tracks are identified) and sent so far.
     pub bytes_total: u64,
     pub bytes_sent: u64,
+    /// Tracks identified from the host's hash cache, with no read.
+    pub from_cache: usize,
+    /// Tracks skipped unread as probably the library's ([`Bucket::Probable`]).
+    pub probable: usize,
+    /// Tracks whose file is read to be identified (copied, on the node), and how many are.
+    pub to_read: usize,
+    pub read: usize,
+    /// Their bytes, and the bytes read so far.
+    pub bytes_to_read: u64,
+    pub bytes_read: u64,
+    /// Of the files read: brought in (new to the library, or a restore), and let go (the library
+    /// has them, or they are left out for a reason).
+    pub kept: usize,
+    pub discarded: usize,
 }
 
 /// What a retry is about.
@@ -430,6 +483,17 @@ pub fn run(job: &Job<'_>, ports: Ports<'_>) -> Summary {
 
 struct Cancelled;
 
+/// What identify found, sorted by what comes of it.
+#[derive(Default)]
+struct Found {
+    /// The library tracks the stick has, each with its copies.
+    groups: Vec<(ContentHash, Vec<TrackRef>)>,
+    /// The files to copy, by rekordbox id, with their size.
+    copying: HashMap<u32, (Judged, u64)>,
+    /// Files still converting from an earlier run.
+    in_flight: Vec<(TrackRef, Ticket, ContentHash)>,
+}
+
 enum Tried<T, E = MissingReason> {
     Done(T),
     Broken(E),
@@ -566,65 +630,77 @@ impl<'a, 'j> Runner<'a, 'j> {
             }
         }
 
-        // 1. Identify every visited track.
-        let mut groups: Vec<(ContentHash, Vec<TrackRef>)> = Vec::new();
-        let mut copying: HashMap<u32, (Judged, u64)> = HashMap::new();
-        let mut in_flight: Vec<(TrackRef, Ticket, ContentHash)> = Vec::new();
+        // 1. Identify every visited track without reading it; then read the ones only a read
+        //    can tell (and the probable ones, when the selection asks to check them).
+        let mut found = Found::default();
+        let mut reads: Vec<(&TrackRef, u64)> = Vec::new();
+        let verify = self.job.selection.verify_probable;
         for track in order {
             self.check()?;
-            let found = self.retry(Subject::Track(track.clone()), |p| (p.identify)(track));
-            self.counts.identifying -= 1;
-            match found {
+            let identified = self.retry(Subject::Track(track.clone()), |p| (p.identify)(track));
+            match identified {
                 Tried::Cancelled => return Err(Cancelled),
-                Tried::Broken(reason) => self.break_track(track, reason)?,
-                Tried::Done(Identified::InFlight { ticket, content }) => {
-                    in_flight.push((track.clone(), ticket, content));
+                Tried::Done(Identified::Unread { bytes }) => reads.push((track, bytes)),
+                Tried::Done(Identified::Judged {
+                    bucket: Bucket::Probable { .. },
+                    bytes,
+                }) if verify => reads.push((track, bytes)),
+                Tried::Done(identified) => {
+                    match &identified {
+                        Identified::Judged {
+                            bucket: Bucket::Probable { .. },
+                            ..
+                        } => self.counts.probable += 1,
+                        Identified::Judged {
+                            bucket: Bucket::Broken(_),
+                            ..
+                        } => {}
+                        _ => self.counts.from_cache += 1,
+                    }
+                    self.counts.identifying -= 1;
+                    self.take(track, identified, &mut found)?;
                 }
-                Tried::Done(Identified::Judged { bucket, bytes }) => match &bucket {
-                    Bucket::SameFile { entity, .. }
-                    | Bucket::SameAudio { entity, .. }
-                    | Bucket::SameTrack { entity } => {
-                        match groups.iter_mut().find(|(known, _)| known == entity) {
-                            Some((_, tracks)) => tracks.push(track.clone()),
-                            None => groups.push((entity.clone(), vec![track.clone()])),
-                        }
-                    }
-                    Bucket::Broken(reason) => self.break_track(track, reason.clone())?,
-                    Bucket::Ambiguous { candidates } => self.settle(
-                        track,
-                        Entry::Ambiguous {
-                            who: track.who.clone(),
-                            candidates: candidates.clone(),
-                        },
-                        Settled::Ambiguous,
-                    )?,
-                    Bucket::Skipped(skip) => self.settle(
-                        track,
-                        Entry::Missing {
-                            who: track.who.clone(),
-                            reason: (*skip).into(),
-                        },
-                        match skip {
-                            rekordbox_import_report::SkipKind::Deleted => Settled::Deleted,
-                            rekordbox_import_report::SkipKind::Purged => Settled::Purged,
-                        },
-                    )?,
-                    Bucket::New { .. } | Bucket::Restore { .. } => {
-                        copying.insert(
-                            track.rekordbox_id,
-                            (
-                                Judged {
-                                    track: track.clone(),
-                                    bucket,
-                                },
-                                bytes,
-                            ),
-                        );
-                    }
-                },
+                Tried::Broken(reason) => {
+                    self.counts.identifying -= 1;
+                    self.break_track(track, reason)?;
+                }
             }
             self.emit_counts();
         }
+        self.counts.to_read = reads.len();
+        self.counts.bytes_to_read = reads.iter().map(|(_, bytes)| bytes).sum();
+        self.emit_counts();
+        let keep = Keep::of(self.job.selection);
+        for (track, bytes) in reads {
+            self.check()?;
+            let fetched = self.transfer(track, |p| (p.fetch)(track, keep));
+            self.counts.identifying -= 1;
+            self.counts.read += 1;
+            self.counts.bytes_read += bytes;
+            match fetched {
+                Tried::Cancelled => return Err(Cancelled),
+                Tried::Broken(reason) => self.break_track(track, reason)?,
+                Tried::Done(identified) => {
+                    match &identified {
+                        Identified::Judged { bucket, .. } if bucket.copies() => {
+                            self.counts.kept += 1;
+                        }
+                        Identified::Judged {
+                            bucket: Bucket::Broken(_),
+                            ..
+                        } => {}
+                        _ => self.counts.discarded += 1,
+                    }
+                    self.take(track, identified, &mut found)?;
+                }
+            }
+            self.emit_counts();
+        }
+        let Found {
+            groups,
+            copying,
+            in_flight,
+        } = found;
 
         // 2. The tracks the library has: each library track decided once, from all its copies.
         for (entity, tracks) in groups {
@@ -731,6 +807,71 @@ impl<'a, 'j> Runner<'a, 'j> {
         Ok(())
     }
 
+    /// Where an identified track goes: a library track's group, the files to copy, the files
+    /// converting from an earlier run, or settled now.
+    fn take(
+        &mut self,
+        track: &TrackRef,
+        identified: Identified,
+        found: &mut Found,
+    ) -> Result<(), Cancelled> {
+        let (bucket, bytes) = match identified {
+            Identified::InFlight { ticket, content } => {
+                found.in_flight.push((track.clone(), ticket, content));
+                return Ok(());
+            }
+            Identified::Judged { bucket, bytes } => (bucket, bytes),
+            // (a fetch never answers unread; a host that does has the file broken, not lost)
+            Identified::Unread { .. } => {
+                return self.break_track(track, MissingReason::Unreadable);
+            }
+        };
+        match &bucket {
+            Bucket::SameFile { entity, .. }
+            | Bucket::SameAudio { entity, .. }
+            | Bucket::SameTrack { entity }
+            | Bucket::Probable { entity } => {
+                match found.groups.iter_mut().find(|(known, _)| known == entity) {
+                    Some((_, tracks)) => tracks.push(track.clone()),
+                    None => found.groups.push((entity.clone(), vec![track.clone()])),
+                }
+            }
+            Bucket::Broken(reason) => self.break_track(track, reason.clone())?,
+            Bucket::Ambiguous { candidates } => self.settle(
+                track,
+                Entry::Ambiguous {
+                    who: track.who.clone(),
+                    candidates: candidates.clone(),
+                },
+                Settled::Ambiguous,
+            )?,
+            Bucket::Skipped(skip) => self.settle(
+                track,
+                Entry::Missing {
+                    who: track.who.clone(),
+                    reason: (*skip).into(),
+                },
+                match skip {
+                    rekordbox_import_report::SkipKind::Deleted => Settled::Deleted,
+                    rekordbox_import_report::SkipKind::Purged => Settled::Purged,
+                },
+            )?,
+            Bucket::New { .. } | Bucket::Restore { .. } => {
+                found.copying.insert(
+                    track.rekordbox_id,
+                    (
+                        Judged {
+                            track: track.clone(),
+                            bucket,
+                        },
+                        bytes,
+                    ),
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn check(&self) -> Result<(), Cancelled> {
         if (self.ports.cancelled)() {
             Err(Cancelled)
@@ -777,17 +918,27 @@ impl<'a, 'j> Runner<'a, 'j> {
         }
     }
 
-    /// Send the file: transient failures back off; a read that does not hash to the plan is
-    /// read again at once, up to [`MISMATCH_READS`] times.
+    /// Send the file (see [`Self::transfer`]).
     fn send(&mut self, track: &TrackRef, hashes: &Hashes) -> Tried<Ticket> {
+        self.transfer(track, |p| (p.send)(track, hashes))
+    }
+
+    /// A port that reads the stick file (a send, a fetch): transient failures and a node out of
+    /// room back off; a read that does not hash to what it should is read again at once, up to
+    /// [`MISMATCH_READS`] times.
+    fn transfer<T>(
+        &mut self,
+        track: &TrackRef,
+        mut op: impl FnMut(&mut Ports<'a>) -> Result<T, SendError>,
+    ) -> Tried<T> {
         let mut backoff = Backoff::new();
         let (mut attempt, mut mismatches) = (0, 0);
         loop {
             if (self.ports.cancelled)() {
                 return Tried::Cancelled;
             }
-            let (cause, wait) = match (self.ports.send)(track, hashes) {
-                Ok(ticket) => return Tried::Done(ticket),
+            let (cause, wait) = match op(&mut self.ports) {
+                Ok(done) => return Tried::Done(done),
                 Err(SendError::Failed(Failure::Broken(reason))) => return Tried::Broken(reason),
                 Err(SendError::Failed(Failure::Transient(cause))) => {
                     (RetryCause::Io(cause), Some(backoff.wait()))
@@ -1099,6 +1250,13 @@ mod tests {
         inflight: RefCell<HashMap<String, ContentHash>>,
         sends: RefCell<Vec<String>>,
         send_script: RefCell<HashMap<String, VecDeque<SendError>>>,
+        /// Files identify cannot tell without a read (no cached hashes), by location.
+        unread: RefCell<HashSet<String>>,
+        /// Files identify finds probable, as the library track they probably are.
+        probable: RefCell<HashMap<String, ContentHash>>,
+        /// The files fetched (read), in order, and what a fetch of one answers first.
+        fetches: RefCell<Vec<String>>,
+        fetch_script: RefCell<HashMap<String, VecDeque<SendError>>>,
         status_script: RefCell<HashMap<String, VecDeque<Conversion>>>,
         /// What a send turns into when its conversion is `Done`.
         entities: RefCell<HashMap<String, ContentHash>>,
@@ -1173,7 +1331,43 @@ mod tests {
             cancel: &dyn Fn() -> bool,
             apply: &mut ApplyPort<'_>,
         ) -> Summary {
+            let judged = |t: &TrackRef| {
+                let stat = self.stat.borrow().get(&t.location).copied().unwrap();
+                let outcome = self.library.borrow().get(&t.location).cloned().unwrap();
+                let bucket = classify(&L0Facts::unprobed(stat), Some(&outcome)).unwrap();
+                let bytes = match stat {
+                    Stat::Present { bytes } => bytes,
+                    _ => 0,
+                };
+                Identified::Judged { bucket, bytes }
+            };
+            let mut fetch = |t: &TrackRef, _: Keep| {
+                if let Some(error) = self
+                    .fetch_script
+                    .borrow_mut()
+                    .get_mut(&t.location)
+                    .and_then(VecDeque::pop_front)
+                {
+                    return Err(error);
+                }
+                self.fetches.borrow_mut().push(t.location.clone());
+                self.log
+                    .borrow_mut()
+                    .push(format!("fetch {}", t.rekordbox_id));
+                Ok(judged(t))
+            };
             let mut identify = |t: &TrackRef| {
+                if let Some(entity) = self.probable.borrow().get(&t.location) {
+                    return Ok(Identified::Judged {
+                        bucket: Bucket::Probable {
+                            entity: entity.clone(),
+                        },
+                        bytes: 100,
+                    });
+                }
+                if self.unread.borrow().contains(&t.location) {
+                    return Ok(Identified::Unread { bytes: 100 });
+                }
                 if let Some(content) = self.inflight.borrow().get(&t.location) {
                     return Ok(Identified::InFlight {
                         ticket: Ticket {
@@ -1183,14 +1377,7 @@ mod tests {
                         content: content.clone(),
                     });
                 }
-                let stat = self.stat.borrow().get(&t.location).copied().unwrap();
-                let outcome = self.library.borrow().get(&t.location).cloned().unwrap();
-                let bucket = classify(&L0Facts::unprobed(stat), Some(&outcome)).unwrap();
-                let bytes = match stat {
-                    Stat::Present { bytes } => bytes,
-                    _ => 0,
-                };
-                Ok(Identified::Judged { bucket, bytes })
+                Ok(judged(t))
             };
             let mut send = |t: &TrackRef, h: &Hashes| {
                 if let Some(error) = self
@@ -1252,6 +1439,7 @@ mod tests {
                 job,
                 Ports {
                     identify: &mut identify,
+                    fetch: &mut fetch,
                     send: &mut send,
                     status: &mut status,
                     apply,
@@ -1429,6 +1617,145 @@ mod tests {
         assert!(summary.broken.is_empty());
         assert_eq!(summary.entries[&1], Entry::Track(entity('b')));
         assert!(world.events.borrow().contains(&Event::AllSent));
+    }
+
+    /// Three files: 1 new and unread, 2 the library's and unread, 3 probably the library's
+    /// track `m`.
+    fn three_tiers() -> (World, Vec<TrackRef>) {
+        let world = World::default();
+        world.new_file(1, 1);
+        world.have(2, entity('h'));
+        world.new_file(3, 3);
+        for id in [1, 2] {
+            world.unread.borrow_mut().insert(track(id).location);
+        }
+        world
+            .probable
+            .borrow_mut()
+            .insert(track(3).location, entity('m'));
+        (world, (1..=3).map(track).collect())
+    }
+
+    #[test]
+    fn a_probable_track_is_applied_unread_and_only_unread_files_are_fetched() {
+        let (world, tracks) = three_tiers();
+        let selection = selection(true, false);
+        let summary = world.run(&job!(selection, [], tracks), &never);
+
+        assert_eq!(
+            *world.fetches.borrow(),
+            [track(1).location, track(2).location],
+            "the probable file is never read"
+        );
+        assert_eq!(*world.sends.borrow(), [track(1).location]);
+        assert!(world.log().contains(&"apply m [3]".to_string()));
+        assert!(world.log().contains(&"apply h [2]".to_string()));
+        assert_eq!(summary.entries[&3], Entry::Track(entity('m')));
+        let c = summary.counts;
+        assert_eq!(
+            (
+                c.probable,
+                c.from_cache,
+                c.to_read,
+                c.read,
+                c.kept,
+                c.discarded
+            ),
+            (1, 0, 2, 2, 1, 1)
+        );
+        assert_eq!((c.bytes_to_read, c.bytes_read), (200, 200));
+        assert_eq!((c.identifying, c.applied), (0, 3));
+    }
+
+    #[test]
+    fn every_identify_comes_before_the_first_fetch_so_the_reads_are_counted_up_front() {
+        let (world, tracks) = three_tiers();
+        let selection = selection(true, false);
+        world.run(&job!(selection, [], tracks), &never);
+        let counts: Vec<Counts> = world
+            .events
+            .borrow()
+            .iter()
+            .filter_map(|e| match e {
+                Event::Counts(c) => Some(*c),
+                _ => None,
+            })
+            .collect();
+        let first_read = counts.iter().position(|c| c.read == 1).unwrap();
+        assert!(counts[..first_read]
+            .iter()
+            .any(|c| c.to_read == 2 && c.read == 0));
+        assert!(counts[first_read..].iter().all(|c| c.to_read == 2));
+    }
+
+    #[test]
+    fn checking_the_probable_tracks_too_reads_them_like_any_other() {
+        let (world, tracks) = three_tiers();
+        let selection = Selection {
+            verify_probable: true,
+            ..selection(true, false)
+        };
+        let summary = world.run(&job!(selection, [], tracks), &never);
+        assert_eq!(
+            *world.fetches.borrow(),
+            [track(1).location, track(2).location, track(3).location]
+        );
+        // read, 3 is new to the library after all: it is brought in
+        assert_eq!(
+            *world.sends.borrow(),
+            [track(1).location, track(3).location]
+        );
+        let c = summary.counts;
+        assert_eq!((c.probable, c.to_read, c.kept, c.discarded), (0, 3, 2, 1));
+    }
+
+    #[test]
+    fn a_file_cached_already_is_never_fetched_and_counts_as_from_the_cache() {
+        let (world, tracks, selection) = one_file();
+        let summary = world.run(&job!(selection, [], tracks), &never);
+        assert!(world.fetches.borrow().is_empty());
+        assert_eq!((summary.counts.from_cache, summary.counts.to_read), (1, 0));
+    }
+
+    #[test]
+    fn a_fetch_that_never_reads_as_its_own_hash_is_broken_after_three_reads() {
+        let (world, tracks) = three_tiers();
+        world.fetch_script.borrow_mut().insert(
+            track(1).location,
+            (0..3).map(|_| SendError::Mismatch).collect(),
+        );
+        let selection = selection(true, false);
+        let summary = world.run(&job!(selection, [], tracks), &never);
+        assert_eq!(summary.broken, [(track(1), MissingReason::HashMismatch)]);
+        assert!(world.sends.borrow().is_empty());
+        assert!(
+            world.sleeps.borrow().is_empty(),
+            "a mismatch is read again at once"
+        );
+    }
+
+    #[test]
+    fn a_node_without_room_for_a_fetch_is_waited_for() {
+        let (world, tracks) = three_tiers();
+        world
+            .fetch_script
+            .borrow_mut()
+            .insert(track(1).location, VecDeque::from([SendError::NoSpace]));
+        let selection = selection(true, false);
+        let summary = world.run(&job!(selection, [], tracks), &never);
+        assert_eq!(world.retries(), [(1, RetryCause::NoSpace)]);
+        assert_eq!(summary.counts.applied, 3);
+    }
+
+    #[test]
+    fn a_cancel_between_fetches_stops_reading_and_sends_nothing() {
+        let (world, tracks) = three_tiers();
+        let selection = selection(true, false);
+        let after_one_fetch = || !world.fetches.borrow().is_empty();
+        let summary = world.run(&job!(selection, [], tracks), &after_one_fetch);
+        assert!(summary.cancelled);
+        assert_eq!(world.fetches.borrow().len(), 1);
+        assert!(world.sends.borrow().is_empty());
     }
 
     #[test]
@@ -1914,6 +2241,7 @@ mod tests {
         identify: &mut dyn FnMut(&TrackRef) -> Result<Identified, Failure>,
     ) -> Summary {
         let mut send = |_: &TrackRef, _: &Hashes| -> Result<Ticket, SendError> { unreachable!() };
+        let mut fetch = |_: &TrackRef, _: Keep| -> Result<Identified, SendError> { unreachable!() };
         let mut status = |_: &Ticket| -> Result<Conversion, Failure> { unreachable!() };
         let mut apply =
             |_: &ContentHash, _: &[&TrackRef], _: &[&TrackRef]| Ok(EnrichReport::default());
@@ -1930,6 +2258,7 @@ mod tests {
             job,
             Ports {
                 identify,
+                fetch: &mut fetch,
                 send: &mut send,
                 status: &mut status,
                 apply: &mut apply,

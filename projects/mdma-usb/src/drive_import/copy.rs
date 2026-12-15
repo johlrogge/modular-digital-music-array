@@ -173,6 +173,124 @@ fn sync_dir(dir: &Path) {
     }
 }
 
+/// Where a file goes in the inbox: the place `wanted` names, or the one after it that is free.
+enum Slotted {
+    /// The `n`th name for it is free (see [`candidate`]).
+    Free(u32),
+    /// A file of this very content is there already.
+    There(Placed),
+}
+
+/// The first name for `wanted` that is free, or the one that holds this very file already.
+fn first_free(
+    inbox_root: &Path,
+    wanted: &InboxPath,
+    expected: &ContentHash,
+) -> Result<Slotted, CopyError> {
+    let mut n = 1;
+    loop {
+        let name = candidate(wanted.as_str(), n);
+        match slot(&inbox_root.join(&name), expected) {
+            Slot::Same => return placed(inbox_root, &name, true).map(Slotted::There),
+            Slot::Free => return Ok(Slotted::Free(n)),
+            Slot::Taken if n < MAX_SUFFIX => n += 1,
+            Slot::Taken => return Err(all_taken(wanted)),
+        }
+    }
+}
+
+fn all_taken(wanted: &InboxPath) -> CopyError {
+    CopyError::Permanent(format!(
+        "{} and {MAX_SUFFIX} other names for it are taken in the inbox",
+        wanted.as_str()
+    ))
+}
+
+fn placed(inbox_root: &Path, name: &str, reused: bool) -> Result<Placed, CopyError> {
+    Ok(Placed {
+        inbox: InboxPath::new(name).map_err(|e| CopyError::Permanent(e.to_string()))?,
+        path: inbox_root.join(name),
+        reused,
+    })
+}
+
+/// Put the finished copy `part` in its place under the first of the names from the `free`th on
+/// that is still free, without replacing anything (a link fails if a name was taken meanwhile).
+/// `part` is gone after, whatever came of it.
+fn link_into(
+    part: &Path,
+    inbox_root: &Path,
+    wanted: &InboxPath,
+    expected: &ContentHash,
+    free: u32,
+) -> Result<Placed, CopyError> {
+    let result = (|| {
+        for n in free..=MAX_SUFFIX {
+            let name = candidate(wanted.as_str(), n);
+            let target = inbox_root.join(&name);
+            if let Some(dir) = target.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| failed("cannot make", dir, &e))?;
+            }
+            match link_or_copy(part, &target, |from, to| std::fs::hard_link(from, to)) {
+                Ok(()) => {
+                    if let Some(dir) = target.parent() {
+                        sync_dir(dir);
+                    }
+                    return placed(inbox_root, &name, false);
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    if matches!(slot(&target, expected), Slot::Same) {
+                        return placed(inbox_root, &name, true);
+                    }
+                }
+                Err(e) => return Err(failed("cannot put the copy in place at", &target, &e)),
+            }
+        }
+        Err(all_taken(wanted))
+    })();
+    let _ = std::fs::remove_file(part);
+    result
+}
+
+/// Put `part` at `target` with `link` (a hard link: no second write). When the two are on
+/// different file systems (`EXDEV`: a staging folder mounted apart) the bytes are copied to a
+/// hidden `.<name>.part` beside `target`, flushed to the disk, and that is linked into place: no
+/// half-written file ever has the name. Never replaces anything: `AlreadyExists` when the name
+/// is taken.
+fn link_or_copy(
+    part: &Path,
+    target: &Path,
+    link: impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    match link(part, target) {
+        Err(e) if e.kind() == ErrorKind::CrossesDevices => {
+            use std::os::unix::fs::OpenOptionsExt;
+            let name = target
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let beside = target.with_file_name(format!(".{name}.part"));
+            // a part left by a run that died is ours to remove
+            let _ = std::fs::remove_file(&beside);
+            let copied = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o644)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&beside)
+                .and_then(|mut out| {
+                    let mut from = File::open(part)?;
+                    std::io::copy(&mut from, &mut out)?;
+                    out.sync_all()
+                })
+                .and_then(|()| std::fs::hard_link(&beside, target));
+            let _ = std::fs::remove_file(&beside);
+            copied
+        }
+        other => other,
+    }
+}
+
 /// Copy `source` (a file opened by `library_scan::open_strict`) into `inbox_root` as `wanted`,
 /// checking it is the content `expected`; `progress` is told the bytes of each chunk.
 ///
@@ -188,28 +306,10 @@ pub fn copy_into_inbox(
     chunk: usize,
     mut progress: impl FnMut(u64),
 ) -> Result<Placed, CopyError> {
-    let placed = |name: &str, reused: bool| -> Result<Placed, CopyError> {
-        Ok(Placed {
-            inbox: InboxPath::new(name).map_err(|e| CopyError::Permanent(e.to_string()))?,
-            path: inbox_root.join(name),
-            reused,
-        })
-    };
     // The first name that is free; one that holds this very file is as good as a copy.
-    let mut n = 1;
-    let free = loop {
-        let name = candidate(wanted.as_str(), n);
-        match slot(&inbox_root.join(&name), expected) {
-            Slot::Same => return placed(&name, true),
-            Slot::Free => break n,
-            Slot::Taken if n < MAX_SUFFIX => n += 1,
-            Slot::Taken => {
-                return Err(CopyError::Permanent(format!(
-                    "{} and {MAX_SUFFIX} other names for it are taken in the inbox",
-                    wanted.as_str()
-                )))
-            }
-        }
+    let free = match first_free(inbox_root, wanted, expected)? {
+        Slotted::There(placed) => return Ok(placed),
+        Slotted::Free(n) => n,
     };
     let first = inbox_root.join(candidate(wanted.as_str(), free));
     let dir = first.parent().unwrap_or(inbox_root).to_path_buf();
@@ -231,33 +331,45 @@ pub fn copy_into_inbox(
         let _ = std::fs::remove_file(&part);
         return Err(e);
     }
-    // Put it in its place without replacing: a link fails if the name was taken meanwhile.
-    for n in free..=MAX_SUFFIX {
-        let name = candidate(wanted.as_str(), n);
-        let target = inbox_root.join(&name);
-        match std::fs::hard_link(&part, &target) {
-            Ok(()) => {
-                let _ = std::fs::remove_file(&part);
-                sync_dir(&dir);
-                return placed(&name, false);
-            }
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                if matches!(slot(&target, expected), Slot::Same) {
-                    let _ = std::fs::remove_file(&part);
-                    return placed(&name, true);
-                }
-            }
-            Err(e) => {
-                let _ = std::fs::remove_file(&part);
-                return Err(failed("cannot put the copy in place at", &target, &e));
-            }
+    link_into(&part, inbox_root, wanted, expected, free)
+}
+
+/// Copy `source` to `staged` (a hidden place of the inbox the library does not look at), flushed
+/// to the disk: the content hash of what was read. On a failure or a cancel nothing of it stays.
+pub fn stage_copy(
+    mut source: impl Read,
+    staged: &Path,
+    cancel: &AtomicBool,
+    chunk: usize,
+    mut progress: impl FnMut(u64),
+) -> Result<ContentHash, CopyError> {
+    if let Some(dir) = staged.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| failed("cannot make", dir, &e))?;
+    }
+    write_part(&mut source, staged, cancel, chunk, &mut progress).inspect_err(|_| {
+        let _ = std::fs::remove_file(staged);
+    })
+}
+
+/// Put the copy at `staged` (made by [`stage_copy`], of the content `expected`) into `inbox_root`
+/// as `wanted`, as [`copy_into_inbox`] puts a copy: nothing replaced, a file of the same content
+/// there already reused. The staged copy is gone after, whatever came of it.
+pub fn place_staged(
+    staged: &Path,
+    inbox_root: &Path,
+    wanted: &InboxPath,
+    expected: &ContentHash,
+) -> Result<Placed, CopyError> {
+    match first_free(inbox_root, wanted, expected) {
+        Ok(Slotted::Free(n)) => link_into(staged, inbox_root, wanted, expected, n),
+        other => {
+            let _ = std::fs::remove_file(staged);
+            other.map(|slotted| match slotted {
+                Slotted::There(placed) => placed,
+                Slotted::Free(_) => unreachable!("matched above"),
+            })
         }
     }
-    let _ = std::fs::remove_file(&part);
-    Err(CopyError::Permanent(format!(
-        "{} and {MAX_SUFFIX} other names for it are taken in the inbox",
-        wanted.as_str()
-    )))
 }
 
 #[cfg(test)]
@@ -443,5 +555,96 @@ mod tests {
         assert_eq!(candidate("usb/M/a.b.mp3", 3), "usb/M/a.b (3).mp3");
         assert_eq!(candidate("a.wav", 2), "a (2).wav");
         assert_eq!(candidate("usb/M/noext", 2), "usb/M/noext (2)");
+    }
+
+    #[test]
+    fn a_staged_copy_is_hashed_and_put_in_place_later_leaving_nothing_staged() {
+        let inbox = tempfile::tempdir().unwrap();
+        let staged = inbox.path().join(".staging/STICK/Contents/a.aiff");
+        let got = stage_copy(
+            Cursor::new(b"0123456789".to_vec()),
+            &staged,
+            &AtomicBool::new(false),
+            4,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(got, content(b"0123456789"));
+        assert_eq!(tree(inbox.path()), [".staging/STICK/Contents/a.aiff"]);
+
+        let placed = place_staged(&staged, inbox.path(), &wanted("rb/h/a.aiff"), &got).unwrap();
+        assert_eq!(
+            (placed.inbox.as_str(), placed.reused),
+            ("rb/h/a.aiff", false)
+        );
+        assert_eq!(std::fs::read(&placed.path).unwrap(), b"0123456789");
+        assert_eq!(tree(inbox.path()), ["rb/h/a.aiff"]);
+    }
+
+    #[test]
+    fn a_staged_copy_of_a_file_already_in_place_is_let_go_and_the_file_reused() {
+        let inbox = tempfile::tempdir().unwrap();
+        copy(inbox.path(), "rb/h/a.aiff", b"same").unwrap();
+        let staged = inbox.path().join(".staging/a.aiff");
+        let got = stage_copy(
+            Cursor::new(b"same".to_vec()),
+            &staged,
+            &AtomicBool::new(false),
+            4,
+            |_| {},
+        )
+        .unwrap();
+        let placed = place_staged(&staged, inbox.path(), &wanted("rb/h/a.aiff"), &got).unwrap();
+        assert!(placed.reused);
+        assert_eq!(tree(inbox.path()), ["rb/h/a.aiff"]);
+    }
+
+    #[test]
+    fn a_cancel_in_the_middle_of_a_staged_copy_leaves_nothing() {
+        let inbox = tempfile::tempdir().unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut chunks = 0;
+        let err = stage_copy(
+            Cursor::new(vec![7u8; 40]),
+            &inbox.path().join(".staging/big.aiff"),
+            &cancel,
+            4,
+            |_| {
+                chunks += 1;
+                if chunks == 2 {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, CopyError::Cancelled);
+        assert_eq!(tree(inbox.path()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_link_across_file_systems_is_a_copy_beside_linked_in_place_that_replaces_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("staging/.a.part");
+        std::fs::create_dir_all(part.parent().unwrap()).unwrap();
+        std::fs::write(&part, b"bytes").unwrap();
+        let inbox = dir.path().join("inbox");
+        std::fs::create_dir_all(&inbox).unwrap();
+        // the staging folder is on another file system: only the second link (beside) works
+        let across = |from: &Path, to: &Path| {
+            if from.starts_with(dir.path().join("staging")) {
+                Err(std::io::Error::from(ErrorKind::CrossesDevices))
+            } else {
+                std::fs::hard_link(from, to)
+            }
+        };
+        let target = inbox.join("a.aiff");
+
+        link_or_copy(&part, &target, across).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"bytes");
+        assert_eq!(tree(&inbox), ["a.aiff"], "no part left beside it");
+
+        let taken = link_or_copy(&part, &target, across).unwrap_err();
+        assert_eq!(taken.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(tree(&inbox), ["a.aiff"]);
     }
 }

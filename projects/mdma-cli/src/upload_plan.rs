@@ -260,6 +260,9 @@ pub(crate) fn plan_files(
     forget_under: Option<&Path>,
 ) -> Result<Vec<Planned>> {
     let mut cache = HashCache::load(cache_file, KeyScheme::path());
+    if let Some(problem) = cache.problem() {
+        eprintln!("warning: {problem}");
+    }
     let hashed = hash_with_progress(files.clone(), &mut cache)?;
     if let Some(root) = forget_under {
         cache.forget_unseen_under(root, &files);

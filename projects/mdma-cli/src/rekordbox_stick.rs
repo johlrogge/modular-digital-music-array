@@ -124,6 +124,13 @@ pub(crate) fn identify(
 
 // ---------------------------------------------------------------------------------------------
 // The CLI's transport for the shared host (`rekordbox_import::host`)
+//
+// The job reads a file it cannot tell otherwise once with the fetch port (ADR-057 amendment
+// 2026-12-15). The node's fetch copies the file onto its own disk and hashes the copy there; the
+// CLI's fetch is `host::hash_in_place`: the stick is on the laptop, a local read is cheap, and
+// the expensive step is the upload, so the CLI hashes first and uploads (`deliver_by_put`, a
+// second local read) only what the library lacks. It never stages a copy, so its deliver port is
+// handed none and its discard port has nothing to let go of.
 
 /// Puts a stick file into the node's inbox under a path, checked by the node against the
 /// SHA-256 given: `mdma upload`'s transport ([`crate::upload_send::HttpPutter::put`]) in a run.
@@ -208,7 +215,8 @@ mod job_tests {
     use super::*;
     use hicli::Success;
     use pretty_assertions::assert_eq;
-    use rekordbox_import::host::{RunWith, StickHost, Transport};
+    use rekordbox_import::host::{RunWith, Staged, StickHost, Transport};
+    use rekordbox_import::job::Keep;
     use rekordbox_import::job::{self, Event, Job, Summary};
     use rekordbox_import::test_support::stick_rig::{TestNode, TestStick, LABEL};
     use rekordbox_import::Origin;
@@ -280,13 +288,16 @@ mod job_tests {
                 }),
             }
         };
-        let deliver = |file: &ScanFile, content: &ContentHash, wanted: &InboxPath| {
-            deliver_by_put(&put, file, content, wanted)
-        };
+        let cancel = AtomicBool::new(false);
+        let fetch = |file: &ScanFile, _: Keep| host::hash_in_place(file, &cancel);
+        let deliver =
+            |file: &ScanFile, content: &ContentHash, wanted: &InboxPath, _: Option<&Staged>| {
+                deliver_by_put(&put, file, content, wanted)
+            };
+        let discard = |_: &Staged| {};
         let ingest = ingest_by_upload(&node.library.backend);
         let no_match =
             |_: &RekordboxTrack| Ok(MatchResult::NoMatch(NoMatchReason::NoTrackWithArtistTitle));
-        let cancel = AtomicBool::new(false);
         let host = StickHost::new(
             &node.library.backend,
             &stick.files,
@@ -294,11 +305,12 @@ mod job_tests {
             LABEL,
             &no_match,
             Transport {
+                fetch: &fetch,
                 deliver: &deliver,
+                discard: &discard,
                 ingest: &ingest,
             },
             &|_| {},
-            &cancel,
             library_scan::HashCache::load(None, library_scan::KeyScheme::path()),
         );
         let selection = Selection {

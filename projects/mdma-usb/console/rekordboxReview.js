@@ -6,6 +6,8 @@
 // page hosts it and draws it in place of the list while it is open. Nothing runs at import time.
 import { loadPage } from "./drivesApi.js";
 import {
+  CHECK_PROBABLE,
+  CHECK_PROBABLE_WHAT,
   KINDS,
   UPDATE_TO_EXCLUDE,
   buildSelection,
@@ -24,6 +26,7 @@ import {
   setKind,
   setMode,
   setOrphaned,
+  setVerifyProbable,
   toggleChosen,
   toggleExcluded,
   toggleFirst,
@@ -256,6 +259,13 @@ export function createReview(host, o) {
         }),
       ),
       ...KINDS.map(([kind, label, what]) => sub(`${label}: ${kind === "audio" && s.bringIn === 0 ? "nothing to bring in, the library has every track" : what}.`, described(kind))),
+      // only a node that says it skips probable tracks gets the choice: an older one reads every file
+      s.takesVerify
+        ? h("div", { class: "chips" }, [
+            button("verify", CHECK_PROBABLE, edit((d) => setVerifyProbable(d, !d.verifyProbable)), { chip: true, role: "checkbox", pressed: draft.verifyProbable, describedby: "rb-verify" }),
+          ])
+        : null,
+      s.takesVerify ? sub(CHECK_PROBABLE_WHAT, "rb-verify") : null,
     ]);
   }
 

@@ -7,6 +7,7 @@ import {
   REMOVE_NOW,
   failuresOf,
   buildSelection,
+  setVerifyProbable,
   cannotStart,
   changeView,
   draftLine,
@@ -55,6 +56,7 @@ import {
   startRequestRekordbox,
   startRequestRekordboxAll,
   startRequestRekordboxExclude,
+  startRequestRekordboxVerify,
   statusNotAStickJson,
   statusRekordboxJson,
   wordsChangeAction,
@@ -75,6 +77,10 @@ Deno.test("summary: the plan in numbers, read from the status the node writes", 
   same(s.takesExclude, true);
   const { takes_exclude: _, ...older } = statusRekordboxJson.status.rekordbox;
   same(readSummary(older).takesExclude, false);
+  // it skips probable tracks and checks them when asked; one that does not say so does not
+  same(s.takesVerify, true);
+  const { takes_verify: __, ...before } = statusRekordboxJson.status.rekordbox;
+  same(readSummary(before).takesVerify, false);
   same([s.playlists, s.orphaned, s.tracks], [120, 1, 46]);
   same(s.buckets, [
     { key: "same_file", label: "same file", count: 40 },
@@ -324,6 +330,16 @@ Deno.test("selection: tracks left out are kept across pages, sent as exclude, an
   same([buildSelection(d).exclude, draftLine(d, s).includes("; 1 excluded.")], [[7], true]);
   // a new plan starts a new draft: nothing remembered
   same(initialDraft(8, s).exclude, []);
+});
+
+Deno.test("selection: the probable tracks are skipped unless asked, then sent as verify_probable and said", () => {
+  const s = summary();
+  let d = initialDraft(7, s);
+  same([d.verifyProbable, "verify_probable" in buildSelection(d)], [false, false]); // off: written as before
+  d = setVerifyProbable(d, true);
+  same(buildSelection(d), startRequestRekordboxVerify.selection);
+  same(draftLine(d, s), "All 120 playlists; 1 track in no playlist; tracks probably in the library checked too. BPM, key and grid, playlists, cues, energy, metadata, audio.");
+  same("verify_probable" in buildSelection(setVerifyProbable(d, false)), false);
 });
 
 // ---- refusals -----------------------------------------------------------------------------------------

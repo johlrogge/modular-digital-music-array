@@ -235,6 +235,12 @@ pub struct RekordboxPlanSummary {
     /// Written only when true; a summary without it reads as false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub takes_exclude: bool,
+    /// The node skips the tracks that are probably in the library unread, and checks them too
+    /// when a selection asks (`Selection::verify_probable`, ADR-057 amendment 2026-12-15). An
+    /// older node drops the field unread, so a client offers the choice only when this is set.
+    /// Written only when true; a summary without it reads as false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub takes_verify: bool,
 }
 
 #[cfg(test)]

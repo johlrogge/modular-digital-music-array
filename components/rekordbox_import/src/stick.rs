@@ -205,12 +205,22 @@ pub fn resolve<'a>(
             Some(Bucket::Broken(_)) => resolution
                 .results
                 .push((track, MatchResult::NoMatch(NoMatchReason::NoArtistOrTitle))),
-            Some(Bucket::New { .. } | Bucket::SameTrack { .. } | Bucket::Ambiguous { .. })
+            Some(
+                Bucket::New { .. }
+                | Bucket::SameTrack { .. }
+                | Bucket::Probable { .. }
+                | Bucket::Ambiguous { .. },
+            )
             | None => {
                 let result = by_metadata(track);
                 if matches!(
                     state,
-                    Some(Bucket::New { .. } | Bucket::SameTrack { .. } | Bucket::Ambiguous { .. })
+                    Some(
+                        Bucket::New { .. }
+                            | Bucket::SameTrack { .. }
+                            | Bucket::Probable { .. }
+                            | Bucket::Ambiguous { .. },
+                    )
                 ) {
                     match &result {
                         MatchResult::Definitive(..) => resolution.different_file.push(track),
