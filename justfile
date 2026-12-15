@@ -64,7 +64,7 @@ console-js-test:
     set -euo pipefail
     shopt -s nullglob
     # Plugin tests live in projects/<pkg>/console/tests/ (ADR-049 section 9); there may be none yet.
-    deno test --no-check projects/mdma-console/tests-js/ projects/*/console/tests/*.test.js
+    deno test --no-check --allow-read=projects/mdma-console/static projects/mdma-console/tests-js/ projects/*/console/tests/*.test.js
 
 # Type-check the console JS (JSDoc types; only files with `// @ts-check` report, via deno check)
 [group('test')]
