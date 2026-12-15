@@ -22,8 +22,9 @@ use rekordbox_import_report::{
 };
 use rekordbox_xml::RekordboxPlaylist;
 use std::collections::{HashMap, HashSet};
-use track_matcher::MatchResult;
+use track_matcher::{MatchConfidence, MatchResult};
 
+use crate::pcm_header::PcmHeader;
 use crate::selection::visit_order;
 
 /// How far a pdb's file size may be from a library blob's and still make it a candidate.
@@ -94,9 +95,9 @@ pub fn size_candidates(
         .collect()
 }
 
-/// The fixed part of the slack an AIFF, WAV or FLAC on the stick may have against the library
-/// track and still be probably the same file ([`probably_the_same`]): what rekordbox (or an
-/// export) adds of its own to a whole file, ID3 chunks with artwork above all.
+/// The fixed part of the slack a FLAC on the stick may have against the library track and still
+/// be probably the same file ([`probably_the_same`]): what rekordbox (or an export) adds of its
+/// own to a whole file, tags with artwork above all.
 pub const PROBABLE_SLACK_BYTES: u64 = 1 << 20;
 /// The part of that slack that grows with the file: 1 % of the expected size.
 pub const PROBABLE_SLACK_PERCENT: u64 = 1;
@@ -108,68 +109,201 @@ pub const LOSSY_SLACK_BYTES: u64 = 64 << 10;
 /// 0.5 %, in thousandths.
 pub const LOSSY_SLACK_PER_MILLE: u64 = 5;
 
-/// The bytes an AIFF or WAV adds to its samples (`FORM`+`COMM`+`SSND` headers; `RIFF`+`fmt `+
-/// `data`), what [`expected_size`] counts for the container.
-const AIFF_HEADER: u64 = 54;
-const WAV_HEADER: u64 = 44;
+/// How far apart, in milliseconds, the length of an AIFF or WAV on the stick and the library
+/// track's may be and still be probably the same audio ([`probably_the_same`]): a conversion
+/// keeps the length, give or take the padding of a codec.
+pub const PCM_LENGTH_TOLERANCE_MS: u64 = 20;
 
-/// The size of a stick file as the probable tier sees it, read without reading the file: its
-/// bytes, and the bytes of its audio when its tags could be told apart ([`crate::tag_size`]: an
-/// MP3's or an M4A's).
+/// A stick file as the probable tier sees it, measured without reading its audio, by what its
+/// format lets be compared (the host measures it once, by the file's format):
+///
+/// - FLAC: the bytes of the whole file.
+/// - MP3 and M4A: the bytes of the audio when its tags could be told apart
+///   ([`crate::tag_size`]), with the format they are of (the library's bitrate is compared only
+///   against its own file of that format).
+/// - AIFF and WAV: what the file's own header says ([`crate::pcm_header`]), when it could be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StickSize {
-    pub file: u64,
-    pub audio: Option<u64>,
+pub enum Measured {
+    Whole(u64),
+    Lossy {
+        format: AudioFormat,
+        audio: Option<u64>,
+    },
+    Pcm(Option<PcmHeader>),
 }
 
-/// What a stick file in `format` would weigh were it the library track `library`, with the
-/// slack it is allowed, and which of its sizes is compared ([`StickSize`]):
-///
-/// - AIFF and WAV: its samples (frames × channels × bytes per sample, from the library's sample
-///   rate, length, channels and bit depth) and the header; the whole file, with 1 MiB + 1 %.
-/// - FLAC: the library's own file; the whole file, with 1 MiB + 1 %.
-/// - MP3 and M4A: the library's bitrate over its length, only when the library's own file is of
-///   the same format (by its blob's extension); the audio without its tags, with
-///   min(64 KiB, 0.5 %).
-///
-/// None when the library does not know enough to tell.
-pub fn expected_size(format: AudioFormat, library: &TrackInfo) -> Option<Expected> {
-    let audio = &library.audio;
-    let loose = |bytes: u64| Expected {
+/// What the metadata ladder found when it was not one library track by more than artist and
+/// title ([`Miss::NotDefinitive`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum Found {
+    #[error("several library tracks match")]
+    Ambiguous,
+    #[error("only a weak match, probably another version")]
+    Weak,
+    #[error("no library track matches")]
+    Nothing,
+}
+
+/// A fact the library keeps of a track, and may lack ([`Miss::LibraryCannotSay`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum LibraryFact {
+    #[error("file size")]
+    FileSize,
+    #[error("bitrate")]
+    Bitrate,
+    #[error("length")]
+    Length,
+    #[error("channels")]
+    Channels,
+}
+
+/// How a number of channels is said.
+fn channels_said(channels: &u16) -> String {
+    match channels {
+        1 => "mono".to_string(),
+        2 => "stereo".to_string(),
+        n => format!("{n} channels"),
+    }
+}
+
+/// How the format of the library's own file is said.
+fn format_said(format: &Option<AudioFormat>) -> &'static str {
+    format.as_ref().map_or("not known", AudioFormat::extension)
+}
+
+/// Why a stick file is not probably a library track: why it is read. Said in plain words in the
+/// debug log, one line per file.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Miss {
+    #[error("the metadata does not match one library track definitely: {0}")]
+    NotDefinitive(Found),
+    #[error("only the artist and the title match")]
+    ArtistTitleOnly,
+    #[error("the file is not in a format that is compared")]
+    UnknownFormat,
+    #[error("the file cannot be opened: {0}")]
+    Unopenable(std::io::ErrorKind),
+    #[error("the library would not give the track: {0}")]
+    LibraryUnavailable(String),
+    #[error("the library cannot say the track's {0}")]
+    LibraryCannotSay(LibraryFact),
+    #[error(
+        "the stick's file is {}, the library's own is {}: their bitrates say nothing of each other",
+        .stick.extension(),
+        format_said(.library)
+    )]
+    OtherFormatInLibrary {
+        stick: AudioFormat,
+        library: Option<AudioFormat>,
+    },
+    #[error("the header of the file cannot be read")]
+    HeaderUnreadable,
+    #[error("the tags of the file cannot be told from its audio")]
+    AudioSizeUnknown,
+    #[error(
+        "{} on the stick, {} in the library",
+        channels_said(.stick),
+        channels_said(.library)
+    )]
+    ChannelsDiffer { stick: u16, library: u16 },
+    #[error("{stick_ms} ms long on the stick, {library_ms} ms in the library")]
+    LengthOff { stick_ms: u64, library_ms: u64 },
+    #[error("{actual} bytes, where {expected} (give or take {slack}) were expected")]
+    SizeOff {
+        expected: u64,
+        actual: u64,
+        slack: u64,
+    },
+}
+
+/// What a stick file would weigh, and how far off it may be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Expected {
+    pub bytes: u64,
+    pub slack: u64,
+}
+
+impl Expected {
+    fn holds(self, actual: u64) -> Result<(), Miss> {
+        if actual.abs_diff(self.bytes) <= self.slack {
+            return Ok(());
+        }
+        Err(Miss::SizeOff {
+            expected: self.bytes,
+            actual,
+            slack: self.slack,
+        })
+    }
+}
+
+/// A FLAC is expected to be the library's own file, the whole of it, with 1 MiB + 1 %.
+fn flac_expected(library: &TrackInfo) -> Result<Expected, Miss> {
+    let bytes = library
+        .audio
+        .file_size
+        .ok_or(Miss::LibraryCannotSay(LibraryFact::FileSize))?
+        .bytes();
+    Ok(Expected {
         bytes,
         slack: PROBABLE_SLACK_BYTES + bytes * PROBABLE_SLACK_PERCENT / 100,
-        of_audio: false,
-    };
-    let header = match format {
-        AudioFormat::Aiff => AIFF_HEADER,
-        AudioFormat::Wav => WAV_HEADER,
-        AudioFormat::Flac => return audio.file_size.map(|size| loose(size.bytes())),
-        AudioFormat::Mp3 | AudioFormat::M4a => {
-            // a bitrate says nothing across codecs: the library's own file is of this format
-            if library_format(library)? != format {
-                return None;
-            }
-            let kbps = u64::from(audio.bitrate?.value());
-            let length_ms = library.length_ms()?;
-            // kbit/s × ms / 8 = bytes
-            let bytes = kbps * length_ms / 8;
-            return (bytes > 0).then(|| Expected {
-                bytes,
-                slack: LOSSY_SLACK_BYTES.min(bytes * LOSSY_SLACK_PER_MILLE / 1000),
-                of_audio: true,
-            });
-        }
-    };
-    let rate = u64::from(audio.sample_rate?.value());
-    let channels = u64::from(audio.channels?.value());
-    let bytes_per_sample = u64::from(audio.bit_depth?.value()).div_ceil(8);
-    let length_ms = library.length_ms()?;
-    if rate == 0 || channels == 0 || bytes_per_sample == 0 || length_ms == 0 {
-        return None;
+    })
+}
+
+/// An MP3 or M4A is expected to hold the library's bitrate over its length, in its audio without
+/// its tags, with min(64 KiB, 0.5 %); only when the library's own file is of the same format (by
+/// its blob's extension), since a bitrate says nothing across codecs.
+fn lossy_expected(format: AudioFormat, library: &TrackInfo) -> Result<Expected, Miss> {
+    let library_format = library_format(library);
+    if library_format != Some(format) {
+        return Err(Miss::OtherFormatInLibrary {
+            stick: format,
+            library: library_format,
+        });
     }
-    // (rounded to the nearest frame: a millisecond is 44 frames at 44.1 kHz, far inside the slack)
-    let frames = (length_ms * rate + 500) / 1000;
-    Some(loose(frames * channels * bytes_per_sample + header))
+    let kbps = library
+        .audio
+        .bitrate
+        .map(|bitrate| u64::from(bitrate.value()))
+        .filter(|kbps| *kbps > 0)
+        .ok_or(Miss::LibraryCannotSay(LibraryFact::Bitrate))?;
+    let length_ms = library
+        .length_ms()
+        .filter(|ms| *ms > 0)
+        .ok_or(Miss::LibraryCannotSay(LibraryFact::Length))?;
+    // kbit/s × ms / 8 = bytes
+    let bytes = kbps * length_ms / 8;
+    Ok(Expected {
+        bytes,
+        slack: LOSSY_SLACK_BYTES.min(bytes * LOSSY_SLACK_PER_MILLE / 1000),
+    })
+}
+
+/// A PCM file is compared by what a conversion keeps: its channels, and its length (its frames
+/// over its own sample rate, from its header) within [`PCM_LENGTH_TOLERANCE_MS`] of the library's.
+fn same_pcm(header: Option<PcmHeader>, library: &TrackInfo) -> Result<(), Miss> {
+    let channels = library
+        .audio
+        .channels
+        .ok_or(Miss::LibraryCannotSay(LibraryFact::Channels))?;
+    let library_ms = library
+        .length_ms()
+        .ok_or(Miss::LibraryCannotSay(LibraryFact::Length))?;
+    let header = header.ok_or(Miss::HeaderUnreadable)?;
+    let library_channels = u16::from(channels.value());
+    if header.channels() != library_channels {
+        return Err(Miss::ChannelsDiffer {
+            stick: header.channels(),
+            library: library_channels,
+        });
+    }
+    let stick_ms = header.length_ms();
+    if stick_ms.abs_diff(library_ms) > PCM_LENGTH_TOLERANCE_MS {
+        return Err(Miss::LengthOff {
+            stick_ms,
+            library_ms,
+        });
+    }
+    Ok(())
 }
 
 /// The format of the library's own file, by its blob's extension; none when it does not say.
@@ -181,28 +315,38 @@ fn library_format(library: &TrackInfo) -> Option<AudioFormat> {
         .and_then(AudioFormat::from_extension)
 }
 
-/// What a stick file is expected to weigh, how far off it may be, and whether that is its audio
-/// alone ([`StickSize::audio`]) or the whole file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Expected {
-    pub bytes: u64,
-    pub slack: u64,
-    pub of_audio: bool,
+/// The library track the metadata names, when it is exactly one by more than artist and title (a
+/// duration, an ISRC); or why the file is not probably it.
+pub fn definitive_entity(meta: &MatchResult) -> Result<ContentHash, Miss> {
+    match meta {
+        MatchResult::Definitive(_, MatchConfidence::ArtistTitleOnly) => Err(Miss::ArtistTitleOnly),
+        MatchResult::Definitive(entity, _) => Ok(entity.clone()),
+        MatchResult::Ambiguous(..) => Err(Miss::NotDefinitive(Found::Ambiguous)),
+        MatchResult::Weak { .. } => Err(Miss::NotDefinitive(Found::Weak)),
+        MatchResult::NoMatch(_) => Err(Miss::NotDefinitive(Found::Nothing)),
+    }
 }
 
-/// Whether a stick file of `size` in `format` is probably the library track `library` without
-/// reading it: the size [`expected_size`] compares is within its slack, either way. A library
-/// that cannot say what the file would weigh, or a lossy file whose tags could not be told from
-/// its audio, never makes a file probable: it is read.
-pub fn probably_the_same(size: StickSize, format: AudioFormat, library: &TrackInfo) -> bool {
-    expected_size(format, library).is_some_and(|expected| {
-        let compared = if expected.of_audio {
-            size.audio
-        } else {
-            Some(size.file)
-        };
-        compared.is_some_and(|bytes| bytes.abs_diff(expected.bytes) <= expected.slack)
-    })
+/// Whether a stick file `measured` is probably the library track `library` without
+/// reading its audio, or why it is not ([`Miss`]):
+///
+/// - AIFF and WAV: the channels are the library's, and the length (the file's frames over its
+///   own sample rate) is within [`PCM_LENGTH_TOLERANCE_MS`] of the library's, either way.
+/// - FLAC: the whole file weighs the library's own, within 1 MiB + 1 %.
+/// - MP3 and M4A: the audio without its tags weighs the library's bitrate over its length,
+///   within min(64 KiB, 0.5 %).
+///
+/// A library that cannot say what the file would be, or a file whose header or tags could not be
+/// told, never makes it probable: it is read.
+pub fn probably_the_same(measured: Measured, library: &TrackInfo) -> Result<(), Miss> {
+    match measured {
+        Measured::Pcm(header) => same_pcm(header, library),
+        Measured::Whole(bytes) => flac_expected(library)?.holds(bytes),
+        Measured::Lossy { format, audio } => {
+            let expected = lossy_expected(format, library)?;
+            expected.holds(audio.ok_or(Miss::AudioSizeUnknown)?)
+        }
+    }
 }
 
 /// How the node recognised the same audio under other bytes.
@@ -243,8 +387,8 @@ pub enum Bucket {
     /// New by every hash, and the metadata definitely matches a library track: not copied,
     /// applied, reported "matched by metadata (different file)".
     SameTrack { entity: ContentHash },
-    /// Not read at all: the metadata definitely matches one library track and the file weighs
-    /// what that track's audio would ([`probably_the_same`]). Applied like `SameTrack`, nothing
+    /// Not read at all: the metadata definitely matches one library track and the file is what
+    /// that track's audio would be ([`probably_the_same`]). Applied like `SameTrack`, nothing
     /// read or copied (ADR-057 amendment 2026-12-15); a selection that asks to check these
     /// (`verify_probable`) reads them instead.
     Probable { entity: ContentHash },
@@ -525,65 +669,156 @@ mod tests {
         info
     }
 
-    fn whole(file: u64) -> StickSize {
-        StickSize { file, audio: None }
+    fn whole(file: u64) -> Measured {
+        Measured::Whole(file)
     }
 
-    fn lossy(file: u64, audio: u64) -> StickSize {
-        StickSize {
-            file,
+    /// An MP3 or M4A whose audio, tags taken off, is `audio` bytes.
+    fn lossy(format: AudioFormat, audio: u64) -> Measured {
+        Measured::Lossy {
+            format,
             audio: Some(audio),
         }
     }
 
-    #[test]
-    fn an_aiff_is_expected_to_weigh_its_samples_and_its_header() {
-        // 6 minutes of 44.1 kHz 16-bit stereo: 63 504 000 bytes of samples
-        let library = library_track(360, 1411, 40_000_000);
-        let of = |format| expected_size(format, &library).unwrap().bytes;
-        assert_eq!(of(AudioFormat::Aiff), 63_504_000 + 54);
-        assert_eq!(of(AudioFormat::Wav), 63_504_000 + 44);
-        assert_eq!(
-            of(AudioFormat::Flac),
-            40_000_000,
-            "a FLAC is the library's file"
-        );
-        // an MP3's audio is its bitrate over its length: 1411 kbit/s × 360 s / 8
-        assert_eq!(of(AudioFormat::Mp3), 63_495_000);
+    /// A stick file whose header says `pcm` (`None`: it could not be read).
+    fn pcm(pcm: Option<PcmHeader>) -> Measured {
+        Measured::Pcm(pcm)
+    }
+
+    fn header(channels: u16, sample_rate: u32, frames: u64) -> PcmHeader {
+        PcmHeader::new(channels, sample_rate, frames).unwrap()
+    }
+
+    /// The stick file `bytes` of an AIFF, measured as the host does.
+    fn aiff(bytes: Vec<u8>) -> Measured {
+        let size = bytes.len() as u64;
+        let header = crate::pcm_header::aiff_header(size, &mut std::io::Cursor::new(bytes));
+        assert!(header.is_some(), "the AIFF of the test has a header");
+        pcm(header)
+    }
+
+    /// A library track of 100 ms: 44.1 kHz, 16 bit, stereo.
+    fn library_of_100_ms() -> TrackInfo {
+        let mut library = library_track(0, 1411, 10_000_000);
+        library.audio.duration_ms = Some(library_ipc_client::DurationMs::new(100));
+        library
     }
 
     #[test]
-    fn a_pcm_file_within_a_mebibyte_and_one_percent_is_probably_the_same_and_one_outside_is_not() {
-        let library = library_track(360, 1411, 10_000_000);
-        let expected = 63_504_054;
-        let slack = (1 << 20) + expected / 100;
-        // rekordbox's ID3 chunk with artwork: within the slack
-        assert!(probably_the_same(
-            whole(expected + 700_000),
-            AudioFormat::Aiff,
-            &library
-        ));
-        assert!(probably_the_same(
-            whole(expected + slack),
-            AudioFormat::Aiff,
-            &library
-        ));
-        assert!(probably_the_same(
-            whole(expected - slack),
-            AudioFormat::Aiff,
-            &library
-        ));
-        assert!(!probably_the_same(
-            whole(expected + slack + 1),
-            AudioFormat::Aiff,
-            &library
-        ));
-        // a 24-bit file of the same track weighs half as much again: another file
-        assert!(!probably_the_same(
-            whole(expected * 3 / 2),
-            AudioFormat::Aiff,
-            &library
-        ));
+    fn a_pcm_file_is_compared_by_what_a_conversion_keeps_not_by_its_bit_depth_rate_or_chunks() {
+        use audio_fixtures::testkit::AiffBuilder;
+        let library = library_of_100_ms();
+        let same = |builder: AiffBuilder| probably_the_same(aiff(builder.build()), &library);
+        let hundred_ms = AiffBuilder::new().frames(4_410);
+        assert_eq!(same(hundred_ms.clone()), Ok(()));
+        // a 24-bit copy of a 16-bit track
+        assert_eq!(same(hundred_ms.clone().bits(24)), Ok(()));
+        // 5 MB of artwork around the samples
+        assert_eq!(
+            same(hundred_ms.clone().id3(vec![0; 5_000_000])),
+            Ok(()),
+            "artwork"
+        );
+        // another sample rate, as long
+        assert_eq!(same(AiffBuilder::new().rate(48_000).frames(4_800)), Ok(()));
+        assert_eq!(
+            same(AiffBuilder::new().rate(96_000).bits(24).frames(9_600)),
+            Ok(())
+        );
+        // another length: another track
+        assert_eq!(
+            same(AiffBuilder::new().frames(88_200)),
+            Err(Miss::LengthOff {
+                stick_ms: 2_000,
+                library_ms: 100
+            })
+        );
+        // a WAV is compared the same way
+        let wav = pcm(Some(header(2, 48_000, 4_800)));
+        assert_eq!(probably_the_same(wav, &library), Ok(()));
+    }
+
+    #[test]
+    fn the_length_may_be_20_ms_off_either_way_and_no_more() {
+        let mut library = library_track(0, 1411, 10_000_000);
+        library.audio.duration_ms = Some(library_ipc_client::DurationMs::new(360_000));
+        // (a rate of 1 kHz: a frame is a millisecond)
+        let at = |ms| {
+            let stick = pcm(Some(header(2, 1_000, ms)));
+            probably_the_same(stick, &library)
+        };
+        assert_eq!(at(360_000 + 19), Ok(()));
+        assert_eq!(at(360_000 - 19), Ok(()));
+        assert_eq!(at(360_000 + PCM_LENGTH_TOLERANCE_MS), Ok(()));
+        assert_eq!(
+            at(360_000 + 21),
+            Err(Miss::LengthOff {
+                stick_ms: 360_021,
+                library_ms: 360_000
+            })
+        );
+        assert_eq!(
+            at(360_000 - 21),
+            Err(Miss::LengthOff {
+                stick_ms: 359_979,
+                library_ms: 360_000
+            })
+        );
+    }
+
+    #[test]
+    fn a_mono_file_is_not_a_stereo_track() {
+        let library = library_of_100_ms();
+        let mono = pcm(Some(header(1, 1_000, 100)));
+        assert_eq!(
+            probably_the_same(mono, &library),
+            Err(Miss::ChannelsDiffer {
+                stick: 1,
+                library: 2
+            })
+        );
+    }
+
+    #[test]
+    fn a_pcm_file_is_never_probable_when_the_library_or_the_file_cannot_say() {
+        let stick = pcm(Some(header(2, 1_000, 100)));
+        let mut library = library_of_100_ms();
+        assert_eq!(probably_the_same(stick, &library), Ok(()));
+        // an unreadable header
+        assert_eq!(
+            probably_the_same(pcm(None), &library),
+            Err(Miss::HeaderUnreadable)
+        );
+        library.audio.channels = None;
+        assert_eq!(
+            probably_the_same(stick, &library),
+            Err(Miss::LibraryCannotSay(LibraryFact::Channels))
+        );
+        let mut library = library_of_100_ms();
+        library.audio.duration_ms = None;
+        assert_eq!(
+            probably_the_same(stick, &library),
+            Err(Miss::LibraryCannotSay(LibraryFact::Length))
+        );
+    }
+
+    #[test]
+    fn a_flac_is_probable_within_a_mebibyte_and_one_percent_of_the_library_file() {
+        let library = library_track(360, 1411, 40_000_000);
+        let slack = (1 << 20) + 400_000;
+        let flac = |bytes| probably_the_same(whole(bytes), &library);
+        assert_eq!(flac(40_000_000 + 700_000), Ok(()));
+        assert_eq!(flac(40_000_000 + slack), Ok(()));
+        assert_eq!(flac(40_000_000 - slack), Ok(()));
+        assert_eq!(
+            flac(40_000_000 + slack + 1),
+            Err(Miss::SizeOff {
+                expected: 40_000_000,
+                actual: 40_000_000 + slack + 1,
+                slack
+            })
+        );
     }
 
     #[test]
@@ -591,43 +826,29 @@ mod tests {
         // five minutes at 160 kbit/s: 6 000 000 bytes of audio
         let library = library_track(300, 160, 6_200_000);
         let slack = 30_000; // 0.5 % (under 64 KiB)
-        assert_eq!(
-            expected_size(AudioFormat::Mp3, &library).unwrap().slack,
-            slack
-        );
+        let mp3 = |audio| probably_the_same(lossy(AudioFormat::Mp3, audio), &library);
         // the same encoding with 500 kB of artwork in its ID3 tag: its audio is the same
-        assert!(probably_the_same(
-            lossy(6_500_128, 6_000_000),
-            AudioFormat::Mp3,
-            &library
-        ));
-        assert!(probably_the_same(
-            lossy(6_500_000, 6_000_000 + slack),
-            AudioFormat::Mp3,
-            &library
-        ));
-        assert!(!probably_the_same(
-            lossy(6_500_000, 6_000_000 + slack + 1),
-            AudioFormat::Mp3,
-            &library
-        ));
-        // a 128 kbit/s encoding of the same five minutes: 4 800 000 bytes, with tags or not
-        assert!(!probably_the_same(
-            lossy(4_800_000, 4_800_000),
-            AudioFormat::Mp3,
-            &library
-        ));
-        assert!(!probably_the_same(
-            lossy(6_000_000, 4_800_000),
-            AudioFormat::Mp3,
-            &library
-        ));
+        assert_eq!(mp3(6_000_000), Ok(()));
+        assert_eq!(mp3(6_000_000 + slack), Ok(()));
+        assert_eq!(
+            mp3(6_000_000 + slack + 1),
+            Err(Miss::SizeOff {
+                expected: 6_000_000,
+                actual: 6_000_000 + slack + 1,
+                slack
+            })
+        );
+        // a 128 kbit/s encoding of the same five minutes: 4 800 000 bytes of audio
+        assert!(mp3(4_800_000).is_err());
         // tags that could not be told from the audio: read, not guessed
-        assert!(!probably_the_same(
-            whole(6_000_000),
-            AudioFormat::Mp3,
-            &library
-        ));
+        let untold = Measured::Lossy {
+            format: AudioFormat::Mp3,
+            audio: None,
+        };
+        assert_eq!(
+            probably_the_same(untold, &library),
+            Err(Miss::AudioSizeUnknown)
+        );
     }
 
     #[test]
@@ -635,23 +856,25 @@ mod tests {
         // the same bitrate and length as an M4A in the library: another codec, so read
         let mut library = library_track(300, 160, 6_200_000);
         library.blob_path = Some("ab/abcd.m4a".into());
-        assert!(!probably_the_same(
-            lossy(6_000_000, 6_000_000),
-            AudioFormat::Mp3,
-            &library
-        ));
-        assert!(probably_the_same(
-            lossy(6_000_000, 6_000_000),
-            AudioFormat::M4a,
-            &library
-        ));
+        let mp3 = lossy(AudioFormat::Mp3, 6_000_000);
+        let m4a = lossy(AudioFormat::M4a, 6_000_000);
+        assert_eq!(
+            probably_the_same(mp3, &library),
+            Err(Miss::OtherFormatInLibrary {
+                stick: AudioFormat::Mp3,
+                library: Some(AudioFormat::M4a)
+            })
+        );
+        assert_eq!(probably_the_same(m4a, &library), Ok(()));
         // a library that does not say its format: read
         library.blob_path = None;
-        assert!(!probably_the_same(
-            lossy(6_000_000, 6_000_000),
-            AudioFormat::M4a,
-            &library
-        ));
+        assert_eq!(
+            probably_the_same(m4a, &library),
+            Err(Miss::OtherFormatInLibrary {
+                stick: AudioFormat::M4a,
+                library: None
+            })
+        );
     }
 
     #[test]
@@ -659,34 +882,104 @@ mod tests {
         // 2 hours at 320 kbit/s: 288 MB, of which 0.5 % would be 1.44 MB
         let mut library = library_track(7_200, 320, 290_000_000);
         library.blob_path = Some("ab/abcd.m4a".into());
+        let expected = 320 * 7_200_000 / 8;
+        let slack = 64 << 10;
+        let m4a = |audio| probably_the_same(lossy(AudioFormat::M4a, audio), &library);
         assert_eq!(
-            expected_size(AudioFormat::M4a, &library).unwrap().slack,
-            64 << 10
+            m4a(expected + slack + 1),
+            Err(Miss::SizeOff {
+                expected,
+                actual: expected + slack + 1,
+                slack
+            })
         );
+        assert_eq!(m4a(expected + slack), Ok(()));
     }
 
     #[test]
     fn a_library_that_cannot_say_what_the_file_weighs_never_makes_it_probable() {
         let mut library = library_track(360, 1411, 10_000_000);
-        library.audio.bit_depth = None;
-        assert_eq!(expected_size(AudioFormat::Aiff, &library), None);
-        assert!(!probably_the_same(
-            whole(63_504_054),
-            AudioFormat::Aiff,
-            &library
-        ));
+        let stick = lossy(AudioFormat::Mp3, 63_495_000);
         library.audio.bitrate = None;
-        assert!(!probably_the_same(
-            lossy(1, 63_495_000),
-            AudioFormat::Mp3,
-            &library
-        ));
+        assert_eq!(
+            probably_the_same(stick, &library),
+            Err(Miss::LibraryCannotSay(LibraryFact::Bitrate))
+        );
+        // a bitrate or a length of zero is what is missing, said as that
+        library.audio.bitrate = Some(library_ipc_client::Bitrate::new(0));
+        assert_eq!(
+            probably_the_same(stick, &library),
+            Err(Miss::LibraryCannotSay(LibraryFact::Bitrate))
+        );
+        library.audio.bitrate = Some(library_ipc_client::Bitrate::new(1411));
+        library.audio.duration_ms = Some(library_ipc_client::DurationMs::new(0));
+        assert_eq!(
+            probably_the_same(stick, &library),
+            Err(Miss::LibraryCannotSay(LibraryFact::Length))
+        );
         library.audio.file_size = None;
-        assert!(!probably_the_same(
-            whole(10_000_000),
-            AudioFormat::Flac,
-            &library
-        ));
+        assert_eq!(
+            probably_the_same(whole(10_000_000), &library),
+            Err(Miss::LibraryCannotSay(LibraryFact::FileSize))
+        );
+    }
+
+    #[test]
+    fn the_metadata_is_definitive_by_more_than_artist_and_title_or_says_what_it_found() {
+        assert_eq!(definitive_entity(&definitive()), Ok(entity('m')));
+        let title_only = MatchResult::Definitive(entity('m'), MatchConfidence::ArtistTitleOnly);
+        assert_eq!(definitive_entity(&title_only), Err(Miss::ArtistTitleOnly));
+        let ambiguous = MatchResult::Ambiguous(vec![entity('x')], AmbiguityReason::Isrc);
+        let not_definitive = |found| Err(Miss::NotDefinitive(found));
+        assert_eq!(
+            definitive_entity(&ambiguous),
+            not_definitive(Found::Ambiguous)
+        );
+        assert_eq!(definitive_entity(&weak()), not_definitive(Found::Weak));
+        assert_eq!(
+            definitive_entity(&no_match()),
+            not_definitive(Found::Nothing)
+        );
+    }
+
+    #[test]
+    fn a_miss_says_in_plain_words_why_the_file_is_read() {
+        let said = |miss: Miss| miss.to_string();
+        let channels = |stick, library| said(Miss::ChannelsDiffer { stick, library });
+        assert_eq!(channels(1, 2), "mono on the stick, stereo in the library");
+        assert_eq!(
+            channels(6, 1),
+            "6 channels on the stick, mono in the library"
+        );
+        assert_eq!(
+            said(Miss::LengthOff {
+                stick_ms: 5,
+                library_ms: 90
+            }),
+            "5 ms long on the stick, 90 ms in the library"
+        );
+        assert_eq!(
+            said(Miss::LibraryCannotSay(LibraryFact::Length)),
+            "the library cannot say the track's length"
+        );
+        assert_eq!(
+            said(Miss::HeaderUnreadable),
+            "the header of the file cannot be read"
+        );
+        assert_eq!(
+            said(Miss::NotDefinitive(Found::Weak)),
+            "the metadata does not match one library track definitely: only a weak match, \
+             probably another version"
+        );
+        assert_eq!(
+            said(Miss::Unopenable(std::io::ErrorKind::PermissionDenied)),
+            "the file cannot be opened: permission denied"
+        );
+        assert!(said(Miss::OtherFormatInLibrary {
+            stick: AudioFormat::Mp3,
+            library: None
+        })
+        .starts_with("the stick's file is mp3, the library's own is not known"));
     }
 
     #[test]

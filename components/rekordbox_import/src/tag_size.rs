@@ -10,41 +10,30 @@
 //! - M4A: the payload of its `mdat` boxes, found by walking the top-level box headers.
 //!
 //! A header that is not what it says (a version byte 0xFF, a size that is not syncsafe, a box
-//! that does not fit the file) is no answer, and the file is read. Any other format has no answer
-//! here.
+//! that does not fit the file, a file that cannot be read) is no answer, and the file is read.
 
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek};
 
-use audio_format::AudioFormat;
+use crate::file_read::read_at;
 
 const ID3V1: u64 = 128;
 const ID3V1_EXTENDED: u64 = 227;
 
-/// The bytes of audio in `file` (of `size` bytes, in `format`); `None` for a format this does not
-/// look into, or a container it cannot make out.
-pub fn audio_bytes<F: Read + Seek>(
-    format: AudioFormat,
-    size: u64,
-    file: &mut F,
-) -> std::io::Result<Option<u64>> {
-    match format {
-        AudioFormat::Mp3 => mp3_audio(size, file),
-        AudioFormat::M4a => mp4_audio(size, file),
-        AudioFormat::Aiff | AudioFormat::Wav | AudioFormat::Flac => Ok(None),
-    }
+/// The bytes of audio in the MP3 `file` of `size` bytes; `None` for a container it cannot make
+/// out.
+pub fn mp3_audio<F: Read + Seek>(size: u64, file: &mut F) -> Option<u64> {
+    mp3(size, file).ok().flatten()
 }
 
-/// `n` bytes at `at`, or fewer at the end of the file.
-fn read_at<F: Read + Seek>(file: &mut F, at: u64, n: usize) -> std::io::Result<Vec<u8>> {
-    file.seek(SeekFrom::Start(at))?;
-    let mut bytes = Vec::with_capacity(n);
-    file.take(n as u64).read_to_end(&mut bytes)?;
-    Ok(bytes)
+/// The bytes of audio in the M4A `file` of `size` bytes; `None` for a container it cannot make
+/// out.
+pub fn mp4_audio<F: Read + Seek>(size: u64, file: &mut F) -> Option<u64> {
+    mp4(size, file).ok().flatten()
 }
 
 const APE_FOOTER: u64 = 32;
 
-fn mp3_audio<F: Read + Seek>(size: u64, file: &mut F) -> std::io::Result<Option<u64>> {
+fn mp3<F: Read + Seek>(size: u64, file: &mut F) -> std::io::Result<Option<u64>> {
     let head = read_at(file, 0, 10)?;
     let v2 = match head.as_slice() {
         [b'I', b'D', b'3', major, minor, flags, s0, s1, s2, s3] => {
@@ -92,7 +81,7 @@ fn mp3_audio<F: Read + Seek>(size: u64, file: &mut F) -> std::io::Result<Option<
     Ok(end.checked_sub(v2))
 }
 
-fn mp4_audio<F: Read + Seek>(size: u64, file: &mut F) -> std::io::Result<Option<u64>> {
+fn mp4<F: Read + Seek>(size: u64, file: &mut F) -> std::io::Result<Option<u64>> {
     let mut at = 0;
     let mut audio: Option<u64> = None;
     while size - at >= 8 {
@@ -128,6 +117,7 @@ fn mp4_audio<F: Read + Seek>(size: u64, file: &mut F) -> std::io::Result<Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use audio_format::AudioFormat;
     use std::io::Cursor;
 
     fn id3v2(body: u32, footer: bool) -> Vec<u8> {
@@ -143,7 +133,12 @@ mod tests {
 
     fn audio_of(format: AudioFormat, bytes: Vec<u8>) -> Option<u64> {
         let size = bytes.len() as u64;
-        audio_bytes(format, size, &mut Cursor::new(bytes)).unwrap()
+        let mut file = Cursor::new(bytes);
+        match format {
+            AudioFormat::Mp3 => mp3_audio(size, &mut file),
+            AudioFormat::M4a => mp4_audio(size, &mut file),
+            _ => unreachable!("a lossy format"),
+        }
     }
 
     #[test]
@@ -193,12 +188,6 @@ mod tests {
         broken.extend(&100_000u32.to_be_bytes());
         broken.extend(b"mdat");
         assert_eq!(audio_of(AudioFormat::M4a, broken), None);
-    }
-
-    #[test]
-    fn other_formats_are_not_looked_into() {
-        assert_eq!(audio_of(AudioFormat::Aiff, vec![1; 100]), None);
-        assert_eq!(audio_of(AudioFormat::Flac, vec![1; 100]), None);
     }
 
     fn big_box(kind: &[u8; 4], payload: usize) -> Vec<u8> {

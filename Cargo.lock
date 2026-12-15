@@ -8864,6 +8864,7 @@ dependencies = [
  "storage_primitives",
  "tempfile",
  "thiserror 1.0.69",
+ "tracing",
  "track-formatter",
  "track-matcher",
 ]
