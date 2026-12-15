@@ -73,10 +73,8 @@ Deno.test("clockAt and clockForget: a drag sets the place; a seek forgets the st
   eq([f.last, f.advancing], [null, true]);
 });
 
-Deno.test("clockRuns: playing, online, and an output that runs or is not reported", () => {
-  eq(clockRuns({ state: "playing", output: "running" }), true);
-  eq(clockRuns({ state: "playing", output: null }), true);
-  eq(clockRuns({ state: "playing", output: "stalled" }), false);
+Deno.test("clockRuns: playing and online, whatever the output health", () => {
+  for (const output of ["running", null, "stalled", "absent"]) eq(clockRuns({ state: "playing", output }), true);
   eq(clockRuns({ state: "playing", offline: true, output: "running" }), false);
   eq(clockRuns({ state: "paused", output: "running" }), false);
 });

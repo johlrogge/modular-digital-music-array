@@ -9,7 +9,7 @@
 // node clock from logic.js) with what the element does, and answers ONE action:
 // load | seek | play | pause | none.
 //
-//   - Nothing to follow (the node is idle, paused, its output not running, or its position not
+//   - Nothing to follow (the node is idle, paused, or its position not
 //     advancing): pause, don't guess.
 //   - Offline (the event stream is lost): play out what is there, no corrections. The next observation
 //     after Connected resyncs.
