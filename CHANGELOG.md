@@ -4,6 +4,18 @@ All notable changes to MDMA are documented here.
 
 ---
 
+## [0.63.1] — 2026-12-15
+
+### Upgrade note
+
+Use "Update all" on the node. The CLI is unchanged.
+
+### Fixed
+
+- The rekordbox review on the Drives page now shows which choices are selected (playlist mode, Import and First on playlists, kinds, tracks in no playlist). The choices were applied before, they just weren't shown.
+
+---
+
 ## [0.63.0] — 2026-12-15
 
 ### Upgrade note
