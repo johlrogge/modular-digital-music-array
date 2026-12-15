@@ -454,7 +454,7 @@ mdma ping
 
 ```bash
 mdma self-update            # the version of the connected node
-mdma self-update --check    # only say: mdma 0.63.1 → 0.64.0
+mdma self-update --check    # only say: mdma 0.63.1 → 0.65.0
 mdma self-update --latest   # the latest release
 mdma self-update 0.63.0     # a given release
 ```
@@ -504,7 +504,7 @@ Quick install is at the [top](#install). Every `vX.Y.Z` release publishes `mdma-
 
 ```bash
 # Install a specific release
-curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s v0.64.0
+curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s v0.65.0
 
 # Install to a user-writable location (no sudo), and remember your node
 curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s -- --prefix "$HOME/.local/bin" --node mynode
@@ -527,7 +527,17 @@ See [ROADMAP.md](ROADMAP.md) for detailed status and planned work.
 
 ---
 
+## What's new in 0.65
+
+**Use "Update all" on the node** (library, gateway, console and the mdma-usb plugin together) and run `mdma self-update` for the CLI. 0.64.0 was tagged but never published, so 0.65 also includes everything from 0.64 below.
+
+- **Faster rekordbox stick import:** a stick file is read at most once. Files hashed before aren't read again, and tracks that probably match a library track are applied without reading the file. The rest is copied once into a hidden staging folder, checked, then kept or deleted. Progress per phase shows MB/s. "Check these too" (or `mdma rekordbox import --verify`) reads the probable tracks anyway.
+
+---
+
 ## What's new in 0.64
+
+Never published as its own release; included in 0.65.0.
 
 **Use "Update all" on the node** so the library, gateway and console are on 0.64.0 together, and run `mdma self-update` for the CLI.
 
