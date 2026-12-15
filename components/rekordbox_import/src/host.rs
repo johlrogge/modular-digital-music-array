@@ -818,6 +818,7 @@ mod tests {
                 audio: true,
                 ..Kinds::default()
             },
+            ..Selection::default()
         }
     }
 

@@ -725,6 +725,7 @@ mod tests {
                 audio,
                 ..Kinds::default()
             },
+            ..Selection::default()
         }
     }
 

@@ -52,6 +52,7 @@ pub(crate) fn everything() -> Selection {
             audio: true,
             ..Kinds::default()
         },
+        ..Selection::default()
     }
 }
 
@@ -200,6 +201,8 @@ impl StickPlan {
             },
             bytes_not_in_library: estimate.bytes,
             unlisted_audio: unlisted.len(),
+            // the job leaves out what `Selection::exclude` names
+            takes_exclude: true,
         };
         Self {
             tracks,

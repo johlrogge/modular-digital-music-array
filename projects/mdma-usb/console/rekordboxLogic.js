@@ -21,10 +21,15 @@ import { count, isObject } from "./wire.js";
  * @property {PlaylistId[]} chosen the playlists of "only", in the order they were chosen
  * @property {"all" | "none"} orphaned the tracks in no playlist
  * @property {Kinds} kinds
+ * @property {number[]} exclude tracks left out, by rekordbox id, in the order they were unticked (kept
+ *   across pages; a new plan starts a new draft, so nothing is remembered from one plan to the next)
  */
 
 /** @param {number} n @param {string} one @param {string} [many] */
 export const plural = (n, one, many = one + "s") => `${n} ${n === 1 ? one : many}`;
+
+/** What a track row says where the node cannot leave tracks out. */
+export const UPDATE_TO_EXCLUDE = "Update the node to leave tracks out.";
 
 /** The rows a page asks for. */
 export const PAGE_SIZE = 50;
@@ -85,6 +90,7 @@ export const changeLabel = (kind) => CHANGE_LABELS[kind] ?? kind.replace(/_/g, "
  * @property {number} bringIn tracks whose audio the library lacks
  * @property {number} bytes their bytes
  * @property {number} unlistedAudio audio files the pdb does not list
+ * @property {boolean} takesExclude the node leaves single tracks out (an older node does not say so)
  */
 
 /** @param {unknown} raw a `RekordboxPlanSummary` @returns {Summary | null} */
@@ -110,6 +116,7 @@ export function readSummary(raw) {
     bringIn: count(b.not_in_library) + count(b.restore),
     bytes: count(raw.bytes_not_in_library),
     unlistedAudio: count(raw.unlisted_audio),
+    takesExclude: raw.takes_exclude === true,
   };
 }
 
@@ -208,6 +215,7 @@ export const MISSING_REASONS = Object.freeze(
     unreadable: "unreadable",
     conversion_failed: "conversion failed",
     hash_mismatch: "hash mismatch",
+    excluded: "excluded",
   }),
 );
 
@@ -217,14 +225,21 @@ export function missingReason(reason) {
   return typeof reason === "string" && MISSING_REASONS[reason] ? MISSING_REASONS[reason] : "unknown";
 }
 
-/** A track row (`TrackRow`): who, and how it stands to the library. @param {any} row */
+/**
+ * A track row (`TrackRow`): who, how it stands to the library, its rekordbox id (what an exclusion
+ * names; null when the row has none) and its file on the stick (so a download or a sample file is
+ * recognised).
+ * @param {any} row
+ */
 export function trackView(row) {
   const who = typeof row?.track?.who === "string" ? row.track.who : "?";
+  const id = Number.isInteger(row?.track?.rekordbox_id) && row.track.rekordbox_id >= 0 ? row.track.rekordbox_id : null;
+  const location = typeof row?.track?.location === "string" ? row.track.location : "";
   let state = "unknown";
   if (row?.state === "in_library") state = row.how === "different_file" ? "in library (same track, other file)" : "in library (same file)";
   else if (row?.state === "not_in_library") state = "new: audio to bring in";
   else if (row?.state === "missing") state = "missing: " + missingReason(row.reason);
-  return { who, state, missing: row?.state === "missing" };
+  return { who, state, missing: row?.state === "missing", id, location };
 }
 
 /**
@@ -261,7 +276,13 @@ const without = (list, id) => list.filter((x) => !sameId(x, id));
  * (audio on only when the stick has tracks the library lacks).
  * @param {number} planId @param {Summary} s @returns {Draft}
  */
-export const initialDraft = (planId, s) => ({ planId, mode: "all", first: [], chosen: [], orphaned: "all", kinds: { ...s.defaultKinds } });
+export const initialDraft = (planId, s) => ({ planId, mode: "all", first: [], chosen: [], orphaned: "all", kinds: { ...s.defaultKinds }, exclude: [] });
+
+/** Whether the track is left out under the draft. @param {Draft} d @param {number} id a rekordbox id */
+export const isExcluded = (d, id) => d.exclude.includes(id);
+
+/** Leave a track out of the import, or take it back in. @param {Draft} d @param {number} id a rekordbox id @returns {Draft} */
+export const toggleExcluded = (d, id) => ({ ...d, exclude: isExcluded(d, id) ? d.exclude.filter((x) => x !== id) : [...d.exclude, id] });
 
 /** @param {Draft} d @param {"all" | "only"} mode @returns {Draft} */
 export const setMode = (d, mode) => ({ ...d, mode });
@@ -292,8 +313,10 @@ export const isChosen = (d, id) => d.mode === "all" || holds(d.chosen, id);
 
 /**
  * The `Selection` of `StartRekordbox`: `{ all: { first } }` or `{ only: ids }` (first ones first,
- * then the rest in the order they were chosen), the orphaned tracks, and the kinds.
+ * then the rest in the order they were chosen), the orphaned tracks, the kinds, and the tracks left
+ * out (`exclude`, sent only when there are some, as the node writes it).
  * @param {Draft} d
+ * @returns {{ playlists: any, orphaned: "all" | "none", kinds: Kinds, exclude?: number[] }}
  */
 export function buildSelection(d) {
   const only = [...d.first.filter((id) => holds(d.chosen, id)), ...d.chosen.filter((id) => !holds(d.first, id))];
@@ -301,6 +324,7 @@ export function buildSelection(d) {
     playlists: d.mode === "all" ? { all: { first: d.first } } : { only },
     orphaned: d.orphaned,
     kinds: { ...d.kinds },
+    ...(d.exclude.length ? { exclude: [...d.exclude] } : {}),
   };
 }
 
@@ -316,7 +340,8 @@ export function draftLine(d, s) {
   const first = d.first.length ? `, ${d.first.map(playlistName).join(", ")} first` : "";
   const orphans = s.orphaned ? (d.orphaned === "all" ? `; ${plural(s.orphaned, "track")} in no playlist` : "; not the tracks in no playlist") : "";
   const kinds = KINDS.filter(([k]) => d.kinds[k]).map(([, label]) => label.toLowerCase());
-  return `${lists}${first}${orphans}. BPM, key and grid` + (kinds.length ? `, ${kinds.join(", ")}` : "") + ".";
+  const excluded = d.exclude.length ? `; ${d.exclude.length} excluded` : "";
+  return `${lists}${first}${orphans}${excluded}. BPM, key and grid` + (kinds.length ? `, ${kinds.join(", ")}` : "") + ".";
 }
 
 // ---- refusals ---------------------------------------------------------------------------------------

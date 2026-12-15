@@ -261,6 +261,7 @@ pub fn missing_reason(reason: &MissingReason, absent: &str) -> String {
         MissingReason::Refused(kind) => format!("refused: {kind}"),
         MissingReason::ConversionFailed => "conversion failed".to_string(),
         MissingReason::HashMismatch => "hash mismatch".to_string(),
+        MissingReason::Excluded => "excluded".to_string(),
         MissingReason::Unknown => "unknown".to_string(),
     }
 }
@@ -290,7 +291,8 @@ fn reason_rank(reason: &MissingReason) -> usize {
         MissingReason::Refused(_) => 7,
         MissingReason::ConversionFailed => 8,
         MissingReason::HashMismatch => 9,
-        MissingReason::Unknown => 10,
+        MissingReason::Excluded => 10,
+        MissingReason::Unknown => 11,
     }
 }
 
@@ -900,8 +902,13 @@ pub fn job_summary(summary: &crate::job::Summary, origin: &crate::Origin) -> Lin
         }
     }
     let mut lines = Lines::default();
+    // the excluded tracks are not of the total: the job never visited them
+    let excluded = match counts.excluded {
+        0 => String::new(),
+        n => format!("; {n} excluded"),
+    };
     lines.out.push(format!(
-        "Tracks: {} of {} ({})",
+        "Tracks: {} of {} ({}){excluded}",
         counts.applied,
         counts.total,
         settled.join(", ")
@@ -976,6 +983,7 @@ mod tests {
             },
             bytes_total: 45_600_000,
             bytes_sent: 12_300_000,
+            ..Counts::default()
         };
         assert_eq!(
             job_counts(&counts),
@@ -1095,6 +1103,24 @@ mod tests {
                 "  A - B (unreadable)"
             ]
         );
+
+        // tracks left out are said apart: the job never visited them
+        let left_out = summary(Counts {
+            total: 1,
+            applied: 1,
+            excluded: 2,
+            ..Counts::default()
+        });
+        assert_eq!(
+            job_summary(&left_out, &stick).out,
+            ["Tracks: 1 of 1 (1 applied, 0 broken); 2 excluded"]
+        );
+        let none = summary(Counts {
+            total: 1,
+            applied: 1,
+            ..Counts::default()
+        });
+        assert!(!job_summary(&none, &stick).out[0].contains("excluded"));
 
         let mut cancelled = summary(Counts {
             total: 2,
@@ -1797,6 +1823,7 @@ mod tests {
             ),
             (MissingReason::ConversionFailed, "conversion failed"),
             (MissingReason::HashMismatch, "hash mismatch"),
+            (MissingReason::Excluded, "excluded"),
             (MissingReason::Unknown, "unknown"),
         ] {
             assert_eq!(missing_reason(&reason, "file not on stick"), wording);

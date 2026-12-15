@@ -72,6 +72,7 @@ fn the_requests_read_and_write_as_their_fixtures() {
                     audio: true,
                     ..Kinds::default()
                 },
+                ..Selection::default()
             },
         },
     );
@@ -91,9 +92,21 @@ fn the_requests_read_and_write_as_their_fixtures() {
                     audio: false,
                     ..Kinds::default()
                 },
+                ..Selection::default()
             },
         },
     );
+    check(
+        "start, some tracks left out",
+        include_str!("fixtures/start_request_rekordbox_exclude.json"),
+        ImportRequest::StartRekordbox {
+            device: "CDJ_RB_HW1".parse().unwrap(),
+            plan_id: plan_id(),
+            selection: excluding_two(),
+        },
+    );
+    // a selection without exclusions is written as it always was
+    assert!(!include_str!("fixtures/start_request_rekordbox.json").contains("exclude"));
     check(
         "plan page",
         include_str!("fixtures/plan_page_request.json"),
@@ -104,6 +117,18 @@ fn the_requests_read_and_write_as_their_fixtures() {
             limit: 50,
         },
     );
+}
+
+/// Everything, audio too, with the tracks 42 and 7 left out.
+fn excluding_two() -> Selection {
+    Selection {
+        kinds: Kinds {
+            audio: true,
+            ..Kinds::default()
+        },
+        exclude: vec![42, 7],
+        ..Selection::default()
+    }
 }
 
 fn page(section: PlanSection, offset: usize, rows: PlanRows) -> ImportResponse {
@@ -356,6 +381,7 @@ fn a_planned_rekordbox_status_carries_the_summary() {
         },
         bytes_not_in_library: 52_428_800,
         unlisted_audio: 1,
+        takes_exclude: true,
     };
     check(
         "status",
@@ -365,6 +391,21 @@ fn a_planned_rekordbox_status_carries_the_summary() {
             lines: vec!["plan 7: 46 tracks, 5 not in the library".into()],
         },
     );
+    // a node from before exclusions says nothing of them: it does not take them
+    let mut older: Value =
+        serde_json::from_str(include_str!("fixtures/status_rekordbox.json")).unwrap();
+    older["status"]["rekordbox"]
+        .as_object_mut()
+        .unwrap()
+        .remove("takes_exclude");
+    let ImportResponse::Status {
+        status: Some(status),
+        ..
+    } = serde_json::from_value(older).unwrap()
+    else {
+        panic!("a status");
+    };
+    assert!(!status.rekordbox.unwrap().takes_exclude);
 }
 
 #[test]

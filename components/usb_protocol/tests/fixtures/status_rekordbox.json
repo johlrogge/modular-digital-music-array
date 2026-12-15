@@ -50,7 +50,8 @@
       ],
       "default_kinds": {"playlists": true, "cues": true, "energy": true, "metadata": true, "audio": true},
       "bytes_not_in_library": 52428800,
-      "unlisted_audio": 1
+      "unlisted_audio": 1,
+      "takes_exclude": true
     },
     "kind": "rekordbox"
   },

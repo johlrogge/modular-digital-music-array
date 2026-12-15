@@ -16,7 +16,7 @@ use playlist_import::{
 };
 use rekordbox_import_report as data;
 use rekordbox_xml::RekordboxTrack;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use track_formatter::PlaylistLine;
 use track_matcher::{CandidateTrack, MatchResult};
@@ -465,7 +465,23 @@ fn import_into(
     } = options;
 
     let canonical = canonical_results(results, library);
-    let results = canonical.as_slice();
+    let collection = canonical.as_slice();
+    // One rule with the job: only the tracks the selection visits are decided (their grids, their
+    // counts and problems, their facts); an excluded track, or one only in a playlist that is not
+    // chosen, is none of it. The playlists still name every track (`entries` below).
+    let visited: HashSet<u32> = selection::visit_order(
+        &selection,
+        playlists,
+        collection.iter().map(|(track, _)| track.track_id),
+    )
+    .into_iter()
+    .collect();
+    let visited_results: Vec<(&RekordboxTrack, MatchResult)> = collection
+        .iter()
+        .filter(|(track, _)| visited.contains(&track.track_id))
+        .cloned()
+        .collect();
+    let results = visited_results.as_slice();
     let summary = report::summarize(results);
     debug_assert_eq!(summary.total(), results.len());
     // Definitive and weak matches both go into playlists and get enriched.
@@ -537,7 +553,7 @@ fn import_into(
     let wrote_playlists = playlist.is_some() || write_all_playlists;
     // Every playlist entry is classified once here; the counts, the report and the lines that
     // are written all come from these.
-    let entries = report::Entries::new(results, left_out);
+    let entries = report::Entries::new(collection, left_out, &selection.exclude);
 
     // Create --playlist if requested: one playlist of the whole collection, every track that
     // does not resolve a `# missing:` line, written as every playlist is.
@@ -2461,6 +2477,19 @@ mod enrich_tests {
         selection: data::Selection,
         input: ImportInput,
     ) -> data::ImportReport {
+        import_run(lib, tracks, outcomes, playlists, selection, input, false)
+    }
+
+    /// [`import_selected`], or its dry run.
+    fn import_run(
+        lib: &FakeLibrary,
+        tracks: &[RekordboxTrack],
+        outcomes: Vec<MatchResult>,
+        playlists: &[rekordbox_xml::RekordboxPlaylist],
+        selection: data::Selection,
+        input: ImportInput,
+        dry_run: bool,
+    ) -> data::ImportReport {
         let results: Vec<(&RekordboxTrack, MatchResult)> = tracks.iter().zip(outcomes).collect();
         import_collection(
             Collection {
@@ -2474,7 +2503,7 @@ mod enrich_tests {
             ImportOptions {
                 all_playlists: true,
                 selection,
-                ..options(false)
+                ..options(dry_run)
             },
             &lib.backend,
             Some(fresh_energy(false)),
@@ -2599,6 +2628,91 @@ mod enrich_tests {
         assert_eq!(written_with(data::Orphaned::All), ['a', 'd', 'e']);
         assert_eq!(written_with(data::Orphaned::None), ['a']);
         assert_eq!(written_with(data::Orphaned::Only(vec![5])), ['a', 'e']);
+    }
+
+    #[test]
+    fn an_excluded_track_gets_no_facts_and_its_place_in_a_playlist_says_excluded() {
+        // 1 and 2 in P1; 3 an orphan the library lacks. 2 and 3 are left out.
+        let tracks = [numbered(1, "One"), numbered(2, "Two"), numbered(3, "Three")];
+        let outcomes = || vec![found('a'), found('b'), not_found()];
+        let playlists = [list("P1", &[1, 2])];
+        let selection = data::Selection {
+            exclude: vec![2, 3],
+            ..data::Selection::default()
+        };
+        let lib = FakeLibrary::new();
+        let report = import_selected(
+            &lib,
+            &tracks,
+            outcomes(),
+            &playlists,
+            selection.clone(),
+            stick_input(),
+        );
+        assert_eq!(written_order(&lib), ['a'], "no fact for the excluded track");
+        let p1 = lib.playlist("P1").expect("written");
+        let lines: Vec<&str> = p1.lines().collect();
+        assert_eq!(lines.len(), 2, "{p1}");
+        assert_eq!(
+            lines[1],
+            "# missing: Art - Two (excluded; rekordbox stick DJ)"
+        );
+        let change = &report.playlists.changes[0];
+        assert_eq!((change.tracks, change.missing), (1, 1));
+        // only the visited tracks are counted: the excluded orphan is not unmatched, in a real
+        // run and in a dry run alike
+        for dry_run in [false, true] {
+            let report = import_run(
+                &FakeLibrary::new(),
+                &tracks,
+                outcomes(),
+                &playlists,
+                selection.clone(),
+                stick_input(),
+                dry_run,
+            );
+            assert_eq!(
+                (report.matches.matched, report.matches.unmatched),
+                (1, 0),
+                "dry run: {dry_run}"
+            );
+            assert!(report.problems.is_empty(), "{:?}", report.problems);
+        }
+    }
+
+    #[test]
+    fn an_excluded_copy_with_another_grid_does_not_hold_back_the_grid_of_the_copy_imported() {
+        // two copies of one library track whose grids disagree
+        let one = numbered(1, "One");
+        let copy = RekordboxTrack {
+            track_id: 2,
+            name: "One".to_string(),
+            ..rb("Art", 900)
+        };
+        let tracks = [one, copy];
+        let playlists = [list("P1", &[1, 2])];
+        let is_grid = |v: &MusicValue| matches!(v, MusicValue::BeatGrid { .. });
+        let grids_with = |exclude: Vec<u32>| {
+            let lib = FakeLibrary::new();
+            import_selected(
+                &lib,
+                &tracks,
+                vec![found('a'), found('a')],
+                &playlists,
+                data::Selection {
+                    exclude,
+                    ..data::Selection::default()
+                },
+                stick_input(),
+            );
+            writes_of(&lib, is_grid)
+        };
+        assert_eq!(grids_with(vec![]), 0, "the copies disagree: no grid");
+        assert_eq!(
+            grids_with(vec![2]),
+            1,
+            "the excluded copy is not decided with"
+        );
     }
 
     fn writes_of(lib: &FakeLibrary, wanted: impl Fn(&MusicValue) -> bool) -> usize {
