@@ -32,7 +32,8 @@ anyhow = "1.0"
 # `PlaybackEngine::new_headless`: an engine without an audio output, for tests
 # on machines with no sound server.
 #
-# Also `PlaybackEngine::apply_output_for_test`, and the rate helpers of
+# Also `PlaybackEngine::apply_output_for_test`, `break_speaker_for_test` (a
+# speaker that fails to open, for the silent fallback), and the rate helpers of
 # `audio-output`, so tests can build sink rates without PipeWire.
 test-support = ["audio-output/test-support"]
 

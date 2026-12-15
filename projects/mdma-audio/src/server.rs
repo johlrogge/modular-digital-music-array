@@ -401,6 +401,15 @@ impl Server {
     fn handle_loaded(&mut self) -> StreamResponse {
         // Commit observed promotions before reporting.
         self.engine.reconcile();
+        // A speaker that stopped pulling while something is loaded: the node
+        // plays on silently and muted (ADR-064 section 6). The track restarts
+        // under a new id, as in an output switch.
+        let before = self.engine.audible_track_id();
+        match self.engine.silence_if_stalled() {
+            Ok(true) => self.carry_meta(before),
+            Ok(false) => {}
+            Err(e) => warn!("Falling back to the silent output failed: {}", e),
+        }
         self.prune();
 
         // One observation for every field.
@@ -421,8 +430,15 @@ impl Server {
     }
 
     /// Mute or unmute: the engine renders silence and plays on (ADR-064).
+    /// Unmuting a node that plays silently tries the speaker again, which
+    /// restarts the track under a new id; if the speaker still fails the node
+    /// is muted again. Either way the request is answered Ok: `Loaded` and the
+    /// mute events carry the state the node ended in.
     fn handle_set_mute(&mut self, muted: bool) -> StreamResponse {
-        match self.engine.set_muted(muted) {
+        let before = self.engine.audible_track_id();
+        let result = self.engine.set_muted(muted);
+        self.carry_meta(before);
+        match result {
             Ok(_) => StreamResponse::Ok,
             Err(e) => StreamResponse::Error {
                 message: e.to_string(),
@@ -803,6 +819,83 @@ mod tests {
             panic!("a Loaded answer");
         };
         assert_eq!(muted, Some(true));
+    }
+
+    /// A node whose speaker cannot be opened still plays: silently, and
+    /// `Loaded` says it is muted while the speaker is absent (ADR-064 section 6).
+    #[tokio::test]
+    async fn loaded_after_the_fall_back_to_silent_reports_muted_and_an_absent_speaker() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../components/audio_decoder/benches/test_data/medium.flac");
+        let mut server = make_server();
+        let broken = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        server.engine.break_speaker_for_test(broken);
+        server
+            .engine
+            .load_track(&path)
+            .await
+            .expect("a track loads without a speaker");
+        let id = server.engine.audible_track_id().expect("a loaded track");
+        server.tracks.insert(id, track("a"));
+        let played = server.handle_command(StreamCommand::Play).await;
+        assert!(matches!(played, StreamResponse::Ok), "{played:?}");
+
+        let StreamResponse::Loaded {
+            info: Some(info),
+            output,
+            muted,
+        } = server.handle_loaded()
+        else {
+            panic!("a Loaded answer with a track");
+        };
+
+        assert_eq!(muted, Some(true));
+        assert_eq!(output, Some(stream_source_protocol::OutputHealth::Absent));
+        assert_eq!(info.state, StreamPlaybackState::Playing);
+    }
+
+    /// Unmuting a node that plays silently tries the speaker; if it still
+    /// fails the request is answered Ok and `Loaded` shows the node muted.
+    #[tokio::test]
+    async fn unmuting_with_a_speaker_that_still_fails_answers_ok_and_loaded_reports_muted() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../components/audio_decoder/benches/test_data/medium.flac");
+        let mut server = make_server();
+        let broken = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        server.engine.break_speaker_for_test(broken.clone());
+        server.engine.load_track(&path).await.expect("load");
+        let id = server.engine.audible_track_id().expect("a loaded track");
+        server.tracks.insert(id, track("a"));
+
+        let response = server
+            .handle_command(StreamCommand::SetMute { muted: false })
+            .await;
+
+        assert!(matches!(response, StreamResponse::Ok), "{response:?}");
+        let StreamResponse::Loaded {
+            info: Some(info),
+            muted,
+            ..
+        } = server.handle_loaded()
+        else {
+            panic!("a Loaded answer with a track");
+        };
+        assert_eq!(muted, Some(true));
+        assert_eq!(
+            info.content_hash,
+            Some(ContentHash::new("a")),
+            "the track keeps its metadata through the restart"
+        );
+
+        broken.store(false, std::sync::atomic::Ordering::Release);
+        let response = server
+            .handle_command(StreamCommand::SetMute { muted: false })
+            .await;
+        assert!(matches!(response, StreamResponse::Ok), "{response:?}");
+        let StreamResponse::Loaded { muted, .. } = server.handle_loaded() else {
+            panic!("a Loaded answer");
+        };
+        assert_eq!(muted, Some(false), "a working speaker unmutes");
     }
 
     /// The stream rate in the output config is the rate the stream runs at

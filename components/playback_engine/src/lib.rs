@@ -21,8 +21,8 @@ pub use audio_config::{load_audio_config, save_audio_config, AudioOutputConfig};
 pub use audio_decoder::{AudioSource, DecoderError, Source};
 pub use audio_output::pipewire_devices::{self, AudioSink};
 use audio_output::pipewire_output::{OutputShared, DEFAULT_CHANNELS};
-use audio_output::StartError;
 pub use audio_output::{AudioOutputError, PipewireOutput};
+use audio_output::{Output, SilentOutput, StartError};
 pub use audio_types::{AudioSegment, DecodedSegment, SegmentIndex, SEGMENT_SIZE};
 pub use error::PlaybackError;
 use mixer::{Mixer, MixerSnapshot, MixerStatus, Slot};
@@ -97,12 +97,70 @@ struct TrackEntry {
     format: SourceFormat,
 }
 
-/// What an output stream was opened with: the device (`None` is PipeWire's
-/// default) and the rate samples are fed at.
+/// Which output plays: a speaker, or nothing (ADR-064 §6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OutputKind {
+    /// The PipeWire stream to this device (`None` is PipeWire's default).
+    Device(Option<String>),
+    /// The silent output, which keeps time and throws the audio away.
+    Silent,
+}
+
+/// What an output stream was opened with: which output and the rate samples
+/// are fed at.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct OutputSpec {
-    device: Option<String>,
+    kind: OutputKind,
     rate: NonZeroU32,
+}
+
+/// Opens the output `spec` asks for. The mixer consumer is in `consumer`:
+/// `Ok(Some)` took it, `Ok(None)` opened nothing (an engine without outputs
+/// records the spec and leaves the consumer to its caller), and an error
+/// leaves it there when it could be recovered.
+type OutputOpener = Box<
+    dyn Fn(
+            &mut Option<HeapConsumer<f32>>,
+            &OutputShared,
+            &OutputSpec,
+        ) -> Result<Option<Output>, AudioOutputError>
+        + Send,
+>;
+
+/// The opener of production: PipeWire for a device (on `remote`, `None` is the
+/// default one), the silent output otherwise.
+fn real_opener(remote: Option<String>) -> OutputOpener {
+    Box::new(move |slot, shared, spec| {
+        let Some(consumer) = slot.take() else {
+            return Err(AudioOutputError::AudioDevice(
+                "no mixer consumer to open an output with".to_string(),
+            ));
+        };
+        let started = match &spec.kind {
+            OutputKind::Device(device) => PipewireOutput::new_with_remote(
+                consumer,
+                shared.clone(),
+                spec.rate.get(),
+                device.as_deref(),
+                remote.as_deref(),
+            )
+            .map(Output::Device),
+            OutputKind::Silent => {
+                SilentOutput::new(consumer, shared.clone(), spec.rate).map(Output::Silent)
+            }
+        };
+        started.map(Some).map_err(|StartError { error, consumer }| {
+            *slot = consumer;
+            error
+        })
+    })
+}
+
+/// The opener of an engine without outputs: every output opens and nothing
+/// runs.
+#[cfg(any(test, feature = "test-support"))]
+fn headless_opener() -> OutputOpener {
+    Box::new(|_, _, _| Ok(None))
 }
 
 /// Where a preloaded track's audio currently is.
@@ -144,21 +202,11 @@ enum Drive {
     /// Nothing runs by itself: the engine steps decoders and the mixer when it
     /// waits for the mixer and when asked to ([`PlaybackEngine::settle_for_test`],
     /// [`PlaybackEngine::pull_for_test`]), so the work happens at known moments.
-    /// Such an engine is headless: no output stream is ever opened, as a real
-    /// output callback would drain rings only the engine refills.
+    /// Such an engine is headless: its opener runs no output (see
+    /// [`headless_opener`]), as a real output callback would drain rings only
+    /// the engine refills.
     #[cfg(any(test, feature = "test-support"))]
     Manual,
-}
-
-impl Drive {
-    /// Whether an output stream is opened (a manual engine never opens one).
-    fn opens_output(self) -> bool {
-        match self {
-            Drive::Threads => true,
-            #[cfg(any(test, feature = "test-support"))]
-            Drive::Manual => false,
-        }
-    }
 }
 
 /// What runs the mixer: its thread, or (in tests) the caller.
@@ -275,6 +323,10 @@ pub struct EngineStatus {
     /// How the audible track's source reaches the stream; `None` if nothing
     /// is loaded.
     pub conversion: Option<Conversion>,
+    /// The node plays on the silent output because there is no usable speaker
+    /// (ADR-064 §6). Not on the wire: it is for logs and tests, the node shows
+    /// as muted and its speaker as absent.
+    pub silent: bool,
 }
 
 /// What a reader saw in one go: playhead (with mixer promotions folded in and
@@ -296,9 +348,14 @@ pub struct PlaybackEngine {
     preload: Option<Preload>,
     next_track_id: TrackId,
     mixer_status: Arc<MixerStatus>,
-    audio_output: Option<PipewireOutput>,
-    /// Judges the output's callback heartbeat; `None` while there is no output.
+    audio_output: Option<Output>,
+    /// Judges the output's callback heartbeat; `None` while there is no
+    /// output, and for the silent one (which has no speaker to judge).
     output_watch: Option<OutputWatch>,
+    /// The silent output is the one that plays (ADR-064 §6): the speaker could
+    /// not be used. Stays until the node is unmuted, a speaker is chosen, or
+    /// the engine restarts; never leaves by itself.
+    silent: bool,
     mixer_consumer: Option<HeapConsumer<f32>>,
     /// What the live output stream was opened with; `None` while there is none.
     /// A headless engine records what it would have opened.
@@ -309,6 +366,8 @@ pub struct PlaybackEngine {
     /// Asks PipeWire about a sink; replaced in a headless engine, which never
     /// talks to PipeWire.
     lookup: SinkLookup,
+    /// Opens the outputs; replaced in tests, which fail or skip the opening.
+    opener: OutputOpener,
     command_sender: mpsc::Sender<MixerCommand>,
     /// What runs the mixer; decoders follow its [`Drive`].
     mix: MixRunner,
@@ -445,6 +504,7 @@ impl PlaybackEngine {
             Some(config_path),
             audio_config,
             Box::new(pipewire_devices::lookup_sink),
+            real_opener(None),
             Drive::Threads,
         ))
     }
@@ -455,6 +515,7 @@ impl PlaybackEngine {
         config_path: Option<PathBuf>,
         audio_config: AudioOutputConfig,
         lookup: SinkLookup,
+        opener: OutputOpener,
         drive: Drive,
     ) -> Self {
         let (command_sender, command_receiver) = std::sync::mpsc::channel();
@@ -492,10 +553,12 @@ impl PlaybackEngine {
             mixer_status,
             audio_output: None,
             output_watch: None,
+            silent: false,
             mixer_consumer: Some(mixer_consumer),
             current_output: None,
             sinks: SinkKnowledge::Unresolved,
             lookup,
+            opener,
             command_sender,
             mix,
             shared: {
@@ -526,6 +589,7 @@ impl PlaybackEngine {
             Some(config_path),
             audio_config,
             Box::new(|_| Ok(None)),
+            headless_opener(),
             Drive::Manual,
         ))
     }
@@ -534,7 +598,27 @@ impl PlaybackEngine {
     /// nothing is read from or saved to disk.
     #[cfg(any(test, feature = "test-support"))]
     pub fn new_headless_with_config(config: AudioOutputConfig) -> Self {
-        Self::build(None, config, Box::new(|_| Ok(None)), Drive::Manual)
+        Self::build(
+            None,
+            config,
+            Box::new(|_| Ok(None)),
+            headless_opener(),
+            Drive::Manual,
+        )
+    }
+
+    /// Make the speaker of a headless engine fail to open while `broken` is
+    /// set, so the fall back to the silent output (ADR-064 §6) can be shown
+    /// without a sound server. The silent output always opens.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn break_speaker_for_test(&mut self, broken: Arc<AtomicBool>) {
+        self.opener = Box::new(move |_, _, spec| {
+            let is_device = matches!(spec.kind, OutputKind::Device(_));
+            if is_device && broken.load(Ordering::Acquire) {
+                return Err(AudioOutputError::AudioDevice("no speaker".to_string()));
+            }
+            Ok(None)
+        });
     }
 
     /// Run the work the threads would have done, until there is nothing left
@@ -722,6 +806,13 @@ impl PlaybackEngine {
         self.audio_config = new_config;
         self.shared.muted.store(muted, Ordering::Release);
         info!("Output {}", if muted { "muted" } else { "unmuted" });
+        if !muted && self.silent {
+            // The node plays silently because the speaker failed (ADR-064 §6):
+            // unmuting is a request to hear it, so the device is tried again.
+            // Should it fail again the engine falls back and mutes once more.
+            self.leave_silent();
+            self.replay_on_output()?;
+        }
         Ok(self.audio_config.clone())
     }
 
@@ -749,12 +840,36 @@ impl PlaybackEngine {
     /// transport state: a track that was playing keeps playing, a paused one
     /// stays paused. The preload is gone (the seek path drops it). With
     /// nothing loaded the output is just closed; the next track opens it.
+    ///
+    /// Choosing a speaker while the node plays silently (ADR-064 §6) tries the
+    /// device again; the mute stays as it is. If the device cannot be opened
+    /// the engine falls back to the silent output and mutes.
     fn apply_output(&mut self, device_name: String, rates: SinkRates) -> Result<(), PlaybackError> {
         self.reconcile();
         info!("Switching output to {device_name:?}, which accepts {rates:?}");
+        self.leave_silent();
         self.audio_config.device_name = Some(device_name);
         self.sinks = SinkKnowledge::Resolved(rates);
+        self.replay_on_output()
+    }
 
+    /// Move the audible track onto the output as it now should be (device or
+    /// silent), through the seek path: it restarts from where it is heard, a
+    /// playing track keeps playing and a paused one stays paused. With nothing
+    /// loaded the output is just closed; the next track opens it.
+    ///
+    /// If the replay fails the output is closed too: the flags (`silent`,
+    /// the mute) were already changed, so no output may keep running that
+    /// disagrees with them. The next load opens whatever `silent` says.
+    fn replay_on_output(&mut self) -> Result<(), PlaybackError> {
+        let replayed = self.replay_audible();
+        if replayed.is_err() {
+            self.close_output();
+        }
+        replayed
+    }
+
+    fn replay_audible(&mut self) -> Result<(), PlaybackError> {
         let Some(position) = self.status().position_ms else {
             self.close_output();
             return Ok(());
@@ -767,11 +882,70 @@ impl PlaybackEngine {
         Ok(())
     }
 
+    /// Play on the silent output from now on, and mute (ADR-064 §6). The mute
+    /// is the node's ordinary, persisted one; nothing remembers who set it.
+    /// Persisting is best effort here: the fallback must not fail on a full
+    /// disk, and it only matters across a restart.
+    fn enter_silent(&mut self) {
+        info!("No usable speaker: switching to the silent output and muting");
+        self.silent = true;
+        self.audio_config.muted = true;
+        self.shared.muted.store(true, Ordering::Release);
+        if let Some(path) = &self.config_path {
+            if let Err(e) = save_audio_config(path, &self.audio_config) {
+                tracing::warn!("Could not save the mute after falling back to silent: {e}");
+            }
+        }
+    }
+
+    /// Stop playing on the silent output: the speaker is to be tried again.
+    /// The sink is looked at again too, it may be another one by now.
+    fn leave_silent(&mut self) {
+        if self.silent {
+            info!("Leaving the silent output: trying the speaker again");
+            self.silent = false;
+            self.sinks = SinkKnowledge::Unresolved;
+        }
+    }
+
+    /// Fall back to the silent output if the speaker stopped pulling samples
+    /// while something is loaded (ADR-028 `Stalled`). The audible track
+    /// restarts on the silent output through the output-switch seek path, so
+    /// it carries on where it was heard and keeps playing or paused; the node
+    /// is muted. Returns whether it fell back, in which case the audible track
+    /// has a new id. Call it where the output is polled; it is not part of
+    /// [`reconcile`](Self::reconcile).
+    pub fn silence_if_stalled(&mut self) -> Result<bool, PlaybackError> {
+        self.silence_if_stalled_at(Instant::now())
+    }
+
+    /// [`silence_if_stalled`](Self::silence_if_stalled) with an explicit
+    /// clock, so it is testable without sleeping.
+    fn silence_if_stalled_at(&mut self, now: Instant) -> Result<bool, PlaybackError> {
+        self.reconcile_at(now);
+        if self.silent
+            || self.output_verdict() != Some(OutputHealth::Stalled)
+            || self.audible_track_id().is_none()
+        {
+            return Ok(false);
+        }
+        tracing::warn!("The output stalled with a track loaded");
+        self.enter_silent();
+        self.replay_on_output()?;
+        Ok(true)
+    }
+
     /// The rates to plan the next track with. A sink not seen yet is looked
     /// up now, so a sink that appears after the engine started (a USB DAC at
     /// boot) or a PipeWire that was not up yet is picked up by the next
     /// track. With no device selected that is PipeWire's default sink.
+    ///
+    /// While the node plays silently there is no sink to plan for: the silent
+    /// output takes every rate, so a track plays at its own.
     fn sink_rates(&mut self) -> SinkRates {
+        if self.silent {
+            return SinkRates::Unknown;
+        }
         if matches!(self.sinks, SinkKnowledge::Unresolved) {
             let device = self.audio_config.device_name.as_deref();
             match (self.lookup)(device) {
@@ -794,19 +968,31 @@ impl PlaybackEngine {
         id
     }
 
+    /// The output the engine wants at `rate`: the silent one while the node
+    /// plays silently, otherwise the selected device.
+    fn output_spec(&self, rate: NonZeroU32) -> OutputSpec {
+        OutputSpec {
+            kind: if self.silent {
+                OutputKind::Silent
+            } else {
+                OutputKind::Device(self.audio_config.device_name.clone())
+            },
+            rate,
+        }
+    }
+
     /// Make sure an output exists at `target_rate`, re-creating it (and
     /// recovering the mixer consumer from the old one) when the rate differs.
     /// A headless engine records the output it would have opened.
     ///
-    /// Never returns `Ok` without an output: a failed start leaves the
-    /// consumer in `mixer_consumer` and the output absent, so the next call
-    /// tries again.
+    /// Never returns `Ok` without an output. A device that cannot be opened
+    /// is not an error: the engine falls back to the silent output and mutes
+    /// (ADR-064 §6), so the node still plays. Only the silent output failing
+    /// is, which leaves the consumer in `mixer_consumer` and the output
+    /// absent, so the next call tries again.
     fn ensure_output(&mut self, target_rate: NonZeroU32) -> Result<(), PlaybackError> {
         let verdict = self.output_verdict();
-        let target = OutputSpec {
-            device: self.audio_config.device_name.clone(),
-            rate: target_rate,
-        };
+        let target = self.output_spec(target_rate);
         if !needs_new_output(self.current_output.as_ref(), &target, verdict) {
             return Ok(());
         }
@@ -821,20 +1007,19 @@ impl PlaybackEngine {
         // to the new one without touching the mix thread. Audio left in the
         // ring belongs to the old stream and must not reach the new one.
         self.close_output();
-        if !self.mix.drive().opens_output() {
-            self.current_output = Some(target);
+        info!("Creating {:?} output at {}Hz", target.kind, target.rate);
+        let Err(error) = self.open_output(&target) else {
             return Ok(());
+        };
+        if target.kind == OutputKind::Silent {
+            return Err(error);
         }
-        info!(
-            "Creating PipeWire output at {}Hz (device: {:?})",
-            target.rate, target.device
-        );
-        let opened = self.open_output(target.rate, target.device.as_deref());
-        if opened.is_err() {
-            // The sink the rate was planned for may not be there any more.
-            self.sinks = SinkKnowledge::Unresolved;
-        }
-        opened
+        tracing::warn!("The output device cannot be opened, playing silently: {error}");
+        // The sink the rate was planned for may not be there any more.
+        self.sinks = SinkKnowledge::Unresolved;
+        self.enter_silent();
+        let silent = self.output_spec(target_rate);
+        self.open_output(&silent)
     }
 
     /// The output watch's verdict, `None` while there is no output.
@@ -862,51 +1047,33 @@ impl PlaybackEngine {
         self.current_output = None;
     }
 
-    /// Create the output at `rate` from the engine's mixer consumer. On
+    /// Create the output `spec` asks for from the engine's mixer consumer. On
     /// failure the consumer goes back into `mixer_consumer` (when it could be
     /// recovered) and the output stays absent.
-    fn open_output(&mut self, rate: NonZeroU32, device: Option<&str>) -> Result<(), PlaybackError> {
-        self.open_output_on(rate, device, None)
-    }
-
-    /// [`open_output`](Self::open_output) on a named PipeWire remote.
-    fn open_output_on(
-        &mut self,
-        rate: NonZeroU32,
-        device: Option<&str>,
-        remote: Option<&str>,
-    ) -> Result<(), PlaybackError> {
-        let Some(consumer) = self.mixer_consumer.take() else {
+    fn open_output(&mut self, spec: &OutputSpec) -> Result<(), PlaybackError> {
+        if self.mixer_consumer.is_none() {
             tracing::error!("open_output: no mixer consumer available — audio would be silent");
             return Err(PlaybackError::NoAudioOutput(AudioOutputError::AudioDevice(
                 "the mixer consumer was lost by an earlier failed output start".to_string(),
             )));
-        };
-        match PipewireOutput::new_with_remote(
-            consumer,
-            self.shared.clone(),
-            rate.get(),
-            device,
-            remote,
-        ) {
+        }
+        let opened = (self.opener)(&mut self.mixer_consumer, &self.shared, spec);
+        match opened {
             Ok(output) => {
-                self.audio_output = Some(output);
+                // Only a speaker is watched: the silent output has none to judge.
                 // Seeded with the live count: the heartbeat survives output
                 // re-creation, only a callback from now on proves the new one.
-                self.output_watch = Some(OutputWatch::new(
-                    self.shared.callbacks.load(Ordering::Acquire),
-                    Instant::now(),
-                ));
-                self.current_output = Some(OutputSpec {
-                    device: device.map(str::to_string),
-                    rate,
+                self.output_watch = matches!(output, Some(Output::Device(_))).then(|| {
+                    OutputWatch::new(
+                        self.shared.callbacks.load(Ordering::Acquire),
+                        Instant::now(),
+                    )
                 });
+                self.audio_output = output;
+                self.current_output = Some(spec.clone());
                 Ok(())
             }
-            Err(StartError { error, consumer }) => {
-                self.mixer_consumer = consumer;
-                Err(PlaybackError::NoAudioOutput(error))
-            }
+            Err(error) => Err(PlaybackError::NoAudioOutput(error)),
         }
     }
 
@@ -1110,10 +1277,7 @@ impl PlaybackEngine {
 
         // A registered preload plays through the existing output; if that is
         // stalled (or gone) fall back to a fresh load, which re-creates it.
-        let target = OutputSpec {
-            device: self.audio_config.device_name.clone(),
-            rate,
-        };
+        let target = self.output_spec(rate);
         if !parked && needs_new_output(self.current_output.as_ref(), &target, self.output_verdict())
         {
             return Ok(false);
@@ -1403,6 +1567,7 @@ impl PlaybackEngine {
             output_rate: self.current_output.as_ref().map(|o| o.rate.get()),
             muted: self.is_muted(),
             conversion: entry.map(|e| e.plan.conversion),
+            silent: self.silent,
         }
     }
 
@@ -2236,7 +2401,8 @@ mod tests {
     fn played_track_with_no_callbacks_reports_stalled() {
         let mut engine = headless_engine();
         let t0 = Instant::now();
-        engine.insert_audible_test_track();
+        // A real track, so the fall back can restart it on the silent output.
+        block_on(engine.load_track(&fixture("medium.flac"))).expect("load the fixture");
         engine.play().unwrap();
         engine.start_output_watch_at(t0);
         engine.reconcile_at(t0 + Duration::from_millis(1100));
@@ -2244,6 +2410,16 @@ mod tests {
         assert_eq!(st.output, OutputHealth::Stalled);
         assert_eq!(st.position_ms, Some(0));
         assert!(!st.paused, "transport stays playing; health is separate");
+        assert!(!st.silent, "reconcile only judges; it never switches");
+
+        // The poll that follows (ADR-064 §6) ends it: the node plays on
+        // silently, muted, and its speaker is reported absent.
+        assert!(engine
+            .silence_if_stalled_at(t0 + Duration::from_millis(1100))
+            .expect("fall back"));
+        let st = engine.status();
+        assert!(st.silent && st.muted);
+        assert_eq!(st.output, OutputHealth::Absent);
     }
 
     #[test]
@@ -2288,7 +2464,14 @@ mod tests {
 
     fn spec(device: Option<&str>, rate: u32) -> OutputSpec {
         OutputSpec {
-            device: device.map(str::to_string),
+            kind: OutputKind::Device(device.map(str::to_string)),
+            rate: hz(rate),
+        }
+    }
+
+    fn silent_spec(rate: u32) -> OutputSpec {
+        OutputSpec {
+            kind: OutputKind::Silent,
             rate: hz(rate),
         }
     }
@@ -2769,11 +2952,15 @@ mod tests {
         assert!(engine.mixer_consumer.as_ref().unwrap().is_empty());
     }
 
+    /// The low level: opening the device really fails (PipeWire is not on that
+    /// remote) and the engine keeps the consumer for another attempt. What the
+    /// engine does about it is `mod silent_fallback`.
     #[test]
     fn failed_open_keeps_the_consumer_reports_absent_and_retries() {
         let mut engine = headless_engine();
+        engine.opener = real_opener(Some("mdma-test-no-such-remote".to_string()));
         for _ in 0..2 {
-            let r = engine.open_output_on(hz(44_100), None, Some("mdma-test-no-such-remote"));
+            let r = engine.open_output(&spec(None, 44_100));
             assert!(
                 matches!(r, Err(PlaybackError::NoAudioOutput(_))),
                 "got {r:?}"
@@ -2793,11 +2980,443 @@ mod tests {
     fn open_without_a_consumer_is_an_error_not_ok() {
         let mut engine = headless_engine();
         engine.mixer_consumer = None;
-        let r = engine.open_output(hz(44_100), None);
+        let r = engine.open_output(&spec(None, 44_100));
         assert!(
             matches!(r, Err(PlaybackError::NoAudioOutput(_))),
             "got {r:?}"
         );
+    }
+
+    /// ADR-064 §6: with no usable speaker the node still plays, silently and
+    /// muted. The engine is driven by hand; the opener stands in for the
+    /// device and the silent output (whose own behaviour is `audio_output`'s).
+    mod silent_fallback {
+        use super::*;
+        use output_watch::STALL_AFTER;
+
+        /// A speaker that can be broken, and a record of what was opened.
+        #[derive(Clone, Default)]
+        struct FakeSpeaker {
+            broken: Arc<AtomicBool>,
+            tried: Arc<std::sync::Mutex<Vec<OutputSpec>>>,
+        }
+
+        impl FakeSpeaker {
+            fn broken() -> Self {
+                let speaker = Self::default();
+                speaker.set_broken(true);
+                speaker
+            }
+
+            fn set_broken(&self, broken: bool) {
+                self.broken.store(broken, Ordering::Release);
+            }
+
+            fn tried(&self) -> Vec<OutputSpec> {
+                self.tried.lock().unwrap().clone()
+            }
+
+            fn devices_tried(&self) -> usize {
+                self.tried()
+                    .iter()
+                    .filter(|s| matches!(s.kind, OutputKind::Device(_)))
+                    .count()
+            }
+
+            fn opener(&self) -> OutputOpener {
+                let speaker = self.clone();
+                Box::new(move |_, _, spec| {
+                    speaker.tried.lock().unwrap().push(spec.clone());
+                    let is_device = matches!(spec.kind, OutputKind::Device(_));
+                    if is_device && speaker.broken.load(Ordering::Acquire) {
+                        return Err(AudioOutputError::AudioDevice("no speaker".to_string()));
+                    }
+                    Ok(None)
+                })
+            }
+        }
+
+        fn engine_on(speaker: &FakeSpeaker) -> PlaybackEngine {
+            let mut engine = headless_engine();
+            engine.opener = speaker.opener();
+            engine
+        }
+
+        fn playing(speaker: &FakeSpeaker) -> PlaybackEngine {
+            let mut engine = engine_on(speaker);
+            load_medium(&mut engine);
+            engine.play().expect("play");
+            engine
+        }
+
+        fn position(engine: &PlaybackEngine) -> u64 {
+            engine.status().position_ms.expect("a position")
+        }
+
+        fn advance_to(engine: &mut PlaybackEngine, ms: u64) {
+            engine.pull_until_for_test("the position", |s| s.position_ms.is_some_and(|p| p >= ms));
+        }
+
+        /// A started output watch that nothing has fed for the stall time.
+        fn stall(engine: &mut PlaybackEngine) -> Result<bool, PlaybackError> {
+            let t0 = Instant::now();
+            engine.start_output_watch_at(t0);
+            engine.silence_if_stalled_at(t0 + STALL_AFTER)
+        }
+
+        #[test]
+        fn a_device_that_cannot_open_lets_the_node_play_silently_and_muted() {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let path = tmp.path().join("audio_config.json");
+            let speaker = FakeSpeaker::broken();
+            let mut engine = PlaybackEngine::new_headless(path.clone()).expect("engine");
+            engine.opener = speaker.opener();
+
+            load_medium(&mut engine);
+            engine.play().expect("play");
+
+            let status = engine.status();
+            assert!(status.silent);
+            assert!(status.muted);
+            assert_eq!(status.output, OutputHealth::Absent);
+            assert_eq!(status.output_rate, Some(48_000));
+            assert_eq!(engine.current_output, Some(silent_spec(48_000)));
+            assert!(!engine.is_paused());
+            assert!(load_audio_config(&path).expect("load").muted, "persisted");
+            advance_to(&mut engine, 500);
+            assert!(
+                engine
+                    .pull_samples_for_test(PULL_BLOCK_SAMPLES)
+                    .iter()
+                    .all(|s| s.to_bits() == 0),
+                "nothing is heard"
+            );
+        }
+
+        #[test]
+        fn the_device_is_tried_first_and_the_silent_output_opens_at_the_same_rate() {
+            let speaker = FakeSpeaker::broken();
+            let mut engine = engine_on(&speaker);
+            load_medium(&mut engine);
+            assert_eq!(
+                speaker.tried(),
+                vec![spec(None, 48_000), silent_spec(48_000)]
+            );
+        }
+
+        #[test]
+        fn a_working_device_is_used_and_nothing_is_muted() {
+            let speaker = FakeSpeaker::default();
+            let mut engine = playing(&speaker);
+            let status = engine.status();
+            assert!(!status.silent && !status.muted);
+            assert_eq!(engine.current_output, Some(spec(None, 48_000)));
+            advance_to(&mut engine, 100);
+        }
+
+        #[test]
+        fn a_stalled_output_with_a_track_playing_goes_silent_and_muted_where_it_was_heard() {
+            let speaker = FakeSpeaker::default();
+            let mut engine = playing(&speaker);
+            advance_to(&mut engine, 1_000);
+            let before = position(&engine);
+
+            assert!(stall(&mut engine).expect("fall back"));
+
+            let status = engine.status();
+            assert!(status.silent && status.muted);
+            assert_eq!(status.output, OutputHealth::Absent);
+            assert_eq!(engine.current_output, Some(silent_spec(48_000)));
+            assert!(!engine.is_paused(), "a playing track keeps playing");
+            assert!(
+                position(&engine).abs_diff(before) <= 200,
+                "{before} ms became {}",
+                position(&engine)
+            );
+            let resumed = position(&engine);
+            advance_to(&mut engine, resumed + 1_000);
+        }
+
+        #[test]
+        fn a_paused_track_stays_paused_through_the_fall_back() {
+            let speaker = FakeSpeaker::default();
+            let mut engine = playing(&speaker);
+            advance_to(&mut engine, 500);
+            engine.stop().expect("pause");
+
+            assert!(stall(&mut engine).expect("fall back"));
+
+            assert!(engine.is_paused());
+            assert!(engine.status().silent);
+        }
+
+        #[test]
+        fn a_stall_with_nothing_loaded_changes_nothing() {
+            let speaker = FakeSpeaker::default();
+            let mut engine = engine_on(&speaker);
+            assert!(!stall(&mut engine).expect("no fall back"));
+            assert!(!engine.status().silent && !engine.is_muted());
+        }
+
+        #[test]
+        fn an_output_that_is_not_stalled_is_left_alone() {
+            let speaker = FakeSpeaker::default();
+            let mut engine = playing(&speaker);
+            let t0 = Instant::now();
+            engine.start_output_watch_at(t0);
+            let early = t0 + STALL_AFTER - Duration::from_millis(1);
+            assert!(!engine.silence_if_stalled_at(early).expect("check"));
+            assert!(!engine.status().silent);
+        }
+
+        #[test]
+        fn once_silent_a_fresh_load_does_not_try_the_device_and_keeps_its_own_rate() {
+            let pw = FakePipewire::up_with(usb_dac(SinkRates::discrete(&[96_000])));
+            let speaker = FakeSpeaker::broken();
+            let mut engine = engine_on(&speaker);
+            engine.lookup = pw.lookup();
+            load_medium(&mut engine);
+            assert_eq!(
+                audible_rate(&engine),
+                96_000,
+                "planned for the sink at first"
+            );
+            speaker.set_broken(false);
+            let asked = pw.asked().len();
+            let tried = speaker.devices_tried();
+
+            load_medium(&mut engine);
+
+            assert_eq!(speaker.devices_tried(), tried, "the device is left alone");
+            assert_eq!(pw.asked().len(), asked, "and so is the sink");
+            assert_eq!(
+                audible_rate(&engine),
+                48_000,
+                "the track plays at its own rate"
+            );
+            assert_eq!(engine.current_output, Some(silent_spec(48_000)));
+            assert!(engine.status().silent && engine.status().muted);
+        }
+
+        #[test]
+        fn a_rate_change_while_silent_reopens_the_silent_output_only() {
+            let speaker = FakeSpeaker::broken();
+            let mut engine = engine_on(&speaker);
+            load_medium(&mut engine);
+            let tried = speaker.devices_tried();
+            // Whatever the output was, the next track needs another rate.
+            engine.current_output = Some(silent_spec(44_100));
+
+            load_medium(&mut engine);
+
+            assert_eq!(speaker.devices_tried(), tried);
+            assert_eq!(engine.current_output, Some(silent_spec(48_000)));
+            assert_eq!(
+                speaker.tried().last(),
+                Some(&silent_spec(48_000)),
+                "re-opened silent"
+            );
+        }
+
+        #[test]
+        fn a_gapless_pair_switches_at_the_exact_sample_while_silent_and_then_finishes() {
+            let speaker = FakeSpeaker::broken();
+            let mut engine = engine_on(&speaker);
+            block_on(engine.load_track(&fixture("short.flac"))).expect("load");
+            engine.play().expect("play");
+            let second = engine
+                .preload_track(&fixture("short.flac"))
+                .expect("preload");
+            assert!(
+                matches!(
+                    engine.preload,
+                    Some(Preload {
+                        slot: PreloadSlot::Registered,
+                        ..
+                    })
+                ),
+                "at the silent output's rate, so registered"
+            );
+
+            engine.pull_until_for_test("the second track", |s| s.audible == Some(second));
+            engine.pull_until_for_test("the end", |s| s.finished);
+
+            assert!(engine.status().silent);
+        }
+
+        #[test]
+        fn unmuting_while_silent_tries_the_device_and_unmutes_where_it_works() {
+            let speaker = FakeSpeaker::broken();
+            let mut engine = playing(&speaker);
+            advance_to(&mut engine, 500);
+            let before = position(&engine);
+            speaker.set_broken(false);
+
+            engine.set_muted(false).expect("unmute");
+
+            let status = engine.status();
+            assert!(!status.silent && !status.muted);
+            assert_eq!(engine.current_output, Some(spec(None, 48_000)));
+            assert!(!engine.is_paused());
+            assert!(position(&engine).abs_diff(before) <= 200);
+        }
+
+        #[test]
+        fn unmuting_while_the_device_still_fails_falls_back_and_mutes_again() {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let path = tmp.path().join("audio_config.json");
+            let speaker = FakeSpeaker::broken();
+            let mut engine = PlaybackEngine::new_headless(path.clone()).expect("engine");
+            engine.opener = speaker.opener();
+            load_medium(&mut engine);
+            engine.play().expect("play");
+            let tried = speaker.devices_tried();
+
+            let config = engine.set_muted(false).expect("unmute answers Ok");
+
+            assert_eq!(speaker.devices_tried(), tried + 1, "the device was tried");
+            assert!(config.muted, "and the node is muted again");
+            let status = engine.status();
+            assert!(status.silent && status.muted);
+            assert!(load_audio_config(&path).expect("load").muted);
+            assert!(!engine.is_paused());
+        }
+
+        #[test]
+        fn choosing_a_speaker_while_silent_tries_it_and_keeps_the_mute() {
+            let pw = FakePipewire::up_with(Some(sink("dac", SinkRates::discrete(&[48_000]))));
+            let speaker = FakeSpeaker::broken();
+            let mut engine = playing(&speaker);
+            engine.lookup = pw.lookup();
+            speaker.set_broken(false);
+
+            engine.set_output("dac".to_string()).expect("set output");
+
+            let status = engine.status();
+            assert!(!status.silent, "the speaker is back");
+            assert!(status.muted, "the mute stays as it was");
+            assert_eq!(
+                engine.current_output,
+                Some(spec(Some("dac"), 48_000)),
+                "on the chosen device"
+            );
+        }
+
+        #[test]
+        fn choosing_a_speaker_that_fails_goes_silent_and_muted() {
+            let pw = FakePipewire::up_with(Some(sink("dac", SinkRates::discrete(&[48_000]))));
+            let speaker = FakeSpeaker::default();
+            let mut engine = playing(&speaker);
+            engine.lookup = pw.lookup();
+            speaker.set_broken(true);
+
+            engine.set_output("dac".to_string()).expect("set output");
+
+            let status = engine.status();
+            assert!(status.silent && status.muted);
+            assert_eq!(engine.get_output().device_name.as_deref(), Some("dac"));
+        }
+
+        #[test]
+        fn a_user_mute_on_a_working_device_is_not_silent() {
+            let speaker = FakeSpeaker::default();
+            let mut engine = playing(&speaker);
+            let tried = speaker.tried().len();
+
+            engine.set_muted(true).expect("mute");
+            engine.set_muted(true).expect("mute again");
+            engine.set_muted(false).expect("unmute");
+
+            assert!(!engine.status().silent);
+            assert_eq!(speaker.tried().len(), tried, "no output was re-created");
+        }
+
+        #[test]
+        fn muting_while_silent_changes_nothing() {
+            let speaker = FakeSpeaker::broken();
+            let mut engine = playing(&speaker);
+            let tried = speaker.tried().len();
+
+            engine.set_muted(true).expect("mute");
+
+            assert!(engine.status().silent && engine.status().muted);
+            assert_eq!(speaker.tried().len(), tried);
+        }
+
+        #[test]
+        fn after_a_restart_the_persisted_mute_plays_muted_on_the_device() {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let path = tmp.path().join("audio_config.json");
+            {
+                let speaker = FakeSpeaker::broken();
+                let mut engine = PlaybackEngine::new_headless(path.clone()).expect("engine");
+                engine.opener = speaker.opener();
+                load_medium(&mut engine);
+            }
+            let speaker = FakeSpeaker::default();
+            let mut engine = PlaybackEngine::new_headless(path).expect("restarted engine");
+            engine.opener = speaker.opener();
+
+            load_medium(&mut engine);
+
+            let status = engine.status();
+            assert!(!status.silent, "the device is tried first on a restart");
+            assert!(status.muted, "and plays muted");
+            assert_eq!(engine.current_output, Some(spec(None, 48_000)));
+        }
+
+        /// A playing engine whose audible track now points at a file that is
+        /// gone, so the next replay (which reopens from the entry's path)
+        /// cannot reopen it.
+        fn engine_whose_file_vanishes(speaker: &FakeSpeaker) -> PlaybackEngine {
+            let mut engine = playing(speaker);
+            let id = engine.audible_track_id().expect("a loaded track");
+            engine.tracks.get_mut(&id).expect("its entry").path =
+                PathBuf::from("/nonexistent/gone.flac");
+            engine
+        }
+
+        #[test]
+        fn a_failed_replay_after_a_stall_leaves_no_output_running() {
+            let speaker = FakeSpeaker::default();
+            let mut engine = engine_whose_file_vanishes(&speaker);
+
+            let result = stall(&mut engine);
+
+            assert!(result.is_err(), "{result:?}");
+            assert!(engine.silent, "the flags say silent");
+            assert_eq!(engine.current_output, None, "so no device output is left");
+            assert!(engine.audio_output.is_none());
+        }
+
+        #[test]
+        fn a_failed_replay_after_unmuting_leaves_no_output_running() {
+            let speaker = FakeSpeaker::broken();
+            let mut engine = engine_whose_file_vanishes(&speaker);
+            assert!(engine.status().silent);
+
+            let result = engine.set_muted(false);
+
+            assert!(result.is_err(), "{result:?}");
+            assert!(!engine.silent, "the flags say device");
+            assert_eq!(engine.current_output, None, "so no silent output is left");
+            assert!(engine.audio_output.is_none());
+        }
+
+        #[test]
+        fn nothing_loaded_when_unmuting_just_forgets_the_silence() {
+            let speaker = FakeSpeaker::broken();
+            let mut engine = engine_on(&speaker);
+            load_medium(&mut engine);
+            engine.unload_track().expect("unload");
+            assert!(engine.status().silent);
+            speaker.set_broken(false);
+
+            engine.set_muted(false).expect("unmute");
+
+            assert!(!engine.status().silent && !engine.is_muted());
+            assert_eq!(engine.current_output, None, "the next load opens it");
+        }
     }
 
     #[test]

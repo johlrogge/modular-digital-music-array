@@ -4,6 +4,7 @@
 
 Proposed, 2026-12-14. Points marked **Decided** are Joakim's (2026-12-14); the rest is the architect's proposal.
 Amended 2026-12-14 (Joakim): the "None" speaker (an engine silent output) became **mute**. The node keeps its selected speaker and renders silence (§4); the silent output and the null sink are rejected below as more than needed.
+Amended 2026-12-15 (Joakim): a node with no usable speaker still plays. When the selected output cannot be opened, or stops pulling while something is loaded, the engine switches to a silent output paced by a monotonic clock and mutes the node (§6). This reverses part of the 'None speaker' rejection: the silent output is a fallback, never a speaker you choose.
 Replaces the "Play locally" feature merged in 59cd7af1 (feat(console): play a track locally on this device).
 Builds on ADR-028 (output health), ADR-031 (preview hold and seek), ADR-040 (pure view logic), ADR-041 (stream rate), ADR-056 (tests in memory). Works with ADR-065 (recordings play on the node as a held listen).
 
@@ -33,7 +34,7 @@ The rules are pure, in `listenLogic.js` (ADR-040 §4); `listen.js` owns the `<au
 
 - **The node's clock** is one pure clock in `logic.js`, used by both the progress bar (player.js) and listen-along (each keeps its own instance). It holds the last position of the playing item, runs only while `clockRuns(store.player)` is true and the position advances (two equal positions a tick apart are a stall, as in player.js), extrapolates at most 1500 ms past the last update (`EXTRAPOLATE_CAP_MS`), and is rebased when it starts or stops (a resume counts from the resume, since `applyPlayer` emits `player` before `position`).
 - **Desired** = `{ item: now, parts: listenSource(now), state, nodeMs }`, with `nodeMs` read from that clock.
-- **Not following:** when the node is idle, or its clock does not run (paused, the output not running, or the position not advancing), the browser pauses. It does not try to guess where the node is. Offline is not "not following": see the offline rule below.
+- **Not following:** when the node is idle, or its clock does not run (paused, or the position not advancing), the browser pauses. It does not try to guess where the node is. Offline is not "not following": see the offline rule below.
 - **Item:** when the element is not playing `now`, load `now` at `nodeMs + lead`. The same rule covers a track change, a preview, Back, Replace and "a different track than I preloaded". A late position tick of the previous track is no position at all.
 - **State:** paused on the node means `pause()`. Playing on the node while the element is paused means "play from `nodeMs + lead`": one start rule for a resume, a seek while paused, a pause that overshot, and the press after "Tap to start listening here".
 - **The element ended** on the item the node still plays: do nothing, the node's next item arrives as an item change (unless the node jumped back, which plays from there).
@@ -62,7 +63,7 @@ The rules are pure, in `listenLogic.js` (ADR-040 §4); `listen.js` owns the `<au
 
 Clock, health and plays are unchanged.
 
-- The node stays on its selected speaker or DAC. That output's callbacks keep pulling at the device's real-time pace, so `consumed_total`, positions, gapless switches and play facts run as they do unmuted. ADR-028 health stays honest: it is the real device's heartbeat, and a pulled DAC is still `Stalled`.
+- The node stays on its selected speaker or DAC. That output's callbacks keep pulling at the device's real-time pace, so `consumed_total`, positions, gapless switches and play facts run as they do unmuted. ADR-028 health stays honest: it is the real device's heartbeat, and a pulled DAC is still `Stalled` (until §6 falls back).
 - The mute flag `muted` lives in the engine-owned `OutputShared`, next to `paused` and `gain`. The output callback's one `render` path heads for gain 0 while it is set:
   - samples are still popped and counted;
   - the next callback ramps down to 0 (no click), and every later one renders exact zeros;
@@ -94,10 +95,14 @@ Clock, health and plays are unchanged.
 - Until then, a recording played locally claims the device, which pauses listen-along. The toggle shows "Paused: a recording is playing here". When the recording stops, listen-along carries on. Turning listen-along on stops the recording.
 - `/export/<hash>` stays for downloads.
 
+### 6. No speaker: the node plays silently, muted
+
+The engine has two outputs behind one `Output`: the PipeWire stream and a silent output. Both run the same `render`, so pause, flush, drain, `consumed_total`, gapless switches and play facts are unchanged, and plays count as they do under mute. The silent output renders one quantum at a time toward a deadline (`start + frames / rate`) on a monotonic clock and throws the result away. It accepts every rate, so tracks play at their own rate (ADR-041). The fallback happens when the device fails to open, or when its heartbeat stalls (ADR-028) while something is loaded. A stall switches through the output-switch seek path, so the position carries on where it was heard. The fallback mutes the node through §4's mute, which is persisted. The node never returns to a speaker by itself. Unmuting, choosing a speaker or restarting tries the device again. Choosing a speaker keeps the mute. A restart plays muted, because the mute is persisted. Unmuting tries the device and unmutes; if the device still fails, the node falls back and is muted again. Nothing turns loud on its own. Health describes the speaker: `absent` while the silent output plays. No new health value is added. The console's clock runs while the node plays and its position advances (§2).
+
 ## Alternatives considered
 
 - **Keep a separate local player** (59cd7af1). Rejected by Joakim: two experiences, two code paths.
-- **A "None" speaker as an engine silent output** (`OutputTarget::Silent`; a `SilentOutput` thread paced by a monotonic deadline that runs the same render and discards; an `Output` enum in the engine; every standard rate as its rates). It was the first version of this ADR. Rejected as more than needed: a second clock to pace, test and keep honest, a new output kind through every layer, and a "No speaker" state that hides the real device's health. Mute gets the same result from the speaker that is already there.
+- **A "None" speaker as an engine silent output** (`OutputTarget::Silent`; a `SilentOutput` thread paced by a monotonic deadline that runs the same render and discards; an `Output` enum in the engine; every standard rate as its rates). It was the first version of this ADR. Rejected as more than needed: a second clock to pace, test and keep honest, a new output kind through every layer, and a "No speaker" state that hides the real device's health. Mute gets the same result from the speaker that is already there. Revisited 2026-12-15: kept rejected as a speaker you choose, adopted as an automatic fallback presented as mute (§6).
 - **PipeWire null sink** (`support.null-audio-sink` shipped as a `pipewire.conf.d` drop-in). Rejected as more than needed, and:
   - WirePlumber makes it the default sink when the DAC is unplugged. The default output then reports `Running` into nothing, which defeats ADR-028's "no sound" signal.
   - Its rates come from the PipeWire graph config, not a device, so ADR-041 planning may resample or pin the graph.
@@ -109,7 +114,7 @@ Clock, health and plays are unchanged.
 ## Consequences
 
 - One experience. Whatever plays on the node can be heard on any browser that turns the toggle on. Several browsers can listen at once.
-- Muted, the node behaves like a headless server for headphone listening. Play facts, queue, Up next and preview all work unchanged. It still needs a working speaker or DAC to keep its clock: with none, health says `Stalled` or `Absent`, as it should.
+- Muted, the node behaves like a headless server for headphone listening. Play facts, queue, Up next and preview all work unchanged. With no working speaker the node plays silently and shows as muted (§6). Unmute or choose a speaker to try the device again.
 - Two listeners in one room hear up to 250 ms of offset. That is accepted.
 - A browser that cannot decode a format (old Safari with some FLAC) says so once per item and stays silent until the next item. The node is unaffected.
 - `recordings.js` loses its private chain code to `gaplessChain.js` (less duplication).
@@ -162,6 +167,16 @@ Clock, health and plays are unchanged.
 **S6 (optional). Media Session. Effort S, about 0.5 day.**
 - While listening, set `navigator.mediaSession` metadata and cover art.
 - Lock-screen and headset play/pause/next call the node's actions (the same code path as the bar buttons).
+
+**S7. Silent output fallback in the engine (§6). Effort M.**
+- `audio_output`: `SilentOutput` (same surface as `PipewireOutput`, paced by a deadline on a monotonic clock) and the `Output` enum.
+- `playback_engine`: `OutputSpec` records the kind (device or silent); device opening is injectable; fall back when the device fails to open or stalls (`silence_if_stalled`, called from mdma-audio's `Loaded` poll); unmute and choosing a speaker try the device again; `EngineStatus.silent` (logs only, not on the wire).
+- mdma-audio: the `Loaded` poll runs the stall check; `SetMute` still answers `Ok`, and `Loaded` reports the mute the node ended in.
+
+**S8. Console clock follows the position (§2).**
+- The clock runs while the node plays and its position advances; it no longer looks at the output's health.
+
+**S9 (optional). "Playing silently" on the wire.** A wire flag so a console can say why the node is muted. Not needed: the node shows as muted and its speaker as absent.
 
 Order: S1 runs in parallel with S2. Then S3, S4 in the same release as S2, S5 after ADR-065, and S6 any time after S2.
 
