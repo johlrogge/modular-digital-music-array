@@ -4,6 +4,7 @@
       "members": [
         {
           "hash": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          "preselected": true,
           "title": "Espansione",
           "album": "Espansione - Part 3 & 4",
           "added": "2026-09-14T08:30:00+00:00",
@@ -59,6 +60,7 @@
       "members": [
         {
           "hash": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+          "preselected": true,
           "title": "Night Drive",
           "album": "Night Drive EP",
           "added": "2026-10-01T12:00:00+00:00",
@@ -80,6 +82,7 @@
         },
         {
           "hash": "sha256:4444444444444444444444444444444444444444444444444444444444444444",
+          "preselected": true,
           "title": "Night Drive",
           "album": "Warehouse Compilation Vol. 2",
           "added": "2026-11-20T21:15:00+00:00",
@@ -114,6 +117,7 @@
       "members": [
         {
           "hash": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
+          "preselected": true,
           "title": "Untitled 4",
           "album": null,
           "added": "2026-12-01T10:00:00+00:00",
@@ -135,6 +139,7 @@
         },
         {
           "hash": "sha256:6666666666666666666666666666666666666666666666666666666666666666",
+          "preselected": true,
           "title": "Untitled 4 (edit)",
           "album": "Promo",
           "added": null,
@@ -163,6 +168,7 @@
       "members": [
         {
           "hash": "sha256:7777777777777777777777777777777777777777777777777777777777777777",
+          "preselected": true,
           "title": "Tunnel Vision",
           "album": "Tunnels",
           "added": "2026-08-10T07:45:00+00:00",
@@ -188,6 +194,7 @@
         },
         {
           "hash": "sha256:8888888888888888888888888888888888888888888888888888888888888888",
+          "preselected": true,
           "title": "Tunnel Vision",
           "album": "Tunnels (Deluxe)",
           "added": "2026-08-11T07:45:00+00:00",
@@ -209,6 +216,7 @@
         },
         {
           "hash": "sha256:9999999999999999999999999999999999999999999999999999999999999999",
+          "preselected": false,
           "title": null,
           "album": null,
           "added": "2026-07-01T00:00:00+00:00",

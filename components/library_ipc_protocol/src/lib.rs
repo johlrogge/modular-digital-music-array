@@ -2350,6 +2350,11 @@ pub struct DedupMember {
     /// only to decide a merge (the self-heal, `DedupMerge`).
     #[serde(default)]
     pub usage: Option<DedupUsage>,
+    /// Starts as kept on the duplicates page: the winner, plus in a group that needs
+    /// confirmation every copy as good as the winner on purged and ItemId (ADR-013).
+    /// Absent from nodes that predate it.
+    #[serde(default)]
+    pub preselected: bool,
 }
 
 /// What one copy of a duplicate group is used for, from the library projection (the
@@ -3432,6 +3437,7 @@ mod tests {
             format: None,
             audio: Default::default(),
             usage: None,
+            preselected: false,
         };
         DedupGroup {
             members: vec![member("sha256:a"), member("sha256:b")],
@@ -3572,8 +3578,21 @@ mod tests {
     fn the_dedup_scan_fixture_round_trips_exactly() {
         let report: DedupScanReport = serde_json::from_str(DEDUP_SCAN_FIXTURE).unwrap();
         let written = serde_json::to_value(&report).unwrap();
-        let fixture: serde_json::Value = serde_json::from_str(DEDUP_SCAN_FIXTURE).unwrap();
+        let mut fixture: serde_json::Value = serde_json::from_str(DEDUP_SCAN_FIXTURE).unwrap();
+        // One member is written the way an older node does: without `preselected`. It is
+        // written back with the field, as false.
+        let absent = &mut fixture["groups"][0]["members"][1];
+        assert!(absent.get("preselected").is_none());
+        assert!(!report.groups[0].members[1].preselected);
+        absent["preselected"] = false.into();
         assert_eq!(written, fixture);
+        // A group that needs confirmation starts every copy with an ItemId as kept.
+        let kept: Vec<bool> = report.groups[3]
+            .members
+            .iter()
+            .map(|m| m.preselected)
+            .collect();
+        assert_eq!(kept, [true, true, false]);
         // It carries what the page shows: usage, the file's format and measured properties.
         let member = &report.groups[0].members[1];
         assert_eq!(
@@ -3632,6 +3651,7 @@ mod tests {
         assert_eq!(member.artist, None);
         assert_eq!(member.format, None);
         assert_eq!(member.audio, AudioProperties::default());
+        assert!(!member.preselected);
     }
 
     #[test]

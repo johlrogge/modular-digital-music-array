@@ -9,15 +9,32 @@ import answer from "./fixtures/duplicates.json" with { type: "json" };
 import merge from "./fixtures/duplicates_merge.json" with { type: "json" };
 import {
   shortHash,
-  keptCopy,
+  initialKept,
+  keptCopies,
+  toggled,
+  mergePlan,
   mergeRequest,
-  mergeConfirm,
-  mergeAllConfirm,
+  groupLine,
+  pagesOf,
+  pagePlan,
+  pageConfirm,
+  pageNote,
+  stopsRun,
+  answerKind,
+  overridden,
+  overriddenNote,
+  CONFIRM_NOTE,
+  finishConfirm,
+  progressText,
+  mergedOutcome,
+  failedOutcome,
+  foldRun,
+  runText,
+  runTone,
+  PAGE_SIZE,
   mergedText,
   mergedTone,
-  mergeAllState,
   mergeFailText,
-  SAFE_NOTE,
   sections,
   summaryText,
   unfinishedText,
@@ -45,9 +62,9 @@ Deno.test("groups that need a decision come first, safe ones after, each in the 
   same(safe.map((g) => g.winner), [H("1")]);
 });
 
-Deno.test("the kept copy is the library's winner", () => {
+Deno.test("a copy is kept or merged by the kept set", () => {
   const [first] = sections(answer).safe;
-  same(first.members.map((m) => role(first, m)), ["Keep", "Merge"]);
+  same(first.members.map((m) => role(keptCopies(first), m)), ["Keep", "Merge"]);
 });
 
 Deno.test("why a group needs a decision, in the library's words", () => {
@@ -68,8 +85,8 @@ Deno.test("the summary counts each kind, and an empty answer says none were foun
 });
 
 Deno.test("unfinished merges are mentioned only when there are some", () => {
-  same(unfinishedText(answer.unfinished), "1 earlier merge did not finish. Merging finishes it.");
-  same(unfinishedText(2), "2 earlier merges did not finish. Merging finishes them.");
+  same(unfinishedText(answer.unfinished), "1 earlier merge did not finish. “Finish earlier merges” finishes it.");
+  same(unfinishedText(2), "2 earlier merges did not finish. “Finish earlier merges” finishes them.");
   same(unfinishedText(0), "");
 });
 
@@ -107,17 +124,16 @@ Deno.test("what a copy is used for: plays, marks, playlists; an older node says 
 
 Deno.test("a row carries everything the page shows about a copy", () => {
   const g = sections(answer).confirm[2];
-  same(memberRow(g, g.members[0]), {
+  same(memberRow(g.members[0]), {
     hash: H("7"),
     short: "77777777",
-    role: "Keep",
     label: "Tunnel Vision – Ida Ek",
     origin: "Tunnels · added 2026-08-10 · purchase b3003",
     quality: "AIFF · 1411 kbps · 44.1 kHz · 70.1 MB",
     usage: "12 plays · Warmup · in 4 playlists",
   });
-  same(memberRow(g, g.members[2]).role, "Merge");
-  same(memberRow(g, g.members[2]).label, "Untitled track");
+  same(role(keptCopies(g), g.members[2]), "Merge");
+  same(memberRow(g.members[2]).label, "Untitled track");
 });
 
 // --- Merging ---
@@ -130,56 +146,205 @@ Deno.test("copies are told apart by the first 8 hex digits of their hash", () =>
   same(shortHash("abc"), "abc");
 });
 
-Deno.test("the copy kept is the library's winner unless a person chose another copy of the group", () => {
-  const g = answer.groups[0];
-  same(keptCopy(g), H("1"));
-  same(keptCopy(g, H("2")), H("2"));
-  same(keptCopy(g, H("9")), H("1"));
+/** The groups of the fixture by their winner digit. */
+const G = (c) => answer.groups.find((g) => g.winner === H(c));
+
+Deno.test("the kept copies start as the library's preselection, and the winner when it says nothing", () => {
+  same(initialKept(G("1")), [H("1")]);
+  same(initialKept(G("3")), [H("3"), H("4")]);
+  same(initialKept(G("7")), [H("7"), H("8")]);
+  // an older node preselects nothing: the winner starts as kept
+  const old = { ...G("3"), members: G("3").members.map(({ preselected, ...m }) => m) };
+  same(initialKept(old), [H("3")]);
+  // a winner the library did not flag is kept as well
+  same(initialKept({ ...G("1"), members: G("1").members.map((m) => ({ ...m, preselected: false })) }), [H("1")]);
+});
+
+Deno.test("toggles apply to the copies of the group only, else the group starts over", () => {
+  const g = G("3");
+  same(keptCopies(g, [H("4")]), [H("4")]);
+  same(keptCopies(g, [H("9"), H("3")]), [H("3")]);
+  same(keptCopies(g, [H("9")]), [H("3"), H("4")]);
+  same(keptCopies(g, []), [H("3"), H("4")]);
+});
+
+Deno.test("the last kept copy cannot be switched off; others can, and a copy can be switched on", () => {
+  const g = G("3");
+  same(toggled(g, undefined, H("4")), [H("3")]);
+  same(toggled(g, [H("3")], H("3")), null);
+  same(toggled(g, [H("3")], H("4")), [H("3"), H("4")]);
+  same(toggled(G("1"), undefined, H("1")), null);
+});
+
+Deno.test("the others merge into the first kept copy in the library's order, never a ranked one", () => {
+  const g = G("7");
+  same(mergePlan(g, undefined).target.hash, H("7"));
+  same(mergePlan(g, undefined).losers, [H("9")]);
+  // the winner switched off: the next kept copy in the library's order is the target
+  const plan = mergePlan(g, [H("9"), H("8")]);
+  same([plan.target.hash, plan.losers, plan.keeps], [H("8"), [H("7")], 2]);
+  same(mergeRequest(g, [H("9"), H("8")]), { winner: H("8"), losers: [H("7")] });
 });
 
 Deno.test("the default merge of a group is the request the console passes to the library", () => {
   same(mergeRequest(answer.groups[0]), merge.request);
 });
 
-Deno.test("choosing another copy keeps it and merges every other copy into it", () => {
-  const g = answer.groups[3];
-  const chosen = g.members[2].hash;
-  const req = mergeRequest(g, chosen);
-  same(req.winner, chosen);
-  same(req.losers, [g.members[0].hash, g.members[1].hash]);
+Deno.test("a group says what its toggles do; with everything kept it is left as it is", () => {
+  same(groupLine(G("1")), "merges 1 copy into Espansione – Tagliabue (11111111); keeps 1");
+  same(groupLine(G("7")), "merges 1 copy into Tunnel Vision – Ida Ek (77777777); keeps 2");
+  same(groupLine(G("3")), "left as it is");
+  same(groupLine(G("7"), [H("7"), H("8"), H("9")]), "left as it is");
 });
 
-Deno.test("the confirm names the copy kept and says what happens to the others and their details", () => {
-  same(mergeConfirm(answer.groups[0]), {
-    title: "Keep “Espansione – Tagliabue” (11111111) and merge 1 copy into it?",
-    text: "The other copy's file goes to the archive; its plays, marks and playlist entries follow the copy you keep. Where their details differ (tags, BPM, key, grid), the most recently set value is kept; the cue points of every copy are kept.",
-    ok: "Merge",
-  });
-  const three = mergeConfirm(answer.groups[3]);
-  same(three.title.endsWith("merge 2 copies into it?"), true);
-  same(three.text.startsWith("The other 2 copies' files go to the archive; their plays"), true);
+const many = (n) => ({
+  groups: Array.from({ length: n }, (_, i) => {
+    const w = "w" + String(i).padStart(3, "0");
+    return { winner: w, automatic: true, reasons_text: [], members: [{ hash: w, preselected: true }, { hash: w + "x", preselected: false }] };
+  }),
+  unfinished: 0,
 });
 
-Deno.test("a copy's role follows the copy chosen to keep", () => {
-  const g = answer.groups[0];
-  same(g.members.map((m) => role(g, m, H("2"))), ["Merge", "Keep"]);
+Deno.test("groups are paged by 50 in the page's order: those needing a decision first", () => {
+  same(PAGE_SIZE, 50);
+  same(pagesOf({ groups: [], unfinished: 0 }), []);
+  same(pagesOf(many(50)).map((p) => p.length), [50]);
+  same(pagesOf(many(51)).map((p) => p.length), [50, 1]);
+  same(pagesOf(answer)[0].map((g) => g.winner), [H("3"), H("5"), H("7"), H("1")]);
 });
 
-Deno.test("merging all safe groups asks once; with none it finishes earlier merges", () => {
-  same(mergeAllConfirm(1).title, "Merge all 1 group?");
-  same(mergeAllConfirm(3).ok, "Merge all");
-  same(mergeAllConfirm(3).text.includes("the copy listed first is kept"), true);
-  same(mergeAllConfirm(0).title, "Finish the earlier merges?");
+Deno.test("a page merges one request per group with a copy switched off; the others are left as they are", () => {
+  const [page] = pagesOf(answer);
+  const plan = pagePlan(page, {});
+  same(plan.steps.map((s) => s.request), [{ winner: H("7"), losers: [H("9")] }, merge.request]);
+  same([plan.copies, plan.groups, plan.different, plan.left], [2, 2, 1, 2]);
+  // switching copies off in a decision group adds a request there
+  const more = pagePlan(page, { [H("3")]: [H("4")] });
+  same(more.steps.map((s) => s.request.winner), [H("4"), H("7"), H("1")]);
+  // another page is untouched by this page's toggles
+  const [first, second] = pagesOf(many(51));
+  same(pagePlan(first, {}).steps.length, 50);
+  same(pagePlan(second, {}).steps.map((s) => s.request), [{ winner: "w050", losers: ["w050x"] }]);
+  same(pagePlan(second, { w000: ["w000x"] }).steps.length, 1);
+  // everything kept: nothing to request
+  same(pagePlan(page, { [H("1")]: [H("1"), H("2")], [H("7")]: [H("7"), H("8"), H("9")] }).steps.length, 0);
 });
 
-Deno.test("“Merge all” waits while another copy is chosen in a safe group, and says why", () => {
-  const { safe } = sections(answer);
-  const two = [safe[0], { ...safe[0], winner: H("8"), members: [{ ...safe[0].members[0], hash: H("8") }, { ...safe[0].members[1], hash: H("9") }] }];
-  same(mergeAllState(two, {}), { enabled: true, note: "" });
-  same(mergeAllState(two, { [H("1")]: H("1") }), { enabled: true, note: "" });
-  same(mergeAllState(two, { [H("1")]: H("2") }), { enabled: false, note: "You chose another copy in 1 group; merge that one on its own." });
-  same(mergeAllState(two, { [H("1")]: H("2"), [H("8")]: H("9") }), { enabled: false, note: "You chose another copy in 2 groups; merge those on their own." });
-  same(SAFE_NOTE.includes("“Merge all” keeps the copy listed first in each group"), true);
+Deno.test("the toggles of a group survive a rescan, keyed by its winner", () => {
+  const saved = { [H("3")]: [H("4")] };
+  const rescanned = JSON.parse(JSON.stringify(answer));
+  same(mergePlan(rescanned.groups[1], saved[rescanned.groups[1].winner]).target.hash, H("4"));
+  // a copy merged away meanwhile drops out; with none left the group starts over
+  rescanned.groups[1].members = [rescanned.groups[1].members[0], { ...rescanned.groups[1].members[1], hash: H("c") }];
+  same(keptCopies(rescanned.groups[1], saved[H("3")]), [H("3"), H("c")]);
+});
+
+Deno.test("the confirm of a page counts copies, groups, possible different purchases and groups left alone", () => {
+  const [page] = pagesOf(answer);
+  const confirm = pageConfirm(pagePlan(page, {}));
+  same(confirm.title, "Merge 2 copies in 2 groups?");
+  same(confirm.ok, "Merge this page");
+  same(confirm.text.includes("1 group may be different purchases; 2 groups left as they are."), true);
+  same(confirm.text.includes("the cue points of every copy are kept"), true);
+  same(pageConfirm({ copies: 1, groups: 1, different: 0, left: 1 }).text.endsWith(" 1 group left as it is."), true);
+});
+
+Deno.test("under the button: what the page merges, or that nothing is switched off", () => {
+  same(pageNote(pagePlan(pagesOf(answer)[0], {})), "Merges 2 copies in 2 groups.");
+  same(pageNote(pagePlan([G("3")], {})), "Nothing on this page is switched off.");
+});
+
+Deno.test("finishing earlier merges says it also merges every safe group, keeping the preselected copy", () => {
+  const c = finishConfirm();
+  same(c.title, "Finish earlier merges?");
+  same(c.text.includes("also merges every safe group"), true);
+  same(c.text.includes("keeping the preselected copy"), true);
+});
+
+Deno.test("progress says which group of how many is being merged", () => {
+  same(progressText(2, 5), "Merging 2 of 5…");
+});
+
+const step = { title: "Night Drive – Kessler" };
+
+Deno.test("how a failed merge was answered: by the library, not sent, silent, or otherwise", () => {
+  same(answerKind(failed(merge.refused[0])), "library");
+  same(answerKind(failed(merge.failed)), "library");
+  same(answerKind({ status: 503, body: { error: "Gateway not available" } }), "unsent");
+  same(answerKind({ status: 503, body: { error: "Timed out" } }), "silent");
+  same(answerKind({ status: 502, body: { error: "library service unreachable: Timed out" } }), "silent");
+  same(answerKind({ status: 0 }), "silent");
+  same(answerKind({ status: 409, body: { error: "track a: its audio was purged" } }), "other");
+});
+
+Deno.test("each group's result: merged, changed meanwhile, refused with the statement, or no answer", () => {
+  same(mergedOutcome(step, merge.merged), { kind: "merged", copies: 1, text: "Night Drive – Kessler: Merged 1 copy. 1 file moved to the archive." });
+  // the library's typed 409s (no longer a group, a newer kind) read as changed meanwhile
+  same(failedOutcome(step, failed({ status: 409, body: { error: "x is not a duplicate of y", reason: "not_a_duplicate" } })), { kind: "changed", copies: 0, text: "Night Drive – Kessler: Changed meanwhile: x is not a duplicate of y" });
+  // any other 409 (a purged copy, a fact from a newer mdma) is a refusal in the node's words
+  same(failedOutcome(step, { status: 409, body: { error: "track a: its audio was purged" } }), { kind: "refused", copies: 0, text: "Night Drive – Kessler: Couldn't merge: track a: its audio was purged" });
+  same(failedOutcome(step, failed(merge.refused[0])), { kind: "refused", copies: 0, text: "Night Drive – Kessler: " + merge.refused[0].body.error + "." });
+  same(failedOutcome(step, failed(merge.failed)).kind, "refused");
+  same(failedOutcome(step, { status: 502, body: { error: "library service unreachable: Timed out" } }), { kind: "silent", copies: 0, text: "Night Drive – Kessler: The node did not answer in time; it may still be merging." });
+  same(failedOutcome(step, { status: 503, body: { error: "Timed out" } }).kind, "silent");
+  same(failedOutcome(step, { status: 0 }).kind, "silent");
+  same(failedOutcome(step, { status: 503, body: { error: "Gateway not available" } }), { kind: "unsent", copies: 0, text: "Night Drive – Kessler: Couldn't merge: Gateway not available" });
+});
+
+Deno.test("a run goes on after 409 and 422 and stops when the node does not answer, counting what was not tried", () => {
+  const done = { kind: "merged", copies: 2 };
+  const changed = failedOutcome(step, { status: 409, body: { reason: "no_duplicates", error: "gone" } });
+  const refused = failedOutcome(step, { status: 422, body: { reason: "no_losers", error: "nothing to merge" } });
+  const silent = failedOutcome(step, { status: 502, body: { error: "library service unreachable: Timed out" } });
+  const unsent = failedOutcome(step, { status: 503, body: { error: "Gateway not available" } });
+  same([changed.kind, refused.kind], ["changed", "refused"]);
+  same([changed, refused, done, silent, unsent].map(stopsRun), [false, false, false, true, true]);
+  const all = foldRun([done, changed, refused, done], 4);
+  same(all, { groups: 2, copies: 4, changed: 1, refused: 1, stopped: null, notTried: 0 });
+  // the silent group was tried (it may still be merging); the unsent one never reached the node
+  same(foldRun([done, silent], 5), { groups: 1, copies: 2, changed: 0, refused: 0, stopped: "silent", notTried: 3 });
+  const cut = foldRun([done, unsent], 5);
+  same(cut, { groups: 1, copies: 2, changed: 0, refused: 0, stopped: "unsent", notTried: 4 });
+  same([runTone(all), runTone(cut), runTone(foldRun([done], 1))], ["warn", "warn", "ok"]);
+});
+
+Deno.test("the summary of a run says what was merged and what was not", () => {
+  const base = { groups: 0, copies: 0, changed: 0, refused: 0, stopped: null, notTried: 0 };
+  same(runText({ ...base, groups: 3, copies: 5 }), "Merged 5 copies in 3 groups.");
+  same(
+    runText({ groups: 1, copies: 1, changed: 1, refused: 2, stopped: "silent", notTried: 4 }),
+    "Merged 1 copy in 1 group. 1 group changed meanwhile. 2 groups refused. The node did not answer (that group may still be merging), so the run stopped; 4 groups not tried.",
+  );
+  same(runText({ ...base, stopped: "unsent", notTried: 2 }), "Nothing was merged. Nothing was sent to the node, so the run stopped; 2 groups not tried.");
+  same(runText({ ...base, changed: 1 }), "Nothing was merged. 1 group changed meanwhile.");
+});
+
+Deno.test("finishing waits while the toggles of a safe group differ from the preselection", () => {
+  same(overridden(answer, {}).length, 0);
+  // another copy kept in the safe group; the order of the hashes does not matter
+  same(overridden(answer, { [H("1")]: [H("2")] }).map((g) => g.winner), [H("1")]);
+  same(overridden(answer, { [H("1")]: [H("2"), H("1")] }).map((g) => g.winner), [H("1")]);
+  same(overridden(answer, { [H("1")]: [H("1")] }).length, 0);
+  // groups that need a decision are not merged by the library's apply
+  same(overridden(answer, { [H("3")]: [H("4")] }).length, 0);
+  same(overriddenNote(0), "");
+  same(overriddenNote(1), "You changed the copies kept in 1 safe group; merge it from its page or switch it back first.");
+  same(overriddenNote(2), "You changed the copies kept in 2 safe groups; merge them from their pages or switch them back first.");
+});
+
+Deno.test("the note on decision groups matches what starts switched off", () => {
+  same(CONFIRM_NOTE.includes("starts switched off"), true);
+  // in a group where some copy has a purchase id, a copy without one starts switched off
+  for (const g of sections(answer).confirm.filter((g) => g.members.some((m) => m.item_id))) {
+    same(g.members.filter((m) => initialKept(g).includes(m.hash)).every((m) => m.item_id), true);
+  }
+  same(initialKept(G("7")).includes(H("9")), false);
+});
+
+Deno.test("a group is headed by the copy the others merge into", () => {
+  same(groupTitle(G("7"), [H("8")]).title, "Tunnel Vision – Ida Ek");
+  same(groupTitle(G("3"), [H("4")]).title, "Night Drive – Kessler");
+  same(groupTitle(G("7"), [H("9")]).title, "Untitled track");
 });
 
 Deno.test("what a merge did, in words, and a warning when something was left undone", () => {
