@@ -69,7 +69,7 @@ function follow({ fetch, read, what, show, onDone }) {
 
 /** The cover and the lines every recording row starts with. */
 function rowHead(rec, sub) {
-  return [art(titleOf(rec), { cover: rec.cover_url }), h("div", { class: "ttl" }, [titleOf(rec), h("small", { text: sub })])];
+  return [art(titleOf(rec), { cover: rec.cover_url }), h("div", { class: "ttl keep-small" }, [titleOf(rec), h("small", { text: sub })])];
 }
 
 /* ============================================================ the list */

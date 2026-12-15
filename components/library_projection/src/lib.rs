@@ -45,8 +45,8 @@ pub mod recordings;
 
 pub use read::{
     binned_row, binned_tracks, entity_facts, fact_values, format_fact_for_display, known_content,
-    known_files, marked, playlist_refs, referenced_covers, search, search_fields, sort_catalog,
-    track_info, visible, AlbumCovers, ContentKeys,
+    known_files, marked, playlist_refs, playlists_naming, referenced_covers, search, search_fields,
+    sort_catalog, track_info, visible, AlbumCovers, ContentKeys,
 };
 
 use library_ipc_protocol::{CanonicalHash, EntryError, FactType, PlaylistEntry, ProtocolError};
@@ -317,6 +317,15 @@ impl IndexedTrackInfo {
     pub fn item_ids(&self) -> impl Iterator<Item = &str> {
         self.provenance.iter().filter_map(|(v, _)| match v {
             MusicValue::ItemId(id) => Some(id.as_str()),
+            _ => None,
+        })
+    }
+
+    /// The file's format: the latest live `Format` fact (a file-derived fact, so the
+    /// blob's own).
+    pub fn format(&self) -> Option<music_facts::MusicFormat> {
+        self.provenance.iter().rev().find_map(|(v, _)| match v {
+            MusicValue::Format(f) => Some(*f),
             _ => None,
         })
     }

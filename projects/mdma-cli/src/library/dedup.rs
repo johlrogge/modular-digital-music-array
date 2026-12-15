@@ -8,9 +8,9 @@ use bpaf::Bpaf;
 use color_eyre::Result;
 use hicli::{Arg, Success};
 use library_ipc_client::{
-    ConfirmationReason, ContentHash, DedupApplyReport, DedupDisposition, DedupGroup, DedupMember,
-    DedupScanReport, IdentityBackfillScope, IdentityBackfillStart, IdentityBackfillStatus,
-    LeftoverFact, UnfinishedMerge,
+    ContentHash, DedupApplyReport, DedupDisposition, DedupGroup, DedupMember, DedupScanReport,
+    IdentityBackfillScope, IdentityBackfillStart, IdentityBackfillStatus, LeftoverFact,
+    UnfinishedMerge,
 };
 use track_formatter::short_hash;
 
@@ -29,14 +29,6 @@ pub(crate) struct MergeArgs {
         some("at least one duplicate to merge is required")
     )]
     pub(crate) losers: Vec<TrackArg>,
-}
-
-fn dedup_reason_text(reason: ConfirmationReason) -> &'static str {
-    match reason {
-        ConfirmationReason::DifferentItemIds => "different purchases (item ids)",
-        ConfirmationReason::NoItemId => "no copy has an item id",
-        ConfirmationReason::SoftDeleted => "a copy is deleted",
-    }
 }
 
 fn format_dedup_member(role: &str, m: &DedupMember) -> String {
@@ -74,7 +66,7 @@ fn format_dedup_groups(groups: &[DedupGroup], dedup: &str) -> String {
         match &g.disposition {
             DedupDisposition::Automatic => out.push_str("Automatic (merged by --apply)\n"),
             DedupDisposition::NeedsConfirmation { reasons } => {
-                let why: Vec<&str> = reasons.iter().map(|r| dedup_reason_text(*r)).collect();
+                let why: Vec<_> = reasons.iter().map(|r| r.describe()).collect();
                 out.push_str(&format!("Needs confirmation: {}\n", why.join(", ")));
             }
         }
@@ -523,8 +515,8 @@ mod tests {
     #[test]
     fn the_reason_for_no_item_id_says_no_copy_has_one() {
         assert_eq!(
-            dedup_reason_text(ConfirmationReason::NoItemId),
-            "no copy has an item id"
+            ConfirmationReason::NoItemId.describe(),
+            "no copy has a purchase id"
         );
     }
 
@@ -729,7 +721,7 @@ mod tests {
                     "bbbbbbbbbbbbbbbb",
                     "cccccccccccccccc",
                     DedupDisposition::NeedsConfirmation {
-                        reasons: vec![ConfirmationReason::NoItemId],
+                        reasons: vec![ConfirmationReason::NoItemId.into()],
                     },
                 )],
                 applied: merged_report().applied,
@@ -750,7 +742,7 @@ mod tests {
         let at = |s: &str| out.find(s).unwrap_or_else(|| panic!("{s:?} in {out}"));
         assert!(at("Merged 2 track(s)") < at("Left for your confirmation:"));
         assert!(
-            at("Left for your confirmation:") < at("Needs confirmation: no copy has an item id")
+            at("Left for your confirmation:") < at("Needs confirmation: no copy has a purchase id")
         );
         assert!(
             at("confirm with: mdma library dedup merge bbbbbbbbbbbb cccccccccccc")
@@ -787,6 +779,10 @@ mod tests {
             added: Some("2026-09-01T10:00:00+00:00".into()),
             item_id: item.map(str::to_owned),
             deleted: false,
+            artist: None,
+            format: None,
+            audio: Default::default(),
+            usage: None,
         }
     }
 
@@ -808,7 +804,7 @@ mod tests {
                 "bbbbbbbbbbbbbbbb",
                 "cccccccccccccccc",
                 DedupDisposition::NeedsConfirmation {
-                    reasons: vec![ConfirmationReason::DifferentItemIds],
+                    reasons: vec![ConfirmationReason::DifferentItemIds.into()],
                 },
             ),
             dedup_group(

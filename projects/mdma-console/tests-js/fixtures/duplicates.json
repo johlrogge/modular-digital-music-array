@@ -1,0 +1,205 @@
+{
+  "groups": [
+    {
+      "winner": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "automatic": true,
+      "reasons_text": [],
+      "members": [
+        {
+          "hash": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          "title": "Espansione",
+          "artist": "Tagliabue",
+          "album": "Espansione - Part 3 & 4",
+          "added": "2026-09-14T08:30:00+00:00",
+          "item_id": "p387309426",
+          "deleted": false,
+          "format": "FLAC",
+          "bitrate_kbps": 912,
+          "sample_rate_hz": 44100,
+          "file_size_bytes": 48213411,
+          "usage": {
+            "plays": 0,
+            "marks": [],
+            "playlists": 0
+          }
+        },
+        {
+          "hash": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+          "title": "Espansione",
+          "artist": "Tagliabue",
+          "album": "Espansione - Part III & IV",
+          "added": "2026-06-02T19:05:00+00:00",
+          "item_id": "p387309426",
+          "deleted": false,
+          "format": "FLAC",
+          "bitrate_kbps": 905,
+          "sample_rate_hz": 44100,
+          "file_size_bytes": 47998012,
+          "usage": {
+            "plays": 7,
+            "marks": [
+              "liked",
+              "banger"
+            ],
+            "playlists": 2
+          }
+        }
+      ]
+    },
+    {
+      "winner": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+      "automatic": false,
+      "reasons_text": [
+        "different purchases"
+      ],
+      "members": [
+        {
+          "hash": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+          "title": "Night Drive",
+          "artist": "Kessler",
+          "album": "Night Drive EP",
+          "added": "2026-10-01T12:00:00+00:00",
+          "item_id": "a1001",
+          "deleted": false,
+          "format": "FLAC",
+          "bitrate_kbps": 1011,
+          "sample_rate_hz": 48000,
+          "file_size_bytes": 61000000,
+          "usage": {
+            "plays": 2,
+            "marks": [],
+            "playlists": 1
+          }
+        },
+        {
+          "hash": "sha256:4444444444444444444444444444444444444444444444444444444444444444",
+          "title": "Night Drive",
+          "artist": "Kessler",
+          "album": "Warehouse Compilation Vol. 2",
+          "added": "2026-11-20T21:15:00+00:00",
+          "item_id": "a2002",
+          "deleted": false,
+          "format": "MP3",
+          "bitrate_kbps": 320,
+          "sample_rate_hz": 44100,
+          "file_size_bytes": 15400000,
+          "usage": {
+            "plays": 0,
+            "marks": [
+              "liked"
+            ],
+            "playlists": 0
+          }
+        }
+      ]
+    },
+    {
+      "winner": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
+      "automatic": false,
+      "reasons_text": [
+        "no copy has a purchase id"
+      ],
+      "members": [
+        {
+          "hash": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
+          "title": "Untitled 4",
+          "artist": null,
+          "album": null,
+          "added": "2026-12-01T10:00:00+00:00",
+          "item_id": null,
+          "deleted": false,
+          "format": "WAV",
+          "bitrate_kbps": 1411,
+          "sample_rate_hz": 44100,
+          "file_size_bytes": 52000000,
+          "usage": {
+            "plays": 1,
+            "marks": [],
+            "playlists": 0
+          }
+        },
+        {
+          "hash": "sha256:6666666666666666666666666666666666666666666666666666666666666666",
+          "title": "Untitled 4 (edit)",
+          "artist": null,
+          "album": "Promo",
+          "added": null,
+          "item_id": null,
+          "deleted": false,
+          "format": null,
+          "bitrate_kbps": null,
+          "sample_rate_hz": null,
+          "file_size_bytes": null,
+          "usage": null
+        }
+      ]
+    },
+    {
+      "winner": "sha256:7777777777777777777777777777777777777777777777777777777777777777",
+      "automatic": false,
+      "reasons_text": [
+        "different purchases",
+        "a copy is deleted"
+      ],
+      "members": [
+        {
+          "hash": "sha256:7777777777777777777777777777777777777777777777777777777777777777",
+          "title": "Tunnel Vision",
+          "artist": "Ida Ek",
+          "album": "Tunnels",
+          "added": "2026-08-10T07:45:00+00:00",
+          "item_id": "b3003",
+          "deleted": false,
+          "format": "AIFF",
+          "bitrate_kbps": 1411,
+          "sample_rate_hz": 44100,
+          "file_size_bytes": 70100000,
+          "usage": {
+            "plays": 12,
+            "marks": [
+              "warmup"
+            ],
+            "playlists": 4
+          }
+        },
+        {
+          "hash": "sha256:8888888888888888888888888888888888888888888888888888888888888888",
+          "title": "Tunnel Vision",
+          "artist": "Ida Ek",
+          "album": "Tunnels (Deluxe)",
+          "added": "2026-08-11T07:45:00+00:00",
+          "item_id": "b4004",
+          "deleted": true,
+          "format": "FLAC",
+          "bitrate_kbps": 880,
+          "sample_rate_hz": 44100,
+          "file_size_bytes": 43000000,
+          "usage": {
+            "plays": 0,
+            "marks": [],
+            "playlists": 0
+          }
+        },
+        {
+          "hash": "sha256:9999999999999999999999999999999999999999999999999999999999999999",
+          "title": null,
+          "artist": null,
+          "album": null,
+          "added": "2026-07-01T00:00:00+00:00",
+          "item_id": null,
+          "deleted": false,
+          "format": null,
+          "bitrate_kbps": null,
+          "sample_rate_hz": null,
+          "file_size_bytes": null,
+          "usage": {
+            "plays": 0,
+            "marks": [],
+            "playlists": 1
+          }
+        }
+      ]
+    }
+  ],
+  "unfinished": 1
+}

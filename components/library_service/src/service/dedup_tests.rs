@@ -239,6 +239,63 @@ fn scan_needs_confirmation_for_other_item_ids_no_item_id_and_soft_deleted() {
     assert!(groups.iter().all(|g| !g.is_automatic()));
 }
 
+/// The scan a person reads says what each copy is used for: its plays, its marks and the
+/// playlists that name it, as the projection folds them (the one fold).
+#[test]
+fn scan_says_the_plays_marks_and_playlists_of_each_copy() {
+    let (service, metadata, _acid) = make_service_with_playlists_dir();
+    let old = seed(&service, "old", base(1, Some("p1"), 1));
+    let mut new_facts = base(1, Some("p1"), 2);
+    new_facts.push(src(MusicValue::Format(music_facts::MusicFormat::Flac)));
+    let new = seed(&service, "new", new_facts);
+    write(
+        &service,
+        &old,
+        vec![
+            src(MusicValue::TrackStarted(StartReason::OnRequest)),
+            src(MusicValue::TrackStopped(StopReason::OnSkip)),
+            usr(music_facts::Mark::Default.fact_value(day(3))),
+        ],
+    );
+    let playlists = metadata.path().join("playlists");
+    std::fs::write(playlists.join("a.plist"), format!("{old}\n{old}\n")).unwrap();
+    std::fs::write(playlists.join("b.plist"), format!("{old}\n{new}\n")).unwrap();
+    service.refresh_lineage().unwrap();
+
+    let groups = scan(&service);
+
+    let usage = |h: &ContentHash| {
+        groups[0]
+            .members
+            .iter()
+            .find(|m| m.hash == *h)
+            .and_then(|m| m.usage.clone())
+            .expect("usage")
+    };
+    assert_eq!(
+        usage(&old),
+        crate::ipc::DedupUsage {
+            plays: 1,
+            marks: vec![music_facts::Mark::Default],
+            playlists: 2,
+        }
+    );
+    assert_eq!(
+        usage(&new),
+        crate::ipc::DedupUsage {
+            plays: 0,
+            marks: vec![],
+            playlists: 1,
+        }
+    );
+    assert_eq!(
+        groups[0].members[0].format,
+        Some(crate::ipc::FileFormat::Known(
+            music_facts::MusicFormat::Flac
+        ))
+    );
+}
+
 #[test]
 fn scan_lists_automatic_groups_first() {
     let (service, _d, _acid) = make_empty_service();
@@ -2312,7 +2369,7 @@ fn a_group_without_a_shared_item_id_needs_confirmation_even_if_ids_overlap_pairw
     assert_eq!(
         groups[0].disposition,
         DedupDisposition::NeedsConfirmation {
-            reasons: vec![ConfirmationReason::DifferentItemIds]
+            reasons: vec![ConfirmationReason::DifferentItemIds.into()]
         }
     );
 }
@@ -3448,7 +3505,10 @@ fn scan_track(m: &Member) -> ScanTrack {
     ScanTrack {
         hash: hash(name),
         title: None,
+        artist: None,
         album: None,
+        format: None,
+        audio: Default::default(),
         added_at: Some(day(added_day)),
         item_id: ids.last().map(|s| s.to_string()),
         item_ids: ids.iter().map(|s| s.to_string()).collect(),
@@ -3553,7 +3613,7 @@ fn build_group_decides_by_the_purchases_of_the_members_that_have_one() {
             DedupDisposition::Automatic
         } else {
             DedupDisposition::NeedsConfirmation {
-                reasons: reasons.to_vec(),
+                reasons: reasons.iter().map(|&r| r.into()).collect(),
             }
         };
         assert_eq!(group.disposition, expected, "{case}");

@@ -62,7 +62,7 @@ function trackBinRow(row, draw) {
       after: () => Promise.all([loadPlaylists(), draw(true)]),
     });
   return h("div", { class: "bin-row" }, [
-    h("div", { class: "ttl" }, [row.title || label, h("small", { text: trackBinSub(row) })]),
+    h("div", { class: "ttl keep-small" }, [row.title || label, h("small", { text: trackBinSub(row) })]),
     h("div", { class: "btn-row" }, [restoreBtn, h("button", { class: "btn danger", "aria-label": "Purge “" + label + "”", onclick: purge }, [icon("trash", "sm"), "Purge"])]),
   ]);
 }
