@@ -1029,6 +1029,21 @@ pcm-bench-cross:
     file target/aarch64-unknown-linux-gnu/release/examples/pcm_bench
     ls -lh target/aarch64-unknown-linux-gnu/release/examples/pcm_bench
 
+# Cross-compile the spectrum bank timing example for aarch64 (ADR-054 multirate gate)
+[group('build')]
+spectrum-timing-cross:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ZIG_GLOBAL_CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/zig"
+    mkdir -p "$ZIG_GLOBAL_CACHE_DIR"
+    echo "Building spectrum_timing for aarch64..."
+    cargo polylith cargo --profile production zigbuild --release --target aarch64-unknown-linux-gnu.2.38 \
+        -p waveform --example spectrum_timing
+    echo ""
+    echo "spectrum_timing built!"
+    file target/aarch64-unknown-linux-gnu/release/examples/spectrum_timing
+    ls -lh target/aarch64-unknown-linux-gnu/release/examples/spectrum_timing
+
 # Stage-by-stage cost of folding a replica's facts.jsonl (release, production profile; ADR-030 P6)
 [group('test')]
 replica-fold-cost path iterations="20" artist="":
