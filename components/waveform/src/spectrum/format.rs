@@ -471,20 +471,33 @@ mod tests {
 
     #[test]
     fn a_reserved_header_byte_that_is_not_zero_is_rejected() {
-        for at in [7, 10, 11] {
-            let mut bytes = valid();
-            bytes[at] = 1;
-            assert_eq!(
-                Spectrum::decode(&bytes),
-                Err(DecodeError::ReservedNotZero),
-                "byte {at}"
-            );
-            assert_eq!(
-                Spectrum::decode_owned(bytes),
-                Err(DecodeError::ReservedNotZero),
-                "byte {at}"
-            );
-        }
+        let refused: Vec<[bool; 2]> = [7, 10, 11]
+            .iter()
+            .map(|at| {
+                let mut bytes = valid();
+                bytes[*at] = 1;
+                let borrowed = Spectrum::decode(&bytes) == Err(DecodeError::ReservedNotZero);
+                let owned = Spectrum::decode_owned(bytes) == Err(DecodeError::ReservedNotZero);
+                [borrowed, owned]
+            })
+            .collect();
+        assert_eq!(refused, vec![[true, true]; 3]);
+    }
+
+    #[test]
+    fn a_spectrum_reports_what_it_was_made_from() {
+        let spectrum = counting(7);
+        assert_eq!(spectrum.sample_rate(), rate(150));
+        assert_eq!(spectrum.frames(), 7);
+        assert_eq!(spectrum.len(), 7);
+        assert!(!spectrum.is_empty());
+        assert!(counting(0).is_empty());
+        assert_eq!(spectrum.peak(3), Some(3));
+        assert_eq!(spectrum.peak(7), None);
+        assert_eq!(spectrum.entry(7), None);
+        let band = Band::new(2).unwrap();
+        assert_eq!(spectrum.band(3, band), Some(EnergyCode::new(5)));
+        assert_eq!(spectrum.band(7, band), None);
     }
 
     #[test]
@@ -546,6 +559,8 @@ mod tests {
         assert!(Level::new(8).is_ok());
         assert_eq!(Level::new(9), Err(InvalidLevel(9)));
         assert_eq!(Level::new(3).unwrap().group(), 8);
+        assert_eq!(Level::new(3).unwrap().get(), 3);
+        assert_eq!(Level::new(0).unwrap().group(), 1);
     }
 
     fn level(k: u8) -> Level {

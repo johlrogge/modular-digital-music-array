@@ -396,11 +396,8 @@ mod tests {
             for frames in frames_list {
                 let count = entry_count(frames, rate(r)) as u64;
                 // The formula, written out: the entries are as many as hold every frame.
-                assert_eq!(
-                    count,
-                    (frames * 150).div_ceil(u64::from(r)),
-                    "{frames} @ {r}"
-                );
+                let written_out = (frames * 150).div_ceil(u64::from(r));
+                assert_eq!(count, written_out, "{frames} @ {r}");
                 // Cross-check against the window formula: the last entry has frames in it,
                 // and the one after it starts at or past the end.
                 if frames > 0 {
@@ -524,10 +521,8 @@ mod tests {
     fn the_rms_of_a_full_scale_sine_is_one_over_root_two() {
         let e = envelope(&whole_periods(1.0), mono(), rate(44_100));
         for rms in e.rms() {
-            assert!(
-                (rms - std::f32::consts::FRAC_1_SQRT_2).abs() < 0.005,
-                "{rms}"
-            );
+            let off = (rms - std::f32::consts::FRAC_1_SQRT_2).abs();
+            assert!(off < 0.005, "{rms}");
         }
     }
 
@@ -652,6 +647,33 @@ mod tests {
         assert_eq!(sum.low(), want.low());
         assert_eq!(sum.mid(), want.mid());
         assert_eq!(sum.high(), want.high());
+    }
+
+    #[test]
+    fn an_envelope_knows_whether_it_is_empty() {
+        assert!(envelope(&[], mono(), rate(44_100)).is_empty());
+        assert!(!envelope(&[0.5], mono(), rate(44_100)).is_empty());
+    }
+
+    #[test]
+    fn the_window_clock_closes_entries_at_the_window_starts() {
+        let mut clock = WindowClock::new(rate(44_100));
+        assert!(!clock.due(293));
+        assert!(clock.due(294));
+        clock.advance();
+        assert_eq!(clock.closed(), 1);
+        assert!(!clock.due(587));
+        assert!(clock.due(588));
+    }
+
+    #[test]
+    fn the_interleaved_input_keeps_a_partial_frame_for_the_next_chunk() {
+        let mut input = Interleaved::new(stereo());
+        let mut frames = Vec::new();
+        for chunk in [&[1.0f32][..], &[2.0, 3.0], &[4.0, 5.0, 6.0]] {
+            input.push(chunk, |frame| frames.push(frame.to_vec()));
+        }
+        assert_eq!(frames, vec![vec![1.0, 2.0], vec![3.0, 4.0], vec![5.0, 6.0]]);
     }
 
     #[test]

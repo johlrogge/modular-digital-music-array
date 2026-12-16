@@ -66,19 +66,14 @@ fn the_file_has_exactly_the_length_of_its_entry_count() {
 
 /// What a sine of `amplitude` 0.5 shows in its own band: the mean square 0.125.
 fn assert_in_its_band(levels: &[f64], band: Band, what: &str) {
-    assert_eq!(
-        argmax(levels),
-        band.index(),
-        "{what} band {}: {levels:?}",
-        band.index()
-    );
+    let index = band.index();
+    assert_eq!(argmax(levels), index, "{what} band {index}: {levels:?}");
     // The open bands' centres are near their edges, so only the inner bands are held to a level.
     if (1..BAND_COUNT - 1).contains(&band.index()) {
         let got = levels[band.index()];
         assert!(
             (got - db(0.125)).abs() < 1.0,
-            "{what} band {}: {got} dB",
-            band.index()
+            "{what} band {index}: {got} dB"
         );
     }
 }
@@ -150,10 +145,10 @@ fn pink_noise_is_roughly_flat_across_the_inner_bands() {
     sorted.sort_by(f64::total_cmp);
     let median = sorted[sorted.len() / 2];
     for (i, level) in inner.iter().enumerate() {
+        let band = i + 1;
         assert!(
             (level - median).abs() < 2.0,
-            "band {}: {level} dB, median {median} dB",
-            i + 1
+            "band {band}: {level} dB, median {median} dB"
         );
     }
 }
@@ -339,10 +334,10 @@ fn the_low_bands_are_shifted_earlier_by_their_group_delay() {
             let s = build(&burst, mono(), 44_100, kind);
             // The burst's amplitude is Hann, so its energy is Hann squared, centred at 2.0 s.
             let c = centroid(&s, band);
+            let shift = band.shift_entries();
             assert!(
                 (c - 300.0).abs() < 1.5,
-                "band {index} {kind:?}: centroid {c} entries, shift {}",
-                band.shift_entries()
+                "band {index} {kind:?}: centroid {c} entries, shift {shift}"
             );
         }
     }

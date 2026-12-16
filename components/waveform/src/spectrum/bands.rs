@@ -168,15 +168,11 @@ mod tests {
 
     #[test]
     fn the_pinned_shift_table_is_the_analytic_group_delay_in_entries_rounded() {
-        for band in Band::all() {
-            let analytic = (band.group_delay_seconds() * f64::from(PER_SECOND)).round();
-            assert_eq!(
-                f64::from(SHIFT_ENTRIES[band.index()]),
-                analytic,
-                "band {}",
-                band.index()
-            );
-        }
+        let analytic: Vec<f64> = Band::all()
+            .map(|band| (band.group_delay_seconds() * f64::from(PER_SECOND)).round())
+            .collect();
+        let pinned: Vec<f64> = SHIFT_ENTRIES.iter().map(|s| f64::from(*s)).collect();
+        assert_eq!(pinned, analytic);
     }
 
     #[test]
@@ -196,13 +192,11 @@ mod tests {
         // 8 kHz: the limit is 3600 Hz. Band 21 (4 kHz, from 3.56 kHz) straddles it, 22 is above.
         let plan = |i: usize| Band::new(i).unwrap().plan(rate(8000));
         assert!(matches!(plan(20), Plan::BandPass { high_hz, .. } if high_hz < 3600.0));
-        match plan(21) {
-            Plan::BandPass { low_hz, high_hz } => {
-                assert!(low_hz < 3600.0);
-                assert_eq!(high_hz, 3600.0);
-            }
-            other => panic!("{other:?}"),
-        }
+        let straddling = plan(21);
+        assert!(matches!(
+            straddling,
+            Plan::BandPass { low_hz, high_hz } if low_hz < 3600.0 && high_hz == 3600.0
+        ));
         assert_eq!(plan(22), Plan::Silent);
         assert_eq!(plan(27), Plan::Silent);
         assert!(matches!(plan(0), Plan::LowPass { .. }));
