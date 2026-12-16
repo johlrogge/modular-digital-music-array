@@ -11254,6 +11254,7 @@ name = "waveform"
 version = "0.66.0"
 dependencies = [
  "pretty_assertions",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
