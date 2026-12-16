@@ -4,6 +4,8 @@
 
 Proposed, 2026-12-08. Points marked **Decided** are Joakim's (2026-12-08); the rest is the architect's proposal. ADR-053 (tolerant fact readers) is assumed for §4.2, with a fallback.
 
+Amended 2026-12-16 (Joakim): W1a–W4, W2 (built-ins only), W6 and W7 are accepted as slice 1 of ADR-067 (the beat grid editor), with the full spectrum and no 3-band stopgap. W5 (profile facts, Settings → Waveforms) is deferred. In W4 the `TrackInfo` field is named `audio_hash`, not `audio` (§4.6): `TrackInfo.audio: AudioProperties` already exists.
+
 - **Supersedes these parts of ADR-036,** none of them implemented: §2 (the `.wfm` store), §4.2 (the waveform step), §6.1–6.2 (IPC `Waveform` and `GET /api/tracks/:hash/waveform`) and its "Future: mixer-matched band profiles" section.
 - **Keeps** ADR-036 §1 and its 2026-12-06 amendment: the envelope (`components/waveform::EnvelopeBuilder`: 150/s, peak, low/mid/high at 200 Hz / 2.5 kHz, rms), `mdma-waveform-envelope` v1 (`mdma waveform analyse`) and ADR-045's export-time envelope. **Decided: the CDJ/rekordbox export keeps exactly this.**
 - **Needs first:** ADR-036 §7 (no invented sample rate; `audio_decoder/src/lib.rs` still has `unwrap_or(44100)`) and the identity worker lane of ADR-013 (amendment 2026-12-07 §1).
@@ -86,7 +88,7 @@ Proposed, 2026-12-08. Points marked **Decided** are Joakim's (2026-12-08); the r
 4. **Settings → Waveforms** (a built-in Settings entry): the profile list and active selector, the custom editor (shape, frequency, slope or Q, colour), a live plot of each band's weight curve over the 28 bands with a preview on a recent track, and "Compute missing waveforms".
 5. **Weighting happens in the browser, with server-computed weights:** a column is 28×4 multiply-adds; switching profiles is instant and costs no network. Server-side weighting would send 6× less data but refetch every tile on each switch.
 6. **Spectrum routes** (console, in-process reads, the ADR-042 pattern):
-   - `TrackInfo` gains `audio: Option<AudioHash>` (`serde(default)`, additive); the view model gets `spectrum_url` (`/spectra/v1/<hex>`) or null.
+   - `TrackInfo` gains `audio_hash: Option<AudioHash>` (`serde(default)`, additive); the view model gets `spectrum_url` (`/spectra/v1/<hex>`) or null.
    - `GET /spectra/v1/<hex>/meta` → `{version, per_second, sample_rate, frames, entries, tile_entries: 4096, levels: [...]}`.
    - `GET /spectra/v1/<hex>/<level>/<tile>` → `application/octet-stream`, `29 · n` bytes entry-major. Levels 0..=8: level k has `150/2^k` entries a second (peak = maximum, band = mean of linear energy, re-encoded); a tile holds 4096 entries.
    - Both routes: `Cache-Control: public, max-age=31536000, immutable` (the URL holds the AudioHash and the version). 404 when there is no file, 400 for a malformed hex or level, 404 past the end.
