@@ -4,6 +4,31 @@ All notable changes to MDMA are documented here.
 
 ---
 
+## [0.66.0] — 2026-12-16
+
+### Upgrade note
+
+Use "Update all" on the node so the audio service, library, console and the mdma-usb plugin are on 0.66.0 together. Update the CLI with `mdma self-update`.
+
+### Added
+
+- **Play without a speaker.** If the node's speaker can't be opened, or stops while a track is loaded, the node keeps playing silently and shows as muted. Position, gapless playback, track ends and play counts keep working, so browser headphones and listen-along still work. The node never switches back to a speaker by itself: unmute, choose a speaker or restart the node to try again (ADR-064 §6).
+
+### Changed
+
+- **Duplicates page: you choose which copies to keep.** Each copy has a Keep switch. Copies you switch off are merged into the first copy you keep, and at least one copy is always kept.
+  - The best copy is preselected. If the library can't tell, every equally good copy is preselected.
+  - Keeping several copies does not mark them "not duplicates", so they show up again at the next check.
+  - Groups come 50 to a page with one "Merge this page" button. The old "Merge all" button is gone.
+  - `mdma library dedup` picks the best copy the same way (ADR-013).
+- **Rekordbox stick import reads sticks with cdj-media 0.5.0.** Stick problems are reported in cdj-media's wording. Playlists a stick has misplaced are imported at the top level. A "date added" that isn't a date gets a warning.
+
+### Fixed
+
+- The console's progress bar and headphones follow the node's position, so they keep running while the node plays silently.
+
+---
+
 ## [0.65.1] — 2026-12-15
 
 ### Upgrade note

@@ -7,6 +7,7 @@
       "members": [
         {
           "hash": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          "preselected": true,
           "title": "Espansione",
           "artist": "Tagliabue",
           "album": "Espansione - Part 3 & 4",
@@ -25,6 +26,7 @@
         },
         {
           "hash": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+          "preselected": false,
           "title": "Espansione",
           "artist": "Tagliabue",
           "album": "Espansione - Part III & IV",
@@ -55,6 +57,7 @@
       "members": [
         {
           "hash": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+          "preselected": true,
           "title": "Night Drive",
           "artist": "Kessler",
           "album": "Night Drive EP",
@@ -73,6 +76,7 @@
         },
         {
           "hash": "sha256:4444444444444444444444444444444444444444444444444444444444444444",
+          "preselected": true,
           "title": "Night Drive",
           "artist": "Kessler",
           "album": "Warehouse Compilation Vol. 2",
@@ -102,6 +106,7 @@
       "members": [
         {
           "hash": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
+          "preselected": true,
           "title": "Untitled 4",
           "artist": null,
           "album": null,
@@ -120,6 +125,7 @@
         },
         {
           "hash": "sha256:6666666666666666666666666666666666666666666666666666666666666666",
+          "preselected": true,
           "title": "Untitled 4 (edit)",
           "artist": null,
           "album": "Promo",
@@ -144,6 +150,7 @@
       "members": [
         {
           "hash": "sha256:7777777777777777777777777777777777777777777777777777777777777777",
+          "preselected": true,
           "title": "Tunnel Vision",
           "artist": "Ida Ek",
           "album": "Tunnels",
@@ -164,6 +171,7 @@
         },
         {
           "hash": "sha256:8888888888888888888888888888888888888888888888888888888888888888",
+          "preselected": true,
           "title": "Tunnel Vision",
           "artist": "Ida Ek",
           "album": "Tunnels (Deluxe)",
@@ -182,6 +190,7 @@
         },
         {
           "hash": "sha256:9999999999999999999999999999999999999999999999999999999999999999",
+          "preselected": false,
           "title": null,
           "artist": null,
           "album": null,

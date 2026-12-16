@@ -87,6 +87,8 @@ struct ApiDuplicateMember {
     file_size_bytes: Option<u64>,
     /// `null` when the node does not say (one that predates it).
     usage: Option<ApiDuplicateUsage>,
+    /// Starts as kept on the page (the library's say; `false` from a node that predates it).
+    preselected: bool,
 }
 
 impl From<&DedupMember> for ApiDuplicateMember {
@@ -104,6 +106,7 @@ impl From<&DedupMember> for ApiDuplicateMember {
             sample_rate_hz: m.audio.sample_rate.map(|r| r.value()),
             file_size_bytes: m.audio.file_size.map(|s| s.bytes()),
             usage: m.usage.as_ref().map(ApiDuplicateUsage::from),
+            preselected: m.preselected,
         }
     }
 }

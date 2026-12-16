@@ -211,6 +211,7 @@ mdma library identity status
 # Find and merge duplicates; merged-away files go to /music/archive — new in 0.36.0
 mdma library dedup
 mdma library dedup --apply
+# (the best copy is chosen the same way as on the console Duplicates page — 0.66.0)
 # Compute the missing audio fingerprints on the node, then merge (implies --apply).
 # The way to clean up duplicates of the same purchase that arrived two ways
 # (e.g. a Bandcamp download and an upload of its AIFF). Slow: about half a minute
@@ -454,7 +455,7 @@ mdma ping
 
 ```bash
 mdma self-update            # the version of the connected node
-mdma self-update --check    # only say: mdma 0.63.1 → 0.65.1
+mdma self-update --check    # only say: mdma 0.63.1 → 0.66.0
 mdma self-update --latest   # the latest release
 mdma self-update 0.63.0     # a given release
 ```
@@ -504,7 +505,7 @@ Quick install is at the [top](#install). Every `vX.Y.Z` release publishes `mdma-
 
 ```bash
 # Install a specific release
-curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s v0.65.1
+curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s v0.66.0
 
 # Install to a user-writable location (no sudo), and remember your node
 curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s -- --prefix "$HOME/.local/bin" --node mynode
@@ -524,6 +525,16 @@ cp target/release/mdma /usr/local/bin/
 ---
 
 See [ROADMAP.md](ROADMAP.md) for detailed status and planned work.
+
+---
+
+## What's new in 0.66
+
+**Use "Update all" on the node** and run `mdma self-update` for the CLI.
+
+- **Play without a speaker:** if the node's speaker can't be opened or stops while a track is loaded, the node keeps playing silently and shows as muted. Position, gapless playback, track ends and play counts keep working, so browser headphones and listen-along still work. It never switches back to a speaker by itself: unmute, choose a speaker or restart to try again. The console's progress bar and headphones follow the node's position, so they keep running meanwhile.
+- **Choose which duplicates to keep:** each copy on the Duplicates page has a Keep switch. Switched-off copies merge into the first kept copy, and at least one copy is always kept. The best copy is preselected (every equally good copy if the library can't tell). Keeping several copies doesn't mark them "not duplicates", so they appear again at the next check. Groups come 50 to a page with "Merge this page"; "Merge all" is gone. `mdma library dedup` picks the best copy the same way.
+- **Rekordbox stick import reads sticks with cdj-media 0.5.0:** stick problems are reported in cdj-media's wording, misplaced playlists are imported at the top level, and a "date added" that isn't a date gets a warning.
 
 ---
 

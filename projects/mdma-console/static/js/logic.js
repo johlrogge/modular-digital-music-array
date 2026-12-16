@@ -350,13 +350,15 @@ export function outputDown(player) {
 // progress bar (player.js) and by listen along (listenLogic.js), each its own instance.
 //
 // The clock holds the last known position `ms` of `hash` at monotonic time `at`, and runs (`running`)
-// only while the node plays, is online, its output runs (clockRuns) and the position advances. An
-// EQUAL position on the same track a tick's worth of time later means the audio is not flowing even if
-// the output claims to run (`advancing` false). A backward jump is a restart or a seek, not a stall.
+// only while the node plays, is online (clockRuns) and the position advances. The clock follows the
+// position, not the output's health: a node may play silently (output absent) and the clock still runs.
+// An EQUAL position on the same track a tick's worth of time later (STALL_MS) means the audio is not
+// flowing (`advancing` false), and EXTRAPOLATE_CAP_MS bounds the run between updates. A backward jump is
+// a restart or a seek, not a stall.
 
 /**
- * The most the clock runs ahead of the last server position, in ms. Bounds the drift on old nodes (no
- * output health) and in the ~1.2 s before a stalled output is noticed.
+ * The most the clock runs ahead of the last server position, in ms. Bounds the drift while the node's
+ * position stops coming, until the equal-position rule (STALL_MS between ticks) notices a stall.
  */
 export const EXTRAPOLATE_CAP_MS = 1500;
 
@@ -364,11 +366,12 @@ export const EXTRAPOLATE_CAP_MS = 1500;
 export const STALL_MS = 900;
 
 /**
- * The node's clock may run: playing, online, and the output (when the node reports it) is running.
- * @param {{ state: string, offline?: boolean, output?: string | null }} player
+ * The node's clock may run: playing and online. The output's health does not matter (a silent node
+ * still keeps time); stalls are caught by the equal-position rule.
+ * @param {{ state: string, offline?: boolean }} player
  */
 export function clockRuns(player) {
-  return player.state === "playing" && !player.offline && (player.output == null || player.output === "running");
+  return player.state === "playing" && !player.offline;
 }
 
 /**

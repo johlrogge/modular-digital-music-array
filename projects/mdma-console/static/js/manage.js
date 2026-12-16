@@ -1,160 +1,290 @@
 // Library > Manage: upkeep of the library, one section per job. For now "Find duplicates" (ADR-013):
-// the library's duplicate groups, the copy it would keep and why a group needs a person's decision;
-// a person chooses the copy to keep and merges a group, or merges every safe group at once. Archive
-// and bin may join here later. Everything it says is in duplicatesLogic.js; this file draws and asks
-// the node.
+// the library's duplicate groups, paged; a person chooses which copies of each group to keep (the
+// library preselects the best) and merges a whole page with one click. Keeping copies records
+// nothing. Archive and bin may join here later. Everything it says is in duplicatesLogic.js; this
+// file draws and asks the node.
 import { h, icon, route, api, toast, confirmDlg } from "./core.js";
 import { lifetime } from "./poll.js";
 import { pageHead } from "./collections.js";
 import { emptyNote, failedNote } from "./lists.js";
 import { confirmIrreversible } from "./destructive.js";
-import { sections, summaryText, unfinishedText, groupTitle, groupWhy, memberRow, role, keptCopy, mergeRequest, mergeConfirm, mergeAllConfirm, mergeAllState, mergedText, mergedTone, mergeFailText, SAFE_NOTE, CONFIRM_NOTE, NONE } from "./duplicatesLogic.js";
+import {
+  sections,
+  pagesOf,
+  pagePlan,
+  pageConfirm,
+  pageNote,
+  finishConfirm,
+  overridden,
+  overriddenNote,
+  progressText,
+  mergedOutcome,
+  failedOutcome,
+  stopsRun,
+  foldRun,
+  runText,
+  runTone,
+  summaryText,
+  unfinishedText,
+  FINISH_LABEL,
+  groupTitle,
+  groupWhy,
+  groupLine,
+  memberRow,
+  role,
+  keptCopies,
+  toggled,
+  mergedText,
+  mergedTone,
+  mergeFailText,
+  SAFE_NOTE,
+  CONFIRM_NOTE,
+  NONE,
+} from "./duplicatesLogic.js";
+
+/** Ids for the labels and details of the copies' rows. */
+let uid = 0;
 
 /**
- * One duplicate group: its head, why, the copies as a radio group (the one to keep is checked,
- * the library's choice first) and a Merge button. `merge(g, keep)` merges it; `chose(g, keep)`
- * hears every change of the choice.
+ * One duplicate group: its head, why, what its toggles do, and the copies, each with a Keep toggle
+ * (the library's preselection to start with). `toggles` holds the kept copies by the group's
+ * winner; `changed()` hears every change; `busy()` says a merge is running (nothing changes then).
  */
-function groupCard(g, merge, chose) {
-  const { title, copies } = groupTitle(g);
-  let keep = keptCopy(g);
-  const radios = [];
-  const pick = (hash, focus) => {
-    keep = hash;
-    for (const [i, r] of radios.entries()) {
-      const on = r.dataset.hash === keep;
+function groupCard(g, toggles, changed, busy) {
+  const head = h("b");
+  const line = h("small", { class: "dup-line" });
+  const rows = [];
+  const draw = () => {
+    const kept = keptCopies(g, toggles[g.winner]);
+    head.textContent = groupTitle(g, toggles[g.winner]).title;
+    for (const [i, r] of rows.entries()) {
+      const on = kept.includes(g.members[i].hash);
       r.setAttribute("aria-checked", String(on));
-      r.tabIndex = on ? 0 : -1;
-      r.querySelector(".pill").textContent = role(g, g.members[i], keep);
+      // the last kept copy cannot be switched off
+      r.setAttribute("aria-disabled", String(on && kept.length === 1));
+      r.querySelector(".pill").textContent = role(kept, g.members[i]);
       r.querySelector(".pill").classList.toggle("keep", on);
-      if (on && focus) r.focus();
     }
-    chose(g, keep);
+    line.textContent = groupLine(g, toggles[g.winner]);
   };
-  const onkey = (e) => {
-    const i = radios.findIndex((r) => r.dataset.hash === keep);
-    const step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[e.key];
-    if (step) pick(radios[(i + step + radios.length) % radios.length].dataset.hash, true);
-    else if (e.key !== " " && e.key !== "Enter") return;
-    e.preventDefault();
+  const flip = (hash) => {
+    if (busy()) return;
+    const next = toggled(g, toggles[g.winner], hash);
+    if (!next) return toast("At least one copy stays kept.");
+    toggles[g.winner] = next;
+    draw();
+    changed();
   };
   for (const m of g.members) {
-    const r = memberRow(g, m);
-    radios.push(
-      h("div", { class: "dup-row", role: "radio", "aria-checked": "false", tabindex: "-1", "data-hash": r.hash, onclick: () => pick(r.hash, true), onkeydown: onkey }, [
-        h("span", { class: "pill", "aria-hidden": "true", text: r.role }),
-        h("div", { class: "ttl keep-small" }, [
-          r.label,
-          h("small", { class: "dup-hash", text: r.short }),
-          h("small", { text: r.origin }),
-          r.quality ? h("small", { text: r.quality }) : null,
-          h("small", { text: r.usage }),
-        ]),
-      ]),
+    const r = memberRow(m);
+    const [label, ...details] = [r.label, r.short, r.origin, r.quality, r.usage].map((text, i) => (text ? h(i ? "small" : "span", { id: "dup-" + ++uid, class: i === 1 ? "dup-hash" : "", text }) : null));
+    const onkey = (e) => {
+      if (e.key !== " " && e.key !== "Enter") return;
+      e.preventDefault();
+      flip(r.hash);
+    };
+    rows.push(
+      h(
+        "div",
+        {
+          class: "dup-row",
+          role: "checkbox",
+          "aria-checked": "false",
+          "aria-labelledby": label.id,
+          "aria-describedby": details.filter(Boolean).map((d) => d.id).join(" "),
+          tabindex: "0",
+          "data-hash": r.hash,
+          onclick: () => flip(r.hash),
+          onkeydown: onkey,
+        },
+        [h("span", { class: "pill", "aria-hidden": "true" }), h("div", { class: "ttl keep-small" }, [label, ...details])],
+      ),
     );
   }
-  pick(keep, false);
+  draw();
   return h("div", { class: "dup-group" }, [
-    h("div", { class: "dup-head" }, [h("b", { text: title }), h("small", { text: copies + " · " + groupWhy(g) })]),
-    h("div", { class: "list", role: "radiogroup", "aria-label": "Copy to keep: " + title }, radios),
-    h("div", { class: "btn-row" }, [h("button", { class: "btn", "aria-label": "Merge the copies of “" + title + "”", onclick: () => merge(g, keep) }, [icon("check", "sm"), "Merge"])]),
+    h("div", { class: "dup-head" }, [head, h("small", { text: groupTitle(g).copies + " · " + groupWhy(g) }), line]),
+    h("div", { class: "list", role: "group", "aria-label": "Copies to keep: " + head.textContent }, rows),
   ]);
 }
 
-/** A kind of group: its head, a note, an optional action and the cards; nothing when there are none. */
-function kind(title, note, groups, merge, chose, action) {
+/** A kind of group: its head, a note and the cards; nothing when there are none. */
+function kind(title, note, groups, toggles, changed, busy) {
   if (!groups.length) return [];
-  return [h("h3", { class: "dup-kind", text: title }), h("p", { class: "dup-note", text: note }), action || "", ...groups.map((g) => groupCard(g, merge, chose))];
+  return [h("h3", { class: "dup-kind", text: title }), h("p", { class: "dup-note", text: note }), ...groups.map((g) => groupCard(g, toggles, changed, busy))];
 }
 
 /** The "Find duplicates" section: a button that asks the library, what it answered, and merging. */
 function duplicatesSection(container, life) {
-  const out = h("div", { "aria-live": "polite" });
-  const btn = h("button", { class: "btn", onclick: () => find() }, [icon("search", "sm"), "Find duplicates"]);
+  const out = h("div");
+  const btn = h("button", { class: "btn", onclick: () => busy || find() }, [icon("search", "sm"), "Find duplicates"]);
   container.append(
     h("div", { class: "section-head", style: "margin-top:var(--s-3)" }, [h("h2", { text: "Find duplicates" })]),
     h("p", { class: "dup-note", text: "Copies of the same audio, found by their fingerprints. Nothing changes until you merge." }),
     h("div", { class: "btn-row" }, [btn]),
     out,
   );
-  /** What the last merge did or why it failed, shown over the refreshed list. */
-  let last = "";
-  /** Whether that is a warning (something left undone, or a failure). */
-  let warn = false;
+  /** The kept copies a person chose, by the group's winner: they survive a scan, not a page load. */
+  const toggles = {};
+  /** The last scan, and the page of it shown. */
+  let answer = null;
+  let pageNo = 0;
+  /** A page is being merged: nothing else may change the page, the toggles or the list meanwhile. */
+  let busy = false;
+  /** What the run says it is doing: one element every draw includes, updated in place per step. */
+  const progress = h("p", { class: "dup-summary", role: "status", hidden: true });
+  const say = (text) => {
+    progress.textContent = text;
+    progress.hidden = !text;
+  };
+  /** What the last merge did, shown over the refreshed list: a summary, a line per group, a warning or not. */
+  let last = { text: "", lines: [], warn: false };
 
-  /** Ask before merging; say what happened (toast and page), then look again. */
-  const merging = (confirm, perform) =>
+  /** What the last merge said, once: its summary and a line per group. */
+  const lastParts = () => {
+    const parts = [
+      last.text ? h("p", { class: "dup-summary" + (last.warn ? " warn" : ""), role: "status", text: last.text }) : "",
+      last.lines.length ? h("ul", { class: "dup-lines" }, last.lines.map((text) => h("li", { text }))) : "",
+    ];
+    last = { text: "", lines: [], warn: false };
+    return parts;
+  };
+
+  /** Finish the earlier merges (the library's apply): ask first, say what happened, scan again. */
+  const finish = () => {
+    if (busy) return;
+    const confirm = finishConfirm();
     confirmIrreversible({
       confirm: confirmDlg,
       title: confirm.title,
       text: confirm.text,
       okLabel: confirm.ok,
       toast: (msg) => {
-        last = msg;
-        toast(msg, null, undefined, { warn });
+        last = { ...last, text: msg };
+        toast(msg, null, undefined, { warn: last.warn });
       },
-      perform,
+      perform: () => api("/api/library/duplicates/merge-automatic", { method: "POST" }),
       failWhat: "merge",
       done: (r) => {
-        warn = mergedTone(r) === "warn";
+        last = { text: "", lines: [], warn: mergedTone(r) === "warn" };
         return mergedText(r);
       },
       reasons: (e) => {
-        warn = true;
+        last = { text: "", lines: [], warn: true };
         return mergeFailText(e);
       },
       after: () => (life.gone ? null : find()),
     });
-  const mergeGroup = (g, keep) => merging(mergeConfirm(g, keep), () => api("/api/library/duplicates/merge", { body: mergeRequest(g, keep) }));
-  const mergeAll = (n) => merging(mergeAllConfirm(n), () => api("/api/library/duplicates/merge-automatic", { method: "POST" }));
+  };
+
+  /** Merge the page's groups one at a time, say what happened to each, then scan once. */
+  async function run(plan) {
+    if (busy) return;
+    busy = true;
+    const outcomes = [];
+    try {
+      say(progressText(1, plan.steps.length));
+      draw();
+      for (const [i, step] of plan.steps.entries()) {
+        if (life.gone) return;
+        say(progressText(i + 1, plan.steps.length));
+        let outcome;
+        try {
+          outcome = mergedOutcome(step, await api("/api/library/duplicates/merge", { body: step.request }));
+        } catch (e) {
+          outcome = failedOutcome(step, e);
+        }
+        outcomes.push(outcome);
+        if (stopsRun(outcome)) break;
+      }
+    } finally {
+      busy = false;
+      say("");
+    }
+    const folded = foldRun(outcomes, plan.steps.length);
+    last = { text: runText(folded), lines: outcomes.map((o) => o.text), warn: runTone(folded) === "warn" };
+    toast(last.text, null, undefined, { warn: last.warn });
+    if (!life.gone) await find();
+  }
+
+  /** The page shown: its groups and what can be done with them. */
+  function draw() {
+    if (life.gone) return;
+    btn.disabled = busy;
+    const pages = pagesOf(answer);
+    pageNo = Math.min(pageNo, Math.max(pages.length - 1, 0));
+    const page = pages[pageNo] || [];
+    const { confirm, safe } = sections({ groups: page, unfinished: 0 });
+    const mergeBtn = h("button", { class: "btn", onclick: () => ask() }, [icon("check", "sm"), "Merge this page"]);
+    const note = h("p", { class: "dup-note", id: "dup-page-note" });
+    mergeBtn.setAttribute("aria-describedby", "dup-page-note");
+    const finishBtn = h("button", { class: "btn", "aria-describedby": "dup-finish-note", onclick: finish }, [icon("check", "sm"), FINISH_LABEL]);
+    const finishNote = h("small", { class: "dup-note", id: "dup-finish-note" });
+    /** What the toggles allow: merging the page, and finishing earlier merges (which ignores them). */
+    const sync = () => {
+      const plan = pagePlan(page, toggles);
+      mergeBtn.disabled = busy || !plan.groups;
+      note.textContent = pageNote(plan);
+      const waiting = overridden(answer, toggles).length;
+      finishBtn.disabled = busy || waiting > 0;
+      finishNote.textContent = overriddenNote(waiting);
+    };
+    const ask = () => {
+      if (busy) return;
+      const plan = pagePlan(page, toggles);
+      const c = pageConfirm(plan);
+      confirmDlg(c.title, c.text, c.ok, () => run(plan));
+    };
+    const go = (to) => () => {
+      if (busy) return;
+      pageNo = to;
+      draw();
+    };
+    const nav =
+      pages.length > 1
+        ? h("div", { class: "btn-row" }, [
+            h("button", { class: "btn", disabled: busy || pageNo === 0, onclick: go(pageNo - 1) }, ["Previous"]),
+            h("span", { class: "dup-note", text: "Page " + (pageNo + 1) + " of " + pages.length }),
+            h("button", { class: "btn", disabled: busy || pageNo === pages.length - 1, onclick: go(pageNo + 1) }, ["Next"]),
+          ])
+        : "";
+    const unfinished = unfinishedText(answer.unfinished);
+    const finishRow = answer.unfinished ? h("div", { class: "btn-row" }, [finishBtn, finishNote]) : "";
+    const status = [...lastParts(), progress];
+    if (!pages.length) {
+      out.replaceChildren(...status, emptyNote(...NONE), unfinished ? h("p", { class: "dup-note", text: unfinished }) : "", finishRow);
+      sync();
+      return;
+    }
+    const isBusy = () => busy;
+    out.replaceChildren(
+      ...status,
+      h("p", { class: "dup-summary", text: summaryText(answer) }),
+      unfinished ? h("p", { class: "dup-note", text: unfinished }) : "",
+      finishRow,
+      nav,
+      h("div", { class: "btn-row" }, [mergeBtn]),
+      note,
+      ...kind("Needs your decision", CONFIRM_NOTE, confirm, toggles, sync, isBusy),
+      ...kind("Safe to merge", SAFE_NOTE, safe, toggles, sync, isBusy),
+    );
+    sync();
+  }
 
   async function find() {
     btn.disabled = true;
     out.replaceChildren(h("p", { class: "dup-note", text: "Looking for duplicates…" }));
-    let answer;
     try {
       answer = await api("/api/library/duplicates");
     } catch (e) {
       if (life.gone) return;
-      btn.disabled = false;
-      out.replaceChildren(...failedNote("Couldn't look for duplicates", e, find));
+      btn.disabled = busy;
+      out.replaceChildren(...lastParts(), ...failedNote("Couldn't look for duplicates", e, find));
       return;
     }
     if (life.gone) return;
-    btn.disabled = false;
     btn.lastChild.textContent = "Look again";
-    const { confirm, safe } = sections(answer);
-    const lastNote = last ? h("p", { class: "dup-summary" + (warn ? " warn" : ""), role: "status", text: last }) : "";
-    last = "";
-    const unfinished = unfinishedText(answer.unfinished);
-    // Only "Merge all" (the library's apply) finishes earlier merges: without safe groups, a button of its own.
-    const finish = unfinished && !safe.length ? h("div", { class: "btn-row" }, [h("button", { class: "btn", onclick: () => mergeAll(0) }, [icon("check", "sm"), "Finish them"])]) : "";
-    if (!confirm.length && !safe.length) {
-      out.replaceChildren(lastNote, emptyNote(...NONE), unfinished ? h("p", { class: "dup-note", text: unfinished }) : "", finish);
-      return;
-    }
-    // "Merge all" keeps the library's choice in every safe group: it waits while another copy is chosen in any.
-    const chosen = {};
-    const allBtn = h("button", { class: "btn", onclick: () => mergeAll(safe.length) }, [icon("check", "sm"), "Merge all " + safe.length]);
-    const allNote = h("p", { class: "dup-note", id: "dup-all-note" });
-    const all = h("div", {}, [h("div", { class: "btn-row" }, [allBtn]), allNote]);
-    const chose = (g, keep) => {
-      if (!g.automatic) return;
-      chosen[g.winner] = keep;
-      const { enabled, note } = mergeAllState(safe, chosen);
-      allBtn.disabled = !enabled;
-      allNote.textContent = note;
-      if (note) allBtn.setAttribute("aria-describedby", "dup-all-note");
-      else allBtn.removeAttribute("aria-describedby");
-    };
-    out.replaceChildren(
-      lastNote,
-      h("p", { class: "dup-summary", text: summaryText(answer) }),
-      unfinished ? h("p", { class: "dup-note", text: unfinished }) : "",
-      finish,
-      ...kind("Needs your decision", CONFIRM_NOTE, confirm, mergeGroup, chose),
-      ...kind("Safe to merge", SAFE_NOTE, safe, mergeGroup, chose, all),
-    );
+    draw();
   }
 }
 

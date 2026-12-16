@@ -833,6 +833,7 @@ mod tests {
             format: None,
             audio: Default::default(),
             usage: None,
+            preselected: false,
         }
     }
 

@@ -8,11 +8,11 @@
 // over fixtures the console's Rust tests check against the library's answers.
 import { plural, formatBytes } from "./format.js";
 import { markLabel } from "./logic.js";
-import { classify, nodeWords } from "./errors.js";
+import { classify, nodeWords, nodeSaid, isDown, isConflict } from "./errors.js";
 
 /**
  * @typedef {{ plays: number, marks: string[], playlists: number }} DuplicateUsage
- * @typedef {{ hash: string, title: string | null, artist: string | null, album: string | null, added: string | null, item_id: string | null, deleted: boolean, format: string | null, bitrate_kbps: number | null, sample_rate_hz: number | null, file_size_bytes: number | null, usage: DuplicateUsage | null }} DuplicateMember
+ * @typedef {{ hash: string, title: string | null, artist: string | null, album: string | null, added: string | null, item_id: string | null, deleted: boolean, format: string | null, bitrate_kbps: number | null, sample_rate_hz: number | null, file_size_bytes: number | null, usage: DuplicateUsage | null, preselected?: boolean }} DuplicateMember preselected: starts as kept (the library's say; absent from an older node)
  * @typedef {{ winner: string, automatic: boolean, reasons_text: string[], members: DuplicateMember[] }} DuplicateGroup members: the kept copy first
  * @typedef {{ groups: DuplicateGroup[], unfinished: number }} Duplicates the answer of GET /api/library/duplicates
  */
@@ -24,10 +24,10 @@ import { classify, nodeWords } from "./errors.js";
 export const groupWhy = (g) => (g.automatic ? "Same purchase: safe to merge" : "Needs your decision: " + g.reasons_text.join(", "));
 
 /** What the page says under the safe groups. */
-export const SAFE_NOTE = "These copies are the same purchase, so they can be merged without asking. “Merge all” keeps the copy listed first in each group; to keep another copy, choose it and merge that group on its own.";
+export const SAFE_NOTE = "These copies are the same purchase, so only the copy listed first starts as kept. Switch Keep on for another copy to keep it too.";
 
 /** What the page says under the groups that need a decision. */
-export const CONFIRM_NOTE = "These copies may be different releases. Choose the copy to keep and merge only if they are the same track; nothing changes until you do.";
+export const CONFIRM_NOTE = "These copies may be different releases. Every copy that could be the best starts as kept; a copy without a purchase id (when another has one) or whose audio was purged starts switched off.";
 
 /** The empty answer. */
 export const NONE = ["No duplicates found", "Every track in the library is the only copy of its audio."];
@@ -63,25 +63,28 @@ export function summaryText(answer) {
  * A word about merges a crash left half done, or "" when there are none.
  * @param {number} n
  */
-export const unfinishedText = (n) => (n ? plural(n, "earlier merge") + " did not finish. Merging finishes " + (n === 1 ? "it" : "them") + "." : "");
+export const unfinishedText = (n) => (n ? plural(n, "earlier merge") + " did not finish. “" + FINISH_LABEL + "” finishes " + (n === 1 ? "it" : "them") + "." : "");
+
+/** The button that finishes them. */
+export const FINISH_LABEL = "Finish earlier merges";
 
 /**
- * The head of a group: the kept copy's name and how many copies there are.
+ * The head of a group: the name of the copy the others merge into (the first kept one) and how many
+ * copies there are.
  * @param {DuplicateGroup} g
+ * @param {string[] | undefined} [saved] the group's toggles
  */
-export function groupTitle(g) {
-  const kept = g.members.find((m) => m.hash === g.winner) || g.members[0];
+export function groupTitle(g, saved) {
+  const kept = mergePlan(g, saved).target || g.members[0];
   return { title: kept ? memberLabel(kept) : "Untitled track", copies: g.members.length === 1 ? "1 copy" : g.members.length + " copies" };
 }
 
 /**
- * What a copy is in a merge: kept (`keep`, by default the library's proposal) or merged into the
- * kept one.
- * @param {DuplicateGroup} g
+ * What a copy is in a merge: kept (one of `kept`) or merged into the first kept copy.
+ * @param {string[]} kept
  * @param {DuplicateMember} m
- * @param {string} [keep]
  */
-export const role = (g, m, keep = g.winner) => (m.hash === keep ? "Keep" : "Merge");
+export const role = (kept, m) => (kept.includes(m.hash) ? "Keep" : "Merge");
 
 /**
  * Where a copy comes from: album, when it was added, its purchase, and whether it is deleted.
@@ -121,81 +124,239 @@ export const shortHash = (hash) => hash.replace(/^sha256:/, "").slice(0, 8);
 
 /**
  * A copy as the page lists it.
- * @param {DuplicateGroup} g
  * @param {DuplicateMember} m
  */
-export const memberRow = (g, m) => ({ hash: m.hash, short: shortHash(m.hash), role: role(g, m), label: memberLabel(m), origin: originText(m), quality: qualityText(m), usage: usageText(m.usage) });
+export const memberRow = (m) => ({ hash: m.hash, short: shortHash(m.hash), label: memberLabel(m), origin: originText(m), quality: qualityText(m), usage: usageText(m.usage) });
+
+// --- Keeping and merging ---
+
+/** Groups per page. */
+export const PAGE_SIZE = 50;
 
 /**
- * The copy to keep: `chosen` when it is one of the group's copies, else the library's winner.
+ * The copies a group starts with as kept: those the library preselected, and its winner (the same
+ * rule for a node that does not preselect: only the winner starts as kept).
  * @param {DuplicateGroup} g
- * @param {string | null | undefined} [chosen]
  */
-export const keptCopy = (g, chosen) => (chosen && g.members.some((m) => m.hash === chosen) ? chosen : g.winner);
+export const initialKept = (g) => g.members.filter((m) => m.preselected || m.hash === g.winner).map((m) => m.hash);
 
 /**
- * The merge a person chose: the copy to keep, every other copy of the group merged into it.
+ * The copies of a group that are kept: those of `saved` (the person's toggles, kept by the group's
+ * winner) that are still copies of the group, else the initial ones.
  * @param {DuplicateGroup} g
- * @param {string | null | undefined} [chosen]
+ * @param {string[] | undefined} [saved]
+ */
+export function keptCopies(g, saved) {
+  const mine = g.members.filter((m) => (saved || []).includes(m.hash)).map((m) => m.hash);
+  return mine.length ? mine : initialKept(g);
+}
+
+/**
+ * The kept copies after switching `hash` on or off, or null when that would leave none kept.
+ * @param {DuplicateGroup} g
+ * @param {string[] | undefined} saved
+ * @param {string} hash
+ * @returns {string[] | null}
+ */
+export function toggled(g, saved, hash) {
+  const kept = keptCopies(g, saved);
+  const flipped = kept.includes(hash) ? kept.filter((k) => k !== hash) : [...kept, hash];
+  return flipped.length ? flipped : null;
+}
+
+/**
+ * What a group's toggles amount to: the copy the others merge into (the first kept copy in the
+ * library's order: the page never ranks), the copies switched off, and how many are kept.
+ * @param {DuplicateGroup} g
+ * @param {string[] | undefined} [saved]
+ */
+export function mergePlan(g, saved) {
+  const kept = keptCopies(g, saved);
+  const target = g.members.find((m) => kept.includes(m.hash));
+  return { target, losers: g.members.filter((m) => !kept.includes(m.hash)).map((m) => m.hash), keeps: kept.length };
+}
+
+/**
+ * The merge of a group: the copy kept, the copies switched off merged into it.
+ * @param {DuplicateGroup} g
+ * @param {string[] | undefined} [saved]
  * @returns {{ winner: string, losers: string[] }} the body of POST /api/library/duplicates/merge
  */
-export function mergeRequest(g, chosen) {
-  const winner = keptCopy(g, chosen);
-  return { winner, losers: g.members.filter((m) => m.hash !== winner).map((m) => m.hash) };
+export function mergeRequest(g, saved) {
+  const { target, losers } = mergePlan(g, saved);
+  return { winner: target ? target.hash : g.winner, losers };
 }
 
 /** n copies, in words. @param {number} n */
 const copies = (n) => (n === 1 ? "1 copy" : n + " copies");
 
-/** What a merge does with the details, said the same for one group and for all of them (ADR-013:
- * scalars latest-wins per attribute, cue points united). */
+/**
+ * The line under a group: what its toggles will do.
+ * @param {DuplicateGroup} g
+ * @param {string[] | undefined} [saved]
+ */
+export function groupLine(g, saved) {
+  const { target, losers, keeps } = mergePlan(g, saved);
+  return losers.length && target ? "merges " + copies(losers.length) + " into " + memberLabel(target) + " (" + shortHash(target.hash) + "); keeps " + keeps : "left as it is";
+}
+
+/**
+ * The groups in pages, in the page's order (groups that need a decision, then the safe ones).
+ * @param {Duplicates} answer
+ * @param {number} [size]
+ * @returns {DuplicateGroup[][]}
+ */
+export function pagesOf(answer, size = PAGE_SIZE) {
+  const { confirm, safe } = sections(answer);
+  const all = [...confirm, ...safe];
+  return Array.from({ length: Math.ceil(all.length / size) }, (_, i) => all.slice(i * size, (i + 1) * size));
+}
+
+/**
+ * What merging a page does: one step (a request) per group with a copy switched off, and the counts
+ * the confirm tells.
+ * @param {DuplicateGroup[]} page
+ * @param {Record<string, string[]>} saved the toggles, by the group's winner
+ */
+export function pagePlan(page, saved) {
+  const plans = page.map((g) => ({ g, ...mergePlan(g, saved[g.winner]) })).filter((p) => p.target);
+  const merging = plans.filter((p) => p.losers.length);
+  return {
+    steps: merging.map((p) => ({ title: groupTitle(p.g, saved[p.g.winner]).title, request: mergeRequest(p.g, saved[p.g.winner]) })),
+    copies: merging.reduce((n, p) => n + p.losers.length, 0),
+    groups: merging.length,
+    different: merging.filter((p) => !p.g.automatic).length,
+    left: plans.length - merging.length,
+  };
+}
+
+/** What a merge does with the details, said the same everywhere (ADR-013: scalars latest-wins per
+ * attribute, cue points united). */
 const CARRY = " Where their details differ (tags, BPM, key, grid), the most recently set value is kept; the cue points of every copy are kept.";
 
 /**
- * The confirm of a group's merge: what happens to the copies not kept.
- * @param {DuplicateGroup} g
- * @param {string | null | undefined} [chosen]
+ * The confirm of merging a page: what happens to the copies switched off, and the counts.
+ * @param {ReturnType<typeof pagePlan>} plan
  */
-export function mergeConfirm(g, chosen) {
-  const winner = keptCopy(g, chosen);
-  const kept = g.members.find((m) => m.hash === winner);
-  const others = g.members.length - 1;
+export function pageConfirm(plan) {
+  const counts = [
+    plan.different ? plural(plan.different, "group") + " may be different purchases" : "",
+    plan.left ? plural(plan.left, "group") + " left as " + (plan.left === 1 ? "it is" : "they are") : "",
+  ].filter(Boolean);
   const text =
-    (others === 1
-      ? "The other copy's file goes to the archive; its plays, marks and playlist entries follow the copy you keep."
-      : "The other " + others + " copies' files go to the archive; their plays, marks and playlist entries follow the copy you keep.") + CARRY;
-  return { title: "Keep “" + (kept ? memberLabel(kept) : "this copy") + "” (" + shortHash(winner) + ") and merge " + copies(others) + " into it?", text, ok: "Merge" };
+    "The files of the copies switched off go to the archive; their plays, marks and playlist entries follow the copy they merge into." + CARRY + (counts.length ? " " + counts.join("; ") + "." : "");
+  return { title: "Merge " + copies(plan.copies) + " in " + plural(plan.groups, "group") + "?", text, ok: "Merge this page" };
 }
 
 /**
- * The confirm of merging every safe group (which also finishes the earlier merges); with none, of
- * finishing the earlier merges alone.
- * @param {number} n the number of safe groups
+ * What merging the page would do, under its button.
+ * @param {ReturnType<typeof pagePlan>} plan
  */
-export const mergeAllConfirm = (n) =>
-  n
-    ? {
-        title: "Merge all " + plural(n, "group") + "?",
-        text: "In each group the copy listed first is kept. The other copies' files go to the archive; their plays, marks and playlist entries follow the copy kept." + CARRY,
-        ok: "Merge all",
-      }
-    : {
-        title: "Finish the earlier merges?",
-        text: "Each copy an earlier merge left behind is merged into the copy that was kept; its file goes to the archive.",
-        ok: "Finish",
-      };
+export const pageNote = (plan) => (plan.groups ? "Merges " + copies(plan.copies) + " in " + plural(plan.groups, "group") + "." : "Nothing on this page is switched off.");
 
 /**
- * Whether "Merge all" may run. It keeps the library's choice in every safe group, so it waits while
- * a person chose another copy in any of them: those are merged one by one.
- * @param {DuplicateGroup[]} safe
- * @param {Record<string, string>} chosen the copy chosen per group, by the group's winner
- * @returns {{ enabled: boolean, note: string }}
+ * The safe groups (on any page) whose kept copies a person changed: the library's apply, which
+ * "Finish earlier merges" runs, would merge them by the preselection and ignore the toggles.
+ * @param {Duplicates} answer
+ * @param {Record<string, string[]>} saved the toggles, by the group's winner
  */
-export function mergeAllState(safe, chosen) {
-  const k = safe.filter((g) => keptCopy(g, chosen[g.winner]) !== g.winner).length;
-  return k ? { enabled: false, note: "You chose another copy in " + plural(k, "group") + "; merge " + (k === 1 ? "that one" : "those") + " on " + (k === 1 ? "its" : "their") + " own." } : { enabled: true, note: "" };
+export function overridden(answer, saved) {
+  const key = (/** @type {string[]} */ hashes) => [...hashes].sort().join();
+  return sections(answer).safe.filter((g) => key(keptCopies(g, saved[g.winner])) !== key(initialKept(g)));
 }
+
+/**
+ * What waits "Finish earlier merges".
+ * @param {number} n the number of overridden groups
+ */
+export const overriddenNote = (n) => (n ? "You changed the copies kept in " + plural(n, "safe group") + "; merge " + (n === 1 ? "it" : "them") + " from " + (n === 1 ? "its page" : "their pages") + " or switch " + (n === 1 ? "it" : "them") + " back first." : "");
+
+/** The confirm of finishing the earlier merges, which the library does together with every safe group. */
+export const finishConfirm = () => ({
+  title: "Finish earlier merges?",
+  text:
+    "Each copy an earlier merge left behind is merged into the copy that was kept; its file goes to the archive. This also merges every safe group on every page, keeping the preselected copy." +
+    CARRY,
+  ok: "Finish",
+});
+
+/**
+ * The progress of a page's merge.
+ * @param {number} k the step being merged, from 1
+ * @param {number} n
+ */
+export const progressText = (k, n) => "Merging " + k + " of " + n + "…";
+
+/**
+ * One group's merge when it went through.
+ * @param {{ title: string }} step
+ * @param {{ merged: number, finished: number, blobs_archived: number, errors: string[] }} r
+ * @returns {{ kind: "merged", copies: number, text: string }}
+ */
+export const mergedOutcome = (step, r) => ({ kind: "merged", copies: r.merged, text: step.title + ": " + mergedText(r) });
+
+/**
+ * One group's merge when it did not: "unsent" (nothing reached the node) or "silent" (the node did
+ * not answer, the merge may still be going on): both stop the run; "changed" (a 409 the library
+ * types: the copies are no longer a group, or a newer kind of conflict) or "refused" (anything else
+ * the library or console said, in its own words): the run goes on.
+ * @param {{ title: string }} step
+ * @param {import("./errors.js").Failure} e
+ * @returns {{ kind: "unsent" | "silent" | "changed" | "refused", copies: number, text: string }}
+ */
+export function failedOutcome(step, e) {
+  const answered = answerKind(e);
+  const typed = typeof ((e && e.body) || {}).reason === "string";
+  const kind = answered === "unsent" || answered === "silent" ? answered : isConflict(e) && typed ? "changed" : "refused";
+  const said = nodeSaid(e);
+  const text = kind === "changed" ? "Changed meanwhile" + (said ? ": " + said : ".") : mergeFailText(e, "");
+  return { kind, copies: 0, text: step.title + ": " + text };
+}
+
+/**
+ * Whether a run ends with this outcome: the node did not get or answer the request.
+ * @param {{ kind: string }} outcome
+ */
+export const stopsRun = (outcome) => outcome.kind === "unsent" || outcome.kind === "silent";
+
+/**
+ * What a run of group merges came to, from the outcomes so far of `total` steps (a run that stopped
+ * has tried fewer).
+ * @param {{ kind: string, copies: number }[]} outcomes
+ * @param {number} total
+ */
+export function foldRun(outcomes, total) {
+  const count = (/** @type {string} */ kind) => outcomes.filter((o) => o.kind === kind).length;
+  const stop = outcomes.find(stopsRun);
+  return {
+    groups: count("merged"),
+    copies: outcomes.reduce((n, o) => n + o.copies, 0),
+    changed: count("changed"),
+    refused: count("refused"),
+    stopped: stop ? stop.kind : null,
+    // a request that never reached the node was not tried either
+    notTried: total - outcomes.length + count("unsent"),
+  };
+}
+
+/**
+ * The summary after a run.
+ * @param {ReturnType<typeof foldRun>} f
+ */
+export function runText(f) {
+  const parts = [f.groups ? "Merged " + copies(f.copies) + " in " + plural(f.groups, "group") : "Nothing was merged"];
+  if (f.changed) parts.push(plural(f.changed, "group") + " changed meanwhile");
+  if (f.refused) parts.push(plural(f.refused, "group") + " refused");
+  if (f.stopped) parts.push((f.stopped === "unsent" ? "Nothing was sent to the node" : "The node did not answer (that group may still be merging)") + ", so the run stopped; " + plural(f.notTried, "group") + " not tried");
+  return parts.join(". ") + ".";
+}
+
+/**
+ * How the summary is shown: a warning when anything was left undone.
+ * @param {ReturnType<typeof foldRun>} f
+ * @returns {"warn" | "ok"}
+ */
+export const runTone = (f) => (f.changed || f.refused || f.stopped ? "warn" : "ok");
 
 /**
  * What a merge did, from its answer ({merged, finished, blobs_archived, errors}).
@@ -226,22 +387,35 @@ const REFRESHED = " The list is refreshed.";
 const NO_GATEWAY = "Gateway not available";
 
 /**
- * Why a merge failed, in words.
- * - A refusal the library types (`reason`): its statement (the console sends it as `error`).
- * - The library's errors (nothing merged): what they say.
- * - No answer in time, or no answer at all: the merge may still be going on in the library (a
- *   gateway that gave up waiting answers 502, a console that gave up 503). Only the dial-time 503
- *   says nothing was sent; until #100 types the gateway's "library service unreachable" it is
- *   told apart by its sentence.
- * - Anything else (a purged copy, a fact from a newer mdma, an unknown hash): what the node said.
+ * How a failed merge was answered, said once for the text and for the run:
+ * - "library": with its own words (a typed refusal, or the errors of a merge that did nothing);
+ * - "unsent": nothing was sent (the dial-time 503; until #100 types the gateway's "library service
+ *   unreachable" it is told from the others by its sentence);
+ * - "silent": not in time, or not at all (a gateway that gave up answers 502, a console that gave
+ *   up 503, a lost connection): the merge may still be going on;
+ * - "other": anything else (a purged copy, a fact from a newer mdma, an unknown hash).
  * @param {import("./errors.js").Failure} e
+ * @returns {"library" | "unsent" | "silent" | "other"}
  */
-export function mergeFailText(e) {
+export function answerKind(e) {
   const body = (e && e.body) || {};
-  if (typeof body.reason === "string" && typeof body.error === "string") return body.error + "." + REFRESHED;
-  if (Array.isArray(body.errors)) return "Couldn't merge: " + nodeWords(e);
-  const kind = classify(e);
-  const noAnswer = kind === "network" || kind === "server" || (kind === "unavailable" && body.error !== NO_GATEWAY);
-  if (noAnswer) return "The node did not answer in time; it may still be merging." + REFRESHED;
+  if ((typeof body.reason === "string" && typeof body.error === "string") || Array.isArray(body.errors)) return "library";
+  if (classify(e) === "unavailable" && body.error === NO_GATEWAY) return "unsent";
+  return isDown(e) ? "silent" : "other";
+}
+
+/**
+ * Why a merge failed, in words, by how it was answered (`answerKind`): a typed refusal is the
+ * library's statement (the console sends it as `error`); the library's errors, a failure before
+ * anything was sent and any other failure say what the node said; no answer says the merge may
+ * still be going on.
+ * @param {import("./errors.js").Failure} e
+ * @param {string} [refreshed] what a refusal adds about the list (a run of merges says it once, after)
+ */
+export function mergeFailText(e, refreshed = REFRESHED) {
+  const body = (e && e.body) || {};
+  const kind = answerKind(e);
+  if (kind === "silent") return "The node did not answer in time; it may still be merging." + refreshed;
+  if (kind === "library" && typeof body.reason === "string") return body.error + "." + refreshed;
   return "Couldn't merge: " + nodeWords(e);
 }

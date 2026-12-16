@@ -132,18 +132,26 @@ pub fn build_group(tracks: &[ScanTrack], component: &[usize]) -> DedupGroup {
     // ItemId holds a common one, so "has an ItemId" is "is in the purchase". When the
     // group has no common ItemId (it needs confirmation) the suggestion prefers any
     // ItemId over none. The order is the same in both cases.
-    let has_item_id = |m: &ScanTrack| !m.item_ids.is_empty();
+    //
+    // Only the first two steps say a copy is better (`quality`, lower is better): a
+    // purged member (no audio left) is never the winner while another can be, and one
+    // with an ItemId beats one without. Newest and lowest hash only break ties.
+    let quality = |m: &ScanTrack| (m.purged, m.item_ids.is_empty());
     members.sort_by(|a, b| {
-        // a purged member (no audio left) is never the winner while another can be
-        a.purged
-            .cmp(&b.purged)
-            .then_with(|| has_item_id(b).cmp(&has_item_id(a)))
+        quality(a)
+            .cmp(&quality(b))
             .then_with(|| crate::newest_first((&a.added_at, &a.hash), (&b.added_at, &b.hash)))
     });
 
+    let winner = members[0];
+    // Where the library is in doubt (the group needs confirmation) every copy as good
+    // as the winner on `quality` could be the best, so each starts as kept.
+    let automatic = reasons.is_empty();
+    let as_good_as_winner = |m: &ScanTrack| quality(m) == quality(winner);
+
     DedupGroup {
-        winner: members[0].hash.clone(),
-        disposition: if reasons.is_empty() {
+        winner: winner.hash.clone(),
+        disposition: if automatic {
             DedupDisposition::Automatic
         } else {
             DedupDisposition::NeedsConfirmation { reasons }
@@ -162,6 +170,7 @@ pub fn build_group(tracks: &[ScanTrack], component: &[usize]) -> DedupGroup {
                 audio: m.audio,
                 // Deciding a group needs none of it; `add_usage` adds it for a person to read.
                 usage: None,
+                preselected: m.hash == winner.hash || (!automatic && as_good_as_winner(m)),
             })
             .collect(),
     }
@@ -288,6 +297,101 @@ mod tests {
             .find(|m| m.hash.as_str() == hash)
             .and_then(|m| m.usage.as_ref())
             .unwrap()
+    }
+
+    fn scan_track(hash: &str, item: Option<&str>, day: u32, purged: bool) -> ScanTrack {
+        ScanTrack {
+            hash: ContentHash::new(hash),
+            title: None,
+            artist: None,
+            album: None,
+            format: None,
+            audio: AudioProperties::default(),
+            added_at: Some(ts(day)),
+            item_id: item.map(str::to_owned),
+            item_ids: item.map(str::to_owned).into_iter().collect(),
+            deleted: false,
+            purged,
+            identities: vec!["audio:7".into()],
+        }
+    }
+
+    /// The hashes the page starts as kept, with the winner, for one group of `tracks`.
+    fn kept(tracks: &[ScanTrack]) -> (DedupGroup, Vec<&str>) {
+        let component: Vec<usize> = (0..tracks.len()).collect();
+        let group = build_group(tracks, &component);
+        assert!(
+            group
+                .members
+                .iter()
+                .any(|m| m.hash == group.winner && m.preselected),
+            "the winner is always preselected"
+        );
+        let kept = tracks
+            .iter()
+            .filter(|t| {
+                group
+                    .members
+                    .iter()
+                    .any(|m| m.hash == t.hash && m.preselected)
+            })
+            .map(|t| t.hash.as_str())
+            .collect();
+        (group, kept)
+    }
+
+    #[test]
+    fn an_automatic_group_preselects_only_its_winner() {
+        let tracks = [
+            scan_track(WINNER, Some("p1"), 5, false),
+            scan_track(LOSER, Some("p1"), 2, false),
+            scan_track(OTHER, None, 1, false),
+        ];
+        let (group, kept) = kept(&tracks);
+        assert!(group.is_automatic());
+        assert_eq!(kept, [WINNER]);
+    }
+
+    #[test]
+    fn different_purchases_preselect_every_copy_with_an_item_id() {
+        let tracks = [
+            scan_track(WINNER, Some("p1"), 5, false),
+            scan_track(LOSER, Some("p2"), 9, false),
+            scan_track(OTHER, None, 12, false),
+        ];
+        let (group, kept) = kept(&tracks);
+        assert!(!group.is_automatic());
+        // newest and lowest hash only break ties: both purchases start as kept
+        assert_eq!(kept.len(), 2);
+        assert!(kept.contains(&WINNER) && kept.contains(&LOSER));
+    }
+
+    #[test]
+    fn copies_without_any_item_id_all_start_as_kept() {
+        let tracks = [
+            scan_track(WINNER, None, 5, false),
+            scan_track(LOSER, None, 2, false),
+            scan_track(OTHER, None, 9, false),
+        ];
+        assert_eq!(kept(&tracks).1.len(), 3);
+    }
+
+    #[test]
+    fn a_purged_copy_is_never_preselected_while_one_with_audio_exists() {
+        let tracks = [
+            scan_track(WINNER, None, 5, true),
+            scan_track(LOSER, None, 2, false),
+            scan_track(OTHER, Some("p1"), 1, true),
+        ];
+        assert_eq!(kept(&tracks).1, [LOSER]);
+        let tracks = [
+            scan_track(WINNER, Some("p1"), 5, true),
+            scan_track(LOSER, Some("p2"), 2, false),
+            scan_track(OTHER, Some("p3"), 3, false),
+        ];
+        let (_, kept) = kept(&tracks);
+        assert_eq!(kept.len(), 2);
+        assert!(!kept.contains(&WINNER));
     }
 
     #[test]

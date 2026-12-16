@@ -38,14 +38,10 @@ pub enum StickWarning {
     UnknownCueSpan { track_id: u32 },
     /// Beats with a tempo of 0 are left out of the grid.
     ZeroTempo { track_id: u32, beats: usize },
-    /// A playlist entry names a track that is not on the stick. `playlist` is the playlist's
-    /// path, its folders and its own name joined by `/`.
-    PlaylistEntry { playlist: String, track_id: u32 },
-    /// A playlist or folder the tree does not reach from its root: in a cycle, or inside a
-    /// playlist.
-    UnreachablePlaylist { playlist_id: u32, name: String },
-    /// Anything else the stick reader found wrong with the stick (cdj-media's `Issue`), in its
-    /// own words.
+    /// The track's date added is text that is no `YYYY-MM-DD` date; the track has no date.
+    DateAdded { track_id: u32, text: String },
+    /// Anything else the stick reader found wrong with the stick (cdj-media's `Issue`, a
+    /// playlist shown at the top level included), in its own words.
     Stick { text: String },
 }
 
@@ -81,15 +77,9 @@ impl std::fmt::Display for StickWarning {
                 f,
                 "track {track_id}: {beats} beats with a tempo of 0 are left out of the grid"
             ),
-            Self::PlaylistEntry { playlist, track_id } => {
-                write!(
-                    f,
-                    "playlist {playlist}: track {track_id} is not on the stick"
-                )
-            }
-            Self::UnreachablePlaylist { playlist_id, name } => write!(
+            Self::DateAdded { track_id, text } => write!(
                 f,
-                "playlist {playlist_id} ({name}) is not reachable from the root and is left out"
+                "track {track_id}: date added '{text}' is no YYYY-MM-DD date and is left out"
             ),
             Self::Stick { text } => f.write_str(text),
         }

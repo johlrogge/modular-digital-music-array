@@ -404,7 +404,10 @@ mod tests {
     // duplicatesLogic.js + manage.js). Raised 189 to 192 KiB (measured 196014 B) for merging
     // duplicates from that page (ADR-013 amendment 2026-12-15: choosing the copy to keep, the
     // confirm, the result and refusal wording, "Merge all" waiting on another chosen copy).
-    const JS_BUDGET_GZ: usize = 192 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
+    // Raised 192 to 195 KiB (measured 198928 B) for the keep toggles, preselection and "Merge this
+    // page" on that page (ADR-013 amendment 2026-12-15: paging, per-group results, the run summary,
+    // no overlapping actions during a run, accessible toggles).
+    const JS_BUDGET_GZ: usize = 195 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
 
     fn header_of(res: &Response, name: header::HeaderName) -> &str {
         res.headers()

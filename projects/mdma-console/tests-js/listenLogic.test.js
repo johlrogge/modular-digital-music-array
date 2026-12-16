@@ -33,7 +33,7 @@ import {
   MEDIA_ERR_DECODE,
   MEDIA_ERR_SRC_NOT_SUPPORTED,
 } from "../static/js/listenLogic.js";
-import { nodeClock, clockTick } from "../static/js/logic.js";
+import { nodeClock, clockTick, STALL_MS } from "../static/js/logic.js";
 
 function eq(actual, expected) {
   const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
@@ -152,8 +152,13 @@ Deno.test("a browser that wants a gesture: no play asked again until the toggle 
   eq(started(f, 10).blocked, false); // it played after all
 });
 
-Deno.test("output stalled, starting or absent: not following, the element pauses; an old node (no health) is followed", () => {
-  for (const output of ["stalled", "starting", "absent"]) eq(look(following(), node(10000, { output }), element(), T + 100).action, { type: "pause" });
+Deno.test("output stalled, starting or absent: the position decides; an advancing one is followed, a repeated one pauses", () => {
+  for (const output of ["stalled", "starting", "absent"]) {
+    const adv = tick(following(), node(11000, { output }), element(11000), T + 1000);
+    eq(adv.action, { type: "none" });
+    const rep = tick(following(), node(10000, { output }), element(10900), T + STALL_MS);
+    eq(rep.action, { type: "pause" });
+  }
   eq(tick(initial(), node(10000, { output: null }), element(0, { paused: true }), T).action.type, "play");
 });
 
