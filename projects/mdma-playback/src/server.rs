@@ -2935,6 +2935,27 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn a_source_refusing_an_unmute_has_its_own_words_passed_on() {
+        let harness = make_harness(|command: &StreamCommand| match command {
+            StreamCommand::SetMute { .. } => StreamResponse::Error {
+                message: "No speaker connected".to_string(),
+            },
+            other => source_playing_a(other),
+        });
+        start(&harness.server, "a").await;
+
+        let response = harness
+            .server
+            .handle_command(Command::SetMute { muted: false })
+            .await;
+
+        let Response::Err { message } = response else {
+            panic!("expected a refusal, got {response:?}");
+        };
+        assert_eq!(message, "No speaker connected");
+    }
+
     /// A source that accepts everything but answers `SetOutput` with `reply`.
     fn source_answering_set_output(
         reply: StreamResponse,

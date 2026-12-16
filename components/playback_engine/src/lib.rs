@@ -621,6 +621,22 @@ impl PlaybackEngine {
         });
     }
 
+    /// Make a headless engine's PipeWire list a sink accepting any rate while
+    /// `listed` is set, and none otherwise: the speaker being plugged in or
+    /// switched off, whether or not it then opens (`break_speaker_for_test`).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn list_speaker_for_test(&mut self, listed: Arc<AtomicBool>) {
+        self.lookup = Box::new(move |_| {
+            Ok(listed.load(Ordering::Acquire).then(|| AudioSink {
+                id: 1,
+                name: "test-speaker".to_string(),
+                description: String::new(),
+                max_sample_rate: 48_000,
+                rates: SinkRates::Unknown,
+            }))
+        });
+    }
+
     /// Run the work the threads would have done, until there is nothing left
     /// that can move: every track's decoder, then the mixer, again and again
     /// until neither changes anything (the rings are full, the tracks idle).
@@ -769,12 +785,7 @@ impl PlaybackEngine {
     /// playing and a paused one stays paused; the caller only has to carry
     /// its own per-track data over to the track's new id.
     pub fn set_output(&mut self, device_name: String) -> Result<AudioOutputConfig, PlaybackError> {
-        let sink = (self.lookup)(Some(&device_name))?.ok_or_else(|| {
-            PlaybackError::AudioOutput(AudioOutputError::AudioDevice(format!(
-                "Audio device not found: {device_name}"
-            )))
-        })?;
-        let rates = sink.rates;
+        let rates = self.find_speaker(Some(&device_name))?.rates;
 
         let new_config = AudioOutputConfig {
             device_name: Some(device_name.clone()),
@@ -795,7 +806,16 @@ impl PlaybackEngine {
     /// callback (ramped over it, so no click) and holds across track changes,
     /// gapless switches, previews and output re-creation. Persisted with the
     /// audio config, so it survives a restart.
+    ///
+    /// Unmuting a node that plays silently needs its speaker back: with the
+    /// sink missing it is refused ([`PlaybackError::NoSpeaker`]) before
+    /// anything changes, so the node stays silent and muted, saved as such.
     pub fn set_muted(&mut self, muted: bool) -> Result<AudioOutputConfig, PlaybackError> {
+        let speaker = if !muted && self.silent {
+            Some(self.find_speaker(self.audio_config.device_name.as_deref())?)
+        } else {
+            None
+        };
         let new_config = AudioOutputConfig {
             muted,
             ..self.audio_config.clone()
@@ -806,14 +826,36 @@ impl PlaybackEngine {
         self.audio_config = new_config;
         self.shared.muted.store(muted, Ordering::Release);
         info!("Output {}", if muted { "muted" } else { "unmuted" });
-        if !muted && self.silent {
+        if let Some(speaker) = speaker {
             // The node plays silently because the speaker failed (ADR-064 §6):
             // unmuting is a request to hear it, so the device is tried again.
             // Should it fail again the engine falls back and mutes once more.
-            self.leave_silent();
-            self.replay_on_output()?;
+            self.back_to_speaker(speaker.rates)?;
         }
         Ok(self.audio_config.clone())
+    }
+
+    /// The sink named `device`, or PipeWire's default one, as PipeWire says
+    /// now. `None` when it is not listed or PipeWire cannot be asked; the log
+    /// says which. What that means is up to the caller.
+    fn look_up_sink(&self, device: Option<&str>) -> Option<AudioSink> {
+        match (self.lookup)(device) {
+            Ok(Some(sink)) => Some(sink),
+            Ok(None) => {
+                tracing::warn!("Output sink {device:?} not found");
+                None
+            }
+            Err(e) => {
+                tracing::warn!("Could not look up the output sink: {e}");
+                None
+            }
+        }
+    }
+
+    /// The sink the node would play on, which an explicit request to hear the
+    /// speaker needs: not listed, or not to be asked about, is no speaker.
+    fn find_speaker(&self, device: Option<&str>) -> Result<AudioSink, PlaybackError> {
+        self.look_up_sink(device).ok_or(PlaybackError::NoSpeaker)
     }
 
     /// Whether the output renders silence; see [`set_muted`](Self::set_muted).
@@ -847,10 +889,8 @@ impl PlaybackEngine {
     fn apply_output(&mut self, device_name: String, rates: SinkRates) -> Result<(), PlaybackError> {
         self.reconcile();
         info!("Switching output to {device_name:?}, which accepts {rates:?}");
-        self.leave_silent();
         self.audio_config.device_name = Some(device_name);
-        self.sinks = SinkKnowledge::Resolved(rates);
-        self.replay_on_output()
+        self.back_to_speaker(rates)
     }
 
     /// Move the audible track onto the output as it now should be (device or
@@ -898,14 +938,16 @@ impl PlaybackEngine {
         }
     }
 
-    /// Stop playing on the silent output: the speaker is to be tried again.
-    /// The sink is looked at again too, it may be another one by now.
-    fn leave_silent(&mut self) {
+    /// Stop playing on the silent output, if it does, and play on the speaker,
+    /// whose sink was just seen accepting `rates`: the audible track moves
+    /// there through the seek path (`replay_on_output`).
+    fn back_to_speaker(&mut self, rates: SinkRates) -> Result<(), PlaybackError> {
         if self.silent {
             info!("Leaving the silent output: trying the speaker again");
             self.silent = false;
-            self.sinks = SinkKnowledge::Unresolved;
         }
+        self.sinks = SinkKnowledge::Resolved(rates);
+        self.replay_on_output()
     }
 
     /// Fall back to the silent output if the speaker stopped pulling samples
@@ -947,16 +989,11 @@ impl PlaybackEngine {
             return SinkRates::Unknown;
         }
         if matches!(self.sinks, SinkKnowledge::Unresolved) {
-            let device = self.audio_config.device_name.as_deref();
-            match (self.lookup)(device) {
-                Ok(Some(sink)) => {
-                    info!("Output sink {:?} accepts {:?}", sink.name, sink.rates);
-                    self.sinks = SinkKnowledge::Resolved(sink.rates);
-                }
-                Ok(None) => {
-                    tracing::warn!("Output sink {device:?} not found: its rates are unchecked")
-                }
-                Err(e) => tracing::warn!("Could not look up the output sink: {e}"),
+            // Not seeing the sink leaves its rates unchecked; the device is
+            // opened all the same (it may come up before the next track).
+            if let Some(sink) = self.look_up_sink(self.audio_config.device_name.as_deref()) {
+                info!("Output sink {:?} accepts {:?}", sink.name, sink.rates);
+                self.sinks = SinkKnowledge::Resolved(sink.rates);
             }
         }
         self.sinks.rates()
@@ -2888,7 +2925,7 @@ mod tests {
         let result = engine.set_output("gone".to_string());
 
         assert!(
-            matches!(result, Err(PlaybackError::AudioOutput(_))),
+            matches!(result, Err(PlaybackError::NoSpeaker)),
             "{result:?}"
         );
         assert_eq!(engine.get_output().device_name, None);
@@ -3044,6 +3081,17 @@ mod tests {
 
         fn playing(speaker: &FakeSpeaker) -> PlaybackEngine {
             let mut engine = engine_on(speaker);
+            load_medium(&mut engine);
+            engine.play().expect("play");
+            engine
+        }
+
+        /// [`playing`], with PipeWire listing a sink that accepts 48 kHz: the
+        /// speaker is there, whether or not it opens.
+        fn playing_with_a_speaker_listed(speaker: &FakeSpeaker) -> PlaybackEngine {
+            let pw = FakePipewire::up_with(Some(sink("dac", SinkRates::discrete(&[48_000]))));
+            let mut engine = engine_on(speaker);
+            engine.lookup = pw.lookup();
             load_medium(&mut engine);
             engine.play().expect("play");
             engine
@@ -3247,7 +3295,7 @@ mod tests {
         #[test]
         fn unmuting_while_silent_tries_the_device_and_unmutes_where_it_works() {
             let speaker = FakeSpeaker::broken();
-            let mut engine = playing(&speaker);
+            let mut engine = playing_with_a_speaker_listed(&speaker);
             advance_to(&mut engine, 500);
             let before = position(&engine);
             speaker.set_broken(false);
@@ -3268,6 +3316,8 @@ mod tests {
             let speaker = FakeSpeaker::broken();
             let mut engine = PlaybackEngine::new_headless(path.clone()).expect("engine");
             engine.opener = speaker.opener();
+            engine.lookup =
+                FakePipewire::up_with(Some(sink("dac", SinkRates::discrete(&[48_000])))).lookup();
             load_medium(&mut engine);
             engine.play().expect("play");
             let tried = speaker.devices_tried();
@@ -3393,6 +3443,8 @@ mod tests {
         fn a_failed_replay_after_unmuting_leaves_no_output_running() {
             let speaker = FakeSpeaker::broken();
             let mut engine = engine_whose_file_vanishes(&speaker);
+            engine.lookup =
+                FakePipewire::up_with(Some(sink("dac", SinkRates::discrete(&[48_000])))).lookup();
             assert!(engine.status().silent);
 
             let result = engine.set_muted(false);
@@ -3411,11 +3463,112 @@ mod tests {
             engine.unload_track().expect("unload");
             assert!(engine.status().silent);
             speaker.set_broken(false);
+            engine.lookup =
+                FakePipewire::up_with(Some(sink("dac", SinkRates::discrete(&[48_000])))).lookup();
 
             engine.set_muted(false).expect("unmute");
 
             assert!(!engine.status().silent && !engine.is_muted());
             assert_eq!(engine.current_output, None, "the next load opens it");
+        }
+
+        /// Why the speaker cannot be found.
+        #[derive(Clone, Copy)]
+        enum Missing {
+            /// PipeWire answers, and does not list the sink.
+            NotListed,
+            /// PipeWire cannot be asked.
+            Unreachable,
+        }
+
+        /// A node whose speaker is switched off: the device does not open and
+        /// PipeWire does not list it (or cannot be asked).
+        fn silent_without_a_speaker(path: PathBuf, missing: Missing) -> PlaybackEngine {
+            let speaker = FakeSpeaker::broken();
+            let mut engine = PlaybackEngine::new_headless(path).expect("engine");
+            engine.opener = speaker.opener();
+            load_medium(&mut engine);
+            engine.play().expect("play");
+            assert!(engine.status().silent);
+            engine.lookup = match missing {
+                Missing::NotListed => FakePipewire::up_with(None).lookup(),
+                Missing::Unreachable => FakePipewire::default().lookup(),
+            };
+            engine
+        }
+
+        fn unmuting_is_refused_and_nothing_flashes_unmuted(missing: Missing) {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let path = tmp.path().join("audio_config.json");
+            let mut engine = silent_without_a_speaker(path.clone(), missing);
+            let tried = engine.current_output.clone();
+
+            let result = engine.set_muted(false);
+
+            assert!(
+                matches!(result, Err(PlaybackError::NoSpeaker)),
+                "{result:?}"
+            );
+            let status = engine.status();
+            assert!(status.silent && status.muted);
+            assert!(engine.is_muted() && engine.get_output().muted);
+            assert!(load_audio_config(&path).expect("load").muted, "persisted");
+            assert_eq!(engine.current_output, tried, "no output was re-created");
+            assert!(!engine.is_paused());
+        }
+
+        fn choosing_is_refused_and_the_node_stays_silent_and_muted(missing: Missing) {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let path = tmp.path().join("audio_config.json");
+            let mut engine = silent_without_a_speaker(path.clone(), missing);
+
+            let result = engine.set_output("dac".to_string());
+
+            assert!(
+                matches!(result, Err(PlaybackError::NoSpeaker)),
+                "{result:?}"
+            );
+            let status = engine.status();
+            assert!(status.silent && status.muted);
+            assert_eq!(
+                load_audio_config(&path).expect("load").device_name,
+                None,
+                "the missing speaker is not saved"
+            );
+        }
+
+        #[test]
+        fn unmuting_while_the_sink_is_not_listed_is_refused() {
+            unmuting_is_refused_and_nothing_flashes_unmuted(Missing::NotListed);
+        }
+
+        #[test]
+        fn unmuting_while_pipewire_is_unreachable_is_refused() {
+            unmuting_is_refused_and_nothing_flashes_unmuted(Missing::Unreachable);
+        }
+
+        #[test]
+        fn choosing_a_sink_that_is_not_listed_while_silent_is_refused() {
+            choosing_is_refused_and_the_node_stays_silent_and_muted(Missing::NotListed);
+        }
+
+        #[test]
+        fn choosing_a_sink_while_pipewire_is_unreachable_is_refused() {
+            choosing_is_refused_and_the_node_stays_silent_and_muted(Missing::Unreachable);
+        }
+
+        #[test]
+        fn unmuting_a_node_that_is_not_silent_never_asks_pipewire() {
+            let pw = FakePipewire::up_with(None);
+            let speaker = FakeSpeaker::default();
+            let mut engine = playing(&speaker);
+            engine.lookup = pw.lookup();
+            engine.set_muted(true).expect("mute");
+
+            engine.set_muted(false).expect("unmute");
+
+            assert!(!engine.status().silent && !engine.is_muted());
+            assert!(pw.asked().is_empty(), "{:?}", pw.asked());
         }
     }
 

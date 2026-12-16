@@ -63,13 +63,37 @@ impl StreamClient {
         serde_json::from_slice(reply.as_slice()).map_err(ServerError::from_json)
     }
 
+    /// Send a command and take the reply `pick` accepts (it hands back what it
+    /// does not). The source's own `Error` is its refusal, in its own words;
+    /// any other reply is not the protocol.
+    fn expect<T>(
+        &self,
+        cmd: &StreamCommand,
+        pick: impl FnOnce(StreamResponse) -> Result<T, Box<StreamResponse>>,
+    ) -> Result<T, ServerError> {
+        match pick(self.send(cmd)?) {
+            Ok(value) => Ok(value),
+            Err(reply) => match *reply {
+                StreamResponse::Error { message } => Err(ServerError::Refused(message)),
+                other => Err(ServerError::stream(format!("unexpected: {other:?}"))),
+            },
+        }
+    }
+
     /// Send a command whose only valid success reply is `Ok`.
     fn expect_ok(&self, cmd: &StreamCommand) -> Result<(), ServerError> {
-        match self.send(cmd)? {
+        self.expect(cmd, |reply| match reply {
             StreamResponse::Ok => Ok(()),
-            StreamResponse::Error { message } => Err(ServerError::stream(message)),
-            other => Err(ServerError::stream(format!("unexpected: {other:?}"))),
-        }
+            other => Err(Box::new(other)),
+        })
+    }
+
+    /// Send a command whose only valid success reply is `Output`.
+    fn expect_output(&self, cmd: &StreamCommand) -> Result<AudioOutputConfig, ServerError> {
+        self.expect(cmd, |reply| match reply {
+            StreamResponse::Output { config } => Ok(config),
+            other => Err(Box::new(other)),
+        })
     }
 
     pub fn load(&self, content_hash: ContentHash) -> Result<(), ServerError> {
@@ -111,48 +135,34 @@ impl StreamClient {
     /// `Loaded` with the source's output health and mute (each `None` from a
     /// source too old to report it).
     pub fn loaded_with_output(&self) -> Result<LoadedReport, ServerError> {
-        match self.send(&StreamCommand::Loaded)? {
+        self.expect(&StreamCommand::Loaded, |reply| match reply {
             StreamResponse::Loaded {
                 info,
                 output,
                 muted,
             } => Ok((info, output, muted)),
-            StreamResponse::Error { message } => Err(ServerError::stream(message)),
-            other => Err(ServerError::stream(format!("unexpected: {other:?}"))),
-        }
+            other => Err(Box::new(other)),
+        })
     }
 
     /// Mute or unmute the source's output (ADR-064).
     pub fn set_mute(&self, muted: bool) -> Result<(), ServerError> {
-        match self.send(&StreamCommand::SetMute { muted })? {
-            StreamResponse::Ok => Ok(()),
-            StreamResponse::Error { message } => Err(ServerError::stream(message)),
-            other => Err(ServerError::stream(format!("unexpected: {other:?}"))),
-        }
+        self.expect_ok(&StreamCommand::SetMute { muted })
     }
 
     pub fn list_outputs(&self) -> Result<Vec<AudioSinkInfo>, ServerError> {
-        match self.send(&StreamCommand::ListOutputs)? {
+        self.expect(&StreamCommand::ListOutputs, |reply| match reply {
             StreamResponse::Outputs { sinks } => Ok(sinks),
-            StreamResponse::Error { message } => Err(ServerError::stream(message)),
-            other => Err(ServerError::stream(format!("unexpected: {other:?}"))),
-        }
+            other => Err(Box::new(other)),
+        })
     }
 
     pub fn set_output(&self, device_name: String) -> Result<AudioOutputConfig, ServerError> {
-        match self.send(&StreamCommand::SetOutput { device_name })? {
-            StreamResponse::Output { config } => Ok(config),
-            StreamResponse::Error { message } => Err(ServerError::stream(message)),
-            other => Err(ServerError::stream(format!("unexpected: {other:?}"))),
-        }
+        self.expect_output(&StreamCommand::SetOutput { device_name })
     }
 
     pub fn get_output(&self) -> Result<AudioOutputConfig, ServerError> {
-        match self.send(&StreamCommand::GetOutput)? {
-            StreamResponse::Output { config } => Ok(config),
-            StreamResponse::Error { message } => Err(ServerError::stream(message)),
-            other => Err(ServerError::stream(format!("unexpected: {other:?}"))),
-        }
+        self.expect_output(&StreamCommand::GetOutput)
     }
 }
 

@@ -17,6 +17,11 @@ pub enum PlaybackError {
     #[error("The source reports no {0}")]
     NoFormat(&'static str),
 
+    /// The selected speaker is not there (not listed, or PipeWire cannot say):
+    /// the node stays on the silent output and muted (ADR-064 §6).
+    #[error("No speaker connected")]
+    NoSpeaker,
+
     #[error("No track loaded")]
     NoTrackLoaded,
 
