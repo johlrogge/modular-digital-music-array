@@ -12,7 +12,7 @@ mod recording_id;
 mod track_role;
 
 pub use audio_hash::{AudioHash, AudioHashParseError};
-pub use beat_grid::BeatGrid;
+pub use beat_grid::{BarsPerPhrase, BeatGrid};
 pub use bpm::{Bpm, BpmError};
 // ContentHash is any form of hash; CanonicalHash only the full one.
 pub use content_hash::{CanonicalHash, ContentHash, NotCanonical};

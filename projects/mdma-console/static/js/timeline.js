@@ -1,15 +1,17 @@
 // The preview timeline: the workbench row being previewed expands into a progress bar with the
-// track's cues and bar lines, and beat steps (ADR-031). The node holds every rule: it says where the
-// bars and cues are (GET /api/tracks/:hash/timeline), where a click lands (the nearest beat, or
-// exactly where asked while Alt is held) and where a beat step goes. The browser draws what it is
-// given and says which. Progress runs on player.js's local clock.
+// track's cues and phrase lines (never beats or bars: those belong to a zoomed-in view), and beat
+// steps (ADR-031). The node holds every rule: it says where the bars, phrases and cues are
+// (GET /api/tracks/:hash/timeline), where a click lands (the nearest beat, or exactly where asked
+// while Alt is held) and where a beat step goes. The browser draws what it is given and says which.
+// Progress runs on player.js's local clock.
 //
 // Step size n (1, 4, 8, 16 or 32 beats, default 8) is a per-device preference, kept in localStorage
 // like the theme. While previewing and no text field has the focus: Left / Right step n beats,
-// Shift+Left / Shift+Right go to the previous / next bar start (logic.js barTarget), [ and ] cycle n, 1..8 jump to hot cue n (hot cues count from the pad: pad 1 is index 0).
+// Shift+Left / Shift+Right go to the previous / next bar start and PageUp / PageDown to the previous /
+// next phrase start (both logic.js markTarget; Up / Down are row navigation), [ and ] cycle n, 1..8 jump to hot cue n (hot cues count from the pad: pad 1 is index 0).
 import { $, $$, actions, api, enc, h, on, plural, store, toast, typing } from "./core.js";
 import { fmt } from "./format.js";
-import { barTarget } from "./logic.js";
+import { markTarget } from "./logic.js";
 import { onProgress, position, seekAt, transport } from "./player.js";
 
 const STEPS = [1, 4, 8, 16, 32];
@@ -48,7 +50,7 @@ function paintSteps(el) {
     const back = Number(b.dataset.beats) < 0;
     b.textContent = (back ? "−" : "+") + step;
     b.disabled = !el._data.grid;
-    b.title = el._data.grid ? (back ? "Back " : "Forward ") + plural(step, "beat") + (back ? " (←" : " (→") + " · Shift+" + (back ? "←" : "→") + " for a bar)" : NO_GRID;
+    b.title = el._data.grid ? (back ? "Back " : "Forward ") + plural(step, "beat") + (back ? " (←" : " (→") + " · Shift+" + (back ? "←" : "→") + " for a bar · " + (back ? "PageUp" : "PageDown") + " for a phrase)" : NO_GRID;
   }
 }
 
@@ -100,7 +102,7 @@ function draw(el, data, hash) {
     { class: "tl-bar", title: "Click to seek · snaps to the beat when there is one · hold Alt to place freely" },
     [
       fill,
-      ...(data.grid ? data.grid.bars_ms.map((ms) => h("i", { class: "tl-bl", style: at(ms) })) : []),
+      ...(data.grid ? data.grid.phrases_ms.map((ms) => h("i", { class: "tl-phrase", style: at(ms) })) : []),
       ...data.cues.filter((c) => c.kind !== "hot").map((c) => h("i", { class: "tl-tick", style: at(c.at_ms) })),
     ],
   );
@@ -179,14 +181,16 @@ export function init() {
     const tl = $(".tl");
     if (!tl || !tl._data) return;
     const arrow = e.key === "ArrowLeft" || e.key === "ArrowRight";
+    const page = e.key === "PageUp" || e.key === "PageDown";
     if (e.shiftKey && !arrow) return;
-    if (arrow) {
+    if (arrow || page) {
       e.preventDefault();
-      const dir = e.key === "ArrowLeft" ? -1 : 1;
+      const dir = e.key === "ArrowLeft" || e.key === "PageUp" ? -1 : 1;
       if (!tl._data.grid) {
         if (!e.repeat) toast(NO_GRID);
-      } else if (e.shiftKey) {
-        const to = barTarget(tl._data.grid.bars_ms, position().pos, dir);
+      } else if (page || e.shiftKey) {
+        const marks = page ? tl._data.grid.phrases_ms : tl._data.grid.bars_ms;
+        const to = markTarget(marks, position().pos, dir);
         if (to !== null) seekMs(tl._hash, to);
       } else beats(tl._hash, dir);
     } else if (e.key === "[" || e.key === "]") {

@@ -906,25 +906,25 @@ export function isNarrowedBy(text, f) {
   return !!String(text || "").trim() || filterGroups(f) > 0;
 }
 
-/** How far past a bar start still counts as "on" it when stepping back a bar (ms). */
-export const BAR_TOLERANCE_MS = 150;
+/** How far past a mark still counts as "on" it when stepping back a mark (ms). */
+export const MARK_TOLERANCE_MS = 150;
 
 /**
- * Where a bar step from `pos` (ms) lands, given the ascending bar starts `bars` (ms). Forward (dir > 0)
- * is the first bar start after `pos`, or null when there is none. Back is the last bar start more than
- * `tol` before `pos`, so a position just past a bar start goes to the bar before it and repeated presses
- * keep moving; with none before, the start of the track (0).
- * @param {number[]} bars
+ * Where a step to the next or previous mark (a bar start, a phrase start) from `pos` (ms) lands, given
+ * the ascending mark positions `marks` (ms). Forward (dir > 0) is the first mark after `pos`, or null
+ * when there is none. Back is the last mark more than `tol` before `pos`, so a position just past a mark
+ * goes to the mark before it and repeated presses keep moving; with none before, the start of the track (0).
+ * @param {number[]} marks
  * @param {number} pos
  * @param {number} dir
  * @param {number} [tol]
  */
-export function barTarget(bars, pos, dir, tol = BAR_TOLERANCE_MS) {
+export function markTarget(marks, pos, dir, tol = MARK_TOLERANCE_MS) {
   if (dir > 0) {
-    const next = bars.find((b) => b > pos);
+    const next = marks.find((m) => m > pos);
     return next === undefined ? null : next;
   }
-  for (let i = bars.length - 1; i >= 0; i--) if (bars[i] < pos - tol) return bars[i];
+  for (let i = marks.length - 1; i >= 0; i--) if (marks[i] < pos - tol) return marks[i];
   return 0;
 }
 

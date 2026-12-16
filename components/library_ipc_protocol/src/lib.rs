@@ -12,7 +12,8 @@ pub use music_facts::{
 };
 pub use music_facts::{BitDepth, Channels};
 pub use music_primitives::{
-    AudioHash, BeatGrid, CanonicalHash, CoverHash, EnergyLevel, MatchTier, Mode, PcmHash, TrackRole,
+    AudioHash, BarsPerPhrase, BeatGrid, CanonicalHash, CoverHash, EnergyLevel, MatchTier, Mode,
+    PcmHash, TrackRole,
 };
 // The values of the recordings answers, so a client reads them without depending on the facts crate
 pub use recordings_facts::{

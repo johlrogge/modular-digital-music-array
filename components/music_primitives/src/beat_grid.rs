@@ -1,4 +1,4 @@
-use std::num::NonZeroU8;
+use std::num::{NonZeroU32, NonZeroU8};
 
 use crate::Bpm;
 
@@ -85,24 +85,55 @@ impl BeatGrid {
         (self.beat_ms(target).max(0) as u64).min(duration_ms)
     }
 
-    /// The bar lines within `0..=duration_ms`, in order. Beat 0 is a downbeat;
-    /// bars repeat every `beats_per_bar` beats before and after it.
-    pub fn bars(&self, duration_ms: u64) -> Vec<u64> {
-        let per_bar = i64::from(self.beats_per_bar.get());
-        // Start one bar early so rounding at the very start cannot lose a line.
-        let mut bar = self.nearest_beat_number(0).div_euclid(per_bar) - 1;
+    /// The lines within `0..=duration_ms`, in order, on every `every_beats`-th
+    /// beat counted from the anchor (beat 0), before it as well as after it.
+    /// Bars and phrases are this one rule with different `every_beats`.
+    pub fn lines(&self, duration_ms: u64, every_beats: NonZeroU32) -> Vec<u64> {
+        let every = i64::from(every_beats.get());
+        // One line outside each end, so rounding at either end cannot lose one.
+        let first = self.nearest_beat_number(0).div_euclid(every) - 1;
+        let last = self.nearest_beat_number(duration_ms).div_euclid(every) + 1;
         let end = i64::try_from(duration_ms).unwrap_or(i64::MAX);
-        let mut lines = Vec::new();
-        loop {
-            let at = self.beat_ms(bar * per_bar);
-            if at > end {
-                return lines;
-            }
-            if at >= 0 {
-                lines.push(at as u64);
-            }
-            bar += 1;
-        }
+        (first..=last)
+            .map(|line| self.beat_ms(line.saturating_mul(every)))
+            .filter(|at| (0..=end).contains(at))
+            .map(|at| at as u64)
+            .collect()
+    }
+
+    /// The bar lines within `0..=duration_ms`: every `beats_per_bar` beats.
+    pub fn bars(&self, duration_ms: u64) -> Vec<u64> {
+        self.lines(duration_ms, NonZeroU32::from(self.beats_per_bar))
+    }
+
+    /// The phrase lines within `0..=duration_ms`: every `bars_per_phrase` bars.
+    pub fn phrases(&self, duration_ms: u64, bars_per_phrase: BarsPerPhrase) -> Vec<u64> {
+        let beats = NonZeroU32::from(self.beats_per_bar)
+            .saturating_mul(NonZeroU32::from(bars_per_phrase.get()));
+        self.lines(duration_ms, beats)
+    }
+}
+
+/// How many bars make a phrase. Never zero: a phrase of no bars has no lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BarsPerPhrase(NonZeroU8);
+
+impl BarsPerPhrase {
+    /// Sixteen bars, the usual dance-music phrase. A per-track size comes later.
+    pub const DEFAULT: Self = Self(NonZeroU8::new(16).unwrap());
+
+    pub fn new(bars: NonZeroU8) -> Self {
+        Self(bars)
+    }
+
+    pub fn get(&self) -> NonZeroU8 {
+        self.0
+    }
+}
+
+impl Default for BarsPerPhrase {
+    fn default() -> Self {
+        Self::DEFAULT
     }
 }
 
@@ -209,6 +240,65 @@ mod tests {
         assert_eq!(grid(0, 120, 1).bars(1_000), vec![0, 500, 1_000]);
     }
 
+    fn every(n: u32) -> NonZeroU32 {
+        NonZeroU32::new(n).unwrap()
+    }
+
+    fn phrase_of(bars: u8) -> BarsPerPhrase {
+        BarsPerPhrase::new(NonZeroU8::new(bars).unwrap())
+    }
+
+    #[test]
+    fn lines_are_every_n_beats_from_the_anchor() {
+        let g = grid_120();
+        assert_eq!(g.lines(2_700, every(3)), vec![100, 1_600]);
+        assert_eq!(g.lines(2_000, every(1)), vec![100, 600, 1_100, 1_600]);
+    }
+
+    #[test]
+    fn lines_before_a_late_anchor_stay_within_the_track() {
+        // Beat -3 is at 1 000 ms - 1 500 ms < 0: dropped. Beat 0 is at 2 500.
+        let g = grid(2_500, 120, 4);
+        assert_eq!(g.lines(6_000, every(3)), vec![1_000, 2_500, 4_000, 5_500]);
+    }
+
+    #[test]
+    fn lines_of_a_very_long_track_stay_bounded_and_end_inside_it() {
+        // 20 BPM is 3 000 ms a beat; a 65 025-beat phrase is 195 075 000 ms: about 51 of
+        // them in 10^10 ms, and the arithmetic must not wrap on the way.
+        let g = grid(0, 20, 255);
+        let duration = 10_000_000_000;
+        let lines = g.lines(duration, every(65_025));
+        assert_eq!(lines.len(), 52);
+        assert_eq!(lines[0], 0);
+        assert!(lines.windows(2).all(|w| w[0] < w[1]));
+        assert!(lines.iter().all(|&l| l <= duration));
+    }
+
+    #[test]
+    fn the_default_phrase_is_sixteen_bars() {
+        assert_eq!(BarsPerPhrase::default(), phrase_of(16));
+        assert_eq!(BarsPerPhrase::DEFAULT.get().get(), 16);
+    }
+
+    #[test]
+    fn phrases_are_every_bars_per_phrase_bars() {
+        // 120 BPM in 4/4: a bar is 2 000 ms, a 2-bar phrase 4 000 ms.
+        let g = grid_120();
+        assert_eq!(g.phrases(9_000, phrase_of(2)), vec![100, 4_100, 8_100]);
+        assert_eq!(g.phrases(9_000, phrase_of(1)), g.bars(9_000));
+    }
+
+    #[test]
+    fn phrases_of_the_default_size_in_a_long_track() {
+        // 32 000 ms per 16-bar phrase.
+        let g = grid_120();
+        assert_eq!(
+            g.phrases(100_000, BarsPerPhrase::DEFAULT),
+            vec![100, 32_100, 64_100, 96_100]
+        );
+    }
+
     prop_compose! {
         fn any_grid()(
             first in 0u32..120_000,
@@ -278,10 +368,65 @@ mod tests {
         }
 
         #[test]
-        fn bars_are_sorted_and_inside_the_track(g in any_grid(), duration in 0u64..600_000) {
-            let bars = g.bars(duration);
-            prop_assert!(bars.windows(2).all(|w| w[0] < w[1]));
-            prop_assert!(bars.iter().all(|&b| b <= duration));
+        fn lines_are_sorted_and_inside_the_track(
+            g in any_grid(),
+            n in 1u32..=64,
+            duration in 0u64..600_000,
+        ) {
+            let lines = g.lines(duration, every(n));
+            prop_assert!(lines.windows(2).all(|w| w[0] < w[1]));
+            prop_assert!(lines.iter().all(|&l| l <= duration));
+        }
+
+        #[test]
+        fn every_line_is_on_a_beat_n_beats_apart(
+            g in any_grid(),
+            n in 1u32..=64,
+            duration in 0u64..600_000,
+        ) {
+            let lines = g.lines(duration, every(n));
+            let numbers: Vec<i64> = lines.iter().map(|&l| g.nearest_beat_number(l)).collect();
+            prop_assert!(numbers.iter().all(|k| k.rem_euclid(i64::from(n)) == 0));
+            prop_assert!(numbers.windows(2).all(|w| w[1] - w[0] == i64::from(n)));
+        }
+
+        #[test]
+        fn phrase_lines_are_bar_lines_are_beat_lines(
+            g in any_grid(),
+            bars in 1u8..=32,
+            duration in 0u64..600_000,
+        ) {
+            let beats = g.lines(duration, every(1));
+            let bar_lines = g.bars(duration);
+            let phrases = g.phrases(duration, phrase_of(bars));
+            prop_assert!(phrases.iter().all(|p| bar_lines.binary_search(p).is_ok()));
+            prop_assert!(bar_lines.iter().all(|b| beats.binary_search(b).is_ok()));
+        }
+
+        #[test]
+        fn no_line_is_missing_at_either_end(
+            g in any_grid(),
+            n in 1u32..=64,
+            duration in 0u64..600_000,
+        ) {
+            let step = i64::from(n);
+            let end = i64::try_from(duration).unwrap();
+            let lines = g.lines(duration, every(n));
+            match (lines.first(), lines.last()) {
+                (Some(&first), Some(&last)) => {
+                    let before = g.nearest_beat_number(first) - step;
+                    let after = g.nearest_beat_number(last) + step;
+                    prop_assert!(g.beat_ms(before) < 0, "a line before the first is inside");
+                    prop_assert!(g.beat_ms(after) > end, "a line after the last is inside");
+                }
+                _ => {
+                    // No line at all: no multiple of n near beat 0 is inside the track.
+                    let near_zero = g.nearest_beat_number(0).div_euclid(step);
+                    for k in near_zero - 2..=near_zero + 2 {
+                        prop_assert!(!(0..=end).contains(&g.beat_ms(k * step)));
+                    }
+                }
+            }
         }
     }
 }
