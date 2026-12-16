@@ -15,6 +15,7 @@ interface = "audio-transcoder"
 audio-hash = { workspace = true }
 audio-metadata = { workspace = true }
 background-priority = { workspace = true }
+music-primitives = { workspace = true }
 libc = { workspace = true }
 serde = { workspace = true }
 storage_primitives = { workspace = true }
@@ -25,7 +26,6 @@ tracing = "0.1"
 serde_json = { workspace = true }
 audio-fixtures = { workspace = true }
 lossless-encoder = { workspace = true }
-music-primitives = { workspace = true }
 tempfile = { workspace = true }
 pretty_assertions = "1"
 rstest = "0.26"

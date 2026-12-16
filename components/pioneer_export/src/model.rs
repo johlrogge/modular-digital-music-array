@@ -3,6 +3,7 @@
 use std::fmt;
 
 use library_ipc_protocol::{ContentHash, TrackInfo};
+use storage_primitives::Placement;
 
 /// A track to put on the stick: what the node projects of it, plus the tags the caller decides
 /// from the track's facts (the same ones for every export, so the stick and the rekordbox export
@@ -17,6 +18,10 @@ pub struct StickTrack {
     /// The track's cover as the node serves it (PNG or JPEG), when it has one and the caller
     /// fetched it. The pipeline turns it into the stick's artwork.
     pub cover: Option<Vec<u8>>,
+    /// What the library remembers of an earlier export of this track to the stick being written
+    /// (the caller looks it up for this stick's volume). The pipeline keeps the file there when
+    /// it is still the same, by its metadata alone, and writes the track otherwise.
+    pub placed: Option<Placement>,
 }
 
 impl StickTrack {

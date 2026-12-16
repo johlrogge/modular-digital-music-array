@@ -55,6 +55,94 @@ pub struct ExportMetadata {
     pub comment: Option<String>,
 }
 
+impl ExportMetadata {
+    /// The tags an export of a track carries: the one place that says which of a track's tags
+    /// the node embeds, and how they are spelled. The node writes them into the file, and
+    /// whoever remembers an export (the CDJ stick) keys it on [`Self::key_text`], so a retagged
+    /// track is a different file.
+    ///
+    /// The cover is not among them: `/export` takes it from the source file
+    /// ([`Cover::FromSource`]), so the track's content hash fixes it. If an export ever takes a
+    /// cover from elsewhere ([`Cover::File`]), the cover's hash must join whatever keys on this.
+    pub fn of_tags(
+        title: Option<&str>,
+        artist: Option<&str>,
+        album: Option<&str>,
+        bpm: Option<music_primitives::Bpm>,
+        key: Option<music_primitives::Key>,
+    ) -> Self {
+        Self {
+            title: title.map(String::from),
+            artist: artist.map(String::from),
+            album: album.map(String::from),
+            bpm: bpm.map(|bpm| f64::from(bpm.as_f32())),
+            // Short form (`Abm`, `C`): fits the ID3v2 TKEY frame's three characters.
+            key: key.map(|key| key.to_short_flat()),
+            ..Self::default()
+        }
+    }
+
+    /// The metadata as text, for a key: the same metadata gives the same text and another
+    /// gives another. Every text is prefixed with its length, so no two field splits meet.
+    /// Written by hand, not derived: the text is a promise to whatever stored it.
+    pub fn key_text(&self) -> String {
+        let text = |value: &Option<String>| match value {
+            Some(text) => format!("{}:{text}", text.len()),
+            None => "-".to_string(),
+        };
+        [
+            text(&self.title),
+            text(&self.artist),
+            text(&self.album),
+            self.bpm.map_or("-".to_string(), |bpm| bpm.to_string()),
+            text(&self.key),
+            text(&self.date),
+            text(&self.genre),
+            text(&self.comment),
+        ]
+        .join("/")
+    }
+}
+
+#[cfg(test)]
+mod export_metadata_tests {
+    use super::*;
+
+    #[test]
+    fn the_tags_are_spelled_as_the_export_embeds_them() {
+        let bpm = music_primitives::Bpm::from_u32(128).unwrap();
+        let key: music_primitives::Key = "Abm".parse().unwrap();
+        let tags = ExportMetadata::of_tags(Some("T"), None, Some("A"), Some(bpm), Some(key));
+        assert_eq!(tags.title.as_deref(), Some("T"));
+        assert_eq!(tags.artist, None);
+        assert_eq!(tags.bpm, Some(128.0));
+        assert_eq!(tags.key, Some(key.to_short_flat()));
+    }
+
+    #[test]
+    fn the_key_text_tells_every_field_and_no_split_from_another() {
+        let of = |title, artist| ExportMetadata::of_tags(title, artist, None, None, None);
+        let texts = [
+            of(None, None),
+            of(Some("a"), None),
+            of(None, Some("a")),
+            of(Some("a"), Some("bc")),
+            of(Some("ab"), Some("c")),
+        ]
+        .map(|tags| tags.key_text());
+        for (at, text) in texts.iter().enumerate() {
+            for other in &texts[at + 1..] {
+                assert_ne!(text, other);
+            }
+        }
+        let comment = ExportMetadata {
+            comment: Some("x".into()),
+            ..ExportMetadata::default()
+        };
+        assert_ne!(comment.key_text(), ExportMetadata::default().key_text());
+    }
+}
+
 /// Where the cover image of an export comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Cover {

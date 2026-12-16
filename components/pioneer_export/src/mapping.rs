@@ -229,6 +229,7 @@ mod tests {
     fn stick_track(info: TrackInfo) -> StickTrack {
         StickTrack {
             cover: None,
+            placed: None,
             info,
             year: None,
             comment: None,
@@ -275,6 +276,7 @@ mod tests {
         info.added = Some("2026-05-02T10:11:12Z".into());
         let source = StickTrack {
             cover: None,
+            placed: None,
             info,
             year: Some(2025),
             comment: Some("C".into()),

@@ -17,7 +17,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use audio_hash::AiffPcmLayout;
-use audio_transcoder::{pcm_output_size, ExportFormat, PcmQuality, SourceAudio};
+use audio_transcoder::{
+    key_token, pcm_output_size, ExportFormat, ExportMetadata, PcmQuality, SourceAudio,
+    OUTPUT_VERSION,
+};
 use cdj_media::anlz::Envelope;
 use cdj_media::export::{ExportBuilder, Waveform};
 use cdj_media::layout::export_pdb_path;
@@ -25,7 +28,7 @@ use cdj_media::pdb::TrackId;
 use library_ipc_protocol::ContentHash;
 pub use storage_primitives::fs::FsKind;
 use storage_primitives::fs::{fs_kind, FreeSpace};
-use storage_primitives::ByteSize;
+use storage_primitives::{ByteSize, Placement};
 use thiserror::Error;
 
 use crate::aiff_pcm::AiffAudio;
@@ -60,14 +63,22 @@ const ANLZ_BYTES_PER_TRACK: u64 = 256 << 10;
 pub struct Probes {
     pub free_space: FreeSpace,
     pub filesystem: Arc<dyn Fn(&Path) -> FsKind + Send + Sync>,
+    /// The time in unix seconds, asked once the audio is on the stick: a placement is only
+    /// as old as that.
+    pub now: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
 impl Probes {
-    /// The real system: `statvfs` and `statfs`.
+    /// The real system: `statvfs`, `statfs` and the clock.
     pub fn system() -> Self {
         Self {
             free_space: Arc::new(storage_primitives::fs::available_bytes),
             filesystem: Arc::new(|path| fs_kind(path).unwrap_or(FsKind::Unknown)),
+            now: Arc::new(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |since| since.as_secs())
+            }),
         }
     }
 }
@@ -100,6 +111,9 @@ pub struct StickOptions {
     pub artwork: bool,
     /// How the keys are spelled on the stick.
     pub key_notation: KeyNotation,
+    /// Write every track, whatever the library remembers of an earlier export (the size and
+    /// time of a file are only a guess that it is still what was written).
+    pub force: bool,
 }
 
 /// A track could not be put at the path the pipeline gave it.
@@ -225,6 +239,13 @@ pub struct ArtworkSummary {
     pub failures: Vec<ArtworkFailure>,
 }
 
+/// A track's audio as it is on the stick after a run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placed {
+    pub hash: ContentHash,
+    pub placement: Placement,
+}
+
 /// What a run did, or with `dry_run` would do.
 #[derive(Debug, Clone, Default)]
 pub struct StickReport {
@@ -237,8 +258,16 @@ pub struct StickReport {
     pub duplicates: usize,
     /// Entries left out because their track was skipped.
     pub entries_dropped: usize,
-    /// The audio written (with `dry_run`: the estimate), in bytes.
+    /// The audio written (with `dry_run`: the estimate of what would be), in bytes. The audio
+    /// kept is not in it.
     pub audio_bytes: u64,
+    /// Tracks whose audio was already on the stick and is kept (with `dry_run`: would be), and
+    /// its bytes. Nothing of them is downloaded, converted or written.
+    pub reused: usize,
+    pub reused_bytes: u64,
+    /// Where the audio written, or kept but moved, is now, for the caller to remember. A kept
+    /// file that stays where it is has nothing new to remember. Empty with `dry_run`.
+    pub placements: Vec<Placed>,
     /// The files cdj-media wrote, and their bytes.
     pub export_files: usize,
     pub export_bytes: u64,
@@ -275,11 +304,18 @@ impl fmt::Display for StickReport {
         };
         writeln!(
             f,
-            "{lead}{verb} {} tracks and {} playlists ({} entries, {} of them a track already in an earlier playlist), {:.1} MB of audio.",
-            self.tracks,
-            self.playlists,
-            self.playlist_entries,
-            self.duplicates,
+            "{lead}{verb} {} tracks and {} playlists ({} entries, {} of them a track already in an earlier playlist).",
+            self.tracks, self.playlists, self.playlist_entries, self.duplicates,
+        )?;
+        let to_write = self.tracks.saturating_sub(self.reused);
+        writeln!(
+            f,
+            "{lead}{} already on the stick ({:.1} MB kept), {to_write} {}: {}{:.1} MB of audio.",
+            self.reused,
+            self.reused_bytes as f64 / 1e6,
+            if self.dry_run { "to write" } else { "written" },
+            // The estimate leaves out an embedded cover.
+            if self.dry_run { "about " } else { "" },
             self.audio_bytes as f64 / 1e6
         )?;
         if self.dry_run {
@@ -380,8 +416,50 @@ pub struct Plan<'a> {
     selection: &'a [StickPlaylist],
     root: PathBuf,
     unique: Vec<&'a StickTrack>,
+    /// The tracks whose audio is on the stick already, and still the same file.
+    kept: HashMap<ContentHash, Kept>,
     options: StickOptions,
     report: StickReport,
+}
+
+/// An audio file of an earlier export that stays.
+#[derive(Debug, Clone)]
+struct Kept {
+    path: PathBuf,
+    /// What the library remembers of the file; it stays true while the file stays where it is.
+    placement: Placement,
+}
+
+/// What the stick keeps of an earlier export, by its metadata alone (never by reading a file): the
+/// audio of each track whose recorded placement is intact and was made with the settings the
+/// track has now. A placement outside `Contents/` is not ours to move, and a file is kept for one
+/// track only.
+fn kept_audio(unique: &[&StickTrack], root: &Path, force: bool) -> HashMap<ContentHash, Kept> {
+    let mut claimed = HashSet::new();
+    let mut kept = HashMap::new();
+    if force {
+        return kept;
+    }
+    for track in unique {
+        let Some(placed) = &track.placed else {
+            continue;
+        };
+        let ours = placed.path.starts_with("Contents/");
+        if ours
+            && placed.settings == settings_key(track)
+            && placed.is_intact(root)
+            && claimed.insert(placed.path.clone())
+        {
+            kept.insert(
+                track.hash().clone(),
+                Kept {
+                    path: root.join(&placed.path),
+                    placement: placed.clone(),
+                },
+            );
+        }
+    }
+    kept
 }
 
 impl Plan<'_> {
@@ -412,10 +490,9 @@ fn unique_tracks(selection: &[StickPlaylist]) -> (Vec<&StickTrack>, usize) {
     (unique, entries)
 }
 
-/// The bytes the AIFF of `track` will take at the least and at the most: two channels, at 16
-/// bits and at the depth the transcoder resolves (16 for a lossy source, else 24, since the
-/// source's depth is not known here). `None` when the length or rate is unknown.
-fn estimate_bytes(track: &StickTrack) -> Option<(u64, u64)> {
+/// What the library knows of the audio the node converts for `track`: the transcoder's view of
+/// the source, for the size estimate and the settings key alike.
+fn source_audio(track: &StickTrack) -> SourceAudio {
     let info = &track.info;
     let ext = info
         .blob_path
@@ -424,16 +501,58 @@ fn estimate_bytes(track: &StickTrack) -> Option<(u64, u64)> {
         .and_then(|e| e.to_str())
         .unwrap_or_default()
         .to_string();
-    let source = SourceAudio {
+    SourceAudio {
         ext,
         sample_rate: info.audio.sample_rate.map(|rate| rate.value()),
-        bit_depth: None,
+        bit_depth: info.audio.bit_depth.map(|depth| depth.value()),
         duration: info.length_ms().map(std::time::Duration::from_millis),
-        channels: Some(2),
+        channels: Some(
+            info.audio
+                .channels
+                .map_or(2, |channels| u16::from(channels.value())),
+        ),
         frames: None,
-    };
+    }
+}
+
+/// What the AIFF the node makes of `track` is made with: the container, rate and depth the
+/// transcoder resolves, its output version, and the tags it embeds
+/// ([`ExportMetadata::of_tags`], the node's own list). Another text is another file, so a
+/// retagged or re-probed track is written again. The text is a promise to the facts that hold
+/// it: change what it says only together with `OUTPUT_VERSION`.
+///
+/// The cover is not in it: `/export` uses `Cover::FromSource`, which the track's content hash
+/// already fixes. An export that took its cover from elsewhere would have to add the cover's
+/// hash here.
+fn settings_key(track: &StickTrack) -> String {
+    let info = &track.info;
+    let tags = ExportMetadata::of_tags(
+        info.title.as_deref(),
+        info.artist.as_deref(),
+        info.album.as_deref(),
+        info.bpm,
+        info.key,
+    )
+    .key_text();
+    format!(
+        "{}/v{OUTPUT_VERSION}/{tags}",
+        key_token(&ExportFormat::Aiff(PcmQuality::CDJ), &source_audio(track))
+    )
+}
+
+/// The bytes the AIFF of `track` will take at the least and at the most. The channel count and
+/// the depth are the library's when it knows them (then the two are equal, and the estimate is
+/// the audio plus the transcoder's allowance for headers and tags); when the depth is unknown
+/// the range is 16 bits to the depth the transcoder resolves (16 for a lossy source, else 24),
+/// and without a channel count the source is taken as stereo. `None` when the length or rate is
+/// unknown.
+fn estimate_bytes(track: &StickTrack) -> Option<(u64, u64)> {
+    let source = source_audio(track);
     let format = ExportFormat::Aiff(PcmQuality::CDJ);
     let most = pcm_output_size(&format, &source)?.bytes();
+    if source.bit_depth.is_some() {
+        return Some((most, most));
+    }
     let sixteen = SourceAudio {
         bit_depth: Some(16),
         ..source
@@ -552,9 +671,13 @@ pub fn plan<'a>(
     // The old content is deleted only after the build, so while the audio is staged both
     // are on the stick: the new content must fit in what is free now. Sources of unknown depth
     // are 16 or 24 bits: refuse only what cannot fit at 16, warn when 24 might not.
+    // What stays is neither downloaded nor written: only the rest needs room.
+    let kept = kept_audio(&unique, root, options.force);
+    report.reused = kept.len();
+    report.reused_bytes = kept.values().map(|k| k.placement.size).sum();
     let mut unknown = 0;
     let (mut least, mut most) = (0u64, 0u64);
-    for track in &unique {
+    for track in unique.iter().filter(|t| !kept.contains_key(t.hash())) {
         match estimate_bytes(track) {
             Some((low, high)) => {
                 least += low;
@@ -609,6 +732,7 @@ pub fn plan<'a>(
         selection,
         root: root.to_path_buf(),
         unique,
+        kept,
         options: options.clone(),
         report,
     })
@@ -663,6 +787,7 @@ fn build_stick_with(
         selection,
         root,
         unique,
+        kept,
         options,
         mut report,
     } = plan;
@@ -678,6 +803,7 @@ fn build_stick_with(
     execute(
         selection,
         &unique,
+        &kept,
         &root,
         &staging,
         &options,
@@ -788,11 +914,23 @@ fn add_staged(
     })
 }
 
+/// A track's audio on its way to the stick: the file (in the staging directory, or an earlier
+/// export's file that is kept) and what is remembered of it afterwards.
+struct Staged {
+    path: PathBuf,
+    hash: ContentHash,
+    bytes: u64,
+    settings: String,
+    /// What the library remembers of the file, when it is an earlier export's that is kept.
+    kept: Option<Placement>,
+}
+
 /// Steps 2 to 5: stage, add, build, then touch the stick.
 #[allow(clippy::too_many_arguments)]
 fn execute(
     selection: &[StickPlaylist],
     unique: &[&StickTrack],
+    kept: &HashMap<ContentHash, Kept>,
     root: &Path,
     staging: &Path,
     options: &StickOptions,
@@ -804,36 +942,74 @@ fn execute(
         .map_err(io_error(format!("cannot create {}", staging.display())))?;
     let mut builder = ExportBuilder::new(export_date(options.today));
     let mut ids: HashMap<&ContentHash, TrackId> = HashMap::new();
-    let mut staged: HashMap<TrackId, PathBuf> = HashMap::new();
+    let mut staged: HashMap<TrackId, Staged> = HashMap::new();
     let mut failures = Vec::new();
     report.audio_bytes = 0;
+    report.reused = 0;
+    report.reused_bytes = 0;
 
     for (n, track) in unique.iter().enumerate() {
-        let path = staging.join(format!("{}.aiff", n + 1));
-        if let Err(e) = stage(track, &path) {
-            let _ = fs::remove_file(&path);
-            failures.push(StageFailure {
-                track: track.display_name(),
-                reason: e.0,
-            });
-            continue;
+        let mut add = |path: &Path, report: &mut StickReport| {
+            add_staged(
+                &mut builder,
+                track,
+                path,
+                options.today,
+                options.key_notation,
+                analyse,
+                report,
+            )
+        };
+        // One path for every track: the file an earlier export left is the source when it is
+        // kept, and a download otherwise. A kept file that cannot be read is no better than none.
+        let mut reused = None;
+        if let Some(keep) = kept.get(track.hash()) {
+            match add(&keep.path, report) {
+                Err(SkipReason::BadAudio(_)) => {}
+                result => reused = Some((result, keep.path.clone(), keep.placement.clone())),
+            }
         }
-        match add_staged(
-            &mut builder,
-            track,
-            &path,
-            options.today,
-            options.key_notation,
-            analyse,
-            report,
-        ) {
+        let (result, path, is_reused) = match reused {
+            Some((result, path, placement)) => (result, path, Some(placement)),
+            None => {
+                let path = staging.join(format!("{}.aiff", n + 1));
+                if let Err(e) = stage(track, &path) {
+                    let _ = fs::remove_file(&path);
+                    failures.push(StageFailure {
+                        track: track.display_name(),
+                        reason: e.0,
+                    });
+                    continue;
+                }
+                (add(&path, report), path, None)
+            }
+        };
+        match result {
             Ok(added) => {
                 ids.insert(track.hash(), added.id);
-                staged.insert(added.id, path);
-                report.audio_bytes += added.audio_bytes;
+                if is_reused.is_some() {
+                    report.reused += 1;
+                    report.reused_bytes += added.audio_bytes;
+                } else {
+                    report.audio_bytes += added.audio_bytes;
+                }
+                staged.insert(
+                    added.id,
+                    Staged {
+                        path,
+                        hash: track.hash().clone(),
+                        bytes: added.audio_bytes,
+                        settings: settings_key(track),
+                        kept: is_reused,
+                    },
+                );
             }
             Err(reason) => {
-                let _ = fs::remove_file(&path);
+                // Only a file this run staged is ours to delete: a kept one is the old export's
+                // and stays until the stick is touched, so a run that stops leaves it whole.
+                if is_reused.is_none() {
+                    let _ = fs::remove_file(&path);
+                }
                 report.skipped.push(Skipped {
                     hash: track.hash().clone(),
                     name: track.display_name(),
@@ -870,7 +1046,9 @@ fn execute(
         .map_err(|e| StickError::Build(e.to_string()))?;
 
     // Only now does the stick change. The marker says so, until the last step is done.
-    with_marker(root, || write_stick(root, &export, &staged, report))
+    with_marker(root, || {
+        write_stick(root, staging, &export, &mut staged, &options.probes, report)
+    })
 }
 
 /// Write the marker and make it durable, then run `destructive`, then remove the marker.
@@ -901,10 +1079,26 @@ fn with_marker<T>(
 /// The destructive steps: delete the old export, write the new one, move the audio, sync.
 fn write_stick(
     root: &Path,
+    staging: &Path,
     export: &cdj_media::export::Export,
-    staged: &HashMap<TrackId, PathBuf>,
+    staged: &mut HashMap<TrackId, Staged>,
+    probes: &Probes,
     report: &mut StickReport,
 ) -> Result<(), StickError> {
+    // The audio that stays is moved out of `Contents/` first: the deletion below takes the rest
+    // of the old export, and the audio no longer wanted, with it.
+    for (n, file) in staged
+        .values_mut()
+        .filter(|file| file.kept.is_some())
+        .enumerate()
+    {
+        let to = staging.join(format!("kept-{n}.aiff"));
+        fs::rename(&file.path, &to).map_err(io_error(format!(
+            "cannot keep {} for the new export",
+            file.path.display()
+        )))?;
+        file.path = to;
+    }
     if report.replaced {
         for name in OWNED_DIRS {
             // A symlink is removed itself, never followed.
@@ -917,8 +1111,9 @@ fn write_stick(
         .write_to(root)
         .map_err(|e| StickError::Write(e.to_string()))?;
     let mut synced_dirs: HashSet<PathBuf> = HashSet::from([root.to_path_buf()]);
+    let mut destinations = Vec::new();
     for (id, content) in export.audio_destinations() {
-        let from = staged
+        let file = staged
             .get(&id)
             .ok_or_else(|| StickError::Write("a track in the export has no staged audio".into()))?;
         let to = content.as_stick_path().under(root);
@@ -928,9 +1123,10 @@ fn write_stick(
             synced_dirs.insert(dir.to_path_buf());
         }
         // Same file system as the staging directory: a rename, not a copy.
-        fs::rename(from, &to)
+        fs::rename(&file.path, &to)
             .map_err(io_error(format!("cannot move audio to {}", to.display())))?;
         sync_path(&to)?;
+        destinations.push((file, to));
     }
     for (path, bytes) in export.files() {
         let file = path.under(root);
@@ -944,6 +1140,37 @@ fn write_stick(
     // The directory entries too: a rename or a new file is not durable until its directory is.
     for dir in &synced_dirs {
         sync_dir(dir).map_err(io_error(format!("cannot sync {}", dir.display())))?;
+    }
+    // Everything is on the stick: the time a file counts as untouched until.
+    let written_at = (probes.now)();
+    for (file, to) in destinations {
+        let relative = to.strip_prefix(root).map_err(|_| {
+            StickError::Write(format!("{} is not under {}", to.display(), root.display()))
+        })?;
+        let path = relative
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        let placement = match &file.kept {
+            // A kept file was renamed, not written: its time is still the one remembered. Where
+            // it is the same, there is nothing new to remember.
+            Some(old) if old.path == path => continue,
+            Some(old) => Placement {
+                path,
+                ..old.clone()
+            },
+            None => Placement {
+                path,
+                size: file.bytes,
+                written_at,
+                settings: file.settings.clone(),
+            },
+        };
+        report.placements.push(Placed {
+            hash: file.hash.clone(),
+            placement,
+        });
     }
     Ok(())
 }
@@ -995,10 +1222,14 @@ mod tests {
         day: 7,
     };
 
+    /// The clock of the tests, far enough ahead that files the tests write are older.
+    const NOW: u64 = 4_000_000_000;
+
     fn probes(kind: FsKind, free: u64) -> Probes {
         Probes {
             free_space: Arc::new(move |_| Ok(ByteSize::new(free))),
             filesystem: Arc::new(move |_| kind.clone()),
+            now: Arc::new(|| NOW),
         }
     }
 
@@ -1012,6 +1243,7 @@ mod tests {
             waveforms: true,
             artwork: true,
             key_notation: KeyNotation::default(),
+            force: false,
         }
     }
 
@@ -1027,6 +1259,7 @@ mod tests {
             genre: None,
             label: None,
             cover: None,
+            placed: None,
         }
     }
 
@@ -1897,6 +2130,416 @@ mod tests {
         );
         a.info.blob_path = Some("blobs/ab/abcd.flac".into());
         assert!(estimate_bytes(&a).unwrap().1 >= 2_646_000);
+    }
+
+    /// `track`, with what `report` says of where its audio went.
+    fn remembered(track: &StickTrack, report: &StickReport) -> StickTrack {
+        StickTrack {
+            placed: report
+                .placements
+                .iter()
+                .find(|p| p.hash == *track.hash())
+                .map(|p| p.placement.clone()),
+            ..track.clone()
+        }
+    }
+
+    /// The audio files of a stick, by path.
+    fn contents(root: &Path) -> BTreeMap<String, Vec<u8>> {
+        snapshot(root)
+            .into_iter()
+            .filter(|(name, bytes)| name.starts_with("Contents/") && !bytes.is_empty())
+            .collect()
+    }
+
+    /// A stick with an export of `a` and `b` (each in a playlist of its own), and the report of
+    /// that export.
+    fn stick_of_two() -> (tempfile::TempDir, StickTrack, StickTrack, StickReport) {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b) = (track("aaaa1111", "One"), track("bbbb2222", "Two"));
+        let calls = RefCell::new(Vec::new());
+        let report = run(
+            &[playlist("p", &[&a, &b])],
+            root.path(),
+            &options(),
+            stage(&calls, &[]),
+        )
+        .unwrap();
+        (root, a, b, report)
+    }
+
+    /// Export `tracks` again over `root` with `options`, and say which tracks were staged.
+    fn export_again(
+        root: &Path,
+        tracks: &[&StickTrack],
+        options: &StickOptions,
+    ) -> (StickReport, Vec<String>) {
+        let calls = RefCell::new(Vec::new());
+        let report = run(
+            &[playlist("p", tracks)],
+            root,
+            &StickOptions {
+                replace: true,
+                ..options.clone()
+            },
+            stage(&calls, &[]),
+        )
+        .unwrap();
+        (report, calls.into_inner())
+    }
+
+    #[test]
+    fn a_second_export_keeps_the_audio_the_library_remembers() {
+        let (root, a, b, first) = stick_of_two();
+        assert_eq!((first.reused, first.placements.len()), (0, 2));
+        let before = contents(root.path());
+        let (a, b) = (remembered(&a, &first), remembered(&b, &first));
+
+        let (second, staged) = export_again(root.path(), &[&a, &b], &options());
+
+        // Nothing is downloaded, converted or written; the files are the ones of the first run.
+        assert_eq!(staged, Vec::<String>::new());
+        assert_eq!((second.reused, second.audio_bytes), (2, 0));
+        assert_eq!(second.reused_bytes, first.audio_bytes);
+        assert_eq!(second.tracks, 2);
+        assert_eq!(contents(root.path()), before);
+        // The new PIONEER/ is whole and knows both tracks, and the audio is where it says.
+        let db = read_db(root.path());
+        assert_eq!(playlist_titles(&db, "p"), ["One", "Two"]);
+        for row in db.tracks() {
+            assert!(root
+                .path()
+                .join(row.file_path().trim_start_matches('/'))
+                .is_file());
+        }
+        assert!(!root.path().join(STAGING_DIR).exists());
+        // The files stayed where they were, so what is remembered of them is still true: nothing
+        // new to remember.
+        assert!(second.placements.is_empty());
+        let text = second.to_string();
+        assert!(text.contains("2 already on the stick"), "{text}");
+    }
+
+    #[test]
+    fn a_track_with_other_settings_is_written_and_the_rest_kept() {
+        let (root, a, mut b, first) = stick_of_two();
+        let (a, remembered_b) = (remembered(&a, &first), remembered(&b, &first));
+        // `b` was retagged since: its embedded tags are not the ones in the file.
+        b.info.title = Some("Two, retitled".into());
+        b.placed = remembered_b.placed;
+
+        let (second, staged) = export_again(root.path(), &[&a, &b], &options());
+
+        assert_eq!(staged, ["bbbb2222"]);
+        assert_eq!((second.reused, second.tracks), (1, 2));
+        assert!(second.audio_bytes > 0);
+        // The old file of `b` is gone with the old export: two audio files, not three.
+        assert_eq!(contents(root.path()).len(), 2);
+    }
+
+    /// Export `a` and `b` twice, with `tamper` done to the file of `a` in between, and say which
+    /// tracks the second export staged and how many it kept.
+    fn export_twice_tampering_with_a(tamper: impl FnOnce(&Path)) -> (Vec<String>, usize) {
+        let (root, a, b, first) = stick_of_two();
+        let (a, b) = (remembered(&a, &first), remembered(&b, &first));
+        tamper(&root.path().join(&a.placed.as_ref().unwrap().path));
+        let (second, staged) = export_again(root.path(), &[&a, &b], &options());
+        (staged, second.reused)
+    }
+
+    #[test]
+    fn a_file_that_is_resized_since_is_written_again() {
+        let (staged, reused) = export_twice_tampering_with_a(|file| {
+            let mut bytes = fs::read(file).unwrap();
+            bytes.push(0);
+            fs::write(file, bytes).unwrap();
+        });
+        assert_eq!(staged, ["aaaa1111"]);
+        assert_eq!(reused, 1);
+    }
+
+    #[test]
+    fn a_file_that_is_modified_since_is_written_again() {
+        let (staged, reused) = export_twice_tampering_with_a(|file| {
+            fs::File::options()
+                .write(true)
+                .open(file)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(NOW + 10))
+                .unwrap();
+        });
+        assert_eq!(staged, ["aaaa1111"]);
+        assert_eq!(reused, 1);
+    }
+
+    #[test]
+    fn a_kept_file_is_never_deleted_by_a_run_that_stops_before_the_stick_is_touched() {
+        let (root, a, b, first) = stick_of_two();
+        let (a, b) = (remembered(&a, &first), remembered(&b, &first));
+        // Same size and untouched since, but a rate the players cannot take: both are skipped,
+        // and with nothing left the run stops.
+        for kept in [&a, &b] {
+            let file = root.path().join(&kept.placed.as_ref().unwrap().path);
+            let bytes = AiffBuilder::new().rate(32_000).frames(4_410).build();
+            assert_eq!(bytes.len() as u64, fs::metadata(&file).unwrap().len());
+            fs::write(&file, bytes).unwrap();
+        }
+        let before = snapshot(root.path());
+        let calls = RefCell::new(Vec::new());
+
+        let err = run(
+            &[playlist("p", &[&a, &b])],
+            root.path(),
+            &StickOptions {
+                replace: true,
+                ..options()
+            },
+            stage(&calls, &[]),
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, StickError::NothingToExport), "{err}");
+        assert!(calls.borrow().is_empty());
+        assert_eq!(snapshot(root.path()), before);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_as_audio_is_written_again() {
+        let (root, a, b, first) = stick_of_two();
+        let (a, b) = (remembered(&a, &first), remembered(&b, &first));
+        // Same size and untouched since, but no AIFF any more.
+        let file = root.path().join(&a.placed.as_ref().unwrap().path);
+        let size = fs::metadata(&file).unwrap().len();
+        let mtime = fs::metadata(&file).unwrap().modified().unwrap();
+        fs::write(&file, vec![7u8; size as usize]).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+
+        let (second, staged) = export_again(root.path(), &[&a, &b], &options());
+
+        assert_eq!(staged, ["aaaa1111"]);
+        assert_eq!(second.reused, 1);
+        assert!(second.skipped.is_empty());
+    }
+
+    #[test]
+    fn force_writes_every_track() {
+        let (root, a, b, first) = stick_of_two();
+        let (a, b) = (remembered(&a, &first), remembered(&b, &first));
+        let forced = StickOptions {
+            force: true,
+            ..options()
+        };
+
+        let (second, staged) = export_again(root.path(), &[&a, &b], &forced);
+
+        assert_eq!(staged, ["aaaa1111", "bbbb2222"]);
+        assert_eq!((second.reused, second.reused_bytes), (0, 0));
+        // It still says where the audio is, for the next run.
+        assert_eq!(second.placements.len(), 2);
+    }
+
+    #[test]
+    fn a_dry_run_says_what_stays_and_what_is_written() {
+        let (root, a, mut b, first) = stick_of_two();
+        let (a, remembered_b) = (remembered(&a, &first), remembered(&b, &first));
+        b.info.title = Some("Two, retitled".into());
+        b.placed = remembered_b.placed;
+        let before = snapshot(root.path());
+        // Known sizes make the estimate the size of what would be written.
+        b.info.audio.duration_ms = Some(DurationMs::new(10_000));
+        b.info.audio.sample_rate = Some(SampleRate::new(44_100));
+        b.info.audio.bit_depth = Some(library_ipc_protocol::BitDepth::new(16));
+
+        let (dry, staged) = export_again(
+            root.path(),
+            &[&a, &b],
+            &StickOptions {
+                dry_run: true,
+                ..options()
+            },
+        );
+
+        assert!(staged.is_empty());
+        assert_eq!((dry.tracks, dry.reused), (2, 1));
+        assert_eq!(dry.reused_bytes, first.audio_bytes / 2);
+        // Only `b` would be written: 10 s of 16-bit stereo and the allowance for headers.
+        assert_eq!(dry.audio_bytes, 1_764_000 + 4096);
+        let text = dry.to_string();
+        assert!(
+            text.contains("1 already on the stick") && text.contains("1 to write: about 1.8 MB"),
+            "{text}"
+        );
+        assert!(dry.placements.is_empty());
+        assert_eq!(snapshot(root.path()), before);
+    }
+
+    /// `track`, remembered as written to `path` (4 bytes, with the settings it has now).
+    fn remembered_at(track: &StickTrack, path: &str) -> StickTrack {
+        StickTrack {
+            placed: Some(Placement {
+                path: path.into(),
+                size: 4,
+                written_at: NOW,
+                settings: settings_key(track),
+            }),
+            ..track.clone()
+        }
+    }
+
+    #[test]
+    fn what_is_not_in_contents_is_never_moved() {
+        let root = root_with_old_stick();
+        // The track claims a file of the user's, which only looks like an export file by its
+        // size.
+        let a = remembered_at(&track("aaaa1111", "One"), "Music/keep.mp3");
+
+        let (report, staged) = export_again(root.path(), &[&a], &options());
+
+        assert_eq!(staged, ["aaaa1111"]);
+        assert_eq!(report.reused, 0);
+        assert_eq!(
+            fs::read(root.path().join("Music/keep.mp3")).unwrap(),
+            b"keep"
+        );
+    }
+
+    #[test]
+    fn a_kept_file_that_lands_at_another_path_is_remembered_there_as_it_was() {
+        let root = root_with_old_stick();
+        let a = track("aaaa1111", "One");
+        // An earlier export put the audio where cdj-media would not put it now.
+        let old_path = "Contents/elsewhere/x.aiff";
+        let audio = AiffBuilder::new().rate(44_100).frames(4_410).build();
+        put_bytes(root.path(), old_path, &audio);
+        let old = Placement {
+            path: old_path.into(),
+            size: audio.len() as u64,
+            written_at: NOW - 100,
+            settings: settings_key(&a),
+        };
+        let a = StickTrack {
+            placed: Some(old.clone()),
+            ..a
+        };
+
+        let (report, staged) = export_again(root.path(), &[&a], &options());
+
+        assert_eq!(staged, Vec::<String>::new());
+        assert_eq!(report.reused, 1);
+        // One placement: the new path, and everything else as it was (the file was renamed, so
+        // its time is still the remembered one).
+        let [placed] = &report.placements[..] else {
+            panic!("{:?}", report.placements);
+        };
+        assert_eq!(placed.hash, *a.hash());
+        assert_ne!(placed.placement.path, old_path);
+        assert!(placed.placement.path.starts_with("Contents/"));
+        assert_eq!(
+            Placement {
+                path: old_path.into(),
+                ..placed.placement.clone()
+            },
+            old
+        );
+        assert_eq!(
+            fs::read(root.path().join(&placed.placement.path)).unwrap(),
+            audio
+        );
+        assert!(!root.path().join(old_path).exists());
+    }
+
+    /// Write `bytes` at `path` under `root`.
+    fn put_bytes(root: &Path, path: &str, bytes: &[u8]) {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn a_file_is_kept_for_one_track_only() {
+        let root = root_with_old_stick();
+        // Two tracks remember the same file: it stays with the first only.
+        let a = remembered_at(&track("aaaa1111", "One"), "Contents/old.aiff");
+        let b = remembered_at(&track("bbbb2222", "Two"), "Contents/old.aiff");
+        put(root.path(), &[("Contents/old.aiff", "kept")]);
+        let selection = [playlist("p", &[&a, &b])];
+        let planned = plan(
+            &selection,
+            root.path(),
+            &StickOptions {
+                replace: true,
+                dry_run: true,
+                ..options()
+            },
+        )
+        .unwrap();
+        assert_eq!(planned.report().reused, 1);
+    }
+
+    #[test]
+    fn the_settings_are_the_conversion_and_the_embedded_tags() {
+        let mut a = track("aaaa1111", "One");
+        a.info.blob_path = Some("blobs/ab/abcd.flac".into());
+        a.info.audio.sample_rate = Some(SampleRate::new(96_000));
+        a.info.audio.bit_depth = Some(library_ipc_protocol::BitDepth::new(24));
+        let key = settings_key(&a);
+        assert!(key.starts_with("aiff-48000-24/v"), "{key}");
+        assert_eq!(settings_key(&a), key, "the same track, the same text");
+
+        // Every tag the node embeds changes it; one it does not embed does not.
+        let changed = |edit: &dyn Fn(&mut StickTrack)| {
+            let mut other = a.clone();
+            edit(&mut other);
+            settings_key(&other) != key
+        };
+        assert!(changed(&|t| t.info.title = Some("Other".into())));
+        assert!(changed(&|t| t.info.artist = None));
+        assert!(changed(&|t| t.info.album = Some("Other".into())));
+        assert!(changed(&|t| t.info.bpm = Some(Bpm::from_u32(128).unwrap())));
+        assert!(changed(&|t| t.info.key = Some("Abm".parse().unwrap())));
+        assert!(changed(&|t| {
+            t.info.audio.bit_depth = Some(library_ipc_protocol::BitDepth::new(16));
+        }));
+        assert!(!changed(&|t| t.comment = Some("not embedded".into())));
+        assert!(!changed(&|t| t.info.track_number = Some(9)));
+    }
+
+    #[test]
+    fn a_known_depth_and_channel_count_make_the_estimate_exact() {
+        // #227: a 16-bit FLAC was estimated at 24 bits.
+        let mut a = track("aaaa1111", "One");
+        a.info.blob_path = Some("blobs/ab/abcd.flac".into());
+        a.info.audio.duration_ms = Some(DurationMs::new(10_000));
+        a.info.audio.sample_rate = Some(SampleRate::new(44_100));
+        a.info.audio.bit_depth = Some(library_ipc_protocol::BitDepth::new(16));
+        a.info.audio.channels = Some(library_ipc_protocol::Channels::new(2));
+        let (least, most) = estimate_bytes(&a).unwrap();
+        assert_eq!(least, most);
+
+        // The same track as the file the transcoder writes: the estimate is the audio plus the
+        // allowance for headers and tags, never less than the file.
+        let written = AiffBuilder::new()
+            .rate(44_100)
+            .frames(441_000)
+            .build()
+            .len() as u64;
+        assert!(most >= written, "{most} < {written}");
+        assert!(most - written <= 4096, "{most} vs {written}");
+
+        // 24 bits known: 1.5 times the audio.
+        a.info.audio.bit_depth = Some(library_ipc_protocol::BitDepth::new(24));
+        let (least, most) = estimate_bytes(&a).unwrap();
+        assert_eq!(least, most);
+        assert_eq!(most, 2_646_000 + 4096);
+
+        // One channel is half.
+        a.info.audio.channels = Some(library_ipc_protocol::Channels::new(1));
+        assert_eq!(estimate_bytes(&a).unwrap().1, 1_323_000 + 4096);
     }
 
     /// The analysis files of a stick, by path.
