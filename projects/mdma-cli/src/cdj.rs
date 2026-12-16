@@ -13,15 +13,21 @@ use bpaf::Parser;
 use chrono::Datelike;
 use color_eyre::Result;
 use hicli::{Arg, Choice};
-use library_ipc_client::{ContentHash, TrackInfo};
-use pioneer_export::{
-    build_stick, plan, Day, FsPolicy, KeyNotation, Probes, StageError, StickOptions, StickPlaylist,
-    StickTrack,
+use library_ipc_client::{
+    ContentHash, LayerName, OpaqueValue, ServiceFactList, ServiceKey, TrackInfo,
 };
+use mdma_client::LibraryBackend;
+use pioneer_export::{
+    build_stick, plan, Day, FsPolicy, KeyNotation, Placed, Probes, StageError, StickOptions,
+    StickPlaylist, StickTrack,
+};
+use storage_primitives::fs::{volume_of, Volume, VolumeId};
+use storage_primitives::{Placement, PlacementFact, PLACEMENT_NAMESPACE};
 
 use crate::args::{DryRun, PlaylistArg};
 use crate::ctx::Ctx;
 use crate::local_complete::complete_playlists;
+use crate::origins::stick_source;
 use crate::rekordbox::{resolve_playlist_hashes, union_hashes, warn_if_node_lacks_tags};
 use crate::stdin::resolve_tracks_or_abort;
 use crate::transfer::{build_http_client, download_to, export_url_from_node, ExportFormat};
@@ -36,6 +42,13 @@ pub(crate) struct StickMount(pub PathBuf);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Arg)]
 #[arg(long = "replace")]
 pub(crate) struct ReplaceStick(pub bool);
+
+/// Write every track again, even those the library remembers on this stick (it keeps a track
+/// whose file is still there with the size it was written with; that is a guess, and this is
+/// the way out of it)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Arg)]
+#[arg(long = "force")]
+pub(crate) struct ForceStick(pub bool);
 
 /// Leave the waveforms flat instead of analysing the audio (faster)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Arg)]
@@ -108,6 +121,7 @@ impl Arg for StickPlaylists {
 pub(crate) struct StickArgs {
     pub(crate) mount: StickMount,
     pub(crate) replace: ReplaceStick,
+    pub(crate) force: ForceStick,
     pub(crate) dry_run: DryRun,
     pub(crate) no_waveforms: NoWaveforms,
     pub(crate) no_artwork: NoArtwork,
@@ -142,6 +156,90 @@ fn fetch_cover(http: &reqwest::blocking::Client, url: &str) -> Result<Option<Vec
         .map_err(|e| e.to_string())
 }
 
+/// The key of the placement on `volume`: one per volume.
+fn placement_key(volume: &VolumeId) -> Result<ServiceKey, String> {
+    ServiceKey::new(PlacementFact::key(volume)).map_err(|e| e.to_string())
+}
+
+/// What the library remembers of the file of a track on `volume`, when its current value of the
+/// volume's key reads as a placement. A fact that does not (another version's, or damaged) is
+/// nothing remembered.
+fn remembered_on(facts: &ServiceFactList, volume: &VolumeId) -> Option<Placement> {
+    let key = placement_key(volume).ok()?;
+    facts
+        .iter()
+        .find(|(fact_key, _)| *fact_key == key)
+        .and_then(|(_, value)| {
+            serde_json::from_value::<PlacementFact>(value.as_json().clone()).ok()
+        })
+        .map(|fact| fact.placement)
+}
+
+/// The fact that records `placed` on `volume`: the placement, and the volume's label for people.
+fn placement_fact(volume: &Volume, placed: &Placed) -> Result<(ServiceKey, OpaqueValue), String> {
+    let fact = PlacementFact {
+        placement: placed.placement.clone(),
+        volume_label: volume.label.clone(),
+    };
+    Ok((
+        placement_key(&volume.id)?,
+        OpaqueValue::from_serialize(&fact).map_err(|e| e.to_string())?,
+    ))
+}
+
+/// The placements the library remembers on `volume`, by track. A library that cannot say (a node
+/// from before the request) is a warning and nothing remembered: every track is written.
+fn remembered_placements(
+    library: &LibraryBackend,
+    hashes: &[ContentHash],
+    volume: &VolumeId,
+) -> HashMap<ContentHash, Placement> {
+    let mut remembered = HashMap::new();
+    for hash in hashes {
+        match library.get_service_facts(hash, PLACEMENT_NAMESPACE, LayerName::default()) {
+            Ok(facts) => {
+                if let Some(placement) = remembered_on(&facts, volume) {
+                    remembered.insert(hash.clone(), placement);
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "warning: cannot ask the library what is on the stick ({e}); \
+                     every track is written"
+                );
+                return HashMap::new();
+            }
+        }
+    }
+    remembered
+}
+
+/// Remember where each track written (or moved) went. Best effort: the stick is written, and a
+/// fact that cannot be is a warning (the next export then writes that track again).
+fn record_placements(library: &LibraryBackend, volume: &Volume, placements: &[Placed]) {
+    let source = stick_source();
+    let mut failed = 0usize;
+    for placed in placements {
+        let written = placement_fact(volume, placed).and_then(|(key, value)| {
+            library
+                .write_service_fact_as(&placed.hash, &key, value, &source)
+                .map_err(|e| e.to_string())
+        });
+        if let Err(e) = written {
+            if failed == 0 {
+                eprintln!("warning: cannot remember where a track went: {e}");
+            }
+            failed += 1;
+        }
+    }
+    if failed > 0 {
+        eprintln!(
+            "warning: {failed} of {} placement(s) not remembered; a later export writes those tracks again",
+            placements.len()
+        );
+    }
+}
+
 fn today() -> Day {
     let now = chrono::Local::now();
     Day {
@@ -166,7 +264,12 @@ fn today() -> Day {
 /// notation used. Each track's cover is fetched from the node and put on the stick as a 240 by
 /// 240 JPEG (centre-cropped); a track without a cover, or with one that cannot be used, has no
 /// artwork and the summary counts both. --no-artwork skips the covers. A track with a BPM but no
-/// beat grid shows its BPM on the players.
+/// beat grid shows its BPM on the players. A track already on the stick (the library remembers
+/// where it put it, by the stick's volume serial) is kept when its file has the size it was
+/// written with and is not modified since, judged from metadata alone, and is not downloaded,
+/// converted or written again; --force writes every track. A stick is told apart by its volume
+/// serial (on macOS the volume UUID, which is not the same text), so the same stick used from
+/// another kind of computer is another stick to the library and is written once in full.
 ///
 /// A stick that already holds an export is only replaced with --replace, and only its PIONEER/
 /// and Contents/ folders are touched (a Contents/ that is no export is never deleted); the
@@ -174,18 +277,30 @@ fn today() -> Day {
 /// downloaded and the export has been built. Use --dry-run to check the stick and the space
 /// needed, and see what would happen, without writing.
 ///
+/// A track already on the stick is not downloaded, converted or written again: the library
+/// remembers where each exported track went on a stick (told apart by its volume serial, not its
+/// label) and what it was made with, and an export keeps the file when it is still there with the
+/// size it was written with and has not been modified since. That is judged from the file's
+/// metadata alone, never by reading it, so it is a guess: --force writes every track again
+/// (and remembers them afresh) if you do not trust it. A stick exported before this was
+/// remembered writes everything once. The summary, and --dry-run, count the tracks kept and the
+/// ones written. The files of tracks no longer in the export are removed with the old
+/// PIONEER/ and Contents/.
+///
 /// # Examples
 ///
 /// ```sh
 /// mdma cdj stick friday-set --to /run/media/me/CDJ --dry-run
 /// mdma cdj stick friday-set warmup --to /run/media/me/CDJ
 /// mdma cdj stick friday-set --to /run/media/me/CDJ --replace
+/// mdma cdj stick friday-set --to /run/media/me/CDJ --replace --force
 /// ```
 #[hicli::command]
 pub(crate) fn stick(args: StickArgs, ctx: &Ctx) -> Result<()> {
     let StickArgs {
         mount: StickMount(mount),
         replace: ReplaceStick(replace),
+        force: ForceStick(force),
         dry_run: DryRun(dry_run),
         no_waveforms: NoWaveforms(no_waveforms),
         no_artwork: NoArtwork(no_artwork),
@@ -211,6 +326,29 @@ pub(crate) fn stick(args: StickArgs, ctx: &Ctx) -> Result<()> {
         let http = build_http_client(&node, node_ip)?;
         Some((node, http))
     };
+    // Which stick this is, told from its own serial (two sticks may share a label), and what the
+    // library remembers of earlier exports to it. Without a serial nothing is kept or remembered.
+    let volume = match volume_of(&mount) {
+        Ok(Some(volume)) => Some(volume),
+        Ok(None) => {
+            eprintln!(
+                "warning: cannot tell which stick {} is (it has no volume serial the system gives); nothing is kept from an earlier export and nothing is remembered",
+                mount.display()
+            );
+            None
+        }
+        Err(e) => {
+            eprintln!(
+                "warning: cannot read the volume of {}: {e}",
+                mount.display()
+            );
+            None
+        }
+    };
+    let remembered = volume.as_ref().map_or_else(HashMap::new, |volume| {
+        let hashes: Vec<ContentHash> = tracks.iter().map(|t| t.content_hash.clone()).collect();
+        remembered_placements(&library, &hashes, &volume.id)
+    });
     let mut by_hash: HashMap<ContentHash, StickTrack> = HashMap::with_capacity(tracks.len());
     for info in tracks {
         // The cover, unless asked not to or nothing is downloaded. A cover that cannot be
@@ -228,10 +366,12 @@ pub(crate) fn stick(args: StickArgs, ctx: &Ctx) -> Result<()> {
             _ => None,
         };
         let hash = info.content_hash.clone();
+        let placed = remembered.get(&hash).cloned();
         by_hash.insert(
             hash,
             StickTrack {
                 cover,
+                placed,
                 ..StickTrack::tagged(info)
             },
         );
@@ -267,12 +407,15 @@ pub(crate) fn stick(args: StickArgs, ctx: &Ctx) -> Result<()> {
         waveforms: !no_waveforms,
         artwork: !no_artwork,
         key_notation: key_notation.notation(),
+        force,
     };
     // The preflight first, and what it found shown before anything is downloaded.
     let planned = plan(&selection, &mount, &options)?;
     for warning in planned.warnings() {
         eprintln!("warning: {warning}");
     }
+    // What stays on the stick is not downloaded.
+    let total = total.saturating_sub(planned.report().reused);
 
     let done = Cell::new(0usize);
     let stage = |track: &StickTrack, path: &std::path::Path| -> Result<(), StageError> {
@@ -280,7 +423,13 @@ pub(crate) fn stick(args: StickArgs, ctx: &Ctx) -> Result<()> {
             return Err(StageError("no node to download from".into()));
         };
         done.set(done.get() + 1);
-        eprint!("[{}/{total}] {} ... ", done.get(), track.display_name());
+        // A kept file that could not be read is downloaded after all: the count follows.
+        eprint!(
+            "[{}/{}] {} ... ",
+            done.get(),
+            total.max(done.get()),
+            track.display_name()
+        );
         let url = export_url_from_node(
             node,
             track.hash().as_str(),
@@ -300,6 +449,9 @@ pub(crate) fn stick(args: StickArgs, ctx: &Ctx) -> Result<()> {
 
     let report = build_stick(planned, stage)?;
     eprintln!();
+    if let Some(volume) = &volume {
+        record_placements(&library, volume, &report.placements);
+    }
     for skipped in &report.skipped {
         eprintln!("skipped {}: {}", skipped.name, skipped.reason);
     }
@@ -344,6 +496,89 @@ mod tests {
 
         let bare = run_arg::<StickArgs>(&["set-1", "--to", "/mnt/cdj", "--no-artwork"]).unwrap();
         assert!(bare.no_artwork.0);
+    }
+
+    #[test]
+    fn force_is_a_flag_that_is_off_by_default() {
+        let plain = run_arg::<StickArgs>(&["set-1", "--to", "/mnt/cdj"]).unwrap();
+        assert!(!plain.force.0);
+        let forced = run_arg::<StickArgs>(&["set-1", "--to", "/mnt/cdj", "--force"]).unwrap();
+        assert!(forced.force.0);
+        assert_eq!(
+            parses(&[
+                "cdj",
+                "stick",
+                "set",
+                "--to",
+                "/mnt/cdj",
+                "--replace",
+                "--force"
+            ]),
+            ["cdj", "stick"]
+        );
+    }
+
+    #[test]
+    fn the_help_explains_that_force_is_the_way_out_of_a_guess() {
+        let text = help(&["cdj", "stick", "--help"]);
+        for want in [
+            "--force",
+            "metadata alone",
+            "a guess",
+            "way out of it",
+            "volume serial",
+            "volume UUID",
+        ] {
+            assert!(text.contains(want), "{want}: {text}");
+        }
+    }
+
+    fn volume(id: &str, label: Option<&str>) -> Volume {
+        Volume {
+            id: VolumeId::new(id).unwrap(),
+            label: label.map(String::from),
+        }
+    }
+
+    fn placed(path: &str) -> Placed {
+        Placed {
+            hash: ContentHash::new("abcd1234"),
+            placement: Placement {
+                path: path.into(),
+                size: 12,
+                written_at: 1_800_000_000,
+                settings: "aiff-44100-16/v1/[]".into(),
+            },
+        }
+    }
+
+    #[test]
+    fn a_placement_is_a_media_fact_per_volume_that_reads_back_for_that_volume_only() {
+        let (stick, other) = (
+            volume("0123-4567", Some("MDMA_TEST")),
+            volume("89ab-cdef", None),
+        );
+        let (key, value) = placement_fact(&stick, &placed("Contents/a.aiff")).unwrap();
+        assert_eq!(key.as_str(), "media.placed-0123-4567");
+        assert_eq!(value.as_json()["volume_label"], "MDMA_TEST");
+        let facts: ServiceFactList = vec![(key, value)];
+
+        let got = remembered_on(&facts, &stick.id).unwrap();
+        assert_eq!(got, placed("Contents/a.aiff").placement);
+        // Another stick with the same label is another volume.
+        assert_eq!(remembered_on(&facts, &other.id), None);
+    }
+
+    #[test]
+    fn a_damaged_fact_is_nothing_remembered() {
+        let stick = volume("0123-4567", None);
+        let key = placement_key(&stick.id).unwrap();
+        let damaged: ServiceFactList = vec![(
+            key,
+            OpaqueValue::new(serde_json::json!({"path": 3})).unwrap(),
+        )];
+        assert_eq!(remembered_on(&damaged, &stick.id), None);
+        assert_eq!(remembered_on(&Vec::new(), &stick.id), None);
     }
 
     #[test]

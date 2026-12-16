@@ -25,7 +25,10 @@ use std::fmt;
 pub mod duration;
 #[cfg(unix)]
 pub mod fs;
+mod placement;
 mod speed;
+
+pub use placement::{Placement, PlacementFact, PLACEMENT_NAMESPACE};
 
 pub use speed::{bytes_progress_text, rate_text};
 

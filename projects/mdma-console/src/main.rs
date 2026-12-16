@@ -1431,15 +1431,13 @@ async fn export_track(
     // only `original` has no description, and it never transcodes
     let source_audio = source.map(|s| s.audio).unwrap_or_default();
 
-    let metadata = audio_transcoder::ExportMetadata {
-        title: track.title.clone(),
-        artist: track.artist.clone(),
-        album: track.album.clone(),
-        bpm: track.bpm.map(|b| b.as_f32() as f64),
-        // Short form (`Abm`, `C`): fits the ID3v2 TKEY frame's three characters.
-        key: track.key.map(|k| k.to_short_flat()),
-        ..audio_transcoder::ExportMetadata::default()
-    };
+    let metadata = audio_transcoder::ExportMetadata::of_tags(
+        track.title.as_deref(),
+        track.artist.as_deref(),
+        track.album.as_deref(),
+        track.bpm,
+        track.key,
+    );
 
     let transcode_result = tokio::task::spawn_blocking(move || {
         let ext_suffix = transcode_format.suffix();

@@ -60,6 +60,7 @@ impl TestStick {
                     genre: None,
                     label: None,
                     cover: None,
+                    placed: None,
                 }
             })
             .collect();
@@ -89,6 +90,7 @@ impl TestStick {
             waveforms: false,
             artwork: false,
             key_notation: Default::default(),
+            force: false,
         };
         let planned = export::plan(&playlists, &root, &options).unwrap();
         export::build_stick(planned, |track, path| {
