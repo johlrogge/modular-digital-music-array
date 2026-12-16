@@ -22,6 +22,15 @@ pub enum DecoderError {
     Decode(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+    /// The container does not say the sample rate; none is invented (ADR-036 §7).
+    #[error("the stream does not declare a sample rate")]
+    MissingSampleRate,
+}
+
+/// The declared sample rate, or [`DecoderError::MissingSampleRate`]: a rate is never guessed.
+fn declared_sample_rate(rate: Option<u32>) -> Result<u32, DecoderError> {
+    rate.filter(|hz| *hz > 0)
+        .ok_or(DecoderError::MissingSampleRate)
 }
 
 pub trait Source: Send + Sync {
@@ -316,7 +325,7 @@ fn init_symphonia(path: &Path) -> SymphoniaResult {
             .ok_or_else(|| DecoderError::Decode("No default track found".into()))?;
 
         let audio_channels = track.codec_params.channels.map(|c| c.count()).unwrap_or(2) as u16;
-        let sample_rate = track.codec_params.sample_rate.unwrap_or(44100);
+        let sample_rate = declared_sample_rate(track.codec_params.sample_rate)?;
 
         // Compute total duration in milliseconds from n_frames and sample_rate.
         // n_frames is the number of audio frames (one frame = one sample per channel).
@@ -464,6 +473,19 @@ mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
     use std::path::PathBuf;
+
+    #[test]
+    fn an_undeclared_sample_rate_is_an_error_not_44100() {
+        assert!(matches!(
+            declared_sample_rate(None),
+            Err(DecoderError::MissingSampleRate)
+        ));
+        assert!(matches!(
+            declared_sample_rate(Some(0)),
+            Err(DecoderError::MissingSampleRate)
+        ));
+        assert_eq!(declared_sample_rate(Some(48_000)).unwrap(), 48_000);
+    }
 
     fn file_path(name: &str) -> PathBuf {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
