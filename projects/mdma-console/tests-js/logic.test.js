@@ -1,5 +1,5 @@
 // Run with `just console-js-test`. Kept out of static/, which is all served.
-import { markTarget, appendOps, editOutcome, insertedCount, addedAndSkipped, speakerRows, muteButton, outputWarning, metaLine, bandcampSummary, bandcampLine, uploadRows, ingestSummary, inboxFiles, isConverting, fileNote, canActOn, ingestedOne, doneRows, packageRows, packageBadge, consoleChanged, pluginRows, updatesSummary, updateProgress, UPDATE_JOB, installJob, jobName, jobBusy, pendingFor, shown, ownedLogEvent } from "../static/js/logic.js";
+import { markTarget, stepKeyDir,appendOps, editOutcome, insertedCount, addedAndSkipped, speakerRows, muteButton, outputWarning, metaLine, bandcampSummary, bandcampLine, uploadRows, ingestSummary, inboxFiles, isConverting, fileNote, canActOn, ingestedOne, doneRows, packageRows, packageBadge, consoleChanged, pluginRows, updatesSummary, updateProgress, UPDATE_JOB, installJob, jobName, jobBusy, pendingFor, shown, ownedLogEvent } from "../static/js/logic.js";
 import { trackComparator, sortTracks, albumOrder, groupAlbums, groupArtists, visiblePlaylists, removeAt, moveToNext, reorder, filterGroups, isNarrowedBy, rangeOn, RANGES, bpmParam, bpmChip, BPM_PRESETS, migrateBpmRange,playlistRows, unavailableReason, albumCovers, outputDown, isIdle, trackTitle, markLabel, fnv, initials, placeholderTrack, coverOf, coverUrlOf, artKey } from "../static/js/logic.js";
 
 import { fill } from "../static/js/core.js";
@@ -357,6 +357,14 @@ Deno.test("phrase steps move between phrase starts the same way", () => {
   eq(markTarget(phrases, 32100 + 100, -1), 100);
   eq(markTarget(phrases, 50, -1), 0);
   eq(markTarget([], 50, 1), null);
+});
+
+Deno.test("comma and period cycle the beat step; brackets no longer do", () => {
+  eq(stepKeyDir(","), -1);
+  eq(stepKeyDir("."), 1);
+  eq(stepKeyDir("["), null);
+  eq(stepKeyDir("]"), null);
+  eq(stepKeyDir("a"), null);
 });
 
 Deno.test("an edit that wrote has a previous and nothing skipped", () => {
