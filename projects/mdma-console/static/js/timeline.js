@@ -8,10 +8,10 @@
 // Step size n (1, 4, 8, 16 or 32 beats, default 8) is a per-device preference, kept in localStorage
 // like the theme. While previewing and no text field has the focus: Left / Right step n beats,
 // Shift+Left / Shift+Right go to the previous / next bar start and PageUp / PageDown to the previous /
-// next phrase start (both logic.js markTarget; Up / Down are row navigation), [ and ] cycle n, 1..8 jump to hot cue n (hot cues count from the pad: pad 1 is index 0).
+// next phrase start (both logic.js markTarget; Up / Down are row navigation), , and . cycle n, 1..8 jump to hot cue n (hot cues count from the pad: pad 1 is index 0).
 import { $, $$, actions, api, enc, h, on, plural, store, toast, typing } from "./core.js";
 import { fmt } from "./format.js";
-import { markTarget } from "./logic.js";
+import { markTarget, stepKeyDir } from "./logic.js";
 import { onProgress, position, seekAt, transport } from "./player.js";
 
 const STEPS = [1, 4, 8, 16, 32];
@@ -193,9 +193,9 @@ export function init() {
         const to = markTarget(marks, position().pos, dir);
         if (to !== null) seekMs(tl._hash, to);
       } else beats(tl._hash, dir);
-    } else if (e.key === "[" || e.key === "]") {
+    } else if (stepKeyDir(e.key) !== null) {
       e.preventDefault();
-      if (!e.repeat) cycle(e.key === "[" ? -1 : 1);
+      if (!e.repeat) cycle(stepKeyDir(e.key));
     } else if (/^[1-8]$/.test(e.key)) {
       e.preventDefault();
       if (e.repeat) return;
