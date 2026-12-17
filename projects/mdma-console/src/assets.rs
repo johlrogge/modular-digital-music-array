@@ -113,6 +113,11 @@ const ASSETS: &[Asset] = &[
         body: include_str!("../static/js/trackListLogic.js"),
     },
     Asset {
+        path: "js/waveformLogic.js",
+        content_type: JS,
+        body: include_str!("../static/js/waveformLogic.js"),
+    },
+    Asset {
         path: "js/narrow.js",
         content_type: JS,
         body: include_str!("../static/js/narrow.js"),
@@ -407,7 +412,8 @@ mod tests {
     // Raised 192 to 195 KiB (measured 198928 B) for the keep toggles, preselection and "Merge this
     // page" on that page (ADR-013 amendment 2026-12-15: paging, per-group results, the run summary,
     // no overlapping actions during a run, accessible toggles).
-    const JS_BUDGET_GZ: usize = 195 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
+    // 200 KiB: overview waveform logic (beat grid editor 1d-2, ADR-067 §10); measured 202143 B.
+    const JS_BUDGET_GZ: usize = 200 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
 
     fn header_of(res: &Response, name: header::HeaderName) -> &str {
         res.headers()
