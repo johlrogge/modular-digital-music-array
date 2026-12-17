@@ -86,6 +86,7 @@ members = [
     "components/usb_view",
     "components/wav_parts",
     "components/waveform",
+    "components/waveform_profile",
     "components/wifi_config",
     "bases/bdd-runner",
     "bases/bevy-app",
@@ -206,6 +207,7 @@ usb-protocol = { path = "components/usb_protocol" }
 usb-view = { path = "components/usb_view" }
 wav-parts = { path = "components/wav_parts" }
 waveform = { path = "components/waveform" }
+waveform-profile = { path = "components/waveform_profile" }
 wifi-config = { path = "components/wifi_config" }
 askama = "0.12"
 assert_matches = "1.5"
