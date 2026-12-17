@@ -1852,6 +1852,7 @@ impl TrackInfo {
             isrc: None,
             full_genre: None,
             marks: Vec::new(),
+            audio_hash: None,
         }
     }
 
@@ -1949,6 +1950,10 @@ pub struct TrackInfo {
     /// predate it (ADR-016 amendment 2026-11-17), which reads as unmarked.
     #[serde(default)]
     pub marks: Vec<Mark>,
+    /// The `AudioHash` fact (the latest live one): the key of the track's spectrum file
+    /// (ADR-054 §2). Absent on the wire when there is none, and from nodes that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_hash: Option<AudioHash>,
 }
 
 /// Service status information.

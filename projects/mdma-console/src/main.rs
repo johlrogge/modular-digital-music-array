@@ -28,8 +28,10 @@ mod api;
 mod assets;
 mod csp;
 mod extensions;
+mod immutable;
 mod packages;
 mod play_now;
+mod spectra;
 #[cfg(test)]
 mod test_support;
 mod types;
@@ -107,6 +109,8 @@ struct AppState {
     uploads: Arc<api::inbox_files::InFlight>,
     /// The most bytes one uploaded file may have (a field so a test can lower it)
     upload_max_bytes: u64,
+    /// The spectra read lately, decoded (ADR-054 §4.6)
+    spectra: spectra::Cache,
 }
 
 impl AppState {
@@ -130,6 +134,7 @@ impl AppState {
             extensions: extensions::Registry::new(extensions_dir),
             uploads: Arc::default(),
             upload_max_bytes: inbox_utils::UPLOAD_MAX_BYTES,
+            spectra: spectra::Cache::default(),
         }
     }
 
@@ -1183,6 +1188,15 @@ fn app(state: Arc<AppState>) -> Router {
         // Cover art
         .route("/cover/:hash", get(cover_art))
         .route("/covers/:hash", get(cover_by_hash))
+        // Spectra (ADR-054 §4.6)
+        .route(
+            &format!("{}/:hex/meta", spectra::BASE),
+            get(spectra::spectrum_meta),
+        )
+        .route(
+            &format!("{}/:hex/:level/:tile", spectra::BASE),
+            get(spectra::spectrum_tile),
+        )
         // Export
         .route("/export/:hash", get(export_track))
         // Admin routes
@@ -1778,12 +1792,9 @@ async fn cover_art(
     }
 }
 
-/// How long a cover by hash may be cached: for good. The name is the hash of the bytes, so
-/// the same URL is always the same image.
-const COVER_BY_HASH_CACHE: &str = "public, max-age=31536000, immutable";
-
 /// `GET /covers/:hash`: the image in the cover store (ADR-042) whose bytes have this SHA-256,
-/// given as its 64 lowercase hex digits. The type is the one the store's file is of
+/// given as its 64 lowercase hex digits. The name is the hash of the bytes, so the same URL is
+/// always the same image (immutable cache). The type is the one the store's file is of
 /// (`CoverKind::media_type`), not a guess from a name. Images are never gzipped (the
 /// default predicate leaves them out).
 async fn cover_by_hash(State(state): State<Arc<AppState>>, Path(hex): Path<String>) -> Response {
@@ -1806,15 +1817,11 @@ async fn cover_by_hash(State(state): State<Arc<AppState>>, Path(hex): Path<Strin
         tokio::fs::File::from_std(file),
         64 * 1024,
     ));
-    let mut res = body.into_response();
+    let mut res = immutable::immutable(body.into_response());
     let headers = res.headers_mut();
     headers.insert(
         header::CONTENT_TYPE,
         axum::http::HeaderValue::from_static(kind.media_type()),
-    );
-    headers.insert(
-        header::CACHE_CONTROL,
-        axum::http::HeaderValue::from_static(COVER_BY_HASH_CACHE),
     );
     if let Some(len) = len {
         headers.insert(header::CONTENT_LENGTH, len.into());

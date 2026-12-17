@@ -13,7 +13,7 @@
 use music_primitives::AudioHash;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use waveform::spectrum::{DecodeError, EncodeError, Spectrum, SpectrumInfo, HEADER_BYTES, VERSION};
@@ -57,6 +57,18 @@ pub enum StoreError {
     #[error(transparent)]
     Encode(#[from] EncodeError),
 }
+
+/// Which file a check looked at: equal stamps mean the same file, unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+/// An opened file, the bytes of its header read, what they say and which file it is.
+type Inspected = (File, Vec<u8>, SpectrumInfo, FileStamp);
 
 /// A spectrum file in the store, as the directory lists it (its content is not checked: see
 /// [`SpectrumStore::check`]).
@@ -133,7 +145,7 @@ impl SpectrumStore {
     /// version-1 file of the length its header says is returned; the entries of anything else
     /// are not read.
     pub fn open(&self, hash: &AudioHash) -> Result<Lookup<Spectrum>, StoreError> {
-        let (mut file, mut bytes, _info) = match self.inspect(hash)? {
+        let (mut file, mut bytes, _info, _stamp) = match self.inspect(hash)? {
             Lookup::Found(found) => found,
             Lookup::Absent(absence) => return Ok(Lookup::Absent(absence)),
         };
@@ -149,8 +161,22 @@ impl SpectrumStore {
     /// Whether a valid spectrum is held under `hash`, from its header and its length alone: the
     /// entries are not read.
     pub fn check(&self, hash: &AudioHash) -> Result<Lookup<SpectrumInfo>, StoreError> {
+        Ok(match self.check_stamped(hash)? {
+            Lookup::Found((info, _)) => Lookup::Found(info),
+            Lookup::Absent(absence) => Lookup::Absent(absence),
+        })
+    }
+
+    /// [`check`](Self::check), with the [`FileStamp`] of the file that was checked: whoever
+    /// keeps something decoded from the file compares stamps to know it is still that file.
+    /// Files are replaced by rename, so a replacement has another inode even when it has the
+    /// same length.
+    pub fn check_stamped(
+        &self,
+        hash: &AudioHash,
+    ) -> Result<Lookup<(SpectrumInfo, FileStamp)>, StoreError> {
         Ok(match self.inspect(hash)? {
-            Lookup::Found((_, _, info)) => Lookup::Found(info),
+            Lookup::Found((_, _, info, stamp)) => Lookup::Found((info, stamp)),
             Lookup::Absent(absence) => Lookup::Absent(absence),
         })
     }
@@ -221,10 +247,7 @@ impl SpectrumStore {
     /// file on the opened handle (so nothing swapped in between can make it serve another
     /// file), with the bytes of its header read and what they say checked against its length.
     /// The open does not block, so a FIFO at the place is refused rather than waited on.
-    fn inspect(
-        &self,
-        hash: &AudioHash,
-    ) -> Result<Lookup<(File, Vec<u8>, SpectrumInfo)>, StoreError> {
+    fn inspect(&self, hash: &AudioHash) -> Result<Lookup<Inspected>, StoreError> {
         let path = self.path(hash);
         let file = match OpenOptions::new()
             .read(true)
@@ -250,8 +273,14 @@ impl SpectrumStore {
             .take(HEADER_BYTES as u64)
             .read_to_end(&mut head)
             .map_err(io_error(&path))?;
+        let stamp = FileStamp {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        };
         Ok(match SpectrumInfo::from_file_head(&head, meta.len()) {
-            Ok(info) => Lookup::Found((file, head, info)),
+            Ok(info) => Lookup::Found((file, head, info, stamp)),
             Err(why) => Lookup::Absent(Absence::Invalid(why)),
         })
     }
@@ -303,6 +332,53 @@ mod tests {
     fn store() -> (SpectrumStore, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         (SpectrumStore::under_music(dir.path()), dir)
+    }
+
+    #[test]
+    fn found_gives_the_value_of_a_hit_and_nothing_for_an_absence() {
+        let (store, _dir) = store();
+        let h = hash(4);
+        assert_eq!(store.open(&h).unwrap().found(), None);
+        store.put(&h, &tone()).unwrap();
+        assert_eq!(store.open(&h).unwrap().found(), Some(tone()));
+        assert_eq!(
+            store.check(&h).unwrap().found().map(|i| i.entries),
+            Some(30)
+        );
+        assert_eq!(Lookup::<u8>::Absent(Absence::NotAFile).found(), None);
+    }
+
+    #[test]
+    fn a_stamp_is_the_same_until_the_file_is_replaced_even_by_one_of_the_same_length() {
+        let (store, _dir) = store();
+        let h = hash(5);
+        let tone_of = |amplitude: f32| {
+            let samples: Vec<f32> = (0..8_820)
+                .map(|i| (i as f32 * 0.05).sin() * amplitude)
+                .collect();
+            spectrum(
+                &samples,
+                Channels::new(1).unwrap(),
+                SampleRate::new(44_100).unwrap(),
+            )
+        };
+        let (quiet, loud) = (tone_of(0.1), tone_of(0.9));
+        assert_eq!(quiet.len(), loud.len());
+        assert_ne!(quiet, loud);
+
+        let stamp = |store: &SpectrumStore| match store.check_stamped(&h).unwrap() {
+            Lookup::Found((_, stamp)) => stamp,
+            Lookup::Absent(absence) => panic!("{absence:?}"),
+        };
+        store.put(&h, &quiet).unwrap();
+        let first = stamp(&store);
+        assert_eq!(stamp(&store), first, "unchanged");
+        store.put(&h, &loud).unwrap();
+        assert_ne!(
+            stamp(&store),
+            first,
+            "replaced by a file of the same length"
+        );
     }
 
     #[test]
@@ -502,6 +578,10 @@ mod tests {
             assert_eq!(path, file);
             assert_eq!(source.kind(), io::ErrorKind::PermissionDenied);
         }
+        let Err(e) = store.open(&h) else {
+            panic!("expected an Io error");
+        };
+        assert!(e.to_string().starts_with(&file.display().to_string()));
     }
 
     #[test]
