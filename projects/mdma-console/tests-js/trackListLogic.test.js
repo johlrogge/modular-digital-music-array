@@ -42,7 +42,8 @@ Deno.test("presets: the columns of each list", () => {
   eq(ids(columnsFor("marked")), ids(columnsFor("library")));
   eq(ids(columnsFor("wb-lib")), ["art", "title", "album", "bpm", "key", "energy", "duration", "actions"]);
   eq(ids(columnsFor("nonsense")), ids(columnsFor("library")));
-  eq(Object.keys(PRESETS).sort(), ["album", "artist", "library", "marked", "playlist", "queue", "wb-lib", "wb-pl"]);
+  eq(ids(columnsFor("history")), ids(columnsFor("queue"))); // Recently played has Up next's columns
+  eq(Object.keys(PRESETS).sort(), ["album", "artist", "history", "library", "marked", "playlist", "queue", "wb-lib", "wb-pl"]);
 });
 
 Deno.test("every column has what the grid and header need", () => {

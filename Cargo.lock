@@ -5851,6 +5851,7 @@ dependencies = [
 name = "library-ipc-protocol"
 version = "0.13.0"
 dependencies = [
+ "chrono",
  "library-search",
  "music-facts",
  "music-primitives",

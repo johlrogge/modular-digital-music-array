@@ -6,8 +6,9 @@
 // be queued twice). Nothing here touches playback.
 import { moveToNext, removeAt, reorder, isIdle, trackTitle, coverUrlOf, placeholderTrack } from "./logic.js";
 import { art } from "./art.js";
-import { $$, actions, confirmDlg, h, icon, on, onView, plural, route, store } from "./core.js";
+import { $$, actions, api, confirmDlg, h, icon, on, onView, plural, route, store } from "./core.js";
 import { trackList } from "./trackList.js";
+import { historyLoader, historyRows, playedText, startedAPlay } from "./historyLogic.js";
 import { reorderAllowed } from "./trackListLogic.js";
 import { narrowedView, matchSet, clearNarrowing } from "./narrow.js";
 
@@ -125,6 +126,57 @@ function renderRows(box, opts = {}) {
   if (focusAt !== null) box.querySelector('li[data-at="' + focusAt + '"] .trow')?.focus({ preventScroll: true });
 }
 
+/* ------------------------------------------------------------ recently played */
+
+/**
+ * The Recently played section below Up next (ADR-017 §2.10): what the node's library lists as played,
+ * newest first, 50 at a time. The rows are ordinary track rows (the same menu), each saying when it was
+ * played. It starts over when the playing track changes (a new play is the newest entry).
+ * Returns { el, reload(), draw(), dispose() }.
+ */
+function historySection() {
+  const el = h("section", { class: "qhistory" });
+  let list = null;
+  let gone = false;
+  const loader = historyLoader(
+    (path) => api(path),
+    () => draw(),
+  );
+  function draw() {
+    if (gone) return;
+    const s = loader.state();
+    if (list) list.destroy();
+    list = null;
+    el.innerHTML = "";
+    el.appendChild(h("div", { class: "q-label", text: "Recently played" }));
+    if (s.loaded && !s.rows.length) el.appendChild(h("div", { class: "empty", html: "<b>Nothing played yet</b>Tracks you play show up here." }));
+    if (s.rows.length) {
+      list = trackList(el, historyRows(s.rows, store.tracks), {
+        listId: "history",
+        sub: "artist",
+        markCurrent: false,
+        end: (t) => [h("span", { class: "sub played-at", text: playedText(t) })],
+      });
+    }
+    if (s.error) el.appendChild(h("div", { class: "empty", role: "status" }, [h("b", { text: "Could not read the history" }), s.error]));
+    // Retry runs what failed (the first page, a start over, or More); else More continues the list.
+    if (s.failed) {
+      el.appendChild(h("button", { class: "btn ghost more-history", disabled: s.busy, onclick: () => loader.retry() }, [s.busy ? "Loading…" : "Retry"]));
+    } else if (s.more) {
+      el.appendChild(h("button", { class: "btn ghost more-history", disabled: s.busy, onclick: () => loader.more() }, [s.busy ? "Loading…" : "More"]));
+    }
+  }
+  return {
+    el,
+    reload: () => loader.reload(),
+    draw,
+    dispose: () => {
+      gone = true;
+      if (list) list.destroy();
+    },
+  };
+}
+
 /* ------------------------------------------------------------ clear + badges */
 
 function clearQueue() {
@@ -190,12 +242,28 @@ export function init() {
       });
       root.appendChild(view.el);
       root.appendChild(box);
+      const history = historySection();
+      root.appendChild(history.el);
+      history.reload();
       view.refresh({ bar: true });
       // Queue, player and catalogue changes keep the bar (and its typing) as it is.
       onView("queue", () => view.refresh());
-      onView("player", () => view.refresh());
-      onView("tracks", () => view.refresh());
-      return view.dispose;
+      let before = { ...store.player };
+      onView("player", () => {
+        view.refresh();
+        // A play that started is a new entry at the top of Recently played (a preview is none).
+        const after = { ...store.player };
+        if (startedAPlay(before, after)) history.reload();
+        before = after;
+      });
+      onView("tracks", () => {
+        view.refresh();
+        history.draw();
+      });
+      return () => {
+        history.dispose();
+        view.dispose();
+      };
     },
     { nav: "queue" },
   );
