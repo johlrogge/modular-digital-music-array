@@ -5,14 +5,16 @@
 //!
 //! - The entries are the envelope's windows and count ([`crate::window_start`],
 //!   [`crate::entry_count`]).
-//! - `peak` is the largest `|x|` over every sample of every channel of the window, as
-//!   `round(clamp(peak, 0, 1) * 255)`. (The envelope's peak is of the mono mean; this is not.)
-//! - Each band is the energy (mean of `y^2` over every sample of every channel) of that
-//!   channel filtered by the band's filter, as an [`EnergyCode`]. Channels are filtered on
-//!   their own, not mixed.
+//! - The spectrum describes the mid: each frame is first averaged over its channels, (L+R)/2,
+//!   as the envelope does (the same function), like CDJs and rekordbox. Stereo is not stored, and
+//!   antiphase channels cancel.
+//! - `peak` is the largest `|mid|` of the window, as `round(clamp(peak, 0, 1) * 255)`: the
+//!   envelope's peak.
+//! - Each band is the energy (mean of `y^2` over the frames of the window) of the mid filtered
+//!   by the band's filter, as an [`EnergyCode`].
 //! - Each band's plane is shifted earlier by [`Band::shift_entries`] to undo the filter's group
 //!   delay; the filters are run past the end of the track so the last entries are complete.
-//! - Samples that are not finite are taken as silence.
+//! - A frame whose mid is not finite (a sample that is not) is silence (`mid` returns 0.0).
 
 mod bands;
 mod bank;
@@ -29,7 +31,7 @@ pub use format::{
     ENTRY_BYTES, HEADER_BYTES, MAX_LEVEL, TILE_ENTRIES, VERSION,
 };
 
-use crate::{entry_count, window_start, Channels, Interleaved, SampleRate, WindowClock};
+use crate::{entry_count, mid, window_start, Channels, Interleaved, SampleRate, WindowClock};
 use bank::Bank;
 
 /// The bank that makes version 1 files.
@@ -52,13 +54,11 @@ pub struct SpectrumBuilder {
     input: Interleaved,
     rate: SampleRate,
     bank: Bank,
-    /// Silence of one frame, for running the filters past the end.
-    silence: Vec<f32>,
     /// Frames fed so far (real ones).
     frames: u64,
     /// Frames fed to the bank, real or silent: the position the windows are cut at.
     fed: u64,
-    /// The largest `|sample|` of the open window.
+    /// The largest `|mid|` of the open window.
     open_peak: f32,
     clock: WindowClock,
     /// The finished entries: a window's peak when it closes, and each band's code once the
@@ -80,8 +80,7 @@ impl SpectrumBuilder {
         Self {
             input: Interleaved::new(channels),
             rate,
-            bank: Bank::new(kind, channels, rate),
-            silence: vec![0.0; channels.get()],
+            bank: Bank::new(kind, rate),
             frames: 0,
             fed: 0,
             open_peak: 0.0,
@@ -106,17 +105,16 @@ impl SpectrumBuilder {
 
     fn real_frame(&mut self, frame: &[f32]) {
         self.cut_windows();
-        for sample in frame.iter().filter(|s| s.is_finite()) {
-            self.open_peak = self.open_peak.max(sample.abs());
-        }
-        self.bank.push_frame(frame);
+        let mid = mid(frame);
+        self.open_peak = self.open_peak.max(mid.abs());
+        self.bank.push_frame(mid);
         self.frames += 1;
         self.fed += 1;
     }
 
     fn silent_frame(&mut self) {
         self.cut_windows();
-        self.bank.push_frame(&self.silence);
+        self.bank.push_frame(0.0);
         self.fed += 1;
     }
 

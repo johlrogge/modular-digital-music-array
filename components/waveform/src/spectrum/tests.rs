@@ -164,22 +164,45 @@ fn the_multirate_bank_matches_the_plain_bank_on_pink_noise() {
 }
 
 #[test]
-fn channels_are_filtered_on_their_own_and_the_energy_is_over_all_of_them() {
+fn the_spectrum_is_of_the_mid_so_one_sided_stereo_is_a_quarter_of_the_energy() {
     let tone = sine(1000.0, 44_100, 2.0, 0.5);
     let on_mono = levels_db(&build(&tone, mono(), 44_100, BankKind::Plain));
     let band = Band::new(15).unwrap().index();
-    // L silent, R the tone: half the energy (-3 dB), not the mono sum's quarter.
+    // L silent, R the tone: the mid is half the tone, a quarter of the energy (-6 dB).
     let one_sided: Vec<f32> = tone.iter().flat_map(|r| [0.0, *r]).collect();
-    let s = levels_db(&build(&one_sided, stereo(), 44_100, BankKind::Plain));
-    assert!((s[band] - (on_mono[band] - 3.01)).abs() < 0.2);
-    // Antiphase channels do not cancel (they would in the envelope's mono sum).
-    let antiphase: Vec<f32> = tone.iter().flat_map(|v| [*v, -*v]).collect();
-    let s = levels_db(&build(&antiphase, stereo(), 44_100, BankKind::Plain));
-    assert!((s[band] - on_mono[band]).abs() < 0.05);
+    for kind in BOTH {
+        let s = levels_db(&build(&one_sided, stereo(), 44_100, kind));
+        assert!((s[band] - (on_mono[band] - 6.02)).abs() < 0.2, "{kind:?}");
+    }
 }
 
 #[test]
-fn the_peak_is_the_largest_sample_of_any_channel_scaled_to_255() {
+fn antiphase_channels_cancel_in_the_mid() {
+    let tone = sine(1000.0, 44_100, 2.0, 0.5);
+    let antiphase: Vec<f32> = tone.iter().flat_map(|v| [*v, -*v]).collect();
+    for kind in BOTH {
+        let s = build(&antiphase, stereo(), 44_100, kind);
+        for i in 0..s.len() {
+            assert!(s.entry(i).unwrap().iter().all(|b| *b == 0), "{kind:?}");
+        }
+    }
+}
+
+#[test]
+fn a_mono_file_and_the_same_audio_in_both_channels_give_the_same_spectrum() {
+    let noise = pink(2.0, 44_100, 11);
+    let doubled: Vec<f32> = noise.iter().flat_map(|v| [*v, *v]).collect();
+    for kind in BOTH {
+        assert_eq!(
+            build(&noise, mono(), 44_100, kind),
+            build(&doubled, stereo(), 44_100, kind),
+            "{kind:?}"
+        );
+    }
+}
+
+#[test]
+fn the_peak_is_the_largest_mid_sample_scaled_to_255() {
     let peaks = |samples: &[f32], channels| {
         let s = build(samples, channels, 44_100, BankKind::Plain);
         (0..s.len()).map(|i| s.peak(i).unwrap()).collect::<Vec<_>>()
@@ -187,9 +210,12 @@ fn the_peak_is_the_largest_sample_of_any_channel_scaled_to_255() {
     assert!(peaks(&vec![0.5; 4410], mono()).iter().all(|p| *p == 128));
     assert!(peaks(&vec![3.0; 4410], mono()).iter().all(|p| *p == 255));
     assert!(peaks(&vec![0.0; 4410], mono()).iter().all(|p| *p == 0));
-    // Antiphase 0.8: the mean is zero but the peak is 0.8 * 255 = 204.
+    // Antiphase 0.8: the mean is zero, so is the peak.
     let antiphase: Vec<f32> = (0..4410).flat_map(|_| [0.8, -0.8]).collect();
-    assert!(peaks(&antiphase, stereo()).iter().all(|p| *p == 204));
+    assert!(peaks(&antiphase, stereo()).iter().all(|p| *p == 0));
+    // 0.8 and 0.4: the mean is 0.6, 0.6 * 255 = 153.
+    let uneven: Vec<f32> = (0..4410).flat_map(|_| [0.8, 0.4]).collect();
+    assert!(peaks(&uneven, stereo()).iter().all(|p| *p == 153));
     // A click lands in the window that starts at or before it. At 44.1 kHz the windows start
     // at 0, 294, 588.
     let mut click = vec![0.0f32; 640];
@@ -226,6 +252,38 @@ fn samples_that_are_not_finite_are_silence_and_do_not_poison_the_filters() {
         // The tone is still there at the end.
         let tail = mean_energy(&s, Band::new(15).unwrap(), 100, 140);
         assert!(db(tail) > -12.0 && db(tail) < -6.0, "{kind:?} {}", db(tail));
+    }
+}
+
+#[test]
+fn a_stereo_frame_with_a_sample_that_is_not_finite_is_silence() {
+    // Not 0.25, the mean of the finite sample and silence.
+    let samples: Vec<f32> = (0..4410)
+        .flat_map(|n| [if n % 2 == 0 { f32::NAN } else { f32::INFINITY }, 0.5])
+        .collect();
+    for kind in BOTH {
+        let s = build(&samples, stereo(), 44_100, kind);
+        for i in 0..s.len() {
+            assert!(s.entry(i).unwrap().iter().all(|b| *b == 0), "{kind:?}");
+        }
+    }
+}
+
+#[test]
+fn the_peak_is_exactly_the_envelopes_peak() {
+    // Uneven stereo: the channels are different noise at different levels.
+    let left = pink(3.0, 44_100, 31);
+    let right = pink(3.0, 44_100, 32);
+    let samples: Vec<f32> = left
+        .iter()
+        .zip(&right)
+        .flat_map(|(l, r)| [*l, r * 0.3])
+        .collect();
+    let s = build(&samples, stereo(), 44_100, BankKind::Multirate);
+    let e = crate::envelope(&samples, stereo(), rate(44_100));
+    assert_eq!(s.len(), e.len());
+    for i in 0..s.len() {
+        assert_eq!(s.peak(i), Some(peak_code(e.peak()[i])), "entry {i}");
     }
 }
 

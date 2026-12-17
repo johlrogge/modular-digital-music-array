@@ -1,11 +1,11 @@
 //! The two filter banks (ADR-054 §1.2): the plain bank, every band at the full rate, which is
 //! the oracle; and the multirate bank, each octave's bands at that octave's decimated rate.
 //!
-//! Both turn frames into, per band, the mean of `y^2` over every sample of every channel in a
-//! window. The caller closes a window when its entry is complete.
+//! Both turn the mid (one sample per frame, the mean of the channels) into, per band, the mean
+//! of `y^2` over the frames of a window. The caller closes a window when its entry is complete.
 
 use crate::filter::{self, Cascade};
-use crate::{Channels, SampleRate};
+use crate::SampleRate;
 
 use super::bands::{Band, Plan, BAND_COUNT};
 
@@ -27,18 +27,18 @@ pub(crate) enum Bank {
 }
 
 impl Bank {
-    pub(crate) fn new(kind: BankKind, channels: Channels, rate: SampleRate) -> Self {
+    pub(crate) fn new(kind: BankKind, rate: SampleRate) -> Self {
         match kind {
-            BankKind::Plain => Self::Plain(PlainBank::new(channels, rate)),
-            BankKind::Multirate => Self::Multirate(MultirateBank::new(channels, rate)),
+            BankKind::Plain => Self::Plain(PlainBank::new(rate)),
+            BankKind::Multirate => Self::Multirate(MultirateBank::new(rate)),
         }
     }
 
-    /// One frame, one sample per channel.
-    pub(crate) fn push_frame(&mut self, frame: &[f32]) {
+    /// One frame: its mid.
+    pub(crate) fn push_frame(&mut self, mid: f32) {
         match self {
-            Self::Plain(bank) => bank.push_frame(frame),
-            Self::Multirate(bank) => bank.push_frame(frame),
+            Self::Plain(bank) => bank.push_frame(mid),
+            Self::Multirate(bank) => bank.push_frame(mid),
         }
     }
 
@@ -64,19 +64,10 @@ fn take_all(runners: &mut [BandRunner], out: &mut [f32; BAND_COUNT]) {
     }
 }
 
-/// A sample as the filters see it: a non-finite one is silence, so it cannot poison the state.
-fn sanitise(sample: f32) -> f64 {
-    if sample.is_finite() {
-        f64::from(sample)
-    } else {
-        0.0
-    }
-}
-
-/// One band's filters (one cascade per channel) and its energy so far in this window.
+/// One band's filter and its energy so far in this window.
 struct BandRunner {
     band: usize,
-    sections: Vec<Cascade>,
+    cascade: Cascade,
     sum_sq: f64,
     count: u64,
 }
@@ -84,7 +75,7 @@ struct BandRunner {
 impl BandRunner {
     /// `None` for a silent band. The filter is designed at `rate_hz`, the rate of the samples
     /// it will see.
-    fn new(band: Band, plan: Plan, rate_hz: f64, channels: usize) -> Option<Self> {
+    fn new(band: Band, plan: Plan, rate_hz: f64) -> Option<Self> {
         let prototype = match plan {
             Plan::Silent => return None,
             Plan::LowPass { cutoff_hz } => filter::low_pass_4(cutoff_hz, rate_hz),
@@ -93,14 +84,14 @@ impl BandRunner {
         };
         Some(Self {
             band: band.index(),
-            sections: vec![prototype; channels],
+            cascade: prototype,
             sum_sq: 0.0,
             count: 0,
         })
     }
 
-    fn process(&mut self, channel: usize, x: f64) {
-        let y = self.sections[channel].process(x);
+    fn process(&mut self, x: f64) {
+        let y = self.cascade.process(x);
         self.sum_sq += y * y;
         self.count += 1;
     }
@@ -124,21 +115,19 @@ pub(crate) struct PlainBank {
 }
 
 impl PlainBank {
-    fn new(channels: Channels, rate: SampleRate) -> Self {
+    fn new(rate: SampleRate) -> Self {
         let rate_hz = f64::from(rate.get());
         Self {
             runners: Band::all()
-                .filter_map(|band| BandRunner::new(band, band.plan(rate), rate_hz, channels.get()))
+                .filter_map(|band| BandRunner::new(band, band.plan(rate), rate_hz))
                 .collect(),
         }
     }
 
-    fn push_frame(&mut self, frame: &[f32]) {
-        for (channel, sample) in frame.iter().enumerate() {
-            let x = sanitise(*sample);
-            for runner in &mut self.runners {
-                runner.process(channel, x);
-            }
+    fn push_frame(&mut self, mid: f32) {
+        let x = f64::from(mid);
+        for runner in &mut self.runners {
+            runner.process(x);
         }
     }
 }
@@ -170,9 +159,8 @@ const MAX_OF_STAGE_RATE: f64 = 0.2;
 const ANTI_ALIAS_OF_STAGE_RATE: f64 = 0.2;
 
 struct Stage {
-    /// The anti-alias filter (one cascade per channel) in front of the next stage; `None` for
-    /// the last.
-    anti_alias: Option<Vec<Cascade>>,
+    /// The anti-alias filter in front of the next stage; `None` for the last.
+    anti_alias: Option<Cascade>,
     runners: Vec<BandRunner>,
     /// Whether the next sample is dropped by the decimation.
     skip_next: bool,
@@ -184,14 +172,11 @@ struct Stage {
 /// `k` anti-alias filters; a sample is counted in the window of the frame it is taken from.
 /// The anti-alias filters' delay (about 31 frames in all) is not compensated.
 pub(crate) struct MultirateBank {
-    channels: usize,
     stages: Vec<Stage>,
-    scratch: Vec<f64>,
 }
 
 impl MultirateBank {
-    fn new(channels: Channels, rate: SampleRate) -> Self {
-        let channels = channels.get();
+    fn new(rate: SampleRate) -> Self {
         let rate_hz = f64::from(rate.get());
         let stage_rate = |stage: usize| rate_hz / f64::from(1u32 << stage);
         let mut by_stage: Vec<Vec<BandRunner>> = (0..=MAX_STAGE).map(|_| Vec::new()).collect();
@@ -208,7 +193,7 @@ impl MultirateBank {
                     stage
                 }
             };
-            if let Some(runner) = BandRunner::new(band, plan, stage_rate(stage), channels) {
+            if let Some(runner) = BandRunner::new(band, plan, stage_rate(stage)) {
                 by_stage[stage].push(runner);
             }
         }
@@ -225,36 +210,25 @@ impl MultirateBank {
             .map(|(index, runners)| Stage {
                 anti_alias: (index < last).then(|| {
                     let cutoff = ANTI_ALIAS_OF_STAGE_RATE * stage_rate(index);
-                    vec![filter::low_pass_4(cutoff, stage_rate(index)); channels]
+                    filter::low_pass_4(cutoff, stage_rate(index))
                 }),
                 runners,
                 skip_next: false,
             })
             .collect();
-        Self {
-            channels,
-            stages,
-            scratch: vec![0.0; channels],
-        }
+        Self { stages }
     }
 
-    fn push_frame(&mut self, frame: &[f32]) {
-        for (slot, sample) in self.scratch.iter_mut().zip(frame) {
-            *slot = sanitise(*sample);
-        }
-        let channels = self.channels;
+    fn push_frame(&mut self, mid: f32) {
+        let mut x = f64::from(mid);
         for stage in &mut self.stages {
             for runner in &mut stage.runners {
-                for channel in 0..channels {
-                    runner.process(channel, self.scratch[channel]);
-                }
+                runner.process(x);
             }
             let Some(anti_alias) = &mut stage.anti_alias else {
                 break;
             };
-            for (slot, cascade) in self.scratch.iter_mut().zip(anti_alias.iter_mut()) {
-                *slot = cascade.process(*slot);
-            }
+            x = anti_alias.process(x);
             let skip = stage.skip_next;
             stage.skip_next = !skip;
             if skip {

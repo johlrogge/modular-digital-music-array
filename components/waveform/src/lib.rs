@@ -6,7 +6,7 @@
 //!
 //! - Entry `i` covers frames `[floor(i*rate/150), floor((i+1)*rate/150))`.
 //! - The number of entries is `ceil(frames*150/rate)`, in integer arithmetic.
-//! - Each frame is first averaged over its channels, (L+R)/2 (the mono sum, which is what
+//! - Each frame is first averaged over its channels, (L+R)/2 (the mid, which is what
 //!   rekordbox draws and cdj-media 0.2.0 is calibrated on).
 //! - `peak[i]` is the largest `|mean|` of the window, linear, 1.0 at full scale. `low`, `mid`
 //!   and `high` are the same measure after splitting the mean into bands.
@@ -68,7 +68,7 @@ pub struct Envelope {
 }
 
 impl Envelope {
-    /// The largest `|sample|` of each window, over all channels.
+    /// The largest `|mid|` of each window (the mean of the channels).
     pub fn peak(&self) -> &[f32] {
         &self.peak
     }
@@ -113,7 +113,7 @@ pub fn window_start(index: u64, rate: SampleRate) -> u64 {
 }
 
 /// The envelope of interleaved `samples` (a trailing partial frame is ignored). Peak and bands
-/// are of the mono sum; the RMS is over every sample of every channel.
+/// are of the mid (the mean of the channels); the RMS is over every sample of every channel.
 pub fn envelope(samples: &[f32], channels: Channels, rate: SampleRate) -> Envelope {
     let mut builder = EnvelopeBuilder::new(channels, rate);
     builder.push(samples);
@@ -159,6 +159,20 @@ impl Interleaved {
     }
 }
 
+/// The mid of a frame: the mean of its channels, as f32 (the precision the mono file of the same
+/// mean would have). Shared by the envelope and the spectrum. A mean that is not finite (a
+/// sample that is NaN or infinite) is silence, 0.0, so it cannot poison the filters.
+pub(crate) fn mid(frame: &[f32]) -> f32 {
+    finite_mid(frame).unwrap_or(0.0)
+}
+
+/// The mid of a frame, or `None` when the frame is silence because its mean is not finite.
+/// The one place that decides that.
+pub(crate) fn finite_mid(frame: &[f32]) -> Option<f32> {
+    let mean = (frame.iter().map(|s| f64::from(*s)).sum::<f64>() / frame.len() as f64) as f32;
+    mean.is_finite().then_some(mean)
+}
+
 /// Where the entries' windows end: entry `i` is open until the frame [`window_start`]`(i + 1)`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct WindowClock {
@@ -201,8 +215,8 @@ pub struct EnvelopeBuilder {
     input: Interleaved,
     rate: SampleRate,
     channels: usize,
-    /// The band filters, run once on the mono sum.
-    filters: ChannelFilters,
+    /// The band filters, run once on the mid.
+    filters: BandFilters,
     /// Frames fed so far.
     frames: u64,
     /// The entry being filled.
@@ -211,14 +225,14 @@ pub struct EnvelopeBuilder {
     done: Envelope,
 }
 
-/// The band filters of one channel.
-struct ChannelFilters {
+/// The low, mid and high band filters, which run on the mid.
+struct BandFilters {
     low: Biquad,
     mid: [Biquad; 2],
     high: Biquad,
 }
 
-impl ChannelFilters {
+impl BandFilters {
     fn new(rate: SampleRate) -> Self {
         let hz = f64::from(rate.get());
         let low = f64::from(LOW_CROSSOVER_HZ);
@@ -249,7 +263,7 @@ impl EnvelopeBuilder {
             input: Interleaved::new(channels),
             rate,
             channels: channels.get(),
-            filters: ChannelFilters::new(rate),
+            filters: BandFilters::new(rate),
             frames: 0,
             open: Window::default(),
             clock: WindowClock::new(rate),
@@ -278,20 +292,21 @@ impl EnvelopeBuilder {
             self.close();
         }
         let open = &mut self.open;
-        // The signal that feeds the peak and the filters: the mean of the channels, as f32 (the
-        // precision the mono file of the same mean would have).
-        let mean = (frame.iter().map(|s| f64::from(*s)).sum::<f64>() / frame.len() as f64) as f32;
-        let x = f64::from(mean);
+        // The signal that feeds the peak and the filters: the mid.
+        let mid = finite_mid(frame);
+        let x = f64::from(mid.unwrap_or(0.0));
         let filters = &mut self.filters;
         open.peak = open.peak.max(x.abs());
         open.low = open.low.max(filters.low.process(x).abs());
         let band = filters.mid[0].process(x);
         open.mid = open.mid.max(filters.mid[1].process(band).abs());
         open.high = open.high.max(filters.high.process(x).abs());
-        // The RMS is over every sample of every channel.
-        for sample in frame {
-            let x = f64::from(*sample);
-            open.sum_sq += x * x;
+        // The RMS is over every sample of every channel; a silent frame adds 0 but is counted.
+        if mid.is_some() {
+            for sample in frame {
+                let x = f64::from(*sample);
+                open.sum_sq += x * x;
+            }
         }
         open.frames += 1;
         self.frames += 1;
@@ -452,6 +467,32 @@ mod tests {
         assert_eq!(e.len(), 5);
         assert_eq!(e.peak(), [0.0, 0.5, 0.25, 0.0, 0.75]);
         assert_eq!(e.rms(), [0.0, 0.5, 0.25, 0.0, 0.75]);
+    }
+
+    #[test]
+    fn a_frame_that_is_not_finite_is_silence_and_does_not_poison_the_filters() {
+        // 44.1 kHz: windows start at 0, 294, 588, 882. NaN is in entry 1, infinity in entry 3,
+        // each in an otherwise silent window; a tone follows.
+        let mut samples = vec![0.0f32; 44_100];
+        samples[500] = f32::NAN;
+        samples[1000] = f32::INFINITY;
+        samples[1001] = f32::NEG_INFINITY;
+        samples.extend(sine(1000.0, 44_100, 1, 0.5));
+        let e = envelope(&samples, mono(), rate(44_100));
+        assert_eq!(e.peak()[1], 0.0);
+        assert_eq!(e.peak()[3], 0.0);
+        for plane in [e.peak(), e.low(), e.mid(), e.high(), e.rms()] {
+            assert!(plane.iter().all(|v| v.is_finite()));
+        }
+        assert_eq!(e.rms()[1], 0.0);
+        assert_eq!(e.rms()[3], 0.0);
+        // The tone is still there at the end.
+        assert!(settled_max(e.mid()) > 0.4);
+        // A stereo frame with one non-finite sample is silence too, not half of the other.
+        let e = envelope(&[f32::NAN, 0.5, 0.25, 0.25], stereo(), rate(44_100));
+        assert_eq!(e.peak(), [0.25]);
+        // The silent frame is counted: the RMS is sqrt(0.125 / 4), over both frames' four samples.
+        assert!((e.rms()[0] - (0.125f32 / 4.0).sqrt()).abs() < 1e-6);
     }
 
     #[test]
