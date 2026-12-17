@@ -72,8 +72,8 @@ export interface SpectrumLevel {
  * any running backfill. 202 `queued` (queued now, or earlier and not worked yet: poll the
  * spectrum's `/meta`, 404 until it is there); 200 `complete` (nothing more will be computed for
  * this track, nothing was queued: read the track's `spectrum_url`, which may still be null, e.g.
- * a track without a blob); 404 for an unknown track, other refusals `{error}` with their own
- * status.
+ * a track without a blob); 404 for an unknown track; 502 when the node is too old for it;
+ * other refusals `{error}` with their own status.
  */
 export interface ApiWaveformRequest {
   status: "queued" | "complete";
@@ -465,14 +465,6 @@ export type ExportStatus = RenderView & {
   /** The file's route (it takes Range and If-Range), once the render has finished. */
   download_url: string | null;
 };
-
-/**
- * POST /api/tracks/:hash/waveform: 202 `queued` (the node computes it; check the spectrum again later) or
- * 200 `complete` (nothing more will be computed); 404 for an unknown track.
- */
-export interface ApiWaveformRequest {
-  status: "queued" | "complete";
-}
 
 /** One of the 28 narrow bands of a spectrum (waveform.rs ApiNarrowBand). */
 export interface ProfileBand {
