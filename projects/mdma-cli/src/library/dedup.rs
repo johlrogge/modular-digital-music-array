@@ -247,6 +247,7 @@ fn run_deep<P: BackfillPort>(
     let wants_pcm = IdentityBackfillScope {
         include_pcm: true,
         include_duration: false,
+        include_spectrum: false,
     };
     writeln!(
         out,
@@ -304,6 +305,12 @@ fn run_deep<P: BackfillPort>(
                  run '{deep_command}' again to resume."
             )?;
             return Ok(true);
+        }
+        IdentityBackfillStatus::Failed(p) => {
+            return Err(color_eyre::eyre::eyre!(
+                "the run stopped: {}; nothing is merged. Fix that and run '{deep_command}' again",
+                p.last_error.as_deref().unwrap_or("unknown error")
+            ));
         }
         IdentityBackfillStatus::Idle | IdentityBackfillStatus::Running(_) => {
             return Err(color_eyre::eyre::eyre!(

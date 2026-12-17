@@ -142,6 +142,10 @@ pub struct LibraryService {
     /// State and progress of the explicit identity-hash backfill (see `backfill`
     /// module). Lock order: outermost, or held alone; see `position`.
     identity_backfill: Mutex<crate::ipc::IdentityBackfillStatus>,
+    /// The open run stopped on an error that every further track would meet (the disk is
+    /// full): it ends `Failed`, not `Cancelled`. Set by the lane's item, read and cleared by
+    /// the end of the run, cleared when a run starts. Independent: an atomic, no lock order.
+    identity_run_stopped: AtomicBool,
     /// The identity lane: the one long-lived thread and queue that the identity
     /// backfill runs on (ADR-013 amendment 2026-12-07 §1); `CancelIdentityBackfill`
     /// cancels its open run. Lock order: `identity_backfill` may be held while taking
@@ -195,6 +199,12 @@ pub struct LibraryService {
     /// the liveness check + write, to inject a concurrent change at that point.
     #[cfg(test)]
     identity_write_hook: Mutex<Option<IdentityWriteHook>>,
+    /// Test-only: what the disk of the spectra says is free, instead of `statvfs`.
+    #[cfg(test)]
+    free_space_override: Mutex<Option<storage_primitives::ByteSize>>,
+    /// Test-only: an OS error number that every spectrum write fails with (`ENOSPC`).
+    #[cfg(test)]
+    spectrum_put_errno: Mutex<Option<i32>>,
     /// Test-only: called inside `retract_all_entity_facts_locked` (under `retire_gate`) right after it has read
     /// the entity's facts and before it retracts them.
     #[cfg(test)]
@@ -405,6 +415,8 @@ mod identity_lane;
 mod known_files;
 #[cfg(test)]
 mod known_files_tests;
+#[cfg(test)]
+mod spectrum_backfill_tests;
 mod track_bin;
 #[cfg(test)]
 mod track_bin_tests;
@@ -1069,12 +1081,17 @@ impl LibraryService {
             acid_events_socket: acid_events_socket.to_string(),
             self_ref: self_ref.clone(),
             identity_backfill: Mutex::new(crate::ipc::IdentityBackfillStatus::Idle),
+            identity_run_stopped: AtomicBool::new(false),
             identity_lane,
             retire_gate: gate::new_gate(),
             playlists_lock: gate::new_playlists_lock(),
             recordings: Mutex::new(RecordingsView::default()),
             #[cfg(test)]
             identity_write_hook: Mutex::new(None),
+            #[cfg(test)]
+            free_space_override: Mutex::new(None),
+            #[cfg(test)]
+            spectrum_put_errno: Mutex::new(None),
             #[cfg(test)]
             retire_mid_hook: Mutex::new(None),
             #[cfg(test)]
@@ -14104,12 +14121,12 @@ mod tests {
             service,
             IdentityBackfillScope {
                 include_pcm,
-                include_duration: false,
+                ..Default::default()
             },
         )
     }
 
-    fn run_backfill_request_to_end(
+    pub(super) fn run_backfill_request_to_end(
         service: &LibraryService,
         scope: IdentityBackfillScope,
     ) -> IdentityBackfillStatus {
@@ -14122,7 +14139,7 @@ mod tests {
 
     /// Wait until the backfill is not running, and answer how it ended (a hang guard of a
     /// minute, never a measure of time).
-    fn wait_for_backfill_end(service: &LibraryService) -> IdentityBackfillStatus {
+    pub(super) fn wait_for_backfill_end(service: &LibraryService) -> IdentityBackfillStatus {
         let deadline = Instant::now() + std::time::Duration::from_secs(60);
         loop {
             match service.handle_request(LibraryRequest::GetIdentityBackfillStatus) {
@@ -14149,8 +14166,8 @@ mod tests {
     /// A run that also backfills the exact duration; it must have completed.
     fn run_duration_backfill(service: &LibraryService) -> IdentityBackfillProgress {
         let scope = IdentityBackfillScope {
-            include_pcm: false,
             include_duration: true,
+            ..Default::default()
         };
         match run_backfill_request_to_end(service, scope) {
             IdentityBackfillStatus::Done(p) => p,
@@ -14578,7 +14595,7 @@ mod tests {
             IdentityBackfillStatus::Running(running.clone());
         let pcm = IdentityBackfillScope {
             include_pcm: true,
-            include_duration: false,
+            ..Default::default()
         };
         match service.handle_request(LibraryRequest::IdentityBackfill(pcm)) {
             LibraryResponse::IdentityBackfillStarted(IdentityBackfillStart::AlreadyRunning(p)) => {

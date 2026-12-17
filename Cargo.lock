@@ -5962,6 +5962,7 @@ dependencies = [
  "track-formatter",
  "track-spectrum",
  "wav-parts",
+ "waveform",
 ]
 
 [[package]]

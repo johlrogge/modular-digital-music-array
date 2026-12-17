@@ -495,6 +495,7 @@ pub fn library_backend(state: &AppState) -> Result<LibraryBackend, Reply> {
 ///   (ADR-053), a merge with nothing to merge or of a copy into itself, ...): 422;
 /// - a merge whose copies are not (or no longer) one duplicate group: 409, as for a purged
 ///   track;
+/// - a spectrum backfill the node's disk has no room for: 507;
 /// - anything else (`InvalidRequest` from an old node, `Internal`): 502.
 ///
 /// A gateway's "library service unreachable" still arrives as `Internal`, so it is a 502 rather
@@ -529,6 +530,9 @@ pub fn library_failure_status(error: &ClientError) -> StatusCode {
         ) => StatusCode::CONFLICT,
         ClientError::Protocol(ProtocolError::TrackPurgeFailed { .. }) => {
             StatusCode::INTERNAL_SERVER_ERROR
+        }
+        ClientError::Protocol(ProtocolError::InsufficientSpace { .. }) => {
+            StatusCode::INSUFFICIENT_STORAGE
         }
         ClientError::Protocol(ProtocolError::MergeRefused(refusal)) if refusal.is_bad_request() => {
             StatusCode::UNPROCESSABLE_ENTITY
