@@ -1211,6 +1211,17 @@ pub enum LibraryRequest {
     /// Answered with `LibraryResponse::Tracks`, order unspecified.
     ListMarked { filter: MarkFilter },
 
+    /// One page of the plays the library recorded, newest first (ADR-017 §2.10): at most
+    /// `limit`, all after the cursor `before` (absent: from the newest). The cursor of the
+    /// next page is that of the last entry (`RecentPlay::cursor`). Answered with
+    /// `LibraryResponse::RecentPlays`. A node that predates it refuses the request as
+    /// invalid (`InvalidRequest`).
+    RecentPlays {
+        limit: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<PlayCursor>,
+    },
+
     /// Get a specific track by content hash (supports partial hashes).
     GetTrack { hash: ContentHash },
 
@@ -1591,6 +1602,54 @@ pub enum LibraryRequest {
 // Response Types
 // ============================================================================
 
+/// A time in milliseconds since the Unix epoch: the unit of the plays on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct UnixMillis(i64);
+
+impl UnixMillis {
+    pub fn new(ms: i64) -> Self {
+        Self(ms)
+    }
+
+    pub fn get(self) -> i64 {
+        self.0
+    }
+}
+
+/// Truncated to the millisecond, the unit every comparison of plays is made in.
+impl From<chrono::DateTime<chrono::Utc>> for UnixMillis {
+    fn from(at: chrono::DateTime<chrono::Utc>) -> Self {
+        Self(at.timestamp_millis())
+    }
+}
+
+/// One play of a track, as `RecentPlays` lists it: the track as the library holds it (full
+/// hash, the one every track list uses) and when the play happened.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentPlay {
+    pub hash: ContentHash,
+    pub at_ms: UnixMillis,
+}
+
+impl RecentPlay {
+    /// The cursor of the page that follows a page ending in this play.
+    pub fn cursor(&self) -> PlayCursor {
+        PlayCursor {
+            at_ms: self.at_ms,
+            hash: self.hash.clone(),
+        }
+    }
+}
+
+/// A position in the list of plays, which is ordered by time (newest first), then by the
+/// track's content hash (ascending). A page holds the plays after the cursor in that order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlayCursor {
+    pub at_ms: UnixMillis,
+    pub hash: ContentHash,
+}
+
 /// Responses from the library service.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data")]
@@ -1605,6 +1664,9 @@ pub enum LibraryResponse {
 
     /// List of tracks.
     Tracks(Vec<TrackInfo>),
+
+    /// A page of recent plays, newest first (`RecentPlays`).
+    RecentPlays(Vec<RecentPlay>),
 
     /// Single track.
     Track(Box<TrackInfo>),
@@ -4315,6 +4377,43 @@ mod tests {
 
     fn named(s: &str) -> Mark {
         Mark::Named(MarkName::parse(s).unwrap())
+    }
+
+    #[test]
+    fn recent_plays_wire_format_is_pinned() {
+        let first = serde_json::to_string(&LibraryRequest::RecentPlays {
+            limit: 50,
+            before: None,
+        })
+        .unwrap();
+        assert_eq!(first, r#"{"type":"RecentPlays","limit":50}"#);
+        let next = serde_json::to_string(&LibraryRequest::RecentPlays {
+            limit: 50,
+            before: Some(PlayCursor {
+                at_ms: UnixMillis::new(1_700_000_000_123),
+                hash: ContentHash::new("sha256:aa"),
+            }),
+        })
+        .unwrap();
+        assert_eq!(
+            next,
+            r#"{"type":"RecentPlays","limit":50,"before":{"at_ms":1700000000123,"hash":"sha256:aa"}}"#
+        );
+        assert!(matches!(
+            parse_request(first.as_bytes()),
+            Ok(LibraryRequest::RecentPlays {
+                limit: 50,
+                before: None
+            })
+        ));
+        let page = LibraryResponse::RecentPlays(vec![RecentPlay {
+            hash: ContentHash::new("sha256:aa"),
+            at_ms: UnixMillis::new(7),
+        }]);
+        assert_eq!(
+            serde_json::to_string(&page).unwrap(),
+            r#"{"type":"RecentPlays","data":[{"hash":"sha256:aa","at_ms":7}]}"#
+        );
     }
 
     #[test]

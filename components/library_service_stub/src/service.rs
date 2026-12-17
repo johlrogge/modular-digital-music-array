@@ -470,6 +470,12 @@ impl LibraryService {
                 self.with_catalog(|tracks, covers| marked(tracks, covers, &filter)),
             ),
 
+            LibraryRequest::RecentPlays { limit, before } => {
+                LibraryResponse::RecentPlays(self.with_lineage(|tracks, lineage| {
+                    lineage.recent_plays(tracks, limit, before.as_ref())
+                }))
+            }
+
             LibraryRequest::GetTrack { hash } => match self.get_track(&hash) {
                 Ok(track) => LibraryResponse::Track(Box::new(track)),
                 Err(e) => LibraryResponse::Error(e),
@@ -1115,6 +1121,15 @@ impl LibraryService {
         read(&tracks, &AlbumCovers::build(&tracks))
     }
 
+    /// Run a read over the track index and the lineage, taking the locks in their order
+    /// (`tracks` -> `lineage`), as the real service does. Plays are read from the lineage
+    /// itself, so there is nothing to apply first.
+    fn with_lineage<R>(&self, read: impl FnOnce(&[IndexedTrackInfo], &LineageLog) -> R) -> R {
+        let tracks = self.tracks.lock().unwrap();
+        let lineage = self.lineage.lock().unwrap();
+        read(&tracks, &lineage)
+    }
+
     /// Project a write: build the fact and apply it with the projection's own
     /// `apply_fact`, as the real service projects what it wrote.
     fn project(
@@ -1356,7 +1371,9 @@ impl LibraryService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ipc::{CanonicalHash, EntryError, MarkFilter, PlaylistEntry};
+    use crate::ipc::{
+        CanonicalHash, EntryError, MarkFilter, PlayCursor, PlaylistEntry, RecentPlay, UnixMillis,
+    };
 
     fn empty_service() -> Arc<LibraryService> {
         LibraryService::from_metadata_dir(PathBuf::from("/nonexistent"))
@@ -1481,6 +1498,143 @@ mod tests {
             }
             other => panic!("expected Tracks, got {other:?}"),
         }
+    }
+
+    /// A service of tracks `hashes` whose lineage holds a start of each `(hash, second)`.
+    fn service_with_plays(hashes: &[&str], plays: &[(&str, i64)]) -> Arc<LibraryService> {
+        let svc = service_with_tracks(hashes);
+        for (hash, second) in plays {
+            let fact = Fact::new(
+                ContentHash::new(*hash),
+                MusicValue::TrackStarted(music_facts::StartReason::OnRequest),
+                chrono::DateTime::from_timestamp(*second, 0).unwrap(),
+                FactSource::new("playback", "1.0.0", "Unknown"),
+                Operation::Assert,
+            );
+            svc.lineage.lock().unwrap().record(&fact);
+        }
+        svc
+    }
+
+    fn recent_page(
+        svc: &LibraryService,
+        limit: usize,
+        before: Option<PlayCursor>,
+    ) -> Vec<RecentPlay> {
+        match svc.handle_request(LibraryRequest::RecentPlays { limit, before }) {
+            LibraryResponse::RecentPlays(plays) => plays,
+            other => panic!("expected RecentPlays, got {other:?}"),
+        }
+    }
+
+    /// The hash and second of each play of a page.
+    fn shown(plays: &[RecentPlay]) -> Vec<(String, i64)> {
+        plays
+            .iter()
+            .map(|p| (p.hash.as_str().to_owned(), p.at_ms.get() / 1000))
+            .collect()
+    }
+
+    fn recent_plays(
+        svc: &LibraryService,
+        limit: usize,
+        before: Option<PlayCursor>,
+    ) -> Vec<(String, i64)> {
+        shown(&recent_page(svc, limit, before))
+    }
+
+    fn cursor(hash: &str, second: i64) -> PlayCursor {
+        PlayCursor {
+            at_ms: UnixMillis::new(second * 1000),
+            hash: ContentHash::new(hash),
+        }
+    }
+
+    #[test]
+    fn recent_plays_are_newest_first_and_page_by_the_cursor() {
+        let svc = service_with_plays(
+            &["sha256:aaaa", "sha256:bbbb"],
+            &[
+                ("sha256:aaaa", 100),
+                ("sha256:bbbb", 200),
+                ("sha256:aaaa", 300),
+                ("sha256:bbbb", 400),
+            ],
+        );
+        let pair = |h: &str, s| (h.to_owned(), s);
+        assert_eq!(
+            recent_plays(&svc, 10, None),
+            [
+                pair("sha256:bbbb", 400),
+                pair("sha256:aaaa", 300),
+                pair("sha256:bbbb", 200),
+                pair("sha256:aaaa", 100)
+            ]
+        );
+        assert_eq!(
+            recent_plays(&svc, 2, None).len(),
+            2,
+            "limit cuts the oldest"
+        );
+        assert_eq!(
+            recent_plays(&svc, 2, Some(cursor("sha256:aaaa", 300))),
+            [pair("sha256:bbbb", 200), pair("sha256:aaaa", 100)],
+            "the cursor's own play is not repeated"
+        );
+        assert!(recent_plays(&svc, 2, Some(cursor("sha256:aaaa", 100))).is_empty());
+        assert!(recent_plays(&svc, 0, None).is_empty());
+    }
+
+    #[test]
+    fn plays_at_one_instant_are_ordered_by_hash_and_none_is_lost_between_pages() {
+        let svc = service_with_plays(
+            &["sha256:aaaa", "sha256:bbbb", "sha256:cccc"],
+            &[
+                ("sha256:cccc", 300),
+                ("sha256:aaaa", 300),
+                ("sha256:bbbb", 300),
+                ("sha256:aaaa", 100),
+            ],
+        );
+        let whole = recent_plays(&svc, 10, None);
+        let pair = |h: &str, s| (h.to_owned(), s);
+        assert_eq!(
+            whole,
+            [
+                pair("sha256:aaaa", 300),
+                pair("sha256:bbbb", 300),
+                pair("sha256:cccc", 300),
+                pair("sha256:aaaa", 100)
+            ]
+        );
+        let mut walked = Vec::new();
+        let mut before = None;
+        loop {
+            let page = recent_page(&svc, 1, before);
+            let Some(last) = page.last() else { break };
+            before = Some(last.cursor());
+            walked.extend(shown(&page));
+        }
+        assert_eq!(walked, whole);
+    }
+
+    #[test]
+    fn recent_plays_leave_out_a_binned_track() {
+        let svc = service_with_plays(
+            &["sha256:aaaa", "sha256:bbbb"],
+            &[("sha256:aaaa", 100), ("sha256:bbbb", 200)],
+        );
+        // Binned: what a `Deleted` fact does to the track (the fixture's tracks hold no facts,
+        // which the stub's own `TrackDelete` sweep would drop together with them).
+        for t in svc.tracks.lock().unwrap().iter_mut() {
+            if t.content_hash.as_str() == "sha256:bbbb" {
+                t.deleted_at = Some(chrono::Utc::now());
+            }
+        }
+        assert_eq!(
+            recent_plays(&svc, 10, None),
+            [("sha256:aaaa".to_owned(), 100)]
+        );
     }
 
     fn marked_any(svc: &LibraryService) -> Vec<String> {

@@ -98,6 +98,11 @@ const ASSETS: &[Asset] = &[
         body: include_str!("../static/js/queue.js"),
     },
     Asset {
+        path: "js/historyLogic.js",
+        content_type: JS,
+        body: include_str!("../static/js/historyLogic.js"),
+    },
+    Asset {
         path: "js/lists.js",
         content_type: JS,
         body: include_str!("../static/js/lists.js"),
@@ -433,7 +438,9 @@ mod tests {
     // 206 KiB: queue hazards (swipe logic, queue guards); measured 210856 B
     // Raised 206 to 207 KiB for play session Restore (ADR-017 §2.9); measured 211115 B
     // Raised 207 to 208 KiB for Preview in every track menu (ADR-031 A6) and the queue settle guard; measured 212164 B
-    const JS_BUDGET_GZ: usize = 208 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
+    // Raised 208 to 210 KiB for Recently played in the queue view (ADR-017 §2.10); measured 214945 B
+    // Raised 210 to 211 KiB with the listen-along estimator (#233) merged in; measured 215693 B
+    const JS_BUDGET_GZ: usize = 211 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
 
     fn header_of(res: &Response, name: header::HeaderName) -> &str {
         res.headers()

@@ -1960,17 +1960,69 @@ impl LineageLog {
 
     /// The `n` latest plays over all tracks, newest first, each with the index of the
     /// track in `tracks` that holds it. A play two live tracks both inherit (an
-    /// unfinished merge) is listed for each.
+    /// unfinished merge) is listed for each. Tracks that are hidden (binned or purged)
+    /// have no plays here: `plays --recent` leaves them out, while the history of one
+    /// track ([`histories`](Self::histories)) still shows a binned track's plays.
     pub fn recent(&self, tracks: &[IndexedTrackInfo], n: usize) -> Vec<(usize, Play)> {
+        self.recent_page(tracks, None, n)
+    }
+
+    /// One page of [`recent`](Self::recent): the `n` first plays after the cursor `before`
+    /// (all of them when `None`) in the order (time in milliseconds, newest first; then the
+    /// track's content hash, ascending). The order is total over the entries a page can
+    /// hold, so the cursor of the next page is the last entry of this one
+    /// ([`library_ipc_protocol::RecentPlay::cursor`]) and no play is skipped or repeated,
+    /// including two tracks that hold one play (an unfinished merge) at the same instant.
+    /// (Two plays of one track in the same millisecond have one position: a page boundary
+    /// between them drops the later one.)
+    pub fn recent_page(
+        &self,
+        tracks: &[IndexedTrackInfo],
+        before: Option<&library_ipc_protocol::PlayCursor>,
+        n: usize,
+    ) -> Vec<(usize, Play)> {
+        use library_ipc_protocol::UnixMillis;
+        use std::cmp::Reverse;
+        let key = |i: usize, play: &Play| {
+            (
+                Reverse(UnixMillis::from(play.at())),
+                tracks[i].content_hash.as_str().to_owned(),
+            )
+        };
         let mut plays: Vec<(usize, Play)> = self
             .histories(tracks)
             .into_iter()
             .enumerate()
+            .filter(|(i, _)| !tracks[*i].is_hidden())
             .flat_map(|(i, history)| history.plays.into_iter().map(move |play| (i, play)))
+            .filter(|(i, play)| {
+                before.is_none_or(|c| {
+                    let (at, hash) = key(*i, play);
+                    (at, hash.as_str()) > (Reverse(c.at_ms), c.hash.as_str())
+                })
+            })
             .collect();
-        plays.sort_by(|(i, a), (j, b)| b.at().cmp(&a.at()).then(i.cmp(j)));
+        plays.sort_by_cached_key(|(i, play)| key(*i, play));
         plays.truncate(n);
         plays
+    }
+
+    /// The answer to `RecentPlays` (ADR-017 §2.10): [`recent_page`](Self::recent_page) as
+    /// the wire states it, with the track's full hash and the time in Unix milliseconds.
+    /// The one place the library and its stub build it.
+    pub fn recent_plays(
+        &self,
+        tracks: &[IndexedTrackInfo],
+        limit: usize,
+        before: Option<&library_ipc_protocol::PlayCursor>,
+    ) -> Vec<library_ipc_protocol::RecentPlay> {
+        self.recent_page(tracks, before, limit)
+            .into_iter()
+            .map(|(i, play)| library_ipc_protocol::RecentPlay {
+                hash: tracks[i].content_hash.clone(),
+                at_ms: play.at().into(),
+            })
+            .collect()
     }
 
     /// The lineage and short-key resolution for `tracks`, the one place either is
@@ -4099,6 +4151,94 @@ mod tests {
         assert_eq!(recent(10), all);
         assert_eq!(recent(3), all[..3], "n cuts the oldest");
         assert_eq!(recent(0), vec![]);
+    }
+
+    #[test]
+    fn recent_plays_page_newest_first_by_the_cursor_of_the_last_entry() {
+        let (a, b) = ("sha256:aaaaaaaaaaaaaaaa", "sha256:bbbbbbbbbbbbbbbb");
+        let p = project(vec![
+            live(a),
+            live(b),
+            started(a, 2),
+            started(b, 4),
+            started(a, 7),
+            started(b, 9),
+        ]);
+        let page = |before: Option<&library_ipc_protocol::PlayCursor>, n| {
+            p.lineage.recent_plays(&p.tracks, n, before)
+        };
+        let all = page(None, 10);
+        assert_eq!(all.len(), 4);
+        assert!(
+            all.windows(2).all(|w| w[0].at_ms > w[1].at_ms),
+            "newest first"
+        );
+        assert_eq!(page(None, 2), all[..2], "the first page is the newest");
+        // The cursor is that of the last play shown: the next page starts after it.
+        assert_eq!(
+            page(Some(&all[1].cursor()), 2),
+            all[2..],
+            "the second page continues"
+        );
+        assert_eq!(
+            [page(None, 3), page(Some(&all[2].cursor()), 3)].concat(),
+            all,
+            "the pages are the whole list"
+        );
+        assert!(
+            page(Some(&all[3].cursor()), 2).is_empty(),
+            "nothing is older than the oldest"
+        );
+    }
+
+    /// Two live tracks that both inherit one play (an unfinished merge) hold it at the same
+    /// instant: a page boundary between them loses neither and repeats neither.
+    #[test]
+    fn a_play_two_live_tracks_inherit_is_listed_once_for_each_across_pages() {
+        let (a, b, l) = (
+            "sha256:aaaaaaaaaaaaaaaa",
+            "sha256:bbbbbbbbbbbbbbbb",
+            "sha256:cccccccccccccccc",
+        );
+        let p = project(vec![
+            live(a),
+            live(b),
+            replaces(a, l, 20),
+            replaces(b, l, 21),
+            started(l, 5),
+            started(a, 2),
+        ]);
+        let whole = p.lineage.recent_plays(&p.tracks, 10, None);
+        let listed: Vec<_> = whole.iter().map(|r| r.hash.as_str()).collect();
+        assert_eq!(listed, [a, b, a], "the play at 5 for a and b, a's own at 2");
+        let mut walked = Vec::new();
+        let mut before = None;
+        loop {
+            let page = p.lineage.recent_plays(&p.tracks, 1, before.as_ref());
+            let Some(last) = page.last() else { break };
+            before = Some(last.cursor());
+            walked.extend(page);
+        }
+        assert_eq!(walked, whole);
+    }
+
+    #[test]
+    fn recent_page_leaves_out_hidden_tracks() {
+        let (a, b) = ("sha256:aaaaaaaaaaaaaaaa", "sha256:bbbbbbbbbbbbbbbb");
+        let mut p = project(vec![live(a), live(b), started(a, 2), started(b, 4)]);
+        let hidden = p
+            .tracks
+            .iter()
+            .position(|t| t.content_hash.as_str() == b)
+            .unwrap();
+        p.tracks[hidden].deleted_at = chrono::DateTime::from_timestamp(1_000, 0);
+        let shown: Vec<_> = p
+            .lineage
+            .recent_page(&p.tracks, None, 10)
+            .into_iter()
+            .map(|(i, _)| p.tracks[i].content_hash.as_str().to_owned())
+            .collect();
+        assert_eq!(shown, vec![a.to_owned()]);
     }
 
     #[test]

@@ -24,6 +24,7 @@ const MODULES = {
   narrow: () => import("../static/js/narrow.js"),
   lists: () => import("../static/js/lists.js"),
   queue: () => import("../static/js/queue.js"),
+  historyLogic: () => import("../static/js/historyLogic.js"),
   trackList: () => import("../static/js/trackList.js"),
   trackListLogic: () => import("../static/js/trackListLogic.js"),
   collections: () => import("../static/js/collections.js"),

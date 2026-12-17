@@ -2141,6 +2141,12 @@ impl LibraryService {
                 }))
             }
 
+            LibraryRequest::RecentPlays { limit, before } => {
+                LibraryResponse::RecentPlays(self.with_lineage(|tracks, lineage| {
+                    lineage.recent_plays(tracks, limit, before.as_ref())
+                }))
+            }
+
             LibraryRequest::GetTrack { hash } => match self.get_track(&hash) {
                 Ok(track) => LibraryResponse::Track(Box::new(track)),
                 Err(e) => LibraryResponse::Error(e),
@@ -3629,6 +3635,16 @@ impl LibraryService {
         let tracks = self.tracks.lock().unwrap();
         let covers = self.album_cover_cache.lock().unwrap();
         read(&tracks, &covers)
+    }
+
+    /// Run a read over the track index and the lineage, taking the locks in their
+    /// documented order (`tracks` -> `lineage`). The lineage is caught up first, as for
+    /// every read of the catalogue ([`with_catalog`](Self::with_catalog)).
+    fn with_lineage<R>(&self, read: impl FnOnce(&[IndexedTrackInfo], &LineageLog) -> R) -> R {
+        let _ = self.refresh_lineage();
+        let tracks = self.tracks.lock().unwrap();
+        let lineage = self.lineage.lock().unwrap();
+        read(&tracks, &lineage)
     }
 
     /// List tracks from in-memory index (hidden tracks excluded)
@@ -6048,6 +6064,58 @@ mod tests {
             a_after.last_started, a_started,
             "hash_a last_started must be identical after second refresh (cursor advanced)"
         );
+    }
+
+    /// `RecentPlays` catches the lineage up with the ACID stream before it answers: a play
+    /// another process wrote after the service started is in the next answer, and walking the
+    /// pages by cursor lists every play once.
+    #[test]
+    fn recent_plays_sees_plays_written_after_start_and_pages_by_cursor() {
+        let hash_a = ContentHash::new("sha256:recent_test_a");
+        let hash_b = ContentHash::new("sha256:recent_test_b");
+        let temp = write_facts_file(&[
+            (hash_a.clone(), MusicValue::Title(Title::new("Track A"))),
+            (hash_b.clone(), MusicValue::Title(Title::new("Track B"))),
+        ]);
+        let (service, _metadata_dir, facts_addr) = make_service_with_facts_and_addr(temp.path());
+        let recent = |limit, before| match service
+            .handle_request(LibraryRequest::RecentPlays { limit, before })
+        {
+            LibraryResponse::RecentPlays(plays) => plays,
+            other => panic!("expected RecentPlays, got {other:?}"),
+        };
+        assert!(recent(10, None).is_empty(), "nothing is played yet");
+
+        let source = FactSource::new("test-playback", "1.0.0", "Unknown");
+        let external_client = AcidClient::connect(&facts_addr).unwrap();
+        for hash in [&hash_a, &hash_b] {
+            external_client
+                .write_music_facts(
+                    hash,
+                    &[(
+                        MusicValue::TrackStarted(StartReason::OnRequest),
+                        source.clone(),
+                    )],
+                )
+                .unwrap();
+            let listed = recent(10, None);
+            assert!(
+                listed.iter().any(|p| p.hash.as_str() == hash.as_str()),
+                "the play just written is in the next answer"
+            );
+        }
+
+        let whole = recent(10, None);
+        assert_eq!(whole.len(), 2);
+        let mut walked = Vec::new();
+        let mut before = None;
+        loop {
+            let page = recent(1, before);
+            let Some(last) = page.last() else { break };
+            before = Some(last.cursor());
+            walked.extend(page);
+        }
+        assert_eq!(walked, whole);
     }
 
     /// An owned log held by the test, answering pinned reads the way ACID does.

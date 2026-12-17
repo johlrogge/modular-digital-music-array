@@ -19,6 +19,7 @@ use std::sync::Arc;
 pub mod bin;
 pub mod duplicates;
 pub mod energy;
+pub mod history;
 pub mod inbox;
 pub mod inbox_files;
 pub mod library;
@@ -60,6 +61,7 @@ pub fn routes() -> Router<Arc<AppState>> {
             "/api/library/duplicates/merge-automatic",
             post(duplicates::merge_automatic),
         )
+        .route("/api/history", get(history::list))
         .route("/api/waveform/profiles", get(waveform::profiles))
         .route("/api/marks", post(marks::marks))
         .route("/api/marks/config", get(marks::config))
