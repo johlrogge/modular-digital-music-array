@@ -17,11 +17,15 @@
 //   - Playing on the node while the element is paused: play from the node's position plus the lead (one
 //     rule for a resume, a seek while paused, a pause that overshot, and a press after "Tap to start").
 //   - The element ended on the item the node still plays: wait for the node's next item.
-//   - The NODE jumped (a seek, Back on the same track): its position is off from where its own clock
-//     said by more than DRIFT_MS. Resync at once, whatever is pending or backed off; not counted as
-//     a resync of the element.
-//   - The ELEMENT drifts (element minus node, measured at each position update): resync when the median
-//     of the last 3 is over DRIFT_MS (at most once per RESYNC_GAP_MS), at once when one is over JUMP_MS.
+//   - ONE estimate of the node's position (ADR-064 amendment): the largest lower bound (position + time
+//     since arrival) over the last SAMPLE_WINDOW updates. Jump detection, drift and the seek target use it.
+//   - The NODE jumped (a seek, Back on the same track): an update more than DRIFT_MS behind the last
+//     reported position, or JUMP_FORWARD_MS ahead of the estimate. Resync at once (not counted as a
+//     resync, whatever is pending or backed off), but only if the element is off (offBeyondTolerance).
+//     Smaller node seeks are found by the drift rule, and count toward the storm.
+//   - The ELEMENT drifts (element minus the estimate, at each position update): resync when the median
+//     of the last 3 is beyond tolerance (at most once per RESYNC_GAP_MS), at once when one is over
+//     JUMP_MS. Behind: DRIFT_MS; ahead: BACK_SEEK_MS (latency makes the estimate lag; no replays).
 //     playbackRate is never touched.
 //   - The lead is how long a request takes to sound: an EWMA of request -> `playing`, clamped.
 //   - A stall (the element plays but has too little data) is not chased; once it plays again the drift
@@ -33,6 +37,7 @@ import { clockRuns, nodeClock, clockMs, clockExpected, clockTick, clockSync } fr
 
 /**
  * @typedef {import("./logic.js").NodeClock} NodeClock
+ * @typedef {{ hash: string, ms: number, at: number }} Sample a position update: the node's position `ms` when it arrived at `at`
  * @typedef {{ hash: string, position_ms: number, duration_ms?: number | null }} Position
  * @typedef {{
  *   state: string,
@@ -45,6 +50,7 @@ import { clockRuns, nodeClock, clockMs, clockExpected, clockTick, clockSync } fr
  * @typedef {{ item: string, notice: string }} Refusal
  * @typedef {{
  *   clock: NodeClock,
+ *   samples: Sample[],
  *   lead: number,
  *   drifts: number[],
  *   resyncs: number[],
@@ -75,8 +81,14 @@ export const LEAD_START_MS = 150;
 export const LEAD_MAX_MS = 1000;
 /** The weight of a new measurement in the lead's moving average. */
 export const LEAD_ALPHA = 0.3;
-/** Drift (ms) whose median over the last 3 updates asks for a resync; also how far off the node's own clock a jump is. */
+/** Drift (ms) of an element behind the node whose median over the last 3 updates asks for a resync; also how far back an update must go to be a jump. */
 export const DRIFT_MS = 250;
+/** A position update this far (ms) ahead of the estimate is a seek on the node: clearly more than a tick plus jitter. */
+export const JUMP_FORWARD_MS = 2000;
+/** An element ahead of the node must be this far (ms) ahead to seek back: delivery latency reads as ahead. */
+export const BACK_SEEK_MS = 700;
+/** How many position updates the estimate looks back over: the window that stops it ratcheting forward. */
+export const SAMPLE_WINDOW = 3;
 /** One element drift this large (ms) resyncs at once. */
 export const JUMP_MS = 1500;
 /** The least time (ms) between two resyncs by the median rule. */
@@ -98,6 +110,7 @@ export const partsOf = (item) => [sourceOf(item)];
 /** Nothing measured, nothing requested, no position known. @returns {Follower} */
 export const initial = () => ({
   clock: nodeClock(),
+  samples: [],
   lead: LEAD_START_MS,
   drifts: [],
   resyncs: [],
@@ -127,24 +140,46 @@ export function median(xs) {
 }
 
 /**
- * The follower's node clock after this observation, and whether the node jumped. A position update
- * (`tick`) of the playing track moves the clock; a late tick of the previous track is ignored (no tick
- * at all). Any other observation only starts, stops or resets the clock (clockSync).
- * A jump: on the same track, the new position is off from where the clock expected it by more than
- * DRIFT_MS, and it is not a repeat of the last position (that is a stall, which the clock handles).
+ * The estimate: the largest of the samples' lower bounds at `now`.
+ * @param {Sample[]} samples at least one
+ * @param {number} now
+ */
+const lowerBound = (samples, now) => Math.max(...samples.map((s) => s.ms + Math.max(0, now - s.at)));
+
+/**
+ * Whether a drift (element minus node, ms) is worth a resync: behind > DRIFT_MS, ahead > BACK_SEEK_MS.
+ * @param {number} drift
+ */
+const offBeyondTolerance = (drift) => (drift < 0 ? -drift > DRIFT_MS : drift > BACK_SEEK_MS);
+
+/**
+ * The clock and samples after this observation, and whether the node jumped (see the header). A position
+ * update (`tick`) of the playing track sets the clock to the estimate; a late tick of the previous track
+ * is no tick. Other observations only start, stop or reset the clock (clockSync, dropping the samples).
  * @param {NodeClock} c
  * @param {Snapshot} p
  * @param {number} now
  * @param {boolean} tick
+ * @param {Sample[]} [samples]
+ * @returns {{ clock: NodeClock, samples: Sample[], jumped: boolean, tick: boolean }}
  */
-export function observeNode(c, p, now, tick) {
+export function observeNode(c, p, now, tick, samples = []) {
   const runs = clockRuns(p);
   const pos = p.position;
-  if (!tick || !pos || !p.now || pos.hash !== p.now) return { clock: clockSync(c, p.now, now, runs), jumped: false, tick: false };
-  const expected = c.hash === pos.hash ? clockExpected(c, now) : null;
-  const repeat = !!c.last && c.last.hash === pos.hash && c.last.ms === pos.position_ms;
-  const jumped = expected !== null && !repeat && Math.abs(pos.position_ms - expected) > DRIFT_MS;
-  return { clock: clockTick(c, pos, now, runs), jumped, tick: true };
+  if (!tick || !pos || !p.now || pos.hash !== p.now) {
+    const next = clockSync(c, p.now, now, runs);
+    return { clock: next, samples: next.hash === c.hash && next.running === c.running ? samples : [], jumped: false, tick: false };
+  }
+  const known = c.hash === pos.hash && c.ms !== null;
+  const held = samples.filter((s) => s.hash === pos.hash);
+  const prior = held.length ? held : known && c.running ? [{ hash: pos.hash, ms: /** @type {number} */ (c.ms), at: c.at }] : [];
+  const before = prior.length ? lowerBound(prior, now) : known ? clockExpected(c, now) : null;
+  const reported = c.last && c.last.hash === pos.hash ? c.last.ms : c.ms;
+  const jumped = known && before !== null && reported !== null && (pos.position_ms < reported - DRIFT_MS || pos.position_ms > before + JUMP_FORWARD_MS);
+  const ticked = clockTick(c, pos, now, runs);
+  const kept = jumped || !ticked.running ? [] : prior;
+  const next = [...kept, { hash: pos.hash, ms: pos.position_ms, at: now }].slice(-SAMPLE_WINDOW);
+  return { clock: { ...ticked, ms: ticked.running ? lowerBound(next, now) : pos.position_ms }, samples: ticked.running ? next : [], jumped, tick: true };
 }
 
 const NONE = /** @type {Action} */ ({ type: "none" });
@@ -162,8 +197,8 @@ const stopped = (e) => (e.paused ? NONE : PAUSE);
  * @returns {{ follower: Follower, action: Action }}
  */
 export function reconcile(before, { player, now, element, tick = false }) {
-  const seen = observeNode(before.clock, player, now, tick);
-  const f = { ...before, clock: seen.clock };
+  const seen = observeNode(before.clock, player, now, tick, before.samples);
+  const f = { ...before, clock: seen.clock, samples: seen.samples };
   const c = seen.clock;
   if (player.offline) return { follower: f, action: NONE };
   const item = player.state === "idle" ? null : player.now;
@@ -184,8 +219,8 @@ export function reconcile(before, { player, now, element, tick = false }) {
   }
 
   if (!playing) return { follower: { ...f, drifts: [] }, action: stopped(element) };
-  // The node jumped while this element sounds: follow at once, replacing whatever was in flight.
-  if (seen.jumped && nodeMs !== null && !element.paused) {
+  // The node jumped and this element is off: follow at once, replacing whatever was in flight.
+  if (seen.jumped && nodeMs !== null && !element.paused && offBeyondTolerance(element.ms - nodeMs)) {
     return { follower: { ...f, drifts: [], requestedAt: now }, action: { type: "seek", atMs: ahead(nodeMs) } };
   }
   // Played to its end before the node: the node's next item comes as an item change. (An ended element
@@ -205,7 +240,7 @@ export function reconcile(before, { player, now, element, tick = false }) {
   const since = now - f.lastResync;
   if (f.struggling && since < BACKOFF_MS) return { follower: { ...f, drifts }, action: NONE };
   const jump = Math.abs(drift) > JUMP_MS;
-  const steady = drifts.length === 3 && median(drifts.map(Math.abs)) > DRIFT_MS && since >= RESYNC_GAP_MS;
+  const steady = drifts.length === 3 && offBeyondTolerance(median(drifts)) && since >= RESYNC_GAP_MS;
   if (jump || steady) {
     const resyncs = [...f.resyncs.filter((t) => now - t < STORM_WINDOW_MS), now];
     return {
