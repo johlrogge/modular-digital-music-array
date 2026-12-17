@@ -297,7 +297,8 @@ let menuOnClose = null;
 /**
  * Open the action menu (#menu): a bottom sheet on phones, a popover anchored to `anchor` from
  * 600px up (anchor may be null: then it stays where the CSS puts it). items: [icon, label, fn,
- * cls?, disabled?] (icon may be null; a disabled item is shown dimmed and does nothing) or the
+ * cls?, disabled?, busy?] (icon may be null; a disabled item is shown dimmed and does nothing; a
+ * busy one is waiting for its request, aria-busy) or the
  * string "-" for a separator. head: [title, subtitle?]. The first enabled item gets the focus
  * (the menu itself when none is enabled). opts.onClose runs once when the menu closes, however
  * it closes.
@@ -327,6 +328,7 @@ export function openMenu(anchor, items, head, opts = {}) {
           role: "menuitem",
           class: it[3] || null,
           disabled: it[4] ? "" : null,
+          "aria-busy": it[5] ? "true" : null,
           onclick: (e) => {
             e.stopPropagation();
             closeMenu();
@@ -718,13 +720,9 @@ async function queueCall(path, body, stale = "Up next changed, try again") {
   }
 }
 
-/** Apply a successful { queue, queued, error?, skipped? } body. Returns true unless it was a partial (207). */
+/** Apply a successful { queue, queued, skipped? } body (every queue change is atomic: a failure is not a 2xx). */
 function settle(body, done) {
   if (Array.isArray(body.queue)) applyQueue(body.queue);
-  if (body.error) {
-    toast("Queued " + body.queued + ", then stopped: " + body.error);
-    return false;
-  }
   return done();
 }
 
@@ -744,16 +742,33 @@ function toastUndo(msg, before, after) {
   toast(msg, () => editQueue(after, before, "undo"));
 }
 
-/** Run a queue action on a set and toast `done`'s sentence (see `said`), with Undo when the server says the change can be undone (`previous`). */
+// The requests of queue actions that wait for their answer. A repeat of the same action on the same
+// set (a held key, a double click, an impatient tap) is ignored while it is pending: a queue request
+// is not idempotent, so a second one would queue the set twice.
+const pending = new Set();
+const requestKey = (set, action) => JSON.stringify(set(action));
+
+/** Whether `action` ("next", "last", "replace", "now") on `set` is waiting for its answer: its buttons and menu items show it. */
+export const queueBusy = (set, action) => pending.has(requestKey(set, action));
+
+/** Run a queue action on a set and toast `done`'s sentence (see `said`), with Undo when the server says the change can be undone (`previous`). A repeat while the same one is pending does nothing (false). */
 async function queueAction(action, set, subject, done) {
-  const body = await queueCall(...set(action));
-  if (!body) return false;
-  return settle(body, () => {
-    const msg = said(body, subject, done);
-    if (body.previous) toastUndo(msg, body.previous, body.queue);
-    else toast(msg);
-    return true;
-  });
+  const request = set(action);
+  const key = JSON.stringify(request);
+  if (pending.has(key)) return false;
+  pending.add(key);
+  try {
+    const body = await queueCall(...request);
+    if (!body) return false;
+    return settle(body, () => {
+      const msg = said(body, subject, done);
+      if (body.previous) toastUndo(msg, body.previous, body.queue);
+      else toast(msg);
+      return true;
+    });
+  } finally {
+    pending.delete(key);
+  }
 }
 
 /**

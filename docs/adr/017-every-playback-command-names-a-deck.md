@@ -10,6 +10,8 @@ Amended by ADR-021 (2026-11-14): §6.9 also writes a new log epoch.
 
 Amended by ADR-063 (2026-12-11): §6.10, compaction is the sanctioned rewrite path.
 
+Amended 2026-12-17: `QueueInsert` supersedes `QueueNext` and `QueueAppend` (see the amendment at the end of §2).
+
 ## Context
 
 **Commands (media_protocol::Command, components/media_protocol/src/protocol.rs:14-83).**
@@ -105,6 +107,14 @@ Points marked **Decided** were decided by Joakim. Everything else is **Proposed*
 5. **Decided:** the audio output is the **master** output only. ListAudioOutputs, SetAudioOutput and GetAudioOutput take **no** deck. A mixer blends the decks into the master output, and the decks do not have outputs of their own. For where this goes next, see §4.4.
 6. **Decided:** QueueList takes **no** deck. It lists the whole shared queue, with the deck each entry names, if any.
 7. **Decided:** GetSession takes **no** deck. The session is per node (`SessionId` is node-wide today, playback_primitives/src/lib.rs:25-39), and GetSession reports every deck.
+
+8. **Amendment (2026-12-17): `QueueInsert` supersedes `QueueNext` and `QueueAppend`.**
+   - `Command::QueueInsert { at: QueuePlace, entries }` puts a block of entries into the shared queue in one atomic request: all or nothing (a prefix refuses the whole set, so does an empty one), in the order given, under one queue lock, persisted once. Several tracks can no longer half-arrive, or interleave with another client's request.
+   - `QueuePlace` carries the deck only where §2 says a deck belongs: `Next { deck }` ("play this next on deck X", §2.2) and `Last` (the end of the shared queue, no deck, §2.3). The shape makes it impossible to name a deck for an append. The deck of `Next` is required on the wire: a new command has no legacy to be optional for (§1.2 is about old clients).
+   - The placement rule (front in order, or end in order) lives in one place, `QueuePlace::place`, used by playback and the BDD simulator.
+   - `QueueNext` and `QueueAppend` stay accepted, as one-entry inserts, for old clients (a CLI on another machine). No new client sends them: the console, CLI, TUI, mdma_client and media_client send `QueueInsert`. They are doc-commented "Deprecated: old clients only" (no `#[deprecated]`, which would warn on the playback that still serves them) and are removed at phase 5, with the bare strings.
+   - **Debt, as before:** playback ignores the deck of `Next` (one deck today, no entry records its deck yet). §1.8 (a deck other than A gets an explicit error) and §2.2's recording of the deck in the entry are to be honoured when deck B exists.
+   - **Compatibility:** a new client against an old node gets "Invalid request: unknown variant `queue_insert`" (old gateway) or "invalid command: unknown variant `queue_insert`" (old playback). Both show ADR-016 §5's upgrade message; there is no fallback to the old commands. Deploy playback and gateway first, then the clients.
 
 ### 3. Play events name a deck and are unique values
 

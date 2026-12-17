@@ -2174,6 +2174,52 @@ mod tests {
         ));
     }
 
+    /// `QueueInsert` is a new variant: an old gateway would drop it as
+    /// unknown, so deploy the gateway before the console and CLI.
+    #[test]
+    fn queue_insert_passes_through_the_gateway() {
+        use media_protocol::{Command, ContentHash, Deck, QueuePlace, Response, SourceName};
+        let _deadline = Deadline::start();
+        let FakePlayback {
+            address: playback,
+            commands,
+            ..
+        } = spawn_fake_playback(&nng_transport::unique_inproc("gw-playback"));
+        let address = start_gateway_with_playback(&playback);
+        let a = ContentHash::new(format!("sha256:{}", "a".repeat(64)));
+        let b = ContentHash::new(format!("sha256:{}", "b".repeat(64)));
+
+        let reply = ask(
+            &address,
+            &GatewayRequest::Playback {
+                request: Command::QueueInsert {
+                    at: QueuePlace::Next { deck: Deck::B },
+                    entries: vec![
+                        (a.clone(), SourceName::audio()),
+                        (b.clone(), SourceName::audio()),
+                    ],
+                },
+            },
+        );
+        assert!(
+            matches!(
+                reply,
+                GatewayResponse::Playback {
+                    response: Response::Ok { .. }
+                }
+            ),
+            "{reply:?}"
+        );
+        let Command::QueueInsert { at, entries } = commands.recv().unwrap() else {
+            panic!("expected the QueueInsert to arrive");
+        };
+        assert_eq!(at, QueuePlace::Next { deck: Deck::B });
+        assert_eq!(
+            entries.into_iter().map(|(h, _)| h).collect::<Vec<_>>(),
+            vec![a, b]
+        );
+    }
+
     #[test]
     fn slow_source_does_not_delay_a_fast_one() {
         let _deadline = Deadline::start();

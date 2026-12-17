@@ -3,11 +3,38 @@ use playback_primitives::{
     SourceName, Volume,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 
 #[allow(dead_code)] // used by serde via string reference in #[serde(default = "...")]
 fn default_audio_source() -> SourceName {
     SourceName::audio()
+}
+
+/// Where `QueueInsert` puts its entries in Up next. Playing next names a deck (ADR-017 §2.2); the
+/// end of the shared queue has none (§2.3), so `Last` carries none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueuePlace {
+    /// In front of Up next on `deck`: the first entry plays first.
+    Next { deck: Deck },
+    /// After Up next.
+    Last,
+}
+
+impl QueuePlace {
+    /// The one home of the placement rule: `entries` go into `queue` as one block in the order
+    /// given, in front of what is queued (`Next`) or after it (`Last`).
+    pub fn place<T>(self, queue: &mut VecDeque<T>, entries: Vec<T>) {
+        match self {
+            QueuePlace::Next { .. } => {
+                for entry in entries.into_iter().rev() {
+                    queue.push_front(entry);
+                }
+            }
+            QueuePlace::Last => queue.extend(entries),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,15 +96,25 @@ pub enum Command {
         deck: Deck,
     },
     // Queue management — queue feeds deck A only
+    /// Deprecated: old clients only, see ADR-017 amendment (2026-12-17). Use `QueueInsert`.
     QueueNext {
         hash: ContentHash,
         #[serde(default = "default_audio_source")]
         source: SourceName,
     },
+    /// Deprecated: old clients only, see ADR-017 amendment (2026-12-17). Use `QueueInsert`.
     QueueAppend {
         hash: ContentHash,
         #[serde(default = "default_audio_source")]
         source: SourceName,
+    },
+    /// Put `entries` into Up next as one block, in the order given, in one
+    /// atomic request (see [`QueuePlace`]). All or nothing: a refused entry
+    /// (a prefix) changes nothing, and so does an empty set, which is refused.
+    /// Supersedes `QueueNext`/`QueueAppend`.
+    QueueInsert {
+        at: QueuePlace,
+        entries: Vec<(ContentHash, SourceName)>,
     },
     QueueList,
     QueueClear,
@@ -143,9 +180,9 @@ impl Command {
             Command::Preview { hash, .. } => vec![hash],
             Command::QueueAppend { hash, .. } | Command::QueueNext { hash, .. } => vec![hash],
             Command::QueueRemove { hashes } => hashes.iter().collect(),
-            Command::QueueReplace { entries } | Command::QueueNow { entries, .. } => {
-                entries.iter().map(|(h, _)| h).collect()
-            }
+            Command::QueueReplace { entries }
+            | Command::QueueNow { entries, .. }
+            | Command::QueueInsert { entries, .. } => entries.iter().map(|(h, _)| h).collect(),
             _ => Vec::new(),
         }
     }
@@ -294,6 +331,47 @@ mod tests {
             decoded,
             Command::QueueNow { deck: Deck::B, entries } if entries.len() == 1
         ));
+    }
+
+    #[test]
+    fn queue_insert_roundtrips_and_check_canonical_covers_it() {
+        let a = ContentHash::new("a");
+        let insert = Command::QueueInsert {
+            at: QueuePlace::Next { deck: Deck::A },
+            entries: vec![(a.clone(), SourceName::audio())],
+        };
+        let json = serde_json::to_string(&insert).unwrap();
+        assert!(json.contains(r#""at":{"next":{"deck":"A"}}"#), "{json}");
+        assert!(matches!(
+            serde_json::from_str::<Command>(&json).unwrap(),
+            Command::QueueInsert { at: QueuePlace::Next { deck: Deck::A }, entries } if entries.len() == 1
+        ));
+        assert_eq!(insert.hashes_held(), vec![&a]);
+        assert!(insert.check_canonical().is_err());
+        let last = r#"{"queue_insert":{"at":"last","entries":[]}}"#;
+        assert!(matches!(
+            serde_json::from_str::<Command>(last).unwrap(),
+            Command::QueueInsert {
+                at: QueuePlace::Last,
+                ..
+            }
+        ));
+        // Playing next names a deck.
+        assert!(serde_json::from_str::<Command>(
+            r#"{"queue_insert":{"at":{"next":{}},"entries":[]}}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn placing_next_puts_the_block_in_front_in_order_and_last_after() {
+        let queue = || VecDeque::from(vec!["z"]);
+        let mut next = queue();
+        QueuePlace::Next { deck: Deck::A }.place(&mut next, vec!["x", "y"]);
+        assert_eq!(next, VecDeque::from(vec!["x", "y", "z"]));
+        let mut last = queue();
+        QueuePlace::Last.place(&mut last, vec!["x", "y"]);
+        assert_eq!(last, VecDeque::from(vec!["z", "x", "y"]));
     }
 
     #[test]

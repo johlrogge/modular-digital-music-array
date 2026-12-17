@@ -60,6 +60,21 @@ pub fn source_label(name: &str) -> String {
     format!("source '{name}'")
 }
 
+/// The text for a failed playback command: its own words, except a node that did not
+/// understand the command (an old gateway answers `Invalid request: ...`, an old playback
+/// `invalid command: ...`), which is told to upgrade ([`upgrade_node_text`], ADR-016 §5).
+pub fn playback_error_text(err: &gateway_client::ClientError, client: &str) -> String {
+    match err {
+        nng_transport::NngClientError::Service(msg)
+        | nng_transport::NngClientError::Refused(msg)
+            if gateway_client::is_unsupported_request(msg) =>
+        {
+            upgrade_node_text(client)
+        }
+        other => other.to_string(),
+    }
+}
+
 /// Map gateway client errors to library client errors.
 ///
 /// Gateway errors are the same underlying type as media client errors
@@ -164,6 +179,18 @@ mod tests {
             "Invalid request: unknown variant `ListMarked`, expected one of".to_string(),
         );
         assert!(map_gw_to_lib_error(e).is_unsupported_request());
+    }
+
+    #[test]
+    fn a_node_that_does_not_know_a_playback_command_is_told_to_upgrade() {
+        for e in [
+            NngClientError::Service("Invalid request: unknown variant `queue_insert`".into()),
+            NngClientError::Refused("invalid command: unknown variant `queue_insert`".into()),
+        ] {
+            assert_eq!(playback_error_text(&e, "CLI"), upgrade_node_text("CLI"));
+        }
+        let other = NngClientError::Refused("Previewing: go back first".into());
+        assert_eq!(playback_error_text(&other, "CLI"), other.to_string());
     }
 
     #[test]
