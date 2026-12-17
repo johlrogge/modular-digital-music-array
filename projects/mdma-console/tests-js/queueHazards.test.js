@@ -108,8 +108,8 @@ Deno.test("the track menu shows a pending item disabled and busy, and the others
     const pending = actions.queueNext(setOf([t]), "T");
     const items = trackMenuItems(null, t, null);
     const byLabel = Object.fromEntries(items.filter((i) => i !== "-").map((i) => [i[1], i]));
-    same([byLabel["Queue next"][4], byLabel["Queue next"][5]], [true, true]);
-    same([byLabel["Queue last"][4], byLabel["Queue last"][5]], [false, false]);
+    same([byLabel["Queue next (Shift+N)"][4], byLabel["Queue next (Shift+N)"][5]], [true, true]);
+    same([byLabel["Queue last (Shift+L)"][4], byLabel["Queue last (Shift+L)"][5]], [false, false]);
     same([byLabel["Play now"][4], byLabel["Replace queue"][4]], [false, false]);
     release();
     await settled(pending);

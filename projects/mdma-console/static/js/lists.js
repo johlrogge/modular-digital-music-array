@@ -1,7 +1,7 @@
 // Building blocks for lists of music: action menu, track rows, paged list, bulk bar and cards.
 // Every click that can change what is heard goes through core's `actions`; nothing here calls a
 // playback route. A plain tap on a row or card opens a menu or a page and NEVER plays; the one
-// exception is a preview row (opts.preview, the playlist workbench), which can always go Back.
+// exception is a preview row (opts.previews, the playlist workbench), which can always go Back.
 // Play now is always offered (idle, playing, paused or previewing): a deliberate click on it plays,
 // the server cuts to the set and keeps Up next. Opening a row, a menu or a card never plays.
 import { $$, typing, h, icon, store, actions, queueBusy, setOf, enc, plural, openMenu, on, playlistHref, marksOf, macroForKey, keyText, api, toast, loadCatalogue, loadPlaylists, editPlaylist, revertPlaylist } from "./core.js";
@@ -10,7 +10,7 @@ import { binWithUndo, restoreRefused } from "./destructive.js";
 import { binMany, restoreMany, movedText, movingText, restoredText, TRACK_REFUSALS, TRACK_OWN } from "./binLogic.js";
 import { art } from "./art.js";
 import { bpmText, fmt, songCounts } from "./format.js";
-import { isIdle, groupAlbums, trackTitle, placeholderTrack, albumCovers, coverOf, coverUrlOf, LIKED, markLabel, appendOps, editOutcome, addedAndSkipped } from "./logic.js";
+import { isIdle, isPreviewOf, groupAlbums, trackTitle, placeholderTrack, albumCovers, coverOf, coverUrlOf, LIKED, markLabel, appendOps, editOutcome, addedAndSkipped } from "./logic.js";
 import { COLUMNS, columnsFor, techLine } from "./trackListLogic.js";
 import { lockAxis, shouldCommit } from "./swipeLogic.js";
 
@@ -81,7 +81,7 @@ export function swipe(el, { dir = "right", threshold, max = 160, onMove, onEnd, 
 /* ============================================================ track menu */
 
 /**
- * Menu for one track. `extra` is spliced in after Queue last (items in openMenu's format);
+ * Menu for one track. `extra` is spliced in after the play, queue and preview items (openMenu's format);
  * `opts` goes to openMenu (opts.onClose).
  */
 export function trackMenu(anchor, track, extra, opts) {
@@ -89,6 +89,28 @@ export function trackMenu(anchor, track, extra, opts) {
   const tech = [track.artist, bpmText(track, " BPM"), keyText(track.key)].filter(Boolean);
   openMenu(anchor, trackMenuItems(anchor, track, extra), [label, tech.join(" · ")], opts);
 }
+
+/** The keys of a focused row (ADR-031 A6): the key handler and the hints in menus and buttons both read these. */
+export const PREVIEW_KEY = "P";
+export const QUEUE_NEXT_KEY = "N"; // with Shift
+export const QUEUE_LAST_KEY = "L"; // with Shift
+
+/**
+ * What Preview (P) does to `track`, from the player as it is: start the preview, or, when this track
+ * is the one previewing, pause or resume it. One rule for every menu, row and key. Sends nothing.
+ * `previewing` says whether this track is the preview now.
+ */
+export function previewAction(track, player = store.player) {
+  const is = (previewing, icon, verb, run) => ({ previewing, icon, verb, label: verb + " (" + PREVIEW_KEY + ")", run });
+  if (!isPreviewOf(track.hash, player)) return is(false, "play", "Preview", () => actions.preview(track.hash, trackTitle(track)));
+  return player.state === "playing" ? is(true, "pause", "Pause preview", actions.pause) : is(true, "play", "Resume preview", actions.resume);
+}
+
+/** The menu item of previewAction, in openMenu's format. */
+const previewItem = (track) => {
+  const a = previewAction(track);
+  return [a.icon, a.label, a.run];
+};
 
 /** The items of trackMenu. Building them sends nothing: only choosing one can change what is heard. */
 export function trackMenuItems(anchor, track, extra) {
@@ -98,9 +120,10 @@ export function trackMenuItems(anchor, track, extra) {
   // An item whose request is still pending is disabled and aria-busy: a second choice would queue the track again.
   const busy = (action) => queueBusy(set, action);
   items.push(["play", "Play now", () => actions.playNow(set, label), "primary", busy("now"), busy("now")]);
-  items.push(["next-up", "Queue next", () => actions.queueNext(set, label), null, busy("next"), busy("next")]);
-  items.push(["plus", "Queue last", () => actions.queueLast(set, label), null, busy("last"), busy("last")]);
+  items.push(["next-up", "Queue next (Shift+" + QUEUE_NEXT_KEY + ")", () => actions.queueNext(set, label), null, busy("next"), busy("next")]);
+  items.push(["plus", "Queue last (Shift+" + QUEUE_LAST_KEY + ")", () => actions.queueLast(set, label), null, busy("last"), busy("last")]);
   items.push(["queue", "Replace queue", () => actions.replaceQueue(set, label), null, busy("replace"), busy("replace")]);
+  items.push(previewItem(track)); // in every track menu: it never touches Up next (ADR-031 A6)
   if (extra) items.push(...extra);
   // Each item does what its label says: mark or unmark is chosen from the same `marks` the labels came from.
   const marks = marksOf(track.hash);
@@ -264,8 +287,8 @@ export function queueKeyAction(e) {
   if (!e.shiftKey || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return null;
   // With Caps Lock on, Shift+N reports "n": the chord is Shift plus the letter, in either case.
   const letter = e.key.toUpperCase();
-  if (letter === "N") return "next";
-  if (letter === "L") return "last";
+  if (letter === QUEUE_NEXT_KEY) return "next";
+  if (letter === QUEUE_LAST_KEY) return "last";
   return null;
 }
 
@@ -320,7 +343,7 @@ function unavailableRow(t, opts, index) {
  * track number, "art" the cover); reorder ({ enabled(), disabledHint }: the first cell is a drag
  * handle, drawn dimmed while it is not enabled; trackList.js makes it work); sub "artist"
  * (default) or "album" under the title; extra(t, i): menu items
- * spliced in after Queue last, where `i` is the row's index (a list may hold a track twice).
+ * spliced in after the play, queue and preview items, where `i` is the row's index (a list may hold a track twice).
  * Tap/click or Enter opens the action menu and never plays; Shift+Enter (and the Play now quick button)
  * plays the track now, over whatever plays; Shift+N / Shift+L queue next / last from the keyboard, M likes and
  * Shift+1..9 sets the node's macro marks (a heart and mark chips show what it carries); on phones swipe
@@ -329,12 +352,12 @@ function unavailableRow(t, opts, index) {
  * them too), hidden(id) -> whether the column `id` is hidden for lack of room, and decorate(li, row,
  * t, i), called with every finished row: its <li> and its .trow element (the workbench adds its
  * Delete key and timeline here).
- * opts.preview(t, i) makes the row a preview row (the workbench's, the one place a click may
- * interrupt playback, and only because it can always go Back): a click, P, or Shift+Up / Shift+Down
- * (which moves to the row above / below) calls it instead of opening the menu (the menu stays on
- * the more button and Enter; Space is the page's play/pause). opts.previewing(t, i) says whether
- * the row is the one being previewed: it gets an accent bar and a play/pause button, and a click
- * on it pauses or resumes, from the state it was drawn with, instead of calling preview.
+ * opts.previews makes the row a preview row (the workbench's, the one place a click may
+ * interrupt playback, and only because it can always go Back): a click or Shift+Up / Shift+Down
+ * (which moves to the row above / below) runs previewAction instead of opening the menu (the menu
+ * stays on the more button and Enter; Space is the page's play/pause). P runs previewAction on
+ * every row. The row of the track being previewed gets an accent bar and a play/pause button, and
+ * a click on it pauses or resumes, from the state it was drawn with.
  */
 export function trackRow(t, opts = {}, index = 0) {
   const li = t.kind === "unresolved" ? unavailableRow(t, opts, index) : resolvedRow(t, opts, index);
@@ -350,8 +373,8 @@ function resolvedRow(t, opts, index) {
   const more = h("button", { class: "icon-btn more-btn", "aria-label": "Actions for " + title, tabindex: "-1" }, [icon("more", "sm")]);
   // The words of the quick buttons are in .lbl: a narrow list shows only their icons (the title says what they do).
   const pn = h("button", { class: "qa play-now", title: PLAY_NOW_QUICK.title, "aria-label": PLAY_NOW_QUICK.label, tabindex: "-1" }, [icon("play", "fill sm"), h("span", { class: "lbl", text: PLAY_NOW_QUICK.label })]);
-  const qn = h("button", { class: "qa", title: "Queue next (Shift+N)", "aria-label": "Queue next", tabindex: "-1" }, [icon("next-up", "sm"), h("span", { class: "lbl", text: "Queue next" })]);
-  const ql = h("button", { class: "qa", title: "Queue last (Shift+L)", "aria-label": "Queue last", tabindex: "-1" }, [icon("plus", "sm"), h("span", { class: "lbl", text: "Queue last" })]);
+  const qn = h("button", { class: "qa", title: "Queue next (Shift+" + QUEUE_NEXT_KEY + ")", "aria-label": "Queue next", tabindex: "-1" }, [icon("next-up", "sm"), h("span", { class: "lbl", text: "Queue next" })]);
+  const ql = h("button", { class: "qa", title: "Queue last (Shift+" + QUEUE_LAST_KEY + ")", "aria-label": "Queue last", tabindex: "-1" }, [icon("plus", "sm"), h("span", { class: "lbl", text: "Queue last" })]);
   const heart = h("button", { class: "icon-btn more-btn heart-btn", tabindex: "-1" });
   const mks = h("span", { class: "mks" });
   const energyCell = h("span", { class: "c num", "data-col": "energy", text: COLUMNS.energy.text(t, CELL_FMT) });
@@ -383,14 +406,14 @@ function resolvedRow(t, opts, index) {
       }
     }
   };
-  // What a click, P or Shift+Up/Down does on a preview row, from the state this row is drawn
-  // with: pause or resume the preview it is, else preview it. Null on a row that is no preview row.
-  const start = opts.preview ? () => opts.preview(t, index) : null;
-  const previewing = !!(start && opts.previewing && opts.previewing(t, index));
+  // What P does on every row, from the state this row is drawn with (previewAction: preview this
+  // track, or pause or resume it when it is the preview). A preview row (opts.previews) also does it
+  // on a click and on Shift+Up/Down; null on any other row, where a click opens the menu.
+  const pa = previewAction(t);
+  const previewing = pa.previewing;
+  const activate = opts.previews ? pa.run : null;
   const playing = store.player.state === "playing";
-  const activate = start && (previewing ? (playing ? actions.pause : actions.resume) : start);
-  const verb = (playing ? "Pause" : "Resume") + " preview";
-  const pv = previewing ? h("button", { class: "icon-btn more-btn pv-btn on", "aria-label": verb, title: verb + " (P)", tabindex: "-1" }, [icon(playing ? "pause" : "play", "fill sm")]) : null;
+  const pv = previewing ? h("button", { class: "icon-btn more-btn pv-btn on", "aria-label": pa.verb, title: pa.label, tabindex: "-1" }, [icon(pa.icon, "fill sm")]) : null;
   const row = h(
     "div",
     {
@@ -399,8 +422,8 @@ function resolvedRow(t, opts, index) {
       tabindex: "-1", // pagedList makes one row per list the Tab stop (setRove)
       role: "button",
       "aria-keyshortcuts": ROW_KEYS + " " + ROW_ACTION_KEYS,
-      "aria-haspopup": start ? null : "menu",
-      "aria-label": title + (t.artist ? " by " + t.artist : "") + (start ? (previewing ? ". Previewing. Click to " + (playing ? "pause" : "resume") + "." : ". Click to preview.") : ". Opens actions."),
+      "aria-haspopup": activate ? null : "menu",
+      "aria-label": title + (t.artist ? " by " + t.artist : "") + (activate ? (previewing ? ". Previewing. Click to " + (playing ? "pause" : "resume") + "." : ". Click to preview.") : ". Opens actions."),
     },
     [...(opts.reorder ? [handleCell(opts.reorder)] : []), ...columnsOf(opts).map((c) => shown(cell(c), c.id, opts))],
   );
@@ -477,9 +500,10 @@ function resolvedRow(t, opts, index) {
       // Space on a preview row is the page's (it plays or pauses, see player.js), not the menu's.
       e.preventDefault();
       open(e);
-    } else if (activate && (e.key === "p" || e.key === "P") && !e.shiftKey) {
+    } else if (e.key.toUpperCase() === PREVIEW_KEY && !e.shiftKey) {
+      // P previews on every row; a preview row's own activate is the same rule drawn with its state.
       e.preventDefault();
-      if (!e.repeat) activate();
+      if (!e.repeat) pa.run();
     } else if (activate && e.shiftKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
       e.preventDefault();
       if (e.repeat) return;
@@ -656,8 +680,8 @@ export const failedNote = (title, e, retry) => [emptyNote(title, reason(e)), h("
 /** What every track row answers to for moving between rows (aria-keyshortcuts). */
 export const ROW_KEYS = "ArrowUp ArrowDown j k Home End g Shift+G";
 
-/** What a track row's keys do to its track: Shift+Enter plays now, Shift+N / Shift+L queue next / last, M likes (aria-keyshortcuts). */
-export const ROW_ACTION_KEYS = "Shift+Enter Shift+N Shift+L M";
+/** What a track row's keys do to its track: Shift+Enter plays now, Shift+N / Shift+L queue next / last, P previews, M likes (aria-keyshortcuts). */
+export const ROW_ACTION_KEYS = "Shift+Enter Shift+" + QUEUE_NEXT_KEY + " Shift+" + QUEUE_LAST_KEY + " " + PREVIEW_KEY + " M";
 
 /** Up/Down as a step along a list: shared with the workbench's Alt+Up/Down move. */
 export const STEP = { ArrowUp: -1, ArrowDown: 1 };

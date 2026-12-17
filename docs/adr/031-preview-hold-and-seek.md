@@ -6,6 +6,8 @@ Accepted, 2026-11-17 (Joakim decided)
 
 Amended by ADR-065 (2026-12-14): A1 preview generalised to a held listen of a `PlayRef`, so a recording plays on the node inside the preview hold.
 
+Amended 2026-12-17 (A6): Preview in every track menu, key P; supersedes the "only in the workbench" wording of A5.
+
 Builds on ADR-017 (every playback command names a deck; the gateway parses and re-serialises `Command`), ADR-026 (playback holds only full hashes), ADR-016 (marks and the console), ADR-029 (the console's narrowing). Related: ADR-030 (the client replica; no play facts are involved here).
 
 ## Context
@@ -67,6 +69,16 @@ Every new command carries a required `deck: Deck` (ADR-017 section 1.1).
 Preview is a general, always-reversible playback capability: CLI, TUI and console can all use it, and the server does not need to know the page, because nothing about preview loses what was playing. "Offered only in the workbench" is console view composition (which buttons a page renders), not a domain rule. No route is restricted to the workbench, because that restriction could not be enforced honestly. Rule 9 of the console rules therefore reads:
 
 > A click never interrupts playback irreversibly. The one interruption is preview, which always offers Back to what was playing; the console offers it only in the playlist workbench.
+
+### A6. Preview in every track menu (amends A5, 2026-12-17)
+
+Play now of a set replaces Up next, so listening to something without disturbing the queue needs a way that is always at hand. Preview is that way, and the console now offers it in every track menu, not only the workbench's. Rule 9 of the console rules therefore reads:
+
+> A click never interrupts playback irreversibly. The one interruption is preview, which always offers Back to what was playing; the console offers it in every track menu, with the key P.
+
+- One implementation: `lists.js` `trackMenuItems` adds the Preview item to every track menu (library, album, artist, search, playlists, the workbench, Up next: they all build their rows with `trackRow`), and `previewAction(track)` is the one rule for what it does: start the preview, or, on the track that is the preview, pause or resume it. The workbench's own copy of the item is gone.
+- The key is **P** (plain, no Shift), on a focused row of any list. It was already the workbench's key; the Swedish layout reaches it without a modifier, and Shift+letter chords stay for the queue (Shift+N, Shift+L) and the marks. Held keys do not repeat it.
+- Only the workbench's click still previews (a click elsewhere opens the menu and never plays, as before): a deliberate Preview is a menu item or P, never a brush.
 
 ### Decisions (Joakim, 2026-11-17)
 

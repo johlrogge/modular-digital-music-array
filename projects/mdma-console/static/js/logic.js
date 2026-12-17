@@ -69,6 +69,15 @@ export function trackTitle(t) {
 }
 
 /**
+ * True when the audible track is a preview and it is `hash` (every row of that track, whoever started it).
+ * @param {string} hash
+ * @param {{ now?: string | null, preview?: unknown } | null | undefined} player
+ */
+export function isPreviewOf(hash, player) {
+  return !!player && !!player.preview && player.now === hash;
+}
+
+/**
  * True when nothing is loaded. The server's `state` is the only source of truth: paused is busy.
  * @param {Player | null | undefined} player
  */
