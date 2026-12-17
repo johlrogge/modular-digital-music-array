@@ -466,3 +466,39 @@ export type ExportStatus = RenderView & {
   download_url: string | null;
 };
 
+/** One of the 28 narrow bands of a spectrum (waveform.rs ApiNarrowBand). */
+export interface ProfileBand {
+  centre_hz: number;
+  /** The span the profile weights sample; low_hz < centre_hz < high_hz. */
+  low_hz: number;
+  high_hz: number;
+}
+
+/** One coloured display band of a profile (waveform.rs ApiDisplayBand). */
+export interface DisplayBand {
+  name: string;
+  /** "#rrggbb" */
+  colour: string;
+}
+
+/** A display profile with its server-computed weights (waveform.rs ApiProfile). */
+export interface WaveformProfile {
+  id: string;
+  name: string;
+  builtin: boolean;
+  style: "layered" | "blended";
+  normalise: "partition" | "independent";
+  bands: DisplayBand[];
+  /** One row per display band, one weight per narrow band (28). */
+  weights: number[][];
+}
+
+/** GET /api/waveform/profiles (waveform.rs). Mutable, so not cached for good. */
+export interface WaveformProfiles {
+  /** The id of the node's active profile. */
+  active: string;
+  /** The 28 narrow bands, lowest first. */
+  bands: ProfileBand[];
+  profiles: WaveformProfile[];
+}
+

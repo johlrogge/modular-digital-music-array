@@ -185,7 +185,12 @@ fn a_verified_conversion_stores_the_flac_with_the_facts_of_the_aiff_and_removes_
         rig.ingest("Whatever Name.aiff"),
         IngestResult::Pending { .. }
     ));
+    // The source goes before the worker records the outcome (it is still the job in hand,
+    // `Converting`, for a moment): the outcome is the completion signal, so wait for it.
     wait_for("the source to be removed", || !source.exists());
+    wait_for("the outcome to be recorded", || {
+        done_hash(&rig, "Whatever Name.aiff").is_some()
+    });
 
     let track = only_track(&rig.service);
     // The blob is the FLAC.
@@ -366,6 +371,9 @@ fn reingesting_a_converted_aiff_is_a_duplicate_through_the_encoded_from_index() 
     let first = rig.put("a.aiff", &bytes);
     rig.ingest("a.aiff");
     wait_for("the source to be removed", || !first.exists());
+    wait_for("the outcome to be recorded", || {
+        done_hash(&rig, "a.aiff").is_some()
+    });
     let track = only_track(&rig.service);
 
     // The same bytes again: answered at once as a duplicate of the FLAC track, not
