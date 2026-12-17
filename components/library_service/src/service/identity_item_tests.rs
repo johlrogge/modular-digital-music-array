@@ -14,7 +14,7 @@ use super::tests::{
 };
 use super::*;
 use library_ipc_protocol::{
-    IdentityBackfillProgress, IdentityBackfillScope, IdentityBackfillStatus,
+    IdentityBackfillProgress, IdentityBackfillScope, IdentityBackfillStatus, IdentityPriority,
 };
 use music_facts::MusicValue;
 use pretty_assertions::assert_eq;
@@ -327,6 +327,174 @@ fn an_item_that_finds_no_room_for_the_spectrum_still_writes_the_identity_facts()
     assert!(has_pcm(&service, &hash));
     assert!(!has_spectrum(&service, &hash));
     assert!(!marker(&service, &hash).exists());
+}
+
+/// The bytes of a generated FLAC, to seed a track that no ingest queued an item for.
+fn flac_bytes(seed: i16) -> Vec<u8> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("seed.flac");
+    write_test_flac(&path, seed);
+    std::fs::read(path).unwrap()
+}
+
+/// What `PrioritiseIdentity` answers for `hash`.
+fn prioritise(
+    service: &LibraryService,
+    hash: &ContentHash,
+) -> Result<IdentityPriority, ProtocolError> {
+    match service.handle_request(LibraryRequest::PrioritiseIdentity { hash: hash.clone() }) {
+        LibraryResponse::IdentityPrioritised(priority) => Ok(priority),
+        LibraryResponse::Error(e) => Err(e),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn a_prioritised_track_without_a_spectrum_is_worked_before_the_next_item_of_the_run() {
+    let (service, _dir, _acid) = make_empty_service();
+    let in_run = seed_blob_track(&service, "run00000000003", FIXTURE_S16_L8);
+    let planned = service.plan_identity_backfill(IdentityBackfillScope::default());
+    assert_eq!(planned.len(), 1);
+    service
+        .identity_lane
+        .open_run(planned.into_iter().map(Task::Planned).collect())
+        .unwrap();
+    // Stored after the run was opened, so that it is not in the run.
+    let wanted = seed_blob_track(&service, "fast0000000001", &flac_bytes(3));
+
+    assert_eq!(
+        prioritise(&service, &wanted).unwrap(),
+        IdentityPriority::Queued
+    );
+    assert!(marker(&service, &wanted).exists());
+
+    let mut order = Vec::new();
+    drain_logged(&service, |item| {
+        order.push(match item {
+            Item::Priority(_) => "prioritised",
+            Item::Backfill(_) => "run",
+        })
+    });
+
+    assert_eq!(order, vec!["prioritised", "run"]);
+    assert!(!identity_facts_in_acid(&service, &in_run).is_empty());
+    assert!(has_spectrum(&service, &wanted));
+    assert!(!marker(&service, &wanted).exists());
+}
+
+#[test]
+fn prioritising_a_track_twice_queues_one_item() {
+    let (service, _dir, _acid) = make_empty_service();
+    let wanted = seed_blob_track(&service, "fast0000000002", &flac_bytes(3));
+
+    assert_eq!(
+        prioritise(&service, &wanted).unwrap(),
+        IdentityPriority::Queued
+    );
+    assert_eq!(
+        prioritise(&service, &wanted).unwrap(),
+        IdentityPriority::AlreadyQueued
+    );
+
+    let mut items = 0;
+    drain_logged(&service, |_| items += 1);
+    assert_eq!(items, 1);
+    assert!(has_spectrum(&service, &wanted));
+}
+
+#[test]
+fn a_track_an_ingest_item_waits_for_is_already_queued() {
+    let (service, _dir, _acid) = make_empty_service();
+    let hash = ingest_flac(&service, "a.flac", 3);
+
+    assert_eq!(
+        prioritise(&service, &hash).unwrap(),
+        IdentityPriority::AlreadyQueued
+    );
+
+    let mut items = 0;
+    drain_logged(&service, |_| items += 1);
+    assert_eq!(items, 1);
+}
+
+#[test]
+fn a_track_that_lacks_nothing_is_already_complete_and_nothing_is_queued() {
+    let (service, _dir, _acid) = make_empty_service();
+    let hash = ingest_flac(&service, "a.flac", 3);
+    drain(&service);
+    assert!(has_spectrum(&service, &hash));
+
+    assert_eq!(
+        prioritise(&service, &hash).unwrap(),
+        IdentityPriority::AlreadyComplete
+    );
+
+    assert!(!marker(&service, &hash).exists());
+    let mut items = 0;
+    drain_logged(&service, |_| items += 1);
+    assert_eq!(items, 0);
+}
+
+#[test]
+fn a_track_with_its_identity_facts_but_no_spectrum_gets_the_spectrum() {
+    let (service, _dir, _acid) = make_empty_service();
+    let hash = ingest_flac(&service, "a.flac", 3);
+    drain(&service);
+    let audio = audio_of(&service, &hash).unwrap();
+    assert!(service.spectrum_store().remove(&audio).unwrap());
+    assert!(!has_spectrum(&service, &hash));
+    assert!(has_pcm(&service, &hash));
+
+    assert_eq!(
+        prioritise(&service, &hash).unwrap(),
+        IdentityPriority::Queued
+    );
+    drain(&service);
+
+    assert!(has_spectrum(&service, &hash));
+    assert!(!marker(&service, &hash).exists());
+}
+
+#[test]
+fn a_unique_prefix_queues_under_the_full_hash_and_an_ambiguous_one_is_refused() {
+    let (service, _dir, _acid) = make_empty_service();
+    let one = seed_blob_track(&service, "pre1000000000a", &flac_bytes(3));
+    seed_blob_track(&service, "pre2000000000b", &flac_bytes(4));
+
+    assert!(matches!(
+        prioritise(&service, &ContentHash::new("sha256:pre")),
+        Err(ProtocolError::AmbiguousHash { .. })
+    ));
+    assert!(!marker(&service, &one).exists());
+
+    assert_eq!(
+        prioritise(&service, &ContentHash::new("sha256:pre1")).unwrap(),
+        IdentityPriority::Queued
+    );
+    assert!(marker(&service, &one).exists());
+}
+
+#[test]
+fn an_unknown_or_retired_track_is_refused_and_nothing_is_queued() {
+    let (service, _dir, _acid) = make_empty_service();
+    let retired = ingest_flac(&service, "a.flac", 3);
+    drain(&service);
+    retire(&service, &retired).unwrap();
+    let unknown = ContentHash::new(format!("sha256:{}", "ab".repeat(32)));
+
+    for hash in [&retired, &unknown] {
+        assert!(
+            matches!(
+                prioritise(&service, hash),
+                Err(ProtocolError::TrackNotFound { .. })
+            ),
+            "{hash:?}"
+        );
+        assert!(!marker(&service, hash).exists());
+    }
+    let mut items = 0;
+    drain_logged(&service, |_| items += 1);
+    assert_eq!(items, 0);
 }
 
 /// The same samples in two encodings: the AudioHashes differ, the PcmHash is one.

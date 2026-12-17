@@ -3,11 +3,11 @@
 //! The lines come from `music_primitives::BeatGrid` (through `BeatGridInfo::grid`), the one
 //! home of beat arithmetic; the browser only draws what it is given.
 
-use super::{json_or_failure, lib};
+use super::{lib, reply_response, track_path_failed};
 use crate::AppState;
 use axum::{
     extract::{Path, State},
-    response::Response,
+    response::{IntoResponse, Json, Response},
 };
 use library_ipc_client::{BarsPerPhrase, ContentHash, CueInfo, CueKind, TrackInfo};
 use serde::Serialize;
@@ -95,16 +95,19 @@ impl From<&TrackInfo> for ApiTimeline {
 
 /// `GET /api/tracks/{hash}/timeline`: `{duration_ms, cues: [{at_ms, kind, label, index}], grid:
 /// null | {bpm, beats_per_bar, first_beat_ms, bars_ms, phrases_ms}}`. A library failure answers by
-/// [`super::library_failure_status`] (a hash the library does not know is a 422).
+/// [`super::track_path_failed`] (a hash the library does not know is a 404).
 pub async fn timeline(State(state): State<Arc<AppState>>, Path(hash): Path<String>) -> Response {
-    json_or_failure(
-        lib(&state, move |backend| {
-            backend
-                .get_track(&ContentHash::new(hash))
-                .map(|track| ApiTimeline::from(&track))
-        })
-        .await,
-    )
+    match lib(&state, move |backend| {
+        backend
+            .get_track(&ContentHash::new(hash))
+            .map(|track| ApiTimeline::from(&track))
+    })
+    .await
+    {
+        Ok(Ok(timeline)) => Json(timeline).into_response(),
+        Ok(Err(error)) => reply_response(track_path_failed(&error)),
+        Err(response) => response,
+    }
 }
 
 #[cfg(test)]
@@ -206,7 +209,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn timeline_of_an_unknown_hash_follows_the_library_policy() {
+    async fn timeline_of_an_unknown_hash_is_404() {
         let gw = serving(gridded());
         let res = send_get(
             test_app_with(gw.addr()),
@@ -214,7 +217,7 @@ mod tests {
             None,
         )
         .await;
-        assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
     }
 
     #[test]

@@ -1393,6 +1393,12 @@ pub enum LibraryRequest {
     /// carry the hash are skipped). Answered with the current status.
     CancelIdentityBackfill,
 
+    /// Compute what one track still lacks (identity facts, the spectrum) now, ahead of any
+    /// running backfill: the item an ingest would queue, on the lane's priority queue (the
+    /// waveform fast lane). Answered with `LibraryResponse::IdentityPrioritised`; a hash that
+    /// names no live track is `TrackNotFound`. A repeat while the item waits queues nothing.
+    PrioritiseIdentity { hash: ContentHash },
+
     /// Write a bookmark fact for a track.
     ///
     /// Deprecated; kept for old clients, use `WriteMark`. The server turns `scope`
@@ -1747,6 +1753,9 @@ pub enum LibraryResponse {
 
     /// Answer to `GetIdentityBackfillStatus` and `CancelIdentityBackfill`.
     IdentityBackfillStatus(IdentityBackfillStatus),
+
+    /// Answer to `PrioritiseIdentity`.
+    IdentityPrioritised(IdentityPriority),
 
     /// Answer to `DedupScan`.
     DedupScan(DedupScanReport),
@@ -2324,6 +2333,20 @@ pub enum IdentityBackfillStart {
     Started(IdentityBackfillProgress),
     /// A run is already in progress and was left untouched.
     AlreadyRunning(IdentityBackfillProgress),
+}
+
+/// Answer to `PrioritiseIdentity`: none of these is an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IdentityPriority {
+    /// The track's item was queued now, ahead of any backfill run.
+    Queued,
+    /// The track's item is queued already (an ingest's, or an earlier request's) and has not
+    /// been worked yet; nothing was queued.
+    AlreadyQueued,
+    /// Nothing more will be computed for this track (nothing queued): its spectrum is there, or
+    /// it has no audio to compute one from. Read the track's `spectrum_url`, which may still
+    /// be null.
+    AlreadyComplete,
 }
 
 /// The mark an old-client `WriteBookmark` scope stands for. A bad scope is an
@@ -3512,6 +3535,27 @@ mod tests {
                     .unwrap();
             match serde_json::from_str::<LibraryResponse>(&json).unwrap() {
                 LibraryResponse::IdentityBackfillStarted(back) => assert_eq!(back, start),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn prioritise_identity_roundtrips() {
+        let json = r#"{"type":"PrioritiseIdentity","hash":"sha256:abc"}"#;
+        match parse_request(json.as_bytes()).unwrap() {
+            LibraryRequest::PrioritiseIdentity { hash } => assert_eq!(hash.as_str(), "sha256:abc"),
+            other => panic!("unexpected {other:?}"),
+        }
+        for answer in [
+            IdentityPriority::Queued,
+            IdentityPriority::AlreadyQueued,
+            IdentityPriority::AlreadyComplete,
+        ] {
+            let json =
+                serde_json::to_string(&LibraryResponse::IdentityPrioritised(answer)).unwrap();
+            match serde_json::from_str::<LibraryResponse>(&json).unwrap() {
+                LibraryResponse::IdentityPrioritised(back) => assert_eq!(back, answer),
                 other => panic!("unexpected {other:?}"),
             }
         }
