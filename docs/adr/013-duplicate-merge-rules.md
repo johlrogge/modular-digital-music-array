@@ -160,9 +160,10 @@ ADR-037 Phase 9 hit the same case on stage2 and left open whether the default wi
   - nice 19 and the idle IO class (`lower_current_thread_priority`, the conversion worker's pattern);
   - `drop_page_cache` after each file;
   - a single-threaded decode;
-  - a duty-cycle sleep after each item of at least the time the hash took;
+  - a duty-cycle sleep after each item, proportional to the time the hash took (see the factors below);
   - it waits while the conversion worker holds a job: one heavy background job at a time.
-  - **Pacing follows playback** (ADR-039 §5.7). Per item the worker asks the playback probe. If any deck is playing (a preview included), or there is no answer, it sleeps 3× the hash time (at most about a quarter of one core). If every deck is idle, it sleeps 1×. The factors are constants, measured on a Pi.
+  - **Pacing follows playback** (ADR-039 §5.7). Per item the worker asks the playback probe. If any deck is playing (a preview included), a capture session records, or there is no answer, it sleeps 3× the hash time (at most about a quarter of one core). If every deck is idle, it sleeps 1×.
+  - **The factors are node settings** (`--identity-playing-factor`, `--identity-idle-factor`, or `MDMA_IDENTITY_PLAYING_FACTOR` and `MDMA_IDENTITY_IDLE_FACTOR` on `mdma-library`; finite numbers, 0 or more, refused at start otherwise). 3× and 1× are starting points, to be tuned on stage2 and then prod; a factor below 1 is the operator's choice. The probe's socket (`--playback-socket`) and the capture spool (`--capture-spool`) are settings too.
 - **Survives a restart.**
   - Queuing an ingest item writes an empty marker, `staging/identity/<hex>`.
   - The worker removes it after one attempt, whatever the outcome, so a failing file never loops.

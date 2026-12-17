@@ -25,6 +25,9 @@ use nng_transport::ReqSlot;
 /// The playback service's socket on the node.
 pub const PLAYBACK_SOCKET: &str = "ipc:///run/mdma/playback.sock";
 
+/// Where mdma-capture records its sessions on the node (see [`capture_recording`]).
+pub const DEFAULT_CAPTURE_SPOOL: &str = "/music/capture";
+
 /// How long one question to playback may take. The dial does not wait for the service, so with
 /// playback down an ask costs twice this (the slot retries a failed send once, on a fresh
 /// socket): about 2 s per ask.
@@ -121,6 +124,20 @@ fn unreachable(error: &ClientError) -> Unreachable {
     Unreachable
 }
 
+/// Whether a session of `spool` is recording: one whose manifest says so. A capture session's
+/// real-time path is as much music as a deck's (ADR-044 §3), so background work counts it as
+/// playing. Cheap (a listing and a few small files), and conservative: a session whose recorder
+/// died and was not repaired yet counts too, which only keeps background work quiet.
+pub fn capture_recording(spool: &std::path::Path) -> bool {
+    let Ok(sessions) = std::fs::read_dir(spool) else {
+        return false;
+    };
+    sessions.filter_map(Result::ok).any(|session| {
+        wav_parts::SessionManifest::read(&session.path().join("manifest.json"))
+            .is_ok_and(|manifest| manifest.state == wav_parts::SessionState::Recording)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -189,6 +206,42 @@ mod tests {
         assert_eq!(Verdict::Idle.budget(), CpuBudget::full());
         assert_eq!(Verdict::Playing.budget(), CpuBudget::Quiet);
         assert_eq!(Verdict::Unreachable.budget(), CpuBudget::Quiet);
+    }
+
+    fn session_manifest(state: wav_parts::SessionState) -> wav_parts::SessionManifest {
+        wav_parts::SessionManifest {
+            format: wav_parts::PcmFormat::new(48_000, 2, 24).unwrap(),
+            cap: wav_parts::PartCap::default(),
+            parts: vec![],
+            state,
+            started_at: None,
+        }
+    }
+
+    #[test]
+    fn a_spool_with_a_recording_session_counts_and_one_without_does_not() {
+        let spool = TempDir::new().unwrap();
+        let finished = spool.path().join("a");
+        std::fs::create_dir(&finished).unwrap();
+        session_manifest(wav_parts::SessionState::Finished)
+            .write_atomic(&finished.join("manifest.json"))
+            .unwrap();
+        assert!(!capture_recording(spool.path()));
+
+        let recording = spool.path().join("b");
+        std::fs::create_dir(&recording).unwrap();
+        session_manifest(wav_parts::SessionState::Recording)
+            .write_atomic(&recording.join("manifest.json"))
+            .unwrap();
+        assert!(capture_recording(spool.path()));
+    }
+
+    #[test]
+    fn a_spool_that_is_missing_or_holds_no_manifest_does_not_count() {
+        let spool = TempDir::new().unwrap();
+        std::fs::create_dir(spool.path().join("junk")).unwrap();
+        assert!(!capture_recording(spool.path()));
+        assert!(!capture_recording(&spool.path().join("no-such-spool")));
     }
 
     #[test]

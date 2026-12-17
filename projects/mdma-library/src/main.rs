@@ -1,7 +1,10 @@
 use clap::Parser;
 use color_eyre::Result;
 
-use library_service::service::{run_ipc_server, spawn_fact_subscriber};
+use library_service::service::{
+    run_ipc_server, spawn_fact_subscriber, ConversionConfig, DutyFactor, IdentityLaneConfig,
+    IdentityPacing, DEFAULT_CAPTURE_SPOOL, DEFAULT_PLAYBACK_SOCKET,
+};
 use library_service::{LibraryService, ReleaseVersion};
 use service::ensure_ipc_dir;
 
@@ -31,6 +34,47 @@ struct Args {
     /// ACID events pub/sub socket address (Sub0)
     #[arg(long, default_value = "ipc:///run/mdma/acid-events.sock")]
     acid_events_socket: String,
+
+    /// Identity lane: times the work time it sleeps after an item while a deck plays or
+    /// playback does not answer (finite, 0 or more)
+    #[arg(
+        long,
+        env = "MDMA_IDENTITY_PLAYING_FACTOR",
+        default_value_t = IdentityPacing::default().playing,
+    )]
+    identity_playing_factor: DutyFactor,
+
+    /// Identity lane: times the work time it sleeps after an item while playback is idle
+    /// (finite, 0 or more)
+    #[arg(
+        long,
+        env = "MDMA_IDENTITY_IDLE_FACTOR",
+        default_value_t = IdentityPacing::default().idle,
+    )]
+    identity_idle_factor: DutyFactor,
+
+    /// The playback service's socket: the identity lane asks it whether a deck plays
+    #[arg(long, default_value = DEFAULT_PLAYBACK_SOCKET)]
+    playback_socket: String,
+
+    /// The capture spool (ADR-044): a session that records counts as playing for the
+    /// identity lane
+    #[arg(long, default_value = DEFAULT_CAPTURE_SPOOL)]
+    capture_spool: std::path::PathBuf,
+}
+
+impl Args {
+    /// The identity lane as the flags configure it.
+    fn identity_lane(&self) -> IdentityLaneConfig {
+        IdentityLaneConfig::new(
+            IdentityPacing {
+                idle: self.identity_idle_factor,
+                playing: self.identity_playing_factor,
+            },
+            &self.playback_socket,
+            &self.capture_spool,
+        )
+    }
 }
 
 /// On SIGTERM or SIGINT (the IPC loop never returns on its own): stop the AIFF
@@ -103,12 +147,15 @@ async fn main() -> Result<()> {
     ensure_ipc_dir(&args.socket)?;
 
     // Initialize service
-    let library = LibraryService::new_with_events(
+    let identity_lane = args.identity_lane();
+    let library = LibraryService::new_with_conversion(
         args.music_dir,
         args.metadata_dir,
         &args.acid_socket,
         &args.acid_events_socket,
         ReleaseVersion::new(env!("CARGO_PKG_VERSION"))?,
+        ConversionConfig::default(),
+        identity_lane,
     )?;
 
     tracing::info!(
@@ -130,4 +177,41 @@ async fn main() -> Result<()> {
     served?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_identity_factors_default_to_one_idle_and_three_playing() {
+        let args = Args::try_parse_from(["mdma-library"]).unwrap();
+        assert_eq!(args.identity_idle_factor.get(), 1.0);
+        assert_eq!(args.identity_playing_factor.get(), 3.0);
+    }
+
+    #[test]
+    fn the_identity_factors_can_be_set() {
+        let args = Args::try_parse_from([
+            "mdma-library",
+            "--identity-idle-factor",
+            "0.5",
+            "--identity-playing-factor",
+            "6",
+        ])
+        .unwrap();
+        assert_eq!(args.identity_idle_factor.get(), 0.5);
+        assert_eq!(args.identity_playing_factor.get(), 6.0);
+    }
+
+    #[test]
+    fn an_invalid_identity_factor_is_refused_with_a_clear_error() {
+        for bad in ["-1", "NaN", "inf", "fast"] {
+            let flag = format!("--identity-idle-factor={bad}");
+            let error = Args::try_parse_from(["mdma-library", flag.as_str()])
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("finite number, 0 or more"), "{bad}: {error}");
+        }
+    }
 }
